@@ -348,6 +348,11 @@ gqa_paged_decode_plan_trace = _BatchDecodePlanTraceTemplate(
         "non_blocking": Scalar("bool", optional=True),
         "fixed_split_size": Scalar("int32", optional=True),
         "disable_split_kv": Scalar("bool", optional=True),
+        "has_sinks": Scalar(
+            "bool",
+            optional=True,
+            description="Declared presence of attention sinks at every run of the plan.",
+        ),
         "seq_lens": Tensor(["batch_size"], dtype="int32", optional=True),
         "block_tables": Tensor(
             ["batch_size", "max_num_blocks_per_seq"],
@@ -500,6 +505,138 @@ def _prims_ts_sparse_pattern_trace(
     )
 
 
+def _prims_ts_trace_scale_values(kwargs, names, *, bound):
+    """Resolve scale bindings without inspecting device-resident values."""
+    from flashinfer.attention.prims_ts.common.scales import normalize_scale
+
+    state = getattr(kwargs.get("self"), "plan_state", None) if bound else None
+    device = getattr(state, "device", None)
+    if device is None:
+        query = kwargs.get("q", kwargs.get("query"))
+        device = getattr(query, "device", torch.device("cpu"))
+    values = {}
+    for name in names:
+        planned = getattr(state, name, None)
+        value = kwargs.get(name)
+        if value is None:
+            value = planned
+        elif state is not None and isinstance(value, torch.Tensor) != isinstance(
+            planned, torch.Tensor
+        ):
+            raise ValueError(f"{name} must retain its planned float or tensor type")
+        if (
+            isinstance(value, torch.Tensor)
+            and device.type != "cuda"
+            and value.device.type in ("cpu", "meta")
+        ):
+            # CPU/meta inputs describe schemas without running attention. Real
+            # CUDA calls retain the runtime scale/device contract below.
+            if (
+                value.numel() != 1
+                or value.ndim > 1
+                or value.dtype != torch.float32
+                or not value.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{name} must be a contiguous float32 tensor of shape () or (1,)"
+                )
+            if value.ndim == 0:
+                value = value.view(1)
+        elif value is not None:
+            value = normalize_scale(value, name, device)
+        values[name] = value
+    return values
+
+
+class _PrimsTSScaleTraceTemplate(TraceTemplate):
+    """Describe independent scale operands and inherit bound plan defaults."""
+
+    def __init__(self, base, names, scale_types, *, bound):
+        self._base = base
+        self._scale_names = names
+        self._bound = bound
+        axes, inputs = dict(base.axes), dict(base.inputs)
+        self._scale_suffix = ""
+        if any(scale_types):
+            self._scale_suffix = "_scales_" + "".join(
+                "t" if device else "f" for device in scale_types
+            )
+            axes["global_scale_size"] = Const(
+                abbrev="", value=1, description="One global FP32 attention scale."
+            )
+        for name, device in zip(names, scale_types, strict=True):
+            if device:
+                inputs[name] = Tensor(
+                    ["global_scale_size"],
+                    dtype="float32",
+                    description=(
+                        "Contiguous CUDA FP32 global scale, read on device. "
+                        + (
+                            "Omitting the run argument inherits plan()'s tensor."
+                            if bound
+                            else ""
+                        )
+                    ).rstrip(),
+                )
+        super().__init__(
+            op_type=base.op_type,
+            name_prefix=base.name_prefix + self._scale_suffix,
+            axes=axes,
+            inputs=inputs,
+            outputs=dict(base.outputs),
+            constraints=list(base.constraints),
+            tags=list(base.tags),
+            description=base.description,
+            reference=base.reference,
+            check=base.check,
+            init=base.init,
+        )
+
+    def definition_name(self, axis_values):
+        # Preserve storage-specific names such as packed NVFP4 decode.
+        return self._base.definition_name(axis_values) + self._scale_suffix
+
+    def canonical_inputs(self, namespace):
+        values = _prims_ts_trace_scale_values(
+            namespace, self._scale_names, bound=self._bound
+        )
+        return {**namespace, **values}
+
+    def build_fi_trace_fn(self, fi_api):
+        build = super().build_fi_trace_fn(fi_api)
+
+        def fi_trace(save_dir=None, name=None, **kwargs):
+            return build(save_dir=save_dir, name=name, **self.canonical_inputs(kwargs))
+
+        return fi_trace
+
+
+@lru_cache(maxsize=None)
+def _prims_ts_scale_trace_variant(base, names, scale_types, *, bound):
+    if not bound and not any(scale_types):
+        return base
+    return _PrimsTSScaleTraceTemplate(base, names, scale_types, bound=bound)
+
+
+def _prims_ts_scale_trace(
+    base, kwargs, *, names=("softmax_scale", "output_scale"), bound=False
+):
+    values = _prims_ts_trace_scale_values(kwargs, names, bound=bound)
+    scale_types = tuple(isinstance(values[name], torch.Tensor) for name in names)
+    return _prims_ts_scale_trace_variant(base, names, scale_types, bound=bound)
+
+
+def _prims_ts_scale_trace_templates(
+    bases, *, names=("softmax_scale", "output_scale"), bound=False
+):
+    """Publish the same canonical scale variants returned by the dispatcher."""
+    return [
+        _prims_ts_scale_trace_variant(base, names, scale_types, bound=bound)
+        for base in bases
+        for scale_types in ((False, False), (False, True), (True, False), (True, True))
+    ]
+
+
 def _make_prims_ts_block_sparse_trace(
     *,
     sparse_format: str,
@@ -556,6 +693,7 @@ def _make_prims_ts_block_sparse_trace(
         "kv_block_size": Scalar("int32", optional=wrapper),
         "mask_type": Scalar("string", optional=True),
         "sm_scale": Scalar("float32", optional=True),
+        "output_scale": Scalar("float32", optional=True),
     }
     if wrapper:
         inputs["validate"] = Scalar(
@@ -657,21 +795,29 @@ def prims_ts_block_sparse_trace_dispatch(**kwargs):
     """Select a contiguous one-shot schema from its explicit mode arguments."""
 
     if not kwargs.get("use_block_sparse", True):
-        return _PRIMS_TS_DENSE_TRACE
+        return _prims_ts_scale_trace(
+            _PRIMS_TS_DENSE_TRACE, kwargs, names=("sm_scale", "output_scale")
+        )
     sparse_format = kwargs.get("sparse_format", "bsr")
     use_proxy_routes = kwargs.get("use_proxy_routes", False)
-    return _prims_ts_sparse_pattern_trace(
+    base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_BLOCK_SPARSE_TRACES[(sparse_format, use_proxy_routes)],
         kwargs.get("share_pattern_across_kv_heads", False),
         bound=False,
     )
+    return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
 
 
-prims_ts_block_sparse_trace_dispatch.templates = [  # type: ignore[attr-defined]
-    _prims_ts_sparse_pattern_trace(template, shared, bound=False)
-    for template in _PRIMS_TS_BLOCK_SPARSE_TRACES.values()
-    for shared in (False, True)
-] + [_PRIMS_TS_DENSE_TRACE]
+prims_ts_block_sparse_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+    [
+        _prims_ts_sparse_pattern_trace(template, shared, bound=False)
+        for template in _PRIMS_TS_BLOCK_SPARSE_TRACES.values()
+        for shared in (False, True)
+    ]
+    + [_PRIMS_TS_DENSE_TRACE],
+    names=("sm_scale", "output_scale"),
+    bound=False,
+)
 
 
 def _make_prims_ts_paged_block_sparse_trace(
@@ -763,6 +909,7 @@ def _make_prims_ts_paged_block_sparse_trace(
             "kv_block_size": Scalar("int32", optional=wrapper),
             "mask_type": Scalar("string", optional=True),
             "sm_scale": Scalar("float32", optional=True),
+            "output_scale": Scalar("float32", optional=True),
         }
     )
     if wrapper:
@@ -851,18 +998,23 @@ def prims_ts_paged_block_sparse_trace_dispatch(**kwargs):
     """Select the tuple or combined paged-KV block-sparse schema."""
 
     combined = isinstance(kwargs.get("paged_kv_cache"), torch.Tensor)
-    return _prims_ts_sparse_pattern_trace(
+    base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_PAGED_BLOCK_SPARSE_TRACES[combined],
         kwargs.get("share_pattern_across_kv_heads", False),
         bound=False,
     )
+    return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
 
 
-prims_ts_paged_block_sparse_trace_dispatch.templates = [  # type: ignore[attr-defined]
-    _prims_ts_sparse_pattern_trace(template, shared, bound=False)
-    for template in _PRIMS_TS_PAGED_BLOCK_SPARSE_TRACES.values()
-    for shared in (False, True)
-]
+prims_ts_paged_block_sparse_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+    [
+        _prims_ts_sparse_pattern_trace(template, shared, bound=False)
+        for template in _PRIMS_TS_PAGED_BLOCK_SPARSE_TRACES.values()
+        for shared in (False, True)
+    ],
+    names=("sm_scale", "output_scale"),
+    bound=False,
+)
 
 
 _PRIMS_TS_BLOCK_SPARSE_WRAPPER_TRACES = {
@@ -890,7 +1042,7 @@ def _require_prims_ts_block_sparse_wrapper_state(
             "Use flashinfer.fi_trace(wrapper.run, ...) instead of "
             "wrapper.run.fi_trace(...)."
         )
-    state = getattr(wrapper, "_plan_state", None)
+    state = getattr(wrapper, "plan_state", None)
     if state is None:
         raise RuntimeError("plan() must be called before run()")
     return state
@@ -901,23 +1053,38 @@ def prims_ts_block_sparse_wrapper_trace_dispatch(**kwargs):
 
     state = _require_prims_ts_block_sparse_wrapper_state(kwargs, "BlockSparseTSWrapper")
     if not getattr(state, "use_block_sparse", True):
-        return _PRIMS_TS_DENSE_WRAPPER_TRACE
+        return _prims_ts_scale_trace(
+            _PRIMS_TS_DENSE_WRAPPER_TRACE,
+            kwargs,
+            names=("sm_scale", "output_scale"),
+            bound=True,
+        )
     route_mode = (
         state.sparse_format,  # type: ignore[attr-defined]
         state.use_proxy_routes,  # type: ignore[attr-defined]
     )
-    return _prims_ts_sparse_pattern_trace(
+    base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_BLOCK_SPARSE_WRAPPER_TRACES[route_mode],
         getattr(state, "share_pattern_across_kv_heads", False),
         bound=True,
     )
+    return _prims_ts_scale_trace(
+        base, kwargs, names=("sm_scale", "output_scale"), bound=True
+    )
 
 
-prims_ts_block_sparse_wrapper_trace_dispatch.templates = [  # type: ignore[attr-defined]
-    _prims_ts_sparse_pattern_trace(template, shared, bound=True)
-    for template in _PRIMS_TS_BLOCK_SPARSE_WRAPPER_TRACES.values()
-    for shared in (False, True)
-] + [_PRIMS_TS_DENSE_WRAPPER_TRACE]
+prims_ts_block_sparse_wrapper_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    _prims_ts_scale_trace_templates(
+        [
+            _prims_ts_sparse_pattern_trace(template, shared, bound=True)
+            for template in _PRIMS_TS_BLOCK_SPARSE_WRAPPER_TRACES.values()
+            for shared in (False, True)
+        ]
+        + [_PRIMS_TS_DENSE_WRAPPER_TRACE],
+        names=("sm_scale", "output_scale"),
+        bound=True,
+    )
+)
 
 
 _PRIMS_TS_PAGED_BLOCK_SPARSE_WRAPPER_TRACES = {
@@ -933,18 +1100,27 @@ def prims_ts_paged_block_sparse_wrapper_trace_dispatch(**kwargs):
         kwargs, "BlockSparsePagedTSWrapper"
     )
     combined = isinstance(kwargs.get("paged_kv_cache"), torch.Tensor)
-    return _prims_ts_sparse_pattern_trace(
+    base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_PAGED_BLOCK_SPARSE_WRAPPER_TRACES[combined],
         getattr(state, "share_pattern_across_kv_heads", False),
         bound=True,
     )
+    return _prims_ts_scale_trace(
+        base, kwargs, names=("sm_scale", "output_scale"), bound=True
+    )
 
 
-prims_ts_paged_block_sparse_wrapper_trace_dispatch.templates = [  # type: ignore[attr-defined]
-    _prims_ts_sparse_pattern_trace(template, shared, bound=True)
-    for template in _PRIMS_TS_PAGED_BLOCK_SPARSE_WRAPPER_TRACES.values()
-    for shared in (False, True)
-]
+prims_ts_paged_block_sparse_wrapper_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    _prims_ts_scale_trace_templates(
+        [
+            _prims_ts_sparse_pattern_trace(template, shared, bound=True)
+            for template in _PRIMS_TS_PAGED_BLOCK_SPARSE_WRAPPER_TRACES.values()
+            for shared in (False, True)
+        ],
+        names=("sm_scale", "output_scale"),
+        bound=True,
+    )
+)
 
 
 # PrimTS decode schemas. Query storage is part of the public ABI, so fixed SQ1,
@@ -1091,6 +1267,25 @@ def _fmha_encoded_page_size(kwargs, *, cache_param: str) -> int:
     return semantic_page_size
 
 
+def _reject_prims_ts_quant_output_trace(kwargs, plan_state=None) -> None:
+    """Refuse PrimTS decode calls with a quantized (block-scaled) output.
+
+    The decode schemas describe one 16-bit or E4M3 output. A quantized call
+    writes E4M3 data plus an ``out_scale`` tensor, and its data dtype may be
+    inferred from ``out_scale`` alone, so it would be traced as a plain
+    output without its scales. Reject it until the schemas describe the
+    scale output; the call itself still runs when auto-dump catches this.
+    """
+    if (
+        kwargs.get("out_scale") is not None
+        or getattr(plan_state, "out_scale_dtype", None) is not None
+    ):
+        raise NotImplementedError(
+            "fi_trace does not describe PrimTS quantized decode outputs "
+            "(out_scale / out_scale_dtype) yet"
+        )
+
+
 def _fmha_trace_variant(kwargs, *, query_param: str, cache_param: str, plan_state=None):
     query = kwargs.get(query_param)
     if kwargs.get("qo_indptr") is not None:
@@ -1103,7 +1298,7 @@ def _fmha_trace_variant(kwargs, *, query_param: str, cache_param: str, plan_stat
     out = kwargs.get("out")
     requested_out_dtype = kwargs.get("out_dtype")
     if plan_state is None:
-        plan_state = getattr(kwargs.get("self"), "_plan_state", None)
+        plan_state = getattr(kwargs.get("self"), "plan_state", None)
     if isinstance(out, torch.Tensor):
         out_dtype = out.dtype
     elif isinstance(requested_out_dtype, torch.dtype):
@@ -1127,11 +1322,13 @@ def _fmha_trace_variant(kwargs, *, query_param: str, cache_param: str, plan_stat
     return isinstance(kwargs.get(cache_param), torch.Tensor), out_dtype, q_mode
 
 
-# fi_trace retains builders by template identity, so repeated traces must reuse
-# their templates, including each supported encoded fragment size.
 @lru_cache(maxsize=None)
 def _make_attention_ts_decode_trace(
-    *, combined: bool, out_dtype: str | None, q_mode: str, encoded_page_size: int = 0
+    *,
+    combined: bool,
+    out_dtype: str | None,
+    q_mode: str,
+    encoded_page_size: int = 0,
 ):
     cache_form = "combined" if combined else "tuple"
     storage_axis = "storage_page_size" if encoded_page_size else "page_size"
@@ -1205,7 +1402,10 @@ def _make_attention_ts_decode_trace(
             description="Semantic fragment size addressed by encoded locators.",
         )
     constraints = [
-        "head_dim in (64, 128, 256)",
+        "head_dim in (64, 128, 256, 512)",
+        "head_dim != 512 or (q.dtype == 'float8_e4m3fn' and "
+        "kv_storage_head_dim == head_dim // 2 and k_sf_cache is not None "
+        "and v_sf_cache is not None)",
         "page_size in (4, 8, 16, 32, 64, 128)",
         "kv_storage_head_dim in (head_dim, head_dim // 2)",
         "k_sf_cache is None or kv_scale_groups * 16 == head_dim",
@@ -1235,7 +1435,7 @@ def _make_attention_ts_decode_trace(
         constraints.append("seq_len_q >= 2")
     else:
         constraints.append("seq_len_q == 1")
-    return _FmhaDecodeTraceTemplatePatch(
+    template = _FmhaDecodeTraceTemplatePatch(
         op_type="gqa_paged",
         name_prefix=f"attention_ts_decode_{cache_form}{page_suffix}{output_suffix}{q_suffix}",
         description=(
@@ -1257,6 +1457,7 @@ def _make_attention_ts_decode_trace(
         constraints=constraints,
         tags=["stage:decode", "backend:prims-ts", "status:experimental"],
     )
+    return template
 
 
 # Representative native/encoded layouts suffice for discovery. Other supported
@@ -1283,19 +1484,21 @@ _ATTENTION_TS_DECODE_TRACES = {
 def attention_ts_decode_trace_dispatch(**kwargs):
     """Select one-shot FMHA storage, cache, and output-dtype schema."""
 
+    _reject_prims_ts_quant_output_trace(kwargs)
     combined, out_dtype, q_mode = _fmha_trace_variant(
         kwargs, query_param="q", cache_param="paged_kv_cache"
     )
-    return _make_attention_ts_decode_trace(
+    base = _make_attention_ts_decode_trace(
         combined=combined,
         out_dtype=out_dtype,
         q_mode=q_mode,
         encoded_page_size=_fmha_encoded_page_size(kwargs, cache_param="paged_kv_cache"),
     )
+    return _prims_ts_scale_trace(base, kwargs)
 
 
-attention_ts_decode_trace_dispatch.templates = list(  # type: ignore[attr-defined]
-    _ATTENTION_TS_DECODE_TRACES.values()
+attention_ts_decode_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+    _ATTENTION_TS_DECODE_TRACES.values(), bound=False
 )
 
 
@@ -1432,7 +1635,10 @@ def _make_prims_ts_decode_wrapper_trace(
         }
     )
     constraints = [
-        "head_dim in (64, 128, 256)",
+        "head_dim in (64, 128, 256, 512)",
+        "head_dim != 512 or (q.dtype == 'float8_e4m3fn' and "
+        "kv_storage_head_dim == head_dim // 2 and k_sf_cache is not None "
+        "and v_sf_cache is not None)",
         "page_size in (4, 8, 16, 32, 64, 128)",
         "kv_storage_head_dim in (head_dim, head_dim // 2)",
         "k_sf_cache is None or kv_scale_groups * 16 == head_dim",
@@ -1460,7 +1666,7 @@ def _make_prims_ts_decode_wrapper_trace(
         constraints.append("kv_planes == 2")
     if q_mode == _Q_FIXED_MULTI:
         constraints.append("seq_len_q >= 2")
-    return _FmhaDecodeTraceTemplatePatch(
+    template = _FmhaDecodeTraceTemplatePatch(
         op_type="gqa_paged",
         name_prefix=(
             f"prims_ts_decode_wrapper_{cache_form}{page_suffix}{output_suffix}{q_suffix}_{mask_type}"
@@ -1500,6 +1706,7 @@ def _make_prims_ts_decode_wrapper_trace(
             f"seq-lens-source:{'plan' if plan_owns_seq_lens else 'run'}",
         ],
     )
+    return template
 
 
 # Finite examples support trace discovery and schema-consistency tests. Bound
@@ -1581,6 +1788,177 @@ def _require_bound_trace_tensors(
         )
 
 
+@lru_cache(maxsize=None)
+def _mixed_context_trace(storage, recipe, out_dtype, mask, window_left, sinks, lse):
+    paged = storage in ("HND", "NHD")
+    packed = storage != "fixed"
+    q_rows = ["total_q"] if packed else ["batch_size", "seq_len_q"]
+    q_shape = [*q_rows, "num_qo_heads", "head_dim"]
+    axes = {
+        "num_qo_heads": Const(abbrev="h"),
+        "num_kv_heads": Const(abbrev="kv"),
+        "head_dim": Const(abbrev="d"),
+        "window_left": Const(abbrev="wl", value=window_left),
+        **{axis: Var() for axis in q_rows},
+    }
+    inputs = {"q": Tensor(q_shape)}
+    constraints = ["num_qo_heads % num_kv_heads == 0", "head_dim in (128, 256)"]
+    if packed:
+        axes["len_indptr"] = Var()
+        inputs["qo_indptr"] = Tensor(["len_indptr"], dtype="int32")
+    if paged:
+        axes.update(
+            num_pages=Var(),
+            page_size=Const(abbrev="ps"),
+            batch_size=Var(),
+            max_pages_per_seq=Var(),
+        )
+        page_axes = ["num_kv_heads", "page_size"]
+        if storage == "NHD":
+            page_axes.reverse()
+        kv_rows = ["num_pages", *page_axes]
+        inputs["block_tables"] = Tensor(
+            ["batch_size", "max_pages_per_seq"], dtype="int32"
+        )
+        inputs["seq_lens_kv"] = Tensor(["batch_size"], dtype="int32")
+        constraints.append("len_indptr == batch_size + 1")
+    elif packed:
+        axes["total_kv"] = Var()
+        kv_rows = ["total_kv", "num_kv_heads"]
+        inputs["kv_indptr"] = Tensor(["len_indptr"], dtype="int32")
+    else:
+        axes["seq_len_kv"] = Var()
+        kv_rows = ["batch_size", "seq_len_kv", "num_kv_heads"]
+
+    kv_width = "head_dim"
+    if recipe == "fp8_q_nvfp4_kv":
+        kv_width = "packed_head_dim"
+        axes[kv_width] = Const(abbrev="")
+        axes["scale_groups"] = Const(abbrev="")
+        constraints.extend(
+            ["packed_head_dim * 2 == head_dim", "scale_groups * 16 == head_dim"]
+        )
+        for idx, (key, order) in enumerate(
+            (("k_sf_cache", "linear"), ("v_sf_cache", "four-token interleaved"))
+        ):
+            inputs[key] = Tensor(
+                [*kv_rows, "scale_groups"],
+                param="kv_scale_factors",
+                tuple_idx=idx,
+                dtype="float8_e4m3fn",
+                description=f"E4M3 block scales in {order} order.",
+            )
+    for key in ("k_cache", "v_cache") if paged else ("k", "v"):
+        inputs[key] = Tensor([*kv_rows, kv_width])
+    if sinks:
+        inputs["attention_sinks"] = Tensor(["num_qo_heads"], dtype="float32")
+    for key in ("softmax_scale", "output_scale"):
+        inputs[key] = Scalar("float32", optional=True)
+    outputs = {"output": Tensor(q_shape, param="out", dtype=out_dtype)}
+    if lse:
+        inputs["return_lse"] = Scalar("bool", optional=True)
+        outputs["lse"] = Tensor(
+            q_shape[:-1],
+            param="lse",
+            dtype="float32",
+            description="Base-2 log-sum-exp.",
+        )
+    return TraceTemplate(
+        op_type="gqa_paged" if paged else "gqa_ragged" if packed else "gqa",
+        name_prefix=f"prims_ts_context_{storage.lower()}_{recipe}_{out_dtype}_{mask}"
+        + ("_sinks" if sinks else "")
+        + ("_lse" if lse else ""),
+        description=f"PrimTS mixed-precision {mask} context attention with {storage} KV storage.",
+        axes=axes,
+        inputs=inputs,
+        outputs=outputs,
+        constraints=constraints,
+        tags=[
+            "stage:prefill",
+            "backend:prims-ts",
+            "status:experimental",
+            f"mask:{mask}",
+        ],
+    )
+
+
+def _mixed_context_dispatch(kwargs, *, paged):
+    wrapper = kwargs.get("self")
+    if wrapper is None:
+        raise ValueError(
+            "Tracing context requires the bound method: use fi_trace(wrapper.run, ...)"
+        )
+    state = wrapper.plan_state
+    if state is None:
+        raise RuntimeError("plan() must be called before run()")
+    geometry = state.geometry
+    if geometry.is_fp8_q_nvfp4_kv:
+        recipe = "fp8_q_nvfp4_kv"
+        scales = kwargs.get("kv_scale_factors")
+        if not (
+            isinstance(scales, tuple)
+            and len(scales) == 2
+            and all(isinstance(sf, torch.Tensor) and sf.ndim == 4 for sf in scales)
+        ):
+            raise ValueError("NVFP4 requires two rank-four scale tensors")
+    elif geometry.is_bf16_q_fp8_kv:
+        recipe = "bf16_q_fp8_kv"
+    else:
+        return None
+    storage = (
+        wrapper.kv_layout if paged else "packed" if geometry.packed_query else "fixed"
+    )
+    base = _mixed_context_trace(
+        storage,
+        recipe,
+        str(geometry.out_dtype).removeprefix("torch."),
+        geometry.mask_type,
+        geometry.window_left,
+        state.use_attention_sinks,
+        state.lse_mode == "base2",
+    )
+    _require_bound_trace_tensors(
+        kwargs,
+        wrapper_name=type(wrapper).__name__,
+        names=tuple(
+            name
+            for name, desc in base.inputs.items()
+            if isinstance(desc, Tensor) and desc.tuple_idx is None
+        ),
+    )
+    return _prims_ts_scale_trace(base, kwargs, bound=True)
+
+
+def prims_ts_context_wrapper_trace_dispatch(**kwargs):
+    return _mixed_context_dispatch(kwargs, paged=False)
+
+
+def prims_ts_paged_context_wrapper_trace_dispatch(**kwargs):
+    return _mixed_context_dispatch(kwargs, paged=True)
+
+
+# Representative schemas for discovery. Live dispatch also specializes the mask,
+# window, output dtype, sinks and LSE from the bound plan.
+for _dispatcher, _storages, _recipes in (
+    (prims_ts_context_wrapper_trace_dispatch, ("fixed", "packed"), ("bf16_q_fp8_kv",)),
+    (
+        prims_ts_paged_context_wrapper_trace_dispatch,
+        ("HND", "NHD"),
+        ("bf16_q_fp8_kv", "fp8_q_nvfp4_kv"),
+    ),
+):
+    _dispatcher.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+        [
+            _mixed_context_trace(
+                storage, recipe, "bfloat16", "causal", -1, False, False
+            )
+            for storage in _storages
+            for recipe in _recipes
+        ],
+        bound=True,
+    )
+
+
 def prims_ts_decode_wrapper_trace_dispatch(**kwargs):
     """Synthesize the exact wrapper schema from its bound plan state."""
 
@@ -1591,9 +1969,10 @@ def prims_ts_decode_wrapper_trace_dispatch(**kwargs):
             "plan state. Use flashinfer.fi_trace(wrapper.run, ...) instead of "
             "wrapper.run.fi_trace(...)."
         )
-    state = getattr(wrapper, "_plan_state", None)
+    state = getattr(wrapper, "plan_state", None)
     if state is None:
         raise RuntimeError("plan() must be called before run()")
+    _reject_prims_ts_quant_output_trace(kwargs, state)
     plan_owns_seq_lens = getattr(state, "planned_seq_lens_kv_device", None) is not None
     run_seq_lens = kwargs.get("seq_lens_kv")
     if plan_owns_seq_lens:
@@ -1637,7 +2016,7 @@ def prims_ts_decode_wrapper_trace_dispatch(**kwargs):
     encoded_page_size = (
         int(state.page_size) if state.page_size != storage_page_size else 0
     )
-    return _get_prims_ts_decode_wrapper_trace(
+    base = _get_prims_ts_decode_wrapper_trace(
         combined=combined,
         out_dtype=out_dtype,
         q_mode=q_mode,
@@ -1652,14 +2031,77 @@ def prims_ts_decode_wrapper_trace_dispatch(**kwargs):
         # Preserve caller permission, not whether this shape actually splits.
         split_kv=bool(dict(getattr(state, "policy", ())).get("split_kv_allowed", True)),
     )
+    return _prims_ts_scale_trace(base, kwargs, bound=True)
 
 
-prims_ts_decode_wrapper_trace_dispatch.templates = list(  # type: ignore[attr-defined]
-    _PRIMS_TS_DECODE_WRAPPER_TRACE_EXAMPLES.values()
+prims_ts_decode_wrapper_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+    _PRIMS_TS_DECODE_WRAPPER_TRACE_EXAMPLES.values(), bound=True
 )
 
 
-def _make_prims_ts_decode_mla_one_shot_trace(*, rank4_cache: bool, packed_query: bool):
+def _with_prims_ts_mla_cp(
+    template: TraceTemplate,
+    *,
+    cp_world: int,
+    cp_interleave_size: int,
+    zero_empty_rows: bool,
+    one_shot: bool = False,
+) -> TraceTemplate:
+    """Record CP specialization separately from the runtime rank/global lengths."""
+    template.axes["cp_world"] = Const(abbrev="", value=cp_world)
+    template.axes["cp_interleave_size"] = Const(abbrev="", value=cp_interleave_size)
+    template.inputs["cp_rank"] = Scalar("int32", optional=True)
+    template.inputs[
+        "seq_lens_kv"
+    ].description = "Global logical request lengths, including the current Q tokens."
+    template.constraints.append("0 <= cp_rank < cp_world")
+    if one_shot:
+        template.inputs["cp_world"] = Scalar("int32", optional=True)
+        template.inputs["cp_interleave_size"] = Scalar("int32", optional=True)
+        template.inputs["zero_empty_rows"] = Scalar("bool", optional=True)
+    if cp_world != 1 or cp_interleave_size != 1:
+        template.name_prefix += f"_cp{cp_world}_i{cp_interleave_size}"
+    if cp_world > 1:
+        template.axes["zero_empty_rows"] = Const(abbrev="", value=int(zero_empty_rows))
+        if not zero_empty_rows:
+            template.name_prefix += "_no_zero_empty_rows"
+        template.constraints = [
+            "min(seq_lens_kv) >= 0" if item == "min(seq_lens_kv) >= 1" else item
+            for item in template.constraints
+            if item != "max(seq_lens_kv) <= max_kv_len"
+        ]
+        if "min(seq_lens_kv) >= 0" not in template.constraints:
+            template.constraints.append("min(seq_lens_kv) >= 0")
+        if not one_shot:
+            template.constraints.append(
+                "max(seq_lens_kv) // (cp_world * cp_interleave_size) * cp_interleave_size"
+                " + min(max(max(seq_lens_kv) % (cp_world * cp_interleave_size)"
+                " - cp_rank * cp_interleave_size, 0), cp_interleave_size) <= max_kv_len"
+            )
+        template.tags.append("context_parallel")
+        template.description += (
+            " Global token t belongs to (t // cp_interleave_size) % cp_world."
+            " Page tables and max_kv_len describe rank-local capacity. Local lengths"
+            " must not exceed that capacity. Causal row i uses global prefix"
+            " seq_lens_kv[b] - actual_Q + i + 1; packed actual_Q is its qo_indptr delta."
+        )
+        template.description += (
+            " Empty local prefixes produce zero output and, when requested, base-2 LSE -inf."
+            if zero_empty_rows
+            else " Empty-row results are unspecified; sanitize them before consumption or exclude them from merging."
+        )
+    return template
+
+
+@lru_cache(maxsize=None)
+def _make_prims_ts_decode_mla_one_shot_trace(
+    *,
+    rank4_cache: bool,
+    packed_query: bool,
+    cp_world: int = 1,
+    cp_interleave_size: int = 1,
+    zero_empty_rows: bool = True,
+):
     cache_suffix = "_rank4" if rank4_cache else ""
     q_suffix = "_packed_q" if packed_query else ""
     axes: dict[str, Var | Const] = {
@@ -1691,13 +2133,13 @@ def _make_prims_ts_decode_mla_one_shot_trace(*, rank4_cache: bool, packed_query:
         cache_dims = ["num_pages", "kv_pad_dim", "page_size", "head_dim_qk"]
     else:
         cache_dims = ["num_pages", "page_size", "head_dim_qk"]
-    return TraceTemplate(
+    template = TraceTemplate(
         op_type="mla_paged",
         name_prefix=f"prims_ts_decode_mla_one_shot{cache_suffix}{q_suffix}",
         description=(
             "One-shot PrimTS MLA decode over FlashInfer dense page tables. "
             "Packed Q uses [total_q,H,576] with cumulative qo_indptr offsets; "
-            "the wrapper derives omitted static Q/KV bounds before launch."
+            "the caller supplies the packed Q bound; omitted local KV capacity is derived before launch."
         ),
         axes=axes,
         inputs={
@@ -1740,11 +2182,22 @@ def _make_prims_ts_decode_mla_one_shot_trace(*, rank4_cache: bool, packed_query:
         ],
         tags=["stage:decode", "backend:prims-ts", "status:experimental", "mla"],
     )
+    return _with_prims_ts_mla_cp(
+        template,
+        cp_world=cp_world,
+        cp_interleave_size=cp_interleave_size,
+        zero_empty_rows=zero_empty_rows,
+        one_shot=True,
+    )
 
 
 _PRIMS_TS_DECODE_MLA_ONE_SHOT_TRACES = {
     (rank4_cache, packed_query): _make_prims_ts_decode_mla_one_shot_trace(
-        rank4_cache=rank4_cache, packed_query=packed_query
+        rank4_cache=rank4_cache,
+        packed_query=packed_query,
+        cp_world=1,
+        cp_interleave_size=1,
+        zero_empty_rows=True,
     )
     for rank4_cache in (False, True)
     for packed_query in (False, True)
@@ -1753,15 +2206,22 @@ _PRIMS_TS_DECODE_MLA_ONE_SHOT_TRACES = {
 
 def prims_ts_decode_mla_one_shot_trace_dispatch(**kwargs):
     kv_cache = kwargs.get("kv_cache")
-    key = (
-        isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4,
-        kwargs.get("qo_indptr") is not None,
+    base = _make_prims_ts_decode_mla_one_shot_trace(
+        rank4_cache=isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4,
+        packed_query=kwargs.get("qo_indptr") is not None,
+        cp_world=int(kwargs.get("cp_world", 1)),
+        cp_interleave_size=int(kwargs.get("cp_interleave_size", 1)),
+        zero_empty_rows=(
+            bool(kwargs.get("zero_empty_rows", True))
+            if kwargs.get("cp_world", 1) > 1
+            else True
+        ),
     )
-    return _PRIMS_TS_DECODE_MLA_ONE_SHOT_TRACES[key]
+    return _prims_ts_scale_trace(base, kwargs)
 
 
-prims_ts_decode_mla_one_shot_trace_dispatch.templates = list(  # type: ignore[attr-defined]
-    _PRIMS_TS_DECODE_MLA_ONE_SHOT_TRACES.values()
+prims_ts_decode_mla_one_shot_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+    _PRIMS_TS_DECODE_MLA_ONE_SHOT_TRACES.values(), bound=False
 )
 
 
@@ -1775,6 +2235,9 @@ def _make_prims_ts_decode_mla_wrapper_trace(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     softmax_rescale_threshold_log2: float = 0.0,
+    cp_world: int = 1,
+    cp_interleave_size: int = 1,
+    zero_empty_rows: bool = True,
 ):
     cache_suffix = "_rank4" if rank4_cache else ""
     q_suffix = "_packed_q" if packed_query else ""
@@ -1854,7 +2317,7 @@ def _make_prims_ts_decode_mla_wrapper_trace(
         cache_dims = ["num_pages", "kv_pad_dim", "page_size", "head_dim_qk"]
     else:
         cache_dims = ["num_pages", "page_size", "head_dim_qk"]
-    return TraceTemplate(
+    template = TraceTemplate(
         op_type="mla_paged",
         name_prefix=(
             f"prims_ts_decode_mla_wrapper{cache_suffix}{q_suffix}_{mask_type}"
@@ -1923,6 +2386,12 @@ def _make_prims_ts_decode_mla_wrapper_trace(
             *threshold_tags,
         ],
     )
+    return _with_prims_ts_mla_cp(
+        template,
+        cp_world=cp_world,
+        cp_interleave_size=cp_interleave_size,
+        zero_empty_rows=zero_empty_rows,
+    )
 
 
 # Finite examples support trace discovery and schema-consistency tests. Bound
@@ -1955,6 +2424,9 @@ def _get_prims_ts_decode_mla_wrapper_trace(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     softmax_rescale_threshold_log2: float = 0.0,
+    cp_world: int = 1,
+    cp_interleave_size: int = 1,
+    zero_empty_rows: bool = True,
 ) -> TraceTemplate:
     """Return one stable trace template for a frozen MLA plan identity."""
 
@@ -1967,6 +2439,9 @@ def _get_prims_ts_decode_mla_wrapper_trace(
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        cp_world=cp_world,
+        cp_interleave_size=cp_interleave_size,
+        zero_empty_rows=zero_empty_rows,
     )
 
 
@@ -1980,10 +2455,11 @@ def prims_ts_decode_mla_wrapper_trace_dispatch(**kwargs):
             "plan state. Use flashinfer.fi_trace(wrapper.run, ...) instead of "
             "wrapper.run.fi_trace(...)."
         )
-    state = getattr(wrapper, "_plan_state", None)
+    state = getattr(wrapper, "plan_state", None)
     if state is None:
         raise RuntimeError("plan() must be called before run()")
     packed_query = bool(state.packed_query)
+    cp_world = int(getattr(state, "cp_world", 1))
     required_metadata = (
         "block_tables",
         "seq_lens_kv",
@@ -1995,7 +2471,7 @@ def prims_ts_decode_mla_wrapper_trace_dispatch(**kwargs):
         names=required_metadata,
     )
     kv_cache = kwargs.get("kv_cache")
-    return _get_prims_ts_decode_mla_wrapper_trace(
+    base = _get_prims_ts_decode_mla_wrapper_trace(
         rank4_cache=isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4,
         packed_query=packed_query,
         mask_type=str(state.mask_type),
@@ -2007,11 +2483,17 @@ def prims_ts_decode_mla_wrapper_trace_dispatch(**kwargs):
         softmax_rescale_threshold_log2=float(
             getattr(state, "softmax_rescale_threshold_log2", 0.0)
         ),
+        cp_world=cp_world,
+        cp_interleave_size=int(getattr(state, "cp_interleave_size", 1)),
+        zero_empty_rows=(
+            bool(getattr(state, "zero_empty_rows", True)) if cp_world > 1 else True
+        ),
     )
+    return _prims_ts_scale_trace(base, kwargs, bound=True)
 
 
-prims_ts_decode_mla_wrapper_trace_dispatch.templates = list(  # type: ignore[attr-defined]
-    _PRIMS_TS_DECODE_MLA_WRAPPER_TRACE_EXAMPLES.values()
+prims_ts_decode_mla_wrapper_trace_dispatch.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+    _PRIMS_TS_DECODE_MLA_WRAPPER_TRACE_EXAMPLES.values(), bound=True
 )
 
 # ── GQA paged prefill ────────────────────────────────────────────────────────
@@ -4065,6 +4547,7 @@ def _trtllm_batch_decode_token_sparse_reference(
 def _trtllm_batch_decode_token_sparse_init(
     *,
     num_tokens: int,
+    batch_size: int | None = None,
     num_heads: int = 16,
     head_dim: int = 256,
     sparse_top_k: int = 512,
@@ -4077,7 +4560,10 @@ def _trtllm_batch_decode_token_sparse_init(
     Each query token is a request over one-token pages of one KV head. Its K
     and V slot lists are distinct random slots; the first token uses all
     ``sparse_top_k`` of them and the others a random count.
+    If provided, ``batch_size`` must equal ``num_tokens``.
     """
+    if batch_size is not None and batch_size != num_tokens:
+        raise ValueError("token-sparse decode requires batch_size == num_tokens")
     torch.manual_seed(seed)
     num_pages = max(num_pages, 4 * sparse_top_k)
     query = torch.randn(
@@ -4386,14 +4872,15 @@ def _trtllm_batch_decode_mla_sparse_reference(
     seq_lens,
     max_seq_len,
     sparse_mla_top_k,
+    sparse_mla_top_k_lens=None,
     **kwargs,
 ):
-    """Reference for sparse top-k page MLA decode.
+    """Reference for sparse top-k token MLA decode.
 
     This reference models only the attention output, not optional LSE output.
     ``return_lse_base`` is accepted in kwargs and does not affect it.
     """
-    del workspace_buffer, qk_nope_head_dim, seq_lens, max_seq_len, sparse_mla_top_k
+    del workspace_buffer, qk_nope_head_dim, max_seq_len, sparse_mla_top_k
     batch_size, q_len, num_heads, head_dim_qk = query.shape
     assert head_dim_qk == kv_lora_rank + qk_rope_head_dim
     bmm1_scale = kwargs.get("bmm1_scale", 1.0)
@@ -4404,6 +4891,14 @@ def _trtllm_batch_decode_mla_sparse_reference(
         bmm2_scale = float(bmm2_scale.item())
     if kv_cache.dim() == 4:
         kv_cache = kv_cache.squeeze(1)
+    kv_flat = kv_cache.reshape(-1, head_dim_qk).to(torch.float32)
+    topk_lengths = sparse_mla_top_k_lens
+    if topk_lengths is not None:
+        topk_lengths = topk_lengths.reshape(batch_size, q_len)
+    elif qk_rope_head_dim == 64 and seq_lens is not None:
+        # QK576 bounds selected slots by each query's causal KV length.
+        positions = torch.arange(q_len, dtype=seq_lens.dtype, device=seq_lens.device)
+        topk_lengths = (seq_lens[:, None] - q_len + positions + 1).clamp_min(0)
     output = torch.zeros(
         (batch_size, q_len, num_heads, kv_lora_rank),
         dtype=query.dtype,
@@ -4411,12 +4906,17 @@ def _trtllm_batch_decode_mla_sparse_reference(
     )
     for b in range(batch_size):
         for t in range(q_len):
-            pages = block_tables[b, t].to(torch.long)
-            valid = (pages >= 0) & (pages < kv_cache.shape[0])
-            pages = pages[valid]
-            if pages.numel() == 0:
+            tokens = block_tables[b, t].to(torch.long)
+            valid = (tokens >= 0) & (tokens < kv_flat.shape[0])
+            if topk_lengths is not None:
+                valid &= (
+                    torch.arange(tokens.numel(), device=query.device)
+                    < topk_lengths[b, t]
+                )
+            tokens = tokens[valid]
+            if tokens.numel() == 0:
                 continue
-            flat = kv_cache[pages].reshape(-1, head_dim_qk).to(torch.float32)
+            flat = kv_flat[tokens]
             kn = flat[:, :kv_lora_rank]
             kp = flat[:, kv_lora_rank:]
             q = query[b, t].to(torch.float32)
@@ -4499,6 +4999,7 @@ def _trtllm_batch_decode_mla_sparse_init(
     *,
     batch_size: int,
     q_len_per_request: int,
+    num_query_rows: int | None = None,
     num_heads: int = 128,
     head_dim_qk: int = 576,
     kv_lora_rank: int = 512,
@@ -4510,9 +5011,12 @@ def _trtllm_batch_decode_mla_sparse_init(
     sparse_mla_top_k: int = 2048,
     workspace_size: int = 256 << 20,
     device: str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
     seed: int = 0,
 ):
     """Build inputs for sparse top-k ``trtllm_batch_decode_with_kv_cache_mla``."""
+    if num_query_rows is not None and num_query_rows != batch_size * q_len_per_request:
+        raise ValueError("num_query_rows must equal batch_size * q_len_per_request")
     torch.manual_seed(seed)
     num_pages = max(num_pages, 1)
     query = (
@@ -4525,7 +5029,7 @@ def _trtllm_batch_decode_mla_sparse_init(
             device=device,
         )
         / 4.0
-    ).to(torch.float8_e4m3fn)
+    ).to(dtype)
     kv_cache = (
         torch.randn(
             num_pages,
@@ -4536,19 +5040,19 @@ def _trtllm_batch_decode_mla_sparse_init(
             device=device,
         )
         / 4.0
-    ).to(torch.float8_e4m3fn)
-    page_ids = (
-        torch.arange(sparse_mla_top_k, dtype=torch.int32, device=device) % num_pages
+    ).to(dtype)
+    token_ids = torch.arange(sparse_mla_top_k, dtype=torch.int32, device=device) % (
+        num_pages * page_size
     )
     block_tables = (
-        page_ids.view(1, 1, sparse_mla_top_k)
+        token_ids.view(1, 1, sparse_mla_top_k)
         .expand(batch_size, q_len_per_request, sparse_mla_top_k)
         .contiguous()
     )
     seq_len = page_size * min(num_pages, sparse_mla_top_k)
     seq_lens = torch.full((batch_size,), seq_len, dtype=torch.int32, device=device)
     workspace_buffer = torch.empty(workspace_size, dtype=torch.uint8, device=device)
-    return {
+    inputs = {
         "query": query,
         "kv_cache": kv_cache,
         "workspace_buffer": workspace_buffer,
@@ -4563,6 +5067,32 @@ def _trtllm_batch_decode_mla_sparse_init(
         "bmm2_scale": 1.0,
         "is_var_seq": False,
     }
+    if num_query_rows is not None:
+        lengths = torch.full(
+            (num_query_rows,),
+            sparse_mla_top_k,
+            dtype=torch.int32,
+            device=device,
+        )
+        lengths[1::2] = sparse_mla_top_k // 2
+        inputs["sparse_mla_top_k_lens"] = lengths
+        # Only cuDNN accepts explicit lengths at QK576. Auto skips it below
+        # the 128-row crossover in flashinfer.mla._cudnn_sparse.
+        if head_dim_qk == 576 and num_query_rows < 128:
+            inputs["backend"] = "cudnn"
+    return inputs
+
+
+_trtllm_batch_decode_mla_sparse_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "num_heads",
+    "head_dim_qk",
+    "kv_lora_rank",
+    "qk_rope_head_dim",
+    "qk_nope_head_dim",
+    "kv_pad_dim",
+    "page_size",
+    "sparse_mla_top_k",
+)
 
 
 def _trtllm_batch_decode_mla_ragged_init(
@@ -4828,9 +5358,9 @@ trtllm_batch_decode_mla_sparse_trace = TraceTemplate(
     op_type="mla_paged",
     name_prefix="trtllm_batch_decode_mla_sparse",
     description=(
-        "SM100+ TRT-LLM MLA paged decode with NSA-style sparse top-k page "
+        "Sparse MLA paged attention (TRTLLM-GEN or eligible cuDNN DSA) with top-k token "
         "selection (DSV3.2 / GLM-5). Selected when sparse_mla_top_k > 0. "
-        "block_tables is a sparse top-k page index of shape [num_seqs, "
+        "block_tables contains physical token indices of shape [num_seqs, "
         "q_len_per_request, sparse_mla_top_k] rather than the dense "
         "[batch_size, max_pages_per_seq] layout. The trace and reference "
         "currently model only the attention output, not the optional LSE output."
@@ -4851,7 +5381,7 @@ trtllm_batch_decode_mla_sparse_trace = TraceTemplate(
         "page_size": Const(abbrev="ps"),
         "sparse_mla_top_k": Const(
             abbrev="topk",
-            description="Number of top-k pages selected per query token.",
+            description="Number of top-k token slots selected per query token.",
         ),
         "workspace_size": Var(description="Workspace buffer length in bytes."),
     },
@@ -4876,15 +5406,15 @@ trtllm_batch_decode_mla_sparse_trace = TraceTemplate(
             ["batch_size", "q_len_per_request", "sparse_mla_top_k"],
             dtype="int32",
             description=(
-                "Sparse top-k page index: for each (sequence, query token), "
-                "the IDs of the top_k pages selected by the NSA indexer."
+                "Sparse top-k token index: for each (sequence, query token), "
+                "physical rows of the flattened KV pool selected by the indexer."
             ),
         ),
         "seq_lens": Tensor(["batch_size"], dtype="int32"),
         "max_seq_len": Scalar("int32"),
         "sparse_mla_top_k": Scalar(
             "int32",
-            description="Number of top-k pages selected per query token; >0 selects this template.",
+            description="Number of top-k token slots selected per query token; >0 selects this template.",
         ),
         "bmm1_scale": Scalar(
             "float32",
@@ -4920,7 +5450,44 @@ trtllm_batch_decode_mla_sparse_trace = TraceTemplate(
             dtype_from="query",
         ),
     },
-    tags=["status:verified", "stage:decode", "backend:trtllm", "mla", "sparse"],
+    tags=[
+        "status:verified",
+        "stage:decode",
+        "backend:trtllm",
+        "backend:cudnn",
+        "mla",
+        "sparse",
+    ],
+    reference=_trtllm_batch_decode_mla_sparse_reference,
+    init=_trtllm_batch_decode_mla_sparse_init,
+)
+
+
+# Trace Apply uses the definition name and ordered inputs to call positional
+# solutions. Give explicit lengths a separate definition to preserve that ABI.
+trtllm_batch_decode_mla_sparse_with_lengths_trace = TraceTemplate(
+    op_type=trtllm_batch_decode_mla_sparse_trace.op_type,
+    name_prefix="trtllm_batch_decode_mla_sparse_with_lengths",
+    description=trtllm_batch_decode_mla_sparse_trace.description,
+    axes={
+        **trtllm_batch_decode_mla_sparse_trace.axes,
+        "num_query_rows": Var(description="Total fixed-layout query rows."),
+    },
+    inputs={
+        **trtllm_batch_decode_mla_sparse_trace.inputs,
+        "sparse_mla_top_k_lens": Tensor(
+            ["num_query_rows"],
+            dtype="int32",
+            optional=True,
+            description=(
+                "Active selected slots per query row, flattened in batch-major "
+                "order. Overrides the QK576 causal prefix derived from seq_lens."
+            ),
+        ),
+    },
+    outputs=trtllm_batch_decode_mla_sparse_trace.outputs,
+    tags=trtllm_batch_decode_mla_sparse_trace.tags,
+    constraints=["num_query_rows == batch_size * q_len_per_request"],
     reference=_trtllm_batch_decode_mla_sparse_reference,
     init=_trtllm_batch_decode_mla_sparse_init,
 )
@@ -4932,8 +5499,12 @@ def trtllm_batch_decode_mla_trace_dispatch(**kwargs):
             "fi_trace does not yet represent cyclic DCP KV ownership or "
             "cross-rank LSE merging for MLA decode"
         )
+    if kwargs.get("batch_invariant", False):
+        return None
     sparse_mla_top_k = int(kwargs.get("sparse_mla_top_k", 0) or 0)
     if sparse_mla_top_k > 0:
+        if kwargs.get("sparse_mla_top_k_lens") is not None:
+            return trtllm_batch_decode_mla_sparse_with_lengths_trace
         return trtllm_batch_decode_mla_sparse_trace
     if kwargs.get("cum_seq_lens_q") is None:
         return trtllm_batch_decode_mla_dense_trace
@@ -4944,6 +5515,7 @@ trtllm_batch_decode_mla_trace_dispatch.templates = [  # type: ignore[attr-define
     trtllm_batch_decode_mla_dense_trace,
     trtllm_batch_decode_mla_ragged_trace,
     trtllm_batch_decode_mla_sparse_trace,
+    trtllm_batch_decode_mla_sparse_with_lengths_trace,
 ]
 
 

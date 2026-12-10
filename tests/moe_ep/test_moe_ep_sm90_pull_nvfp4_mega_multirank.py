@@ -20,7 +20,10 @@ import os
 import pytest
 
 
-pytestmark = [pytest.mark.gpu_4, pytest.mark.arch_hopper]
+pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+    pytest.mark.arch_hopper,
+]
 
 WORLD_SIZE = 4
 LOCAL_EXPERTS = 4
@@ -144,6 +147,7 @@ def _instruction_reference(
     *,
     hidden_size=HIDDEN,
     intermediate_size=INTERMEDIATE,
+    fc2_scale_k=64,
 ):
     """Raw-weight oracle with SM90 FP8 instruction and epilogue semantics.
 
@@ -156,9 +160,7 @@ def _instruction_reference(
     import torch
     from tests.moe_ep._sm90_fp8_wgmma_reference import fma_add
 
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-        _swiglu_pair_hw_match_cuda,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import _swiglu_pair_hw_match_cuda
 
     ranks, tokens, width = hidden.shape
     w13, w2, sf13, sf2, g13, g2 = (t.flatten(0, 1) for t in raw)
@@ -172,7 +174,7 @@ def _instruction_reference(
     )
     x = (hidden / input_scale).to(torch.float8_e4m3fn)
     order = _k64_order(hidden_size, hidden.device)
-    group_order = _k64_order(64, hidden.device)
+    group_order = _k64_order(fc2_scale_k, hidden.device)
     terms = torch.zeros(
         hidden.shape[0],
         WORLD_SIZE,
@@ -193,17 +195,17 @@ def _instruction_reference(
         up = fc1[:, intermediate_size:].clamp(-CLAMP, CLAMP)
         activated = _swiglu_pair_hw_match_cuda(gate, up)
         activated *= route_weights[token, slot, None]
-        grouped = activated.reshape(-1, intermediate_size // 64, 64)
+        grouped = activated.reshape(-1, intermediate_size // fc2_scale_k, fc2_scale_k)
         scale = (grouped.abs().amax(-1, keepdim=True) * (1.0 / FP8_MAX)).clamp_min(
             1e-30
         )
         quantized = (grouped * torch.reciprocal(scale)).to(torch.float8_e4m3fn)
         fc2 = torch.zeros(token.numel(), hidden_size, device=hidden.device)
-        for block in range(intermediate_size // 64):
+        for block in range(intermediate_size // fc2_scale_k):
             a = quantized[:, block].index_select(1, group_order)
-            b = w2[expert, :, block * 64 : (block + 1) * 64].index_select(
-                1, group_order
-            )
+            b = w2[
+                expert, :, block * fc2_scale_k : (block + 1) * fc2_scale_k
+            ].index_select(1, group_order)
             fc2 = fma_add(fc2, _instruction_mm(a, b.T), scale[:, block])
         terms[token, slot] = (fc2 * (8 * g2[expert])).to(torch.bfloat16)
     return terms.float().sum(1).reshape(ranks, tokens, width)
@@ -218,6 +220,7 @@ def _reference(
     hidden_size=HIDDEN,
     intermediate_size=INTERMEDIATE,
     instruction_exact=False,
+    fc2_scale_k=64,
 ):
     """Global FP32 GEMMs with the public FP8/BF16 data-format contract."""
     if instruction_exact:
@@ -228,6 +231,7 @@ def _reference(
             raw,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
+            fc2_scale_k=fc2_scale_k,
         )
     import torch
     import torch.nn.functional as functional
@@ -247,7 +251,7 @@ def _reference(
     )
     x = (hidden / input_scale).to(torch.float8_e4m3fn).float()
     order = _k64_order(hidden_size, hidden.device)
-    group_order = _k64_order(64, hidden.device)
+    group_order = _k64_order(fc2_scale_k, hidden.device)
     terms = torch.zeros(
         hidden.shape[0],
         WORLD_SIZE,
@@ -264,17 +268,17 @@ def _reference(
         gate = fc1[:, :intermediate_size].clamp(max=CLAMP)
         up = fc1[:, intermediate_size:].clamp(-CLAMP, CLAMP)
         activated = functional.silu(gate) * up * route_weights[token, slot, None]
-        grouped = activated.reshape(-1, intermediate_size // 64, 64)
+        grouped = activated.reshape(-1, intermediate_size // fc2_scale_k, fc2_scale_k)
         scale = (grouped.abs().amax(-1, keepdim=True) * (1.0 / FP8_MAX)).clamp_min(
             1e-30
         )
         quantized = (grouped * torch.reciprocal(scale)).to(torch.float8_e4m3fn).float()
         fc2 = torch.zeros(token.numel(), hidden_size, device=hidden.device)
-        for block in range(intermediate_size // 64):
+        for block in range(intermediate_size // fc2_scale_k):
             a = quantized[:, block].index_select(1, group_order)
-            b = w2[expert, :, block * 64 : (block + 1) * 64].index_select(
-                1, group_order
-            )
+            b = w2[
+                expert, :, block * fc2_scale_k : (block + 1) * fc2_scale_k
+            ].index_select(1, group_order)
             fc2 += (a @ b.T) * scale[:, block]
         # The public BF16-combine path stores a BF16 term for each routed slot.
         terms[token, slot] = (fc2 * (8 * g2[expert])).to(torch.bfloat16)
@@ -291,9 +295,7 @@ def _require_sm90_ep4():
     assert int(os.environ.get("WORLD_SIZE", "1")) == WORLD_SIZE, (
         "launch this test with torchrun --nproc_per_node=4"
     )
-    pytest.importorskip(
-        "flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel"
-    )
+    pytest.importorskip("flashinfer.moe_ep.shims.sm90.cutedsl_megamoe")
 
 
 def _factory_conversion_knobs():
@@ -326,8 +328,32 @@ def _factory_conversion_knobs():
     }
 
 
-@pytest.mark.parametrize("conversion_layout", ["fallback", "factory", "sf2-r1"])
-def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
+@pytest.mark.parametrize(
+    "conversion_layout,fc2_act_scale_k",
+    [
+        ("fallback", 64),
+        ("fallback", 128),
+        ("factory", 64),
+        ("factory", 128),
+        ("sf2-r1", 64),
+        ("sf0-n72", 64),
+        ("sf0-n80", 64),
+        ("sf0-k128-n80", 64),
+    ],
+    ids=[
+        "fallback",
+        "fallback-h128",
+        "factory",
+        "factory-h128",
+        "sf2-r1",
+        "sf0-n72",
+        "sf0-n80",
+        "sf0-k128-n80",
+    ],
+)
+def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(
+    conversion_layout, fc2_act_scale_k
+):
     import torch
 
     _require_sm90_ep4()
@@ -349,11 +375,15 @@ def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
     bootstrap = BootstrapConfig(world_size=WORLD_SIZE, rank=rank, device=local_rank)
     ensure_moe_ep_cuda_device(bootstrap)
     scale_ring = conversion_layout == "sf2-r1"
-    tokens = 1024 if scale_ring else TOKENS
-    hidden_size = 1280 if scale_ring else HIDDEN
-    intermediate_size = 1280 if scale_ring else INTERMEDIATE
+    wide_tile = conversion_layout in ("sf0-n72", "sf0-n80", "sf0-k128-n80")
+    tile_n = 72 if conversion_layout == "sf0-n72" else 80
+    tile_k = 128 if conversion_layout == "sf0-k128-n80" else 256
+    large = scale_ring or wide_tile
+    tokens = 1024 if large else TOKENS
+    hidden_size = 1280 if large else HIDDEN
+    intermediate_size = 1280 if large else INTERMEDIATE
     knobs = _factory_conversion_knobs() if conversion_layout == "factory" else None
-    if scale_ring:
+    if large:
         # Five K256 tiles exercise steady-state scale production and ring
         # wrap. FC2's M=1280 also pads the final two-CTA cluster. Production
         # references remain independent of the production converter.
@@ -383,12 +413,19 @@ def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
             "nvfp4_lut_map": "lane",
             "nvfp4_sf_stages": 2,
         }
+        if wide_tile:
+            # 1024 rows per expert: 14 full N72 tiles and a 16-row tail, or 12
+            # full N80 tiles and a 64-row tail; K128 also runs the next-stage
+            # prefetch. The token tile does not change the math, so the N64
+            # baseline below must match byte for byte.
+            knobs = dict(knobs, mma_tiler_mnk=(256, tile_n, tile_k), nvfp4_sf_stages=0)
     config = Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig(
         intermediate_size=intermediate_size,
         top_k=WORLD_SIZE,
         gate_up_clamp=CLAMP,
         knobs=knobs,
-        nvfp4_fc1_k256_overlap=True if scale_ring else None,
+        fc2_act_scale_k=fc2_act_scale_k,
+        nvfp4_fc1_k256_overlap=True if large and tile_k == 256 else None,
     )
     assert config.nvfp4_kperm == 64
     weights = _raw_weights(
@@ -423,10 +460,16 @@ def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
     )
     baseline_layer = None
     try:
-        if scale_ring:
-            # Use a second public layer so constructing the fixed sf0 baseline
-            # cannot replace the sf2 layer's default workspace. Only the ring
-            # depth differs; K64 weights, geometry and overlap remain identical.
+        if large:
+            # Use a second public layer so constructing the fixed baseline
+            # cannot replace the tested layer's default workspace. Only the ring
+            # depth (sf2-r1) or the token tile (sf0-*) differs; K64 weights,
+            # the remaining geometry and overlap stay identical.
+            baseline_knobs = (
+                dict(knobs, mma_tiler_mnk=(256, 64, tile_k))
+                if wide_tile
+                else dict(knobs, nvfp4_sf_stages=0)
+            )
             baseline_layer = MoEEpLayer(
                 bootstrap=bootstrap,
                 fleet_params=FleetParams(
@@ -436,7 +479,7 @@ def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
                 ),
                 weights=None,
                 backend=MegaConfig(
-                    megakernel=replace(config, knobs=dict(knobs, nvfp4_sf_stages=0)),
+                    megakernel=replace(config, knobs=baseline_knobs),
                     preprocess_weights=False,
                     transformed_weights=prepared,
                 ),
@@ -497,6 +540,7 @@ def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
                     raw,
                     hidden_size=hidden_size,
                     intermediate_size=intermediate_size,
+                    fc2_scale_k=fc2_act_scale_k,
                 )
                 instruction_expected = _reference(
                     *gathered,
@@ -504,6 +548,7 @@ def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(conversion_layout):
                     hidden_size=hidden_size,
                     intermediate_size=intermediate_size,
                     instruction_exact=True,
+                    fc2_scale_k=fc2_act_scale_k,
                 )
             finally:
                 torch.backends.cuda.matmul.allow_tf32 = allow_tf32
@@ -540,9 +585,7 @@ def test_sm90_nvfp4_cached_fc1_schedule_switch_during_graph_capture(monkeypatch)
         ensure_moe_ep_cuda_device,
         preprocess_sm90_pull_nvfp4_mega_weights,
     )
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel.shim import (
-        hopper_nvfp4,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_nvfp4
 
     # Force a small automatic threshold; compiled schedules, workspace and
     # kernels remain real. The production threshold requires a large model.

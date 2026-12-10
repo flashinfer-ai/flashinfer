@@ -181,12 +181,22 @@ class CuteDslSm120GroupedMxfp8Mxfp4Fc1ActOp:
         return CuteDslSm120MoeMxfp8Mxfp4Fc1Act(self.cfg, grid_x)
 
 
-TACTICS = tuple(
-    (bm, bn, epi)
-    for bm, bn in CuteDslSm120GroupedMxfp8Mxfp4Fc1ActOp.TILES
-    for epi in epi_tactics((bm, bn, BK))
-    if CuteDslSm120GroupedMxfp8Mxfp4Fc1ActOp.is_constructible((bm, bn, BK), epi)
-)
+# Built on first use: the entries instantiate kernels, which ask CuTe DSL for the
+# target arch through cuInit and would break fork() after import (#4889).
+@functools.cache
+def _tactics():
+    return tuple(
+        (bm, bn, epi)
+        for bm, bn in CuteDslSm120GroupedMxfp8Mxfp4Fc1ActOp.TILES
+        for epi in epi_tactics((bm, bn, BK))
+        if CuteDslSm120GroupedMxfp8Mxfp4Fc1ActOp.is_constructible((bm, bn, BK), epi)
+    )
+
+
+def __getattr__(name):
+    if name == "TACTICS":
+        return _tactics()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def split_tactic(tactic):
@@ -223,6 +233,8 @@ _COMPILED: dict = {}
 
 
 def compiled_kernel(sample_args, *, op, grid_x: int, sm_version: str):
+    # Scale recasts are specialized to the input tensor element types.
+    scale_dtypes = tuple(arg.element_type for arg in sample_args[2:4])
     key = (
         op.tactic,
         op.activation,
@@ -232,6 +244,7 @@ def compiled_kernel(sample_args, *, op, grid_x: int, sm_version: str):
         op.situ_linear_beta,
         grid_x,
         sm_version,
+        scale_dtypes,
     )
     hit = _COMPILED.get(key)
     if hit is None:
@@ -375,7 +388,7 @@ class _Fc1ActRunner(TunableRunner):
         n, k = int(b_q.shape[1]) // 2, int(b_q.shape[2]) * 2
         return [
             t
-            for t in TACTICS
+            for t in _tactics()
             if CuteDslSm120GroupedMxfp8Mxfp4Fc1ActOp.can_implement(
                 n=n,
                 k=k,

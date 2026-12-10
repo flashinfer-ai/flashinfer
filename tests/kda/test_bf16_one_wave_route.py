@@ -15,6 +15,7 @@ carrier and is routed to the direct N32 body beyond one 64-token chunk.
 import pytest
 import torch
 
+import flashinfer.cake_kda_tf32_runtime as runtime
 from flashinfer import prepare_bf16_kda_prefill
 from flashinfer.kda_prefill import select_bf16_schedule_route
 
@@ -25,7 +26,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def stock_m64_route(monkeypatch):
+    """Hold the mixed-length M64 split off: mixed-length launches keep the
+    stock M64 value-split program."""
+    monkeypatch.setattr(runtime, "MIXLEN_ARCHES", frozenset())
+
+
 def _prepare(lengths, heads, *, active_beta):
+    return _launch(lengths, heads, active_beta=active_beta)[0]
+
+
+def _launch(lengths, heads, *, active_beta, beta_start=None):
+    """The schedule and the outputs (out, final pool rows, checkpoint rows) of one launch.
+
+    With ``beta_start``, beta holds the same values in the slice at that
+    element of a 32-element row, as serving allocators hand beta over.
+    """
     torch.manual_seed(7)
     tokens = sum(lengths)
     shape = (1, tokens, heads, 128)
@@ -36,6 +53,9 @@ def _prepare(lengths, heads, *, active_beta):
         beta = torch.rand(shape[:-1], device="cuda", dtype=torch.float32)
     else:
         beta = torch.randn(shape[:-1], device="cuda", dtype=torch.bfloat16)
+    if beta_start is not None:
+        wide = beta.new_zeros((*shape[:2], 32))
+        beta = wide[..., beta_start : beta_start + heads].copy_(beta)
     pool = torch.randn((len(lengths) + 2, heads, 128, 128), device="cuda") * 0.1
     indices = torch.arange(len(lengths), device="cuda", dtype=torch.int32) + 1
     offsets, cp_offsets = [0], [0]
@@ -70,7 +90,7 @@ def _prepare(lengths, heads, *, active_beta):
     assert torch.isfinite(out).all()
     assert torch.isfinite(pool[indices]).all()
     assert torch.isfinite(cp).all()
-    return str(call.schedule)
+    return str(call.schedule), out, pool[indices], cp
 
 
 @pytest.mark.parametrize(
@@ -109,6 +129,7 @@ def _prepare(lengths, heads, *, active_beta):
         ),
     ],
 )
+@pytest.mark.usefixtures("stock_m64_route")
 def test_one_wave_bf16_grid_uses_m64_value_split(lengths, heads, active_beta, expected):
     # A long launch whose 2-CTA clusters fit one wave takes the pair-share build
     # of the same split (schedule suffix ``_pair_share``, the same bits); the
@@ -117,11 +138,45 @@ def test_one_wave_bf16_grid_uses_m64_value_split(lengths, heads, active_beta, ex
     assert schedule == expected
 
 
+def test_one_wave_mixed_length_grid_takes_the_mixlen_split(monkeypatch):
+    """The 33 + 1025-token logit-beta row above mixes a long and a short
+    sequence: it takes the mixed-length split ("rng": the 1025-token sequence
+    on the owner/helper build, the 33-token one on the M64 value split), bit
+    for bit the stock pair-share launch."""
+    lengths, heads = (33, 1025), 12
+    schedule, *got = _launch(lengths, heads, active_beta=False)
+    helpers = f"_owner{runtime.MIXLEN_HELPERS}helper"
+    assert schedule.startswith("mixlen_rng["), schedule
+    assert f"{helpers}@1-1" in schedule, schedule
+    assert "fused_m64_independent_dvsplit_fp32_state@0-0" in schedule, schedule
+    monkeypatch.setattr(runtime, "MIXLEN_ARCHES", frozenset())
+    stock, *want = _launch(lengths, heads, active_beta=False)
+    assert stock == "fused_m64_independent_dvsplit_fp32_state_pair_share", stock
+    for name, a, b in zip(
+        ("out", "final state", "checkpoint rows"), got, want, strict=True
+    ):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), name
+
+
 def test_short_h12_logit_beta_keeps_direct_n16_tile():
     """Contiguous H12 logit beta needs a per-launch TMA refresh; the short direct tile wins."""
     assert (
         _prepare((64,), 12, active_beta=False) == "fused_checkpoint_tma_direct_m128_n16"
     )
+
+
+def test_short_h12_logit_beta_off_the_tma_address_grid_keeps_direct_n16_tile():
+    """A logit beta slice whose token pitch the TMA box encodes but whose base
+    is off its 16-byte grid (element 7 of a 32-element row) needs that refresh
+    too: it keeps the direct tile of the contiguous beta and gives its bits."""
+    schedule, *got = _launch((64,), 12, active_beta=False, beta_start=7)
+    stock, *want = _launch((64,), 12, active_beta=False)
+    assert stock == "fused_checkpoint_tma_direct_m128_n16", stock
+    assert schedule == stock, schedule
+    for name, a, b in zip(
+        ("out", "final state", "checkpoint rows"), got, want, strict=True
+    ):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), name
 
 
 def test_multi_wave_grid_keeps_direct_tile():

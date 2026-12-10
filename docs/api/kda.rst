@@ -26,7 +26,7 @@ backend of its own. These prefill routes leave decode and speculative-decode
 dispatch unchanged.
 
 Automatic prefill policy on GB200 and GB300
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For one packed sequence, BF16 activations, head dimension 128 and an existing
 BF16 or FP32 state, ``auto`` uses these coarse performance regions:
@@ -100,11 +100,16 @@ the same arguments and stream before capture.
 Input layout
 ~~~~~~~~~~~~
 
-Ordinary prefill with ``auto``, ``cute-dsl``, ``cake`` or ``small-bh`` accepts
-strided Q/K and packs them before selecting dense-only kernels. ``cudnn``
-retains supported strides. V, gates, state and output keep their existing
-layout requirements. Output alias checks use the original Q/K storage,
-and decode retains its existing layout contract.
+Ordinary prefill with ``auto``, ``cake`` or ``small-bh`` packs strided Q/K
+before backend selection. ``auto`` can select CuTe prefill with supported
+token-strided V. Explicit ``cute-dsl`` consumes supported Q/K/V token-strided
+views directly on SM100/SM103/SM107 and SM120, and packs Q/K layouts the kernel
+cannot read directly. ``cute-dsl-persistent`` requires supported Q/K/V
+token-strided views on SM100/SM103. V is never packed automatically and must
+meet the selected backend's layout requirements. ``cudnn`` retains its supported
+strides. Gates, state and output keep their existing layout requirements.
+Output alias checks use the original Q/K storage, and decode retains its
+existing layout contract.
 
 .. currentmodule:: flashinfer.kda
 
@@ -114,25 +119,39 @@ and decode retains its existing layout contract.
     recurrent_kda
 
 Static PTX prefill on B300
-~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``flashinfer.recurrent_kda(..., backend="ptx")`` explicitly selects four
-retained PTX programs from `NVlabs/kda (260927-kda-for-kda)
+``flashinfer.recurrent_kda(..., backend="ptx")`` explicitly selects retained PTX
+programs originally imported from `NVlabs/kda (260927-kda-for-kda)
 <https://github.com/NVlabs/kda/tree/ea37ebaff74c88a2545751dcb8ea8ef6c6251b67/ptx>`_.
 The programs target SM103a (B300) and use persistent recurrence scheduling
 with exact FP32 state handoff between pieces. The default backend selection
 is unchanged.
 
-Install ``nvidia-cuda-nvcc>=13.2`` and ``apache-tvm-ffi>=0.1.12`` in addition
-to FlashInfer's regular dependencies. The retained PTX uses ISA 9.2. It is
-assembled once with ptxas >= 13.2 and embedded as a cubin, allowing execution
-with a CUDA 13 driver that cannot JIT PTX 9.2 directly. A C++17 host compiler
-and CUDA driver headers (provided by Triton) are needed for the FFI shims.
+Install ``apache-tvm-ffi>=0.1.12`` in addition to FlashInfer's regular
+dependencies. The retained PTX uses ISA 9.2. Drivers supporting CUDA 13.2 or
+newer JIT the PTX directly. Older CUDA 13 drivers use a cubin assembled with
+ptxas >= 13.2; install ``nvidia-cuda-nvcc>=13.2`` for this fallback. A C++17
+host compiler and CUDA driver headers (provided by Triton) are needed for
+the FFI shims.
 ``FLASHINFER_KDA_PTXAS`` selects the assembler;
 ``FLASHINFER_KDA_PTX_CACHE_DIR`` overrides the default FlashInfer JIT cubin
 cache directory. No build output is written into the installed package. This backend is
 JIT-only and is unavailable with ``FLASHINFER_DISABLE_JIT=1`` in a fresh
 process.
+
+The optimized schedules currently require a 148-SM B300, 8192 total tokens,
+64 or 96 heads, and exactly one of these sequence-length layouts:
+``[8192]``, ``[1300, 547, 2048, 963, 271, 3063]``, or ``[1024] * 8``.
+Other supported layouts use the original scheduler, including nearby layouts
+that differ by only one token or an additional sequence.
+
+The fixed-sequence split retains the full recurrence through affine state
+composition. State handoff buffers and final-state storage are FP32. The
+correction uses TF32 products with FP32 accumulation for state composition,
+and BF16 state operands with FP32 accumulation for tail-output correction.
+Its numerical contract is the validated reference tolerance; FP32 storage does
+not imply bitwise FP32 arithmetic throughout the composition.
 
 Supported inputs are contiguous CUDA BF16 ``q/k/v/g [1, T, H, 128]`` with
 ``T >= 32`` and ``H`` equal to 64 or 96, BF16 beta logits ``[1, T, H]``, FP32
@@ -184,6 +203,25 @@ includes per-shape latencies, correctness, trial medians and baseline identity.
         --flash-kda-source-dir /path/to/FlashKDA --output ptx-results.json
     pytest tests/kda/test_recurrent_kda_ptx.py
 
+Batch-invariant mode
+~~~~~~~~~~~~~~~~~~~~
+
+``recurrent_kda(..., batch_invariant=True)`` runs the batch-invariant class
+``kda.bf16.c16`` of :mod:`flashinfer.batch_invariant` for prefill, chunked
+prefill and decode on an fp32 state pool: every output row is the native
+SM100 / SM103 / SM107 chunked prefill kernel's, so a token's decode output is bit for
+bit its prefill output whatever the batch. Decode is one launch of a step
+kernel that computes the prefill's row from the boundary state and cached rows
+of the open 16-token chunk. The contract (fp32 pool addressed by
+``ssm_state_indices``, chunked prefill cut at multiples of 16 tokens, the
+supported arguments, CUDA graphs) is in ``flashinfer/batch_invariant/README.md``;
+``flashinfer.batch_invariant.fingerprint("recurrent_kda")`` names the class.
+Without ``initial_state`` the call is stateless (a trainer's forward pass):
+whole sequences from the zero state, the same rows, no state kept and no
+``grad_fn``. With ``checkpoint_every_n_tokens=16`` it also returns the state
+before every 16-token chunk (``state_checkpoints``), the series a backward
+such as the cuDNN frontend's KDA backward reads.
+
 .. _apikda_decode:
 
 flashinfer.kda_decode
@@ -204,6 +242,11 @@ Key-Driven Attention (KDA) decode API. The CuTe-DSL kernel lives under
 The public ``recurrent_kda`` API supports standard decode with one token per
 sequence (``T=1``) and packed speculative decode with two or more tokens per
 sequence (``T>=2``).
+
+The CuTe DSL decode kernels accept a BF16 or FP32 ``initial_state`` pool and read and
+write it in its own dtype. Any other dtype raises ``TypeError``. ``backend="cake"``
+and ``packed_kda_decode`` still require a BF16 state; the fused decode ops already
+accept BF16 or FP32.
 
 ``fused_kda_decode`` combines width-four causal convolution, one KDA update,
 and gated RMSNorm for ``T=1``. ``packed_fused_kda_decode`` extends the same
@@ -302,6 +345,30 @@ CUDA 12.9 or newer uses one ``sm_100f`` module on CC 10.0 and CC 10.3.
 Unsupported devices or contracts raise an error without falling back to
 another KDA implementation.
 
+Host copy of ``cu_seqlens`` for serving
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The packed prefill routes that schedule on the host (small-BH, Cake, and the
+CuTe DSL decomposed variant) read ``cu_seqlens`` back from the device, which
+synchronizes the stream, so the call waits for every kernel queued before it.
+A serving step that changes the offsets every call cannot reuse a cached read
+anyway. On the small-BH, Cake, PTX, TIRx and persistent routes the read is
+cached per offsets tensor only when the tensor has a version counter, so it is
+never cached under ``torch.inference_mode``. A framework that already holds the
+batch offsets on the host (for example vLLM's ``query_start_loc_cpu``) should
+pass them as ``recurrent_kda(..., cu_seqlens_host=...)``, a 1-D CPU tensor or
+a sequence of ints with the same values as ``cu_seqlens``. The values are
+trusted and not compared with the device tensor, so the host and device copies
+must describe the same batch. The hint is honoured by the small-BH, Cake,
+CuTe DSL (including persistent), PTX and TIRx routes; the SM120 and cuDNN
+routes ignore it.
+Without the hint, the CuTe DSL decomposed and engine routes memoize the
+offsets contents per int64 tensor object. Under ``torch.inference_mode`` there
+is no version counter, so an int64 offsets buffer refilled in place with a
+different segmentation is not detected; offsets of another dtype are cast and
+re-read on every call. Pass ``cu_seqlens_host`` (always honoured) or use a new
+tensor.
+
 Frozen / speculative-verify mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -370,13 +437,21 @@ Backend selection
 
 ``backend="auto"`` selects the source-level CuTe DSL backend for eligible
 ordinary multi-token prefill and falls back to the frozen Cake backend for
-unsupported contracts. Decode retains the existing KDA decode routing.
+unsupported contracts. An ordinary multi-token prefill that no prefill backend
+supports raises ``ValueError``; it does not reach the one-token decode
+kernels. Decode retains the existing KDA decode routing.
 ``backend="cake"`` and ``backend="cute-dsl"`` select a backend strictly and
 raise when its contract is unsupported.
 
 For multi-token prefill, ``backend="cute-dsl"`` selects a BT=16 CuTe DSL kernel.
-It supports contiguous BF16 Q, K, V, G, and beta with one shared head count and
-head dimension 128, the in-kernel lower-bound gate, fixed or packed-varlen
+It supports BF16 Q, K, V, G, and beta with one shared head count and
+head dimension 128. Q/K/V may use independent,
+non-overlapping token-row strides with contiguous head/features, 16-byte-aligned
+base pointers and token strides divisible by eight BF16 elements. Fixed batches
+must flatten without a copy (batch stride equals token count times token stride).
+Explicit ``backend="cute-dsl"`` consumes these views directly, including views
+into packed QKV storage; G, beta and output retain their contiguous layouts.
+It supports the in-kernel lower-bound gate, fixed or packed-varlen
 layout, BF16 recurrent state, explicit ``seq_order``, and the same checkpoint
 contract as Cake. ``checkpoint_cu_starts`` must always be int64. Packed
 ``cu_seqlens`` must be int64 during CUDA graph capture. The CuTe DSL schedule
@@ -399,12 +474,56 @@ every condition below holds:
 * ``A_log`` is contiguous FP32 ``[H]`` and ``dt_bias`` is contiguous FP32
   ``[H,128]`` or flattened ``[H*128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,
-  ``beta_is_logit=True``, and ``lower_bound`` is a finite negative value;
+  ``beta_is_logit=True``, and ``lower_bound`` is ``None`` (the unbounded
+  softplus gate) or a finite negative value;
 * speculative decode, GQA, committed-state sources, and accepted-token
   features are not enabled. Plain int32 ``ssm_state_indices`` and native
   prefill checkpoints are supported by direct M128.
 
 T=1 decode and speculative decode are not handled by either prefill backend.
+
+Cake runs these calls with a state on the launch of
+:func:`flashinfer.prepare_bf16_kda_prefill`:
+
+* ``lower_bound=None`` with an FP32 state pool;
+* ``lower_bound=None`` with a BF16 state, at most 32 sequence-head tasks, and
+  a longest sequence of at least 3,072 tokens; with an explicit
+  ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks or 2,048
+  tokens at up to 64 tasks. Without an explicit ``prefill_workspace``, the
+  affine split route keeps its calls of one fixed-layout sequence of at least
+  8,192 tokens;
+* with an explicit ``prefill_workspace``, ``lower_bound`` in ``[-5.0, 0.0)``
+  with an FP32 state pool, at most 64 sequence-head tasks (fewer than 64 in
+  the fixed layout), and a longest sequence of at least 512 tokens.
+
+The standard AOT build does not include the modules of this launch. With JIT
+enabled, the first call that needs one of them compiles it, which can take
+several minutes. With ``FLASHINFER_DISABLE_JIT`` set when ``flashinfer`` is
+imported, the BF16-state and lower-bound calls above keep their other Cake
+routes, and the FP32-state calls with ``lower_bound=None`` raise
+``ValueError``.
+
+The workspace keeps up to eight prepared launches, so a repeated call of the
+same structure (the same shapes, strides, dtypes, 256-byte alignment, sequence
+lengths and scalar arguments, with the same tensors sharing a storage at the
+same byte offsets) only rebinds tensor addresses. An explicit workspace can also
+hold the tensors of each launch's last call until its next call; the stream's
+own workspace holds those of its last call at most. A call of a new structure
+builds its launch, which takes 1 to 5 ms of host time on GB300. The layers of an
+eager forward share their stream's workspace and pay one build per new set of
+sequence lengths, so eager calls take this launch only where it pays that back.
+For CUDA graph capture, warm the explicit workspace on the capture stream with
+the exact tensors of the captured call, including a preallocated ``output``.
+In the packed layout, ``cu_seqlens`` must be int64 and must not be written
+between the warm call and the capture: the warm-up check compares the tensor
+object and its version counter, not its values, so an equal copy fails it.
+These calls need no ``seq_order``, and the captured hit re-encodes the
+launch's descriptors inside the graph.
+
+A BF16 state runs from FP32 copies of its selected slots in the workspace, and
+the final states are rounded back into those slots. These calls take no state
+checkpoints, and they validate ``seq_order`` but do not follow it: the prepared
+launch orders its own tasks.
 
 CUDA 12.8 predates the family target, so CC 10.0 uses legacy exact
 ``sm_100a`` modules. With CUDA 12.9 or newer, JIT and AOT compile one
@@ -426,14 +545,16 @@ when the caller supplies an explicit workspace or ``seq_order``; CUDA Graph
 capture therefore continues through the existing non-piece routes.
 
 CC 10.3 also has a tensor-core state-decay specialization for uniform, complete
-N32 work when there are at least 64 heads, at least 96 sequence/head tasks,
-and the maximum sequence length is a multiple of 32 and at least 256. Mixed or
-partial N32 tails retain scalar state decay. On either capability, fixed-layout
+N32 work, but dispatch does not select it: its outputs are wrong from the
+second 32-token chunk when the carried state matters. That work uses scalar
+state decay. On either capability, fixed-layout
 calls with at most eight total sequence/head tasks, at most eight heads, and at
 least 2,048 tokens per sequence use the small-BH owner/helper schedule when all
-eight CTAs per task can reside concurrently. Calls outside that measured region
-continue through the existing direct or fallback route; it is not a public-input
-allowlist.
+eight CTAs per task can reside concurrently. Calls with an FP32 state pool, an
+explicit ``prefill_workspace``, and ``lower_bound`` in ``[-5.0, 0.0)`` run on
+the prepared launch instead (see the list above). Calls outside that measured
+region continue through the existing direct or fallback route; it is not a
+public-input allowlist.
 
 The dense beta-TMA BT16 one-wave route uses the S9 chain schedule when both
 value-split CTAs for every task fit in one device wave.
@@ -516,7 +637,9 @@ The BF16 state layout remains ``[N,H,V,K]`` and an explicitly supplied
 ``initial_state`` is still updated in place, even when
 ``output_final_state=False``. The frozen kernels load each CTA's disjoint
 state rows before writing the final rows back to the same storage, so no
-separate state scratch or copy-back is required. If no initial state is
+separate state scratch or copy-back is required, except on the prepared launch
+above, which runs a BF16 state from FP32 copies in the workspace and rounds the
+final states back into its slots. If no initial state is
 supplied, a final state is allocated only when ``output_final_state=True``.
 
 With ``ssm_state_indices``, ``initial_state`` is a caller-owned pool
@@ -560,9 +683,10 @@ diagonal factors, and independent prepare/chain descriptor storage. The
 workspace binds to the device and CUDA stream of its first ``recurrent_kda``
 call.
 Warm it eagerly on the intended capture stream with the exact Q, K, V, G,
-beta, and output tensors, then synchronize that stream before capture. For SM100-family Cake,
-packed graphs must also pass preallocated int64 ``cu_seqlens`` and int32
-``seq_order``. The warm call prepares descriptors; capture accepts only the
+beta, and output tensors, then synchronize that stream before capture. For the
+SM100-family Cake routes other than the prepared launch above, packed graphs
+must also pass preallocated int64 ``cu_seqlens`` and int32 ``seq_order``; on
+these routes the warm call prepares descriptors, and capture accepts only the
 exact warmed pointer, shape, stride, and dtype signature and performs no
 descriptor preparation. Warm the largest intended small-BH shape before
 capturing so its packet-ring storage is already allocated.
@@ -580,7 +704,8 @@ stream.
 When an explicit workspace is used with ``initial_state=None`` and
 ``output_final_state=True``, the returned final state is workspace-owned
 stable scratch. Otherwise an explicitly supplied ``initial_state`` is updated
-directly in place by the frozen kernel. Head counts that are not divisible by
+in place: directly by the frozen kernel, or, for a BF16 state on the prepared
+launch, through its FP32 workspace copies. Head counts that are not divisible by
 eight capture the beta copy into workspace-owned storage padded to the next
 eight-head boundary before the frozen launch. The public beta and state shapes
 keep the caller's original head count.
@@ -612,9 +737,10 @@ refused rather than silently executed by another backend.
   against architecture-specific instructions;
 * input is ordinary multi-token prefill: fixed ``T > 1``, or packed input
   whose total token count exceeds its number of sequences;
-* Q, K, V and G are contiguous BF16 ``[B,T,H,128]`` tensors sharing one head
-  count, and beta is contiguous BF16 ``[B,T,H]``. GQA and ``V != K`` are not
-  supported;
+* Q, K, V and G are BF16 ``[B,T,H,128]`` tensors sharing one head count.
+  Q/K/V support the token-strided layout described above for ``cute-dsl``;
+  G and beta remain contiguous. Beta has shape ``[B,T,H]``.
+  GQA and ``V != K`` are not supported;
 * the output fits an INT32 extent: ``T_total * H * 128 <= 2**31 - 1``, which permits up to
   16,383 tokens at H=1024 and imposes no practical constraint at ordinary head counts. Larger is
   refused with the backend's own error, because the two things that stop there
@@ -715,7 +841,7 @@ should rotate fewer buffer sets, or call
 which releases all of it.
 
 Persistent CuTe DSL prefill with FP32 state
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``recurrent_kda(..., backend="cute-dsl-persistent")`` selects the persistent
 M128/BT32 kernel adapted from humanfia/kda-for-kda-release, now
@@ -747,8 +873,9 @@ Short-sequence tests additionally compare with an independent FP64 recurrence.
 This backend requires SM100 or SM103 with
 ``nvidia-cutlass-dsl>=4.7.0``. Its supported contract is:
 
-* contiguous, 16-byte-aligned BF16 Q/K/V/G ``[B,T,H,128]`` and beta
-  ``[B,T,H]``, with ``T > 1``, positive H divisible by eight and
+* BF16 Q/K/V ``[B,T,H,128]`` with the token-strided layout described above
+  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]`` and
+  beta ``[B,T,H]``; ``T > 1``, positive H divisible by eight and
   ``B*T*H*128 < 2**31``;
 * contiguous FP32 ``A_log[H]`` and ``dt_bias[H*128]`` or ``dt_bias[H,128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,
@@ -808,8 +935,8 @@ A fixed single sequence uses a BT32 front end and recurrent chain, with
 concurrent execution when the device has sufficient SMs; when its length is
 not divisible by 32, the final partial chunk continues on the fused kernel.
 Other inputs use a fused persistent BT64 kernel with a host-built work list.
-The work list is chosen per call from a cost model, independent of specific
-sequence lengths or SM counts: whole (sequence, head) chains packed by
+The work list is chosen per call from a cost model using the sequence lengths
+and available SM count: whole (sequence, head) chains packed by
 longest-processing-time, or equal-cost ranges that hand FP32 state between
 CTAs when that lowers the modelled makespan by at least 5%. TIRx is imported
 only when explicitly selecting this backend.

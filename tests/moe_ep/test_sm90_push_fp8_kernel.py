@@ -126,7 +126,7 @@ def _build(
     hidden: int = HIDDEN,
     intermediate: int = INTERMEDIATE,
 ):
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         Sm90PushCombine,
         Sm90PushConfig,
         Sm90PushMoERunner,
@@ -276,7 +276,7 @@ def _assert_device_trap(result: subprocess.CompletedProcess[str], marker: str) -
 
 @requires_sm90
 def test_constructor_validation() -> None:
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         Sm90PushCombine,
         Sm90PushConfig,
         Sm90PushPipe,
@@ -313,7 +313,7 @@ def test_constructor_validation() -> None:
 
 
 def test_weight_transform_validation() -> None:
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         transform_weights_for_sm90_push,
     )
 
@@ -336,7 +336,7 @@ def test_weight_transform_validation() -> None:
 
 
 def test_weight_transform_interleave() -> None:
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         transform_weights_for_sm90_push,
     )
 
@@ -745,7 +745,7 @@ def test_ep1_soak() -> None:
 def test_ep1_pool_overflow_traps() -> None:
     code = r"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
     Sm90PushConfig, Sm90PushMoERunner, Sm90PushPipe, make_sm90_push_weights,
 )
 H, I, E, K, T = 512, 768, 4, 2, 64
@@ -783,7 +783,7 @@ print("UNEXPECTED-SURVIVAL")
 def test_ep1_wait_prefix_capacity_corruption_traps() -> None:
     code = r"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import Sm90PushConfig, Sm90PushPipe
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe import Sm90PushConfig, Sm90PushPipe
 
 H, E, K, T = 512, 4, 2, 4
 pipe = Sm90PushPipe(
@@ -845,7 +845,7 @@ ids[:, 0] = torch.arange(T, dtype=torch.int32, device=\"cuda\") % E
 
     code = f"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
     Sm90PushConfig, Sm90PushMoERunner, Sm90PushPipe, make_sm90_push_weights,
 )
 H, I, E, K, T = 512, 768, 4, {top_k}, 32
@@ -888,20 +888,19 @@ def _dist_setup():
 
 
 def _full_transformed_weights(total_experts: int, device: torch.device):
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
-        make_sm90_push_weights,
-    )
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import make_sm90_push_weights
 
     w13, w2 = _make_weights(total_experts, 7, device)
     return make_sm90_push_weights(w13, w2)
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("field", ["grouped_combine", "dedup_dispatch"])
 def test_ep2_layout_fingerprint_mismatch_fails_fast(field: str) -> None:
     import torch.distributed as dist
 
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         Sm90PushConfig,
         Sm90PushPipe,
     )
@@ -923,6 +922,7 @@ def test_ep2_layout_fingerprint_mismatch_fails_fast(field: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_protocol_optimizations_are_bitwise_transparent() -> None:
     import torch.distributed as dist
@@ -967,6 +967,7 @@ def test_ep2_protocol_optimizations_are_bitwise_transparent() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_deterministic_round_skew() -> None:
     import torch.distributed as dist
@@ -1002,6 +1003,7 @@ def test_ep2_deterministic_round_skew() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "all_remote", "uneven"])
 def test_ep2_forward_edge_routes(mode: str) -> None:
@@ -1057,6 +1059,7 @@ def test_ep2_forward_edge_routes(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_graph_replay() -> None:
     import torch.distributed as dist
@@ -1136,6 +1139,7 @@ def test_ep2_graph_replay() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_soak() -> None:
     import torch.distributed as dist

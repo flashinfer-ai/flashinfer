@@ -10,20 +10,28 @@ Runs single-node with one spawned process per GPU (no MPI launcher needed):
 python tests/comm/test_trtllm_mnnvl_allreduce_mxfp8.py [world_size]
 """
 
-import socket
 import sys
 
 import pytest
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 import flashinfer.comm as comm
 from flashinfer import mxfp8_quantize
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.utils import get_compute_capability
 
-pytestmark = pytest.mark.node_exclusive
+pytestmark = [pytest.mark.node_exclusive, pytest.mark.gpu_resources(count=4)]
 
 MAX_TOKEN_NUM = 300
 TOKEN_NUMS = [1, 4, 37, 128, 300]
@@ -167,12 +175,12 @@ def _check_case(rank, workspace, dtype, hidden_dim, token_num, use_oneshot, grou
     return failures
 
 
-def _run_worker(world_size, rank, dtype, hidden_dims, port):
+def _run_worker(world_size, rank, dtype, hidden_dims, init_method):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -246,28 +254,18 @@ def _run_worker(world_size, rank, dtype, hidden_dims, port):
     assert failures == 0, f"rank {rank}: {failures} failing cases"
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _multi_process(world_size, dtype, hidden_dims):
-    mp.set_start_method("spawn", force=True)
-    port = _get_open_port()
-    procs = [
-        mp.Process(target=_run_worker, args=(world_size, i, dtype, hidden_dims, port))
-        for i in range(world_size)
-    ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join()
-    for i, p in enumerate(procs):
-        assert p.exitcode == 0, f"Process {i} failed with exit code {p.exitcode}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            _run_worker,
+            [
+                (world_size, rank, dtype, hidden_dims, init_method)
+                for rank in range(world_size)
+            ],
+        )
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mnnvl_allreduce_fusion_mxfp8(world_size, dtype):
     if torch.cuda.device_count() < world_size:

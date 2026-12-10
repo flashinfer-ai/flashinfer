@@ -21,6 +21,7 @@
 #include <cfloat>
 #include <cstdint>
 #include <cstring>
+#include <cuda/std/bit>
 #include <cuda/std/cfloat>
 #include <iterator>
 #include <memory>
@@ -85,6 +86,16 @@ class TllmGenFmhaKernel {
   // reduction kernel needs base CTAs <= 2 x SMs (runFmhaReduction in fmhaReduction.cu).
   static constexpr int kMaxNumWavesForKvSplit = 4;
   static_assert(kMaxNumWavesForKvSplit >= 1 && kMaxNumWavesForKvSplit <= 4);
+  // Raised splits need enough mainloop work to amortize extra CTA waves and KV reduction.
+  static constexpr int kMinKvTilesPerMultiWaveSplit = 24;
+  // Mode 2 (wave fill): splits up to the largest CGA cluster, within this many waves. More than
+  // 4 waves is fine here: base CTAs are at most the SM count whenever one wave gives a split.
+  static constexpr int kMaxWaveFillKvSplits = 16;
+  static constexpr int kMaxNumWavesForWaveFillKvSplit = 8;
+  // Mode 2 above this one-wave split: the 4-wave split capped at 16.
+  static constexpr int kMaxOneWaveSplitsForWaveFill = 8;
+  // Mode 2 minimum attention window (from max_seq_len or the window size) per raised split.
+  static constexpr int kMinKvTokensPerWaveFillSplit = 4096;
   // Max KV splits per CGA cluster, and the per-CTA KV length up to which clamping to it pays off.
   static constexpr int kMaxCgaSmemReductionCtasPerSeqKv = 16;
   static constexpr int kMaxSeqLenKvPerCtaForCgaClamp = 4096;
@@ -398,19 +409,32 @@ class TllmGenFmhaKernel {
 
   // start here
   void run(RunnerParams const& params) const {
-    // Opt-in: FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT=1 lets the KV split use up to 4 waves.
-    // Enable it for long contexts, decode batches near the SM count, and CUDA graphs captured with
-    // a large max_seq_len. The split only sees max_seq_len, so short or similar KV lengths can be
-    // slower. Try it first; if it cannot launch, select again from a fresh state with the one-wave
-    // rule (the stock path).
-    static bool const enabled = getBoolEnv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT");
-    bool const allowMultiWaveKvSplit = enabled && params.mMultiCtasKvScratchBytes > 0;
+    // Opt-in multi-wave KV split, FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT (see
+    // multiWaveKvSplitMode). Enable it for long contexts, decode batches near the SM count, and
+    // CUDA graphs captured with a large max_seq_len. Raised splits retain a minimum mainloop
+    // length, using the effective attention window and the selected kernel's KV step. The split
+    // cannot see device-side KV lengths, so a loose bound can still oversplit short requests.
+    // If it cannot launch, select again from a fresh state with the one-wave rule (the stock path).
+    bool const allowMultiWaveKvSplit =
+        multiWaveKvSplitMode() != 0 && params.mMultiCtasKvScratchBytes > 0;
     if (!allowMultiWaveKvSplit || !tryRun(params, /*allowMultiWaveKvSplit=*/true)) {
       tryRun(params, /*allowMultiWaveKvSplit=*/false);
     }
   }
 
  private:
+  // FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT, read once: "1" = up to 4 waves when one wave gives
+  // <= 2 splits and enough mainloop work, "2" = wave fill for one-wave splits 1..15; anything
+  // else keeps the stock rule.
+  static int multiWaveKvSplitMode() {
+    static int const mode = [] {
+      char const* env = std::getenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT");
+      if (env == nullptr || env[0] == '\0' || env[1] != '\0') return 0;
+      return env[0] == '1' ? 1 : env[0] == '2' ? 2 : 0;
+    }();
+    return mode;
+  }
+
   // One kernel selection and launch; all selection state is built here. Returns false before any
   // launch only if a multi-wave split cannot launch; with allowMultiWaveKvSplit false it launches.
   bool tryRun(RunnerParams const& params, bool allowMultiWaveKvSplit) const {
@@ -438,7 +462,8 @@ class TllmGenFmhaKernel {
     }
 
     int32_t totalNumCtas = 0;
-    if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, totalNumCtas)) {
+    if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, allowMultiWaveKvSplit,
+                                totalNumCtas)) {
       return false;
     }
 
@@ -451,7 +476,7 @@ class TllmGenFmhaKernel {
     auto sageParamEncode = [](int blockSize) -> int32_t {
       FLASHINFER_CHECK((blockSize & (blockSize - 1)) == 0,
                        "SageAttention block size must be a power of 2.");
-      return blockSize == 0 ? 0 : __builtin_ctz(static_cast<unsigned int>(blockSize));
+      return blockSize == 0 ? 0 : cuda::std::countr_zero(static_cast<unsigned int>(blockSize));
     };
     kernelParams.ptrSageAttnSfsQ = params.ptrSageAttnSfsQ;
     kernelParams.ptrSageAttnSfsK = params.ptrSageAttnSfsK;
@@ -505,7 +530,8 @@ class TllmGenFmhaKernel {
         FLASHINFER_CHECK(!selectKernelParams.mSelectNewKernel,
                          "trtllm-gen kernel selection did not converge after CgaSmemReduction "
                          "fallback to GmemReduction.");
-        if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, totalNumCtas)) {
+        if (!fitsMultiCtasKvScratch(params, kernelMeta, ctaLaunchParams, allowMultiWaveKvSplit,
+                                    totalNumCtas)) {
           return false;
         }
         // Rebuild kernelParams: setKernelParams uses kernelMeta (TMA descriptors, tile shapes)
@@ -538,37 +564,66 @@ class TllmGenFmhaKernel {
     return true;
   }
 
-  // Checks that the partials of a multi-wave KV split fit in the scratch. Partial stats are
-  // max(SMs, CTAs) x stepQ float2 and partial O is CTAs x stepQ x headDimPerCtaV (x2 for 2CtaMma)
-  // elements of 2 bytes (fmhaReduction.cu). The scratch capacity is taken after the LSE buffer and
-  // alignment, so they are not subtracted here. Products are checked in 64 bits before any
-  // narrowing. totalNumCtas is the CTA count to size the partial stats for: 0 (stock layout)
-  // unless the multi-wave rule changed the split.
+  // Checks that the split-KV partials fit in the scratch. Partial stats are max(SMs, CTAs) x stepQ
+  // float2 for a multi-wave split and SMs x stepQ float2 for the stock split (the stock layout of
+  // setKernelParams), and partial O is CTAs x stepQ x headDimPerCtaV (x2 for 2CtaMma) elements of
+  // 2 bytes (fmhaReduction.cu). The scratch capacity is taken after the LSE buffer and alignment,
+  // so they are not subtracted here. Products are checked in 64 bits before any narrowing.
+  // totalNumCtas is the CTA count to size the partial stats for: 0 (stock layout) unless the
+  // multi-wave rule changed the split. A split that does not fit returns false while
+  // allowMultiWaveKvSplit is set, so run() selects again with the stock rule. The stock split
+  // writes partials only with a GMEM reduction; the scratch is the rest of the workspace buffer,
+  // so a stock split that does not fit raises.
   bool fitsMultiCtasKvScratch(RunnerParams const& params, KernelMeta const& kernelMeta,
-                              CtaLaunchParams const& ctaLaunchParams, int32_t& totalNumCtas) const {
+                              CtaLaunchParams const& ctaLaunchParams, bool allowMultiWaveKvSplit,
+                              int32_t& totalNumCtas) const {
     totalNumCtas = 0;
-    if (!ctaLaunchParams.mMultiWaveKvSplit) {
+    bool const multiWave = ctaLaunchParams.mMultiWaveKvSplit;
+    auto const multiCtasKvMode = static_cast<MultiCtasKvMode>(kernelMeta.mMultiCtasKvMode);
+    if (!multiWave && !isGmemReduction(multiCtasKvMode) &&
+        !isGmemReductionWithSeparateKernel(multiCtasKvMode)) {
       return true;
     }
-    // acc *= x; false on int64 overflow.
+    // acc *= x; false on int64 overflow. Written without __builtin_mul_overflow, which
+    // MSVC does not provide; the operands are non-negative counts.
     auto const mulTo = [](int64_t& acc, int64_t x) {
-      return !__builtin_mul_overflow(acc, x, &acc);
+      if (acc < 0 || x < 0 || (x != 0 && acc > INT64_MAX / x)) {
+        return false;
+      }
+      acc *= x;
+      return true;
     };
+    // bytes stays -1 if a product overflows int64.
     int64_t numCtas = ctaLaunchParams.mNumCtasX;
-    if (!mulTo(numCtas, ctaLaunchParams.mNumCtasY) || !mulTo(numCtas, ctaLaunchParams.mNumCtasZ) ||
-        numCtas > INT32_MAX) {
-      return false;
+    int64_t bytes = -1;
+    if (mulTo(numCtas, ctaLaunchParams.mNumCtasY) && mulTo(numCtas, ctaLaunchParams.mNumCtasZ) &&
+        numCtas <= INT32_MAX) {
+      int64_t statsBytes = multiWave ? std::max<int64_t>(params.mMultiProcessorCount, numCtas)
+                                     : params.mMultiProcessorCount;
+      int64_t partialOBytes = numCtas;
+      if (mulTo(statsBytes, kernelMeta.mStepQ) && mulTo(statsBytes, sizeof(float2)) &&
+          mulTo(partialOBytes, kernelMeta.mStepQ) &&
+          mulTo(partialOBytes, kernelMeta.mHeadDimPerCtaV) &&
+          mulTo(partialOBytes, kernelMeta.m2CtaMma ? 2 : 1) &&
+          mulTo(partialOBytes, /*bytesPerPartialElt=*/2) &&
+          statsBytes <= INT64_MAX - partialOBytes) {
+        bytes = statsBytes + partialOBytes;
+      }
     }
-    int64_t statsBytes = std::max<int64_t>(params.mMultiProcessorCount, numCtas);
-    int64_t partialOBytes = numCtas;
-    int64_t bytes = 0;
-    if (!mulTo(statsBytes, kernelMeta.mStepQ) || !mulTo(statsBytes, sizeof(float2)) ||
-        !mulTo(partialOBytes, kernelMeta.mStepQ) ||
-        !mulTo(partialOBytes, kernelMeta.mHeadDimPerCtaV) ||
-        !mulTo(partialOBytes, kernelMeta.m2CtaMma ? 2 : 1) ||
-        !mulTo(partialOBytes, /*bytesPerPartialElt=*/2) ||
-        __builtin_add_overflow(statsBytes, partialOBytes, &bytes) ||
-        static_cast<uint64_t>(bytes) > params.mMultiCtasKvScratchBytes) {
+    bool const fits = bytes >= 0 && static_cast<uint64_t>(bytes) <= params.mMultiCtasKvScratchBytes;
+    if (!multiWave) {
+      if (!fits && !allowMultiWaveKvSplit) {
+        std::ostringstream oss;
+        oss << "Buffer overflow when allocating memory for trtllm_gen_scratch_workspace (the "
+               "split-KV partials of "
+            << numCtas << " CTAs) with size " << bytes << ", but only "
+            << params.mMultiCtasKvScratchBytes
+            << " bytes available in AlignedAllocator. Increase the workspace buffer size.";
+        FLASHINFER_ERROR(oss.str());
+      }
+      return fits;
+    }
+    if (!fits) {
       return false;
     }
     totalNumCtas = static_cast<int32_t>(numCtas);
@@ -769,21 +824,83 @@ class TllmGenFmhaKernel {
           }
         }
       }
-      // Compute numCtasPerSeqKv. One wave leaves SMs idle when it gives only 1-2 splits, so use
-      // more waves: shorter CTAs also balance mixed KV lengths. Not for MLA (own rules). Base CTAs
+      // Compute numCtasPerSeqKv. One wave leaves SMs idle when it gives few splits, so use more
+      // waves: shorter CTAs also balance mixed KV lengths. Not for MLA (own rules). Base CTAs
       // must not exceed the counters the launcher allocates: round_up(max(B x Hq, SMs), 8).
       int64_t const baseNumCtas = static_cast<int64_t>(numCtasX) * numCtasY * numCtasZ;
       int64_t const oneWaveSplits = params.mMultiProcessorCount / baseNumCtas;
       int64_t const numCounters = std::max<int64_t>(
           static_cast<int64_t>(params.mBatchSize) * params.mNumHeadsQ, params.mMultiProcessorCount);
-      bool const multiWave = allowMultiWaveKvSplit && oneWaveSplits <= 2 &&
-                             !isMlaGenKernel(params) && baseNumCtas <= (numCounters + 7) / 8 * 8;
+      bool const multiWaveAllowed = allowMultiWaveKvSplit && !isMlaGenKernel(params) &&
+                                    baseNumCtas <= (numCounters + 7) / 8 * 8;
+      bool const waveFill = multiWaveAllowed && multiWaveKvSplitMode() == 2 && oneWaveSplits >= 1 &&
+                            oneWaveSplits < kMaxWaveFillKvSplits;
+      bool const multiWave = multiWaveAllowed && !waveFill && oneWaveSplits <= 2;
       int64_t const numWaves = multiWave ? kMaxNumWavesForKvSplit : 1;
       int32_t const oneWaveNumCtasPerSeqKv = static_cast<int32_t>(
           std::min<int64_t>(tunedMaxNumCtasPerSeqKv, std::max<int64_t>(1, oneWaveSplits)));
-      int64_t const multiWaveNumCtasPerSeqKv = std::min<int64_t>(
+      int64_t multiWaveNumCtasPerSeqKv = std::min<int64_t>(
           tunedMaxNumCtasPerSeqKv,
           std::max<int64_t>(1, numWaves * params.mMultiProcessorCount / baseNumCtas));
+      if (multiWave) {
+        // Use the effective window and this kernel's KV step, not the history capacity alone.
+        // Cap only the opt-in increase; the stock split remains valid for shorter mainloops.
+        int64_t const maxSplitsForMainloop =
+            maxAttentionWindow /
+            (static_cast<int64_t>(kMinKvTilesPerMultiWaveSplit) * kernelMeta.mStepKv);
+        int64_t const cappedSplits = std::max<int64_t>(
+            oneWaveNumCtasPerSeqKv, std::min(multiWaveNumCtasPerSeqKv, maxSplitsForMainloop));
+        if (cappedSplits < multiWaveNumCtasPerSeqKv && cappedSplits > oneWaveNumCtasPerSeqKv) {
+          // A mainloop-limited grid may leave a mostly empty last wave. Use a partial increase
+          // only when its CTA slots are better utilized than the stock split's.
+          int64_t const stockWaves =
+              flashinfer::ceil_div(baseNumCtas * oneWaveNumCtasPerSeqKv,
+                                   static_cast<int64_t>(params.mMultiProcessorCount));
+          int64_t const cappedWaves = flashinfer::ceil_div(
+              baseNumCtas * cappedSplits, static_cast<int64_t>(params.mMultiProcessorCount));
+          multiWaveNumCtasPerSeqKv =
+              cappedSplits * stockWaves > oneWaveNumCtasPerSeqKv * cappedWaves
+                  ? cappedSplits
+                  : oneWaveNumCtasPerSeqKv;
+        } else {
+          multiWaveNumCtasPerSeqKv = cappedSplits;
+        }
+      }
+      if (waveFill) {
+        int64_t const sm = params.mMultiProcessorCount;
+        int64_t const window = maxAttentionWindow;
+        int64_t const maxSplits = std::min<int64_t>(tunedMaxNumCtasPerSeqKv, kMaxWaveFillKvSplits);
+        multiWaveNumCtasPerSeqKv = oneWaveNumCtasPerSeqKv;
+        if (oneWaveSplits > kMaxOneWaveSplitsForWaveFill) {
+          int64_t const splits =
+              std::min<int64_t>(maxSplits, kMaxNumWavesForKvSplit * sm / baseNumCtas);
+          if (splits > oneWaveNumCtasPerSeqKv &&
+              flashinfer::ceil_div(window, splits) >= kMinKvTokensPerWaveFillSplit) {
+            multiWaveNumCtasPerSeqKv = splits;
+          }
+        } else {
+          // A nearly empty last wave costs a full wave when KV lengths are similar: take the
+          // largest split whose fill (CTAs / CTA slots of its waves) is >= 4/5 of the fullest's.
+          auto slots = [&](int64_t splits) {
+            return flashinfer::ceil_div(baseNumCtas * splits, sm) * sm;
+          };
+          int64_t lastSplits = oneWaveNumCtasPerSeqKv;
+          int64_t fullest = oneWaveNumCtasPerSeqKv;
+          for (int64_t splits = lastSplits + 1;
+               splits <= maxSplits && baseNumCtas * splits <= kMaxNumWavesForWaveFillKvSplit * sm &&
+               flashinfer::ceil_div(window, splits) >= kMinKvTokensPerWaveFillSplit;
+               ++splits) {
+            lastSplits = splits;
+            if (splits * slots(fullest) > fullest * slots(splits)) fullest = splits;
+          }
+          for (int64_t splits = lastSplits; splits > oneWaveNumCtasPerSeqKv; --splits) {
+            if (5 * splits * slots(fullest) >= 4 * fullest * slots(splits)) {
+              multiWaveNumCtasPerSeqKv = splits;
+              break;
+            }
+          }
+        }
+      }
       // The grid must fit in int32.
       ctaLaunchParams.mMultiWaveKvSplit = multiWaveNumCtasPerSeqKv != oneWaveNumCtasPerSeqKv &&
                                           multiWaveNumCtasPerSeqKv * baseNumCtas <= INT32_MAX;
@@ -1330,7 +1447,7 @@ class TllmGenFmhaKernel {
 
     // When maxSeqLenQ > 1, use an experimental kernel-timing model to select the best kernel that
     // groups both tokensQ and headsQ into one CTA.
-    if (params.mMaxSeqLenQ > 1) {
+    if (params.mMaxSeqLenQ > 1 && !params.mKeepGqaGenerationQueryTile) {
       selectTileSizeQForGqaGeneration(params, selectKernelParams);
     }
   }

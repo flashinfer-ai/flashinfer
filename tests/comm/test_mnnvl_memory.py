@@ -34,6 +34,7 @@ pynvml.nvmlInit()
     not mnnvl_available(),
     reason="Mnnvl memory is not supported on this platform",
 )
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 class TestMnnvlMemory:
     @pytest.fixture(autouse=True)
     def setup(self):

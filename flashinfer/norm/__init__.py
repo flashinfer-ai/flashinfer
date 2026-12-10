@@ -58,6 +58,12 @@ from ..utils import (
 # Always import gen_norm_module for JIT warmup and CUDA fallback
 from ..jit.norm import gen_norm_module
 
+# Import DSL arch probe for mixed-architecture compatibility check
+try:
+    from ..cute_dsl.availability import _dsl_captured_arch
+except ImportError:
+    _dsl_captured_arch = None
+
 # Use CUDA JIT implementation instead of CuTe DSL (for debugging/fallback)
 # Also fallback to CUDA JIT if nvidia-cutlass-dsl is not installed
 _USE_CUDA_NORM = os.environ.get("FLASHINFER_USE_CUDA_NORM", "0") == "1"
@@ -76,6 +82,40 @@ if not _USE_CUDA_NORM:
     except (ImportError, AttributeError):
         # nvidia-cutlass-dsl not installed or incompatible version
         _USE_CUDA_NORM = True
+
+# SM90 serve-shape RMSNorm fast path, behind the "specialized" backend of
+# rmsnorm() (guard + kernel); None disables it.
+try:
+    from .kernels.rmsnorm_serve_sm90 import (
+        RMSNORM_BACKENDS,
+        record_incumbent_dispatch as _record_rmsnorm_incumbent,
+        rmsnorm_serve_auto_caps as _rmsnorm_serve_auto_caps,
+        rmsnorm_serve_device_eligible as _rmsnorm_serve_device_eligible,
+        try_rmsnorm_serve_sm90 as _try_rmsnorm_serve_sm90,
+    )
+except (ImportError, AttributeError):
+    _try_rmsnorm_serve_sm90 = None
+    _rmsnorm_serve_auto_caps = None
+    _rmsnorm_serve_device_eligible = None
+    _record_rmsnorm_incumbent = None
+    RMSNORM_BACKENDS = ("auto", "specialized", "cuda", "cute-dsl")
+
+# What backend="auto" may route to the "specialized" kernel in this process,
+# as {hidden: max tokens}: None until the first CUDA rmsnorm call resolves it
+# (it needs CUDA initialized), then empty for good when no visible device is
+# SM90, so such a process tests one flag before reading any tensor attribute.
+_RMSNORM_SERVE_AUTO: Optional[dict] = (
+    None if _try_rmsnorm_serve_sm90 is not None else {}
+)
+
+
+def _resolve_rmsnorm_serve_auto(input: torch.Tensor) -> dict:
+    global _RMSNORM_SERVE_AUTO
+    if input.device.type != "cuda":
+        return {}  # undecided until a CUDA call
+    _RMSNORM_SERVE_AUTO = _rmsnorm_serve_auto_caps()
+    return _RMSNORM_SERVE_AUTO
+
 
 try:
     from .kernels.gated_residual_rmsnorm import (
@@ -140,19 +180,157 @@ def _cute_dsl_supports_arch(major: int, minor: int) -> bool:
         return True
 
 
-def _use_cuda_norm(device: torch.device) -> bool:
-    """Return ``True`` when the CUDA JIT norm kernels should be used instead
-    of the CuTe DSL ones.
+def _is_arch_compatible(captured_arch: str, device_cap: tuple[int, int]) -> bool:
+    """Check if a captured CUDA architecture can run on a target device using
+    CUDA binary compatibility rules.
 
-    Besides the explicit ``FLASHINFER_USE_CUDA_NORM`` opt-in, this covers
-    devices whose architecture the installed CuTe DSL cannot target (e.g.
-    Rubin/sm_107 against a DSL without ``sm_107a``, unless
-    ``CUTE_DSL_ARCH=sm_100f`` was exported before the process started).
-    The CUDA JIT kernels are functionally equivalent, so norm falls back
-    instead of raising like the DSL-only kernels do."""
+    CUDA binary compatibility: a cubin compiled for sm_X.Y can run on sm_X.Z
+    when Z >= Y (forward compatibility within the same major architecture).
+    Architecture-specific ``a``-suffixed targets (e.g. ``sm_100a``, ``sm_103a``)
+    are the exception: CUDA ``a`` targets run only on their exact compute
+    capability, so a captured ``sm_100a`` cubin cannot run on an ``sm_103``
+    device. Forward compatibility (``>=``) applies only to plain and ``f``
+    (family-portable) targets.
+
+    Args:
+        captured_arch: DSL's compile target (e.g., "sm_100a", "sm_89")
+        device_cap: Target device's compute capability (major, minor)
+
+    Returns:
+        True if the captured arch can run on the target device.
+    """
+    # Parse captured arch (e.g., "sm_100a" -> (10, 0), "sm_89" -> (8, 9))
+    if not captured_arch or not captured_arch.startswith("sm_"):
+        return False
+
+    arch_str = captured_arch[3:]  # Remove "sm_" prefix
+    # Architecture-specific targets carry an 'a' suffix (e.g. sm_100a, sm_103a).
+    # CUDA 'a' cubins run only on their exact compute capability, so keep the
+    # flag before stripping variant suffixes below.
+    arch_specific = arch_str.endswith("a")
+    # Remove trailing 'a' or 'f' (architecture variants like sm_100a, sm_100f)
+    arch_str = arch_str.rstrip("af")
+
+    try:
+        if "_" in arch_str:
+            # Format like "100" or "12_0"
+            parts = arch_str.replace("_", " ").split()
+            captured_major = int(parts[0])
+            captured_minor = int(parts[1]) if len(parts) > 1 else 0
+        else:
+            # Format like "89" -> (8, 9)
+            captured_major = int(arch_str[:-1])
+            captured_minor = int(arch_str[-1])
+    except (ValueError, IndexError):
+        return False
+
+    device_major, device_minor = device_cap
+
+    # Same major architecture
+    if captured_major == device_major:
+        if arch_specific:
+            # 'a' targets require an exact minor-version match: sm_100a cubins
+            # do not run on sm_103, even within the same major architecture.
+            return device_minor == captured_minor
+        # Plain and 'f' targets keep forward compatibility (minor >= captured).
+        return device_minor >= captured_minor
+
+    # Different major architecture: incompatible
+    return False
+
+
+def _use_cuda_norm(device: torch.device) -> bool:
+    """Determine whether to use CUDA JIT norm kernels instead of CuTe DSL.
+
+    This function implements the dispatch logic for norm operations, deciding
+    between the CuTe DSL path (default) and the CUDA JIT fallback path.
+
+    The CUDA JIT path is selected when:
+    1. ``FLASHINFER_USE_CUDA_NORM=1`` is set (explicit opt-in for debugging)
+    2. The target device's architecture is not supported by the installed CuTe DSL
+       (e.g., Rubin/sm_107 against a DSL without ``sm_107a``, unless
+       ``CUTE_DSL_ARCH=sm_100f`` was exported before the process started)
+    3. Mixed-architecture hosts where the DSL's compile target (captured from
+       device 0 at import time) is not binary-compatible with the target device's
+       compute capability. This prevents ``cudaErrorNoKernelImageForDevice`` errors
+       when the DSL compiled for a different architecture than the target device.
+
+    CUDA binary compatibility rules: a cubin compiled for sm_X.Y can run on
+    sm_X.Z when Z >= Y (forward compatibility within the same major architecture).
+    For example, an sm_86 cubin runs on sm_89, but not vice versa.
+
+    The CUDA JIT kernels are functionally equivalent to the CuTe DSL ones, so
+    norm operations fall back to CUDA JIT instead of raising errors like the
+    DSL-only kernels do.
+
+    Args:
+        device: Target device for norm operation (e.g., ``torch.device("cuda:1")``)
+
+    Returns:
+        ``True`` if CUDA JIT kernels should be used, ``False`` for CuTe DSL path.
+
+    Examples:
+        >>> # Single-architecture host: use DSL path
+        >>> _use_cuda_norm(torch.device("cuda:0"))
+        False
+
+        >>> # Mixed-architecture host (device 0: sm_89, device 1: sm_86)
+        >>> # DSL compiled for sm_89, but launching on sm_86
+        >>> _use_cuda_norm(torch.device("cuda:1"))
+        True
+    """
     if _USE_CUDA_NORM:
         return True
-    return not _cute_dsl_supports_arch(*torch.cuda.get_device_capability(device))
+
+    device_cap = torch.cuda.get_device_capability(device)
+
+    # Check if DSL supports the device's architecture at all
+    if not _cute_dsl_supports_arch(*device_cap):
+        return True
+
+    # Check if DSL's captured compile target is compatible with this device
+    # (handles mixed-architecture hosts where device 0 != target device)
+    if _dsl_captured_arch is not None:
+        captured_arch = _dsl_captured_arch()
+        if captured_arch is not None and not _is_arch_compatible(
+            captured_arch, device_cap
+        ):
+            # DSL compiled for a different architecture; fall back to CUDA JIT
+            return True
+
+    return False
+
+
+def _cute_dsl_norm_unavailable(device: torch.device) -> Optional[str]:
+    """Why explicit ``backend="cute-dsl"`` cannot serve ``device`` (None = it can).
+
+    Mirrors the conditions under which :func:`_use_cuda_norm` would route
+    away from the CuTe DSL kernels, including the import-time opt-out
+    (``FLASHINFER_USE_CUDA_NORM=1`` skips importing them entirely).
+    """
+    if _USE_CUDA_NORM:
+        return (
+            "the CuTe DSL norm kernels are unavailable in this process "
+            "(FLASHINFER_USE_CUDA_NORM=1, or nvidia-cutlass-dsl missing/incompatible)"
+        )
+    return _cute_dsl_norm_arch_unavailable(torch.cuda.get_device_capability(device))
+
+
+def _cute_dsl_norm_arch_unavailable(device_cap: tuple[int, int]) -> Optional[str]:
+    """Architecture refusal shared by the incumbent and specialized CuTe kernels."""
+    if not _cute_dsl_supports_arch(*device_cap):
+        return (
+            f"the installed CuTe DSL does not support sm_{device_cap[0]}{device_cap[1]}"
+        )
+    if _dsl_captured_arch is not None:
+        captured_arch = _dsl_captured_arch()
+        if captured_arch is not None and not _is_arch_compatible(
+            captured_arch, device_cap
+        ):
+            return (
+                "the CuTe DSL compile target is not binary-compatible with this device"
+            )
+    return None
 
 
 @functools.cache
@@ -1129,6 +1307,8 @@ def rmsnorm(
     eps: float = 1e-6,
     out: Optional[torch.Tensor] = None,
     enable_pdl: Optional[bool] = None,
+    *,
+    backend: str = "auto",
 ) -> torch.Tensor:
     r"""Root mean square normalization.
 
@@ -1147,15 +1327,50 @@ def rmsnorm(
     enable_pdl: bool
         Whether to enable `programmatic dependent launch
         <https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html>`_
+        Every backend honours it the same way: ``None`` and ``True`` launch
+        with PDL where the device supports it, ``False`` without. It does not
+        change which backend ``"auto"`` selects, so toggling PDL preserves
+        the numerical behavior.
+    backend: str
+        One of ``("auto", "specialized", "cuda", "cute-dsl")``.
+        ``"specialized"`` selects the specialized SM90 serve-shape kernel,
+        ``"cuda"`` the legacy CUDA JIT norm kernel and ``"cute-dsl"`` the
+        CuTe DSL kernels. An explicitly selected backend never falls back:
+        a call it cannot serve raises ``ValueError`` with the reason
+        (``"specialized"`` outside its guard, also recorded in the dispatch
+        stats; ``"cute-dsl"`` when the installed DSL cannot serve the
+        device), and unknown names raise ``ValueError``. ``"auto"``
+        (default) is purely a router over the named backends: it routes to
+        ``"specialized"`` only on its dispatch allowlist
+        (``flashinfer/rmsnorm_serve_sm90_dispatch.json``: a token cap per
+        measured hidden size, e.g. T <= 64 at H = 512 and T <= 512 at
+        H = 2048, 3072 and 6144), and otherwise
+        between ``"cuda"`` and ``"cute-dsl"``
+        by device/runtime support. A process with no SM90 device skips the
+        specialized dispatch after its first call, and one table lookup on
+        the hidden size, before anything else, skips it for other widths.
+        Inside its guard the specialized kernel returns the ``"cute-dsl"``
+        kernel's bits, so the result of a default call does not depend on
+        which of the two served it, or on the batch size.
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call) disables
+        the specialized kernel (``"auto"`` keeps the incumbent path,
+        explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0``
+        is a deprecated kill alias kept for one release.
 
     Returns
     -------
     output: torch.Tensor
         Normalized tensor, 2D shape (batch_size, hidden_size) or 3D shape (batch_size, num_heads, hidden_size).
     """
+    if backend != "auto" and backend not in RMSNORM_BACKENDS:
+        raise ValueError(
+            f"rmsnorm supports backend in {RMSNORM_BACKENDS}, got "
+            f"{backend!r}; an explicitly selected backend is never silently "
+            "swapped"
+        )
     if out is None:
         out = torch.empty_like(input)
-    _rmsnorm_impl(out, input, weight, eps, enable_pdl)
+    _rmsnorm_impl(out, input, weight, eps, enable_pdl, backend)
     return out
 
 
@@ -1166,13 +1381,78 @@ def _rmsnorm_impl(
     weight: torch.Tensor,
     eps: float,
     enable_pdl: Optional[bool],
+    backend: str = "auto",
 ) -> None:
+    # SM90 serve-shape "specialized" backend: 2D bf16 at the measured
+    # decode-serve envelope (see kernels/rmsnorm_serve_sm90.py for the guard
+    # and the #5667 semantics).  Under backend="auto" a False return falls
+    # through to the incumbent dispatch unchanged; an explicitly selected
+    # backend never falls back and is never silently swapped.
+    # FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 is the kill switch
+    # (FLASHINFER_SM90_SERVE_RMSNORM=0 a deprecated alias).
+    # FLASHINFER_USE_CUDA_NORM=1 keeps its pre-existing meaning: under the
+    # default backend="auto" it pins the legacy CUDA JIT norm kernels, so the
+    # specialized path is not consulted.
+    ndim = -1  # unread
+    if backend == "auto":
+        attribute = False
+        caps = _RMSNORM_SERVE_AUTO
+        if caps is None:
+            caps = _resolve_rmsnorm_serve_auto(input)
+        if caps:
+            # Only a process with an SM90 device gets here. One table lookup
+            # on the hidden size comes before anything else, so a call whose
+            # width is not on the allowlist (other models, other devices'
+            # shapes) leaves after it: such misses are not counted. The
+            # shape read here is reused by the incumbent path below.
+            shape = input.shape
+            cap = caps.get(shape[-1])
+            ndim = len(shape)
+            if (
+                cap is not None
+                and ndim == 2
+                and 0 < shape[0] <= cap
+                and input.dtype is torch.bfloat16
+                and not _USE_CUDA_NORM
+                and _rmsnorm_serve_device_eligible(input.device)
+            ):
+                if _try_rmsnorm_serve_sm90(out, input, weight, eps, "auto", enable_pdl):
+                    return
+                attribute = True  # consulted and declined
+        device = input.device
+        use_cuda = _use_cuda_norm(device)
+    elif backend == "specialized":
+        if _try_rmsnorm_serve_sm90 is None:
+            raise ValueError(
+                "rmsnorm backend='specialized' is unavailable (the serve "
+                "kernel module failed to import); an explicitly selected "
+                "backend never falls back — use backend='auto', 'cuda' or "
+                "'cute-dsl'"
+            )
+        # Serves the call or raises with the refusal reason (the dim guard
+        # included): explicit selection never falls back.
+        _try_rmsnorm_serve_sm90(out, input, weight, eps, backend, enable_pdl=enable_pdl)
+        return
+    else:
+        # "cuda" / "cute-dsl" pin their implementation and never consult the
+        # specialized kernel.
+        device = input.device
+        use_cuda = backend == "cuda"
+        if not use_cuda:
+            reason = _cute_dsl_norm_unavailable(device)
+            if reason is not None:
+                raise ValueError(
+                    f"rmsnorm backend='cute-dsl' cannot serve this call ({reason}); "
+                    "an explicitly selected backend is never silently swapped — "
+                    "use backend='cuda' or 'auto'"
+                )
+        attribute = _record_rmsnorm_incumbent is not None
     if enable_pdl is None or enable_pdl:
-        enable_pdl = device_support_pdl(input.device)
-    if _use_cuda_norm(input.device):
+        enable_pdl = device_support_pdl(device)
+    if use_cuda:
         get_norm_module().rmsnorm(out, input, weight, eps, enable_pdl)
     else:
-        if input.dim() == 3:
+        if (input.dim() if ndim < 0 else ndim) == 3:
             qk_rmsnorm_cute(
                 input, weight, out, eps, weight_bias=0.0, enable_pdl=enable_pdl
             )
@@ -1180,6 +1460,10 @@ def _rmsnorm_impl(
             rmsnorm_cute(
                 input, weight, out, eps, weight_bias=0.0, enable_pdl=enable_pdl
             )
+    if attribute:
+        # Post-launch attribution of a pinned incumbent or a consulted auto
+        # decline to the implementation that ran.
+        _record_rmsnorm_incumbent("cuda" if use_cuda else "cute-dsl")
 
 
 @register_fake_op("flashinfer::rmsnorm")
@@ -1189,6 +1473,7 @@ def _rmsnorm_impl_fake(
     weight: torch.Tensor,
     eps: float,
     enable_pdl: Optional[bool],
+    backend: str = "auto",
 ) -> None:
     pass
 
@@ -1584,6 +1869,10 @@ def layernorm(
     ----------
     input: torch.Tensor
         Input tensor, shape (batch_size, hidden_size). Need to be bfloat16.
+        The last dimension must be contiguous. The default CuTe DSL backend
+        requires a row stride that is a multiple of its vector width and a
+        16-byte-aligned data pointer; the CUDA backend (``FLASHINFER_USE_CUDA_NORM=1``,
+        or when the CuTe DSL is unavailable) accepts any row stride.
     gemma: torch.Tensor
         Gemma tensor, shape (hidden_size,). Need to be float32.
     beta: torch.Tensor

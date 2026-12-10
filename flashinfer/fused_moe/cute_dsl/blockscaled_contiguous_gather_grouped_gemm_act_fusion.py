@@ -71,6 +71,7 @@ from flashinfer.cute_dsl.utils import (
 )
 from .moe_utils import (
     normalize_cute_dsl_moe_activation_type,
+    validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
 
@@ -218,6 +219,11 @@ def create_gather_gemm_tensors(
 # Kernel cache for compiled kernels (class-level to persist across calls)
 _gather_kernel_cache: Dict[Tuple, Any] = {}
 
+# Largest zero_output accepted: the kernel's zeroing loop indexes 16-byte chunks
+# with 32-bit integers, so 2**30 chunks (16 GiB) keep the index and its grid
+# stride in range. Callers memset larger outputs instead.
+ZERO_OUTPUT_MAX_BYTES = 1 << 34
+
 
 def _get_compiled_gather_kernel(
     # Problem dimensions (runtime parameters - NOT in cache key)
@@ -240,6 +246,8 @@ def _get_compiled_gather_kernel(
     num_tiles_ptr,
     norm_const_ptr,
     a_per_token_scale_ptr,
+    clamped_relu2_limit_ptr,
+    routing_weights_ptr,
     max_active_clusters: int,
     stream,
     # Dtype parameters (compile-time - IN cache key)
@@ -273,6 +281,8 @@ def _get_compiled_gather_kernel(
     use_a_per_token_scale: bool = False,
     # locality-domain half-GEMM (Rubin only, compile-time - IN cache key)
     localized_half_gemm: bool = False,
+    pre_fc2_routing: bool = False,
+    zero_out_ptr=None,
 ):
     """Get or compile the gather grouped GEMM with FC1 activation fusion.
 
@@ -325,14 +335,16 @@ def _get_compiled_gather_kernel(
         situ_linear_beta,
         gated,
         use_a_per_token_scale,
+        pre_fc2_routing,
+        # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
+        zero_out_ptr is not None,
     )
 
     if cache_key not in _gather_kernel_cache:
         if is_rubin:
             # The Rubin (SM107) kernel implements SwiGLU (plus its SiTU variant,
-            # selected by situ_beta) and Relu2. Plain SwiGLU accepts a clamp
-            # limit; custom swiglu_alpha/swiglu_beta and GeGLU-tanh are not
-            # implemented.
+            # selected by situ_beta) and Relu2. SwiGLU accepts alpha/beta/limit;
+            # GeGLU-tanh and ClampedRelu2 are not implemented.
             if normalized_activation_type not in (
                 ActivationType.Swiglu,
                 ActivationType.Relu2,
@@ -345,10 +357,14 @@ def _get_compiled_gather_kernel(
             if (swiglu_alpha, swiglu_beta) != (
                 DEFAULT_SWIGLU_ALPHA,
                 DEFAULT_SWIGLU_BETA,
+            ) and (
+                normalized_activation_type != ActivationType.Swiglu
+                or situ_beta is not None
             ):
                 raise NotImplementedError(
-                    "Custom swiglu_alpha/swiglu_beta are not supported by the "
-                    "Rubin (SM107) gather grouped GEMM kernel yet."
+                    "Custom swiglu_alpha/swiglu_beta are supported by the Rubin "
+                    "(SM107) gather grouped GEMM kernel for plain SwiGLU only, "
+                    "not for SiTU or Relu2."
                 )
             # The kernel spells "no clamp" as +inf and emits no clamp code for
             # it, so the default limit keeps the unclamped kernel unchanged.
@@ -387,6 +403,8 @@ def _get_compiled_gather_kernel(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=sm107_swiglu_limit,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
             )
         else:
             # Create kernel instance
@@ -406,19 +424,22 @@ def _get_compiled_gather_kernel(
                 situ_linear_beta=situ_linear_beta,
                 gated=gated,
                 use_a_per_token_scale=use_a_per_token_scale,
+                pre_fc2_routing=pre_fc2_routing,
             )
         wrapper_fn = gemm.wrapper
 
         # Compile with runtime parameters - they can vary across calls.
         # Order must match the wrapper signature, and the two wrappers have
-        # DIFFERENT arities: the Blackwell wrapper takes a_per_token_scale_ptr
-        # (13 pointers), the Rubin SM107 wrapper does not (12 pointers).
-        # Passing 13 pointers to the SM107 wrapper shifts every argument one
-        # slot and dies with "multiple values for argument 'tile_size'".
+        # DIFFERENT arities: the Blackwell wrapper takes a_per_token_scale_ptr,
+        # clamped_relu2_limit_ptr and routing_weights_ptr (15 pointers), the
+        # Rubin SM107 wrapper takes none of them (12 pointers).
+        # Passing extra pointers to the SM107 wrapper shifts every argument
+        # and dies with "multiple values for argument 'tile_size'".
         # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, c_sf_ptr, alpha_ptr,
         #  tile_idx_to_group_idx_ptr, tile_idx_to_mn_limit_ptr, token_id_mapping_ptr,
-        #  num_non_exiting_tiles_ptr, global_sf_ptr, [a_per_token_scale_ptr],
-        #  orig_m, m, n, k, l, tile_size, scaling_vector_size,
+        #  num_non_exiting_tiles_ptr, global_sf_ptr, [a_per_token_scale_ptr,
+        #  clamped_relu2_limit_ptr, routing_weights_ptr], orig_m, m, n, k, l,
+        #  tile_size, scaling_vector_size,
         #  max_active_clusters, stream)
         compiled_gemm = cute.compile(
             wrapper_fn,
@@ -434,7 +455,15 @@ def _get_compiled_gather_kernel(
             token_id_ptr,
             num_tiles_ptr,
             norm_const_ptr,
-            *([] if is_rubin else [a_per_token_scale_ptr]),
+            *(
+                []
+                if is_rubin
+                else [
+                    a_per_token_scale_ptr,
+                    clamped_relu2_limit_ptr,
+                    routing_weights_ptr,
+                ]
+            ),
             orig_m,
             permuted_m,
             n,
@@ -453,6 +482,7 @@ def _get_compiled_gather_kernel(
                 if is_rubin
                 else {}
             ),
+            **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
         )
 
         _gather_kernel_cache[cache_key] = compiled_gemm
@@ -499,6 +529,9 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
     gated: bool = True,
+    clamped_relu2_limit: Optional[torch.Tensor] = None,
+    routing_weights: Optional[torch.Tensor] = None,
+    zero_output: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Blockscaled contiguous gather grouped GEMM with fused FC1 activation.
 
@@ -537,7 +570,8 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             M = permuted_m, their full-width shapes are (M, I) and
             (32, 4, M//128, 4, ceil(2*I/64), 1), respectively.
         global_scale: Global scale factor for FP4 output quantization, shape
-            (1,), float32.
+            (1,), float32. With ``routing_weights``, one value per expert,
+            shape (num_experts,).
         a_per_token_scale: Optional per-token row scale for operand A,
             shape (seq_len,), float32. Indexed by the original token ID and
             applied before the fused activation.
@@ -560,7 +594,8 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         activation_type: Activation type for the epilogue. Use
             ActivationType.Swiglu for gated SwiGLU/OAI/SiTU,
             ActivationType.GegluTanh for tanh-approximate GeGLU, and
-            ActivationType.Relu2 for non-gated mode. Setting situ_beta selects
+            ActivationType.Relu2 or ActivationType.ClampedRelu2 for non-gated
+            mode. Setting situ_beta selects
             SiTU; swiglu_oai is represented as Swiglu with non-default
             swiglu_alpha/beta/limit.
         swiglu_alpha: SwiGLU sigmoid multiplier.
@@ -570,7 +605,27 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             ``beta * tanh(gate / beta) * sigmoid(gate)``.
         situ_linear_beta: Optional SiTU tanh clamp for the up branch.
         gated: Whether to run the gated SwiGLU path. If False, run non-gated
-            ReLU2.
+            ReLU2 (or clamped ReLU2).
+        clamped_relu2_limit: Model-wide positive clamp scale ``L`` for
+            ActivationType.ClampedRelu2, a one-element float32 CUDA tensor of
+            shape (1,) read by the kernel at runtime. ClampedRelu2 computes
+            ``relu(L * tanh(x / L)) ** 2`` on the alpha-scaled FC1 output
+            ``x``. Required with ClampedRelu2 and rejected for every other
+            activation. Not supported on SM107.
+        routing_weights: Optional float32 weight per route, shape
+            (seq_len * topk,), indexed like ``token_id_mapping``. When given,
+            the epilogue rounds the FC1 output, the ClampedRelu2 result, its
+            square and the weighted value to BF16, then quantizes to NVFP4
+            with ``global_scale`` of the row's expert. Requires non-gated
+            ClampedRelu2 with NVFP4 output, ``mma_tiler_mn=(128, 128)`` and
+            ``cluster_shape_mn=(1, 1)``; SM100/SM103 only. Padding rows of
+            ``out`` and ``out_scale`` (rows of a tile past its
+            ``tile_idx_to_mn_limit``) may be left unwritten.
+        zero_output: Optional contiguous BF16 tensor of shape (seq_len, k)
+            (the MoE output that GEMM2 finalizes atomically). The kernel's idle
+            warp zeroes it after the grid-dependency wait, replacing a separate
+            memset launch. At most ``ZERO_OUTPUT_MAX_BYTES`` (16 GiB); 1-CTA
+            Blackwell tactics only.
 
     Returns:
         Tuple of:
@@ -629,6 +684,9 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     validate_cute_dsl_moe_situ_config(
         normalized_activation_type, situ_beta, situ_linear_beta
     )
+    validate_cute_dsl_moe_clamped_relu2_config(
+        normalized_activation_type, clamped_relu2_limit, a.device
+    )
 
     # Get dimensions
     seq_len = a.shape[0]
@@ -660,6 +718,66 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
 
     if n % 128 != 0:
         raise ValueError(f"GEMM1 output dim n={n} must be a multiple of 128.")
+
+    # Pre-FC2 routing: BF16-rounded ClampedRelu2 output weighted per route
+    # before NVFP4 quantization with one FC2 input scale per local expert.
+    pre_fc2_routing = routing_weights is not None
+    if pre_fc2_routing:
+        if (
+            gated
+            or normalized_activation_type != ActivationType.ClampedRelu2
+            or not quantize_output
+            or c_dtype != "float4_e2m1fn"
+            or sf_vec_size != 16
+            or use_a_per_token_scale
+            or mma_tiler is not None
+            or domain_id >= 0
+            or tuple(mma_tiler_mn) != (128, 128)
+            or tuple(cluster_shape_mn) != (1, 1)
+        ):
+            # Bit-exactness against the separate BF16-FC1 quantizer is
+            # validated for this single-CTA 128x128 tactic only.
+            raise ValueError(
+                "routing_weights requires Blackwell non-gated ClampedRelu2 with "
+                "NVFP4 output, no per-token A scale, mma_tiler_mn=(128, 128) "
+                "and cluster_shape_mn=(1, 1)"
+            )
+        if (
+            routing_weights.dtype != torch.float32
+            or not routing_weights.is_contiguous()
+            or routing_weights.device != a.device
+            or routing_weights.numel() != seq_len * topk
+        ):
+            raise ValueError(
+                f"routing_weights must be {seq_len * topk} contiguous float32 values "
+                "on the input device"
+            )
+        if (
+            global_scale is None
+            or global_scale.dtype != torch.float32
+            or global_scale.numel() != num_experts
+            or not global_scale.is_contiguous()
+        ):
+            raise ValueError(
+                "routing_weights requires one float32 global_scale per expert"
+            )
+    if zero_output is not None:
+        if (
+            zero_output.device != a.device
+            or zero_output.dtype != torch.bfloat16
+            or not zero_output.is_contiguous()
+            or zero_output.numel() != seq_len * k
+            or zero_output.data_ptr() % 16
+            or (seq_len * k * 2) % 16
+            or seq_len * k * 2 > ZERO_OUTPUT_MAX_BYTES
+            or tuple(mma_tiler_mn)[0] != 128
+            or mma_tiler is not None
+        ):
+            raise ValueError(
+                "zero_output must be a contiguous, 16-byte aligned BF16 tensor of "
+                f"{seq_len} x {k} elements (at most {ZERO_OUTPUT_MAX_BYTES} bytes) "
+                "on the input device, with a 1-CTA Blackwell tactic"
+            )
 
     # Output quantization is explicit because Float8E4M3FN can also be used as
     # an ordinary (non-block-scaled) output by other internal configurations.
@@ -855,6 +973,17 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
 
     tile_size = mma_tiler[0] if is_rubin else mma_tiler_mn[0]
 
+    zero_out_ptr = (
+        make_ptr(
+            cutlass.BFloat16,
+            zero_output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        if zero_output is not None
+        else None
+    )
+
     # Create raw pointers (TRT-LLM style) - allows same compiled kernel for different sizes
     a_ptr = make_ptr(
         a_dtype_cutlass, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
@@ -913,6 +1042,18 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         )
     else:
         a_per_token_scale_ptr = None
+    clamped_relu2_limit_ptr = (
+        make_ptr(
+            cutlass.Float32, clamped_relu2_limit.data_ptr(), cute.AddressSpace.gmem
+        )
+        if clamped_relu2_limit is not None
+        else None
+    )
+    routing_weights_ptr = (
+        make_ptr(cutlass.Float32, routing_weights.data_ptr(), cute.AddressSpace.gmem)
+        if pre_fc2_routing
+        else None
+    )
     tile_idx_ptr = make_ptr(
         cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), cute.AddressSpace.gmem
     )
@@ -949,6 +1090,8 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         num_tiles_ptr=num_tiles_ptr,
         norm_const_ptr=norm_const_ptr,
         a_per_token_scale_ptr=a_per_token_scale_ptr,
+        clamped_relu2_limit_ptr=clamped_relu2_limit_ptr,
+        routing_weights_ptr=routing_weights_ptr,
         max_active_clusters=max_active_clusters,
         stream=stream,
         # Dtype parameters (compile-time, in cache key)
@@ -977,16 +1120,19 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         gated=gated,
         use_a_per_token_scale=use_a_per_token_scale,
         localized_half_gemm=localized_half_gemm,
+        pre_fc2_routing=pre_fc2_routing,
+        zero_out_ptr=zero_out_ptr,
     )
 
     # Execute kernel with runtime parameters.
-    # Order must match the wrapper signature; the Rubin SM107 wrapper has no
-    # a_per_token_scale_ptr parameter (see the arity note at the compile site),
-    # so on Rubin the extra pointer must be omitted here too or every argument
-    # shifts one slot ("multiple values for argument 'stream'").
+    # Order must match the wrapper signature; the Rubin SM107 wrapper has none
+    # of the three optional Blackwell pointers (see the arity note at the
+    # compile site), so on Rubin they must be omitted here too or every
+    # argument shifts ("multiple values for argument 'stream'").
     # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, c_sf_ptr, alpha_ptr,
     #  tile_idx_ptr, mn_limit_ptr, token_id_ptr, num_tiles_ptr, global_sf_ptr,
-    #  [a_per_token_scale_ptr], orig_m, m, n, k, l, stream)
+    #  [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr],
+    #  orig_m, m, n, k, l, stream)
     compiled_gemm(
         a_ptr,
         b_ptr,
@@ -1000,7 +1146,11 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         token_id_ptr,
         num_tiles_ptr,
         norm_const_ptr,
-        *([] if is_rubin else [a_per_token_scale_ptr]),
+        *(
+            []
+            if is_rubin
+            else [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr]
+        ),
         seq_len,  # orig_m
         permuted_m,
         n,
@@ -1016,6 +1166,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             if is_rubin
             else {}
         ),
+        **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
     )
 
     return out, out_scale if generate_sfc else None
@@ -1058,6 +1209,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion_nvfp4(
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
     gated: bool = True,
+    clamped_relu2_limit: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Run the existing NVFP4 gather GEMM1 path.
 
@@ -1108,6 +1260,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion_nvfp4(
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
         gated=gated,
+        clamped_relu2_limit=clamped_relu2_limit,
     )
 
 

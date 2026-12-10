@@ -115,6 +115,9 @@ def benchmark(args):
         cls: runner
         for cls, runner in _BACKEND_RUNNERS.items()
         if not runner.backend_key.startswith("cudnn_frost_")
+        # The batch-invariant backend is an opt-in class with its own arithmetic,
+        # not a member of this cross-validated pool.
+        and not runner.backend_key.startswith("batch_invariant_")
         and cls.supported(arch)
         and runner.supports_quant(QuantConfig())
         and isinstance(activation, runner.supported_activation_classes)
@@ -932,7 +935,8 @@ def sweep(args, file):
                 dtype=torch.float32,
                 device=device,
             )
-            pools = moe._kernels(rows, h, i, e, device, activation)
+            first, second = moe._kernels(rows, h, i, e, device, activation)
+            pools = (tuple(k for k in first if not k.gathers_input), second)
             selected = []
             for stage, pool in enumerate(pools):
                 if args.stage_only and args.stage_only != stage + 1:

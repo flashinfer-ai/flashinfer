@@ -8,23 +8,23 @@ import json
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
-import torch
+from flashinfer.autotuner import TuningContext, TuningResult
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
+    NAMESPACE as NATIVE_NAMESPACE,
+)
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
+    validate_context,
+)
 
-from flashinfer.autotuner import AutoTuner, TuningContext, TuningResult
-
-from .....core.kernel.base import MegaKernelBackend
-from .....core.tuning_state import AutoTuningState
+from .....core.tuning_state import prepared_for_serving as prepared_for_serving
 from .....core.validation.common import MoEEpConfigError
+from ..variant_selection import VariantBackend, VariantWorkspace
 from .forward_tuning import ForwardExecution
-from .automatic import prepared_for_serving, record_prepared
+from .shared_expert import Sm107SharedExpertWeights
 
 if TYPE_CHECKING:
-    from .....config import FleetParams
-    from .....tensors import MoEEpTensors
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.block_scaled import (
-        Sm107BlockScaledSymmBuffer,
-    )
-    from .automatic import RubinBackend
+    import torch
+
     from .mxfp8_mxfp8_bf16_cutedsl.config import (
         Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     )
@@ -43,54 +43,7 @@ def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _context() -> TuningContext:
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
-        validate_context,
-    )
-
-    context = AutoTuner.get().protocol_context(NAMESPACE)
-    validate_context(context)
-    return context
-
-
-def _cache_identity(context: TuningContext) -> tuple:
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
-        NAMESPACE as NATIVE_NAMESPACE,
-    )
-
-    return context.cache_identity, context.tuner.protocol_context(
-        NATIVE_NAMESPACE
-    ).skipped
-
-
-def _identity(context: TuningContext) -> tuple:
-    from .....core.tuning_measurement import measurement_settings
-
-    return _cache_identity(context), measurement_settings(context)
-
-
-def _pending(state: AutoTuningState, context: TuningContext) -> bool:
-    if state.cache_identity != _cache_identity(context):
-        return True
-    if context.tuning_enabled:
-        return state.tuned_identity != _identity(context)
-    return state.winner is None and state.lookup_scope != (
-        context.scope,
-        _cache_identity(context),
-    )
-
-
-@dataclasses.dataclass
-class VariantWorkspace:
-    fleet: FleetParams
-    kernel: RubinBackend
-    workspace: Sm107BlockScaledSymmBuffer
-    _tuning_state: AutoTuningState = dataclasses.field(default_factory=AutoTuningState)
-    tensors: MoEEpTensors | None = None
-    quantize_input: bool = True
-
-
-class RubinVariantBackend(MegaKernelBackend):
+class RubinVariantBackend(VariantBackend):
     """Select a variant and its knobs by complete-forward latency."""
 
     _config: (
@@ -98,77 +51,23 @@ class RubinVariantBackend(MegaKernelBackend):
         | Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
         | Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
     )
-    supports_output_view = True
-    supports_auto_workspaces = True
+    supports_shared_expert = True
+    variant_namespace = NAMESPACE
+    native_namespace = NATIVE_NAMESPACE
+    _validate_context = staticmethod(validate_context)
 
-    def __init__(self, config, backend_type):
-        super().__init__(config)
-        if config.knobs != "auto":
-            raise MoEEpConfigError("kernel_variant='auto' requires knobs='auto'")
-        self._backend_type = backend_type
-        self._fallback = backend_type(
-            dataclasses.replace(config, kernel_variant="inference")
-        )
+    def _protocol(self, workspace, weights, output):
+        return _VariantProtocol(self, workspace, weights, output)
 
-    @classmethod
-    def kernel_name(cls):
-        return NAMESPACE
-
-    def bind_ep_bootstrap(self, bootstrap):
-        super().bind_ep_bootstrap(bootstrap)
-        self._fallback.bind_ep_bootstrap(bootstrap)
-
-    def runtime_requirements(self, bootstrap):
-        return self._fallback.runtime_requirements(bootstrap)
-
-    def validate_init(self, bootstrap, fleet_params):
-        self._ensure_ep_bootstrap(bootstrap)
-        self._fallback.validate_init(bootstrap, fleet_params)
-
-    def preprocess_weights(self, weights, fleet_params):
-        # Both variants consume the same format-specific weight layout.
-        return self._fallback.preprocess_weights(weights, fleet_params)
-
-    def validate_transformed_weights(self, weights, bootstrap, fleet_params):
-        self._fallback.validate_transformed_weights(weights, bootstrap, fleet_params)
-
-    def validate_forward(self, t, fleet_params, *, quantize_input):
-        self._fallback.validate_forward(t, fleet_params, quantize_input=quantize_input)
-
-    def _gather(self, value):
-        if self.ep_world_size == 1:
-            return [value]
-        import torch.distributed as dist
-
-        values = [None] * self.ep_world_size
-        dist.all_gather_object(values, value, group=self.ep_comm_group)
-        return values
-
-    def _backend(self, variant, knobs="auto"):
-        backend = self._backend_type(
-            dataclasses.replace(
-                self._config, kernel_variant=variant, knobs=deepcopy(knobs)
-            )
-        )
-        backend.bind_ep_bootstrap(self._ep_bootstrap)
-        return backend
-
-    def _fixed_backend(self, workspace):
-        from .....kernel_src.sm107.next_cutedsl_megamoe import KNOB_KEYS
-
-        knobs = {key: getattr(workspace.config, key) for key in KNOB_KEYS}
-        return self._backend(workspace.config.kernel_variant, knobs)
-
-    def _allocate_workspace(self, fleet_params):
-        workspace = self._fallback.prepare_workspace(self._ep_bootstrap, fleet_params)
-        return VariantWorkspace(fleet_params, self._fixed_backend(workspace), workspace)
+    def _prepare_capture(self, workspace, weights):
+        workspace.kernel.ep_prepare_fixed(workspace.workspace, weights)
 
     def _eligible(self, fleet):
-        from .....kernel_src.sm107.next_cutedsl_megamoe import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
             Sm107BlockScaledSymmBuffer,
             sm107_candidates,
         )
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
             is_valid_sm107,
         )
 
@@ -184,6 +83,8 @@ class RubinVariantBackend(MegaKernelBackend):
                     kernel_variant=variant,
                     allow_in_kernel_fc2_reduce=self._config.in_kernel_fc2_reduce
                     and cfg.combine_dtype == "bf16",
+                    combine_dedup=cfg.combine_dedup,
+                    token_back_mode=cfg.token_back_mode,
                 ):
                     if not is_valid_sm107(knobs, cfg):
                         continue
@@ -207,112 +108,11 @@ class RubinVariantBackend(MegaKernelBackend):
             )
         return eligible
 
-    def coordinate_workspace_replacement(self, workspace):
-        context = _context()
-        state = workspace._tuning_state
-        if torch.cuda.is_current_stream_capturing():
-            if state.cache_identity != _cache_identity(context):
-                raise RuntimeError(
-                    "Warm up variant selection after changing the autotune context"
-                )
-            return False
-        if prepared_for_serving(state, context):
-            return False
-        replace = (
-            state.graph_captured
-            and _pending(state, context)
-            and (
-                context.tuning_enabled
-                or state.cache_identity != _cache_identity(context)
-            )
-        )
-        decisions = self._gather((context.tuning_enabled, replace))
-        if any(enabled != context.tuning_enabled for enabled, _ in decisions):
-            raise ValueError("EP ranks disagree on whether variant tuning is enabled")
-        return any(replace for _, replace in decisions)
 
-    def validate_capture_ready(self, workspace, weights):
-        context = _context()
-        if _pending(workspace._tuning_state, context) and context.tuning_enabled:
-            raise RuntimeError(
-                "Warm up pending variant tuning before CUDA graph capture"
-            )
-        workspace.workspace.prepare(*weights)
-
-    def stage_inputs(self, t, workspace, *, quantize_input):
-        workspace.tensors = t
-        workspace.quantize_input = quantize_input
-        workspace.kernel.stage_inputs(
-            t, workspace.workspace, quantize_input=quantize_input
-        )
-
-    def workspace_output(self, workspace):
-        return workspace.workspace.output_activation
-
-    def get_tuned_knobs(self, workspace=None):
-        if workspace is None or workspace._tuning_state.winner is None:
-            raise RuntimeError(
-                "MegaMoE has no completed variant selection for this workspace"
-            )
-        return deepcopy(workspace._tuning_state.winner["knobs"])
-
-    def get_tuned_config(self, workspace=None):
-        knobs = self.get_tuned_knobs(workspace)
-        return dataclasses.replace(
-            self._config,
-            kernel_variant=workspace._tuning_state.winner["variant"],
-            knobs=knobs,
-        )
-
-    def compute(self, workspace, transformed_weights, *, output):
-        context = _context()
-        state = workspace._tuning_state
-        if torch.cuda.is_current_stream_capturing():
-            state.graph_captured = True
-        elif not prepared_for_serving(state, context):
-            decisions = self._gather(
-                (
-                    context.tuning_enabled,
-                    _pending(state, context),
-                    state.graph_captured,
-                    context.skipped and state.winner is not None,
-                )
-            )
-            if any(enabled != context.tuning_enabled for enabled, *_ in decisions):
-                raise ValueError(
-                    "EP ranks disagree on whether variant tuning is enabled"
-                )
-            select = any(pending for _, pending, _, _ in decisions)
-            if select and any(captured for _, _, captured, _ in decisions):
-                if context.tuning_enabled or any(
-                    fallback for *_, fallback in decisions
-                ):
-                    raise RuntimeError(
-                        "Create another explicit workspace before later variant selection"
-                    )
-                # Another replay context may retry an earlier miss. Captured
-                # storage keeps its prepared fallback without another lookup.
-                select = False
-            if select:
-                AutoTuner.get().choose_with_protocol(
-                    NAMESPACE,
-                    _VariantProtocol(self, workspace, transformed_weights, output),
-                )
-                # Selection can replace the staged storage.
-                workspace.kernel.stage_inputs(
-                    workspace.tensors,
-                    workspace.workspace,
-                    quantize_input=workspace.quantize_input,
-                )
-            record_prepared(state, context)
-        workspace.tensors = None
-        return workspace.kernel.compute(
-            workspace.workspace, transformed_weights, output=output
-        )
-
-    def destroy(self, workspace):
-        if workspace is not None:
-            workspace.kernel.destroy(workspace.workspace)
+_context = RubinVariantBackend._context
+_cache_identity = RubinVariantBackend._cache_identity
+_identity = RubinVariantBackend._identity
+_pending = RubinVariantBackend._pending
 
 
 class _VariantProtocol:
@@ -320,17 +120,25 @@ class _VariantProtocol:
         self,
         backend: RubinVariantBackend,
         owner: VariantWorkspace,
-        weights: TransformedMegaWeights,
+        weights: TransformedMegaWeights | Sm107SharedExpertWeights,
         output: torch.Tensor | None,
+        *,
+        candidates: dict[str, list[dict]] | None = None,
+        warmup_iters: int = 3,
+        timed_iters: int = 10,
+        install_winner: bool = True,
     ):
         if owner.tensors is None:
             raise RuntimeError("Stage inputs before selecting a variant")
         self.tensors = owner.tensors
         self.backend, self.owner = backend, owner
         self.weights, self.output = weights, output
+        self.candidates = candidates
+        self.warmup_iters, self.timed_iters = warmup_iters, timed_iters
+        self.install_winner = install_winner
 
     def _contract(self, variants, context):
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
             RubinTuningProtocol,
         )
 
@@ -340,8 +148,11 @@ class _VariantProtocol:
             self.tensors,
             quantize_input=owner.quantize_input,
             output=self.output,
+            shared_weights=getattr(self.weights, "shared", None),
         )
         # Native compatibility covers numerical settings, SM budget and environment.
+        if isinstance(self.weights, Sm107SharedExpertWeights):
+            owner.workspace.bind_shared_weights(self.weights.shared)
         native = RubinTuningProtocol(
             self.output,
             self.weights[0],
@@ -356,6 +167,8 @@ class _VariantProtocol:
         )._contract()
         native["config"].pop("kernel_variant")
         return {
+            # Earlier outer winners could come from another workload's knobs.
+            "search_version": 2,
             "native": native,
             "timing_boundary": "complete_forward_candidates",
             "variants": variants,
@@ -369,7 +182,7 @@ class _VariantProtocol:
         }
 
     def _install(self, record):
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
             _prepare_collectively,
         )
 
@@ -377,7 +190,7 @@ class _VariantProtocol:
         kernel = backend._backend(record["variant"], record["knobs"])
         workspace = kernel._allocate_workspace(owner.fleet)
         _prepare_collectively(
-            lambda: workspace.prepare(*self.weights),
+            lambda: kernel.ep_prepare_fixed(workspace, self.weights),
             backend.ep_world_size,
             backend.ep_comm_group if backend.ep_world_size > 1 else None,
         )
@@ -392,10 +205,10 @@ class _VariantProtocol:
         if record.get("variant") not in contract["variants"]:
             return False
         try:
-            from .....kernel_src.sm107.next_cutedsl_megamoe import (
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
                 Sm107BlockScaledSymmBuffer,
             )
-            from .....kernel_src.sm107.next_cutedsl_megamoe.shim.knob_cache import (
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.knob_cache import (
                 _knobs_from_json,
             )
 
@@ -424,7 +237,7 @@ class _VariantProtocol:
 
     def run(self, context: TuningContext):
         from .....core.tuning_measurement import measurement_settings
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
             NAMESPACE as NATIVE_NAMESPACE,
             RubinTuningProtocol,
             _publish_record,
@@ -443,9 +256,15 @@ class _VariantProtocol:
             context.disk_cache_enabled,
             _cache_identity(context)[1],
             measurement,
+            self.candidates,
+            self.warmup_iters,
+            self.timed_iters,
+            self.install_winner,
         )
         if any(value != controls for value in backend._gather(controls)):
             raise ValueError("EP ranks disagree on variant tuning controls")
+        if self.warmup_iters < 1 or self.timed_iters < 1:
+            raise ValueError("variant tuning requires positive iteration counts")
         if context.skipped:
             if state.winner is not None:
                 replacement = backend._allocate_workspace(owner.fleet)
@@ -494,9 +313,9 @@ class _VariantProtocol:
             state.record_selection(None, _cache_identity(context), None)
             return TuningResult(None)
         if record is None:
-            from .....kernel_src.sm107.next_cutedsl_megamoe import KNOB_KEYS
-            from .....kernel_src.sm107.next_cutedsl_megamoe.shim import knob_cache
-            from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
                 NoPassingCandidate,
                 _sweep_sm107_block_scaled_mega_moe,
                 sm107_candidates,
@@ -514,7 +333,10 @@ class _VariantProtocol:
                     self.tensors,
                     quantize_input=owner.quantize_input,
                     output=self.output,
+                    shared_weights=getattr(self.weights, "shared", None),
                 )
+                if isinstance(self.weights, Sm107SharedExpertWeights):
+                    workspace.bind_shared_weights(self.weights.shared)
                 kernel.stage_inputs(
                     self.tensors, workspace, quantize_input=owner.quantize_input
                 )
@@ -523,11 +345,21 @@ class _VariantProtocol:
                 knobs_to_try = (
                     [{name: getattr(workspace.config, name) for name in KNOB_KEYS}]
                     if contract["native_skipped"]
+                    else self.candidates[variant]
+                    if self.candidates is not None
                     else sm107_candidates(
                         workspace.config.quant_kind,
                         kernel_variant=variant,
                         allow_in_kernel_fc2_reduce=backend._config.in_kernel_fc2_reduce
                         and workspace.config.combine_dtype == "bf16",
+                        **(
+                            dict(
+                                combine_dedup=True,
+                                token_back_mode=workspace.config.token_back_mode,
+                            )
+                            if workspace.config.combine_dedup
+                            else {}
+                        ),
                     )
                 )
                 protocol = RubinTuningProtocol(
@@ -549,8 +381,7 @@ class _VariantProtocol:
                 )
                 candidate_sets = [knobs_to_try]
                 if knob_record is not None:
-                    # Recheck and time cached knobs at this workload. A bucket
-                    # fallback's old score cannot select the overall winner.
+                    # Remeasure each variant's cached winner before comparing them.
                     candidate_sets.insert(
                         0, [knob_cache._knobs_from_json(knob_record["knobs"])]
                     )
@@ -563,6 +394,8 @@ class _VariantProtocol:
                             workspace,
                             num_tokens=self.tensors.num_tokens,
                             candidates=choices,
+                            warmup_iters=self.warmup_iters,
+                            timed_iters=self.timed_iters,
                             process_group=group,
                             measurement=measurement,
                             make_trial=execution.make_trial,
@@ -585,8 +418,7 @@ class _VariantProtocol:
                         else {}
                     )
                     knob_record["profiling_policy"] = measurement
-                # Preserve a reused record's original capacity, live count and
-                # score; measuring one cached choice is not a new knob search.
+                # Remeasuring one cached choice does not replace its search score.
                 inner_records.append(knob_record)
                 candidates.append(
                     {
@@ -607,11 +439,12 @@ class _VariantProtocol:
                 "measurement": measurement,
             }
         # Managed JSON decoding preserves payload lists; native knobs use tuples.
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim import knob_cache
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
         record = deepcopy(record)
         record["knobs"] = knob_cache._knobs_from_json(record["knobs"])
-        self._install(record)
+        if self.install_winner:
+            self._install(record)
         error = None
         if backend.ep_rank == 0:
             try:
@@ -637,11 +470,12 @@ class _VariantProtocol:
         errors = backend._gather(error)
         if any(errors):
             raise RuntimeError(f"Variant result publication failed: {errors}")
-        state.record_selection(
-            record,
-            _cache_identity(context),
-            _identity(context) if context.tuning_enabled else None,
-        )
+        if self.install_winner:
+            state.record_selection(
+                record,
+                _cache_identity(context),
+                _identity(context) if context.tuning_enabled else None,
+            )
         return TuningResult(
             record,
             cache_hit=cache_hit,

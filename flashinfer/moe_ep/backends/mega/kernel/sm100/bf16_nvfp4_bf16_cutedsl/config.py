@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from flashinfer.moe_ep._compat import deprecated_aliases, legacy_finalize
@@ -44,9 +44,9 @@ class Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     enable_in_kernel_fc2_reduce: bool = False
     fc1_alpha: torch.Tensor | None = None
     fc2_alpha: torch.Tensor | None = None
-    # None looks up a recorded winner or the built-in profile; a dict overrides
-    # both. "auto" tunes collectively on the first forward, before capture.
-    knobs: dict | Literal["auto"] | None = None
+    # None uses built-in defaults; "cache" uses a recorded winner or heuristics.
+    # A dict supplies explicit knobs. "auto" searches inside autotune_v2().
+    knobs: dict | Literal["cache", "auto"] | None = None
 
     apply_routing_weights_before_fc2: bool = False
     # Append new fields to preserve existing positional construction.
@@ -59,8 +59,14 @@ class Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     activation_clamp: float | None = None
     # NONE makes MoEEpMegaLayer.forward return per-route outputs.
     finalize_mode: FinalizeMode = FinalizeMode.AUTO
+    batch_invariant: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        from ..common.a16_batch_invariant import validate_a16_batch_invariant
+
+        validate_a16_batch_invariant(
+            self, self.knobs if isinstance(self.knobs, dict) else None
+        )
         validate_finalize_mode(
             self.finalize_mode,
             (FinalizeMode.AUTO, FinalizeMode.DEFAULT, FinalizeMode.NONE),
@@ -109,6 +115,6 @@ class Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
         if (
             self.knobs is not None
             and not isinstance(self.knobs, dict)
-            and self.knobs != "auto"
+            and self.knobs not in ("cache", "auto")
         ):
-            raise ValueError("W4A16 knobs must be a dict, 'auto', or None")
+            raise ValueError("W4A16 knobs must be a dict, 'cache', 'auto', or None")

@@ -38,6 +38,7 @@ from .api_logging import (
 from .jit.spdlog import gen_spdlog_module
 
 logger = logging.getLogger(__name__)
+_get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 class PosEncodingMode(Enum):
@@ -80,6 +81,16 @@ LSE_LAYOUTS = ("NH", "HN")
 def check_lse_layout(lse_layout: str) -> None:
     if lse_layout not in LSE_LAYOUTS:
         raise ValueError(f"lse_layout must be one of {LSE_LAYOUTS}, got {lse_layout!r}")
+
+
+def check_has_sinks_undeclared(has_sinks: Optional[bool]) -> None:
+    """``plan(has_sinks=)`` is a declaration of the batch-invariant attention; the other backends that support sinks take
+    them per ``run()``."""
+    if has_sinks is not None:
+        raise ValueError(
+            f"has_sinks={has_sinks} is only supported with batch_invariant=True; "
+            "without it, leave has_sinks unset; sinks are passed at run(), on the backends that support them."
+        )
 
 
 class GPUArchitectureError(Exception):
@@ -199,6 +210,36 @@ def _check_kv_layout(kv_layout: str) -> None:
         raise KeyError("Invalid kv_layout {}".format(kv_layout))
 
 
+def _check_head_dim(head_dim_qk: int, head_dim_vo: int, backend: str) -> None:
+    """Validate the FA2 prefill head-dimension safety requirements."""
+    if head_dim_qk <= 0 or head_dim_vo <= 0:
+        raise ValueError(
+            "head_dim_qk and head_dim_vo must be positive, got "
+            "head_dim_qk={}, head_dim_vo={}.".format(head_dim_qk, head_dim_vo)
+        )
+    if backend != "fa2":  # only FA2 silently corrupts for non-64-multiple head dims
+        return
+    if head_dim_qk % 64 != 0 or head_dim_vo % 64 != 0:
+        raise ValueError(
+            "head_dim_qk and head_dim_vo must be positive multiples of 64, got "
+            "head_dim_qk={}, head_dim_vo={}. The FA2 prefill kernels only "
+            "safely handle head dims divisible by 64; other dims lead to "
+            "out-of-bounds accesses or silently wrong results.".format(
+                head_dim_qk, head_dim_vo
+            )
+        )
+    # KernelTraits tiles the output in chunks of at most 256 dims, and a chunk
+    # must divide head_dim_vo; other sizes fail to compile.
+    if head_dim_vo > 256 and head_dim_vo % 256 != 0:
+        raise ValueError(
+            "head_dim_vo above 256 must be a multiple of 256, got "
+            "head_dim_vo={}. The FA2 prefill kernels split the output into "
+            "tiles of at most 256 dims, which must divide head_dim_vo.".format(
+                head_dim_vo
+            )
+        )
+
+
 def is_float8(x: torch.Tensor) -> bool:
     return x.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]
 
@@ -271,7 +312,25 @@ def _get_cache_buf(
     return buf
 
 
+def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:
+    """Return a callable that evicts L2 by reading a ``num_bytes`` scratch buffer.
+
+    The buffer is only read, so L2 is left holding clean lines. A write-based
+    flush (``zero_()``) leaves L2 full of dirty lines, and the next kernel pays
+    for writing them back to DRAM (about 8 us for a memory-bound GEMM on B200).
+    """
+    buffer = torch.empty(num_bytes // 8, dtype=torch.int64, device=device)
+    out = torch.empty((), dtype=torch.int64, device=device)
+
+    def flush() -> None:
+        torch.sum(buffer, dim=0, out=out)
+
+    return flush
+
+
 _stream_cache_buf: Dict[Tuple[str, torch.device, int], torch.Tensor] = {}
+# Per-device private pools keep these long-lived buffers out of CUDA graph pools.
+_stream_cache_mem_pools: Dict[int, torch.cuda.MemPool] = {}
 
 
 def _get_stream_cache_buf(
@@ -287,18 +346,33 @@ def _get_stream_cache_buf(
     (flashinfer-ai/flashinfer#3618). PyTorch draws stream handles from a fixed
     per-device pool, which bounds the number of buffers.
 
-    Not for use during CUDA graph capture: a captured kernel replays on
-    whatever stream replays the graph, so the capture stream is not its owner.
+    Under CUDA graph capture the key is the capture stream, so graphs captured
+    on one stream share the buffer. That is safe only for stateless scratch and
+    only if those graphs never replay concurrently.
     """
-    key = (name, device, torch.cuda.current_stream(device).cuda_stream)
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    if torch.compiler.is_dynamo_compiling():
+        # Under torch.compile(dynamic=True) Dynamo can pass a symbolic index, which
+        # the raw binding rejects; the Stream object is traceable and has the same handle.
+        stream = torch.cuda.current_stream(device).cuda_stream
+    else:
+        stream = torch._C._cuda_getCurrentRawStream(index)
+    key = (name, device, stream)
     buf = _stream_cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
         if buf is not None:
             _cache_buf_retired.append(buf)
-        if zero_init:
-            buf = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
-        else:
-            buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
+        pool = _stream_cache_mem_pools.get(index)
+        if pool is None:
+            with torch.cuda.device(index):
+                pool = _stream_cache_mem_pools[index] = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool, device=index):
+            if zero_init:
+                buf = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+            else:
+                buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
         _stream_cache_buf[key] = buf
     return buf
 
@@ -351,6 +425,16 @@ def get_compute_capability(device: torch.device) -> Tuple[int, int]:
         raise ValueError("device must be a cuda device")
     properties = get_device_properties(device)
     return properties.major, properties.minor
+
+
+def _check_block_scale_quantization_support(device: torch.device, op_name: str) -> None:
+    # The CUDA quantization kernels have no implementation below SM100.
+    if device.type == "cuda":
+        major, minor = get_compute_capability(device)
+        if major < 10:
+            raise RuntimeError(
+                f"{op_name} requires SM100 or newer; got SM{major}{minor}"
+            )
 
 
 # trtllm-gen ships the Fp16Softmax and Spcomp cubin variants for SM107 (Rubin) only - the
@@ -915,6 +999,20 @@ def device_support_pdl(device: torch.device) -> bool:
     return major >= 9
 
 
+def resolve_enable_pdl(enable_pdl: Optional[bool], device: torch.device) -> bool:
+    """Resolve an ``enable_pdl`` argument for ``device``.
+
+    ``None`` enables programmatic dependent launch (PDL) where the device
+    supports it; ``True`` and ``False`` are returned unchanged; any other value
+    raises ``TypeError``.
+    """
+    if enable_pdl is None:
+        return device_support_pdl(device)
+    if not isinstance(enable_pdl, bool):
+        raise TypeError("enable_pdl must be a bool or None")
+    return enable_pdl
+
+
 def ceil_div(x: int, y: int) -> int:
     """
     Perform ceiling division of two integers.
@@ -977,6 +1075,85 @@ def _get_trtllm_gen_multi_ctas_kv_counter_buffer(
     return torch.zeros(counter_bytes, dtype=torch.uint8, device=device)
 
 
+def _get_trtllm_gen_workspace_counter_buffer(
+    workspace_buffer: torch.Tensor,
+    batch_size: int,
+    num_qo_heads: int,
+    sm_count: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reuse zero-once counters owned by the caller's workspace tensor.
+
+    Workspace users must serialize their launches, including graph replay, as
+    they already do for the native scratch storage. Retain replaced counters
+    because older captured graphs can still reference them.
+    """
+    state_attr = "_flashinfer_trtllm_gen_multi_ctas_kv_counter_buffers"
+    owner_attr = "_flashinfer_trtllm_gen_counter_workspace_id"
+    allocation_stream_attr = "_flashinfer_trtllm_gen_counter_allocation_stream"
+    workspace_id = id(workspace_buffer)
+    counters = None
+    # A deep copy can carry the cached buffers and stream tags into new
+    # storage. Only the original workspace can use those tags.
+    if getattr(workspace_buffer, owner_attr, None) == workspace_id:
+        counters = getattr(workspace_buffer, state_attr, None)
+    required_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        batch_size, num_qo_heads, sm_count
+    )
+    eager_bytes = required_bytes
+    if counters:
+        counter = counters[-1]
+        if counter.device == device:
+            if counter.numel() >= required_bytes:
+                stream = None
+                if (
+                    _get_current_raw_stream is not None
+                    and isinstance(device, torch.device)
+                    and device.type == "cuda"
+                    and device.index is not None
+                    and torch.cuda.is_initialized()
+                ):
+                    # Read the thread-current stream without constructing a
+                    # Stream object on the usual allocation-stream path.
+                    stream_ptr = _get_current_raw_stream(device.index)
+                else:
+                    stream = torch.cuda.current_stream(device)
+                    stream_ptr = stream.cuda_stream
+                if stream_ptr != getattr(counter, allocation_stream_attr, None):
+                    # Other streams can outlive the workspace owner. Preserve
+                    # their registration, including capture bookkeeping.
+                    if stream is None:
+                        stream = torch.cuda.current_stream(device)
+                    counter.record_stream(stream)
+                return counter
+            # Retain old graph pointers without accumulating an allocation for
+            # every small batch increase. All retained capacities sum to less
+            # than twice the newest capacity on this workspace's device.
+            eager_bytes = max(required_bytes, 2 * counter.numel())
+
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    # A capture miss is private to the graph, so spare capacity cannot be reused.
+    counter = torch.zeros(
+        required_bytes if capturing else eager_bytes, dtype=torch.uint8, device=device
+    )
+    if not capturing:
+        setattr(
+            counter,
+            allocation_stream_attr,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if counters is None:
+            counters = []
+            setattr(workspace_buffer, state_attr, counters)
+            setattr(workspace_buffer, owner_attr, workspace_id)
+        counters.append(counter)
+    # During capture, zeros() records initialization without executing it. Do
+    # not publish that buffer for an eager call or another graph to reuse before
+    # initialization. A warmup outside capture enables the zero-free path.
+    return counter
+
+
 def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
     counter_buffer: Optional[torch.Tensor],
     batch_size: int,
@@ -1006,6 +1183,25 @@ def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
             f"{counter_buffer_bytes} bytes, need {required_counter_bytes} bytes"
         )
     return counter_buffer
+
+
+def _check_trtllm_gen_fmha_io(
+    device: torch.device,
+    compact: Sequence[Tuple[str, Optional[torch.Tensor]]],
+    scales: Sequence[Tuple[str, Union[float, torch.Tensor]]],
+) -> None:
+    """Validate caller tensors that the trtllm-gen FMHA launcher passes as bare pointers.
+
+    The kernels read or write each ``compact`` tensor as a dense row-major block from
+    its data pointer, whatever its strides, and read each tensor in ``scales`` through
+    a device pointer.
+    """
+    for name, tensor in compact:
+        if isinstance(tensor, torch.Tensor) and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    for name, scale in scales:
+        if isinstance(scale, torch.Tensor) and scale.device != device:
+            raise ValueError(f"{name} must be on the same device as query")
 
 
 class FP4Tensor:
@@ -1113,6 +1309,15 @@ def get_shuffle_block_size(epilogue_tile_m: int) -> int:
     return shuffle_block_size
 
 
+def _unaligned_rows_message(M: int, alignment: int) -> str:
+    return (
+        f"input_tensor.shape[0]={M} must be a multiple of {alignment}. For the trtllm "
+        "block-scale MoE ops (FP8, FP4, MXINT4), zero-pad the unaligned dimension "
+        "(intermediate_size for FC1, hidden_size for FC2) to a multiple of 128 and "
+        "pass valid_intermediate_size / valid_hidden_size."
+    )
+
+
 def get_shuffle_matrix_a_row_indices(
     input_tensor: torch.Tensor, epilogue_tile_m: int
 ) -> torch.Tensor:
@@ -1132,9 +1337,7 @@ def get_shuffle_matrix_a_row_indices(
     shuffle_block_size = get_shuffle_block_size(epilogue_tile_m)
     row_map = srcToDstBlk16RowMap if shuffle_block_size == 16 else srcToDstBlk32RowMap
 
-    assert M % shuffle_block_size == 0, (
-        f"input_tensor.shape[0] must be multiples of {shuffle_block_size}"
-    )
+    assert M % shuffle_block_size == 0, _unaligned_rows_message(M, shuffle_block_size)
 
     # row_indices[new_row] = old_row
     # so row_indices is an array of size M telling us from which old_row
@@ -1163,7 +1366,7 @@ def get_shuffle_matrix_sf_a_row_indices(
 
     # M, K from the input
     M, K = input_tensor.shape
-    assert M % 128 == 0
+    assert M % 128 == 0, _unaligned_rows_message(M, 128)
     # K % 4 alignment is not required here, downstream block_scale_interleave kernel pads K to a multiple of 4 internally
     row_indices = get_shuffle_matrix_a_row_indices(input_tensor, epilogue_tile_m)
 
@@ -1337,6 +1540,7 @@ def backend_requirement(
     backend_checks: Dict[str, Callable],
     common_check: Optional[Callable] = None,
     heuristic_func: Optional[Callable] = None,
+    bypass: Optional[Callable[..., bool]] = None,
 ) -> Callable:
     """
     Decorator to enforce backend and problem size requirements for kernel functions.
@@ -1367,6 +1571,15 @@ def backend_requirement(
         Should return an ordered list of runnable backends with the most preferred backend first.
         When decorated function is not autotuned, the first backend in the heuristic list will be run.
         When decorated function is autotuned, the backends in the heuristic list will be autotuned over to find the best backend.
+    bypass : callable, optional
+        A predicate over the call's arguments (``bypass(*args, **kwargs) -> bool``). When it returns True the
+        wrapper performs no backend selection or validation and calls the function directly, which then owns
+        the validation of that call. For a mode that replaces the backends altogether, e.g.
+        ``mm_bf16(..., batch_invariant=True)``, which never runs a backend and raises its own typed errors:
+        evaluating every backend's requirement checks and the auto heuristic for it is pure host overhead.
+        The predicate runs on every call, so keep it a cheap keyword lookup. It gets the call's arguments as passed
+        (no defaults applied, positional arguments not bound to names), so key it on a keyword-only parameter: a
+        positional-or-keyword flag passed by position would silently never bypass.
 
     Returns
     -------
@@ -1606,6 +1819,10 @@ def backend_requirement(
             # skip_check is an optional argument that the decorator adds to any API function.
             # It prevents the performance overhead of checking.
             skip_check = kwargs.pop("skip_check", False)
+
+            if bypass is not None and bypass(*args, **kwargs):
+                # A mode the function validates and dispatches itself: no backend selection here.
+                return func(*args, **kwargs)
 
             if not skip_check:
                 # Apply defaults from the function signature for validation

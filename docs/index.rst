@@ -38,10 +38,9 @@ FlashInfer is a library and kernel generator for Large Language Models that prov
    api/attention
    api/attn_scores
    api/cake_fmha
+   api/deco_attention
    api/cake_fused_qk_rope_append
    api/cake_fused_qk_rope_fp8_append
-   api/cake_moe_grouped_det_gemm
-   api/cake_moe_grouped_gemm
    api/cake_mxfp4_situ_moe
    api/cake_sampling
    api/cake_stepfun_moe
@@ -49,6 +48,7 @@ FlashInfer is a library and kernel generator for Large Language Models that prov
    api/grouped_mm
    api/fused_moe
    api/megamoe
+   api/moe_ep_kimi_k3
    api/moe_ep_communication
    api/cascade
    api/comm

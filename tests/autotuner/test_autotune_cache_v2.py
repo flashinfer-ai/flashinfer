@@ -9,6 +9,7 @@ corrupt-entry tolerance.
 No GPU is required — profiling is monkeypatched and inputs are CPU tensors.
 """
 
+import contextlib
 import json
 from dataclasses import replace
 
@@ -689,6 +690,60 @@ def test_default_path_races_and_can_win(cache_root, monkeypatch):
     assert tactic == -1 and calls == []
 
 
+@pytest.mark.parametrize("storage", ["memory", "managed", "v1_file"])
+def test_reordered_runners_race_the_current_default(
+    cache_root, monkeypatch, tmp_path, storage
+):
+    first, second = DummyRunner((0,)), DummyRunnerB((0,))
+    inputs = [torch.zeros(8, 16)]
+    profiled = []
+    v1_path = tmp_path / "reordered_v2.json"
+
+    def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        profiled.append((runner, tactic))
+        if tactic == -1:
+            return 0.5 if runner is second else 4.0
+        return 2.0 if runner is second else 3.0
+
+    @contextlib.contextmanager
+    def tuning_context():
+        if storage == "v1_file":
+            with (
+                autotune(True, cache=str(v1_path)),
+                autotune_v2(persistent_cache=False),
+            ):
+                yield
+        else:
+            with autotune_v2(persistent_cache=(storage == "managed")):
+                yield
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
+    tuner = AutoTuner.get()
+    with tuning_context():
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 0)
+    assert (second, -1) not in profiled
+
+    if storage != "memory":
+        tuner = _fresh_process()
+    profiled.clear()
+    with tuning_context():
+        assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (second, -1)
+        assert (second, -1) in profiled
+        profiled.clear()
+        assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (second, -1)
+        assert not profiled
+
+    if storage == "v1_file":
+        tuner = _fresh_process()
+        profiled.clear()
+        with tuning_context():
+            assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (
+                second,
+                -1,
+            )
+            assert not profiled
+
+
 def test_v1_selection_does_not_race_default(monkeypatch):
     """Plain autotune() selection stays byte-identical: no -1 candidate."""
     calls = _install_fake_profile(monkeypatch, times={-1: 0.5, 0: 1.0, 1: 2.0, 2: 3.0})
@@ -788,6 +843,83 @@ class DummyRunnerB(DummyRunner):
     pass
 
 
+class DummyRunnerWithExtras(DummyRunner):
+    def __init__(self, extras, valid_tactics=(0, 1, 2)):
+        super().__init__(valid_tactics)
+        self._extras = extras
+
+    def get_cache_key_extras(self, inputs):
+        return self._extras
+
+
+@pytest.mark.parametrize("storage", ["legacy", "managed"])
+def test_persisted_winner_requires_candidate_coverage_for_tuning(
+    cache_root, monkeypatch, storage
+):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"gpu": "test GPU"},
+    )
+    path = cache_root / "legacy.json"
+    first = DummyRunnerWithExtras(("layout_a",), (0,))
+    second = DummyRunnerWithExtras(("layout_b",), (1,))
+    third = DummyRunnerWithExtras(("layout_c",), (2,))
+    inputs = [torch.zeros(8, 16)]
+    calls = _install_fake_profile(monkeypatch, {-1: 3.0, 0: 2.0, 1: 1.0, 2: 0.5})
+
+    def context(tune_mode):
+        if storage == "legacy":
+            return autotune(tune_mode=tune_mode, cache=str(path))
+        return autotune_v2(mode="tune" if tune_mode else "replay")
+
+    with context(True):
+        assert AutoTuner.get().choose_one(_OP, [first], _CONFIG, inputs) == (first, 0)
+    if storage == "legacy":
+        # Legacy two-field JSON entries predate policy and coverage metadata.
+        data = json.loads(path.read_text())
+        (key,) = (key for key in data if key.startswith(f"('{_OP}', "))
+        data[key] = data[key][:2]
+        path.write_text(json.dumps(data))
+
+    tuner = _fresh_process()
+    calls.clear()
+    with context(False):
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (first, 0)
+    with context(True):
+        assert tuner.choose_one(_OP, [first], _CONFIG, inputs) == (first, 0)
+        assert calls == []
+        winner = tuner.choose_one(_OP, [first, second], _CONFIG, inputs)
+        assert [tactic for tactic in calls if tactic != -1] == [0, 1]
+        assert winner == (second, 1)
+
+    tuner = _fresh_process()
+    calls.clear()
+    with context(False):
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 1)
+    with context(True):
+        assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (second, 1)
+    assert calls == ([-1, 1, 0] if storage == "managed" else [])
+
+    with context(True):
+        assert tuner.choose_one(_OP, [first], _CONFIG, inputs) == (first, 0)
+        calls.clear()
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 1)
+        assert [tactic for tactic in calls if tactic != -1] == [0, 1]
+
+    tuner = _fresh_process()
+    calls.clear()
+    with context(False):
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 1)
+    assert calls == []
+    with context(True):
+        assert tuner.choose_one(_OP, [first, second, third], _CONFIG, inputs) == (
+            third,
+            2,
+        )
+        assert [tactic for tactic in calls if tactic != -1] == [0, 1, 2]
+
+
 def test_runner_reorder_replays_correct_runner(cache_root, monkeypatch):
     """Persisted entries key on the runner class, so reordering the runner
     list across processes replays the winner on the RIGHT runner."""
@@ -808,15 +940,6 @@ def test_runner_reorder_replays_correct_runner(cache_root, monkeypatch):
         )
     assert isinstance(runner, DummyRunnerB) and tactic == 1
     assert calls == []
-
-
-class DummyRunnerWithExtras(DummyRunner):
-    def __init__(self, extras, valid_tactics=(0, 1, 2)):
-        super().__init__(valid_tactics)
-        self._extras = extras
-
-    def get_cache_key_extras(self, inputs):
-        return self._extras
 
 
 def test_extras_distinguish_entries(cache_root, monkeypatch):

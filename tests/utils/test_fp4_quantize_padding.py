@@ -6,7 +6,7 @@ os.environ["PYTORCH_NO_CUDA_MEMORY_CACHING"] = "1"
 
 import pytest
 import torch
-from tests.test_helpers.utils_fp4 import pack_fp4_values, ref_fp4_quant
+from tests.quantization.test_helpers.utils_fp4 import pack_fp4_values, ref_fp4_quant
 
 from flashinfer import fp4_quantize
 from flashinfer.utils import (
@@ -30,6 +30,14 @@ FLOAT4_E2M1_MAX = 6.0
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 BLOCK_SIZE = 16
+
+
+@pytest.fixture(autouse=True)
+def restore_default_device():
+    """Restore torch's default device, which tests here set and other test files inherit."""
+    previous = torch.get_default_device()
+    yield
+    torch.set_default_device(previous)
 
 
 def _is_fp4_supported(device: torch.device) -> bool:

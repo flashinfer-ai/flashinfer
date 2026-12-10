@@ -7,6 +7,7 @@ https://www.apache.org/licenses/LICENSE-2.0
 from __future__ import annotations
 
 from functools import partial
+from typing import cast
 
 from flashinfer.jit import cake_kda_tf32 as _kda_registry
 from flashinfer.jit.cake_kda_tf32 import _RENDERED_ROUTES, _factory
@@ -102,7 +103,7 @@ def _build_kda_module(factory, *args, **kwargs):
 # windows reuse the same variable-shape direct-M128 identity. Remaining regions
 # retain the source-derived compatibility fallback.
 import heapq
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -120,6 +121,45 @@ BF16_N16_M128_CHUNK = 16
 # part: BF16_WORK_BIN_TURNOVER_MAX_TASK_CHUNKS_GB300 on a 152-SM sm_103a.
 BF16_WORK_BIN_TURNOVER_MAX_TASK_CHUNKS = 8
 BF16_WORK_BIN_TURNOVER_MAX_TASK_CHUNKS_GB300 = 16
+# The work-bin turnover launches that take their module's short-task turnover
+# build where the loader names one (``_RENDERED_WORK_BIN_TURN_SHORT_ROUTES``,
+# see _work_bin_turn_short_program): at most this many 32-token chunks in the
+# longest task and at least this many tasks per SM.  That build stores each
+# task's final state with per-warp TMA boxes and, for a pool updated in place,
+# loads each task's entering state with TMA boxes from a bin's second task on;
+# it binds a tensor map of the final state on every call, which pays only where
+# the bins turn their state over every few chunks and the launch has many such
+# tasks per SM.  Measured on a 148-SM sm_100a: 64-token tasks at 768 and 1024
+# tasks gain; 256 tasks of 64 tokens and launches of up to 255-token tasks do
+# not.  Every other turnover launch keeps the turnover build (the stock store
+# there).
+BF16_WORK_BIN_TURNOVER_SHORT_TASK_CHUNKS = 2
+BF16_WORK_BIN_TURNOVER_SHORT_MIN_TASKS_PER_SM = 4
+# The work-bin turnover launches that take their module's 128-token turnover
+# build where the loader names one (``_RENDERED_WORK_BIN_TURN_E128_ROUTES``,
+# see _work_bin_turn_e128_program): every sequence exactly this many tokens.
+# That build loads the entering state of a bin's first task on the compute
+# warps (the loader warp starts at the bin's second task); its bits are those
+# of the turnover build.  Measured on a 152-SM sm_103a: launches of 128-token
+# sequences gain at 1.1 to 33 tasks per SM, while launches of 97 to 127 tokens
+# per sequence lose on some shapes, so every other turnover launch keeps the
+# turnover build.
+BF16_WORK_BIN_TURN_E128_LEN = 128
+# The work-bin launches that take their module's TMEM-preload build where the
+# loader names one (``_RENDERED_WORK_BIN_PRELOAD_ROUTES``, see
+# _work_bin_preload_program): work bins from the strict bin test, an initial
+# state, every sequence between these two lengths in tokens, and more tasks
+# than SMs.  That build loads the next
+# task's entering state into tensor memory on the prep warps while the current
+# task runs (every preloading task spans at least two 32-token or four 16-token
+# chunks); its
+# bits are those of the work-bin build.  Every other work-bin launch keeps the
+# work-bin build (its loader and layout cost more than the load it hides on
+# shorter tasks, and on the bins of a bounded launch that the strict test
+# keeps one task per CTA, whose pair bins are no longer in chunks than its
+# longest task).
+BF16_WORK_BIN_PRELOAD_MIN_LEN = 64
+BF16_WORK_BIN_PRELOAD_MAX_LEN = 256
 # Fixed cost of one (sequence, head) task, in 32-token chunks, outside its chunk
 # loop: a CTA of the one-task-per-CTA body pays it for every task, a bin of the
 # turnover build hides it beside the previous task's chunks.  An unbounded
@@ -207,12 +247,32 @@ M64_OWNER_HELPER_WORD_STRIDE = 3
 # launch takes at most as many as the device holds and needs two.  A launch
 # beyond the last row keeps its pair-share or routed program, and so does
 # every launch while a part's table is empty.  Per part:
-# M64_OWNER_HELPER_MIN_SEQ_LEN_GB300 on a 152-SM sm_103a.  Both rows come from
-# paired timings of 8 to 36 tasks at 1024 to 16384 tokens per sequence on
-# B200 and GB300 with two helpers per task (three helpers never beat two in
-# the measured sweep); 36 tasks is the largest count measured.
-M64_OWNER_HELPER_MIN_SEQ_LEN: tuple[tuple[int, ...], ...] = ((36, 1024),)
-M64_OWNER_HELPER_MIN_SEQ_LEN_GB300: tuple[tuple[int, ...], ...] = ((36, 1024),)
+# M64_OWNER_HELPER_MIN_SEQ_LEN_GB300 on a 152-SM sm_103a.  The (36, 1024) rows
+# come from paired timings of 8 to 36 tasks at 1024 to 16384 tokens per
+# sequence on B200 and GB300 with two helpers per task (three helpers never
+# beat two in the measured sweep).
+# A row of one helper takes the module's hybrid build
+# (``_RENDERED_M64_OWNER_HELPER_HYBRID_ROUTES``, see
+# _m64_owner_helper_hybrid_factory): the helper prepares half of each task's
+# chunks and the two owners the other half.  It takes only a launch whose
+# sequences all have the same length and that the pair-share rule takes;
+# every other launch the row holds keeps its pair-share or routed program.
+# The B200 row (48, 2048, 1) covers the 37 to 48 tasks whose pair-share row
+# is (48, 2048): in paired timings of 144 held-out equal-length launches of
+# 38 to 48 tasks at 2049 to 14000 tokens the hybrid ran 0.87 to 0.98 times
+# the pair-share time on two B200s, every launch faster.  The GB300 row
+# (50, 2048, 1) covers 37 to 50 tasks, inside the pair-share row (64, 2048):
+# in paired timings of 301 equal-length launches of 38 to 50 tasks at 2048 to
+# 14000 tokens the hybrid ran 0.88 to 1.00 times the pair-share time on two
+# GB300s, no launch slower.
+M64_OWNER_HELPER_MIN_SEQ_LEN: tuple[tuple[int, ...], ...] = (
+    (36, 1024),
+    (48, 2048, 1),
+)
+M64_OWNER_HELPER_MIN_SEQ_LEN_GB300: tuple[tuple[int, ...], ...] = (
+    (36, 1024),
+    (50, 2048, 1),
+)
 # The bin-mix build of a work-bin turnover program (see _work_bin_mix_plan):
 # the work-bin table of a launch with more tasks than SMs leaves bins of two
 # tasks beside bins of one, and the two-task bins set the span.  Each two-task
@@ -227,14 +287,51 @@ M64_OWNER_HELPER_MIN_SEQ_LEN_GB300: tuple[tuple[int, ...], ...] = ((36, 1024),)
 # 16 sequences of 64 to 256 tokens and 12 heads (two-task bins of 4 to 16
 # chunks); 32-token sequences (d = 1) keep the turnover build.
 WORK_BIN_MIX_MAGIC = 0x58313221
-# Architectures whose admitted launches take the bin-mix build.  On a 152-SM
-# sm_103a part the rule's admitted launches of held-out sequence-length mixes
-# ran 0.7 to 5.1 % slower than the turnover build, so every sm_103a launch keeps
-# the turnover build.
-WORK_BIN_MIX_ARCHES = ("sm_100a",)
+# Architectures whose admitted launches take the bin-mix build.
+WORK_BIN_MIX_ARCHES = ("sm_100a", "sm_103a")
+# Architectures where the rule also requires the plan to shorten the launch's
+# longest bin.  A give costs the helper more than the chunk it saves the owner,
+# so on a 152-SM sm_103a part two kinds of admitted launches ran up to 6.2 %
+# slower than the turnover build: a plan that leaves the longest bin as long as
+# before (every give counted as one chunk on its helper), and a single-chunk
+# give to a helper whose own task has more chunks than the owner's shorter
+# task.  Both keep the turnover build there.  In paired timings of 190
+# admitted launches (8 to 16 heads, two parts) the other 115 ran 0.7 to 11 %
+# faster with the bin-mix build.
+WORK_BIN_MIX_SPAN_ARCHES = ("sm_103a",)
 WORK_BIN_MIX_MAX_GIVE = 8
 WORK_BIN_MIX_SLOTS = 8
 WORK_BIN_MIX_SLOT_ELEMENTS = 16384
+# The bin-mix launches that take their module's long-task bin-mix build where
+# the loader names one (``_RENDERED_WORK_BIN_MIX_LONG_ROUTES``, see
+# _work_bin_mix_long_program): more than this many 32-token chunks in the
+# longest task.  That build stores each task's final state with per-warp TMA
+# boxes and binds a tensor map of the final state on every call.  Measured on
+# a 148-SM sm_100a: bin-mix launches whose longest task has 87 to 256 tokens
+# gain with it; launches of tasks of at most 64 tokens do not (one launch of
+# 16 sequences of 1 to 64 tokens at 12 heads ran 0.5 % slower).  Every other
+# bin-mix launch keeps the bin-mix build (the stock store there).
+BF16_WORK_BIN_MIX_LONG_TASK_CHUNKS = 2
+# Helper-pool build of the bin-mix build (``_RENDERED_WORK_BIN_POOL_ROUTES``):
+# every bin holding one long task is an owner that gives its last ``give``
+# chunks, and a helper bin serves up to WORK_BIN_POOL_MAX_PIECES owners, one
+# piece each, back to back after its own tasks, through the bin-mix ring.  The
+# rule admits launches of WORK_BIN_POOL_LONG and WORK_BIN_POOL_SHORT token
+# sequences only, a long one present, with more tasks than SMs, every long
+# task alone in its turnover bin and at most WORK_BIN_POOL_MAX_PIECES owners
+# per helper; give = min(WORK_BIN_POOL_MAX_GIVE, WORK_BIN_MIX_SLOTS, long
+# chunks - 1).  Owners go in bin order to the helper with the least projected
+# load.  The plan holds the bin-mix words (four per bin), then
+# WORK_BIN_POOL_MAGIC, then four words per bin for a helper's second piece.
+# Measured on B200 (148 SMs) and GB300 (152 SMs) with 8 x (1024 + 64) tokens
+# and 12 heads: 0.921 to 0.923 of the launch time without the pool.
+WORK_BIN_POOL_MAGIC = 0x58313223
+# Architectures whose admitted launches take the helper-pool build.
+WORK_BIN_POOL_ARCHES = ("sm_100a", "sm_103a")
+WORK_BIN_POOL_LONG = 1024
+WORK_BIN_POOL_SHORT = 64
+WORK_BIN_POOL_MAX_GIVE = 8
+WORK_BIN_POOL_MAX_PIECES = 2
 # Architectures whose one-wave BF16 grid sweep selected the M64 value split over
 # every direct M128 tile (see _should_use_bf16_one_wave_dvsplit).
 BF16_ONE_WAVE_DVSPLIT_ARCHES = ("sm_100a", "sm_103a")
@@ -319,7 +416,7 @@ def _affine_window_waves() -> int | None:
 
 
 AFFINE_BF16_COST_MODEL_US: dict[tuple[str, str], tuple[float, float, float, float]] = {
-    # (gpu_arch, gate_kind): (composite_fixed, composite_per_window_chunk,
+    # (gpu_arch, model kind): (composite_fixed, composite_per_window_chunk,
     #                          sequential_fixed, sequential_per_chunk)
     ("sm_100a", "unbounded_softplus"): (75.0, 14.2, 20.0, 4.0),
     ("sm_100a", "lower_bound"): (84.0, 8.8, 16.0, 1.75),
@@ -328,6 +425,38 @@ AFFINE_BF16_COST_MODEL_US: dict[tuple[str, str], tuple[float, float, float, floa
     ("sm_103a", "unbounded_softplus"): (95.0, 11.7, 18.0, 3.6),
     # bounded gate: composite 83 + 7.8 (H12 77 + 8.1, H16 89 + 7.5), sequential 14 + 1.66.
     ("sm_103a", "lower_bound"): (83.0, 7.8, 14.0, 1.66),
+    # Bounded gate on an FP32 state pool without checkpoint rows
+    # (``_affine_bf16_model_kind``): the sequential body is the M64
+    # owner/helper schedule, and the composite's parts take the serving ABI.
+    # The composite's passes other than its scan, which the kind adds from
+    # ``AFFINE_SCAN_MODEL_US``. Fitted by least squares on CUDA-graph replays,
+    # 2026-12-05: the sequential terms on forced-sequential calls of 100 shapes
+    # per architecture (1 to 8 sequences of 1024 to 8192 tokens at 1 to 32
+    # heads), the composite terms on 203 forced-composite runs per architecture
+    # (these and other shapes, some on each scan body), less their scan. With
+    # the scan model, the fit picks the faster schedule on 98 of the 100 GB300
+    # shapes and 97 of the B200 ones, missing by at most 3%; the
+    # ``lower_bound`` fits picked the slower one on 19 and 18 of them, by up to
+    # 28% (one 2304-token sequence at 4 heads: 83.9 us instead of 66.2).
+    ("sm_100a", "lower_bound_fp32_pool"): (23.4, 3.95, 9.8, 1.02),
+    ("sm_103a", "lower_bound_fp32_pool"): (21.9, 3.70, 10.4, 0.96),
+}
+# The model kinds whose composite estimate adds the scan of ``AFFINE_SCAN_MODEL_US``;
+# the composite fixed part of the other kinds covers their scan.
+AFFINE_SCANNED_MODEL_KINDS = frozenset({"lower_bound_fp32_pool"})
+# The composite's scan walks each sequence's windows in order: per architecture,
+# (fixed us, {scan CTAs per sequence-head: (us per window with one scan CTA per
+# SM, us per window for each further CTA per SM)}). The row-per-warp body runs
+# 32 CTAs of 4 state rows per sequence-head; the banded bodies of the head-count
+# routes (``_RENDERED_HEAD_ROUTES``) run 11 CTAs of 12 rows or 8 CTAs of 16 rows,
+# with packed FMAs and the carry broadcast from shared memory. A window costs
+# about a fixed part plus a part per state row on the busiest SM: banded rows
+# cost far less, but one banded CTA has more of them. Fitted by least squares
+# on the scan kernels of the 203 composite runs per architecture above,
+# 2026-12-05 (rms 1.07 us on GB300, 1.12 on B200).
+AFFINE_SCAN_MODEL_US: dict[str, tuple[float, dict[int, tuple[float, float]]]] = {
+    "sm_100a": (1.49, {32: (1.19, 0.85), 11: (1.53, 0.57), 8: (1.72, 0.76)}),
+    "sm_103a": (1.61, {32: (1.11, 0.74), 11: (1.42, 0.50), 8: (1.59, 0.67)}),
 }
 SMALL_BH_GROUP_SIZE = 8
 SMALL_BH_MAX_TASKS = 8
@@ -353,7 +482,10 @@ def _affine_split_policy() -> str:
     ``model`` decides the BF16-family split from the measured cost model
     (``AFFINE_BF16_COST_MODEL_US``): the composite is taken when its estimated
     time on the planned windows beats the sequential fused body's longest
-    chain.  ``legacy`` keeps the pre-2026-09-23 gate (aggregate sequence x head
+    chain.  Unbounded calls on an FP32 state without checkpoint rows whose
+    sequential body is the owner/helper split (other than a plain-pitch H12
+    beta) take the composite in ``AFFINE_OWNER_HELPER_REGIONS`` instead.
+    ``legacy`` keeps the pre-2026-09-23 gate (aggregate sequence x head
     tasks, 32-task cap, fixed chunk thresholds) for A/B measurement.
     ``packed`` is accepted as the old name of the default.
     """
@@ -486,6 +618,55 @@ def _affine_unsplittable(targets: list[int]) -> int:
     return sum(1 for target in targets if target <= 1)
 
 
+def _affine_bf16_model_kind(
+    *, unbounded_softplus: bool, fp32_indexed_state: bool, checkpoints: bool
+) -> str:
+    """The ``AFFINE_BF16_COST_MODEL_US`` kind of a BF16-family call.
+
+    A bounded call on an FP32 state pool without checkpoint rows has its own
+    fit: its sequential body is the M64 owner/helper schedule.
+    """
+    if unbounded_softplus:
+        return "unbounded_softplus"
+    if fp32_indexed_state and not checkpoints:
+        return "lower_bound_fp32_pool"
+    return "lower_bound"
+
+
+def _affine_scan_body(
+    gpu_arch: str | None, *, num_sequences: int, num_heads: int, sm_count: int
+) -> tuple[int | None, float | None]:
+    """``(route_heads, window_us)``: the composite scan body with the cheapest modelled window.
+
+    ``route_heads`` names the body through the scan module's head-count routes
+    (``_RENDERED_HEAD_ROUTES``): ``None`` for the row-per-warp body, else the
+    head count whose route is the banded body. The banded bodies read the head
+    count at run time and write the same bits as the row-per-warp body, so a
+    call at any head count may take any of them. A window costs more the more
+    scan CTAs share an SM (``AFFINE_SCAN_MODEL_US``). Without a scan model for
+    the architecture the routes keep the call's head count (window cost
+    ``None``).
+    """
+    model = AFFINE_SCAN_MODEL_US.get(gpu_arch) if gpu_arch is not None else None
+    if model is None:
+        return num_heads, None
+    _, windows = model
+    bodies: dict[int | None, int] = {None: 32}
+    for by_heads in _kda_registry._RENDERED_HEAD_ROUTES.get(gpu_arch, {}).values():
+        for heads, (_, ctas) in by_heads.items():
+            bodies.setdefault(heads, cast(int, ctas))
+    best: tuple[int | None, float] | None = None
+    for route_heads, ctas in bodies.items():
+        if ctas not in windows:
+            continue
+        first, further = windows[ctas]
+        per_sm = -(-num_sequences * num_heads * ctas // sm_count)
+        window_us = first + further * (per_sm - 1)
+        if best is None or window_us < best[1]:
+            best = (route_heads, window_us)
+    return best if best is not None else (num_heads, None)
+
+
 def _affine_bf16_composite_estimate_us(
     chunk_counts: list[int],
     *,
@@ -494,6 +675,8 @@ def _affine_bf16_composite_estimate_us(
     checkpoints: bool,
     model: tuple,
     waves: int,
+    scan: bool = False,
+    gpu_arch: str | None = None,
 ):
     """Modelled composite microseconds on the windows ``waves`` waves would plan; ``None`` if nothing splits.
 
@@ -502,7 +685,10 @@ def _affine_bf16_composite_estimate_us(
     wave count while the fixed part (launch chain, scan, epilogue) is paid
     once.  Checked on the B200 two-wave lanes (round v6): H16 2x8192 927 vs
     933 us measured, H12 2x(8128+64) 757 vs 777, H16 2x(8128+64) 984 vs 985,
-    H16 4x4096 984 vs 914, H16 8192 501 vs 581.
+    H16 4x4096 984 vs 914, H16 8192 501 vs 581.  With ``scan`` the model's
+    fixed part leaves out the scan, which this adds: its fixed part and one
+    window of the body ``_affine_scan_body`` takes per window of the sequence
+    with the most windows.
     """
     targets = _affine_bf16_window_targets(
         chunk_counts, num_heads=num_heads, sm_count=sm_count, waves=waves
@@ -525,7 +711,17 @@ def _affine_bf16_composite_estimate_us(
         for chunks, parts in zip(chunk_counts, counts, strict=True)
     )
     composite_fixed, composite_chunk, _, _ = model
-    return composite_fixed + waves * composite_chunk * window_chunks
+    estimate = composite_fixed + waves * composite_chunk * window_chunks
+    scan_model = AFFINE_SCAN_MODEL_US.get(gpu_arch) if scan and gpu_arch else None
+    if scan_model is not None:
+        _, window_us = _affine_scan_body(
+            gpu_arch,
+            num_sequences=len(chunk_counts),
+            num_heads=num_heads,
+            sm_count=sm_count,
+        )
+        estimate += scan_model[0] + max(counts) * window_us
+    return estimate
 
 
 def _affine_bf16_waves(
@@ -564,6 +760,8 @@ def _affine_bf16_waves(
             checkpoints=checkpoints,
             model=model,
             waves=waves,
+            scan=gate_kind in AFFINE_SCANNED_MODEL_KINDS,
+            gpu_arch=gpu_arch,
         )
         if estimate is None:
             continue
@@ -642,9 +840,10 @@ def _affine_split_windows(
         (length + BF16_M128_CHUNK - 1) // BF16_M128_CHUNK for length in sequence_lengths
     ]
     if not shared_tf32_factors and _affine_split_policy() == "model":
-        # The cost model already decided the split and its wave count; give
-        # every sequence the most windows that budget allows so the longest
-        # window is shortest.
+        # The gate already decided the split (the cost model, or
+        # ``AFFINE_OWNER_HELPER_REGIONS``) and the cost model picks its wave
+        # count; give every sequence the most windows that budget allows so
+        # the longest window is shortest.
         if gpu_arch is None:
             # Planner-only callers (CPU tests) get the one-wave plan.
             try:
@@ -656,7 +855,11 @@ def _affine_split_windows(
             num_heads=num_heads,
             sm_count=sm_count,
             checkpoints=checkpoints,
-            gate_kind="unbounded_softplus" if unbounded_softplus else "lower_bound",
+            gate_kind=_affine_bf16_model_kind(
+                unbounded_softplus=unbounded_softplus,
+                fp32_indexed_state=fp32_indexed_state,
+                checkpoints=checkpoints,
+            ),
             gpu_arch=gpu_arch,
         )
         targets = _affine_bf16_window_targets(
@@ -777,8 +980,9 @@ def _should_use_n32_tensor_state_decay(
 def _pad_beta_tma_source(beta_flat, *, total_tokens: int, num_heads: int):
     """Allocate an encodable beta carrier for the fixed 8x32 TMA box.
 
-    The descriptor row pitch must be a multiple of 16 bytes, so the BF16 head
-    extent is rounded up to eight rather than merely clamped to eight.  The
+    The descriptor base address and row pitch must be multiples of 16 bytes,
+    so the BF16 head extent is rounded up to eight rather than merely clamped
+    to eight, and a beta at another address takes the carrier too.  The
     valid rectangle is refreshed by ``launch()``; keeping that copy in the
     launch stream makes in-place updates visible to CUDA Graph replay.
     """
@@ -790,6 +994,7 @@ def _pad_beta_tma_source(beta_flat, *, total_tokens: int, num_heads: int):
         total_tokens >= BF16_M128_CHUNK
         and num_heads >= BF16_BETA_TMA_MIN_HEADS
         and (beta_flat.stride(0) * beta_flat.element_size() % 16 == 0)
+        and beta_flat.data_ptr() % 16 == 0
     ):
         return beta_flat
     padded_tokens = max(total_tokens, BF16_M128_CHUNK)
@@ -929,11 +1134,63 @@ def _ffi_arguments(arguments) -> tuple:
     )
 
 
-def _prepared_kernel_record(module, grid, bindings) -> tuple:
-    """(native entry, positional arguments) of one ``PreparedKernel.launch``."""
+def _ffi_arguments_reusing(owner, site, arguments) -> tuple:
+    """:func:`_ffi_arguments` that keeps the export of every unchanged tensor.
+
+    A plan-cache rebind replaces only the views of the moved inputs; every
+    other argument of a rebuilt record is the same tensor object at the same
+    address as in the record it replaces.  Such a tensor reuses its previous
+    tvm-ffi export (same data pointer, shape, strides and dtype); only the
+    tensors that moved go through :func:`_ffi_arguments` again.  A moved
+    tensor bound again at the next position (``out`` / ``out_tma``, the FP32
+    final state and its tensor map) takes the export of that position.
+    ``owner`` keeps the last export of each record ``site`` until that site is
+    rebuilt.
+    """
+    import torch
+
+    memo = owner.__dict__.setdefault("_ffi_export_memo", {})
+    previous = memo.get(site, ())
+    exported = list(arguments)
+    kept: list = [None] * len(exported)
+    fresh: list[tuple[int, Any, int]] = []
+    repeats: list[int] = []
+    for position, value in enumerate(exported):
+        if not isinstance(value, torch.Tensor):
+            continue
+        pointer = value.data_ptr()
+        prior = previous[position] if position < len(previous) else None
+        if prior is not None and prior[0] is value and prior[1] == pointer:
+            exported[position] = prior[2]
+            kept[position] = prior
+        elif fresh and fresh[-1][0] == position - 1 and fresh[-1][1] is value:
+            repeats.append(position)
+        else:
+            fresh.append((position, value, pointer))
+    if fresh:
+        converted = _ffi_arguments([value for _, value, _ in fresh])
+        for (position, value, pointer), ffi_value in zip(fresh, converted, strict=True):
+            exported[position] = ffi_value
+            kept[position] = (value, pointer, ffi_value)
+        for position in repeats:
+            exported[position] = exported[position - 1]
+            kept[position] = kept[position - 1]
+    memo[site] = tuple(kept)
+    return tuple(exported)
+
+
+def _prepared_kernel_record(module, grid, bindings, export: bool = True) -> tuple:
+    """(native entry, positional arguments) of one ``PreparedKernel.launch``.
+
+    With ``export`` the tensors are tvm-ffi exports (:func:`_ffi_arguments_reusing`);
+    without it they are the bound torch tensors, which the call converts.
+    """
     if not module._ready:
         raise RuntimeError("TMA descriptors must be initialized during preparation")
-    return module._call, _ffi_arguments(module._arguments(grid, bindings))
+    arguments = module._arguments(grid, bindings)
+    if not export:
+        return module._call, tuple(arguments)
+    return module._call, _ffi_arguments_reusing(module, None, arguments)
 
 
 def _run_launch_records(records) -> None:
@@ -1283,7 +1540,8 @@ def _m64_owner_helper_count(
     count holds ``total_tasks``) must hold ``min_seq_len``; its helper count
     (else ``M64_OWNER_HELPER_DEFAULT_HELPERS``) is cut to what the device holds
     at once beside two owners per task (``_m64_cooperative_capacity``, probed
-    only for a launch a row takes) and must stay at least two.
+    only for a launch a row takes) and must stay at least two, or at least one
+    on a row of one helper (the hybrid build's rows).
     """
     if gpu_arch not in ("sm_100a", "sm_103a") or total_tasks < 1:
         return 0
@@ -1301,7 +1559,7 @@ def _m64_owner_helper_count(
         M64_OWNER_HELPER_MAX_HELPERS,
         _m64_cooperative_capacity(device) // total_tasks - 2,
     )
-    return helpers if helpers >= 2 else 0
+    return helpers if helpers >= min(wanted, 2) else 0
 
 
 def _m64_owner_helper_program(name, *args, **kwargs):
@@ -1328,6 +1586,37 @@ def _m64_owner_helper_factory(name, *args, **kwargs):
         return _factory(name, *args, **kwargs)
     kernel = _kda_registry.PreparedKernel(program, detect_gpu_arch())
     kernel.m64_owner_helper = True
+    return kernel
+
+
+def _m64_owner_helper_hybrid_program(name, *args, **kwargs):
+    """The ``_RENDERED_M64_OWNER_HELPER_HYBRID_ROUTES`` build of the factory
+    row's module, or ``None``: the module needs its owner/helper build too
+    (``_m64_owner_helper_program``), and an architecture whose table is empty
+    has none."""
+    if _m64_owner_helper_program(name, *args, **kwargs) is None:
+        return None
+    arch = detect_gpu_arch()
+    rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
+    module = rows.get(_kda_registry._key(args, kwargs))
+    routes = getattr(_kda_registry, "_RENDERED_M64_OWNER_HELPER_HYBRID_ROUTES", {})
+    return routes.get(arch, {}).get(module)
+
+
+# The launches a one-helper row of the owner/helper rule takes run the loader's
+# ``_RENDERED_M64_OWNER_HELPER_HYBRID_ROUTES`` build of the module on a grid
+# (tasks, 3): the helper prepares the chunks c % 8 >= 4 (sm_100a) or c % 4 >= 2
+# (sm_103a) of its task and the two owners the others, with the same bits as the
+# pair-share and routed programs.
+def _m64_owner_helper_hybrid_factory(name, *args, **kwargs):
+    """The hybrid owner/helper build of the factory row's M64 module, else
+    ``_m64_owner_helper_factory``."""
+    program = _m64_owner_helper_hybrid_program(name, *args, **kwargs)
+    if program is None:
+        return _m64_owner_helper_factory(name, *args, **kwargs)
+    kernel = _kda_registry.PreparedKernel(program, detect_gpu_arch())
+    kernel.m64_owner_helper = True
+    kernel.m64_owner_helper_hybrid = True
     return kernel
 
 
@@ -1429,12 +1718,259 @@ def _work_bin_mix_program(program, gpu_arch: str):
     return None
 
 
+def _work_bin_pool_program(program, gpu_arch: str):
+    """The ``_RENDERED_WORK_BIN_POOL_ROUTES`` build beside the work-bin turnover
+    build ``program`` (``_RENDERED_WORK_BIN_TURN_ROUTES``), or ``None``; always
+    ``None`` on an architecture outside ``WORK_BIN_POOL_ARCHES``."""
+    if program is None or gpu_arch not in WORK_BIN_POOL_ARCHES:
+        return None
+    pool = getattr(_kda_registry, "_RENDERED_WORK_BIN_POOL_ROUTES", {}).get(
+        gpu_arch, {}
+    )
+    if not pool:
+        return None
+    turn = _kda_registry._RENDERED_WORK_BIN_TURN_ROUTES.get(gpu_arch, {})
+    for module, turnover in turn.items():
+        if turnover == program and module in pool:
+            return pool[module]
+    return None
+
+
+def _work_bin_turn_short_scope(seq_lens, num_heads: int, sm_count: int) -> bool:
+    """Whether a work-bin turnover launch of ``seq_lens`` at ``num_heads``
+    heads on ``sm_count`` SMs takes the short-task turnover build: at least
+    ``BF16_WORK_BIN_TURNOVER_SHORT_MIN_TASKS_PER_SM`` tasks per SM and at most
+    ``BF16_WORK_BIN_TURNOVER_SHORT_TASK_CHUNKS`` chunks in its longest task."""
+    tasks = len(seq_lens) * num_heads
+    if tasks < BF16_WORK_BIN_TURNOVER_SHORT_MIN_TASKS_PER_SM * sm_count:
+        return False
+    return max(seq_lens) <= BF16_WORK_BIN_TURNOVER_SHORT_TASK_CHUNKS * BF16_M128_CHUNK
+
+
+def _work_bin_turn_short_program(
+    program, gpu_arch: str, seq_lens, num_heads: int, sm_count: int
+):
+    """The ``_RENDERED_WORK_BIN_TURN_SHORT_ROUTES`` build beside the work-bin
+    turnover build ``program`` (``_RENDERED_WORK_BIN_TURN_ROUTES``) for a launch
+    of ``seq_lens`` at ``num_heads`` heads on ``sm_count`` SMs, or ``None``:
+    ``None`` on an architecture whose table is empty (no further work) and for
+    a launch outside _work_bin_turn_short_scope."""
+    if program is None:
+        return None
+    short = getattr(_kda_registry, "_RENDERED_WORK_BIN_TURN_SHORT_ROUTES", {}).get(
+        gpu_arch, {}
+    )
+    if not short or not _work_bin_turn_short_scope(seq_lens, num_heads, sm_count):
+        return None
+    turn = _kda_registry._RENDERED_WORK_BIN_TURN_ROUTES.get(gpu_arch, {})
+    for module, turnover in turn.items():
+        if turnover == program and module in short:
+            return short[module]
+    return None
+
+
+def _work_bin_turn_e128_scope(seq_lens) -> bool:
+    """Whether a work-bin turnover launch of ``seq_lens`` takes the 128-token
+    turnover build: every sequence holds exactly
+    ``BF16_WORK_BIN_TURN_E128_LEN`` tokens."""
+    return min(seq_lens) == max(seq_lens) == BF16_WORK_BIN_TURN_E128_LEN
+
+
+def _work_bin_turn_e128_program(program, gpu_arch: str, seq_lens):
+    """The ``_RENDERED_WORK_BIN_TURN_E128_ROUTES`` build beside the work-bin
+    turnover build ``program`` (``_RENDERED_WORK_BIN_TURN_ROUTES``) for a launch
+    of ``seq_lens``, or ``None``: ``None`` on an architecture whose table is
+    empty (no further work) and for a launch outside
+    _work_bin_turn_e128_scope."""
+    if program is None:
+        return None
+    e128 = getattr(_kda_registry, "_RENDERED_WORK_BIN_TURN_E128_ROUTES", {}).get(
+        gpu_arch, {}
+    )
+    if not e128 or not _work_bin_turn_e128_scope(seq_lens):
+        return None
+    turn = _kda_registry._RENDERED_WORK_BIN_TURN_ROUTES.get(gpu_arch, {})
+    for module, turnover in turn.items():
+        if turnover == program and module in e128:
+            return e128[module]
+    return None
+
+
+def _work_bin_preload_scope(
+    seq_lens,
+    num_heads: int,
+    sm_count: int,
+    use_initial_state: bool,
+    strict_bins: bool,
+) -> bool:
+    """Whether a work-bin launch of ``seq_lens`` at ``num_heads`` heads on
+    ``sm_count`` SMs takes the TMEM-preload build: work bins from the strict
+    bin test (``strict_bins``, ``_DirectWorkBinRoute.strict``), an initial
+    state, every sequence between ``BF16_WORK_BIN_PRELOAD_MIN_LEN`` and
+    ``BF16_WORK_BIN_PRELOAD_MAX_LEN`` tokens and more tasks than SMs."""
+    return (
+        strict_bins
+        and use_initial_state
+        and min(seq_lens) >= BF16_WORK_BIN_PRELOAD_MIN_LEN
+        and max(seq_lens) <= BF16_WORK_BIN_PRELOAD_MAX_LEN
+        and len(seq_lens) * num_heads > sm_count
+    )
+
+
+def _work_bin_preload_program(
+    program,
+    gpu_arch: str,
+    seq_lens,
+    num_heads: int,
+    sm_count: int,
+    use_initial_state: bool,
+    strict_bins: bool,
+):
+    """The ``_RENDERED_WORK_BIN_PRELOAD_ROUTES`` build beside the work-bin build
+    ``program`` (``_RENDERED_WORK_BIN_ROUTES``) for a launch of ``seq_lens`` at
+    ``num_heads`` heads on ``sm_count`` SMs, or ``None``: ``None`` on an
+    architecture whose table is empty (no further work) and for a launch
+    outside _work_bin_preload_scope."""
+    if program is None:
+        return None
+    preload = getattr(_kda_registry, "_RENDERED_WORK_BIN_PRELOAD_ROUTES", {}).get(
+        gpu_arch, {}
+    )
+    if not preload or not _work_bin_preload_scope(
+        seq_lens, num_heads, sm_count, use_initial_state, strict_bins
+    ):
+        return None
+    bins = _kda_registry._RENDERED_WORK_BIN_ROUTES.get(gpu_arch, {})
+    for module, work_bin in bins.items():
+        if work_bin == program and module in preload:
+            return preload[module]
+    return None
+
+
+def _work_bin_mix_long_program(program, gpu_arch: str, seq_lens):
+    """The ``_RENDERED_WORK_BIN_MIX_LONG_ROUTES`` build beside the bin-mix
+    build ``program`` (``_RENDERED_WORK_BIN_MIX_ROUTES``) for a bin-mix launch
+    of ``seq_lens``, or ``None``: ``None`` on an architecture whose table is
+    empty (no further work) and for a launch whose longest task has at most
+    ``BF16_WORK_BIN_MIX_LONG_TASK_CHUNKS`` chunks."""
+    if program is None:
+        return None
+    routes = getattr(_kda_registry, "_RENDERED_WORK_BIN_MIX_LONG_ROUTES", {}).get(
+        gpu_arch, {}
+    )
+    if not routes:
+        return None
+    if max(seq_lens) <= BF16_WORK_BIN_MIX_LONG_TASK_CHUNKS * BF16_M128_CHUNK:
+        return None
+    mix = _kda_registry._RENDERED_WORK_BIN_MIX_ROUTES.get(gpu_arch, {})
+    for module, mixed in mix.items():
+        if mixed == program and module in routes:
+            return routes[module]
+    return None
+
+
+@cache
+def _work_bin_pool_plan(
+    table: tuple[int, ...],
+    num_bins: int,
+    seq_lens: tuple[int, ...],
+    num_heads: int,
+    sm_count: int,
+) -> Optional[tuple[int, ...]]:
+    """The helper-pool plan words of a turnover work-bin table, or ``None`` to
+    keep the turnover or bin-mix build (the rule above
+    ``WORK_BIN_POOL_MAGIC``).  Owner words ``(g, tf, 0, 0)``; a helper's
+    first piece ``(-g, owner, helper chunks, tf)`` in the bin-mix words, its
+    second piece ``(-g, owner, helper chunks + g, tf)`` in the extension words
+    after the magic."""
+    if (
+        num_bins < 2
+        or not seq_lens
+        or len(table) != num_bins + 1 + len(seq_lens) * num_heads
+        or WORK_BIN_POOL_LONG not in seq_lens
+        or any(
+            length not in (WORK_BIN_POOL_LONG, WORK_BIN_POOL_SHORT)
+            for length in seq_lens
+        )
+        or len(seq_lens) * num_heads <= sm_count
+    ):
+        return None
+    chunks = [(length + BF16_M128_CHUNK - 1) // BF16_M128_CHUNK for length in seq_lens]
+    tasks = [table[table[index] : table[index + 1]] for index in range(num_bins)]
+    loads = [
+        sum(chunks[task // num_heads] for task in bin_tasks) for bin_tasks in tasks
+    ]
+    longest = max(chunks)
+    owners = [
+        index
+        for index, bin_tasks in enumerate(tasks)
+        if any(chunks[task // num_heads] == longest for task in bin_tasks)
+    ]
+    if any(len(tasks[owner]) != 1 for owner in owners):
+        return None
+    owner_set = set(owners)
+    helpers = [index for index in range(num_bins) if index not in owner_set]
+    give = min(WORK_BIN_POOL_MAX_GIVE, WORK_BIN_MIX_SLOTS, longest - 1)
+    if give < 1 or not helpers or len(owners) > WORK_BIN_POOL_MAX_PIECES * len(helpers):
+        return None
+    projected = {helper: loads[helper] for helper in helpers}
+    pieces: dict[int, list[int]] = {helper: [] for helper in helpers}
+    for owner in owners:
+        helper = min(
+            (h for h in helpers if len(pieces[h]) < WORK_BIN_POOL_MAX_PIECES),
+            key=lambda h: (projected[h], h),
+        )
+        pieces[helper].append(owner)
+        projected[helper] += give
+    words = [0] * (4 * num_bins)
+    extension = [0] * (4 * num_bins)
+    for owner in owners:
+        words[4 * owner : 4 * owner + 4] = [give, loads[owner] - give, 0, 0]
+    for helper in helpers:
+        base = loads[helper]
+        for index, owner in enumerate(pieces[helper]):
+            quad = [-give, owner, base, loads[owner] - give]
+            (words if index == 0 else extension)[4 * helper : 4 * helper + 4] = quad
+            base += give
+    return (*words, WORK_BIN_POOL_MAGIC, *extension)
+
+
+def _use_pool_work_bins(
+    seq_lens: tuple[int, ...], *, num_heads: int, sm_count: int, gpu_arch: str
+) -> bool:
+    """Whether the helper-pool rule admits the turnover work-bin table of an
+    unbounded direct M128 N32 launch on a part that ships a pool build."""
+    if gpu_arch not in WORK_BIN_POOL_ARCHES or not getattr(
+        _kda_registry, "_RENDERED_WORK_BIN_POOL_ROUTES", {}
+    ).get(gpu_arch):
+        return False
+    seq_lens = tuple(seq_lens)
+    if (
+        not seq_lens
+        or WORK_BIN_POOL_LONG not in seq_lens
+        or len(seq_lens) * num_heads <= sm_count
+    ):
+        return False
+    table, num_bins = _make_direct_work_bins(
+        seq_lens,
+        num_heads=num_heads,
+        worker_count=sm_count,
+        chunk_tokens=BF16_M128_CHUNK,
+        task_cost=BF16_WORK_BIN_TURNOVER_TASK_COST,
+    )
+    return (
+        _work_bin_pool_plan(tuple(table), num_bins, seq_lens, num_heads, sm_count)
+        is not None
+    )
+
+
 @cache
 def _work_bin_mix_plan(
     table: tuple[int, ...],
     num_bins: int,
     seq_lens: tuple[int, ...],
     num_heads: int,
+    shorten_span: bool = False,
 ) -> Optional[tuple[int, ...]]:
     """The bin-mix plan words of a work-bin table, or ``None`` to keep the
     turnover build.
@@ -1448,8 +1984,12 @@ def _work_bin_mix_plan(
     chunks and keeps ``tf`` = owner chunks - ``g``: owner words
     ``(g, tf, 0, 0)``, helper words ``(-g, owner, helper chunks, tf)``.  A
     pair with ``g < 1`` keeps zero words, and a table without a pair that
-    gives keeps the turnover build.  The words follow the table, four per
-    bin, then ``WORK_BIN_MIX_MAGIC``.
+    gives keeps the turnover build.  With ``shorten_span`` (the parts of
+    ``WORK_BIN_MIX_SPAN_ARCHES``) the plan must also shorten the longest bin,
+    each give counted as one chunk on its helper, and no single-chunk give
+    may go to a helper whose task has more chunks than the owner's shorter
+    task; otherwise the launch keeps the turnover build.  The words follow
+    the table, four per bin, then ``WORK_BIN_MIX_MAGIC``.
     """
     if num_bins < 2 or len(table) != num_bins + 1 + len(seq_lens) * num_heads:
         return None
@@ -1467,6 +2007,7 @@ def _work_bin_mix_plan(
         sum(chunks[task // num_heads] for task in bin_tasks) for bin_tasks in tasks
     ]
     words = [0] * (4 * num_bins)
+    gives = []
     for owner, helper in zip(owners, helpers, strict=False):
         difference = loads[owner] - loads[helper]
         give = min(
@@ -1479,8 +2020,20 @@ def _work_bin_mix_plan(
         keep = loads[owner] - give
         words[4 * owner : 4 * owner + 4] = [give, keep, 0, 0]
         words[4 * helper : 4 * helper + 4] = [-give, owner, loads[helper], keep]
-    if not any(words):
+        gives.append((owner, helper, give))
+    if not gives:
         return None
+    if shorten_span:
+        after = list(loads)
+        for owner, helper, give in gives:
+            after[owner] -= give
+            after[helper] += give
+        if max(after) >= max(loads):
+            return None
+        for owner, helper, give in gives:
+            shorter = min(chunks[task // num_heads] for task in tasks[owner])
+            if give == 1 and loads[helper] > shorter:
+                return None
     return (*words, WORK_BIN_MIX_MAGIC)
 
 
@@ -1649,10 +2202,11 @@ def _should_use_bf16_one_wave_dvsplit(
         and (0 < INDEPENDENT_DVSPLIT_CTAS * total_tasks <= sm_count)
         and (not force_direct_m128)
         and (not force_direct_m128_n32)
-        # BF16 logit beta whose token pitch is not TMA-encodable is refreshed
-        # into a padded carrier on every launch.  Only the short H12 direct
-        # tiles avoid that carrier (scalar beta loads), so only those grids
-        # keep their direct tile; every other direct tile pays the same copy.
+        # BF16 logit beta whose token pitch or base address is not
+        # TMA-encodable is refreshed into a padded carrier on every launch.
+        # Only the short H12 direct tiles avoid that carrier (scalar beta
+        # loads), so only those grids keep their direct tile; every other
+        # direct tile pays the same copy.
         and not (
             beta_tma_refresh
             and num_heads == 12
@@ -1737,6 +2291,27 @@ def _owner_helper_count(
         return 0
     helpers = min(OWNER_HELPER_MAX_HELPERS, sm_count // max(total_tasks, 1) - 1)
     return helpers if helpers >= 1 else 0
+
+
+# Where the affine composite beats the owner/helper split of an unbounded call
+# on an FP32 state without checkpoint rows: (at most this many sequence x head
+# tasks, a longest sequence of at least this many 32-token chunks). The split
+# takes about 25 us plus 1.1 us per chunk of the longest sequence at up to 48
+# tasks on GB300 and B200, and the composite's windows lengthen as the tasks
+# grow. On GB300 the composite takes 120 us for one 8192-token sequence at 4
+# heads and 138 us for one 4096-token sequence at 16, where the split takes 310
+# and 164 us; at 32 heads it takes 413 us, where the split takes 306 us.
+AFFINE_OWNER_HELPER_REGIONS = ((8, 64), (16, 128))
+
+
+def _affine_beats_owner_helper(sequence_lengths, num_heads: int) -> bool:
+    """The composite is faster than the owner/helper split (``AFFINE_OWNER_HELPER_REGIONS``)."""
+    tasks = len(sequence_lengths) * num_heads
+    chunks = (max(sequence_lengths) + BF16_M128_CHUNK - 1) // BF16_M128_CHUNK
+    return any(
+        tasks <= max_tasks and chunks >= min_chunks
+        for max_tasks, min_chunks in AFFINE_OWNER_HELPER_REGIONS
+    )
 
 
 # The pooled owner/helper split: the helper CTAs of a head form one pool of
@@ -2430,13 +3005,16 @@ class _DirectWorkBinRoute:
     ``turnover_bins_only``: it asks for them for the turnover build only
     (``_build_body`` drops them where the module has none); ``turnover``: it
     takes the module's turnover build where the loader names one;
-    ``task_cost``: the per-task chunk cost its bin table charges.
+    ``task_cost``: the per-task chunk cost its bin table charges;
+    ``strict``: its work bins come from the strict bin test (rule 1 of
+    ``_direct_work_bin_route``; never for the bins of rules 2 and 3).
     """
 
     work_bins: bool = False
     turnover_bins_only: bool = False
     turnover: bool = False
     task_cost: int = 0
+    strict: bool = False
 
 
 def _direct_work_bin_route(
@@ -2470,6 +3048,24 @@ def _direct_work_bin_route(
     bounded turnover of rule 1 needs it true, so each launch takes at most one
     rule.
     """
+    # An unbounded direct M128 N32 launch whose turnover bin table the
+    # helper-pool rule admits takes the turnover work bins and the turnover
+    # build (the plan site then launches the module's helper-pool build).
+    if (
+        route == BF16_ROUTE_DIRECT_M128
+        and (not tf32_direct)
+        and (not n32_ft_slab)
+        and gate_kind == KDAGateKind.UNBOUNDED_SOFTPLUS
+        and _use_pool_work_bins(
+            seq_lens, num_heads=num_heads, sm_count=sm_count, gpu_arch=gpu_arch
+        )
+    ):
+        return _DirectWorkBinRoute(
+            work_bins=True,
+            turnover_bins_only=True,
+            turnover=True,
+            task_cost=BF16_WORK_BIN_TURNOVER_TASK_COST,
+        )
     direct_n16 = route == BF16_ROUTE_DIRECT_M128_N16
     strict = (
         route in {BF16_ROUTE_DIRECT_M128, BF16_ROUTE_DIRECT_M128_N16}
@@ -2532,6 +3128,7 @@ def _direct_work_bin_route(
             if bounded_bins
             else 0
         ),
+        strict=strict,
     )
 
 
@@ -2681,6 +3278,9 @@ class FlashKDABlackwellBF16FusedLaunch:
     _checkpoint_accumulate = False
     _affine_main_indexed_initial = False
     _active_beta_f32 = False
+    # An affine window part on the serving ABI whatever the beta pitch
+    # (FlashKDABlackwellAffineSplitLaunch builds every BF16 part so).
+    _affine_serving_abi = False
     #: Helper CTAs per task of the M64 owner/helper build the plan launches
     #: (0: another program).
     m64_owner_helpers = 0
@@ -2760,9 +3360,12 @@ class FlashKDABlackwellBF16FusedLaunch:
         _affine_cache_part_offset: int = 0,
         _affine_active_beta_f32: bool = False,
         _affine_checkpoint_rows_resolved_on_device: bool = False,
+        _affine_serving_abi: bool = False,
     ) -> None:
         import torch
 
+        if _affine_serving_abi:
+            self._affine_serving_abi = True
         # The affine composite resolves each window's destination row start on
         # the device at every launch (caller cu_starts gathered per window), so
         # the host cannot value-check the offsets; shape checks still apply.
@@ -2931,8 +3534,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         # CHECKPOINT_DTYPE_IS_FP32 specialization also types the checkpoint
         # rows, so the FP32 carrier is only legal without rows or with FP32 rows.
         # Affine split parts (_n32_ft_slab) carry workspace slabs, not the
-        # caller's state pool, and run outside the serving-native ABI: they
-        # keep the BF16 carrier the composite was measured with.
+        # caller's state pool: they keep the BF16 carrier the composite was
+        # measured with.
         fp32_carrier_request = fp32_checkpoint_request or (
             unbounded_softplus
             and self._state_dtype_is_fp32
@@ -3116,6 +3719,12 @@ class FlashKDABlackwellBF16FusedLaunch:
                     "forced N32 requires checkpoint_every_n_tokens to be a multiple of 32"
                 )
             route = BF16_ROUTE_DIRECT_M128_N16
+        # Only beta rows read in place (B == 1, or a batch that collapses into
+        # tokens: _flatten_token_storage) keep the caller's base address.
+        beta_in_place = batch == 1 or (
+            beta.shape[1] == tokens_per_batch
+            and beta.stride(0) == tokens_per_batch * beta.stride(1)
+        )
         # The M64 module is threaded only through the cuda_cpp backend; the
         # direct PTX backend keeps its direct tile.
         if (
@@ -3134,15 +3743,17 @@ class FlashKDABlackwellBF16FusedLaunch:
                 compute_dtype=compute_dtype,
                 force_direct_m128=self._force_direct_m128,
                 force_direct_m128_n32=force_direct_m128_n32,
-                # Logit beta whose token pitch the 8x32 TMA box cannot encode is
-                # refreshed into a padded carrier each launch (see
-                # _pad_beta_tma_source); active FP32 beta never uses that box.
+                # Logit beta whose token pitch or base address the 8x32 TMA
+                # box cannot encode is refreshed into a padded carrier each
+                # launch (see _pad_beta_tma_source); active FP32 beta never
+                # uses that box.
                 beta_tma_refresh=(
                     not self._active_beta_f32
                     and not (
                         total_tokens >= BF16_M128_CHUNK
                         and num_heads >= BF16_BETA_TMA_MIN_HEADS
                         and beta.stride(1) * beta.element_size() % 16 == 0
+                        and (beta.data_ptr() % 16 == 0 or not beta_in_place)
                     )
                 ),
                 num_heads=num_heads,
@@ -3536,6 +4147,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         pair_packed_beta_tma = (
             _pair_packed_beta_tma_source(beta_flat.unsqueeze(0))
             if not self._active_beta_f32
+            # The serving-ABI window programs have no pair-packed beta build.
+            and not self._affine_serving_abi
             and route == BF16_ROUTE_DIRECT_M128
             and (num_heads == 12)
             and (max_seq_len > H12_DIRECT_N32_EARLY_STATE_PACK_MAX_SEQ_LEN)
@@ -3699,7 +4312,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         bt16_chunk_to_seq = uploaded.get("bt16_chunk_to_seq", empty_i32)
         self._metadata_host = uploaded.get("_host_pinned")
         serving_native_abi = (
-            self._active_beta_f32
+            self._affine_serving_abi
+            or self._active_beta_f32
             or state_indices is not None
             or checkpoint_every_n_tokens != 0
             or (beta_flat.stride(0) != num_heads)
@@ -3757,13 +4371,14 @@ class FlashKDABlackwellBF16FusedLaunch:
             and uses_default_fused_m128
             and state_checkpoints is None
         )
-        # Affine split parts (_n32_ft_slab) run outside the serving-native ABI
-        # and cannot take the checkpoint-typed carrier unless they carry FP32
-        # rows.  Their map pass (BF16 state I/O, no rows) and row-less main /
-        # correction passes otherwise keep the BF16 carrier, whose per-part
-        # error compounds across the composed parts (0.002 -> 0.03 rel L2 over
-        # twelve parts on real 8K unbounded activations).  The standalone FP32
-        # state carrier keeps every part at sequential-body precision.
+        # BF16 affine split parts (_n32_ft_slab) take the serving ABI
+        # (_affine_serving_abi) but cannot take the checkpoint-typed carrier
+        # unless they carry FP32 rows.  Their map pass (BF16 state I/O, no
+        # rows) and row-less main / correction passes otherwise keep the BF16
+        # carrier, whose per-part error compounds across the composed parts
+        # (0.002 -> 0.03 rel L2 over twelve parts on real 8K unbounded
+        # activations).  The standalone FP32 state carrier keeps every part at
+        # sequential-body precision.
         fp32_state_carrier = (
             unbounded_softplus
             and self._n32_ft_slab
@@ -3810,6 +4425,7 @@ class FlashKDABlackwellBF16FusedLaunch:
         owner_helpers = 0
         owner_helper_pool = 0
         m64_owner_helpers = 0
+        m64_owner_helper_hybrid = False
         if use_bt16_prepare_chain:
             self.prepare_module = self._build_body(
                 partial(_factory, "compiled_tf32_bt16_prepare"),
@@ -4073,12 +4689,46 @@ class FlashKDABlackwellBF16FusedLaunch:
                     ),
                     device=q.device,
                 )
+                # The owner/helper part of a mixed-length split takes its fixed
+                # helper count whatever its shortest sequence is.
+                forced_helpers = getattr(self, "_forced_m64_owner_helpers", 0)
+                if forced_helpers:
+                    m64_owner_helpers = min(
+                        forced_helpers,
+                        M64_OWNER_HELPER_MAX_HELPERS,
+                        _m64_cooperative_capacity(q.device) // total_tasks - 2,
+                    )
+                    if m64_owner_helpers < 1:
+                        m64_owner_helpers = 0
+                elif m64_owner_helpers == 1:
+                    # A one-helper row takes the hybrid build, and only for a
+                    # launch of equal sequence lengths that the pair-share
+                    # rule takes; any other launch keeps today's program.
+                    m64_lengths = {
+                        end - start
+                        for start, end in zip(offsets, offsets[1:], strict=False)
+                    }
+                    m64_owner_helper_hybrid = (
+                        pair_share
+                        and len(m64_lengths) == 1
+                        and _m64_owner_helper_hybrid_program(
+                            "compiled_bf16_fused_m64", **m64_body
+                        )
+                        is not None
+                    )
+                    if not m64_owner_helper_hybrid:
+                        m64_owner_helpers = 0
             m64_factory = partial(
                 _m64_pair_share_factory if pair_share else _factory,
                 "compiled_bf16_fused_m64",
             )
+            m64_owner_helper_factory = (
+                _m64_owner_helper_hybrid_factory
+                if m64_owner_helper_hybrid
+                else _m64_owner_helper_factory
+            )
             self.module = self._build_body(
-                partial(_m64_owner_helper_factory, "compiled_bf16_fused_m64")
+                partial(m64_owner_helper_factory, "compiled_bf16_fused_m64")
                 if m64_owner_helpers
                 else m64_factory,
                 **m64_body,
@@ -4135,6 +4785,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         self.ir = self.module.schedule
         num_work_bins = 0
         bin_mix_plan = None
+        turn_short_program = None
+        preload_program = None
         if getattr(self.module, "work_bins", False):
             # A body built with work bins reads its bin table through seq_order
             # and runs one CTA per bin.
@@ -4165,7 +4817,81 @@ class FlashKDABlackwellBF16FusedLaunch:
             )
             if bin_mix_program is not None:
                 bin_mix_plan = _work_bin_mix_plan(
-                    tuple(work_bin_table), num_work_bins, seq_lens, num_heads
+                    tuple(work_bin_table),
+                    num_work_bins,
+                    seq_lens,
+                    num_heads,
+                    gpu_arch in WORK_BIN_MIX_SPAN_ARCHES,
+                )
+            # A turnover launch whose bins the helper-pool rule admits takes
+            # the module's helper-pool build instead: its plan words follow the
+            # table the same way and it runs the same bins on the same grid.
+            bin_pool_program = (
+                _work_bin_pool_program(getattr(self.module, "name", None), gpu_arch)
+                if bin_mix_program is not None
+                else None
+            )
+            bin_pool_plan = (
+                _work_bin_pool_plan(
+                    tuple(work_bin_table), num_work_bins, seq_lens, num_heads, sm_count
+                )
+                if bin_pool_program is not None
+                else None
+            )
+            if bin_pool_plan is not None:
+                bin_mix_program = bin_pool_program
+                bin_mix_plan = bin_pool_plan
+            elif bin_mix_plan is not None:
+                # A bin-mix launch whose longest task is longer than
+                # BF16_WORK_BIN_MIX_LONG_TASK_CHUNKS chunks takes the module's
+                # long-task bin-mix build where the loader names one: the same
+                # bins, plan words and bits with the per-warp TMA final-state
+                # store.
+                bin_mix_program = (
+                    _work_bin_mix_long_program(bin_mix_program, gpu_arch, seq_lens)
+                    or bin_mix_program
+                )
+            # A turnover launch of short tasks with many tasks per SM that
+            # takes neither build takes the module's short-task turnover build
+            # where the loader names one: the same bins, table and bits with
+            # the per-warp TMA final-state store and TMA entering-state loads.
+            if (
+                bin_mix_plan is None
+                and uses_default_fused_m128
+                and not use_direct_m128_n16
+            ):
+                turn_short_program = _work_bin_turn_short_program(
+                    getattr(self.module, "name", None),
+                    gpu_arch,
+                    seq_lens,
+                    num_heads,
+                    sm_count,
+                )
+                # Else a turnover launch whose sequences all hold exactly
+                # BF16_WORK_BIN_TURN_E128_LEN tokens takes the module's
+                # 128-token turnover build where the loader names one: the
+                # same bins, table and bits with the compute warps loading a
+                # bin's first entering state (swapped in below like the
+                # short-task build).
+                if turn_short_program is None:
+                    turn_short_program = _work_bin_turn_e128_program(
+                        getattr(self.module, "name", None), gpu_arch, seq_lens
+                    )
+            # A work-bin launch (no turnover) whose bins come from the strict
+            # bin test, with an initial state whose sequences hold
+            # BF16_WORK_BIN_PRELOAD_MIN_LEN to BF16_WORK_BIN_PRELOAD_MAX_LEN
+            # tokens and that has more tasks than SMs takes the module's
+            # TMEM-preload build where the loader names one: the same bins,
+            # table and bits (swapped in below), on the N32 and N16 bodies alike.
+            if uses_default_fused_m128:
+                preload_program = _work_bin_preload_program(
+                    getattr(self.module, "name", None),
+                    gpu_arch,
+                    seq_lens,
+                    num_heads,
+                    sm_count,
+                    initial_state is not None,
+                    work_bin_route.strict,
                 )
             work_bin_upload = _upload_int32_batch(
                 q.device,
@@ -4256,6 +4982,22 @@ class FlashKDABlackwellBF16FusedLaunch:
                 _kda_registry._RENDERED_WORK_BIN_TURN_ROUTES.get(gpu_arch, {}).values()
             ):
                 self.schedule += "_turnover"
+            if turn_short_program is not None:
+                turn_short_module = _kda_registry.PreparedKernel(
+                    turn_short_program, gpu_arch
+                )
+                self._qkv_carrier_names[id(turn_short_module)] = (
+                    self._qkv_carrier_names.get(id(self.module), ())
+                )
+                self.module = turn_short_module
+                self.ir = turn_short_module.schedule
+            if preload_program is not None:
+                preload_module = _kda_registry.PreparedKernel(preload_program, gpu_arch)
+                self._qkv_carrier_names[id(preload_module)] = (
+                    self._qkv_carrier_names.get(id(self.module), ())
+                )
+                self.module = preload_module
+                self.ir = preload_module.schedule
             if bin_mix_plan is not None:
                 # The bin-mix build runs the same bins on the same grid; a
                 # refused cooperative launch takes the turnover program
@@ -4292,6 +5034,8 @@ class FlashKDABlackwellBF16FusedLaunch:
             m64_fallback_grid = self.grid
             self.grid = (total_tasks, 2 + self.m64_owner_helpers, 1)
             self.schedule += f"_owner{self.m64_owner_helpers}helper"
+            if getattr(self.module, "m64_owner_helper_hybrid", False):
+                self.schedule += "_hybrid"
         self.prepare_grid = (bt16_prepare_total_ctas, 1, 1)
         qkv_carriers = self._qkv_carrier_names.get(id(self.module), ())
         self.args = {
@@ -4410,6 +5154,22 @@ class FlashKDABlackwellBF16FusedLaunch:
                 initial_state_f32=initial_state_f32_pointer,
                 final_state_f32=final_state_f32_pointer,
             )
+            # A program built with final_state_warp_tma (or the turnover program
+            # a bin-mix launch falls back to) stores the final state through a
+            # tensor map of the caller's [N_or_pool, H, 128, 128] FP32 final
+            # state; without a final state the map covers one unused panel.
+            if _takes_final_state_tma(self.module) or (
+                self.work_bin_mix and _takes_final_state_tma(bin_mix_fallback[0])
+            ):
+                self.args["final_state_f32_tma"] = (
+                    final_state
+                    if final_state is not None
+                    else torch.empty(
+                        (1, 1, HEAD_DIM, HEAD_DIM),
+                        dtype=torch.float32,
+                        device=q.device,
+                    )
+                )
         if self.work_bin_mix:
             # The give ring (chunk_state) and its ready words (zero_workspace):
             # the owner zeroes each word it takes, so the program leaves every
@@ -4650,8 +5410,11 @@ class FlashKDABlackwellBF16FusedLaunch:
         self.module.prepare(grid=self.grid, **self.args)
         self._descriptors_stale = False
 
-    def _build_launch_records(self) -> list:
-        """The staging copies and kernel launches of one launch(), in order."""
+    def _build_launch_records(self, export: bool = True) -> list:
+        """The staging copies and kernel launches of one launch(), in order.
+
+        ``export`` as in :func:`_prepared_kernel_record`.
+        """
         records = [
             (destination.copy_, (source,))
             for destination, source in self._token_storage_refreshes
@@ -4661,19 +5424,19 @@ class FlashKDABlackwellBF16FusedLaunch:
         if self.prepare_module is not None:
             records.append(
                 _prepared_kernel_record(
-                    self.prepare_module, self.prepare_grid, self.prepare_args
+                    self.prepare_module, self.prepare_grid, self.prepare_args, export
                 )
             )
         records.append(
-            self._m64_owner_helper_record()
+            self._m64_owner_helper_record(export)
             if self.m64_owner_helpers
-            else self._work_bin_mix_record()
+            else self._work_bin_mix_record(export)
             if self.work_bin_mix
-            else _prepared_kernel_record(self.module, self.grid, self.args)
+            else _prepared_kernel_record(self.module, self.grid, self.args, export)
         )
         return records
 
-    def _m64_owner_helper_record(self) -> tuple:
+    def _m64_owner_helper_record(self, export: bool = True) -> tuple:
         """The launch record of the M64 owner/helper build.
 
         The driver can refuse the cooperative grid although the capacity probe
@@ -4682,7 +5445,9 @@ class FlashKDABlackwellBF16FusedLaunch:
         have taken (_fall_back_from_m64_owner_helper) and launches that instead;
         a refused launch leaves the words untouched.
         """
-        call, arguments = _prepared_kernel_record(self.module, self.grid, self.args)
+        call, arguments = _prepared_kernel_record(
+            self.module, self.grid, self.args, export
+        )
 
         def launch(*packed):
             if self.m64_owner_helpers:
@@ -4720,7 +5485,7 @@ class FlashKDABlackwellBF16FusedLaunch:
                 schedule,
             )
 
-    def _work_bin_mix_record(self) -> tuple:
+    def _work_bin_mix_record(self, export: bool = True) -> tuple:
         """The launch record of the bin-mix build.
 
         A helper bin's chunks reach their owner through the ring while both
@@ -4729,7 +5494,9 @@ class FlashKDABlackwellBF16FusedLaunch:
         (_fall_back_from_work_bin_mix) and launches that instead; a refused
         launch leaves the ring words untouched.
         """
-        call, arguments = _prepared_kernel_record(self.module, self.grid, self.args)
+        call, arguments = _prepared_kernel_record(
+            self.module, self.grid, self.args, export
+        )
 
         def launch(*packed):
             if self.work_bin_mix:
@@ -4775,6 +5542,22 @@ class FlashKDABlackwellBF16FusedLaunch:
             self._prepare_descriptors_in_stream()
         records = self._launch_records
         if records is None:
+            if "_launch_records" not in self.__dict__:
+                # The first launch of a binding (a new plan, or a plan-cache
+                # rebind) passes the bound torch tensors: the call converts
+                # them for less host time than exporting each moved tensor
+                # ahead of it.  The instance-level None marks that launch; a
+                # second launch of the same binding builds the exported
+                # record and reuses it until the next rebind.  The exports
+                # kept for the previous binding are dropped here, so a
+                # binding launched only once does not keep its predecessor's
+                # tensors alive.
+                for owner in (self.prepare_module, self.module):
+                    if owner is not None:
+                        owner.__dict__.pop("_ffi_export_memo", None)
+                self._launch_records = None
+                _run_launch_records(self._build_launch_records(export=False))
+                return
             records = self._launch_records = tuple(self._build_launch_records())
         _run_launch_records(records)
 
@@ -5223,6 +6006,48 @@ def _affine_window_row_starts(
     return seq_ids, local_rows
 
 
+def _affine_window_table(
+    num_parts, first_parts, part_seq_ids, part_local_rows, merge_final_positions
+):
+    """The gathered-index main body's window table: four int64 per window.
+
+    Window ``w``: the sequence whose caller state index is its pool slot (-1:
+    the window starts no sequence), the row-table entry and the rows before the
+    window that make its checkpoint row start (with rows in place the caller's
+    entry of its sequence and its local rows; otherwise the main windows' own
+    row offsets, entry ``w``), and the position of its sequence's final pool
+    offset on the merging route (-1 elsewhere).
+    """
+    table = [[-1, w, 0, -1] for w in range(num_parts)]
+    if part_seq_ids is not None:
+        for w in range(num_parts):
+            table[w][1] = part_seq_ids[w]
+            table[w][2] = part_local_rows[w]
+    for seq, window in enumerate(first_parts):
+        table[window][0] = seq
+        if merge_final_positions is not None:
+            table[window][3] = merge_final_positions[seq]
+    return [value for row in table for value in row]
+
+
+# Arguments a launch binds itself for the generated programs whose plans name
+# them (no shipped module plan does): the tensor map of the caller's FP32
+# final state that a program built with final_state_warp_tma stores through.
+RUNTIME_BOUND_ARGS = (("tma_buffer", "final_state_f32_tma"),)
+
+
+def _takes_final_state_tma(module) -> bool:
+    """``module`` stores the FP32 final state through ``final_state_f32_tma``."""
+    plan = getattr(module, "_arg_plan", ())
+    return any(name == RUNTIME_BOUND_ARGS[0][1] for _kind, name in plan)
+
+
+def _gathers_window_indices(launch) -> bool:
+    """``launch``'s body reads the window indices from caller tensors (``window_table``)."""
+    plan = getattr(getattr(launch, "module", None), "_arg_plan", ())
+    return any(name == "window_table" for _kind, name in plan)
+
+
 class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
     """PR #4779 split-sequence affine prefix over direct-M128 windows.
 
@@ -5554,6 +6379,13 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             host_i64["merge_final_positions"] = [
                 end - 2 if end >= 2 else num_parts - 1 for end in part_offsets[1:]
             ]
+        host_i64["window_table"] = _affine_window_table(
+            num_parts,
+            host_i64["first_parts"],
+            host_i64.get("part_seq_ids"),
+            host_i64.get("part_local_rows"),
+            host_i64.get("merge_final_positions"),
+        )
         uploaded_i32 = _upload_int_batch(q.device, host_i32, torch.int32)
         uploaded_i64 = _upload_int_batch(q.device, host_i64, torch.int64)
         if self._correction_merge:
@@ -5682,10 +6514,20 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             self._main_final,
             split_cu_seqlens,
         )
+        # Every BF16 part takes the serving ABI, whatever the beta pitch: its
+        # runtime parameters (beta and state slot strides, state indices)
+        # express the plain call.  The loader renders the map-fold main and
+        # the merging correction for the bounded gate's serving-ABI modules
+        # only, so a bounded chain composite takes them with any beta pitch
+        # where they are enabled and routed (no map pass, no epilogue).
+        # Unbounded composites take the apply route's programs, or with BF16
+        # rows the plain chain programs (map pass and epilogue).
+        serving_abi = compute_dtype == "bf16"
         main_kwargs = dict(
             backend=backend,
             compute_dtype=compute_dtype,
             _affine_active_beta_f32=active_beta_f32,
+            _affine_serving_abi=serving_abi,
             **main_checkpoint_kwargs,
             **main_factor_kwargs,
             sequence_lengths=tuple(
@@ -5736,6 +6578,37 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             state_slot_stride=initial_state.stride(0),
             use_state_indices=1,
         )
+        # A gathered-index main body reads each window's pool slot and row
+        # start from the caller's state indices and row table through the
+        # window table, and publishes the row starts and merge offsets the
+        # later passes read: the composite then launches no index gather
+        # (the chain route without the merging correction keeps it for the
+        # epilogue's int64 indices).
+        self._gathered_indices = _gathers_window_indices(self._main)
+        self._index_gather_launched = not (
+            self._gathered_indices and (self._apply_route or self._correction_merge)
+        )
+        if self._gathered_indices:
+            rows_in_place = state_checkpoints is not None and self._checkpoint_in_place
+            published = torch.empty((num_parts,), dtype=torch.int64, device=q.device)
+            self._main.args.update(
+                state_indices_addr=state_indices.data_ptr(),
+                state_indices_i64=int(state_indices.dtype == torch.int64),
+                window_table=uploaded_i64["window_table"],
+                gathered_row_starts=self._part_row_starts
+                if rows_in_place
+                else published,
+                gathered_final_offsets=self._merge_final_offsets
+                if self._correction_merge
+                else published,
+                final_slot_stride=int(final_state.stride(0)),
+            )
+            if rows_in_place:
+                self._main.args["checkpoint_cu_starts_addr"] = (
+                    self._checkpoint_start.data_ptr()
+                )
+            self._main.__dict__.pop("_launch_records", None)
+            self.schedule += "_gathered_indices"
         self._main.args["initial_state_f32"] = self._initial_pool_pointer
         if self._chain_map_fold:
             # The map-fold build writes every tail window's BF16 map state
@@ -5778,6 +6651,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 backend=backend,
                 compute_dtype=compute_dtype,
                 _affine_active_beta_f32=active_beta_f32,
+                _affine_serving_abi=serving_abi,
                 **correction_checkpoint_kwargs,
                 **tail_factor_kwargs,
                 sequence_lengths=tuple(
@@ -5852,6 +6726,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             backend=backend,
             compute_dtype=compute_dtype,
             _affine_active_beta_f32=active_beta_f32,
+            _affine_serving_abi=serving_abi,
             _affine_map_only=compute_dtype == "tf32",
             _affine_map_output=self._use_output_projection,
             **map_snapshot_kwargs,
@@ -5990,10 +6865,23 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
         scan_kwargs = dict(carry_hilo=True) if self._apply_route else {}
         # A generated scan routed by head count (one body per band height)
         # covers ``ctas_per_head`` row bands of each sequence-head; the other
-        # scan programs run 32 row-band CTAs per sequence-head.
+        # scan programs run 32 row-band CTAs per sequence-head. The plain scan
+        # takes the body with the cheapest modelled window at the call's load,
+        # through that body's head-count route (``_affine_scan_body``); the
+        # apply route's hi/lo carry scan keeps the call's head count.
+        scan_route_heads = heads
+        if not self._apply_route:
+            scan_route_heads, _ = _affine_scan_body(
+                detect_gpu_arch(q.device),
+                num_sequences=num_sequences,
+                num_heads=heads,
+                sm_count=_device_sm_count(q.device),
+            )
         self._scan_module = _build_kda_module(
             partial(
-                _factory, "compiled_flashkda_split_scan_bf16_m128", route_heads=heads
+                _factory,
+                "compiled_flashkda_split_scan_bf16_m128",
+                route_heads=scan_route_heads,
             ),
             use_pdl=True,
             compute_dtype=compute_dtype,
@@ -6098,6 +6986,53 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             and self._map.prepare_module is None
             and getattr(self._map.module, "name", None) in _MAP_FIRST_MODULES
         )
+        if compute_dtype == "bf16":
+            self._share_main_beta_carrier(first_part_tokens)
+
+    def _share_main_beta_carrier(self, first_part_tokens: int) -> None:
+        """Let the map and correction parts read the main part's padded beta carrier.
+
+        When beta has fewer than eight heads, a token pitch that is not a
+        multiple of eight elements, or a base address off the 16-byte grid,
+        every part pads beta into a carrier of its own (_pad_beta_tma_source)
+        and refreshes it before its kernel.  The map and correction tails are
+        rows ``[first_part_tokens, T)`` of the main carrier, so they take
+        views of it instead, and the main part's copy moves to the head of the
+        launch, ahead of every part that reads it (the map-first schedule
+        included).  A part whose own carrier differs in shape (a tail under
+        one chunk pads to one chunk) keeps it.
+        """
+        main = self._main
+        carrier = main.args.get("beta_tma")
+        if getattr(main, "_beta_tma_valid", None) is None or carrier is None:
+            return
+        shared = False
+        for part in (self._map, self._correction):
+            if part is None or getattr(part, "_beta_tma_valid", None) is None:
+                continue
+            own = part.args.get("beta_tma")
+            if own is None:
+                continue
+            view = carrier[first_part_tokens : first_part_tokens + own.shape[0]]
+            if (
+                view.shape != own.shape
+                or view.stride() != own.stride()
+                or view.dtype != own.dtype
+                or view.data_ptr() % 16
+            ):
+                continue
+            part.args["beta_tma"] = view
+            part._beta_tma_valid = part._beta_tma_source = None
+            part.__dict__.pop("_launch_records", None)
+            shared = True
+        if shared:
+            self._affine_input_refreshes = (
+                *self._affine_input_refreshes,
+                (main._beta_tma_valid, main._beta_tma_source),
+            )
+            main._beta_tma_valid = main._beta_tma_source = None
+            main.__dict__.pop("_launch_records", None)
+            self.schedule += "_shared_beta"
 
     def _launch_uncaptured(self) -> None:
         with _ffi_stream_context(self._launch_device):
@@ -6112,10 +7047,13 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
 
         Runs on the first launch, after a plan-cache rebind (which drops the
         records) and on a hit under CUDA-graph capture (which marks the
-        composite stale).  Every descriptor re-encode is enqueued right before
-        the first kernel that reads it, and a deferred map/correction rebind is
-        applied while the first chain kernel runs.  Later calls fire the
-        stored records back to back with no host work between two launches.
+        composite stale).  Every part's descriptors are re-encoded and every
+        record is built, the main part's first, before the first record fires:
+        the host work of a rebind then precedes the call's first kernel instead
+        of holding the GPU idle between the index gather and the main kernel.
+        Every descriptor re-encode still precedes, on the stream, the first
+        kernel that reads it.  Later calls fire the stored records back to back
+        with no host work between two launches.
         """
         if self._descriptors_stale:
             # A plan-cache hit under CUDA-graph capture marks the composite;
@@ -6130,38 +7068,41 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             self._apply_descriptors_stale = bool(self._apply_route)
             self._apply_prefix_stale = bool(self._apply_route)
             self._descriptors_stale = False
+        main_records = _settled_launch_records(self._main)
+        # The map/correction rebinds of a plan-cache hit were deferred past the
+        # main part's settle; apply them before their records are built.
+        flush_deferred_rebind(self)
         map_first = self._map_first
-        if map_first:
-            # The map is the first chain kernel: its rebind lands before it.
-            flush_deferred_rebind(self)
         records: list = []
+        add = records.extend
 
-        def fire(part) -> None:
-            _run_launch_records(part)
-            records.extend(part)
-
-        fire(
+        add(
             [
                 (destination.copy_, (source,))
                 for destination, source in self._affine_input_refreshes
             ]
         )
         if map_first:
-            fire(self._map_records())
-        if self._correction_merge:
+            add(self._map_records())
+        if not self._index_gather_launched:
+            # The gathered-index main body reads the caller's indices itself.
+            pass
+        elif self._correction_merge:
             # The index gather also places each sequence's pool offset at the
             # correction window that ends it.
-            fire(
+            add(
                 [
                     (
                         self._fused_epilogue.index_prep_merge,
-                        _ffi_arguments(
+                        _ffi_arguments_reusing(
+                            self,
+                            "index_prep_merge",
                             (
                                 *self._index_prep_arguments(),
                                 self._merge_final_positions,
                                 self._merge_final_offsets,
                                 self._fused_epilogue.pool_slot_stride,
-                            )
+                            ),
                         ),
                     )
                 ]
@@ -6170,26 +7111,25 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             # One kernel gathers every per-call index the parts consume
             # (window state indices, in-place row starts, the int64 state
             # indices of the epilogue).
-            fire(
+            add(
                 [
                     (
                         self._fused_epilogue.index_prep,
-                        _ffi_arguments(self._index_prep_arguments()),
+                        _ffi_arguments_reusing(
+                            self, "index_prep", self._index_prep_arguments()
+                        ),
                     )
                 ]
             )
         else:
-            fire([(self._gather_indices_with_torch, ())])
-        fire(_settled_launch_records(self._main))
-        # The map/correction rebinds of a plan-cache hit were deferred past
-        # the first chain kernel; apply them while it runs.
-        flush_deferred_rebind(self)
+            add([(self._gather_indices_with_torch, ())])
+        add(main_records)
         if self._fused_epilogue is None and not self._apply_route:
             # The int64 index copy is only consumed by the final-state
             # scatter, so it follows the first chain kernel.
-            fire([(self._state_indices_long.copy_, (self._state_indices,))])
+            add([(self._state_indices_long.copy_, (self._state_indices,))])
         if not map_first:
-            fire(self._map_records())
+            add(self._map_records())
         scan_grid = (
             self._num_sequences
             * int(self._main_final.shape[1])
@@ -6197,7 +7137,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             1,
             1,
         )
-        fire(
+        add(
             [
                 _prepared_kernel_record(
                     self._scan_module, scan_grid, self._scan_bindings()
@@ -6205,7 +7145,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             ]
         )
         if self._use_output_projection:
-            fire(
+            add(
                 [
                     _prepared_kernel_record(
                         self._projection_module,
@@ -6215,7 +7155,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 ]
             )
         elif self._apply_route:
-            fire(
+            add(
                 [
                     _prepared_kernel_record(
                         self._apply_module, self._apply_grid, self._apply_bindings()
@@ -6223,21 +7163,24 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 ]
             )
         else:
-            fire(_settled_launch_records(self._correction))
+            add(_settled_launch_records(self._correction))
         if not self._apply_route and not self._correction_merge:
             # The apply route's scan kernel wrote the final states into the
             # pool and the row-0 carries into the checkpoint rows.
             if self._fused_epilogue is not None:
-                fire(
+                add(
                     [
                         (
                             self._fused_epilogue.run,
-                            _ffi_arguments(self._fused_epilogue_arguments()),
+                            _ffi_arguments_reusing(
+                                self, "epilogue", self._fused_epilogue_arguments()
+                            ),
                         )
                     ]
                 )
             else:
-                fire([(self._torch_epilogue, ())])
+                add([(self._torch_epilogue, ())])
+        _run_launch_records(records)
         self._launch_records = tuple(records)
 
     def _map_records(self) -> list:
@@ -6759,8 +7702,11 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
     # radix cache).  Its split parts carry the standalone FP32 state carrier,
     # which removed the composed per-part drift (real 8K activations: per-chunk
     # rel L2 flat at 0.002-0.0034 across nine parts, Triton 0.0026-0.0031),
-    # and the composite is covered by the plan cache, so it takes the split at
-    # the same part-count crossover as every other caller.
+    # and the composite is covered by the plan cache, so it is not excluded
+    # from the split.  A BF16 call follows the unbounded rules below
+    # (``AFFINE_OWNER_HELPER_REGIONS`` where the sequential body is the
+    # owner/helper split, else the cost model, or the part-count crossover
+    # under the legacy policy); a TF32 call takes the part-count crossover.
     lengths = _launch_sequence_lengths(q, cu_seqlens, argument(19, "sequence_lengths"))
     if not lengths or min(lengths) <= 0:
         return False
@@ -6769,13 +7715,19 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
         return False
     heads = int(q.shape[2])
     if compute_dtype == "bf16" and argument(9, "lower_bound") is None:
-        # The unbounded composite's window bodies are exported for a beta whose
-        # token pitch differs from the head count (the parts then take the
-        # serving ABI, as serving allocators hand beta over), for FP32
-        # checkpoint rows (merged in place) with either pitch and, with the
-        # plain pitch, for the pair-packed H12 beta of an even token count
-        # without rows.  Other unbounded calls keep the sequential body, which
-        # carries the same FP32 chunk state.
+        # Every BF16 part takes the serving ABI, so the composite reads any
+        # beta pitch. An unbounded call takes it:
+        # * on an FP32 state without checkpoint rows, where the sequential body
+        #   is the owner/helper split, in ``AFFINE_OWNER_HELPER_REGIONS`` under
+        #   the ``model`` policy;
+        # * otherwise with FP32 checkpoint rows (merged in place), with a beta
+        #   whose token pitch differs from the head count (as serving
+        #   allocators hand beta over), and with a dense H12 beta, which has no
+        #   owner/helper build, of an even token count on a 16-byte-aligned
+        #   base, where the cost model below finds it faster than the plain
+        #   sequential body.
+        # Other unbounded calls keep the sequential body, which carries the
+        # same FP32 chunk state.
         if beta.ndim != 3:
             return False
         tokens_per_batch = int(q.shape[1])
@@ -6789,6 +7741,19 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
             # Padded or batch-strided storage with B > 1: the parts read one
             # dense refresh copy (plain pitch, aligned base).
             plain_pitch = paired_beta = True
+        if (
+            _affine_split_policy() == "model"
+            and state_checkpoints is None
+            and initial_state.dtype == torch.float32
+            and not (plain_pitch and heads == 12)
+            and _owner_helper_count(
+                gpu_arch=gpu_arch,
+                sm_count=_device_sm_count(q.device),
+                total_tasks=len(lengths) * heads,
+                max_seq_len=max(lengths),
+            )
+        ):
+            return _affine_beats_owner_helper(lengths, heads)
         if plain_pitch:
             if state_checkpoints is None:
                 if heads != 12 or sum(lengths) % 2 or not paired_beta:
@@ -6814,10 +7779,10 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
             num_heads=heads,
             sm_count=crossover["sm_count"],
             checkpoints=checkpoint_request,
-            gate_kind=(
-                "unbounded_softplus"
-                if crossover["unbounded_softplus"]
-                else "lower_bound"
+            gate_kind=_affine_bf16_model_kind(
+                unbounded_softplus=crossover["unbounded_softplus"],
+                fp32_indexed_state=crossover["fp32_indexed_state"],
+                checkpoints=checkpoint_request,
             ),
             gpu_arch=gpu_arch,
         )
@@ -6911,19 +7876,26 @@ def rebind_signature_and_facts(inputs: dict) -> tuple[tuple, tuple]:
 
     The signature is the key two calls share when every caller tensor has the
     same shape, strides, dtype, device and 256-byte alignment, and the same
-    tensors alias each other (``initial_state is final_state`` for an
-    in-place pool, packed ``q``/``k``/``v`` slices of one projection buffer,
-    ...).  The facts add the full address per tensor: equal facts mean a
-    launch bound to the previous call already points at these tensors.
+    tensors alias each other at the same byte distances (``initial_state is
+    final_state`` for an in-place pool, packed ``q``/``k``/``v`` slices of one
+    projection buffer, ...).  :func:`capture_rebind_plan` records each view
+    of a shared storage at its offset from the first input in that storage,
+    so slices that trade places in it must not share a key.  The facts add
+    the full address per tensor: equal facts mean a launch bound to the
+    previous call already points at these tensors.
 
     This runs on every plan-cache hit before the first chain kernel, so it
     touches each tensor through the cheapest accessors only: ``torch.Size``
     is kept as the shape (it hashes and compares as a tuple), the element
     size comes from the dtype and the device index from ``get_device()``.
+    The cache hashes the signature several times per hit, so an input that
+    opens a storage keeps a plain index as its alias entry; only the later
+    inputs of a shared storage add a (first input, distance) pair.
     """
+    # Storage base -> position of the first input in it, which names the group.
     storage_groups: dict[int, int] = {}
     facts: list[Optional[tuple]] = []
-    aliases: list[Optional[int]] = []
+    aliases: list[Any] = []
     addresses: list[Optional[tuple]] = []
     for name in REBIND_INPUT_NAMES:
         tensor = inputs.get(name)
@@ -6938,7 +7910,11 @@ def rebind_signature_and_facts(inputs: dict) -> tuple[tuple, tuple]:
         dtype = tensor.dtype
         facts.append((shape, stride, dtype, pointer & 0xFF, tensor.get_device()))
         base = pointer - tensor.storage_offset() * dtype.itemsize
-        aliases.append(storage_groups.setdefault(base, len(storage_groups)))
+        index = len(addresses)
+        first = storage_groups.setdefault(base, index)
+        aliases.append(
+            first if first == index else (first, pointer - addresses[first][0])
+        )
         addresses.append((pointer, shape, stride, dtype))
     return (tuple(facts), tuple(aliases)), tuple(addresses)
 
@@ -6957,6 +7933,12 @@ class _RebindView:
     shape: tuple[int, ...]
     stride: tuple[int, ...]
     dtype: Any
+    # Keys of the same container bound to the same tensor object as ``key``
+    # (``q`` / ``q_tma``, an in-place pool's ``initial_state_f32`` /
+    # ``final_state_f32``): re-pointed with ``key``'s view.
+    aliases: tuple = ()
+    # ``key`` or an alias is a TMA descriptor source (``*_tma``).
+    described: bool = False
 
 
 @dataclass(frozen=True)
@@ -7010,7 +7992,14 @@ class RebindPlan:
 # Split-sequence affine composites hold three prepared part launches plus a
 # few caller-aliasing attributes of their own; their containers are addressed
 # as "<sub launch>.<container>" so one rebind plan covers the whole DAG.
-AFFINE_SUB_LAUNCHES = ("_main", "_map", "_correction")
+AFFINE_SUB_LAUNCHES = (
+    "_main",
+    "_map",
+    "_correction",
+    "_part3",
+    "_part4",
+    "_part5",
+)  # _part3.._part5: the extra parts of a mixed-length split
 # Parts whose plan-cache rebinds may be applied after the first chain kernel.
 AFFINE_DEFERRED_PARTS = ("_map", "_correction")
 AFFINE_REBIND_ATTRIBUTES = (
@@ -7028,6 +8017,11 @@ AFFINE_REBIND_ATTRIBUTES = (
 # checkpoint buffer (``rows_tma``).  When a plan-cache rebind moves one of
 # them the composite must re-encode those descriptors before its next launch.
 APPLY_ROUTE_DESCRIPTOR_ATTRIBUTES = ("_out_tail", "_checkpoint_output")
+
+
+def _rebind_argument_container(container_name: str) -> bool:
+    """A launch's argument dict (``args`` / ``prepare_args``, of a part too)."""
+    return container_name.rsplit(".", 1)[-1] in ("args", "prepare_args")
 
 
 def _rebind_owner(impl, container_name: str):
@@ -7117,11 +8111,26 @@ def capture_rebind_plan(impl, inputs: dict) -> RebindPlan:
 
     views: list[_RebindView] = []
     addresses: list[_RebindAddress] = []
+    # (container, id of the bound tensor) -> index of its view spec; the
+    # container's argument dict holds every value, so ids stay unique here.
+    primaries: dict[tuple[str, int], int] = {}
     for container_name, container in _rebind_containers(impl).items():
         for key, value in container.items():
             if isinstance(value, torch.Tensor):
                 hit = classify(value)
                 if hit is not None:
+                    described = isinstance(key, str) and key.endswith("_tma")
+                    primary = primaries.get((container_name, id(value)))
+                    if primary is not None:
+                        spec = views[primary]
+                        views[primary] = replace(
+                            spec,
+                            aliases=spec.aliases + (key,),
+                            described=spec.described or described,
+                        )
+                        continue
+                    if _rebind_argument_container(container_name):
+                        primaries[(container_name, id(value))] = len(views)
                     views.append(
                         _RebindView(
                             container_name,
@@ -7131,6 +8140,7 @@ def capture_rebind_plan(impl, inputs: dict) -> RebindPlan:
                             tuple(value.shape),
                             tuple(value.stride()),
                             value.dtype,
+                            described=described,
                         )
                     )
             elif (
@@ -7246,11 +8256,7 @@ def rebind_prepared_launch(
             sub._keepalive = owned + new_inputs
     if later_views or later_addresses or deferred_owned:
         for spec in later_views:
-            if (
-                isinstance(spec.key, str)
-                and spec.key.endswith("_tma")
-                and (changed is None or spec.input_name in changed)
-            ):
+            if spec.described and (changed is None or spec.input_name in changed):
                 tma_moved = True
         impl._deferred_rebind = (
             tuple(later_views),
@@ -7274,6 +8280,87 @@ def flush_deferred_rebind(impl) -> None:
         sub = getattr(impl, sub_name, None)
         if sub is not None:
             sub._keepalive = keepalive
+
+
+# One empty tensor per (dtype, device) stands in for every released argument.
+_RELEASED_ARGUMENTS: dict[tuple, Any] = {}
+
+
+def _drop_ffi_exports(launch) -> None:
+    """Drop the tvm-ffi exports that a launch and its parts keep for reuse.
+
+    :func:`_ffi_arguments_reusing` keeps each exported tensor, with its export,
+    on the owner of its record site: a prepared kernel of the launch, or a
+    composite for its own sites.  A stored launch sequence fills them on the
+    second launch of a binding, a mixed-length split on the first.
+    """
+    state = vars(launch)
+    state.pop("_ffi_export_memo", None)
+    for value in state.values():
+        if isinstance(value, _kda_registry.PreparedKernel):
+            value.__dict__.pop("_ffi_export_memo", None)
+    for sub_name in AFFINE_SUB_LAUNCHES:
+        sub = state.get(sub_name)
+        if sub is not None:
+            _drop_ffi_exports(sub)
+
+
+def release_prepared_launch(impl, plan: RebindPlan) -> None:
+    """Drop a prepared launch's references to the caller tensors it is bound to.
+
+    Every argument that aliases a caller tensor becomes an empty tensor of its
+    dtype, the tvm-ffi exports of the caller tensors are dropped, and the
+    keepalives hold only launch-owned buffers, so the caller's tensors are
+    freed with the caller's own references.  A launch already enqueued keeps
+    working: the caching allocator orders a freed block's next use after it on
+    the stream.  The next :func:`rebind_prepared_launch` must re-point every
+    input (``changed=None``); each described source then counts as moved, so
+    its descriptors are re-encoded.
+    """
+    import torch
+
+    impl.__dict__.pop("_deferred_rebind", None)
+    _invalidate_launch_records(impl)
+    _drop_ffi_exports(impl)
+    containers = _rebind_containers(impl)
+    touched: set[str] = set()
+    for spec in plan.views:
+        container = containers[spec.container]
+        device = container[spec.key].device
+        empty = _RELEASED_ARGUMENTS.get((spec.dtype, device))
+        if empty is None:
+            empty = torch.empty(0, dtype=spec.dtype, device=device)
+            _RELEASED_ARGUMENTS[(spec.dtype, device)] = empty
+        container[spec.key] = empty
+        for alias in spec.aliases:
+            container[alias] = empty
+        touched.add(spec.container)
+    _publish_rebind_containers(impl, containers, touched)
+    impl._keepalive = plan.owned_keepalive
+    for sub_name, owned in plan.sub_owned_keepalive.items():
+        sub = getattr(impl, sub_name, None)
+        if sub is not None:
+            sub._keepalive = owned
+
+
+def _publish_rebind_containers(impl, containers: dict, touched: set) -> None:
+    """Copy re-pointed container entries to the owners' derived records."""
+    for container_name in touched:
+        container = containers[container_name]
+        owner, base = _rebind_owner(impl, container_name)
+        if base == "refresh_sources":
+            owner._token_storage_refreshes = tuple(
+                (destination, container[index])
+                for index, (destination, _) in enumerate(owner._token_storage_refreshes)
+            )
+        elif base == "affine_refresh_sources":
+            owner._affine_input_refreshes = tuple(
+                (destination, container[index])
+                for index, (destination, _) in enumerate(owner._affine_input_refreshes)
+            )
+        elif base == "attributes":
+            for name, value in container.items():
+                setattr(owner, name, value)
 
 
 def _apply_rebind_specs(
@@ -7334,7 +8421,7 @@ def _apply_rebind_specs(
         touched.add(spec.container)
         container = containers[spec.container]
         replacement = view_for(spec)
-        if isinstance(spec.key, str) and spec.key.endswith("_tma"):
+        if spec.described:
             # With ``changed`` the moved inputs are known; otherwise compare
             # the recorded pointer with the previous binding.
             moved = (
@@ -7365,27 +8452,14 @@ def _apply_rebind_specs(
                     tma_moved = True
                     impl._apply_descriptors_stale = True
         container[spec.key] = replacement
+        for alias in spec.aliases:
+            container[alias] = replacement
     for address in address_specs:
         touched.add(address.container)
         containers[address.container][address.key] = (
             address_by_input[address.input_name][0] + address.byte_offset
         )
-    for container_name in touched:
-        container = containers[container_name]
-        owner, base = _rebind_owner(impl, container_name)
-        if base == "refresh_sources":
-            owner._token_storage_refreshes = tuple(
-                (destination, container[index])
-                for index, (destination, _) in enumerate(owner._token_storage_refreshes)
-            )
-        elif base == "affine_refresh_sources":
-            owner._affine_input_refreshes = tuple(
-                (destination, container[index])
-                for index, (destination, _) in enumerate(owner._affine_input_refreshes)
-            )
-        elif base == "attributes":
-            for name, value in container.items():
-                setattr(owner, name, value)
+    _publish_rebind_containers(impl, containers, touched)
     for owner in stale_owners:
         # Only the launches whose descriptor sources moved re-encode, inside
         # their launch stream context (see _launch_uncaptured); a composite
@@ -7394,10 +8468,334 @@ def _apply_rebind_specs(
     return tma_moved
 
 
-class FlashKDABlackwellLaunch:
-    """Dispatch shared BF16/FP32 schedules and retain FP32 compatibility."""
+# Mixed-length M64 split: a launch whose sequences mix long (>= MIXLEN_LONG_MIN
+# tokens) and short ones runs the long sequences as an owner/helper part and
+# the short ones as plain M64 parts, instead of one M64 value-split launch.
+MIXLEN_LONG_MIN = 1024
+MIXLEN_ARCHES = frozenset({"sm_100a", "sm_103a"})
+MIXLEN_HELPERS = 2
+_MIXLEN_PART_NAMES = ("_main", "_map", "_correction", "_part3", "_part4", "_part5")
 
-    def __init__(self, *args, **kwargs) -> None:
+
+class _MixLenM64Launch(FlashKDABlackwellFP32M64Launch):
+    """A short-sequence part: the M64 FP32-state value split (plain or pair-share build by its own rule)."""
+
+    _forced_m64_owner_helpers = 0
+
+
+class _MixLenOwnerHelperLaunch(FlashKDABlackwellFP32M64Launch):
+    """A long-sequence part: the M64 owner/helper build with MIXLEN_HELPERS helpers per task."""
+
+    _forced_m64_owner_helpers = MIXLEN_HELPERS
+
+
+class _MixLenSplitLaunch:
+    """The parts of one mixed-length launch; side-stream parts co-run between a fork and a join."""
+
+    _descriptors_stale = False
+    _use_output_projection = False
+    _apply_route = False
+    _main = None
+    _map = None
+    _correction = None
+    _part3 = None
+    _part4 = None
+    _part5 = None
+
+    def __init__(self, parts, device, mode):
+        import torch
+
+        self._layout = []
+        sides = sorted({side for _, side, _ in parts if side})
+        for name, (launch, side, seqs) in zip(_MIXLEN_PART_NAMES, parts, strict=False):
+            setattr(self, name, launch)
+            self._layout.append((name, side, seqs))
+        self._launch_device = device
+        self._streams = {side: torch.cuda.Stream(device=device) for side in sides}
+        self._fork = torch.cuda.Event() if sides else None
+        self._join = {side: torch.cuda.Event() for side in sides}
+        self.split_mode = mode
+        first = getattr(self, self._layout[0][0])
+        self.route = first.route
+        self.gate_kind = first.gate_kind
+        self.gpu_arch = first.gpu_arch
+        self.sm_count = first.sm_count
+
+    @property
+    def schedule(self) -> str:
+        """The split's part programs, read from each part's current schedule.
+
+        A part that falls back from a refused cooperative launch switches its
+        own ``schedule``; reading it here keeps the composite name current.
+        """
+        return (
+            f"mixlen_{self.split_mode}["
+            + "+".join(
+                f"{getattr(self, name).schedule}@{seqs[0]}-{seqs[1]}{'/s%d' % side if side else ''}"
+                for name, side, seqs in self._layout
+            )
+            + "]"
+        )
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self.__dict__["_main"], name)
+
+    def launch(self) -> None:
+        import torch
+
+        import tvm_ffi
+
+        flush_deferred_rebind(self)
+        stale = self._descriptors_stale
+        self._descriptors_stale = False
+        device = self._launch_device
+        # Settle every part (descriptors, launch records) on the caller stream
+        # before the fork, so no host work is left between the part launches.
+        staged = []
+        with _ffi_stream_context(device):
+            for name, side, _ in self._layout:
+                part = getattr(self, name)
+                if stale:
+                    part._descriptors_stale = True
+                if part._descriptors_stale:
+                    part._prepare_descriptors_in_stream()
+                records = part._launch_records
+                if records is None:
+                    records = part._launch_records = tuple(part._build_launch_records())
+                torch_ops = bool(getattr(part, "_token_storage_refreshes", ())) or (
+                    getattr(part, "_beta_tma_valid", None) is not None
+                )
+                staged.append((side, records, torch_ops))
+        current = torch.cuda.current_stream(device)
+        if self._fork is not None:
+            self._fork.record(current)
+        index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        ffi_device = _TVM_DEVICES.get(index)
+        if ffi_device is None:
+            ffi_device = _TVM_DEVICES[index] = tvm_ffi.device(f"cuda:{index}")
+        raw = getattr(tvm_ffi, "use_raw_stream", None)
+        # Launch the staged records of every part back to back.
+        for side, records, torch_ops in staged:
+            if side:
+                stream = self._streams[side]
+                stream.wait_event(self._fork)
+                if torch_ops or raw is None:
+                    with torch.cuda.stream(stream), _ffi_stream_context(device):
+                        _run_launch_records(records)
+                else:
+                    with raw(ffi_device, stream.cuda_stream):
+                        _run_launch_records(records)
+                self._join[side].record(stream)
+            else:
+                with _ffi_stream_context(device):
+                    _run_launch_records(records)
+        for side in sorted(self._join):
+            current.wait_event(self._join[side])
+
+    def close(self) -> None:
+        for name, _, _ in self._layout:
+            getattr(self, name).close()
+
+
+def _mixlen_split(stock, args, kwargs):
+    """The mixed-length split of a launch whose plan is ``stock``, or ``None`` (keep ``stock``)."""
+    import torch
+
+    if getattr(stock, "gpu_arch", None) not in MIXLEN_ARCHES:
+        return None  # other arches keep the stock impl object
+    if type(stock) is not FlashKDABlackwellFP32FusedM128Launch:
+        return None
+    schedule = str(getattr(stock, "schedule", ""))
+    if not schedule.startswith("fused_m64_independent_dvsplit_fp32_state") or getattr(
+        stock, "m64_owner_helpers", 0
+    ):
+        return None
+    if len(args) != 10:
+        return None
+    allowed = {
+        "initial_state",
+        "final_state",
+        "cu_seqlens",
+        "sequence_lengths",
+        "state_indices",
+        "state_checkpoints",
+        "checkpoint_cu_starts",
+        "checkpoint_every_n_tokens",
+        "compute_dtype",
+    }
+    if set(kwargs) - allowed or kwargs.get("compute_dtype", "bf16") != "bf16":
+        return None
+    q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound = args
+    cu_seqlens = kwargs.get("cu_seqlens")
+    lengths = kwargs.get("sequence_lengths")
+    if cu_seqlens is None or lengths is None or q.ndim != 4 or q.shape[0] != 1:
+        return None
+    if q.device.type != "cuda":
+        return None  # meta / CPU tensors (route-only planning) keep the stock plan
+    if torch.cuda.is_current_stream_capturing():
+        return None  # the plan-time cu_seqlens check below synchronizes
+    lengths = tuple(int(n) for n in lengths)
+    longs = [n >= MIXLEN_LONG_MIN for n in lengths]
+    if not any(longs) or all(longs):
+        return None
+    offsets = [0]
+    for n in lengths:
+        offsets.append(offsets[-1] + n)
+    if [int(x) for x in cu_seqlens.tolist()] != offsets:
+        return None
+    every = int(kwargs.get("checkpoint_every_n_tokens", 0) or 0)
+    state_checkpoints = kwargs.get("state_checkpoints")
+    checkpoint_cu_starts = kwargs.get("checkpoint_cu_starts")
+    ckpt_offsets = None
+    if state_checkpoints is not None:
+        ckpt_offsets = [0]
+        for n in lengths:
+            ckpt_offsets.append(ckpt_offsets[-1] + (n + every - 1) // every)
+        if [int(x) for x in checkpoint_cu_starts.tolist()] != ckpt_offsets:
+            return None
+    num_heads = int(q.shape[2])
+    device = q.device
+    capacity = _m64_cooperative_capacity(device)
+    num_seqs = len(lengths)
+    first = longs.index(True)
+    last = num_seqs - 1 - longs[::-1].index(True)
+    rng_fits = (last - first + 1) * num_heads * (2 + MIXLEN_HELPERS) <= capacity
+    runs = []  # maximal runs of equal class: (i0, i1, long)
+    i = 0
+    while i < num_seqs:
+        j = i
+        while j + 1 < num_seqs and longs[j + 1] == longs[i]:
+            j += 1
+        runs.append((i, j, longs[i]))
+        i = j + 1
+    cc_fits = (
+        sum(
+            (i1 - i0 + 1) * num_heads * (2 + MIXLEN_HELPERS)
+            for i0, i1, is_long in runs
+            if is_long
+        )
+        <= capacity
+    )
+    # "rng": one side-stream owner/helper part over the first..last long
+    # sequence; the short head / tail parts run beside it on the caller stream.
+    # "cc": one side-stream owner/helper part per run of long sequences, short
+    # runs on the caller stream.
+    if rng_fits:
+        mode = "rng"
+        plan = []
+        if first > 0:
+            plan.append((0, first - 1, False, 0))
+        plan.append((first, last, True, 1))
+        if last < num_seqs - 1:
+            plan.append((last + 1, num_seqs - 1, False, 0))
+        # owner/helper part enqueued first, the short tails after it
+        plan.sort(key=lambda part: not part[2])
+    elif cc_fits:
+        mode = "cc"
+        plan = []
+        side = 0
+        for i0, i1, is_long in runs:
+            if is_long:
+                side += 1
+                plan.append((i0, i1, True, side))
+        for i0, i1, is_long in runs:
+            if not is_long:
+                plan.append((i0, i1, False, 0))
+    else:
+        return None
+    if len(plan) > len(_MIXLEN_PART_NAMES):
+        return None
+    initial_state = kwargs.get("initial_state")
+    final_state = kwargs.get("final_state")
+    state_indices = kwargs.get("state_indices")
+    in_place = initial_state is final_state
+    parts = []
+    try:
+        for i0, i1, is_long, side in plan:
+            s, e = offsets[i0], offsets[i1 + 1]
+            sub_lengths = lengths[i0 : i1 + 1]
+            sub_offsets = [x - s for x in offsets[i0 : i1 + 2]]
+            sub_kwargs = dict(
+                cu_seqlens=torch.tensor(
+                    sub_offsets, dtype=cu_seqlens.dtype, device=device
+                ),
+                sequence_lengths=sub_lengths,
+                checkpoint_every_n_tokens=kwargs.get("checkpoint_every_n_tokens", 0),
+                compute_dtype="bf16",
+            )
+            if state_indices is not None:
+                sub_kwargs.update(
+                    initial_state=initial_state,
+                    final_state=final_state,
+                    state_indices=state_indices[i0 : i1 + 1],
+                )
+            else:
+                sub_initial = (
+                    None if initial_state is None else initial_state[i0 : i1 + 1]
+                )
+                sub_final = (
+                    sub_initial
+                    if in_place
+                    else (None if final_state is None else final_state[i0 : i1 + 1])
+                )
+                sub_kwargs.update(
+                    initial_state=sub_initial, final_state=sub_final, state_indices=None
+                )
+            if state_checkpoints is not None:
+                c0, c1 = ckpt_offsets[i0], ckpt_offsets[i1 + 1]
+                sub_kwargs.update(
+                    state_checkpoints=state_checkpoints[c0:c1],
+                    checkpoint_cu_starts=torch.tensor(
+                        [x - c0 for x in ckpt_offsets[i0 : i1 + 2]],
+                        dtype=checkpoint_cu_starts.dtype,
+                        device=device,
+                    ),
+                )
+            else:
+                sub_kwargs.update(state_checkpoints=None, checkpoint_cu_starts=None)
+            sub_args = (
+                q[:, s:e],
+                k[:, s:e],
+                v[:, s:e],
+                g[:, s:e],
+                beta[:, s:e],
+                scale,
+                out[:, s:e],
+                A_log,
+                dt_bias,
+                lower_bound,
+            )
+            cls = _MixLenOwnerHelperLaunch if is_long else _MixLenM64Launch
+            part = cls(*sub_args, **sub_kwargs)
+            parts.append((part, side, (i0, i1)))
+            if is_long and part.m64_owner_helpers < 2:
+                raise RuntimeError("owner/helper part did not take two helpers")
+    except Exception as error:  # noqa: BLE001 - any refusal keeps the stock plan
+        for part, _, _ in parts:
+            part.close()
+        from flashinfer.jit.core import logger
+
+        logger.warning(
+            "mixed-length split refused (%s: %s); stock plan kept",
+            type(error).__name__,
+            error,
+        )
+        return None
+    return _MixLenSplitLaunch(parts, device, mode)
+
+
+class FlashKDABlackwellLaunch:
+    """Dispatch shared BF16/FP32 schedules and retain FP32 compatibility.
+
+    With ``affine_split=False`` a call that the affine split composite would
+    serve keeps the sequential body, which takes less host time to build.
+    """
+
+    def __init__(self, *args, affine_split: bool = True, **kwargs) -> None:
         import torch
 
         def argument(position, name, default=None):
@@ -7419,7 +8817,7 @@ class FlashKDABlackwellLaunch:
             )
         )
         impl: type[FlashKDABlackwellBF16FusedLaunch]
-        if _supports_affine_split_launch(args, kwargs):
+        if affine_split and _supports_affine_split_launch(args, kwargs):
             impl = FlashKDABlackwellAffineSplitLaunch
         elif state_is_fp32:
             # The BF16 BT16 and small-BH bodies are not exported; the fused
@@ -7443,6 +8841,10 @@ class FlashKDABlackwellLaunch:
         else:
             impl = FlashKDABlackwellBF16FusedLaunch
         self._impl = impl(*args, **kwargs)
+        split = _mixlen_split(self._impl, args, kwargs)
+        if split is not None:
+            self._impl.close()
+            self._impl = split
 
     def __getattr__(self, name):
         return getattr(self._impl, name)

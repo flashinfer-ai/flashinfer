@@ -1,15 +1,23 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+# SPDX-FileCopyrightText: Copyright (c) 2020-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
-# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
-# property and proprietary rights in and to this material, related
-# documentation and any modifications thereto. Any use, reproduction,
-# disclosure or distribution of this material and related documentation
-# without an express license agreement from NVIDIA CORPORATION or
-# its affiliates is strictly prohibited.
+# Modified for FlashInfer integration.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import logging
 import os
+import platform
 import subprocess
 from collections import namedtuple
 from enum import IntEnum
@@ -210,46 +218,29 @@ ns_close = (
     else ""
 )
 
-copyright = (
-    """\
-/***************************************************************************************************
- * Copyright (c) 2011-2023, NVIDIA CORPORATION.  All rights reserved.
+copyright = """\
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * Redistribution and use in source and binary forms, with or without modification, are not permit-
- * ted.
+ * Modified for FlashInfer integration.
  *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
- * FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL NVIDIA CORPORATION BE LIABLE
- * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
- * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
- * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
- * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
  *
- **************************************************************************************************/
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 """
-    if not generate_cu_trtllm
-    else r"""/*
-* SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION &
-* AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
-*
-* Licensed under the Apache License, Version 2.0 (the "License");
-* you may not use this file except in compliance with the License.
-* You may obtain a copy of the License at
-*
-* http://www.apache.org/licenses/LICENSE-2.0
-*
-* Unless required by applicable law or agreed to in writing, software
-* distributed under the License is distributed on an "AS IS" BASIS,
-* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-* See the License for the specific language governing permissions and
-* limitations under the License.
-*/
-"""
-)
 
 makefile_template = """\
+{copyright}
 
 # The combination of supported gencodes.
 GENCODES  = $(GENCODE_SM70)
@@ -303,7 +294,12 @@ def get_makefile_code(specs_names: list[tuple[kernel_spec, str, str, str]]) -> s
             for kspec, fname, lname, kname in specs_names
         ]
     )
-    return makefile_template.format(objects=objects, cubins=cubins, copyright=copyright)
+    makefile_notice = "\n".join(
+        f"#{line.removeprefix(' *')}" for line in copyright.splitlines()[1:-1]
+    )
+    return makefile_template.format(
+        objects=objects, cubins=cubins, copyright=makefile_notice
+    )
 
 
 MAX_STGS_PER_LOOP = 4
@@ -3280,7 +3276,7 @@ def get_kernel_traits_code(specs_names: list[tuple[kernel_spec, str, str, str]])
     print_kernel_specs = "\n".join(print_kernel_specs)  # type: ignore[assignment]
 
     code = ktraits_code_template.format(print_kernel_specs=print_kernel_specs)
-    return code
+    return copyright + code
 
 
 # For now:
@@ -3744,6 +3740,9 @@ extern uint32_t cubin_fmha_v2_flash_attention_fp16_64_128_S_q_paged_kv_128_sm80_
 
 
 def generate_files(specs_names: list[tuple[kernel_spec, str, str, str]]) -> None:
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.cpp_ext import get_cccl_includes
+
     kfiles = []
     valid_specs_names = []
 
@@ -3786,28 +3785,24 @@ def generate_files(specs_names: list[tuple[kernel_spec, str, str, str]]) -> None
     # Make sure we have a bin directory.
     if not os.path.exists("bin"):
         os.mkdir("bin")
-    cmd = [
-        "nvcc",
-        "-I",
-        "src",
-        "-Xcompiler",
-        "-Wno-enum-compare",
-        "--std=c++17",
-        "-o",
-        "bin/print_traits.exe",
-        "generated/print_kernel_traits.cu",
-    ]
+    cmd = ["nvcc", "-I", "src"]
+    if platform.system() == "Windows":
+        cmd += ["--std=c++20", "-D_USE_MATH_DEFINES", "-Xcompiler", "/Zc:preprocessor"]
+    else:
+        cmd += ["-Xcompiler", "-Wno-enum-compare", "--std=c++17"]
+    cmd += ["-o", "bin/print_traits.exe", "generated/print_kernel_traits.cu"]
+    # The trait headers include flashinfer/math.cuh, including vendored CCCL headers.
+    for include_dir in [*get_cccl_includes(), jit_env.FLASHINFER_INCLUDE_DIR]:
+        cmd.extend(["-I", str(include_dir.resolve())])
     if "CUDA_PATH" in os.environ:
         cmd[0] = os.environ["CUDA_PATH"] + "/bin/" + cmd[0]
     # print('Running command "{}" to build "bin/print_traits.exe":'.format(" ".join(cmd)))
-    process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    output, error = process.communicate()
+    subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
     # print('Running "bin/print_traits.exe":')
-    process = subprocess.Popen(
-        "bin/print_traits.exe", stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    process = subprocess.run(
+        ["bin/print_traits.exe"], stdout=subprocess.PIPE, check=True
     )
-    output, error = process.communicate()
-    output_str = output.decode("utf-8").strip()
+    output_str = process.stdout.decode("utf-8").strip()
     # this gives: kname, smem bytes, threads_per_cta, loop_step
     kernel_traits = [traits.split() for traits in output_str.splitlines()]
     cubin_header = get_cubin_header(kernel_traits, valid_specs_names)

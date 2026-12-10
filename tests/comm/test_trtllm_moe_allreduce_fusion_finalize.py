@@ -1,13 +1,24 @@
-import multiprocessing as mp
-import socket
 from typing import Any
 
 import numpy as np
 import pytest
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 import torch
 import torch.distributed as dist
 
 import flashinfer.comm as comm
+
+pytestmark = pytest.mark.gpu_resources(count=4)
+
 
 # todo(Yingyi): add benchmark and quant test
 
@@ -26,7 +37,7 @@ def _run_correctness_worker(
     world_size,
     rank,
     dtype,
-    distributed_init_port,
+    init_method,
     shared_expert_output,
     fc2_output,
     scale,
@@ -41,10 +52,9 @@ def _run_correctness_worker(
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    distributed_init_method = f"tcp://localhost:{distributed_init_port}"
     dist.init_process_group(
         backend="nccl",
-        init_method=distributed_init_method,
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -99,8 +109,14 @@ def _run_correctness_worker(
                     quant_out = torch.empty(
                         seq_len * hidden_size // 4, dtype=dtype, device=device
                     )
+                    # The kernel writes scale factors in SWIZZLED_128x4, which pads the
+                    # rows to 128 and the columns to 4.
                     scale_out = torch.empty(
-                        seq_len * hidden_size // SF_VEC_SIZE, dtype=dtype, device=device
+                        comm.compute_fp4_swizzled_layout_sf_size(
+                            seq_len, hidden_size // SF_VEC_SIZE
+                        ),
+                        dtype=torch.uint8,
+                        device=device,
                     )
                     routed_scaling_factor = 2.5
 
@@ -160,16 +176,18 @@ def _run_correctness_worker(
                     torch.cuda.synchronize()
 
                     # == Calculate reference output ==
+                    # Like the kernel: accumulate the top-k terms and the shared expert
+                    # in fp32, round to dtype once per rank.
                     expert_reduction = torch.sum(
-                        fc2_output_clone[expanded_idx_to_permuted_idx]
-                        * scale.unsqueeze(-1)
+                        fc2_output_clone[expanded_idx_to_permuted_idx].float()
+                        * scale.unsqueeze(-1).float()
                         * routed_scaling_factor,
                         dim=1,
                     )
 
                     torch_before_residual = (
-                        expert_reduction + shared_expert_output
-                    ) * world_size
+                        expert_reduction + shared_expert_output.float()
+                    ).to(dtype) * world_size
                     torch_residual = torch_before_residual + residual
                     torch_residual = torch_residual.to(torch.float32)
                     torch_output_hidden_states = rms_norm(
@@ -257,38 +275,20 @@ def _run_correctness_worker(
         dist.destroy_process_group(group=group)
 
 
-def get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
 def multi_process_parallel(
     world_size: int, dtype: torch.dtype, test_target: Any, target_args: tuple = ()
 ) -> None:
-    mp.set_start_method("spawn", force=True)
-
-    procs = []
-    distributed_init_port = get_open_port()
-    for i in range(world_size):
-        proc_args = (world_size, i, dtype, distributed_init_port) + target_args
-        proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
-        proc.start()
-        procs.append(proc)
-
-    for i in range(world_size):
-        procs[i].join()
-        assert procs[i].exitcode == 0, (
-            f"Process {i} failed with exit code {procs[i].exitcode}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            test_target,
+            [
+                (world_size, rank, dtype, init_method) + target_args
+                for rank in range(world_size)
+            ],
         )
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_trtllm_moe_finalize_allreduce_fusion(world_size, dtype):
     np.random.seed(42)

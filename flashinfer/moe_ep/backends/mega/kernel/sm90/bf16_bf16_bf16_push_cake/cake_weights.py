@@ -8,14 +8,14 @@ from ......core.validation.common import MoEEpConfigError
 from ......weights import MoEWeightPack
 
 if TYPE_CHECKING:
-    from ......kernel_src.sm90.cake_bf16_megamoe import Sm90CakeBf16Weights
+    from flashinfer.moe_ep.shims.sm90.cake_bf16 import Sm90CakeBf16Weights
 
     TransformedMegaWeights: TypeAlias = Sm90CakeBf16Weights
 
 
 def __getattr__(name: str) -> object:
     if name == "TransformedMegaWeights":
-        from ......kernel_src.sm90.cake_bf16_megamoe import Sm90CakeBf16Weights
+        from flashinfer.moe_ep.shims.sm90.cake_bf16 import Sm90CakeBf16Weights
 
         return Sm90CakeBf16Weights
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -30,7 +30,7 @@ def validate_transformed_mega_weights(
 ) -> None:
     import torch
 
-    from ......kernel_src.sm90.cake_bf16_megamoe import Sm90CakeBf16Weights
+    from flashinfer.moe_ep.shims.sm90.cake_bf16 import Sm90CakeBf16Weights
 
     if not isinstance(transformed_weights, Sm90CakeBf16Weights):
         raise MoEEpConfigError(
@@ -74,13 +74,14 @@ def preprocess_mega_weights(
 
     Accepts canonical bf16 weights only: this backend never quantizes, so a
     pre-quantized :class:`MoEWeightPack` (with scales) is rejected.  With
-    ``wcx`` (the layer's ``wcx_max_tokens`` > 0) the lossless compressed (WCX)
+    ``wcx`` (the layer's runner resolves WCX on: ``wcx_max_tokens`` > 0 with the
+    FC2 early-start pair, see ``wcx_resolves_on``) the lossless compressed (WCX)
     copies used by the decode rounds are attached as well (dual format); a
     layer that cannot be encoded keeps the bf16 path only.
     """
     import torch
 
-    from ......kernel_src.sm90.cake_bf16_megamoe import make_sm90_cake_bf16_weights
+    from flashinfer.moe_ep.shims.sm90.cake_bf16 import make_sm90_cake_bf16_weights
 
     if not isinstance(weights, MoEWeightPack):
         raise MoEEpConfigError(
@@ -120,7 +121,7 @@ def preprocess_mega_weights(
         weights.w13.contiguous(), weights.w2.contiguous()
     )
     if wcx:
-        from ......kernel_src.sm90.cake_bf16_megamoe.shim.cake_weights import (
+        from flashinfer.moe_ep.shims.sm90.cake_bf16.cake_weights import (
             encode_sm90_cake_wcx,
         )
 
