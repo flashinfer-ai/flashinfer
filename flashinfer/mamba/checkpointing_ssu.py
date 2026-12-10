@@ -984,6 +984,11 @@ def checkpointing_ssu(
         assert philox_rounds > 0, (
             f"philox_rounds must be > 0 with rand_seed, got {philox_rounds}"
         )
+        if state.dtype not in (torch.float16, torch.float8_e4m3fn, torch.int8):
+            raise ValueError(
+                "Philox SR (rand_seed) supports FP16, FP8 E4M3 and INT8 state only, "
+                f"got {state.dtype}"
+            )
     else:
         philox_rounds = 0
 

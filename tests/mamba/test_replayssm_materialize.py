@@ -112,6 +112,30 @@ def test_replayssm_materialize_rejects_non_bf16_input_dtype(
         )
 
 
+@pytest.mark.parametrize(
+    "state_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"]
+)
+def test_replayssm_materialize_rejects_philox_for_unsupported_state(
+    state_dtype: torch.dtype,
+) -> None:
+    """Philox SR is FP16/FP8/INT8-only; other states must not silently use RN."""
+    with pytest.raises(ValueError, match="supports FP16, FP8 E4M3 and INT8"):
+        _materialize(
+            [torch.empty(2, 1, 64, 64, dtype=state_dtype, device="cuda")],
+            [torch.empty(2, 1, 12, 64, dtype=torch.bfloat16, device="cuda")],
+            [torch.empty(2, 1, 12, 64, dtype=torch.bfloat16, device="cuda")],
+            [torch.empty(2, 1, 12, device="cuda")],
+            [torch.empty(1, device="cuda")],
+            torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
+            torch.ones(1, 1, dtype=torch.int32, device="cuda"),
+            torch.zeros(1, dtype=torch.int32, device="cuda"),
+            torch.ones(1, dtype=torch.int32, device="cuda"),
+            ring_buffer_len=12,
+            rand_seed=torch.ones(1, dtype=torch.int64, device="cuda"),
+            philox_rounds=5,
+        )
+
+
 def test_replayssm_materialize_bf16_replay_and_copy() -> None:
     """Positive replay, zero exact-copy, and source immutability in one launch."""
     torch.manual_seed(0)

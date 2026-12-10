@@ -3339,6 +3339,45 @@ def test_checkpointing_ssu_rejects_large_T(T):
         )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_checkpointing_ssu_rejects_seed_with_unsupported_state(
+    monkeypatch, state_dtype
+):
+    """Philox SR is FP16/FP8/INT8-only; other states must not silently use RN."""
+    import importlib
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    module = importlib.import_module("flashinfer.mamba.checkpointing_ssu")
+
+    def no_jit(*args, **kwargs):
+        raise AssertionError("checkpointing_ssu reached the JIT build")
+
+    monkeypatch.setattr(module, "_get_module", no_jit)
+    with FakeTensorMode():
+        state = torch.empty(3, 16, 64, 128, dtype=state_dtype, device="cuda:0")
+        x = torch.empty(1, 8, 16, 64, dtype=torch.bfloat16, device="cuda:0")
+        dt = torch.empty(1, 8, 16, 1, dtype=x.dtype, device=x.device).expand_as(x)
+        bc = torch.empty(1, 8, 1, 128, dtype=x.dtype, device=x.device)
+        with pytest.raises(ValueError, match="supports FP16, FP8 E4M3 and INT8"):
+            checkpointing_ssu(
+                state,
+                torch.empty(3, 16, 24, 64, dtype=x.dtype, device=x.device),
+                torch.empty(3, 1, 24, 128, dtype=x.dtype, device=x.device),
+                torch.empty(3, 16, 24, device=x.device),
+                torch.empty(3, dtype=torch.int32, device=x.device),
+                torch.empty(3, dtype=torch.int32, device=x.device),
+                x,
+                dt,
+                torch.empty(16, 64, 128, device=x.device),
+                bc,
+                bc,
+                torch.empty_like(x),
+                rand_seed=torch.empty(1, dtype=torch.int64, device=x.device),
+                philox_rounds=5,
+            )
+
+
 @pytest.mark.parametrize("nheads,head_dim,d_state,ngroups", _CONFIGS)
 @pytest.mark.parametrize(
     "paged_cache", [False, True], ids=["no_cache_indices", "paged_cache"]
