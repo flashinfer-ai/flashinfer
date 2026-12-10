@@ -711,9 +711,47 @@ void trtllm_paged_attention_decode(
     int64_t const raw_page_size = key_cache.size(-2);
     TVM_FFI_ICHECK(num_pages_k > 0 && raw_page_size > 0)
         << "Token-sparse attention requires non-empty key_cache and positive page size";
-    TVM_FFI_ICHECK(num_pages_k <= (int64_t{1} << 32) / raw_page_size)
-        << "Token-sparse attention KV pool row count exceeds TMA limit 2^32";
-    int64_t const num_rows = num_pages_k * raw_page_size;
+    constexpr int64_t kMaxTmaRows = int64_t{1} << 32;
+    bool const is_mla_sparse = (head_dim_q == 576 && head_dim_o == 512) ||
+                               (head_dim_q == 320 && head_dim_o == 256) ||
+                               (head_dim_q == 512 && head_dim_o == 512);
+    int64_t num_rows = 0;
+    if (is_mla_sparse) {
+      int64_t const row_stride_elts = head_dim_q;
+      int64_t page_span = 0;
+      if (num_pages_k > 1) {
+        TVM_FFI_ICHECK(key_cache.stride(0) > 0 &&
+                       key_cache.stride(0) <=
+                           std::numeric_limits<int64_t>::max() / stride_idx_factor)
+            << "Sparse MLA key_cache page stride must be positive and within int64 range";
+        int64_t const page_stride_elts = key_cache.stride(0) * stride_idx_factor;
+        TVM_FFI_ICHECK((page_stride_elts % row_stride_elts) == 0)
+            << "Sparse MLA key_cache page stride must be divisible by the head dimension";
+        int64_t const page_coord_stride = page_stride_elts / row_stride_elts;
+        TVM_FFI_ICHECK(page_coord_stride <= (kMaxTmaRows - 1) / (num_pages_k - 1))
+            << "Sparse MLA KV pool row count exceeds TMA limit 2^32";
+        page_span = (num_pages_k - 1) * page_coord_stride;
+      }
+      int64_t token_span = 0;
+      if (raw_page_size > 1) {
+        TVM_FFI_ICHECK(key_cache.stride(-2) > 0 &&
+                       key_cache.stride(-2) <=
+                           std::numeric_limits<int64_t>::max() / stride_idx_factor)
+            << "Sparse MLA key_cache token stride must be positive and within int64 range";
+        int64_t const token_stride_elts = key_cache.stride(-2) * stride_idx_factor;
+        TVM_FFI_ICHECK((token_stride_elts % row_stride_elts) == 0)
+            << "Sparse MLA key_cache token stride must be divisible by the head dimension";
+        int64_t const token_coord_stride = token_stride_elts / row_stride_elts;
+        TVM_FFI_ICHECK(token_coord_stride <= (kMaxTmaRows - 1 - page_span) / (raw_page_size - 1))
+            << "Sparse MLA KV pool row count exceeds TMA limit 2^32";
+        token_span = (raw_page_size - 1) * token_coord_stride;
+      }
+      num_rows = page_span + token_span + 1;
+    } else {
+      TVM_FFI_ICHECK(num_pages_k <= kMaxTmaRows)
+          << "Token-sparse attention KV pool row count exceeds TMA limit 2^32";
+      num_rows = num_pages_k;
+    }
     sparse_kv_pool_rows.k = num_rows;
     sparse_kv_pool_rows.v = num_rows;
     if (is_single_pool_dynamic_sparse_mla) {

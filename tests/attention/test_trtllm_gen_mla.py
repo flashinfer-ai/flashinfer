@@ -1636,6 +1636,99 @@ def test_trtllm_batch_decode_sparse_mla_nope_small_kv_cache(dtype):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("qk_rope_head_dim", [64, 0])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_trtllm_batch_decode_sparse_mla_padded_page_stride_last_row(
+    qk_rope_head_dim, dtype
+):
+    """Single-pool sparse MLA with padded page strides must cover the last live row
+    without zero-filling it or reading past an unmapped boundary."""
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("TRTLLM-GEN MLA only supports SM100, SM103, and SM107 GPUs")
+    torch.manual_seed(44)
+    kv_lora_rank = 512
+    head_dim = kv_lora_rank + qk_rope_head_dim
+    num_heads = 64
+    num_pages, page_size, page_stride_rows = 2, 32, 40
+    total_rows = (num_pages - 1) * page_stride_rows + page_size  # 72 rows (< 128 KiB)
+    last_live_row = total_rows - 1  # row 71 (beyond num_pages * page_size = 64)
+    topk = 256 if qk_rope_head_dim == 0 else 128
+    # Row 0 attends solely to row 71 (fails immediately if TMA zero-fills >= 64).
+    # Row 1 attends to live rows across both pages (0..31 and 40..71).
+    # Row 2 (for qk_rope_head_dim=0, topk=256) also spans tile 1 (tmaK_) with row 71.
+    live_rows = torch.cat(
+        [
+            torch.arange(0, page_size, dtype=torch.int32, device="cuda"),
+            torch.arange(
+                page_stride_rows, total_rows, dtype=torch.int32, device="cuda"
+            ),
+        ]
+    )
+    if qk_rope_head_dim == 0:
+        row_lists = [
+            torch.tensor([last_live_row], dtype=torch.int32, device="cuda"),
+            live_rows,
+            torch.cat([live_rows, live_rows, live_rows[-10:]]),
+        ]
+    else:
+        row_lists = [
+            torch.tensor([last_live_row], dtype=torch.int32, device="cuda"),
+            live_rows,
+        ]
+    batch_size = len(row_lists)
+    lengths = torch.tensor(
+        [int(r.numel()) for r in row_lists], dtype=torch.int32, device="cuda"
+    )
+    indices = torch.full((batch_size, topk), -1, dtype=torch.int32, device="cuda")
+    for b, r in enumerate(row_lists):
+        indices[b, : r.numel()] = r
+    query = (torch.randn(batch_size, 1, num_heads, head_dim, device="cuda") * 0.25).to(
+        dtype
+    )
+    bmm1_scale = 1.0 / math.sqrt(head_dim if qk_rope_head_dim == 0 else 192)
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8, device="cuda")
+
+    with tensor_at_unmapped_boundary((total_rows, head_dim), dtype) as backing:
+        backing.copy_((torch.randn(backing.shape, device="cuda") * 0.25).to(dtype))
+        # Ensure row 71 is clearly non-zero so zero-fill is unmistakable.
+        backing[last_live_row].copy_(
+            (torch.randn(head_dim, device="cuda") * 0.25 + 0.5).to(dtype)
+        )
+        # Fill padding gap rows 32..39 with a distinct sentinel (never indexed).
+        backing[page_size:page_stride_rows].fill_(10.0)
+        cache = torch.as_strided(
+            backing,
+            (num_pages, 1, page_size, head_dim),
+            (page_stride_rows * head_dim, page_size * head_dim, head_dim, 1),
+        )
+        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            query=query,
+            kv_cache=cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=indices.unsqueeze(1),
+            seq_lens=lengths,
+            max_seq_len=int(lengths.max().item()),
+            sparse_mla_top_k=topk,
+            sparse_mla_top_k_lens=lengths if qk_rope_head_dim == 0 else None,
+            bmm1_scale=bmm1_scale,
+            backend="trtllm-gen",
+        )
+        backing_f32 = backing.float().clone()
+
+    ref = torch.empty(
+        batch_size, 1, num_heads, kv_lora_rank, dtype=torch.float32, device="cuda"
+    )
+    for b, r in enumerate(row_lists):
+        kv_b = backing_f32[r.long()]
+        logits = (query[b, 0].float() @ kv_b.T) * bmm1_scale
+        ref[b, 0] = logits.softmax(dim=-1) @ kv_b[:, :kv_lora_rank]
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-1
+    torch.testing.assert_close(out.float(), ref, rtol=tol, atol=tol)
+
+
 def test_trtllm_batch_decode_mla_sparse_cum_seq_lens_q():
     trtllm_batch_decode_mla_sparse(
         batch_size=2,
