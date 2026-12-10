@@ -505,23 +505,34 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
 
         # Internode early return: the node-local blocks' FC2 runs last and the
         # dispatch warps reduce and return the node partials meanwhile
-        # (non-swap epi_warps layouts).  Below 1024 tokens per rank the return
-        # is too short to repay the deferred FC2's lost L2 reuse.
+        # (non-swap epi_warps layouts).  Gate on >= 8 MiB of BF16 return payload
+        # (T>=1024 for wide hidden=7168, T>=2048 for narrow hidden=2560; below
+        # that the short RDMA return does not repay deferred-FC2 L2 loss).
         early_return = (
             self.enable_nccl_gin
             and not token_back_by_dispatch
             and not is_swap_ab
             and self.max_tokens_per_rank >= 1024
+            and self.max_tokens_per_rank * self.hidden * 2 >= 8 * 1024 * 1024
             and TokenInPullTokenBackPush.early_return_eligible(
                 hidden=self.hidden, active_dispatch_warps=active_dispatch_warps
             )
         )
-        # From 2048 tokens per rank the early return runs in two phases: the
-        # remote origins' even tokens are computed, reduced and returned
-        # while their odd tokens are still computed.  Splitting the remote
-        # blocks costs weight reuse in the remote GEMM, which the earlier
-        # return only repays from 2048 tokens (1024: +2.7%).
-        ret_phases = 2 if early_return and self.max_tokens_per_rank >= 2048 else 1
+        # Two-phase early return splits remote blocks into even/odd halves.
+        # Wide models (hidden > 4096) pay a heavy extra weight read from that
+        # split, so T=2048..4096 keep one return phase with half the experts in
+        # seg0, switching to two phases from T>=8192.  Narrow models keep two
+        # phases from T>=2048 with a smaller seg0 prefix.
+        ret_phases = (
+            2
+            if early_return
+            and (
+                self.max_tokens_per_rank >= 8192
+                if self.hidden > 4096
+                else self.max_tokens_per_rank >= 2048
+            )
+            else 1
+        )
         self.token_comm = TokenInPullTokenBackPush(
             world_size=self.world_size,
             combine_format=self.combine_format,
@@ -586,12 +597,22 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             self.sched_ret_phases = self.token_comm.ret_phases
             self.sched_num_sources = self.world_size
             if self.token_comm.ret_phases == 2:
-                # Only the first two thirds of the experts run their local FC1
-                # ahead of the remote blocks (enough to cover the remote rows'
-                # arrival); the rest joins the deferred local segment, so the
-                # remote blocks, and with them both returns, start earlier.
+                # Only the leading experts run their local FC1 ahead of the
+                # remote blocks (enough to cover the remote rows' arrival);
+                # narrow models (hidden <= 4096) have tiny payloads and benefit
+                # from seg0=0 so remote blocks/returns start immediately and
+                # every local expert keeps its FC1->FC2 in L2 in last_segment.
+                self.sched_seg0_fc1_experts = (
+                    max(1, round(self.num_experts_per_rank * 2 / 3))
+                    if self.hidden > 4096
+                    else 0
+                )
+            elif self.token_comm.early_return and self.max_tokens_per_rank >= 2048:
+                # Wide T=2048..4096 single-phase early return: half the
+                # experts cover RDMA payload arrival while the rest stays in
+                # the deferred segment to overlap with the return put.
                 self.sched_seg0_fc1_experts = max(
-                    1, round(self.num_experts_per_rank * 2 / 3)
+                    1, self.num_experts_per_rank // 2
                 )
 
         if rank_dedup not in ("off", "dispatch", "bf16", "both", "local_partials"):
@@ -697,6 +718,26 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         self.local_zero_i32_count = local_leading // 4
         self.shared_zero_i32_count = shared_leading // 4
 
+        # Single-node FP8 inference pull protocol (verified bit-exact across
+        # Swap-AB & Native Pull): single-barrier tail, skip empty experts,
+        # live count push, and single-group schedule shortcut.
+        if (
+            self.fp8_scale_mode in ("blockwise", "per_tensor")
+            and self.world_size > 1
+            and not self.enable_nccl_gin
+            and not self.rank_dedup
+            and not self.generate_c
+            and not self.deterministic
+            and not self.grouped_token_back
+            and not self.fc2_in_kernel_topk_reduce
+        ):
+            tc = self.token_comm
+            tc.single_barrier_tail = True
+            tc.pull_skip_empty_experts = True
+            tc.push_live_counts = True
+            self._sched_group_shortcut = True
+            self._skip_empty_epilogue = True
+
     def sched_ext_fc1_peek_threshold(self) -> int:
         # Peek threshold must match the spin threshold (physical token-N tile)
         # so an early peek hit does not skip the spin and expose stale pool rows.
@@ -725,11 +766,10 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             + _round_up(pull_buffer_bytes, 128)
         )
         if self.token_comm.early_return:
-            # ret_mbar[Int64, stages] + ret_buffer of the early return's reduce
-            # (plus up to 128 B of padding before the 128-byte-aligned buffer).
+            # ret_mbar[Int64, stages] (ret_buffer aliases pull_buffer;
+            # pull_buffer_bytes() already covers max(pull, ret_buffer)).
             total += (
                 _round_up(self.token_comm.gin_reduce_stages * 8, 16)
-                + _round_up(self.token_comm.ret_buffer_bytes(), 128)
                 + 128
             )
         if self.token_back_standalone:
