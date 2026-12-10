@@ -1414,12 +1414,19 @@ class TestKernelInputValidation:
 
             return _wrapped
 
-        for key, fn in list(moe_swap_ab._blockscaled_kernel_cache.items()):
-            monkeypatch.setitem(
-                moe_swap_ab._blockscaled_kernel_cache, key, _record_stream(fn)
-            )
-        for key, fn in list(moe_finalize._kernel_cache.items()):
-            monkeypatch.setitem(moe_finalize._kernel_cache, key, _record_stream(fn))
+        monkeypatch.setattr(
+            moe_swap_ab,
+            "_blockscaled_kernel_cache",
+            {
+                key: _record_stream(fn)
+                for key, fn in moe_swap_ab._blockscaled_kernel_cache.items()
+            },
+        )
+        monkeypatch.setattr(
+            moe_finalize,
+            "_kernel_cache",
+            {key: _record_stream(fn) for key, fn in moe_finalize._kernel_cache.items()},
+        )
 
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
