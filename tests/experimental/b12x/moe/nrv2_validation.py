@@ -353,6 +353,12 @@ def expand_nrv2_projection(
     group = k // scales.shape[2]
     if scales.device != seeds.device or not bool(torch.isfinite(scales.float()).all()):
         raise ValueError("NRV2 control requires finite scales on the seed device")
+    if e > 1 and 4 * e * n * k > 1 << 30:  # bound the int64 temporaries per call
+        parts = [
+            expand_nrv2_projection(seeds[j : j + 1], scales[j : j + 1], codec=codec)
+            for j in range(e)
+        ]
+        return tuple(torch.cat(t) for t in zip(*parts))
     if codec in ("p1", "p3"):
         from b12x._lib.nrv_codec import P3, expand_words, p1_active
 

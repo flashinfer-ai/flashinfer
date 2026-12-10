@@ -1239,7 +1239,7 @@ def test_staged_capacity_plan_serves_short_inputs(source):
 
 
 @pytest.mark.parametrize("mode,tokens", [("a4", 64), ("a4", 1), ("a16", 8)])
-def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens):
+def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens, tmp_path):
     """autotune=True: the NRV2 tuning space holds the heuristic M8/M16 route block,
     so preparation measures candidates instead of rejecting the default."""
     import os
@@ -1306,7 +1306,10 @@ def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens):
             owners=(*call.owners, source),
         )
 
-    with PreparationSession(device=device, autotune=True, compile_workers=0) as s:
+    # A fresh selection cache: a saved pick would load without a race.
+    with PreparationSession(
+        device=device, autotune=True, compile_workers=0, cache_dir=tmp_path
+    ) as s:
         if hasattr(execution, "variants"):
             request = execution.request(
                 name="nrv2-autotune",
@@ -1323,6 +1326,53 @@ def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens):
         # Tuning ran: the heuristic and the forced M16 block were raced. (Pure A16
         # plans have only the heuristic block as a legal candidate.)
         assert result.benchmarked_candidates >= 2, result.benchmarked_candidates
+
+
+@pytest.mark.parametrize(
+    "codec,group,act",
+    [("p1", 128, "silu"), ("p3", 128, "gelu_tanh"), ("p2", 32, "silu")],
+)
+def test_staged_only_gated_formats_default_to_staged_m128(codec, group, act):
+    """Gated P1, P3 and P2 G32 A4, non-deterministic: above the fused loop's
+    token limit the default is the staged M128 tile (CPU, no kernel runs)."""
+    from types import SimpleNamespace
+
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe._preparation import _query
+    from b12x.moe.fused_moe._tuning import TUNING
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    e, h, i = 128, 2816, 768
+    plan = moe.plan_weights(
+        source=PackedSource(
+            format="nrv2", nrv2_group_size=group, w13_layout="w13", nrv_codec=codec
+        ),
+        activation=moe.ActivationSpec(
+            mode="a4", nonlinearity=act, io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=i),
+    )
+    # Query construction only reads immutable weight and device metadata.
+    experts = SimpleNamespace(
+        plan=plan,
+        num_experts=e,
+        hidden_size=h,
+        intermediate_size=i,
+        device=torch.device("cuda:0"),
+        _impl=SimpleNamespace(can_share_input=lambda **kwargs: True),
+    )
+    device = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    routing = moe.RoutingSpec(deterministic_output=False)
+
+    def default(tokens):
+        capacity = moe.ExecutionCapacity(max_tokens=tokens, top_k=8)
+        args = (capacity, tokens, routing, FrozenMapping(), FrozenMapping())
+        return TUNING.configure(_query(experts, *args), device=device).default
+
+    assert default(1024).backend == "w4a16"  # the fused loop within its limit
+    staged = default(1025)
+    assert (staged.backend, staged.dynamic_tile_m) == ("dynamic", 128)
+    assert staged.nvfp4_materialize_intermediate and staged.nvfp4_share_input
 
 
 def test_nrv2_tuning_space_holds_the_m16_route_block():

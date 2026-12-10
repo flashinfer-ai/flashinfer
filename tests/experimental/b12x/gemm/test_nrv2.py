@@ -651,6 +651,61 @@ def test_nrv_nvfp4_input_caller_workspace_plan_needs_no_scratch():
             blockscaled.mm_nvfp4_input(values[:0], block_scales, compact, plan=plan)
 
 
+def test_nrv_nvfp4_input_on_a_hybrid_plan_runs_a4_below_the_cutoff():
+    """A prequantized call on a hybrid plan runs A4 at every M, also at or below
+    a16_max_tokens (exact A16 children included)."""
+    device = _device()
+    from b12x.gemm import blockscaled
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation.types import require_prepared
+    from ._blockscaled import prepared
+
+    capacity, n, k = 64, 256, 512
+    seeds, scales, _ = _weights(n, k)
+    compact = blockscaled.pack_weight(
+        seeds.to(device), scales.to(device), recipe="nrv2"
+    )
+    parts = _weight_parts(compact)[:3]
+    unit = torch.ones(1, device=device, dtype=torch.float32)
+    source = torch.randn(capacity, k, device=device, dtype=torch.bfloat16)
+    options = dict(activation_mode="quantized", activation_global_scale=unit)
+    query = blockscaled.query_from_call(source, compact, **options)
+    hybrid = blockscaled.plan_regimes(query, exact_m=(4, 16), a16_max_tokens=8)
+    calls = {
+        rows: lambda state, rows=rows: PreparedCall(
+            run=lambda: state.run(source[:rows], *parts, activation_scale=unit)
+        )
+        for rows in hybrid.token_counts
+    }
+    workspace = torch.empty(64 << 20, dtype=torch.uint8, device=device)
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as s:
+        s.prepare((hybrid.request(name="hybrid", prepare_calls=calls),))
+        with prepared(source, compact, workspace=workspace, **options) as plan:
+            state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
+            sf_start = getattr(state, "resolve_rows", lambda rows: state)(64).offsets[0]
+            for rows in (1, 4, 8, 16, 33):
+                # The A4 reference plan quantizes the rows into its workspace.
+                expected = blockscaled.mm(
+                    source[:rows],
+                    compact,
+                    plan=plan,
+                    workspace=workspace,
+                    activation_global_scale=unit,
+                )
+                scale_size = (rows + 127) // 128 * ((k // 16 + 3) // 4) * 512
+                values = workspace[: rows * k // 2].view(rows, k // 2).clone()
+                block_scales = workspace[sf_start : sf_start + scale_size].clone()
+                actual = blockscaled.mm_nvfp4_input(
+                    values, block_scales, compact, plan=hybrid
+                )
+                # Same quantized inputs; the tiles may differ, so compare closely.
+                atol = 2e-2 * float(expected.float().abs().max())
+                torch.testing.assert_close(
+                    actual.float(), expected.float(), rtol=2e-2, atol=atol
+                )
+
+
 @pytest.mark.parametrize("w2s", [False, True])
 def test_nrv_a4_caller_workspace_of_any_shape_uses_byte_offsets(w2s):
     """A 2D [1, n] caller workspace gives the same A4 output as a flat one: the

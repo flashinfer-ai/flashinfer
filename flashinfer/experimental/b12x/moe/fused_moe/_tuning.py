@@ -1091,6 +1091,32 @@ def _default_config(
             dynamic_route_mode="grouped",
             nvfp4_materialize_intermediate=True,
         )
+    elif (
+        query.source_format == "nrv2"
+        and query.quant_mode == "nvfp4"
+        and _nrv_staged_only_format(query)
+        and not nrv2_a4_fused_selected(query, config)
+        and query.deterministic_output is not None
+        and query.controls.get("dynamic_nvfp4_materialized") is not False
+        and not query.apply_router_weight_on_input
+        and not query.collect_activation_amax
+    ):
+        # Above the fused loop's token limit only the staged phases decode these
+        # formats: take staged M128 where it is eligible.
+        staged = replace(
+            config,
+            backend="dynamic",
+            dynamic_tile_m=128,
+            dynamic_route_mode="grouped",
+            w4a16_route_mode=None,
+            w4a16_tile_config=None,
+            w4a16_block_size_m=None,
+            w4a16_pipeline_stages=None,
+            nvfp4_share_input=bool(query.shared_input_scales),
+            nvfp4_materialize_intermediate=True,
+        )
+        if _nvfp4_materialization_eligible(query, staged):
+            config = staged
     config = replace(
         config,
         nvfp4_share_input=bool(

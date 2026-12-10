@@ -16492,7 +16492,8 @@ def _nrv2_a4_single_token_routes(device, topk: int, torch_stream):
                 torch.tensor([8 * int(topk)], dtype=torch.int32).to(device),
             )
         torch_stream.synchronize()
-        _nrv2_a4_single_token_route_cache[key] = cached
+        # Keep the first published tensors: a graph may already read them.
+        cached = _nrv2_a4_single_token_route_cache.setdefault(key, cached)
     return cached
 
 
