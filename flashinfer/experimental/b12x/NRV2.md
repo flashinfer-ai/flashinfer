@@ -172,6 +172,9 @@ Routed W2-s A4 runs in the staged phases, the fused A4 loop (session plans only;
 dynamic kernels) and the unstaged dynamic tile (P2 with FC1 G128 only); the micro kernel is refused.
 W2-s and static-scale preparations store each projection's A4 globals as one `[4, E]` block
 (alpha, G, input multiplier, next multiplier); kernels read G and the fused loop's multipliers past the alpha.
+Optional FP32 weight scale_2 (as ModelOpt NVFP4 `weight_scale_2`) multiplies the block scales in the epilogue alpha:
+`pack_weight(..., weight_scale_2=s)` (one value, not with W2-s) and the `NRV2Weights` fields
+`w13_weight_scale_2` / `w2_weight_scale_2` (`[E]` or one value). Without it the alpha stays 1.
 Each activation quantizer computes dynamic E4M3 scales for groups of 16 values.
 E2M1 payload values have a maximum magnitude of 6. E4M3 block scales have a maximum magnitude of 448.
 Unit globals can lose very small values through scale underflow. Values beyond the scale range saturate.

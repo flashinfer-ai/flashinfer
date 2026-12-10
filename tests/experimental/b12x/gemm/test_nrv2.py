@@ -879,3 +879,58 @@ def test_nrv2_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
         actual = blockscaled.mm(source, weight, plan=plan, activation_global_scale=unit)
     expected = (reference.T.to(device).float() * 6).bfloat16()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "recipe,group,m,n,k,mode",
+    [
+        ("nrv2", 128, 1, 1024, 512, "a16"),  # SIMT GEMV
+        ("nrv1", 32, 8, 1024, 1024, "a16"),
+        ("nrv3", 16, 64, 256, 1024, "a16"),
+        ("nrv2", 128, 64, 256, 1024, "quantized"),
+        ("nrv3", 32, 1, 128, 512, "quantized"),
+    ],
+)
+def test_nrv_weight_scale_2_matches_folded_block_scales(recipe, group, m, n, k, mode):
+    """scale_2 = 4 gives the bits of the same weight with 4 folded into its E4M3
+    block scales; scale_2 = 1 gives the bits of no scale_2."""
+    device = _device()
+    from b12x._lib.nrv_codec import pack_p3_seeds
+    from b12x.gemm import blockscaled
+    from ._blockscaled import prepared
+
+    gen = torch.Generator().manual_seed(1210 + m)
+    if recipe == "nrv3":
+        seeds = pack_p3_seeds(torch.randint(0, 4096, (n, k // 4), generator=gen))
+    else:
+        cols = k // (16 if recipe == "nrv1" else 8)
+        seeds = torch.randint(0, 65536, (n, cols), generator=gen).to(torch.uint16)
+    # Scale bytes 24..80 with random signs: x4 stays exact in E4M3.
+    mag = torch.randint(24, 81, (n, k // group), generator=gen)
+    raw = mag | (torch.randint(2, mag.shape, generator=gen) << 7)
+    seeds = seeds.to(device)
+    scales = raw.to(torch.uint8).view(torch.float8_e4m3fn).to(device)
+    folded = (scales.float() * 4).to(torch.float8_e4m3fn)
+    unit = torch.ones(1, device=device)
+    weights = {
+        "none": blockscaled.pack_weight(seeds, scales, recipe=recipe),
+        "ones": blockscaled.pack_weight(
+            seeds, scales, recipe=recipe, weight_scale_2=unit
+        ),
+        "scaled": blockscaled.pack_weight(
+            seeds, scales, recipe=recipe, weight_scale_2=unit * 4
+        ),
+        "folded": blockscaled.pack_weight(seeds, folded, recipe=recipe),
+    }
+    source = torch.randn(m, k, generator=gen).to(device, torch.bfloat16)
+    options = dict(activation_mode=mode)
+    call = {}
+    if mode == "quantized":
+        options["activation_global_scale"] = call["activation_global_scale"] = unit
+    out = {}
+    for name, weight in weights.items():
+        with prepared(source, weight, **options) as plan:
+            out[name] = blockscaled.mm(source, weight, plan=plan, **call)
+    assert torch.equal(out["ones"], out["none"])
+    assert torch.equal(out["scaled"], out["folded"])
+    assert not torch.equal(out["scaled"], out["none"])

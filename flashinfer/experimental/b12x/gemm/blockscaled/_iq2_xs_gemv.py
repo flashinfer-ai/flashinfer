@@ -115,6 +115,7 @@ class IQ2XSGemv:
         metadata: cute.Pointer,
         lut: cute.Pointer,
         output: cute.Pointer,
+        alpha: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
     ):
@@ -124,6 +125,7 @@ class IQ2XSGemv:
             _flat(metadata),
             _flat(lut),
             _flat(output),
+            _flat(alpha),
             rows,
         ).launch(
             grid=((self.n + 3) // 4, (rows + self.tile_m - 1) // self.tile_m, 1),
@@ -196,6 +198,7 @@ class IQ2XSGemv:
         metadata: cute.Tensor,
         lut: cute.Tensor,
         output: cute.Tensor,
+        alpha: cute.Tensor,
         rows: Int32,
     ):
         thread, _, _ = cute.arch.thread_idx()
@@ -341,12 +344,12 @@ class IQ2XSGemv:
                 if row < Int64(rows):
                     total = warp_reduce(accum[r], _fadd)
                     if lane == 0:
-                        output[row * self.n + column] = total.to(BFloat16)
+                        output[row * self.n + column] = (total * alpha[0]).to(BFloat16)
 
 
 @program_cache
 def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs"):
-    types = (BFloat16, Uint16, Uint8, Uint16, BFloat16)
+    types = (BFloat16, Uint16, Uint8, Uint16, BFloat16, Float32)
     fake = tuple(
         make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16) for dtype in types
     )
@@ -358,7 +361,7 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs"):
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.iq2_xs.simt",
-                6,
+                7,
                 (ordinal, n, k, tile_m, codec)
                 + (
                     (("nrv1_prng", nrv_p1_codebook(codec)),)
@@ -369,8 +372,7 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs"):
         )
 
     def run(source, values, lut, metadata, output, alpha, stream):
-        del alpha
-        tensors = (source, values, metadata, lut, output)
+        tensors = (source, values, metadata, lut, output, alpha)
         pointers = tuple(
             make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
             for dtype, tensor in zip(types, tensors)

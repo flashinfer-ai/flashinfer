@@ -67,6 +67,16 @@ def _validate_nrv2_matrix(seeds, scales, *, group_size, k_alignment=128, codec="
         raise ValueError("NRV2 scales must be finite")
 
 
+def _expert_scale_2(scale_2: torch.Tensor | None, e: int, device) -> torch.Tensor:
+    """A new float32 [E] copy of one value or one value per expert (ones if None)."""
+    if scale_2 is None:
+        return torch.ones(e, dtype=torch.float32, device=device)
+    value = scale_2.to(device, torch.float32).reshape(-1).expand(e).clone()
+    if not bool((torch.isfinite(value) & (value > 0)).all()):
+        raise ValueError("NRV weight_scale_2 must be finite and positive")
+    return value
+
+
 def prepare_nrv2_moe_weights(
     w13_seeds: torch.Tensor,
     w13_scales: torch.Tensor,
@@ -83,6 +93,8 @@ def prepare_nrv2_moe_weights(
     w2_group_size: int | None = None,
     codec: str = "p2",
     p1_codebook: str | None = None,
+    w13_weight_scale_2: torch.Tensor | None = None,
+    w2_weight_scale_2: torch.Tensor | None = None,
 ) -> PreparedW4A16MoeWeights:
     """Prepare NRV2 experts without expanding the weight matrices.
 
@@ -108,6 +120,8 @@ def prepare_nrv2_moe_weights(
     have a partial last group (scales [E,H,ceil(I/128)]) and run only in the fused
     W4A16 loop. H stays % 128 (it is also the FC2 N of the 128-wide A4 tiles).
     The A16 paired planes keep H/I % 128.
+    ``w13_weight_scale_2`` / ``w2_weight_scale_2``: optional FP32 weight scale_2,
+    ``[E]`` or one value, that become the per-expert global scales (None: 1).
     """
     if codec not in ("p1", "p2", "p3"):
         raise ValueError("NRV W4A16 MoE supports codecs p1, p2 and p3")
@@ -205,14 +219,14 @@ def prepare_nrv2_moe_weights(
             )
         q13, s13 = pack_nrv2_matrix(w13_seeds, w13_scales, group_size=group_size)
         q2, s2 = pack_nrv2_matrix(w2_seeds, w2_scales, group_size=group_size)
-    unit = torch.ones(num_experts, dtype=torch.float32, device=w13_seeds.device)
+    device = w13_seeds.device
     return PreparedW4A16MoeWeights(
         w13=q13,
         w13_scale=s13,
-        w13_global_scale=unit,
+        w13_global_scale=_expert_scale_2(w13_weight_scale_2, num_experts, device),
         w2=q2,
         w2_scale=s2,
-        w2_global_scale=unit,
+        w2_global_scale=_expert_scale_2(w2_weight_scale_2, num_experts, device),
         workspace=_make_workspace(w13_seeds.device),
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,

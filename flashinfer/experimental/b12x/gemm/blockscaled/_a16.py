@@ -215,7 +215,10 @@ def _weight_parts(weight):
 
     if isinstance(weight, IQ2XSLinearWeight):
         # NRV W2-s weights carry their A4 alpha [G, G, T_G] as the global (fp4 stays False).
-        return weight.values, weight.metadata, weight.w2s_alpha, False
+        global_scale = (
+            weight.w2s_alpha if weight.w2s_alpha is not None else weight.weight_scale_2
+        )
+        return weight.values, weight.metadata, global_scale, False
     if isinstance(weight, NVFP4LinearWeight):
         return weight.values, weight.scale_mma, weight.global_scale, True
     if isinstance(weight, MXFP8LinearWeight):

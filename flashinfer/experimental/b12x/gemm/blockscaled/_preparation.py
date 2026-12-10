@@ -162,7 +162,9 @@ def compile_packed(
                 query.recipe in DENSE_BLOCK_CODECS and config.tile_m == 8,
                 False,
                 False,
-                alpha_is_one=not nvfp4_weight,
+                alpha_is_one=not (
+                    nvfp4_weight or query.global_scale_kind == "multiplier"
+                ),
                 target_occupancy_override=1,
                 weight_only=query.recipe,
                 alpha_reciprocal=query.global_scale_kind == "reciprocal",
@@ -394,7 +396,8 @@ class _PackedExecutionState:
             )
         _check_tensor("weight scale", scale_bytes, self.device, torch.uint8)
         w2s = q.global_scale_kind == "w2s"
-        if nvfp4_weight:
+        scaled = nvfp4_weight or q.global_scale_kind == "multiplier"
+        if scaled:
             _check_tensor(
                 "weight global scale", global_scale, self.device, torch.float32
             )
@@ -436,9 +439,7 @@ class _PackedExecutionState:
             _check_tensor("source", source, self.device, torch.bfloat16)
             out = _validate_output(source, out, q.out_features)
             reads = (source, values, scale_bytes) + (
-                (global_scale,)
-                if nvfp4_weight or (w2s and global_scale is not None)
-                else ()
+                (global_scale,) if scaled or (w2s and global_scale is not None) else ()
             )
             if q.recipe in IQ2_CODECS:
                 reads += (self.iq2_lut,)
@@ -473,7 +474,7 @@ class _PackedExecutionState:
                     self.iq2_lut if q.recipe in IQ2_CODECS else scale_bytes,
                     scale_bytes,
                     target,
-                    global_scale if nvfp4_weight else self.alpha_one,
+                    global_scale if scaled else self.alpha_one,
                     cuda_stream_to_int(stream),
                 )
                 if slices > 1:
@@ -537,11 +538,7 @@ class _PackedExecutionState:
                 packed_values,
                 packed_scales,
                 activation_scale if fp4 else alpha,
-                global_scale
-                if nvfp4_weight or w2s
-                else self.alpha_one
-                if fp4
-                else alpha,
+                global_scale if scaled or w2s else self.alpha_one if fp4 else alpha,
                 alpha,
                 m,
                 *constants,
@@ -592,13 +589,15 @@ class _PackedExecutionState:
         q, config = self.query, self.config
         if q.recipe not in NRV_RECIPES or config.mode != "quantized":
             raise ValueError("prequantized execution requires an NRV A4 plan")
-        if (weight_global is not None) != (q.global_scale_kind == "w2s"):
-            raise ValueError("W2-s alpha presence differs from preparation")
+        words = {"w2s": 36, "multiplier": 1}.get(q.global_scale_kind)
+        if (weight_global is not None) != (words is not None):
+            raise ValueError("weight global presence differs from preparation")
         if weight_global is not None:
-            # [G, G, T_G]: alpha = G (activation global 1), the table global and the LUT.
-            _check_tensor("W2-s alpha", weight_global, self.device, torch.float32)
-            if weight_global.numel() != 36:
-                raise ValueError("W2-s alpha must hold [G, G, T_G] (36 words)")
+            # W2-s [G, G, T_G]: alpha = G (activation global 1), the table global and
+            # the LUT; scale_2 [1]: alpha = scale_2.
+            _check_tensor("weight global", weight_global, self.device, torch.float32)
+            if weight_global.numel() != words:
+                raise ValueError(f"weight global must hold {words} words")
         if q.padded_in_features != q.in_features:
             raise ValueError("prequantized execution requires unpadded K")
         k = q.in_features
@@ -978,8 +977,8 @@ def _query_bf16_from_call(
         activation_scale_available=activation_global_scale is not None,
         global_scale_kind=weight.global_scale_kind
         if fp4
-        else "w2s"
-        if getattr(weight, "w2s_alpha", None) is not None
+        else getattr(weight, "global_scale_kind", "none")
+        if isinstance(weight, IQ2XSLinearWeight)
         else "none",
         source_contiguous=source.is_contiguous(),
         source_aligned=source.data_ptr() % 16 == 0,

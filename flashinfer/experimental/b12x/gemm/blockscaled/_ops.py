@@ -515,7 +515,7 @@ def linear_nvfp4_input(
     weight_global=None,
 ):
     """Packed NRV A4 GEMM on a producer-quantized NVFP4 activation (see run_prequantized).
-    ``weight_global``: the W2-s alpha [G, G, T_G] of the weight (BlockQuantLinearWeight.w2s_alpha).
+    ``weight_global``: the W2-s alpha [G, G, T_G] or the scale_2 [1] of the weight.
 
     With ``out`` the result is written in place and ``out`` is returned; the plan
     must be prepared with a provided output, as for ``linear``.

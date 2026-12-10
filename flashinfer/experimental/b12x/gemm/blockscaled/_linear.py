@@ -415,6 +415,7 @@ def pack_weight(
     global_scale: torch.Tensor | None = None,
     global_scale_kind: str = "multiplier",
     p1_codebook: str | None = None,
+    weight_scale_2: torch.Tensor | None = None,
 ) -> Weight:
     """Pack a serialized dense weight for ``blockscaled.mm``.
 
@@ -443,10 +444,14 @@ def pack_weight(
     (b12x._lib.nrv_codec.pack_p3_seeds) and the same scales.
     For an NRV recipe, ``global_scale`` (one FP32 G = A_w / 2688) selects the W2-s
     A4 prefill scales (b12x._lib.nrv_codec.w2s_scale_table); A16 ignores it.
+    ``weight_scale_2`` (one FP32 value, NRV recipes only, not with W2-s) multiplies
+    the E4M3 block scales, as the NVFP4 weight global does.
     """
 
     if p1_codebook is not None and recipe != "nrv1":
         raise ValueError("p1_codebook is specific to recipe='nrv1'")
+    if weight_scale_2 is not None and recipe not in ("nrv2", "nrv1", "nrv3"):
+        raise ValueError("weight_scale_2 is specific to the NRV recipes")
     if recipe in ("nrv2", "nrv1", "nrv3"):
         # A global scale selects the W2-s A4 prefill scales (G = A_w / 2688).
         if global_scale_kind != "multiplier":
@@ -457,6 +462,7 @@ def pack_weight(
             codec=recipe,
             p1_codebook=p1_codebook,
             w2s_global=global_scale,
+            weight_scale_2=weight_scale_2,
         )
     if recipe in BLOCK_CODECS:
         if (
@@ -1041,8 +1047,8 @@ def blockscaled_mm(
             plan=plan,
             global_scale_kind=rhs.global_scale_kind
             if fp4
-            else "w2s"
-            if getattr(rhs, "w2s_alpha", None) is not None
+            else rhs.global_scale_kind
+            if isinstance(rhs, IQ2XSLinearWeight)
             else "none",
             out=out,
             expected_m=expected_m,

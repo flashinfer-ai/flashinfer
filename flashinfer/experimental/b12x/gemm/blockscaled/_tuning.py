@@ -186,7 +186,7 @@ def _validate_query(query, device):
     kinds = (
         ("multiplier", "reciprocal")
         if query.recipe == "nvfp4"
-        else ("none", "w2s")  # w2s: NRV A4 prefill with W2-s scales
+        else ("none", "w2s", "multiplier")  # w2s: W2-s A4 prefill; multiplier: scale_2
         if query.recipe in NRV_RECIPES
         else ("none",)
     )

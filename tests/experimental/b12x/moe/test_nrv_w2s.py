@@ -67,6 +67,7 @@ def _run(
     probs,
     config,
     deterministic=True,
+    mode="a4",
 ):
     from b12x.preparation import FrozenMapping, PreparedCall, require_prepared
 
@@ -74,7 +75,7 @@ def _run(
     plan = moe.plan_weights(
         source=source,
         activation=moe.ActivationSpec(
-            mode="a4", nonlinearity=act, io_dtype=torch.bfloat16
+            mode=mode, nonlinearity=act, io_dtype=torch.bfloat16
         ),
         geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=i),
     )
@@ -1017,3 +1018,66 @@ def test_w2s_backend_rules():
     _validate_w2s_backend(
         query("nrv2_r128", mode="w4a16"), micro
     )  # A16 decode: not W2-s A4
+
+
+@pytest.mark.parametrize(
+    "codec,group,case,tokens,mode,path",
+    [
+        ("p2", 128, RELU2, 1, "a16", None),
+        ("p2", 128, RELU2, 1, "a4", "nondet"),  # M1 FP32 atomic route sum
+        ("p2", 32, SILU, 128, "a4", "fused"),
+        ("p3", 32, RELU2, 512, "a4", "staged"),
+        ("p1", 128, SILU, 512, "a4", "staged"),
+    ],
+)
+def test_moe_weight_scale_2_matches_folded_block_scales(
+    codec, group, case, tokens, mode, path
+):
+    """Per-expert scale_2 (2 or 4) gives the output of the same experts with scale_2
+    folded into their E4M3 block scales; scale_2 = 1 gives the output of none."""
+    from b12x.moe import fused_moe as moe
+    from b12x.preparation import PreparationSession
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    (e, h, i), topk, act = case
+    gen = torch.Generator().manual_seed(1210 + group + tokens)
+    rows = 2 * i if act == "silu" else i
+    up = [t.to(device) for t in _projection(codec, e, rows, h, group, gen)]
+    down = [t.to(device) for t in _projection(codec, e, h, i, group, gen)]
+    s13 = torch.tensor([2.0, 4.0], device=device).repeat(e // 2 + 1)[:e, None, None]
+    s2 = torch.full((1,), 2.0, device=device)
+    folded = moe.NRV2Weights(  # x2 and x4 stay exact for these E4M3 scale bytes
+        up[0],
+        (up[1].float() * s13).to(up[1].dtype),
+        down[0],
+        (down[1].float() * 2).to(down[1].dtype),
+    )
+    cases = {
+        "none": moe.NRV2Weights(*up, *down),
+        "ones": moe.NRV2Weights(*up, *down, w13_weight_scale_2=s2 / 2),
+        "scaled": moe.NRV2Weights(
+            *up, *down, w13_weight_scale_2=s13.flatten(), w2_weight_scale_2=s2
+        ),
+        "folded": folded,
+    }
+    xg = torch.Generator(device=device).manual_seed(31 + tokens)
+    x = (torch.randn(tokens, h, device=device, generator=xg) * 0.125).bfloat16()
+    scores = torch.rand(tokens, e, device=device, generator=xg)
+    ids = scores.topk(topk, -1).indices.to(torch.int32).contiguous()
+    probs = torch.softmax(torch.randn(tokens, topk, device=device, generator=xg), -1)
+    config = dict(zip(("staged", "fused"), _configs(moe))).get(path)
+    source = moe.PackedSource(format="nrv2", nrv2_group_size=group, nrv_codec=codec)
+    args = ((e, h, i), topk, act, x, ids, probs, config, path != "nondet", mode)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as s:
+        out = {k: _run(moe, s, source, w, *args).float() for k, w in cases.items()}
+
+    def rel(a, b):
+        return ((out[a] - out[b]).norm() / out[b].norm()).item()
+
+    # FP32 atomics (nondet) may change the last bit; a power of two commutes
+    # with every other rounding step.
+    tol = 1e-3 if path == "nondet" else 0.0
+    assert rel("ones", "none") <= tol
+    assert rel("scaled", "folded") <= max(tol, 1e-3)
+    assert rel("scaled", "none") > 0.1

@@ -202,6 +202,9 @@ class NRV2Weights:
     # multiplier itself (2688 / A_x). The A16 decode ignores them.
     w13_input_scale: Optional[torch.Tensor] = None
     w2_input_scale: Optional[torch.Tensor] = None
+    # Per-tensor FP32 weight scale_2 (as ModelOpt NVFP4), [E] or one value; None: 1.
+    w13_weight_scale_2: Optional[torch.Tensor] = None
+    w2_weight_scale_2: Optional[torch.Tensor] = None
 
     def __post_init__(self) -> None:
         if (self.w13_prefill_global is None) != (self.w2_prefill_global is None):

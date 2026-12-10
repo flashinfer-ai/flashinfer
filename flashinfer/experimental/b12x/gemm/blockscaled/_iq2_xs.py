@@ -40,10 +40,18 @@ class BlockQuantLinearWeight:
     # NRV W2-s A4 prefill (b12x._lib.nrv_codec.w2s_scale_table): FP32 [36] = [G, G, 0, 0, T_G]:
     # the A4 alpha with activation global 1, the table global and the 128-byte LUT; None: W1.
     w2s_alpha: torch.Tensor | None = None
+    # NRV per-tensor FP32 scale_2 [1], applied in the GEMM alpha; None: 1.
+    weight_scale_2: torch.Tensor | None = None
 
     @property
     def padded_in_features(self) -> int:
         return self.in_features
+
+    @property
+    def global_scale_kind(self) -> str:
+        if self.w2s_alpha is not None:
+            return "w2s"
+        return "none" if self.weight_scale_2 is None else "multiplier"
 
 
 IQ2XSLinearWeight = BlockQuantLinearWeight
@@ -123,6 +131,7 @@ def pack_nrv2_weight(
     codec: str = "nrv2",
     p1_codebook: str | None = None,
     w2s_global: torch.Tensor | None = None,
+    weight_scale_2: torch.Tensor | None = None,
 ) -> BlockQuantLinearWeight:
     """Retile NRV seeds and signed E4M3 scales without dequantization.
 
@@ -238,4 +247,14 @@ def pack_nrv2_weight(
 
         table = w2s_scale_table(g.cpu()).reshape(128).view(torch.float32).to(g.device)
         w2s_alpha = torch.cat((g.repeat(2), g.new_zeros(2), table)).contiguous()
-    return BlockQuantLinearWeight(values, metadata, k, n, codec, w2s_alpha)
+    if weight_scale_2 is not None:
+        if w2s_global is not None or weight_scale_2.numel() != 1:
+            raise ValueError(f"{name} weight_scale_2 is one value, without W2-s")
+        weight_scale_2 = (
+            weight_scale_2.to(seeds.device, torch.float32).reshape(1).clone()
+        )
+        if not bool((torch.isfinite(weight_scale_2) & (weight_scale_2 > 0)).all()):
+            raise ValueError(f"{name} weight_scale_2 must be finite and positive")
+    return BlockQuantLinearWeight(
+        values, metadata, k, n, codec, w2s_alpha, weight_scale_2
+    )

@@ -663,10 +663,10 @@ class B12XFP4ExpertWeights:
         ):
             globals_ = (self.a1_gscale, self.a2_gscale, self.w1_alphas, self.w2_alphas)
             if not any(t.is_meta for t in globals_):
-                # NRV W2-s / static-scale globals are prepared here (A4 global
-                # blocks) and immutable like the unit globals; the M1 epilogue
+                # NRV globals (unit, W2-s, static-scale or scale_2) are prepared
+                # here and immutable like the unit globals; the M1 epilogue
                 # applies them as the other dynamic paths do.
-                if (self.nrv_w2s or self.nrv_static_input) or all(
+                if self.source_format == "nrv2" or all(
                     bool(torch.all(t == 1.0).item()) for t in globals_
                 ):
                     object.__setattr__(
@@ -7587,11 +7587,12 @@ def nrv_a4_global_block(
     multiplier: torch.Tensor,
     next_multiplier: torch.Tensor,
     num_experts: int,
+    weight_scale_2: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The A4 globals of one NRV projection as one float32 [4, E] block:
 
-    row 0: the epilogue alpha weight_global / multiplier (as the ModelOpt NVFP4
-           runtime alphas, _prepare_modelopt_nvfp4_runtime_alphas);
+    row 0: the epilogue alpha weight_global * weight_scale_2 / multiplier (as the
+           ModelOpt NVFP4 runtime alphas, _prepare_modelopt_nvfp4_runtime_alphas);
     row 1: G = weight_global (W2-s T_G; 1 without W2-s);
     row 2: the projection's input multiplier; row 3: the next projection's
            (FC1: the FC2 input requantization of the fused A4 loop).
@@ -7615,6 +7616,8 @@ def nrv_a4_global_block(
     block[2].copy_(multiplier.to(device, torch.float32).expand(e))
     block[3].copy_(next_multiplier.to(device, torch.float32).expand(e))
     torch.div(block[1], block[2], out=block[0])
+    if weight_scale_2 is not None:
+        block[0].mul_(weight_scale_2.to(device, torch.float32).reshape(e))
     return block
 
 
@@ -7654,13 +7657,15 @@ def prepare_b12x_nrv2_weights(
         activation_mode="a4" if "nvfp4" in plan.quant_modes else "a16",
         codec=codec,
         p1_codebook=p1_codebook,
+        w13_weight_scale_2=weights.w13_weight_scale_2,
+        w2_weight_scale_2=weights.w2_weight_scale_2,
     )
     with torch.inference_mode(False):
         unit = torch.ones(
             plan.num_experts, dtype=torch.float32, device=value.w13.device
         )
     # W2-s: per-expert prefill globals G = A_w / 2688 become the A4 alphas (staged
-    # phases) and the A4 globals of the fused loop. The A16 decode keeps unit globals.
+    # phases) and the A4 globals of the fused loop. The A16 decode keeps the scale_2 globals.
     w2s = bool(getattr(plan, "nrv_w2s", False))
     if w2s != (weights.w13_prefill_global is not None):
         raise ValueError(
@@ -7696,8 +7701,9 @@ def prepare_b12x_nrv2_weights(
                         )
             g13 = weights.w13_prefill_global if w2s else None
             g2 = weights.w2_prefill_global if w2s else None
-            block13 = nrv_a4_global_block(g13, gs1, gs2, e)
-            block2 = nrv_a4_global_block(g2, gs2, one, e)
+            # scale_2 (ones without it) joins the alphas only, never G.
+            block13 = nrv_a4_global_block(g13, gs1, gs2, e, value.w13_global_scale)
+            block2 = nrv_a4_global_block(g2, gs2, one, e, value.w2_global_scale)
         for name, block in (("w13", block13), ("w2", block2)):
             if not bool(torch.isfinite(block).all()) or not bool((block > 0).all()):
                 raise ValueError(
