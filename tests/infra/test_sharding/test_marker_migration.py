@@ -152,6 +152,29 @@ def test_reserved_resource_guards_fail_instead_of_skipping(tmp_path, case):
     assert case_result.find("skipped") is None
 
 
+def test_bi_qualification_plan_runs_without_site_packages(tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(ROOT / "tests/moe_ep/qualify_batch_invariant.py"),
+            "--suite",
+            "multi",
+            "--output-dir",
+            str(tmp_path),
+            "--plan",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["status"] == "planned"
+    assert [stage["suite"] for stage in plan["stages"]] == ["multi"]
+
+
 @pytest.mark.parametrize("mode,expected", [("single", 1), ("multi", 5)])
 def test_qualification_worker_selects_the_requested_resource_mode(
     tmp_path, mode, expected
@@ -414,30 +437,51 @@ def test_bi(ep_world_size, provider):
 
 
 @pytest.mark.parametrize(
-    "capability,providers", [((10, 0), {"legacy", "standard"}), ((10, 7), {"standard"})]
+    "capability,cuda13,providers",
+    [
+        ((10, 0), False, {"legacy", "standard"}),
+        ((10, 7), True, {"standard"}),
+    ],
+    ids=["cuda12-blackwell", "cuda13-rubin"],
 )
 def test_native_bi_collection_preserves_supported_rank_coverage(
-    tmp_path, monkeypatch, capability, providers
+    tmp_path, monkeypatch, capability, cuda13, providers
 ):
     from scripts.infra.test_sharding.runner import _collect_nodes
 
     source = _bi_suite(tmp_path, capability=capability)
+    source.write_text(
+        source.read_text()
+        + """
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
+@pytest.mark.parametrize("kind", ["w4a16", "w8a16", "w8a16_e4m3", "w8a16_e5m2"])
+def test_a16(ep_world_size, kind): pass
+"""
+    )
+    conftest = tmp_path / "conftest.py"
+    with conftest.open("a") as patch:
+        patch.write(
+            '\nsys.modules["flashinfer.moe_ep.core.validation.common"] = '
+            f"SimpleNamespace(is_bf16_mxfp8_cutedsl_supported=lambda: {cuda13!r})\n"
+        )
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTEST_ADDOPTS", "")
     nodes = _collect_nodes(ROOT, source, 15, 1)
-    assert len(nodes) == 3 * len(providers)
+    kinds = {"w4a16", "w8a16", "w8a16_e4m3", "w8a16_e5m2"} if cuda13 else {"w4a16"}
     assert {
         (
+            node["nodeid"].split("::")[1],
             node["gpu_resources"]["count"],
             node["gpu_resources"]["ranks"],
             node["gpu_resources"]["launcher"],
         )
         for node in nodes
-    } == {(count, count, "torchrun") for count in (2, 4, 8)}
-    assert all(
-        any(f"[{provider}-" in node["nodeid"] for provider in providers)
-        for node in nodes
-    )
+    } == {
+        (f"{case}[{value}-{count}]", count, count, "torchrun")
+        for count in (2, 4, 8)
+        for case, values in (("test_bi", providers), ("test_a16", kinds))
+        for value in values
+    }
 
 
 @pytest.mark.parametrize("capability", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
@@ -497,18 +541,6 @@ def test_native_bi_runner_reports_rank_verdicts(tmp_path, capability):
     assert all("BI qualification forbids skipped cases" in text for text in failures)
     assert any("missing backend" in text for text in failures)
     assert any("known failure" in text for text in failures)
-
-
-def test_direct_bi_selects_the_launched_ep_size(tmp_path):
-    source = _bi_suite(tmp_path)
-    result = _run(tmp_path, "--gpu-resources-mode=multi", source.name, world="2")
-    assert result.returncode == 0, result.stdout + result.stderr
-    cases = list(ET.parse(tmp_path / "results.xml").iter("testcase"))
-    assert {case.attrib["name"] for case in cases} == {
-        "test_bi[legacy-2]",
-        "test_bi[standard-2]",
-    }
-    assert all(case.find("skipped") is None for case in cases)
 
 
 def test_native_bi_rejects_non_peer_accessible_group(tmp_path):

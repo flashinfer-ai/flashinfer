@@ -287,11 +287,11 @@ GPU capacity, and the runner records that unavailable coverage.
 
 Direct torchrun selects BI cases matching its world size. In native multi-GPU
 runs, the `megamoe_bi` marker applies strict qualification. Collection deselects
-unsupported arithmetic classes on supported GPUs. A group of GPUs with the same
-unsupported architecture reports its planned cases as skipped. On supported
-hardware, execution checks that the group is homogeneous, has local peer access
-and matches the declared world size. Skips, xfails or missing passing source
-coverage fail the batch. The common runner owns rank launch, timeouts and
-per-rank artifacts.
+unsupported arithmetic classes on supported GPUs, including W8A16 on CUDA
+toolkits older than 13. A group of GPUs with the same unsupported architecture
+reports its planned cases as skipped. On supported hardware, execution checks
+that the group is homogeneous, has local peer access and matches the declared
+world size. Skips, xfails or missing passing source coverage fail the batch.
+The common runner owns rank launch, timeouts and per-rank artifacts.
 The standalone `tests/moe_ep/qualify_batch_invariant.py` command remains available
 for host/Lean, single-GPU and explicitly sized multi-GPU qualification.

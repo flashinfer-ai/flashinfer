@@ -19,8 +19,6 @@ import signal
 import subprocess
 import sys
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 LEAN_DIR = ROOT / "flashinfer/batch_invariant/lean"
 FAMILIES = ("bf16", "nvfp4", "mxfp4", "mxfp8", "a16")
@@ -143,8 +141,22 @@ def supported_case(nodeid, params, arch):
     return True
 
 
+def _native_case_supported(item, arch):
+    params = getattr(getattr(item, "callspec", None), "params", {})
+    if str(params.get("kind", "")).startswith("w8a16"):
+        from flashinfer.moe_ep.core.validation.common import (
+            is_bf16_mxfp8_cutedsl_supported,
+        )
+
+        if not is_bf16_mxfp8_cutedsl_supported():
+            return False
+    return supported_case(item.nodeid, params, arch)
+
+
 def configure_native_qualification(config, items, capability, collecting):
     """Preserve BI qualification while the native runner owns rank launching."""
+    import pytest
+
     from scripts.infra.test_sharding.gpu_resources import (
         matches_gpu_mode,
         resources_for_item,
@@ -158,9 +170,8 @@ def configure_native_qualification(config, items, capability, collecting):
         ):
             retained.append(item)
             continue
-        params = getattr(getattr(item, "callspec", None), "params", {})
-        if capability not in SUPPORTED_CAPABILITIES or supported_case(
-            item.nodeid, params, arch
+        if capability not in SUPPORTED_CAPABILITIES or _native_case_supported(
+            item, arch
         ):
             retained.append(item)
             qualified.append(item)
@@ -200,6 +211,26 @@ def configure_native_qualification(config, items, capability, collecting):
 
 class QualificationGate:
     def __init__(self, arch=None, expected_sources=()):
+        # Planning can run before the test environment is installed.
+        import pytest
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(item, call):
+            report = yield
+            if report.skipped and (
+                self.selected_nodeids is None or item.nodeid in self.selected_nodeids
+            ):
+                # The native runner consumes case artifacts as well as exit status.
+                self.skipped.append(report.nodeid)
+                report.outcome = "failed"
+                report.longrepr = (
+                    f"BI qualification forbids skipped cases: {report.longrepr}"
+                )
+                if hasattr(report, "wasxfail"):
+                    del report.wasxfail
+            return report
+
+        self.pytest_runtest_makereport = pytest_runtest_makereport
         self.arch = arch
         self.passed = 0
         self.skipped = []
@@ -221,22 +252,6 @@ class QualificationGate:
             self.deselected.extend(item.nodeid for item in excluded)
             config.hook.pytest_deselected(items=excluded)
             items[:] = retained
-
-    @pytest.hookimpl(wrapper=True, tryfirst=True)
-    def pytest_runtest_makereport(self, item, call):
-        report = yield
-        if report.skipped and (
-            self.selected_nodeids is None or item.nodeid in self.selected_nodeids
-        ):
-            # The native runner consumes case artifacts, not just pytest's exit status.
-            self.skipped.append(report.nodeid)
-            report.outcome = "failed"
-            report.longrepr = (
-                f"BI qualification forbids skipped cases: {report.longrepr}"
-            )
-            if hasattr(report, "wasxfail"):
-                del report.wasxfail
-        return report
 
     def pytest_collectreport(self, report):
         if report.skipped:
@@ -266,6 +281,8 @@ class QualificationGate:
 
 
 def worker(args):
+    import pytest
+
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     arch = None
