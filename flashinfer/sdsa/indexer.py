@@ -147,25 +147,26 @@ def indexer_scores(
             query_scales, key_scales, key_cache
         )
         pages = 8  # per program: one query load per 512 keys
-        sdsa_scorer_kernel[(batch, -(-max_context // (PAGE * pages)))](
-            query,
-            query.stride(0),
-            query_scales,
-            key_cache,
-            key_cache.stride(0),
-            key_cache.stride(1),
-            key_scales,
-            key_scale_stride,
-            block_table,
-            block_table.stride(0),
-            context_lengths,
-            requests,
-            scores,
-            scores.stride(0),
-            ROWS=rows,
-            FMT=fmt,
-            PAGES=pages,
-        )
+        with torch.cuda.device(query.device):
+            sdsa_scorer_kernel[(batch, -(-max_context // (PAGE * pages)))](
+                query,
+                query.stride(0),
+                query_scales,
+                key_cache,
+                key_cache.stride(0),
+                key_cache.stride(1),
+                key_scales,
+                key_scale_stride,
+                block_table,
+                block_table.stride(0),
+                context_lengths,
+                requests,
+                scores,
+                scores.stride(0),
+                ROWS=rows,
+                FMT=fmt,
+                PAGES=pages,
+            )
         return
     if not is_cute_dsl_experimental_available():
         raise RuntimeError("indexer_scores needs CuTe DSL 4.7 or newer")
@@ -369,8 +370,9 @@ def indexer_threshold_select(
         int32 ``[tiles]``: zeroed once, and left zeroed by every call.
     ranges : torch.Tensor, optional
         int32 ``[2, rows]``, output: the range of slots holding each row's
-        candidates and ties. On SM90, a row with at most ``top_k`` valid keys
-        returns ``(-1, end)``, where ``end`` is its number of valid keys.
+        candidates and ties. On SM90, with both ``arrivals`` and ``ranges``, a row
+        with at most ``top_k`` valid keys returns ``(-1, end)``, where ``end``
+        is its number of valid keys.
         The sweep skips that row and leaves its threshold and counters unchanged.
         Other slots are unspecified.
     """
@@ -458,11 +460,13 @@ def _select_sm90(
     row_ends, tile_requests, block_table = tables
     thresholds, counters, arrivals, ranges, candidates = outputs
     fmt = _key_format(*keys)
-    tensors = (query, query_scales, row_ends, tile_requests, *outputs)
+    tensors = (query_scales, row_ends, tile_requests, *outputs)
     if not all(t.is_contiguous() for t in tensors if isinstance(t, torch.Tensor)):
-        raise ValueError("Queries, lengths, tables and outputs must be contiguous")
-    if key_cache.stride(2) != 1 or block_table.stride(1) != 1:
-        raise ValueError("Keys and the block table must have contiguous rows")
+        raise ValueError(
+            "Query scales, lengths, requests and outputs must be contiguous"
+        )
+    if query.stride(1) != 1 or key_cache.stride(2) != 1 or block_table.stride(1) != 1:
+        raise ValueError("Queries, keys and the block table must have contiguous rows")
     if not _scales_are_rows(key_scales):
         raise ValueError("A page's keys and their scales must be contiguous rows")
     tiles, sms = tile_requests.shape[0], get_device_sm_count(query.device)
@@ -532,6 +536,7 @@ def _select_sm90(
     )
     args = (
         query,
+        query.stride(0),
         query_scales,
         key_cache,
         key_cache.stride(0),
@@ -637,7 +642,7 @@ def top_k_from_candidates(
     """
     if not is_cute_dsl_experimental_available():
         raise RuntimeError("top_k_from_candidates needs CuTe DSL 4.7 or newer")
-    from ..cute_dsl.launch import launch
+    from ..cute_dsl.launch import argument_kind, launch
     from ..topk_varlen.kernels import block_scan
     from . import indexer_sm100
     from .indexer_sm100 import TOP_K_THREADS
@@ -669,6 +674,11 @@ def top_k_from_candidates(
             "block_table must be int32 [requests, blocks] with contiguous rows, "
             "and tile_requests contiguous int32 [ceil(rows / 128)]"
         )
+    if block_table is not None:
+        _, _, alignment, _ = argument_kind(block_table)
+        row_bytes = block_table.stride(0) * block_table.element_size()
+        if block_table.data_ptr() % alignment or row_bytes % alignment:
+            raise ValueError(f"block_table rows must be {alignment}-byte aligned")
     if top_keys.shape[1] >= 1 << 16:
         raise ValueError("top_k must be below 65536")
     if rows and top_keys.shape[1]:
@@ -787,23 +797,24 @@ def quantize_write_index_qk_nvfp4(
         ):
             raise ValueError("Keys, queries and their outputs must be contiguous rows")
         block = 16
-        sdsa_quantize_kernel[(-(-rows // block),)](
-            key,
-            key.stride(0),
-            slots,
-            key.shape[0],
-            query,
-            query.stride(0),
-            query_rows,
-            query.shape[0],
-            key_cache,
-            key_cache.stride(0),
-            key_scales.view(torch.uint8),
-            key_scales.stride(0),
-            packed_query,
-            query_scales.view(torch.uint8),
-            BLOCK=block,
-        )
+        with torch.cuda.device(key.device):
+            sdsa_quantize_kernel[(-(-rows // block),)](
+                key,
+                key.stride(0),
+                slots,
+                key.shape[0],
+                query,
+                query.stride(0),
+                query_rows,
+                query.shape[0],
+                key_cache,
+                key_cache.stride(0),
+                key_scales.view(torch.uint8),
+                key_scales.stride(0),
+                packed_query,
+                query_scales.view(torch.uint8),
+                BLOCK=block,
+            )
     elif rows:
         if not is_cute_dsl_experimental_available():
             raise RuntimeError(

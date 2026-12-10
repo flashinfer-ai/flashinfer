@@ -119,8 +119,9 @@ top_keys:    [rows, top_k] int32     output: the Top-K keys of each row
 any of them. A row of at most `top_k` pairs gets all its keys, then -1. In the
 example, the row's 4 pairs give the keys 0, 2, 3 and 4.
 
-On SM90, threshold select returns `(-1, end)` for a row with at most `top_k`
-valid keys. The sweep skips the row and leaves its threshold and counters unchanged.
+On SM90, when `arrivals` and `ranges` are supplied, threshold select returns
+`(-1, end)` for a row with at most `top_k` valid keys. The sweep skips the row
+and leaves its threshold and counters unchanged.
 `top_k_from_candidates` then writes keys 0 through `end - 1`, followed by -1
 padding. Pass both `block_table` and `tile_requests` to write each key as a
 physical slot in the paged cache. Padding stays -1.

@@ -480,6 +480,14 @@ def test_top_k_from_candidates_rejects_bad_shapes() -> None:
                 block_table=table,
                 tile_requests=requests,
             )
+    with pytest.raises(ValueError, match="block_table rows must be 16-byte aligned"):
+        top_k_from_candidates(
+            candidates,
+            ranges,
+            top_keys=top_keys,
+            block_table=zeros(2, 5)[:, :4],
+            tile_requests=zeros(1),
+        )
 
 
 @sm90_or_sm10x
@@ -1042,3 +1050,88 @@ def test_sm90_select_rejects_misaligned_candidates(repair) -> None:
             **repair_args,
         )
     torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="requires SM90")
+@pytest.mark.parametrize("padding", [0, 16])
+@torch.inference_mode()
+def test_sm90_select_repairs_nan_threshold(padding) -> None:
+    # Padded query rows force Triton. Packed rows can use cooperative repair.
+    query = torch.zeros(128, 64 + padding, device="cuda", dtype=torch.uint8)[:, :64]
+    query[:, 0] = 2  # E2M1 value 1
+    keys = torch.zeros(1, 64, 64, device="cuda", dtype=torch.uint8)
+    keys[0, 2, 0] = 4  # E2M1 value 2, the only nonzero score
+    scales = torch.ones(1, 64, 8, device="cuda").to(torch.float8_e4m3fn)
+    query_scales = torch.ones(128, 8, device="cuda").to(torch.float8_e4m3fn)
+    ends = torch.full((128,), 3, device="cuda", dtype=torch.int32)
+    ends[0] = 1
+    arrivals = torch.zeros(1, device="cuda", dtype=torch.int32)
+    ranges = torch.empty(2, 128, device="cuda", dtype=torch.int32)
+    thresholds = torch.full((128,), torch.nan, device="cuda")
+    counters = torch.zeros(128, 2, device="cuda", dtype=torch.int32)
+    candidates = torch.empty(128, 130, 2, device="cuda", dtype=torch.int32)
+    top_keys = torch.empty(128, 1, device="cuda", dtype=torch.int32)
+    indexer_threshold_select(
+        query,
+        keys,
+        ends,
+        torch.zeros_like(arrivals),
+        torch.zeros_like(arrivals).view(1, 1),
+        thresholds=thresholds,
+        counters=counters,
+        candidates=candidates,
+        max_context=3,
+        top_k=1,
+        query_scales=query_scales,
+        key_scales=scales,
+        arrivals=arrivals,
+        ranges=ranges,
+    )
+    top_k_from_candidates(candidates, ranges, top_keys=top_keys)
+    assert ranges[:, 0].tolist() == [-1, 1]
+    assert thresholds[0].isnan().item()
+    assert not thresholds[1:].isnan().any().item()
+    assert top_keys[0].item() == 0
+    assert (top_keys[1:] == 2).all().item()
+
+
+@pytest.mark.skipif(
+    MAJOR != 9 or torch.cuda.device_count() < 2, reason="requires two CUDA devices"
+)
+@torch.inference_mode()
+def test_sm90_triton_launches_on_tensor_device() -> None:
+    device = torch.device("cuda:1")
+    if torch.cuda.get_device_capability(device)[0] != 9:
+        pytest.skip("requires SM90 on cuda:1")
+    query = torch.ones(1, 128, device=device)
+    lengths = torch.ones(1, device=device, dtype=torch.int32)
+    output = torch.empty(1, 1, device=device)
+    fp8_keys = query.expand(64, -1).to(torch.float8_e4m3fn).view(1, 64, 128)
+    packed_keys = torch.empty(1, 64, 64, dtype=torch.uint8, device=device)
+    key_scales = torch.empty(1, 64, 8, dtype=torch.float8_e4m3fn, device=device)
+    packed_query = torch.empty(1, 64, dtype=torch.uint8, device=device)
+    query_scales = torch.empty(1, 8, dtype=torch.float8_e4m3fn, device=device)
+    with torch.cuda.device(0):
+        indexer_scores(
+            query.to(torch.float8_e4m3fn),
+            fp8_keys,
+            torch.zeros_like(lengths).view(1, 1),
+            lengths,
+            requests=torch.zeros_like(lengths),
+            scores=output,
+        )
+        assert torch.cuda.current_device() == 0
+        quantize_write_index_qk_nvfp4(
+            query.bfloat16(),
+            lengths.long(),
+            query.bfloat16(),
+            torch.zeros_like(lengths).long(),
+            key_cache=packed_keys,
+            key_scales=key_scales,
+            packed_query=packed_query,
+            query_scales=query_scales,
+        )
+        assert torch.cuda.current_device() == 0
+    assert output.item() == 128
+    assert (packed_query == 0x77).all().item()
+    assert torch.equal(packed_keys[0, 1], packed_query[0])
