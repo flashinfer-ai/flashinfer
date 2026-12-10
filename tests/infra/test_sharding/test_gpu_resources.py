@@ -368,3 +368,203 @@ raise RuntimeError("excluded module was imported")
         "test_keep_isolated",
         "test_keep_architecture",
     }
+
+
+# Real local rank groups need exclusive access to their rendezvous port blocks.
+@pytest.mark.node_exclusive
+@pytest.mark.parametrize(
+    "launcher,fixed_rendezvous",
+    [("self", None), ("torchrun", None), ("self", "port"), ("self", "prefix")],
+)
+def test_packed_groups_overlap_on_disjoint_gpus_and_resume(
+    tmp_path, monkeypatch, launcher, fixed_rendezvous
+):
+    # Native test workers supply their own rendezvous/rank environment.
+    for name in (
+        "MASTER_PORT",
+        "TORCHRUN_PREFIX",
+        "RANK",
+        "WORLD_SIZE",
+        "LOCAL_RANK",
+        "LOCAL_WORLD_SIZE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    serialized = fixed_rendezvous is not None
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    shared = tmp_path / "groups"
+    shared.mkdir()
+    resources = (
+        "count=4" if launcher == "self" else 'count=4, launcher="torchrun", ranks=4'
+    )
+    for name, peer in [("first", "second"), ("second", "first")]:
+        (suite / f"test_{name}.py").write_text(f"""
+import json, os, time
+from pathlib import Path
+import pytest
+@pytest.mark.gpu_resources({resources})
+def test_group():
+    shared = Path({str(shared)!r})
+    devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+    port = int(os.environ["MASTER_PORT"])
+    assert len(devices) == 4
+    assert os.environ["FLASHINFER_GPU_CAPACITY"] == "4"
+    record = shared / {name!r}
+    temporary = record.with_suffix(".tmp")
+    if os.environ.get("RANK", "0") == "0":
+        temporary.write_text(json.dumps(dict(devices=devices, port=port)))
+        temporary.replace(record)
+    deadline = time.monotonic() + 30
+    other = shared / {peer!r}
+    if {serialized!r}:
+        lock = shared / "active-group"
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            time.sleep(0.1)
+        finally:
+            os.close(descriptor)
+            lock.unlink()
+    else:
+        while not other.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert other.exists(), "the other GPU group did not overlap this one"
+        peer = json.loads(other.read_text())
+        assert set(devices).isdisjoint(peer["devices"])
+        assert port != peer["port"]
+""")
+    arguments = (
+        "run",
+        suite,
+        "--gpu-mode",
+        "multi",
+        "--pack-gpu-groups",
+        "--workers",
+        "1",
+    )
+    environment = {
+        "CUDA_VISIBLE_DEVICES": "4,5,6,7,8,9,10,11",
+        "MONITOR_TEST_MEMORY": "false",
+    }
+    if launcher == "torchrun":
+        pytest.importorskip("torch")
+        environment["TORCHRUN_PREFIX"] = (
+            f"{sys.executable} -m torch.distributed.run --standalone"
+        )
+    if fixed_rendezvous == "port":
+        environment["MASTER_PORT"] = "29500"
+    elif fixed_rendezvous == "prefix":
+        environment["TORCHRUN_PREFIX"] = (
+            "torchrun --rdzv-endpoint=localhost:1234 --log-dir=/tmp/--standalone"
+        )
+    first = _run(tmp_path, *arguments, env_override=environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    records = [json.loads((shared / name).read_text()) for name in ("first", "second")]
+    if serialized:
+        assert all(set(record["devices"]) == {"4", "5", "6", "7"} for record in records)
+        assert "fixed rendezvous configuration; using one group worker" in first.stdout
+    else:
+        assert set.union(*(set(record["devices"]) for record in records)) == set(
+            environment["CUDA_VISIBLE_DEVICES"].split(",")
+        )
+        assert {record["port"] for record in records} == {29500, 29600}
+    if not serialized:
+        resumed = _run(tmp_path, *arguments, env_override=environment)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert "PYTEST BATCH START" not in resumed.stdout
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="uses POSIX process groups and file locks"
+)
+def test_packed_failure_cleans_descendant_before_reusing_devices(tmp_path, monkeypatch):
+    for name in ("MASTER_PORT", "TORCHRUN_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    common = f"""
+import fcntl, json, os, subprocess, sys, time
+from pathlib import Path
+import pytest
+state = Path({str(state)!r})
+def wait(name):
+    deadline = time.monotonic() + 30
+    while not (state / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (state / name).exists(), name
+def record(name):
+    destination = state / name
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(json.dumps(os.environ["CUDA_VISIBLE_DEVICES"].split(",")))
+    temporary.replace(destination)
+"""
+    child = """
+import fcntl, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.2), sys.exit(0)))
+with open(sys.argv[1], 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    Path(sys.argv[2]).touch()
+    time.sleep(60)
+"""
+    (suite / "test_fail.py").write_text(
+        common
+        + f"""
+@pytest.mark.gpu_resources(count=2)
+def test_group():
+    subprocess.Popen([sys.executable, "-c", {child!r}, str(state / "lock"), str(state / "ready")])
+    wait("ready")
+    wait("peer")
+    record("failed")
+    assert False, "deliberate failure with a live descendant"
+"""
+    )
+    (suite / "test_peer.py").write_text(
+        common
+        + """
+@pytest.mark.gpu_resources(count=2)
+def test_group():
+    record("peer")
+    wait("reused")
+"""
+    )
+    (suite / "test_reuse.py").write_text(
+        common
+        + """
+@pytest.mark.gpu_resources(count=2)
+def test_group():
+    wait("failed")
+    current = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+    assert current == json.loads((state / "failed").read_text())
+    assert set(current).isdisjoint(json.loads((state / "peer").read_text()))
+    with (state / "lock").open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (state / "reused").touch()
+"""
+    )
+    timing = tmp_path / "timing.csv"
+    timing.write_text(
+        "nodeid,estimated_seconds\ntest_fail.py::test_group,3\ntest_peer.py::test_group,2\ntest_reuse.py::test_group,1\n"
+    )
+    result = _run(
+        tmp_path,
+        "run",
+        suite,
+        "--pack-gpu-groups",
+        "--gpu-mode",
+        "multi",
+        "--duration-estimates",
+        str(timing),
+        "--timeout-grace-seconds",
+        "1",
+        env_override={
+            "CUDA_VISIBLE_DEVICES": "4,5,6,7",
+            "MONITOR_TEST_MEMORY": "false",
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (state / "reused").exists(), result.stdout + result.stderr
+    summary = json.loads((tmp_path / "junit/run-summary.json").read_text())
+    assert summary["complete"] and summary["synthetic"] == 0
+    assert summary["outcomes"]["passed"] == 2 and summary["outcomes"]["failed"] == 1

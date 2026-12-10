@@ -15,6 +15,7 @@ import pytest
 
 from scripts.infra import unit_test_runner
 from scripts.infra.test_sharding import runner
+from scripts.infra.test_sharding.gpu_resources import GpuResources
 from scripts.infra.test_sharding.models import (
     Batch,
     CollectedNode,
@@ -721,33 +722,45 @@ def test_final_status_reports_elapsed_against_deadline(
     assert "deadline_elapsed=35.5s deadline=120s" in output
 
 
-@pytest.mark.parametrize("timeout_policy", ["skip", "fail"])
-def test_worker_exception_is_reported_as_infrastructure_error(
+@pytest.mark.parametrize(
+    "timeout_policy,error",
+    [("skip", "exception"), ("fail", "exception"), ("fail", "cleanup")],
+)
+def test_worker_infrastructure_errors_leave_pending_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     timeout_policy: str,
+    error: str,
 ) -> None:
-    node = CollectedNode.from_nodeid("tests/test_sample.py::test_case", 0)
-    batch = Batch(
-        id="batch-1",
-        source_file=node.source_file,
-        nodeids=(node.nodeid,),
-        estimated_ms=1000,
-        overhead_ms=0,
-        oversized=False,
+    packed = error == "cleanup"
+    resources = GpuResources(2) if packed else None
+    nodes = tuple(
+        CollectedNode.from_nodeid(
+            f"tests/test_sample_{index}.py::test_case", index, gpu_resources=resources
+        )
+        for index in range(2 if packed else 1)
     )
-    unit = Unit(
-        id="unit-1",
-        batches=(batch,),
-        estimated_ms=1000,
-        oversized=False,
-        shard_index=0,
-    )
-    plan = Plan(
-        options=PlanningOptions(),
-        nodes=(node,),
-        units=(unit,),
-    )
+    units = []
+    for index, node in enumerate(nodes):
+        batch = Batch(
+            id=f"batch-{index}",
+            source_file=node.source_file,
+            nodeids=(node.nodeid,),
+            estimated_ms=1000,
+            overhead_ms=0,
+            oversized=False,
+            gpu_resources=resources,
+        )
+        units.append(
+            Unit(
+                id=f"unit-{index}",
+                batches=(batch,),
+                estimated_ms=1000,
+                oversized=False,
+                shard_index=0,
+            )
+        )
+    plan = Plan(options=PlanningOptions(), nodes=nodes, units=tuple(units))
     execution = runner.ExecutionSettings(
         workers=1,
         shard_index=0,
@@ -758,11 +771,28 @@ def test_worker_exception_is_reported_as_infrastructure_error(
             timeout_policy=timeout_policy,
         ),
         monitor_memory=False,
+        pack_gpu_groups=packed,
     )
-    monkeypatch.setattr(runner, "visible_devices", lambda: [None])
+    monkeypatch.setattr(
+        runner, "visible_devices", lambda: ["4", "5"] if packed else [None]
+    )
+    if packed:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+        monkeypatch.delenv("MASTER_PORT", raising=False)
+        monkeypatch.delenv("TORCHRUN_PREFIX", raising=False)
+    attempted = []
+    diagnostic = (
+        "cannot clean residual pytest process group"
+        if packed
+        else "cannot start pytest"
+    )
 
-    def fail_batch(_request):
-        raise OSError("cannot start pytest")
+    def fail_batch(request):
+        attempted.append(request.unit.id)
+        if packed:
+            assert request.device == "4,5" and request.gpu_capacity == 2
+            return BatchExecution("infrastructure", diagnostic)
+        raise OSError(diagnostic)
 
     monkeypatch.setattr(runner, "execute_batch", fail_batch)
 
@@ -786,14 +816,15 @@ def test_worker_exception_is_reported_as_infrastructure_error(
             / "shard-0000.done.json"
         ).read_text(encoding="utf-8")
     )
-    assert any(
-        "cannot start pytest" in error for error in done["infrastructure_errors"]
-    )
+    assert any(diagnostic in message for message in done["infrastructure_errors"])
     assert not list((tmp_path / "junit").glob("shards/*/units/*/batches/*.xml"))
     summary = json.loads(
         (tmp_path / "junit" / "run-summary.json").read_text(encoding="utf-8")
     )
     assert summary["complete"] is False
+    if packed:
+        assert attempted == ["unit-0"], "uncertain cleanup must prevent device reuse"
+        assert nodes[1].nodeid in summary["pending_nodes"]
     closure = summary["attempts"][0]["closure"]
     assert closure["infrastructure_error"] is True
     assert closure["infrastructure_errors"]

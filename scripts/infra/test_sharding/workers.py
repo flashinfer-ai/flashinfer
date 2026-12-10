@@ -58,6 +58,7 @@ class BatchExecutionRequest:
     monitor_memory: bool
     memory_interval: float
     gpu_capacity: int | None = None
+    isolate_rendezvous: bool = False
     pytest_command_prefix: tuple[str, ...] = ()
     abort_event: threading.Event | None = None
 
@@ -501,7 +502,13 @@ def _pytest_command(
 
     resources = request.batch.gpu_resources
     if resources is not None and resources.launcher != "self":
-        return launch_command(resources, arguments)
+        port = None
+        if request.isolate_rendezvous:
+            port = int(
+                os.environ.get("MASTER_PORT")
+                or _worker_master_port(request.worker_index)
+            )
+        return launch_command(resources, arguments, rendezvous_port=port)
     prefix = () if resources is not None else request.pytest_command_prefix
     return [*prefix, sys.executable, "-m", "pytest", *arguments]
 
