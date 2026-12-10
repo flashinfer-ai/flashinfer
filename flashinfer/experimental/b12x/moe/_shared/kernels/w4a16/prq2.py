@@ -11,6 +11,7 @@ from b12x._lib.prq_codec import (
     p1_default_codebook,
     p1_rows_scale_format,
     seed_bytes_error,
+    seed_words,
     weight_scale_2_error,
 )
 
@@ -28,10 +29,7 @@ def pack_prq2_matrix(
     _validate_prq2_matrix(seeds, scales, group_size=group_size)
     e, n, k8 = seeds.shape
     k = k8 * 8
-    seeds = seeds.contiguous()
-    if seeds.data_ptr() % 4:  # an int32 view needs a 4-byte-aligned address
-        seeds = seeds.clone()
-    words = seeds.view(torch.int32).permute(0, 2, 1)
+    words = seed_words(seeds, torch.int32).permute(0, 2, 1)
     words = words.reshape(e, k // 16, n // 16, 2, 8).transpose(-2, -1).contiguous()
     metadata = scales.view(torch.uint8).permute(0, 2, 1)
     metadata = (
@@ -193,14 +191,7 @@ def prepare_prq2_moe_weights(
         raise ValueError("PRQ2 expert projection dimensions do not match")
     word = torch.int32 if codec == "p3" else torch.uint16
     # A non-contiguous or unaligned byte tensor gets one dense, aligned copy.
-    w13_seeds, w2_seeds = (
-        (
-            s
-            if s.is_contiguous() and s.data_ptr() % seed_item == 0
-            else s.clone(memory_format=torch.contiguous_format)
-        ).view(word)
-        for s in (w13_seeds, w2_seeds)
-    )
+    w13_seeds, w2_seeds = (seed_words(s, word) for s in (w13_seeds, w2_seeds))
     if activation_mode not in {"a16", "a4"}:
         raise ValueError("PRQ2 activation_mode must be a16 or a4")
     if activation_mode == "a4":

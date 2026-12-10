@@ -154,6 +154,19 @@ def seed_bytes_error(name: str, layout: str, seeds) -> str | None:
     )
 
 
+def seed_words(seeds: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``seeds.view(dtype)``, through one dense copy only when the bytes are not
+    contiguous or not aligned for the word view (address and storage offset)."""
+    ratio = dtype.itemsize // seeds.element_size()
+    if (
+        not seeds.is_contiguous()
+        or seeds.data_ptr() % dtype.itemsize
+        or seeds.storage_offset() % ratio
+    ):
+        seeds = seeds.clone(memory_format=torch.contiguous_format)
+    return seeds.view(dtype)
+
+
 def weight_scale_2_error(name: str, value, counts: tuple[int, ...]) -> str | None:
     """The error text for a weight_scale_2 that is not float32 [n], n in counts."""
     if (
@@ -206,9 +219,7 @@ def _seed_values(codec: PrqCodec, seeds: torch.Tensor) -> torch.Tensor:
     if codec is P3 and seeds.dtype in (torch.int32, torch.uint8):
         return unpack_p3_seeds(seeds)
     if seeds.dtype == torch.uint8:  # seed bytes: little-endian uint16 seeds
-        if not seeds.is_contiguous() or seeds.data_ptr() % 2:
-            seeds = seeds.clone(memory_format=torch.contiguous_format)
-        seeds = seeds.view(torch.uint16)
+        seeds = seed_words(seeds, torch.uint16)
     return seeds.to(torch.int32).to(torch.int64) & ((1 << codec.seed_bits) - 1)
 
 

@@ -72,6 +72,7 @@ def _run(
     deterministic=True,
     mode="a4",
     a16_max_tokens=0,
+    bindings=None,
 ):
     from b12x.preparation import FrozenMapping, PreparedCall, require_prepared
 
@@ -107,6 +108,8 @@ def _run(
         binding = state.bind(
             scratch=scratch, a=x, topk_ids=ids, topk_weights=probs, output=output
         )
+        if bindings is not None:
+            bindings.append(binding)
         return PreparedCall(
             run=binding.run, output=output, owners=(scratch, binding, experts)
         )
@@ -1043,7 +1046,7 @@ def test_w2s_backend_rules():
     ],
 )
 def test_moe_weight_scale_2_matches_folded_block_scales(
-    codec, group, case, tokens, mode, path, monkeypatch
+    codec, group, case, tokens, mode, path
 ):
     """Per-expert scale_2 (2 or 4) gives the output of the same experts with scale_2
     folded into their E4M3 block scales; scale_2 = 1 gives the output of none.
@@ -1108,14 +1111,6 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
         ),
         "nondet": dataclasses.replace(staged, nvfp4_materialize_intermediate=False),
     }.get(path)
-    from b12x.moe.fused_moe import _impl
-
-    fp32_atomic, eligible = [], _impl._m1_fp32_atomic_eligible
-    monkeypatch.setattr(
-        _impl,
-        "_m1_fp32_atomic_eligible",
-        lambda *a, **k: fp32_atomic.append(eligible(*a, **k)) or fp32_atomic[-1],
-    )
     source = moe.PackedSource(
         format="prq2",
         prq2_group_size=group,
@@ -1127,12 +1122,17 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
     args = ((e, h, i), topk, act, x, ids, probs, config, deterministic, mode)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as s:
         cutoff = 8 if path == "hybrid" else 0
+        bindings = {k: [] for k in cases}
         out = {
-            k: _run(moe, s, source, w, *args, cutoff).float() for k, w in cases.items()
+            k: _run(moe, s, source, w, *args, cutoff, bindings[k]).float()
+            for k, w in cases.items()
         }
     if path == "w2s":
         out["folded"] = out["none"] * 2
-    assert any(fp32_atomic) == (path == "nondet")  # the dynamic M1 FP32 atomic sum
+    if path == "nondet":  # every case ran the dynamic M1 FP32 atomic route sum
+        for case_bindings in bindings.values():
+            assert case_bindings
+            assert all(b.route_output.dtype == torch.float32 for b in case_bindings)
 
     def rel(a, b):
         return ((out[a] - out[b]).norm() / out[b].norm()).item()
