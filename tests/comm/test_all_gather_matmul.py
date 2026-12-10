@@ -33,9 +33,14 @@ OUT_HID = 2048
 
 
 def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+    except OSError:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            return s.getsockname()[1]
 
 
 # Reference gather then matmul implementation
@@ -98,7 +103,7 @@ def test_all_gather_matmul(world_size, dtype: torch.dtype):
     if get_compute_capability(torch.device("cuda:0"))[0] >= 10 and not (
         is_cuda_tile_available(torch.device("cuda:0"))
     ):
-        pytest.skip("cuTile compiler (tileiras) is not available")
+        pytest.skip("cuTile toolchain is not available")
     port = get_open_port()
     mp.spawn(unit_test, args=(world_size, port, dtype), nprocs=world_size, join=True)
 
