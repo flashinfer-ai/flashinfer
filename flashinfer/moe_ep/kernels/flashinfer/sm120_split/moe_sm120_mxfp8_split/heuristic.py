@@ -403,7 +403,7 @@ def select_xnuma_compact_rec(
     if env:
         return env not in ("0", "false", "off")
     ep = int(expert_parallel_size)
-    min_t = 512 if ep == 4 else (4096 if ep == 8 else 8192)
+    min_t = 512 if ep in (4, 8) else 8192
     return int(tokens_per_rank) >= min_t
 
 

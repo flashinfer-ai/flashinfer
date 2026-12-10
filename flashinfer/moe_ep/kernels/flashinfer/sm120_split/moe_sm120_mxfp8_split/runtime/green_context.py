@@ -520,13 +520,25 @@ class NativeGreenContextGraph:
             k2_stream.wait_event(capture_ready)
             launch_k1()
             sender_done = None
+            split_sender_active = bool(
+                overlap_sender_active
+                and pack_fwd_sm
+                and early_forwarder
+                and getattr(xnuma, "has_split_sender", False)
+            )
             if overlap_sender_active:
-                # Overlap chunked cross-domain sender on K2's stream concurrently
-                # with K1 (isolated GC1 in green mode, or free SMs in seq_full_gpu).
-                xnuma.launch_sender(k2_stream, t0_pf=xnuma_t0_pf)
-                if early_forwarder:
-                    sender_done = torch.cuda.Event()
-                    sender_done.record(k2_stream)
+                if split_sender_active:
+                    # Stage records + chunks on k2_stream (~50-80 us), then launch K2
+                    # immediately while 1-CTA sender_pace -> forwarder runs on
+                    # forward_stream on the reserved forwarder SMs.
+                    xnuma.launch_sender_stage(k2_stream, t0_pf=xnuma_t0_pf)
+                else:
+                    # Overlap chunked cross-domain sender on K2's stream concurrently
+                    # with K1 (isolated GC1 in green mode, or free SMs in seq_full_gpu).
+                    xnuma.launch_sender(k2_stream, t0_pf=xnuma_t0_pf)
+                    if early_forwarder:
+                        sender_done = torch.cuda.Event()
+                        sender_done.record(k2_stream)
             forwarder_done = None
             if pack_fwd_sm and xnuma is not None and early_forwarder:
                 # Launch K2 FIRST (with k2_sms - reserve_fwd_sms CTAs) so K2 claims
@@ -534,9 +546,14 @@ class NativeGreenContextGraph:
                 # on the reserved SMs (3 CTAs/SM on SM120) without starving behind K2.
                 if launch_k2 is not None:
                     launch_k2()
-                forwarder_done = xnuma.launch_forwarder_from(
-                    sender_done if sender_done is not None else capture_ready
-                )
+                if split_sender_active:
+                    forwarder_done = xnuma.launch_sender_pace_and_forwarder_from(
+                        capture_ready
+                    )
+                else:
+                    forwarder_done = xnuma.launch_forwarder_from(
+                        sender_done if sender_done is not None else capture_ready
+                    )
             else:
                 if xnuma is not None and early_forwarder:
                     # Early forwarder (p2p_split with K2 tail reclaim, see

@@ -1667,22 +1667,27 @@
     {
      "tokens": 24576,
      "knobs": {
-      "backend": "hybrid",
-      "k1_n": 64,
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
-       56,
-       8,
-       8,
+       72,
+       0,
+       0,
        38
       ]
      },
-     "p50_us": 78526.5,
-     "default_us": 84276.7,
-     "confirm": {
-      "best_us": 78687.2,
-      "default_us": 84172.3,
-      "seed": 6197
-     }
+     "note": "DSv4.1-Flash EP8 large-T fix (2026-12-10): replace stale hybrid 64-tile anchor with p2p_split 128x128x128 s2 + split sender_pace + packed 4-CTA forwarder."
     }
    ]
   },

@@ -1107,13 +1107,19 @@ class MegaMoESm120W4A8Frontend:
         if res_env:
             k2_res_fwd = int(res_env)
         elif pack_fwd_sm and xnuma_preview is not None:
-            # forwarder_rlc_kernel fits 3 CTAs/SM on SM120; reserve
-            # ceil(n_cross * fsplit / 3) SMs so all forwarder CTAs co-reside
-            # without starving behind persistent K2.
-            fwd_ctas = int(xnuma_preview.layout.n_cross) * int(
-                xnuma_preview.layout.fsplit
+            # Reserve ceil(fwd_ctas / fwd_ctas_per_sm) SMs so all forwarder CTAs
+            # co-reside without starving behind persistent K2 (e.g. 2 SMs for
+            # packed 4-CTA forwarder at 2 CTAs/SM, or 3 SMs for 7-CTA at 3 CTAs/SM).
+            fwd_ctas = int(
+                getattr(
+                    xnuma_preview,
+                    "forwarder_ctas",
+                    int(xnuma_preview.layout.n_cross)
+                    * int(xnuma_preview.layout.fsplit),
+                )
             )
-            k2_res_fwd = max(1, (fwd_ctas + 2) // 3)
+            fwd_per_sm = int(getattr(xnuma_preview, "forwarder_ctas_per_sm", 3))
+            k2_res_fwd = max(1, (fwd_ctas + fwd_per_sm - 1) // fwd_per_sm)
         else:
             k2_res_fwd = 0
         k2_launch_clusters = (
@@ -1274,6 +1280,32 @@ class MegaMoESm120W4A8Frontend:
             if xnuma is not None and early_fwd_enabled
             else None
         )
+        overlap_sender = bool(
+            xnuma is not None
+            and xnuma.layout.chunks > 0
+            and not is_fused
+            and os.environ.get("MEGAMOE_XNUMA_OVERLAP_SENDER", "1") != "0"
+        )
+        overlap_sender_kernel = (
+            xnuma.compiled_sender
+            if overlap_sender and xnuma is not None
+            else None
+        )
+        has_split_sender = bool(
+            overlap_sender
+            and xnuma is not None
+            and getattr(xnuma, "has_split_sender", False)
+        )
+        overlap_sender_stage_kernel = (
+            xnuma.compiled_sender_stage
+            if has_split_sender and xnuma is not None
+            else None
+        )
+        overlap_sender_pace_kernel = (
+            xnuma.compiled_sender_pace
+            if has_split_sender and xnuma is not None
+            else None
+        )
         graph = NativeGreenContextGraph.capture(
             root_stream=root_stream,
             k1_stream=k1_stream,
@@ -1290,12 +1322,21 @@ class MegaMoESm120W4A8Frontend:
                     compiled_drain,
                     compiled_k3,
                     early_forwarder,
+                    overlap_sender_kernel,
+                    overlap_sender_stage_kernel,
+                    overlap_sender_pace_kernel,
                 )
                 if k is not None
             ),
             compiled_role_owners={
                 0: (compiled_k1, compiled_drain),
-                1: (compiled_k2, early_forwarder),
+                1: (
+                    compiled_k2,
+                    early_forwarder,
+                    overlap_sender_kernel,
+                    overlap_sender_stage_kernel,
+                    overlap_sender_pace_kernel,
+                ),
             },
             launch_k1=lambda: k1_executor(**runtime_k1),
             launch_k2=(
@@ -1344,6 +1385,7 @@ class MegaMoESm120W4A8Frontend:
             k2_grid_blocks=k2_launch_clusters,
             xnuma=xnuma,
             early_forwarder=early_forwarder is not None,
+            overlap_sender=overlap_sender,
             pack_fwd_sm=pack_fwd_sm,
             xnuma_t0_pf=(
                 (

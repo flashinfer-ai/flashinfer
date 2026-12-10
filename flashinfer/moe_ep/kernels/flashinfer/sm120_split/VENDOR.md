@@ -504,3 +504,10 @@ kernel source.
   - `select_xnuma_early_forwarder`: unlock `n_cross <= 7` for M=128/N=128 prefill tiles (keeps decode `<= 4` and EP16+ off).
   - `runtime/green_context.py` + shims (`shims/sm120/split_cutedsl/runtime.py`, `shims/sm120/split_mxfp8_cutedsl/runtime.py`): unlock `pack_fwd_sm` for `n_cross <= 7` with SM120-accurate forwarder SM reserve `ceil(n_cross * fsplit / 3)` (EP4=1, EP8=2..3 SMs) and forward `n_cross` into `select_xnuma_early_forwarder`.
   - Updated `tuned_table.json` (`dsv41` EP8 `T=512..8192` for W4A8; `m2944` EP8 `T=512..4096` + `generic_prefill_knobs` RLC@`T>=512` / 72-38 SM split@`T>=2048` for W8A8).
+
+### 2026-12-10 EP8 T=512..32768 Prefill Sync (W4A8 `9d6d044a`, W8A8 `adfa3e1f`)
+- Synced standalone W4A8 (`9d6d044a`) and W8A8 (`adfa3e1f`) xnuma prefill optimizations:
+  - `select_xnuma_compact_rec`: lower EP8 threshold from `4096` to `512` (both W4A8 & W8A8).
+  - `SPLIT_SENDER_PACE` with aux-first staging (`transport/xnuma.py`, `runtime/green_context.py`, both SM120 shims): split paced chunked sender into `sender_stage_kernel` (Pass 1 writes all chunk AUX metadata + `adp` bump before Pass 2 copies hidden rows with `H8_REM` tail support) + 1-CTA `sender_pace_kernel` on `forward_stream` ahead of `forwarder`, firing `sender_rec_put` ~40 us earlier and launching K2 without waiting for NIC pacing.
+  - `PACKED_FWD` (`forwarder_rlc_packed_kernel`, 4 CTAs / 2 reserved SMs -> K2 +1 SM): enabled by default on W4A8 for `T <= 2048` (`N in 5..8`); kept behind `MEGAMOE_XNUMA_PACKED_FWD=1` on W8A8 where FP8 FC1 is K1/network-bound.
+  - `tuned_table.json` (W4A8): replaced stale `dsv41 ep8_2numa` `T=24576` `hybrid` anchor with `p2p_split 128x128x128 s2` (`72/38` SMs, RLC, tail reclaim) fixing 2.0-2.4x regression at `T=16384..32768`.
