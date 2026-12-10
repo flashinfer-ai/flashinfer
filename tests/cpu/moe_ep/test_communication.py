@@ -1391,13 +1391,30 @@ def test_nvlink_two_sided_marks_padding_rows_invalid(monkeypatch) -> None:
     assert recv_extra.shape == (3, 4)
     comm.combine(torch.ones(3, 8))
 
+    # Zero-token ranks with a valid extra row width still run cleanly.
+    zero_extra = torch.empty(0, 4, dtype=torch.int32)
+    result = comm.dispatch(
+        torch.ones(0, 8),
+        torch.ones(0, 2, dtype=torch.int32),
+        extra_payloads=(zero_extra,),
+    )
+    assert result.extra_payloads[0].shape == (3, 4)
+    assert result.extra_payloads[0].dtype == torch.int32
+    comm.combine(torch.ones(3, 8))
+
     # Invalid extra payloads fail before prepare() runs any collective.
     calls.pop("prepare")
+    unaligned = torch.ones(1, 5, dtype=torch.int32).as_strided((1, 4), (4, 1), 1)
     for bad_extra, match in (
         (torch.ones(1, dtype=torch.int32), "2-D"),
         (torch.ones(2, 4, dtype=torch.int32), "1 rows"),
         (torch.ones(1, 8, dtype=torch.int32)[:, ::2], "contiguous"),
         (torch.ones(1, 4, dtype=torch.int32, device="meta"), "cpu"),
+        (torch.ones(1, 0, dtype=torch.int32), "positive multiple of 16"),
+        (torch.ones(1, 3, dtype=torch.int32), "positive multiple of 16"),
+        (torch.ones(1, 240 * 1024 + 16, dtype=torch.uint8), "at most"),
+        (torch.ones(1, 1, dtype=torch.complex128), "divide 8"),
+        (unaligned, "16-byte aligned"),
     ):
         with pytest.raises(ValueError, match=match):
             comm.dispatch(
