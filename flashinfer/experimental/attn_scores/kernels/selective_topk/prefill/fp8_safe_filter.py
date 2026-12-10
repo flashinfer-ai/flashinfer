@@ -185,8 +185,24 @@ class FP8PrefillMQALogitsKernel:
         h4_fast: bool = False,
         static_main_loop: bool = False,
         monotone_starts: bool = False,
+        ratchet_max_smem_tiles: int = 0,
+        ratchet_init_cursor: int = 0,
+        ratchet_strict_gt: bool = False,
+        ratchet_tile_mult: int = 1,
+        ratchet_w0_dense: bool = False,
+        ratchet_resume_cursor: bool = False,
     ):
         self.pdl = bool(pdl)
+        self.ratchet_max_smem_tiles = int(ratchet_max_smem_tiles)
+        self.ratchet_init_cursor = int(ratchet_init_cursor)
+        self.ratchet_strict_gt = bool(ratchet_strict_gt)
+        assert ratchet_tile_mult in (1, 8)
+        self.ratchet_tile_mult = int(ratchet_tile_mult)
+        self.ratchet_kv_per_tile = 2 * self.ratchet_tile_mult
+        self.ratchet_kv_shift = 4 if self.ratchet_tile_mult == 8 else 1
+        self.ratchet_kv_mask = self.ratchet_kv_per_tile - 1
+        self.ratchet_w0_dense = bool(ratchet_w0_dense)
+        self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
@@ -567,9 +583,13 @@ class FP8PrefillMQALogitsKernel:
 
         # Schedule the query blocks of the rows the output view has: the engine binds the supplied rows of a step there.
         # num_q_tokens stays the storage extent, which the row layouts are derived from.
-        num_q_blocks = (
-            min(num_q_tokens, output.shape[0]) + self.block_q - 1
-        ) // self.block_q
+        # Under Ratchet mode, `output` carries the [1, wave_tiles] tile table instead of the Q output view.
+        active_q_tokens = (
+            num_q_tokens
+            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
+            else min(num_q_tokens, output.shape[0])
+        )
+        num_q_blocks = (active_q_tokens + self.block_q - 1) // self.block_q
         num_ctas = num_q_blocks * self.splits
         if cutlass.const_expr(
             self.mode == "filter" or (self.mode == "sample" and self.persistent_sample)
@@ -872,7 +892,10 @@ class FP8PrefillMQALogitsKernel:
             _part=bidz % self.splits,
             _monotone=self.monotone_starts,
             _sample=self.mode == "sample",
+            _ratchet=self.ratchet_max_smem_tiles > 0,
         ):
+            if cutlass.const_expr(_ratchet):
+                return _part * _nwg
             if cutlass.const_expr(_sample):
                 return cutlass.Int32(0)
             qb = max(cutlass.Int32(0), qb)
@@ -889,9 +912,15 @@ class FP8PrefillMQALogitsKernel:
             start_q_block_clamped * block_q_val + block_q_val - 1,
             num_q_tokens - 1,
         )
+        wave_num_kv = output.shape[1] * cutlass.Int32(self.ratchet_kv_per_tile)
         current_num_kv = (
-            mCuSeqLenKEnd[q_last_token_clamped] + block_kv_val - 1
-        ) // block_kv_val
+            wave_num_kv
+            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
+            else (
+                (mCuSeqLenKEnd[q_last_token_clamped] + block_kv_val - 1)
+                // block_kv_val
+            )
+        )
         current_kv_lo = _kv_lo_for_block(start_q_block_clamped)
         if cutlass.const_expr(self.mode == "sample"):
             current_num_kv = (
@@ -1076,6 +1105,16 @@ class FP8PrefillMQALogitsKernel:
                 layout=s_smem_layout_staged,
                 byte_alignment=128,
             )
+        sTiles = None
+        if cutlass.const_expr(self.ratchet_max_smem_tiles > 0):
+            sTiles = smem.allocate_tensor(
+                element_type=cutlass.Uint16,
+                layout=cute.make_layout(self.ratchet_max_smem_tiles),
+                byte_alignment=128,
+            )
+            for _ti in cutlass.range(tidx, output.shape[1], self.threads_per_cta):
+                sTiles[_ti] = cutlass.Uint16(cutlass.Uint32(output[0, _ti]))
+            cute.arch.barrier(barrier_id=14, number_of_threads=self.threads_per_cta)
 
         a_mcast_mask = cpasync.create_tma_multicast_mask(
             cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
@@ -1296,9 +1335,19 @@ class FP8PrefillMQALogitsKernel:
                         for grp_j in cutlass.range_constexpr(self.num_kv_stages):
                             tma_st = _FixedStage(grp_j, tma_ph)
                             kv_pipeline_0.producer_acquire(tma_st)
+                            _tma_kv = kv_idx + grp_j * tma_step
+                            _tma_tile = (
+                                cutlass.Int32(
+                                    cutlass.Uint32(sTiles[_tma_kv >> self.ratchet_kv_shift])
+                                )
+                                * self.ratchet_kv_per_tile
+                                + (_tma_kv & self.ratchet_kv_mask)
+                                if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
+                                else _tma_kv
+                            )
                             cute.copy(
                                 tma_atom_a,
-                                tAgA_0[(None, kv_idx + grp_j * tma_step, 0)],
+                                tAgA_0[(None, _tma_tile, 0)],
                                 tAsA_0[(None, grp_j)],
                                 tma_bar_ptr=kv_pipeline_0.producer_get_barrier(tma_st),
                                 mcast_mask=a_mcast_mask,
@@ -1315,18 +1364,26 @@ class FP8PrefillMQALogitsKernel:
                     tAgA_0[
                         (
                             None,
-                            sample_tile(
-                                kv_idx,
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.sample_size,
-                                self.top_k,
-                                sample_factor=16,
+                            cutlass.Int32(
+                                cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])
                             )
-                            if cutlass.const_expr(self.mode == "sample")
-                            else kv_idx,
+                            * self.ratchet_kv_per_tile
+                            + (kv_idx & self.ratchet_kv_mask)
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
+                            else (
+                                sample_tile(
+                                    kv_idx,
+                                    q_block_idx,
+                                    mCuSeqLenKEnd,
+                                    num_q_tokens,
+                                    self.block_q,
+                                    self.sample_size,
+                                    self.top_k,
+                                    sample_factor=16,
+                                )
+                                if cutlass.const_expr(self.mode == "sample")
+                                else kv_idx
+                            ),
                             0,
                         )
                     ],
@@ -1349,14 +1406,20 @@ class FP8PrefillMQALogitsKernel:
                             num_q_tokens - 1,
                         )
                         next_num_kv = (
-                            runtime_samples(
-                                mCuSeqLenKEnd[q_last_next], self.top_k, sample_factor=16
-                            )
-                            // 128
-                            if cutlass.const_expr(self.mode == "sample")
+                            wave_num_kv
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
                             else (
-                                (mCuSeqLenKEnd[q_last_next] + block_kv_val - 1)
-                                // block_kv_val
+                                runtime_samples(
+                                    mCuSeqLenKEnd[q_last_next],
+                                    self.top_k,
+                                    sample_factor=16,
+                                )
+                                // 128
+                                if cutlass.const_expr(self.mode == "sample")
+                                else (
+                                    (mCuSeqLenKEnd[q_last_next] + block_kv_val - 1)
+                                    // block_kv_val
+                                )
                             )
                         )
                 has_work = next_q_block_idx >= 0
@@ -1477,16 +1540,20 @@ class FP8PrefillMQALogitsKernel:
                                 num_q_tokens - 1,
                             )
                             next_num_kv = (
-                                runtime_samples(
-                                    mCuSeqLenKEnd[q_last_next],
-                                    self.top_k,
-                                    sample_factor=16,
-                                )
-                                // 128
-                                if cutlass.const_expr(self.mode == "sample")
+                                wave_num_kv
+                                if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
                                 else (
-                                    (mCuSeqLenKEnd[q_last_next] + block_kv_val - 1)
-                                    // block_kv_val
+                                    runtime_samples(
+                                        mCuSeqLenKEnd[q_last_next],
+                                        self.top_k,
+                                        sample_factor=16,
+                                    )
+                                    // 128
+                                    if cutlass.const_expr(self.mode == "sample")
+                                    else (
+                                        (mCuSeqLenKEnd[q_last_next] + block_kv_val - 1)
+                                        // block_kv_val
+                                    )
                                 )
                             )
                     has_work = next_q_block_idx >= 0
@@ -1584,7 +1651,18 @@ class FP8PrefillMQALogitsKernel:
                         + bank_id * bank_span,
                         cute.make_layout((1, bank_span), stride=(bank_span, 1)),
                     )
-                    cursor_even = cutlass.Int32(0)
+                    cursor_even = (
+                        cutlass.Int32(
+                            candidates[
+                                outrow
+                                if cutlass.const_expr(self.full_q_blocks)
+                                else min(outrow, num_q_tokens - 1),
+                                bank_id,
+                            ]
+                        )
+                        if cutlass.const_expr(self.ratchet_resume_cursor)
+                        else cutlass.Int32(self.ratchet_init_cursor)
+                    )
                     kv_idx = _kv_lo_for_block(q_block_idx)
                     # Retire empty producer tiles after Q/weight setup so the
                     # empty-range branch does not affect scoring-loop scheduling.
@@ -1608,7 +1686,7 @@ class FP8PrefillMQALogitsKernel:
                         umma_cons_state_0.advance()
                     # Every producer and both math WGs traverse the same KV tiles.
                     if (kv_idx % 2 != 0) & (kv_idx < num_kv):
-                        kv_pos = kv_idx * 128 + m_coord
+                        kv_pos = ((cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])) * self.ratchet_kv_per_tile + (kv_idx & self.ratchet_kv_mask)) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (kv_idx * 128 + m_coord)
                         if cutlass.const_expr(self.dsv4_direct_sync):
                             scale_val = mS_raw[
                                 kv_pos
@@ -1730,7 +1808,9 @@ class FP8PrefillMQALogitsKernel:
                             or outrow < num_q_tokens
                         ):
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                            if kv_idx % 2 == 0:
+                            if cutlass.const_expr(self.ratchet_w0_dense):
+                                mLogits[outrow, kv_idx * 128 + m_coord] = score
+                            elif kv_idx % 2 == 0:
                                 cursor_even = publish_bank(
                                     score,
                                     valid,
@@ -1749,6 +1829,7 @@ class FP8PrefillMQALogitsKernel:
                                         self.pro_packed_store
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
+                                    strict_gt=self.ratchet_strict_gt,
                                 )
                             else:
                                 cursor_even = publish_bank(
@@ -1769,11 +1850,12 @@ class FP8PrefillMQALogitsKernel:
                                         self.pro_packed_store
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
+                                    strict_gt=self.ratchet_strict_gt,
                                 )
                         kv_idx = kv_idx + 1
                     if cutlass.const_expr(self.dsv4_full_tiles):
                         while (kv_idx < num_kv) & (kv_idx * 128 < kv_start):
-                            kv_pos = kv_idx * 128 + m_coord
+                            kv_pos = ((cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])) * self.ratchet_kv_per_tile + (kv_idx & self.ratchet_kv_mask)) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (kv_idx * 128 + m_coord)
                             if cutlass.const_expr(self.dsv4_direct_sync):
                                 scale_val = mS_raw[
                                     kv_pos
@@ -1904,7 +1986,9 @@ class FP8PrefillMQALogitsKernel:
                                 or outrow < num_q_tokens
                             ):
                                 valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                                if kv_idx % 2 == 0:
+                                if cutlass.const_expr(self.ratchet_w0_dense):
+                                    mLogits[outrow, kv_idx * 128 + m_coord] = score
+                                elif kv_idx % 2 == 0:
                                     cursor_even = publish_bank(
                                         score,
                                         valid,
@@ -1923,6 +2007,7 @@ class FP8PrefillMQALogitsKernel:
                                             self.pro_packed_store
                                             and bank_rows.element_type == cutlass.Int32
                                         ),
+                                        strict_gt=self.ratchet_strict_gt,
                                     )
                                 else:
                                     cursor_even = publish_bank(
@@ -1943,6 +2028,7 @@ class FP8PrefillMQALogitsKernel:
                                             self.pro_packed_store
                                             and bank_rows.element_type == cutlass.Int32
                                         ),
+                                        strict_gt=self.ratchet_strict_gt,
                                     )
                             kv_idx = kv_idx + 1
                     while (
@@ -1975,8 +2061,43 @@ class FP8PrefillMQALogitsKernel:
                             stage_a = _fixed_stages(phase0, phase1, 0)
                             stage_b = _fixed_stages(phase0, phase1, 1)
                             if umma_cons_state_0.index == 0:
+                                _super_base = (
+                                    cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> 4]))
+                                    * 2048
+                                    + m_coord
+                                    if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles > 0
+                                        and self.ratchet_tile_mult == 8
+                                    )
+                                    else cutlass.Int32(0)
+                                )
                                 for kv_unroll in cutlass.range_constexpr(16):
-                                    kv_pos = kv_idx * 128 + m_coord
+                                    kv_pos = (
+                                        (_super_base + kv_unroll * 128)
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                            and self.ratchet_tile_mult == 8
+                                        )
+                                        else (
+                                            (
+                                                (
+                                                    cutlass.Int32(
+                                                        cutlass.Uint32(
+                                                            sTiles[kv_idx >> 1]
+                                                        )
+                                                    )
+                                                    * 2
+                                                    + (kv_idx & 1)
+                                                )
+                                                * 128
+                                                + m_coord
+                                            )
+                                            if cutlass.const_expr(
+                                                self.ratchet_max_smem_tiles > 0
+                                            )
+                                            else (kv_idx * 128 + m_coord)
+                                        )
+                                    )
                                     if cutlass.const_expr(self.dsv4_direct_sync):
                                         scale_val = mS_raw[
                                             kv_pos
@@ -2139,7 +2260,9 @@ class FP8PrefillMQALogitsKernel:
                                             else (kv_pos >= kv_start)
                                             & (kv_pos < kv_end)
                                         )
-                                        if cutlass.const_expr(kv_unroll % 2 == 0):
+                                        if cutlass.const_expr(self.ratchet_w0_dense):
+                                            mLogits[outrow, kv_idx * 128 + m_coord] = score
+                                        elif cutlass.const_expr(kv_unroll % 2 == 0):
                                             cursor_even = publish_bank(
                                                 score,
                                                 valid,
@@ -2160,6 +2283,7 @@ class FP8PrefillMQALogitsKernel:
                                                     and bank_rows.element_type
                                                     == cutlass.Int32
                                                 ),
+                                                strict_gt=self.ratchet_strict_gt,
                                             )
                                         else:
                                             cursor_even = publish_bank(
@@ -2182,11 +2306,47 @@ class FP8PrefillMQALogitsKernel:
                                                     and bank_rows.element_type
                                                     == cutlass.Int32
                                                 ),
+                                                strict_gt=self.ratchet_strict_gt,
                                             )
                                     kv_idx = kv_idx + 1
                             else:
+                                _super_base = (
+                                    cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> 4]))
+                                    * 2048
+                                    + m_coord
+                                    if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles > 0
+                                        and self.ratchet_tile_mult == 8
+                                    )
+                                    else cutlass.Int32(0)
+                                )
                                 for kv_unroll in cutlass.range_constexpr(16):
-                                    kv_pos = kv_idx * 128 + m_coord
+                                    kv_pos = (
+                                        (_super_base + kv_unroll * 128)
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                            and self.ratchet_tile_mult == 8
+                                        )
+                                        else (
+                                            (
+                                                (
+                                                    cutlass.Int32(
+                                                        cutlass.Uint32(
+                                                            sTiles[kv_idx >> 1]
+                                                        )
+                                                    )
+                                                    * 2
+                                                    + (kv_idx & 1)
+                                                )
+                                                * 128
+                                                + m_coord
+                                            )
+                                            if cutlass.const_expr(
+                                                self.ratchet_max_smem_tiles > 0
+                                            )
+                                            else (kv_idx * 128 + m_coord)
+                                        )
+                                    )
                                     if cutlass.const_expr(self.dsv4_direct_sync):
                                         scale_val = mS_raw[
                                             kv_pos
@@ -2349,7 +2509,9 @@ class FP8PrefillMQALogitsKernel:
                                             else (kv_pos >= kv_start)
                                             & (kv_pos < kv_end)
                                         )
-                                        if cutlass.const_expr(kv_unroll % 2 == 0):
+                                        if cutlass.const_expr(self.ratchet_w0_dense):
+                                            mLogits[outrow, kv_idx * 128 + m_coord] = score
+                                        elif cutlass.const_expr(kv_unroll % 2 == 0):
                                             cursor_even = publish_bank(
                                                 score,
                                                 valid,
@@ -2370,6 +2532,7 @@ class FP8PrefillMQALogitsKernel:
                                                     and bank_rows.element_type
                                                     == cutlass.Int32
                                                 ),
+                                                strict_gt=self.ratchet_strict_gt,
                                             )
                                         else:
                                             cursor_even = publish_bank(
@@ -2392,13 +2555,14 @@ class FP8PrefillMQALogitsKernel:
                                                     and bank_rows.element_type
                                                     == cutlass.Int32
                                                 ),
+                                                strict_gt=self.ratchet_strict_gt,
                                             )
                                     kv_idx = kv_idx + 1
                         else:
                             for kv_unroll in cutlass.range_constexpr(
                                 16 if self.native_lowp else 8
                             ):
-                                kv_pos = kv_idx * 128 + m_coord
+                                kv_pos = ((cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])) * self.ratchet_kv_per_tile + (kv_idx & self.ratchet_kv_mask)) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (kv_idx * 128 + m_coord)
                                 if cutlass.const_expr(self.dsv4_direct_sync):
                                     scale_val = mS_raw[
                                         kv_pos
@@ -2540,7 +2704,9 @@ class FP8PrefillMQALogitsKernel:
                                         if cutlass.const_expr(self.dsv4_full_tiles)
                                         else (kv_pos >= kv_start) & (kv_pos < kv_end)
                                     )
-                                    if cutlass.const_expr(kv_unroll % 2 == 0):
+                                    if cutlass.const_expr(self.ratchet_w0_dense):
+                                        mLogits[outrow, kv_idx * 128 + m_coord] = score
+                                    elif cutlass.const_expr(kv_unroll % 2 == 0):
                                         cursor_even = publish_bank(
                                             score,
                                             valid,
@@ -2561,6 +2727,7 @@ class FP8PrefillMQALogitsKernel:
                                                 and bank_rows.element_type
                                                 == cutlass.Int32
                                             ),
+                                            strict_gt=self.ratchet_strict_gt,
                                         )
                                     else:
                                         cursor_even = publish_bank(
@@ -2583,10 +2750,11 @@ class FP8PrefillMQALogitsKernel:
                                                 and bank_rows.element_type
                                                 == cutlass.Int32
                                             ),
+                                            strict_gt=self.ratchet_strict_gt,
                                         )
                                 kv_idx = kv_idx + 1
                     while kv_idx < num_kv:
-                        kv_pos = kv_idx * 128 + m_coord
+                        kv_pos = ((cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])) * self.ratchet_kv_per_tile + (kv_idx & self.ratchet_kv_mask)) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (kv_idx * 128 + m_coord)
                         if cutlass.const_expr(self.dsv4_direct_sync):
                             scale_val = mS_raw[
                                 kv_pos
@@ -2708,7 +2876,9 @@ class FP8PrefillMQALogitsKernel:
                             or outrow < num_q_tokens
                         ):
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                            if kv_idx % 2 == 0:
+                            if cutlass.const_expr(self.ratchet_w0_dense):
+                                mLogits[outrow, kv_idx * 128 + m_coord] = score
+                            elif kv_idx % 2 == 0:
                                 cursor_even = publish_bank(
                                     score,
                                     valid,
@@ -2727,6 +2897,7 @@ class FP8PrefillMQALogitsKernel:
                                         self.pro_packed_store
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
+                                    strict_gt=self.ratchet_strict_gt,
                                 )
                             else:
                                 cursor_even = publish_bank(
@@ -2747,18 +2918,29 @@ class FP8PrefillMQALogitsKernel:
                                         self.pro_packed_store
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
+                                    strict_gt=self.ratchet_strict_gt,
                                 )
                         kv_idx = kv_idx + 1
                     if (
-                        cutlass.const_expr(self.full_q_blocks) or outrow < num_q_tokens
-                    ) and cute.arch.lane_idx() == 0:
+                        cutlass.const_expr(not self.ratchet_w0_dense)
+                        and (
+                            cutlass.const_expr(self.full_q_blocks)
+                            or outrow < num_q_tokens
+                        )
+                        and cute.arch.lane_idx() == 0
+                    ):
+                        prev_cursor = (
+                            cutlass.Int32(candidates[outrow, bank_id])
+                            if cutlass.const_expr(self.ratchet_resume_cursor)
+                            else cutlass.Int32(self.ratchet_init_cursor)
+                        )
                         candidates[outrow, bank_id] = candidates.element_type(
                             cursor_even
                         )
                         candidates[outrow, bank_id + 4] = candidates.element_type(0)
                         cute.arch.atomic_add(
                             (counts.iterator + outrow).llvm_ptr,
-                            cursor_even
+                            (cursor_even - prev_cursor)
                             - cutlass.Int32(cursor_even > bank_span) * 16777216,
                             sem="relaxed",
                             scope="gpu",
@@ -2771,7 +2953,7 @@ class FP8PrefillMQALogitsKernel:
                             next_q_block_idx * self.block_q + self.block_q - 1,
                             num_q_tokens - 1,
                         )
-                        next_num_kv = (mCuSeqLenKEnd[q_last_next] + 127) // 128
+                        next_num_kv = wave_num_kv if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (mCuSeqLenKEnd[q_last_next] + 127) // 128
                     has_work = next_q_block_idx >= 0
             else:
                 while has_work:
@@ -2825,13 +3007,18 @@ class FP8PrefillMQALogitsKernel:
                     for local_q in cutlass.range_constexpr(
                         self.block_q // (self.num_math_threads // 128)
                     ):
-                        cursors[local_q] = 0
                         slot = query_slot * queries_per_wg + local_q
                         outrow = q_block_idx * self.block_q + slot
                         token_idx = (
                             outrow
                             if cutlass.const_expr(self.full_q_blocks)
                             else min(outrow, num_q_tokens - 1)
+                        )
+                        _bank_id_init = (bidz % self.splits) * 4 + local_tidx // 32
+                        cursors[local_q] = (
+                            cutlass.Int32(candidates[token_idx, _bank_id_init])
+                            if cutlass.const_expr(self.ratchet_resume_cursor)
+                            else cutlass.Int32(self.ratchet_init_cursor)
                         )
                         start_cache[local_q] = mCuSeqLenKStart[token_idx]
                         end_cache[local_q] = mCuSeqLenKEnd[token_idx]
@@ -2932,8 +3119,57 @@ class FP8PrefillMQALogitsKernel:
                                 stage_a = _fixed_stages(phase0, phase1, 0)
                                 stage_b = _fixed_stages(phase0, phase1, 1)
                                 if umma_cons_state_0.index == 0:
+                                    _super_base = (
+                                        (
+                                            cutlass.Int32(
+                                                cutlass.Uint32(sTiles[kv_idx >> 4])
+                                            )
+                                            * 16
+                                            + (kv_idx & 15)
+                                        )
+                                        * 128
+                                        + m_coord
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                            and self.ratchet_tile_mult == 8
+                                            and self.splits <= 4
+                                        )
+                                        else cutlass.Int32(0)
+                                    )
                                     for kv_unroll in cutlass.range_constexpr(4):
-                                        kv_pos = kv_idx * 128 + m_coord
+                                        kv_pos = (
+                                            (
+                                                _super_base
+                                                + kv_unroll * (self.splits * 128)
+                                            )
+                                            if cutlass.const_expr(
+                                                self.ratchet_max_smem_tiles > 0
+                                                and self.ratchet_tile_mult == 8
+                                                and self.splits <= 4
+                                            )
+                                            else (
+                                                (
+                                                    (
+                                                        cutlass.Int32(
+                                                            cutlass.Uint32(
+                                                                sTiles[
+                                                                    kv_idx
+                                                                    >> self.ratchet_kv_shift
+                                                                ]
+                                                            )
+                                                        )
+                                                        * self.ratchet_kv_per_tile
+                                                        + (kv_idx & self.ratchet_kv_mask)
+                                                    )
+                                                    * 128
+                                                    + m_coord
+                                                )
+                                                if cutlass.const_expr(
+                                                    self.ratchet_max_smem_tiles > 0
+                                                )
+                                                else (kv_idx * 128 + m_coord)
+                                            )
+                                        )
                                         scale_val = (
                                             cutlass.Float32(1)
                                             if cutlass.const_expr(self.qsa_unit_scale)
@@ -3317,7 +3553,27 @@ class FP8PrefillMQALogitsKernel:
                                                 stage_a[kv_unroll]
                                             )
                                             stage_a[kv_unroll].advance()
-                                        if cutlass.const_expr(
+                                        if cutlass.const_expr(self.ratchet_w0_dense):
+                                            _wp = kv_idx * 128 + m_coord
+                                            for local_q in cutlass.range_constexpr(
+                                                self.block_q
+                                                // (self.num_math_threads // 128)
+                                            ):
+                                                _orow = (
+                                                    q_block_idx * self.block_q
+                                                    + query_slot * queries_per_wg
+                                                    + local_q
+                                                )
+                                                if (
+                                                    cutlass.const_expr(
+                                                        self.full_q_blocks
+                                                    )
+                                                    or _orow < num_q_tokens
+                                                ):
+                                                    mLogits[_orow, _wp] = scores[
+                                                        local_q
+                                                    ]
+                                        elif cutlass.const_expr(
                                             self.num_heads == 32
                                             and self.output_dtype
                                             in (
@@ -3386,6 +3642,7 @@ class FP8PrefillMQALogitsKernel:
                                                 packed=candidates.element_type
                                                 == cutlass.Int32,
                                                 ordered_threshold=self.num_heads == 32,
+                                                strict_gt=self.ratchet_strict_gt,
                                             )
                                         else:
                                             for local_q in cutlass.range_constexpr(
@@ -3471,6 +3728,7 @@ class FP8PrefillMQALogitsKernel:
                                                                 True,
                                                                 packed=candidates.element_type
                                                                 == cutlass.Int32,
+                                                                strict_gt=self.ratchet_strict_gt,
                                                             )
                                                         )
                                                     else:
@@ -3502,11 +3760,61 @@ class FP8PrefillMQALogitsKernel:
                                                             self.output_dtype,
                                                             True,
                                                             True,
+                                                            strict_gt=self.ratchet_strict_gt,
                                                         )
                                         kv_idx = kv_idx + self.splits
                                 else:
+                                    _super_base = (
+                                        (
+                                            cutlass.Int32(
+                                                cutlass.Uint32(sTiles[kv_idx >> 4])
+                                            )
+                                            * 16
+                                            + (kv_idx & 15)
+                                        )
+                                        * 128
+                                        + m_coord
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                            and self.ratchet_tile_mult == 8
+                                            and self.splits <= 4
+                                        )
+                                        else cutlass.Int32(0)
+                                    )
                                     for kv_unroll in cutlass.range_constexpr(4):
-                                        kv_pos = kv_idx * 128 + m_coord
+                                        kv_pos = (
+                                            (
+                                                _super_base
+                                                + kv_unroll * (self.splits * 128)
+                                            )
+                                            if cutlass.const_expr(
+                                                self.ratchet_max_smem_tiles > 0
+                                                and self.ratchet_tile_mult == 8
+                                                and self.splits <= 4
+                                            )
+                                            else (
+                                                (
+                                                    (
+                                                        cutlass.Int32(
+                                                            cutlass.Uint32(
+                                                                sTiles[
+                                                                    kv_idx
+                                                                    >> self.ratchet_kv_shift
+                                                                ]
+                                                            )
+                                                        )
+                                                        * self.ratchet_kv_per_tile
+                                                        + (kv_idx & self.ratchet_kv_mask)
+                                                    )
+                                                    * 128
+                                                    + m_coord
+                                                )
+                                                if cutlass.const_expr(
+                                                    self.ratchet_max_smem_tiles > 0
+                                                )
+                                                else (kv_idx * 128 + m_coord)
+                                            )
+                                        )
                                         scale_val = (
                                             cutlass.Float32(1)
                                             if cutlass.const_expr(self.qsa_unit_scale)
@@ -3890,7 +4198,27 @@ class FP8PrefillMQALogitsKernel:
                                                 stage_b[kv_unroll]
                                             )
                                             stage_b[kv_unroll].advance()
-                                        if cutlass.const_expr(
+                                        if cutlass.const_expr(self.ratchet_w0_dense):
+                                            _wp = kv_idx * 128 + m_coord
+                                            for local_q in cutlass.range_constexpr(
+                                                self.block_q
+                                                // (self.num_math_threads // 128)
+                                            ):
+                                                _orow = (
+                                                    q_block_idx * self.block_q
+                                                    + query_slot * queries_per_wg
+                                                    + local_q
+                                                )
+                                                if (
+                                                    cutlass.const_expr(
+                                                        self.full_q_blocks
+                                                    )
+                                                    or _orow < num_q_tokens
+                                                ):
+                                                    mLogits[_orow, _wp] = scores[
+                                                        local_q
+                                                    ]
+                                        elif cutlass.const_expr(
                                             self.num_heads == 32
                                             and self.output_dtype
                                             in (
@@ -3959,6 +4287,7 @@ class FP8PrefillMQALogitsKernel:
                                                 packed=candidates.element_type
                                                 == cutlass.Int32,
                                                 ordered_threshold=self.num_heads == 32,
+                                                strict_gt=self.ratchet_strict_gt,
                                             )
                                         else:
                                             for local_q in cutlass.range_constexpr(
@@ -4044,6 +4373,7 @@ class FP8PrefillMQALogitsKernel:
                                                                 True,
                                                                 packed=candidates.element_type
                                                                 == cutlass.Int32,
+                                                                strict_gt=self.ratchet_strict_gt,
                                                             )
                                                         )
                                                     else:
@@ -4075,11 +4405,56 @@ class FP8PrefillMQALogitsKernel:
                                                             self.output_dtype,
                                                             True,
                                                             True,
+                                                            strict_gt=self.ratchet_strict_gt,
                                                         )
                                         kv_idx = kv_idx + self.splits
                         while kv_idx + self.splits * 1 < num_kv:
+                            _super_base = (
+                                (
+                                    cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> 4]))
+                                    * 16
+                                    + (kv_idx & 15)
+                                )
+                                * 128
+                                + m_coord
+                                if cutlass.const_expr(
+                                    self.ratchet_max_smem_tiles > 0
+                                    and self.ratchet_tile_mult == 8
+                                    and self.splits <= 4
+                                )
+                                else cutlass.Int32(0)
+                            )
                             for _kv_unroll in cutlass.range_constexpr(2):
-                                kv_pos = kv_idx * 128 + m_coord
+                                kv_pos = (
+                                    (_super_base + _kv_unroll * (self.splits * 128))
+                                    if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles > 0
+                                        and self.ratchet_tile_mult == 8
+                                        and self.splits <= 4
+                                    )
+                                    else (
+                                        (
+                                            (
+                                                cutlass.Int32(
+                                                    cutlass.Uint32(
+                                                        sTiles[
+                                                            kv_idx
+                                                            >> self.ratchet_kv_shift
+                                                        ]
+                                                    )
+                                                )
+                                                * self.ratchet_kv_per_tile
+                                                + (kv_idx & self.ratchet_kv_mask)
+                                            )
+                                            * 128
+                                            + m_coord
+                                        )
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                        )
+                                        else (kv_idx * 128 + m_coord)
+                                    )
+                                )
                                 scale_val = (
                                     cutlass.Float32(1)
                                     if cutlass.const_expr(self.qsa_unit_scale)
@@ -4408,7 +4783,22 @@ class FP8PrefillMQALogitsKernel:
                                 if cutlass.const_expr(self.num_heads != 32):
                                     umma_pipeline_0.consumer_release(umma_cons_state_0)
                                     umma_cons_state_0.advance()
-                                if cutlass.const_expr(
+                                if cutlass.const_expr(self.ratchet_w0_dense):
+                                    _wp = kv_idx * 128 + m_coord
+                                    for local_q in cutlass.range_constexpr(
+                                        self.block_q // (self.num_math_threads // 128)
+                                    ):
+                                        _orow = (
+                                            q_block_idx * self.block_q
+                                            + query_slot * queries_per_wg
+                                            + local_q
+                                        )
+                                        if (
+                                            cutlass.const_expr(self.full_q_blocks)
+                                            or _orow < num_q_tokens
+                                        ):
+                                            mLogits[_orow, _wp] = scores[local_q]
+                                elif cutlass.const_expr(
                                     self.num_heads == 32
                                     and self.output_dtype
                                     in (
@@ -4468,6 +4858,7 @@ class FP8PrefillMQALogitsKernel:
                                         self.glm_skip_empty,
                                         packed=candidates.element_type == cutlass.Int32,
                                         ordered_threshold=self.num_heads == 32,
+                                        strict_gt=self.ratchet_strict_gt,
                                     )
                                 else:
                                     for local_q in cutlass.range_constexpr(
@@ -4542,6 +4933,7 @@ class FP8PrefillMQALogitsKernel:
                                                     True,
                                                     packed=candidates.element_type
                                                     == cutlass.Int32,
+                                                    strict_gt=self.ratchet_strict_gt,
                                                 )
                                             else:
                                                 cursors[local_q] = publish_bank(
@@ -4570,10 +4962,11 @@ class FP8PrefillMQALogitsKernel:
                                                     self.output_dtype,
                                                     True,
                                                     True,
+                                                    strict_gt=self.ratchet_strict_gt,
                                                 )
                                 kv_idx = kv_idx + self.splits
                     while kv_idx < num_kv:
-                        kv_pos = kv_idx * 128 + m_coord
+                        kv_pos = ((cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])) * self.ratchet_kv_per_tile + (kv_idx & self.ratchet_kv_mask)) * 128 + m_coord) if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (kv_idx * 128 + m_coord)
                         scale_val = (
                             cutlass.Float32(1)
                             if cutlass.const_expr(self.qsa_unit_scale)
@@ -4855,7 +5248,22 @@ class FP8PrefillMQALogitsKernel:
                         if cutlass.const_expr(self.num_heads != 32):
                             umma_pipeline_0.consumer_release(umma_cons_state_0)
                             umma_cons_state_0.advance()
-                        if cutlass.const_expr(
+                        if cutlass.const_expr(self.ratchet_w0_dense):
+                            _wp = kv_idx * 128 + m_coord
+                            for local_q in cutlass.range_constexpr(
+                                self.block_q // (self.num_math_threads // 128)
+                            ):
+                                _orow = (
+                                    q_block_idx * self.block_q
+                                    + query_slot * queries_per_wg
+                                    + local_q
+                                )
+                                if (
+                                    cutlass.const_expr(self.full_q_blocks)
+                                    or _orow < num_q_tokens
+                                ):
+                                    mLogits[_orow, _wp] = scores[local_q]
+                        elif cutlass.const_expr(
                             self.num_heads == 32
                             and self.output_dtype
                             in (cutlass.Float16, cutlass.BFloat16, cutlass.Float32)
@@ -4904,6 +5312,7 @@ class FP8PrefillMQALogitsKernel:
                                 self.glm_skip_empty,
                                 packed=candidates.element_type == cutlass.Int32,
                                 ordered_threshold=self.num_heads == 32,
+                                strict_gt=self.ratchet_strict_gt,
                             )
                         else:
                             for local_q in cutlass.range_constexpr(
@@ -4972,6 +5381,7 @@ class FP8PrefillMQALogitsKernel:
                                             True,
                                             packed=candidates.element_type
                                             == cutlass.Int32,
+                                            strict_gt=self.ratchet_strict_gt,
                                         )
                                     else:
                                         cursors[local_q] = publish_bank(
@@ -5000,6 +5410,7 @@ class FP8PrefillMQALogitsKernel:
                                             self.output_dtype,
                                             True,
                                             True,
+                                            strict_gt=self.ratchet_strict_gt,
                                         )
                         kv_idx = kv_idx + self.splits
                     for local_q in cutlass.range_constexpr(
@@ -5011,11 +5422,20 @@ class FP8PrefillMQALogitsKernel:
                             + local_q
                         )
                         if (
-                            cutlass.const_expr(self.full_q_blocks)
-                            or outrow < num_q_tokens
-                        ) and cute.arch.lane_idx() == 0:
+                            cutlass.const_expr(not self.ratchet_w0_dense)
+                            and (
+                                cutlass.const_expr(self.full_q_blocks)
+                                or outrow < num_q_tokens
+                            )
+                            and cute.arch.lane_idx() == 0
+                        ):
                             bank_span = (candidates.shape[1] - 8) // (4 * self.splits)
                             bank_id = (bidz % self.splits) * 4 + local_tidx // 32
+                            prev_cursor = (
+                                cutlass.Int32(candidates[outrow, bank_id])
+                                if cutlass.const_expr(self.ratchet_resume_cursor)
+                                else cutlass.Int32(self.ratchet_init_cursor)
+                            )
                             cursor = cursors[local_q]
                             candidates[outrow, bank_id] = candidates.element_type(
                                 cursor
@@ -5026,7 +5446,7 @@ class FP8PrefillMQALogitsKernel:
                                 )
                             cute.arch.atomic_add(
                                 (counts.iterator + outrow).llvm_ptr,
-                                cursor - cutlass.Int32(cursor > bank_span) * 16777216,
+                                (cursor - prev_cursor) - cutlass.Int32(cursor > bank_span) * 16777216,
                                 sem="relaxed",
                                 scope="gpu",
                             )
@@ -5040,7 +5460,7 @@ class FP8PrefillMQALogitsKernel:
                             next_q_block_idx * self.block_q + self.block_q - 1,
                             num_q_tokens - 1,
                         )
-                        next_num_kv = (mCuSeqLenKEnd[q_last_next] + 127) // 128
+                        next_num_kv = wave_num_kv if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (mCuSeqLenKEnd[q_last_next] + 127) // 128
                     has_work = next_q_block_idx >= 0
             subset_barrier(barrier_id=15, number_of_threads=self.num_math_threads)
             if cutlass.const_expr(self.num_heads != 4):
@@ -5068,13 +5488,14 @@ def publish_bank(
     pred_store: cutlass.Constexpr = False,
     raw_half: cutlass.Constexpr = False,
     pro_raw_packed: cutlass.Constexpr = False,
+    strict_gt: cutlass.Constexpr = False,
 ):
     value = score
     if cutlass.const_expr(
         not raw_half or dtype not in (cutlass.Float16, cutlass.BFloat16)
     ):
         value = cutlass.Float32(dtype(score))
-    hit = active & (value >= tau)
+    hit = active & ((value > tau) | (value != value)) if cutlass.const_expr(strict_gt) else active & (value >= tau)
     mask = cute.arch.vote_ballot_sync(hit)
     # Warp-uniform empty ballots have no stores or cursor updates.
     next_cursor = cursor

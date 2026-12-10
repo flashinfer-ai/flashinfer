@@ -101,7 +101,32 @@ class _CapacitySelectiveTopKPlan:
         _complete_candidates=False,
         deterministic=False,
         sort=False,
+        strategy="selective",
     ):
+        if strategy not in ("selective", "ratchet"):
+            raise ValueError("strategy must be 'selective' or 'ratchet'")
+        self._strategy = strategy
+        if strategy == "ratchet":
+            if max_batch_size != 1:
+                raise ValueError(
+                    "strategy='ratchet' currently requires max_batch_size=1"
+                )
+            if publish_candidate_blocks or candidate_capacity:
+                raise ValueError(
+                    "strategy='ratchet' does not support candidate block publishing/consumption"
+                )
+            if qkv_dtype not in ("fp8", "mxfp4") or num_heads not in (32, 64):
+                raise ValueError(
+                    "strategy='ratchet' supports qkv_dtype in ('fp8', 'mxfp4') with num_heads in (32, 64)"
+                )
+            if logits_dtype != torch.float32:
+                raise ValueError(
+                    "strategy='ratchet' currently requires logits_dtype=torch.float32"
+                )
+            if qkv_dtype == "mxfp4" and (num_heads != 32 or top_k != 512):
+                raise ValueError(
+                    "MXFP4 strategy='ratchet' requires num_heads=32 and top_k=512"
+                )
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
         if type(deterministic) is not bool:
@@ -415,68 +440,89 @@ class _CapacitySelectiveTopKPlan:
                 self._prepare_metadata(keys)
                 score_keys, score_scale = self._scoring_pool(keys, scale)
                 if previous_template[0] is None:
-                    from .kernels.selective_topk.api import ThrowawayTopK
+                    if self._strategy == "ratchet":
+                        from .kernels.selective_topk.prefill.ratchet import RatchetTopK
 
-                    engine = ThrowawayTopK(
-                        self._state.q,
-                        score_keys,
-                        self._state.weights,
-                        self._candidate_starts
-                        if self._sparse_candidates
-                        else self._starts,
-                        self._candidate_ends if self._sparse_candidates else self._ends,
-                        k_scale=score_scale,
-                        q_scale=self._q_scale,
-                        top_k=self.top_k,
-                        logits_dtype=self._logits_dtype,
-                        deterministic=self._deterministic,
-                        sort=self._sort,
-                        model_config=self._model_config,
-                        candidate_k_block_ids=self._candidate_input
-                        if self._sparse_candidates
-                        else None,
-                        candidate_valid_lens=self._candidate_lens
-                        if self._sparse_candidates
-                        else None,
-                        _candidate_error=self._repair_error
-                        if self._sparse_candidates
-                        else None,
-                        compression_ratio=self._capacity.compression_ratio,
-                        math_mode=self.math_mode,
-                        out=self._selected,
-                        # Publishers score short rows too, to select candidate blocks.
-                        _score_ends=(
-                            self._ends
-                            if self._publish_candidate_blocks
-                            else self._score_ends
-                        ),
-                        # Validate live rows/scales on replay; capacity padding is inactive.
-                        _validate_numerics=False,
-                        _kv_base_pointers=self._packed_kv_addresses,
-                        _request_kv=self._request_kv,
-                        _local_ends=self._state.row_ends
-                        if self._packed_windows and self._publish_candidate_blocks
-                        else None,
-                        _filter_config=(
-                            dict(
-                                publish_blocks=True,
-                                prepare_kv_scales=True,
-                                shared_kv_queries=False,
-                                packed_windows=self._packed_windows,
-                                window_capacity=self._capacity.max_context_length
-                                // self._capacity.compression_ratio,
-                            )
-                            if self._publish_candidate_blocks
-                            else dict(
-                                candidate_chunk_size=self._candidate_chunk_size,
-                                # plan_ranges validates each start against its request prefix on replay.
-                                monotone_starts=True,
-                                packed_windows=self._packed_windows,
-                                window_capacity=self._capacity.max_context_length
-                                // self._capacity.compression_ratio,
-                            )
-                        ),
-                    )
+                        engine = RatchetTopK(
+                            self._state.q,
+                            score_keys,
+                            self._state.weights,
+                            self._starts,
+                            self._ends,
+                            k_scale=score_scale,
+                            q_scale=self._q_scale,
+                            top_k=self.top_k,
+                            logits_dtype=self._logits_dtype,
+                            deterministic=self._deterministic,
+                            sort=self._sort,
+                            math_mode=self.math_mode,
+                            out=self._selected,
+                        )
+                    else:
+                        from .kernels.selective_topk.api import ThrowawayTopK
+
+                        engine = ThrowawayTopK(
+                            self._state.q,
+                            score_keys,
+                            self._state.weights,
+                            self._candidate_starts
+                            if self._sparse_candidates
+                            else self._starts,
+                            self._candidate_ends
+                            if self._sparse_candidates
+                            else self._ends,
+                            k_scale=score_scale,
+                            q_scale=self._q_scale,
+                            top_k=self.top_k,
+                            logits_dtype=self._logits_dtype,
+                            deterministic=self._deterministic,
+                            sort=self._sort,
+                            model_config=self._model_config,
+                            candidate_k_block_ids=self._candidate_input
+                            if self._sparse_candidates
+                            else None,
+                            candidate_valid_lens=self._candidate_lens
+                            if self._sparse_candidates
+                            else None,
+                            _candidate_error=self._repair_error
+                            if self._sparse_candidates
+                            else None,
+                            compression_ratio=self._capacity.compression_ratio,
+                            math_mode=self.math_mode,
+                            out=self._selected,
+                            # Publishers score short rows too, to select candidate blocks.
+                            _score_ends=(
+                                self._ends
+                                if self._publish_candidate_blocks
+                                else self._score_ends
+                            ),
+                            # Validate live rows/scales on replay; capacity padding is inactive.
+                            _validate_numerics=False,
+                            _kv_base_pointers=self._packed_kv_addresses,
+                            _request_kv=self._request_kv,
+                            _local_ends=self._state.row_ends
+                            if self._packed_windows and self._publish_candidate_blocks
+                            else None,
+                            _filter_config=(
+                                dict(
+                                    publish_blocks=True,
+                                    prepare_kv_scales=True,
+                                    shared_kv_queries=False,
+                                    packed_windows=self._packed_windows,
+                                    window_capacity=self._capacity.max_context_length
+                                    // self._capacity.compression_ratio,
+                                )
+                                if self._publish_candidate_blocks
+                                else dict(
+                                    candidate_chunk_size=self._candidate_chunk_size,
+                                    # plan_ranges validates each start against its request prefix on replay.
+                                    monotone_starts=True,
+                                    packed_windows=self._packed_windows,
+                                    window_capacity=self._capacity.max_context_length
+                                    // self._capacity.compression_ratio,
+                                )
+                            ),
+                        )
                     if self._sparse_candidates:
                         engine.prepare_live_bounds(
                             self._state.row_ends,
