@@ -32,6 +32,7 @@ Results:
 qsa_forward_h12_kv1_d256.json
 qsa_indexed_forward_h12_kv1_d256.json
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json
+deco_attention_h16_d128.json
 alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
@@ -76,6 +77,7 @@ fused_kda_decode_h12_d128.json
 packed_fused_kda_decode_t3_h12_d128.json
 gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
+gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
@@ -114,6 +116,8 @@ mla_paged_decode_h16_ckv512_kpe64_ps1.json
 mla_paged_decode_h16_ckv512_kpe64_ps64.json
 mla_swa_decode_sq1_h64_d1088_dv1024_ps64.json
 attention_ts_decode_tuple_multi_q_sq4_h32_kv4_d128_ps32.json
+prims_ts_context_fixed_bf16_q_fp8_kv_bfloat16_causal_h4_kv2_d128_wl-1.json
+prims_ts_context_nhd_fp8_q_nvfp4_kv_bfloat16_causal_h4_kv2_d128_wl-1_ps32.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_sq4_maxq4_maxk2048_wl-1_pf0_um0_h32_kv4_d128_ps32.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_sq4_maxq4_maxk2048_wl-1_pf0_um0_h32_kv4_d128_ps32_scales_ft.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_plan_seq_lens_sq4_maxq4_maxk2048_wl-1_pf1_um1_h32_kv4_d128_ps32.json
@@ -122,12 +126,13 @@ prims_ts_decode_wrapper_tuple_encoded_page4_multi_q_causal_sq4_maxq4_maxk2048_wl
 prims_ts_decode_wrapper_tuple_encoded_page4_multi_q_causal_plan_seq_lens_sq4_maxq4_maxk2048_wl-1_pf1_um1_h32_kv4_d128_sps4_ps32.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4_scales_tf.json
-prims_ts_decode_mla_one_shot_kv_bounds_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
+prims_ts_decode_mla_one_shot_cp8_i128_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_wrapper_causal_maxq4_maxk2048_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
 mono_moe_topk8_h2048_i512.json
+multi_head_latent_moe_sm90_h8_e32_d256_k4_i128.json
 moe_fp4_block_scale_default_routing_topk8_e32_h7168_i2048.json
 moe_fp4_block_scale_ds_routing_topk8_e32_h7168_i2048_ng8_kg4.json
 moe_fp4_block_scale_ds_shared_experts_s1_e33_topk8_h256_i128_act3_ng8_kg4.json
@@ -176,6 +181,7 @@ rmsnorm_quant_h7168.json
 silu_and_mul_h16384.json
 silu_and_mul_mxfp8_experts_quantize_k8192.json
 silu_and_mul_nvfp4_quantize_k16384.json
+softcap_sampling_from_logits_v262144.json
 sdsa_thresholds_from_sample_counters2.json
 sdsa_token_sparse_kv_indices_top_k2048_lists2.json
 sdsa_top_k_from_candidates_pair2_range2.json
@@ -186,6 +192,7 @@ top_k_varlen_n4096_k512.json
 top_k_varlen_n8192_k1024.json
 top_p_sampling_v128256.json
 top_p_sampling_v151936.json
+trtllm_batch_decode_mla_sparse_h64_d_qk576_ckv512_kpe64_nope192_ps32_topk2048.json
 trtllm_bf16_moe_topk2_e8_h1024_i512.json
 trtllm_bf16_routed_moe_topk2_e8_h1024.json
 trtllm_fp4_block_scale_routed_moe_topk2_e8_h1024_act3.json
@@ -212,8 +219,10 @@ are only generated on SM120/SM121 GPUs.
 trtllm_batch_decode_block_sparse_h16_kv2_d128_ps16.json requires SM100/SM103 GPUs.
 trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM103 GPUs.
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
-qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
+qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 or SM12x GPUs.
+deco_attention_h16_d128.json requires SM100/SM103/SM107/SM120 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
+softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
 
 import contextlib
@@ -243,7 +252,7 @@ import flashinfer.gemm
 import flashinfer.kda_decode
 import flashinfer.norm
 import flashinfer.sampling
-from flashinfer.attention.prims_ts.block_sparse import (
+from flashinfer.attention.prims_ts.variants.block_sparse import (
     BlockSparsePagedTSWrapper,
     BlockSparseTSWrapper,
     block_sparse_attention,
@@ -579,8 +588,11 @@ example_qsa()
 
 
 def example_qsa_sparse_paged_attention():
-    if torch.cuda.get_device_capability(device)[0] not in (8, 9):
-        print("Skipping QSA sparse paged attention example: requires SM80 through SM90")
+    if torch.cuda.get_device_capability(device)[0] not in (8, 9, 12):
+        print(
+            "Skipping QSA sparse paged attention example: requires SM80 through SM90 "
+            "or SM12x"
+        )
         return
     rows, num_blocks, page_size, width = 4, 8, 16, 64
     q = torch.randn(rows, 12, 256, dtype=torch.bfloat16, device=device)
@@ -618,10 +630,31 @@ def example_qsa_sparse_paged_attention():
         output_gate=torch.randn_like(q),
         k_sf=k_sf,
         v_sf=v_sf,
+        backend="default",
     )
 
 
 example_qsa_sparse_paged_attention()
+
+
+def example_deco_attention():
+    if torch.cuda.get_device_capability(device) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        print("Skipping DeCo attention example: requires SM100/SM103/SM107/SM120")
+        return
+    q, k, v = (
+        torch.randn(2, 1024, 16, 128, dtype=torch.bfloat16, device=device)
+        for _ in range(3)
+    )
+    valid_seq_lens = torch.tensor([1024, 777], dtype=torch.int32, device=device)
+    flashinfer.deco_attention(q, k, v, valid_seq_lens=valid_seq_lens)
+
+
+example_deco_attention()
 
 
 def example_dsv41_fp4_cache():
@@ -817,6 +850,13 @@ for N, K in ((4096, 4096), (256, 7168)):
     ).T  # [K, N] column-major; b.T is contiguous
     with contextlib.suppress(Exception):
         flashinfer.mm_bf16(a, b, backend="auto")
+
+# ── GEMM tf32 ─────────────────────────────────────────────────────────────────
+# MoE router logits with fp32 weights (256 experts x 8192 hidden), M tokens.
+a = torch.randn(16, 8192, dtype=torch.float32, device=device)
+b = torch.randn(256, 8192, dtype=torch.float32, device=device).T  # [K, N] col-major
+with contextlib.suppress(Exception):
+    flashinfer.mm_tf32(a, b)
 
 # ── W8A16 FP8 GEMM (bf16 activation, e4m3 weight [N, K], per-tensor scale) ────
 # Trace is dumped before kernel launch; suppress Hopper/Blackwell-only failures.
@@ -1751,6 +1791,25 @@ with contextlib.suppress(Exception):
         num_experts=_s9_E,
         top_k=_s9_K,
     )
+
+# ── BF16 multi-head latent MoE ────────────────────────────────────────────
+if torch.cuda.get_device_capability(device) == (9, 0):
+    from flashinfer.fused_moe.multi_head_latent_moe import (
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
+
+    _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
+    _mh_g = _mh_h * _mh_e
+    _mh_weight = prepare_multi_head_latent_moe_weights(
+        torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_g, _mh_i, _mh_d, device=device, dtype=torch.bfloat16),
+        torch.randn(_mh_h, _mh_e, _mh_d, device=device),
+    )
+    _mh_x = torch.randn(_mh_t, _mh_h, _mh_d, device=device, dtype=torch.bfloat16)
+    _mh_bias = torch.zeros(_mh_h, _mh_e, device=device)
+    multi_head_latent_moe(_mh_x, _mh_weight, _mh_bias, top_k=4)
 
 # ── MoE FP8 (256 experts, 32 local, h=7168, i=2048) ─────────────────────────
 # routing_method_type: 0=Default, 1=Renormalize, 2=DeepSeekV3,
@@ -2761,6 +2820,15 @@ with contextlib.suppress(Exception):
 with contextlib.suppress(Exception):
     flashinfer.top_k_top_p_sampling_from_logits(_sp_logits, 50, 0.9)
 
+# softcap_sampling_from_logits (Gemma vocab=262144), with an int seed and with a device seed.
+_sc_logits = (torch.randn(8, 262144, device=device) * 3.0).to(torch.bfloat16)
+_sc_temperature = torch.full((2,), 0.6, dtype=torch.float32, device=device)
+for _sc_seed in (1234, torch.tensor([1234], dtype=torch.int64, device=device)):
+    with contextlib.suppress(Exception):
+        flashinfer.softcap_sampling_from_logits(
+            _sc_logits, _sc_temperature, _sc_seed, 30.0
+        )
+
 # chain_speculative_sampling.
 with contextlib.suppress(Exception):
     _csd_B, _csd_S, _csd_V = 4, 3, 32000
@@ -2915,17 +2983,76 @@ with contextlib.suppress(Exception):
         is_var_seq=False,
     )
 
+# Mixed-KV context is traced through the live planned wrapper.
+if torch.cuda.get_device_capability() == (10, 0):
+    _ctx_plan = dict(
+        device=device,
+        batch_size=1,
+        max_q_len=32,
+        max_kv_len=128,
+        num_qo_heads=4,
+        num_kv_heads=2,
+        head_dim=128,
+        out_dtype=torch.bfloat16,
+        mask_type="causal",
+    )
+    try:
+        from flashinfer.attention.prims_ts import BatchPrefillTSWrapper
+
+        _ctx_fixed = BatchPrefillTSWrapper()
+        _ctx_fixed.plan(
+            **_ctx_plan, q_dtype=torch.bfloat16, k_dtype=torch.float8_e4m3fn
+        )
+        _ctx_q = torch.empty((1, 32, 4, 128), device=device, dtype=torch.bfloat16)
+        _ctx_kv = torch.empty(
+            (1, 128, 2, 128), device=device, dtype=torch.float8_e4m3fn
+        )
+    except Exception as exc:
+        print(f"Skipping fixed BF16-Q/FP8-KV context trace: {exc}")
+    else:
+        fi_trace(_ctx_fixed.run, q=_ctx_q, k=_ctx_kv, v=_ctx_kv, save_dir=SAVE_DIR)
+
+    try:
+        from flashinfer.attention.prims_ts import BatchPrefillPagedTSWrapper
+
+        _ctx_paged = BatchPrefillPagedTSWrapper("NHD")
+        _ctx_paged.plan(
+            **_ctx_plan, page_size=32, q_dtype=torch.float8_e4m3fn, k_dtype=torch.uint8
+        )
+        _ctx_paged_q = torch.empty(
+            (32, 4, 128), device=device, dtype=torch.float8_e4m3fn
+        )
+        _ctx_pages = torch.empty((4, 32, 2, 64), device=device, dtype=torch.uint8)
+        _ctx_sf = torch.empty((4, 32, 2, 8), device=device, dtype=torch.float8_e4m3fn)
+        _ctx_qo_indptr = torch.tensor([0, 32], device=device, dtype=torch.int32)
+        _ctx_block_tables = torch.arange(4, device=device, dtype=torch.int32)[None]
+        _ctx_seq_lens = torch.tensor([128], device=device, dtype=torch.int32)
+    except Exception as exc:
+        print(f"Skipping paged NHD FP8-Q/NVFP4-KV context trace: {exc}")
+    else:
+        fi_trace(
+            _ctx_paged.run,
+            q=_ctx_paged_q,
+            k_cache=_ctx_pages,
+            v_cache=_ctx_pages,
+            kv_scale_factors=(_ctx_sf, _ctx_sf),
+            qo_indptr=_ctx_qo_indptr,
+            block_tables=_ctx_block_tables,
+            seq_lens_kv=_ctx_seq_lens,
+            save_dir=SAVE_DIR,
+        )
+
 # PrimTS FMHA decode: causal SQ4 through the one-shot, caller-workspace, and
 # reusable-wrapper public surfaces (SM100/SM103 only).
 for _pts_semantic_PS in (32, 4):
     with contextlib.suppress(Exception):
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             BatchDecodePagedTSWrapper as _PrimTSDecodeWrapper,
         )
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             batch_decode_with_paged_kv_cache as _attention_ts_decode,
         )
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             get_prims_ts_batch_decode_workspace_size as _prims_ts_fmha_ws_size,
         )
 
@@ -3057,13 +3184,13 @@ for _pts_semantic_PS in (32, 4):
 # PrimTS MLA decode: the same causal SQ4 contract through all three public
 # surfaces (SM100/SM103 only).
 with contextlib.suppress(Exception):
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper as _PrimTSMLADecodeWrapper,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         batch_mla_decode_with_paged_kv_cache as _attention_ts_mla_decode,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         get_prims_ts_batch_mla_decode_workspace_size as _prims_ts_mla_ws_size,
     )
 
@@ -3093,6 +3220,7 @@ with contextlib.suppress(Exception):
     _pmla_seq_lens = torch.full((_pmla_B,), _pmla_SK, dtype=torch.int32, device=device)
 
     _attention_ts_mla_decode.fi_trace(
+        save_dir=SAVE_DIR,
         query=_pmla_q,
         kv_cache=_pmla_cache,
         block_tables=_pmla_block_tables,
@@ -3102,9 +3230,9 @@ with contextlib.suppress(Exception):
         kv_lora_rank=_pmla_CKV,
         qk_rope_head_dim=_pmla_KPE,
         mask_type="causal",
-        kv_bounds=torch.arange(
-            _pmla_SK - _pmla_SQ + 1, _pmla_SK + 1, dtype=torch.int32, device=device
-        ).repeat(_pmla_B),
+        cp_world=8,
+        cp_interleave_size=128,
+        cp_rank=0,
         zero_empty_rows=True,
     )
 
@@ -3976,3 +4104,38 @@ top_k_from_candidates.fi_trace(
     ranges=torch.empty(2, 256, dtype=torch.int32),
     top_keys=torch.empty(256, 2048, dtype=torch.int32),
 )
+
+
+# cuDNN token-sparse MLA: GLM geometry, physical token IDs, auto at 128 rows.
+def example_cudnn_sparse_mla():
+    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+    from flashinfer.mla._cudnn_sparse import _get_sparse_attention_forward
+    from flashinfer.trace.templates.attention import (
+        trtllm_batch_decode_mla_sparse_trace,
+    )
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        return
+    if _get_sparse_attention_forward() is None:
+        return
+    inputs = trtllm_batch_decode_mla_sparse_trace.init(
+        batch_size=128,
+        q_len_per_request=1,
+        num_query_rows=128,
+        num_heads=64,
+        qk_nope_head_dim=192,
+        num_pages=128,
+        page_size=32,
+        sparse_mla_top_k=2048,
+        workspace_size=32 << 20,
+    )
+    inputs["workspace_buffer"].zero_()
+    inputs["bmm1_scale"] = 1 / 16
+    topk_lengths = inputs.pop("sparse_mla_top_k_lens")
+    trtllm_batch_decode_with_kv_cache_mla(**inputs, backend="auto")
+    trtllm_batch_decode_with_kv_cache_mla.fi_trace(
+        save_dir=SAVE_DIR, **inputs, sparse_mla_top_k_lens=topk_lengths
+    )
+
+
+example_cudnn_sparse_mla()

@@ -1,6 +1,9 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Torch-facing entries of the GEMM classes.
+"""Torch-facing entries of the GEMM classes. This module declares no public API: each entry below is what the FlashInfer
+function it names runs under its ``batch_invariant=True`` keyword, and the consistency classes' fingerprints are published
+by :mod:`flashinfer.batch_invariant`. The remaining module-level names (the launch-handle cache and its clear, the
+occupancy and device registrations) are the entries' own machinery, reached by the tests and by the rankings' clear hook.
 
 ``mm_bf16_batch_invariant`` is what :func:`flashinfer.mm_bf16` runs under ``batch_invariant=True``: C = A @ B (+ bias)
 in bf16 with fp32 accumulation; A is (M, K) row-major, B is (K, N) either row-major or the transpose of a row-major
@@ -45,12 +48,13 @@ from __future__ import annotations
 import dataclasses
 import functools
 import logging
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
 from ...batch_invariant.support import check_device, register_self_served, unsupported
 from .generator import Knobs
+from .heuristic import on_rank_cache_clear
 from .schedule import chunks_for, default_config, fp4_class_for, mx_class_for
 from .spec import (
     A_ELEM_BITS_OF,
@@ -95,6 +99,10 @@ _ALIGN = 8  # bf16 / fp16 elements per 16 bytes
 _ALIGN_FP8 = 16  # fp8 elements per 16 bytes
 _SF_BLOCK = 32  # elements per UE8M0 block scale of the MXFP8 classes: K is a whole number of blocks
 _ALIGN_BYTES = 16  # the operand base alignment the kernels assume (TMA)
+#: The e2m1 weight's base alignment in the SM100 / SM103 mixed class, whose TMA reads it through the unpacking format
+#: (``CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B``: ``cuTensorMapEncodeTiled`` requires a 32-byte-aligned global address; at
+#: 16 mod 32 the B200 faults with ``misaligned address``). The SM107 class reads the packed weight: 16 bytes.
+_UNPACKED_E2M1_ALIGN_BYTES = 32
 FP8_FMT_OF_DTYPE = {torch.float8_e4m3fn: "e4m3", torch.float8_e5m2: "e5m2"}
 OUT_FMT_OF_DTYPE = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 #: The fp8 classes' output dtypes: ``bmm_fp8``'s bf16 / fp16; fp32 on the one-product entry exposes the chain's input for tests.
@@ -338,14 +346,18 @@ def _aligned_rows(a: torch.Tensor, M: int, K: int, align: int) -> torch.Tensor:
 
 
 def _check_base(
-    t: torch.Tensor, name: str, cls: str, what: Optional[str] = None
+    t: torch.Tensor,
+    name: str,
+    cls: str,
+    what: Optional[str] = None,
+    align: int = _ALIGN_BYTES,
 ) -> None:
     """The operand base alignment the kernels assume (TMA): a placement check, not numerics."""
-    if t.data_ptr() % _ALIGN_BYTES:
+    if t.data_ptr() % align:
         raise unsupported(
             cls,
-            f"{name} at a base address that is not 16-byte aligned",
-            f"a 16-byte-aligned {what or name}",
+            f"{name} at a base address that is not {align}-byte aligned",
+            f"a {align}-byte-aligned {what or name}",
         )
 
 
@@ -479,29 +491,51 @@ def _accepts_mx(config: Knobs, M: int, N: int, K: int, C: int, in_fmt: str) -> b
     ) and _accepts(config, M, N, K, "k", C, in_fmt)
 
 
-# the compiled kernels by (device index, record, the launch's other compile parameters): the persistent grid is the
-# device's co-resident cluster count for the record, so once that count is final the handle is a function of the key
-_KERNELS: Dict[tuple, Any] = {}
+class LaunchHandle(NamedTuple):
+    """What a launch needs besides its tensors: the compiled kernel (shared by the records of one tile / cluster bucket) and
+    the record's placements, the kernel's trailing Int32 arguments (persistent grid in clusters, swizzle size, raster-along-m
+    flag; ``blocks/compile.launch_args``). The kernel takes them after the tensors, so they cannot be bound into it; they are
+    kept next to it instead of being formed on every call."""
+
+    kernel: Any
+    placements: Tuple[int, int, int]
 
 
-def _kernel(
-    device: torch.device, config: Knobs, key: tuple, build: Callable[[int, str], Any]
-) -> Any:
-    """The compiled kernel of ``config`` on ``device`` for ``key`` (what else selects the compile), from ``build(clusters,
-    family)`` with the device's persistent grid; kept per (device index, record, key) once the grid is final (a device whose
-    occupancy query is still being retried is asked again on the next call, as `persistent_clusters` does)."""
+# the launch handles by (device index, record, the launch's other compile parameters)
+_KERNELS: Dict[tuple, LaunchHandle] = {}
+
+
+def clear_kernel_cache() -> None:
+    """Forget every cached launch handle: the one supported way to drop them (tests; a device re-registration, which also
+    forgets the rankings)."""
+    _KERNELS.clear()
+
+
+on_rank_cache_clear(clear_kernel_cache)
+
+
+def _handle(
+    device: torch.device, config: Knobs, key: tuple, build: Callable[[str], Any]
+) -> LaunchHandle:
+    """The launch handle of ``config`` on ``device`` for ``key`` (what else selects the compile): the kernel from
+    ``build(family)`` with the record's placements; kept per (device index, record, key) once the grid is final (a device
+    whose occupancy query is still being retried is asked again on the next call, as `persistent_clusters` does)."""
+    from .blocks.compile import launch_args
+
     index = _device_key(device)
     k = (index, config, *key)
-    kernel = _KERNELS.get(k)
-    if kernel is None:
+    handle = _KERNELS.get(k)
+    if handle is None:
         _sm, fam = part_of(device)
-        kernel = build(persistent_clusters(device, config), fam)
+        handle = LaunchHandle(
+            build(fam), launch_args(config, persistent_clusters(device, config))
+        )
         if (
             config.grid_clusters
             or (index, config.cluster_m * config.cluster_n) in _CO_RESIDENT
         ):
-            _KERNELS[k] = kernel
-    return kernel
+            _KERNELS[k] = handle
+    return handle
 
 
 def _run(
@@ -542,12 +576,12 @@ def _run(
     scaled = is_scaled(in_fmt)
     direct = C == 1 or config.cta_chunks
     biased = bias is not None and direct
-    kernel = _kernel(
+    h = _handle(
         a.device,
         config,
-        ("gemm", b_major, C, in_fmt, out_fmt, False, biased),
-        lambda clusters, fam: get_compiled_gemm(
-            config, b_major, C, clusters, in_fmt, out_fmt, family=fam, bias=biased
+        ("gemm", b_major, C > 1, in_fmt, out_fmt, False, biased),
+        lambda fam: get_compiled_gemm(
+            config, b_major, C, in_fmt, out_fmt, family=fam, bias=biased
         ),
     )
     extra = (scales if scaled else ()) + ((bias,) if bias is not None else ())
@@ -564,7 +598,7 @@ def _run(
         if not out_fresh:
             _require_disjoint(cls, [(out, "the output")], reads)
         c3 = out.as_strided((M, N, 1), (out.stride(0), 1, N))
-        kernel(a3, b3, c3, *extra)  # the chain in the epilogue
+        h.kernel(a3, b3, c3, *extra, *h.placements)  # the chain in the epilogue
         return out
     # the fixed-chunk split with the partials in an fp32 workspace, folded in chunk order by the fixup kernel (the chain
     # applied there, once)
@@ -577,7 +611,9 @@ def _run(
         writes = [(ws, "the workspace")] + ([] if out_fresh else [(out, "the output")])
         _require_disjoint(cls, writes, reads)
     ws = ws.permute(1, 2, 0)  # chunk-major storage (C, M, N) viewed as (M, N, C)
-    kernel(a3, b3, ws)  # the unscaled, unbiased body: raw fp32 partials
+    h.kernel(
+        a3, b3, ws, *h.placements
+    )  # the unscaled, unbiased body: raw fp32 partials
     rows = min(M, MAX_GRID_Y)
     get_fixup(C, out_fmt, scaled, bias is not None)(ws, out, *extra, M, N, rows)
     return out
@@ -996,21 +1032,22 @@ def _launch_bmm_fp8(
                 [(out, "the output")],
                 [(A, "A"), (B, "B"), (A_scale, "a scale"), (B_scale, "a scale")],
             )
-        kernel = _kernel(
+        h = _handle(
             A.device,
             config,
-            ("gemm", b_major, 1, in_fmt, out_fmt, True, False),
-            lambda clusters, fam: get_compiled_gemm(
-                config, b_major, 1, clusters, in_fmt, out_fmt, True, family=fam
+            ("gemm", b_major, False, in_fmt, out_fmt, True, False),
+            lambda fam: get_compiled_gemm(
+                config, b_major, 1, in_fmt, out_fmt, True, family=fam
             ),
         )
         # (m, k, l) / (n, k, l) / (m, n, l) views with l = the batch element
-        kernel(
+        h.kernel(
             A.permute(1, 2, 0),
             B.permute(2, 1, 0),
             out.permute(1, 2, 0),
             A_scale,
             B_scale,
+            *h.placements,
         )
         return out
     if workspace is None:
@@ -1276,12 +1313,12 @@ def _run_mx(
         )
     if in_fmt in MX_MIXED_FMTS:
         # the mixed classes' kernels compile as a programmatic dependent launch on request (a placement)
-        kernel = _kernel(
+        h = _handle(
             a.device,
             config,
-            ("mx_mixed", C, in_fmt, out_fmt, enable_pdl),
-            lambda clusters, fam: get_compiled_blockscaled_mixed(
-                config, C, clusters, in_fmt, out_fmt, family=fam, enable_pdl=enable_pdl
+            ("mx_mixed", C > 1, in_fmt, out_fmt, enable_pdl),
+            lambda fam: get_compiled_blockscaled_mixed(
+                config, C, in_fmt, out_fmt, family=fam, enable_pdl=enable_pdl
             ),
         )
     else:
@@ -1290,12 +1327,12 @@ def _run_mx(
                 "enable_pdl is wired for the mixed classes only; the mxfp8 and fp4 classes launch without programmatic "
                 "dependent launch"
             )
-        kernel = _kernel(
+        h = _handle(
             a.device,
             config,
-            ("mx", C, in_fmt, out_fmt),
-            lambda clusters, fam: get_compiled_blockscaled(
-                config, C, clusters, in_fmt, out_fmt, family=fam
+            ("mx", C > 1, in_fmt, out_fmt),
+            lambda fam: get_compiled_blockscaled(
+                config, C, in_fmt, out_fmt, family=fam
             ),
         )
     # each operand's K extent in its own units (bytes for a 4-bit operand: the mixed classes' weight, both operands of the
@@ -1316,13 +1353,14 @@ def _run_mx(
                 [(a, "A"), (b, "B"), (sfa, "A's scales"), (sfb, "B's scales")]
                 + ([(alpha, "alpha")] if alpha is not None else []),
             )
-        kernel(
+        h.kernel(
             b.as_strided((N, Kb_b, 1), (sb_n, 1, Kb_b)),
             a.as_strided((M, Kb_a, 1), (a.stride(0), 1, Kb_a)),
             sfb,
             sfa,
             out.as_strided((N, M, 1), (1, out.stride(0), M * N)),
             *extra,
+            *h.placements,
         )
         return out
     # the kernel sees 3-D (m, k, l) / (n, k, l) / (m, n, l) tensors: l = the K chunk of the split views (1 for the unsplit class,
@@ -1339,7 +1377,9 @@ def _run_mx(
         if not out_fresh:
             _require_disjoint(cls, [(out, "the output")], reads)
         c3 = out.as_strided((M, N, 1), (out.stride(0), 1, N))
-        kernel(a3, b3, sfa, sfb, c3, *extra)  # the chain in the epilogue
+        h.kernel(
+            a3, b3, sfa, sfb, c3, *extra, *h.placements
+        )  # the chain in the epilogue
         return out
     # the fixed-chunk split with the partials in an fp32 workspace, folded in chunk order by the fixup kernel (the chain
     # applied there, once)
@@ -1354,10 +1394,10 @@ def _run_mx(
     if config.swap_ab:
         # the swapped record of a split class (the mixed classes): the exchanged operands' chunk partials P_c^T into the
         # workspace's (N, M, C) view (the kernel's M contiguous), then the same fixup over the (M, N, C) view
-        kernel(b3, a3, sfb, sfa, ws.permute(2, 1, 0))
+        h.kernel(b3, a3, sfb, sfa, ws.permute(2, 1, 0), *h.placements)
     else:
-        kernel(
-            a3, b3, sfa, sfb, ws.permute(1, 2, 0)
+        h.kernel(
+            a3, b3, sfa, sfb, ws.permute(1, 2, 0), *h.placements
         )  # the unscaled body: raw fp32 partials
     ws = ws.permute(1, 2, 0)  # chunk-major storage (C, M, N) viewed as (M, N, C)
     rows = min(M, MAX_GRID_Y)
@@ -1707,7 +1747,8 @@ def mm_mxfp8_mxfp4_batch_invariant(
     ``mxfp4_quantize``'s row-major packed ``(N, K / 2)`` weight, the scales the quantizers' 1-D swizzled uint8 buffers, ``alpha``
     the caller's 1-element fp32 tensor (one ``mul.rn``, once, after the whole fold; None: 1.0), ``out_dtype`` bf16 / fp16 (fp32
     exposes the fp32 chain input for tests). On SM100 / SM103 the instruction reads the e2m1 weight through the TMA's unpacking
-    format over whole 64-byte runs of the row, so that class takes K in multiples of 128 (the row itself, not a padded step);
+    format over whole 64-byte runs of the row, so that class takes K in multiples of 128 (the row itself, not a padded step)
+    and a weight at a 32-byte-aligned address (the unpacking format's address alignment);
     the SM107 class takes K in multiples of 32 with the zero-filled tail of the other MX classes (its padded scales are read
     from the buffers' padding, which must be finite, as the quantizers write it). ``config``, ``chunks`` and ``workspace`` as in
     :func:`mm_bf16_batch_invariant`; ``in_fmt`` forces the class (tests). ``enable_pdl=None`` follows the device
@@ -1723,6 +1764,14 @@ def mm_mxfp8_mxfp4_batch_invariant(
         enable_pdl = device_support_pdl(a.device)
     in_fmt = mxfp4w8a_format_for(a.device, in_fmt)
     cls = f"gemm.{in_fmt}"
+    if in_fmt == "mxfp4w8a":
+        _check_base(
+            b,
+            "B",
+            cls,
+            "B (the SM100 / SM103 instruction reads the e2m1 weight through the TMA's unpacking format)",
+            align=_UNPACKED_E2M1_ALIGN_BYTES,
+        )
     gran = k_granule(in_fmt)
     if K % gran:
         raise unsupported(
@@ -1983,13 +2032,13 @@ def _launch_fp8bs(
     c3 = out.as_strided((M, N, 1), (out.stride(0), 1, N))
     # the compile's architecture query and the launch follow A's device, not the current one
     with torch.cuda.device(a.device):
-        kernel = _kernel(
+        h = _handle(
             a.device,
             config,
             ("fp8bs", out_fmt, native_k),
-            lambda clusters, fam: get_compiled_fp8bs(
-                config, clusters, out_fmt, family=fam, native_k=native_k
+            lambda fam: get_compiled_fp8bs(
+                config, out_fmt, family=fam, native_k=native_k
             ),
         )
-        kernel(a3, b3, sfa, sfb, c3)
+        h.kernel(a3, b3, sfa, sfb, c3, *h.placements)
     return out

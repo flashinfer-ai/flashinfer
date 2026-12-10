@@ -19,10 +19,13 @@ def _next_allocation_failure(rank, architecture):
     import torch
     import torch.distributed as dist
 
-    module = importlib.import_module(
-        f"flashinfer.moe_ep.kernel_src.{architecture}.next_cutedsl_megamoe.shim.block_scaled"
-    )
     rubin = architecture == "sm107"
+    namespace = (
+        "shims.sm107.cutedsl_megamoe"
+        if rubin
+        else "shims.sm100.cutedsl_megamoe.sources"
+    )
+    module = importlib.import_module(f"flashinfer.moe_ep.{namespace}.block_scaled")
     config_type = (
         module.Sm107BlockScaledMoeConfig if rubin else module.BlockScaledMoeConfig
     )
@@ -42,6 +45,7 @@ def _next_allocation_failure(rank, architecture):
     )
     nbytes = config.padded_tokens_per_rank * config.num_topk * config.hidden * 2
     kernel = SimpleNamespace(
+        separate_tmp_buffer=rubin,
         get_tmp_buffer_bytes=lambda: nbytes,
         _device_workspace=SimpleNamespace(
             total_bytes=lambda _region: nbytes,
@@ -87,7 +91,13 @@ def _next_allocation_failure(rank, architecture):
     with (
         patch.object(module.torch, "zeros", local_zeros),
         patch.object(module.torch, "empty", local_zeros),
-        patch.object(module.comm, "sym_zeros", symmetric_zeros),
+        patch.object(
+            module.comm,
+            "sym_empty_bytes" if rubin else "sym_zeros",
+            (lambda nbytes: symmetric_zeros((nbytes,), torch.uint8))
+            if rubin
+            else symmetric_zeros,
+        ),
         patch.object(
             module.comm,
             "compute_peer_offsets",
@@ -114,10 +124,40 @@ def _next_allocation_failure(rank, architecture):
     return dict(failure=f"{architecture}_local_allocation", error=error, retry=True)
 
 
+def _check_workspace_group_identity(rank):
+    from flashinfer.moe_ep.core.kernel.workspace_pool import (
+        acquire_workspace_group,
+        release_workspace,
+    )
+
+    def acquire(binding):
+        return acquire_workspace_group(
+            ("shared_scratch_test", rank, binding),
+            lambda: (object(), object()),
+            signature=("same plans",),
+            world_size=2,
+            process_group=None,
+        )
+
+    first, second = acquire("first"), acquire("second")
+    try:
+        assert first is not second
+        with pytest.raises(ValueError, match="allocation identity"):
+            acquire("first" if rank == 0 else "second")
+        again = acquire("first")
+        assert again is first
+        for _ in again:
+            assert not release_workspace(again)
+    finally:
+        for workspaces in (first, second):
+            assert not release_workspace(workspaces)
+            assert release_workspace(workspaces)
+
+
 def _rank_worker(rank, directory):
     import torch.distributed as dist
 
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.autotune import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.autotune import (
         _session_candidates,
         autotune_knobs,
     )
@@ -189,12 +229,12 @@ def _rank_worker(rank, directory):
             winner, error = None, None
             try:
                 if failure == "w4_candidate_filter":
-                    from flashinfer.moe_ep.cute_dsl.megamoe.bf16_nvfp4 import (
+                    from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
                         MegaMoEBf16Nvfp4Config,
                         autotune_bf16_nvfp4_mega_moe,
                         bf16_nvfp4_candidates,
                     )
-                    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe import (
+                    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
                         tuner,
                     )
 
@@ -258,6 +298,7 @@ def _rank_worker(rank, directory):
             results.append(result)
         for architecture in ("sm100", "sm107"):
             results.append(_next_allocation_failure(rank, architecture))
+        _check_workspace_group_identity(rank)
         (directory / f"rank-{rank}.json").write_text(json.dumps(results, indent=2))
     finally:
         dist.destroy_process_group()

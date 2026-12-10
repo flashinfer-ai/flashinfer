@@ -8,6 +8,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+
 import torch
 
 from flashinfer.moe_ep import (
@@ -21,7 +22,7 @@ from flashinfer.moe_ep import (
     Sm107SharedExpertWeights,
 )
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as pkg
+from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as pkg
 from tests.moe_ep.test_sm107_block_scaled_config import _BACKENDS
 
 
@@ -128,7 +129,7 @@ def test_weight_pack_preserves_shared_ownership(prequantized):
 
 
 def test_feature_cache_entries_do_not_alias():
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import knob_cache
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
     key = dict(
         dtype="mxfp8_e4m3",
@@ -172,7 +173,7 @@ def test_shared_scale_override_requires_an_input():
 @pytest.mark.parametrize("situ", [False, True])
 def test_shared_reference_sampling_preserves_rows(kind, situ):
     from types import SimpleNamespace
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.correctness import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.correctness import (
         _shared_reference,
     )
 
@@ -229,10 +230,8 @@ def test_shared_reference_sampling_preserves_rows(kind, situ):
 def test_exported_native_feature_construction(
     kind, variant, dedup, shared, monkeypatch
 ):
-    pytest.importorskip("cutlass")
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
-        block_scaled,
-    )
+    pytest.importorskip("cutlass.utils.rubin_helpers")
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import block_scaled
 
     monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda n: 8)
     cfg = _native_config(
@@ -253,10 +252,8 @@ def test_exported_native_feature_construction(
 @pytest.mark.parametrize("topk", [31, 32, 33])
 @pytest.mark.parametrize("shared", [False, True])
 def test_genphase_shared_reducer_crosses_polled_limit(topk, shared, monkeypatch):
-    pytest.importorskip("cutlass")
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
-        block_scaled,
-    )
+    pytest.importorskip("cutlass.utils.rubin_helpers")
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import block_scaled
 
     monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda n: 8)
     cfg = _native_config(
@@ -399,11 +396,11 @@ def _quantized_input(kind, x):
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize(
     "kind,variant,shared,dedup,prequantized,shared_prequantized,shared_kind,activation",
     _FEATURE_CASES,
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph(
     ep_runtime,
     kind,
@@ -624,10 +621,10 @@ def test_public_shared_and_dedup_graph(
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("kind", ["mxfp8_e4m3", "mxfp8_e5m2"])
 @pytest.mark.parametrize("variant", ["inference", "genphase"])
 @pytest.mark.parametrize("raw_scales", [False, True])
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_reuses_routed_scales(ep_runtime, kind, variant, raw_scales):
     test_public_shared_and_dedup_graph(
         ep_runtime,
@@ -645,8 +642,8 @@ def test_public_shared_reuses_routed_scales(ep_runtime, kind, variant, raw_scale
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("topk", [31, 32, 33])
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_genphase_static_reduce_graph(ep_runtime, topk):
     test_public_shared_and_dedup_graph(
         ep_runtime,
@@ -663,7 +660,6 @@ def test_public_shared_genphase_static_reduce_graph(ep_runtime, topk):
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8"])
 @pytest.mark.parametrize(
     "variant,shared,dedup",
@@ -674,6 +670,7 @@ def test_public_shared_genphase_static_reduce_graph(ep_runtime, topk):
         ("inference", True, True),
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_padded_scales(
     ep_runtime, kind, variant, shared, dedup
 ):
@@ -693,7 +690,6 @@ def test_public_shared_and_dedup_graph_padded_scales(
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize(
     "variant,dedup",
     [
@@ -704,12 +700,11 @@ def test_public_shared_and_dedup_graph_padded_scales(
         ("auto", True),
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_tuning(ep_runtime, variant, dedup, monkeypatch):
     """Keep shared bindings through candidate trials and variant installation."""
     from flashinfer.autotuner import AutoTuner
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
-        autotune as native,
-    )
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import autotune as native
 
     candidates = pkg.sm107_candidates
 
@@ -742,9 +737,9 @@ def test_public_shared_and_dedup_graph_tuning(ep_runtime, variant, dedup, monkey
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8"])
 @pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_standalone(ep_runtime, kind, shared):
     test_public_shared_and_dedup_graph(
         ep_runtime,
@@ -761,8 +756,8 @@ def test_public_shared_and_dedup_graph_standalone(ep_runtime, kind, shared):
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp4_mxfp8"])
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_defaults(ep_runtime, kind):
     test_public_shared_and_dedup_graph(
         ep_runtime,
@@ -779,7 +774,6 @@ def test_public_shared_and_dedup_graph_defaults(ep_runtime, kind):
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize(
     "variant,shared,dedup",
     [
@@ -789,6 +783,7 @@ def test_public_shared_and_dedup_graph_defaults(ep_runtime, kind):
         ("inference", True, True),
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_empty_rank(ep_runtime, variant, shared, dedup):
     """A rank with no local tokens still computes other ranks' routed experts."""
     test_public_shared_and_dedup_graph(
@@ -806,11 +801,11 @@ def test_public_shared_and_dedup_graph_empty_rank(ep_runtime, variant, shared, d
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("variant", ["inference", "genphase"])
 @pytest.mark.parametrize(
     "work_id_mode,position", [("grid_stride", "tail"), ("atomic_counter", "early")]
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_shared_schedule(
     ep_runtime, variant, work_id_mode, position
 ):
@@ -832,10 +827,10 @@ def test_public_shared_and_dedup_graph_shared_schedule(
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
 @pytest.mark.parametrize(
     "variant,dedup", [("inference", False), ("inference", True), ("genphase", False)]
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_public_shared_and_dedup_graph_pooled_weights(
     ep_runtime, variant, dedup, monkeypatch
 ):
@@ -931,3 +926,19 @@ def test_public_shared_and_dedup_graph_pooled_weights(
     finally:
         for layer in layers:
             layer.destroy()
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize(
+    "variant,dedup",
+    [
+        pytest.param("inference", True, id="shared-dedup"),
+        pytest.param("genphase", False, id="shared-genphase"),
+    ],
+)
+def test_two_rank_shared_empty_rank(ep_runtime, variant, dedup):
+    """An empty source still serves remote work with a different expert split."""
+    if ep_runtime.world_size != 2:
+        pytest.skip("requires torchrun with exactly 2 ranks")
+    test_public_shared_and_dedup_graph_empty_rank(ep_runtime, variant, True, dedup)

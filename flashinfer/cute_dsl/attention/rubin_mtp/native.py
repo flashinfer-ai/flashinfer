@@ -23,6 +23,12 @@ from .kernel import (
 )
 
 
+_OUT_DTYPES = {
+    "fp8": (cutlass.Float8E4M3FN, "float8_e4m3fn"),
+    "bf16": (cutlass.BFloat16, "bfloat16"),
+}
+
+
 def native_geometry(heads, q_len, batch=1, splits=1):
     if any(type(x) is not int for x in (heads, q_len, batch, splits)):
         raise ValueError("native geometry requires integer dimensions and splits")
@@ -88,6 +94,8 @@ class NativeMtpKernel:
         prefetch=8,
         reducer_kind="shared",
         fallback_arch="sm_107",
+        cp_world=1,
+        cp_rank=0,
     ):
         if reducer_kind not in ("shared", "warp"):
             raise ValueError("native reducer must be shared or warp")
@@ -112,6 +120,8 @@ class NativeMtpKernel:
         self.inner.causal_num_heads = heads
         self.inner.causal_seq_len_q = q_len
         self.inner.causal_fold_ratio = 2
+        self.inner.cp_world = cp_world
+        self.inner.cp_rank = cp_rank
         if reducer_kind == "warp":
             self.inner.reducer = WarpMLAReducer(capacity)
         else:
@@ -146,6 +156,8 @@ class NativeMtpKernel:
         self.inner._fb.early_compute_clc = branch == "auto"
         self.inner._fb.merge_softmax_loops = False
         self.inner._fb.arch_str = fallback_arch
+        self.inner._fb.cp_world = cp_world
+        self.inner._fb.cp_rank = cp_rank
 
     @cute.jit
     def __call__(
@@ -163,6 +175,7 @@ class NativeMtpKernel:
         scale,
         output_scale,
         lse_scale,
+        causal_seqs,
         stream,
     ):
         # Input row bounds remain logical; the output/workspace uses M256 tiles.
@@ -186,7 +199,7 @@ class NativeMtpKernel:
             workspace,
             splits,
             lengths,
-            None,
+            causal_seqs,
             scale,
             output_scale,
             lse_scale,
@@ -208,6 +221,9 @@ def compile_native(
     prefetch=8,
     reducer_kind="shared",
     arch="sm_107a",
+    cp_world=1,
+    cp_rank=0,
+    out_dtype="fp8",
 ):
     """Compile a private raw launcher; the caller must validate tensor metadata.
 
@@ -220,6 +236,12 @@ def compile_native(
         raise ValueError("native experiment targets SM107")
     if page_size not in (64, 128) or branch not in ("auto", "preferred", "fallback"):
         raise ValueError("unsupported native page size or branch")
+    if type(cp_world) is not int or cp_world < 1:
+        raise ValueError("cp_world must be a positive integer")
+    if type(cp_rank) is not int or not 0 <= cp_rank < cp_world:
+        raise ValueError("cp_rank must be an integer in [0, cp_world)")
+    if out_dtype not in _OUT_DTYPES:
+        raise ValueError("native output must be fp8 or bf16")
     kernel = NativeMtpKernel(
         heads=heads,
         q_len=q_len,
@@ -232,6 +254,8 @@ def compile_native(
         prefetch=prefetch,
         reducer_kind=reducer_kind,
         fallback_arch="sm_107",
+        cp_world=cp_world,
+        cp_rank=cp_rank,
     )
     b, q, h, pages, ps, table_pages = (cute.sym_int() for _ in range(6))
     d, r = (cute.sym_int(divisibility=16) for _ in range(2))
@@ -255,8 +279,10 @@ def compile_native(
         strided((b, q, h, r)),
         strided((pages, ps, d)),
         strided((pages, ps, r)),
-        compact(Int32, (b, table_pages), (1, 0), 4),
-        compact(cutlass.Float8E4M3FN, (b, q, h, d), (3, 2, 1, 0)),
+        cute.runtime.make_fake_tensor(
+            Int32, (b, table_pages), stride=(cute.sym_int(), 1), assumed_align=4
+        ),
+        compact(_OUT_DTYPES[out_dtype][0], (b, q, h, d), (3, 2, 1, 0)),
         compact(Float32, (b, q, h), (2, 1, 0), 4),
         None if splits == 1 else compact(cutlass.Int8, (cute.sym_int(64),), (0,), 32),
         Int32(splits),
@@ -264,6 +290,7 @@ def compile_native(
         Float32(1),
         Float32(1),
         Float32(1),
+        compact(Int32, (b,), (0,), 4) if cp_world > 1 else None,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options=f"--enable-tvm-ffi --opt-level 2 --gpu-arch={arch}",
     )
@@ -275,6 +302,8 @@ def prepare_native_mla_decode(**configuration):
     The caller supplies valid page IDs and live lengths in [0, table capacity].
     Input, output and scratch storage must not overlap. A prepared callable can
     be reused with fresh buffers, but concurrent launches need separate scratch.
+    With ``cp_world > 1``, ``lengths[b]`` must be this rank's exact cyclic shard of
+    ``causal_seqs[b]``: ``ceil(max(causal_seqs[b] - cp_rank, 0) / cp_world)``.
     """
     import torch
 
@@ -287,7 +316,11 @@ def prepare_native_mla_decode(**configuration):
     q_len = configuration["q_len"]
     splits = configuration.get("splits", 1)
     page_size = configuration.get("page_size", 64)
+    cp_world = configuration.get("cp_world", 1)
     compiled = compile_native(**configuration)
+    out_torch_dtype = getattr(
+        torch, _OUT_DTYPES[configuration.get("out_dtype", "fp8")][1]
+    )
 
     def launch(
         q_latent,
@@ -303,6 +336,7 @@ def prepare_native_mla_decode(**configuration):
         scale,
         output_scale,
         lse_scale,
+        causal_seqs=None,
     ):
         if not isinstance(runtime_splits, (int, Int32)) or isinstance(
             runtime_splits, bool
@@ -317,14 +351,14 @@ def prepare_native_mla_decode(**configuration):
         device = q_latent.device
         if device.type != "cuda" or torch.cuda.get_device_capability(device) != (10, 7):
             raise ValueError("native MTP execution requires SM107")
-        for tensor, shape in (
-            (q_latent, (b, q_len, heads, 512)),
-            (q_rope, (b, q_len, heads, 64)),
-            (out, (b, q_len, heads, 512)),
+        for tensor, shape, dtype in (
+            (q_latent, (b, q_len, heads, 512), torch.float8_e4m3fn),
+            (q_rope, (b, q_len, heads, 64), torch.float8_e4m3fn),
+            (out, (b, q_len, heads, 512), out_torch_dtype),
         ):
-            if tuple(tensor.shape) != shape or tensor.dtype != torch.float8_e4m3fn:
+            if tuple(tensor.shape) != shape or tensor.dtype != dtype:
                 raise ValueError(
-                    "native query/output must match the prepared FP8 shape"
+                    "native query/output must match the prepared shape and dtype"
                 )
             if tensor.stride(-1) != 1 or tensor.stride(1) != heads * tensor.stride(2):
                 raise ValueError(
@@ -349,16 +383,34 @@ def prepare_native_mla_decode(**configuration):
             or table.shape[0] != b
             or not 0 < table.shape[1] * page_size < (1 << 31)
             or table.dtype != torch.int32
-            or not table.is_contiguous()
+            or table.stride(1) != 1
+            or (b > 1 and table.stride(0) < table.shape[1])
         ):
-            raise ValueError("native page table must be contiguous int32 [B,max_pages]")
+            raise ValueError(
+                "native page table must be int32 [B,max_pages] with unit column stride"
+            )
         if (
             tuple(lengths.shape) != (b,)
             or lengths.dtype != torch.int32
             or not lengths.is_contiguous()
         ):
             raise ValueError("native lengths must be contiguous int32 [B]")
+        if cp_world > 1:
+            if (
+                causal_seqs is None
+                or tuple(causal_seqs.shape) != (b,)
+                or causal_seqs.dtype != torch.int32
+                or not causal_seqs.is_contiguous()
+            ):
+                raise ValueError(
+                    "DCP native decode needs contiguous int32 causal_seqs [B]"
+                )
+            _check_tensor_indexing(causal_seqs, "native causal_seqs")
+        elif causal_seqs is not None:
+            raise ValueError("causal_seqs requires a cp_world > 1 preparation")
         tensors = (q_latent, q_rope, c_latent, c_rope, table, out, lse, lengths)
+        if causal_seqs is not None:
+            tensors = tensors + (causal_seqs,)
         if any(t.device != device for t in tensors):
             raise ValueError("native tensors must be on one device")
         for tensor in (q_latent, q_rope, c_latent, c_rope):
@@ -372,7 +424,11 @@ def prepare_native_mla_decode(**configuration):
                 for i in range(tensor.ndim - 1)
             ):
                 raise ValueError("native TMA rows and batches must not overlap")
-        if out.data_ptr() % 16 or any(t.data_ptr() % 4 for t in (lse, table, lengths)):
+        if out.data_ptr() % 16 or any(
+            t.data_ptr() % 4
+            for t in (lse, table, lengths, causal_seqs)
+            if t is not None
+        ):
             raise ValueError("native output or metadata pointer is misaligned")
         for tensor in (q_latent, q_rope, table, out, lse, lengths):
             _check_tensor_indexing(tensor, "native tensor")
@@ -416,6 +472,7 @@ def prepare_native_mla_decode(**configuration):
             scale,
             output_scale,
             lse_scale,
+            causal_seqs,
         )
 
     return launch

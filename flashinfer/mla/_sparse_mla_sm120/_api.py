@@ -920,8 +920,10 @@ class _SparseMLAPagedAttentionRunner:
         NVFP4 sparse-MLA kernels with their own planners: any positive main
         / extra page size (16-byte multiple page stride), 8, 16, 32, 48, 64,
         80, 96, 112 or 128 query heads, the ``run()`` contract below, and
-        wrapper-owned grow-only split scratch (warm every shape before CUDA
-        graph capture).  For every token count
+        wrapper-owned grow-only split scratch for eager calls. Warm every
+        shape before CUDA graph capture. Both Cake routes allocate omitted
+        scratch and LSE in the graph's private memory pool during capture.
+        For every token count
         ``flashinfer.mla.cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel``
         picks between the split decode and the single-launch prefill kernel
         (one CTA per token and 16 / 32 / 64-head block over all of its
@@ -1091,7 +1093,10 @@ class _SparseMLAPagedAttentionRunner:
         pages and flat inline FP8 KV, with FP8 compute, contiguous indices
         and H=8/16/32/64.
 
-        Requires backend="sparse" and an FP8 cache; full-BF16 attention plans are unsupported.
+        NVFP4 caches use the same decode and prefill selection as ``run``.
+        Split decode fuses inverse RoPE and FP8 output into the final merge.
+
+        Requires backend="sparse"; full-BF16 attention plans are unsupported.
         Other keyword arguments follow ``run``, including sinks, sparse
         lengths, extra cache and LSE. Warm up before CUDA graph capture;
         replay reads the current positions and sparse inputs.
@@ -1099,8 +1104,6 @@ class _SparseMLAPagedAttentionRunner:
         """
         if self._backend != "sparse":
             raise ValueError("run_mega requires backend='sparse'")
-        if self._kv_cache_format != "fp8":
-            raise ValueError("run_mega requires an FP8 cache")
         if q.ndim != 3 or q.shape[-1] != 512 or self._d_v != 512:
             raise ValueError("run_mega requires q [T,H,512] and d_v=512")
         if output.dtype != torch.float8_e4m3fn:
@@ -1152,7 +1155,8 @@ class _SparseMLAPagedAttentionRunner:
 
         Mutates ``output`` and an LSE buffer in place. When ``out_lse`` is
         passed, that buffer is used; otherwise the wrapper uses an internal
-        lazily-sized buffer. When ``return_lse=True``, returns a view into the
+        lazily-sized buffer (graph-private for Cake capture). When
+        ``return_lse=True``, returns a view into the
         LSE buffer sized to the actual ``num_tokens``; otherwise returns
         ``None``.
 
@@ -1167,8 +1171,8 @@ class _SparseMLAPagedAttentionRunner:
         or as 4-D ``[num_tokens, 1, num_heads, head_dim]`` (some callers carry
         a singleton s_q dim); the 4-D form is squeezed in place. Calls that
         dispatch to a decode kernel consume split-K scratch: caller-supplied
-        via ``mid_out``/``mid_lse`` when given, otherwise buffers cached on
-        the runner.
+        via ``mid_out``/``mid_lse`` when given. Omitted scratch comes from the
+        runner cache or, during Cake capture, the graph's private memory pool.
 
         ``impl`` accepts ``"auto"`` (default), ``"decode-splitkv"`` or
         ``"decode"``. For DSv4.1 footer pages or flat inline FP8 KV with H=8/16/32/64,

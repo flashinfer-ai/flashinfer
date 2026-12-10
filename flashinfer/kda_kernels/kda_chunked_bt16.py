@@ -102,6 +102,8 @@ import cutlass.experimental.primitives as prims
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
+from ..kda_host_offsets import cast_source_of, host_cu_seqlens_for
+
 
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
@@ -204,7 +206,12 @@ def safe_gate_log2_increment_prehalved(
     if cutlass.const_expr(SAFE_GATE):
         half_scale = cutlass.Float32(GATE_SCALE_LOG2 * 0.5)
         tanh_value = cute.math.tanh(half_scaled_gate, approx=True)
-        return tanh_value * half_scale + half_scale
+        return cute.math.fma(
+            tanh_value,
+            half_scale,
+            half_scale,
+            rounding=cute.math.RoundingMode.NEAREST_EVEN,
+        )
     return half_scaled_gate
 
 
@@ -6252,7 +6259,9 @@ def host(
 _CU_CONTENTS_MEMO: dict = {}
 
 
-def _cu_seqlens_contents(cu_seqlens: torch.Tensor) -> tuple:
+def _cu_seqlens_contents(
+    cu_seqlens: torch.Tensor, reuse_inference_memo: bool = True
+) -> tuple:
     """cu_seqlens contents as a host tuple, sync-free on the steady path.
 
     Every plan/decision cache keys on the CONTENTS of cu_seqlens: keying on
@@ -6269,20 +6278,25 @@ def _cu_seqlens_contents(cu_seqlens: torch.Tensor) -> tuple:
     owner is a different (dead or dying) object; and an unchanged
     `_version` (catches in-place mutation, which shares the version
     counter across views). Tensors without version counters (inference
-    mode) memoize with version None and still get the identity protection.
+    mode) memoize with version None and still get the identity protection;
+    ``reuse_inference_memo=False`` re-reads them instead.
     """
 
+    host_contents = host_cu_seqlens_for(cu_seqlens)
+    if host_contents is not None:
+        return host_contents
     key = cu_seqlens.data_ptr()
-    try:
-        ver = cu_seqlens._version
-    except Exception:  # inference tensors track no version counter
-        ver = None
+    ver = None if cu_seqlens.is_inference() else cu_seqlens._version
     ent = _CU_CONTENTS_MEMO.get(key)
-    if ent is not None:
+    if ent is not None and (ver is not None or reuse_inference_memo):
         wr, memo_ver, contents = ent
         if wr() is cu_seqlens and memo_ver == ver:
             return contents
-    contents = tuple(int(x) for x in cu_seqlens.cpu().tolist())
+    source = cast_source_of(cu_seqlens)
+    if source is not None:
+        contents = _cu_seqlens_contents(source, reuse_inference_memo=False)
+    else:
+        contents = tuple(int(x) for x in cu_seqlens.cpu().tolist())
     _CU_CONTENTS_MEMO[key] = (weakref.ref(cu_seqlens), ver, contents)
     return contents
 
@@ -8951,6 +8965,11 @@ def kernel_chain_dv2(
                 raw_ready_mbar.subview(raw_stage),
                 (chunk // K2_RAW_STAGE_COUNT) % 2,
             )
+            # The state projection MMA below reads every K-block of state_as_input,
+            # but state_input_ready only covers the right half (packed by CG1). The
+            # left half is packed by CG0 and signalled on state_input_ready_l, which
+            # warp 13 waits before its own state x k MMA; wait for it here as well.
+            state_input_ready_wait(state_input_ready_l_mbar, chunk % 2)
             si_phase12 = state_input_ready_wait(state_input_ready_mbar, si_phase12)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             output_ready_wait(

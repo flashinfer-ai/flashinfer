@@ -13,7 +13,7 @@ from .....core.validation.common import MoEEpConfigError
 def make_workspace_config(
     k, fleet_params, *, rank, world_size, quant_kind, gate_up_clamp, overrides
 ):
-    from .....kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         KNOB_KEYS,
         Sm107BlockScaledMoeConfig,
     )
@@ -189,6 +189,35 @@ def validate_forward_metadata(
         )
     if hidden_states.device.index != torch.cuda.current_device():
         raise MoEEpConfigError("SM107 inputs must be on the current CUDA device")
+
+
+def validate_eplb_staging(config, t, fleet_params, routing) -> None:
+    if (
+        config.knobs == "auto"
+        or config.batch_invariant
+        or os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") == "0"
+        or os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
+    ):
+        raise MoEEpConfigError(
+            "EPLB routing requires fixed SM107 fused staging with batch invariance "
+            "and route checks disabled"
+        )
+    if (
+        routing.expert_load.numel() != fleet_params.num_experts
+        or routing.expert_load.device != t.hidden_states.device
+    ):
+        raise MoEEpConfigError(
+            "EPLB routing requires one load counter per physical expert "
+            "on the input CUDA device"
+        )
+    if (
+        t.topk_ids.shape != (t.num_tokens, config.top_k)
+        or t.topk_weights.shape != t.topk_ids.shape
+        or t.topk_weights.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        raise MoEEpConfigError(
+            "SM107 EPLB requires matching top-k routes and FP16, BF16 or FP32 scores"
+        )
 
 
 def validate_routing_values(

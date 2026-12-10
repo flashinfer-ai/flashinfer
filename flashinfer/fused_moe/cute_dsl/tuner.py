@@ -22,7 +22,9 @@ enabling automatic performance tuning across different GEMM tactics.
 
 Tactic format follows TRT-LLM's style and is architecture-dependent:
 - Blackwell (SM100): tactic = (mma_tiler_mn, cluster_shape_mn, raster_along_m)
-  for both GEMM1 (Gather + FC1 activation) and GEMM2 (Finalize)
+  for both GEMM1 (Gather + FC1 activation) and GEMM2 (Finalize). A GEMM2
+  tactic may carry a 4th element, the store-warp/swizzle epilogue
+  (num_c_stage, num_store_warps, swizzle_size[, use_l2_hints]).
 - Rubin (SM107): tactic = (mma_tiler, mma_inst_shape, cluster_shape_mn, raster_along_m)
 
 Reference: TensorRT-LLM/tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py
@@ -109,7 +111,9 @@ def get_blackwell_gemm2_valid_tactics(tile_size: int) -> List[Tuple]:
     1-CTA tactic at tile_size=256 yields a layout mismatch and incorrect output
     (bug #3067, fixed upstream by #3171).
 
-    Format: (mma_tiler_mn, cluster_shape_mn, raster_along_m)
+    Format: (mma_tiler_mn, cluster_shape_mn, raster_along_m), optionally followed
+    by an epilogue (num_c_stage, num_store_warps, swizzle_size[, use_l2_hints]);
+    see BLACKWELL_GEMM2_EPILOGUE_CANDIDATES.
     """
     mma_tiler_mn_candidates = [(tile_size, 128), (tile_size, 256)]
     cluster_shape_mn_candidates = [
@@ -118,7 +122,7 @@ def get_blackwell_gemm2_valid_tactics(tile_size: int) -> List[Tuple]:
     ]
     raster_along_m_candidates = [False]
 
-    return [
+    tactics: List[Tuple] = [
         (mma_tiler_mn, cluster_shape_mn, raster_along_m)
         for mma_tiler_mn, cluster_shape_mn, raster_along_m in itertools.product(
             mma_tiler_mn_candidates,
@@ -126,6 +130,27 @@ def get_blackwell_gemm2_valid_tactics(tile_size: int) -> List[Tuple]:
             raster_along_m_candidates,
         )
     ]
+    if tile_size == 256:
+        tactics += [
+            ((256, 256), (2, 1), True, epilogue)
+            for epilogue in BLACKWELL_GEMM2_EPILOGUE_CANDIDATES
+        ]
+    return tactics
+
+
+# GEMM2 epilogue variants (num_c_stage, num_store_warps, swizzle_size[,
+# use_l2_hints]), offered only on the (256, 256) 2-CTA tile with
+# raster_along_m=True.
+BLACKWELL_GEMM2_EPILOGUE_CANDIDATES: Tuple[Tuple[int, ...], ...] = (
+    (1, 0, 2),
+    (1, 0, 4),
+    (2, 2, 2),
+    (2, 2, 4),
+    (2, 4, 4),
+    (2, 2, 2, True),
+    (2, 2, 4, True),
+    (2, 4, 4, True),
+)
 
 
 def get_blackwell_moe_valid_tactics() -> List[Tuple]:
@@ -409,10 +434,16 @@ def _extract_tactic_params(tactic: Tuple) -> Dict[str, Any]:
             "gemm2_raster_along_m": gemm2_raster_along_m,
             "gemm2_mma_tiler": gemm2_mma_tiler,
             "gemm2_mma_inst_shape": gemm2_mma_inst_shape,
+            "gemm2_epilogue": None,
         }
     else:
         gemm1_mma_tiler_mn, gemm1_cluster_shape_mn, gemm1_raster_along_m = gemm1_tactic
-        gemm2_mma_tiler_mn, gemm2_cluster_shape_mn, gemm2_raster_along_m = gemm2_tactic
+        (
+            gemm2_mma_tiler_mn,
+            gemm2_cluster_shape_mn,
+            gemm2_raster_along_m,
+            *gemm2_extra,
+        ) = gemm2_tactic
         return {
             "tile_size": tile_size,
             "is_rubin": False,
@@ -426,6 +457,7 @@ def _extract_tactic_params(tactic: Tuple) -> Dict[str, Any]:
             "gemm2_raster_along_m": gemm2_raster_along_m,
             "gemm2_mma_tiler": None,
             "gemm2_mma_inst_shape": None,
+            "gemm2_epilogue": tuple(gemm2_extra[0]) if gemm2_extra else None,
         }
 
 
@@ -486,7 +518,9 @@ class CuteDslFusedMoERunner(TunableRunner):
         output_dtype: Output data type (default: torch.bfloat16).
         use_per_token_activation: Whether inputs include per-token row scales
             for GEMM1.
-        use_cuda_graph: Whether autotuning profiles CUDA Graph replay.
+        use_cuda_graph: Whether autotuning profiles CUDA Graph replay. When
+            ``None`` (default), enables CUDA Graph replay for ``swap_ab=True``
+            and keeps eager profiling otherwise.
         localized_weights: Optional per-locality-domain weight shards.
         localized_streams: One green-context stream per localized shard.
         localized_sm_count: SM count assigned to each localized shard.
@@ -522,13 +556,14 @@ class CuteDslFusedMoERunner(TunableRunner):
         clamped_relu2_limit: Optional[torch.Tensor] = None,
         use_per_token_activation: bool = False,
         quant_mode: str = "w4a4",
-        use_cuda_graph: bool = False,
+        use_cuda_graph: Optional[bool] = None,
         localized_weights: Optional[list] = None,
         localized_streams: Optional[list] = None,
         localized_sm_count: Optional[int] = None,
         localized_memset_stream: Optional[torch.cuda.Stream] = None,
         swap_ab: bool = False,
         routing_weights_before_fc2: bool = False,
+        localized_options: Optional[dict] = None,
     ):
         activation_type, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit)
@@ -540,8 +575,10 @@ class CuteDslFusedMoERunner(TunableRunner):
             raise ValueError(
                 f"per-token activation scaling is not supported for {quant_mode}"
             )
-        if localized_weights is not None and quant_mode != "w4a4":
-            raise ValueError("localized runner supports quant_mode='w4a4' only")
+        if localized_weights is not None and quant_mode not in ("w4a4", "mxfp8"):
+            raise ValueError(
+                "localized runner supports quant_mode='w4a4' and 'mxfp8' only"
+            )
         validate_pre_fc2_routing(
             routing_weights_before_fc2,
             quant_mode,
@@ -571,11 +608,14 @@ class CuteDslFusedMoERunner(TunableRunner):
         self.use_per_token_activation = use_per_token_activation
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
-        self.use_cuda_graph = use_cuda_graph
+        self.use_cuda_graph = (
+            bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
+        )
         self.localized_weights = localized_weights
         self.localized_streams = localized_streams
         self.localized_sm_count = localized_sm_count
         self.localized_memset_stream = localized_memset_stream
+        self.localized_options = localized_options
 
         if localized_weights is not None and (
             len(localized_weights) != 2
@@ -697,8 +737,11 @@ class CuteDslFusedMoERunner(TunableRunner):
             # CuteDslFusedMoERunner.tuning_config; flushing L2
             # between profile iterations yields autotune timings
             # representative of production cold-cache conditions.
+            # SwapAB defaults to CUDA-graph replay so eager host-enqueue
+            # latency cannot exhaust delay_kernel(5000 us) mid-loop and
+            # flatten tactic timings across routing tile sizes.
             use_cold_l2_cache=True,
-            use_cuda_graph=use_cuda_graph,
+            use_cuda_graph=self.use_cuda_graph,
         )
 
     def _localization_signature(self) -> tuple:
@@ -711,11 +754,15 @@ class CuteDslFusedMoERunner(TunableRunner):
             )
             for shard in self.localized_weights
         )
+        options = self.localized_options or {}
         return (
             "localized",
             self.localized_sm_count,
             shard_shapes,
             self.localized_memset_stream is not None,
+            options.get("fc2_split", "n"),
+            options.get("fc2_accumulator", "float32"),
+            options.get("output_memset", "overlap_fc1"),
         )
 
     def __hash__(self):
@@ -945,7 +992,26 @@ class CuteDslFusedMoERunner(TunableRunner):
                 )
 
                 gemm1_mma_tiler_mn, gemm1_cluster_shape_mn, _ = gemm1_tactic
-                gemm2_mma_tiler_mn, gemm2_cluster_shape_mn, _ = gemm2_tactic
+                gemm2_mma_tiler_mn, gemm2_cluster_shape_mn = gemm2_tactic[:2]
+
+                # Two C stages of a 32-bit output tile leave no shared memory
+                # for the A/B pipeline.
+                if (
+                    len(gemm2_tactic) > 3
+                    and gemm2_tactic[3][0] > 1
+                    and gemm2_out_dtype.width > 16
+                ):
+                    return False
+                # The L2 hints apply only to the fused BF16 reduce.
+                if (
+                    len(gemm2_tactic) > 3
+                    and len(gemm2_tactic[3]) > 3
+                    and gemm2_tactic[3][3]
+                    and not (
+                        self.use_fused_finalize and gemm2_out_dtype == cutlass.BFloat16
+                    )
+                ):
+                    return False
 
                 gemm1_ok = BlockScaledContiguousGatherGroupedGemmKernel.can_implement(
                     a_dtype=a_dtype,
@@ -1098,6 +1164,14 @@ class CuteDslFusedMoERunner(TunableRunner):
                 localized_streams=self.localized_streams,
                 localized_memset_stream=self.localized_memset_stream,
                 sm_count=self.localized_sm_count,
+                localized_options=self.localized_options,
+            )
+        if params["gemm2_epilogue"] is not None:
+            # Only forwarded when requested, so forward_impls without these
+            # parameters keep working with the plain 3-element tactics.
+            kwargs.update(
+                gemm2_raster_along_m=params["gemm2_raster_along_m"],
+                gemm2_epilogue=params["gemm2_epilogue"],
             )
 
         if self.routing_weights_before_fc2:
@@ -1158,6 +1232,10 @@ _W4A16_GEMM_TOPOLOGY_PAIRS = (
     ((256, (2, 1)), (256, (2, 1))),
     ((128, (2, 1)), (256, (2, 1))),
     ((256, (2, 1)), (128, (2, 1))),
+    ((128, (2, 1)), (128, (1, 1))),
+    ((128, (1, 1)), (128, (2, 1))),
+    ((256, (2, 1)), (128, (1, 1))),
+    ((128, (1, 1)), (256, (2, 1))),
 )
 
 
@@ -1198,6 +1276,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
     is bitwise independent of the other tokens in the batch. The fused
     finalize path is not batch invariant.
 
+    When ``use_cuda_graph`` is ``None`` (default), autotuning enables CUDA
+    Graph replay for ``swap_ab=True`` and keeps eager profiling otherwise.
+
     Inputs:
         [x, token_selected_experts, token_final_scales,
          w1_weight, w1_weight_sf, w1_alpha,
@@ -1220,6 +1301,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swap_ab: bool = False,
+        use_cuda_graph: Optional[bool] = None,
     ):
         activation_type, _ = normalize_cute_dsl_moe_activation_type(
             activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
@@ -1241,6 +1323,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         self.situ_beta = situ_beta
         self.situ_linear_beta = situ_linear_beta
         self.swap_ab = swap_ab
+        self.use_cuda_graph = (
+            bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
+        )
         # Match production EP routing density while retaining seeded load
         # variance around route-tile boundaries.
         self.tuning_config = TuningConfig(
@@ -1292,6 +1377,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 ),
             ),
             use_cold_l2_cache=True,
+            use_cuda_graph=self.use_cuda_graph,
         )
 
     def __hash__(self):
@@ -1310,12 +1396,13 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 self.swiglu_limit,
                 self.situ_beta,
                 self.situ_linear_beta,
+                self.use_cuda_graph,
             )
             + (("swap_ab",) if self.swap_ab else ())
         )
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-        return (
+        extras: tuple[Any, ...] = (
             self.num_experts,
             self.top_k,
             self.num_local_experts,
@@ -1328,7 +1415,12 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             self.swiglu_limit,
             self.situ_beta,
             self.situ_linear_beta,
-        ) + (("swap_ab",) if self.swap_ab else ())
+        )
+        if self.swap_ab:
+            extras += ("swap_ab",)
+        if self.use_cuda_graph:
+            extras += ("cuda_graph",)
+        return extras
 
     def get_valid_tactics(  # type: ignore[override]
         self,

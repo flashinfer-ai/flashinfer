@@ -13,16 +13,59 @@ from flashinfer.autotuner import AutoTuner
 from flashinfer.moe_ep import BootstrapConfig, FleetParams, MoEEpTensors
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 from flashinfer.moe_ep.core.tuning import KNOB_CACHE_VERSION
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
     autotune as native,
     block_scaled,
+    correctness,
     knob_cache,
     tuning_protocol,
 )
 from tests.moe_ep.test_sm107_block_scaled_config import _BACKENDS
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_state import (
-    AutoTuningState,
-)
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_state import AutoTuningState
+
+
+def test_reference_rows_under_bfloat16_default(monkeypatch):
+    rows = 1536
+    linspace = torch.linspace
+
+    def cpu_linspace(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return linspace(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "linspace", cpu_linspace)
+    monkeypatch.setattr(
+        correctness,
+        "compute_megamoe_reference_sm107_block_scaled",
+        lambda x, *args, **kwargs: x.float(),
+    )
+    config = block_scaled.Sm107BlockScaledMoeConfig(
+        num_total_experts=4,
+        max_tokens_per_rank=rows,
+        num_topk=2,
+        hidden=128,
+        intermediate=64,
+        rank=0,
+        world_size=1,
+    )
+    workspace = SimpleNamespace(
+        config=config,
+        x=torch.ones((rows, 128), dtype=torch.uint8),
+        x_sf=torch.ones((rows, 4), dtype=torch.uint8),
+        topk_idx=torch.zeros((rows, 2), dtype=torch.int32),
+        topk_weights=torch.ones((rows, 2), dtype=torch.float32),
+    )
+    weights = (torch.empty((1, 1, 1)), torch.empty((1, 1, 1)))
+    reference = linspace(0, rows - 1, 64, dtype=torch.float32).long()
+    original = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        indices, expected = correctness.sampled_reference(
+            workspace, weights, weights, rows
+        )
+    finally:
+        torch.set_default_dtype(original)
+    torch.testing.assert_close(indices, reference)
+    torch.testing.assert_close(expected, workspace.x[reference].bfloat16())
 
 
 def _stage_for_auto(workspace, num_tokens=4):
@@ -342,7 +385,7 @@ def test_foreign_records_are_filtered_before_kernel_validation(state, monkeypatc
 def test_execution_storage_allocation_preserves_staged_state(
     state, monkeypatch, variant
 ):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import comm
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 
     workspace = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
     workspace.config = dataclasses.replace(
@@ -356,6 +399,7 @@ def test_execution_storage_allocation_preserves_staged_state(
     workspace.device = torch.device("cpu")
     workspace.kernel = SimpleNamespace(
         _device_workspace=SimpleNamespace(total_bytes=lambda kind: 128),
+        separate_tmp_buffer=variant == "inference",
         get_tmp_buffer_bytes=Mock(return_value=512),
     )
     workspace._routing_checks = {"routing": object()}
@@ -370,7 +414,8 @@ def test_execution_storage_allocation_preserves_staged_state(
     allocate_scratch = Mock(return_value=scratch)
     monkeypatch.setattr(torch, "empty", allocate_scratch)
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: storage)
-    monkeypatch.setattr(comm, "sym_zeros", lambda *a, **k: storage)
+    monkeypatch.setattr(comm, "sym_empty_bytes", lambda *_: storage)
+    monkeypatch.setattr(comm, "zero_sym_view", lambda root, *_: root)
     monkeypatch.setattr(comm, "compute_peer_offsets", lambda *a: (0, [0]))
     workspace._allocate_execution_state()
     assert workspace._scalar_tensor("fc1_alpha") is scalar
@@ -408,7 +453,7 @@ def test_execution_storage_allocation_preserves_staged_state(
 def test_cli_persists_managed_cache_by_default(state, monkeypatch, tmp_path):
     from flashinfer.moe_ep import tune
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import tuning
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     monkeypatch.setattr(package, "require_sm107_dsl", lambda: None)
@@ -513,7 +558,7 @@ def test_automatic_workspace_returns_to_initial_knobs(
     state, monkeypatch, tmp_path, fallback
 ):
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     monkeypatch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
@@ -567,7 +612,7 @@ def test_automatic_workspace_returns_to_initial_knobs(
 
 def test_capture_cannot_accept_a_cache_change_without_selection(state, monkeypatch):
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
     backend = SimpleNamespace(
@@ -646,7 +691,7 @@ def test_prepared_execution_respects_scoped_and_empty_contexts(
     state, monkeypatch, tmp_path, other_thread
 ):
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     monkeypatch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
@@ -694,7 +739,7 @@ def test_replay_winner_invalidates_previous_tuning_identity(
 ):
     from flashinfer.autotune_cache import MeasurementPolicy
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     monkeypatch.setattr(
@@ -995,9 +1040,7 @@ def _subgroup_worker(rank, rendezvous):
                     ep_world_size=2,
                     ep_comm_group=group,
                 )
-                from flashinfer.moe_ep.kernel_src.sm107 import (
-                    next_cutedsl_megamoe as package,
-                )
+                from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
                 patch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
                 from flashinfer.moe_ep.backends.mega.kernel.sm107.forward_tuning import (

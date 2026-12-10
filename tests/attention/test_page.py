@@ -515,6 +515,7 @@ def test_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping_rejects_capture_
         )
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
 def test_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping_capture_check_uses_append_device(
     monkeypatch,

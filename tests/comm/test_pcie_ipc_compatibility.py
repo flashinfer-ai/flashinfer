@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import pytest
+from tests.comm.test_helpers.distributed import gpu_cases
 import torch
 import torch.distributed as dist
 
@@ -272,7 +273,7 @@ def _compatibility_worker(world_size, rank, port, dtype, result_dir):
         raise
 
 
-@pytest.mark.parametrize("world_size", [4, 8], ids=["tp4", "tp8"])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]), ids=["tp4", "tp8"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_pcie_ipc_original_paths_and_graphs_on_non_sm120(world_size, dtype, tmp_path):
     _require_non_sm120_gpus(world_size)

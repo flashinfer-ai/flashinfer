@@ -39,15 +39,19 @@ from .weights import (
     preprocess_mega_weights,
     validate_transformed_mega_weights,
 )
-from .workspace import NosyncWorkspace
+from .quant import quantize_activations_mxfp4, quantize_activations_nvfp4
+from .workspace import NosyncWorkspace, wide_build
 
 if TYPE_CHECKING:
     from ......tensors import MoEEpTensors
 
 KERNEL_NAME = "sm120_mxfp4_mxfp8_bf16_nosync"
-MAX_RANKS = 8
+# one host takes up to 8 ranks; larger groups (across hosts, the other hosts over GIN) load a build
+# for up to 32 ranks with room for 64 local experts per rank (workspace.wide_build)
+MAX_RANKS = 32
 MAX_TOP_K = 8
 MAX_LOCAL_EXPERTS = 256
+MAX_LOCAL_EXPERTS_WIDE = 64
 # the dispatch stages one MXFP8 row (hidden + hidden / 32 bytes) in 8 KB of shared memory
 MAX_HIDDEN = 7936
 
@@ -92,13 +96,14 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             alignment=256,
         )
         hidden = fleet_params.token_hidden_size
+        max_local = MAX_LOCAL_EXPERTS_WIDE if wide_build(world) else MAX_LOCAL_EXPERTS
         checks = (
-            (world <= MAX_RANKS, f"at most {MAX_RANKS} EP ranks (one host)"),
+            (world <= MAX_RANKS, f"at most {MAX_RANKS} EP ranks"),
             (config.top_k <= MAX_TOP_K, f"top_k at most {MAX_TOP_K}"),
             (config.top_k <= fleet_params.num_experts, "top_k at most num_experts"),
             (
-                fleet_params.num_experts // world <= MAX_LOCAL_EXPERTS,
-                f"at most {MAX_LOCAL_EXPERTS} experts per rank",
+                fleet_params.num_experts // world <= max_local,
+                f"at most {max_local} experts per rank with {world} ranks",
             ),
             (hidden <= MAX_HIDDEN, f"token_hidden_size at most {MAX_HIDDEN}"),
             (
@@ -119,6 +124,9 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             weights,
             hidden_size=fleet_params.token_hidden_size,
             intermediate_size=self._kernel_config.intermediate_size,
+            activation=self._kernel_config.activation,
+            input_scale=self._kernel_config.input_scale,
+            inter_scale=self._kernel_config.inter_scale,
         )
 
     def validate_transformed_weights(
@@ -132,6 +140,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             hidden_size=fleet_params.token_hidden_size,
             intermediate_size=self._kernel_config.intermediate_size,
             local_experts=fleet_params.num_experts // bootstrap.world_size,
+            activation=self._kernel_config.activation,
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> NosyncWorkspace:
@@ -147,6 +156,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             intermediate=config.intermediate_size,
             transport=config.transport,
             fast_math=config.fast_math,
+            activation=config.activation,
         )
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
@@ -165,11 +175,17 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             config.intermediate_size,
             config.transport,
             config.fast_math,
+            config.activation,
         )
 
     def validate_forward(
         self, t: "MoEEpTensors", fleet_params: FleetParams, *, quantize_input: bool
     ) -> None:
+        if not quantize_input and self._kernel_config.activation != "mxfp8":
+            raise MoEEpConfigError(
+                f"{KERNEL_NAME}: pre-quantized inputs are the MXFP8 contract; "
+                f"activation={self._kernel_config.activation!r} quantizes the BF16 inputs itself"
+            )
         validate_forward_inputs(
             t.hidden_states,
             t.topk_ids,
@@ -210,7 +226,15 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
                 f"{rows} tokens"
             )
         if quantize_input:
-            codes, exponents = quantize_activations_k32(t.hidden_states)
+            activation = self._kernel_config.activation
+            if activation == "nvfp4":
+                codes, exponents = quantize_activations_nvfp4(
+                    t.hidden_states, self._kernel_config.input_scale
+                )
+            elif activation == "mxfp4":
+                codes, exponents = quantize_activations_mxfp4(t.hidden_states)
+            else:
+                codes, exponents = quantize_activations_k32(t.hidden_states)
         else:
             codes, exponents = (
                 t.hidden_states.view(torch.uint8),
@@ -252,6 +276,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             launch_rows,
             config.swiglu_limit,
             config.tokens_per_item,
+            config.inter_scale,
         )
         if output is not None and not direct:
             output[:rows].copy_(ws.output[:rows])

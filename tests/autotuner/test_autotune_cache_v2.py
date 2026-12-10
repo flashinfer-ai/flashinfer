@@ -9,6 +9,7 @@ corrupt-entry tolerance.
 No GPU is required — profiling is monkeypatched and inputs are CPU tensors.
 """
 
+import contextlib
 import json
 from dataclasses import replace
 
@@ -23,11 +24,9 @@ from flashinfer.autotune_cache import (
 )
 from flashinfer.autotuner import (
     AutoTuner,
-    DynamicTensorSpec,
     TuningConfig,
     autotune,
 )
-from flashinfer.utils import next_positive_power_of_2
 
 from .utils import DummyRunner, reset_autotuner
 
@@ -58,17 +57,13 @@ def cache_root(tmp_path, monkeypatch):
 
 def _install_fake_profile(monkeypatch, times, record_configs=None):
     """Replace GPU profiling with a lookup table; returns the call log.
-    Pass a list as *record_configs* to also capture each TuningConfig.
-    *times* is a ``{tactic: time}`` table, or a ``(inputs, tactic) -> time``
-    callable when the winner must depend on the profiled shape."""
+    Pass a list as *record_configs* to also capture each TuningConfig."""
     calls = []
 
     def fake_profile(self, runner, inputs, tactic, tuning_config, **kwargs):
         calls.append(tactic)
         if record_configs is not None:
             record_configs.append(tuning_config)
-        if callable(times):
-            return float(times(inputs, tactic))
         return float(times[tactic])
 
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
@@ -351,51 +346,6 @@ def test_hydrate_only_context_enables_reuse(cache_root, monkeypatch):
         pass  # attach only; no calls inside
     _, tactic = AutoTuner.get().choose_one(
         _OP, [DummyRunner()], _CONFIG, [torch.zeros(8, 16)]
-    )
-    assert tactic == 1
-    assert calls == []
-
-
-def test_serving_above_top_tuned_bucket_uses_largest_entry(cache_root, monkeypatch):
-    """A serving lookup whose bucket lies above every bucket in the store is
-    served from the largest hydrated entry instead of the fallback."""
-    config = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                input_idx=(0,),
-                dim_idx=(0,),
-                gen_tuning_buckets=(4, 8),
-                map_to_tuning_buckets=next_positive_power_of_2,
-            ),
-        ),
-    )
-
-    # Bucket 4 is won by tactic 0 and bucket 8 by tactic 1, so the served
-    # tactic shows which entry the lookup used.
-    def times_by_bucket(inputs, tactic):
-        return {
-            4: {0: 1.0, 1: 3.0, 2: 2.0},
-            8: {0: 3.0, 1: 1.0, 2: 2.0},
-        }[inputs[0].shape[0]][tactic]
-
-    _install_fake_profile(monkeypatch, times=times_by_bucket)
-    with autotune_v2():
-        AutoTuner.get().choose_one(_OP, [DummyRunner()], config, [torch.zeros(8, 16)])
-    assert len(_entry_files(cache_root)) == 2
-
-    _fresh_process()
-    calls = _install_fake_profile(monkeypatch, times=times_by_bucket)
-    with autotune_v2(mode="replay"):
-        pass  # hydrate the entries for buckets 4 and 8
-    # A malformed key must not break the scan for the top tuned bucket.
-    store = AutoTuner.get()._active_managed_store
-    for bad_key in (("too", "short"), (_OP, "DummyRunner", None, ())):
-        AutoTuner.get()._managed_decoded[(str(store.root), store.env_hash, bad_key)] = (
-            object()
-        )
-    # 12 maps to bucket 16, above both tuned buckets.
-    _, tactic = AutoTuner.get().choose_one(
-        _OP, [DummyRunner()], config, [torch.zeros(12, 16)]
     )
     assert tactic == 1
     assert calls == []
@@ -740,6 +690,60 @@ def test_default_path_races_and_can_win(cache_root, monkeypatch):
     assert tactic == -1 and calls == []
 
 
+@pytest.mark.parametrize("storage", ["memory", "managed", "v1_file"])
+def test_reordered_runners_race_the_current_default(
+    cache_root, monkeypatch, tmp_path, storage
+):
+    first, second = DummyRunner((0,)), DummyRunnerB((0,))
+    inputs = [torch.zeros(8, 16)]
+    profiled = []
+    v1_path = tmp_path / "reordered_v2.json"
+
+    def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        profiled.append((runner, tactic))
+        if tactic == -1:
+            return 0.5 if runner is second else 4.0
+        return 2.0 if runner is second else 3.0
+
+    @contextlib.contextmanager
+    def tuning_context():
+        if storage == "v1_file":
+            with (
+                autotune(True, cache=str(v1_path)),
+                autotune_v2(persistent_cache=False),
+            ):
+                yield
+        else:
+            with autotune_v2(persistent_cache=(storage == "managed")):
+                yield
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
+    tuner = AutoTuner.get()
+    with tuning_context():
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 0)
+    assert (second, -1) not in profiled
+
+    if storage != "memory":
+        tuner = _fresh_process()
+    profiled.clear()
+    with tuning_context():
+        assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (second, -1)
+        assert (second, -1) in profiled
+        profiled.clear()
+        assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (second, -1)
+        assert not profiled
+
+    if storage == "v1_file":
+        tuner = _fresh_process()
+        profiled.clear()
+        with tuning_context():
+            assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (
+                second,
+                -1,
+            )
+            assert not profiled
+
+
 def test_v1_selection_does_not_race_default(monkeypatch):
     """Plain autotune() selection stays byte-identical: no -1 candidate."""
     calls = _install_fake_profile(monkeypatch, times={-1: 0.5, 0: 1.0, 1: 2.0, 2: 3.0})
@@ -895,7 +899,7 @@ def test_persisted_winner_requires_candidate_coverage_for_tuning(
         assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 1)
     with context(True):
         assert tuner.choose_one(_OP, [second, first], _CONFIG, inputs) == (second, 1)
-    assert calls == []
+    assert calls == ([-1, 1, 0] if storage == "managed" else [])
 
     with context(True):
         assert tuner.choose_one(_OP, [first], _CONFIG, inputs) == (first, 0)

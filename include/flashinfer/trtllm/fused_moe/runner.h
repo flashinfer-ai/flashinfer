@@ -63,6 +63,12 @@ enum class RoutingMethodType : int64_t {
   TopKSigmoid = 9,
   // Unspecified
   Unspecified = 10,
+  // Appended after Unspecified to preserve existing enum values.
+  // LogitBiasSigmoidRenorm: TopK(logits + bias) -> Sigmoid(logits) -> Renormalize -> Scale
+  // (routeScale=routed_scaling_factor, epsilon=1e-20)
+  LogitBiasSigmoidRenorm = 11,
+  // LogitBiasSigmoid: TopK(logits + bias) -> Sigmoid(logits) -> Scale (no renormalization)
+  LogitBiasSigmoid = 12,
 };
 
 inline int32_t maybeGetMinTokenCount(int32_t numPaddedTokens, int32_t hiddenSize,
@@ -94,6 +100,10 @@ inline std::string serializeMoeRoutingMethodType(RoutingMethodType routingMethod
       return "Sigmoid";
     case RoutingMethodType::TopKSigmoid:
       return "TopKSigmoid";
+    case RoutingMethodType::LogitBiasSigmoidRenorm:
+      return "LogitBiasSigmoidRenorm";
+    case RoutingMethodType::LogitBiasSigmoid:
+      return "LogitBiasSigmoid";
     default:
       return "InvalidRountingMethod";  // TODO throw error
   };
@@ -175,8 +185,9 @@ enum class ActivationType : int64_t {
   Identity = 9,
   Situ = 10,
   InvalidType = 11,  // Must be last among the normally-sequential members
-  // CUTLASS-backend only. Keep these after InvalidType so the existing values
-  // consumed by the TRT-LLM backend remain stable.
+  // Keep these after InvalidType to preserve existing backend enum values.
+  // ClampedRelu2 also supports TRTLLM BF16 and MXFP8.
+  // PowLU is CUTLASS-only.
   ClampedRelu2 = 12,
   PowLU = 13,
 };

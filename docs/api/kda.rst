@@ -216,6 +216,11 @@ of the open 16-token chunk. The contract (fp32 pool addressed by
 ``ssm_state_indices``, chunked prefill cut at multiples of 16 tokens, the
 supported arguments, CUDA graphs) is in ``flashinfer/batch_invariant/README.md``;
 ``flashinfer.batch_invariant.fingerprint("recurrent_kda")`` names the class.
+Without ``initial_state`` the call is stateless (a trainer's forward pass):
+whole sequences from the zero state, the same rows, no state kept and no
+``grad_fn``. With ``checkpoint_every_n_tokens=16`` it also returns the state
+before every 16-token chunk (``state_checkpoints``), the series a backward
+such as the cuDNN frontend's KDA backward reads.
 
 .. _apikda_decode:
 
@@ -340,6 +345,30 @@ CUDA 12.9 or newer uses one ``sm_100f`` module on CC 10.0 and CC 10.3.
 Unsupported devices or contracts raise an error without falling back to
 another KDA implementation.
 
+Host copy of ``cu_seqlens`` for serving
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The packed prefill routes that schedule on the host (small-BH, Cake, and the
+CuTe DSL decomposed variant) read ``cu_seqlens`` back from the device, which
+synchronizes the stream, so the call waits for every kernel queued before it.
+A serving step that changes the offsets every call cannot reuse a cached read
+anyway. On the small-BH, Cake, PTX, TIRx and persistent routes the read is
+cached per offsets tensor only when the tensor has a version counter, so it is
+never cached under ``torch.inference_mode``. A framework that already holds the
+batch offsets on the host (for example vLLM's ``query_start_loc_cpu``) should
+pass them as ``recurrent_kda(..., cu_seqlens_host=...)``, a 1-D CPU tensor or
+a sequence of ints with the same values as ``cu_seqlens``. The values are
+trusted and not compared with the device tensor, so the host and device copies
+must describe the same batch. The hint is honoured by the small-BH, Cake,
+CuTe DSL (including persistent), PTX and TIRx routes; the SM120 and cuDNN
+routes ignore it.
+Without the hint, the CuTe DSL decomposed and engine routes memoize the
+offsets contents per int64 tensor object. Under ``torch.inference_mode`` there
+is no version counter, so an int64 offsets buffer refilled in place with a
+different segmentation is not detected; offsets of another dtype are cast and
+re-read on every call. Pass ``cu_seqlens_host`` (always honoured) or use a new
+tensor.
+
 Frozen / speculative-verify mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -408,7 +437,9 @@ Backend selection
 
 ``backend="auto"`` selects the source-level CuTe DSL backend for eligible
 ordinary multi-token prefill and falls back to the frozen Cake backend for
-unsupported contracts. Decode retains the existing KDA decode routing.
+unsupported contracts. An ordinary multi-token prefill that no prefill backend
+supports raises ``ValueError``; it does not reach the one-token decode
+kernels. Decode retains the existing KDA decode routing.
 ``backend="cake"`` and ``backend="cute-dsl"`` select a backend strictly and
 raise when its contract is unsupported.
 
@@ -443,12 +474,56 @@ every condition below holds:
 * ``A_log`` is contiguous FP32 ``[H]`` and ``dt_bias`` is contiguous FP32
   ``[H,128]`` or flattened ``[H*128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,
-  ``beta_is_logit=True``, and ``lower_bound`` is a finite negative value;
+  ``beta_is_logit=True``, and ``lower_bound`` is ``None`` (the unbounded
+  softplus gate) or a finite negative value;
 * speculative decode, GQA, committed-state sources, and accepted-token
   features are not enabled. Plain int32 ``ssm_state_indices`` and native
   prefill checkpoints are supported by direct M128.
 
 T=1 decode and speculative decode are not handled by either prefill backend.
+
+Cake runs these calls with a state on the launch of
+:func:`flashinfer.prepare_bf16_kda_prefill`:
+
+* ``lower_bound=None`` with an FP32 state pool;
+* ``lower_bound=None`` with a BF16 state, at most 32 sequence-head tasks, and
+  a longest sequence of at least 3,072 tokens; with an explicit
+  ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks or 2,048
+  tokens at up to 64 tasks. Without an explicit ``prefill_workspace``, the
+  affine split route keeps its calls of one fixed-layout sequence of at least
+  8,192 tokens;
+* with an explicit ``prefill_workspace``, ``lower_bound`` in ``[-5.0, 0.0)``
+  with an FP32 state pool, at most 64 sequence-head tasks (fewer than 64 in
+  the fixed layout), and a longest sequence of at least 512 tokens.
+
+The standard AOT build does not include the modules of this launch. With JIT
+enabled, the first call that needs one of them compiles it, which can take
+several minutes. With ``FLASHINFER_DISABLE_JIT`` set when ``flashinfer`` is
+imported, the BF16-state and lower-bound calls above keep their other Cake
+routes, and the FP32-state calls with ``lower_bound=None`` raise
+``ValueError``.
+
+The workspace keeps up to eight prepared launches, so a repeated call of the
+same structure (the same shapes, strides, dtypes, 256-byte alignment, sequence
+lengths and scalar arguments, with the same tensors sharing a storage at the
+same byte offsets) only rebinds tensor addresses. An explicit workspace can also
+hold the tensors of each launch's last call until its next call; the stream's
+own workspace holds those of its last call at most. A call of a new structure
+builds its launch, which takes 1 to 5 ms of host time on GB300. The layers of an
+eager forward share their stream's workspace and pay one build per new set of
+sequence lengths, so eager calls take this launch only where it pays that back.
+For CUDA graph capture, warm the explicit workspace on the capture stream with
+the exact tensors of the captured call, including a preallocated ``output``.
+In the packed layout, ``cu_seqlens`` must be int64 and must not be written
+between the warm call and the capture: the warm-up check compares the tensor
+object and its version counter, not its values, so an equal copy fails it.
+These calls need no ``seq_order``, and the captured hit re-encodes the
+launch's descriptors inside the graph.
+
+A BF16 state runs from FP32 copies of its selected slots in the workspace, and
+the final states are rounded back into those slots. These calls take no state
+checkpoints, and they validate ``seq_order`` but do not follow it: the prepared
+launch orders its own tasks.
 
 CUDA 12.8 predates the family target, so CC 10.0 uses legacy exact
 ``sm_100a`` modules. With CUDA 12.9 or newer, JIT and AOT compile one
@@ -470,14 +545,16 @@ when the caller supplies an explicit workspace or ``seq_order``; CUDA Graph
 capture therefore continues through the existing non-piece routes.
 
 CC 10.3 also has a tensor-core state-decay specialization for uniform, complete
-N32 work when there are at least 64 heads, at least 96 sequence/head tasks,
-and the maximum sequence length is a multiple of 32 and at least 256. Mixed or
-partial N32 tails retain scalar state decay. On either capability, fixed-layout
+N32 work, but dispatch does not select it: its outputs are wrong from the
+second 32-token chunk when the carried state matters. That work uses scalar
+state decay. On either capability, fixed-layout
 calls with at most eight total sequence/head tasks, at most eight heads, and at
 least 2,048 tokens per sequence use the small-BH owner/helper schedule when all
-eight CTAs per task can reside concurrently. Calls outside that measured region
-continue through the existing direct or fallback route; it is not a public-input
-allowlist.
+eight CTAs per task can reside concurrently. Calls with an FP32 state pool, an
+explicit ``prefill_workspace``, and ``lower_bound`` in ``[-5.0, 0.0)`` run on
+the prepared launch instead (see the list above). Calls outside that measured
+region continue through the existing direct or fallback route; it is not a
+public-input allowlist.
 
 The dense beta-TMA BT16 one-wave route uses the S9 chain schedule when both
 value-split CTAs for every task fit in one device wave.
@@ -560,7 +637,9 @@ The BF16 state layout remains ``[N,H,V,K]`` and an explicitly supplied
 ``initial_state`` is still updated in place, even when
 ``output_final_state=False``. The frozen kernels load each CTA's disjoint
 state rows before writing the final rows back to the same storage, so no
-separate state scratch or copy-back is required. If no initial state is
+separate state scratch or copy-back is required, except on the prepared launch
+above, which runs a BF16 state from FP32 copies in the workspace and rounds the
+final states back into its slots. If no initial state is
 supplied, a final state is allocated only when ``output_final_state=True``.
 
 With ``ssm_state_indices``, ``initial_state`` is a caller-owned pool
@@ -604,9 +683,10 @@ diagonal factors, and independent prepare/chain descriptor storage. The
 workspace binds to the device and CUDA stream of its first ``recurrent_kda``
 call.
 Warm it eagerly on the intended capture stream with the exact Q, K, V, G,
-beta, and output tensors, then synchronize that stream before capture. For SM100-family Cake,
-packed graphs must also pass preallocated int64 ``cu_seqlens`` and int32
-``seq_order``. The warm call prepares descriptors; capture accepts only the
+beta, and output tensors, then synchronize that stream before capture. For the
+SM100-family Cake routes other than the prepared launch above, packed graphs
+must also pass preallocated int64 ``cu_seqlens`` and int32 ``seq_order``; on
+these routes the warm call prepares descriptors, and capture accepts only the
 exact warmed pointer, shape, stride, and dtype signature and performs no
 descriptor preparation. Warm the largest intended small-BH shape before
 capturing so its packet-ring storage is already allocated.
@@ -624,7 +704,8 @@ stream.
 When an explicit workspace is used with ``initial_state=None`` and
 ``output_final_state=True``, the returned final state is workspace-owned
 stable scratch. Otherwise an explicitly supplied ``initial_state`` is updated
-directly in place by the frozen kernel. Head counts that are not divisible by
+in place: directly by the frozen kernel, or, for a BF16 state on the prepared
+launch, through its FP32 workspace copies. Head counts that are not divisible by
 eight capture the beta copy into workspace-owned storage padded to the next
 eight-head boundary before the frozen launch. The public beta and state shapes
 keep the caller's original head count.

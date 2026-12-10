@@ -18,7 +18,15 @@ pool (:mod:`.pool`). Call shapes:
   arguments yet; :func:`recurrent_kda_batch_invariant_extend` is its entry (one launch of the step kernel for fewer
   than 32 tokens per sequence). The call shape decides for every sequence
   of a call: in a prefill call a sequence with a single token also starts from its slot's state as a boundary;
-* speculative decode (``num_spec_tokens``) is not in the class yet and raises.
+* speculative decode (multi-token verify): ``num_spec_tokens=S`` with ``1 + S`` tokens per sequence (``[N, 1 + S]``, or
+  ``cu_seqlens`` with ``N * (1 + S)`` tokens) and one slot per sequence. The tokens are appended to the slot's open
+  chunk in one launch of the step kernel, so row ``t`` of a sequence at position ``p`` is row ``p + t`` of its prefill
+  and the row ``t + 1`` single decode steps give. The class keeps the drafts next to the pool: there are no per-token
+  checkpoint slots (``ssm_state_indices`` of shape ``[N, 1 + S]`` is refused). ``num_accepted_tokens`` (int32 ``[N]``)
+  settles each slot's previous verify first: a slot that kept ``a`` of its rows continues from position ``p + a``, in
+  the state ``a`` single decode steps leave (at most 16 tokens per verify). :func:`recurrent_kda_batch_invariant_accept` is the same settlement as
+  its own call. ``num_accepted_tokens=None`` and a verify that is never settled count as kept in full (today's
+  operator reads ``None`` as "start from checkpoint slot 0"; the class has no checkpoint slots).
 
 A prefill into a slot discards whatever open rows the slot had (its state is taken as a chunk boundary), which is why
 a chunked prefill cuts at multiples of 16. A slot whose state the caller replaced since the class last wrote it (a new
@@ -29,6 +37,13 @@ back): such a slot's next request must be prefilled with more than one token, si
 Every slot index must be unique and in range: a prefill checks it, a decode step (which reads nothing back to the
 host) does not: its kernel returns NaN rows for a sequence whose slot is outside the pool and writes nothing else for
 it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
+
+Without ``initial_state`` the call is stateless (the form a trainer's forward pass takes): every sequence is whole and
+runs from the zero state through the pinned prefill kernel alone, also a sequence of one token, so no call shape is a
+decode step. The rows are the ones the pool calls return for the sequence (prefill, chunked prefill, decode); no state
+is read, written, kept or returned, and the rows carry no ``grad_fn``. ``ssm_state_indices`` and
+``output_final_state=True`` are refused with it. ``checkpoint_every_n_tokens=16`` makes it also write the state before
+every 16-token chunk of every sequence into ``state_checkpoints`` (bf16 or fp32), the series a backward reads.
 
 Every unsupported argument raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back.
 """
@@ -53,7 +68,18 @@ from .spec import (
 )
 
 _IO = torch.bfloat16
-#: The step binding's message for a pointer the kernel cannot load from (``csrc/kda_batch_invariant.cu``).
+# the first double that rounds to an infinite float32: the bindings hand the kernels a float
+_F32_OVERFLOW = float.fromhex("0x1.ffffffp+127")
+
+
+def _scale(scale) -> float:
+    f = HEAD_DIM**-0.5 if scale is None else float(scale)
+    if not abs(f) < _F32_OVERFLOW:
+        raise unsupported(CLASS, f"scale={scale!r}", "a finite scale (as a float32)")
+    return f
+
+
+#: The step entry's message for a pointer the kernel cannot load from (``pool._MISALIGNED``).
 _MISALIGNED = "does not start at such a boundary"
 
 
@@ -134,6 +160,8 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
             f"a state of shape {tuple(pool.shape)}",
             f"[slots, {HV}, {HEAD_DIM}, {HEAD_DIM}]",
         )
+    if pool.shape[0] == 0:
+        raise unsupported(CLASS, "a state pool with no slot", "at least one slot")
     if not pool.is_contiguous():
         raise unsupported(CLASS, "a non-contiguous state pool", "a contiguous pool")
     if pool.device != device:
@@ -192,6 +220,254 @@ def _pack(q, k, v, g, beta, H: int, HV: int) -> Tuple[torch.Tensor, ...]:
     return tuple(t if t.data_ptr() % 16 == 0 else t.clone() for t in rows)
 
 
+def _check_output(output: torch.Tensor, v: torch.Tensor) -> None:
+    if output.shape != v.shape or output.dtype != _IO or not output.is_contiguous():
+        raise unsupported(
+            CLASS,
+            "an output of another shape, dtype or layout than v",
+            "a contiguous bf16 [B, T, HV, 128] output",
+        )
+    if output.device != v.device:
+        raise unsupported(CLASS, "an output on another device", "the inputs' device")
+
+
+MAX_SEQUENCES = 65535
+
+_FIXED_LAYOUT: Dict[tuple, tuple] = {}
+
+
+def _fixed_layout(B, T, dev):
+    """Offsets, order and checkpoint starts of a ``[B, T]`` call, complete on the device before any stream sees them."""
+    key = (B, T, str(dev))
+    got = _FIXED_LAYOUT.get(key)
+    if got is None:
+        per = -(-T // CHUNK)
+        got = _FIXED_LAYOUT[key] = (
+            torch.arange(0, (B + 1) * T, T, dtype=torch.int64).to(dev),
+            torch.arange(B, dtype=torch.int32).to(dev),
+            torch.arange(0, (B + 1) * per, per, dtype=torch.int64).to(dev),
+        )
+    return got
+
+
+def _refuse_shared(buffer, others, what):
+    from ...kda_prefill import _storage_ranges_overlap
+
+    for t in others:
+        if t is not None and _storage_ranges_overlap(buffer, t):
+            raise unsupported(CLASS, what, "a buffer of its own")
+
+
+def _refuse_inference(buffer, name):
+    if buffer.is_inference() and not torch.is_inference_mode_enabled():
+        raise unsupported(
+            CLASS,
+            f"an inference tensor as {name} outside inference mode",
+            "a plain buffer, or the call inside torch.inference_mode()",
+        )
+
+
+def _checkpoints(state_checkpoints, checkpoint_cu_starts, lens, v, others, starts_dev):
+    """The caller's buffers for the state before every 16-token chunk of every sequence, checked against the lengths."""
+    HV, dev = v.shape[2], v.device
+    counts = [-(-n // CHUNK) for n in lens]
+    total = sum(counts)
+    ck = state_checkpoints
+    if ck is None:
+        ck = torch.empty(total, HV, HEAD_DIM, HEAD_DIM, dtype=_IO, device=dev)
+    elif (
+        ck.device != dev
+        or ck.dtype not in (_IO, torch.float32)
+        or ck.ndim != 4
+        or tuple(ck.shape[1:]) != (HV, HEAD_DIM, HEAD_DIM)
+        or ck.shape[0] < total
+        or not ck.is_contiguous()
+        or ck.data_ptr() % 16
+        or ck.requires_grad
+    ):
+        raise unsupported(
+            CLASS,
+            "state_checkpoints of another shape, dtype, layout, alignment or device, with too few rows, "
+            "or requiring grad",
+            f"a contiguous bf16 or fp32 [rows, {HV}, 128, 128] buffer with one row per started "
+            f"16-token chunk of every sequence ({total} here)",
+        )
+    else:
+        _refuse_inference(ck, "state_checkpoints")
+        _refuse_shared(
+            ck,
+            (*others, checkpoint_cu_starts),
+            "state_checkpoints that share memory with an input or the output",
+        )
+    starts = [0]
+    for c in counts:
+        starts.append(starts[-1] + c)
+    cs = checkpoint_cu_starts
+    if cs is None:
+        cs = starts_dev
+        if cs is None:
+            cs = torch.tensor(starts, dtype=torch.int64, device=dev)
+    elif (
+        cs.device != dev
+        or cs.dtype != torch.int64
+        or cs.ndim != 1
+        or not cs.is_contiguous()
+        or cs.tolist() != starts
+    ):
+        raise unsupported(
+            CLASS,
+            "checkpoint_cu_starts that are not the running count of 16-token chunks",
+            "a contiguous int64 [N + 1] CUDA tensor of cumulative ceil(length / 16), or None",
+        )
+    return ck, cs
+
+
+def _stateless(
+    rows,
+    A_log,
+    dt_bias,
+    lower_bound,
+    scale_f,
+    cu_seqlens,
+    output,
+    pool_args,
+    checkpoints=(None, None, 0),
+):
+    """The call without a pool: whole sequences from the zero state through the pinned prefill kernel, which then reads
+    and stores no state; rows only, written into ``output`` when given. A packed call is preceded by the kernel's own
+    launch that orders the sequences on the device, as in a pool prefill."""
+    from ... import kda_prefill_cute
+
+    q, k, v, g, beta = (t.detach() for t in rows)
+    dev = v.device
+    shape = v.shape
+    B, T, HV = shape[:3]
+    state_checkpoints, checkpoint_cu_starts, every = checkpoints
+    for name, value in pool_args.items():
+        if value is not None and not (isinstance(value, bool) and not value):
+            raise unsupported(
+                CLASS,
+                f"{name} without initial_state",
+                "an fp32 state pool the caller keeps, or none of the state arguments "
+                "(whole sequences from the zero state, rows only)",
+            )
+    count = B if cu_seqlens is None else cu_seqlens.numel() - 1
+    if count > MAX_SEQUENCES:
+        raise unsupported(
+            CLASS,
+            f"{count} sequences in one call without initial_state",
+            f"at most {MAX_SEQUENCES}",
+        )
+    inputs = (q, k, v, g, beta, A_log, dt_bias, cu_seqlens)
+    if output is not None:
+        _check_output(output, v)
+        if output.requires_grad:
+            raise unsupported(CLASS, "an output that requires grad", "a plain buffer")
+        _refuse_inference(output, "output")
+        _refuse_shared(
+            output,
+            (*inputs, checkpoint_cu_starts),
+            "an output that shares memory with an input",
+        )
+    with torch.cuda.device(dev):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        raise unsupported(
+            CLASS,
+            "a call without initial_state inside a CUDA graph capture",
+            "an eager call",
+        )
+    order = starts_dev = None
+    if cu_seqlens is not None:
+        offs = cu_seqlens.tolist()
+        if (
+            offs[0] != 0
+            or offs[-1] != T
+            or any(a >= b for a, b in zip(offs, offs[1:], strict=False))
+        ):
+            raise unsupported(
+                CLASS,
+                "cu_seqlens that are not increasing from 0 to the token count",
+                "nonempty sequences tiling the tokens",
+            )
+        lens = [b - a for a, b in zip(offs, offs[1:], strict=False)]
+        cu = cu_seqlens.to(torch.int64).contiguous()
+    else:
+        lens = None
+        cu, order, starts_dev = _fixed_layout(B, T, dev)
+    ck = cs = None
+    if every:
+        if every != CHUNK or not isinstance(every, int):
+            raise unsupported(
+                CLASS,
+                f"checkpoint_every_n_tokens={every!r}",
+                f"{CHUNK}, the class's chunk",
+            )
+        ck, cs = _checkpoints(
+            state_checkpoints,
+            checkpoint_cu_starts,
+            [T] * B if lens is None else lens,
+            v,
+            (*inputs, output),
+            starts_dev,
+        )
+    elif state_checkpoints is not None or checkpoint_cu_starts is not None:
+        raise unsupported(
+            CLASS,
+            "state_checkpoints or checkpoint_cu_starts without checkpoint_every_n_tokens",
+            f"checkpoint_every_n_tokens={CHUNK} with them",
+        )
+    q, k, v, g, beta = (
+        t.view(1, B * T, *t.shape[1:]) for t in _pack(q, k, v, g, beta, HV, HV)
+    )
+    aligned = output is not None and output.data_ptr() % 16 == 0
+    out = output if aligned else torch.empty(shape, dtype=_IO, device=dev)
+    kernel = kda_prefill_cute._get_compiled_cute_dsl_kda(
+        mode=ROUTE,
+        lower_bound=float(lower_bound),
+        state_dtype=torch.float32 if ck is None else ck.dtype,
+        has_state_in=False,
+        has_state_out=False,
+        has_state_ckpt=ck is not None,
+        has_state_indices=False,
+        has_checkpoint_state_indices=False,
+    )
+    ckpt_kwargs = {}
+    if ck is not None:
+        ckpt_kwargs = dict(
+            state_ckpt=ck,
+            checkpoint_cu_starts=cs,
+            checkpoint_state_indices=None,
+            ckpt_interval=CHUNK,
+        )
+    kernel(
+        q,
+        k,
+        v,
+        g,
+        A_log.detach().contiguous(),
+        dt_bias.detach().reshape(HV, HEAD_DIM).contiguous(),
+        beta,
+        cu,
+        None,
+        out.view(1, B * T, HV, HEAD_DIM),
+        None,
+        None,
+        torch.cuda.current_stream(dev).cuda_stream,
+        scale_f,
+        seq_order=order,
+        **ckpt_kwargs,
+    )
+    # the kernel wrote the caller's buffers behind autograd's back
+    if output is not None and out is not output:
+        output.copy_(out)
+    elif output is not None and not output.is_inference():
+        torch.autograd.graph.increment_version(output)
+    if state_checkpoints is not None and not ck.is_inference():
+        torch.autograd.graph.increment_version(ck)
+    return (out if output is None else output), ck
+
+
 def recurrent_kda_batch_invariant(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -213,7 +489,12 @@ def recurrent_kda_batch_invariant(
     beta_is_logit: bool,
     backend: str,
     refused: Dict[str, object],
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    num_spec_tokens: Optional[int] = None,
+    num_accepted_tokens: Optional[torch.Tensor] = None,
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_cu_starts: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+) -> Tuple[torch.Tensor, ...]:
     if backend != "auto":
         raise unsupported(
             CLASS,
@@ -223,11 +504,22 @@ def recurrent_kda_batch_invariant(
     for name, value in refused.items():
         if value is None or value is False or (isinstance(value, int) and value == 0):
             continue
-        limit = {
-            "num_spec_tokens": "single-token decode (speculative decode is not in the class yet)",
-            "num_accepted_tokens": "single-token decode (speculative decode is not in the class yet)",
-        }.get(name, "the class's own inputs")
-        raise unsupported(CLASS, f"{name}={value!r}", limit)
+        raise unsupported(CLASS, f"{name}={value!r}", "the class's own inputs")
+    # False and an integer 0 ask for nothing, as for the arguments the class refuses
+    if isinstance(num_spec_tokens, int) and num_spec_tokens == 0:
+        num_spec_tokens = None
+    if (
+        num_spec_tokens is None
+        and isinstance(num_accepted_tokens, int)
+        and num_accepted_tokens == 0
+    ):
+        num_accepted_tokens = None
+    if num_spec_tokens is None and num_accepted_tokens is not None:
+        raise unsupported(
+            CLASS,
+            "num_accepted_tokens without num_spec_tokens",
+            "num_spec_tokens with it, or recurrent_kda_batch_invariant_accept",
+        )
     if not (use_qk_l2norm_in_kernel and use_gate_in_kernel and beta_is_logit):
         raise unsupported(
             CLASS,
@@ -241,7 +533,7 @@ def recurrent_kda_batch_invariant(
     for t in (k, v, g, beta, A_log, dt_bias):
         if t.device != dev:
             raise unsupported(CLASS, "inputs on several devices", "one device")
-    scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
+    scale_f = _scale(scale)
 
     B, T = q.shape[:2]
     if B == 0 or T == 0:
@@ -267,26 +559,86 @@ def recurrent_kda_batch_invariant(
     else:
         N = B
         decode = T == 1
+    if num_spec_tokens is not None:
+        if (
+            isinstance(num_spec_tokens, bool)
+            or not isinstance(num_spec_tokens, int)
+            or num_spec_tokens < 1
+        ):
+            raise unsupported(
+                CLASS,
+                f"num_spec_tokens={num_spec_tokens!r}",
+                "an integer of at least 1",
+            )
+        per_seq = 1 + num_spec_tokens
+        if N * per_seq != B * T:
+            raise unsupported(
+                CLASS,
+                f"{B * T} tokens for {N} sequences with num_spec_tokens={num_spec_tokens}",
+                f"{per_seq} tokens per sequence (the cu_seqlens of a verify are taken as that stride, unread)",
+            )
+        if initial_state is None:
+            raise unsupported(
+                CLASS,
+                "a verify without initial_state",
+                "an fp32 state pool the caller keeps",
+            )
+        if (
+            state_checkpoints is not None
+            or checkpoint_cu_starts is not None
+            or checkpoint_every_n_tokens
+        ):
+            raise unsupported(
+                CLASS,
+                "state checkpoints with a verify",
+                "the call without initial_state (whole sequences from the zero state)",
+            )
+        rows = _verify(
+            *(t.reshape(N, per_seq, *t.shape[2:]) for t in (q, k, v, g, beta)),
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=initial_state,
+            lower_bound=lower_bound,
+            scale=scale,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            output=output,
+            checked=(H, HV),
+        )
+        out = output if output is not None else rows.view(v.shape)
+        return out, (initial_state if output_final_state else None)
 
     if initial_state is None:
-        raise unsupported(
-            CLASS,
-            "a call without initial_state",
-            "an fp32 state pool the caller keeps (the slot carries the sequence between calls)",
+        out, ck = _stateless(
+            (q, k, v, g, beta),
+            A_log,
+            dt_bias,
+            lower_bound,
+            scale_f,
+            cu_seqlens,
+            output,
+            dict(
+                ssm_state_indices=ssm_state_indices,
+                output_final_state=output_final_state,
+            ),
+            (state_checkpoints, checkpoint_cu_starts, checkpoint_every_n_tokens),
         )
+        return (out, None) if ck is None else (out, None, ck)
+    for name, value in (
+        ("state_checkpoints", state_checkpoints),
+        ("checkpoint_cu_starts", checkpoint_cu_starts),
+        ("checkpoint_every_n_tokens", checkpoint_every_n_tokens or None),
+    ):
+        if value is not None:
+            raise unsupported(
+                CLASS,
+                f"{name} with a state pool",
+                "the call without initial_state (whole sequences from the zero state)",
+            )
     _check_pool(initial_state, HV, dev)
     slot_ids = _slot_ids(ssm_state_indices, N, dev, int(initial_state.shape[0]))
     if output is not None:
-        if output.shape != v.shape or output.dtype != _IO or not output.is_contiguous():
-            raise unsupported(
-                CLASS,
-                "an output of another shape, dtype or layout than v",
-                "a contiguous bf16 [B, T, HV, 128] output",
-            )
-        if output.device != dev:
-            raise unsupported(
-                CLASS, "an output on another device", "the inputs' device"
-            )
+        _check_output(output, v)
         lo, hi = output.data_ptr(), initial_state.data_ptr()
         if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
             raise unsupported(
@@ -315,6 +667,7 @@ def recurrent_kda_batch_invariant(
                 lower_bound,
                 scale_f,
                 rows,
+                checked=False,
             )
         except RuntimeError as e:
             if _MISALIGNED not in str(e):
@@ -454,6 +807,7 @@ def _append(
                 lens=torch.tensor(
                     [n for _, n in pieces], dtype=torch.int32, device=dev
                 ),
+                checked=False,
             )
 
     spans([(offs[i], head) for i, (head, _, _) in enumerate(splits)])
@@ -593,6 +947,7 @@ def recurrent_kda_batch_invariant_extend(
         if t.device != q.device:
             raise unsupported(CLASS, "inputs on several devices", "one device")
     _check_pool(initial_state, HV, q.device)
+    scale_f = _scale(scale)
     N, T = q.shape[:2]
     if N == 0 or T == 0:
         raise unsupported(CLASS, "an empty call", "at least one token per sequence")
@@ -615,8 +970,9 @@ def recurrent_kda_batch_invariant_extend(
             A_log,
             dt_bias,
             lower_bound,
-            HEAD_DIM**-0.5 if scale is None else float(scale),
+            scale_f,
             stride=T,
+            checked=False,
         )
         return rows.view(v.shape)
     rows = _append(
@@ -629,6 +985,209 @@ def recurrent_kda_batch_invariant_extend(
         A_log,
         dt_bias,
         lower_bound,
-        scale,
+        scale_f,
     )
     return rows.view(v.shape)
+
+
+def _accepted(num_accepted_tokens, N: int, device: torch.device) -> torch.Tensor:
+    t = num_accepted_tokens
+    if (
+        not isinstance(t, torch.Tensor)
+        or t.dtype != torch.int32
+        or t.ndim != 1
+        or t.numel() != N
+        or t.device != device
+    ):
+        shape = tuple(t.shape) if isinstance(t, torch.Tensor) else type(t).__name__
+        raise unsupported(
+            CLASS,
+            f"num_accepted_tokens {shape}",
+            f"an int32 [{N}] tensor on the inputs' device (one count per sequence)",
+        )
+    return t.contiguous()
+
+
+def _verify(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    A_log,
+    dt_bias,
+    initial_state,
+    lower_bound,
+    scale,
+    ssm_state_indices,
+    num_accepted_tokens,
+    output,
+    checked: Optional[Tuple[int, int]] = None,
+) -> torch.Tensor:
+    """The verify of ``[N, T]`` tokens; returns the packed bf16 ``[N * T, HV, 128]`` rows (``output``'s memory when
+    given). Nothing is read back to the host."""
+    if checked is None:
+        H, HV = _check_inputs(q, k, v, g, beta)
+        _check_params(A_log, dt_bias, lower_bound, HV)
+        check_device(q.device, CLASS, KDA_ARCHS)
+        for t in (k, v, g, beta, A_log, dt_bias):
+            if t.device != q.device:
+                raise unsupported(CLASS, "inputs on several devices", "one device")
+    else:
+        H, HV = checked
+    dev = q.device
+    scale_f = _scale(scale)
+    _check_pool(initial_state, HV, dev)
+    N, T = q.shape[:2]
+    if N == 0 or T == 0:
+        raise unsupported(CLASS, "an empty call", "at least one token per sequence")
+    if T > CHUNK:
+        raise unsupported(
+            CLASS,
+            f"a verify of {T} tokens per sequence",
+            f"at most {CHUNK} (a verify crosses one chunk boundary at most); longer appends are recurrent_kda_batch_invariant_extend",
+        )
+    S = int(initial_state.shape[0])
+    if ssm_state_indices is not None and ssm_state_indices.ndim == 2:
+        raise unsupported(
+            CLASS,
+            f"ssm_state_indices of shape {tuple(ssm_state_indices.shape)}",
+            f"int32 [{N}]: one slot per sequence (the class keeps the drafts next to the pool, not in checkpoint slots)",
+        )
+    slot_ids = _slot_ids(ssm_state_indices, N, dev, S)
+    accepted = None
+    if num_accepted_tokens is not None:
+        accepted = _accepted(num_accepted_tokens, N, dev)
+    if output is not None:
+        if (
+            output.numel() != v.numel()
+            or output.shape[-2:] != v.shape[-2:]
+            or output.dtype != _IO
+            or not output.is_contiguous()
+            or output.device != dev
+        ):
+            raise unsupported(
+                CLASS,
+                "an output of another size, dtype, layout or device than v",
+                "a contiguous bf16 output of v's size on the inputs' device",
+            )
+        lo, hi = output.data_ptr(), initial_state.data_ptr()
+        if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
+            raise unsupported(
+                CLASS,
+                "an output that shares memory with the state pool",
+                "an output buffer of its own",
+            )
+    ep = get_pool(initial_state)
+    packed = _pack(q, k, v, g, beta, H, HV)
+    rows = (
+        torch.empty_like(packed[2])
+        if output is None
+        else output.view(N * T, HV, HEAD_DIM)
+    )
+    ep.verify(
+        initial_state,
+        slot_ids,
+        accepted,
+        packed,
+        rows,
+        A_log,
+        dt_bias,
+        lower_bound,
+        scale_f,
+        T,
+        caller_output=output is not None,
+    )
+    # the kernel wrote the caller's buffer behind autograd's back
+    if output is not None and not output.is_inference():
+        torch.autograd.graph.increment_version(output)
+    return rows
+
+
+def recurrent_kda_batch_invariant_verify(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    initial_state: torch.Tensor,
+    lower_bound: float,
+    scale: Optional[float] = None,
+    ssm_state_indices: Optional[torch.Tensor] = None,
+    num_accepted_tokens: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The multi-token verify of the class (speculative decode, MTP): ``[N, T, HV, 128]`` (``beta`` ``[N, T, HV]``),
+    at most 16 tokens per sequence, appended to each slot's open chunk in one launch of the step kernel. Returns
+    the bf16 ``[N, T, HV, 128]`` rows: row ``t`` of a sequence at position ``p`` is row ``p + t`` of its prefill and
+    the row of the ``t + 1``-th of ``T`` single decode steps. The same call as
+    ``recurrent_kda(..., num_spec_tokens=T - 1, batch_invariant=True)`` for ``T >= 2`` (``num_spec_tokens=0`` there is
+    a decode step, which leaves no record and takes no ``num_accepted_tokens``; a verify of one token is this function).
+
+    The slot is left ``T`` tokens ahead with a record of what the launch overwrote and of the decay prefix after
+    each row. Settling the verify with ``a`` of its rows kept (:func:`recurrent_kda_batch_invariant_accept`, or
+    ``num_accepted_tokens`` on the slot's next verify, which settles before it runs) leaves the slot at position
+    ``p + a`` in the state ``a`` single decode steps leave: its open-row count and prefix become those of the kept position,
+    and the boundary state and cached rows come back from the record when the kept rows stop before a boundary the
+    launch crossed. No row is run again. A verify that is not settled counts as kept in full. On a slot whose state
+    the caller had replaced (or that was never begun) keeping no row leaves the slot begun at that state: the same
+    rows follow, the count is 0 where an untouched slot's is unset. The settlement refers to the slot's latest verify
+    and has to come before any other call on the slot: it is dropped when anything wrote the slot since (every
+    decode step, multi-token step and begin renumbers the slot's count word, whatever the gates; a replaced state
+    shows in the stamp; a prefill and a reset drop it explicitly). An ``output`` that shares memory with the pool
+    or with a tensor the kernel reads (an input, a parameter, the slots, the counts; not one it reads through a
+    copy, such as a strided or misaligned input) is refused before the slot changes.
+
+    Nothing is read back to the host, so the call is one node sequence of a captured CUDA graph (its slots are
+    unchecked, as in a decode step); the first verify on a pool must be eager (it allocates the record:
+    ``HV * (64 KB + 21 KB + 8 KB)`` per slot)."""
+    rows = _verify(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=initial_state,
+        lower_bound=lower_bound,
+        scale=scale,
+        ssm_state_indices=ssm_state_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        output=output,
+    )
+    return output if output is not None else rows.view(v.shape)
+
+
+def recurrent_kda_batch_invariant_accept(
+    initial_state: torch.Tensor,
+    num_accepted_tokens: Optional[torch.Tensor],
+    *,
+    ssm_state_indices: Optional[torch.Tensor] = None,
+) -> None:
+    """Settle the latest verify of each listed slot with ``num_accepted_tokens[i]`` of its rows kept (int32 ``[N]``;
+    ``None`` or a count of at least the verify's tokens keeps all, a count below 0 keeps none): the slot is left in
+    the state that many single decode steps from the verify's start leave. A slot without a verify to settle is
+    left as it is. One launch, nothing read back; inside a graph capture the pool must have run a verify before."""
+    check_device(initial_state.device, CLASS, KDA_ARCHS)
+    HV = int(initial_state.shape[1]) if initial_state.ndim == 4 else 0
+    _check_pool(initial_state, HV, initial_state.device)
+    dev = initial_state.device
+    S = int(initial_state.shape[0])
+    if ssm_state_indices is not None:
+        N = ssm_state_indices.numel()
+    elif num_accepted_tokens is not None:
+        N = num_accepted_tokens.numel()
+    else:
+        N = S
+    if N == 0:
+        raise unsupported(CLASS, "an empty call", "at least one slot")
+    slot_ids = _slot_ids(ssm_state_indices, N, dev, S)
+    accepted = None
+    if num_accepted_tokens is not None:
+        accepted = _accepted(num_accepted_tokens, N, dev)
+    get_pool(initial_state).settle(initial_state, slot_ids, accepted)
