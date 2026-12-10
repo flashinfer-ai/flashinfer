@@ -195,6 +195,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "die_local_weights": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_bounded": OptionalRequirement(bool),
+            "fc1_pool_ring_slots": OptionalRequirement(int),
+            "fc1_pool_ring_slot_rows": OptionalRequirement(int),
+            "idle_warp_pull_mailbox": OptionalRequirement(bool),
             "gather_index_after_gate": OptionalRequirement(bool),
             "shared_expert_marker": OptionalRequirement(Optional[int]),
             "shared_expert_token_tiles": OptionalRequirement(int),
@@ -424,6 +427,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self.fc1_token_pool_bounded = self.fc1_token_pool and impl_desc.get(
             "fc1_token_pool_bounded", False
         )
+        self.idle_warp_pull_mailbox = bool(impl_desc.get("idle_warp_pull_mailbox", False))
+        self.fc1_pool_ring_slots = impl_desc.get("fc1_pool_ring_slots", 0)
+        self.fc1_pool_ring_slot_rows = impl_desc.get("fc1_pool_ring_slot_rows", 0)
         # Whether a tile's gather indices are written behind its readiness gate
         # (the pull dispatch's walk writes the index lists of the routes it
         # fetches), so Gather-B loads them once TMA-B has passed it rather than
@@ -2629,7 +2635,19 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             fc1_cta_rows = self._instruction_n(work_tile) // Int32(
                                 self.mma_cta_count
                             )
-                        if cutlass.const_expr(self.fc1_token_pool_bounded):
+                        if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
+                            in_pool = cutlass.Boolean(True)
+                            gathers = cutlass.Boolean(False)
+                            tb_in = (
+                                work_tile.cumulative_token_block_count + work_tile.tile_n_idx
+                            )
+                            fc1_tile_row = (
+                                (tb_in & Int32(self.fc1_pool_ring_slots - 1))
+                                * Int32(self.fc1_pool_ring_slot_rows)
+                                + Int32(self.mma_cta_index) * fc1_cta_rows
+                            )
+                            gather_expected_tx = fc1_expected_tx
+                        elif cutlass.const_expr(self.fc1_token_pool_bounded):
                             # Under a capacity the tile's rows start at its first route in
                             # processing order, and a tile whose routes end past the
                             # launch's capacity gathers instead (see the gather case below).
@@ -2707,10 +2725,33 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             )
                         if cutlass.const_expr(self.fc1_token_pool_bounded):
                             if gathers:
-                                barrier_sync_unaligned(
-                                    self.fc1_gather_sync_barrier_id,
-                                    32 * (1 + self.num_gather_b_warps),
-                                )
+                                if cutlass.const_expr(self.idle_warp_pull_mailbox):
+                                    mb = Int32(cute.size(token_pool_plan) - 6)
+                                    if cute.arch.lane_idx() == Int32(0):
+                                        token_pool_plan[mb + Int32(0)] = stage_index
+                                        token_pool_plan[mb + Int32(1)] = (
+                                            work_tile.cumulative_data_physical_row
+                                            + work_tile.tile_n_idx
+                                            * Int32(self.token_slot_rows)
+                                        )
+                                        token_pool_plan[mb + Int32(2)] = fc1_cta_rows
+                                        token_pool_plan[mb + Int32(3)] = (
+                                            work_tile.valid_tokens_in_cta_tile
+                                        )
+                                        token_pool_plan[mb + Int32(4)] = k_tile_idx
+                                    barrier_sync_unaligned(
+                                        self.fc1_gather_sync_barrier_id,
+                                        32 * (1 + self.num_gather_b_warps),
+                                    )
+                                    barrier_sync_unaligned(
+                                        self.fc1_gather_sync_barrier_id,
+                                        32 * (1 + self.num_gather_b_warps),
+                                    )
+                                else:
+                                    barrier_sync_unaligned(
+                                        self.fc1_gather_sync_barrier_id,
+                                        32 * (1 + self.num_gather_b_warps),
+                                    )
                         ab_pipeline_state.advance()
                         if k_tile_idx + 1 < k_tile_count:
                             empty_status = ab_pipeline.producer_try_acquire(
@@ -2949,6 +2990,15 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 iket.range_pop()
                 work_tile = sched_consumer.consume_work()
 
+            if cutlass.const_expr(self.idle_warp_pull_mailbox):
+                mb = Int32(cute.size(token_pool_plan) - 6)
+                if token_pool_plan[mb + Int32(5)] != Int32(0):
+                    if cute.arch.lane_idx() == Int32(0):
+                        token_pool_plan[mb + Int32(4)] = Int32(-1)
+                    barrier_sync_unaligned(
+                        self.fc1_gather_sync_barrier_id,
+                        32 * (1 + self.num_gather_b_warps),
+                    )
             ab_pipeline.producer_tail(ab_pipeline_state)
 
     @cute.jit
@@ -3094,6 +3144,15 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             iket.range_pop()
             work_tile = sched_consumer.consume_work()
 
+        if cutlass.const_expr(self.idle_warp_pull_mailbox):
+            mb = Int32(cute.size(token_pool_plan) - 6)
+            if token_pool_plan[mb + Int32(5)] != Int32(0):
+                if cute.arch.lane_idx() == Int32(0):
+                    token_pool_plan[mb + Int32(4)] = Int32(-1)
+                barrier_sync_unaligned(
+                    self.fc1_gather_sync_barrier_id,
+                    32 * (1 + self.num_gather_b_warps),
+                )
         ab_pipeline.producer_tail(ab_pipeline_state)
 
     @cute.jit
@@ -3201,7 +3260,19 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 fc1_cta_rows = self._instruction_n(work_tile) // Int32(
                     self.mma_cta_count
                 )
-            if cutlass.const_expr(self.fc1_token_pool_bounded):
+            if cutlass.const_expr(self.fc1_pool_ring_slots > 0):
+                in_pool = cutlass.Boolean(True)
+                gathers = cutlass.Boolean(False)
+                tb_in = (
+                    work_tile.cumulative_token_block_count + work_tile.tile_n_idx
+                )
+                fc1_tile_row = (
+                    (tb_in & Int32(self.fc1_pool_ring_slots - 1))
+                    * Int32(self.fc1_pool_ring_slot_rows)
+                    + Int32(self.mma_cta_index) * fc1_cta_rows
+                )
+                gather_expected_tx = fc1_expected_tx
+            elif cutlass.const_expr(self.fc1_token_pool_bounded):
                 # Under a capacity the tile's rows start at its first route in
                 # processing order, and a tile whose routes end past the
                 # launch's capacity gathers instead (see the gather case below).
@@ -3270,10 +3341,32 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 )
             if cutlass.const_expr(self.fc1_token_pool_bounded):
                 if gathers:
-                    barrier_sync_unaligned(
-                        self.fc1_gather_sync_barrier_id,
-                        32 * (1 + self.num_gather_b_warps),
-                    )
+                    if cutlass.const_expr(self.idle_warp_pull_mailbox):
+                        mb = Int32(cute.size(token_pool_plan) - 6)
+                        if cute.arch.lane_idx() == Int32(0):
+                            token_pool_plan[mb + Int32(0)] = stage_index
+                            token_pool_plan[mb + Int32(1)] = (
+                                work_tile.cumulative_data_physical_row
+                                + work_tile.tile_n_idx * Int32(self.token_slot_rows)
+                            )
+                            token_pool_plan[mb + Int32(2)] = fc1_cta_rows
+                            token_pool_plan[mb + Int32(3)] = (
+                                work_tile.valid_tokens_in_cta_tile
+                            )
+                            token_pool_plan[mb + Int32(4)] = k_tile_idx
+                        barrier_sync_unaligned(
+                            self.fc1_gather_sync_barrier_id,
+                            32 * (1 + self.num_gather_b_warps),
+                        )
+                        barrier_sync_unaligned(
+                            self.fc1_gather_sync_barrier_id,
+                            32 * (1 + self.num_gather_b_warps),
+                        )
+                    else:
+                        barrier_sync_unaligned(
+                            self.fc1_gather_sync_barrier_id,
+                            32 * (1 + self.num_gather_b_warps),
+                        )
             ab_pipeline_state.advance()
             if k_tile_idx + 1 < k_tile_count:
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
@@ -3723,6 +3816,137 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             )
         for row in cutlass.range_constexpr(self.gather_b_rows_per_unit):
             row_ids[row] = row_ids[row] + gather_row_offset
+
+    @cute.jit
+    def run_tma_gather_b1_mailbox(
+        self,
+        *,
+        fc1_tma_b_atom: cute.CopyAtom,
+        gather_index: cute.Tensor,
+        ab_pipeline: pipeline.PipelineAsync,
+        ab_pipeline_state: pipeline.PipelineState,
+        gather_warp_idx: Int32,
+        gather_row_offset: Int32,
+        token_pool_plan: cute.Tensor,
+    ) -> None:
+        """Scheduler-decoupled Gather-B overflow fallback driven by TMA-B's SMEM mailbox."""
+        row_ids = cute.make_rmem_tensor(
+            cute.make_layout((self.gather_b_rows_per_unit,)), cutlass.Int32
+        )
+        row_id_runs = cute.zipped_divide(row_ids, (self.gather_index_load_rows,))
+        index_load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyUniversalOp(),
+            cutlass.Int32,
+            num_bits_per_copy=self.gather_index_load_rows * cutlass.Int32.width,
+        )
+        index_load_bytes = self.gather_index_load_rows * cutlass.Int32.width // 8
+        gather_b_multicast_mask = None
+        if cutlass.const_expr(self.is_b_mcast or self.use_2cta_instrs):
+            gather_b_multicast_mask = tma_multicast_mask(
+                self.cluster_shape_mn,
+                None,
+                self.cta_coord_in_cluster,
+                None,
+                self.use_2cta_instrs,
+                "b",
+            )
+        issuing_unit = (
+            self.main_vmnk_coord[1] * Int32(self.num_gather_b_warps) + gather_warp_idx
+        )
+        mb = Int32(cute.size(token_pool_plan) - 6)
+        keep_going = Int32(1)
+        while keep_going != Int32(0):
+            barrier_sync_unaligned(
+                self.fc1_gather_sync_barrier_id,
+                32 * (1 + self.num_gather_b_warps),
+            )
+            stage_index = token_pool_plan[mb + Int32(0)]
+            tile_pool_base = token_pool_plan[mb + Int32(1)]
+            rows_per_mma_cta = token_pool_plan[mb + Int32(2)]
+            valid_tokens = token_pool_plan[mb + Int32(3)]
+            k_tile_idx = token_pool_plan[mb + Int32(4)]
+            if k_tile_idx < Int32(0):
+                keep_going = Int32(0)
+            else:
+                barrier_sync_unaligned(
+                    self.fc1_gather_sync_barrier_id,
+                    32 * (1 + self.num_gather_b_warps),
+                )
+                cta_row_base = self.mma_cta_index * rows_per_mma_cta
+                gathered_rows = round_up(valid_tokens, Int32(self.gather4_width))
+                if k_tile_idx == Int32(0):
+                    sentinel_ptx.fence_proxy_async_global()
+                    index_runs = cute.zipped_divide(
+                        cute.domain_offset(
+                            (tile_pool_base + cta_row_base,), gather_index
+                        ),
+                        (self.gather_index_load_rows,),
+                    )
+                    self._load_gather_rows(
+                        index_load_atom,
+                        index_runs,
+                        index_load_bytes,
+                        row_ids,
+                        row_id_runs,
+                        issuing_unit,
+                        gather_row_offset,
+                    )
+                ab_pipeline_state._index = stage_index
+                tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
+                col_k = k_tile_idx * Int32(self.mma_tile_k)
+                stage_base_elements = stage_index * Int32(
+                    self.gather_b_rows_per_cta * self.mma_tile_k
+                )
+                for local_run in cutlass.range_constexpr(self.gather_b_runs_per_unit):
+                    run_index = (
+                        Int32(local_run * self.gather_issuing_units) + issuing_unit
+                    )
+                    issue_rows = True
+                    if cutlass.const_expr(self.runtime_instruction_n):
+                        issue_rows = (
+                            run_index * Int32(self.gather_index_load_rows)
+                            < rows_per_mma_cta
+                        )
+                    elif cutlass.const_expr(
+                        self.gather_b_uneven_runs
+                        and local_run == self.gather_b_runs_per_unit - 1
+                    ):
+                        issue_rows = run_index < Int32(self.gather_b_runs_per_cta)
+                    if issue_rows:
+                        run_base_elements = stage_base_elements + run_index * Int32(
+                            self.gather_index_load_rows * self.mma_tile_k
+                        )
+                        for group_in_run in cutlass.range_constexpr(
+                            self.gather_b_groups_per_run
+                        ):
+                            destination_offset = run_base_elements + Int32(
+                                group_in_run * self.gather4_width * self.mma_tile_k
+                            )
+                            row_start = (
+                                local_run * self.gather_index_load_rows
+                                + group_in_run * self.gather4_width
+                            )
+                            issue_group = (
+                                cta_row_base
+                                + run_index * Int32(self.gather_index_load_rows)
+                                + Int32(group_in_run * self.gather4_width)
+                                < gathered_rows
+                            )
+                            if issue_group:
+                                with cute.arch.elect_one():
+                                    blackwell_tma_gather4_load(
+                                        fc1_tma_b_atom,
+                                        self.b_smem_tensor.iterator
+                                        + destination_offset,
+                                        tma_barrier,
+                                        col_k,
+                                        row_ids[row_start],
+                                        row_ids[row_start + 1],
+                                        row_ids[row_start + 2],
+                                        row_ids[row_start + 3],
+                                        use_cta_group_2=self.use_2cta_instrs,
+                                        mcast_mask=gather_b_multicast_mask,
+                                    )
 
     @cute.jit
     def run_tma_gather_b1(
