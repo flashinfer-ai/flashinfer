@@ -399,9 +399,10 @@ def locality_domain_unsupported_reason(
 # A kernel that runs one launch over both dies, each die reading data homed in
 # its own memory, needs memory cut between the two domains in one virtual
 # address range (split_empty), the domain of an address (pointer_domain) and the
-# die of every SM (sm_die_map). These use the CUDA driver API through
-# cuda-bindings (13.4 or newer) and no JIT build, on every GPU whose driver
-# reports two locality domains: SM107, and SM100 / SM103 parts such as B300.
+# die of every SM (sm_die_map). The allocation and the pointer query use the
+# CUDA driver API through cuda-bindings (13.4 or newer); the probe compiles one
+# small CuTe DSL kernel on first use. They serve every GPU whose driver reports
+# two locality domains: SM107, and SM100 / SM103 parts such as B300.
 # Where that support is missing they give -1 or None, and the caller keeps its
 # ordinary path.
 
@@ -431,6 +432,8 @@ def _ok(result: Any) -> Any:
 
 
 def _index(device: torch.device | str | int | None) -> int:
+    if isinstance(device, int):
+        return device
     d = torch.device("cuda") if device is None else torch.device(device)
     return d.index if d.index is not None else torch.cuda.current_device()
 
@@ -491,11 +494,20 @@ class _Pending:
             self.reserved = False
 
 
-# _Pending mappings whose tensors are gone, released by release_deferred. No
-# lock: a finalizer can run on a thread in the middle of the queue's own
-# operations (a garbage collection at any bytecode), so _free only appends and
-# release_deferred only pops from the left, each atomic.
-_DEFERRED: collections.deque = collections.deque()
+# _Pending mappings whose tensors are gone, released by release_deferred: one
+# queue per device, so that draining one device never takes another device's
+# mappings out of reach of a drain of that device running meanwhile (another
+# thread's split_empty). No lock: a finalizer can run on a thread in the middle
+# of the queues' own operations (a garbage collection at any bytecode), so
+# _free only appends (and creates a queue with setdefault) and release_deferred
+# only pops from the left, each atomic.
+_DEFERRED: dict[int, collections.deque] = {}
+
+
+def _queue(device_index: int) -> collections.deque:
+    """The release queue of device ``device_index``."""
+    q = _DEFERRED.get(device_index)
+    return _DEFERRED.setdefault(device_index, collections.deque()) if q is None else q
 
 
 def _capturing(device_index: int) -> bool:
@@ -517,7 +529,30 @@ def release_deferred(device: torch.device | str | int | None = None) -> None:
     first; otherwise freed allocations stay mapped until this is called. A
     mapping whose release fails goes back to the queue with its remaining steps
     (then a warning), and the others are still released; never raises."""
-    idx = None if device is None else _index(device)
+    if device is not None:
+        indices = [_index(device)]
+    else:
+        while True:  # a finalizer may add a device's queue meanwhile
+            try:
+                indices = list(_DEFERRED)
+                break
+            except RuntimeError:
+                continue
+    errors: list = []
+    for idx in indices:
+        errors += _drain(_queue(idx))
+    for err in errors:
+        # after the requeue; a warning filter that raises does not escape
+        with contextlib.suppress(Exception):
+            warnings.warn(
+                f"releasing locality-domain memory failed, kept for a retry: {err}",
+                stacklevel=2,
+            )
+
+
+def _drain(q: collections.deque) -> list:
+    """Release one device's queued mappings; the ones that fail, or whose
+    device's current stream captures, go back to the queue. The errors."""
     queued: list = []
     keep: list = []
     errors, done = [], 0
@@ -525,13 +560,11 @@ def release_deferred(device: torch.device | str | int | None = None) -> None:
         # what is queued now; a mapping queued meanwhile (on another thread, or
         # by a finalizer on this one) waits
         with contextlib.suppress(IndexError):  # (another thread took the rest)
-            for _ in range(len(_DEFERRED)):
-                queued.append(_DEFERRED.popleft())
+            for _ in range(len(q)):
+                queued.append(q.popleft())
         for p in queued:
             try:
-                if (idx is not None and p.device_index != idx) or _capturing(
-                    p.device_index
-                ):
+                if _capturing(p.device_index):
                     keep.append(p)
                 else:
                     p.release()
@@ -542,14 +575,8 @@ def release_deferred(device: torch.device | str | int | None = None) -> None:
     finally:
         # the mappings not reached (an interrupt) stay queued too
         keep += [p for p in queued[done:] if p not in keep]
-        _DEFERRED.extend(keep)
-    for err in errors:
-        # after the requeue; a warning filter that raises does not escape
-        with contextlib.suppress(Exception):
-            warnings.warn(
-                f"releasing locality-domain memory failed, kept for a retry: {err}",
-                stacklevel=2,
-            )
+        q.extend(keep)
+    return errors
 
 
 def _free(device_index, va, size, handles) -> None:
@@ -557,20 +584,23 @@ def _free(device_index, va, size, handles) -> None:
     :func:`release_deferred`. Not released here: a finalizer runs wherever the
     last tensor dies, possibly while another stream or thread captures a CUDA
     graph, which the release's device synchronize would break."""
-    _DEFERRED.append(_Pending(device_index, va, size, handles))
+    _queue(device_index).append(_Pending(device_index, va, size, handles))
 
 
 class _Mapping:
     """The owner of a mapping: ``torch.as_tensor`` keeps it while any tensor over
-    the memory lives; then its finalizer queues the mapping (``_free``)."""
+    the memory lives. :meth:`own` (once the tensor exists) makes its finalizer
+    queue the mapping (``_free``); until then a failure undoes it instead."""
 
-    def __init__(self, ptr, nbytes, device_index, va, size, handles):
+    def __init__(self, ptr, nbytes):
         self.__cuda_array_interface__ = {
             "shape": (nbytes,),
             "typestr": "|u1",
             "data": (ptr, False),
             "version": 3,
         }
+
+    def own(self, device_index, va, size, handles) -> None:
         weakref.finalize(self, _free, device_index, va, size, handles)
 
 
@@ -612,9 +642,12 @@ def split_empty(
     allocator: once the last tensor over it is freed it is queued for
     :func:`release_deferred` (called first here for this device, or by the
     caller); a CUDA graph that reads it must not outlive its tensors. A failed
-    allocation is undone; a step of that which fails is queued for
-    :func:`release_deferred` with the ones after it."""
-    cu = _driver()
+    allocation (the tensor's creation included) is undone; a step of that which
+    fails is queued for :func:`release_deferred` with the ones after it."""
+    try:
+        cu = _driver()
+    except Exception:  # noqa: BLE001 - no cuda-bindings: the caller's ordinary path
+        return None
     idx = _index(device)
     handles: list = []
     mapped: list = []
@@ -645,6 +678,8 @@ def split_empty(
         checks += [(ptr + first, 1), (ptr + first + second - 1, 1)] if second else []
         if any(pointer_domain(p) != d for p, d in checks):
             raise RuntimeError("placement")
+        owner = _Mapping(ptr, first + second)
+        tensor = torch.as_tensor(owner, device=torch.device("cuda", idx))
     except Exception:  # noqa: BLE001 - no locality-domain memory: the caller's ordinary path
         # undone in steps (nothing has used the memory: no synchronize); what
         # fails is left for release_deferred
@@ -652,10 +687,11 @@ def split_empty(
         try:
             undo.release()
         except Exception:  # noqa: BLE001
-            _DEFERRED.append(undo)
+            _queue(idx).append(undo)
         return None
-    owner = _Mapping(ptr, first + second, idx, va, size, handles)
-    return torch.as_tensor(owner, device=torch.device("cuda", idx))
+    # the tensor exists: from now on its owner's finalizer releases the mapping
+    owner.own(idx, va, size, handles)
+    return tensor
 
 
 @dataclass(frozen=True)
@@ -703,11 +739,13 @@ def sm_die_map(device: torch.device | str | int | None = None) -> SmDieMap | Non
     One CTA per SM times chains of dependent loads from memory of each domain
     (:func:`split_empty`) after writing twice the L2's size elsewhere, so the
     loads miss L2; an SM's own die answers in 0.6-0.7x the time of the other.
-    None where the device does not report two locality domains, while its current
-    stream captures a CUDA graph (nothing is cached then: the probe synchronizes
-    the device, so call this before a capture), or where the probe does not
-    classify every SM (each SM's other die at least ``_PROBE_MIN_RATIO`` times
-    slower, both dies present, SM ids below ``SM_ID_LIMIT``).
+    None where the device does not report two locality domains, or where the
+    probe does not classify every SM (each SM's other die at least
+    ``_PROBE_MIN_RATIO`` times slower, both dies present, SM ids below
+    ``SM_ID_LIMIT``); both are cached. Also None, but not cached, so that a later
+    call probes again: while the device's current stream captures a CUDA graph
+    (the probe synchronizes the device, so call this before a capture), or where
+    the probe cannot run (its memory cannot be allocated, or it raises).
     """
     idx = _index(device)
     if idx in _SM_DIE_MAPS:
@@ -717,12 +755,11 @@ def sm_die_map(device: torch.device | str | int | None = None) -> SmDieMap | Non
         return None
     if _capturing(idx):
         return None
-    result = None
     try:
         with torch.cuda.device(idx):
             result = _probe(idx)
-    except Exception:  # noqa: BLE001 - no map: the caller's ordinary path
-        result = None
+    except Exception:  # noqa: BLE001 - no map for now: the caller's ordinary path
+        return None
     _SM_DIE_MAPS[idx] = result
     return result
 
@@ -744,12 +781,14 @@ def _median(values: list) -> float:
 
 
 def _probe(idx: int) -> SmDieMap | None:
+    """The map, or None where the timings do not classify every SM; raises
+    where the probe cannot run (e.g. its memory cannot be allocated)."""
     from .locality_domain_probe import probe_latency
 
     nbytes = _PROBE_SLOT * _PROBE_SLOTS
     bufs = [split_empty(nbytes, 0, idx), split_empty(0, nbytes, idx)]
     if bufs[0] is None or bufs[1] is None:
-        return None
+        raise RuntimeError("no memory for the probe's chains")
     for b in bufs:
         _chain(b)
     props = torch.cuda.get_device_properties(idx)
@@ -760,7 +799,7 @@ def _probe(idx: int) -> SmDieMap | None:
     half = max(props.L2_cache_size, 64 << 20)
     flush = split_empty(half, half, idx)
     if flush is None:
-        return None
+        raise RuntimeError("no memory for the probe's L2 flush")
     seen: dict = {}
     for i in range(_PROBE_ATTEMPTS):
         flush.fill_(i)
