@@ -433,15 +433,16 @@ def pack_weight(
     Omit ``scale`` and ``global_scale``.
     Preparation losslessly rearranges descriptors and metadata for A16 GEMM.
 
-    ``recipe='nrv2'`` takes uint16 seeds ``[N,K/8]`` and signed E4M3
+    ``recipe='nrv2'`` takes uint8 seed bytes ``[N,K/4]`` and signed E4M3
     ``scale`` values ``[N,ceil(K/G)]``; the scale shape selects the group G
     (128, 32 or 16). K must be divisible by 64 and N by 8 (K % 256 != 0 uses
     K64 tail units). All three NRV recipes share these rules.
-    ``recipe='nrv1'`` (P1) takes uint16 seeds ``[N,K/16]`` and the same scales;
+    ``recipe='nrv1'`` (P1) takes uint8 seed bytes ``[N,K/8]`` and the same scales;
     ``p1_codebook`` ("dual32" default, "lcg64", "knuth64") names its seed
     codebook, a compile-time choice per weight.
-    ``recipe='nrv3'`` (P3) takes int32 packed 12-bit seeds ``[N,3K/32]``
-    (b12x._lib.nrv_codec.pack_p3_seeds) and the same scales.
+    ``recipe='nrv3'`` (P3) takes uint8 seed bytes ``[N,3K/8]``
+    (b12x._lib.nrv_codec.pack_p3_seeds(s).view(torch.uint8)) and the same scales.
+    Seed bytes are the little-endian seed words of each row.
     For an NRV recipe, ``global_scale`` (one FP32 G = A_w / 2688) selects the W2-s
     A4 prefill scales (b12x._lib.nrv_codec.w2s_scale_table); A16 ignores it.
     ``weight_scale_2`` (one FP32 value, NRV recipes only, not with W2-s) multiplies

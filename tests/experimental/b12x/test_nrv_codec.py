@@ -479,10 +479,13 @@ def test_nrv2_weights_reject_invalid_scale_inputs():
     """Error paths of the optional A4 scale inputs and of the scale planes."""
     from b12x.moe.fused_moe.weights import NRV2Weights
 
-    seeds = torch.zeros(2, 128, 32, dtype=torch.uint16)
+    seeds = torch.zeros(2, 128, 64, dtype=torch.uint8)
     scales = torch.zeros(2, 128, 2).to(torch.float8_e4m3fn)
     one = torch.ones(1)
     base = (seeds, scales, seeds, scales)
+    for words in (seeds.view(torch.uint16), seeds.view(torch.int32)):
+        with pytest.raises(TypeError, match=r"uint8 seed bytes.*view\(torch.uint8\)"):
+            NRV2Weights(words, scales, seeds, scales)
     with pytest.raises(ValueError, match="both prefill globals"):
         NRV2Weights(*base, w13_prefill_global=torch.ones(2))
     with pytest.raises(ValueError, match="both input scales"):

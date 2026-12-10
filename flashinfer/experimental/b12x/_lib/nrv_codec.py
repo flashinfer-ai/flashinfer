@@ -143,6 +143,17 @@ def split_p1_rows_scale_format(scale_format: str | None) -> tuple[str, str | Non
     return P1_ROWS_SCALE_FORMATS.get(scale_format, ("dual32", scale_format))
 
 
+def seed_bytes_error(name: str, layout: str, seeds) -> str | None:
+    """The error text for seeds that are not uint8 seed bytes, else None."""
+    if isinstance(seeds, torch.Tensor) and seeds.dtype == torch.uint8:
+        return None
+    got = seeds.dtype if isinstance(seeds, torch.Tensor) else type(seeds).__name__
+    return (
+        f"{name} seeds must be uint8 seed bytes {layout}, got {got}; uint16 or "
+        "int32 seed words are little-endian, so pass seeds.view(torch.uint8)"
+    )
+
+
 def pack_p3_seeds(seeds: torch.Tensor) -> torch.Tensor:
     """Pack 12-bit seeds [..., K/4] into int32 [..., 3K/32] (reference layout)."""
     if seeds.shape[-1] % 8:
@@ -167,8 +178,10 @@ def unpack_p3_seeds(packed: torch.Tensor) -> torch.Tensor:
 
 
 def _seed_values(codec: NrvCodec, seeds: torch.Tensor) -> torch.Tensor:
-    if codec is P3 and seeds.dtype == torch.int32:
+    if codec is P3 and seeds.dtype in (torch.int32, torch.uint8):
         return unpack_p3_seeds(seeds)
+    if seeds.dtype == torch.uint8:  # seed bytes: little-endian uint16 seeds
+        seeds = seeds.clone().view(torch.uint16)
     return seeds.to(torch.int32).to(torch.int64) & ((1 << codec.seed_bits) - 1)
 
 

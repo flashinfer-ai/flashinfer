@@ -10,6 +10,7 @@ from b12x._lib.nrv_codec import (
     e4m3_has_nan,
     p1_default_codebook,
     p1_rows_scale_format,
+    seed_bytes_error,
 )
 
 from .prepare import PreparedW4A16MoeWeights, _make_workspace
@@ -103,13 +104,14 @@ def prepare_nrv2_moe_weights(
     in place (the W2A16 kernel rotates them); the A16 paired copy is gate-first.
     ``w2_group_size`` 64 (A4 only, with G128) gives FC2 one scale per 64 weights
     and admits I divisible by 64 (scale format nrv2_r128_w2g64).
-    ``codec`` "p1" (NRV1, b12x._lib.nrv_codec.P1) takes seeds uint16[E,N,K/16]
+    Seeds are uint8 bytes of the little-endian seed words (P2 uint8[E,N,K/4]).
+    ``codec`` "p1" (NRV1, b12x._lib.nrv_codec.P1) takes seeds uint8[E,N,K/8]
     (one seed per 16 weights, seed codebook ``p1_codebook``: dual32, lcg64 or
     knuth64; None = the default codebook, nrv_codec.p1_default_codebook), A4 planes, FC1 G128 (scale format nrv1_r128[_w2g64] for dual32,
     nrv1_<codebook>_r128[_w2g64] otherwise) or G32/G16 (below); its planes are
     kept as int16 views.
     ``codec`` "p3" (NRV3, b12x._lib.nrv_codec.P3) takes packed 12-bit seeds
-    int32[E,N,3K/32] (pack_p3_seeds: 8 seeds in 3 int32 per 32 weights), A4
+    uint8[E,N,3K/8] (pack_p3_seeds: 8 seeds in 12 bytes per 32 weights), A4
     planes, FC1 G128 (scale format nrv3_r128[_w2g64]); planes stay int32 and
     are told apart from P2 by their seed columns (3K/32, not K/16).
     P2 A4 also takes G32 and G16 (P2_B32 / P2_B16, FC1 and FC2 the same G, H % 128
@@ -164,20 +166,34 @@ def prepare_nrv2_moe_weights(
         t.device != w13_seeds.device for t in (w13_scales, w2_seeds, w2_scales)
     ):
         raise ValueError("NRV2 preparation requires tensors on one CUDA device")
-    # Seed columns per row: P2 K/8, P1 K/16 (uint16), P3 3K/32 (int32).
+    for seeds in (w13_seeds, w2_seeds):
+        error = seed_bytes_error(f"NRV {codec}", "[E,N,bytes]", seeds)
+        if error:
+            raise ValueError(error)
+    # Seed bytes per row: P2 K/4, P1 K/8, P3 3K/8 (whole uint16 or int32 words).
     seed_item = 4 if codec == "p3" else 2
     if intermediate_size * nc.seed_bits % (8 * seed_item * nc.values_per_seed):
         raise ValueError(f"NRV codec {codec!r} needs whole seed words per FC2 row")
     if tuple(w13_seeds.shape) != (
         num_experts,
         (2 if gated else 1) * intermediate_size,
-        nc.seed_bytes(hidden_size) // seed_item,
+        nc.seed_bytes(hidden_size),
     ) or tuple(w2_seeds.shape) != (
         num_experts,
         hidden_size,
-        nc.seed_bytes(intermediate_size) // seed_item,
+        nc.seed_bytes(intermediate_size),
     ):
         raise ValueError("NRV2 expert projection dimensions do not match")
+    word = torch.int32 if codec == "p3" else torch.uint16
+    # A byte view at an offset that is not word aligned gets one aligned copy.
+    w13_seeds, w2_seeds = (
+        (
+            s
+            if s.is_contiguous() and s.storage_offset() % seed_item == 0
+            else s.clone()
+        ).view(word)
+        for s in (w13_seeds, w2_seeds)
+    )
     if activation_mode not in {"a16", "a4"}:
         raise ValueError("NRV2 activation_mode must be a16 or a4")
     if activation_mode == "a4":

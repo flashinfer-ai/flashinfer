@@ -245,7 +245,9 @@ def test_nrv1_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     # These dimensions cover all 65536 seeds and both scale bytes per block.
     n, k = 1024, 1024
     seeds, scales, reference = _weights(n, k, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv1")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+    )
     assert weight.codec == _p1_name("nrv1") and weight.values.shape == (n, k // 8)
     restored = (
         weight.values.cpu()
@@ -293,7 +295,9 @@ def test_nrv1_a16_default_dispatch_matches_reference(m, n, k):
     from ._blockscaled import prepared
 
     seeds, scales, reference = _weights(n, k)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv1")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+    )
     generator = torch.Generator(device=device).manual_seed(911 + m)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)
     with prepared(source, weight, activation_mode="a16") as plan:
@@ -319,7 +323,9 @@ def test_nrv1_capacity_reuses_program(n, capacity, config):
 
     k = 768
     seeds, scales, reference = _weights(n, k)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv1")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+    )
     reference = reference.to(device)
     torch.manual_seed(42)
     source = torch.randn(capacity, k, dtype=torch.bfloat16, device=device)
@@ -350,17 +356,26 @@ def test_nrv1_rejects_nonfinite_scale_and_unsupported_geometry():
     invalid = scales.float()
     invalid[0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
-        blockscaled.pack_weight(seeds, invalid.to(scales.dtype), recipe="nrv1")
+        blockscaled.pack_weight(
+            seeds.view(torch.uint8), invalid.to(scales.dtype), recipe="nrv1"
+        )
     with pytest.raises(ValueError, match="G128"):
-        blockscaled.pack_weight(seeds, scales[:, :1].contiguous(), recipe="nrv1")
+        blockscaled.pack_weight(
+            seeds.view(torch.uint8), scales[:, :1].contiguous(), recipe="nrv1"
+        )
     # K % 64 suffices (K tail, test_nrv_k_tail.py); K 96 is rejected.
     with pytest.raises(ValueError, match="K64"):
-        blockscaled.pack_weight(seeds[:, :6].contiguous(), scales, recipe="nrv1")
+        blockscaled.pack_weight(
+            seeds[:, :6].contiguous().view(torch.uint8), scales, recipe="nrv1"
+        )
     # A global scale selects W2-s prefill scales (test_nrv_w2s.py); it must be
     # one finite positive value.
     with pytest.raises(ValueError, match="W2-s global"):
         blockscaled.pack_weight(
-            seeds, scales, recipe="nrv1", global_scale=-torch.ones(1, device=device)
+            seeds.view(torch.uint8),
+            scales,
+            recipe="nrv1",
+            global_scale=-torch.ones(1, device=device),
         )
 
 
@@ -404,7 +419,7 @@ def test_nrv1_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     unit = torch.ones(1, device=device, dtype=torch.float32)
     activation_scale = torch.full_like(unit, gain)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv1"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -443,7 +458,9 @@ def test_nrv1_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
 
     n, k = 1024, 1024
     seeds, scales, reference = _weights(n, k, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv1")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+    )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6
     unit = torch.ones(1, dtype=torch.float32, device=device)
@@ -505,7 +522,10 @@ def test_nrv1_codebooks_run_side_by_side_in_one_process(group, n, k):
     weights, references = {}, {}
     for book in books:
         weights[book] = blockscaled.pack_weight(
-            seeds.to(device), scales.to(device), recipe="nrv1", p1_codebook=book
+            seeds.to(device).view(torch.uint8),
+            scales.to(device),
+            recipe="nrv1",
+            p1_codebook=book,
         )
         base = "nrv1" if group == 128 else f"nrv1_g{group}"
         # An explicit codebook is always in the name, dual32 too, so a later

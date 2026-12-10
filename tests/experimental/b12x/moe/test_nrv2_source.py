@@ -100,14 +100,16 @@ def _weights(group, device="cpu"):
         seeds = torch.arange(2 * n * (k // 8)).reshape(2, n, k // 8).to(torch.uint16)
         scales = torch.ones((2, n, k // group))
         scales[..., ::2] = -0.5
-        return seeds.to(device), scales.to(dtype=torch.float8_e4m3fn, device=device)
+        return seeds.to(device).view(torch.uint8), scales.to(
+            dtype=torch.float8_e4m3fn, device=device
+        )
 
     return NRV2Weights(*projection(256, 128), *projection(128, 256))
 
 
 def test_typed_bundle_preserves_seed_and_signed_scale_storage():
     weights = _weights(128)
-    assert weights.w13_seeds.dtype == torch.uint16
+    assert weights.w13_seeds.dtype == torch.uint8
     assert weights.w13_scales.float().min().item() < 0
     with pytest.raises(TypeError, match="w13_seeds"):
         NRV2Weights(
@@ -186,7 +188,9 @@ def _check_public_execution(
     )
     experts = moe.prepare_weights(
         plan=weight_plan,
-        weights=moe.NRV2Weights(up_seed, up_scale, down_seed, down_scale),
+        weights=moe.NRV2Weights(
+            up_seed.view(torch.uint8), up_scale, down_seed.view(torch.uint8), down_scale
+        ),
     )
     declaration = moe.plan_execution(
         experts=experts,
@@ -411,7 +415,12 @@ def test_prefill_nrv2_projection_rounding(
             num_experts=experts, hidden_size=hidden, intermediate_size=intermediate
         ),
     )
-    weights = moe.prepare_weights(plan=plan, weights=moe.NRV2Weights(*up, *down))
+    weights = moe.prepare_weights(
+        plan=plan,
+        weights=moe.NRV2Weights(
+            up[0].view(torch.uint8), up[1], down[0].view(torch.uint8), down[1]
+        ),
+    )
     declaration = moe.plan_execution(
         experts=weights,
         capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
@@ -697,7 +706,15 @@ def test_w2a4_matches_expanded_nvfp4(
     one = torch.ones(1, dtype=torch.float32, device=device)
     unit_weights = one.expand(e).contiguous()
     inputs = (
-        ("nrv2", moe.NRV2Weights(up_seed, up_scale, down_seed, down_scale)),
+        (
+            "nrv2",
+            moe.NRV2Weights(
+                up_seed.view(torch.uint8),
+                up_scale,
+                down_seed.view(torch.uint8),
+                down_scale,
+            ),
+        ),
         (
             "modelopt_nvfp4",
             moe.PackedWeights(
@@ -1193,7 +1210,9 @@ def test_staged_capacity_plan_serves_short_inputs(source):
     up_seed, up_scale = [t.to(device) for t in raw_weights(e, i, h, 128)]
     down_seed, down_scale = [t.to(device) for t in raw_weights(e, h, i, 128)]
     if source == "nrv2":
-        weights = moe.NRV2Weights(up_seed, up_scale, down_seed, down_scale)
+        weights = moe.NRV2Weights(
+            up_seed.view(torch.uint8), up_scale, down_seed.view(torch.uint8), down_scale
+        )
     else:
         up, up_sf = expand_nrv2_projection(up_seed, up_scale)
         down, down_sf = expand_nrv2_projection(down_seed, down_scale)
@@ -1261,7 +1280,7 @@ def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens, tmp_path
         scales = (torch.randn(e, n, k // 128, generator=gen) * 0.02).to(
             torch.float8_e4m3fn
         )
-        return seeds.to(device), scales.to(device)
+        return seeds.to(device).view(torch.uint8), scales.to(device)
 
     weights = NRV2Weights(*plane(i, h), *plane(h, i))
     plan = moe.plan_weights(

@@ -92,7 +92,9 @@ def test_nrv2_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     # These dimensions cover all 65536 seeds and both scale bytes per block.
     n, k = 1024, 512
     seeds, scales, reference = _weights(n, k, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv2")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
+    )
     restored = (
         weight.values.cpu()
         .view(n // 128, k // 256, 128, 64)
@@ -208,7 +210,9 @@ def test_nrv2_gemv_output_ownership_and_graph_replay(n, k):
     seeds, scales, reference = _weights(n, k)
     scales.view(torch.uint8)[::7] = 0
     reference[::7] = 0
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv2")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
+    )
     reference = reference.to(device)
     initial = torch.randn(1, k, device=device, dtype=torch.bfloat16)
     source = initial.clone()
@@ -259,7 +263,9 @@ def test_nrv2_capacity_reuses_program_and_preserves_outputs(n, capacity, config)
 
     k = 768
     seeds, scales, reference = _weights(n, k)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv2")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
+    )
     reference = reference.to(device)
     torch.manual_seed(42)
     source = torch.randn(capacity, k, dtype=torch.bfloat16, device=device)
@@ -298,12 +304,18 @@ def test_nrv2_rejects_nonfinite_scale_and_unsupported_geometry():
     invalid = scales.float()
     invalid[0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
-        blockscaled.pack_weight(seeds, invalid.to(scales.dtype), recipe="nrv2")
+        blockscaled.pack_weight(
+            seeds.view(torch.uint8), invalid.to(scales.dtype), recipe="nrv2"
+        )
     with pytest.raises(ValueError, match="G128"):
-        blockscaled.pack_weight(seeds, scales[:, :1].contiguous(), recipe="nrv2")
+        blockscaled.pack_weight(
+            seeds.view(torch.uint8), scales[:, :1].contiguous(), recipe="nrv2"
+        )
     # K % 64 suffices (K tail, test_nrv_k_tail.py); K 96 is rejected.
     with pytest.raises(ValueError, match="K64"):
-        blockscaled.pack_weight(seeds[:, :12].contiguous(), scales, recipe="nrv2")
+        blockscaled.pack_weight(
+            seeds[:, :12].contiguous().view(torch.uint8), scales, recipe="nrv2"
+        )
 
 
 @pytest.mark.parametrize(
@@ -457,7 +469,7 @@ def test_nrv2_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     unit = torch.ones(1, device=device, dtype=torch.float32)
     activation_scale = torch.full_like(unit, gain)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv2"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -532,7 +544,7 @@ def test_nrv_w2a4_nvfp4_input_matches_internal_quantizer(recipe, group, m, n, k)
     scales = (
         torch.rand(n, k // group, device=device, generator=generator) * 0.05 + 0.01
     ).to(torch.float8_e4m3fn)
-    compact = blockscaled.pack_weight(seeds, scales, recipe=recipe)
+    compact = blockscaled.pack_weight(seeds.view(torch.uint8), scales, recipe=recipe)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)
     options = dict(activation_mode="quantized", activation_global_scale=unit)
@@ -601,7 +613,7 @@ def test_nrv_nvfp4_input_caller_workspace_plan_needs_no_scratch():
     m, n, k = 200, 256, 512
     seeds, scales, _ = _weights(n, k)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv2"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
     )
     unit = torch.ones(1, device=device, dtype=torch.float32)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16)
@@ -664,7 +676,7 @@ def test_nrv_nvfp4_input_on_a_hybrid_plan_runs_a4_below_the_cutoff():
     capacity, n, k = 64, 256, 512
     seeds, scales, _ = _weights(n, k)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv2"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
     )
     parts = _weight_parts(compact)[:3]
     unit = torch.ones(1, device=device, dtype=torch.float32)
@@ -721,7 +733,7 @@ def test_nrv_a4_caller_workspace_of_any_shape_uses_byte_offsets(w2s):
     if w2s:  # one FP32 G = A_w / 2688 per weight (W2-s)
         options["global_scale"] = w2s_global(torch.tensor([12.0], device=device))
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv2", **options
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2", **options
     )
     unit = torch.ones(1, device=device, dtype=torch.float32)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16)
@@ -765,7 +777,7 @@ def test_nrv_nvfp4_input_out_fills_in_place(recipe, group):
     scales = (
         torch.rand(n, k // group, device=device, generator=generator) * 0.05 + 0.01
     ).to(torch.float8_e4m3fn)
-    compact = blockscaled.pack_weight(seeds, scales, recipe=recipe)
+    compact = blockscaled.pack_weight(seeds.view(torch.uint8), scales, recipe=recipe)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)
     options = dict(activation_mode="quantized", activation_global_scale=unit)
@@ -819,7 +831,7 @@ def test_nrv_nvfp4_input_rejects_iq2_xxs_weight():
     n, k = 128, 256
     seeds, scales, _ = _weights(n, k)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv2"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
     )
     blocks = torch.zeros((n, k // 256, 66), dtype=torch.uint8)
     iq2 = blockscaled.pack_weight(blocks.to(device), recipe="iq2_xxs")
@@ -844,7 +856,7 @@ def test_nrv2_weight_rejected_by_an_iq2_xxs_plan():
     n, k = 128, 256
     seeds, scales, _ = _weights(n, k)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe="nrv2"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
     )
     blocks = torch.zeros((n, k // 256, 66), dtype=torch.uint8)
     iq2 = blockscaled.pack_weight(blocks.to(device), recipe="iq2_xxs")
@@ -865,7 +877,9 @@ def test_nrv2_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
 
     n, k = 1024, 512
     seeds, scales, reference = _weights(n, k, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv2")
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv2"
+    )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6
     unit = torch.ones(1, dtype=torch.float32, device=device)
@@ -908,7 +922,7 @@ def test_nrv_weight_scale_2_matches_folded_block_scales(recipe, group, m, n, k, 
     # Scale bytes 24..80 with random signs: x4 stays exact in E4M3.
     mag = torch.randint(24, 81, (n, k // group), generator=gen)
     raw = mag | (torch.randint(2, mag.shape, generator=gen) << 7)
-    seeds = seeds.to(device)
+    seeds = seeds.to(device).view(torch.uint8)
     scales = raw.to(torch.uint8).view(torch.float8_e4m3fn).to(device)
     folded = (scales.float() * 4).to(torch.float8_e4m3fn)
     unit = torch.ones(1, device=device)

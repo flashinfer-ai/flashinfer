@@ -78,7 +78,7 @@ def test_m1_micro_rounds_midpoints_to_even(source, activation):
         )
         packed = moe.PackedSource(format="modelopt_nvfp4")
     else:
-        weights = moe.NRV2Weights(s13, c13, s2, c2)
+        weights = moe.NRV2Weights(s13.view(torch.uint8), c13, s2.view(torch.uint8), c2)
         packed = moe.PackedSource(format="nrv2", nrv2_group_size=128)
     experts = moe.prepare_weights(
         plan=moe.plan_weights(

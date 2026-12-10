@@ -40,9 +40,9 @@ def _weights(codec, gen, device):
         )
 
     return moe.NRV2Weights(
-        w13_seeds=seeds(I, H),
+        w13_seeds=seeds(I, H).view(torch.uint8),
         w13_scales=scales(E, I, H // 128),
-        w2_seeds=seeds(H, I),
+        w2_seeds=seeds(H, I).view(torch.uint8),
         w2_scales=scales(E, H, I // 128),
     )
 

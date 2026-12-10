@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
-from b12x._lib.nrv_codec import e4m3_has_nan, p1_default_codebook
+from b12x._lib.nrv_codec import e4m3_has_nan, p1_default_codebook, seed_bytes_error
 from b12x._lib.quant.block_codec import (
     NRV_GROUP_SIZES,
     block_codec,
@@ -135,9 +135,9 @@ def pack_nrv2_weight(
 ) -> BlockQuantLinearWeight:
     """Retile NRV seeds and signed E4M3 scales without dequantization.
 
-    NRV2 has one uint16 seed per K8, P1 (``codec='nrv1'``) one per K16, P3
-    (``codec='nrv3'``) one 12-bit seed per K4 packed as int32 ``[N,3K/32]``
-    (b12x._lib.nrv_codec.pack_p3_seeds). Stored rows are retiled as
+    Seeds are uint8 bytes: NRV2 one 16-bit seed per K8, P1 (``codec='nrv1'``)
+    one per K16, P3 (``codec='nrv3'``) one 12-bit seed per K4 packed as uint8
+    ``[N,3K/8]`` (b12x._lib.nrv_codec.pack_p3_seeds(s).view(torch.uint8)). Stored rows are retiled as
     ``[N/B, K/256, B, row_bytes]`` with row_bytes 64 (P2), 32 (P1), 96 (P3).
     The scale shape ``[N, K/G]`` selects the group G of 128, 32 or 16 weights.
     G128 metadata is ``[K/256, N, 2]``; G32 and G16 metadata is
@@ -162,11 +162,13 @@ def pack_nrv2_weight(
         p1_codebook = p1_default_codebook() if codec == "nrv1" else "dual32"
     name = codec.upper()
     row_bytes = dense_storage_bytes(codec, 256)  # seed bytes per row and K256
-    seed_dtype = torch.int32 if codec == "nrv3" else torch.uint16
-    shape_text = "[N,3K/32]" if codec == "nrv3" else f"[N,K/{512 // row_bytes}]"
+    shape_text = "[N,3K/8]" if codec == "nrv3" else f"[N,K/{256 // row_bytes}]"
+    error = seed_bytes_error(name, shape_text, seeds)
+    if error:
+        raise ValueError(error)
     if seeds.device.type != "cuda":
         raise ValueError(f"{name} weights must be on CUDA")
-    _check_tensor(f"{name} seeds", seeds, seeds.device, seed_dtype)
+    _check_tensor(f"{name} seeds", seeds, seeds.device, torch.uint8)
     if scales is None:
         raise ValueError(f"{name} requires signed E4M3 scales")
     _check_tensor(f"{name} scales", scales, seeds.device, torch.float8_e4m3fn)

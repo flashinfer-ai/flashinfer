@@ -329,7 +329,10 @@ def expand_nrv2_projection(
     original compact tensors.
     ``codec="p1"`` expands NRV1 seeds uint16 [E,N,K/16] (nrv_codec.P1);
     ``codec="p3"`` expands packed NRV3 seeds int32 [E,N,3K/32] (nrv_codec.P3).
+    Seeds may also be the uint8 seed bytes of the B12X entry points.
     """
+    if seeds.dtype == torch.uint8:
+        seeds = seeds.view(torch.int32 if codec == "p3" else torch.uint16)
     if codec == "p3":
         if seeds.dtype != torch.int32 or seeds.ndim != 3:
             raise ValueError("NRV p3 seeds must be int32 [E,N,3K/32]")

@@ -32,7 +32,8 @@ def _projection(codec, e, n, k, group, generator):
     mag = torch.randint(2, 25, (e, n, k // group), generator=generator)
     mag = torch.where(torch.rand(mag.shape, generator=generator) < 0.02, 0, mag)
     sign = torch.randint(2, mag.shape, generator=generator) << 7
-    return seeds, (mag | sign).to(torch.uint8).view(torch.float8_e4m3fn)
+    scales = (mag | sign).to(torch.uint8).view(torch.float8_e4m3fn)
+    return seeds.view(torch.uint8), scales
 
 
 def _global(scales, generator):

@@ -276,7 +276,9 @@ def test_tail_copy_model(family, k, n, tile_n, tile_k):
 def _pack(family, seeds, scales, device):
     from b12x.gemm import blockscaled
 
-    return blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    return blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
 
 
 @pytest.mark.parametrize("family,group", CASES, ids=CASE_IDS)

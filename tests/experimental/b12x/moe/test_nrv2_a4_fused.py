@@ -73,9 +73,9 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, rows13, h, 128)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, w2_group)]
     prepared = prepare_nrv2_moe_weights(
-        up_seed,
+        up_seed.view(torch.uint8),
         up_scale,
-        down_seed,
+        down_seed.view(torch.uint8),
         down_scale,
         hidden_size=h,
         intermediate_size=i,
@@ -171,9 +171,9 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, 128)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, 128)]
     prepared = prepare_nrv2_moe_weights(
-        up_seed,
+        up_seed.view(torch.uint8),
         up_scale,
-        down_seed,
+        down_seed.view(torch.uint8),
         down_scale,
         hidden_size=h,
         intermediate_size=i,

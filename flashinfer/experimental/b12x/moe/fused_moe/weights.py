@@ -182,8 +182,9 @@ def _aligned_nrv2_a4_plane(tensor: torch.Tensor) -> torch.Tensor:
 class NRV2Weights:
     """Compact NRV2 seeds and signed E4M3 scales for both expert projections.
 
-    Seeds use uint16[E,N,K/8] (P2), uint16[E,N,K/16] (P1) or int32[E,N,3K/32]
-    (P3, b12x._lib.nrv_codec.pack_p3_seeds). Scales use E4M3[E,N,ceil(K/G)],
+    Seeds are uint8 bytes of the little-endian seed words: uint8[E,N,K/4] (P2),
+    uint8[E,N,K/8] (P1) or uint8[E,N,3K/8] (P3, nrv_codec.pack_p3_seeds(s).view(torch.uint8)).
+    Scales use E4M3[E,N,ceil(K/G)],
     where PackedSource declares G. Preparation preserves signed scale values.
     """
 
@@ -219,12 +220,16 @@ class NRV2Weights:
                 or value.numel() != 1
             ):
                 raise TypeError(f"NRV2Weights.{name} must be one float32 value")
+        from b12x._lib.nrv_codec import seed_bytes_error
+
         for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
             tensor = getattr(self, name)
+            if name.endswith("seeds"):
+                error = seed_bytes_error(f"NRV2Weights.{name}", "[E,N,bytes]", tensor)
+                if error:
+                    raise TypeError(error)
             dtypes = (
-                (torch.uint16, torch.int32)
-                if name.endswith("seeds")
-                else (torch.float8_e4m3fn,)
+                (torch.uint8,) if name.endswith("seeds") else (torch.float8_e4m3fn,)
             )
             if not isinstance(tensor, torch.Tensor) or tensor.dtype not in dtypes:
                 raise TypeError(f"NRV2Weights.{name} must be a {dtypes} tensor")

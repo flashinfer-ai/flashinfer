@@ -77,9 +77,9 @@ def _random_p3(e, n13, h, i, gen, device, w2_group=128):
         )
 
     return moe.NRV2Weights(
-        w13_seeds=seeds(n13, h),
+        w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
-        w2_seeds=seeds(h, i),
+        w2_seeds=seeds(h, i).view(torch.uint8),
         w2_scales=scales(e, h, i // w2_group),
     )
 
@@ -88,8 +88,8 @@ def test_p3_random_weights_have_kernel_geometry():
     w = _random_p3(
         2, 1536, 1024, 704, torch.Generator().manual_seed(0), "cpu", w2_group=64
     )
-    assert w.w13_seeds.shape == (2, 1536, 96) and w.w13_seeds.dtype == torch.int32
-    assert w.w2_seeds.shape == (2, 1024, 66)  # 264 bytes per FC2 row (Gemma 4 I 704)
+    assert w.w13_seeds.shape == (2, 1536, 384) and w.w13_seeds.dtype == torch.uint8
+    assert w.w2_seeds.shape == (2, 1024, 264)  # 264 bytes per FC2 row (Gemma 4 I 704)
     assert P3.seed_bytes(1024) == 384 and P3.seed_bytes(704) == 264
 
 

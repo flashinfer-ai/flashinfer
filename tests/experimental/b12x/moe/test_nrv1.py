@@ -111,9 +111,9 @@ def _random_p1(e, n13, h, i, gen, device, w2_group=128):
         )
 
     return moe.NRV2Weights(
-        w13_seeds=seeds(e, n13, h // 16),
+        w13_seeds=seeds(e, n13, h // 16).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
-        w2_seeds=seeds(e, h, i // 16),
+        w2_seeds=seeds(e, h, i // 16).view(torch.uint8),
         w2_scales=scales(e, h, i // w2_group),
     )
 

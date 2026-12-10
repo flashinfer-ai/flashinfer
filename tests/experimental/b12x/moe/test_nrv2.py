@@ -124,6 +124,7 @@ def test_gated_a16_rejects_wrong_fc1_dtypes_before_reordering():
     e, h, i = 2, 256, 128
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, 2 * i, h, 128)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, 128)]
+    up_seed, down_seed = up_seed.view(torch.uint8), down_seed.view(torch.uint8)
     wide = torch.zeros((e, 2 * i, h // 8), dtype=torch.int32, device=device)
     kwargs = dict(
         hidden_size=h,
@@ -160,9 +161,9 @@ def test_fused_nrv2_relu2_routes(group, tokens):
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, group)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, group)]
     prepared = prepare_nrv2_moe_weights(
-        up_seed,
+        up_seed.view(torch.uint8),
         up_scale,
-        down_seed,
+        down_seed.view(torch.uint8),
         down_scale,
         hidden_size=h,
         intermediate_size=i,

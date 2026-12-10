@@ -124,7 +124,15 @@ def _run_pair(weights, geometry, activation, x, ids, probs, config, deterministi
     one = torch.ones(1, dtype=torch.float32, device=x.device)
     unit = one.expand(e).contiguous()
     sources = (
-        ("nrv2", moe.NRV2Weights(up_seed, up_scale, down_seed, down_scale)),
+        (
+            "nrv2",
+            moe.NRV2Weights(
+                up_seed.view(torch.uint8),
+                up_scale,
+                down_seed.view(torch.uint8),
+                down_scale,
+            ),
+        ),
         (
             "modelopt_nvfp4",
             moe.PackedWeights(

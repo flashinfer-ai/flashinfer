@@ -310,7 +310,9 @@ def test_storage_and_every_seed_matches_oracle_a16(family, group):
     # P1 has one seed per K16: K 1024 covers all 65536 seeds.
     n, k = 1024, 1024 if family == "nrv1" else 512
     seeds, scales, reference = _weights(family, n, k, group, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     assert weight.codec == _name(family, group)
     assert torch.equal(_restore_seeds(weight, family, n, k), seeds)
     assert torch.equal(weight.metadata.cpu(), _metadata(scales, group))
@@ -337,7 +339,9 @@ def test_every_seed_and_signed_scale_matches_oracle_a4(family, group):
     # P1 has one seed per K16: K 1024 covers all 65536 seeds.
     n, k = 1024, 1024 if family == "nrv1" else 512
     seeds, scales, reference = _weights(family, n, k, group, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6
     unit = torch.ones(1, dtype=torch.float32, device=device)
@@ -378,7 +382,7 @@ def test_a4_matches_quantized_reference_and_nvfp4(family, group, m, n, k):
     payload, expanded_scales = _expanded_fp4(family, seeds, scales, group)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe=family
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -415,7 +419,9 @@ def test_m1_graph_replay(family, group, mode):
 
     n, k = 5376, 4096
     seeds, scales, reference = _weights(family, n, k, group)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     reference = reference.to(device)
     source = torch.randn(1, k, device=device, dtype=torch.bfloat16)
     unit = torch.ones(1, device=device, dtype=torch.float32)
@@ -480,7 +486,9 @@ def test_model_shape_gate(family, group, shape, m, mode):
 
     n, k = MODEL_SHAPES[shape]
     seeds, scales, reference = _weights(family, n, k, group)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     reference = reference.to(device)
     generator = torch.Generator(device=device).manual_seed(5 + m)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)

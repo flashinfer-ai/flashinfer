@@ -1,7 +1,8 @@
 """PRQ seed-compressed weights in B12X: a dense GEMM and a fused MoE (SM12x).
 
-PRQ2 (API name ``nrv2``) stores one uint16 seed per 8 weights and one signed
-E4M3 scale per 128 weights; the kernels expand the seeds in registers. This
+PRQ2 (API name ``nrv2``) stores one 16-bit seed per 8 weights (passed as uint8
+bytes) and one signed E4M3 scale per 128 weights; the kernels expand the seeds
+in registers. This
 script builds random PRQ2 weights, runs them with BF16 activations (A16) and
 with NVFP4 activations (A4), and checks each result against an FP32 reference
 built from the decoded weights. The A4 reference quantizes its activations to
@@ -25,15 +26,16 @@ E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -
 
 
 def random_prq2(*shape_nk, generator):
-    """uint16 seeds [..., N, K/8] and signed E4M3 scales [..., N, K/128]."""
+    """uint8 seed bytes [..., N, K/4] and signed E4M3 scales [..., N, K/128]."""
     *lead, n, k = shape_nk
-    seeds = torch.randint(0, 65536, (*lead, n, k // 8), generator=generator)
+    seeds = torch.randint(0, 256, (*lead, n, k // 4), generator=generator)
     scales = torch.randn(*lead, n, k // 128, generator=generator) * 0.02
-    return seeds.to(torch.uint16), scales.to(torch.float8_e4m3fn)
+    return seeds.to(torch.uint8), scales.to(torch.float8_e4m3fn)
 
 
 def decode_prq2(seeds, scales):
     """FP32 weights [..., N, K]: LCG word of each seed -> 8 E2M1 nibbles x scale."""
+    seeds = seeds.view(torch.uint16)  # two little-endian bytes per seed
     words = (seeds.to(torch.int64) * 1664525 + 1013904223) & 0xFFFFFFFF
     nibbles = (words[..., None] >> (4 * torch.arange(8))) & 15
     values = E2M1[nibbles].flatten(-2)

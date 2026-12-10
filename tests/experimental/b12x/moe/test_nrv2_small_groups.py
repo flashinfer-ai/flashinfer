@@ -224,9 +224,9 @@ def _random_p2(e, n13, h, i, gen, device, group, replicate_from=None):
         return s.to(device)
 
     return moe.NRV2Weights(
-        w13_seeds=seeds(n13, h),
+        w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(n13, h),
-        w2_seeds=seeds(h, i),
+        w2_seeds=seeds(h, i).view(torch.uint8),
         w2_scales=scales(h, i),
     )
 
@@ -484,7 +484,7 @@ def _fp32_reference(weights, x, ids, route_weights, activation, group, a4):
         return values * scales.float().repeat_interleave(group, dim=-1)
 
     quant = _nvfp4 if a4 else (lambda v: v)
-    i = weights.w2_seeds.shape[2] * 8
+    i = weights.w2_seeds.shape[2] * 4  # P2 seed bytes K/4
     previous = torch.backends.cuda.matmul.fp32_precision
     torch.backends.cuda.matmul.fp32_precision = "ieee"
     try:

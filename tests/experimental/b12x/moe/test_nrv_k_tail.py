@@ -29,6 +29,8 @@ def _raw_weights(e, n, k, group, seed):
 def _decode(seeds, scales, group):
     from tests.experimental.b12x.moe.test_nrv2 import decode
 
+    if seeds.dtype == torch.uint8:  # seed bytes -> uint16 seeds
+        seeds = seeds.contiguous().view(torch.uint16)
     k = seeds.shape[-1] * 8
     unit = torch.ones(*seeds.shape[:-1], k // 64, device=seeds.device)
     codes = decode(seeds, unit.to(torch.float8_e4m3fn), 64)
@@ -48,9 +50,9 @@ def _run(activation, tokens, *, h, i, w2_group, a4, block=8):
     up_seed, up_scale = [x.to(device) for x in _raw_weights(e, rows13, h, 128, 151)]
     down_seed, down_scale = [x.to(device) for x in _raw_weights(e, h, i, w2_group, 152)]
     prepared = prepare_nrv2_moe_weights(
-        up_seed,
+        up_seed.view(torch.uint8),
         up_scale,
-        down_seed,
+        down_seed.view(torch.uint8),
         down_scale,
         hidden_size=h,
         intermediate_size=i,
@@ -159,9 +161,9 @@ def test_gemma4_g128_fc2_at_i_704_public_api(activation):
     up_seed, up_scale = _raw_weights(e, 2 * i, h, 128, 704)
     down_seed, down_scale = _raw_weights(e, h, i, 128, 705)
     weights = moe.NRV2Weights(
-        w13_seeds=up_seed.to(device),
+        w13_seeds=up_seed.to(device).view(torch.uint8),
         w13_scales=up_scale.to(device),
-        w2_seeds=down_seed.to(device),
+        w2_seeds=down_seed.to(device).view(torch.uint8),
         w2_scales=down_scale.to(device),
     )
     hybrid = moe.prepare_weights(
@@ -276,9 +278,9 @@ def test_g128_intermediate_tail_capacity_fails_at_plan_time():
     up_seed, up_scale = _raw_weights(e, 2 * i, h, 128, 151)
     down_seed, down_scale = _raw_weights(e, h, i, 128, 152)
     weights = moe.NRV2Weights(
-        w13_seeds=up_seed.to(device),
+        w13_seeds=up_seed.to(device).view(torch.uint8),
         w13_scales=up_scale.to(device),
-        w2_seeds=down_seed.to(device),
+        w2_seeds=down_seed.to(device).view(torch.uint8),
         w2_scales=down_scale.to(device),
     )
     experts = moe.prepare_weights(plan=_plan_weights(h, i, None), weights=weights)

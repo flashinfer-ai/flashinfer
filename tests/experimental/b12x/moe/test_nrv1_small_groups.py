@@ -270,9 +270,9 @@ def _random_p1(e, n13, h, i, gen, device, group, replicate_from=None):
         return s.to(device)
 
     return moe.NRV2Weights(
-        w13_seeds=seeds(n13, h),
+        w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(n13, h),
-        w2_seeds=seeds(h, i),
+        w2_seeds=seeds(h, i).view(torch.uint8),
         w2_scales=scales(h, i),
     )
 
@@ -297,7 +297,7 @@ def _fp32_reference(weights, x, ids, route_weights, activation, a4, book=None):
     from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
 
     quant = _nvfp4 if a4 else (lambda v: v)
-    i = weights.w2_seeds.shape[2] * 16
+    i = weights.w2_seeds.shape[2] * 8  # P1 seed bytes K/8
     previous = torch.backends.cuda.matmul.fp32_precision
     torch.backends.cuda.matmul.fp32_precision = "ieee"
     try:
@@ -520,9 +520,9 @@ def test_p1_replicated_small_groups_equal_the_g128_kernel(
         e, _n13(activation, i), h, i, gen, device, group, replicate_from=128
     )
     g128 = moe.NRV2Weights(
-        w13_seeds=small.w13_seeds,
+        w13_seeds=small.w13_seeds.view(torch.uint8),
         w13_scales=_g128_scales(small.w13_scales, group),
-        w2_seeds=small.w2_seeds,
+        w2_seeds=small.w2_seeds.view(torch.uint8),
         w2_scales=_g128_scales(small.w2_scales, group),
     )
     small_experts = moe.prepare_weights(

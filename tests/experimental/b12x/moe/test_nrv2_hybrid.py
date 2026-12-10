@@ -177,13 +177,15 @@ def test_hybrid_a16_meets_the_bf16_bound_and_prefill_matches_w2a4(cutoff, token_
     weights = moe.NRV2Weights(
         w13_seeds=torch.randint(0, 65536, (E, I, H // 8), generator=gen)
         .to(torch.uint16)
-        .to(device),
+        .to(device)
+        .view(torch.uint8),
         w13_scales=(torch.randn(E, I, H // 128, generator=gen) * 0.02)
         .to(torch.float8_e4m3fn)
         .to(device),
         w2_seeds=torch.randint(0, 65536, (E, H, I // 8), generator=gen)
         .to(torch.uint16)
-        .to(device),
+        .to(device)
+        .view(torch.uint8),
         w2_scales=(torch.randn(E, H, I // 128, generator=gen) * 0.02)
         .to(torch.float8_e4m3fn)
         .to(device),
@@ -240,15 +242,17 @@ def _random_nrv2(e, n13, h, i, gen, device, w2_group=128):
         )
 
     return moe.NRV2Weights(
-        w13_seeds=seeds(e, n13, h // 8),
+        w13_seeds=seeds(e, n13, h // 8).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
-        w2_seeds=seeds(e, h, i // 8),
+        w2_seeds=seeds(e, h, i // 8).view(torch.uint8),
         w2_scales=scales(e, h, i // w2_group),
     )
 
 
 def _decoded(seeds, scales):
     """BF16 weights [..., N, K] of NRV2 seeds and signed scales (test oracle); G from shapes."""
+    if seeds.dtype == torch.uint8:  # seed bytes -> uint16 seeds
+        seeds = seeds.contiguous().view(torch.uint16)
     words = (seeds.to(torch.int64) * 1664525 + 1013904223) & 0xFFFFFFFF
     shifts = 4 * torch.arange(8, device=seeds.device)
     codes = ((words[..., None] >> shifts) & 15).flatten(-2)

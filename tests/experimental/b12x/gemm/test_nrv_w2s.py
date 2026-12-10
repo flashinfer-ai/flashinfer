@@ -35,7 +35,7 @@ def _weights(recipe, group, n, k, generator, device):
     sign = torch.randint(2, mag.shape, generator=generator) << 7
     scales = (mag | sign).to(torch.uint8).view(torch.float8_e4m3fn)
     a_w = (6.0 * scales.float().abs().max() * 2.1).reshape(1).bfloat16()
-    return seeds.to(device), scales.to(device), a_w
+    return seeds.to(device).view(torch.uint8), scales.to(device), a_w
 
 
 @parametrize_product(

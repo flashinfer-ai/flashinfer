@@ -175,7 +175,7 @@ def test_nrv3_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     n, k = 1024, 1024
     packed, scales, reference = _weights(n, k, all_scales=True)
     weight = blockscaled.pack_weight(
-        packed.to(device), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
     )
     assert weight.codec == "nrv3" and weight.values.shape == (n, 3 * k // 8)
     restored = (
@@ -227,7 +227,7 @@ def test_nrv3_a16_default_dispatch_matches_reference(m, n, k):
 
     packed, scales, reference = _weights(n, k)
     weight = blockscaled.pack_weight(
-        packed.to(device), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
     )
     generator = torch.Generator(device=device).manual_seed(911 + m)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)
@@ -277,7 +277,7 @@ def test_nrv3_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     unit = torch.ones(1, device=device, dtype=torch.float32)
     activation_scale = torch.full_like(unit, gain)
     compact = blockscaled.pack_weight(
-        packed.to(device), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -317,7 +317,7 @@ def test_nrv3_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
     n, k = 1024, 1024
     packed, scales, reference = _weights(n, k, all_scales=True)
     weight = blockscaled.pack_weight(
-        packed.to(device), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
     )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6

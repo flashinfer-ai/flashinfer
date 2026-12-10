@@ -19,6 +19,9 @@ delegates to `b12x.gemm.blockscaled.mm_nvfp4_input` (NVFP4 activations that the 
 "Explicit W2A4 mode"). An installed wheel provides the `b12x` package (extra `flashinfer[b12x]`); in a source
 checkout without an editable install, put `flashinfer/experimental/b12x/_compat` on `PYTHONPATH`.
 
+Seeds are uint8 bytes of the little-endian seed words of each row: `[N,K/8]` (P1), `[N,K/4]` (P2), `[N,3K/8]` (P3).
+A uint16 or int32 seed tensor is refused; `seeds.view(torch.uint8)` gives the expected bytes.
+
 The routed source is `PackedSource(format="nrv2", nrv2_group_size=128)` with `NRV2Weights`.
 The routed path supports scale groups 16, 32, 64, and 128.
 Routed P1 (`nrv1_r32`, `nrv1_r16`) and P3 (`nrv3_r32`, `nrv3_r16`) rows take G32 and G16 on the A4 planes, like P2; their A16 decode runs on the same planes.
@@ -88,7 +91,7 @@ The vLLM integration (checkpoint loading and layer adapters) is maintained in vL
 `gelu_tanh` is `g * sigmoid(2*sqrt(2/pi) * (g + 0.044715*g**3))`, the HF `gelu_pytorch_tanh` GELU.
 GELU-tanh runs in the NVFP4 A4 kernels (micro, dynamic, staged phases) and in the W4A16 (A16) kernel.
 `plan_weights` admits it for NRV2 (A4 and A16), ModelOpt NVFP4 (A4 and A16), and IQ2/Q8_0 block codecs with A16; other sources reject it.
-The FC1 seeds are `uint16[E,2I,H/8]` and the scales `E4M3[E,2I,H/128]`, with the up rows first and the gate rows second.
+The FC1 seeds are `uint8[E,2I,H/4]` and the scales `E4M3[E,2I,H/128]`, with the up rows first and the gate rows second.
 The kernels read the gate and up rows through the same seed decoder as the ReLU2 path.
 The staged phase 1 stages both halves; the monolithic kernel stages the up tiles in its separate up buffers.
 Without `deterministic_output`, the gated paths use the atomic BF16 route sum, so their output is not bitwise repeatable.
