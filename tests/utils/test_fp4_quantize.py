@@ -2970,3 +2970,76 @@ def test_nvfp4_per_token_linear_scales_need_no_zero_fill(dtype, m, k, seed):
     got = module.nvfp4_quant_and_per_token_scale_sm100(x, 1.0, None, linear)
     for a, b in zip(got, ref, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.gpu_resources(count=2)
+@torch.inference_mode()
+def test_fp4_quantize_non_current_device():
+    """CUDA FP4 quantization ops run on the input tensor's device when another GPU is current."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    if not _is_fp4_supported(torch.device("cuda:1")):
+        pytest.skip("FP4 quantization requires compute capability >= 10")
+
+    torch.manual_seed(0)
+    m, k = 256, 2048
+    x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda:1")
+    gs = ((FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x.float().abs().max()).reshape(1)
+    bx = torch.randn((2, m, k), dtype=torch.bfloat16, device="cuda:1")
+    bgs = ((FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / bx.float().abs().max()).reshape(1)
+    ex = torch.randn((2, m, 2 * k), dtype=torch.bfloat16, device="cuda:1")
+    egs = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / silu_and_mul(ex).float().amax(
+        dim=(1, 2)
+    )
+    mask = torch.tensor([m, 64], dtype=torch.int32, device="cuda:1")
+    raw_sf = torch.randint(0, 256, (m, k // 16), dtype=torch.uint8, device="cuda:1")
+
+    with torch.cuda.device(1):
+        ref_nvfp4 = nvfp4_quantize(
+            x, gs, sfLayout=SfLayout.layout_128x4, backend="cuda"
+        )
+        ref_mxfp4 = mxfp4_quantize(x, sfLayout=SfLayout.layout_128x4, backend="cuda")
+        ref_pt = nvfp4_quantize(
+            x,
+            gs,
+            sfLayout=SfLayout.layout_128x4,
+            per_token_activation=True,
+            backend="cuda",
+        )
+        ref_batched = nvfp4_batched_quantize(bx, bgs)
+        ref_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
+        ref_interleave = block_scale_interleave(raw_sf)
+
+    with torch.cuda.device(0):
+        got_nvfp4 = nvfp4_quantize(
+            x, gs, sfLayout=SfLayout.layout_128x4, backend="cuda"
+        )
+        got_mxfp4 = mxfp4_quantize(x, sfLayout=SfLayout.layout_128x4, backend="cuda")
+        got_pt = nvfp4_quantize(
+            x,
+            gs,
+            sfLayout=SfLayout.layout_128x4,
+            per_token_activation=True,
+            backend="cuda",
+        )
+        got_batched = nvfp4_batched_quantize(bx, bgs)
+        got_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
+        got_interleave = block_scale_interleave(raw_sf)
+
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+
+    for got_tuple, ref_tuple in (
+        (got_nvfp4, ref_nvfp4),
+        (got_mxfp4, ref_mxfp4),
+        (got_pt, ref_pt),
+        (got_batched, ref_batched),
+        (got_experts, ref_experts),
+        ((got_interleave,), (ref_interleave,)),
+    ):
+        for g, r in zip(got_tuple, ref_tuple, strict=True):
+            assert g.device == x.device
+            assert torch.equal(g.view(torch.uint8), r.view(torch.uint8))
+
+    with pytest.raises((RuntimeError, ValueError)):
+        fp4_quantize(x, gs.to("cuda:0"), backend="cuda")

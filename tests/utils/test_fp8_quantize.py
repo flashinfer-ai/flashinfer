@@ -1786,6 +1786,30 @@ def test_mxfp8_experts_quantize_non_current_device(use_silu_and_mul):
         _run_mxfp8_experts_quantize(a, mask.to("cuda:0"), use_silu_and_mul)
 
 
+@pytest.mark.gpu_resources(count=2)
+@pytest.mark.parametrize("is_sf_swizzled_layout", [True, False])
+@torch.inference_mode()
+def test_mxfp8_quantize_non_current_device(is_sf_swizzled_layout):
+    """mxfp8_quantize(backend='cuda') runs on the input tensor's device when another GPU is current."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    if not _is_mxfp8_supported(torch.device("cuda:1")):
+        pytest.skip("mxfp8 quantization requires compute capability >= 10")
+
+    torch.manual_seed(0)
+    a = torch.randn((256, 2048), dtype=torch.bfloat16, device="cuda:1")
+    with torch.cuda.device(1):
+        ref_q, ref_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
+    with torch.cuda.device(0):
+        got_q, got_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+
+    assert got_q.device == a.device and got_sf.device == a.device
+    assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(got_sf.view(torch.uint8), ref_sf.view(torch.uint8))
+
+
 @torch.inference_mode()
 def test_silu_and_mul_mxfp8_experts_quantize_invalid_inputs():
     """Inputs the kernel cannot read raise ``ValueError`` before any launch."""
