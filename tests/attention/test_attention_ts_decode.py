@@ -11266,6 +11266,77 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
         resolve_decode_launch_spec.cache_clear()
 
 
+def test_attention_ts_decode_fixed_q_prepares_without_route_offset_table(monkeypatch):
+    """Dense fixed Q derives its Q offsets from the query extent: preparing it
+    binds the workspace placeholder and creates no route offset table."""
+    from flashinfer.attention.prims_ts.common import workspace as prims_ts_workspace
+
+    generator = torch.Generator(device="cuda").manual_seed(83)
+    dtype = torch.bfloat16
+    batch, heads, head_dim, page_size, pages = 3, 8, 128, 16, 4
+    max_kv_len = pages * page_size
+    q = (
+        torch.randn((batch, heads, head_dim), device="cuda", generator=generator) * 0.5
+    ).to(dtype)
+    k = (
+        torch.randn(
+            (batch * pages, 1, page_size, head_dim), device="cuda", generator=generator
+        )
+        * 0.5
+    ).to(dtype)
+    v = torch.randn(k.shape, device="cuda", generator=generator).to(dtype)
+    lengths = torch.full((batch,), max_kv_len, dtype=torch.int32, device="cuda")
+    table = torch.arange(batch * pages, dtype=torch.int32, device="cuda").view(
+        batch, -1
+    )
+    out = torch.empty(q.shape, dtype=dtype, device="cuda")
+    wrapper = BatchDecodePagedTSWrapper()
+    wrapper.plan(
+        "cuda",
+        batch,
+        heads,
+        1,
+        head_dim,
+        page_size,
+        max_kv_len,
+        q_dtype=dtype,
+        k_dtype=dtype,
+        v_dtype=dtype,
+        out_dtype=dtype,
+    )
+    workspace = wrapper.plan_state.workspace_buffer
+
+    def check():
+        keys = k[table.long()].reshape(batch, -1, head_dim).float()
+        values = v[table.long()].reshape(batch, -1, head_dim).float()
+        scores = q.float() @ keys.transpose(1, 2) * head_dim**-0.5
+        expected = scores.softmax(-1) @ values
+        torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.05)
+
+    monkeypatch.setattr(prims_ts_workspace, "STRIDED_OFFSET_CACHE", {})
+    plan = prepare_prims_ts_batch_decode_with_kv_cache(
+        q, (k, v), workspace, table, lengths, max_kv_len, out=out
+    )
+    assert plan.qo_indptr is None
+    assert prims_ts_workspace.STRIDED_OFFSET_CACHE == {}
+    out.fill_(float("nan"))
+    plan.run(q, (k, v), out=out)
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        plan.run(q, (k, v), out=out, validate=False)
+    q.copy_(
+        (
+            torch.randn((batch, heads, head_dim), device="cuda", generator=generator)
+            * 0.5
+        ).to(dtype)
+    )
+    out.fill_(float("nan"))
+    graph.replay()
+    check()
+    assert prims_ts_workspace.STRIDED_OFFSET_CACHE == {}
+
+
 @pytest.mark.parametrize(
     "head_dim,keeps,tile,overrides,error",
     (
