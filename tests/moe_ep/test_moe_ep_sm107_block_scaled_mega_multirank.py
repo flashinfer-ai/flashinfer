@@ -1036,10 +1036,11 @@ _DIE_AWARE_KNOBS = {
 }
 
 
-def _die_aware_case(monkeypatch, num_experts=NUM_EXPERTS):
-    """Rank, world size and bootstrap for a die-aware case, with shapes whose
-    die halves of the weight rows (2 * INTERMEDIATE / 2 and HIDDEN / 2) are a
-    whole number of GenPhase's (4, 1) cluster tiles, 512 rows."""
+def _die_aware_case(monkeypatch, experts_per_rank=2):
+    """Rank, world size and bootstrap for a die-aware case, with
+    ``experts_per_rank`` local experts at any world size, and shapes whose die
+    halves of the weight rows (2 * INTERMEDIATE / 2 and HIDDEN / 2) are a whole
+    number of GenPhase's (4, 1) cluster tiles, 512 rows."""
     _require_cuda()
     rank, world = _launcher_ranks()
     if world < 2:
@@ -1048,7 +1049,7 @@ def _die_aware_case(monkeypatch, num_experts=NUM_EXPERTS):
     ensure_moe_ep_cuda_device(bootstrap)
     monkeypatch.setitem(globals(), "HIDDEN", 1024)
     monkeypatch.setitem(globals(), "INTERMEDIATE", 512)
-    monkeypatch.setitem(globals(), "NUM_EXPERTS", num_experts)
+    monkeypatch.setitem(globals(), "NUM_EXPERTS", experts_per_rank * world)
     return rank, world, bootstrap
 
 
@@ -1071,14 +1072,15 @@ def _die_aware_runtime(bootstrap, config):
     return runtime
 
 
-def _die_aware_config(mode):
+def _die_aware_config(mode, *, in_kernel_reduce=False):
     return _megakernel_config(
         "nvfp4",
         kernel_variant="genphase",
         cluster_shape_mn=(4, 1),
         fc2_use_bulk=True,
-        knobs=dict(_DIE_AWARE_KNOBS),
+        knobs=dict(_DIE_AWARE_KNOBS, reduce_topk_in_kernel=in_kernel_reduce),
         die_aware=mode,
+        in_kernel_fc2_reduce=in_kernel_reduce,
     )
 
 
@@ -1107,13 +1109,13 @@ def _queued_mappings() -> list:
 
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
-    "die_aware,num_experts",
-    [("on", NUM_EXPERTS), ("expert_half", NUM_EXPERTS), ("on", 12)],
+    "die_aware,experts_per_rank",
+    [("on", 2), ("expert_half", 2), ("on", 3)],
     ids=["on", "expert_half", "on-3-experts-per-rank"],
 )
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(
-    die_aware, num_experts, monkeypatch
+    die_aware, experts_per_rank, monkeypatch
 ):
     """die_aware places the weights by die and splits GenPhase's decode work
     between the dies. It only reschedules: the outputs equal the die-blind
@@ -1122,7 +1124,7 @@ def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(
     too. Destroying the layers returns the placed weights' memory."""
     import torch.distributed as dist
 
-    rank, world, bootstrap = _die_aware_case(monkeypatch, num_experts)
+    rank, world, bootstrap = _die_aware_case(monkeypatch, experts_per_rank)
     w13, w2, x, topk_ids, topk_weights = _global_problem(world)
     experts_per_rank = NUM_EXPERTS // world
     local = slice(rank * experts_per_rank, (rank + 1) * experts_per_rank)
@@ -1306,6 +1308,66 @@ def test_sm107_nvfp4_die_aware_rank_failure_stops_every_rank(monkeypatch):
                 )
             )
         assert not launches
+    finally:
+        if layer is not None:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(monkeypatch):
+    """With in-kernel top-k reduction every rank waits for its peers inside the
+    kernel, so a launching stream that one rank must refuse (here rank 0's new
+    stream reaches too few SMs) is refused by every rank, and none launches."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import die_id
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
+        Sm107BlockScaledSymmBuffer,
+    )
+
+    rank, world, bootstrap = _die_aware_case(monkeypatch)
+    w13, w2, x, topk_ids, topk_weights = _global_problem(world)
+    experts_per_rank = NUM_EXPERTS // world
+    local = slice(rank * experts_per_rank, (rank + 1) * experts_per_rank)
+    cfg = _die_aware_config("on", in_kernel_reduce=True)
+    runtime = _die_aware_runtime(bootstrap, cfg)
+    layer = None
+    try:
+        layer = _die_aware_layer(
+            rank,
+            world,
+            cfg,
+            weights=MoEWeightPack(w13=w13[local].clone(), w2=w2[local].clone()),
+        )
+        t = MoEEpTensors(
+            hidden_states=x[rank],
+            topk_ids=topk_ids[rank],
+            topk_weights=topk_weights[rank],
+        )
+        layer.forward(t)  # the current stream: agreed, launched
+        torch.cuda.synchronize()
+        launches = []
+        launch = Sm107BlockScaledSymmBuffer.launch
+
+        def counted(self, *args, **kwargs):
+            launches.append(1)
+            return launch(self, *args, **kwargs)
+
+        monkeypatch.setattr(Sm107BlockScaledSymmBuffer, "launch", counted)
+        if rank == 0:
+            monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: 100)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with (
+            pytest.raises(RuntimeError, match="die_aware launch stream check failed"),
+            torch.cuda.stream(side),
+        ):
+            layer.forward(t)
+        torch.cuda.synchronize()
+        # launch() entered once on every rank and refused before the kernel
+        # (the check precedes the kernel call); a rank that had launched would
+        # have stalled in the cross-rank wait instead of reaching this line
+        assert launches == [1]
     finally:
         if layer is not None:
             layer.destroy()
