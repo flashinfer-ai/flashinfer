@@ -31,6 +31,7 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 from dataclasses import dataclass, field, replace
 from ..config import FmhaConfig
+from .....device.task import consumer_work_stage
 from ..device.windows import resolve_kv_tile_idx_context
 from ....sage.kernel.index import sage_section_word, sage_sequence_words
 from ....sage.layout import FLOAT4_WORDS
@@ -159,6 +160,6 @@ class SmemSageKScalesResource(MemoryResource):
     @cute.jit
     def open_stage(self, stage_info: StageInfo) -> Int32:
         """Publish the waited stage's shared-memory offset for the passes that read it."""
-        return Int32(self.alloc.offset) + Int32(self.consumer_work_stage) * Int32(
+        return Int32(self.alloc.offset) + Int32(consumer_work_stage(self)) * Int32(
             self.cfg.sage_k_tile_bytes
         )

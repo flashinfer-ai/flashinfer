@@ -18,6 +18,7 @@ from cutlass.experimental.task_scheduling.resources import WorkQueue
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
 from cutlass.experimental.task_scheduling.task import Task
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -33,7 +34,7 @@ def create_padding_task(
     num_warps: int = 1,
     num_registers: int = 32,
     name: str = "PaddingTask",
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     **task_kwargs: Any,
 ) -> Task:
     """Create the one-warp padding task (warp 15 in the D128 schedule).
@@ -81,7 +82,7 @@ def create_scheduler_task(
     work_queue: WorkQueue,
     warp_idx: int = 15,
     num_registers: int = 32,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     **task_kwargs: Any,
 ) -> Task:
     """Create the one-warp CLC scheduler task (warp 15 in D128).

@@ -44,6 +44,7 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 from cutlass.experimental.task_scheduling.enums import SignalingThreads
 from ..device.diagnostics import MlaTaskManager as TaskManager
+from .....device.task import TS_TREE_WALKING_TASK
 from .....device.tensor_map import (
     create_tensor_map_ragged_from_tensor,
     create_tensor_map_tiled_from_view,
@@ -141,6 +142,9 @@ class MlaDecodeTs(Nvfp4KVConfig):
     """
 
     lse_base_on_e = False
+    # True launches every grid with PDL, ordered by the matching in-kernel
+    # wait and dependent release; plans set it from their ``enable_pdl``.
+    enable_pdl = True
 
     def __init__(
         self,
@@ -744,11 +748,6 @@ class MlaDecodeTs(Nvfp4KVConfig):
             kernel_split_kv,
             workspace,
         )
-        # Nonpersistent producers signal near retirement. The native reducer
-        # can overlap setup, then waits for the complete prerequisite grid
-        # before reading partials. Persistent schedules retain stream ordering.
-        use_one_wave_reducer_pdl = acc_o is not None and not self.is_persistent
-
         # Host FP32 scales enter the device kernel in log2 units. Device
         # buffers retain natural units until they are loaded by the kernel.
         softmax_scale_operand = softmax_scale
@@ -795,7 +794,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             cluster=cfg.cluster_shape_mnk,
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=use_one_wave_reducer_pdl,
+            use_pdl=self.enable_pdl,
         )
 
         # Reduction kernel: combine per-split results when split_kv > 1
@@ -836,7 +835,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
                     else [topology.cluster_size, 1, 1],
                     stream=stream,
                     min_blocks_per_mp=1,
-                    use_pdl=use_one_wave_reducer_pdl,
+                    use_pdl=self.enable_pdl,
                 )
             else:
                 logical_query_rows = self.num_heads * seq_len_q
@@ -881,7 +880,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
                             ),
                             stream=stream,
                             min_blocks_per_mp=2,
-                            use_pdl=use_one_wave_reducer_pdl,
+                            use_pdl=self.enable_pdl,
                         )
                     elif kernel_split_kv <= Int32(4):
                         self.reduction_kernel(
@@ -915,7 +914,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
                             ),
                             stream=stream,
                             min_blocks_per_mp=2,
-                            use_pdl=use_one_wave_reducer_pdl,
+                            use_pdl=self.enable_pdl,
                         )
                     else:
                         self.reduction_kernel(
@@ -951,7 +950,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
                             ),
                             stream=stream,
                             min_blocks_per_mp=2,
-                            use_pdl=use_one_wave_reducer_pdl,
+                            use_pdl=self.enable_pdl,
                         )
                 else:
                     self.reduction_kernel(
@@ -987,7 +986,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
                         ),
                         stream=stream,
                         min_blocks_per_mp=2,
-                        use_pdl=use_one_wave_reducer_pdl,
+                        use_pdl=self.enable_pdl,
                     )
 
     def compile_signature(self) -> tuple[object, ...]:
@@ -997,6 +996,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             self.acc_dtype,
             self.lse_dtype,
             self.lse_base_on_e,
+            self.enable_pdl,
             self.mma_qk_tiler_mn,
             self.mma_pv_tiler_mn,
             self.max_active_clusters,
@@ -1239,7 +1239,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             cp_interleave_size=self.cp_interleave_size,
             lse_base_on_e=self.lse_base_on_e,
         )
-        if cutlass.const_expr(not self.is_persistent):
+        if cutlass.const_expr(self.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         attention_sinks = None
         if cutlass.const_expr(self.fuse_sparse_reduction):
@@ -1269,6 +1269,10 @@ class MlaDecodeTs(Nvfp4KVConfig):
             split_divisor=split_divisor,
             cp_rank=cp_rank,
         )
+        # G1 returns here after its stores and G2+ after its final cluster
+        # barrier; both release the following PDL grid.
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
     @cute.kernel
     def reduction_kernel(
@@ -1300,7 +1304,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             cp_interleave_size=self.cp_interleave_size,
             lse_base_on_e=self.lse_base_on_e,
         )
-        if cutlass.const_expr(not self.is_persistent):
+        if cutlass.const_expr(self.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         run_reduction_kernel(
             self,
@@ -1321,6 +1325,9 @@ class MlaDecodeTs(Nvfp4KVConfig):
             runtime_seq_len_q=seq_len_q,
             cp_rank=cp_rank,
         )
+        # Release the following PDL grid after this thread's stores.
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
     def reduction_topology(self):
         if self.fuse_sparse_reduction:
@@ -1362,7 +1369,14 @@ class MlaDecodeTs(Nvfp4KVConfig):
     ) -> None:
         """MLA decode TS kernel: persistent tile-scheduled execution."""
         seq_len_q = self.seq_len_q if self.fixed_seqlen else max_q_len
-        if cutlass.const_expr(acc_o is not None and not self.is_persistent):
+        # A PDL launch may start before the preceding grid finishes, so acquire
+        # it before the first global access an earlier grid may touch: the
+        # device scale operands and sparse top-k lengths loaded below,
+        # cache_seqs via the task manager, and every workspace and output write.
+        # The acquire sits at body entry, as in the 1CTA sibling, so both arms of
+        # the later early-exit test are covered by position instead of by
+        # enumerating the accesses under each one.
+        if cutlass.const_expr(self.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
         if cutlass.const_expr(isinstance(softmax_scale_operand, cute.Tensor)):
             scale_softmax_log2 = softmax_scale_operand[0] * LOG2_E
@@ -1939,7 +1953,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             )
             # Each producer CTA publishes completion only after its paired
             # TMEM lifetime and all scheduled output work have retired.
-            if cutlass.const_expr(acc_o is not None and not self.is_persistent):
+            if cutlass.const_expr(self.enable_pdl):
                 if prims.elect_sync():
                     prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
@@ -2031,10 +2045,21 @@ def build_mla_decode_task_manager(
     Agent = pipeline.Agent
     use_clc_dynamic = bool(work_queue is not None and work_queue.use_clc_dynamic)
     use_work_throttle = use_clc_dynamic and not cfg.use_fp8_split_mma_schedule
-    non_interleaved_task_class = MlaClcTask if use_clc_dynamic else MlaTask
+    # Tree-walking tasks drive static launches through the work queue as well.
+    use_queue_loop = use_clc_dynamic or (
+        TS_TREE_WALKING_TASK and work_queue is not None
+    )
+    non_interleaved_task_class = MlaClcTask if use_queue_loop else MlaTask
     task_domain = (
         MlaClcTask.get_domain
-        if use_clc_dynamic and not isinstance(domain, int)
+        if use_queue_loop and not isinstance(domain, int)
+        else domain
+    )
+
+    # The dual-softmax lanes map each tile's K range onto their own parity.
+    interleaved_domain = (
+        MlaInterleavedTask.get_domain
+        if use_queue_loop and not isinstance(domain, int)
         else domain
     )
 
@@ -2383,7 +2408,8 @@ def build_mla_decode_task_manager(
                 smem_v,
                 page_offset_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
             load_v_task = None
@@ -2394,7 +2420,8 @@ def build_mla_decode_task_manager(
                 page_offsets=page_offset_window if sparse_offsets_enabled else None,
                 page_window=dense_page_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
             load_v_task = create_load_v_task(
@@ -2402,7 +2429,8 @@ def build_mla_decode_task_manager(
                 page_offsets=page_offset_window if sparse_offsets_enabled else None,
                 page_window=dense_page_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
         mma_task = None
@@ -2412,7 +2440,8 @@ def build_mla_decode_task_manager(
             tmem_s,
             iterations_qk=cfg.iterations_qk,
             work_queue=work_queue,
-            domain=domain,
+            task_class=non_interleaved_task_class,
+            domain=task_domain,
             num_registers=wg2_reg_count,
         )
         mma_pv_task = create_mma_pv_direct_task(
@@ -2424,7 +2453,8 @@ def build_mla_decode_task_manager(
             iterations_pv_n=cfg.iterations_pv_n,
             per_n_o_pipeline=cfg.use_fp8_split_mma_schedule,
             work_queue=work_queue,
-            domain=domain,
+            task_class=non_interleaved_task_class,
+            domain=task_domain,
             num_registers=wg2_reg_count,
         )
         load_tma_task = None
@@ -2472,7 +2502,9 @@ def build_mla_decode_task_manager(
             if cfg.use_fp8_dual_softmax_schedule
             else non_interleaved_task_class
         ),
-        domain=(domain if cfg.use_fp8_dual_softmax_schedule else task_domain),
+        domain=(
+            interleaved_domain if cfg.use_fp8_dual_softmax_schedule else task_domain
+        ),
         domain_start=0,
         step=2 if cfg.use_fp8_dual_softmax_schedule else 1,
         num_registers=cfg.softmax_reg_num,
@@ -2485,7 +2517,7 @@ def build_mla_decode_task_manager(
             smem_p,
             work_queue=work_queue,
             task_class=MlaInterleavedTask,
-            domain=domain,
+            domain=interleaved_domain,
             domain_start=1,
             step=2,
             num_registers=cfg.softmax_reg_num,
@@ -2531,7 +2563,8 @@ def build_mla_decode_task_manager(
             create_sparse_offsets_task(
                 page_offset_window,
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
             )
         )
@@ -2547,7 +2580,8 @@ def build_mla_decode_task_manager(
         task_list.append(
             create_padding_task(
                 work_queue=work_queue,
-                domain=domain,
+                task_class=non_interleaved_task_class,
+                domain=task_domain,
                 num_registers=wg2_reg_count,
                 warp_idx=10 if sparse_offsets_enabled else 9,
                 num_warps=1 if sparse_offsets_enabled else 2,
@@ -2576,7 +2610,8 @@ def build_mla_decode_task_manager(
         # four-warp group with the low-register producer budget.
         padding_task = create_padding_task(
             work_queue=work_queue,
-            domain=domain,
+            task_class=non_interleaved_task_class,
+            domain=task_domain,
             num_registers=wg2_reg_count,
             warp_idx=9 if cfg.load_num_warps > 1 else 10,
             num_warps=3 if cfg.load_num_warps > 1 else 2,

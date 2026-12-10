@@ -744,6 +744,7 @@ Key mechanisms (and where they live):
 - **Breaking change — `CutlassConfig` removed.** The deprecated, unregistered `CutlassConfig` placeholder is gone. It was never a runnable `MoELayer` backend (`supported()` always returned false; it was not in `_BACKEND_RUNNERS`). Import, annotate, serialize, or feature-detect a quant-specific type instead (`CutlassBf16Config`, `CutlassNvfp4Config`, `CutlassFp8PerTensorConfig`, `CutlassFp8BlockConfig`, `CutlassMxfp8Config`, `CutlassMxfp8Mxfp4Config`, `CutlassW4A16Config`, `CutlassW4A8Config`, `CutlassHummingConfig`). Historical **Anchor:** / CR1 quotes earlier in this document still mention `CutlassConfig` as review history, not current API.
 - **Two-stage cross-backend autotune** (`MoELayer._select_winner`, runners' delegation): for each candidate, the `AutoTuner.choose_one` picks the best *within-backend tactic* (each backend tuned in its own native input schema), then `bench_gpu_time` compares the candidates at their winning tactics and the fastest backend is dispatched. This comparison captures `pack_inputs` plus `forward`, including per-call GPU conversions and routing-ID packing. One-time preparation runs before capture; Python overhead is excluded from graph replay timing. A single `choose_one` over both runners is not possible because their input schemas differ — hence the explicit two stages.
 - **Winner caching is per token-bucket** (`map_to_hybrid_bucket`): reusing one `MoELayer` across token counts re-selects per bucket; `winner_backend` reports the most-recent choice and `reset_winner()` clears the cache.
+- **Untimed selections.** A backend whose runner sets `prefer_when_accepted` (meant for a backend whose acceptance envelope is exactly where it measured faster than the other backends, such as one of kernels specialized for a single served configuration; no stock backend sets it) wins every bucket it accepts without cross-backend timing, outside `flashinfer.autotune(True)`. Under `autotune(True)` all eligible backends are timed, and a bucket whose winner was taken untimed is selected again. Nothing is timed, tuned or precompiled inside a CUDA-graph capture, also under `autotune(True)`, since each synchronizes the device: a cached winner is replayed, and a first call of a bucket takes the first eligible candidate in configured order (leaving out runners that set `capture_requires_eager_selection`), with the tactic the autotuner already has for it (else the fallback tactic), and caches it as untimed, so the next call of the bucket outside a capture selects again. A capture-time selection of one candidate is also selected again on its next eager call, which tunes it and precompiles its bucket. Capture is checked on the layer's device, not only on the current one.
 - **Fail-fast scope:** each runner declares MMA ``(weight, activation)`` pairs
   plus ``supported_output_formats``; ``QuantConfig`` only checks that each axis
   is a ``QuantFormat``. Unsupported combinations are filtered before build, the
@@ -891,6 +892,7 @@ python scripts/generate_moe_activation_matrix.py --write
 | `batch_invariant_fp4` | `BatchInvariantFp4Config` | `MXFP4×MXFP4` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `GeGLUTanh`, `SiTU`, `PowLU`, `ReLU2`, `Identity`, `GELU`, `ReLU`, `SiLU` |
 | `batch_invariant_fp4` | `BatchInvariantFp4Config` | `MXFP4×MXFP8` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `GeGLUTanh`, `SiTU`, `PowLU`, `ReLU2`, `Identity`, `GELU`, `ReLU`, `SiLU` |
 | `batch_invariant_fp4` | `BatchInvariantFp4Config` | `NVFP4×NVFP4` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `GeGLUTanh`, `SiTU`, `PowLU`, `ReLU2`, `Identity`, `GELU`, `ReLU`, `SiLU` |
+| `batch_invariant_fp8_block` | `BatchInvariantFp8BlockConfig` | `DeepSeekFp8×DeepSeekFp8` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `GeGLUTanh`, `SiTU`, `PowLU`, `ReLU2`, `Identity`, `GELU`, `ReLU`, `SiLU` |
 | `batch_invariant_fp8_block` | `BatchInvariantFp8BlockConfig` | `MXFP8×MXFP8` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `GeGLUTanh`, `SiTU`, `PowLU`, `ReLU2`, `Identity`, `GELU`, `ReLU`, `SiLU` |
 | `batch_invariant_fp8_per_tensor` | `BatchInvariantFp8PerTensorConfig` | `FP8PerTensor×FP8PerTensor` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `GeGLUTanh`, `SiTU`, `PowLU`, `ReLU2`, `Identity`, `GELU`, `ReLU`, `SiLU` |
 | `cake` | `CakeWarpDecodeConfig` | `NVFP4×NVFP4` | `SwiGLU`, `SiLU`, `SiTU` |
@@ -898,6 +900,8 @@ python scripts/generate_moe_activation_matrix.py --write
 | `cake_stepfun` | `CakeStepFunConfig` | `FP8PerTensor×FP8PerTensor` | `SwiGLUStep` |
 | `cake_stepfun` | `CakeStepFunConfig` | `MXFP8×MXFP8` | `SwiGLUStep` |
 | `cake_stepfun` | `CakeStepFunConfig` | `NVFP4×NVFP4` | `SwiGLUStep` |
+| `colonels_bf16` | `ColonelsBf16Config` | `BF16×BF16` | `SwiGLU`, `ReLU2`, `ClampedReLU2` |
+| `colonels_fp8_block` | `ColonelsFp8BlockConfig` | `DeepSeekFp8×DeepSeekFp8` | `SwiGLU` |
 | `cudnn_frost_bf16` | `CudnnFrostBf16Config` | `BF16×BF16` | `SwiGLU`, `GeGLU`, `GeGLUTanh`, `ReLU2`, `SiTU`, `SwiGLUStep`, `GELU`, `ReLU`, `SiLU`, `Identity` |
 | `cudnn_frost_mxfp8` | `CudnnFrostMxfp8Config` | `MXFP8×MXFP8` | `SwiGLU`, `GeGLU`, `GeGLUTanh`, `ReLU2`, `SiTU`, `SwiGLUStep`, `GELU`, `ReLU`, `SiLU`, `Identity` |
 | `cudnn_frost_mxfp8_mxfp4` | `CudnnFrostMxfp8Mxfp4Config` | `MXFP4×MXFP8` | `SwiGLU`, `GeGLU`, `GeGLUTanh`, `ReLU2`, `SiTU`, `SwiGLUStep`, `GELU`, `ReLU`, `SiLU`, `Identity` |
@@ -957,6 +961,7 @@ python scripts/generate_moe_activation_matrix.py --write
 | `sm12x_nvfp4` | `SM12xNvfp4Config` | `NVFP4×NVFP4` | `SwiGLU`, `SiTU`, `ReLU2` |
 | `sm12x_nvfp4_bf16` | `SM12xNvfp4Bf16Config` | `NVFP4×BF16` | `SwiGLU`, `ReLU2` |
 | `specialized_fp8_block` | `SpecializedFp8BlockConfig` | `DeepSeekFp8×DeepSeekFp8` | `SwiGLU` |
+| `specialized_fp8_block_smallt` | `SpecializedFp8BlockSmallTConfig` | `DeepSeekFp8×DeepSeekFp8` | `SwiGLU` |
 | `specialized_w4a16` | `SpecializedW4A16Config` | `NVFP4×BF16` | `ReLU2` |
 | `trtllm_bf16_routed` | `TrtllmBf16Config` | `BF16×BF16` | `SwiGLU`, `SwiGLUStep`, `ReLU2` |
 | `trtllm_fp4_routed` | `TrtllmFp4Config` | `MXFP4×BF16` | `SwiGLU` |
@@ -966,6 +971,7 @@ python scripts/generate_moe_activation_matrix.py --write
 | `trtllm_fp8_block` | `TrtllmFp8BlockConfig` | `MXFP8×MXFP8` | `SwiGLU`, `SwiGLUStep`, `GeGLU`, `ReLU2` |
 | `trtllm_fp8_per_tensor` | `TrtllmFp8PerTensorConfig` | `FP8PerTensor×FP8PerTensor` | `SwiGLU`, `SwiGLUStep`, `ReLU2` |
 | `trtllm_mxint4_routed` | `TrtllmMxInt4Config` | `MXINT4×BF16` | `SwiGLU` |
+| `w4a16_mxfp4_latent` | `W4A16MxFp4LatentConfig` | `MXFP4×BF16` | `SiTU` |
 <!-- END GENERATED MOE ACTIVATION MATRIX -->
 
 The batch-invariant fp4 backend (`BatchInvariantFp4Config`) computes the exponential and the divisions of the typed activations
@@ -983,6 +989,17 @@ quantizer's chain, so no SFU table enters the bits; the one architecture dimensi
 class of the part (the SM107 step folds 64 elements, the SM100 / SM103 step 32; the SM100 / SM103 mixed step reads the
 e2m1 weight in 128-element runs, so `H` and `I` are multiples of 128 there), carried by `fingerprint("fused_moe_mxfp8",
 ..., arch=)` / `fingerprint("fused_moe_mxfp4w8a", ..., arch=)`.
+
+The fp8-block backend's DeepSeekFp8×DeepSeekFp8 pair (the block-scale classes `moe.e4m3bs.<act>` at 128-wide blocks and
+`moe.e4m3bs32.<act>` at 32-wide ones) is exact as well: the fp32 block scales are multiplied into the promotion of the fp8
+instruction's fold per block (`fma.rn(mul.rn(s_a, s_b), P_kb, acc)` in block order), GEMM1's chain is the bf16 backend's
+declared sequence and the intermediate's requantization is the `fp8bs.quant` chain (the block amax, `fmax(amax / 448, 1e-12)`,
+one correctly rounded reciprocal, the saturating conversion), so no SFU table enters the bits; the fp8 instruction folds the
+same 32 elements on every part, so these classes have no architecture dimension (`fingerprint("fused_moe_fp8bs", ...)` takes
+none). The pair's activation scales are the fp32 `[H / block, num_tokens]` tensor `prepare_activations` returns; the backend
+tells that layout from a token-major `[num_tokens, H / block]` tensor by its shape and refuses the latter, so at
+`num_tokens = H / block`, where the two shapes are one, a transposed tensor cannot be detected and is read as the pair's
+layout: pass the scales as `prepare_activations` produced them.
 
 For the explicit SM100/SM103/SM107 low-token `frost_low_latency` backend, see the
 [usage, qualification and extension guide](../frost_low_latency_moe.md).
@@ -1010,6 +1027,68 @@ same: it reuses the SwiGLU alpha/beta channels, whose null default is
 b12x runners keep their flat-proven activation subsets. Weight preparation
 derives GEMM1 rows from `activation.is_gated` across backends (`2I` gated, `I`
 non-gated) and forwards the gated mode into TRTLLM row permutations.
+
+### Specialized backend (`specialized`)
+
+`SpecializedMoEConfig()` is the one backend for MoE kernels generated for a
+single served configuration: a model's expert geometry, routing, quantization and
+token counts on one GPU architecture (for example by a kernel-generation workflow
+from serving logs). Such a kernel is a fused fast path for that configuration
+only, so it does not get a backend of its own; it registers as a kernel of this
+backend.
+
+- **Registration.** Each kernel is a self-contained subpackage of
+  `flashinfer/fused_moe/backends/specialized/kernels/` that exports `KERNEL`, a
+  `SpecializedMoEKernel` subclass (`backends/specialized/kernel.py`) named after
+  the subpackage. The subpackage holds the kernel's configuration guard, per-call
+  guard, token-count allowlist (package data), lazy per-device build, launch and
+  diagnostics; its CUDA or CuTe DSL sources stay in the usual places (`csrc/`,
+  `flashinfer/jit/`, `flashinfer/fused_moe/cute_dsl/`).
+  `backends/specialized/registry.py` finds the subpackages, so adding a kernel
+  edits no shared file. `registered_kernels()` lists them, `stats()` returns
+  their diagnostics, and kernels with AOT modules hand them to `flashinfer.aot`
+  through the registry.
+- **Selection.** `SpecializedMoEConfig.supported(arch)` is true when a registered
+  kernel runs on that architecture. At `MoELayer` construction the runner
+  (`SpecializedMoERunner`) binds every kernel whose declarations (quantization
+  pair, output format, activation class, routing modes, expert parallelism,
+  fused shared experts) and configuration guard admit the layer's configuration;
+  with none bound, the layer skips the backend. The runner's class declarations
+  are the union of the registered kernels', so the backend is left out of the
+  generated activation matrix above, which lists backends whose capabilities are
+  fixed in code.
+- **Weights and numerics.** A kernel reads the weight view of the backend whose
+  data path it computes (for example `trtllm_bf16_routed` or
+  `trtllm_fp8_block`), so a default `MoELayer` needs no extra preparation, and it
+  keeps that backend's roundings and fp32 accumulation.
+- **Per call.** `accepts()` asks the bound kernels in name order and the first
+  that admits the call runs it. A call no kernel admits (token count outside its
+  allowlist, tensor layout, device) runs on the other candidates. A kernel's
+  allowlist holds only the calls where it was measured faster than the other
+  backends, so the backend is first in the default list and prefers itself
+  (`prefer_when_accepted`): outside `flashinfer.autotune(True)`, `MoELayer`
+  runs an admitted call on it without timing the other candidates; under
+  `autotune(True)` it is timed against them like any candidate.
+- **Build and CUDA graphs.** A kernel is built for a device by the first eager
+  call it admits, never at import or construction. Under CUDA-graph capture a
+  call is admitted only when the kernel is built and the layer already admitted
+  that token count eagerly, so its winner was selected outside capture; otherwise,
+  including the first call of a token count under capture, the call is captured
+  on another candidate, untimed. That needs another configured backend that
+  accepts the call with its weight view prepared (in the default list, the backend
+  whose view the kernel reads); with the specialized backend alone such a call
+  raises `NotImplementedError`, so make an eager call of every token count before
+  capturing it. `MoELayer.reset_winner()` forgets those admissions with
+  the winners, and a winner-cache miss under capture leaves the backend out of
+  the selection and caches it for the remaining candidates only, so a later eager
+  call of that bucket still selects among all of them. Nothing is built or timed
+  inside a capture.
+- **Kill switch.** `FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`, read at call time,
+  keeps every call on the other candidates (the runner rejects the call before
+  asking any kernel). A selection stored outside `MoELayer.__call__`
+  (`_prepare_tactic` / `_run_tactic`) is re-checked against `accepts()`
+  (`stored_selection_requires_accepts`), so it falls back to an ordinary
+  selection too.
 
 ### Today's MVP Cut
 

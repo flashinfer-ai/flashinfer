@@ -24,6 +24,7 @@ from ...device.schedule import (
     staged_kv_load,
     work_tile_schedule_loop,
 )
+from ......device.task import runtime_domain_end
 from .common import MlaDecodeTask
 
 
@@ -129,7 +130,7 @@ def create_throughput_latency_load_task(
                     section=WorkStage.Head,
                     page_id_slot=0,
                 )
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     load_kv(
                         head_dim_stages=cfg.qk_head_dim_stages,
                         producer_label="load_k1",
@@ -163,7 +164,7 @@ def create_throughput_latency_load_task(
                         page_id_slot=1,
                     )
 
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     if cfg.single_kv_pipe:
                         load_kv(
                             head_dim_stages=cfg.qk_head_dim_stages,

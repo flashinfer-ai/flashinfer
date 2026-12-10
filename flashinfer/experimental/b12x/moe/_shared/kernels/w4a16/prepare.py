@@ -191,6 +191,14 @@ class PreparedW4A16MoeWeights:
     weight_layout: str = "trellis_t256"
     scale_format: str = "e4m3_k32"
     trellis: TrellisWeightState | None = None
+    # NRV W2-s: per-expert FP32 prefill globals [E] of the A4 loop (the A16 decode
+    # keeps w13/w2_global_scale), or None.
+    a4_w13_global_scale: torch.Tensor | None = None
+    a4_w2_global_scale: torch.Tensor | None = None
+    # The A4 globals are rows 0 of fused_moe._impl.nrv_a4_global_block: W2-s
+    # reads G (row 1), static activation scales the multipliers (rows 2, 3).
+    a4_w2s: bool = False
+    a4_static_input: bool = False
 
     @property
     def trellis_codebook(self) -> str | None:

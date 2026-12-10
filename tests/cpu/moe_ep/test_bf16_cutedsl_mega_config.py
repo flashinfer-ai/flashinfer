@@ -201,8 +201,7 @@ def test_bf16_autotune_filters_unpermitted_ikr_candidates(monkeypatch):
     valid = default_knobs(8, dtype="bf16")
     ikr = default_knobs(8, dtype="bf16", enable_in_kernel_fc2_reduce=True)
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),
@@ -240,8 +239,7 @@ def test_bf16_autotune_sweeps_the_ikr_axis_when_permitted(monkeypatch):
         )
     )
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),

@@ -13,7 +13,7 @@ from .test_moe_ep_nvfp4_cutedsl_mega_multirank import (
 )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 def test_explicit_workspace_knobs_and_graph_replay(monkeypatch, tmp_path):
     _require_cuda()

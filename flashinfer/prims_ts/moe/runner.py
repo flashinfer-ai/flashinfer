@@ -585,16 +585,19 @@ class _PrimsTsMoERunnerMixin:
             routing_logits=None,
         )
         enable_pdl = bool(kwargs.get("enable_pdl", False))
+        do_finalize = bool(kwargs.get("do_finalize", True))
         self._cache_key_static_extras = (
             ("enable_pdl", enable_pdl),
-            ("do_finalize", bool(kwargs.get("do_finalize", True))),
+            ("do_finalize", do_finalize),
             (
                 "zero_rows_without_local_expert",
                 bool(kwargs.get("zero_rows_without_local_expert", True)),
             ),
             (
+                # Key the effective flag: without do_finalize nothing is fused.
                 "use_fused_finalize",
-                bool(
+                do_finalize
+                and bool(
                     kwargs.get(
                         "use_fused_finalize", getattr(self, "use_fused_finalize", False)
                     )
@@ -1224,7 +1227,7 @@ class _PrimsTsMoERunnerMixin:
             # The join above fully orders both partition outputs eagerly.
             # Under graph capture, a PDL finalize launch instead receives one
             # programmatic parent from each FC2 grid and waits before reading
-            # either output.
+            # either output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -1651,6 +1654,8 @@ class PrimsTsBf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -1843,6 +1848,12 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 f"Config not supported by Prims-TS NVFP4 kernel ({reason})"
             )
 
+        routing_metadata = kwargs.get("routing_metadata")
+        if routing_metadata is not None and routing_metadata.tile_n != pair.tile_n:
+            raise ValueError(
+                f"routing_metadata tile_n={routing_metadata.tile_n} does not match "
+                f"the tactic's tile_n={pair.tile_n}"
+            )
         fc1_cfg = pair.fc1.cfg.build()
         fc2_cfg = pair.fc2.cfg.build()
         # Routing and finalization use the PDL mode resolved for both GEMMs.
@@ -1851,6 +1862,11 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         if fused_finalize_requested(self, kwargs) and supports_fused_finalize(fc2_cfg):
             fc2_cfg = _fused_finalize_config(fc2_cfg)
             fuse_finalize = bool(fc2_cfg.fuse_moe_finalize)
+        if fuse_finalize and routing_metadata is not None:
+            raise ValueError(
+                "routing_metadata requires use_fused_finalize=False: fused finalize "
+                "reads a route map only the routing kernel writes"
+            )
 
         # Reject unsupported views before routing or zeroing can modify output.
         if fuse_finalize:
@@ -1911,6 +1927,8 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             int(kwargs.get("weight_layout", self.weight_layout)),
             int(self.activation_type),
             kwargs.get("norm_topk_prob", True),
+            # Prebuilt metadata for the tactic's tile replaces the routing kernel.
+            [] if routing_metadata is None else list(routing_metadata.tensors()),
             kwargs.get("routing_replay_out"),
         )
         routing_tensors = _torch_views_of_ffi_tensors(routing_out)
@@ -2059,6 +2077,8 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         if fuse_finalize:
             return []
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -2590,6 +2610,8 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
             )
             return []
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -2865,6 +2887,8 @@ class PrimsTsMxfp4Bf16MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -3234,6 +3258,8 @@ class PrimsTsFp8PerTensorMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,
@@ -3558,6 +3584,9 @@ class PrimsTsFp8BlockScaleMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc1_fn(*self._launch_args(fc1_io, stream))
 
         if self.fp8_quantization_type == Fp8QuantizationType.DeepSeekFp8:
+            # This kernel triggers before its own PDL wait, so FC2's pre-wait
+            # routing reads rely on FC1 having waited on routing before it
+            # triggered (see config_mapper._with_pdl_pair).
             self.moe_op.trtllm_moe_run_deepseek_fp8_activation(
                 gemm1_output,
                 gemm1_output_scale,
@@ -3581,6 +3610,8 @@ class PrimsTsFp8BlockScaleMoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         fc2_fn(*self._launch_args(fc2_io, stream))
 
         if kwargs["do_finalize"]:
+            # Under PDL, finalize waits for the preceding grid before it reads
+            # FC2's output, the token permutation or the top-k routing weights.
             self.moe_op.trtllm_moe_run_finalize(
                 gemm2_output,
                 output,

@@ -16,7 +16,7 @@ from ......core.validation.common import (
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
-from ..ep_tuning import BlackwellEpTuningMixin
+from ..retained_automatic import RetainedBlackwellTuningMixin
 from ..common.bf16_staging import (
     stage_mega_moe_inputs,
     validate_bf16_forward_inputs,
@@ -41,7 +41,9 @@ def _clamp(config: Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig) -> float | None:
 
 
 @register_mega_kernel("sm100_bf16_mxfp8_bf16_cutedsl")
-class Bf16Mxfp8CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
+class Bf16Mxfp8CutedslMegaKernelBackend(
+    RetainedBlackwellTuningMixin, MegaKernelBackend
+):
     supports_output_view = True
 
     @classmethod
@@ -52,7 +54,6 @@ class Bf16Mxfp8CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         super().__init__(config)
         self._kernel_config = config
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
-        self._autotune_pending = config.knobs == "auto"
 
     def runtime_requirements(self, bootstrap: BootstrapConfig) -> frozenset[str]:
         return bf16_mxfp8_cutedsl_runtime_requirements(bootstrap)
@@ -234,7 +235,6 @@ class Bf16Mxfp8CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         output: torch.Tensor | None,
     ) -> torch.Tensor:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            autotune_bf16_mxfp8_mega_moe,
             bf16_mxfp8_mega_moe,
             staged_tokens,
         )
@@ -244,11 +244,6 @@ class Bf16Mxfp8CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         if output is not None:
             num_tokens = output.shape[0]
         else:
-            if self._autotune_pending:
-                raise ValueError(
-                    "compute(output=None) is incompatible with knobs='auto' "
-                    "(the autotune sweep needs a caller output buffer)"
-                )
             staged = staged_tokens(workspace.topk_idx)
             if staged is None:
                 raise ValueError(
@@ -257,16 +252,7 @@ class Bf16Mxfp8CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                 )
             num_tokens = staged
 
-        if self._autotune_pending:
-            self._autotune_winner = autotune_bf16_mxfp8_mega_moe(
-                output,
-                transformed_weights[0],
-                transformed_weights[1],
-                workspace,
-                num_tokens=num_tokens,
-                gate_up_clamp=_clamp(self._kernel_config),
-            )
-            self._autotune_pending = False
+        self._select_retained_knobs(workspace, transformed_weights, output, num_tokens)
         view = bf16_mxfp8_mega_moe(
             output,
             transformed_weights[0],

@@ -45,6 +45,7 @@ from ..config import FmhaDecodeConfig
 from ....sage.kernel.int32_scores import INT32_SCORE_BIAS
 from ....sage.modes import SageScoreScaling
 from .....device.placeholders import placeholder_smem_array
+from .....device.task import RESOURCE_INIT_TAKES_CAPTURED_SCHEDULE
 from ..device.common import (
     is_proxy_route,
     Constexpr,
@@ -1320,7 +1321,10 @@ class SmemPResource(DecodeGenResourceBase):
         captured_schedule: bool = False,
     ) -> None:
         """Initialize generic resource state and bind fragment barriers."""
-        super().initialize_runtime_state_internal(context, captured_schedule)
+        if cutlass.const_expr(RESOURCE_INIT_TAKES_CAPTURED_SCHEDULE):
+            super().initialize_runtime_state_internal(context, captured_schedule)
+        else:
+            super().initialize_runtime_state_internal(context)
         self.bind_fragment_ready(context)
 
     @cute.jit

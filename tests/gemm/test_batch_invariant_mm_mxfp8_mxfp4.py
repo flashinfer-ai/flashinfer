@@ -1529,6 +1529,45 @@ def test_caller_output_aliasing_an_operand_is_refused_on_the_public_path():
 
 
 @needs_device
+@pytest.mark.parametrize("M", [8, 300])
+def test_weight_base_alignment(M):
+    """The SM100 / SM103 class's TMA reads the e2m1 weight through its unpacking format, which needs a 32-byte-aligned
+    address: a weight at 16 mod 32 passes the 16-byte check and faults the kernel (``misaligned address`` on a B200), so
+    the class refuses it before the launch, on the direct and the public entry; at 32, 64 and 96 bytes past an allocation
+    it gives the aligned call's bits. The SM107 class reads the packed weight and takes 16-byte offsets."""
+    N, K = 4096, 4096
+    a, sfa = adv_mx8(M, K, 191)
+    b, sfb = weight(N, K, 192)
+    n = N * K // 2
+    buf = torch.zeros(n + 256, dtype=torch.uint8, device="cuda")
+    assert buf.data_ptr() % 128 == 0
+
+    def at(off: int) -> torch.Tensor:
+        v = buf[off : off + n].view(N, K // 2)
+        v.copy_(b.t())
+        return v.t()
+
+    for fmt in device_fmts():
+        align = 32 if fmt == "mxfp4w8a" else 16
+        ref = bits(mm(a, b, sfa, sfb, in_fmt=fmt)).clone()
+        for off in (16, 32, 48, 64, 96):
+            if off % align:
+                with pytest.raises(
+                    bi.BatchInvariantUnsupportedError, match="not 32-byte aligned"
+                ):
+                    mm(a, at(off), sfa, sfb, in_fmt=fmt)
+                if fmt == device_fmt():
+                    with pytest.raises(
+                        bi.BatchInvariantUnsupportedError, match="not 32-byte aligned"
+                    ):
+                        flashinfer.mm_mxfp8_mxfp4(a, at(off), sfa, sfb)
+            else:
+                got = mm(a, at(off), sfa, sfb, in_fmt=fmt)
+                assert torch.equal(bits(got), ref), (fmt, off)
+    torch.cuda.synchronize()
+
+
+@needs_device
 def test_unsupported_inputs_raise_and_nothing_falls_back():
     a, sfa = adv_mx8(16, 4096, 121)
     b, sfb = weight(4096, 4096, 122)

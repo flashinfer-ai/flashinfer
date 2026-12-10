@@ -1399,6 +1399,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             expert_source_counts=expert_source_counts,
             local_source_begin=self.sched_local_source_begin,
             local_source_count=self.sched_local_source_count,
+            single_group_shortcut=getattr(self, "_sched_group_shortcut", False),
         )
         grid = sched_params.get_grid_shape(max_active_clusters)
 

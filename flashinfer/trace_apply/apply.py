@@ -416,6 +416,7 @@ def _make_wrapper(
                 is_inplace=is_inplace,
                 dests=dests,
                 positional=positional,
+                axes=axes,
             )
         except Exception:
             bump_stat(fi_api, "error")

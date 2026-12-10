@@ -20,6 +20,7 @@ from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, s
 from cutlass.experimental.task_scheduling.task import Task
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_KIND_K, KV_KIND_V
+from .....device.task import runtime_domain_end
 from .common import DecodeGenTask, TaskKwarg, decode_work_tile_schedule
 from typing import Callable
 
@@ -113,13 +114,13 @@ def create_kv_operand_transform_task(
             if not is_v:
                 convert_tile()
             if flatten_loop:
-                with domain_loop(0, domain * stages, 1, unroll=1):
+                with domain_loop(0, runtime_domain_end(domain * stages), 1, unroll=1):
                     if early_prefetch:
                         convert_prefetched_stage(smem_kv.prefetch_nvfp4_loop_row)
                     else:
                         convert_stage(getattr(converted_kv, f"{label}_loop_stage"))
             else:
-                with domain_loop(0, domain, 1, unroll=1):
+                with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
                     convert_tile()
             if is_v:
                 convert_tile()
@@ -191,10 +192,93 @@ def create_nvfp4_keeps_transform_task(
                 smem_kv_raw.release()
 
         transform_one(smem_k0, KV_KIND_K)
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             transform_one(smem_k0, KV_KIND_K)
             transform_one(smem_v0, KV_KIND_V)
         transform_one(smem_v0, KV_KIND_V)
+
+    @schedule
+    def transform_schedule(
+        smem_kv_raw: MemoryResource,
+        smem_k0: MemoryResource,
+        smem_v0: MemoryResource,
+        work_queue: WorkQueue | None = None,
+    ) -> None:
+        """Bind the raw ring's consumer state, then run each work tile."""
+        smem_kv_raw.init_descriptor_state()
+        decode_work_tile_schedule(
+            cfg,
+            work_queue,
+            lambda: transform_body(smem_kv_raw, smem_k0, smem_v0),
+        )
+
+    captured_schedule = (
+        transform_schedule(smem_kv_raw, smem_k0, smem_v0)
+        if work_queue is None
+        else transform_schedule(smem_kv_raw, smem_k0, smem_v0, work_queue)
+    )
+    src = [smem_kv_raw]
+    if work_queue is not None:
+        src.append(work_queue)
+    return task_class(
+        src_resources=src,
+        dst_resources=[smem_k0, smem_v0],
+        cfg=cfg,
+        warp_idx=cfg.transform_kv_warp_idx,
+        num_warps=cfg.transform_kv_num_warps,
+        schedule=captured_schedule,
+        num_registers=cfg.transform_kv_task_num_registers,
+        name="TransformKvTask",
+        **kw,
+    )
+
+
+def create_fp8_keeps_transform_task(
+    smem_kv_raw: MemoryResource,
+    smem_k0: MemoryResource,
+    smem_v0: MemoryResource,
+    work_queue: WorkQueue | None,
+    cfg: FmhaDecodeConfig,
+    *,
+    domain: int | cutlass.Int32,
+    task_class: type[DecodeGenTask] = DecodeGenTask,
+    **kw: TaskKwarg,
+) -> Task:
+    """Feed a BF16 KeepsMmaAb pipeline from a raw E4M3 band ring.
+
+    The shared K/V load task fills ``smem_kv_raw`` with one 128-channel band
+    per stage, two bands per KV128 tile, in the order K(head), then K(i+1),
+    V(i) per loop iteration, then V(tail); this task expands each band, in
+    the same order, into the matching BF16 K or V ring stage (one D128 band
+    per ring stage), holding a raw stage only while converting it.
+    """
+    assert cfg.uses_keeps_transformed_kv and cfg.use_fp8_kv
+    assert cfg.num_insts_kv == 1
+    assert cfg.num_raw_kv_head_dim_stages == cfg.num_head_dim_stages_kv
+
+    def transform_body(
+        smem_kv_raw: MemoryResource,
+        smem_k0: MemoryResource,
+        smem_v0: MemoryResource,
+    ) -> None:
+        """Convert one work tile's raw bands in the load task's K/V order."""
+        smem_k0.init_load_state()
+        smem_v0.init_load_state()
+
+        def transform_one(dst: MemoryResource) -> None:
+            """Expand the next raw bands into ``dst``, one ring stage per band."""
+            for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
+                smem_kv_raw.wait()
+                dst.acquire()
+                dst.transform_from_raw(head_dim_stage_idx=head_dim_stage_idx)
+                dst.commit()
+                smem_kv_raw.release()
+
+        transform_one(smem_k0)
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
+            transform_one(smem_k0)
+            transform_one(smem_v0)
+        transform_one(smem_v0)
 
     @schedule
     def transform_schedule(
@@ -342,14 +426,16 @@ def create_transform_kv_task(
         # otherwise fully unroll this transform body once per K/V tile.
         if flatten_loop:
             source = source_for_label(loop_labels[0])
-            with domain_loop(0, domain * loop_stages_per_step, 1, unroll=1):
+            with domain_loop(
+                0, runtime_domain_end(domain * loop_stages_per_step), 1, unroll=1
+            ):
                 smem_transformed_kv.acquire()
                 source.wait()
                 smem_transformed_kv.transform_kv_loop_stage()
                 smem_transformed_kv.commit()
                 source.release()
         else:
-            with domain_loop(0, domain, 1, unroll=1):
+            with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
                 for label in loop_labels:
                     transform_one(label)
 

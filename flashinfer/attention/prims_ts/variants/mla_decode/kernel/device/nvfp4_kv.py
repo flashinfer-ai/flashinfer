@@ -28,10 +28,9 @@ from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.experimental import cuda, primitives as prims
 
-from .......cute_dsl.availability import is_rubin_cute_dsl_available
 from .....device.tensor_map import create_tensor_map_tiled_from_view
 from .gather import pointer_address, gather4, select_gather_map
-from .....device.packing import has_packed_e4m3_e2m1_mul
+from .....device.packing import RUBIN_CUTE_DSL_AVAILABLE, has_packed_e4m3_e2m1_mul
 from .....device.packing import cvt_e2m1_word_to_e4m3_words
 from .kv_formats import cache_record_size
 
@@ -298,7 +297,7 @@ def is_sm107_target() -> bool:
     is excluded: it also builds for SM100/SM103.
     """
     arch = BaseDSL._get_dsl().get_arch_enum()
-    return is_rubin_cute_dsl_available() and Arch.sm_107 <= arch <= Arch.sm_107f
+    return RUBIN_CUTE_DSL_AVAILABLE and Arch.sm_107 <= arch <= Arch.sm_107f
 
 
 @cute.jit

@@ -64,6 +64,7 @@ from ..trace.templates.page import tgv_gemm_sm100_trace
 from ..autotuner import (
     AutoTuner,
     ConstraintSpec,
+    DynamicDim,
     DynamicTensorSpec,
     OptimizationProfile,
     TunableRunner,
@@ -85,6 +86,10 @@ from .gemm_mm_fp4_cute_dsl import (
     _prepare_alpha_for_launch,
     per_token_alpha_mode,
     precompile_mm_fp4_tactics,
+)
+from .gemm_bf16_cute_dsl_precompile import (
+    bf16_cute_dsl_scheduled,
+    precompile_bf16_cute_dsl_tactics,
 )
 from .gemm_mm_mxfp8_precompile import precompile_mm_mxfp8_tactics
 from .mxfp8_smallm_sm107 import (
@@ -2899,6 +2904,7 @@ def get_gemm_sm120_module_cutlass_fp8():
                 **kwargs,
             ) -> torch.Tensor:
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs
+                _validate_bmm_fp8_scales(a, b, scale_a, scale_b)
 
                 # Handle both 2D (MM) and 3D (BMM) cases
                 # SM120/SM121 kernel now supports batch operations natively
@@ -3494,6 +3500,94 @@ class _CuteDSLBf16Runner(TunableRunner):
             self.compute_capability,
         )
 
+    def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+        """``(family, params)`` of the kernels the default tactic and
+        ``tactics`` compile for ``inputs`` (see
+        ``precompile_bf16_cute_dsl_tactics``)."""
+        return []
+
+    def precompile_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        tactics: List[Any],
+        profile: OptimizationProfile,
+        **kwargs,
+    ) -> bool:
+        try:
+            requests = self._compile_requests(
+                inputs, [tactic for tactic in tactics if tactic != -1]
+            )
+            if requests:
+                precompile_bf16_cute_dsl_tactics(requests, inputs[0].device)
+        except Exception as exc:
+            logger.warning(
+                "BF16 CuTe-DSL precompilation failed; compiling on demand: %s", exc
+            )
+        # The autotuner's preparation call still runs the default tactic.
+        return False
+
+    def schedule_precompile(
+        self,
+        inputs: List[torch.Tensor],
+        profiles: List[OptimizationProfile],
+        tactic_filter,
+    ) -> None:
+        """Queue the kernels every runner of the backend will compile for
+        ``profiles``, profile by profile, so the workers compile while earlier
+        profiles are profiled. The runners share the workers; the first one
+        called in an autotune context queues for all of them."""
+        signature = (
+            tuple(
+                (tuple(t.shape), t.stride(), t.dtype) if torch.is_tensor(t) else t
+                for t in inputs[:5]
+            ),
+            tuple(p.get_opt_shapes() for p in profiles),
+        )
+        scheduled = bf16_cute_dsl_scheduled(inputs[0].device)
+        if scheduled is None or signature in scheduled:
+            return
+        scheduled.add(signature)
+        try:
+            runners = _cute_dsl_bf16_runners(inputs)
+            requests = []
+            for profile in profiles:
+                tensors = _profile_shaped_inputs(inputs, profile)
+                for runner in runners:
+                    tactics = tactic_filter(
+                        runner, runner.get_valid_tactics(tensors, profile)
+                    )
+                    if tactics:
+                        requests += runner._compile_requests(
+                            tensors, [tactic for tactic in tactics if tactic != -1]
+                        )
+            if requests:
+                precompile_bf16_cute_dsl_tactics(requests, inputs[0].device, wait=False)
+        except Exception as exc:
+            scheduled.discard(signature)  # a later call may try again
+            logger.warning(
+                "BF16 CuTe-DSL precompile scheduling failed; compiling on demand: %s",
+                exc,
+            )
+
+
+def _profile_shaped_inputs(
+    inputs: List[torch.Tensor], profile: OptimizationProfile
+) -> List[torch.Tensor]:
+    """Uninitialized stand-ins for the tensors the autotuner synthesizes for
+    ``profile`` (contiguous, at the profile's shapes); other inputs as given."""
+    tensors = []
+    for tensor, dims, shape in zip(
+        inputs, profile.shapes, profile.get_opt_shapes(), strict=True
+    ):
+        if (
+            torch.is_tensor(tensor)
+            and any(isinstance(dim, DynamicDim) for dim in dims)
+            and (tuple(tensor.shape) != shape or not tensor.is_contiguous())
+        ):
+            tensor = torch.empty(shape, dtype=tensor.dtype, device=tensor.device)
+        tensors.append(tensor)
+    return tensors
+
 
 @functools.cache
 def _cute_dsl_splitk_bf16_gemm_runner(
@@ -3501,6 +3595,8 @@ def _cute_dsl_splitk_bf16_gemm_runner(
 ):
     from .kernels.dense_bf16_gemm_sm100_splitk import (
         SplitKTactic,
+        _arch,
+        _leading_dims,
         autotune_tactics,
         default_tactic,
         run_splitk_dense,
@@ -3528,6 +3624,31 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             return list(
                 dict.fromkeys(astuple(config) for config in (default, *tactics))
             )
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            a, b, bias, pdl, out, *_ = inputs
+            configs = [tuple(tactic) for tactic in tactics]
+            try:
+                m, k = a.shape
+                configs.append(astuple(default_tactic(m, b.shape[1], k)))
+            except ValueError:
+                pass
+            leading_dims = _leading_dims(a, b, out)
+            arch = _arch(a.get_device())
+            return [
+                (
+                    "splitk",
+                    dict(
+                        dtype=str(a.dtype),
+                        tactic=config,
+                        use_pdl=bool(pdl),
+                        has_bias=bias is not None,
+                        leading_dims=leading_dims,
+                        arch=arch,
+                    ),
+                )
+                for config in configs
+            ]
 
         def forward(
             self,
@@ -3599,6 +3720,29 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                     astuple(config)
                     for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
                 ]
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, bias, pdl, *_ = inputs
+            m, k = a.shape
+            n = b.shape[1]
+            with torch.cuda.device(a.device):
+                default = astuple(default_tactic(m, n, k))
+            return [
+                (
+                    "warp_splitk",
+                    dict(
+                        dtype=str(a.dtype),
+                        n=n,
+                        k=k,
+                        tactic=tuple(config),
+                        use_pdl=bool(pdl),
+                        has_bias=bias is not None,
+                    ),
+                )
+                for config in (*tactics, default)
+            ]
 
         def forward(
             self,
@@ -3684,6 +3828,27 @@ def _cute_dsl_direct_bf16_gemm_runner(
             return [
                 astuple(config)
                 for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
+            ]
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, _, pdl, *_ = inputs
+            m, k = a.shape
+            n = b.shape[1]
+            default = astuple(default_tactic(m, n, k))
+            return [
+                (
+                    "direct",
+                    dict(
+                        dtype=str(a.dtype),
+                        n=n,
+                        k=k,
+                        tactic=tuple(config),
+                        use_pdl=bool(pdl),
+                    ),
+                )
+                for config in (*tactics, default)
             ]
 
         def forward(
@@ -12021,6 +12186,32 @@ def _cute_dsl_bmm_fp8_requirement(
     return True
 
 
+def _validate_bmm_fp8_scales(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+) -> None:
+    for scale_name, scale_tensor, operand in [
+        ("A_scale", A_scale, A),
+        ("B_scale", B_scale, B),
+    ]:
+        if scale_tensor.numel() != 1:
+            raise ValueError(
+                f"{scale_name} must be a scalar (tensorwide FP32), got shape {scale_tensor.shape}. "
+                "For groupwise scaling, use gemm_fp8_nt_groupwise instead."
+            )
+        if scale_tensor.dtype != torch.float32:
+            raise ValueError(
+                f"{scale_name} must be torch.float32, got {scale_tensor.dtype}"
+            )
+        if scale_tensor.device != operand.device or scale_tensor.device.type != "cuda":
+            raise ValueError(
+                f"{scale_name} must be on the same CUDA device as the operand, "
+                f"got {scale_tensor.device} vs {operand.device}"
+            )
+
+
 @supported_compute_capability([100, 103, 107])
 def _check_bmm_fp8_problem_size(
     A: torch.Tensor,
@@ -12034,6 +12225,7 @@ def _check_bmm_fp8_problem_size(
     bias: Optional[torch.Tensor] = None,
 ):
     _validate_fp8_output_dtype(dtype)
+    _validate_bmm_fp8_scales(A, B, A_scale, B_scale)
     if bias is not None:
         if bias.shape != (B.shape[2],) or bias.dtype != dtype:
             raise ValueError(
@@ -12161,10 +12353,14 @@ def bmm_fp8(
         Mat2 tensor, shape (b, k, n), should be column major, fp8 e4m3 or fp8 e5m2.
 
     A_scale: torch.Tensor
-        Scale tensor for A, float.
+        Tensorwide scalar scale tensor for A (1-element ``torch.float32`` on
+        the same CUDA device as ``A``). For groupwise scaling, use
+        :func:`gemm_fp8_nt_groupwise`.
 
     B_scale: torch.Tensor
-        Scale tensor for B, float.
+        Tensorwide scalar scale tensor for B (1-element ``torch.float32`` on
+        the same CUDA device as ``B``). For groupwise scaling, use
+        :func:`gemm_fp8_nt_groupwise`.
 
     dtype: torch.dtype
         out dtype, bf16 or fp16.

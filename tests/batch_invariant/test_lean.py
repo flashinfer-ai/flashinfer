@@ -274,7 +274,13 @@ def test_axioms_policy():
     r = _lake("exe", "axioms", timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-3000:]
     assert "0 with sorry, 0 violations" in r.stdout, r.stdout
-    n_decided = len(lean_cases.DECIDED_THEOREMS) + len(
-        lean_cases.MODULE_DECIDED_THEOREMS
+    from flashinfer.batch_invariant.quantization import lean_cases as quant_lean_cases
+
+    # the generated cases' theorems, the hand-written modules' and the quantizer's (its own generator: the 4over6
+    # error-term lists)
+    n_decided = (
+        len(lean_cases.DECIDED_THEOREMS)
+        + len(lean_cases.MODULE_DECIDED_THEOREMS)
+        + len(quant_lean_cases.decided_theorems())
     )
     assert f"{n_decided} named table theorems" in r.stdout, r.stdout

@@ -1,4 +1,4 @@
-"""Experimental Firefly backend: a per-token NVFP4 routed MoE on SM100 / SM103 through MoELayer.
+"""Experimental Firefly backend: a per-token NVFP4 routed MoE on SM100 / SM103 / SM107 through MoELayer.
 
 Listing FireflyNvfp4Config() as a backend candidate is the opt-in (it warns once as an
 experimental backend). The activations are quantized to per-token NVFP4 outside the layer.

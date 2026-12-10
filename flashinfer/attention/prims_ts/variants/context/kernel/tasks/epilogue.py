@@ -20,6 +20,7 @@ from cutlass.experimental.task_scheduling.task import Task
 from ..resources.gmem_o import GmemOResource
 from ..resources.smem_o import SmemOResource
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -35,7 +36,7 @@ def create_epilogue_task(
     gmem_o_0: GmemOResource,
     gmem_o_1: GmemOResource | None,
     work_queue: WorkQueue | None,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     **task_kwargs: Any,
 ) -> Task:
     """Create the one-warp Epilogue store task (warp 14)."""

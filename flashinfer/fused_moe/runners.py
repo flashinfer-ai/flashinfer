@@ -642,6 +642,13 @@ class MoERunner(TunableRunner):
     # Set to True only by runners that thread QuantConfig.nvfp4_4over6 into
     # their activation quantizer instead of letting it read the environment.
     supports_nvfp4_4over6: ClassVar[bool] = False
+    # Set to True only by a backend whose ``accepts`` admits exactly the calls
+    # where it was measured faster than every other backend, such as a backend
+    # of kernels specialized for one served configuration. Outside
+    # ``flashinfer.autotune(True)``, ``MoELayer`` then takes it, when it
+    # accepts a call, without timing it against the other eligible backends;
+    # under autotune it is timed like any candidate.
+    prefer_when_accepted: ClassVar[bool] = False
 
     config: MoEConfig
 
@@ -2832,6 +2839,277 @@ class CutlassFp8BlockRunner(_CutlassRunnerBase):
 
     def _quant_scales(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
         return [inputs[6], inputs[7]]
+
+
+class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
+    """Unified adapter for the specialized SM90 small-T dsfp8 MoE kernel
+    (:mod:`flashinfer.fused_moe.smallt_sm90`; an agent-generated kernel).
+
+    ``forward`` calls the kernel's own module directly
+    (:func:`~flashinfer.fused_moe.smallt_sm90._moe_smallt_sm90_dispatch`) —
+    the kernel is not a CUTLASS kernel and does not route through
+    ``cutlass_fused_moe``. The runner serves EXACTLY the kernel's measured
+    domain: ``_accepts_shape`` admits only the won token bands (T <= 16 and
+    256 <= T <= 4096) with each band's geometry, so ``MoELayer``'s
+    ``backend=auto`` per-token-bucket shootout times the specialized kernel
+    on in-band buckets — as a first-class named candidate — and never routes
+    an out-of-band call here. A declined dispatch after acceptance raises
+    rather than silently serving the call with another kernel (a backend
+    carries only its own behavior).
+
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the runner at
+    support-check time (layer construction) and, read per call, makes
+    ``_accepts_shape`` decline every call, so auto selects among the
+    remaining backends. The support check also rejects the runner when JIT
+    compilation is disabled and the module is not in the prebuilt cache.
+    Nothing is compiled by the support check; the module is compiled in
+    ``build()``, where a failure propagates and fails layer construction,
+    as for every other backend. The cross-backend shootout times this runner
+    under a CUDA graph like every other candidate.
+
+    The specialized kernel has no tactic space, so ``get_valid_tactics``
+    returns the single sentinel tactic and tactic preparation is a no-op.
+    Reuses ``CutlassFp8BlockRunner``'s packing and support checks (same
+    quant family, archs and prepared-weight view); the kernel manages its
+    own fp16 intermediate workspace, so no CUTLASS workspace is allocated.
+    """
+
+    backend_key = "specialized_fp8_block_smallt"
+    # The specialized kernel consumes the stock CUTLASS dsfp8 weight view
+    # unchanged, so a pack prepared for that backend serves this one too.
+    weight_view_aliases = ("cutlass_fp8_block",)
+    # Weight-view keys that request per-expert activation overrides — a
+    # stock-kernel feature the specialized kernel does not implement, so a
+    # view carrying any of them is declined at eligibility time.
+    _ACTIVATION_OVERRIDE_KEYS: ClassVar[tuple[str, ...]] = (
+        "gemm1_alpha",
+        "gemm1_beta",
+        "gemm1_clamp_limit",
+    )
+    # The kernel implements the canonical gated-SiLU epilogue only.
+    supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
+        SwiGLU,
+    )
+
+    def _check_support(self) -> None:
+        # Fused shared experts are rejected first, so the shared-experts
+        # reason is reported before this kernel's own contract reasons.
+        self._assert_shared_experts_supported()
+        super()._check_support()
+        from .smallt_sm90 import _disabled
+
+        if _disabled():
+            raise NotImplementedError(
+                "the specialized small-T dsfp8 backend is disabled by "
+                "FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 (or its deprecated "
+                "alias)."
+            )
+        # The config-static slice of the kernel's allowlist; the per-call
+        # slice (token bands and each band's geometry, contiguity, kill
+        # switch) is gated by _accepts_shape and re-validated by the
+        # dispatch itself.
+        if self.config.experts.intermediate_size % 128:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires 128-aligned intermediate_size "
+                f"(the [128,128] block-scale grid), got "
+                f"{self.config.experts.intermediate_size}."
+            )
+        if self.config.activation != SwiGLU():
+            raise NotImplementedError(
+                f"{type(self).__name__} implements only the canonical "
+                f"SwiGLU() epilogue; got {self.config.activation!r}."
+            )
+        # With JIT compilation disabled, a module absent from the prebuilt
+        # cache cannot exist in this deployment: that is "unsupported here",
+        # reported like the other rejections. Nothing is compiled by this
+        # probe; with JIT enabled the module is compiled in build(), where a
+        # failure propagates.
+        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+            from ..jit.core import MissingJITCacheError
+            from .smallt_sm90 import _load_module
+
+            try:
+                _load_module()
+            except MissingJITCacheError as exc:
+                raise NotImplementedError(
+                    f"{type(self).__name__}: FLASHINFER_DISABLE_JIT is set and "
+                    "the specialized module is not in the prebuilt JIT cache."
+                ) from exc
+
+    def _build(self) -> None:
+        # No CUTLASS inner runner: this backend launches only its own
+        # module. Build it at layer init, so no call compiles it later (the
+        # dispatch refuses to compile under a CUDA graph capture). A failed
+        # JIT build propagates and fails layer construction, as for every
+        # other backend: it is never converted into a candidate rejection.
+        from .smallt_sm90 import _load_module
+
+        _load_module()
+
+    def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
+        # The specialized kernel manages its own plan-sized scratch inside
+        # smallt_sm90; the CUTLASS workspace the base class sizes here is
+        # never consumed by this runner's forward. Sizing it anyway would
+        # load (and on first use, build) the stock CUTLASS module and retain
+        # a large per-(bucket, hidden) allocation on BOTH packing paths
+        # (pack_inputs and the tuning-input hook), so this override keeps
+        # only the token-ceiling check and binds no CUTLASS resource.
+        max_num_tokens = self.config.execution.tune_max_num_tokens
+        if num_tokens > max_num_tokens:
+            raise ValueError(
+                f"workspace num_tokens={num_tokens} exceeds tune_max_num_tokens="
+                f"{max_num_tokens}."
+            )
+
+    def _band_geometry_ok(self, num_tokens: int, hidden_size: int) -> bool:
+        from .smallt_sm90 import _BAND2_LO, _BAND2_HI, _MAX_TOKENS
+
+        routing = self.config.routing
+        intermediate = self.config.experts.intermediate_size
+        if 1 <= num_tokens <= _MAX_TOKENS:
+            if num_tokens == 1 and not (
+                hidden_size % 512 == 0 and intermediate == 256 and routing.top_k == 9
+            ):
+                return False
+            if hidden_size % 128:
+                return False
+            # The dispatch's shared-memory predicate, verbatim: without it the
+            # runner accepts small-band geometries (e.g. H=4096, I=14336,
+            # top_k=2 at T=4) whose dispatch declines, and forward then raises
+            # out of the auto shootout instead of letting the stock backend
+            # serve the call.
+            from .smallt_sm90 import _smallt_smem_reason
+
+            return (
+                _smallt_smem_reason(
+                    num_tokens, hidden_size, intermediate, routing.top_k
+                )
+                is None
+            )
+        if _BAND2_LO <= num_tokens <= _BAND2_HI:
+            return (
+                routing.top_k == 9
+                and routing.num_experts <= 288
+                and hidden_size % 256 == 0
+                and intermediate == 256
+            )
+        return False
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        from .smallt_sm90 import _VEC_ALIGN, _disabled
+
+        if _disabled():
+            return False
+        hidden = act.hidden_states_q
+        if hidden.ndim != 2 or hidden.data_ptr() % _VEC_ALIGN:
+            return False
+        return self._band_geometry_ok(act.num_tokens, hidden.shape[1])
+
+    def accepts(self, act: MoEActivationPack, weights: MoEWeightPack) -> bool:
+        if not super().accepts(act, weights):
+            return False
+        # A stock dsfp8 view may carry per-expert activation overrides
+        # (gemm1_alpha / gemm1_beta / gemm1_clamp_limit). Declining such
+        # views here lets MoELayer skip this candidate and serve the call
+        # with a backend that implements them; the pack_inputs raise below
+        # stays as a defensive check for callers that bypass eligibility.
+        for key in (self.backend_key, *self.weight_view_aliases):
+            view = weights.native_views.get(key)
+            if view is not None and any(
+                name in view for name in self._ACTIVATION_OVERRIDE_KEYS
+            ):
+                return False
+        # Validate vector-load addresses on every pack, including warm calls.
+        # These pointer checks do not repack inputs or allocate an output.
+        from .smallt_sm90 import _VEC_ALIGN
+
+        for key in (self.backend_key, *self.weight_view_aliases):
+            view = weights.native_views.get(key)
+            if view is not None:
+                if any(
+                    view[name].data_ptr() % _VEC_ALIGN
+                    for name in ("fc1_expert_weights", "fc2_expert_weights")
+                ):
+                    return False
+                break
+        return True
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        # The shared pack contract is checked first, before the alias view is
+        # registered on the caller's weight pack.
+        self._validate_pack_contract(act)
+        # Accept a pack prepared for the stock dsfp8 backend: the view is the
+        # same tensors, registered under this key on first use so the base
+        # class's exact-key lookup finds it.
+        if self.backend_key not in weights.native_views:
+            for alias in self.weight_view_aliases:
+                if alias in weights.native_views:
+                    weights.prepare_for(self.backend_key, weights.get_view(alias))
+                    break
+        inputs = super().pack_inputs(act, weights)
+        # Per-expert activation-scalar overrides are a stock-kernel feature
+        # the specialized kernel does not implement; never drop them.
+        overridden = [
+            name for name, t in self._activation_params.items() if t is not None
+        ]
+        if overridden:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not consume per-expert "
+                f"activation overrides {overridden}."
+            )
+        return inputs
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], _profile: Any) -> List[Any]:
+        self._require_built()
+        self._validate_input_count(inputs)
+        # No tactic space: the specialized kernel's launch is fully
+        # determined by the call shape.
+        return [-1]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        self._validate_input_count(inputs)
+        if do_preparation:
+            return inputs[0]  # no tactics to prepare
+
+        from .smallt_sm90 import _fallback_reasons, _moe_smallt_sm90_dispatch
+
+        before = dict(_fallback_reasons)
+        out = _moe_smallt_sm90_dispatch(
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            inputs[5],
+            torch.bfloat16,
+            self._quant_scales(inputs),
+            inputs[0],
+            flags={},
+        )
+        if out is None:
+            # _accepts_shape admitted the call, so a decline here is a
+            # call-time state change (kill switch flipped, uncompiled under
+            # capture, guard mismatch). Raising keeps the backend
+            # honest: it never serves a call with a different kernel.
+            new_reasons = [
+                reason
+                for reason, count in _fallback_reasons.items()
+                if count > before.get(reason, 0)
+            ]
+            raise RuntimeError(
+                f"{type(self).__name__}: the specialized kernel declined an "
+                f"accepted call ({'; '.join(new_reasons) or 'unknown reason'})."
+            )
+        return inputs[0]
 
 
 class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
@@ -5109,7 +5387,9 @@ class CuteDslRunner(MoERunner):
         if self.swap_ab and hasattr(self, "device"):
             from .prepare import _cute_dsl_gated_weight_group_size
 
-            _cute_dsl_gated_weight_group_size(self.device, self.swap_ab)
+            _cute_dsl_gated_weight_group_size(
+                self.device, self.swap_ab, self.config.quant.pair
+            )
         if self.config.quant.swizzled_scale_factors is True:
             raise NotImplementedError(
                 f"{type(self).__name__} consumes only the linear activation "
@@ -5599,7 +5879,9 @@ class FireflyNvfp4Runner(MoERunner):
     ) -> List[torch.Tensor]:
         """Inputs: hidden_states_q, hidden_states_scale, per_token_scale (None
         for per-tensor activations), topk_ids, topk_weights, the six view
-        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs) and the BF16 output
+        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs), the view's split copies
+        (w1d, w1d_sf, w2d, w2d_sf; None without, see
+        ``FireflyNvfp4Config.prepare_weights(localize=)``) and the BF16 output
         buffer."""
         self._require_built()
         self._validate_pack_contract(act)
@@ -5647,6 +5929,10 @@ class FireflyNvfp4Runner(MoERunner):
             v["w2"],
             v["w2_sf"],
             v["w2_gs"],
+            v.get("w1d"),
+            v.get("w1d_sf"),
+            v.get("w2d"),
+            v.get("w2d_sf"),
             out,
         ]
 
@@ -7945,7 +8231,10 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         self._inner: Any = None
 
     def _cache_key_extras(self) -> tuple:
-        extras = super()._cache_key_extras()
+        # PDL changes the compiled GEMMs (use_pdl, skip_early_exit_pdl) and the
+        # launch overlap the tactics are timed under, so PDL-on and PDL-off
+        # layers are tuned separately.
+        extras = super()._cache_key_extras() + (bool(self._enable_pdl),)
         if self._is_rubin_nvfp4():
             extras += (self.config.finalize.use_fused_finalize,)
         return (*extras, get_compute_capability(self.device))
@@ -10690,6 +10979,247 @@ class SpecializedW4A16Runner(B12xW4A16Runner):
         raise RuntimeError(
             f"{self.backend_key}: the specialized kernels declined an "
             f"accepted call ({', '.join(reasons)})."
+        )
+
+
+class _W4A16LatentPackedInputs(list):
+    """Tensor-list ABI plus the weight view local to one latent-MoE call.
+
+    ``pack_inputs`` binds the prepared weight view to the object it returns
+    (the ``MoERunner`` per-call metadata convention), so interleaved
+    ``pack_inputs -> forward`` pairs cannot exchange weights. The autotuner's
+    profiling path synthesizes plain tensor lists; ``launch_kwargs_for``
+    carries the original packed call's view to those launches.
+    """
+
+    def __init__(self, inputs: List[torch.Tensor], *, weight_view) -> None:
+        super().__init__(inputs)
+        self.w4a16_latent_weight_view = weight_view
+
+
+class W4A16MxFp4LatentRunner(MoERunner):
+    """Unified SM90 adapter for the specialized W4A16 mxfp4 latent-MoE kernel.
+
+    Adapts the flat :func:`~flashinfer.fused_moe.w4a16_mxfp4_moe.
+    w4a16_mxfp4_latent_routed_moe` entry point to the :class:`MoELayer`
+    runner protocol. Every dispatch goes through the flat op with
+    ``backend="specialized"``, so its guards (argument consistency, 16-byte
+    alignment, CUDA-graph rules, the
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE`` kill switch, dispatch stats)
+    stay the single source of truth; this adapter re-encodes none of them.
+    Under the kill switch this runner reports itself ineligible
+    (``accepts`` → False) so the layer's winner selection never times a
+    disabled backend: explicit ``backend="specialized"`` raises when killed,
+    and the composable reference path belongs to the flat op (where killed
+    ``backend="auto"`` callers are still served), not to the layer.
+
+    The kernel is a fixed-geometry specialist; ``check_support`` pins the
+    config to it (``num_experts`` = E_local, ``top_k``, ``intermediate_size``
+    read from the flat module's constants) and ``_accepts_shape`` gates the
+    per-call hidden size and token envelope, so a pack the kernel cannot
+    serve never selects this runner. Expert parallelism is rejected: the
+    flat API's global-id / rank-partial semantics are not routable through
+    the layer.
+
+    The op has a single fixed tactic (``get_valid_tactics`` → ``[-1]``).
+    Only the flat ``backend="auto"`` form refuses tuning-mode calls (it must
+    not be enumerated into flat-path tactic tables); the explicit
+    ``backend="specialized"`` this runner dispatches runs under tuning mode,
+    so ``MoELayer``'s cross-backend shootout times the real fixed-tactic
+    dispatch with no tuner-state mutation.
+    """
+
+    backend_key = "w4a16_mxfp4_latent"
+    supported_routing_modes = (
+        RoutingInputMode.PackedPrecomputed,
+        RoutingInputMode.UnpackedPrecomputed,
+    )
+    supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.BF16),)
+    supported_activation_classes = (SiTU,)
+    supports_expert_parallelism = False
+    required_weight_keys: ClassVar[tuple[str, ...]] = (
+        "w13_packed",
+        "w13_scale",
+        "w2_packed",
+        "w2_scale",
+    )
+
+    def __init__(self, config: MoEConfig, device: torch.device):
+        super().__init__()
+        self.config = config
+        self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        self.tuning_config = TuningConfig()
+        self._flat: Any = None
+
+    def _check_activation_parameters(self) -> None:
+        if (
+            isinstance(self.config.activation, SiTU)
+            and self.config.activation != SiTU()
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} supports only the canonical SiTU() "
+                f"scales (gate_scale=4, linear_scale=25, no clamp), got "
+                f"{self.config.activation!r}."
+            )
+
+    def _check_support(self) -> None:
+        # Fused shared experts are rejected before the base checks, as the
+        # Cake runner does: this kernel serves SiTU only, and the base order
+        # would report the activation before the shared-experts rejection.
+        self._assert_shared_experts_supported()
+        super()._check_support()
+
+        from . import w4a16_mxfp4_moe as _flat
+
+        major, minor = get_compute_capability(self.device)
+        if (major, minor) != (9, 0):
+            raise RuntimeError(
+                f"{type(self).__name__} requires SM90, got SM{major}{minor}."
+            )
+        routing = self.config.routing
+        experts = self.config.experts
+        if routing.num_experts != _flat._E_LOCAL:
+            raise NotImplementedError(
+                f"{type(self).__name__} is compiled for exactly "
+                f"num_experts={_flat._E_LOCAL}, got {routing.num_experts}."
+            )
+        if routing.top_k != _flat._TOP_K:
+            raise NotImplementedError(
+                f"{type(self).__name__} is compiled for exactly "
+                f"top_k={_flat._TOP_K}, got {routing.top_k}."
+            )
+        if experts.intermediate_size != _flat._I:
+            raise NotImplementedError(
+                f"{type(self).__name__} is compiled for exactly "
+                f"intermediate_size={_flat._I}, got {experts.intermediate_size}."
+            )
+        if not self.config.finalize.do_finalize:
+            raise NotImplementedError(
+                f"{type(self).__name__} requires do_finalize=True."
+            )
+
+    def _build(self) -> None:
+        """Bind the flat module; the JIT kernel builds on first dispatch."""
+        from . import w4a16_mxfp4_moe as _flat
+
+        self._flat = _flat
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], profile: Any) -> List[Any]:
+        self._require_built()
+        return [-1]
+
+    def _accepts_shape(self, act: MoEActivationPack) -> bool:
+        if self._flat is None:
+            return False
+        if self._flat._killed():
+            # the kill switch disables the specialized kernel; a disabled
+            # backend is ineligible rather than a winner-selection candidate
+            # that raises (or, worse, times the composable reference path)
+            return False
+        hidden = act.hidden_states_q
+        return (
+            hidden.ndim == 2
+            and hidden.shape[1] == self._flat._L
+            and 0 < hidden.shape[0] <= self._flat._MAX_TOKENS
+        )
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        self._require_built()
+        self._validate_pack_contract(act)
+        view = weights.get_view(self.backend_key)
+        missing = [key for key in self.required_weight_keys if key not in view]
+        if missing:
+            raise KeyError(
+                f"{self.backend_key} prepared weights are missing {missing}."
+            )
+        flat = self._flat
+        expected = {
+            "w13_packed": (flat._E_LOCAL, 2 * flat._I, flat._L // 2),
+            "w13_scale": (flat._E_LOCAL, 2 * flat._I, flat._L // flat._GROUP),
+            "w2_packed": (flat._E_LOCAL, flat._L, flat._I // 2),
+            "w2_scale": (flat._E_LOCAL, flat._L, flat._I // flat._GROUP),
+        }
+        for key, shape in expected.items():
+            t = view[key]
+            if not isinstance(t, torch.Tensor):
+                raise TypeError(f"{self.backend_key} weight {key} must be a tensor.")
+            if tuple(t.shape) != shape or t.dtype is not torch.uint8:
+                raise ValueError(
+                    f"{self.backend_key} weight {key} must be uint8 {shape}, "
+                    f"got {t.dtype} {tuple(t.shape)} — off the kernel's fixed "
+                    "geometry. This runner never serves another kernel; "
+                    "prepare the view with "
+                    "W4A16MxFp4LatentConfig.prepare_weights."
+                )
+        hidden_states = act.hidden_states_q
+        if hidden_states.dtype != torch.bfloat16:
+            raise TypeError(
+                f"{self.backend_key} requires BF16 hidden_states, "
+                f"got {hidden_states.dtype}."
+            )
+        if hidden_states.device != self.device:
+            raise ValueError(
+                f"hidden_states is on {hidden_states.device}, expected {self.device}."
+            )
+        if hidden_states.ndim != 2 or hidden_states.shape[1] != flat._L:
+            raise ValueError(
+                f"{self.backend_key} hidden_states must be "
+                f"[num_tokens, {flat._L}], got {tuple(hidden_states.shape)}."
+            )
+        _validate_prerouted_inputs(
+            act,
+            hidden_states.shape[0],
+            self.config.routing.top_k,
+            type(self).__name__,
+            allowed_weights_dtypes=(torch.float32,),
+            require_contiguous=True,
+        )
+        return _W4A16LatentPackedInputs(
+            [hidden_states, act.topk_ids, act.topk_weights], weight_view=view
+        )
+
+    def launch_kwargs_for(self, inputs):
+        return {"w4a16_latent_weight_view": inputs.w4a16_latent_weight_view}
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self._require_built()
+        if tactic != -1:
+            raise ValueError(f"{self.backend_key} supports only tactic -1.")
+        if len(inputs) != 3:
+            raise ValueError(
+                f"{self.backend_key} expects [hidden, topk_ids, topk_weights]."
+            )
+        view = getattr(inputs, "w4a16_latent_weight_view", None)
+        if view is None:
+            view = kwargs.get("w4a16_latent_weight_view")
+        if view is None:
+            raise RuntimeError(
+                "w4a16_mxfp4_latent forward requires packed inputs or the "
+                "original call's launch_kwargs_for(inputs)."
+            )
+        # The kernel module's own entry, with the backend named explicitly:
+        # only the flat "auto" form refuses tuning-mode calls (it has no
+        # tactic space to enumerate), so this runner needs no tuner-state
+        # games while MoELayer times it as a first-class candidate.
+        return self._flat.w4a16_mxfp4_latent_routed_moe(
+            inputs[0],
+            view["w13_packed"],
+            view["w13_scale"],
+            view["w2_packed"],
+            view["w2_scale"],
+            inputs[1],
+            inputs[2],
+            backend="specialized",
         )
 
 

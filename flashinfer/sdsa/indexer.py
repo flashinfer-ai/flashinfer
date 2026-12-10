@@ -44,16 +44,16 @@ def indexer_scores(
     It runs as one launch without host synchronization, so it can be captured in a
     CUDA graph (run it once before capture to compile it). Queries, keys, pages and lengths can change between replays.
     On SM10x it runs a CuTe DSL kernel; on other GPUs (e.g. Hopper) it scores BF16
-    keys with a Triton kernel, and NVFP4 keys are not supported.
+    keys with a Triton kernel, and FP8 and NVFP4 keys are not supported.
 
     Parameters
     ----------
     query : torch.Tensor
-        BF16 ``[rows, 128]``, or NVFP4 uint8 ``[rows, 64]`` (E2M1 values, two to
-        a byte).
+        BF16 or FP8 (float8_e4m3fn) ``[rows, 128]``, or NVFP4 uint8 ``[rows, 64]``
+        (E2M1 values, two to a byte). The keys have the same format.
     key_cache : torch.Tensor
-        BF16 ``[pages, 64, 128]``, or NVFP4 uint8 ``[pages, 64, 64]``. Pages can
-        be any multiple of 16 bytes apart, such as views of one cache that holds
+        BF16 or FP8 ``[pages, 64, 128]``, or NVFP4 uint8 ``[pages, 64, 64]``. Pages
+        can be any multiple of 16 bytes apart, such as views of one cache that holds
         each page's keys and then their scales.
     block_table : torch.Tensor
         int32 ``[requests, blocks]``: each request's pages of 64 keys. Only pages
@@ -70,10 +70,10 @@ def indexer_scores(
         and the block table must cover it.
     query_scales : torch.Tensor, optional
         E4M3 ``[rows, 8]`` for NVFP4 queries, a scale per 16 values. None for
-        BF16.
+        BF16 and FP8.
     key_scales : torch.Tensor, optional
         E4M3 ``[pages, 64, 8]`` for NVFP4 keys, paged like the keys. Pages can
-        be any multiple of 8 bytes apart. None for BF16.
+        be any multiple of 8 bytes apart. None for BF16 and FP8.
     """
     from .shapes import DIM, MAX_ROWS, PAGE
 
@@ -91,9 +91,13 @@ def indexer_scores(
     if get_compute_capability(query.device)[0] != 10:
         # The CuTe scorer needs SM10x (tcgen05); elsewhere, a Triton kernel scores
         # BF16 keys: one program per request group and 64-key page.
-        if key_scales is not None or {query.dtype, key_cache.dtype} != {torch.bfloat16}:
+        if (
+            query_scales is not None
+            or key_scales is not None
+            or {query.dtype, key_cache.dtype} != {torch.bfloat16}
+        ):
             raise ValueError(
-                "Off SM10x, queries and keys must be BF16 (NVFP4 needs SM10x)"
+                "Off SM10x, queries and keys must be BF16 (FP8 and NVFP4 need SM10x)"
             )
         # The kernel reads DIM-value keys PAGE to a page and contiguous rows.
         if query.shape[1] != DIM or key_cache.shape[1:] != (PAGE, DIM):
@@ -146,6 +150,10 @@ def indexer_scores(
     _score("decode", rows, keys, (*tables, *outputs, max_context, workers, 0, 0))
 
 
+# The key formats by dtype: uint8 holds NVFP4's E2M1 values, two to a byte.
+FORMATS = {torch.bfloat16: "bf16", torch.float8_e4m3fn: "fp8", torch.uint8: "nvfp4"}
+
+
 def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
     """Check the key format, then run the scorer in `mode` for `rows` query rows
     per job. `keys` is (query, query_scales, key_cache, key_scales), and `args`
@@ -160,14 +168,15 @@ def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
     )
 
     query, query_scales, key_cache, key_scales = keys
-    nvfp4 = key_cache.dtype == torch.uint8
-    if (
-        key_cache.dtype not in (torch.uint8, torch.bfloat16)
-        or query.dtype != key_cache.dtype
-    ):
-        raise ValueError("Queries and keys must be both BF16 or both NVFP4 (uint8)")
+    fmt = FORMATS.get(key_cache.dtype)
+    if fmt is None or query.dtype != key_cache.dtype:
+        raise ValueError(
+            "Queries and keys must be both BF16, both FP8 (float8_e4m3fn) or both "
+            "NVFP4 (uint8)"
+        )
+    nvfp4 = fmt == "nvfp4"
     if nvfp4 != (key_scales is not None) or nvfp4 != (query_scales is not None):
-        raise ValueError("NVFP4 keys and queries need scales, BF16 ones none")
+        raise ValueError("NVFP4 keys and queries need scales, BF16 and FP8 ones none")
     dim = PACKED_DIM if nvfp4 else DIM  # elements of key_cache's dtype per key
     if query.shape[1] != dim or key_cache.shape[1:] != (PAGE, dim):
         raise ValueError(
@@ -206,9 +215,9 @@ def _score(mode: str, rows: int, keys: tuple, args: tuple) -> None:
         raise ValueError("Queries, lengths, tables and outputs must be contiguous")
     args = (*keys, *args)
     function = compiled(
-        indexer_sm100.scorers(mode, rows, nvfp4),
+        indexer_sm100.scorers(mode, rows, fmt),
         "sdsa_indexer",
-        f"{mode}_{rows}_{'nvfp4' if nvfp4 else 'bf16'}",
+        f"{mode}_{rows}_{fmt}",
         (),
         query.device,
         tuple(map(argument_kind, args)),
@@ -563,8 +572,8 @@ def gather_key_sample(
         int32 ``[requests]``: each request's number of samples. Later slots are
         left as they are.
     sample_keys : torch.Tensor
-        BF16 ``[requests, capacity, 128]`` or NVFP4 uint8 ``[..., 64]``, output,
-        ``capacity`` a multiple of 128.
+        BF16 or FP8 ``[requests, capacity, 128]``, or NVFP4 uint8 ``[..., 64]``,
+        output, ``capacity`` a multiple of 128.
     samples_per_run : int
         Samples per run of ``pages_per_run`` pages.
     pages_per_run : int
@@ -598,6 +607,10 @@ def gather_key_sample(
         key_scales is not None and sample_scales.dtype != key_scales.dtype
     ):
         raise ValueError("Samples must have the dtypes of the keys and their scales")
+    if key_cache.dtype not in FORMATS:
+        raise ValueError("Keys must be BF16, FP8 (float8_e4m3fn) or NVFP4 (uint8)")
+    if (key_cache.dtype == torch.uint8) != (key_scales is not None):
+        raise ValueError("NVFP4 keys need scales, BF16 and FP8 ones none")
     if (
         key_cache.shape[1:] != (PAGE, width)
         or sample_ends.shape[0] != requests

@@ -5,6 +5,7 @@
 Bitwise tests (a token without a range has the causal class's bits; a token's bits depend on its own row alone), an fp32
 reference for the mask itself, the device-free checks of the term, the planner and the receipt, and the typed refusals."""
 
+import copy
 import importlib.util
 import math
 import os
@@ -192,15 +193,21 @@ def test_planner_takes_the_hull_of_the_visible_keys():
     kw["mask_mode"] = "key_ranges"
     with pytest.raises(AssertionError):  # the mode plans with the ranges
         P.build_plan(qo, kv_indptr, last, **kw)
-    assert P.build_plan(qo, kv_indptr, last, ranges=none, **kw).desc == causal.desc
+
+    def but_field_15(desc):
+        # the causal mode's page count (F_NPAGES), the ranged class's first visible key (F_KEY_LO): 0 here, no window
+        assert P.F_KEY_LO == P.F_NPAGES == P.DESC_FIELDS - 1
+        return [d[: P.F_KEY_LO] for d in desc]
+
+    no_range = P.build_plan(qo, kv_indptr, last, ranges=none, **kw).desc
+    assert but_field_15(no_range) == but_field_15(causal.desc)
+    assert all(d[P.F_KEY_LO] == 0 for d in no_range)
     import numpy as np
 
-    assert (
-        P.build_plan(
-            qo, kv_indptr, last, ranges=np.zeros((1000, 2), np.int32), **kw
-        ).desc
-        == causal.desc
-    )
+    zeros = P.build_plan(
+        qo, kv_indptr, last, ranges=np.zeros((1000, 2), np.int32), **kw
+    ).desc
+    assert zeros == no_range
     ranges = [list(r) for r in none]
     for i in range(
         300, 364
@@ -243,6 +250,99 @@ def test_planner_takes_the_hull_of_the_visible_keys():
         P.build_plan(qo, kv_indptr, last, ranges=bad, **kw)
     with pytest.raises(ValueError, match="outside the request's keys"):
         P.build_plan(qo, kv_indptr, last, ranges=np.array(bad, dtype=np.int32), **kw)
+
+
+def test_planner_gives_each_unit_the_first_key_its_rows_see():
+    """Field 15 under the two modes whose keys are data (``F_KEY_LO``; ``F_NPAGES`` under the others, the Swaps body's): the
+    first key any row of the unit's row block sees, below which the row body zeroes the V rows (a NaN the caller left there
+    would reach P V as +0 * NaN). Key ranges: the first row's window start or a smaller range start of the
+    block; key sets: the smallest first visible key of the block's rows (``KeySets.key_first``, ``build_plan``'s ``key_first``);
+    ``kv_len`` for a block without a visible key (every V row of its tiles is zeroed, and a tile it shares with a block that has
+    one takes that block's bound); 0 when no bound is known: no window, no summary, and the array planner of the fixed launches,
+    which reads nothing of the sets back."""
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant import plan as P
+
+    qo, kv_indptr, last = [0, 300, 1000], [0, 44, 144], [12, 16]  # kv 700 and 1600
+    kv_lens = [700, 1600]
+    kw = dict(Hq=2, Hkv=2, D=128, page=16, sm_count=148, split_policy="split")
+    for mode in ("causal", "non_causal"):
+        window = 100 if mode == "causal" else -1
+        plan = P.build_plan(
+            qo, kv_indptr, last, window_left=window, mask_mode=mode, **kw
+        )
+        assert all(
+            d[P.F_NPAGES] == kv_indptr[d[P.F_REQ] + 1] - kv_indptr[d[P.F_REQ]]
+            for d in plan.desc
+        )
+    ranges = [[0, 0]] * 1000
+    # request 0, block 0: a range behind the window; block 1: one below its window and one inside it; request 1, block 0: a
+    # range ahead of the tokens
+    ranges[0:4] = [[10, 20]] * 4
+    ranges[200:202] = [[350, 360], [500, 520]]
+    ranges[300:364] = [[1000, 1500]] * 64
+    for window in (100, -1):
+        plan = P.build_plan(
+            qo,
+            kv_indptr,
+            last,
+            window_left=window,
+            mask_mode="key_ranges",
+            ranges=ranges,
+            **kw,
+        )
+        assert len(plan.desc) > len({(d[0], d[1], d[3]) for d in plan.desc})  # split
+        for d in plan.desc:
+            b, tok0, ntok = d[P.F_REQ], d[P.F_QTOK0], d[P.F_ROWS]
+            p0 = kv_lens[b] - (qo[b + 1] - qo[b]) + tok0
+            seg = ranges[qo[b] + tok0 : qo[b] + tok0 + ntok]
+            want = max(0, p0 - window) if window >= 0 else 0
+            want = min([want] + [a for a, e in seg if a < e])
+            assert d[P.F_KEY_LO] == want, (window, b, tok0)
+        if window >= 0:
+            got = {(d[P.F_REQ], d[P.F_QTOK0]): d[P.F_KEY_LO] for d in plan.desc}
+            assert got[(0, 0)] == 10 and got[(0, 128)] == 350
+            assert got[(1, 0)] == 900 - 100 and got[(0, 256)] == 400 + 256 - 100
+    # key sets: 70 tokens over 1500 keys, row blocks of 32 tokens
+    m = torch.zeros(70, 1500, dtype=torch.bool)
+    m[0, 700:705] = True
+    m[31, 1200] = True
+    m[40, 3] = True
+    m[41, 129] = True
+    ks = engine.pack_key_sets([70], [1500], m.reshape(-1))
+    packed = _base._packed([m], "cpu")
+    assert engine.pack_key_sets([70], [1500], None, packed).key_first == ks.key_first
+    assert ks.key_first[0] == 700 and ks.key_first[31] == 1200
+    assert ks.key_first[40] == 3 and ks.key_first[41] == 129
+    assert ks.key_first[1] == 1500  # no visible key: kv_len
+    assert engine.pack_key_sets([2, 1], [0, 5], torch.ones(5)).key_first == [0, 0, 0]
+    kws = dict(Hq=32, Hkv=8, D=128, page=1, split_policy="fused", mask_mode="key_set")
+    tiles = (ks.tile_first, ks.tile_last)
+    full = P.build_plan(
+        [0, 70], [0, 1500], [1], key_tiles=tiles, key_first=ks.key_first, **kws
+    )
+    got = {d[P.F_QTOK0]: d[P.F_KEY_LO] for d in full.desc}
+    # block 2 has no visible key: kv_len, so a tile it shares with a block that has one takes that block's bound
+    assert got == {0: 700, 32: 3, 64: 1500}
+    for plan in (
+        P.build_plan([0, 70], [0, 1500], [1], key_tiles=tiles, **kws),
+        P.build_plan([0, 70], [0, 1500], [1], **kws),
+    ):
+        assert all(d[P.F_KEY_LO] == 0 for d in plan.desc)
+    with pytest.raises(AssertionError, match="key_first is read with key_tiles"):
+        P.build_plan([0, 70], [0, 1500], [1], key_first=ks.key_first, **kws)
+    # the array planner (fixed launches): no summary, and the same-shape shortcut keeps the 0
+    arr = dict(mask_mode="key_set", vis_rows=np.array([3]))
+    first = P.build_array_plan(np.array([70]), np.array([1500]), 32, 8, 128, **arr)
+    nxt = P.build_array_plan(
+        np.array([70]), np.array([1501]), 32, 8, 128, previous=first, **arr
+    )
+    assert nxt.shape is first.shape
+    for plan in (first, nxt):
+        assert all(d[P.F_KEY_LO] == 0 for d in plan.desc)
+        assert all(r[P.F_KEY_LO] == 0 for r in P.pair_units_array(plan.desc_array))
 
 
 def test_descriptor_table_carries_the_ranges():
@@ -690,6 +790,556 @@ def test_rows_without_a_range_have_the_causal_class_bits(D):
     assert torch.equal(bits(out[plain]), bits(causal[plain]))
     spanned = (ranges[:, 0] >= 0).nonzero().flatten()
     assert not torch.equal(bits(out[spanned]), bits(causal[spanned]))
+
+
+# ------------------------------------------------------------------------------------------------------ stale pages before the first visible key
+# The row body zeroes the V rows below the first key any of a unit's rows sees (#10228): a page the caller freed there may hold
+# NaN, which a masked key's +0 weight would carry into P V. Under key ranges and key sets that key is the
+# planner's (plan.F_KEY_LO): a row may see keys before its position.
+NAN_Q, NAN_KV, NAN_WIN = [8, 1, 300], [1000, 1201, 2000], 127
+
+
+def nan_problem(D, q_lens=NAN_Q, kv_lens=NAN_KV):
+    return Problem(q_lens, kv_lens, 32, 8, D, 16, seed=43)
+
+
+def window_starts(pr, window):
+    """Per request the first token's window start: every row of the request sees no causal key before it."""
+    return [kl - ql - window for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True)]
+
+
+def no_ranges(pr):
+    return torch.full((sum(pr.q_lens), 2), -1, dtype=torch.int32, device=pr.device)
+
+
+def set_keys(pr, keys, k=None, v=None):
+    """``pr`` with the keys ``keys[r]`` of request ``r`` (absolute positions) set to ``k`` / ``v`` in every head and dim (``None``:
+    unchanged), in the paged pool and in the ragged copy the references read."""
+    out = copy.copy(pr)
+    k_nhd, v_nhd, k_rag, v_rag = (
+        t.clone() for t in (pr.k_nhd, pr.v_nhd, pr.k_rag, pr.v_rag)
+    )
+    idx, ptr = pr.kv_indices.tolist(), pr.kv_indptr.tolist()
+    for r, ks in enumerate(keys):
+        for key in ks:
+            page, slot = idx[ptr[r] + key // pr.page], key % pr.page
+            tok = sum(pr.kv_lens[:r]) + key
+            if k is not None:
+                k_nhd[page, slot] = k
+                k_rag[tok] = k
+            if v is not None:
+                v_nhd[page, slot] = v
+                v_rag[tok] = v
+    out.k_nhd, out.v_nhd, out.k_rag, out.v_rag = k_nhd, v_nhd, k_rag, v_rag
+    return out
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_nan_pages_before_the_window_without_a_range(D):
+    """#10195's input through the ranges wrapper with no range: every page wholly before the first token's window holds NaN.
+    The bits are the clean cache's and the causal wrapper's on the same pages (the ranged class without a range is the causal
+    class)."""
+    pr = nan_problem(D)
+    lo = window_starts(pr, NAN_WIN)
+    # a whole NaN page inside the window-start tile
+    assert all(x // 16 * 16 > x // 128 * 128 for x in lo)
+    stale = _base._nan_before(pr, lo)
+    out = bits(run_ranges(stale, no_ranges(pr), NAN_WIN, 0))
+    assert torch.equal(out, bits(run_ranges(pr, no_ranges(pr), NAN_WIN, 0)))
+    assert torch.equal(out, bits(run_causal(stale, NAN_WIN)))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_nan_pages_below_the_lowest_range(D):
+    """Every row's range starts 24 keys into its window-start tile, below the window: the page before that key is seen by no row
+    and holds NaN, as does every earlier page. The bits are the clean cache's."""
+    pr = nan_problem(D)
+    rows, nan_lo = [], []
+    for ql, lo in zip(pr.q_lens, window_starts(pr, NAN_WIN), strict=True):
+        t0 = lo // 128 * 128
+        assert lo - t0 > 24
+        rows += [[t0 + 24, lo - 1]] * ql
+        nan_lo.append(t0 + 16)
+    ranges = torch.tensor(rows, dtype=torch.int32, device=pr.device)
+    clean = bits(run_ranges(pr, ranges, NAN_WIN, 0))
+    stale = _base._nan_before(pr, nan_lo)
+    assert torch.equal(bits(run_ranges(stale, ranges, NAN_WIN, 0)), clean)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_key_sets_ignore_nan_pages_before_the_first_visible_key(D):
+    """The same through a custom mask (the key-set mode): every row's set is its causal window -- folded into the mask, or a
+    causal mask with the window passed as ``window_left`` --, and every page wholly before the first token's window holds NaN.
+    The bits are the clean cache's."""
+    pr = nan_problem(D)
+    stale = _base._nan_before(pr, window_starts(pr, NAN_WIN))
+    masks = visible_masks(pr, no_ranges(pr), NAN_WIN)
+    clean = bits(_base.run_masked(pr, masks))
+    assert torch.equal(bits(_base.run_masked(stale, masks)), clean)
+    causal = visible_masks(pr, no_ranges(pr))
+    assert torch.equal(
+        bits(_base.run_masked(stale, causal, window_left=NAN_WIN)), clean
+    )
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("mode", ["key_ranges", "key_set"])
+def test_the_zeroed_rows_end_at_the_first_visible_key(D, mode):
+    """The bound is exact: every row's visible keys start at its range start, 21 keys into its window-start tile (inside a
+    page); the key before it holds NaN and V at it is 48 (every row sees it). The bits are those of the cache without the NaN
+    (a bound one key lower lets the NaN in) and match the fp32 reference (a bound one key higher drops the large value)."""
+    pr = nan_problem(D)
+    rows, first, before = [], [], []
+    for ql, lo in zip(pr.q_lens, window_starts(pr, NAN_WIN), strict=True):
+        lowest = lo // 128 * 128 + 21
+        assert lowest % 16 and lowest < lo
+        rows += [[lowest, lo - 1]] * ql
+        first.append([lowest])
+        before.append([lowest - 1])
+    ranges = torch.tensor(rows, dtype=torch.int32, device=pr.device)
+    big = set_keys(pr, first, v=48.0)
+    stale = set_keys(big, before, k=float("nan"), v=float("nan"))
+    if mode == "key_ranges":
+
+        def run(p):
+            return run_ranges(p, ranges, NAN_WIN, 0)
+    else:
+        masks = visible_masks(pr, ranges, NAN_WIN, 0)
+
+        def run(p):
+            return _base.run_masked(p, masks)
+
+    out = run(stale)
+    assert torch.equal(bits(out), bits(run(big)))
+    assert close(out, reference(big, ranges, NAN_WIN, 0))
+
+
+@needs_device
+@pytest.mark.parametrize("mode", ["key_ranges", "key_set"])
+def test_paired_tiles_take_the_smaller_first_key(mode):
+    """The paired placement (two Q tiles of a request per CTA, one K / V stream) zeroes below the smaller of the two tiles' first
+    keys: here tile A (tokens 0-31) has no range and sees keys from its window start, tile B (tokens 32-63) has a range starting
+    20 keys below that in the same tile (the key before the range NaN, V at the range start 48, as above). Every unit kind,
+    merge and SM count gives the clean cache's bits, and they match the fp32 reference (tile A's bound would drop B's first 20
+    keys)."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.plan import F_QTOK0, F_REQ
+
+    D = 64  # the paired placement's head dim on every SM100 part (D = 128 needs 300 KB of shared memory)
+    pr = nan_problem(D, [64, 16], [1000, 700])
+    lo = window_starts(pr, NAN_WIN)
+    lowest = lo[0] - 20
+    assert lowest // 128 == lo[0] // 128 and lowest % 16
+    ranges = no_ranges(pr)
+    ranges[32:64] = torch.tensor([lowest, lo[0] - 1], dtype=torch.int32)
+    big = set_keys(pr, [[lowest], []], v=48.0)
+    stale = set_keys(big, [[lowest - 1], []], k=float("nan"), v=float("nan"))
+    ref = reference(big, ranges, NAN_WIN, 0)
+    kw = {}
+    if mode == "key_ranges":
+        # the class's ranges [a, b): the wrapper's inclusive [start, end], (0, 0) for none
+        kw["ranges"] = torch.zeros_like(ranges)
+        kw["ranges"][32:64] = torch.tensor([lowest, lo[0]], dtype=torch.int32)
+    window = NAN_WIN if mode == "key_ranges" else -1
+    masks = visible_masks(pr, ranges, NAN_WIN, 0)
+    base = engine.default_config(D=D)
+    two = replace(base, softmax_wgs=2, q2=True, kv_slots=2)
+    want = None
+    for p in (stale, big):
+        for cfg, sm in [(base, None)] + [
+            (replace(two, split_policy=s, merge=m), 1)
+            for s, m in (("auto", "auto"), ("split", "auto"), ("split", "inkernel"))
+        ]:
+            if mode == "key_set":
+                kw["key_sets"] = engine.pack_key_sets(
+                    pr.q_lens, pr.kv_lens, _base._flat(masks, pr.device)
+                )
+            planned = engine.plan_attention(
+                pr.qo_indptr,
+                pr.kv_indptr,
+                pr.kv_last,
+                32,
+                8,
+                D,
+                16,
+                window,
+                cfg,
+                None,
+                pr.device,
+                sm_count=sm,
+                **kw,
+            )
+            assert (planned.plan.num_launch is not None) == cfg.q2, cfg
+            if cfg.q2:
+                # tiles A (tokens 0-31) and B (tokens 32-63) of request 0 share a CTA
+                pairs = engine.pair_units(planned.plan.desc, 1)
+                assert any(
+                    a[F_REQ] == b[F_REQ] == 0 and (a[F_QTOK0], b[F_QTOK0]) == (0, 32)
+                    for a, b in zip(pairs[0::2], pairs[1::2], strict=True)
+                ), cfg
+            out = engine.run_attention(
+                planned,
+                pr.q,
+                p.k_nhd,
+                p.v_nhd,
+                pr.kv_indptr,
+                pr.kv_indices,
+                1.0 / math.sqrt(D),
+                window,
+                "NHD",
+                None,
+                cfg,
+            )
+            if want is None:
+                want = bits(out)
+                assert close(out, ref)
+            assert torch.equal(bits(out), want), (cfg, sm, p is stale)
+
+
+# ------------------------------------------------------------------------------------------------------ the same under use_cuda_graph=True
+# A fixed launch's planner reads nothing of the mask back (every row block spans its request's whole key range); the unit rows'
+# plan.F_KEY_LO is computed on the device from the packed mask (engine.prepare_key_words) and copied over the planner's 0.
+
+
+def late_masks(q_lens, kv_lens, tpt, seed, blank=None):
+    """Random masks whose rows see no key below a per-request start ``lo[r]`` (inside a page, past the first page, seen by the
+    request's first row); the other rows start at random keys past it, and rows without a visible key are scattered in (never
+    the first row of a ``tpt``-row Q tile, so every Q tile has a visible key) -- except that request ``blank`` has one Q tile
+    whose rows see no key (its second, or its only one). Returns ``(masks, lo)``; ``lo[r] = 0`` without query tokens."""
+    g = torch.Generator().manual_seed(seed)
+    masks, lo = [], []
+    for ql, kl in zip(q_lens, kv_lens, strict=True):
+        if ql == 0:
+            masks.append(torch.zeros(0, kl, dtype=torch.bool))
+            lo.append(0)
+            continue
+        start = int(torch.randint(kl // 4, kl // 2, (1,), generator=g)) | 5
+        first = (start + torch.randint(0, 300, (ql,), generator=g)).clamp(max=kl - 1)
+        first[0] = start
+        m = (torch.arange(kl)[None, :] >= first[:, None]) & (
+            torch.rand(ql, kl, generator=g) < 0.5
+        )
+        rows = torch.arange(ql)
+        m[rows, first] = True
+        m[(rows % 7 == 3) & (rows % tpt != 0)] = False
+        masks.append(m)
+        lo.append(start)
+    if blank is not None:
+        t0 = tpt if q_lens[blank] > tpt else 0
+        masks[blank][t0 : t0 + tpt] = False
+    return masks, lo
+
+
+def set_pool_keys(pr, keys, k=None, v=None):
+    """Write ``k`` / ``v`` (``None``: unchanged) at the keys ``keys[r]`` of request ``r`` of ``pr``'s paged pool, in place (a
+    captured graph reads the same storage)."""
+    idx, ptr = pr.kv_indices.tolist(), pr.kv_indptr.tolist()
+    pages, slots = [], []
+    for r, ks in enumerate(keys):
+        for key in ks:
+            pages.append(idx[ptr[r] + key // pr.page])
+            slots.append(key % pr.page)
+    if pages:
+        at = (
+            torch.tensor(pages, device=pr.device),
+            torch.tensor(slots, device=pr.device),
+        )
+        if k is not None:
+            pr.k_nhd[at] = k
+        if v is not None:
+            pr.v_nhd[at] = v
+
+
+def assert_key_lo_is_eager(fixed, pr, q_lens, kv_lens, masks, window_left=-1):
+    """Every row of the unit table the fixed launch holds (the pair table under the paired placement, empty partners
+    included) carries in ``plan.F_KEY_LO`` the bound the eager plan of the same batch gives its Q tile; and some bound is not 0."""
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.plan import F_KEY_LO, F_QTOK0, F_REQ
+
+    indptr, _, last = _base._prefix_tables(pr, kv_lens)
+    qo = torch.tensor(
+        [sum(q_lens[:b]) for b in range(len(q_lens) + 1)], dtype=torch.int32
+    )
+    eager = engine.plan_attention(
+        qo,
+        indptr,
+        last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        window_left,
+        None,
+        None,
+        pr.device,
+        key_sets=engine.pack_key_sets(
+            q_lens, kv_lens, _base._flat(masks, pr.device), window_left=window_left
+        ),
+    )
+    want = {(d[F_REQ], d[F_QTOK0]): d[F_KEY_LO] for d in eager.plan.desc}
+    units, _ = fixed.launch_units(fixed.last_plan)
+    rows = fixed.desc[: units.shape[0]].cpu().tolist()
+    assert rows and [(r[F_REQ], r[F_QTOK0]) for r in rows] == [
+        (int(u[F_REQ]), int(u[F_QTOK0])) for u in units
+    ]
+    got = [r[F_KEY_LO] for r in rows]
+    assert got == [want[(r[F_REQ], r[F_QTOK0])] for r in rows], (q_lens, kv_lens)
+    assert max(got) > 0
+
+
+GRAPH_NAN_STEPS = (
+    # (query lengths, KV lengths) per slot, the request with a Q tile whose rows see no key: several Q tiles per request, the
+    # same shape again with other masks (the planner then reuses the last plan's tables with the lengths rewritten), other
+    # shapes, one Q tile in the batch (and no visible key in it), slots without rows
+    ([40, 0, 130, 7], [1000, 0, 2900, 600], None),
+    ([40, 0, 130, 7], [1000, 0, 2900, 600], 2),
+    ([64, 64, 64, 64], [513, 2049, 300, 3000], None),
+    ([3, 0, 0, 0], [700, 0, 0, 0], 0),
+    ([5, 300, 1, 0], [600, 1200, 1400, 0], 1),
+)
+
+
+@needs_device
+@pytest.mark.parametrize("D,Hq,Hkv", [(64, 32, 8), (128, 32, 8), (256, 8, 8)])
+def test_cuda_graph_key_sets_ignore_nan_keys_below_the_first_visible_key(
+    D, Hq, Hkv, monkeypatch
+):
+    """Custom masks under ``use_cuda_graph=True``: one capture, then before every replay a plan with another mask (the same
+    lengths or others) whose rows see no key below a per-request start; every key below it holds NaN in K and V, and V at it
+    is 48. Every replay has the bits of an eager masked call on the cache without the NaN (with the planner's bound of 0, the
+    NaN reaches the output through the masked keys' +0 weights; a bound one key higher drops the 48), Q tiles whose rows see
+    no key included (their bound is ``kv_len``), and every unit row's F_KEY_LO is the eager plan's -- also when the planner
+    reuses the last plan's tables and only the mask changes."""
+    from flashinfer.attention.batch_invariant import plan as P
+
+    reused = []
+    with_kv_lens = P.ArrayPlan.with_kv_lens
+
+    def counted(self, *args, **kw):
+        reused.append(1)
+        return with_kv_lens(self, *args, **kw)
+
+    monkeypatch.setattr(P.ArrayPlan, "with_kv_lens", counted)
+    pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, 16, seed=47)
+    gp = _base._GraphPrefillMasked(pr, 400, 1 << 20)
+    clean_k, clean_v = pr.k_nhd.clone(), pr.v_nhd.clone()
+    for i, (q_lens, kv_lens, blank) in enumerate(GRAPH_NAN_STEPS):
+        masks, lo = late_masks(q_lens, kv_lens, 128 // (Hq // Hkv), seed=i, blank=blank)
+        gp.plan(q_lens, kv_lens, masks)
+        set_pool_keys(pr, [[x] if x else [] for x in lo], v=48.0)
+        ref = _base._eager_masked(pr, gp.q, q_lens, kv_lens, masks)
+        set_pool_keys(pr, [range(x) for x in lo], k=float("nan"), v=float("nan"))
+        gp.launch()
+        torch.cuda.synchronize()
+        total = sum(q_lens)
+        assert torch.equal(bits(gp.out[:total]), bits(ref)), (i, q_lens, kv_lens)
+        assert_key_lo_is_eager(gp.w._batch_invariant._fixed, pr, q_lens, kv_lens, masks)
+        pr.k_nhd.copy_(clean_k)
+        pr.v_nhd.copy_(clean_v)
+    assert len(reused) == 1
+
+
+@needs_device
+def test_cuda_graph_key_set_bound_under_every_unit_kind_and_the_paired_placement():
+    """The device bound on the engine's fixed launch, plan after plan on one captured graph per placement: fused units, split
+    units folded in the kernel and by the fixup kernel, a window ANDed into the mask, and the paired placement (two Q tiles of
+    a request per CTA, the kernel bounding the pair by the smaller F_KEY_LO; an odd tile's empty partner is a copy of it), with
+    Q tiles whose rows see no key: their bound ``kv_len`` zeroes all their V rows and leaves a paired partner its own bound (0
+    there would let the NaN into the partner's rows). Every unit row holds its Q tile's eager F_KEY_LO, and every replay over
+    NaN keys below the masks' starts has the bits of an eager masked call on the clean cache."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.plan import (
+        DESC_FIELDS,
+        F_KEY_LO,
+        F_KVLEN,
+        F_ROWS,
+    )
+
+    D, Hq, Hkv, page = 64, 32, 8, 16  # the paired placement's head dim on SM100 parts
+    pr = Problem([1] * 3, [3000] * 3, Hq, Hkv, D, page, seed=48)
+    dev = pr.device
+    k, v = pr.cache("NHD")
+    clean_k, clean_v = k.clone(), v.clone()
+    max_rows = 400
+    g = torch.Generator(device="cpu").manual_seed(6)
+    q = (torch.randn(max_rows, Hq, D, generator=g) * 1.5).to(torch.bfloat16).to(dev)
+    base = engine.default_config(D=D)
+    two = replace(base, softmax_wgs=2, q2=True, kv_slots=2)
+    steps = (
+        # query and KV lengths, unit kind, fold, window, the request with a Q tile whose rows see no key
+        ([200, 100, 100], [3000, 1500, 700], "split", "auto", -1, 0),
+        ([40, 0, 90], [600, 0, 2900], "split", "fixup", -1, None),
+        ([100, 200, 100], [3000, 3000, 3000], "fused", "auto", -1, None),
+        ([3, 300, 65], [513, 2049, 640], "split", "inkernel", 700, None),
+        ([200, 100, 100], [3000, 1500, 700], "auto", "auto", -1, 1),
+    )
+    for cfg, sm in ((base, None), (two, 1)):
+        fixed = engine.FixedLaunch(
+            3,
+            None,
+            Hq,
+            Hkv,
+            D,
+            page,
+            cfg,
+            workspace(dev),
+            dev,
+            sm_count=sm,
+            max_rows=max_rows,
+            mask_mode="key_set",
+            key_buffer=torch.zeros(1 << 20, dtype=torch.uint8, device=dev),
+        )
+        indices_buf = torch.zeros(pr.kv_indices.numel(), dtype=torch.int32, device=dev)
+        out = torch.empty_like(q)
+        graph = None
+        pairs, mixed, kinds = 0, 0, set()
+        for n, (q_lens, kv_lens, policy, merge, window, blank) in enumerate(steps):
+            masks, lo = late_masks(
+                q_lens, kv_lens, 128 // (Hq // Hkv), seed=40 + n, blank=blank
+            )
+            indptr, idx, last = _base._prefix_tables(pr, kv_lens)
+            qo = torch.tensor(
+                [sum(q_lens[:b]) for b in range(len(q_lens) + 1)], dtype=torch.int32
+            )
+            planned = engine.plan_attention(
+                qo,
+                indptr,
+                last,
+                Hq,
+                Hkv,
+                D,
+                page,
+                window,
+                replace(cfg, split_policy=policy, merge=merge),
+                fixed=fixed,
+                key_mask=_base._flat(masks, dev),
+            )
+            indices_buf[: idx.numel()].copy_(idx)
+            plan = planned.plan
+            kinds.add((bool(plan.num_groups), bool(plan.num_fixup_groups)))
+            if cfg.q2:
+                # pairs of two live Q tiles, not only units alone with an empty partner
+                pairs += int((plan.launch_array[1::2, F_ROWS] > 0).sum())
+            args = (planned, q, k, v, fixed.kv_indptr, indices_buf, 1.0 / math.sqrt(D))
+            if graph is None:
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s):
+                    engine.run_attention(*args, out=out)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=s):
+                        engine.run_attention(*args, out=out)
+                torch.cuda.synchronize()
+            set_pool_keys(pr, [[x] if x else [] for x in lo], v=48.0)
+            ref = _base._eager_masked(pr, q, q_lens, kv_lens, masks, window)
+            set_pool_keys(pr, [range(x) for x in lo], k=float("nan"), v=float("nan"))
+            out.fill_(3.0)
+            graph.replay()
+            torch.cuda.synchronize()
+            total = sum(q_lens)
+            assert torch.equal(bits(out[:total]), bits(ref)), (cfg.q2, q_lens, policy)
+            assert bool((out[total:] == 3.0).all())
+            assert_key_lo_is_eager(fixed, pr, q_lens, kv_lens, masks, window)
+            if cfg.q2:
+                # live pairs of a Q tile without a visible key (bound kv_len) and one with
+                rows = (
+                    fixed.desc[: plan.launch_array.shape[0]]
+                    .cpu()
+                    .view(-1, 2, DESC_FIELDS)
+                )
+                keyless = rows[:, :, F_KEY_LO] == rows[:, :, F_KVLEN]
+                mixed += int(
+                    ((keyless[:, 0] != keyless[:, 1]) & (rows[:, 1, F_ROWS] > 0)).sum()
+                )
+            k.copy_(clean_k)
+            v.copy_(clean_v)
+        if cfg.q2:
+            assert pairs > 0 and mixed > 0
+        else:
+            assert kinds == {(False, False), (True, False), (True, True)}
+
+
+@needs_device
+def test_a_tile_without_a_visible_key_leaves_its_partner_its_bound():
+    """A custom mask whose tile A (tokens 0-31) sees only keys in 100-127 and whose tile B (tokens 32-63) sees no key: both
+    walk the request's first 128-key tile, so the paired placement puts them in one CTA, bounded by the smaller of their
+    F_KEY_LO. Every key below 100 holds NaN in K and V. B's bound is its kv_len: the row body zeroes every V row of B's tile,
+    and the pair keeps A's bound (with 0 there, the NaN reaches B's rows and, paired, A's through the masked keys' +0
+    weights). The default config and three paired configs on one SM give the clean cache's bits."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.plan import F_KEY_LO, F_QTOK0, F_REQ
+
+    D = 64  # the paired placement's head dim on every SM100 part (D = 128 needs 300 KB of shared memory)
+    pr = nan_problem(D, [64, 16], [1000, 700])
+    masks = visible_masks(pr, no_ranges(pr), NAN_WIN)
+    masks[0][:] = False
+    g = torch.Generator().manual_seed(7)
+    masks[0][:32, 100:128] = torch.rand(32, 28, generator=g) < 0.5
+    masks[0][:32, 100] = True
+    stale = set_keys(pr, [range(100), []], k=float("nan"), v=float("nan"))
+    key_sets = engine.pack_key_sets(
+        pr.q_lens, pr.kv_lens, _base._flat(masks, pr.device)
+    )
+    base = engine.default_config(D=D)
+    two = replace(base, softmax_wgs=2, q2=True, kv_slots=2)
+    want = None
+    for p in (pr, stale):
+        for cfg, sm in [(base, None)] + [
+            (replace(two, split_policy=s, merge=m), 1)
+            for s, m in (("auto", "auto"), ("split", "auto"), ("split", "inkernel"))
+        ]:
+            planned = engine.plan_attention(
+                pr.qo_indptr,
+                pr.kv_indptr,
+                pr.kv_last,
+                32,
+                8,
+                D,
+                16,
+                -1,
+                cfg,
+                None,
+                pr.device,
+                sm_count=sm,
+                key_sets=key_sets,
+            )
+            assert (planned.plan.num_launch is not None) == cfg.q2, cfg
+            out = engine.run_attention(
+                planned,
+                pr.q,
+                p.k_nhd,
+                p.v_nhd,
+                pr.kv_indptr,
+                pr.kv_indices,
+                1.0 / math.sqrt(D),
+                -1,
+                "NHD",
+                None,
+                cfg,
+            )
+            if want is None:
+                want = bits(out)
+                assert bool(torch.isfinite(out.float()).all())
+            assert torch.equal(bits(out), want), (cfg, sm, p is stale)
+            if cfg.q2 and p is stale:
+                # tiles A and B of request 0 share a CTA: A's bound 100, B's its kv_len
+                pairs = engine.pair_units(planned.plan.desc, 1)
+                ab = [
+                    (a[F_KEY_LO], b[F_KEY_LO])
+                    for a, b in zip(pairs[0::2], pairs[1::2], strict=True)
+                    if a[F_REQ] == b[F_REQ] == 0 and (a[F_QTOK0], b[F_QTOK0]) == (0, 32)
+                ]
+                assert ab and set(ab) == {(100, 1000)}, (cfg, ab)
 
 
 @needs_device

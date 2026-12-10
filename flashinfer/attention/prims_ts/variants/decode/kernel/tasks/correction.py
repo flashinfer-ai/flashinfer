@@ -20,6 +20,7 @@ from cutlass.experimental.task_scheduling.schedule_builder import domain_loop
 from cutlass.experimental.task_scheduling.task import Task
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_INST0, KV_INST1
+from .....device.task import runtime_domain_end
 from .common import (
     DecodeGenTask,
     LocalStatsState,
@@ -183,7 +184,7 @@ def create_correction_task(
 
         # LOOP: each iteration corrects O0 and O1 before later BMM2 waves
         # accumulate into the same TMEM columns.
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             local0_state, tail_0, tail_1 = correct_o(
                 tmem_softmax_local0,
                 tmem_stats_done0,
@@ -478,7 +479,7 @@ def create_correction_task_one_inst_qkv(
         )
         # LOOP: each payload/O pair corresponds to a completed BMM2 wave whose
         # accumulator must be max-corrected before more V work accumulates.
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             local_state, tail_0, tail_1 = correct_o(local_state, tail_0, tail_1)
         # TAIL: the final payload carries sum/new max and the final O stage is
         # normalized/stored instead of being staged for another accumulation.

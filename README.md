@@ -236,10 +236,10 @@ Users can customize their own attention variants with additional parameters. For
 
 ## CUDA Support
 
-**Supported CUDA Versions:** 12.9, 13.0, and 13.4 (PyTorch nightly)
+**Supported CUDA Versions:** 12.9, 13.0, 13.4, and 13.5 (PyTorch nightly)
 
 > **Note:** FlashInfer strives to follow PyTorch's supported CUDA versions plus the latest CUDA release.
-> CUDA 13.4 wheels are built with the preview toolkit and PyTorch nightly; runtime CI currently covers CUDA 12.9 and 13.0.
+> CUDA 13.4 and 13.5 wheels are built with the preview toolkit and PyTorch nightly; runtime CI currently covers CUDA 12.9 and 13.0.
 
 ## Adoption
 

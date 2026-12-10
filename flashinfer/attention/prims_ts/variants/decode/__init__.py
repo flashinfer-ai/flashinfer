@@ -28,6 +28,7 @@ from ...common.scales import (
 )
 
 from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.trace.templates.attention import (
     attention_ts_decode_trace_dispatch,
@@ -35,12 +36,14 @@ from flashinfer.trace.templates.attention import (
 )
 
 from ..q_token_kv_block_sparse_metadata import selection as sparse_selection
+from ...common.quant_output import implied_quant_out_dtype, prepare_out_scale
 from ...common.tensors import (
     attention_dtype_key,
     resolve_cuda_device,
     validate_runtime_device,
 )
 from ...common.workspace import (
+    is_cuda_stream_capturing,
     validate_workspace_buffer,
 )
 from ...common.attention_args import (
@@ -58,7 +61,9 @@ from ...common.paged_kv import (
     NativePagedKVCache,
     PagedKVCache,
     PagedKVScaleFactors,
+    normalize_native_paged_kv_cache,
     normalize_paged_kv_cache_views,
+    normalize_paged_kv_scale_factors,
     validate_block_table_metadata,
 )
 from .validation import (
@@ -69,6 +74,7 @@ from .validation import (
     validate_head_dim,
     validate_head_geometry,
     validate_max_kv_len,
+    out_scale_dtype_key,
     validate_out,
     validate_packed_q_plan_values,
     validate_q,
@@ -81,6 +87,7 @@ from .launch import (
     DecodeWorkspaceViews,
     bind_decode_workspace,
     decode_scratch_shapes,
+    decode_workspace_state_slice,
     get_compiled_decode,
     launch_decode,
     make_decode_compile_spec,
@@ -92,10 +99,114 @@ from .launch import (
     resolve_decode_workspace_layout,
     validate_decode_run_metadata_values,
 )
-from .plan import DecodePlanState, prepare_batch_decode_plan
+from .plan import DecodePlanState, detect_kv_cache_layout, prepare_batch_decode_plan
 
 if TYPE_CHECKING:
     pass
+
+
+@flashinfer_experimental_api
+def get_prims_ts_batch_decode_max_workspace_size(
+    max_batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    max_kv_len: int,
+    *,
+    seq_len_q: int = 1,
+    max_q_len: Optional[int] = None,
+    packed_query: bool = False,
+    q_dtype: torch.dtype = torch.float16,
+    k_dtype: Optional[torch.dtype] = None,
+    v_dtype: Optional[torch.dtype] = None,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    mask_type: Literal["dense", "causal"] = "dense",
+    window_left: int = -1,
+    kv_layout: Literal["HND", "NHD"] = "HND",
+    storage_page_size: Optional[int] = None,
+    device: Optional[Union[int, str, torch.device]] = None,
+    split_kv: bool = True,
+    use_attention_sinks: bool = False,
+    out_scale_dtype: Optional[torch.dtype] = None,
+) -> int:
+    """Return an upper-bound caller workspace in bytes across batch sizes ``1..max_batch_size``.
+
+    Split-KV scratch is non-monotonic in ``batch_size`` because splitting turns
+    off once the base grid fills the GPU. This helper sweeps the split-KV
+    regime up to the device wave limit plus ``max_batch_size``, returning a
+    size that safely backs one shared zero-initialized workspace for all plans
+    up to ``max_batch_size`` on one stream.
+    """
+    max_batch_size = validate_positive_int(max_batch_size, "max_batch_size")
+    is_packed, resolved_seq_len_q = resolve_q_mode(
+        seq_len_q=seq_len_q,
+        qo_indptr=None,
+        max_q_len=max_q_len,
+        require_packed_max=True,
+        packed_query=packed_query,
+        validate=True,
+    )
+    assert resolved_seq_len_q is not None
+    validate_head_geometry(num_qo_heads, num_kv_heads)
+    validate_decode_query_head_extent(
+        batch_size=max_batch_size,
+        num_qo_heads=num_qo_heads,
+        max_q_len=resolved_seq_len_q,
+    )
+    head_dim = validate_head_dim(head_dim)
+    page_size = validate_page_size(page_size)
+    storage_page_size = validate_storage_page_size(
+        page_size,
+        page_size if storage_page_size is None else storage_page_size,
+    )
+    max_kv_len = validate_max_kv_len(max_kv_len, "max_kv_len")
+    validate_layout(kv_layout)
+    validate_mask(mask_type)
+    window_left = validate_window_left(window_left, mask_type)
+    k_dtype, v_dtype = resolve_kv_dtypes(q_dtype, k_dtype, v_dtype, kv_dtype)
+    if out_dtype is None:
+        out_dtype = q_dtype
+    validate_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype, out_scale_dtype)
+    resolved_device, device_index = resolve_cuda_device(device)
+    validate_runtime_device(resolved_device)
+
+    if split_kv:
+        # Multi-wave wave-trimming and split-KV heuristics can select splits > 1
+        # at arbitrary intermediate batch sizes up to max_batch_size.
+        batch_sizes = list(range(1, max_batch_size + 1))
+    else:
+        batch_sizes = [max_batch_size]
+
+    max_bytes = 0
+    for candidate_batch in batch_sizes:
+        size = resolve_decode_workspace_layout(
+            candidate_batch,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            max_kv_len,
+            resolved_seq_len_q,
+            q_dtype,
+            k_dtype,
+            v_dtype,
+            out_dtype,
+            kv_layout,
+            mask_type,
+            is_packed,
+            window_left,
+            storage_page_size,
+            resolved_device,
+            split_kv=split_kv,
+            use_attention_sinks=use_attention_sinks,
+            out_scale_dtype=out_scale_dtype,
+            validate=False,
+        ).total_bytes
+        if size > max_bytes:
+            max_bytes = size
+    return max_bytes
 
 
 def get_prims_ts_batch_decode_workspace_size(
@@ -109,6 +220,7 @@ def get_prims_ts_batch_decode_workspace_size(
     seq_len_q: int = 1,
     qo_indptr: Optional[torch.Tensor] = None,
     max_q_len: Optional[int] = None,
+    packed_query: bool = False,
     q_dtype: torch.dtype = torch.float16,
     k_dtype: Optional[torch.dtype] = None,
     v_dtype: Optional[torch.dtype] = None,
@@ -121,6 +233,7 @@ def get_prims_ts_batch_decode_workspace_size(
     device: Optional[Union[int, str, torch.device]] = None,
     split_kv: bool = True,
     use_attention_sinks: bool = False,
+    out_scale_dtype: Optional[torch.dtype] = None,
     validate: bool = True,
 ) -> int:
     """Return caller-workspace bytes for one automatic FMHA policy.
@@ -155,7 +268,8 @@ def get_prims_ts_batch_decode_workspace_size(
     nonsplit execution when False. It is independent of Q layout and must
     match the value supplied to attention planning/launch.
     ``use_attention_sinks`` must also match planning because it can affect
-    the selected policy and scratch layout.
+    the selected policy and scratch layout. ``out_scale_dtype`` selects a
+    quantized output, as for planning; it sizes the 16-bit carrier plan.
 
     ``validate=False`` skips repeated input/device validation and packed-Q
     offset readbacks. The caller must ensure supported hardware, valid geometry,
@@ -174,6 +288,7 @@ def get_prims_ts_batch_decode_workspace_size(
         qo_indptr=qo_indptr,
         max_q_len=max_q_len,
         require_packed_max=True,
+        packed_query=packed_query,
         validate=validate,
     )
     assert resolved_seq_len_q is not None
@@ -201,7 +316,7 @@ def get_prims_ts_batch_decode_workspace_size(
     if out_dtype is None:
         out_dtype = q_dtype
     if validate:
-        validate_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype)
+        validate_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype, out_scale_dtype)
     inferred_device = (
         qo_indptr.device
         if device is None and isinstance(qo_indptr, torch.Tensor)
@@ -239,6 +354,7 @@ def get_prims_ts_batch_decode_workspace_size(
         resolved_device,
         split_kv=split_kv,
         use_attention_sinks=use_attention_sinks,
+        out_scale_dtype=out_scale_dtype,
         validate=validate,
     ).total_bytes
 
@@ -247,16 +363,17 @@ def get_prims_ts_batch_decode_workspace_size(
 class PrimsTSBatchDecodePlan:
     """Validated dense-page-table PrimTS state for framework hot paths.
 
-    The plan retains the K/V cache and scale tensors, dense block-table storage, compiled
-    callables, and typed workspace views validated at construction. Block-table
+    The plan retains dense block-table storage, compiled callables, and typed
+    workspace views validated at construction. K/V and their scale factors are
+    run arguments with the prepared dtype, layout and contiguity. Block-table
     and sequence-length values may change between completed launches, which is
     the contract needed by QToken-KvBlock-Sparse-Attention metadata builders. Query and output storage may
     also change, but must preserve the exact shape, dtype, device, and strides
     proven by the representative tensors passed to
     :func:`prepare_prims_ts_batch_decode_with_kv_cache`.
 
-    ``run`` deliberately omits repeated cache-stride validation, workspace
-    rebinding, and semantic-policy resolution. Storage overlap is not checked
+    ``run`` checks per-run K/V (``check_kv``) but omits workspace rebinding
+    and semantic-policy resolution; ``run_unchecked`` skips the K/V checks. Storage overlap is not checked
     during preparation or execution. The framework must keep retained tensors
     alive, keep output/workspace disjoint from the inputs and each other, and
     not mutate metadata concurrently with a launch or replay that reads it.
@@ -270,16 +387,25 @@ class PrimsTSBatchDecodePlan:
     q_dtype: torch.dtype
     out_dtype: torch.dtype
     head_dim: int
-    cache: NativePagedKVCache
-    k_sf_cache: torch.Tensor
-    v_sf_cache: torch.Tensor
-    k_sf_strides: tuple[int, int, int]
-    v_sf_strides: tuple[int, int, int]
+    kv_layout: Literal["HND", "NHD"]
+    kv_dtype: torch.dtype
+    v_dtype: torch.dtype
+    # HND (Hkv, storage_page_size, storage_head_dim) of the K/V views.
+    kv_shape: tuple[int, int, int]
+    nvfp4_interleaved_kv: bool
+    strided_scale_rows: bool
+    # Flat 2-D TensorMaps, compiled in at preparation, need contiguous caches.
+    flat_kv: bool
+    flat_kv_scales: bool
+    # Compact HND/NHD K/V storage the kernels were compiled for, when detected.
+    kv_cache_layout: Optional[str]
     seq_lens_kv: torch.Tensor
     qo_indptr: Optional[torch.Tensor]
     block_table: torch.Tensor
     q_token_kv_block_sparse_page_memberships: torch.Tensor
     workspace: DecodeWorkspaceViews
+    # Unread scale arguments for K/V without separate NVFP4 scale tensors.
+    scale_placeholder: torch.Tensor
     compiled_main: Callable[..., object]
     compiled_reducer: Optional[Callable[..., object]]
     softmax_scale: GlobalScale
@@ -300,8 +426,10 @@ class PrimsTSBatchDecodePlan:
     def run(
         self,
         query: torch.Tensor,
+        kv_cache: PagedKVCache,
         *,
         out: torch.Tensor,
+        kv_scale_factors: Optional[PagedKVScaleFactors] = None,
         softmax_scale: Optional[GlobalScale] = None,
         output_scale: Optional[GlobalScale] = None,
         lse: Optional[torch.Tensor] = None,
@@ -363,6 +491,7 @@ class PrimsTSBatchDecodePlan:
             enabled=self.use_attention_sinks,
             validate=validate,
         )
+        kv_tensors = self.check_kv(kv_cache, kv_scale_factors)
         result = self.run_unchecked(
             query,
             out,
@@ -370,8 +499,69 @@ class PrimsTSBatchDecodePlan:
             output_scale,
             lse=lse,
             attention_sinks=attention_sinks,
+            kv_tensors=kv_tensors,
         )
         return (result, lse) if return_lse else result
+
+    def check_kv(
+        self,
+        kv_cache: PagedKVCache,
+        kv_scale_factors: Optional[PagedKVScaleFactors] = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Check per-run K/V (and scales) against what the plan was prepared for.
+
+        Returns the launch tensors: (K, V) or (K, V, K_SF, V_SF).
+        """
+        separate_scales = self.kv_dtype == torch.uint8 and not self.nvfp4_interleaved_kv
+        if (kv_scale_factors is not None) != separate_scales:
+            raise ValueError(
+                "kv_scale_factors must be given exactly when the plan was "
+                "prepared with separate NVFP4 scale tensors"
+            )
+        cache = normalize_native_paged_kv_cache(
+            kv_cache, expected_device=self.device, kv_layout=self.kv_layout
+        )
+        k_cache, v_cache = cache.k_cache, cache.v_cache
+        if (
+            k_cache.dtype != self.kv_dtype
+            or v_cache.dtype != self.v_dtype
+            or tuple(k_cache.shape[1:]) != self.kv_shape
+        ):
+            raise ValueError("kv_cache must keep the prepared dtype and HND shape")
+        if self.flat_kv and not (
+            k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+            # Flat TensorMaps address token-head rows with Int32.
+            and k_cache.numel() // k_cache.shape[3] < (1 << 31)
+        ):
+            raise ValueError("this plan was prepared for flat (contiguous) K/V caches")
+        k_sf_cache, v_sf_cache, _, _ = normalize_paged_kv_scale_factors(
+            kv_scale_factors,
+            k_cache=k_cache,
+            logical_head_dim=self.head_dim,
+            interleaved=self.nvfp4_interleaved_kv,
+            strided_rows=self.strided_scale_rows,
+        )
+        if self.flat_kv_scales and not (
+            k_sf_cache.is_contiguous() and v_sf_cache.is_contiguous()
+        ):
+            raise ValueError("this plan was prepared for contiguous scale factors")
+        if self.kv_cache_layout is not None and self.kv_cache_layout != (
+            detect_kv_cache_layout(
+                k_cache,
+                v_cache,
+                k_sf_cache,
+                v_sf_cache,
+                num_kv_heads=k_cache.shape[1],
+                storage_page_size=k_cache.shape[2],
+                uses_scale_tensors=kv_scale_factors is not None,
+            )
+        ):
+            raise ValueError(f"this plan was prepared for {self.kv_cache_layout} K/V")
+        kv_tensors: tuple[torch.Tensor, ...] = (k_cache, v_cache)
+        if kv_scale_factors is not None:
+            kv_tensors += (k_sf_cache, v_sf_cache)
+        return kv_tensors
 
     def run_unchecked(
         self,
@@ -382,12 +572,26 @@ class PrimsTSBatchDecodePlan:
         direct_q1_inputs: Optional[tuple[Optional[torch.Tensor], ...]] = None,
         lse: Optional[torch.Tensor] = None,
         attention_sinks: Optional[torch.Tensor] = None,
+        *,
+        kv_tensors: tuple[torch.Tensor, ...],
     ) -> torch.Tensor:
-        """Launch state already proven by a framework-owned outer plan."""
+        """Launch state already proven by a framework-owned outer plan.
+
+        ``kv_tensors`` are HND (K, V) views, plus (K_SF, V_SF) for separate
+        NVFP4 scale factors.
+        """
 
         q_offsets = (
             self.workspace.cu_seqlens_q if self.qo_indptr is None else self.qo_indptr
         )
+        k_cache, v_cache = kv_tensors[:2]
+        if len(kv_tensors) == 4:
+            k_sf_cache, v_sf_cache = kv_tensors[2:]
+            k_sf_strides = k_sf_cache.stride()[:3]
+            v_sf_strides = v_sf_cache.stride()[:3]
+        else:
+            k_sf_cache = v_sf_cache = self.scale_placeholder
+            k_sf_strides = v_sf_strides = (0, 0, 0)
         direct_inputs = (
             self.direct_q1_inputs if direct_q1_inputs is None else direct_q1_inputs
         )
@@ -402,11 +606,12 @@ class PrimsTSBatchDecodePlan:
         out_view = out.view(-1, out.shape[-2], out.shape[-1])
         self.compiled_main(
             query_view,
-            self.cache.k_cache,
-            self.cache.v_cache,
-            self.k_sf_cache,
-            self.v_sf_cache,
+            k_cache,
+            v_cache,
+            k_sf_cache,
+            v_sf_cache,
             out_view,
+            None,
             None if lse is None else lse.view(-1, lse.shape[-1]),
             self.seq_lens_kv,
             q_offsets,
@@ -418,17 +623,13 @@ class PrimsTSBatchDecodePlan:
             self.workspace.attention_sinks
             if attention_sinks is None
             else attention_sinks,
-            self.cache.num_physical_pages,
-            self.cache.k_page_stride,
-            self.cache.k_head_stride,
-            self.cache.k_token_stride,
-            self.cache.v_page_stride,
-            self.cache.v_head_stride,
-            self.cache.v_token_stride,
-            self.k_sf_strides[0],
-            self.v_sf_strides[0],
-            *self.k_sf_strides[1:],
-            *self.v_sf_strides[1:],
+            k_cache.shape[0],
+            *k_cache.stride()[:3],
+            *v_cache.stride()[:3],
+            k_sf_strides[0],
+            v_sf_strides[0],
+            *k_sf_strides[1:],
+            *v_sf_strides[1:],
             softmax_scale,
             output_scale,
             self.requested_splits,
@@ -439,6 +640,7 @@ class PrimsTSBatchDecodePlan:
         if self.compiled_reducer is not None:
             self.compiled_reducer(
                 out_view,
+                None,
                 None if lse is None else lse.view(-1, lse.shape[-1]),
                 self.seq_lens_kv,
                 q_offsets,
@@ -473,6 +675,7 @@ def suggest_q_token_kv_block_sparse_group_size(
     seq_len_kv: Optional[int] = None,
     packed_query: bool = False,
     nvfp4_interleaved_kv: bool = False,
+    kv_dtype: Optional[torch.dtype] = None,
 ) -> int:
     """Suggest a QToken-KvBlock-Sparse-Attention group (G1-G8, G16 or G32).
 
@@ -517,7 +720,8 @@ def suggest_q_token_kv_block_sparse_group_size(
     head_dim : int
         Common Q/K/V head dimension: 64, 128, or 256.
     q_dtype : torch.dtype
-        Q/K/V dtype used to select the matching dense MMA recipe.
+        Q dtype used to select the matching dense MMA recipe (K/V storage may
+        differ, see ``kv_dtype`` and ``nvfp4_kv``).
     split_kv : bool
         Allow automatic split-KV fanout when True (default); False forces
         one KV partition. Pass False for prefill and True for decode,
@@ -555,12 +759,27 @@ def suggest_q_token_kv_block_sparse_group_size(
         scales in one row, ``kv_scale_factors=None`` at run) rather than
         separate scale tensors; the two layouts have separate latency
         constants. Default False. Used with ``nvfp4_kv=True`` only.
+    kv_dtype : torch.dtype, optional
+        K/V storage dtype of a cache that is not NVFP4, as passed to ``plan``.
+        ``None`` (default) or ``q_dtype`` means K/V stored in Q's dtype. Pass
+        ``torch.float8_e4m3fn`` with ``q_dtype=torch.bfloat16`` for BF16 Q
+        over an FP8 E4M3 cache: the suggestion is then the BF16 coverage rule
+        applied to the groups ``plan`` accepts for that cache, those with
+        ``G * num_qo_heads / num_kv_heads <= 64``, and it can differ from the
+        ``kv_dtype=None`` suggestion even when that one is within the bound.
+        That cache requires ``head_dim=256``, ``packed_query=False`` and
+        ``num_qo_heads / num_kv_heads <= 64``; other values raise
+        ``ValueError``, as does any other ``kv_dtype`` that differs from
+        ``q_dtype``. With ``nvfp4_kv=True`` it must be ``None``: any dtype,
+        including ``q_dtype`` and the ``torch.uint8`` that ``plan`` takes for
+        NVFP4 K/V, raises ``ValueError``.
 
     Returns
     -------
     int
         One of G1--G8, or G16/G32 for packed NVFP4 queries, subject to the
-        TileQ128 head-capacity bound.
+        TileQ128 head-capacity bound (``G * num_qo_heads / num_kv_heads <=
+        128``), or to the 64-row bound above for BF16 Q over FP8 E4M3 K/V.
     """
     from ..q_token_kv_block_sparse_metadata.grouping import suggest_group_size
 
@@ -580,6 +799,7 @@ def suggest_q_token_kv_block_sparse_group_size(
         seq_len_kv=seq_len_kv,
         packed_query=packed_query,
         nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        kv_dtype=kv_dtype,
     )
 
 
@@ -709,12 +929,14 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
     lse_mode: Literal["none", "base2"] = "none",
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
+    enable_pdl: Optional[bool] = None,
 ) -> PrimsTSBatchDecodePlan:
     """Validate and prepare a reusable dense-block-table PrimTS launch.
 
-    This setup API is intended for frameworks that keep K/V, block-table
-    metadata, and workspace storage stable while changing their values between launches.
-    Call :meth:`PrimsTSBatchDecodePlan.run` on the hot path.  The returned plan
+    This setup API is intended for frameworks that keep block-table metadata
+    and workspace storage stable while changing their values between launches.
+    Call :meth:`PrimsTSBatchDecodePlan.run` with each layer's K/V on the hot
+    path.  The returned plan
     is CUDA-graph compatible as long as captured tensor storage remains alive.
 
     Output and workspace must be disjoint from each other and from all inputs.
@@ -726,7 +948,8 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         Fixed ``[B, Hq, D]`` or ``[B, SQ, Hq, D]`` query, or packed
         ``[total_q, Hq, D]`` query when ``qo_indptr`` is supplied.
     kv_cache : torch.Tensor or tuple[torch.Tensor, torch.Tensor]
-        Combined or separate HND paged K/V storage.
+        Combined or separate HND paged K/V storage. It sets the K/V dtype,
+        layout and contiguity; runs pass their own K/V with that layout.
     workspace_buffer : torch.Tensor
         Caller-owned byte workspace, zero-initialized before the first launch
         for this semantic configuration.
@@ -767,6 +990,15 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         of shape () or (1,) on the query device. Types select the compiled signature;
         values are retained as run defaults. Softmax uses natural units. Tensor
         contents must stay finite and positive and may change during replay.
+    enable_pdl : bool, optional
+        Launch the attention kernel and its standalone reducer with
+        programmatic dependent launch (PDL); each kernel waits in-kernel for
+        the preceding grid before it reads its inputs. ``None`` (default)
+        enables it on devices that support PDL. ``True`` or ``None`` is
+        honoured where the selected launch supports PDL; split launches with
+        fused or cluster reduction use plain stream ordering, which is logged
+        at debug level. It does not change the selected launch or the
+        workspace size.
 
     Returns
     -------
@@ -806,6 +1038,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         use_q_token_kv_block_sparse_route=False,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        use_pdl=resolve_enable_pdl(enable_pdl, query.device),
         lse_mode=lse_mode,
         use_attention_sinks=use_attention_sinks,
     )
@@ -870,6 +1103,8 @@ class BatchDecodePagedTSWrapper:
         initialize_workspace: bool = True,
         softmax_scale: Optional[GlobalScale] = None,
         output_scale: GlobalScale = 1.0,
+        out_scale_dtype: Optional[torch.dtype] = None,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         """Select/cache a bounded paged-decode execution and bind reusable scratch.
 
@@ -890,7 +1125,24 @@ class BatchDecodePagedTSWrapper:
         the compiled signature; run() inherits these defaults. Device values
         must be finite and positive and may change in place during graph replay.
         Softmax scales use natural, not base-2, units.
-        """
+
+        ``out_scale_dtype`` selects a quantized output together with
+        ``out_dtype`` (MXFP8: ``out_dtype=torch.float8_e4m3fn`` with
+        ``out_scale_dtype`` ``torch.float8_e8m0fnu`` or ``torch.uint8``, one
+        UE8M0 scale per 32 channels), for every Q/K/V combination that
+        supports a 16-bit output. Block scales cover the [tokens, Hq * D]
+        output view, swizzled 128x4 as ``mxfp8_quantize`` writes them. The
+        kernel runs the FP16 (FP16 Q) or BF16 plan and quantizes in its final
+        stores.
+
+        ``enable_pdl`` launches the attention kernel and its standalone
+        reducer with programmatic dependent launch (PDL); each kernel waits
+        in-kernel for the preceding grid before it reads its inputs. ``None``
+        (default) enables it on devices that support PDL. ``True`` or ``None``
+        is honoured where the selected launch supports PDL; split launches
+        with fused or cluster reduction use plain stream ordering, which is
+        logged at debug level. It does not change the selected launch or the
+        workspace size."""
 
         if packed_query and max_q_len is None:
             raise ValueError("packed Q requires max_q_len in plan()")
@@ -933,6 +1185,7 @@ class BatchDecodePagedTSWrapper:
                 k_dtype,
                 v_dtype,
                 out_dtype,
+                out_scale_dtype,
             )
 
             planned_seq_lens = normalize_plan_seq_lens_kv(
@@ -961,6 +1214,7 @@ class BatchDecodePagedTSWrapper:
         device, device_index = resolve_cuda_device(device)
         if validate:
             validate_runtime_device(device)
+        enable_pdl = resolve_enable_pdl(enable_pdl, device)
         softmax_scale = normalize_scale(
             head_dim**-0.5 if softmax_scale is None else softmax_scale,
             "softmax_scale",
@@ -988,7 +1242,11 @@ class BatchDecodePagedTSWrapper:
             storage_page_size,
         )
         spec = resolve_decode_launch_spec(
-            *policy_args, split_kv=split_kv, use_attention_sinks=use_attention_sinks
+            *policy_args,
+            use_pdl=enable_pdl,
+            split_kv=split_kv,
+            use_attention_sinks=use_attention_sinks,
+            out_scale_dtype_key=out_scale_dtype_key(out_dtype, out_scale_dtype),
         )
         kv_prefix_mode: Literal["dynamic", "planned_full"] = "dynamic"
         kv_lengths_mode: Literal["dynamic", "planned_uniform_max"] = "dynamic"
@@ -1080,42 +1338,67 @@ class BatchDecodePagedTSWrapper:
             ("kv_lengths_mode", compile_spec.kv_lengths_mode),
             ("split_kv_allowed", split_kv),
         )
+        import cutlass.torch as cutlass_torch
+
+        # Partials follow the config's out_dtype (a quantized output's carrier)
+        # and its separate-partial dtype.
         workspace_layout = make_decode_workspace_layout(
             spec.scratch_shapes,
-            out_dtype,
+            cutlass_torch.dtype(spec.config.out_dtype),
             use_separate_reduction_kernel=(spec.config.use_separate_reduction_kernel),
             use_split_kv=spec.config.use_split_kv,
             scratch_reserve=spec.scratch_reserve,
+            bf16_separate_partials=spec.config.use_bf16_separate_partial_o,
         )
-        if workspace_buffer is None:
-            initialize_workspace = True
-            workspace_buffer = torch.empty(
-                workspace_layout.total_bytes,
-                device=device,
-                dtype=torch.int8,
+        with torch.cuda.device(device_index):
+            capturing = (
+                device.type == "cuda" and torch.cuda.is_current_stream_capturing()
             )
-        elif validate:
-            validate_workspace_buffer(
-                workspace_buffer,
-                device=device,
-                required_bytes=workspace_layout.total_bytes,
+            if workspace_buffer is None:
+                if capturing:
+                    raise RuntimeError(
+                        "pass a preallocated workspace_buffer to plan() during CUDA Graph capture"
+                    )
+                initialize_workspace = True
+                workspace_buffer = torch.empty(
+                    workspace_layout.total_bytes,
+                    device=device,
+                    dtype=torch.int8,
+                )
+            elif validate:
+                validate_workspace_buffer(
+                    workspace_buffer,
+                    device=device,
+                    required_bytes=workspace_layout.total_bytes,
+                )
+            else:
+                available_bytes = (
+                    workspace_buffer.numel() * workspace_buffer.element_size()
+                )
+                if available_bytes < workspace_layout.total_bytes:
+                    raise ValueError(
+                        "workspace_buffer is too small: requires at least "
+                        f"{workspace_layout.total_bytes} bytes, got {available_bytes}"
+                    )
+            workspace = bind_decode_workspace(workspace_buffer, workspace_layout)
+            if initialize_workspace and not capturing:
+                decode_workspace_state_slice(workspace_buffer, workspace_layout).zero_()
+            if planned_seq_lens is not None and capturing:
+                raise RuntimeError(
+                    "plan() with host seq_lens_kv is unsupported during CUDA Graph "
+                    "capture; pass seq_lens_kv to run() instead"
+                )
+            # Materialize from the normalized tuple so the plan never aliases
+            # caller-owned host or device storage.
+            planned_seq_lens_kv_device = (
+                None
+                if planned_seq_lens is None
+                else torch.tensor(
+                    planned_seq_lens,
+                    dtype=torch.int32,
+                    device=device,
+                )
             )
-        workspace = bind_decode_workspace(workspace_buffer, workspace_layout)
-        if initialize_workspace:
-            workspace.split_kv_counter.zero_()
-            workspace.cu_seqlens_q.zero_()
-            workspace.attention_sinks.zero_()
-        # Materialize from the normalized tuple so the plan never aliases
-        # caller-owned host or device storage.
-        planned_seq_lens_kv_device = (
-            None
-            if planned_seq_lens is None
-            else torch.tensor(
-                planned_seq_lens,
-                dtype=torch.int32,
-                device=device,
-            )
-        )
 
         candidate = DecodePlanState(
             softmax_scale=softmax_scale,
@@ -1134,6 +1417,7 @@ class BatchDecodePagedTSWrapper:
             k_dtype=k_dtype,
             v_dtype=v_dtype,
             out_dtype=out_dtype,
+            out_scale_dtype=out_scale_dtype,
             mask_type=mask_type,
             window_left=window_left,
             config=spec.config,
@@ -1151,12 +1435,7 @@ class BatchDecodePagedTSWrapper:
             storage_page_size=storage_page_size,
             use_attention_sinks=use_attention_sinks,
             requested_splits=spec.requested_splits or int(spec.config.splits_kv),
-            fixed_q_offsets=(
-                None
-                if packed_query
-                else torch.arange(batch_size + 1, device=device, dtype=torch.int32)
-                * seq_len_q
-            ),
+            fixed_q_offsets=None,
         )
         # This is the only wrapper mutation. Any failure above leaves the
         # previous complete plan revision usable.
@@ -1183,11 +1462,12 @@ class BatchDecodePagedTSWrapper:
         max_q_len: int | None = None,
         max_kv_len: int | None = None,
         out: Optional[torch.Tensor] = None,
+        out_scale: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: bool = False,
         attention_sinks: Optional[torch.Tensor] = None,
         validate: bool = True,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Launch paged FMHA using live lengths and request metadata.
 
         Uses the policy and compiled kernels prepared by plan(). Batch and query
@@ -1234,7 +1514,16 @@ class BatchDecodePagedTSWrapper:
 
         Enabled attention_sinks requires compact CUDA FP32 [Hq] natural-log logits
         after QK scaling. Values must be finite or -inf and add zero V contribution;
-        validation checks metadata without reading sink values."""
+        validation checks metadata without reading sink values.
+
+        Quantized-output plans write the format's data to ``out`` and its
+        block scales to ``out_scale``: a contiguous buffer of the planned
+        out_scale_dtype with round_up(tokens, 128) * round_up(Hq * D /
+        sf_vec_size, 4) swizzled scales, where tokens is B, B * SQ or total_q
+        (allocated flat when omitted). They return (out, out_scale), or
+        (out, out_scale, lse) with return_lse=True.
+        output_scale applies before quantization; scale padding is not written.
+        Inactive requests leave their scale bytes untouched like their output."""
 
         if not isinstance(validate, bool):
             raise TypeError("validate must be a bool")
@@ -1360,12 +1649,22 @@ class BatchDecodePagedTSWrapper:
             enabled=state.use_attention_sinks,
             validate=validate,
         )
+        # Plain-output plans skip scale handling; a stray out_scale still
+        # reaches prepare_out_scale, which rejects it.
+        runtime_out_scale = None
+        if out_scale is not None or state.out_scale_dtype is not None:
+            out_scale, runtime_out_scale = prepare_out_scale(
+                out_scale,
+                out_shape=tuple(runtime.out.shape),
+                out_dtype=state.out_dtype,
+                out_scale_dtype=state.out_scale_dtype,
+                device=state.device,
+                validate=validate,
+            )
         result = launch_decode(
             runtime,
             seq_lens_kv=effective_seq_lens,
-            qo_indptr=(
-                runtime_qo_indptr if state.packed_query else state.fixed_q_offsets
-            ),
+            qo_indptr=runtime_qo_indptr if state.packed_query else None,
             block_tables=block_tables,
             workspace=state.workspace,
             compiled_main=state.compiled_main,
@@ -1375,8 +1674,11 @@ class BatchDecodePagedTSWrapper:
             requested_splits=state.requested_splits,
             max_kv_len=max_kv_len,
             max_q_len=max_q_len,
+            out_scale=runtime_out_scale,
         )
-        return (result, lse) if return_lse else result
+        if out_scale is None:
+            return (result, lse) if return_lse else result
+        return (result, out_scale, lse) if return_lse else (result, out_scale)
 
 
 @flashinfer_experimental_api(trace=attention_ts_decode_trace_dispatch)
@@ -1406,7 +1708,9 @@ def batch_decode_with_paged_kv_cache(
     workspace_buffer: Optional[torch.Tensor] = None,
     max_kv_len: Optional[int] = None,
     validate: bool = True,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    out_scale: Optional[torch.Tensor] = None,
+    enable_pdl: Optional[bool] = None,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """One-shot fixed or packed-Q paged decode from fixed page tables.
 
     SQ1 preserves the ``[B, Hq, D]`` query/output contract. For fixed
@@ -1463,6 +1767,8 @@ def batch_decode_with_paged_kv_cache(
         Caller-owned output tensor.
     out_dtype : torch.dtype, optional
         Output dtype; defaults to ``out.dtype`` or the query dtype.
+        With ``out_scale`` it is the quantized data dtype, inferred from
+        ``out_scale.dtype`` when omitted.
     page_size : int, optional
         Semantic page-table size, defaulting to the physical cache extent.
         A smaller supported value must divide the physical extent and uses
@@ -1479,6 +1785,16 @@ def batch_decode_with_paged_kv_cache(
         Validate tensors and metadata values (may synchronize), default True.
         False trusts the caller and requires workspace and explicit bounds;
         skips tensor and metadata validation. Invalid inputs have undefined behavior.
+    out_scale : torch.Tensor, optional
+        Selects a quantized output and receives its block scales:
+        ``round_up(tokens, 128) * round_up(Hq * D / sf_vec_size, 4)`` swizzled
+        scales of a supported scale dtype (MXFP8: ``torch.float8_e8m0fnu``
+        or ``torch.uint8`` with ``float8_e4m3fn`` output). A quantized output
+        returns ``(output, out_scale)`` or ``(output, out_scale, lse)``.
+    enable_pdl : bool, optional
+        Launch with programmatic dependent launch (PDL). ``None`` (default)
+        enables it on devices that support PDL; see
+        :meth:`BatchDecodePagedTSWrapper.plan`.
 
     Returns
     -------
@@ -1525,7 +1841,8 @@ def batch_decode_with_paged_kv_cache(
     if not isinstance(validate, bool):
         raise TypeError("validate must be a bool")
     if validate or workspace_buffer is None or out is None:
-        if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        capture_device = q.device if isinstance(q, torch.Tensor) and q.is_cuda else None
+        if is_cuda_stream_capturing(capture_device):
             raise RuntimeError(
                 "CUDA graph capture requires workspace_buffer, max_kv_len, "
                 "out, validate=False, and explicit packed-Q bounds; warm up first"
@@ -1599,6 +1916,9 @@ def batch_decode_with_paged_kv_cache(
     num_qo_heads = int(q.shape[-2])
     if validate and out is not None and not isinstance(out, torch.Tensor):
         raise TypeError("out must be a torch.Tensor")
+    if out_scale is not None:
+        # The scale buffer selects a quantized output with its own dtype.
+        out_dtype = implied_quant_out_dtype(out_dtype, out_scale)
     out_dtype = (
         out_dtype
         if out_dtype is not None
@@ -1638,6 +1958,7 @@ def batch_decode_with_paged_kv_cache(
         k_dtype=k_cache.dtype,
         v_dtype=v_cache.dtype,
         out_dtype=out_dtype,
+        out_scale_dtype=None if out_scale is None else out_scale.dtype,
         mask_type=mask_type,
         window_left=window_left,
         use_attention_sinks=attention_sinks is not None,
@@ -1649,6 +1970,7 @@ def batch_decode_with_paged_kv_cache(
         initialize_workspace=allocate_workspace,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        enable_pdl=enable_pdl,
     )
     return wrapper.run(
         q,
@@ -1660,6 +1982,7 @@ def batch_decode_with_paged_kv_cache(
         softmax_scale=softmax_scale,
         output_scale=output_scale,
         out=out,
+        out_scale=out_scale,
         lse=lse,
         return_lse=return_lse,
         attention_sinks=attention_sinks,
@@ -1671,6 +1994,7 @@ __all__ = [
     "BatchDecodePagedTSWrapper",
     "PrimsTSBatchDecodePlan",
     "batch_decode_with_paged_kv_cache",
+    "get_prims_ts_batch_decode_max_workspace_size",
     "get_prims_ts_batch_decode_workspace_size",
     "make_q_token_kv_block_sparse_qo_indptr",
     "suggest_q_token_kv_block_sparse_group_size",

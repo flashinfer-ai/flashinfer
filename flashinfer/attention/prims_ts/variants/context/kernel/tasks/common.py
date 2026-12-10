@@ -23,8 +23,19 @@ from cutlass.experimental.task_scheduling.resources import MemoryResource, WorkQ
 from cutlass.experimental.task_scheduling.schedule_builder import work_tile_loop
 from cutlass.experimental.task_scheduling.task import Task
 from dataclasses import dataclass, field
+from .....device.task import TaskCacheStageInfoMixin
 from ..config import FmhaConfig
 from typing import Any
+
+
+class ContextTask(TaskCacheStageInfoMixin, Task):
+    """Default context task.
+
+    Resource work in HEAD/TAIL reads the K loop state from ``StageInfo``, which
+    tree-walking tasks leave unavailable outside the loop.
+    """
+
+    restore_loop_state_outside_loop = True
 
 
 @dataclass(kw_only=True)

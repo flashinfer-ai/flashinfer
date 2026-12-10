@@ -23,7 +23,6 @@ from ...device.schedule import (
     staged_pv_mma_v_tile_per_n,
     staged_qk_mma,
     staged_qk_mma_k_tile,
-    work_queue_tail,
 )
 from ..resources import (
     SmemKResource,
@@ -35,7 +34,7 @@ from ..resources import (
     TmemSResource,
     WorkThrottleBarrierResource,
 )
-from .common import MlaTask, capture_clc_work_tile_body
+from .common import MlaTask, capture_clc_work_tile_body, work_tile_region
 from ..work_queue import MlaWorkQueue
 
 
@@ -57,7 +56,10 @@ def create_mma_pv_direct_task(
     @schedule
     def mma_pv_direct_schedule(smem_v, smem_p, tmem_o, work_queue=None):
         """Consume one P/V pair and publish one O stage per K tile."""
-        with domain_loop(loop_start, loop_end, loop_step):
+        with (
+            work_tile_region(work_queue),
+            domain_loop(loop_start, loop_end, loop_step),
+        ):
             if per_n_o_pipeline:
                 staged_pv_mma_v_tile_per_n(
                     smem_v,
@@ -68,7 +70,6 @@ def create_mma_pv_direct_task(
                 )
             else:
                 staged_pv_mma_v_tile(smem_v, smem_p, tmem_o, iterations_pv)
-        work_queue_tail(work_queue, advance_label="advance_tile")
 
     schedule_result = (
         mma_pv_direct_schedule(smem_v, smem_p, tmem_o)
@@ -110,17 +111,17 @@ def create_mma_pv_task(
     @schedule
     def mma_pv_schedule(smem_kv, smem_p, tmem_o, work_queue=None):
         """Consume delayed V and P stages and accumulate O."""
-        with domain_loop(loop_start, loop_end, loop_step):
-            staged_pv_mma(smem_kv, smem_p, tmem_o, iterations_pv)
+        with work_tile_region(work_queue):
+            with domain_loop(loop_start, loop_end, loop_step):
+                staged_pv_mma(smem_kv, smem_p, tmem_o, iterations_pv)
 
-        staged_pv_mma(
-            smem_kv,
-            smem_p,
-            tmem_o,
-            iterations_pv,
-            is_tail=True,
-        )
-        work_queue_tail(work_queue, advance_label="advance_tile")
+            staged_pv_mma(
+                smem_kv,
+                smem_p,
+                tmem_o,
+                iterations_pv,
+                is_tail=True,
+            )
 
     schedule_result = (
         mma_pv_schedule(smem_kv, smem_p, tmem_o)
@@ -158,12 +159,12 @@ def create_mma_qk_direct_task(
     @schedule
     def mma_qk_direct_schedule(smem_q, smem_k, tmem_s, work_queue=None):
         """Consume Q once and publish one S stage per K tile."""
-        smem_q.wait()
-        smem_q.q_desc()
-        with domain_loop(loop_start, loop_end, loop_step):
-            staged_qk_mma_k_tile(smem_k, tmem_s, iterations_qk)
-        smem_q.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            smem_q.wait()
+            smem_q.q_desc()
+            with domain_loop(loop_start, loop_end, loop_step):
+                staged_qk_mma_k_tile(smem_k, tmem_s, iterations_qk)
+            smem_q.release()
 
     schedule_result = (
         mma_qk_direct_schedule(smem_q, smem_k, tmem_s)
@@ -206,15 +207,15 @@ def create_mma_qk_task(
     @schedule
     def mma_qk_schedule(smem_q, smem_kv, tmem_s, work_queue=None):
         """Consume Q/K stages and publish S for every k-tile."""
-        smem_q.wait()
-        smem_q.q_desc()
-        staged_qk_mma(smem_kv, tmem_s, iterations_qk)
-
-        with domain_loop(loop_start, loop_end, loop_step):
+        with work_tile_region(work_queue):
+            smem_q.wait()
+            smem_q.q_desc()
             staged_qk_mma(smem_kv, tmem_s, iterations_qk)
 
-        smem_q.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+            with domain_loop(loop_start, loop_end, loop_step):
+                staged_qk_mma(smem_kv, tmem_s, iterations_qk)
+
+            smem_q.release()
 
     schedule_result = (
         mma_qk_schedule(smem_q, smem_kv, tmem_s)

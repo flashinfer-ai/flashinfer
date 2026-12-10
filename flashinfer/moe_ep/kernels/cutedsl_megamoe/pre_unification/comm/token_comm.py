@@ -827,12 +827,76 @@ class TokenCommArgs:
         const_kwargs = {name: getattr(self, name) for name in _CONST_FIELDS}
         return TokenCommArgs(**rebuilt, **const_kwargs)
 
+
+@cute.jit
+def _next_live_expert(
+    current_expert_idx,
+    live_lo,
+    live_hi,
+    num_experts: cutlass.Constexpr[int],
+):
+    """Smallest expert index above ``current_expert_idx`` that has tokens, or
+    ``num_experts``; bit ``l`` of ``live_lo`` / ``live_hi`` = expert ``l`` /
+    ``32 + l`` has tokens (at most 64 local experts)."""
+    first = current_expert_idx + Int32(1)
+    next_expert_idx = Int32(num_experts)
+    if cutlass.const_expr(num_experts > 32):
+        hi = live_hi
+        if first > Int32(32):
+            hi = Int32(0)
+            if first < Int32(64):
+                hi = live_hi & (Int32(-1) << (first - Int32(32)))
+        if hi != Int32(0):
+            # index of the lowest set bit: popc of the bits below it
+            next_expert_idx = Int32(32) + Int32(
+                cute.arch.popc((hi & (Int32(0) - hi)) - Int32(1))
+            )
+    lo = Int32(0)
+    if first < Int32(32):
+        lo = live_lo & (Int32(-1) << first)
+    if lo != Int32(0):
+        next_expert_idx = Int32(
+            cute.arch.popc((lo & (Int32(0) - lo)) - Int32(1))
+        )
+    return next_expert_idx
+
+
 class TokenInPullTokenBackPush:
     """Current implementation: token-in pull, token-back push."""
 
     _skip_zero_expert_counts: bool = False
     GroupedLaneElems: int = 16
     GroupedChunkElems: int = 32 * GroupedLaneElems
+
+    # Optional forms of the pull protocol, set by the hybrid FP4 mega kernel;
+    # none changes a byte that is exchanged or stored.
+    # One NVLink barrier in the kernel tail (barrier signal of opposite sign).
+    single_barrier_tail: bool = False
+    # The dispatch pull steps from one expert with tokens to the next.
+    pull_skip_empty_experts: bool = False
+    # CTA 0 pushes only its non-zero send counts ...
+    push_live_counts: bool = False
+    # ... in one run-time loop instead of one unrolled block per pass.
+    dispatch_count_loop: bool = False
+    # Unrolled rounds of the serial pull's row choose in front of its
+    # run-time loop; -1 = all ``world_size + 1`` rounds and no loop.
+    dispatch_choose_unroll: int = -1
+    # CTA 0 alone prepares the dispatch and runs the first NVLink barrier.
+    solo_dispatch_preamble: bool = False
+    # Every CTA but CTA 0 returns after its roles; CTA 0 runs the tail.
+    early_cta_exit: bool = False
+    # The send-count atomics of dispatch_prep are issued back to back.
+    dispatch_count_exchange: bool = False
+    # Set with the forms: rank dedup (``rank_dedup_transfer``) replaces the
+    # serial pull; the dispatch-overlap forms and the live count push are not
+    # built with it.
+    rank_dedup: bool = False
+    # Second Int32 of grid_sync_counter: bit 30 = "go" behind the solo
+    # preamble, bits 0..15 = CTAs that have left.
+    _overlap_word_slot: int = 1
+    _overlap_go_bit: int = 0x40000000
+    _overlap_arrival_mask: int = 0xFFFF
+
     num_dispatch_warps: int = 4
     warp_threads: int = 32
     num_dispatch_threads: int = num_dispatch_warps * warp_threads
@@ -1227,6 +1291,8 @@ class TokenInPullTokenBackPush:
         self.sf_padding_block = sf_padding_block
         self.sf_atom_swizzled = sf_atom_swizzled
         self.parallel_scale_store = False
+        # Rank dedup: split the route-table scatter over all dispatch warps.
+        self.parallel_route_scatter = False
         self.source_major_dispatch = False
         self.cluster_tile_tokens = cluster_tile_tokens
         self.cluster_shape_mn = cluster_shape_mn
@@ -4053,6 +4119,93 @@ class TokenInPullTokenBackPush:
     def fc1_ready_counter_ptr(self, token_comm_args):
         return token_comm_args.fc1_ready_counter.iterator
 
+    def _intranode(self) -> bool:
+        # The forms below are written for the single-node dispatch group.
+        return not (
+            self.num_remote_nodes
+            or self.num_relay_warps
+            or self.enable_nccl_gin
+            or self.rail_proxy_gin
+        )
+
+    def _decode_protocol_ok(self, max_tokens: int) -> bool:
+        return (
+            self.uses_single_barrier_tail()
+            and not (self.rank_dedup or self.grouped_token_back)
+            and not self.reuse_forward_rank_routes
+            and not (self.token_back_standalone or self.enable_token_back)
+            and 0 < self.max_tokens_per_rank <= max_tokens
+        )
+
+    def _solo_prep_passes(self) -> int:
+        tokens_per_pass = (32 // self.num_topk) * self.active_dispatch_warps
+        return -(-max(int(self.max_tokens_per_rank), 0) // tokens_per_pass)
+
+    # The token and pass limits below are the largest the forms were verified
+    # with (passes: what a dispatch thread keeps in registers).
+    def uses_solo_preamble(self) -> bool:
+        return (
+            self.solo_dispatch_preamble
+            and self._decode_protocol_ok(64)
+            and self._skip_zero_expert_counts
+            and self.num_topk <= 32
+            and self._solo_prep_passes() <= 13
+        )
+
+    def uses_early_exit(self) -> bool:
+        return self.early_cta_exit and self._decode_protocol_ok(128)
+
+    def uses_count_exchange(self) -> bool:
+        passes = -(-self.num_total_experts // self.active_dispatch_threads)
+        return (
+            self.dispatch_count_exchange
+            and self._decode_protocol_ok(64)
+            and self._skip_zero_expert_counts
+            and not self.uses_solo_preamble()
+            and passes <= 16
+        )
+
+    def uses_single_barrier_tail(self) -> bool:
+        return (
+            self.single_barrier_tail
+            and self.world_size > 1
+            and not self.use_ncu
+            and self._intranode()
+        )
+
+    def uses_pull_skip_empty(self) -> bool:
+        return (
+            self.pull_skip_empty_experts
+            and self.num_experts_per_rank <= 64
+            and self._pull_batch == 1
+            and self.dispatch_pull_depth == 1
+            and self._intranode()
+        )
+
+    def uses_live_count_push(self) -> bool:
+        return (
+            self.push_live_counts
+            and self._skip_zero_expert_counts
+            and not self.rank_dedup
+            and self._intranode()
+        )
+
+    def uses_count_loop(self) -> bool:
+        passes = -(-self.num_total_experts // self.active_dispatch_threads)
+        return (
+            self.dispatch_count_loop
+            and self.uses_live_count_push()
+            and 2 <= passes <= 31
+        )
+
+    def uses_choose_loop(self) -> bool:
+        return (
+            self.dispatch_choose_unroll >= 0
+            and self._pull_batch == 1
+            and self.dispatch_pull_depth == 1
+            and self._intranode()
+        )
+
     @cute.jit
     def _cta_linear_id(self):
         """Grid-wide CTA id: ``bidz * cluster_size + %cluster_ctarank``.
@@ -4781,6 +4934,8 @@ class TokenInPullTokenBackPush:
             routes to the same expert, independent of grid size.  Needed when a
             forward and a backward launch must agree on the pool row order.
         """
+        if cutlass.const_expr(self.uses_solo_preamble()):
+            return  # CTA 0 prepared the whole rank (_solo_dispatch_prep)
         if cutlass.const_expr(
             self.grouped_token_back or self._skip_zero_expert_counts
         ):
@@ -4828,8 +4983,51 @@ class TokenInPullTokenBackPush:
                 number_of_threads=self.active_dispatch_threads,
             )
 
+            if cutlass.const_expr(self.uses_count_exchange()):
+                # All send-count atomics of the thread before its first store.
+                # The add is on the low word of the packed entry, which never
+                # carries: entries, bases and SMEM slots are the default's.
+                send_count_lo = cute.make_ptr(
+                    Int32,
+                    expert_send_count.iterator.toint(),
+                    expert_send_count.iterator.memspace,
+                )
+                exchange_passes: cutlass.Constexpr[int] = (
+                    self.num_total_experts + self.active_dispatch_threads - 1
+                ) // self.active_dispatch_threads
+                exchange_base = []
+                for _ in cutlass.range_constexpr(0, exchange_passes, 1):
+                    exchange_base.append(Int32(0))
+                for k in cutlass.range_constexpr(0, exchange_passes, 1):
+                    expert_id = Int32(
+                        k * self.active_dispatch_threads
+                        + warp_idx * self.warp_threads
+                        + lane_idx
+                    )
+                    if expert_id < Int32(self.num_total_experts):
+                        local_count = (smem_count_ptr + expert_id).load()
+                        # A count is never negative, so a thread that skips the
+                        # atomic keeps 0 here: the base the default stores.
+                        exchange_base[k] = local_count
+                        if local_count > Int32(0):
+                            exchange_base[k] = cute.arch.atomic_add(
+                                send_count_lo + expert_id * Int32(2),
+                                local_count,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                for k in cutlass.range_constexpr(0, exchange_passes, 1):
+                    expert_id = Int32(
+                        k * self.active_dispatch_threads
+                        + warp_idx * self.warp_threads
+                        + lane_idx
+                    )
+                    if expert_id < Int32(self.num_total_experts):
+                        (smem_count_ptr + expert_id).store(exchange_base[k])
             for offset in cutlass.range_constexpr(
-                0, self.num_total_experts, self.active_dispatch_threads,
+                0,
+                0 if self.uses_count_exchange() else self.num_total_experts,
+                self.active_dispatch_threads,
             ):
                 expert_id = Int32(offset + warp_idx * self.warp_threads + lane_idx)
                 if expert_id < Int32(self.num_total_experts):
@@ -4974,6 +5172,292 @@ class TokenInPullTokenBackPush:
                 num_tokens=num_tokens,
                 num_sms=num_sms,
             )
+
+    @cute.jit
+    def _load_overlap_word(self, grid_sync_counter, sm_idx, warp_idx, lane_idx):
+        """The overlap word as this launch found it (first dispatch thread of
+        CTA 0, else 0); non-zero only behind an aborted launch."""
+        overlap_word_value = Int32(0)
+        if sm_idx == Int32(0):
+            if warp_idx == Int32(0):
+                if lane_idx == Int32(0):
+                    overlap_word_value = cute.arch.load(
+                        grid_sync_counter.iterator + Int32(self._overlap_word_slot),
+                        Int32,
+                        sem="acquire",
+                        scope="gpu",
+                    )
+        return overlap_word_value
+
+    @cute.jit
+    def _stop_on_stale_overlap_word(self, overlap_word_value):
+        """Stop the launch for good if the overlap word was not zero at its
+        start (a stale "go" bit or stale arrivals would break the protocol);
+        recovery is a new workspace on every rank."""
+        while overlap_word_value != Int32(0):
+            _nanosleep(1000)
+
+    @cute.jit
+    def _solo_dispatch_prep(
+        self,
+        token_comm_storage,
+        topk_idx,
+        expert_send_count,
+        src_token_topk_idx,
+        peer_rank_ptr_mapper,
+        warp_idx,
+        lane_idx,
+        *,
+        local_rank,
+        num_tokens,
+        overlap_word_value,
+    ):
+        """``dispatch_prep`` of the whole rank by the active dispatch warps of
+        CTA 0: pass ``p`` handles the tokens the default gives to CTA ``p``.
+        Same counts and route words; only the slot order differs."""
+        thread_idx_in_dispatch = Int32(warp_idx * self.warp_threads + lane_idx)
+        smem_count_ptr = token_comm_storage.smem_expert_count.data_ptr()
+        i = thread_idx_in_dispatch
+        while i < Int32(self.num_total_experts):
+            (smem_count_ptr + i).store(Int32(0))
+            i = i + Int32(self.active_dispatch_threads)
+        cute.arch.barrier(
+            barrier_id=self.dispatch_intra_cta_bar_id,
+            number_of_threads=self.active_dispatch_threads,
+        )
+
+        tokens_per_warp: cutlass.Constexpr[int] = 32 // self.num_topk
+        active_lanes: cutlass.Constexpr[int] = tokens_per_warp * self.num_topk
+        solo_passes: cutlass.Constexpr[int] = self._solo_prep_passes()
+        # Tokens of one pass over all active dispatch warps of this CTA.
+        solo_pass_tokens: cutlass.Constexpr[int] = (
+            self.active_dispatch_warps * tokens_per_warp
+        )
+        token_in_pass = warp_idx * Int32(tokens_per_warp) + lane_idx // Int32(self.num_topk)
+        topk_slot = lane_idx % Int32(self.num_topk)
+        lane_live = lane_idx < Int32(active_lanes)
+
+        # All expert ids of this thread, loaded unconditionally (clamped
+        # index) so that the lanes of a warp do not diverge here.
+        solo_ids = []
+        for _ in cutlass.range_constexpr(0, solo_passes, 1):
+            solo_ids.append(Int32(-1))
+        for p in cutlass.range_constexpr(0, solo_passes, 1):
+            token_global = Int32(p * solo_pass_tokens) + token_in_pass
+            token_clamped = cutlass.min(token_global, Int32(num_tokens - 1))
+            raw_id = Int32(topk_idx[token_clamped, topk_slot])
+            if lane_live and token_global < Int32(num_tokens):
+                solo_ids[p] = raw_id
+        for p in cutlass.range_constexpr(0, solo_passes, 1):
+            if solo_ids[p] >= Int32(0):
+                cute.arch.atomic_add(
+                    smem_count_ptr + solo_ids[p],
+                    Int32(1),
+                    sem="relaxed",
+                    scope="cta",
+                )
+        cute.arch.sync_warp()
+        # A stale overlap word ends the launch here, in front of the barrier:
+        # no thread of this CTA reaches a store outside its shared memory.
+        self._stop_on_stale_overlap_word(overlap_word_value)
+        cute.arch.barrier(
+            barrier_id=self.dispatch_intra_cta_bar_id,
+            number_of_threads=self.active_dispatch_threads,
+        )
+
+        # Counts of this rank (first slot 0 for every expert).
+        for offset in cutlass.range_constexpr(
+            0, self.num_total_experts, self.active_dispatch_threads,
+        ):
+            expert_id = Int32(offset + warp_idx * self.warp_threads + lane_idx)
+            if expert_id < Int32(self.num_total_experts):
+                slot_ptr = smem_count_ptr + expert_id
+                local_count = (slot_ptr).load()
+                if local_count > Int32(0):
+                    cute.arch.store(
+                        expert_send_count.iterator + expert_id,
+                        Int64(local_count),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                    (slot_ptr).store(Int32(0))
+        cute.arch.barrier(
+            barrier_id=self.dispatch_intra_cta_bar_id,
+            number_of_threads=self.active_dispatch_threads,
+        )
+
+        # Route words (same word and address formula as dispatch_prep).
+        for p in cutlass.range_constexpr(0, solo_passes, 1):
+            expert_id = solo_ids[p]
+            if expert_id >= Int32(0):
+                token_global = Int32(p * solo_pass_tokens) + token_in_pass
+                dst_rank = expert_id // Int32(self.num_experts_per_rank)
+                local_expert = expert_id % Int32(self.num_experts_per_rank)
+                slot = cute.arch.atomic_add(
+                    smem_count_ptr + expert_id,
+                    Int32(1),
+                    sem="relaxed",
+                    scope="cta",
+                )
+                token_topk_word = Int32(token_global * self.num_topk + topk_slot)
+                MAX_SLOT_C: cutlass.Constexpr[int] = num_tokens * self.num_topk
+                elem_off = (
+                    (local_expert * Int32(self.world_size) + Int32(local_rank))
+                    * Int32(MAX_SLOT_C)
+                    + slot
+                ) * Int32(4)
+                peer_addr = peer_rank_ptr_mapper.map(
+                    src_token_topk_idx.iterator.toint(),
+                    dst_rank, Int64(elem_off),
+                )
+                stg_b32_raw(peer_addr, token_topk_word)
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def _solo_preamble_gate(self, grid_sync_counter, sm_idx, warp_idx, lane_idx):
+        """One-sided gate in place of the grid sync that closes
+        ``dispatch_barrier``: CTA 0 release-adds the "go" bit behind the NVLink
+        barrier, every other CTA waits for it; the tail's local reset clears it."""
+        overlap_word_ptr = grid_sync_counter.iterator + Int32(self._overlap_word_slot)
+        if warp_idx == Int32(0):
+            if lane_idx == Int32(0):
+                if sm_idx == Int32(0):
+                    red_add_release_gpu_s32(overlap_word_ptr, Int32(self._overlap_go_bit))
+                else:
+                    spin_wait(
+                        overlap_word_ptr,
+                        lambda v: (v & Int32(self._overlap_go_bit)) != Int32(0),
+                        fail_sleep_cycles=100,
+                    )
+                    cute.arch.fence_acq_rel_gpu()
+        cute.arch.barrier(
+            barrier_id=self.dispatch_intra_cta_bar_id,
+            number_of_threads=self.active_dispatch_threads,
+        )
+
+    @cute.jit
+    def _push_one_count(
+        self,
+        expert_recv_count,
+        expert_recv_count_sum,
+        peer_rank_ptr_mapper,
+        expert_id,
+        token_count_u32,
+        *,
+        local_rank,
+        num_sms,
+    ):
+        """The two peer writes of one positive count."""
+        dst_rank = expert_id // Int32(self.num_experts_per_rank)
+        dst_local_expert = expert_id % Int32(self.num_experts_per_rank)
+        erc_local_base = expert_recv_count.iterator.toint()
+        erc_elem_off = (
+            Int32(local_rank) * Int32(self.num_experts_per_rank)
+            + dst_local_expert
+        ) * Int32(8)
+        erc_peer_addr = peer_rank_ptr_mapper.map(
+            erc_local_base, dst_rank, Int64(erc_elem_off),
+        )
+        stg_b64_raw(erc_peer_addr, Int64(token_count_u32))
+        ercs_local_base = expert_recv_count_sum.iterator.toint()
+        ercs_peer_addr = peer_rank_ptr_mapper.map(
+            ercs_local_base, dst_rank,
+            Int64(dst_local_expert * Int32(8)),
+        )
+        red_add_relaxed_sys_u64_raw(
+            ercs_peer_addr,
+            (Int64(num_sms) << Int64(32)) | Int64(token_count_u32),
+        )
+
+    @cute.jit
+    def _push_live_counts(
+        self,
+        expert_send_count,
+        expert_recv_count,
+        expert_recv_count_sum,
+        peer_rank_ptr_mapper,
+        sm_idx,
+        warp_idx,
+        lane_idx,
+        *,
+        local_rank,
+        num_sms,
+    ):
+        """Count push of CTA 0 that writes only non-zero counts: the receive
+        counts are zero on every rank when a launch starts (every tail clears
+        them), so an omitted zero leaves what the default writes."""
+        if sm_idx == 0:
+            num_passes: cutlass.Constexpr[int] = (
+                self.num_total_experts + self.active_dispatch_threads - 1
+            ) // self.active_dispatch_threads
+            if cutlass.const_expr(self.uses_count_loop()):
+                thread_idx = warp_idx * self.warp_threads + lane_idx
+            token_counts = []
+            for _ in cutlass.range_constexpr(0, num_passes, 1):
+                token_counts.append(Int32(0))
+            # All loads of this thread, back to back (an expert id beyond the
+            # last expert keeps 0).
+            for k in cutlass.range_constexpr(0, num_passes, 1):
+                expert_id = Int32(
+                    k * self.active_dispatch_threads
+                    + warp_idx * self.warp_threads
+                    + lane_idx
+                )
+                if expert_id < Int32(self.num_total_experts):
+                    status_u64 = cute.arch.load(
+                        expert_send_count.iterator + expert_id,
+                        Int64,
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                    token_counts[k] = Int32(status_u64 & Int64(0xFFFFFFFF))
+            if cutlass.const_expr(self.uses_count_loop()):
+                # One run-time loop over the bit mask of the live passes.
+                live = Int32(0)
+                for k in cutlass.range_constexpr(0, num_passes, 1):
+                    if token_counts[k] > Int32(0):
+                        live = live | Int32(1 << k)
+                while live != Int32(0):
+                    # lowest set bit: popc of the bits below it
+                    pass_idx = Int32(
+                        cute.arch.popc((live & (Int32(0) - live)) - Int32(1))
+                    )
+                    live = live & (live - Int32(1))
+                    expert_id = (
+                        pass_idx * Int32(self.active_dispatch_threads) + thread_idx
+                    )
+                    token_count_u32 = token_counts[0]
+                    for k in cutlass.range_constexpr(1, num_passes, 1):
+                        if pass_idx == Int32(k):
+                            token_count_u32 = token_counts[k]
+                    self._push_one_count(
+                        expert_recv_count,
+                        expert_recv_count_sum,
+                        peer_rank_ptr_mapper,
+                        expert_id,
+                        token_count_u32,
+                        local_rank=local_rank,
+                        num_sms=num_sms,
+                    )
+            else:
+                for k in cutlass.range_constexpr(0, num_passes, 1):
+                    expert_id = Int32(
+                        k * self.active_dispatch_threads
+                        + warp_idx * self.warp_threads
+                        + lane_idx
+                    )
+                    token_count_u32 = token_counts[k]
+                    if token_count_u32 > Int32(0):
+                        self._push_one_count(
+                            expert_recv_count,
+                            expert_recv_count_sum,
+                            peer_rank_ptr_mapper,
+                            expert_id,
+                            token_count_u32,
+                            local_rank=local_rank,
+                            num_sms=num_sms,
+                        )
+            cute.arch.fence_acq_rel_sys()
 
     @cute.jit
     def _dispatch_prep_deterministic(
@@ -6962,20 +7446,34 @@ class TokenInPullTokenBackPush:
             else self.dispatch_intra_cta_bar_id
         )
 
-        if cutlass.const_expr(self.iket_enabled):
-            dispatch_grid_sync_range = _iket.range_start(
-                "megamoe_grid_sync_wait", IKET_MEGA_GRID_SYNC_WAIT_DISPATCH
+        # Behind the solo preamble CTA 0 prepared alone: no grid sync.
+        if cutlass.const_expr(not self.uses_solo_preamble()):
+            if cutlass.const_expr(self.iket_enabled):
+                dispatch_grid_sync_range = _iket.range_start(
+                    "megamoe_grid_sync_wait", IKET_MEGA_GRID_SYNC_WAIT_DISPATCH
+                )
+            software_grid_sync(
+                grid_sync_counter, sm_idx, num_sms, tid_in_group,
+                num_threads=barrier_threads, barrier_id=barrier_bar_id,
             )
-        software_grid_sync(
-            grid_sync_counter, sm_idx, num_sms, tid_in_group,
-            num_threads=barrier_threads, barrier_id=barrier_bar_id,
-        )
-        if cutlass.const_expr(self.iket_enabled):
-            _iket.range_end(
-                dispatch_grid_sync_range, IKET_MEGA_GRID_SYNC_WAIT_DISPATCH
-            )
+            if cutlass.const_expr(self.iket_enabled):
+                _iket.range_end(
+                    dispatch_grid_sync_range, IKET_MEGA_GRID_SYNC_WAIT_DISPATCH
+                )
 
-        if sm_idx == 0:
+        if cutlass.const_expr(self.uses_live_count_push()):
+            self._push_live_counts(
+                expert_send_count,
+                expert_recv_count,
+                expert_recv_count_sum,
+                peer_rank_ptr_mapper,
+                sm_idx,
+                warp_idx,
+                lane_idx,
+                local_rank=local_rank,
+                num_sms=num_sms,
+            )
+        elif sm_idx == 0:
             if dispatch_warps_only:
                 for offset in cutlass.range_constexpr(
                     0, self.num_total_experts, self.experts_per_dispatch_pass,
@@ -7044,10 +7542,28 @@ class TokenInPullTokenBackPush:
             local_rank=local_rank,
             sync_num_threads=barrier_threads,
             prologue_grid_sync=False,
-            epilogue_grid_sync=True,
+            epilogue_grid_sync=not self.uses_solo_preamble(),
             sync_barrier_id=barrier_bar_id,
             mc_base=mc_base,
         )
+        if cutlass.const_expr(self.uses_solo_preamble()):
+            self._solo_preamble_gate(grid_sync_counter, sm_idx, warp_idx, lane_idx)
+
+    @cute.jit
+    def _live_expert_masks(self, stored_num_tokens_per_expert):
+        """One bit per local expert that has tokens: a warp ballot of
+        ``stored_num_tokens_per_expert[i] > 0`` per pass ``i``."""
+        live_lo = Int32(
+            cute.arch.vote_ballot_sync(stored_num_tokens_per_expert[0] > Int32(0))
+        )
+        live_hi = Int32(0)
+        if cutlass.const_expr(len(stored_num_tokens_per_expert) > 1):
+            live_hi = Int32(
+                cute.arch.vote_ballot_sync(
+                    stored_num_tokens_per_expert[1] > Int32(0)
+                )
+            )
+        return live_lo, live_hi
 
     @cute.jit
     def _direct_fanout_hit_sfs(
@@ -8031,6 +8547,15 @@ class TokenInPullTokenBackPush:
                     )
         cute.arch.sync_warp()
 
+        skip_empty_experts: cutlass.Constexpr[bool] = self.uses_pull_skip_empty()
+        # Bound in either case: the loop body below names them.
+        live_lo = None
+        live_hi = None
+        if cutlass.const_expr(skip_empty_experts):
+            live_lo, live_hi = self._live_expert_masks(
+                stored_num_tokens_per_expert
+            )
+
         num_global_warps: cutlass.Constexpr[int] = (
             num_sms * self.active_dispatch_warps
         )
@@ -8102,7 +8627,17 @@ class TokenInPullTokenBackPush:
                     expert_sf_pool_block_offset = (
                         expert_sf_pool_block_offset + prev_sf_block_count
                     )
-                current_expert_idx = current_expert_idx + Int32(1)
+                if cutlass.const_expr(skip_empty_experts):
+                    # An expert without tokens is never the current expert of
+                    # a pulled row: step to the next one with tokens.
+                    current_expert_idx = _next_live_expert(
+                        current_expert_idx,
+                        live_lo,
+                        live_hi,
+                        self.num_experts_per_rank,
+                    )
+                else:
+                    current_expert_idx = current_expert_idx + Int32(1)
                 if current_expert_idx < Int32(self.num_experts_per_rank):
                     expert_start_idx = expert_end_idx
                     scheduled_value = Int32(0)
@@ -8167,8 +8702,50 @@ class TokenInPullTokenBackPush:
                 token_idx_in_rank = Int32(0)
 
                 decided = Int32(0)
-                for _round in cutlass.range_constexpr(0, self.world_size + 1, 1):
+                unrolled_rounds: cutlass.Constexpr[int] = (
+                    self.dispatch_choose_unroll
+                    if self.uses_choose_loop()
+                    else self.world_size + 1
+                )
+                for _round in cutlass.range_constexpr(0, unrolled_rounds, 1):
                     if decided == Int32(0):
+                        active = remaining_lane > Int32(0)
+                        mask = cute.arch.vote_ballot_sync(active)
+                        num_active_ranks = Int32(cute.arch.popc(Int32(mask)))
+                        v_for_min = Int32(0x7FFFFFFF)
+                        if active:
+                            v_for_min = remaining_lane
+                        length = Int32(
+                            cute.arch.warp_redux_sync(v_for_min, "min")
+                        )
+
+                        if num_active_ranks > Int32(0):
+                            num_round_tokens = length * num_active_ranks
+                            if slot_idx < num_round_tokens:
+                                slot_idx_in_round = slot_idx % num_active_ranks
+                                current_rank_in_expert_idx = fns_b32(
+                                    Int32(mask),
+                                    Int32(0),
+                                    slot_idx_in_round + Int32(1),
+                                )
+                                token_idx_in_rank = offset + (
+                                    slot_idx // num_active_ranks
+                                )
+                                decided = Int32(1)
+                            else:
+                                slot_idx = slot_idx - num_round_tokens
+                                offset = offset + length
+                                if remaining_lane > length:
+                                    remaining_lane = remaining_lane - length
+                                else:
+                                    remaining_lane = Int32(0)
+                        else:
+                            decided = Int32(1)
+                if cutlass.const_expr(unrolled_rounds < self.world_size + 1):
+                    # The remaining rounds as one run-time loop of the same
+                    # statements; it ends within world_size + 1 rounds, the
+                    # number the unrolled form emits.
+                    while decided == Int32(0):
                         active = remaining_lane > Int32(0)
                         mask = cute.arch.vote_ballot_sync(active)
                         num_active_ranks = Int32(cute.arch.popc(Int32(mask)))
@@ -10486,10 +11063,14 @@ class TokenInPullTokenBackPush:
                 status = nvlink_barrier_counter[0] & Int32(3)
                 signal_phase = status & Int32(1)
                 signal_sign = status >> Int32(1)
-                signal_delta = Int32(1)
-                target = Int32(barrier_ranks)
+                # Opposite sign with ``single_barrier_tail``.
+                toward: cutlass.Constexpr[int] = (
+                    -1 if self.uses_single_barrier_tail() else 1
+                )
+                signal_delta = Int32(toward)
+                target = Int32(toward * barrier_ranks)
                 if signal_sign != Int32(0):
-                    signal_delta = Int32(-1)
+                    signal_delta = Int32(-toward)
                     target = Int32(0)
 
                 nbs_local_base = nvlink_barrier_signal.iterator.toint()
@@ -10622,81 +11203,157 @@ class TokenInPullTokenBackPush:
                 index += workers * 32
             software_grid_sync(grid_sync_counter, cta, sm_count, group_threads,
                                num_threads=self.active_dispatch_threads)
-            pair = worker
-            while pair < self.num_experts_per_rank * self.world_size:
-                expert = pair // self.world_size
-                src = pair % self.world_size
+            if cutlass.const_expr(self.parallel_route_scatter and self.peer_stripe_rows == 0):
+                # Split scatter: every warp walks the experts with running
+                # bases and writes, of pair (expert, source), the 32-route
+                # chunks c with (pair + c) % workers == worker, so a long pair
+                # does not hold the other warps in the grid sync below. One
+                # writer per route; the table is the serial form's. Peer
+                # stripes keep the serial form.
                 row_base, sf_base, ready_base = Int32(0), Int32(0), Int32(0)
                 dense_base = Int32(0)
-                for e in cutlass.range(expert, unroll=1):
-                    n = Int32(expert_recv_count_sum[e])
-                    dense_base += n
-                    row_base += ((n + self.token_padding_block - 1) // self.token_padding_block) * self.token_padding_block
-                    sf_base += ((n + self.sf_padding_block - 1) // self.sf_padding_block) * self.sf_padding_block
-                    ready_base += (n + self.cluster_tile_tokens - 1) // self.cluster_tile_tokens
-                if cutlass.const_expr(ragged_width > 0):
-                    peer_count = Int32(0x7fffffff)
-                    if lane < self.world_size:
-                        peer_count = Int32(expert_recv_count[lane, expert])
-                    common_rows = Int32(cute.arch.warp_redux_sync(peer_count, "min"))
-                    counts = []
-                    for peer in cutlass.range_constexpr(self.world_size):
-                        counts.append(cute.arch.shuffle_sync(peer_count, peer))
-                    peer_slot = (src + self.world_size - peer_origin) % self.world_size
-                    prior = Int32(0)
-                elif cutlass.const_expr(self.peer_stripe_rows > 0):
-                    peer_count = Int32(0)
-                    if lane < self.world_size:
-                        peer_count = Int32(expert_recv_count[lane, expert])
-                    first_count = cute.arch.shuffle_sync(peer_count, 0)
-                    unequal = cute.arch.vote_ballot_sync(
-                        (lane < self.world_size) & (peer_count != first_count)
-                    )
-                    preceding = Int32(0)
-                    if lane < src:
-                        preceding = peer_count
-                    prior = Int32(cute.arch.warp_redux_sync(preceding, "add"))
-                    peer_slot = (src + self.world_size - peer_origin) % self.world_size
-                else:
-                    prior = Int32(0)
-                    for r in cutlass.range(src, unroll=1):
-                        prior += Int32(expert_recv_count[r, expert])
-                pos = lane
-                while pos < Int32(expert_recv_count[src, expert]):
-                    slot = src_token_topk_idx[expert, src, pos]
-                    key = src * tokens * self.num_topk + slot
-                    rel = prior + pos
+                chunk = worker
+                for expert in cutlass.range(self.num_experts_per_rank, unroll=1):
+                    # An expert without rows has no route and moves no base.
+                    n = Int32(expert_recv_count_sum[expert])
+                    if n > Int32(0):
+                        if chunk < ((n + Int32(31)) >> Int32(5)) + Int32(self.world_size - 1):
+                            peer_count = Int32(0)
+                            if lane < self.world_size:
+                                peer_count = Int32(expert_recv_count[lane, expert])
+                            # On source s this warp starts at chunk (chunk - s)
+                            # % workers. From max_chunks + world_size - 1 on,
+                            # that is past the last chunk of every source.
+                            max_chunks = (Int32(cute.arch.warp_redux_sync(peer_count, "max")) + Int32(31)) >> Int32(5)
+                            if chunk < max_chunks + Int32(self.world_size - 1):
+                                if cutlass.const_expr(ragged_width > 0):
+                                    ragged_count = Int32(0x7fffffff)
+                                    if lane < self.world_size:
+                                        ragged_count = peer_count
+                                    common_rows = Int32(cute.arch.warp_redux_sync(ragged_count, "min"))
+                                    counts = []
+                                    for peer in cutlass.range_constexpr(self.world_size):
+                                        counts.append(cute.arch.shuffle_sync(peer_count, peer))
+                                prior = Int32(0)
+                                turn = chunk
+                                for src in cutlass.range(self.world_size, unroll=1):
+                                    count = Int32(cute.arch.shuffle_sync(peer_count, src))
+                                    if cutlass.const_expr(ragged_width > 0):
+                                        peer_slot = (src + self.world_size - peer_origin) % self.world_size
+                                    pos = turn * Int32(32) + lane
+                                    while pos < count:
+                                        slot = src_token_topk_idx[expert, src, pos]
+                                        key = src * tokens * self.num_topk + slot
+                                        rel = prior + pos
+                                        if cutlass.const_expr(ragged_width > 0):
+                                            # The stripe order of the serial form.
+                                            stripe_start = (pos // ragged_width) * ragged_width
+                                            within = pos - stripe_start
+                                            rel = stripe_start * self.world_size + peer_slot * ragged_width + within
+                                            if stripe_start + ragged_width > common_rows:
+                                                rel = within
+                                                for peer in cutlass.range_constexpr(self.world_size):
+                                                    peer_rows = counts[peer]
+                                                    rel += cutlass.min(peer_rows, stripe_start)
+                                                    order = (Int32(peer) + self.world_size - peer_origin) % self.world_size
+                                                    if peer_rows > stripe_start and order < peer_slot:
+                                                        rel += cutlass.min(peer_rows - stripe_start, Int32(ragged_width))
+                                        if cutlass.const_expr(not self.source_major_dispatch):
+                                            rank_routes[groups * self.num_topk + dense_base + rel, 0] = key
+                                        rank_routes[key, 0] = row_base + rel
+                                        rank_routes[key, 1] = sf_base + rel
+                                        rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
+                                        pos += workers * 32
+                                    if cutlass.const_expr(ragged_width == 0):
+                                        prior += count
+                                    turn -= Int32(1)
+                                    if turn < 0:
+                                        turn += workers
+                        dense_base += n
+                        row_base += ((n + self.token_padding_block - 1) // self.token_padding_block) * self.token_padding_block
+                        sf_base += ((n + self.sf_padding_block - 1) // self.sf_padding_block) * self.sf_padding_block
+                        ready_base += (n + self.cluster_tile_tokens - 1) // self.cluster_tile_tokens
+                    # Every expert, also a skipped one, moves the chunk by
+                    # one per source.
+                    chunk -= Int32(self.world_size)
+                    while chunk < 0:
+                        chunk += workers
+            else:
+                pair = worker
+                while pair < self.num_experts_per_rank * self.world_size:
+                    expert = pair // self.world_size
+                    src = pair % self.world_size
+                    row_base, sf_base, ready_base = Int32(0), Int32(0), Int32(0)
+                    dense_base = Int32(0)
+                    for e in cutlass.range(expert, unroll=1):
+                        n = Int32(expert_recv_count_sum[e])
+                        dense_base += n
+                        row_base += ((n + self.token_padding_block - 1) // self.token_padding_block) * self.token_padding_block
+                        sf_base += ((n + self.sf_padding_block - 1) // self.sf_padding_block) * self.sf_padding_block
+                        ready_base += (n + self.cluster_tile_tokens - 1) // self.cluster_tile_tokens
                     if cutlass.const_expr(ragged_width > 0):
-                        stripe_start = (pos // ragged_width) * ragged_width
-                        within = pos - stripe_start
-                        rel = stripe_start * self.world_size + peer_slot * ragged_width + within
-                        if stripe_start + ragged_width > common_rows:
-                            # Completed stripes, then preceding live peers in the
-                            # current stripe. The last stripe may be short or empty.
-                            rel = within
-                            for peer in cutlass.range_constexpr(self.world_size):
-                                count = counts[peer]
-                                rel += cutlass.min(count, stripe_start)
-                                order = (Int32(peer) + self.world_size - peer_origin) % self.world_size
-                                if count > stripe_start and order < peer_slot:
-                                    rel += cutlass.min(count - stripe_start, Int32(ragged_width))
+                        peer_count = Int32(0x7fffffff)
+                        if lane < self.world_size:
+                            peer_count = Int32(expert_recv_count[lane, expert])
+                        common_rows = Int32(cute.arch.warp_redux_sync(peer_count, "min"))
+                        counts = []
+                        for peer in cutlass.range_constexpr(self.world_size):
+                            counts.append(cute.arch.shuffle_sync(peer_count, peer))
+                        peer_slot = (src + self.world_size - peer_origin) % self.world_size
+                        prior = Int32(0)
                     elif cutlass.const_expr(self.peer_stripe_rows > 0):
-                        if unequal == 0:
-                            # Stripe equal-length source segments across NVLink peers.
-                            # Rotate the first peer so receivers do not all pull from rank 0.
-                            if cutlass.const_expr(peer_width == 1):
-                                rel = pos * self.world_size + peer_slot
-                            else:
-                                peer_start = (pos // peer_width) * peer_width
-                                width = cutlass.min(first_count - peer_start, Int32(peer_width))
-                                rel = peer_start * self.world_size + peer_slot * width + pos - peer_start
-                    if cutlass.const_expr(not self.source_major_dispatch):
-                        rank_routes[groups * self.num_topk + dense_base + rel, 0] = key
-                    rank_routes[key, 0] = row_base + rel
-                    rank_routes[key, 1] = sf_base + rel
-                    rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
-                    pos += Int32(32)
-                pair += workers
+                        peer_count = Int32(0)
+                        if lane < self.world_size:
+                            peer_count = Int32(expert_recv_count[lane, expert])
+                        first_count = cute.arch.shuffle_sync(peer_count, 0)
+                        unequal = cute.arch.vote_ballot_sync(
+                            (lane < self.world_size) & (peer_count != first_count)
+                        )
+                        preceding = Int32(0)
+                        if lane < src:
+                            preceding = peer_count
+                        prior = Int32(cute.arch.warp_redux_sync(preceding, "add"))
+                        peer_slot = (src + self.world_size - peer_origin) % self.world_size
+                    else:
+                        prior = Int32(0)
+                        for r in cutlass.range(src, unroll=1):
+                            prior += Int32(expert_recv_count[r, expert])
+                    pos = lane
+                    while pos < Int32(expert_recv_count[src, expert]):
+                        slot = src_token_topk_idx[expert, src, pos]
+                        key = src * tokens * self.num_topk + slot
+                        rel = prior + pos
+                        if cutlass.const_expr(ragged_width > 0):
+                            stripe_start = (pos // ragged_width) * ragged_width
+                            within = pos - stripe_start
+                            rel = stripe_start * self.world_size + peer_slot * ragged_width + within
+                            if stripe_start + ragged_width > common_rows:
+                                # Completed stripes, then preceding live peers in the
+                                # current stripe. The last stripe may be short or empty.
+                                rel = within
+                                for peer in cutlass.range_constexpr(self.world_size):
+                                    count = counts[peer]
+                                    rel += cutlass.min(count, stripe_start)
+                                    order = (Int32(peer) + self.world_size - peer_origin) % self.world_size
+                                    if count > stripe_start and order < peer_slot:
+                                        rel += cutlass.min(count - stripe_start, Int32(ragged_width))
+                        elif cutlass.const_expr(self.peer_stripe_rows > 0):
+                            if unequal == 0:
+                                # Stripe equal-length source segments across NVLink peers.
+                                # Rotate the first peer so receivers do not all pull from rank 0.
+                                if cutlass.const_expr(peer_width == 1):
+                                    rel = pos * self.world_size + peer_slot
+                                else:
+                                    peer_start = (pos // peer_width) * peer_width
+                                    width = cutlass.min(first_count - peer_start, Int32(peer_width))
+                                    rel = peer_start * self.world_size + peer_slot * width + pos - peer_start
+                        if cutlass.const_expr(not self.source_major_dispatch):
+                            rank_routes[groups * self.num_topk + dense_base + rel, 0] = key
+                        rank_routes[key, 0] = row_base + rel
+                        rank_routes[key, 1] = sf_base + rel
+                        rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
+                        pos += Int32(32)
+                    pair += workers
             software_grid_sync(grid_sync_counter, cta, sm_count, group_threads,
                                num_threads=self.active_dispatch_threads)
         buf = storage.pull_buffer.data_ptr() + warp * self.hidden_bytes
@@ -11176,6 +11833,33 @@ class TokenInPullTokenBackPush:
                     prologue_grid_sync=False, epilogue_grid_sync=True, sync_threads=self.active_dispatch_threads,
                 )
             else:
+                # CTA 0 reads the overlap word before anything of this launch
+                # can have written it.
+                overlap_word_at_start = None
+                if cutlass.const_expr(
+                    self.uses_solo_preamble() or self.uses_early_exit()
+                ):
+                    overlap_word_at_start = self._load_overlap_word(
+                        token_comm_args.grid_sync_counter,
+                        cta_linear_id,
+                        local_warp_idx,
+                        lane_idx,
+                    )
+
+                if cutlass.const_expr(self.uses_solo_preamble()):
+                    if cta_linear_id == Int32(0):
+                        self._solo_dispatch_prep(
+                            token_comm_storage,
+                            token_comm_args.topk_idx,
+                            token_comm_args.expert_send_count,
+                            token_comm_args.src_token_topk_idx,
+                            token_comm_args.peer_rank_ptr_mapper,
+                            local_warp_idx,
+                            lane_idx,
+                            local_rank=token_comm_args.local_rank,
+                            num_tokens=token_comm_args.input_token_buffer.shape[0],
+                            overlap_word_value=overlap_word_at_start,
+                        )
                 self.dispatch_prep(
                     token_comm_storage,
                     token_comm_args.topk_idx,
@@ -11193,6 +11877,10 @@ class TokenInPullTokenBackPush:
                     route_extent=token_comm_args.dispatch_route_extent,
                     token_rank_mask=token_comm_args.token_rank_mask,
                 )
+                if cutlass.const_expr(
+                    self.uses_early_exit() and not self.uses_solo_preamble()
+                ):
+                    self._stop_on_stale_overlap_word(overlap_word_at_start)
 
                 if iket_active:
                     _iket.range_pop()
@@ -11840,6 +12528,12 @@ class TokenInPullTokenBackPush:
         )
         nb_kernel_tail.arrive_and_wait()
 
+        if cutlass.const_expr(self.uses_single_barrier_tail()):
+            self._kernel_tail_single_barrier(
+                token_comm_args, warp_idx=warp_idx, lane_idx=lane_idx
+            )
+            return
+
         # Only the dispatch warps run NVLink cleanup; standalone token-back
         # warps (>= token_back_warp_start) just join the rendezvous above.
         if (warp_idx >= self.dispatch_warp_start) and (
@@ -12105,6 +12799,158 @@ class TokenInPullTokenBackPush:
                     token_comm_args.pipeline_timing[
                         cta_linear_id, warp_idx, PIPELINE_STAGE_TAIL, 1
                     ] = tail_t1
+
+    @cute.jit
+    def _kernel_tail_single_barrier(self, token_comm_args, *, warp_idx, lane_idx):
+        """Kernel tail with one NVLink barrier: a rank signals once, after its
+        roles have ended and CTA 0 has zeroed the shared prefix, which implies
+        what the two barriers of the default tail imply."""
+        if cutlass.const_expr(
+            self.uses_early_exit()
+            and self.cluster_shape_mn[0] * self.cluster_shape_mn[1] > 1
+        ):
+            # Every thread of the cluster ends its roles before a CTA returns.
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
+        if (warp_idx >= self.dispatch_warp_start) and (
+            warp_idx < self.dispatch_warp_start + self.num_dispatch_warps
+        ):
+            cta_linear_id = self._cta_linear_id()
+            local_warp_idx = Int32(warp_idx) - Int32(self.dispatch_warp_start)
+            if cutlass.const_expr(self.uses_early_exit()):
+                self._kernel_tail_early_exit(
+                    token_comm_args,
+                    cta_linear_id=cta_linear_id,
+                    local_warp_idx=local_warp_idx,
+                    lane_idx=lane_idx,
+                )
+            else:
+                # Every CTA of this rank has finished its roles.
+                software_grid_sync(
+                    token_comm_args.grid_sync_counter,
+                    cta_linear_id,
+                    token_comm_args.sm_count,
+                    local_warp_idx * Int32(self.warp_threads) + lane_idx,
+                    num_threads=self.num_dispatch_threads,
+                )
+                # Shared reset by CTA 0, published before warp 0 signals the peers.
+                if cta_linear_id == Int32(0):
+                    self.tail_reset_counters(
+                        token_comm_args,
+                        token_comm_args.shared_zero_prefix,
+                        cta_linear_id=cta_linear_id,
+                        local_warp_idx=local_warp_idx,
+                        lane_idx=lane_idx,
+                        single_cta=True,
+                    )
+                    cute.arch.fence_acq_rel_sys()
+                    cute.arch.barrier(
+                        barrier_id=self.dispatch_intra_cta_bar_id,
+                        number_of_threads=self.num_dispatch_threads,
+                    )
+                # The only tail barrier: every rank is done and has reset.
+                self.nvlink_barrier(
+                    token_comm_args.nvlink_barrier_signal,
+                    token_comm_args.nvlink_barrier_counter,
+                    token_comm_args.grid_sync_counter,
+                    token_comm_args.peer_rank_ptr_mapper,
+                    cta_linear_id,
+                    local_warp_idx,
+                    lane_idx,
+                    num_sms=token_comm_args.sm_count,
+                    local_rank=token_comm_args.local_rank,
+                    sync_num_threads=self.num_dispatch_threads,
+                    mc_base=token_comm_args.nvlink_barrier_mc_base,
+                    prologue_grid_sync=False,
+                    epilogue_grid_sync=True,
+                )
+                # Local counters last, as in the default tail.
+                self.tail_reset_counters(
+                    token_comm_args,
+                    token_comm_args.local_zero_prefix,
+                    cta_linear_id=cta_linear_id,
+                    local_warp_idx=local_warp_idx,
+                    lane_idx=lane_idx,
+                )
+
+    @cute.jit
+    def _kernel_tail_early_exit(
+        self,
+        token_comm_args,
+        *,
+        cta_linear_id,
+        local_warp_idx,
+        lane_idx,
+    ):
+        """Kernel tail in which every CTA but CTA 0 leaves its arrival in the
+        overlap word and returns; CTA 0 waits for all arrivals and runs the
+        cross-rank tail alone. The peers see the same NVLink barriers."""
+        overlap_word_ptr = token_comm_args.grid_sync_counter.iterator + Int32(
+            self._overlap_word_slot
+        )
+        if cta_linear_id != Int32(0):
+            # Arrival: every role of this CTA (and of its cluster) has ended.
+            if local_warp_idx == Int32(0):
+                if lane_idx == Int32(0):
+                    red_add_release_gpu_s32(overlap_word_ptr, Int32(1))
+        else:
+            # Join: every other CTA of this rank has arrived.
+            if local_warp_idx == Int32(0):
+                if lane_idx == Int32(0):
+                    spin_wait(
+                        overlap_word_ptr,
+                        lambda v: (v & Int32(self._overlap_arrival_mask))
+                        == Int32(token_comm_args.sm_count - 1),
+                        fail_sleep_cycles=200,
+                    )
+                    cute.arch.fence_acq_rel_gpu()
+            cute.arch.barrier(
+                barrier_id=self.dispatch_intra_cta_bar_id,
+                number_of_threads=self.num_dispatch_threads,
+            )
+            # Shared reset by CTA 0, published before warp 0 signals the peers.
+            self.tail_reset_counters(
+                token_comm_args,
+                token_comm_args.shared_zero_prefix,
+                cta_linear_id=cta_linear_id,
+                local_warp_idx=local_warp_idx,
+                lane_idx=lane_idx,
+                single_cta=True,
+            )
+            cute.arch.fence_acq_rel_sys()
+            cute.arch.barrier(
+                barrier_id=self.dispatch_intra_cta_bar_id,
+                number_of_threads=self.num_dispatch_threads,
+            )
+            # The last NVLink barrier of the launch.
+            self.nvlink_barrier(
+                token_comm_args.nvlink_barrier_signal,
+                token_comm_args.nvlink_barrier_counter,
+                token_comm_args.grid_sync_counter,
+                token_comm_args.peer_rank_ptr_mapper,
+                cta_linear_id,
+                local_warp_idx,
+                lane_idx,
+                num_sms=token_comm_args.sm_count,
+                local_rank=token_comm_args.local_rank,
+                sync_num_threads=self.num_dispatch_threads,
+                mc_base=token_comm_args.nvlink_barrier_mc_base,
+                prologue_grid_sync=False,
+                epilogue_grid_sync=False,
+            )
+            cute.arch.barrier(
+                barrier_id=self.dispatch_intra_cta_bar_id,
+                number_of_threads=self.num_dispatch_threads,
+            )
+            # Local counters last (grid-sync slot 0 and the overlap word included).
+            self.tail_reset_counters(
+                token_comm_args,
+                token_comm_args.local_zero_prefix,
+                cta_linear_id=cta_linear_id,
+                local_warp_idx=local_warp_idx,
+                lane_idx=lane_idx,
+                single_cta=True,
+            )
 
     @cute.jit
     def _find_dispatch_route_extent(

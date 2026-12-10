@@ -18,7 +18,12 @@ import importlib
 import warnings
 
 # Unified MoE API
-from .api import (  # noqa: F401
+from .backends.colonels.tactics import get_colonels_tactics as get_colonels_tactics
+from .api import (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
+    ColonelsTactic,
+    ClampedReLU2,  # noqa: F401
     # Typed activation values
     ActivationConfig,
     GELU,
@@ -57,6 +62,7 @@ from .api import (  # noqa: F401
     PrimsTsConfig,
     CutlassBf16Config,
     CutlassFp8BlockConfig,
+    SpecializedFp8BlockSmallTConfig,
     CutlassFp8PerTensorConfig,
     CutlassHummingConfig,
     CutlassMxfp8Config,
@@ -90,11 +96,13 @@ from .api import (  # noqa: F401
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
+    SpecializedMoEConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
     TrtllmFp8PerTensorConfig,
     TrtllmMxInt4Config,
+    W4A16MxFp4LatentConfig,
 )
 from .layer import MoELayer  # noqa: F401
 from .da_runtime import (  # noqa: F401
@@ -115,6 +123,7 @@ from .runners import (  # noqa: F401
     CutlassBf16Runner,
     PrimsTsRunner,
     CutlassFp8BlockRunner,
+    SpecializedFp8BlockSmallTRunner,
     CutlassFp8PerTensorRunner,
     CutlassHummingRunner,
     CutlassMxfp8Mxfp4Runner,
@@ -144,6 +153,7 @@ from .runners import (  # noqa: F401
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+    W4A16MxFp4LatentRunner,
 )
 
 # Legacy flat-argument Prims-TS APIs are imported on first use. Keeping them
@@ -161,11 +171,27 @@ _PRIMS_TS_LAZY_EXPORTS = {
     "prims_ts_fp4_block_scale_moe": ".backends.prims_ts.fp4_op",
     "prims_ts_fp4_block_scale_moe_partitioned": ".backends.prims_ts.fp4_op",
     "prims_ts_fp4_block_scale_routed_moe": ".backends.prims_ts.fp4_op",
+    "prims_ts_fp4_block_scale_moe_routing_tile_n": ".backends.prims_ts.fp4_op",
+}
+
+# Specialized flat ops are likewise imported on first use. Their modules run
+# the api-logging decorator and load a trace template at import time, so a
+# plain ``import flashinfer`` must not execute them: the MoELayer backend
+# registration (W4A16MxFp4LatentConfig in api.py, its runner mapping in
+# layer.py) stays eager because it is pure Python with no kernel-side
+# imports, while the flat entry point resolves lazily through
+# ``__getattr__`` below.
+_SPECIALIZED_FLAT_OP_LAZY_EXPORTS = {
+    "w4a16_mxfp4_latent_routed_moe": ".w4a16_mxfp4_moe",
 }
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _PRIMS_TS_LAZY_EXPORTS.keys())
+    return sorted(
+        set(globals())
+        | _PRIMS_TS_LAZY_EXPORTS.keys()
+        | _SPECIALIZED_FLAT_OP_LAZY_EXPORTS.keys()
+    )
 
 
 # Other legacy flat-argument APIs (unchanged, not deprecated)
@@ -313,6 +339,11 @@ try:
         cute_dsl_sm12x_fc2_finalize_fp8,
         cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
     )
+    from .multi_head_latent_moe import (
+        MultiHeadLatentMoEWeights,
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
 
     _cute_dsl_available = True
 except ImportError:
@@ -320,7 +351,9 @@ except ImportError:
 
 
 def __getattr__(name: str):
-    module_name = _PRIMS_TS_LAZY_EXPORTS.get(name)
+    module_name = _PRIMS_TS_LAZY_EXPORTS.get(
+        name
+    ) or _SPECIALIZED_FLAT_OP_LAZY_EXPORTS.get(name)
     if module_name is not None:
         value = getattr(importlib.import_module(module_name, __name__), name)
         globals()[name] = value
@@ -343,6 +376,11 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "ColonelsBf16Config",
+    "ColonelsFp8BlockConfig",
+    "ColonelsTactic",
+    "ClampedReLU2",
+    "get_colonels_tactics",
     "alphamoe_fp8_block_scale_aligned_moe",
     "alphamoe_interleave_gated_weights",
     # Typed activation values
@@ -407,6 +445,8 @@ __all__ = [
     "CutlassNvfp4Runner",
     "CutlassW4A16Config",
     "CutlassW4A16Runner",
+    "W4A16MxFp4LatentConfig",
+    "W4A16MxFp4LatentRunner",
     "CutlassW4A8Config",
     "CutlassW4A8Runner",
     "CuTileBf16Config",
@@ -469,6 +509,9 @@ __all__ = [
     "SM12xMxfp8Mxfp4Runner",
     "SM12xNvfp4Bf16Runner",
     "SM12xNvfp4Runner",
+    "SpecializedFp8BlockSmallTConfig",
+    "SpecializedFp8BlockSmallTRunner",
+    "SpecializedMoEConfig",
     "TrtllmBf16Config",
     "TrtllmFp4Config",
     "TrtllmFp8BlockConfig",
@@ -502,6 +545,7 @@ __all__ = [
     "prims_ts_fp4_block_scale_moe",
     "prims_ts_fp4_block_scale_moe_partitioned",
     "prims_ts_fp4_block_scale_routed_moe",
+    "prims_ts_fp4_block_scale_moe_routing_tile_n",
     "prims_ts_fp8_block_scale_moe",
     "prims_ts_fp8_block_scale_moe_partitioned",
     "prims_ts_fp8_block_scale_routed_moe",
@@ -583,4 +627,7 @@ if _cute_dsl_available:
         "cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4",
         "cute_dsl_sm12x_fc2_finalize_fp8",
         "cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4",
+        "MultiHeadLatentMoEWeights",
+        "multi_head_latent_moe",
+        "prepare_multi_head_latent_moe_weights",
     ]

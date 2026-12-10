@@ -1246,6 +1246,7 @@ class GenphaseTokenComm(KernelComponent):
         peer_rank_ptr_mapper_host,
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
+        tmp_buffer: Optional[cute.Pointer] = None,
     ) -> None:
         """Launch the communication kernel ahead of the dependent main kernel."""
         if cutlass.const_expr(self.apply_topk_at_fc1 and args.topk_scores is None):
@@ -1285,6 +1286,7 @@ class GenphaseTokenComm(KernelComponent):
             local_rank,
             local_workspace,
             shared_workspace,
+            tmp_buffer,
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
         ).launch(
@@ -1305,6 +1307,7 @@ class GenphaseTokenComm(KernelComponent):
         local_rank: Int32,
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
+        tmp_buffer: Optional[cute.Pointer],
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
     ) -> None:
@@ -1349,7 +1352,7 @@ class GenphaseTokenComm(KernelComponent):
         storage = cutlass.utils.SmemAllocator().allocate(self._smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
 
-        device_workspace.assign_device_members(local_workspace, shared_workspace)
+        device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
         # Order after the previous call's tail before touching anything: the standalone top-k
         # reduce of the previous call may end (and this plain launch start) before the main
         # kernel's last CTA has reset the tail-reset counters and advanced the epoch. The tail

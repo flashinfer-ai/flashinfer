@@ -56,6 +56,9 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
     activation_clamp: float | None = None
     fast_math: bool = True
     enable_in_kernel_fc2_reduce: Literal[False] = False
+    # Build megakernel + a separate reduce tail that can add the caller's
+    # ``forward(output_addend=...)`` tensor (MXFP4).
+    enable_output_addend: bool = field(default=False, kw_only=True)
     token_back_mode: (
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] | None
     ) = None
@@ -141,6 +144,10 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             )
         if not isinstance(self.enable_in_kernel_fc2_reduce, bool):
             raise ValueError("enable_in_kernel_fc2_reduce must be a bool")
+        if not isinstance(self.enable_output_addend, bool):
+            raise ValueError("enable_output_addend must be a bool")
+        if self.enable_output_addend and self._weight_format != "MXFP4":
+            raise ValueError("enable_output_addend is supported for MXFP4 only")
         if self.enable_in_kernel_fc2_reduce:
             raise ValueError(
                 f"SM90 {self._weight_format} x FP8 currently requires standalone top-k reduce"

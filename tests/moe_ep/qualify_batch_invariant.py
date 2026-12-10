@@ -226,7 +226,7 @@ def worker(args):
         f"--junitxml={output / f'rank-{rank}.xml'}",
     ]
     if args.suite != "host":
-        arguments += ["-m", "gpu_2" if args.suite == "multi" else "not gpu_2"]
+        arguments += ["--gpu-resources-mode", args.suite]
     rc = int(pytest.main(arguments, plugins=[gate]))
     (output / f"rank-{rank}.json").write_text(
         json.dumps(
