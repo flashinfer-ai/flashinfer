@@ -77,7 +77,7 @@ void fp4_quantize(TensorView self, Optional<TensorView> const& globalScale, Tens
     globalScalePtr = static_cast<float*>(globalScale.value().data_ptr());
   }
 
-  int const mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+  int const mMultiProcessorCount = getCachedMultiProcessorCount(self.device().device_id);
 
   auto layout = tensorrt_llm::QuantizationSFLayout::LINEAR;
   layout = isSfSwizzledLayout ? (isSf8x4Layout ? tensorrt_llm::QuantizationSFLayout::SWIZZLED_8x4
@@ -185,7 +185,7 @@ void fp4_batched_quantize(Tensor self, Tensor globalScale, Tensor valueE2M1, Ten
   std::vector<int64_t> outputShape(inputShape.begin(), inputShape.end());
   outputShape[rank - 1] = k / 2;
 
-  int const mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+  int const mMultiProcessorCount = getCachedMultiProcessorCount(self.device().device_id);
   auto layout = tensorrt_llm::QuantizationSFLayout::SWIZZLED_128x4;
 
 #define LAUNCH_FP4_QUANTIZE_KERNEL(T, SF_VEC_SIZE)                                                 \

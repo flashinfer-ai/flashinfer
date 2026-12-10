@@ -1797,17 +1797,23 @@ def test_mxfp8_quantize_non_current_device(is_sf_swizzled_layout):
         pytest.skip("mxfp8 quantization requires compute capability >= 10")
 
     torch.manual_seed(0)
-    a = torch.randn((256, 2048), dtype=torch.bfloat16, device="cuda:1")
+    dev1 = torch.device("cuda:1")
+    a = torch.randn((256, 2048), dtype=torch.bfloat16, device=dev1)
     with torch.cuda.device(1):
         ref_q, ref_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
-    with torch.cuda.device(0):
-        got_q, got_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
-    torch.cuda.synchronize(0)
-    torch.cuda.synchronize(1)
+    non_default_stream = torch.cuda.Stream(device=dev1)
+    for stream_ctx in (
+        torch.cuda.stream(torch.cuda.default_stream(dev1)),
+        torch.cuda.stream(non_default_stream),
+    ):
+        with stream_ctx, torch.cuda.device(0):
+            got_q, got_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
+        torch.cuda.synchronize(0)
+        torch.cuda.synchronize(1)
 
-    assert got_q.device == a.device and got_sf.device == a.device
-    assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
-    assert torch.equal(got_sf.view(torch.uint8), ref_sf.view(torch.uint8))
+        assert got_q.device == dev1 and got_sf.device == dev1
+        assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(got_sf.view(torch.uint8), ref_sf.view(torch.uint8))
 
 
 @torch.inference_mode()
