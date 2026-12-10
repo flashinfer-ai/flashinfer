@@ -952,3 +952,48 @@ def test_download_artifacts_rejects_bad_download_after_cache_miss(
 
     with pytest.raises(RuntimeError, match="checksum mismatch"):
         artifacts.download_artifacts()
+
+
+def test_get_artifact_retries_within_retry_window(monkeypatch, tmp_path):
+    """get_artifact keeps retrying a failed download until the window closes."""
+    from flashinfer.jit import cubin_loader
+
+    monkeypatch.setenv("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", "60")
+    monkeypatch.delenv("FLASHINFER_NO_DOWNLOAD", raising=False)
+    monkeypatch.setattr(cubin_loader, "FLASHINFER_CUBIN_DIR", tmp_path)
+    monkeypatch.setattr(cubin_loader.time, "sleep", lambda _s: None)
+    calls = []
+
+    def fake_download(uri, dest, **kwargs):
+        calls.append(uri)
+        if len(calls) < 3:
+            return False
+        with open(dest, "wb") as f:
+            f.write(b"payload")
+        return True
+
+    monkeypatch.setattr(cubin_loader, "download_file", fake_download)
+    monkeypatch.setattr(
+        cubin_loader,
+        "load_cubin",
+        lambda p, sha: None if len(calls) < 3 else b"payload",
+    )
+    assert cubin_loader.get_artifact("a/b.h", "sha") == b"payload"
+    assert len(calls) == 3
+
+
+def test_get_artifact_does_not_retry_without_retry_window(monkeypatch, tmp_path):
+    from flashinfer.jit import cubin_loader
+
+    monkeypatch.delenv("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", raising=False)
+    monkeypatch.delenv("FLASHINFER_NO_DOWNLOAD", raising=False)
+    monkeypatch.setattr(cubin_loader, "FLASHINFER_CUBIN_DIR", tmp_path)
+    monkeypatch.setattr(
+        cubin_loader.time, "sleep", lambda _s: pytest.fail("slept without a window")
+    )
+    calls = []
+    monkeypatch.setattr(
+        cubin_loader, "download_file", lambda *a, **k: calls.append(1) or False
+    )
+    assert cubin_loader.get_artifact("a/b.h", "sha") == b""
+    assert len(calls) == 1
