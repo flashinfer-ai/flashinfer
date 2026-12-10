@@ -1250,6 +1250,10 @@ def fp4_quantize(
         )
     if backend == "auto":
         backend = "cuda"
+    if backend not in ("cuda", "cute-dsl"):
+        raise ValueError(
+            f"Unknown backend: {backend}. Must be 'auto', 'cuda' or 'cute-dsl'."
+        )
 
     if backend == "cute-dsl":
         if nvfp4_4over6_config is not None and input.dtype in _FP8_TO_FP4_INPUT_DTYPES:
@@ -1260,34 +1264,44 @@ def fp4_quantize(
         ):
             raise _fp4_quantize_cute_dsl_parameter_error(sf_vec_size, sf_use_ue8m0)
 
-    if backend in ("cuda", "cute-dsl"):
-        _check_block_scale_quantization_support(input.device, "fp4_quantize")
+    _check_block_scale_quantization_support(input.device, "fp4_quantize")
+
+    if (
+        backend == "cute-dsl"
+        and sf_vec_size == 16
+        and not sf_use_ue8m0
+        and global_scale is None
+    ):
+        raise ValueError("global_scale is required when sf_use_ue8m0 is False")
 
     # Normalize only after validation: the kernel reads an fp32 device scale.
     # The batch-invariant path normalizes its scale in its own entry point.
     if global_scale is not None:
         global_scale = global_scale.to(device=input.device, dtype=torch.float32)
 
+    # for column major input, we need to transpose the input
+    is_column_major = (
+        len(input.shape) >= 2 and input.stride(-2) == 1 and input.stride(-1) != 1
+    )
+    if is_column_major:
+        input = input.transpose(-2, -1)
+
     if backend == "cute-dsl":
-        return _fp4_quantize_cute_dsl(
+        x_q, sf = _fp4_quantize_cute_dsl(
             input,
             global_scale,
             sf_vec_size,
             sf_use_ue8m0,
             is_sf_swizzled_layout,
             is_sf_8x4_layout,
+            is_global_scale_inversed,
             enable_pdl,
             nvfp4_4over6_config,
         )
-    elif backend != "cuda":
-        raise ValueError(
-            f"Unknown backend: {backend}. Must be 'auto', 'cuda' or 'cute-dsl'."
-        )
-
-    # for column major input, we need to transpose the input
-    is_column_major = input.stride(-2) == 1
-    if is_column_major:
-        input = input.transpose(-2, -1)
+        if is_column_major:
+            x_q = x_q.transpose(-2, -1)
+            sf = sf.transpose(-2, -1)
+        return x_q, sf
 
     assert input.shape[-1] % sf_vec_size == 0
     if enable_pdl is None:
@@ -1360,7 +1374,9 @@ def _fp4_quantize_fake(
     # Output shapes do not depend on the recipe; accepted and ignored.
     nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    is_column_major = input.stride(-2) == 1
+    is_column_major = (
+        len(input.shape) >= 2 and input.stride(-2) == 1 and input.stride(-1) != 1
+    )
     if is_column_major:
         m = input.shape[-1]
         K = input.shape[-2]
@@ -1394,6 +1410,7 @@ def _fp4_quantize_cute_dsl(
     sf_use_ue8m0: bool,
     is_sf_swizzled_layout: bool,
     is_sf_8x4_layout: bool,
+    is_global_scale_inversed: bool,
     enable_pdl: Optional[bool],
     nvfp4_4over6: Optional[NVFP44Over6Config],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1423,9 +1440,15 @@ def _fp4_quantize_cute_dsl(
         else:
             sf_layout = _nvfp4_kernels.SF_LAYOUT_128x4
 
+        if global_scale is None:
+            raise ValueError("global_scale is required when sf_use_ue8m0 is False")
+        effective_global_scale = (
+            1.0 / global_scale if is_global_scale_inversed else global_scale
+        )
+
         return _nvfp4_kernels.nvfp4_quantize_cute_dsl(
             input,
-            global_scale,
+            effective_global_scale,
             sf_layout=sf_layout,
             enable_pdl=enable_pdl,
             nvfp4_4over6=nvfp4_4over6,

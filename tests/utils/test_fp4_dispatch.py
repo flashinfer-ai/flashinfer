@@ -361,3 +361,110 @@ def test_wrapper_preserves_supported_launch_device(monkeypatch, name, backend, k
     backend_call.assert_called_once()
     assert capability_query.call_count > 0
     assert all(call.args[0] == target for call in capability_query.call_args_list)
+
+
+@pytest.mark.cpu_only
+def test_fp4_quantize_unknown_backend_rejected_before_arch_and_scale_copy(monkeypatch):
+    capability_query = Mock(return_value=(9, 0))
+    monkeypatch.setattr(utils, "get_compute_capability", capability_query)
+    scale_to = Mock(side_effect=AssertionError("global_scale.to must not run"))
+    x = SimpleNamespace(device=torch.device("cuda:3"), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="Unknown backend: cudnn"):
+        fp4.fp4_quantize(
+            x,
+            global_scale=SimpleNamespace(to=scale_to),
+            backend="cudnn",
+        )
+
+    capability_query.assert_not_called()
+    scale_to.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_fp4_quantize_cute_dsl_dispatch_inversed_scale_and_column_major(monkeypatch):
+    captured = {}
+
+    def fake_cute_dsl(
+        inp,
+        global_scale,
+        sf_vec_size,
+        sf_use_ue8m0,
+        is_sf_swizzled_layout,
+        is_sf_8x4_layout,
+        is_global_scale_inversed,
+        enable_pdl,
+        nvfp4_4over6,
+    ):
+        captured["shape"] = tuple(inp.shape)
+        captured["stride"] = tuple(inp.stride())
+        captured["inversed"] = is_global_scale_inversed
+        return (
+            torch.empty((100, 32), dtype=torch.uint8),
+            torch.empty((100, 4), dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(fp4, "_fp4_quantize_cute_dsl", fake_cute_dsl)
+    x_col = torch.empty((100, 64), dtype=torch.bfloat16).t()
+    gs = torch.tensor([0.25], dtype=torch.float32)
+
+    x_q, sf = fp4.fp4_quantize(
+        x_col,
+        gs,
+        sf_vec_size=16,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=False,
+        is_global_scale_inversed=True,
+        backend="cute-dsl",
+    )
+
+    assert captured == {"shape": (100, 64), "stride": (64, 1), "inversed": True}
+    assert tuple(x_q.shape) == (32, 100)
+    assert tuple(sf.shape) == (4, 100)
+
+
+@pytest.mark.cpu_only
+def test_fp4_quantize_cute_dsl_none_global_scale_rejected_on_cpu(monkeypatch):
+    capability_query = Mock(return_value=(10, 0))
+    monkeypatch.setattr(utils, "get_compute_capability", capability_query)
+    cute_backend = Mock(side_effect=AssertionError("CuTe-DSL backend must not run"))
+    monkeypatch.setattr(fp4, "_fp4_quantize_cute_dsl", cute_backend)
+    x = SimpleNamespace(
+        device=torch.device("cuda:0"),
+        dtype=torch.bfloat16,
+        shape=(16, 64),
+        stride=lambda dim: 64 if dim == -2 else 1,
+    )
+
+    with pytest.raises(ValueError, match="global_scale is required"):
+        fp4.fp4_quantize(
+            x, None, sf_vec_size=16, sf_use_ue8m0=False, backend="cute-dsl"
+        )
+
+    cute_backend.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_fp4_quantize_fake_matches_column_major_predicate():
+    # (1, 64) with stride (1, 1) must be treated as row-major, not column-major.
+    x_row1 = torch.empty((64, 1), dtype=torch.bfloat16).t()
+    assert x_row1.shape == (1, 64) and x_row1.stride() == (1, 1)
+    q_swz, sf_swz = fp4._fp4_quantize_fake(x_row1, is_sf_swizzled_layout=True)
+    assert tuple(q_swz.shape) == (1, 32)
+    assert tuple(sf_swz.shape) == (128, 4)
+    q_lin, sf_lin = fp4._fp4_quantize_fake(x_row1, is_sf_swizzled_layout=False)
+    assert tuple(q_lin.shape) == (1, 32)
+    assert tuple(sf_lin.shape) == (1, 4)
+
+    # True column-major (64, 100) with stride (1, 64).
+    x_col = torch.empty((100, 64), dtype=torch.bfloat16).t()
+    q_c128, sf_c128 = fp4._fp4_quantize_fake(
+        x_col, is_sf_swizzled_layout=True, is_sf_8x4_layout=False
+    )
+    assert tuple(q_c128.shape) == (32, 100)
+    assert tuple(sf_c128.shape) == (4, 128)
+    q_c8, sf_c8 = fp4._fp4_quantize_fake(
+        x_col, is_sf_swizzled_layout=True, is_sf_8x4_layout=True
+    )
+    assert tuple(q_c8.shape) == (32, 100)
+    assert tuple(sf_c8.shape) == (4, 104)

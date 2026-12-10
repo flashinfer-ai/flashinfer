@@ -2970,3 +2970,228 @@ def test_nvfp4_per_token_linear_scales_need_no_zero_fill(dtype, m, k, seed):
     got = module.nvfp4_quant_and_per_token_scale_sm100(x, 1.0, None, linear)
     for a, b in zip(got, ref, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "is_swizzled,is_8x4",
+    [(False, False), (True, False), (True, True)],
+    ids=["linear", "128x4", "8x4"],
+)
+@pytest.mark.parametrize(
+    "gs_val,disable_fast_math",
+    [(0.25, False), (0.3, True)],
+    ids=["pow2-fast", "nonpow2-strict"],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_fp4_quantize_cute_dsl_inversed_global_scale_matches_cuda(
+    is_swizzled: bool,
+    is_8x4: bool,
+    gs_val: float,
+    disable_fast_math: bool,
+    dtype: torch.dtype,
+    set_nvfp4_quant_env,
+) -> None:
+    device = torch.device("cuda")
+    if not _is_fp4_supported(device):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+    set_nvfp4_quant_env(disable_quant_fast_math=disable_fast_math)
+    torch.manual_seed(42)
+    x = torch.randn((128, 64), device=device, dtype=dtype)
+    gs_inv = torch.tensor([gs_val], device=device, dtype=torch.float32)
+
+    q_cuda, sf_cuda = fp4_quantize(
+        x,
+        gs_inv,
+        sf_vec_size=16,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=is_swizzled,
+        is_sf_8x4_layout=is_8x4,
+        is_global_scale_inversed=True,
+        backend="cuda",
+    )
+    q_cute, sf_cute = fp4_quantize(
+        x,
+        gs_inv,
+        sf_vec_size=16,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=is_swizzled,
+        is_sf_8x4_layout=is_8x4,
+        is_global_scale_inversed=True,
+        backend="cute-dsl",
+    )
+    torch.testing.assert_close(q_cute, q_cuda, rtol=0, atol=0)
+    torch.testing.assert_close(sf_cute, sf_cuda, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_fp4_quantize_cute_dsl_inversed_global_scale_cuda_graph(
+    set_nvfp4_quant_env,
+) -> None:
+    device = torch.device("cuda")
+    if not _is_fp4_supported(device):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+    set_nvfp4_quant_env(disable_quant_fast_math=True)
+    torch.manual_seed(42)
+    x = torch.randn((128, 64), device=device, dtype=torch.bfloat16)
+    gs_inv = torch.tensor([0.25], device=device, dtype=torch.float32)
+
+    # Warm up CuTe-DSL JIT compilation before graph capture.
+    fp4_quantize(
+        x,
+        gs_inv,
+        sf_vec_size=16,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=True,
+        is_global_scale_inversed=True,
+        backend="cute-dsl",
+    )
+    torch.cuda.synchronize()
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            q_graph, sf_graph = fp4_quantize(
+                x,
+                gs_inv,
+                sf_vec_size=16,
+                sf_use_ue8m0=False,
+                is_sf_swizzled_layout=True,
+                is_global_scale_inversed=True,
+                backend="cute-dsl",
+            )
+    torch.cuda.current_stream(device=device).wait_stream(stream)
+
+    # Mutate inversed global scale in place and replay to prove on-device reciprocal.
+    gs_inv.fill_(0.3)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    q_ref, sf_ref = fp4_quantize(
+        x,
+        gs_inv,
+        sf_vec_size=16,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=True,
+        is_global_scale_inversed=True,
+        backend="cuda",
+    )
+    torch.testing.assert_close(q_graph, q_ref, rtol=0, atol=0)
+    torch.testing.assert_close(sf_graph, sf_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("sf_use_ue8m0", [False, True])
+@pytest.mark.parametrize(
+    "is_swizzled,is_8x4",
+    [(False, False), (True, False), (True, True)],
+    ids=["linear", "128x4", "8x4"],
+)
+@torch.inference_mode()
+def test_fp4_quantize_cute_dsl_column_major_matches_cuda(
+    sf_use_ue8m0: bool,
+    is_swizzled: bool,
+    is_8x4: bool,
+    set_nvfp4_quant_env,
+) -> None:
+    device = torch.device("cuda")
+    if not _is_fp4_supported(device):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+    if not sf_use_ue8m0:
+        set_nvfp4_quant_env(disable_quant_fast_math=False)
+    torch.manual_seed(42)
+    # Column-major (64, 100): dim -2 (64) is divisible by 16 and 32, dim -1 (100) is not.
+    x_col = torch.randn((100, 64), device=device, dtype=torch.bfloat16).t()
+    assert x_col.shape == (64, 100) and x_col.stride() == (1, 64)
+    sf_vec_size = 32 if sf_use_ue8m0 else 16
+    gs = (
+        None
+        if sf_use_ue8m0
+        else torch.tensor([2.0], device=device, dtype=torch.float32)
+    )
+
+    q_cuda, sf_cuda = fp4_quantize(
+        x_col,
+        gs,
+        sf_vec_size=sf_vec_size,
+        sf_use_ue8m0=sf_use_ue8m0,
+        is_sf_swizzled_layout=is_swizzled,
+        is_sf_8x4_layout=is_8x4,
+        backend="cuda",
+    )
+    q_cute, sf_cute = fp4_quantize(
+        x_col,
+        gs,
+        sf_vec_size=sf_vec_size,
+        sf_use_ue8m0=sf_use_ue8m0,
+        is_sf_swizzled_layout=is_swizzled,
+        is_sf_8x4_layout=is_8x4,
+        backend="cute-dsl",
+    )
+    assert q_cute.shape == q_cuda.shape
+    assert sf_cute.shape == sf_cuda.shape
+    torch.testing.assert_close(q_cute, q_cuda, rtol=0, atol=0)
+    torch.testing.assert_close(sf_cute, sf_cuda, rtol=0, atol=0)
+
+    # Single-row (1, 64) with stride (1, 1) must stay row-major on both backends.
+    x_row1 = torch.randn((64, 1), device=device, dtype=torch.bfloat16).t()
+    assert x_row1.shape == (1, 64) and x_row1.stride() == (1, 1)
+    q1_cuda, sf1_cuda = fp4_quantize(
+        x_row1,
+        gs,
+        sf_vec_size=sf_vec_size,
+        sf_use_ue8m0=sf_use_ue8m0,
+        is_sf_swizzled_layout=is_swizzled,
+        is_sf_8x4_layout=is_8x4,
+        backend="cuda",
+    )
+    q1_cute, sf1_cute = fp4_quantize(
+        x_row1,
+        gs,
+        sf_vec_size=sf_vec_size,
+        sf_use_ue8m0=sf_use_ue8m0,
+        is_sf_swizzled_layout=is_swizzled,
+        is_sf_8x4_layout=is_8x4,
+        backend="cute-dsl",
+    )
+    assert q1_cute.shape == q1_cuda.shape == (1, 32)
+    assert sf1_cute.shape == sf1_cuda.shape
+    torch.testing.assert_close(q1_cute, q1_cuda, rtol=0, atol=0)
+    torch.testing.assert_close(sf1_cute, sf1_cuda, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_fp4_quantize_cute_dsl_none_global_scale_raises_value_error() -> None:
+    device = torch.device("cuda")
+    if not _is_fp4_supported(device):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+    x = torch.randn((128, 64), device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="global_scale is required"):
+        fp4_quantize(
+            x,
+            None,
+            sf_vec_size=16,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=False,
+            backend="cute-dsl",
+        )
+    # MXFP4 does not require global_scale.
+    q_mx, sf_mx = fp4_quantize(
+        x,
+        None,
+        sf_vec_size=32,
+        sf_use_ue8m0=True,
+        is_sf_swizzled_layout=False,
+        backend="cute-dsl",
+    )
+    assert q_mx.shape == (128, 32)
+    assert sf_mx.shape == (128, 2)
