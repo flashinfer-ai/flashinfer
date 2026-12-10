@@ -144,7 +144,13 @@ def test_nvfp4_kernel_name_signature_covers_codegen_params(getter):
         ),
         pytest.param("global_scale_is_tensor", False, id="global_scale_is_tensor"),
         pytest.param("smooth_quant", True, id="smooth_quant"),
+        pytest.param("pair_fp8_blocks", True, id="pair_fp8_blocks"),
         pytest.param("fold_out_scale", True, id="fold_out_scale"),
+        pytest.param("threads", 128, id="threads"),
+        pytest.param("has_valid_rows", True, id="has_valid_rows"),
+        pytest.param("rows_per_group", 64, id="rows_per_group"),
+        pytest.param("sf_rows_per_group", 128, id="sf_rows_per_group"),
+        pytest.param("threads_per_row", 16, id="threads_per_row"),
     ],
 )
 def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
@@ -159,6 +165,31 @@ def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
         f"_nvfp4_kernel_name ignores argument {param!r}: two different "
         "kernel specializations would collide on one cache artifact."
     )
+
+
+@pytest.mark.cpu_only
+def test_nvfp4_per_token_signature_and_sf_zero_alignment():
+    """Verify positional compatibility of _get_compiled_kernel_nvfp4_per_token
+    and implicit 16-row SF zero alignment for routed-MoE sf_rows_per_group."""
+    import cutlass
+
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        NVFP4QuantizePerTokenKernel,
+    )
+
+    params = list(inspect.signature(_get_compiled_kernel_nvfp4_per_token).parameters)
+    assert params.index("threads") < params.index("has_valid_rows")
+    assert params.index("has_valid_rows") < params.index("rows_per_group")
+    assert params.index("rows_per_group") < params.index("sf_rows_per_group")
+    assert params.index("sf_rows_per_group") < params.index("threads_per_row")
+
+    routed = NVFP4QuantizePerTokenKernel(
+        cutlass.BFloat16, K=256, rows_per_group=64, sf_rows_per_group=128
+    )
+    assert routed.sf_zero_alignment == 16
+
+    plain = NVFP4QuantizePerTokenKernel(cutlass.BFloat16, K=256, rows_per_group=64)
+    assert plain.sf_zero_alignment == 0
 
 
 @pytest.mark.cpu_only
@@ -1173,3 +1204,59 @@ def test_sm107_fp8_groupwise_kernel_name_varies_with_every_argument(param):
     assert perturbed_name != baseline_name, param
     for name in (baseline_name, perturbed_name):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+@pytest.mark.cpu_only
+def test_get_max_active_clusters_caches_per_device(monkeypatch):
+    """Cluster capacity must be cached per CUDA device, not process-wide."""
+    import contextlib
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+
+    caps_by_device = {0: {1: 96, 2: 48}, 1: {1: 148, 2: 74}}
+    probes = []
+    active_device = [0]
+
+    class FakeHardwareInfo:
+        def __init__(self, device_id=0):
+            self.device_id = device_id
+            probes.append(("init", device_id, active_device[0]))
+
+        def get_max_active_clusters(self, cluster_size):
+            probes.append(("query", self.device_id, active_device[0], cluster_size))
+            return caps_by_device[self.device_id][cluster_size]
+
+    @contextlib.contextmanager
+    def fake_cuda_device(dev):
+        prev = active_device[0]
+        active_device[0] = dev.index if isinstance(dev, torch.device) else int(dev)
+        try:
+            yield
+        finally:
+            active_device[0] = prev
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_device[0])
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(cute_dsl_utils.cutlass.utils, "HardwareInfo", FakeHardwareInfo)
+
+    cute_dsl_utils._get_hardware_info_for_device.cache_clear()
+    cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()
+    try:
+        assert cute_dsl_utils.get_max_active_clusters(2, torch.device("cuda", 0)) == 48
+        assert cute_dsl_utils.get_max_active_clusters(2, torch.device("cuda", 1)) == 74
+        # Implicit device follows torch.cuda.current_device() and hits cache.
+        active_device[0] = 0
+        assert cute_dsl_utils.get_max_active_clusters(2) == 48
+        active_device[0] = 1
+        assert cute_dsl_utils.get_max_active_clusters(2) == 74
+        # Each device's HardwareInfo and (device, cluster_size) query ran once
+        # with matching device context and device_id.
+        assert probes == [
+            ("init", 0, 0),
+            ("query", 0, 0, 2),
+            ("init", 1, 1),
+            ("query", 1, 1, 2),
+        ]
+    finally:
+        cute_dsl_utils._get_hardware_info_for_device.cache_clear()
+        cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()
