@@ -55,6 +55,8 @@ from ...common.attention_args import (
 )
 from ...common.workspace import (
     align_up,
+    get_cached_constant_tensor,
+    is_cuda_stream_capturing,
     validate_workspace_buffer,
     workspace_section_view,
 )
@@ -520,21 +522,54 @@ class BatchSparseMLADecodePagedTSWrapper:
             kv_cache_scale=kv_cache_scale,
             assume_valid_prefix=assume_valid_prefix,
             requested_splits=splits,
-            default_cl=torch.full(
-                (max_rows,), max_extra_topk, device=device, dtype=torch.int32
+            # Empty-source placeholders are needed only when a source has zero
+            # capacity (so default lengths are always 0, avoiding per-topk cache
+            # entries). Attention sinks default is needed only when sinks are off.
+            default_cl=(
+                get_cached_constant_tensor(
+                    device,
+                    numel=max_rows,
+                    dtype=torch.int32,
+                    fill_value=0,
+                )
+                if max_topk == 0 or max_extra_topk == 0
+                else None
             ),
-            dummy_indices=torch.zeros((max_rows, 1), device=device, dtype=torch.int32),
-            dummy_cache=torch.zeros(
-                (
+            dummy_indices=(
+                get_cached_constant_tensor(
+                    device,
+                    numel=max_rows,
+                    dtype=torch.int32,
+                    fill_value=0,
+                ).view(max_rows, 1)
+                if max_topk == 0 or max_extra_topk == 0
+                else None
+            ),
+            dummy_cache=(
+                get_cached_constant_tensor(
+                    device,
+                    numel=cache_record_size(
+                        kernel.extra_kv_cache_format, qk_rope_head_dim
+                    ),
+                    dtype=torch.uint8 if kernel.has_nvfp4_kv else q_dtype,
+                    fill_value=0,
+                ).view(
                     1,
                     1,
                     cache_record_size(kernel.extra_kv_cache_format, qk_rope_head_dim),
-                ),
-                device=device,
-                dtype=torch.uint8 if kernel.has_nvfp4_kv else q_dtype,
+                )
+                if max_extra_topk == 0
+                else None
             ),
-            default_attention_sinks=torch.full(
-                (num_qo_heads,), -torch.inf, device=device, dtype=torch.float32
+            default_attention_sinks=(
+                None
+                if use_attention_sinks
+                else get_cached_constant_tensor(
+                    device,
+                    numel=num_qo_heads,
+                    dtype=torch.float32,
+                    fill_value=-math.inf,
+                )
             ),
             view_cache=(
                 {
@@ -745,7 +780,7 @@ class BatchSparseMLADecodePagedTSWrapper:
                 state["lse_views"] = None
                 state["empty_source_views"] = None
                 state["dummy_cache_view"] = None
-                if not context[2]:
+                if not context[2] and state["dummy_cache"] is not None:
                     state["dummy_cache_view"] = state["dummy_cache"].permute(1, 2, 0)
             if context[2]:
                 views = None
@@ -1319,16 +1354,33 @@ class BatchMLADecodePagedTSWrapper:
             max_q_len,
             include_lse=False,
         )
-        if workspace_buffer is None:
-            workspace_buffer = torch.empty(
-                workspace_layout.total_bytes, device=device, dtype=torch.int8
+        with torch.cuda.device(device_index):
+            capturing = (
+                device.type == "cuda" and torch.cuda.is_current_stream_capturing()
             )
-        elif validate:
-            validate_workspace_buffer(
-                workspace_buffer,
-                device=device,
-                required_bytes=workspace_layout.total_bytes,
-            )
+            if workspace_buffer is None:
+                if capturing:
+                    raise RuntimeError(
+                        "pass a preallocated workspace_buffer to plan() during CUDA Graph capture"
+                    )
+                workspace_buffer = torch.empty(
+                    workspace_layout.total_bytes, device=device, dtype=torch.int8
+                )
+            elif validate:
+                validate_workspace_buffer(
+                    workspace_buffer,
+                    device=device,
+                    required_bytes=workspace_layout.total_bytes,
+                )
+            else:
+                available_bytes = (
+                    workspace_buffer.numel() * workspace_buffer.element_size()
+                )
+                if available_bytes < workspace_layout.total_bytes:
+                    raise ValueError(
+                        "workspace_buffer is too small: requires at least "
+                        f"{workspace_layout.total_bytes} bytes, got {available_bytes}"
+                    )
         workspace = bind_mla_workspace(workspace_buffer, workspace_layout)
         compiled = get_compiled_mla_decode(compile_spec)
 
@@ -1670,7 +1722,10 @@ def batch_mla_decode_with_paged_kv_cache(
     validate_mla_cp(cp_world, cp_interleave_size)
     validate_mla_cp_rank(cp_rank, cp_world)
     if validate or workspace_buffer is None or out is None:
-        if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        capture_device = (
+            query.device if isinstance(query, torch.Tensor) and query.is_cuda else None
+        )
+        if is_cuda_stream_capturing(capture_device):
             raise RuntimeError(
                 "CUDA graph capture requires workspace_buffer, max_kv_len, "
                 "out, validate=False, and explicit packed-Q bounds; warm up first"
@@ -1882,6 +1937,99 @@ def batch_sparse_mla_decode_with_paged_kv_cache(
     )
 
 
+@flashinfer_experimental_api
+def get_prims_ts_batch_mla_decode_max_workspace_size(
+    max_batch_size: int,
+    num_qo_heads: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    page_size: int,
+    max_kv_len: int,
+    *,
+    seq_len_q: Optional[int] = None,
+    max_q_len: Optional[int] = None,
+    q_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+    mask_type: Literal["dense", "causal"] = "causal",
+    device=None,
+    cp_world: int = 1,
+    cp_interleave_size: int = 1,
+) -> int:
+    """Return an upper-bound caller workspace in bytes across batch sizes ``1..max_batch_size``.
+
+    Dense MLA split-KV scratch drops to 0 bytes once ``batch_size`` fills the
+    GPU and ``split_kv`` becomes 1, so sizing only at ``max_batch_size`` can
+    under-allocate smaller capture buckets. This helper sweeps the split-KV
+    regime up to the device cluster limit plus ``max_batch_size``. Dense MLA
+    keeps no global-memory zero-at-rest counters, so one buffer of this size
+    may be shared across all covered plans on one stream.
+    """
+    validate_mla_cp(cp_world, cp_interleave_size)
+    max_batch_size = validate_positive_int(max_batch_size, "max_batch_size")
+    num_qo_heads = validate_positive_int(num_qo_heads, "num_qo_heads")
+    validate_mla_dims(kv_lora_rank, qk_rope_head_dim)
+    page_size = validate_page_size(page_size)
+    max_kv_len = validate_mla_max_kv_len(max_kv_len, "max_kv_len")
+    resolved_max_q_len = resolve_max_seq_len_q_alias(
+        seq_len_q=seq_len_q,
+        max_q_len=max_q_len,
+        default=1,
+        validate=True,
+    )
+    assert resolved_max_q_len is not None
+    validate_mla_query_head_extent(
+        batch_size=max_batch_size,
+        num_qo_heads=num_qo_heads,
+        max_q_len=resolved_max_q_len,
+    )
+    validate_mask(mask_type)
+    if kv_dtype is None:
+        kv_dtype = q_dtype
+    validate_mla_dtype_pair(q_dtype, kv_dtype, out_dtype)
+    resolved_device, device_index = resolve_cuda_device(device)
+    validate_runtime_device(resolved_device)
+
+    from ...common.hardware import get_max_active_clusters
+
+    with torch.cuda.device(device_index):
+        split_batch_limit = max(
+            get_max_active_clusters(1),
+            get_max_active_clusters(2) * 2,
+        )
+    upper = min(max_batch_size, max(1, int(split_batch_limit)))
+    batch_sizes = list(range(1, upper + 1))
+    if max_batch_size > upper:
+        batch_sizes.append(max_batch_size)
+
+    q_dtype_key = attention_dtype_key(q_dtype)
+    kv_dtype_key = attention_dtype_key(kv_dtype)
+    out_dtype_key = attention_dtype_key(out_dtype)
+    max_bytes = 0
+    for candidate_batch in batch_sizes:
+        spec = resolve_mla_decode_launch_spec(
+            device_index,
+            candidate_batch,
+            num_qo_heads,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            page_size,
+            max_kv_len,
+            q_dtype_key,
+            kv_dtype_key,
+            out_dtype_key,
+            mask_type,
+            resolved_max_q_len,
+            0.0,
+            cp_world,
+            cp_interleave_size,
+        )
+        size = align_up(spec.kernel_workspace_bytes)
+        if size > max_bytes:
+            max_bytes = size
+    return max_bytes
+
+
 def get_prims_ts_batch_mla_decode_workspace_size(
     batch_size: int,
     num_qo_heads: int,
@@ -2002,5 +2150,6 @@ def tuning_rescale_threshold(tuning: object) -> Optional[float]:
 __all__ = [
     "BatchMLADecodePagedTSWrapper",
     "batch_mla_decode_with_paged_kv_cache",
+    "get_prims_ts_batch_mla_decode_max_workspace_size",
     "get_prims_ts_batch_mla_decode_workspace_size",
 ]

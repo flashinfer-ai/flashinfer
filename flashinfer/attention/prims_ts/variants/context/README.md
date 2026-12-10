@@ -52,7 +52,8 @@ k_descale / sqrt(D)` and `output_scale=v_descale`; BF16 Q/K with E4M3 V passes `
 | Heads | MHA/GQA; `Hq % Hkv == 0` |
 | Q/K dtype | One dtype: FP16, BF16 or E4M3; INT8 only under a Sage or VC recipe (SM100 only); `torch.float8_e8m0fnu` selects MXFP8 (E4M3 data, one E8M0 scale per 32 channels; fixed contiguous dense or causal) |
 | V dtype | Equal to Q/K, or E4M3 with BF16, INT8 or MXFP8 Q/K (`v_dtype`, defaults to `k_dtype`, or E4M3 for INT8/MXFP8) |
-| Output dtype | FP16, BF16 or E4M3 (`out_dtype`); Sage/INT8/MXFP8 plans default to BF16. With `out_scale_dtype`, MXFP8 output (E4M3 O with swizzled UE8M0 scales, see [quantized output](../../docs/runtime_contract.md#quantized-output)) except with MXFP8 Q/K, Sage or VC |
+| Mixed Q and KV in reusable wrappers | D128 and D256, dense or causal. BF16 Q with E4M3 K/V uses TMA to load FP8 tiles into SMEM. One four-warp group converts both operands into a separate swizzled BF16 SMEM ring for MMA. E4M3 Q with NVFP4 K/V uses the native context schedules described below. |
+| Output dtype | FP16, BF16 or E4M3 (`out_dtype`); Sage/INT8/MXFP8 plans default to BF16. With `out_scale_dtype`, MXFP8 output (E4M3 O with swizzled UE8M0 scales, see [quantized output](../../docs/runtime_contract.md#quantized-output)) except with mixed Q and KV, MXFP8 Q/K, Sage or VC |
 | Masks | Dense, bottom-right causal, causal with a positive left window; fixed contiguous also `variable_window` |
 | Contiguous layouts | Fixed `[B, S, H, D]` (BSHD) or packed `[total, H, D]` (THD, `packed_query=True`) |
 | Paged layouts | Separate K and V pools, `kv_layout="HND"` `[pages, Hkv, page_size, D]` (default) or `"NHD"` `[pages, page_size, Hkv, D]`; page size 4, 8, 16, 32, 64 or 128 |
@@ -63,6 +64,64 @@ k_descale / sqrt(D)` and `output_scale=v_descale`; BF16 Q/K with E4M3 V passes `
 | Validated on | Stack |
 | --- | --- |
 | SM100a/B200; SM103/GB300 (including QK192/V128) | PyTorch 26.08, CUDA 13.4, CuTe DSL 4.7.0; correctness smoke on DSL 4.8.1. SM107 admission does not imply measured coverage |
+
+## Mixed precision
+
+Plan with `q_dtype=torch.float8_e4m3fn`, `k_dtype=torch.uint8`, and the logical
+`head_dim`. Pass `kv_scale_factors=(k_sf, v_sf)` to `run`. The byte-packed
+payload has width `D / 2` and both E4M3 scale tensors have width `D / 16`.
+K scales use linear token rows. V scales use TRT-LLM’s four-token interleave.
+
+After planning, use `flashinfer.fi_trace(wrapper.run, **run_kwargs)` to trace
+BF16 Q / FP8 KV with fixed, packed, or paged storage, or FP8 Q / NVFP4 KV
+with paged storage. For NVFP4, pass the same `kv_scale_factors` tuple in the
+same HND or NHD layout as for `run()`.
+
+On SM100, paged FP8 Q / NVFP4 KV uses native context for both HND and NHD,
+dense and causal masks, and plans with attention sinks. Q and KV capacities
+can differ. D128 uses one CTA; D256 requires an even head ratio, pages of at
+most 64 tokens, and a cluster grid that fits the device limits. Unsupported
+NVFP4 geometries raise an error at plan time. Each launch reads the page table,
+block scales and actual per-request lengths, including during graph replay.
+
+| Q / KV | Head dim | Q heads per KV head | Page sizes (tokens) | Work per CTA |
+| --- | ---: | --- | --- | --- |
+| FP8 / NVFP4 | 128 | Any integer (full causal), multiples of two (sliding window) | 4, 8, 16, 32, 64, 128 | One CTA processes two 128-row Q tiles. Full causal pairs adjacent sequence tiles. Sliding windows pair adjacent Q heads on the same sequence tile. The correction warps convert KV. |
+| BF16 / FP8 | 128 | Even | 4, 8, 16, 32, 64 | Two 128-row Q tiles per CTA for full causal, one for sliding windows. Adjacent Q heads form a two-CTA cluster. |
+| BF16 / FP8 or FP8 / NVFP4 | 256 | Even | 4, 8, 16, 32, 64 | One 128-row Q tile per CTA. Adjacent Q heads form a two-CTA cluster. |
+
+The cluster grid uses one Y coordinate per request, up to 65,535 requests.
+BF16 Q / FP8 KV selects a single persistent CTA for binding windows with fewer
+than 512 visible keys per row (`window_left + 1`). At 512 keys the two-CTA
+cluster amortizes its coordination cost. For BF16 Q / FP8 KV sliding windows,
+the cluster uses static persistent scheduling when the planned grid exceeds
+one resident wave of two-CTA clusters. A sliding window uses its
+request-local bottom-right Q/K offset. A left
+window at least `max_kv_len - 1` covers every possible causal key and shares
+the full-causal specialization.
+
+In the cluster, a four-warp group in each CTA converts half of each operand
+into swizzled shared memory. The K halves cover different tokens and the V
+halves cover different channels. The leader issues a two-CTA MMA once both
+halves are ready. Pairing heads from the same KV group gives both CTAs the
+same causal loop bound even when Q and KV lengths differ.
+
+For clustered paged D256 BF16 Q / FP8 KV, `splits_v_by_tokens` divides the
+128-token V tile into two successive 64-token stages. Within each stage, each
+CTA supplies 128 of the 256 V channels. Both stages accumulate into the same
+output tile.
+
+For paged caches, `nvfp4_quantize_paged_kv_cache` supplies the payloads, scale
+tensors and global factors. Multiply the usual softmax scale by its K global
+factor and the output scale by its V global factor. HND binds the scale rows
+directly. NHD copies the transposed scale views to compact HND rows for the
+folded TMA reads. Both layouts read the original compressed page payloads.
+
+FP8 Q / NVFP4 KV requires a paged HND or NHD cache. Use
+`BatchPrefillPagedTSWrapper` with packed Q and an existing page table.
+`BatchPrefillTSWrapper.plan()` rejects fixed and packed contiguous NVFP4 K/V.
+BF16 Q / FP8 KV supports both contiguous layouts, including direct two-CTA
+execution for eligible fixed GQA on B200.
 
 ## Lifecycle and ownership
 
@@ -153,10 +212,10 @@ Kernel notes (internal, not tunable):
 - Positive windows need GQA with an even `Hq/Hkv > 1` (not implemented): the kernel pairs Q heads that share a K/V head.
 - Causal attention needs `Sq[b] <= Sk[b]` for every active request (not implemented).
 - QK192/V128 is contiguous only, with no positive left window; paged K/V keeps equal head dims (not implemented).
-- No custom masks; Q and K share one dtype; paged plans reject INT8; MXFP8 needs fixed tensors and no window (not implemented).
+- No custom masks; paged plans reject INT8; MXFP8 needs fixed tensors and no window (not implemented).
 - Sage and VC-Attention run only dense fixed-length contiguous D128 plans; VC also needs `Hq == Hkv` and rejects SM107 (not implemented).
 - Extremely small effective QK scales, such as `softmax_scale=1e-38`, are outside the supported masking range (not implemented).
-- Context entry points are not registered with `fi_trace` (not implemented). SM107 is admitted but not measured (not yet validated).
+- SM107 is admitted but not measured (not yet validated).
 
 ## Source map
 

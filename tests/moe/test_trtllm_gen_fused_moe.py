@@ -56,7 +56,11 @@ from tests.moe.trtllm_gen_fused_moe_utils import (
     trtllm_fp8_block_scale_routed_moe,
 )
 
-pytestmark = [pytest.mark.long_running, pytest.mark.host_memory_heavy]
+# Peak host RSS 11.6-17.7 GiB on B200/GB200/GB300 (flashinfer-ci nightlies,
+# 2026-12), so this file does not take the host-heavy slot. It runs for
+# 1.5-2.5 h; holding that slot made other host-heavy files wait behind it and
+# left the remaining GPUs idle at the end of the shard.
+pytestmark = pytest.mark.long_running
 
 
 @pytest.fixture(scope="module")
