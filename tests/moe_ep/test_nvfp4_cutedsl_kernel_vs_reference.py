@@ -151,6 +151,96 @@ def test_blackwell_standard_provider_graph(
 
 
 @pytest.mark.arch_blackwell
+@pytest.mark.parametrize(
+    "kind,tile,cluster_m",
+    [
+        ("nvfp4", (256, 128, 128), 8),
+        ("nvfp4", (128, 64, 128), 8),
+        ("nvfp4", (256, 64, 256), 16),
+        ("nvfp4", (256, 256, 128), 16),
+        ("mxfp8_e4m3", (256, 128, 128), 4),
+        ("mxfp8_e4m3", (256, 256, 128), 8),
+        ("mxfp8_e5m2", (128, 64, 128), 4),
+        ("mxfp4_mxfp8", (256, 128, 128), 4),
+        ("mxfp4_mxfp8", (128, 256, 128), 8),
+    ],
+)
+def test_blackwell_standard_largest_cluster(kind, tile, cluster_m, monkeypatch):
+    """Run the largest cluster M a tile admits; a twice larger one never launches."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires SM100/SM103")
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
+
+    experts, hidden, intermediate, topk, capacity = 8, 1024, 512, 4, 128
+    fields = dict(
+        num_total_experts=experts,
+        max_tokens_per_rank=capacity,
+        num_topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        rank=0,
+        world_size=1,
+        quant_kind=kind,
+        mma_tiler_mnk=tile,
+    )
+    if cluster_m < 16:
+        # Smaller multicast slices fault with a misaligned address.
+        with pytest.raises(ValueError, match="128 bytes"):
+            pkg.Sm100BlockScaledMoeConfig(**fields, cluster_shape_mn=(2 * cluster_m, 1))
+    torch.manual_seed(2026)
+    ws = pkg.Sm100BlockScaledSymmBuffer(
+        pkg.Sm100BlockScaledMoeConfig(**fields, cluster_shape_mn=(cluster_m, 1))
+    )
+    try:
+        weights = pkg.preprocess_block_scaled_weights(
+            (
+                torch.randn(experts, 2 * intermediate, hidden, device="cuda")
+                / hidden**0.5
+            ).bfloat16(),
+            (
+                torch.randn(experts, hidden, intermediate, device="cuda")
+                / intermediate**0.5
+            ).bfloat16(),
+            quant_kind=kind,
+            intermediate_size=intermediate,
+        )
+        x = torch.randn(capacity, hidden, device="cuda")
+        data, scales = (
+            pkg.quantize_nvfp4_block16(x)
+            if kind == "nvfp4"
+            else pkg.quantize_mxfp8_block32(
+                x, torch.float8_e5m2 if kind == "mxfp8_e5m2" else torch.float8_e4m3fn
+            )
+        )
+        ws.x[:capacity].view(torch.uint8).copy_(data.view(torch.uint8))
+        ws.x_sf[:capacity, : scales.shape[1]].view(torch.uint8).copy_(
+            scales.view(torch.uint8)
+        )
+        ids = torch.stack(
+            [torch.randperm(experts, device="cuda")[:topk] for _ in range(capacity)]
+        ).int()
+        ws.topk_idx[:capacity].copy_(ids)
+        ws.topk_weights[:capacity].copy_(
+            torch.softmax(torch.randn(capacity, topk, device="cuda"), dim=-1)
+        )
+        ws.note_staged_tokens(capacity)
+        pkg.sm100_block_scaled_mega_launch_thunk(*weights, ws)()
+        torch.cuda.synchronize()
+        indices, expected = pkg.sampled_reference(
+            ws, *weights, capacity, sample_size=capacity
+        )
+        assert (
+            pkg.output_error(ws.output_activation[:capacity], indices, expected) < 0.025
+        )
+    finally:
+        ws.destroy()
+
+
+@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2"])
 @pytest.mark.parametrize("scalar", ["fc1_alpha", "fc2_alpha", "fc1_norm_const"])
 def test_blackwell_standard_global_scales(kind, scalar, monkeypatch):
