@@ -4470,7 +4470,10 @@ def _per_row_threshold_calls(probs, top_k, top_p, min_p):
     }
 
 
-@pytest.mark.parametrize("other_device", ["cpu", "pinned", "cuda:1"])
+@pytest.mark.parametrize(
+    "other_device",
+    ["cpu", "pinned", pytest.param("cuda:1", marks=pytest.mark.gpu_resources(count=2))],
+)
 @pytest.mark.parametrize("api", list(_per_row_threshold_calls(None, None, None, None)))
 def test_check_tensor_param_device(api, other_device):
     """A per-row threshold tensor that is not on the device of the input is refused.
@@ -4524,7 +4527,10 @@ def _indices_calls(probs, indices):
     }
 
 
-@pytest.mark.parametrize("other_device", ["cpu", "pinned", "cuda:1"])
+@pytest.mark.parametrize(
+    "other_device",
+    ["cpu", "pinned", pytest.param("cuda:1", marks=pytest.mark.gpu_resources(count=2))],
+)
 @pytest.mark.parametrize("api", list(_indices_calls(None, None)))
 def test_sampling_indices_device(api, other_device):
     """An ``indices`` tensor that is not on the device of the input is refused.
@@ -4551,7 +4557,10 @@ def test_sampling_indices_device(api, other_device):
     assert out.shape == (batch_size,)
 
 
-@pytest.mark.parametrize("other_device", ["cpu", "pinned", "cuda:1"])
+@pytest.mark.parametrize(
+    "other_device",
+    ["cpu", "pinned", pytest.param("cuda:1", marks=pytest.mark.gpu_resources(count=2))],
+)
 @pytest.mark.parametrize(
     "counter",
     ["maybe_output_accepted_token_num", "maybe_output_emitted_draft_token_num"],
