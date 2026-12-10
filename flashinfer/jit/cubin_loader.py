@@ -302,6 +302,8 @@ def get_artifact(
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if retry_window:
+                logger.error(f"Retry window exhausted for {file_name}")
             break
         backoff = min(backoff_cap + random.uniform(0, backoff_cap), remaining)  # noqa: S311
         logger.warning(f"Download failed for {file_name}; retrying in {backoff:.1f}s")
