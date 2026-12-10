@@ -390,7 +390,7 @@ def prepare_batch_decode_plan(
             raise NotImplementedError(
                 "interleaved NVFP4 K/V requires the TMEM-transformed K/V profile"
             )
-        from .kernel.device.kv_transform import has_direct_bf16_fp4_fp8_cvt
+        from ...device.packing import has_direct_bf16_fp4_fp8_cvt
 
         # Its BF16 V transform converts E2M1x2 pairs with the direct BF16 PTX
         # conversion, which has no exact fallback before CUDA 13.2.

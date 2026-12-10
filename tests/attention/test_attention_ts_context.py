@@ -871,6 +871,7 @@ def test_attention_ts_context_paged_wrapper_exposes_compile_oriented_contract() 
         "qo_indptr",
         "block_tables",
         "seq_lens_kv",
+        "kv_scale_factors",
         "max_q_len",
         "max_kv_len",
         "out",
@@ -971,6 +972,7 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
         "v",
         "qo_indptr",
         "kv_indptr",
+        "kv_scale_factors",
         "q_scales",
         "k_scales",
         "variable_window_token_starts",
@@ -2048,11 +2050,14 @@ def test_attention_ts_context_plan_enable_pdl_reaches_compiled_kernel(
     monkeypatch.setattr(torch.cuda, "device", lambda _index: contextlib.nullcontext())
     for module in (context_geometry, context_compile):
         monkeypatch.setattr(module, "get_max_active_clusters", lambda _size: 148)
-        for resolver in (
-            "resolve_context_scheduler",
+        monkeypatch.setattr(
+            module, "resolve_context_scheduler", lambda _g: "static_persistent"
+        )
+        monkeypatch.setattr(
+            module,
             "resolve_paged_context_scheduler",
-        ):
-            monkeypatch.setattr(module, resolver, lambda _g: "static_persistent")
+            lambda _g, two_cta_umma=False: "static_persistent",
+        )
     # Uncached, so the CPU-planned specs stay out of the shared caches.
     for cached in (
         "context_compile_spec",
@@ -3196,7 +3201,7 @@ def test_attention_ts_context_paged_plan_uses_conservative_dynamic_facts(
     _patch_context(
         monkeypatch,
         "resolve_paged_context_scheduler",
-        lambda _geometry: "static_persistent",
+        lambda _geometry, two_cta_umma=False: "static_persistent",
     )
     common = dict(
         device="cuda:0",
@@ -6640,6 +6645,254 @@ def test_attention_ts_context_e4m3_v_rescales_after_row_max_rise(qk_dtype):
     _assert_context_correct(actual, case, expected=expected)
 
 
+@pytest.mark.parametrize(
+    "q_dtype,k_dtype,v_dtype,convert",
+    [
+        (BFloat16, Float8E4M3FN, Float8E4M3FN, True),
+        (BFloat16, BFloat16, Float8E4M3FN, False),
+        (Float8E4M3FN, Float8E4M3FN, Float8E4M3FN, False),
+    ],
+)
+def test_context_input_and_mma_dtypes(q_dtype, k_dtype, v_dtype, convert):
+    cfg = FmhaTs(in_qk_dtype=q_dtype, in_k_dtype=k_dtype, in_pv_dtype=v_dtype).cfg
+    assert (cfg.q_dtype, cfg.k_dtype, cfg.v_dtype) == (q_dtype, k_dtype, v_dtype)
+    assert cfg.is_bf16_q_fp8_kv is convert
+    assert cfg.v_mma_dtype == (q_dtype if convert else v_dtype)
+
+
+@pytest.mark.arch_blackwell
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("storage", ["fixed", "packed", "HND", "NHD"])
+@pytest.mark.parametrize("mask_type", ["dense", "causal"])
+def test_context_bf16_q_fp8_kv(head_dim, storage, mask_type):
+    """Exercise the SMEM conversion across a K-tile boundary and a partial page."""
+    sq, hq, hk = 19, 4, 2
+    sk = 407 if storage in ("HND", "NHD") else 151
+    num_pages = (sk + 31) // 32
+    q = torch.randn(1, sq, hq, head_dim, device="cuda", dtype=torch.bfloat16)
+    k, v = [
+        torch.randn(1, num_pages * 32, hk, head_dim, device="cuda").to(
+            torch.float8_e4m3fn
+        )
+        for _ in range(2)
+    ]
+    # A masked NaN V would contaminate PV if the converter copied the page tail.
+    v[:, sk:].fill_(float("nan"))
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2).float(),
+        k[:, :sk].transpose(1, 2).float(),
+        v[:, :sk].transpose(1, 2).float(),
+        attn_mask=(
+            torch.ones(sq, sk, device=q.device, dtype=torch.bool).tril(sk - sq)
+            if mask_type == "causal"
+            else None
+        ),
+        enable_gqa=True,
+    ).transpose(1, 2)
+    plan = dict(
+        device=q.device,
+        mask_type=mask_type,
+        batch_size=1,
+        max_q_len=sq,
+        max_kv_len=sk,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim=head_dim,
+        q_dtype=q.dtype,
+        k_dtype=k.dtype,
+    )
+    qo = torch.tensor([0, sq], dtype=torch.int32, device=q.device)
+    kv = torch.tensor([0, sk], dtype=torch.int32, device=q.device)
+    if storage in ("HND", "NHD"):
+        page_size = 32
+        wrapper = BatchPrefillPagedTSWrapper(storage)
+        wrapper.plan(**plan, page_size=page_size)
+        pages = [x.reshape(-1, page_size, hk, head_dim) for x in (k, v)]
+        if storage == "HND":
+            pages = [x.transpose(1, 2).contiguous() for x in pages]
+        table = torch.arange(num_pages, device=q.device, dtype=torch.int32)[None]
+        result = wrapper.run(q[0], *pages, qo, table, kv[1:])
+    else:
+        wrapper = BatchPrefillTSWrapper()
+        wrapper.plan(**plan, packed_query=storage == "packed")
+        if storage == "fixed" and torch.cuda.get_device_capability() == (10, 0):
+            assert dict(wrapper.plan_state.policy)["cluster_ctas"] == 2
+        if storage == "packed":
+            result = wrapper.run(q[0], k[0, :sk], v[0, :sk], qo, kv)
+        else:
+            result = wrapper.run(q, k[0, :sk].unsqueeze(0), v[0, :sk].unsqueeze(0))
+    torch.testing.assert_close(
+        result.reshape_as(expected).float(), expected, atol=0.006, rtol=0.02
+    )
+
+
+@pytest.mark.arch_blackwell
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("storage", ["HND", "NHD"])
+@pytest.mark.parametrize("mask_type", ["dense", "causal"])
+def test_context_fp8_q_nvfp4_kv(head_dim, storage, mask_type):
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("SM100 NVFP4 context schedule")
+    from flashinfer.quantization.fp4_quantization import nvfp4_quantize_paged_kv_cache
+
+    generator = torch.Generator(device="cuda").manual_seed(head_dim)
+    q = torch.randn(19, 4, head_dim, device="cuda", generator=generator).to(
+        torch.float8_e4m3fn
+    )
+    k, v = [
+        torch.randn(
+            5,
+            2,
+            32,
+            head_dim,
+            dtype=torch.bfloat16,
+            device=q.device,
+            generator=generator,
+        )
+        for _ in range(2)
+    ]
+    (k4, v4), scales, kg, vg = nvfp4_quantize_paged_kv_cache(k, v)
+    table = torch.tensor([[2, 0, 3, 4, 1]], dtype=torch.int32, device=q.device)
+    lengths = torch.tensor([151], dtype=torch.int32, device=q.device)
+    qo = torch.tensor([0, len(q)], dtype=torch.int32, device=q.device)
+    plan = dict(
+        device=q.device,
+        mask_type=mask_type,
+        batch_size=1,
+        max_q_len=len(q),
+        max_kv_len=151,
+        num_qo_heads=4,
+        num_kv_heads=2,
+        head_dim=head_dim,
+        q_dtype=q.dtype,
+        k_dtype=k4.dtype,
+        out_dtype=torch.bfloat16,
+        softmax_scale=kg * head_dim**-0.5,
+        output_scale=vg,
+    )
+    wrapper = BatchPrefillPagedTSWrapper(storage)
+    wrapper.plan(**plan, page_size=32)
+
+    def layout(t):
+        return t if storage == "HND" else t.transpose(1, 2).contiguous()
+
+    actual = wrapper.run(
+        q,
+        layout(k4),
+        layout(v4),
+        qo,
+        table,
+        lengths,
+        kv_scale_factors=tuple(layout(t) for t in scales),
+    )
+    magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=q.device)
+
+    def unpack(data, sf):
+        codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2)
+        values = magnitudes[(codes & 7).long()] * torch.where(codes >= 8, -1, 1)
+        rows = (values * sf.float().repeat_interleave(16, -1)).to(q.dtype).float()
+        return rows[table[0].long()].transpose(0, 1).reshape(2, -1, head_dim)[:, :151]
+
+    ks, vs = scales
+    vs = vs.reshape(5, 2, 8, head_dim // 16, 4).transpose(-1, -2).reshape_as(ks)
+    keys, values = unpack(k4, ks) * kg, unpack(v4, vs) * vg
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.float().transpose(0, 1),
+        keys,
+        values,
+        attn_mask=(
+            torch.ones(len(q), 151, device=q.device, dtype=torch.bool).tril(
+                151 - len(q)
+            )
+            if mask_type == "causal"
+            else None
+        ),
+        enable_gqa=True,
+    ).transpose(0, 1)
+    # SDPA keeps probabilities in FP32; the kernel rounds them to E4M3 for PV.
+    # Bound both isolated rounding errors and the error across the whole output.
+    torch.testing.assert_close(actual.float(), expected, atol=0.05, rtol=0.06)
+    assert (actual.float() - expected).norm() <= 0.05 * expected.norm()
+
+
+@pytest.mark.arch_blackwell
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize("nvfp4,paged", [(False, False), (False, True), (True, True)])
+def test_mixed_context_graph_replay(nvfp4, paged):
+    if nvfp4 and torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("SM100 NVFP4 context schedule")
+    d, ps = 128, 32
+    qdtype = torch.float8_e4m3fn if nvfp4 else torch.bfloat16
+    kdtype = torch.uint8 if nvfp4 else torch.float8_e4m3fn
+    q = torch.zeros(3, 4, d, device="cuda", dtype=qdtype)
+    stride = d // 2 if nvfp4 else d
+    shape = (4, 2, ps, stride) if paged else (100, 2, stride)
+    k = torch.zeros(shape, dtype=kdtype, device=q.device)
+    v = torch.full_like(k, 0x22 if nvfp4 else 1)
+    sf = torch.ones((*shape[:-1], d // 16), dtype=torch.float8_e4m3fn, device=q.device)
+    kwargs = dict(kv_scale_factors=(sf, sf.clone())) if nvfp4 else {}
+    scale = torch.tensor(1.0, device=q.device)
+    qo = torch.tensor([0, 2, 3], dtype=torch.int32, device=q.device)
+    ko = torch.tensor([0, 40, 100], dtype=torch.int32, device=q.device)
+    lengths = torch.tensor([40, 60], dtype=torch.int32, device=q.device)
+    table = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32, device=q.device)
+    wrapper = BatchPrefillPagedTSWrapper("HND") if paged else BatchPrefillTSWrapper()
+    wrapper.plan(
+        device=q.device,
+        batch_size=2,
+        max_q_len=2,
+        max_kv_len=64,
+        head_dim=d,
+        num_qo_heads=4,
+        num_kv_heads=2,
+        q_dtype=qdtype,
+        k_dtype=kdtype,
+        out_dtype=qdtype,
+        lse_mode="base2",
+        output_scale=scale,
+        **({"page_size": ps} if paged else {"packed_query": True}),
+    )
+    out = torch.empty_like(q)
+    lse = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
+    args = (q, k, v, qo, table, lengths) if paged else (q, k, v, qo, ko)
+
+    def run():
+        wrapper.run(*args, out=out, lse=lse, validate=False, **kwargs)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for counts, kv_lengths, value in (([2, 1], [40, 60], 1), ([1, 2], [61, 39], 2)):
+        qo[1] = counts[0]
+        ko[1] = kv_lengths[0]
+        lengths.copy_(torch.tensor(kv_lengths, dtype=torch.int32, device=q.device))
+        scale.fill_(value)
+        if nvfp4:
+            kwargs["kv_scale_factors"][1].fill_(value)
+            v.fill_(0x44 if value == 2 else 0x22)
+        else:
+            v.fill_(value)
+        graph.replay()
+        torch.testing.assert_close(
+            out.float(),
+            torch.full_like(out.float(), value ** (3 if nvfp4 else 2)),
+            atol=0.04,
+            rtol=0.02,
+        )
+        expected_lse = (
+            torch.tensor(kv_lengths, device=q.device)
+            .float()
+            .log2()
+            .repeat_interleave(torch.tensor(counts, device=q.device))
+        )
+        torch.testing.assert_close(
+            lse, expected_lse[:, None].expand_as(lse), atol=0.001, rtol=0.001
+        )
+
+
 # ---------------------------------------------------------------------------
 # MXFP8 output
 # ---------------------------------------------------------------------------
@@ -6764,6 +7017,428 @@ def test_attention_ts_context_mxfp8_output(
     assert_mxfp8_output(
         out, out_scale, expected, max_relative_l2=_mxfp8_relative_l2(qkv_dtype)
     )
+
+
+@pytest.mark.arch_blackwell
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize("nvfp4", [True, False], ids=["fp8-nvfp4", "bf16-fp8"])
+@pytest.mark.parametrize(
+    ("heads", "kv_heads", "dim", "capacity"),
+    [(8, 1, 128, 8192), (4, 1, 256, 8192), (6, 2, 128, 8192), (8, 2, 256, 16384)],
+)
+def test_long_causal_mixed_gqa_replay(heads, kv_heads, dim, capacity, nvfp4):
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("SM100 context schedule")
+    page = 32
+    q_len = capacity - 11  # Exercise a partial Q tile and a bottom-right causal offset.
+    device = torch.device("cuda")
+    t = torch.arange(capacity, device=device)
+    # Powers of two give exactly representable E4M3 probabilities even as
+    # the online row maximum changes. This isolates the mask and KV transform.
+    score = ((t[:q_len, None] + torch.arange(heads, device=device)) % 5).float() - 2
+    q = torch.zeros(q_len, heads, dim, dtype=torch.bfloat16, device=device)
+    q[..., 0] = score / 2
+    q[..., -1] = score / 4
+    if nvfp4:
+        q = q.to(torch.float8_e4m3fn)
+
+    # Marked keys contribute two half-logits from opposite ends of D. V
+    # distinguishes channel blocks and depends on whether the key is marked.
+    # Each KV head marks different tokens. A Q head reading the neighboring
+    # group's cache will disagree with both the expected output and LSE.
+    kv_group = torch.arange(kv_heads, device=device)[None, :, None]
+    marked = ((t.view(-1, 1, page) + 7 * kv_group) // 41 + kv_group) % 3 == 0
+    block_scale = 1 + torch.arange(dim // 16, device=device) % 2
+    pos_scale, neg_scale = block_scale.float(), (3 - block_scale).float()
+    value_scale = torch.where(marked[..., None], pos_scale, neg_scale)
+    scales = None
+    if nvfp4:
+        k = torch.zeros(*marked.shape, dim // 2, dtype=torch.uint8, device=device)
+        k[..., 0] = 2 * marked
+        k[..., -1] = 0x40 * marked
+        v = torch.where(marked, 0x22, 0xAA).byte()[..., None].expand_as(k).contiguous()
+        k_sf = torch.ones_like(value_scale, dtype=q.dtype)
+        v_sf = value_scale.reshape(-1, kv_heads, page // 4, 4, dim // 16).transpose(
+            -1, -2
+        )
+        v_sf = v_sf.contiguous().reshape_as(k_sf).to(q.dtype)
+        scales = (k_sf, v_sf)
+    else:
+        k = torch.zeros(*marked.shape, dim, dtype=q.dtype, device=device)
+        k[..., 0], k[..., -1] = marked, 2 * marked
+        k = k.to(torch.float8_e4m3fn)
+        v = torch.where(marked[..., None], value_scale, -value_scale)
+        v = v.repeat_interleave(16, dim=-1).to(torch.float8_e4m3fn)
+    pages = torch.arange(capacity // page, dtype=torch.int32, device=device)
+    table = pages[None].clone()
+    qo = torch.tensor([0, q_len], device=device, dtype=torch.int32)
+    lengths = torch.tensor([capacity], device=device, dtype=torch.int32)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = torch.empty_like(score)
+
+    wrapper = BatchPrefillPagedTSWrapper("HND")
+    wrapper.plan(
+        device=device,
+        batch_size=1,
+        max_q_len=capacity,
+        max_kv_len=capacity,
+        num_qo_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=dim,
+        page_size=page,
+        mask_type="causal",
+        q_dtype=q.dtype,
+        k_dtype=k.dtype,
+        out_dtype=out.dtype,
+        softmax_scale=math.log(2),
+        lse_mode="base2",
+    )
+    if kv_heads == 1:
+        policy = dict(wrapper.plan_state.policy)
+        assert policy["tile_size_q"] == (256 if dim == 128 else 128)
+        assert policy["cluster_ctas"] == (1 if nvfp4 and dim == 128 else 2)
+
+    def run():
+        wrapper.run(
+            q,
+            k,
+            v,
+            qo,
+            table,
+            lengths,
+            kv_scale_factors=scales,
+            out=out,
+            lse=lse,
+            validate=False,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # With one live token, only the first page ID is valid. In a cluster,
+    # one CTA's entire K fragment lies outside that page.
+    qo[1] = 1
+    lengths.fill_(1)
+    table.fill_(-1)
+    table[0, 0] = 0
+    wrapper.run(
+        q[:1],
+        k,
+        v,
+        qo,
+        table,
+        lengths,
+        kv_scale_factors=scales,
+        out=out[:1],
+        lse=lse[:1],
+        validate=False,
+    )
+    marked_heads = marked[0, :, 0].repeat_interleave(heads // kv_heads)
+    expected_value = torch.where(marked_heads[:, None], pos_scale, -neg_scale)
+    torch.testing.assert_close(
+        out[0].float(),
+        expected_value.repeat_interleave(16, dim=-1),
+        atol=0.01,
+        rtol=0,
+    )
+    torch.testing.assert_close(lse[0], score[0] * marked_heads, atol=0.001, rtol=0.001)
+    qo[1] = q_len
+
+    for order, kv_len, poison in (
+        (pages, capacity, False),
+        (pages.flip(0), q_len + 2, False),
+        (pages.flip(0), q_len + 2, True),
+    ):
+        table[0].copy_(order)
+        lengths.fill_(kv_len)
+        if poison:
+            # In reversed order page zero is last. Poison whole four-token
+            # scale groups after the live tail, including both halves of D.
+            invalid = (kv_len % page + 3) // 4 * 4
+            for tensor in scales if nvfp4 else (k, v):
+                tensor[0, :, invalid:].view(torch.uint8).fill_(0x7F)
+        graph.replay()
+        visible = t[:q_len] + (kv_len - q_len + 1)
+        ordered = marked[order.long()].transpose(1, 2).reshape(capacity, kv_heads)
+        counts = ordered.cumsum(0)[visible - 1]
+        num_marked = counts.repeat_interleave(heads // kv_heads, dim=1)
+        pos = num_marked * score.exp2()
+        neg = visible[:, None] - num_marked
+        expected = (pos[..., None] * pos_scale - neg[..., None] * neg_scale) / (
+            pos + neg
+        )[..., None]
+        expected = expected.repeat_interleave(16, dim=-1)
+        torch.testing.assert_close(
+            out.float(),
+            expected,
+            atol=0.035,
+            rtol=0.025,
+            msg=lambda message: (
+                f"KV length {kv_len}, poisoned padding {poison}: {message}"
+            ),
+        )
+        torch.testing.assert_close(lse, (pos + neg).log2(), atol=0.001, rtol=0.001)
+
+
+@pytest.mark.parametrize(
+    "nvfp4,dim,heads,kv_heads,page,window,expected",
+    [
+        (True, 128, 6, 2, 128, -1, 1),
+        (True, 128, 3, 3, 128, 8191, 1),
+        (True, 128, 3, 3, 128, 8190, "even Hq/Hkv ratio"),
+        (True, 192, 8, 2, 32, -1, "head_dim=192"),
+        (False, 192, 8, 2, 32, -1, "head_dim=192"),
+        (True, 128, 8, 2, 128, 8190, 1),
+        (False, 128, 8, 2, 4, -1, 2),
+        (False, 128, 4, 2, 64, 510, 1),
+        (False, 128, 4, 2, 64, 511, 2),
+        (False, 128, 6, 2, 32, -1, 1),
+        (False, 128, 8, 2, 128, -1, 1),
+        (True, 256, 8, 2, 64, 65, 2),
+        (False, 256, 12, 3, 16, 1, 1),
+        (False, 256, 12, 3, 16, 511, 2),
+        (True, 256, 8, 2, 128, 65, None),
+        (True, 256, 6, 2, 64, -1, None),
+    ],
+)
+def test_long_mixed_paged_dispatch(
+    monkeypatch, nvfp4, dim, heads, kv_heads, page, window, expected
+):
+    monkeypatch.setattr(
+        context_geometry, "resolve_context_device", lambda _: (torch.device("cpu"), 0)
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    kv_dtype = torch.uint8 if nvfp4 else _FP8
+    plan = dict(
+        device="cuda",
+        batch_size=3,
+        max_q_len=8192,
+        max_kv_len=8192,
+        num_qo_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=dim,
+        page_size=page,
+        qk_dtype=_FP8 if nvfp4 else torch.bfloat16,
+        k_dtype=kv_dtype,
+        pv_dtype=kv_dtype,
+        mask_type="causal",
+        window_left=window,
+        out_dtype=torch.bfloat16,
+    )
+    if isinstance(expected, str):
+        with pytest.raises(NotImplementedError, match=expected):
+            context_geometry.resolve_paged_plan_geometry(**plan)
+        return
+    g = context_geometry.resolve_paged_plan_geometry(**plan)
+    select = context_geometry.select_mixed_dtype_cluster_size
+
+    def assert_plan_rejected(**overrides):
+        wrapper_plan = dict(plan, **overrides)
+        wrapper_plan["q_dtype"] = wrapper_plan.pop("qk_dtype")
+        wrapper_plan["v_dtype"] = wrapper_plan.pop("pv_dtype")
+        with pytest.raises(NotImplementedError, match="Native paged FP8 Q / NVFP4 KV"):
+            BatchPrefillPagedTSWrapper().plan(**wrapper_plan)
+
+    if expected is None:
+        assert_plan_rejected()
+        return
+    assert select(g, "HND") == expected
+    if expected == 2 and g.is_bf16_q_fp8_kv and g.window_left > 0:
+        # At exactly one resident wave, the static grid already covers all work.
+        resident_clusters = g.batch_size * (g.num_qo_heads // 2) * 2
+        monkeypatch.setattr(
+            context_geometry, "query_max_active_clusters", lambda *_: resident_clusters
+        )
+        schedule = context_geometry.resolve_paged_context_scheduler
+        assert schedule(replace(g, max_q_len=256), True) == "nonpersistent"
+        assert (
+            schedule(replace(g, max_q_len=257), two_cta_umma=True)
+            == "static_persistent"
+        )
+    assert select(g, "NHD") == (expected if nvfp4 else 1)
+    assert select(replace(g, mask_type="dense"), "HND") == (expected if nvfp4 else 1)
+    for q_len, kv_len in ((1024, 1024), (4096, 8192), (32768, 32768)):
+        assert select(replace(g, max_q_len=q_len, max_kv_len=kv_len), "HND") == expected
+    q_tile_rows = 256 if dim == 128 and g.window_left <= 0 else 128
+    assert select(replace(g, max_q_len=65535 * q_tile_rows), "HND") == expected
+    for override in (dict(max_q_len=65535 * q_tile_rows + 1), dict(batch_size=65536)):
+        if nvfp4 and dim == 256:
+            assert_plan_rejected(**override)
+        else:
+            assert select(replace(g, **override), "HND") == 1
+    assert select(replace(g, out_dtype=_FP8), "HND") == (expected if nvfp4 else 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 3))
+    if nvfp4:
+        assert_plan_rejected()
+    else:
+        assert select(g, "HND") == 1
+
+
+@pytest.mark.arch_blackwell
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize(
+    "nvfp4,dim,ratio,page,window,cluster_ctas,lse_mode",
+    [
+        (True, 128, 3, 128, 8191, 1, "base2"),
+        (False, 128, 2, 4, -1, 2, "base2"),
+        (False, 128, 2, 64, 511, 2, "base2"),
+        (True, 128, 2, 128, 65, 1, "base2"),
+        (True, 256, 4, 64, 65, 2, "base2"),
+        (False, 256, 4, 16, 1, 1, "base2"),
+        (False, 256, 4, 16, 511, 2, "base2"),
+        (False, 128, 2, 32, -1, 2, "none"),
+        (False, 256, 4, 32, -1, 2, "none"),
+        (False, 256, 4, 64, -1, 2, "base2"),
+    ],
+)
+def test_long_mixed_paged_batch_replay(
+    nvfp4, dim, ratio, page, window, cluster_ctas, lse_mode
+):
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("SM100 context schedule")
+    capacity, batch, kv_heads = 8192, 3, 2
+    device = torch.device("cuda")
+    q = torch.zeros(
+        159,
+        ratio * kv_heads,
+        dim,
+        device=device,
+        dtype=_FP8 if nvfp4 else torch.bfloat16,
+    )
+    qo = torch.tensor([0, 142, 159, 159], device=device, dtype=torch.int32)
+    lens = torch.tensor([859, 273, 0], device=device, dtype=torch.int32)
+    pages_per_row = math.ceil(859 / page)
+    num_pages = batch * pages_per_row
+    table = torch.full(
+        (batch, capacity // page + 3), -1, device=device, dtype=torch.int32
+    )[:, : capacity // page]
+    rows = torch.arange(num_pages * page, device=device).view(num_pages, 1, page)
+    groups = torch.arange(kv_heads, device=device).view(1, kv_heads, 1)
+    positive = (rows // 7 + groups) % 3 == 0
+    values = torch.where(positive, 1.0, -1.0)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = (
+        torch.empty(q.shape[:-1], device=device, dtype=torch.float32)
+        if lse_mode == "base2"
+        else None
+    )
+    if nvfp4:
+        k = torch.zeros(
+            num_pages, kv_heads, page, dim // 2, dtype=torch.uint8, device=device
+        )
+        v = (
+            torch.where(positive, 0x22, 0xAA)
+            .byte()[..., None]
+            .expand_as(k)
+            .contiguous()
+        )
+        sf = tuple(
+            torch.ones(num_pages, kv_heads, page, dim // 16, device=device, dtype=_FP8)
+            for _ in range(2)
+        )
+        poison = sf
+    else:
+        k = torch.zeros(num_pages, kv_heads, page, dim, dtype=_FP8, device=device)
+        v = values[..., None].expand_as(k).to(_FP8).contiguous()
+        sf = None
+        poison = (k, v)
+    sinks = torch.arange(q.shape[1], device=device, dtype=torch.float32)
+    # Overplan the windowed D256 case so replay exercises a persistent
+    # cluster skipping padded tiles as the active request moves across batches.
+    multiple_waves = not nvfp4 and dim == 256 and window == 511
+    wrapper = BatchPrefillPagedTSWrapper("HND")
+    wrapper.plan(
+        device=device,
+        batch_size=batch,
+        max_q_len=capacity if multiple_waves else 159,
+        max_kv_len=capacity,
+        num_qo_heads=q.shape[1],
+        num_kv_heads=kv_heads,
+        head_dim=dim,
+        page_size=page,
+        mask_type="causal",
+        window_left=window,
+        q_dtype=q.dtype,
+        k_dtype=k.dtype,
+        out_dtype=out.dtype,
+        lse_mode=lse_mode,
+        use_attention_sinks=True,
+    )
+    assert dict(wrapper.plan_state.policy).get("cluster_ctas", 1) == cluster_ctas
+
+    if multiple_waves:
+        assert dict(wrapper.plan_state.policy)["scheduler"] == "static_persistent"
+
+    def run():
+        wrapper.run(
+            q,
+            k,
+            v,
+            qo,
+            table,
+            lens,
+            kv_scale_factors=sf,
+            attention_sinks=sinks,
+            out=out,
+            lse=lse,
+            validate=False,
+        )
+
+    ids = torch.arange(num_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_row
+    )
+    for iteration, (q_lens, kv_lens) in enumerate(
+        [([142, 17, 0], [859, 273, 0]), ([0, 142, 17], [0, 859, 273])]
+    ):
+        if iteration:
+            ids = ids.flip(1)
+            sinks.copy_(sinks.flip(0))
+        qo[1:] = torch.tensor(q_lens, device=device).cumsum(0)
+        lens.copy_(torch.tensor(kv_lens, device=device))
+        table.fill_(-1)
+        for b, (sq, sk) in enumerate(zip(q_lens, kv_lens, strict=True)):
+            n = math.ceil(sk / page)
+            table[b, :n] = ids[b, :n]
+            if iteration and sq and 0 < window < sk - sq:
+                # Poison entire pages evicted before the first Q row's window.
+                evicted = ids[b, : (sk - sq - window) // page].long()
+                for tensor in poison:
+                    tensor.view(torch.uint8)[evicted] = 0x7F
+        if iteration == 0:
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run()
+        graph.replay()
+        start = 0
+        for b, (sq, sk) in enumerate(zip(q_lens, kv_lens, strict=True)):
+            if not sq:
+                continue
+            right = torch.arange(sq, device=device) + sk - sq
+            pos = torch.arange(sk, device=device)
+            visible = pos[None, :] <= right[:, None]
+            if window > 0:
+                visible &= pos[None, :] >= (right - window)[:, None]
+            v_ref = values[ids[b].long()].transpose(1, 2).reshape(-1, kv_heads)[:sk]
+            weights = visible.float() / visible.sum(-1, keepdim=True)
+            expected = (weights @ v_ref).repeat_interleave(ratio, dim=1)
+            count = visible.sum(-1, keepdim=True).float()
+            denominator = count + sinks.exp()
+            expected *= count / denominator
+            actual = out[start : start + sq].float()
+            torch.testing.assert_close(
+                actual, expected[..., None].expand_as(actual), atol=0.004, rtol=0.004
+            )
+            if lse is not None:
+                expected_lse = denominator.log2()
+                torch.testing.assert_close(
+                    lse[start : start + sq],
+                    expected_lse.expand_as(expected),
+                    atol=0.001,
+                    rtol=0.001,
+                )
+            start += sq
 
 
 @pytest.mark.arch_blackwell
@@ -6899,6 +7574,19 @@ def test_attention_ts_context_mxfp8_output_contract():
             out_dtype=torch.bfloat16,
             out_scale_dtype=E8M0,
         )
+    for wrapper, layout_args in (
+        (BatchPrefillTSWrapper(), {}),
+        (BatchPrefillPagedTSWrapper("HND"), {"page_size": 32}),
+    ):
+        with pytest.raises(NotImplementedError, match="mixed Q and KV"):
+            wrapper.plan(
+                **plan,
+                **layout_args,
+                q_dtype=torch.bfloat16,
+                k_dtype=_FP8,
+                out_dtype=_FP8,
+                out_scale_dtype=E8M0,
+            )
     with pytest.raises(NotImplementedError, match="MXFP8 Q/K"):
         BatchPrefillTSWrapper().plan(
             **plan,
