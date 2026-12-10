@@ -1385,6 +1385,7 @@ class TestHopperPushDispatchPolicy:
         import cutlass.utils as cutlass_utils
         import torch
 
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import comm
         from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
             get_stream_max_active_clusters,
         )
@@ -1399,6 +1400,14 @@ class TestHopperPushDispatchPolicy:
                 seen.append((self.device_id, cluster_size, stream))
                 return 96 // cluster_size if stream is not None else 132 // cluster_size
 
+        # Never pass synthetic stream handles (0x1234 / 0x5678) into the real
+        # CUDA driver's cuStreamGetGreenCtx on GPU runners (dereferences handle).
+        monkeypatch.setattr(comm, "_STREAM_MAX_CLUSTERS_CACHE", {})
+        monkeypatch.setattr(
+            comm,
+            "_stream_green_ctx_cache_key",
+            lambda ptr: (0, 0) if ptr == 0 else None,
+        )
         monkeypatch.setattr(cutlass_utils, "HardwareInfo", _StreamAwareHw)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
@@ -1420,8 +1429,6 @@ class TestHopperPushDispatchPolicy:
             lambda: SimpleNamespace(get_max_active_clusters=lambda cs: 64 // cs),
         )
         assert get_stream_max_active_clusters(2) == 32
-
-        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import comm
 
         for green_key in ((0xCAFE, 7), (0xCAFE, -1)):
             monkeypatch.setattr(
