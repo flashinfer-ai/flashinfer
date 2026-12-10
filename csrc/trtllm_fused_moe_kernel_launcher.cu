@@ -2475,16 +2475,20 @@ class Bf16StagedMoeLauncher : public StagedMoeLauncher {
 
 class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
  public:
-  Fp4Nvfp4StagedMoeLauncher(
-      Optional<TensorView> const& routing_logits, Optional<TensorView> const& routing_bias,
-      TensorView const& expert_indices, TensorView const& expert_weights,
-      TensorView const& hidden_states, Optional<TensorView> const& gemm1_weights,
-      Optional<TensorView> const& gemm2_weights, Optional<TensorView> const& hidden_states_scale,
-      Optional<TensorView> const& gemm1_weights_scale,
-      Optional<TensorView> const& gemm2_weights_scale, TensorView const& output1_scale_scalar,
-      TensorView const& output1_scale_gate_scalar, TensorView const& output2_scale_scalar,
-      btg::Dtype dtype_act, btg::Dtype dtype_weights, DLDataType hidden_states_storage_dtype,
-      DLDataType gemm1_output_storage_dtype, int32_t output_sf_vec_size)
+  Fp4Nvfp4StagedMoeLauncher(Optional<TensorView> const& routing_logits,
+                            Optional<TensorView> const& routing_bias,
+                            TensorView const& expert_indices, TensorView const& expert_weights,
+                            TensorView const& hidden_states,
+                            Optional<TensorView> const& gemm1_weights,
+                            Optional<TensorView> const& gemm2_weights,
+                            Optional<TensorView> const& hidden_states_scale,
+                            Optional<TensorView> const& gemm1_weights_scale,
+                            Optional<TensorView> const& gemm2_weights_scale,
+                            Optional<TensorView> const& output1_scale_scalar,
+                            Optional<TensorView> const& output1_scale_gate_scalar,
+                            Optional<TensorView> const& output2_scale_scalar, btg::Dtype dtype_act,
+                            btg::Dtype dtype_weights, DLDataType hidden_states_storage_dtype,
+                            DLDataType gemm1_output_storage_dtype, int32_t output_sf_vec_size)
       : StagedMoeLauncher(routing_logits, routing_bias, expert_indices, expert_weights,
                           hidden_states, gemm1_weights, gemm2_weights),
         hidden_states_scale(hidden_states_scale),
@@ -2563,11 +2567,15 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
       TVM_FFI_ICHECK_EQ(gemm2_weights_scale.value().dtype(), dl_float8_e4m3fn)
           << "Staged FP4 MoE: gemm2_weights_scale must be float8_e4m3fn.";
     }
-    TVM_FFI_ICHECK_EQ(output1_scale_scalar.dtype(), dl_float32)
+    // Absent for MXFP4 weights: the MXFP4 GEMMs of these calls do not apply them.
+    TVM_FFI_ICHECK(!output1_scale_scalar.has_value() ||
+                   output1_scale_scalar.value().dtype() == dl_float32)
         << "Staged FP4 MoE: output1_scale_scalar must be float32.";
-    TVM_FFI_ICHECK_EQ(output1_scale_gate_scalar.dtype(), dl_float32)
+    TVM_FFI_ICHECK(!output1_scale_gate_scalar.has_value() ||
+                   output1_scale_gate_scalar.value().dtype() == dl_float32)
         << "Staged FP4 MoE: output1_scale_gate_scalar must be float32.";
-    TVM_FFI_ICHECK_EQ(output2_scale_scalar.dtype(), dl_float32)
+    TVM_FFI_ICHECK(!output2_scale_scalar.has_value() ||
+                   output2_scale_scalar.value().dtype() == dl_float32)
         << "Staged FP4 MoE: output2_scale_scalar must be float32.";
     TVM_FFI_ICHECK(weight_layout == batchedGemm::gemm::MatrixLayout::MajorK ||
                    weight_layout == batchedGemm::gemm::MatrixLayout::BlockMajorK)
@@ -2716,9 +2724,9 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
   Optional<TensorView> hidden_states_scale;
   Optional<TensorView> gemm1_weights_scale;
   Optional<TensorView> gemm2_weights_scale;
-  TensorView output1_scale_scalar;
-  TensorView output1_scale_gate_scalar;
-  TensorView output2_scale_scalar;
+  Optional<TensorView> output1_scale_scalar;
+  Optional<TensorView> output1_scale_gate_scalar;
+  Optional<TensorView> output2_scale_scalar;
   btg::Dtype dtype_act;
   btg::Dtype dtype_weights;
   DLDataType hidden_states_storage_dtype;
@@ -3263,8 +3271,9 @@ std::unique_ptr<Fp4Nvfp4StagedMoeLauncher> make_fp4_mxfp4_mxfp8_staged_launcher(
     TensorView const& hidden_states, TensorView const& hidden_states_scale,
     Optional<TensorView> const& gemm1_weights, Optional<TensorView> const& gemm1_weights_scale,
     Optional<TensorView> const& gemm2_weights, Optional<TensorView> const& gemm2_weights_scale,
-    TensorView const& output1_scale_scalar, TensorView const& output1_scale_gate_scalar,
-    TensorView const& output2_scale_scalar, int64_t num_experts, int64_t top_k,
+    Optional<TensorView> const& output1_scale_scalar,
+    Optional<TensorView> const& output1_scale_gate_scalar,
+    Optional<TensorView> const& output2_scale_scalar, int64_t num_experts, int64_t top_k,
     Optional<int64_t> n_group, Optional<int64_t> topk_group, int64_t intermediate_size,
     int64_t local_expert_offset, int64_t local_num_experts, Optional<double> routed_scaling_factor,
     int64_t routing_method_type, int64_t tile_tokens_dim, int64_t weight_layout,
@@ -3308,13 +3317,14 @@ std::unique_ptr<Fp4Nvfp4StagedMoeLauncher> make_fp4_mxfp4_bf16_staged_launcher(
     TensorView const& expert_indices, TensorView const& expert_weights,
     TensorView const& hidden_states, Optional<TensorView> const& gemm1_weights,
     Optional<TensorView> const& gemm1_weights_scale, Optional<TensorView> const& gemm2_weights,
-    Optional<TensorView> const& gemm2_weights_scale, TensorView const& output1_scale_scalar,
-    TensorView const& output1_scale_gate_scalar, TensorView const& output2_scale_scalar,
-    int64_t num_experts, int64_t top_k, Optional<int64_t> n_group, Optional<int64_t> topk_group,
-    int64_t intermediate_size, int64_t local_expert_offset, int64_t local_num_experts,
-    Optional<double> routed_scaling_factor, int64_t routing_method_type, int64_t tile_tokens_dim,
-    int64_t weight_layout, int64_t activation_type, bool norm_topk_prob,
-    Optional<TensorView> routing_replay_out) {
+    Optional<TensorView> const& gemm2_weights_scale,
+    Optional<TensorView> const& output1_scale_scalar,
+    Optional<TensorView> const& output1_scale_gate_scalar,
+    Optional<TensorView> const& output2_scale_scalar, int64_t num_experts, int64_t top_k,
+    Optional<int64_t> n_group, Optional<int64_t> topk_group, int64_t intermediate_size,
+    int64_t local_expert_offset, int64_t local_num_experts, Optional<double> routed_scaling_factor,
+    int64_t routing_method_type, int64_t tile_tokens_dim, int64_t weight_layout,
+    int64_t activation_type, bool norm_topk_prob, Optional<TensorView> routing_replay_out) {
   auto const num_tokens = hidden_states.size(0);
   auto const hidden_size = hidden_states.size(1);
   auto const activation = validateAndCastActivationType(activation_type);
@@ -3768,8 +3778,9 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_mxfp8(
     TensorView const& hidden_states, TensorView const& hidden_states_scale,
     Optional<TensorView> const& gemm1_weights, Optional<TensorView> const& gemm1_weights_scale,
     Optional<TensorView> const& gemm2_weights, Optional<TensorView> const& gemm2_weights_scale,
-    TensorView const& output1_scale_scalar, TensorView const& output1_scale_gate_scalar,
-    TensorView const& output2_scale_scalar, int64_t num_experts, int64_t top_k,
+    Optional<TensorView> const& output1_scale_scalar,
+    Optional<TensorView> const& output1_scale_gate_scalar,
+    Optional<TensorView> const& output2_scale_scalar, int64_t num_experts, int64_t top_k,
     Optional<int64_t> n_group, Optional<int64_t> topk_group, int64_t intermediate_size,
     int64_t local_expert_offset, int64_t local_num_experts, Optional<double> routed_scaling_factor,
     int64_t routing_method_type, bool enable_pdl, Array<int64_t> moe_tactic, int64_t weight_layout,
@@ -3828,13 +3839,14 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_bf16(
     TensorView const& expert_indices, TensorView const& expert_weights,
     TensorView const& hidden_states, Optional<TensorView> const& gemm1_weights,
     Optional<TensorView> const& gemm1_weights_scale, Optional<TensorView> const& gemm2_weights,
-    Optional<TensorView> const& gemm2_weights_scale, TensorView const& output1_scale_scalar,
-    TensorView const& output1_scale_gate_scalar, TensorView const& output2_scale_scalar,
-    int64_t num_experts, int64_t top_k, Optional<int64_t> n_group, Optional<int64_t> topk_group,
-    int64_t intermediate_size, int64_t local_expert_offset, int64_t local_num_experts,
-    Optional<double> routed_scaling_factor, int64_t routing_method_type, bool enable_pdl,
-    Array<int64_t> moe_tactic, int64_t weight_layout, int64_t activation_type, bool norm_topk_prob,
-    Optional<TensorView> routing_replay_out) {
+    Optional<TensorView> const& gemm2_weights_scale,
+    Optional<TensorView> const& output1_scale_scalar,
+    Optional<TensorView> const& output1_scale_gate_scalar,
+    Optional<TensorView> const& output2_scale_scalar, int64_t num_experts, int64_t top_k,
+    Optional<int64_t> n_group, Optional<int64_t> topk_group, int64_t intermediate_size,
+    int64_t local_expert_offset, int64_t local_num_experts, Optional<double> routed_scaling_factor,
+    int64_t routing_method_type, bool enable_pdl, Array<int64_t> moe_tactic, int64_t weight_layout,
+    int64_t activation_type, bool norm_topk_prob, Optional<TensorView> routing_replay_out) {
   TVM_FFI_ICHECK_EQ(hidden_states.dtype(), dl_bfloat16)
       << "Staged MXFP4xBF16 MoE routing: hidden_states must be bfloat16.";
   if (gemm1_weights.has_value()) {
@@ -4314,16 +4326,15 @@ class Fp8PerChannelLauncher : public FusedMoeLauncher {
                         Optional<TensorView> const& routing_bias, TensorView const& hidden_states,
                         TensorView const& hidden_states_scale, TensorView const& gemm1_weights,
                         TensorView const& gemm1_per_channel_weight_scale,
-                        TensorView const& output1_scales_scalar,
-                        TensorView const& output1_scales_gate_scalar,
+                        Optional<TensorView> const& output1_scales_scalar,
+                        Optional<TensorView> const& output1_scales_gate_scalar,
                         TensorView const& gemm2_weights,
                         TensorView const& gemm2_per_channel_weight_scale,
-                        TensorView const& output2_scales_scalar, TensorView const& expert_indices,
-                        TensorView const& expert_weights)
+                        Optional<TensorView> const& output2_scales_scalar,
+                        TensorView const& expert_indices, TensorView const& expert_weights)
       : FusedMoeLauncher(routing_logits, routing_bias, hidden_states, gemm1_weights,
-                         Optional<TensorView>(), Optional<TensorView>(output1_scales_scalar),
-                         Optional<TensorView>(output1_scales_gate_scalar), gemm2_weights,
-                         Optional<TensorView>(output2_scales_scalar),
+                         Optional<TensorView>(), output1_scales_scalar, output1_scales_gate_scalar,
+                         gemm2_weights, output2_scales_scalar,
                          Optional<TensorView>(hidden_states_scale)),
         hidden_states_scale_(hidden_states_scale),
         gemm1_per_channel_weight_scale_(gemm1_per_channel_weight_scale),
@@ -4434,26 +4445,12 @@ class Fp8PerChannelLauncher : public FusedMoeLauncher {
         << "gemm1_per_channel_weight_scale dim 1 must be " << intermediate_size_factor
         << "*intermediate_size=" << gemm1_scale_dim1 << ".";
 
-    TVM_FFI_ICHECK_EQ(output1_scales_scalar.value().dtype(), dl_float32)
-        << "output1_scales_scalar must be float32.";
-    TVM_FFI_ICHECK_EQ(output1_scales_scalar.value().ndim(), 1)
-        << "output1_scales_scalar must be 1D [local_num_experts].";
-    TVM_FFI_ICHECK_EQ(output1_scales_scalar.value().size(0), args->local_num_experts)
-        << "output1_scales_scalar dim 0 must match local_num_experts.";
-
-    TVM_FFI_ICHECK_EQ(output1_scales_gate_scalar.value().dtype(), dl_float32)
-        << "output1_scales_gate_scalar must be float32.";
-    TVM_FFI_ICHECK_EQ(output1_scales_gate_scalar.value().ndim(), 1)
-        << "output1_scales_gate_scalar must be 1D [local_num_experts].";
-    TVM_FFI_ICHECK_EQ(output1_scales_gate_scalar.value().size(0), args->local_num_experts)
-        << "output1_scales_gate_scalar dim 0 must match local_num_experts.";
-
-    TVM_FFI_ICHECK_EQ(output2_scales_scalar.value().dtype(), dl_float32)
-        << "output2_scales_scalar must be float32.";
-    TVM_FFI_ICHECK_EQ(output2_scales_scalar.value().ndim(), 1)
-        << "output2_scales_scalar must be 1D [local_num_experts].";
-    TVM_FFI_ICHECK_EQ(output2_scales_scalar.value().size(0), args->local_num_experts)
-        << "output2_scales_scalar dim 0 must match local_num_experts.";
+    // These GEMMs scale by the per-token and per-channel scales only and never read the
+    // per-expert output scalars; the Python API folds them into the per-channel weight scales.
+    TVM_FFI_ICHECK(!output1_scales_scalar.has_value() && !output1_scales_gate_scalar.has_value() &&
+                   !output2_scales_scalar.has_value())
+        << "FP8 per-channel MoE: the per-expert output scalars must be folded into the "
+           "per-channel weight scales; the GEMMs do not apply them.";
 
     TVM_FFI_ICHECK_EQ(gemm2_per_channel_weight_scale_.dtype(), dl_float32)
         << "gemm2_per_channel_weight_scale must be float32.";
@@ -4517,10 +4514,9 @@ class Fp8PerChannelLauncher : public FusedMoeLauncher {
     }
     args->output_scale = nullptr;
 
-    args->output1_scales_scalar = static_cast<float*>(output1_scales_scalar.value().data_ptr());
-    args->output1_scales_gate_scalar =
-        static_cast<float*>(output1_scales_gate_scalar.value().data_ptr());
-    args->output2_scales_scalar = static_cast<float*>(output2_scales_scalar.value().data_ptr());
+    args->output1_scales_scalar = nullptr;
+    args->output1_scales_gate_scalar = nullptr;
+    args->output2_scales_scalar = nullptr;
 
     args->hidden_states_scale = const_cast<void*>(hidden_states_scale_.data_ptr());
     args->gemm1_per_channel_weight_scale =
@@ -5554,6 +5550,21 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
           << "output2_scales_scalar is required for E4m3 activation";
     }
 
+    if (mDtypeAct == btg::Dtype::Bfloat16 || mDtypeAct == btg::Dtype::MxE4m3) {
+      // The MxE2m1 GEMMs with these activations do not apply the per-expert scalars: refuse
+      // them rather than drop a non-unit value.
+      auto const act_name = mDtypeAct == btg::Dtype::Bfloat16 ? "BF16" : "MXFP8";
+      auto refuse_scalar = [&](Optional<TensorView> const& scalar, char const* name) {
+        if (scalar.has_value()) {
+          TVM_FFI_THROW(ValueError) << name << " must be None with MXFP4 weights and " << act_name
+                                    << " activations: the MoE GEMMs do not apply it.";
+        }
+      };
+      refuse_scalar(output1_scales_scalar, "output1_scale_scalar");
+      refuse_scalar(output1_scales_gate_scalar, "output1_scale_gate_scalar");
+      refuse_scalar(output2_scales_scalar, "output2_scale_scalar");
+    }
+
     TVM_FFI_ICHECK_EQ(gemm1_weights.value().dtype(), dl_uint8) << "gemm1_weights must be byte.";
     TVM_FFI_ICHECK_EQ(gemm1_weights_scale.dtype(), dl_float8_e4m3fn)
         << "gemm1_weights_scale must be fp8.";
@@ -6399,14 +6410,15 @@ Array<Optional<Tensor>> trtllm_fp8_per_channel_scale_moe(
     Optional<TensorView> routing_logits, TensorView expert_indices, TensorView expert_weights,
     Optional<TensorView> routing_bias, TensorView hidden_states, TensorView hidden_states_scale,
     TensorView gemm1_weights, TensorView gemm1_per_channel_weight_scale,
-    TensorView output1_scales_scalar, TensorView output1_scales_gate_scalar,
+    Optional<TensorView> output1_scales_scalar, Optional<TensorView> output1_scales_gate_scalar,
     TensorView gemm2_weights, TensorView gemm2_per_channel_weight_scale,
-    TensorView output2_scales_scalar, TensorView output, int64_t num_experts, int64_t top_k,
-    Optional<int64_t> n_group, Optional<int64_t> topk_group, int64_t intermediate_size,
-    int64_t local_expert_offset, int64_t local_num_experts, Optional<double> routed_scaling_factor,
-    bool use_routing_scales_on_input, int64_t routing_method_type, bool do_finalize,
-    bool enable_pdl, Array<int64_t> config_index, int64_t activation_type, bool norm_topk_prob,
-    Optional<TensorView> workspace_buffer, bool query_workspace_size) {
+    Optional<TensorView> output2_scales_scalar, TensorView output, int64_t num_experts,
+    int64_t top_k, Optional<int64_t> n_group, Optional<int64_t> topk_group,
+    int64_t intermediate_size, int64_t local_expert_offset, int64_t local_num_experts,
+    Optional<double> routed_scaling_factor, bool use_routing_scales_on_input,
+    int64_t routing_method_type, bool do_finalize, bool enable_pdl, Array<int64_t> config_index,
+    int64_t activation_type, bool norm_topk_prob, Optional<TensorView> workspace_buffer,
+    bool query_workspace_size) {
   auto const activation = validateAndCastActivationType(activation_type);
   auto const num_tokens = hidden_states.size(0);
   auto const hidden_size = hidden_states.size(1);

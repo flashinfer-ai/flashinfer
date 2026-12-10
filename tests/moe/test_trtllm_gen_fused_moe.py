@@ -30,7 +30,9 @@ from flashinfer.fused_moe import (
     prims_ts_fp4_block_scale_moe,
     prims_ts_fp4_block_scale_routed_moe,
     fill_w_ptr,
+    trtllm_fp4_block_scale_routed_moe,
 )
+from flashinfer.prims_ts.utils import is_prims_ts_available
 
 from tests.moe.trtllm_gen_fused_moe_utils import (
     ActivationType,
@@ -3916,15 +3918,10 @@ def test_fp4_block_scale_moe_fused_shared_experts_reject_routed_only_tensors():
         "gemm2_bias": torch.zeros(
             total_experts, hidden_size, dtype=torch.float32, device=device
         ),
-        "output1_scale_scalar": torch.ones(
-            total_experts, dtype=torch.float32, device=device
-        ),
-        "output1_scale_gate_scalar": torch.ones(
-            total_experts, dtype=torch.float32, device=device
-        ),
-        "output2_scale_scalar": torch.ones(
-            total_experts, dtype=torch.float32, device=device
-        ),
+        # MXFP4 weights with BF16 activations take no per-expert output scalars.
+        "output1_scale_scalar": None,
+        "output1_scale_gate_scalar": None,
+        "output2_scale_scalar": None,
         "num_experts": num_experts,
         "top_k": top_k,
         "n_group": n_group,
@@ -3941,9 +3938,6 @@ def test_fp4_block_scale_moe_fused_shared_experts_reject_routed_only_tensors():
         ("gemm1_weights", "gemm1 weights dim 0"),
         ("gemm2_weights", "gemm2 weights dim 0"),
         ("gemm1_weights_scale", "weight scale tensor too small"),
-        ("output1_scale_scalar", "output1_scales_scalar dim 0"),
-        ("output1_scale_gate_scalar", "output1_scales_gate_scalar dim 0"),
-        ("output2_scale_scalar", "output2_scales_scalar dim 0"),
         ("gemm1_alpha", "gemm1_alpha must have shape"),
         ("gemm1_bias", "gemm1_bias dim 0"),
         ("gemm2_bias", "gemm2_bias dim 0"),
@@ -3953,6 +3947,127 @@ def test_fp4_block_scale_moe_fused_shared_experts_reject_routed_only_tensors():
         kwargs[arg_name] = kwargs[arg_name][:num_experts]
         with pytest.raises(RuntimeError, match=match):
             trtllm_fp4_block_scale_moe(**kwargs)
+    # A routed-only per-expert scalar is refused host-side as well.
+    for arg_name in (
+        "output1_scale_scalar",
+        "output1_scale_gate_scalar",
+        "output2_scale_scalar",
+    ):
+        kwargs = dict(base_kwargs)
+        kwargs[arg_name] = torch.ones(num_experts, dtype=torch.float32, device=device)
+        with pytest.raises(ValueError, match=f"{arg_name} must be None"):
+            trtllm_fp4_block_scale_moe(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "scalar",
+    ["output1_scale_scalar", "output1_scale_gate_scalar", "output2_scale_scalar"],
+)
+@pytest.mark.parametrize("activation", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("routed", [False, True], ids=["logits", "routed"])
+@pytest.mark.parametrize("backend", ["trtllm", "prims_ts"])
+def test_fp4_mxfp4_moe_refuses_output_scalars(backend, routed, activation, scalar):
+    """MXFP4 weights with BF16 or MXFP8 activations do not apply the per-expert
+    output scalars, so one is refused instead of silently dropped."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("These tests require FP4 MoE on SM100, SM103, or SM107.")
+    if backend == "prims_ts" and not is_prims_ts_available():
+        pytest.skip("Prims-TS dependencies are not importable.")
+
+    device = torch.device("cuda")
+    num_tokens, num_experts, top_k = 4, 8, 2
+    hidden_size = intermediate_size = 256
+    # Tensor contents are irrelevant: the call is refused before the GEMMs run.
+    if activation == "bf16":
+        hidden_states = torch.zeros(
+            num_tokens, hidden_size, dtype=torch.bfloat16, device=device
+        )
+        hidden_states_scale = None
+    else:
+        hidden_states = torch.zeros(
+            num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device
+        )
+        hidden_states_scale = torch.zeros(
+            num_tokens, hidden_size // 32, dtype=torch.float8_e4m3fn, device=device
+        )
+    kwargs = {
+        "routing_bias": None,
+        "hidden_states": hidden_states,
+        "hidden_states_scale": hidden_states_scale,
+        "gemm1_weights": torch.zeros(
+            num_experts,
+            2 * intermediate_size,
+            hidden_size // 2,
+            dtype=torch.uint8,
+            device=device,
+        ),
+        "gemm1_weights_scale": torch.zeros(
+            num_experts,
+            2 * intermediate_size,
+            hidden_size // 32,
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        ),
+        "gemm1_bias": None,
+        "gemm1_alpha": None,
+        "gemm1_beta": None,
+        "gemm1_clamp_limit": None,
+        "gemm2_weights": torch.zeros(
+            num_experts,
+            hidden_size,
+            intermediate_size // 2,
+            dtype=torch.uint8,
+            device=device,
+        ),
+        "gemm2_weights_scale": torch.zeros(
+            num_experts,
+            hidden_size,
+            intermediate_size // 32,
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        ),
+        "gemm2_bias": None,
+        "output1_scale_scalar": None,
+        "output1_scale_gate_scalar": None,
+        "output2_scale_scalar": None,
+        "num_experts": num_experts,
+        "top_k": top_k,
+        "n_group": None,
+        "topk_group": None,
+        "intermediate_size": intermediate_size,
+        "local_expert_offset": 0,
+        "local_num_experts": num_experts,
+        "routed_scaling_factor": None,
+        "routing_method_type": RoutingMethodType.Renormalize.value,
+    }
+    kwargs[scalar] = torch.ones(num_experts, dtype=torch.float32, device=device)
+    if routed:
+        topk_ids = torch.arange(top_k, dtype=torch.int32, device=device).repeat(
+            num_tokens, 1
+        )
+        kwargs["topk_ids"] = pack_topk_for_routed_moe(
+            topk_ids, torch.full_like(topk_ids, 0.5, dtype=torch.float32)
+        )
+        op = (
+            trtllm_fp4_block_scale_routed_moe
+            if backend == "trtllm"
+            else prims_ts_fp4_block_scale_routed_moe
+        )
+    else:
+        kwargs["routing_logits"] = torch.randn(
+            num_tokens, num_experts, dtype=torch.float32, device=device
+        )
+        op = (
+            trtllm_fp4_block_scale_moe
+            if backend == "trtllm"
+            else prims_ts_fp4_block_scale_moe
+        )
+    # The TRT-LLM-Gen launcher raises ValueError; Prims-TS reports the config as
+    # unsupported (RuntimeError), as it does for its other argument checks.
+    error = ValueError if backend == "trtllm" else RuntimeError
+    with pytest.raises(error, match=f"{scalar} must be None with MXFP4 weights"):
+        op(**kwargs)
 
 
 def _mxfp8_sparse_swiglu_case(cache_permute_indices):

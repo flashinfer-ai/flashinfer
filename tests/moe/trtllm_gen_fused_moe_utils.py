@@ -752,6 +752,10 @@ class FP4Moe(Moe):
         scale_c_fc2 = (1.0 / args_dequant.c_global_sf) * (
             1.0 / args.gemm2_scales_global
         )
+        if self.is_mxfp4:
+            # The MXFP4 GEMMs do not apply the per-expert scalars and refuse them;
+            # the global scales above are all 1.0 in these modes.
+            scale_c_fc1 = scale_gate_fc1 = scale_c_fc2 = None
 
         return {
             "gemm1_weights_fp4_shuffled": gemm1_weights_fp4_shuffled,
