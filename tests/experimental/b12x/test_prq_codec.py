@@ -498,3 +498,23 @@ def test_prq2_weights_reject_invalid_scale_inputs():
         PRQ2Weights(seeds, scales.view(torch.uint8), seeds, scales)
     with pytest.raises(ValueError, match="three dimensions"):
         PRQ2Weights(seeds, scales[0], seeds, scales)
+    for bad in (2.0, one.double(), torch.ones(3), torch.ones(2, 1)):
+        with pytest.raises(TypeError, match=r"float32 tensor \[1\] or \[2\]"):
+            PRQ2Weights(*base, w2_weight_scale_2=bad)
+    PRQ2Weights(*base, w13_weight_scale_2=torch.ones(2), w2_weight_scale_2=one[0])
+
+
+def test_prq_expert_scale_2_rejects_invalid_values():
+    pytest.importorskip("cuda.bindings")  # the W4A16 kernel package imports it
+    from b12x.moe._shared.kernels.w4a16.prq2 import _expert_scale_2
+
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            _expert_scale_2(torch.tensor([1.0, bad]), 2, "cpu")
+    with pytest.raises(TypeError, match=r"float32 tensor \[1\] or \[2\]"):
+        _expert_scale_2(torch.ones(3), 2, "cpu")
+    parameter = torch.nn.Parameter(torch.ones(1))
+    with torch.inference_mode():  # a normal tensor without autograd history
+        value = _expert_scale_2(parameter, 2, "cpu")
+    assert not value.is_inference() and not value.requires_grad
+    assert torch.equal(value, torch.ones(2))

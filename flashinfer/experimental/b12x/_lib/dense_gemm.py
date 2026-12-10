@@ -910,7 +910,7 @@ class DenseGemmKernel:
         if prq_k % 256 and (
             prq_codec is None or prq_k % 64 or (tile_k or 128) not in (64, 128, 256)
         ):
-            raise ValueError("PRQ K tail requires an PRQ codec, K % 64 and K64 tiles")
+            raise ValueError("PRQ K tail requires a PRQ codec, K % 64 and K64 tiles")
         self.weight_only = weight_only
         self.a16 = weight_only is not None
         self.a16_fp4 = weight_only == "nvfp4"
@@ -1981,7 +1981,7 @@ class DenseGemmKernel:
 
     @cute.jit
     def _prq_tail_tile(self, k_tile):
-        """True for a K tile past the whole K256 blocks of an PRQ K tail."""
+        """True for a K tile past the whole K256 blocks of a PRQ K tail."""
         return Int32(k_tile) * self.tile_shape_mnk[2] >= self.prq_k_bulk
 
     @cute.jit

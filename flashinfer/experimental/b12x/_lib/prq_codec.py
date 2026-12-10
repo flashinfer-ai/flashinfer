@@ -1,6 +1,6 @@
 """PRQ seed codecs (P1, P2, P3): parameters and CPU reference decode.
 
-An PRQ weight row stores one seed per ``values_per_seed`` weights and one
+A PRQ weight row stores one seed per ``values_per_seed`` weights and one
 signed E4M3 scale per group of G weights. A seed expands through an LCG into
 packed E2M1 nibbles (LSB first); the scale sign flips every nibble sign.
 
@@ -154,6 +154,24 @@ def seed_bytes_error(name: str, layout: str, seeds) -> str | None:
     )
 
 
+def weight_scale_2_error(name: str, value, counts: tuple[int, ...]) -> str | None:
+    """The error text for a weight_scale_2 that is not float32 [n], n in counts."""
+    if (
+        isinstance(value, torch.Tensor)
+        and value.dtype == torch.float32
+        and value.ndim <= 1
+        and value.numel() in counts
+    ):
+        return None
+    got = (
+        f"{value.dtype}{list(value.shape)}"
+        if isinstance(value, torch.Tensor)
+        else type(value).__name__
+    )
+    sizes = " or ".join(f"[{n}]" for n in counts)
+    return f"{name} weight_scale_2 must be a float32 tensor {sizes}, got {got}"
+
+
 def pack_p3_seeds(seeds: torch.Tensor) -> torch.Tensor:
     """Pack 12-bit seeds [..., K/4] into int32 [..., 3K/32] (reference layout)."""
     if seeds.shape[-1] % 8:
@@ -248,7 +266,7 @@ def decode(
     return values * expanded[..., : values.shape[-1]]
 
 
-# W2-s (scale-only W2): the A4 prefill operand of an PRQ weight keeps its codes
+# W2-s (scale-only W2): the A4 prefill operand of a PRQ weight keeps its codes
 # and replaces each K16 block-scale byte |g| by T_G[|g|], the NVFP4 block scale
 # that ModelOpt (dynamic block 16, E4M3 scales, static range A_w) gives a block
 # whose largest code is +-6. G is the per-expert-projection global; the A4

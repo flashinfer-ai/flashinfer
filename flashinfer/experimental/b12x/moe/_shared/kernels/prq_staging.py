@@ -41,7 +41,7 @@ PRQ2_SCALE_SLOT_BYTES = 128 * 8  # two aligned 4-byte scale words per weight row
 
 
 def _prq2_pipeline(gated: bool, tile_m: int, phase: int):
-    """(seed chunks per row block, seed slots, A K64 stages) of an PRQ2 phase kernel.
+    """(seed chunks per row block, seed slots, A K64 stages) of a PRQ2 phase kernel.
     Two CTAs per SM share 100 KB of shared memory."""
     # Measured on GB10 (top-9 routed layer, N 8-512): 64-byte lines in three slots beat
     # 128-byte lines in two slots by 4-9%; 32-byte lines in six slots lose 20-30%.

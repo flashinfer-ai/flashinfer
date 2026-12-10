@@ -220,7 +220,7 @@ class PRQ2Weights:
                 or value.numel() != 1
             ):
                 raise TypeError(f"PRQ2Weights.{name} must be one float32 value")
-        from b12x._lib.prq_codec import seed_bytes_error
+        from b12x._lib.prq_codec import seed_bytes_error, weight_scale_2_error
 
         for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
             tensor = getattr(self, name)
@@ -235,6 +235,14 @@ class PRQ2Weights:
                 raise TypeError(f"PRQ2Weights.{name} must be a {dtypes} tensor")
             if tensor.ndim != 3:
                 raise ValueError(f"PRQ2Weights.{name} must have three dimensions")
+        counts = (1, self.w13_seeds.shape[0])
+        for name in ("w13_weight_scale_2", "w2_weight_scale_2"):
+            value = getattr(self, name)
+            error = value is not None and weight_scale_2_error(
+                f"PRQ2Weights.{name.removesuffix('_weight_scale_2')}", value, counts
+            )
+            if error:
+                raise TypeError(error)
 
 
 @dataclass(frozen=True)

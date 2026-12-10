@@ -769,7 +769,7 @@ class MoEExecutionPlan:
 
 
 def _prq2_k2_alignment(spec) -> int:
-    """Required I (FC2 K) alignment of an PRQ2 A4 spec: 64 (the A4 kernels, and the
+    """Required I (FC2 K) alignment of a PRQ2 A4 spec: 64 (the A4 kernels, and the
     A16 route of an A4 plan, read K64 slices; G128 FC2 rows with I % 128 == 64
     have a partial last group and run in the fused W4A16 loop). A pure A16 plan on
     the paired layout still needs I % 128 (prepare_prq2_moe_weights)."""
@@ -944,7 +944,7 @@ def plan_moe_weight_preparation(
     source_recipe_selected = source_format != "prq2" and bool(
         {"nvfp4", "w4a8_nvfp4"} & {spec.quant_mode for spec in normalized_specs}
     )
-    # The A16 route of an PRQ2 A4 plan reads the A4 row planes (I % 64 suffices).
+    # The A16 route of a PRQ2 A4 plan reads the A4 row planes (I % 64 suffices).
     prq2_row_planes = source_format == "prq2" and any(
         spec.quant_mode == "nvfp4" for spec in normalized_specs
     )

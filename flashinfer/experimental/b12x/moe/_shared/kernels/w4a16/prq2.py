@@ -11,6 +11,7 @@ from b12x._lib.prq_codec import (
     p1_default_codebook,
     p1_rows_scale_format,
     seed_bytes_error,
+    weight_scale_2_error,
 )
 
 from .prepare import PreparedW4A16MoeWeights, _make_workspace
@@ -70,9 +71,15 @@ def _validate_prq2_matrix(seeds, scales, *, group_size, k_alignment=128, codec="
 
 def _expert_scale_2(scale_2: torch.Tensor | None, e: int, device) -> torch.Tensor:
     """A new float32 [E] copy of one value or one value per expert (ones if None)."""
-    if scale_2 is None:
-        return torch.ones(e, dtype=torch.float32, device=device)
-    value = scale_2.to(device, torch.float32).reshape(-1).expand(e).clone()
+    if scale_2 is not None:
+        error = weight_scale_2_error("PRQ", scale_2, (1, e))
+        if error:
+            raise TypeError(error)
+    # A normal tensor, also when the caller runs under inference_mode.
+    with torch.inference_mode(False), torch.no_grad():
+        if scale_2 is None:
+            return torch.ones(e, dtype=torch.float32, device=device)
+        value = scale_2.to(device).reshape(-1).expand(e).clone()
     if not bool((torch.isfinite(value) & (value > 0)).all()):
         raise ValueError("PRQ weight_scale_2 must be finite and positive")
     return value
@@ -100,7 +107,7 @@ def prepare_prq2_moe_weights(
     """Prepare PRQ2 experts without expanding the weight matrices.
 
     ReLU2 experts use w13/w31 source order. Gated SiLU and GELU-tanh experts use
-    up-first FC1 rows ``[up, gate]`` (``w13``), seeds [E,2I,H/8]. A4 keeps those rows
+    up-first FC1 rows ``[up, gate]`` (``w13``), seeds uint8 [E,2I,H/4]. A4 keeps those rows
     in place (the W2A16 kernel rotates them); the A16 paired copy is gate-first.
     ``w2_group_size`` 64 (A4 only, with G128) gives FC2 one scale per 64 weights
     and admits I divisible by 64 (scale format prq2_r128_w2g64).
@@ -215,10 +222,8 @@ def prepare_prq2_moe_weights(
         s2 = _aligned_prq2_a4_plane(w2_scales).view(torch.uint8)
     else:
         if gated:
-            # The int16 view below must not reinterpret other seed dtypes;
+            # A16 is P2 only, so the seeds are uint16 words here;
             # pack_prq2_matrix checks shapes and values of the reordered rows.
-            if w13_seeds.dtype != torch.uint16:
-                raise ValueError("PRQ p2 seeds must be torch.uint16 [E,N,seed columns]")
             scale_cols = (hidden_size + group_size - 1) // group_size
             if w13_scales.dtype != torch.float8_e4m3fn or tuple(w13_scales.shape) != (
                 num_experts,

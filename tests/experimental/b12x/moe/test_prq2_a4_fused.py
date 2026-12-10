@@ -226,3 +226,22 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
     expected = run(None)
     assert torch.equal(actual, expected)
     assert torch.isfinite(expected.float()).all()
+
+
+def test_single_token_route_cache_keeps_the_first_published_tensors(monkeypatch):
+    """A builder that missed the cache while another thread published the same
+    key returns the published tensors: a captured graph may already read them."""
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = torch.device(require_b12x())
+    from b12x.moe._shared.kernels.w4a16 import kernel as w4a16_kernel
+
+    class Racy(dict):  # the other thread publishes between get and setdefault
+        def get(self, key, default=None):
+            return default
+
+    published = (torch.zeros(24, dtype=torch.int32, device=device),) * 2
+    cache = Racy({(device, 3): published})
+    monkeypatch.setattr(w4a16_kernel, "_prq2_a4_single_token_route_cache", cache)
+    stream = torch.cuda.current_stream(device)
+    assert w4a16_kernel._prq2_a4_single_token_routes(device, 3, stream) is published

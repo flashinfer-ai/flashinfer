@@ -1,6 +1,8 @@
 """PRQ A4 MoE prefill with W2-s block scales: the staged phases and the fused A4 loop against
 the B12X NVFP4 control fed with the W2-s operand (codes unchanged, s8 = T_G[|g|], global G)."""
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -1029,13 +1031,18 @@ def test_w2s_backend_rules():
         ("p2", 32, SILU, 128, "a4", "fused"),
         ("p3", 32, RELU2, 512, "a4", "staged"),
         ("p1", 128, SILU, 512, "a4", "staged"),
+        ("p2", 128, SILU, 4, "a4", "micro"),
+        ("p2", 128, SILU, 256, "a4", "dynamic"),  # unstaged dynamic kernel
+        ("p2", 128, RELU2, 128, "a4", "static"),  # prq_static_input
+        ("p2", 128, RELU2, 128, "a4", "w2s"),
     ],
 )
 def test_moe_weight_scale_2_matches_folded_block_scales(
     codec, group, case, tokens, mode, path
 ):
     """Per-expert scale_2 (2 or 4) gives the output of the same experts with scale_2
-    folded into their E4M3 block scales; scale_2 = 1 gives the output of none."""
+    folded into their E4M3 block scales; scale_2 = 1 gives the output of none.
+    W2-s maps the block scale bytes, so there FC2 scale_2 = 2 doubles the output."""
     from b12x.moe import fused_moe as moe
     from b12x.preparation import PreparationSession
     from b12x.testing.reference.helpers import require_b12x
@@ -1054,24 +1061,59 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
         down[0],
         (down[1].float() * 2).to(down[1].dtype),
     )
+    extra = {}
+    if path == "static":
+        extra = {  # ModelOpt input_scale = A_x / 2688 (test_prq_static_input.A_X)
+            f"{p}_input_scale": torch.full((1,), a_x / 2688, device=device)
+            for p, a_x in (("w13", 11.3125), ("w2", 38.25))
+        }
+    elif path == "w2s":
+        extra = dict(
+            w13_prefill_global=_global(up[1], gen).to(device),
+            w2_prefill_global=_global(down[1], gen).to(device),
+        )
+        s13 = torch.ones_like(s13)  # FC2 scale_2 alone: the output doubles exactly
     cases = {
-        "none": moe.PRQ2Weights(*up, *down),
-        "ones": moe.PRQ2Weights(*up, *down, w13_weight_scale_2=s2 / 2),
+        "none": moe.PRQ2Weights(*up, *down, **extra),
+        "ones": moe.PRQ2Weights(*up, *down, w13_weight_scale_2=s2 / 2, **extra),
         "scaled": moe.PRQ2Weights(
-            *up, *down, w13_weight_scale_2=s13.flatten(), w2_weight_scale_2=s2
+            *up,
+            *down,
+            w13_weight_scale_2=s13.flatten(),
+            w2_weight_scale_2=s2,
+            **extra,
         ),
-        "folded": folded,
     }
+    if path != "w2s":
+        cases["folded"] = dataclasses.replace(folded, **extra)
     xg = torch.Generator(device=device).manual_seed(31 + tokens)
     x = (torch.randn(tokens, h, device=device, generator=xg) * 0.125).bfloat16()
     scores = torch.rand(tokens, e, device=device, generator=xg)
     ids = scores.topk(topk, -1).indices.to(torch.int32).contiguous()
     probs = torch.softmax(torch.randn(tokens, topk, device=device, generator=xg), -1)
-    config = dict(zip(("staged", "fused"), _configs(moe))).get(path)
-    source = moe.PackedSource(format="prq2", prq2_group_size=group, prq_codec=codec)
+    staged, fused = _configs(moe)
+    config = {
+        "staged": staged,
+        "fused": fused,
+        "micro": moe.MoeDecodeConfig(
+            backend="micro", route_planner="internal", max_active_clusters=None
+        ),
+        "dynamic": dataclasses.replace(
+            staged, nvfp4_share_input=False, nvfp4_materialize_intermediate=False
+        ),
+    }.get(path)
+    source = moe.PackedSource(
+        format="prq2",
+        prq2_group_size=group,
+        prq_codec=codec,
+        prq_w2s=path == "w2s",
+        prq_static_input=path == "static",
+    )
     args = ((e, h, i), topk, act, x, ids, probs, config, path != "nondet", mode)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as s:
         out = {k: _run(moe, s, source, w, *args).float() for k, w in cases.items()}
+    if path == "w2s":
+        out["folded"] = out["none"] * 2
 
     def rel(a, b):
         return ((out[a] - out[b]).norm() / out[b].norm()).item()
@@ -1082,3 +1124,21 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
     assert rel("ones", "none") <= tol
     assert rel("scaled", "folded") <= max(tol, 1e-3)
     assert rel("scaled", "none") > 0.1
+
+
+def test_expand_prq2_projection_bounds_its_temporaries_per_call():
+    """Above 1 GB of int64 temporaries the control expands one expert at a time."""
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    e, n, k = 5, 1024, 65536  # unchunked: 4 * e * n * k = 1.34 GB of shifted words
+    seeds = torch.randint(65536, (e, n, k // 8), device=device).to(torch.uint16)
+    scale_bytes = torch.randint(127, (e, n, k // 128), device=device)
+    scales = scale_bytes.to(torch.uint8).view(torch.float8_e4m3fn)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+    start = torch.cuda.memory_allocated(device)
+    payload, swizzled = expand_prq2_projection(seeds, scales, codec="p2")
+    peak = torch.cuda.max_memory_allocated(device) - start
+    assert payload.shape == (e, n, k // 2) and swizzled.shape == (e, n * k // 16)
+    assert peak < 4 * e * n * k  # chunked: about 0.75 GB

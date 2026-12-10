@@ -101,12 +101,12 @@ PRQ_DENSE_CODECS.update(
 
 
 def prq_family(name: str) -> str:
-    """Seed family ("prq2", "prq1", "prq3") of an PRQ dense codec name."""
+    """Seed family ("prq2", "prq1", "prq3") of a PRQ dense codec name."""
     return PRQ_DENSE_CODECS[name].name.split("_")[0]
 
 
 def prq_p1_codebook(name: str) -> str:
-    """P1 seed codebook of an PRQ dense codec name (dual32 for P2 and P3). A P1
+    """P1 seed codebook of a PRQ dense codec name (dual32 for P2 and P3). A P1
     name without a codebook suffix (prq1, prq1_g32, prq1_g16, also packed by older
     builds) decodes with the default codebook (prq_codec.p1_default_codebook)."""
     from b12x._lib.prq_codec import p1_default_codebook

@@ -316,6 +316,28 @@ def test_prq2_rejects_nonfinite_scale_and_unsupported_geometry():
         blockscaled.pack_weight(
             seeds[:, :12].contiguous().view(torch.uint8), scales, recipe="prq2"
         )
+    one = torch.ones(1, device=device)
+
+    def pack(**kw):
+        return blockscaled.pack_weight(
+            seeds.view(torch.uint8), scales, recipe="prq2", **kw
+        )
+
+    for bad in (2.0, one.double(), one.repeat(2)):
+        with pytest.raises(
+            TypeError, match=r"weight_scale_2 must be a float32 .*\[1\]"
+        ):
+            pack(weight_scale_2=bad)
+    for bad in (one * float("nan"), one * float("inf"), -one, one * 0):
+        with pytest.raises(ValueError, match="weight_scale_2 must be finite"):
+            pack(weight_scale_2=bad)
+    with pytest.raises(ValueError, match="weight_scale_2 is not supported with W2-s"):
+        pack(global_scale=one, weight_scale_2=one)
+    parameter = torch.nn.Parameter(one.clone())
+    with torch.inference_mode():  # a normal tensor without autograd history
+        weight = pack(weight_scale_2=parameter)
+    assert not weight.weight_scale_2.is_inference()
+    assert not weight.weight_scale_2.requires_grad
 
 
 @pytest.mark.parametrize(
@@ -896,21 +918,29 @@ def test_prq2_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
 
 
 @pytest.mark.parametrize(
-    "recipe,group,m,n,k,mode",
+    "recipe,group,m,n,k,mode,path",
     [
-        ("prq2", 128, 1, 1024, 512, "a16"),  # SIMT GEMV
-        ("prq1", 32, 8, 1024, 1024, "a16"),
-        ("prq3", 16, 64, 256, 1024, "a16"),
-        ("prq2", 128, 64, 256, 1024, "quantized"),
-        ("prq3", 32, 1, 128, 512, "quantized"),
+        ("prq2", 128, 1, 1024, 512, "a16", "mm"),  # SIMT GEMV
+        ("prq1", 32, 8, 1024, 1024, "a16", "mm"),
+        ("prq3", 16, 64, 256, 1024, "a16", "mm"),
+        ("prq2", 128, 64, 256, 1024, "quantized", "mm"),
+        ("prq3", 32, 1, 128, 512, "quantized", "mm"),
+        ("prq2", 128, 33, 136, 768, "a16", "split_k"),
+        ("prq2", 128, 64, 256, 512, "quantized", "hybrid"),  # A16 child at 8 rows
+        ("prq2", 128, 64, 256, 512, "quantized", "nvfp4_input"),
     ],
 )
-def test_prq_weight_scale_2_matches_folded_block_scales(recipe, group, m, n, k, mode):
+def test_prq_weight_scale_2_matches_folded_block_scales(
+    recipe, group, m, n, k, mode, path
+):
     """scale_2 = 4 gives the bits of the same weight with 4 folded into its E4M3
     block scales; scale_2 = 1 gives the bits of no scale_2."""
     device = _device()
     from b12x._lib.prq_codec import pack_p3_seeds
     from b12x.gemm import blockscaled
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation.types import require_prepared
     from ._blockscaled import prepared
 
     gen = torch.Generator().manual_seed(1210 + m)
@@ -941,10 +971,43 @@ def test_prq_weight_scale_2_matches_folded_block_scales(recipe, group, m, n, k, 
     call = {}
     if mode == "quantized":
         options["activation_global_scale"] = call["activation_global_scale"] = unit
+    if path == "split_k":
+        options["override"] = blockscaled.BlockscaledConfig(
+            mode="a16", tile_m=16, tile_n=128, tile_k=128, split_k=4
+        )
     out = {}
     for name, weight in weights.items():
+        if path == "hybrid":
+            query = blockscaled.query_from_call(source, weight, **options)
+            plan = blockscaled.plan_regimes(query, a16_max_tokens=8)
+            parts = _weight_parts(weight)[:3]
+            calls = {
+                rows: lambda state, rows=rows, parts=parts: PreparedCall(
+                    run=lambda: state.run(source[:rows], *parts, activation_scale=unit)
+                )
+                for rows in plan.token_counts
+            }
+            with PreparationSession(device=device, autotune=False) as session:
+                session.prepare((plan.request(name=name, prepare_calls=calls),))
+                out[name] = torch.cat(
+                    [
+                        blockscaled.mm(x, weight, plan=plan, **call)
+                        for x in (source[:8], source)
+                    ]
+                )
+            continue
         with prepared(source, weight, **options) as plan:
             out[name] = blockscaled.mm(source, weight, plan=plan, **call)
+            if path == "nvfp4_input":  # the plan's own quantized activation
+                state = require_prepared(plan, "gemm.blockscaled_precision", device)
+                state = getattr(state, "resolve_rows", lambda rows: state)(m)
+                sf_start = state.offsets[0]
+                scale_size = (m + 127) // 128 * ((k // 16 + 3) // 4) * 512
+                values = state.workspace[: m * k // 2].view(m, k // 2).clone()
+                block_scales = state.workspace[sf_start : sf_start + scale_size].clone()
+                out[name] = blockscaled.mm_nvfp4_input(
+                    values, block_scales, weight, plan=plan
+                )
     assert torch.equal(out["ones"], out["none"])
     assert torch.equal(out["scaled"], out["folded"])
     assert not torch.equal(out["scaled"], out["none"])

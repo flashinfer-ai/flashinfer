@@ -591,7 +591,7 @@ class _PackedExecutionState:
 
         q, config = self.query, self.config
         if q.recipe not in PRQ_RECIPES or config.mode != "quantized":
-            raise ValueError("prequantized execution requires an PRQ A4 plan")
+            raise ValueError("prequantized execution requires a PRQ A4 plan")
         words = {"w2s": 36, "multiplier": 1}.get(q.global_scale_kind)
         if (weight_global is not None) != (words is not None):
             raise ValueError("weight global presence differs from preparation")

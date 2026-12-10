@@ -302,7 +302,7 @@ def test_static_flag_and_scales_go_together():
 @pytest.mark.parametrize("flag", ["prq_w2s", "prq_static_input"])
 def test_tensor_weight_plan_refuses_prq_flags_without_prq2(flag):
     """The tensor contract (plan_weights(quant_modes=...)) bypasses PackedSource:
-    an PRQ-only flag on a non-PRQ source is refused, not silently dropped."""
+    a PRQ-only flag on a non-PRQ source is refused, not silently dropped."""
     for module in (
         "cuda.bindings.driver",
         "triton",

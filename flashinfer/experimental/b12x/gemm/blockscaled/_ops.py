@@ -312,7 +312,7 @@ def _execute_nvfp4_input(
         # hybrid plan resolves M <= a16_max_tokens (and M == 0) to A16: use the
         # exact A4 child of M if there is one, else the A4 capacity state.
         # run_prequantized validates every input and returns at M == 0.
-        exact = state.exact.get(values.shape[0])
+        exact = state.exact.get(values.shape[0] if values.ndim else None)
         quantized = exact is not None and exact.config.mode == "quantized"
         state = exact if quantized else state.capacity
     if not hasattr(state, "run_prequantized"):

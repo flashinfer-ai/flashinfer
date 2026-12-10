@@ -1773,7 +1773,7 @@ def _prq3_planes(
 
 
 def _prq2_group_size(scale_format: str) -> int:
-    """FC1 G of an PRQ2 W2A16 scale format: prq2_g{G}, or prq2_r128[_w2g64]
+    """FC1 G of a PRQ2 W2A16 scale format: prq2_g{G}, or prq2_r128[_w2g64]
     (row-major A4 planes)."""
     if _prq2_rows_scale_format(scale_format):
         scale_format = split_p1_rows_scale_format(scale_format)[1]
@@ -1786,7 +1786,7 @@ def _prq2_group_size(scale_format: str) -> int:
 
 
 def _prq2_w2_group_size(scale_format: str) -> int:
-    """FC2 G of an PRQ2 W2A16 scale format (64 for prq2_r128_w2g64)."""
+    """FC2 G of a PRQ2 W2A16 scale format (64 for prq2_r128_w2g64)."""
     if scale_format in _PRQ_ROWS_W2G64_SCALE_FORMATS:
         return 64
     return _prq2_group_size(scale_format)

@@ -444,7 +444,7 @@ def pack_weight(
     ``recipe='prq3'`` (P3) takes uint8 seed bytes ``[N,3K/8]``
     (b12x._lib.prq_codec.pack_p3_seeds(s).view(torch.uint8)) and the same scales.
     Seed bytes are the little-endian seed words of each row.
-    For an PRQ recipe, ``global_scale`` (one FP32 G = A_w / 2688) selects the W2-s
+    For a PRQ recipe, ``global_scale`` (one FP32 G = A_w / 2688) selects the W2-s
     A4 prefill scales (b12x._lib.prq_codec.w2s_scale_table); A16 ignores it.
     ``weight_scale_2`` (one FP32 value, PRQ recipes only, not with W2-s) multiplies
     the E4M3 block scales, as the NVFP4 weight global does.
