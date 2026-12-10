@@ -1446,10 +1446,10 @@ class ThrowawayTopK:
         if compile_selection is compile_mxfp4_selector:
             capacity_policy["native_bf16"] = native_bf16
             capacity_policy["values"] = self.values
-        elif self.values:
-            raise ValueError("score output is not implemented for this selector")
             capacity_policy["bank_local"] = short_publisher
             capacity_policy["narrow_cache"] = publisher_narrow
+        elif self.values:
+            raise ValueError("score output is not implemented for this selector")
         # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
         det_cross = (
             deterministic
