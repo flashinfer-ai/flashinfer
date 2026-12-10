@@ -5214,9 +5214,11 @@ def compile_direct_micro_kernel(
         return make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=16)
 
     ids_dtype = cutlass.Int32 if topk_ids_dtype == torch.int32 else cutlass.Int64
+    # Launched with barrier buffers of any length: a static extent would be
+    # rejected at launch by CuTeDSL >= 4.10.
     barrier_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     compile_kwargs = {}

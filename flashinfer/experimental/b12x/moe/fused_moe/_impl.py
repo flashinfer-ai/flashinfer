@@ -11119,7 +11119,7 @@ def _get_micro_kernel(
     ids_dtype = cutlass.Int32 if topk_ids_dtype == torch.int32 else cutlass.Int64
     barrier_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
 
@@ -12273,12 +12273,12 @@ def _get_dynamic_kernel(
     )
     barrier_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     barrier_epoch_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (1,),
+        (cute.sym_int(),),
         assumed_align=4,
     )
     pair_head_fake = cute.runtime.make_fake_compact_tensor(
