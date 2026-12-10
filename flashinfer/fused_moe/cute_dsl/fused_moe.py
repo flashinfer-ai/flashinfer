@@ -2464,8 +2464,9 @@ def cute_dsl_fused_moe(
         ``"prq1_w1a16"`` BF16 input. ``w1_weight`` / ``w2_weight`` are uint8
         seed bytes, one bitstream per row, low bits first: PRQ2
         ``[E, N, K/4]``, PRQ1 ``[E, N, K/8]``. ``w1_weight_sf`` /
-        ``w2_weight_sf`` are signed E4M3 scales ``[E, N, K/128]`` (uint8 or
-        ``float8_e4m3fn``). ``w1_alpha`` / ``w2_alpha`` scale each expert.
+        ``w2_weight_sf`` are signed E4M3 scales ``[E, N, K/G]`` (uint8 or
+        ``float8_e4m3fn``); the scale shape sets the group size G (128, 32
+        or 16). ``w1_alpha`` / ``w2_alpha`` scale each expert.
     situ_beta : Optional[float]
         When set with ``ActivationType.Swiglu``, use the SiTU gate
         ``beta * tanh(gate / beta) * sigmoid(gate)``.

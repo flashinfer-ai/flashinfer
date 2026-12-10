@@ -468,15 +468,22 @@ def prq2_pair_to_bf16x16(pair, scale_bf16x2, *, loc=None, ip=None):
     return [vector.extract(values, [], [i], loc=loc, ip=ip) for i in range(16)]
 
 
+def _per_piece(scale, count):
+    """One scale per piece: a list or tuple as given, else ``count`` copies."""
+    return list(scale) if isinstance(scale, (list, tuple)) else [scale] * count
+
+
 @dsl_user_op
 def decode_prq2_fragment_to_bf16_lean(
     seed_pairs, scale_bf16x2, *, loc=None, ip=None
 ) -> cute.TensorSSA:
     """Lean PRQ2 fragment decode (direct E2M1 -> BF16 conversion, CUDA >= 13.2)
-    with a precomputed signed BF16x2 scale (``prq2_scale_bf16x2``)."""
+    with a precomputed signed BF16x2 scale (``prq2_scale_bf16x2``), or a list
+    of one scale per seed pair (16 weights)."""
     output_values: list[ir.Value] = []
-    for pair in seed_pairs:
-        output_values.extend(prq2_pair_to_bf16x16(pair, scale_bf16x2, loc=loc, ip=ip))
+    scales = _per_piece(scale_bf16x2, len(seed_pairs))
+    for pair, pair_scale in zip(seed_pairs, scales, strict=True):
+        output_values.extend(prq2_pair_to_bf16x16(pair, pair_scale, loc=loc, ip=ip))
     fragment_size = 16 * len(seed_pairs)
     output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
     output = vector.from_elements(output_type, output_values, loc=loc, ip=ip)
@@ -484,8 +491,12 @@ def decode_prq2_fragment_to_bf16_lean(
 
 
 @dsl_user_op
-def prq1_word_to_bf16x32(word, scale_bf16x2, *, dual32=False, loc=None, ip=None):
+def prq1_word_to_bf16x32(
+    word, scale_bf16x2, scale_hi_bf16x2=None, *, dual32=False, loc=None, ip=None
+):
     """One int32 of two PRQ1 uint16 seeds (32 weights) -> 32 BF16 times the signed scale.
+
+    ``scale_hi_bf16x2`` (optional) scales the second seed (weights 16..31).
 
     Each seed s gives the lcg64 word s * 16645251664525 + 10139042231013904223
     (mod 2^64): mad.wide.u32 with the low multiplier half, then mad.lo.u32 adds
@@ -525,16 +536,20 @@ def prq1_word_to_bf16x32(word, scale_bf16x2, *, dual32=False, loc=None, ip=None)
     for i in range(16):
         asm += f"        cvt.rn.bf16x2.e2m1x2 ${i}, q{i};\n"
     for i in range(16):
-        asm += f"        mul.rn.bf16x2 ${i}, ${i}, $17;\n"
+        operand = 18 if scale_hi_bf16x2 is not None and i >= 8 else 17
+        asm += f"        mul.rn.bf16x2 ${i}, ${i}, ${operand};\n"
     asm += "    }\n"
+    inputs = [
+        Uint32(word).ir_value(loc=loc, ip=ip),
+        Uint32(scale_bf16x2).ir_value(loc=loc, ip=ip),
+    ]
+    if scale_hi_bf16x2 is not None:
+        inputs.append(Uint32(scale_hi_bf16x2).ir_value(loc=loc, ip=ip))
     result = llvm.inline_asm(
         llvm.StructType.get_literal([Uint32.mlir_type] * 16),
-        [
-            Uint32(word).ir_value(loc=loc, ip=ip),
-            Uint32(scale_bf16x2).ir_value(loc=loc, ip=ip),
-        ],
+        inputs,
         asm,
-        ",".join(["=r"] * 16 + ["r", "r"]),
+        ",".join(["=r"] * 16 + ["r"] * len(inputs)),
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -561,11 +576,16 @@ def decode_prq1_fragment_to_bf16(
     seed_words, scale_bf16x2, *, dual32=False, loc=None, ip=None
 ) -> cute.TensorSSA:
     """PRQ1 fragment decode: 32 values per int32 (two uint16 seeds), direct
-    E2M1 -> BF16 conversion (CUDA >= 13.2), signed BF16x2 scale."""
+    E2M1 -> BF16 conversion (CUDA >= 13.2), signed BF16x2 scale, or a list of
+    one scale per seed (16 weights)."""
     output_values: list[ir.Value] = []
-    for word in seed_words:
+    if isinstance(scale_bf16x2, (list, tuple)):
+        scales = list(zip(scale_bf16x2[0::2], scale_bf16x2[1::2], strict=True))
+    else:
+        scales = [(scale_bf16x2, None)] * len(seed_words)
+    for word, (lo, hi) in zip(seed_words, scales, strict=True):
         output_values.extend(
-            prq1_word_to_bf16x32(word, scale_bf16x2, dual32=dual32, loc=loc, ip=ip)
+            prq1_word_to_bf16x32(word, lo, hi, dual32=dual32, loc=loc, ip=ip)
         )
     fragment_size = 32 * len(seed_words)
     output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
@@ -587,11 +607,15 @@ def decode_prq2_fragment_to_bf16(
     of the signed G128 scale flips the E2M1 sign bits; its magnitude is the E4M3
     scale of every 16-value block, as in the NVFP4 expansion of PRQ2.
     """
-    scale = Uint32(scale)
-    sign = (Uint32(0) - ((scale >> Uint32(7)) & Uint32(1))) & Uint32(0x88888888)
-    magnitude = scale & Uint32(0x7F)
     output_values: list[ir.Value] = []
-    for pair in seed_pairs:
+    for pair, pair_scale in zip(
+        seed_pairs, _per_piece(scale, len(seed_pairs)), strict=True
+    ):
+        pair_scale = Uint32(pair_scale)
+        sign = (Uint32(0) - ((pair_scale >> Uint32(7)) & Uint32(1))) & Uint32(
+            0x88888888
+        )
+        magnitude = pair_scale & Uint32(0x7F)
         pair = Uint32(pair)
         lo = ((pair & Uint32(0xFFFF)) * Uint32(1664525) + Uint32(1013904223)) ^ sign
         hi = ((pair >> Uint32(16)) * Uint32(1664525) + Uint32(1013904223)) ^ sign

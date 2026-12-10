@@ -178,6 +178,40 @@ def _ld_shared_u8(address, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ld_shared_b32(address, loc=None, ip=None):
+    """One 32-bit word from an absolute shared address."""
+    result = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Int32(address).ir_value(loc=loc, ip=ip)],
+        "ld.shared.b32 $0, [$1];",
+        "=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(result)
+
+
+@dsl_user_op
+def _ld_shared_b64(address, loc=None, ip=None):
+    """One 64-bit word from an absolute shared address."""
+    result = llvm.inline_asm(
+        T.i64(),
+        [cutlass.Int32(address).ir_value(loc=loc, ip=ip)],
+        "ld.shared.b64 $0, [$1];",
+        "=l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int64(result)
+
+
+@dsl_user_op
 def _ld_shared_v4(address, loc=None, ip=None):
     """One 128-bit shared load at an absolute shared address."""
     result = llvm.inline_asm(
@@ -1758,6 +1792,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         seed_box_words=4,
         scale_block_groups=0,
         force_tmem_sfa=False,
+        scale_group=128,
     ):
         if not self.is_valid_dtypes(
             activation_dtype, weight_dtype, sf_dtype, sf_vec_size
@@ -1810,6 +1845,15 @@ class Sm100BlockScaledGroupedGemmKernel:
         # Weights per int32 seed word, and per 16-byte chunk of four words.
         self.seed_wpw = 32 if prq1_weights else 16
         self.seed_chunk_k = 4 * self.seed_wpw
+        # Signed E4M3 scale group along K: 128, 32 or 16 weights. The decode
+        # reads the scales of one G128 unit as one element of a uint8 (G128),
+        # int32 (G32: four scales) or int64 (G16: eight scales) view of the
+        # [E, N, K/G] scale bytes, so every G indexes the same [N, K/128, E].
+        if scale_group not in (128, 32, 16):
+            raise ValueError(f"Unsupported PRQ scale group {scale_group}")
+        self.scale_group = scale_group
+        self.scale_unit_bytes = 128 // scale_group
+        self.scale_type = cutlass.Int64 if scale_group == 16 else cutlass.Int32
         # Decoded PRQ2 operand A in tensor memory, read by the MMA as a TMEM
         # operand: K256 or K512 stages for M128/M256, K256 stages for M512.
         self.prq2_tmem_a = prq2_tmem_a
@@ -2069,7 +2113,8 @@ class Sm100BlockScaledGroupedGemmKernel:
         # loads (Nsight Compute, GB300: the scale loads were the PRQ1 FC1 limit).
         # The launcher passes K/128 only when every M tile is full.
         self.scale_block_groups = scale_block_groups
-        self.scale_slot_bytes = self.channel_tiles * 128 * scale_block_groups
+        self.scale_row_bytes = scale_block_groups * self.scale_unit_bytes
+        self.scale_slot_bytes = self.channel_tiles * 128 * self.scale_row_bytes
         # Decided once the shared SFA stage storage is sized (wrapper).
         self.scale_smem = False
         scale_cols = self.sfa_region_cols + self.sfb_cols + self.a_tmem_cols
@@ -2702,6 +2747,9 @@ class Sm100BlockScaledGroupedGemmKernel:
             cute.make_layout((source_rows, reduction_size), stride=(reduction_size, 1)),
         )
         if cutlass.const_expr(self.prq2_weights):
+            # One element per (row, G128 unit): uint8 (G128), int32 (G32) or
+            # int64 (G16) over the [E, N, K/G] scale bytes (the launcher passes
+            # the pointer with that element type).
             weights_sf = cute.make_tensor(
                 weight_sf_ptr,
                 cute.make_layout(
@@ -3398,27 +3446,52 @@ class Sm100BlockScaledGroupedGemmKernel:
                 cute.arch.mbarrier_arrive(seed_barrier)
 
     @cute.jit
-    def _seed_words(self, pairs, sign):
+    def _seed_words(self, pairs, sign, scale=None, first_word=0):
         """Packed E2M1 words (K order) of int32 seed words, sign bits flipped.
 
         PRQ2: each uint16 half gives one LCG word (8 values). PRQ1: each uint16
         half gives one lcg64 (or dual32) word, low then high 32 bits
-        (16 values).
+        (16 values). G128 flips every word with ``sign``; G32/G16 take the
+        sign of word ``first_word + i`` of the G128 unit from the unit's raw
+        ``scale`` (see ``_scale_sign``).
         """
-        words = []
+        raw = []
         for pair in pairs:
             for h in cutlass.range_constexpr(2):
                 seed = (pair >> (16 * h)) & 0xFFFF
                 if cutlass.const_expr(self.prq1_dual32):
-                    words.append((seed * 1664525 + 1013904223) ^ sign)
-                    words.append((seed * 1103515245 + 12345) ^ sign)
+                    raw.append(seed * 1664525 + 1013904223)
+                    raw.append(seed * 1103515245 + 12345)
                 elif cutlass.const_expr(self.prq1_weights):
                     lo, hi = _prq1_lcg64(seed)
-                    words.append(lo ^ sign)
-                    words.append(hi ^ sign)
+                    raw.append(lo)
+                    raw.append(hi)
                 else:
-                    words.append((seed * 1664525 + 1013904223) ^ sign)
+                    raw.append(seed * 1664525 + 1013904223)
+        if cutlass.const_expr(self.scale_group == 128):
+            words = [word ^ sign for word in raw]
+        else:
+            words = [
+                word ^ self._scale_sign(scale, first_word + i)
+                for i, word in enumerate(raw)
+            ]
         return words
+
+    def _scale_sign(self, scale, word):
+        """0x88888888 if the scale of E2M1 word ``word`` (8 weights) of a G128
+        unit is negative, else 0. ``scale`` is the unit's raw scale element."""
+        shift = 7 if self.scale_group == 128 else 8 * (8 * word // self.scale_group) + 7
+        bit = cutlass.Int32((scale >> shift) & 1)
+        return (cutlass.Int32(0) - bit) & cutlass.Int32(-2004318072)  # 0x88888888
+
+    def _scale_sfa(self, scale, half):
+        """SFA word (four SF16 magnitudes) of K64 half ``half`` of a G128 unit."""
+        if self.scale_group == 128:
+            return (scale & 0x7F) * 0x01010101
+        if self.scale_group == 32:
+            x = scale >> (16 * half)
+            return ((x & 0x7F) * 0x0101) | (((x >> 8) & 0x7F) * 0x01010000)
+        return cutlass.Int32((scale >> (32 * half)) & 0x7F7F7F7F)
 
     @cute.jit
     def decode_prq2_stage(
@@ -3451,14 +3524,12 @@ class Sm100BlockScaledGroupedGemmKernel:
             row = item // groups
             g = item % groups
             group = k_tile * groups + g
-            scale = cutlass.Int32(0)
+            scale = self.scale_type(0)
             # Rows past N (a partial M256 tile) and groups past K keep zero
             # scales; their seeds arrive zero-filled from TMA.
             if (group < k_groups) & (row0 + row < scales.shape[0]):
-                scale = cutlass.Int32(scales[row0 + row, group, expert])
-            sign = (cutlass.Int32(0) - ((scale >> 7) & 1)) & cutlass.Int32(
-                -2004318072  # 0x88888888
-            )
+                scale = self.scale_type(scales[row0 + row, group, expert])
+            sign = self._scale_sign(scale, 0)
             group_bytes = 128 * 4 // self.seed_wpw
             seed_row = (
                 seeds_address
@@ -3469,7 +3540,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             pairs = []
             for q in cutlass.range_constexpr(group_bytes // 16):
                 pairs.extend(_ld_shared_v4(seed_row + 16 * q))
-            words = self._seed_words(pairs, sign)
+            words = self._seed_words(pairs, sign, scale)
             for c in cutlass.range_constexpr(4):
                 chunk = 4 * g + c
                 # Logical (row, k) -> FP4 element offset -> shared address. The
@@ -3490,7 +3561,6 @@ class Sm100BlockScaledGroupedGemmKernel:
                     words[4 * c + 2],
                     words[4 * c + 3],
                 )
-            magnitude = (scale & 0x7F) * 0x01010101
             for half in cutlass.range_constexpr(2):
                 _st_shared_b32(
                     sfa_address
@@ -3498,7 +3568,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     + (2 * g + half) * 512
                     + (row & 31) * 16
                     + (row >> 5) * 4,
-                    magnitude,
+                    self._scale_sfa(scale, half),
                 )
 
     @cute.jit
@@ -3658,7 +3728,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                     + (2 * g + half) * 512
                                     + (row & 31) * 16
                                     + (row >> 5) * 4,
-                                    (scale & 0x7F) * 0x01010101,
+                                    self._scale_sfa(scale, half),
                                 )
                 if cutlass.const_expr(not self.tmem_sfa):
                     # SFA bytes are generic-proxy shared stores read by tcgen05.cp.
@@ -3705,9 +3775,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             c = unit // self.a_groups
             g = unit % self.a_groups
             scale = stage_scales[ui]
-            sign = (cutlass.Int32(0) - ((scale >> 7) & 1)) & cutlass.Int32(
-                -2004318072  # 0x88888888
-            )
+            sign = self._scale_sign(scale, 0)
             chunks = 128 // self.seed_chunk_k
             stage_address = (
                 seeds_address
@@ -3756,19 +3824,27 @@ class Sm100BlockScaledGroupedGemmKernel:
                         for a, b in zip(loads[0], loads[1], strict=True)
                     ],
                 ]
+            unit_words = []
             for pairs in loads:
-                words.extend(self._seed_words(pairs, sign))
+                unit_words.extend(self._seed_words(pairs, sign, scale, len(unit_words)))
+            words.extend(unit_words)
             sfa_units.append((c, g, scale))
         for ui in cutlass.range_constexpr(self.a_part_units):
             c, g, scale = sfa_units[ui]
             if cutlass.const_expr(self.tmem_sfa):
-                sfa_words = [(quads[4 * ui + j] & 0x7F) * 0x01010101 for j in range(4)]
+                sfa_words = [self._scale_sfa(quads[4 * ui + j], 0) for j in range(4)]
+                if cutlass.const_expr(self.scale_group == 128):
+                    sfa_words = sfa_words + sfa_words
+                else:
+                    sfa_words = sfa_words + [
+                        self._scale_sfa(quads[4 * ui + j], 1) for j in range(4)
+                    ]
                 _tmem_store_32x32b(
                     sfa_lane_address
                     + a_stage * self.sf_cols * self.channel_tiles
                     + c * self.sf_cols
                     + 8 * g,
-                    sfa_words + sfa_words,
+                    sfa_words,
                 )
             else:
                 for half in cutlass.range_constexpr(2):
@@ -3778,7 +3854,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         + (2 * g + half) * 512
                         + (row & 31) * 16
                         + (row >> 5) * 4,
-                        (scale & 0x7F) * 0x01010101,
+                        self._scale_sfa(scale, half),
                     )
         _tmem_store_32x32b(
             a_lane_address
@@ -3795,38 +3871,44 @@ class Sm100BlockScaledGroupedGemmKernel:
         """Scale bytes of rows (row % 32) + 32 j, j = 0..3, of this thread's
         stage units (unit-major; 0 past K or N; zeros for absent units).
         A resident slab (``decode`` false) keeps its SFA in TMEM: no loads."""
-        result = [cutlass.Int32(0)] * 8
+        result = [self.scale_type(0)] * 8
         base = grow - row + (row & 31)
         for ui in cutlass.range_constexpr(self.a_part_units):
             unit = part * self.a_part_units + ui
             group = k_tile * self.a_groups + unit % self.a_groups
             for j in cutlass.range_constexpr(4):
                 crow = base + 32 * j + unit // self.a_groups * self.mma_m
-                scale = cutlass.Int32(0)
+                scale = self.scale_type(0)
                 if cutlass.const_expr(self.scale_smem):
                     if decode & (group < self.scale_block_groups):
-                        scale = _ld_shared_u8(
+                        address = (
                             scale_slot
                             + (unit // self.a_groups * 128 + (row & 31) + 32 * j)
-                            * self.scale_block_groups
-                            + group
+                            * self.scale_row_bytes
+                            + group * self.scale_unit_bytes
                         )
+                        if cutlass.const_expr(self.scale_group == 128):
+                            scale = _ld_shared_u8(address)
+                        elif cutlass.const_expr(self.scale_group == 32):
+                            scale = _ld_shared_b32(address)
+                        else:
+                            scale = _ld_shared_b64(address)
                 elif decode & (group < scales.shape[1]) & (crow < scales.shape[0]):
-                    scale = cutlass.Int32(scales[crow, group, expert])
+                    scale = self.scale_type(scales[crow, group, expert])
                 result[4 * ui + j] = scale
         return tuple(result)
 
     @cute.jit
     def stage_scales(self, scales, grow, part, k_tile, expert):
-        """The G128 scale bytes of this thread's stage units (0 past K or N)."""
-        result = [cutlass.Int32(0), cutlass.Int32(0)]
+        """The raw scales of this thread's stage units (0 past K or N)."""
+        result = [self.scale_type(0), self.scale_type(0)]
         for ui in cutlass.range_constexpr(self.a_part_units):
             unit = part * self.a_part_units + ui
             group = k_tile * self.a_groups + unit % self.a_groups
             crow = grow + unit // self.a_groups * self.mma_m
-            scale = cutlass.Int32(0)
+            scale = self.scale_type(0)
             if (group < scales.shape[1]) & (crow < scales.shape[0]):
-                scale = cutlass.Int32(scales[crow, group, expert])
+                scale = self.scale_type(scales[crow, group, expert])
             result[ui] = scale
         return result[0], result[1]
 
@@ -4253,14 +4335,14 @@ class Sm100BlockScaledGroupedGemmKernel:
                                     _bulk_copy_g2s(
                                         cutlass.Int32(storage.sfa.data_ptr().toint())
                                         + slot * self.scale_slot_bytes
-                                        + c * 128 * self.scale_block_groups,
+                                        + c * 128 * self.scale_row_bytes,
                                         cutlass.Int64(tma_weights_sf.iterator.toint())
                                         + (
                                             cutlass.Int64(expert) * weights.shape[0]
                                             + row0
                                         )
-                                        * self.scale_block_groups,
-                                        128 * self.scale_block_groups,
+                                        * self.scale_row_bytes,
+                                        128 * self.scale_row_bytes,
                                         cutlass.Int32(full.toint()),
                                     )
                             scale_tiles += 1

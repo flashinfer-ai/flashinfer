@@ -406,6 +406,7 @@ class Sm100W4A16GroupedGemmKernel:
         prq2_weights: bool = False,
         prq1_weights: bool = False,
         prq1_codebook: str = "dual32",
+        scale_group: int = 128,
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
         # PRQ2: operand A is int32 seed pairs [E, N, K/16] (16 weights each) and
@@ -421,6 +422,13 @@ class Sm100W4A16GroupedGemmKernel:
             raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
         self.prq1_dual32 = bool(prq1_weights) and prq1_codebook == "dual32"
         self.seed_chunk_k = 128 if prq1_weights else 64
+        # PRQ scale group along K (128, 32 or 16). The transform reads the
+        # scales of one G128 unit as one uint8 (G128), int32 (G32) or int64
+        # (G16) element of the [E, N, K/G] scale bytes.
+        if scale_group not in (128, 32, 16):
+            raise ValueError(f"Unsupported PRQ scale group {scale_group}")
+        self.scale_group = scale_group
+        self.scale_type = cutlass.Int64 if scale_group == 16 else cutlass.Int32
         if prq1_weights and (
             not _HAS_DIRECT_FP4_TO_BF16_CVT or transform_fragment_size % 32
         ):
@@ -982,7 +990,8 @@ class Sm100W4A16GroupedGemmKernel:
         # A cluster padded past the last row tile (m_cluster_aligned False) gets
         # tiles that start beyond the expert's rows: keep the guarded loads there.
         bulk = (
-            self.cta_tile_shape_mnk[0] == 128
+            self.scale_group == 128
+            and self.cta_tile_shape_mnk[0] == 128
             and self.m_cluster_aligned
             and rows % 128 == 0
             and k_tile_cnt <= 4 * _PRQ2_MAX_SCALE_WORDS
@@ -997,12 +1006,14 @@ class Sm100W4A16GroupedGemmKernel:
         row: cutlass.Int32,
         group: cutlass.Int32,
         expert: cutlass.Int32,
-    ) -> cutlass.Int32:
-        """Signed G128 scale byte of (row, group); rows past N and groups past K
-        give 0 (their seeds arrive zero-filled from TMA)."""
-        scale = cutlass.Int32(0)
+    ):
+        """Raw scale element of (row, G128 group): the signed G128 byte, or the
+        four (G32) or eight (G16) signed scale bytes of the group, low byte
+        first. Rows past N and groups past K give 0 (their seeds arrive
+        zero-filled from TMA)."""
+        scale = self.scale_type(0)
         if (row < prq2_scales.shape[0]) & (group < prq2_scales.shape[1]):
-            scale = cutlass.Int32(prq2_scales[row, group, expert])
+            scale = self.scale_type(prq2_scales[row, group, expert])
         return scale
 
     @cute.jit
@@ -1058,7 +1069,11 @@ class Sm100W4A16GroupedGemmKernel:
         # loads, so a global load inside the K loop costs its full latency in every
         # K tile. Load the scales of all K tiles once per tile instead, packed four
         # per register; the K loop then selects its byte without memory access.
-        prq2_preload = self.prq2_weights and k_tile_cnt <= 4 * _PRQ2_MAX_SCALE_WORDS
+        prq2_preload = (
+            self.prq2_weights
+            and self.scale_group == 128
+            and k_tile_cnt <= 4 * _PRQ2_MAX_SCALE_WORDS
+        )
         prq2_scale_words = []
         if cutlass.const_expr(prq2_preload):
             prq2_first = cA_frag[(0, 0)]
@@ -1142,7 +1157,7 @@ class Sm100W4A16GroupedGemmKernel:
                         + a_load2trans_consumer_state.index * (64 * self.mma_tiler[2])
                     )
                     fragment = cute.size(transform_tiler)
-                    scale = cutlass.Int32(0)
+                    scale = self.scale_type(0)
                     if cutlass.const_expr(prq2_preload):
                         word = prq2_scale_words[0]
                         for w in cutlass.range_constexpr(1, len(prq2_scale_words)):
@@ -1161,7 +1176,9 @@ class Sm100W4A16GroupedGemmKernel:
                             expert,
                         )
                     scale_bf16x2 = cutlass.Uint32(0)
-                    if cutlass.const_expr(_HAS_DIRECT_FP4_TO_BF16_CVT):
+                    if cutlass.const_expr(
+                        _HAS_DIRECT_FP4_TO_BF16_CVT and self.scale_group == 128
+                    ):
                         scale_bf16x2 = prq2_scale_bf16x2(scale)
                     for idx in cutlass.range_constexpr(cute.size(tArA_load, mode=[1])):
                         if cutlass.const_expr(
@@ -1200,16 +1217,43 @@ class Sm100W4A16GroupedGemmKernel:
                                     )
                                 )
                             )
+                        piece_scales = scale
+                        piece_bf16x2 = scale_bf16x2
+                        if cutlass.const_expr(self.scale_group != 128):
+                            # G32/G16: one scale byte per 16 weights (one PRQ2
+                            # seed pair, half a PRQ1 seed word), picked from
+                            # the group's raw scale element by its K offset.
+                            piece_scales = []
+                            for p in cutlass.range_constexpr(
+                                len(pairs) * (2 if self.prq1_weights else 1)
+                            ):
+                                k_in = cA_frag[(16 * p, idx)][1] % 128
+                                piece_scales.append(
+                                    cutlass.Int32(
+                                        (
+                                            scale
+                                            >> self.scale_type(
+                                                8 * (k_in // self.scale_group)
+                                            )
+                                        )
+                                        & 0xFF
+                                    )
+                                )
+                            piece_bf16x2 = piece_scales
+                            if cutlass.const_expr(_HAS_DIRECT_FP4_TO_BF16_CVT):
+                                piece_bf16x2 = [
+                                    prq2_scale_bf16x2(b) for b in piece_scales
+                                ]
                         if cutlass.const_expr(self.prq1_weights):
                             decoded = decode_prq1_fragment_to_bf16(
-                                pairs, scale_bf16x2, dual32=self.prq1_dual32
+                                pairs, piece_bf16x2, dual32=self.prq1_dual32
                             )
                         elif cutlass.const_expr(_HAS_DIRECT_FP4_TO_BF16_CVT):
                             decoded = decode_prq2_fragment_to_bf16_lean(
-                                pairs, scale_bf16x2
+                                pairs, piece_bf16x2
                             )
                         else:
-                            decoded = decode_prq2_fragment_to_bf16(pairs, scale)
+                            decoded = decode_prq2_fragment_to_bf16(pairs, piece_scales)
                         tArA_transform_store[(None, idx)].store(decoded)
                 else:
                     a_load2trans_consumer_state.advance()
@@ -1588,8 +1632,17 @@ class Sm100W4A16GroupedGemmKernel:
                     order=(1, 0, 2),
                 ),
             )
+            # One element per (row, G128 group): uint8 (G128), int32 (G32) or
+            # int64 (G16) over the [E, N, K/G] scale bytes.
             prq2_scales = cute.make_tensor(
-                cute.recast_ptr(weight_sf_ptr, dtype=cutlass.Uint8),
+                cute.recast_ptr(
+                    weight_sf_ptr,
+                    dtype={
+                        128: cutlass.Uint8,
+                        32: cutlass.Int32,
+                        16: cutlass.Int64,
+                    }[self.scale_group],
+                ),
                 cute.make_ordered_layout(
                     (m, k // 128, self.group_count), order=(1, 0, 2)
                 ),

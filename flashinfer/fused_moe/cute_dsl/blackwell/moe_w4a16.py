@@ -22,6 +22,7 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
 )
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
+    prq_scale_group,
     prq_seed_words,
     take_deprecated_kwarg,
     allocate_moe_sort_buffers,
@@ -397,6 +398,7 @@ def _get_compiled_kernel(
     prq2_weights: bool = False,
     prq1_weights: bool = False,
     prq1_codebook: str = "dual32",
+    scale_group: int = 128,
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
@@ -430,6 +432,7 @@ def _get_compiled_kernel(
         prq2_weights,
         prq1_weights,
         prq1_codebook,
+        scale_group,
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
@@ -459,6 +462,7 @@ def _get_compiled_kernel(
             prq2_weights=prq2_weights,
             prq1_weights=prq1_weights,
             prq1_codebook=prq1_codebook,
+            scale_group=scale_group,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -519,6 +523,7 @@ def _run_grouped_gemm(
     prq2_weights: bool = False,
     prq1_weights: bool = False,
     prq1_codebook: str = "dual32",
+    scale_group: int = 128,
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
@@ -671,6 +676,7 @@ def _run_grouped_gemm(
         prq2_weights,
         prq1_weights,
         prq1_codebook,
+        scale_group,
     )
     compiled(
         weight_ptr,
@@ -726,7 +732,8 @@ def launch_w4a16_moe(
     """Run BF16 activations against online-decoded NVFP4 expert weights.
 
     ``prq2_weights=True``: the weights are PRQ2 uint8 seed bytes [E, N, K/4]
-    (one 16-bit seed per 8 weights) and signed G128 E4M3 scales [E, N, K/128]
+    (one 16-bit seed per 8 weights) and signed E4M3 scales [E, N, K/G], G in
+    (128, 32, 16)
     (the same tensors as ``prq2_w2a4``); requires swap_ab and one-CTA M128
     tactics.
     ``prq1_weights=True``: PRQ1 uint8 seed bytes [E, N, K/8] (one 16-bit seed
@@ -762,25 +769,15 @@ def launch_w4a16_moe(
             raise ValueError(
                 f"PRQ weights require SM100 or SM103, got SM{arch[0]}{arch[1]}"
             )
-        seed_dtypes = (torch.uint16, torch.int16) if prq1_weights else (torch.int32,)
+        scale_groups = []
         for w, sf in ((w1_weight, w1_weight_sf), (w2_weight, w2_weight_sf)):
-            if w.dtype not in seed_dtypes or w.dim() != 3 or not w.is_contiguous():
+            if w.shape[2] % 8 or w.device != x.device:
                 raise ValueError(
-                    "PRQ2 seeds must be contiguous int32 [E, N, K/16]; "
-                    "PRQ1 seeds contiguous uint16 [E, N, K/16]"
+                    "PRQ seeds must cover a multiple of 128 weights per row and "
+                    "be on the activation device"
                 )
-            if (
-                sf.dtype not in (torch.uint8, torch.float8_e4m3fn)
-                or tuple(sf.shape) != (w.shape[0], w.shape[1], w.shape[2] // 8)
-                or w.shape[2] % 8
-                or not sf.is_contiguous()
-                or sf.device != x.device
-                or w.device != x.device
-            ):
-                raise ValueError(
-                    "PRQ scales must be contiguous [E, N, K/128] bytes on the "
-                    "device of the seeds and activations"
-                )
+            # Signed E4M3 scales [E, N, K/G], G = 128, 32 or 16.
+            scale_groups.append(prq_scale_group(sf, w, 16 * w.shape[2]))
             # The tile scale block is one cp.async.bulk: 16-byte aligned rows.
             if sf.data_ptr() % 16:
                 raise ValueError("PRQ scales must start at a 16-byte aligned address")
@@ -888,6 +885,7 @@ def launch_w4a16_moe(
         prq2_weights=prq2_weights,
         prq1_weights=prq1_weights,
         prq1_codebook=prq1_codebook,
+        scale_group=scale_groups[0] if prq2_weights or prq1_weights else 128,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
@@ -921,6 +919,7 @@ def launch_w4a16_moe(
         prq2_weights=prq2_weights,
         prq1_weights=prq1_weights,
         prq1_codebook=prq1_codebook,
+        scale_group=scale_groups[1] if prq2_weights or prq1_weights else 128,
     )
     if not use_fused_finalize:
         moe_unpermute(

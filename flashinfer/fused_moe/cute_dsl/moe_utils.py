@@ -110,6 +110,36 @@ def prq_weight_dtype(quant_mode: str, prq1_codebook: str = "dual32"):
 PRQ_GROUP_SIZES = (128, 32, 16)
 
 
+def prq_scale_group(scales: torch.Tensor, seeds: torch.Tensor, k: int, name="w") -> int:
+    """Group size G of PRQ scales ``[E, N, K/G]`` (signed E4M3 bytes), checked.
+
+    G is K / scales.shape[2]; G must be 128, 32 or 16. The kernels read the
+    scales of 128 weights as one uint8 (G128), int32 (G32) or int64 (G16)
+    element, so G32 and G16 scales need 4- and 8-byte alignment.
+    """
+    if (
+        scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or scales.dim() != 3
+        or not scales.is_contiguous()
+        or tuple(scales.shape[:2]) != tuple(seeds.shape[:2])
+        or scales.shape[2] == 0
+        or k % scales.shape[2]
+        or k // scales.shape[2] not in PRQ_GROUP_SIZES
+        or scales.device != seeds.device
+    ):
+        raise ValueError(
+            f"PRQ scales {name} must be contiguous signed E4M3 bytes [E, N, K/G] "
+            f"with G in {PRQ_GROUP_SIZES} (K = {k}) on the seeds' device, got "
+            f"{scales.dtype} {tuple(scales.shape)}"
+        )
+    group = k // scales.shape[2]
+    if scales.data_ptr() % (128 // group):
+        raise ValueError(
+            f"PRQ G{group} scales {name} must be {128 // group}-byte aligned"
+        )
+    return group
+
+
 def prq_reduction_size(fmt: str, seed_bytes: int) -> int:
     """Logical K of a PRQ row of ``seed_bytes`` uint8 seed bytes."""
     per32 = PRQ_SEED_FORMATS[fmt][0]

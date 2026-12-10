@@ -39,6 +39,7 @@ from flashinfer.utils import get_compute_capability
 from ..moe_utils import (
     canonicalize_prq_name,
     normalize_cute_dsl_moe_activation_type,
+    prq_scale_group,
     prq_seed_words,
     take_deprecated_kwarg,
     validate_cute_dsl_moe_clamped_relu2_config,
@@ -191,9 +192,21 @@ def _run_blockscaled_gemm(
             prq2_slab_stages = k_tiles
             use_clc_scheduler = False
     stream = current_cuda_stream()
+    # PRQ scales [E, N, K/G]: the kernel reads the scales of 128 weights as one
+    # uint8 (G128), int32 (G32) or int64 (G16) element.
+    scale_group = reduction // weight_sf.shape[2] if prq2_weights else 128
+    scale_ptr_dtype = {128: cutlass.Uint8, 32: cutlass.Int32, 16: cutlass.Int64}[
+        scale_group
+    ]
     pointers = (
         _blockscaled_ptr(weight, cutlass.Int32 if prq2_weights else weight_dtype, 32),
-        _blockscaled_ptr(weight_sf, cutlass.Uint8 if prq2_weights else sf_dtype),
+        _blockscaled_ptr(
+            weight_sf,
+            scale_ptr_dtype if prq2_weights else sf_dtype,
+            # Compiled kernels are cached without the scale address: assume
+            # only the alignment that prq_scale_group checks for G32/G16.
+            16 if scale_group == 128 else 128 // scale_group,
+        ),
         _blockscaled_ptr(activation, activation_dtype, 32),
         _blockscaled_ptr(activation_sf, sf_dtype, 4 if gather_input else 16),
         _blockscaled_ptr(output, output_dtype, 32),
@@ -277,6 +290,7 @@ def _run_blockscaled_gemm(
         epilogue_warps,
         prq2_operand_a == "tsfa",
         scale_block_groups,
+        scale_group,
     )
     seed_box_words = (
         Sm100BlockScaledGroupedGemmKernel.prq2_seed_box_words(
@@ -346,6 +360,7 @@ def _run_blockscaled_gemm(
             seed_box_words=seed_box_words,
             force_tmem_sfa=prq2_tmem_a and prq2_operand_a == "tsfa",
             scale_block_groups=scale_block_groups,
+            scale_group=scale_group,
         )
         args = (*pointers, channels, routes, reduction, experts, num_tokens)
         compiled = cute.compile(kernel.wrapper, *args, stream=stream)
@@ -381,8 +396,8 @@ def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
 
     ``b`` is the kernel word view of the uint8 seed bytes (``_prq_seed_view``):
     PRQ2 int32 seed pairs [E, N, K/16]; PRQ1 (1 bit) uint16 seeds [E, N, K/16]
-    (dual32, or lcg64 for "prq1_lcg64"). All use uint8 signed G128
-    scales [E, N, K/128].
+    (dual32, or lcg64 for "prq1_lcg64"). All use signed E4M3 scale bytes
+    [E, N, K/G], G = 128, 32 or 16 (``prq_scale_group``).
     """
     if b_dtype not in SEED_WEIGHT_DTYPES:
         return False
@@ -396,16 +411,9 @@ def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
             "PRQ2 seeds must be contiguous int32 [E, N, K/16]; "
             "PRQ1 seeds contiguous uint16 [E, N, K/16]"
         )
-    if (
-        b_scale.dtype not in (torch.uint8, torch.float8_e4m3fn)
-        or tuple(b_scale.shape) != (b.shape[0], b.shape[1], b.shape[2] // 8)
-        or b.shape[2] % 8
-        or not b_scale.is_contiguous()
-        or b_scale.device != b.device
-    ):
-        raise ValueError(
-            "PRQ2 scales must be contiguous [E, N, K/128] bytes on the seeds' device"
-        )
+    if b.shape[2] % 8:
+        raise ValueError("PRQ seeds must cover a multiple of 128 weights per row")
+    prq_scale_group(b_scale, b, 16 * b.shape[2], "b_scale")
     return b_dtype
 
 

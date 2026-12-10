@@ -17,7 +17,9 @@ from tests.moe.test_helpers.cute_dsl_moe_swap_ab_reference import (
     cute_dsl_moe_reference,
 )
 from tests.moe.test_helpers.prq2_reference import (
+    expand_prq_to_nvfp4,
     expand_prq2_to_nvfp4,
+    make_prq_weights,
     make_prq2_weights,
 )
 
@@ -67,11 +69,12 @@ def _inputs(tokens, experts, hidden, inter, top_k, seed=0):
 def _run(inputs, weight_dtype, tile_m, tile_n, **options):
     from flashinfer.fused_moe.cute_dsl.fused_moe import _moe_core_impl
 
-    if weight_dtype == "prq2":
+    if weight_dtype.startswith("prq"):
         (w1, s1), (w2, s2) = inputs["w1"], inputs["w2"]
     else:
-        w1, s1 = expand_prq2_to_nvfp4(*inputs["w1"])
-        w2, s2 = expand_prq2_to_nvfp4(*inputs["w2"])
+        fmt = inputs.get("fmt", "prq2")
+        w1, s1 = expand_prq_to_nvfp4(fmt, *inputs["w1"])
+        w2, s2 = expand_prq_to_nvfp4(fmt, *inputs["w2"])
     experts = inputs["w1_alpha"].numel()
     cluster = (min(tile_m, 256) // 128, 1)
     return _moe_core_impl(
@@ -523,3 +526,189 @@ def test_prq2_w2a16_public_api_matches_launcher():
     assert torch.isfinite(tuned.float()).all()
     with pytest.raises(ValueError, match="swap_ab"):
         cute_dsl_fused_moe(**{**kwargs, "swap_ab": False})
+
+
+# ModelOpt layout: uint8 seed bytes, signed E4M3 scales [E, N, K/G] with G = 128,
+# 32 or 16, and a per-expert FP32 weight_scale_2 as w1_alpha / w2_alpha. PRQ1
+# expands with the dual32 codebook (weight dtype "prq1").
+def _modelopt_inputs(fmt, group, tokens, experts, hidden, inter, top_k, seed):
+    inputs = _inputs(tokens, experts, hidden, inter, top_k, seed=seed)
+    gen = torch.Generator().manual_seed(seed + 101)
+    for name, rows, k in (("w1", inter, hidden), ("w2", hidden, inter)):
+        inputs[name] = make_prq_weights(
+            fmt, experts, rows, k, generator=gen, device="cuda", group=group
+        )
+    for name in ("w1_alpha", "w2_alpha"):
+        inputs[name] = (0.25 + 4 * torch.rand(experts, generator=gen)).cuda()
+    inputs["fmt"] = fmt
+    return inputs
+
+
+def _with_group(inputs, group):
+    """The same seeds with the G128 scales repeated to G (same weights)."""
+    out = dict(inputs)
+    for name in ("w1", "w2"):
+        seeds, scales = inputs[name]
+        out[name] = (seeds, scales.repeat_interleave(128 // group, dim=-1).contiguous())
+    return out
+
+
+def test_prq_seeds_must_be_uint8():
+    from flashinfer.fused_moe.cute_dsl.moe_utils import (
+        prq_scale_group,
+        prq_seed_words,
+    )
+
+    words = torch.zeros(2, 128, 64, dtype=torch.int32)
+    with pytest.raises(TypeError, match="uint8 seed bytes"):
+        prq_seed_words(words, "prq2")
+    seeds = prq_seed_words(words.view(torch.uint8), "prq2")
+    assert seeds.dtype == torch.int32 and seeds.data_ptr() == words.data_ptr()
+    assert prq_seed_words(words.view(torch.uint8), "prq1").dtype == torch.uint16
+    for group in (128, 32, 16):
+        scales = torch.zeros(2, 128, 1024 // group, dtype=torch.uint8)
+        assert prq_scale_group(scales, seeds, 1024) == group
+    with pytest.raises(ValueError, match="G in"):
+        prq_scale_group(torch.zeros(2, 128, 16, dtype=torch.uint8), seeds, 1024)
+
+
+@pytest.mark.parametrize("operand_a", ["tmem", "shared"])
+@pytest.mark.parametrize("group", [32, 16])
+@pytest.mark.parametrize("fmt", ["prq2", "prq1"])
+def test_prq_group_scales_match_reference(fmt, group, operand_a):
+    _require_sm100_family()
+    inputs = _modelopt_inputs(fmt, group, 129, 8, 512, 768, 2, seed=group)
+    actual = _run(inputs, fmt, 128, 128, prq2_operand_a=operand_a)
+    w1, s1 = expand_prq_to_nvfp4(fmt, *inputs["w1"])
+    w2, s2 = expand_prq_to_nvfp4(fmt, *inputs["w2"])
+    expected = cute_dsl_moe_reference(
+        x=inputs["x"],
+        x_sf=inputs["x_sf"],
+        token_selected_experts=inputs["token_selected_experts"],
+        token_final_scales=inputs["token_final_scales"],
+        w1_weight=w1,
+        w1_weight_sf=s1,
+        w1_alpha=inputs["w1_alpha"],
+        fc2_input_scale=inputs["fc2_input_scale"],
+        w2_weight=w2,
+        w2_weight_sf=s2,
+        w2_alpha=inputs["w2_alpha"],
+        activation_type=ActivationType.Relu2,
+    )
+    assert_cute_dsl_moe_bits(actual, expected)
+
+
+# Every operand-A placement (TMEM with shared or TMEM SFA and the shared scale
+# block, slab reuse, M512, shared A) at G32/G16: G128 scales repeated to G give
+# the G128 bits, and varied G scales give the bits of the shared-A placement.
+# FC2 K = 2688 leaves a 128-wide tail stage.
+@pytest.mark.parametrize(
+    "tile_m,tile_n,k_steps,operand_a",
+    [
+        (128, 128, None, "tmem"),
+        (128, 64, None, "slab"),
+        (256, 128, 8, "tsfa"),
+        (512, 128, 4, "tmem"),
+        (512, 64, 4, "tsfa"),
+        (256, 256, 4, "shared"),
+    ],
+)
+@pytest.mark.parametrize("group", [32, 16])
+@pytest.mark.parametrize("fmt", ["prq2", "prq1"])
+def test_prq_group_scales_operand_a_paths(
+    fmt, group, tile_m, tile_n, k_steps, operand_a
+):
+    _require_sm100_family()
+    depth = dict(gemm1_k_steps=k_steps, gemm2_k_steps=k_steps)
+    g128 = _modelopt_inputs(fmt, 128, 1024, 16, 1024, 2688, 9, seed=41)
+    run = dict(prq2_operand_a=operand_a, **depth)
+    assert_cute_dsl_moe_bits(
+        _run(_with_group(g128, group), fmt, tile_m, tile_n, **run),
+        _run(g128, fmt, tile_m, tile_n, **run),
+    )
+    varied = _modelopt_inputs(fmt, group, 1024, 16, 1024, 2688, 9, seed=43)
+    assert_cute_dsl_moe_bits(
+        _run(varied, fmt, tile_m, tile_n, **run),
+        _run(varied, fmt, tile_m, tile_n, prq2_operand_a="shared", **depth),
+    )
+
+
+# A16: the W4A16 kernel on the PRQ seeds equals the same kernel on the expanded
+# NVFP4 weights for G32/G16 scales and non-unit per-expert alphas.
+def _run_modelopt_a16(
+    fmt, group, tokens, experts, hidden, inter, top_k, activation, prq, tactic, seed
+):
+    from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import launch_w4a16_moe
+
+    gen = torch.Generator().manual_seed(seed)
+    rows = 2 * inter if activation == ActivationType.Swiglu else inter
+    w1, s1 = make_prq_weights(
+        fmt, experts, rows, hidden, generator=gen, device="cuda", group=group
+    )
+    w2, s2 = make_prq_weights(
+        fmt, experts, hidden, inter, generator=gen, device="cuda", group=group
+    )
+    alphas = [(0.25 + 4 * torch.rand(experts, generator=gen)).cuda() for _ in "12"]
+    x = (torch.randn(tokens, hidden, generator=gen) * 0.5).to(torch.bfloat16).cuda()
+    ids = (
+        torch.rand(tokens, experts, generator=gen)
+        .topk(top_k, -1)
+        .indices.to(torch.int32)
+        .cuda()
+    )
+    scales = torch.softmax(torch.randn(tokens, top_k, generator=gen), -1).cuda()
+    if not prq:
+        w1, s1 = expand_prq_to_nvfp4(fmt, w1, s1)
+        w2, s2 = expand_prq_to_nvfp4(fmt, w2, s2)
+    return launch_w4a16_moe(
+        x=x,
+        token_selected_experts=ids,
+        token_final_scales=scales,
+        w1_weight=w1,
+        w1_weight_sf=s1,
+        w1_alpha=alphas[0],
+        w2_weight=w2,
+        w2_weight_sf=s2,
+        w2_alpha=alphas[1],
+        num_experts=experts,
+        num_local_experts=experts,
+        local_expert_offset=0,
+        moe_output=torch.empty(tokens, hidden, dtype=torch.bfloat16, device="cuda"),
+        use_fused_finalize=False,
+        enable_pdl=False,
+        activation_type=activation,
+        tactic=tactic,
+        swap_ab=True,
+        prq2_weights=prq and fmt == "prq2",
+        prq1_weights=prq and fmt == "prq1",
+    ).clone()
+
+
+@pytest.mark.parametrize(
+    "experts,hidden,inter,top_k,activation",
+    [
+        (16, 1024, 1536, 9, ActivationType.Relu2),
+        (16, 2560, 640, 10, ActivationType.Swiglu),  # K tail
+    ],
+)
+@pytest.mark.parametrize("tokens", [1, 32])
+@pytest.mark.parametrize("route_tile,cluster", [(8, (1, 1)), (32, (2, 1))])
+@pytest.mark.parametrize("group", [128, 32, 16])
+@pytest.mark.parametrize("fmt", ["prq2", "prq1"])
+def test_prq_modelopt_a16_matches_expanded_w4a16(
+    fmt, group, experts, hidden, inter, top_k, activation, tokens, route_tile, cluster
+):
+    _require_sm100_family()
+    if fmt == "prq1":
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16_utils import (
+            _HAS_DIRECT_FP4_TO_BF16_CVT,
+        )
+
+        if not _HAS_DIRECT_FP4_TO_BF16_CVT:
+            pytest.skip("PRQ1 W1A16 needs CUDA >= 13.2")
+    gemm = ((128, route_tile, 256), cluster, True)
+    args = (fmt, group, tokens, experts, hidden, inter, top_k, activation)
+    actual = _run_modelopt_a16(*args, True, (gemm, gemm), seed=tokens + group)
+    expected = _run_modelopt_a16(*args, False, (gemm, gemm), seed=tokens + group)
+    assert torch.isfinite(actual.float()).all()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
