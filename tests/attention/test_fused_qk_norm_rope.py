@@ -415,9 +415,7 @@ def test_fused_qk_norm_rope_neox_non_power_of_2_partial():
         )
 
 
-@pytest.mark.parametrize(
-    "head_dim, rotary_dim", [(128, 24), (256, 40), (64, 6)]
-)
+@pytest.mark.parametrize("head_dim, rotary_dim", [(128, 24), (256, 40), (64, 6)])
 def test_fused_qk_norm_rope_interleave_accepts_partial(head_dim, rotary_dim):
     """Interleave=True has no power-of-2 constraint on partial rope; any even
     rotary_dim <= head_dim should work and match the reference, with the tail
