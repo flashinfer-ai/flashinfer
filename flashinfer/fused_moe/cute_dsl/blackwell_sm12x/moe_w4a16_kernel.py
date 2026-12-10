@@ -5849,7 +5849,7 @@ def compile_w4a16_activation(
 ) -> W4A16ActivationCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     activation = normalize_moe_activation(activation)
-    is_gated = validate_activation(activation)
+    validate_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         activation,
         swiglu_limit,
@@ -5874,16 +5874,15 @@ def compile_w4a16_activation(
     if cached is not None:
         return replace(cached, rows=rows)
 
-    w13_shards = 2 if is_gated else 1
     compile_rows = _fake_m_for_specialization(rows)
     fc1_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_rows * w13_shards * intermediate_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     activated_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_rows * intermediate_size,),
+        (cute.sym_int(),),
         assumed_align=16,
     )
     raise_if_kernel_resolution_frozen(
