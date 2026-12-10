@@ -264,6 +264,7 @@ def _compile_fp8_ratchet_k2(
     offsets32: bool = False,
     tile_mult: int = 1,
     w0_dense: bool = False,
+    resume_cursor: bool = False,
 ):
     attrs = dict(
         pdl=pdl,
@@ -295,6 +296,7 @@ def _compile_fp8_ratchet_k2(
         ratchet_strict_gt=strict_gt,
         ratchet_tile_mult=tile_mult,
         ratchet_w0_dense=w0_dense,
+        ratchet_resume_cursor=resume_cursor,
     )
     if heads == 32:
         attrs.update(
@@ -643,6 +645,34 @@ class RatchetTopK:
             ]
             max_smem_tiles = ((max(t for _, t in self.wave_ranges) + 31) // 32) * 32
             self.final_max_smem_tiles = max_smem_tiles
+
+        # L2-resident final-wave K2 chunking for >= 1M FP8 H64 sequences whose final wave
+        # K working set (> 52 MB) evicts B200 L2 cache across persistent Q-block waves.
+        # Sub-waves share the exact same threshold & self.buf via ratchet_resume_cursor=True
+        # (zero extra K3 stages, +3 KiB tile tables, bit-identical candidate set).
+        w3_chunks_n = int(os.environ.get("FLASHINFER_RATCHET_W3_L2_CHUNKS", "3") or "0")
+        if (
+            (not is_mxfp4)
+            and (heads == 64)
+            and len(self.waves) >= 2
+            and w3_chunks_n >= 2
+            and self.wave_ranges[-1][1] > 1600
+        ):
+            last_w = self.waves[-1]
+            L = last_w.shape[1]
+            c_n = min(w3_chunks_n, L)
+            self.final_wave_chunks = [
+                last_w[:, (i * L) // c_n : ((i + 1) * L) // c_n].contiguous().clone()
+                for i in range(c_n)
+            ]
+            if self.final_tile_mult == 8:
+                other_st = [
+                    t // 8 for _, t in self.wave_ranges[self.supertile_from_wave : -1]
+                ]
+                max_st_c = max([ch.shape[1] for ch in self.final_wave_chunks] + other_st)
+                self.final_max_smem_tiles = ((max_st_c + 31) // 32) * 32
+        else:
+            self.final_wave_chunks = [self.waves[-1]]
 
         fp8_splits = 2 if (not is_mxfp4 and heads == 32 and n >= 32 * top_k) else 1
         num_banks = 8 if (is_mxfp4 or fp8_splits == 2) else 4
@@ -1048,6 +1078,20 @@ class RatchetTopK:
             if self.final_tile_mult == 8
             else k2_filt_fn
         )
+        k2_final_resume_fn = (
+            _compile_fp8_ratchet_k2(
+                heads, top_k, init_c, True,
+                self.final_max_smem_tiles if self.final_tile_mult == 8 else max_smem_tiles,
+                cols_filt, sms,
+                _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
+                use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
+                flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
+                tile_mult=self.final_tile_mult,
+                resume_cursor=True,
+            )
+            if len(self.final_wave_chunks) > 1
+            else None
+        )
 
         seed_fast = os.environ.get("FLASHINFER_RATCHET_SEED_FAST", "1") != "0"
         seed_cache12 = os.environ.get("FLASHINFER_RATCHET_SEED_CACHE12", "1") != "0"
@@ -1245,10 +1289,20 @@ class RatchetTopK:
         for wi in range(1, len(self.waves)):
             wt = self.waves[wi]
             use_st_k2 = wi >= self.supertile_from_wave
-            self.stages.append((
-                f"W{wi}_K2",
-                KernelLaunch(k2_final_fn if use_st_k2 else k2_filt_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, wt, m, n), self.buf),
-            ))
+            is_last = wi == len(self.waves) - 1
+            if is_last and len(self.final_wave_chunks) > 1:
+                for ci, ch in enumerate(self.final_wave_chunks):
+                    sfx = chr(ord("a") + ci)
+                    k2_ch_fn = (k2_final_fn if use_st_k2 else k2_filt_fn) if ci == 0 else k2_final_resume_fn
+                    self.stages.append((
+                        f"W{wi}{sfx}_K2",
+                        KernelLaunch(k2_ch_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, ch, m, n), self.buf),
+                    ))
+            else:
+                self.stages.append((
+                    f"W{wi}_K2",
+                    KernelLaunch(k2_final_fn if use_st_k2 else k2_filt_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, wt, m, n), self.buf),
+                ))
             if wi < len(self.waves) - 1:
                 is_jw = wi in self.jump_cfgs
                 prev_jw = (wi - 1) in self.jump_cfgs

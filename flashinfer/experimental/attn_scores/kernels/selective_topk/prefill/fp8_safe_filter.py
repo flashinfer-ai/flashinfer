@@ -190,6 +190,7 @@ class FP8PrefillMQALogitsKernel:
         ratchet_strict_gt: bool = False,
         ratchet_tile_mult: int = 1,
         ratchet_w0_dense: bool = False,
+        ratchet_resume_cursor: bool = False,
     ):
         self.pdl = bool(pdl)
         self.ratchet_max_smem_tiles = int(ratchet_max_smem_tiles)
@@ -201,6 +202,7 @@ class FP8PrefillMQALogitsKernel:
         self.ratchet_kv_shift = 4 if self.ratchet_tile_mult == 8 else 1
         self.ratchet_kv_mask = self.ratchet_kv_per_tile - 1
         self.ratchet_w0_dense = bool(ratchet_w0_dense)
+        self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
@@ -1649,7 +1651,18 @@ class FP8PrefillMQALogitsKernel:
                         + bank_id * bank_span,
                         cute.make_layout((1, bank_span), stride=(bank_span, 1)),
                     )
-                    cursor_even = cutlass.Int32(self.ratchet_init_cursor)
+                    cursor_even = (
+                        cutlass.Int32(
+                            candidates[
+                                outrow
+                                if cutlass.const_expr(self.full_q_blocks)
+                                else min(outrow, num_q_tokens - 1),
+                                bank_id,
+                            ]
+                        )
+                        if cutlass.const_expr(self.ratchet_resume_cursor)
+                        else cutlass.Int32(self.ratchet_init_cursor)
+                    )
                     kv_idx = _kv_lo_for_block(q_block_idx)
                     # Retire empty producer tiles after Q/weight setup so the
                     # empty-range branch does not affect scoring-loop scheduling.
@@ -2916,13 +2929,18 @@ class FP8PrefillMQALogitsKernel:
                         )
                         and cute.arch.lane_idx() == 0
                     ):
+                        prev_cursor = (
+                            cutlass.Int32(candidates[outrow, bank_id])
+                            if cutlass.const_expr(self.ratchet_resume_cursor)
+                            else cutlass.Int32(self.ratchet_init_cursor)
+                        )
                         candidates[outrow, bank_id] = candidates.element_type(
                             cursor_even
                         )
                         candidates[outrow, bank_id + 4] = candidates.element_type(0)
                         cute.arch.atomic_add(
                             (counts.iterator + outrow).llvm_ptr,
-                            (cursor_even - cutlass.Int32(self.ratchet_init_cursor))
+                            (cursor_even - prev_cursor)
                             - cutlass.Int32(cursor_even > bank_span) * 16777216,
                             sem="relaxed",
                             scope="gpu",
@@ -2989,13 +3007,18 @@ class FP8PrefillMQALogitsKernel:
                     for local_q in cutlass.range_constexpr(
                         self.block_q // (self.num_math_threads // 128)
                     ):
-                        cursors[local_q] = cutlass.Int32(self.ratchet_init_cursor)
                         slot = query_slot * queries_per_wg + local_q
                         outrow = q_block_idx * self.block_q + slot
                         token_idx = (
                             outrow
                             if cutlass.const_expr(self.full_q_blocks)
                             else min(outrow, num_q_tokens - 1)
+                        )
+                        _bank_id_init = (bidz % self.splits) * 4 + local_tidx // 32
+                        cursors[local_q] = (
+                            cutlass.Int32(candidates[token_idx, _bank_id_init])
+                            if cutlass.const_expr(self.ratchet_resume_cursor)
+                            else cutlass.Int32(self.ratchet_init_cursor)
                         )
                         start_cache[local_q] = mCuSeqLenKStart[token_idx]
                         end_cache[local_q] = mCuSeqLenKEnd[token_idx]
@@ -5408,6 +5431,11 @@ class FP8PrefillMQALogitsKernel:
                         ):
                             bank_span = (candidates.shape[1] - 8) // (4 * self.splits)
                             bank_id = (bidz % self.splits) * 4 + local_tidx // 32
+                            prev_cursor = (
+                                cutlass.Int32(candidates[outrow, bank_id])
+                                if cutlass.const_expr(self.ratchet_resume_cursor)
+                                else cutlass.Int32(self.ratchet_init_cursor)
+                            )
                             cursor = cursors[local_q]
                             candidates[outrow, bank_id] = candidates.element_type(
                                 cursor
@@ -5418,7 +5446,7 @@ class FP8PrefillMQALogitsKernel:
                                 )
                             cute.arch.atomic_add(
                                 (counts.iterator + outrow).llvm_ptr,
-                                (cursor - cutlass.Int32(self.ratchet_init_cursor)) - cutlass.Int32(cursor > bank_span) * 16777216,
+                                (cursor - prev_cursor) - cutlass.Int32(cursor > bank_span) * 16777216,
                                 sem="relaxed",
                                 scope="gpu",
                             )
