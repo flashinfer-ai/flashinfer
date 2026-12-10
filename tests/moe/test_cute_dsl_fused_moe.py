@@ -534,20 +534,24 @@ def test_situ_changes_autotuner_cache_key(quant_mode: str):
 
 @cute_dsl_available
 @pytest.mark.parametrize(
-    "swap_ab,k,tile_size",
+    "swap_ab,k,tile_size,two_cta",
     [
-        pytest.param(False, k, tile_m, id=f"legacy-k{k}-m{tile_m}")
+        pytest.param(False, k, tile_m, False, id=f"legacy-k{k}-m{tile_m}")
         for k in (128, 256, 384, 512)
         for tile_m in (128, 256)
     ]
     + [
-        pytest.param(True, k, tile_n, id=f"swap-ab-k{k}-n{tile_n}")
+        pytest.param(True, k, tile_n, False, id=f"swap-ab-k{k}-n{tile_n}")
         for k in (64, 128, 192, 256, 384, 512)
         for tile_n in (16, 32, 64, 128, 256)
+    ]
+    + [
+        pytest.param(True, k, 16, True, id=f"swap-ab-2cta-k{k}-n16-ks4")
+        for k in (64, 128, 256, 512)
     ],
 )
 @pytest.mark.parametrize("num_tokens", [1, 17])
-def test_gather_gemm_k_tail(swap_ab, k, num_tokens, tile_size):
+def test_gather_gemm_k_tail(swap_ab, k, num_tokens, tile_size, two_cta):
     if not torch.cuda.is_available() or get_compute_capability(
         torch.device("cuda")
     ) not in (
@@ -561,8 +565,9 @@ def test_gather_gemm_k_tail(swap_ab, k, num_tokens, tile_size):
             launch_gather_gemm,
         )
 
-        mma_tiler_mn = (128, tile_size)
-        cluster_shape_mn = (1, 1)
+        mma_tiler_mn = (256 if two_cta else 128, tile_size)
+        cluster_shape_mn = (2 if two_cta else 1, 1)
+        launch_kwargs = {"k_steps": 4} if two_cta else {}
     else:
         from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
             blockscaled_contiguous_gather_grouped_gemm_act_fusion as launch_gather_gemm,
@@ -570,6 +575,7 @@ def test_gather_gemm_k_tail(swap_ab, k, num_tokens, tile_size):
 
         mma_tiler_mn = (tile_size, 128)
         cluster_shape_mn = (tile_size // 128, 1)
+        launch_kwargs = {}
 
     device = "cuda"
     n = 256
@@ -613,6 +619,7 @@ def test_gather_gemm_k_tail(swap_ab, k, num_tokens, tile_size):
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         enable_pdl=False,
+        **launch_kwargs,
     )
     # Both projections are dot(ones, ones) / K = 1, hence SwiGLU = sigmoid(1).
     expected = torch.full_like(

@@ -3454,6 +3454,9 @@ class Sm100BlockScaledGroupedGemmKernel:
                 tile, _, scheduled_valid, info_state = self.next_work(
                     info_pipe, info_state, sInfo, block, total_tiles
                 )
+                gathers = (8 * gather_warp < self.route_tile) | (
+                    gather_warp < (self.b_copy_rows // 4) * (self.k_steps // 4)
+                )
                 while tile >= 0:
                     route_idx = tile // total_m_tiles
                     route_start = route_idx * self.route_tile
@@ -3528,9 +3531,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                     for k_tile in cutlass.range(k_tiles):
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("producer_gather_empty")
-                        operand_pipe.sync_object_empty.wait(
-                            producer.index, producer.phase
-                        )
+                        if gathers:
+                            operand_pipe.sync_object_empty.wait(
+                                producer.index, producer.phase
+                            )
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
                             _iket.range_push("producer_gather_issue")
