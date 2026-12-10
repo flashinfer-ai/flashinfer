@@ -13,14 +13,40 @@ are the bf16 backend's on ``MoEWeightsW4A16.dequantize()`` for every tactic.
 
 from __future__ import annotations
 
-from typing import List
+from typing import Any, Dict, List, Optional
 
 import torch
 
-from ...batch_invariant.support import unsupported
+from ...batch_invariant.support import LazyNames, unsupported
 from ..api import QuantFormat
 from .runner import BatchInvariantMoeRunner
 from .spec_w4a16 import CLASS, K_ALIGN
+
+
+def _load_names() -> Dict[str, Any]:
+    from .api import keep_weights, kept_weights
+    from .api_w4a16 import MoEWeightsW4A16, _fused_moe_w4a16_run, check_weights
+    from .blocks.swap_w4a16 import (
+        W4A16_DEFAULT_TILES,
+        default_token_tile,
+        w4a16_knobs,
+    )
+    from .schedule import rows_per_expert
+
+    return dict(
+        MoEWeightsW4A16=MoEWeightsW4A16,
+        check_weights=check_weights,
+        keep_weights=keep_weights,
+        kept_weights=kept_weights,
+        fused_moe_w4a16_run=_fused_moe_w4a16_run,
+        W4A16_DEFAULT_TILES=W4A16_DEFAULT_TILES,
+        default_token_tile=default_token_tile,
+        w4a16_knobs=w4a16_knobs,
+        rows_per_expert=rows_per_expert,
+    )
+
+
+_names = LazyNames(_load_names)
 
 
 class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
@@ -53,65 +79,49 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
                 "the row-major UE8M0 weight scales of prepare_weights / prepare_quantized_weights (the flag unset or False)",
             )
 
-    def _weights_from_view(self, view):
-        from .api_w4a16 import MoEWeightsW4A16
+    def _read_weights(self, view):
+        w, ticket = _names.kept_weights(view, CLASS)
+        if w is not None:
+            return w, None
+        w = _names.MoEWeightsW4A16.from_view(view)
 
-        return MoEWeightsW4A16.from_view(view)
+        def pending() -> None:
+            _names.check_weights(w)
+            _names.keep_weights(view, ticket, CLASS, w)
+
+        return w, pending
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1i, w.s1t, w.w2, w.s2t]
 
     def _weights_from_tensors(self, a, tensors: List[torch.Tensor]):
-        from .api_w4a16 import MoEWeightsW4A16
-
         w1i, s1t, w2, s2t = tensors
-        return MoEWeightsW4A16(w1i, s1t, w2, s2t, a.gated, a.act, a.params)
+        return _names.MoEWeightsW4A16(w1i, s1t, w2, s2t, a.gated, a.act, a.params)
 
-    def _ranked(self, T: int):
+    def _ranked(self, T: int, H: Optional[int] = None):
         """The W4A16 swapped records of both GEMMs: the default token tile for the rows per expert (of the global routing),
-        then its neighbours (any record gives the same bits)."""
-        from .blocks.swap_w4a16 import (
-            W4A16_DEFAULT_TILES,
-            default_token_tile,
-            w4a16_knobs,
-        )
-        from .schedule import rows_per_expert
-
+        then its neighbours (any record gives the same bits). ``H`` does not enter: the records follow the rows alone."""
         cfg = self.config
-        tiles = W4A16_DEFAULT_TILES
-        rows = rows_per_expert(T, cfg.routing.top_k, cfg.routing.num_experts)
-        first = tiles.index(default_token_tile(rows))
+        tiles = _names.W4A16_DEFAULT_TILES
+        rows = _names.rows_per_expert(T, cfg.routing.top_k, cfg.routing.num_experts)
+        first = tiles.index(_names.default_token_tile(rows))
         order = sorted(range(len(tiles)), key=lambda i: abs(i - first))[:3]
-        recs = [w4a16_knobs(tiles[i]) for i in order]
+        recs = [_names.w4a16_knobs(tiles[i]) for i in order]
         return recs, recs
 
     def _launch(self, x, ids, wts, w, out, c1, c2, plan, inputs):
-        from .api_w4a16 import fused_moe_w4a16
-
+        """The op on the validated pack (:meth:`.runner.BatchInvariantMoeRunnerBase._launch`'s, with the W4A16 op)."""
+        T, H = x.shape
+        k, E, I = ids.shape[1], w.num_experts, w.intermediate_size
         if not self.config.finalize.do_finalize:
-            _, im = fused_moe_w4a16(
-                x,
-                ids,
-                wts,
-                w,
-                out=out,
-                config1=c1,
-                config2=c2,
-                plan=plan,
-                return_intermediates=True,
-                finalize=False,
-            )
+            _, im = _names.fused_moe_w4a16_run(
+                x, ids, wts, w, out, c1, c2, T, H, k, E, I,
+                plan=plan, return_intermediates=True, finalize=False,
+            )  # fmt: skip
             weights_dtype = getattr(inputs, "weights_dtype", torch.float32)
             return [im["y"], wts.to(weights_dtype), im["dest"].reshape(-1)]
-        fused_moe_w4a16(
-            x,
-            ids,
-            wts,
-            w,
-            out=out,
-            config1=c1,
-            config2=c2,
-            plan=plan,
-            w_round=getattr(inputs, "w_round", False),
-        )
+        _names.fused_moe_w4a16_run(
+            x, ids, wts, w, out, c1, c2, T, H, k, E, I,
+            plan=plan, w_round=getattr(inputs, "w_round", False),
+        )  # fmt: skip
         return out

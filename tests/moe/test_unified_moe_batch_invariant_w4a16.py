@@ -893,7 +893,10 @@ def test_both_decode_conversions_give_the_bits(monkeypatch):
     """The kernel converts e2m1 with ``cvt.rn.bf16x2.e2m1x2`` on CUDA >= 13.2 and through e2m1 -> f16 -> f32 -> bf16
     before: both exact, so both give the bf16 grouped GEMM's bits; the fallback is forced here (its own kernel name) so a
     CUDA 13.2+ toolkit tests it too."""
-    from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
+    from flashinfer.fused_moe.batch_invariant.api import (
+        clear_kernel_cache,
+        grouped_gemm,
+    )
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
     from flashinfer.fused_moe.batch_invariant.blocks import swap_w4a16 as sw
     from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
@@ -919,6 +922,7 @@ def test_both_decode_conversions_give_the_bits(monkeypatch):
         for direct in sorted({sw._HAS_DIRECT_FP4_TO_BF16_CVT, False}):
             monkeypatch.setattr(sw, "_HAS_DIRECT_FP4_TO_BF16_CVT", direct)
             sw.get_compiled_swapped_w4a16.cache_clear()
+            clear_kernel_cache()  # the launch handles hold the compiled objects too
             for tn in (16, 128):
                 got = grouped_gemm_w4a16(
                     a, w4, sf, cnt, sw.w4a16_knobs(tn), "plain", torch.float32, Tk=Tk
@@ -927,6 +931,7 @@ def test_both_decode_conversions_give_the_bits(monkeypatch):
     finally:  # no fallback object stays cached under the default path's keys
         monkeypatch.undo()
         sw.get_compiled_swapped_w4a16.cache_clear()
+        clear_kernel_cache()
 
 
 def test_unsupported_shapes_and_flags_are_refused():
@@ -983,3 +988,192 @@ def test_unsupported_shapes_and_flags_are_refused():
         grouped_gemm_w4a16(
             a, w4, None, cnt, w4a16_knobs(8), sft=sft_odd.view(sft.shape).copy_(sft)
         )
+
+
+def _w4_logits_case(T, k, H, I, E, seed):
+    """A SwiGLU W4A16 layer from logits, its weight pack and activation pack, the routing of the logits, and a factory of
+    fresh weight packs of the same weights."""
+    from flashinfer.fused_moe import MoEActivationPack, RoutingInputMode, SwiGLU
+    from flashinfer.fused_moe.batch_invariant import api
+
+    g = torch.Generator().manual_seed(seed)
+    w1, s1 = _mx(E, 2 * I, H, g)
+    w2, s2 = _mx(E, H, I, g)
+    act = SwiGLU()
+    layer, W = _w4_layer(E, k, I, act), _w4_pack(w1, s1, w2, s2, act)
+    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
+    logits = torch.randn(T, E, generator=g).cuda()
+    pack = MoEActivationPack(
+        x, None, routing_input_mode=RoutingInputMode.FromLogits, routing_logits=logits
+    )
+    ids, wts = api.route(logits, k, layer.runners[0]._method)
+    return layer, W, pack, x, ids, wts, lambda: _w4_pack(w1, s1, w2, s2, act)
+
+
+def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
+    """The view ``prepare_quantized_weights`` hands out keeps the weights object the runner built and checked from it: it
+    is read and checked at the first call and not at the next ones; an item replaced or a tensor changed in place is
+    noticed (a malformed one is refused, the restored view gives its bits); a copy of the view is read at every call; a
+    well-formed weight and scale put in place, by replacement or by an in-place write, give the bits of the view as it is
+    now; a pack under inference mode is kept too; and what is kept lives in the view (a dropped pack is released)."""
+    import gc
+    import weakref
+
+    from flashinfer.fused_moe import MoEWeightPack
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    layer, W, pack, *_, fresh = _w4_logits_case(T, k, H, I, E, seed=83)
+    runner = layer.runners[0]
+    ref = bits(layer(pack, W))
+    view = W.get_view(runner.backend_key)
+    reads = []
+    from_view = MoEWeightsW4A16.from_view
+    monkeypatch.setattr(
+        MoEWeightsW4A16,
+        "from_view",
+        staticmethod(lambda v: (reads.append(1), from_view(v))[1]),
+    )
+    kept = runner.pack_inputs(pack, W).weights
+    assert runner.pack_inputs(pack, W).weights is kept and not reads
+    assert torch.equal(bits(layer(pack, W)), ref) and not reads
+    good = view["w2"]
+    view["w2"] = good.view(torch.int8)  # an item replaced: read and checked again
+    with pytest.raises(TypeError, match="weight view"):
+        layer(pack, W)
+    view["w2"] = good
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    view["w2"].transpose_(1, 2)  # a tensor changed in place: read and checked again
+    with pytest.raises(ValueError, match="weight view"):
+        layer(pack, W)
+    view["w2"].transpose_(1, 2)
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 4
+    Wc = MoEWeightPack({})  # a copy is a plain mapping: read at every call
+    Wc.prepare_for(runner.backend_key, dict(view))
+    assert torch.equal(bits(layer(pack, Wc)), ref)
+    assert torch.equal(bits(layer(pack, Wc)), ref) and len(reads) == 6
+    # a well-formed weight and its scale words in their place, by replacement and by an in-place write: the launch reads
+    # the view as it is now (the bits of a plain copy of it), nothing derived from what it held before
+    names = ("w2", "s2t")
+    good = {n: view[n] for n in names}
+    other_view = _w4_logits_case(T, k, H, I, E, seed=89)[1].get_view(runner.backend_key)
+    other = {n: other_view[n] for n in names}
+    assert all(other[n].shape == good[n].shape for n in names)
+
+    def as_a_copy():
+        Wd = MoEWeightPack({})
+        Wd.prepare_for(runner.backend_key, dict(view))
+        return bits(layer(pack, Wd))
+
+    for n in names:
+        view[n] = other[n]
+    replaced = bits(layer(pack, W))
+    assert torch.equal(replaced, as_a_copy()) and not torch.equal(replaced, ref)
+    for n in names:
+        view[n] = good[n]
+    assert torch.equal(bits(layer(pack, W)), ref)
+    saved = {n: good[n].clone() for n in names}
+    for n in names:
+        good[n].copy_(other[n])
+    assert torch.equal(bits(layer(pack, W)), replaced)
+    for n in names:
+        good[n].copy_(saved[n])
+    assert torch.equal(bits(layer(pack, W)), ref)
+    # a pack prepared and called under inference mode (its tensors track no version) is kept as well
+    with torch.inference_mode():
+        Wi = fresh()
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+        assert (
+            runner.pack_inputs(pack, Wi).weights is runner.pack_inputs(pack, Wi).weights
+        )
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+    # the kept object lives in the view: a dropped pack is released
+    W2 = fresh()
+    assert torch.equal(bits(layer(pack, W2)), ref)
+    alive = weakref.ref(W2.get_view(runner.backend_key)["w1i"])
+    del W2
+    gc.collect()
+    assert alive() is None
+
+
+def test_a_malformed_weight_view_is_refused_where_it_enters():
+    """The launch runs on operands the pack validated: a view whose scale words have another shape, whose codes have
+    another dtype or start past a 16-byte boundary is refused by the layer and by the public op with a host error naming
+    the view, and the well-formed view still gives its bits."""
+    from flashinfer.fused_moe import MoEWeightPack
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
+        MoEWeightsW4A16,
+        fused_moe_w4a16,
+    )
+
+    layer, W, pack, x, ids, wts, _ = _w4_logits_case(5, 4, 256, 128, 16, seed=79)
+    key = layer.runners[0].backend_key
+    ref = bits(layer(pack, W))
+    view = W.get_view(key)
+    w1i = view["w1i"]
+    odd = torch.empty(w1i.numel() + 1, dtype=torch.uint8, device=w1i.device)[1:]
+    for name, bad, err in (
+        ("s1t", view["s1t"][:, :1].contiguous(), ValueError),
+        ("w2", view["w2"].view(torch.int8), TypeError),
+        ("w1i", odd.view(w1i.shape).copy_(w1i), ValueError),
+    ):
+        malformed = dict(view)
+        malformed[name] = bad
+        Wb = MoEWeightPack({})
+        Wb.prepare_for(key, malformed)
+        with pytest.raises(err, match="weight view"):
+            layer(pack, Wb)
+        with pytest.raises(err, match="weight view"):
+            fused_moe_w4a16(x, ids, wts, MoEWeightsW4A16.from_view(malformed))
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
+    """A caller's plan is checked on the host by the public op before a launch reads it (another integer type, one entry
+    short, a strided view, the plan of no slot over one expert and a plan of another length are refused) and a well-formed
+    one gives the op's own plan's bits (a map given flat or by slots is the same entries); the layer's plan is the op's own
+    and is not checked again."""
+    from flashinfer.fused_moe.batch_invariant import api, api_w4a16
+
+    T, H, E = 6, 256, 8
+    layer, W, pack, x, ids, wts, _ = _w4_logits_case(T, 4, H, 128, E, seed=5)
+    ref_layer = bits(layer(pack, W))
+    w = api_w4a16.MoEWeightsW4A16.from_view(W.get_view(layer.runners[0].backend_key))
+    every = slice(None)
+    call = lambda plan, rows=every: api_w4a16.fused_moe_w4a16(  # noqa: E731
+        x[rows], ids[rows], wts[rows], w, plan=plan
+    )
+    plan, empty, none = (
+        api.permute_plan(*a) for a in ((ids, E), (ids[:0], E), (ids[:0], 1))
+    )
+    ref = bits(call(None))
+    assert torch.equal(bits(call(plan)), ref)
+    for at in range(1, len(plan)):
+        # a flat map given by slots, a slots' map given flat: the same entries, read in the launch's shape
+        t = plan[at]
+        shaped = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
+        assert torch.equal(bits(call(plan[:at] + (shaped,) + plan[at + 1 :])), ref), at
+        if t.dim() == 2:
+            # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+            spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+            assert torch.equal(
+                bits(call(plan[:at] + (spare,) + plan[at + 1 :])), ref
+            ), at
+    for at, t in enumerate(plan):
+        flat = t.reshape(-1)
+        strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
+        for bad in (t.long(), flat[:-1], strided):
+            with pytest.raises(ValueError, match="the plan's"):
+                call(plan[:at] + (bad,) + plan[at + 1 :])
+    with pytest.raises(ValueError, match="the plan's counts"):
+        call(none)
+    with pytest.raises(ValueError, match="plan"):
+        call(plan[:-1])
+    with pytest.raises(ValueError, match="the plan's counts"):
+        call(none, rows=slice(0))
+    assert call(empty, rows=slice(0)).shape == (0, H)
+    monkeypatch.setattr(
+        api_w4a16, "check_plan", lambda *a, **kw: pytest.fail("the layer's plan")
+    )
+    assert torch.equal(bits(layer(pack, W)), ref_layer)

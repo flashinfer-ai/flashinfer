@@ -15,20 +15,27 @@ compare them).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import torch
 
+from ...batch_invariant.support import LazyNames
 from ...gemm.batch_invariant.generator import Knobs
 from . import spec as S
 from .api import (
+    GEMM2_CHAIN_BF16,
     MoEWeights,
     _check_fused_inputs,
+    _check_weight_pair,
+    _check_weight_tensor,
+    _permute_plan_run,
+    _WeightView,
+    check_plan,
     combine_rows,
     gather_rows,
     interleave_fc1,
-    launch_grid,
-    permute_plan,
+    launch_handle,
+    launch_operands,
     swapped_pads,
 )
 from .blocks.epilogue import GroupedChain
@@ -44,6 +51,17 @@ __all__ = [
     "grouped_gemm_w4a16",
     "w4a16_record",
 ]
+
+
+def _load_kernels() -> Dict[str, Any]:
+    from .blocks import swap_w4a16 as bodies
+    from .schedule import launch_tile_bound
+
+    # the kernel getter is read through its module at the call: a getter replaced on its module is the one called
+    return dict(bodies=bodies, launch_tile_bound=launch_tile_bound)
+
+
+_k = LazyNames(_load_kernels)
 
 
 # ----------------------------------------------------------------------------- weights
@@ -245,15 +263,17 @@ class MoEWeightsW4A16:
         )
 
     def view(self) -> Dict[str, object]:
-        return {
-            "w1i": self.w1i,
-            "s1t": self.s1t,
-            "w2": self.w2,
-            "s2t": self.s2t,
-            "gated": self.gated,
-            "act": self.act,
-            "params": self.params,
-        }
+        return _WeightView(
+            {
+                "w1i": self.w1i,
+                "s1t": self.s1t,
+                "w2": self.w2,
+                "s2t": self.s2t,
+                "gated": self.gated,
+                "act": self.act,
+                "params": self.params,
+            }
+        )
 
     @staticmethod
     def from_view(view: Dict[str, object]) -> "MoEWeightsW4A16":
@@ -270,6 +290,34 @@ class MoEWeightsW4A16:
 
 
 # ----------------------------------------------------------------------------- the op
+
+
+def check_weights(w: MoEWeightsW4A16, name: str = "fused_moe_w4a16") -> None:
+    """The weight view's tensors as the W4A16 body reads them: the grouped entry's rules on the packed codes (``w1i [E, N1,
+    H / 2]``, ``w2 [E, H, I / 2]`` uint8, K-contiguous, K a multiple of 128, N in whole 128-row weight tiles) and on their
+    k-tile-major scale words (``s1t [E, H / 128, N1]``, ``s2t [E, I / 128, H]`` contiguous int32), every operand at a
+    16-byte-aligned address. Checked where a view enters a call -- the runner's pack, the public fused entry -- since the
+    body runs on validated operands."""
+    shapes = []
+    for what, t, st in (("w1i", w.w1i, w.s1t), ("w2", w.w2, w.s2t)):
+        E, N, K = _check_weight_tensor(
+            name, what, t, torch.uint8, "uint8 packed e2m1", 16, K_ALIGN, _k.bodies.W4A16_WEIGHT_TILE, w_pack=2
+        )  # fmt: skip
+        s_what = "s1t" if what == "w1i" else "s2t"
+        if (
+            st.dtype != torch.int32
+            or tuple(st.shape) != (E, K // K_ALIGN, N)
+            or not st.is_contiguous()
+        ):
+            raise ValueError(
+                f"{name}: the weight view's {s_what} must be the contiguous int32 k-tile-major scales [E, K / {K_ALIGN}, N] "
+                f"= {(E, K // K_ALIGN, N)} (scales_ktile_major), got {tuple(st.shape)} of {st.dtype}"
+            )
+        _check_base(
+            name, **{f"the weight view's {what}": t, f"the weight view's {s_what}": st}
+        )
+        shapes.append((E, N, K))
+    _check_weight_pair(name, shapes[0], shapes[1], w.gated)
 
 
 def _swapped_default(T: int, k: int, E: int) -> Knobs:
@@ -322,11 +370,6 @@ def grouped_gemm_w4a16(
         _check_grouped_operands,
         _grouped_out,
     )
-    from .blocks.swap_w4a16 import (
-        K256_MAX_TOKEN_TILE,
-        W4A16_WEIGHT_TILE,
-        get_compiled_swapped_w4a16,
-    )
 
     # bf16 rows [R, K]; the weight's e2m1 codes [E, N, K / 2] uint8 (two per byte), N in whole 128-row weight tiles
     _, K, E, N, Tk = _check_grouped_operands(
@@ -340,7 +383,7 @@ def grouped_gemm_w4a16(
         8,
         "bf16 rows and uint8 packed e2m1 weights:",
         k_align=K_ALIGN,
-        n_align=W4A16_WEIGHT_TILE,
+        n_align=_k.bodies.W4A16_WEIGHT_TILE,
         w_dtype=torch.uint8,
         w_pack=2,
         w_align=16,
@@ -373,17 +416,51 @@ def grouped_gemm_w4a16(
     out = _grouped_out(
         "grouped_gemm_w4a16", out, Tk, n_out, _DTYPE_OF[chain.out_fmt], a.device
     )
-    # the 256-element k-step where K allows it and the token tile streams the weights (a placement)
-    k256 = K % (2 * K_ALIGN) == 0 and config.tile_n <= K256_MAX_TOKEN_TILE
-    kernel = get_compiled_swapped_w4a16(config, chain, k256)
     if Tk == 0:
-        return out
-    if grid is None:
-        grid = launch_grid(a.device, config, Tk, E, N)
-    kernel(
-        a.unsqueeze(-1), w4.permute(1, 2, 0), sft.permute(2, 1, 0), out, counts, grid
-    )
+        # an empty call still compiles the object; a call with rows gets it from the launch
+        _body_kernel(config, chain, _k256(config, K))
+    _grouped_w4a16_launch(
+        a, w4.permute(1, 2, 0), sft.permute(2, 1, 0), out, counts, config, chain, Tk, E, N, K, grid
+    )  # fmt: skip
     return out
+
+
+def _k256(config: Knobs, K: int) -> bool:
+    """The 256-element k-step where K allows it and the token tile streams the weights (a placement)."""
+    return K % (2 * K_ALIGN) == 0 and config.tile_n <= _k.bodies.K256_MAX_TOKEN_TILE
+
+
+def _body_kernel(config: Knobs, chain: GroupedChain, k256: bool) -> Any:
+    return _k.bodies.get_compiled_swapped_w4a16(config, chain, k256)
+
+
+def _grouped_w4a16_launch(
+    a: torch.Tensor,
+    w4_3: torch.Tensor,
+    sft_3: torch.Tensor,
+    out: torch.Tensor,
+    counts: torch.Tensor,
+    config: Knobs,
+    chain: GroupedChain,
+    Tk: int,
+    E: int,
+    N: int,
+    K: int,
+    grid: Optional[int] = None,
+) -> None:
+    """The W4A16 body of the W4A16 record ``config`` on prepared operands (:func:`grouped_gemm_w4a16`'s launch): ``a [R >=
+    Tk, K]`` bf16 rows, ``w4_3 (N, K / 2, E)`` / ``sft_3 (N, K / 128, E)`` the weight's and its scale words' kernel views,
+    ``out [Tk, Nout]``; the persistent grid is the handle's cluster count clipped to the launch's tile bound, or ``grid`` as
+    given. The callers validated the operands."""
+    if Tk == 0:
+        return
+    k256 = _k256(config, K)
+    h = launch_handle(
+        a.device, config, ("w4a16", chain, k256), _body_kernel, config, chain, k256
+    )
+    if grid is None:
+        grid = min(h.clusters, _k.launch_tile_bound(config, Tk, E, N))
+    h.kernel(a.unsqueeze(-1), w4_3, sft_3, out, counts, grid)
 
 
 def fused_moe_w4a16(
@@ -407,6 +484,7 @@ def fused_moe_w4a16(
         raise TypeError(
             "fused_moe_w4a16 takes MoEWeightsW4A16 (MoEWeightsW4A16.prepare / from_quantized)"
         )
+    check_weights(w)
     T, H, k, experts, scales, out = _check_fused_inputs(
         "fused_moe_w4a16",
         x,
@@ -425,17 +503,71 @@ def fused_moe_w4a16(
         c = _swapped_default(T, k, E)
         config1, config2 = config1 or c, config2 or c
     config1, config2 = w4a16_record(config1), w4a16_record(config2)
-    counts, dest, src = plan if plan is not None else permute_plan(experts, E)
+    if plan is not None:
+        plan = check_plan("fused_moe_w4a16", plan, T, k, E)
+    if T == 0:
+        # an empty call still asks for the two bodies (the public entry's contract, as the grouped entry's); nothing is
+        # launched
+        _body_kernel(config1, w.chain1, _k256(config1, H))
+        _body_kernel(config2, GEMM2_CHAIN_BF16, _k256(config2, I))
+    return _fused_moe_w4a16_run(
+        x, experts, scales, w, out, config1, config2, T, H, k, E, I,
+        plan=plan, return_intermediates=return_intermediates, finalize=finalize, w_round=w_round,
+    )  # fmt: skip
+
+
+def _weight_operands(w: MoEWeightsW4A16) -> tuple:
+    """The fused launch's operands of the weights alone: the two weights' and their scale words' kernel views and GEMM1's
+    chain."""
+    return (
+        w.w1i.permute(1, 2, 0),
+        w.s1t.permute(2, 1, 0),
+        w.w2.permute(1, 2, 0),
+        w.s2t.permute(2, 1, 0),
+        w.chain1,
+    )
+
+
+def _fused_moe_w4a16_run(
+    x: torch.Tensor,
+    experts: torch.Tensor,
+    scales: torch.Tensor,
+    w: MoEWeightsW4A16,
+    out: torch.Tensor,
+    config1: Knobs,
+    config2: Knobs,
+    T: int,
+    H: int,
+    k: int,
+    E: int,
+    I: int,
+    *,
+    plan: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    return_intermediates: bool = False,
+    finalize: bool = True,
+    w_round: bool = False,
+):
+    """:func:`fused_moe_w4a16` on validated operands with the records chosen (each runs as :func:`w4a16_record`): the
+    runner's launch (its pack proved every rule the public entry checks, so nothing is checked twice per call) and the public
+    entry's body."""
+    config1, config2 = w4a16_record(config1), w4a16_record(config2)
+    counts, dest, src = (
+        plan if plan is not None else _permute_plan_run(experts.reshape(-1), T, k, E, 1, False, 128)
+    )  # fmt: skip  # ``plan``: ``route_plan``'s outputs, the same integers
     Tk = T * k
     pad1, pad2 = swapped_pads(config1, config2)
-    a_buf = torch.empty(Tk + pad2, I, dtype=torch.bfloat16, device=x.device)
+    dev = x.device
+    a_buf = torch.empty(Tk + pad2, I, dtype=torch.bfloat16, device=dev)
     x_buf, x_perm = gather_rows(x, src, k, Tk, pad1, "bf16")
-    a = grouped_gemm_w4a16(
-        x_buf, w.w1i, None, counts, config1, w.chain1, out=a_buf[:Tk], Tk=Tk, sft=w.s1t
-    )
-    y = grouped_gemm_w4a16(
-        a_buf, w.w2, None, counts, config2, "plain", torch.bfloat16, Tk=Tk, sft=w.s2t
-    )
+    a = a_buf[:Tk]
+    w1_3, s1_3, w2_3, s2_3, chain1 = launch_operands(w, _weight_operands)
+    _grouped_w4a16_launch(
+        x_buf, w1_3, s1_3, a, counts, config1, chain1, Tk, E, w.w1i.shape[1], H
+    )  # [Tk, I] bf16
+    y = torch.empty(Tk, H, dtype=torch.bfloat16, device=dev)
+    _grouped_w4a16_launch(
+        a_buf, w2_3, s2_3, y, counts, config2, GEMM2_CHAIN_BF16, Tk, E, H, I
+    )  # [Tk, H] bf16
     if finalize:
         combine_rows(y, dest, scales, out, k, w_round)
     if return_intermediates:

@@ -990,7 +990,7 @@ def compile_swapped_w4a16_fn(
 ) -> Callable[[], Any]:
     """``kernel(rows3, w4, sft, out2, counts, grid)``."""
 
-    def compile_fn():
+    def compile_fn(**compile_options):
         from .compile import GRID_PLACEHOLDER, _fakes
 
         f = _fakes(chain)
@@ -1023,6 +1023,7 @@ def compile_swapped_w4a16_fn(
             GRID_PLACEHOLDER,
             stream_fake,
             options="--enable-tvm-ffi",
+            **compile_options,
         )
 
     return compile_fn
