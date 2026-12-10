@@ -116,13 +116,18 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
     import cutlass
 
     from ....cute_dsl.utils import torch_to_cutlass_dtype
-    from ..moe_utils import get_max_num_permuted_tokens, prq_reduction_size
+    from ..moe_utils import (
+        PRQ_A4_MODES,
+        PRQ_SEED_FORMATS,
+        get_max_num_permuted_tokens,
+        prq_reduction_size,
+    )
     from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
     x = inputs[0]
     w1_weight, w2_weight = runner._weights_for_tuning(inputs)
     is_mxfp8 = runner.quant_mode in ("w4a8", "mxfp8")
-    prq2 = runner.quant_mode in ("prq2_w2a4", "prq1_w1a4")
+    prq2 = runner.quant_mode in PRQ_A4_MODES
     # Elements per stored weight byte: FP8 1, packed FP4 2; PRQ uint8 seed bytes
     # through prq_reduction_size.
     weight_packing = 1 if runner.quant_mode == "mxfp8" else 2
@@ -167,6 +172,10 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
                 cluster_shape_mn=cluster_shape_mn,
                 k_steps=depth,
                 prq2_weights=prq2,
+                # Seed bytes per 32 weights = int32 words per 128 weights.
+                seed_unit_words=PRQ_SEED_FORMATS[runner.quant_mode[:4]][0]
+                if prq2
+                else 8,
             ):
                 return False
         return True

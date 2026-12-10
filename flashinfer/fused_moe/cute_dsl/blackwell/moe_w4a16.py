@@ -22,6 +22,7 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
 )
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
+    prq_reduction_size,
     prq_scale_group,
     prq_seed_words,
     take_deprecated_kwarg,
@@ -399,6 +400,7 @@ def _get_compiled_kernel(
     prq1_weights: bool = False,
     prq1_codebook: str = "dual32",
     scale_group: int = 128,
+    prq3_weights: bool = False,
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
@@ -433,6 +435,7 @@ def _get_compiled_kernel(
         prq1_weights,
         prq1_codebook,
         scale_group,
+        prq3_weights,
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
@@ -463,6 +466,7 @@ def _get_compiled_kernel(
             prq1_weights=prq1_weights,
             prq1_codebook=prq1_codebook,
             scale_group=scale_group,
+            prq3_weights=prq3_weights,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -524,14 +528,18 @@ def _run_grouped_gemm(
     prq1_weights: bool = False,
     prq1_codebook: str = "dual32",
     scale_group: int = 128,
+    prq3_weights: bool = False,
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
     gated_weight_group_size = _cute_dsl_gated_weight_group_size(weight.device, swap_ab)
     m = int(weight.size(1))
     # PRQ2 stores one int32 seed pair per 16 weights, PRQ1 one uint16 seed per
-    # 16 weights; NVFP4 packs 2 per byte.
-    k = int(weight.size(2)) * (16 if prq2_weights or prq1_weights else 2)
+    # 16 weights, PRQ3 three int32 words per 32 weights; NVFP4 packs 2 per byte.
+    if prq3_weights:
+        k = int(weight.size(2)) * 32 // 3
+    else:
+        k = int(weight.size(2)) * (16 if prq2_weights or prq1_weights else 2)
     n = int(output.size(0)) if gather_input else int(activations.size(0))
     stream = current_cuda_stream()
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
@@ -678,6 +686,7 @@ def _run_grouped_gemm(
         prq1_weights,
         prq1_codebook,
         scale_group,
+        prq3_weights,
     )
     compiled(
         weight_ptr,
@@ -726,6 +735,7 @@ def launch_w4a16_moe(
     prq2_weights: bool = False,
     prq1_weights: bool = False,
     prq1_codebook: str = "dual32",
+    prq3_weights: bool = False,
     nrv2_weights: Optional[bool] = None,
     nrv1_weights: Optional[bool] = None,
     nrv1_codebook: Optional[str] = None,
@@ -741,6 +751,9 @@ def launch_w4a16_moe(
     per 16 weights) and the same signed scales (the same tensors as
     ``prq1_w1a4``); same requirements. ``prq1_codebook`` selects the seed
     expansion (see ``cute_dsl_fused_moe``).
+    ``prq3_weights=True``: PRQ3 uint8 seed bytes [E, N, 3K/8] (two 12-bit seeds
+    per 24-bit container, four weights each) and the same signed scales (the
+    same tensors as ``prq3_w3a4``); same requirements.
     The old keywords ``nrv2_weights``, ``nrv1_weights`` and ``nrv1_codebook``
     are deprecated aliases.
     """
@@ -757,12 +770,13 @@ def launch_w4a16_moe(
         raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
     if not prq1_weights:
         prq1_codebook = "dual32"  # neutral value for the other formats
-    if prq2_weights and prq1_weights:
-        raise ValueError("prq2_weights and prq1_weights are exclusive")
-    if (prq2_weights or prq1_weights) and not swap_ab:
-        raise ValueError("PRQ W2A16/W1A16 requires swap_ab=True")
-    if prq2_weights or prq1_weights:
-        fmt = "prq1" if prq1_weights else "prq2"
+    if prq2_weights + prq1_weights + prq3_weights > 1:
+        raise ValueError("prq2_weights, prq1_weights and prq3_weights are exclusive")
+    seeds = prq2_weights or prq1_weights or prq3_weights
+    if seeds and not swap_ab:
+        raise ValueError("PRQ W2A16/W1A16/W3A16 requires swap_ab=True")
+    fmt = "prq1" if prq1_weights else "prq3" if prq3_weights else "prq2"
+    if seeds:
         w1_weight = prq_seed_words(w1_weight, fmt, "w1_weight")
         w2_weight = prq_seed_words(w2_weight, fmt, "w2_weight")
         arch = get_compute_capability(x.device)
@@ -771,27 +785,25 @@ def launch_w4a16_moe(
                 f"PRQ weights require SM100 or SM103, got SM{arch[0]}{arch[1]}"
             )
         scale_groups = []
+        seed_ks = []
         for w, sf in ((w1_weight, w1_weight_sf), (w2_weight, w2_weight_sf)):
-            if w.shape[2] % 8 or w.device != x.device:
+            seed_ks.append(prq_reduction_size(fmt, w.shape[2] * w.element_size()))
+            if seed_ks[-1] % 128 or w.device != x.device:
                 raise ValueError(
                     "PRQ seeds must cover a multiple of 128 weights per row and "
                     "be on the activation device"
                 )
             # Signed E4M3 scales [E, N, K/G], G = 128, 32 or 16.
-            scale_groups.append(prq_scale_group(sf, w, 16 * w.shape[2]))
+            scale_groups.append(prq_scale_group(sf, w, seed_ks[-1]))
             # The G128 tile scale block is one cp.async.bulk: 16-byte aligned.
             if scale_groups[-1] == 128 and sf.data_ptr() % 16:
                 raise ValueError("PRQ scales must start at a 16-byte aligned address")
             if w.shape[0] != num_local_experts:
                 raise ValueError("PRQ seeds must have num_local_experts experts")
-        if 16 * w1_weight.size(2) != x.size(1):
-            raise ValueError(
-                "PRQ FC1 seeds must cover the activation K (16 per seed word)"
-            )
+        if seed_ks[0] != x.size(1):
+            raise ValueError("PRQ FC1 seeds must cover the activation K")
     top_k = int(token_selected_experts.size(1))
-    intermediate_size = int(w2_weight.size(2)) * (
-        16 if prq2_weights or prq1_weights else 2
-    )
+    intermediate_size = seed_ks[1] if seeds else int(w2_weight.size(2)) * 2
     activation_type, gated = normalize_cute_dsl_moe_activation_type(
         activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
     )
@@ -803,12 +815,14 @@ def launch_w4a16_moe(
             f"{activation_type.name}, got {w1_weight.size(1)}"
         )
     if tactic is None:
-        tactic = (
-            DEFAULT_PRQ2_W2A16_MOE_TACTIC
-            if prq2_weights or prq1_weights
-            else DEFAULT_W4A16_MOE_TACTIC
-        )
+        tactic = DEFAULT_PRQ2_W2A16_MOE_TACTIC if seeds else DEFAULT_W4A16_MOE_TACTIC
     gemm1_tactic, gemm2_tactic = tactic
+    if (prq1_weights or prq3_weights) and min(
+        gemm1_tactic[0][2], gemm2_tactic[0][2]
+    ) < 128:
+        # A PRQ1 (8 bytes) or PRQ3 (24 bytes) seed row of a K64 tile is not a
+        # multiple of the 16-byte chunk.
+        raise ValueError("PRQ1/PRQ3 A16 needs K tiles of at least 128")
     route_tile = gemm1_tactic[0][1]
     if gemm2_tactic[0][1] != route_tile:
         raise ValueError("W4A16 GEMM tactics must use the same routed-row tile")
@@ -886,7 +900,8 @@ def launch_w4a16_moe(
         prq2_weights=prq2_weights,
         prq1_weights=prq1_weights,
         prq1_codebook=prq1_codebook,
-        scale_group=scale_groups[0] if prq2_weights or prq1_weights else 128,
+        scale_group=scale_groups[0] if seeds else 128,
+        prq3_weights=prq3_weights,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
@@ -920,7 +935,8 @@ def launch_w4a16_moe(
         prq2_weights=prq2_weights,
         prq1_weights=prq1_weights,
         prq1_codebook=prq1_codebook,
-        scale_group=scale_groups[1] if prq2_weights or prq1_weights else 128,
+        scale_group=scale_groups[1] if seeds else 128,
+        prq3_weights=prq3_weights,
     )
     if not use_fused_finalize:
         moe_unpermute(

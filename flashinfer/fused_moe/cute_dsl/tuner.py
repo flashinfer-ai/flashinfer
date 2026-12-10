@@ -58,6 +58,7 @@ from ._inputs_helper import CuteDslMoEInputsHelper
 from .blackwell.moe_w4a16 import launch_w4a16_moe
 from .blackwell.moe_w4a16_kernel import Sm100W4A16GroupedGemmKernel
 from .moe_utils import (
+    PRQ_A4_MODES,
     W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES,
     canonicalize_prq_name,
     prq_reduction_size,
@@ -577,11 +578,9 @@ class CuteDslFusedMoERunner(TunableRunner):
         validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit)
         validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
         quant_mode = canonicalize_prq_name(quant_mode.lower(), "quant_mode")
-        if quant_mode not in ("w4a4", "w4a8", "mxfp8", "prq2_w2a4", "prq1_w1a4"):
+        if quant_mode not in ("w4a4", "w4a8", "mxfp8", *PRQ_A4_MODES):
             raise ValueError(f"unsupported CuTe-DSL quant_mode {quant_mode!r}")
-        if quant_mode in ("prq2_w2a4", "prq1_w1a4") and (
-            not swap_ab or use_per_token_activation
-        ):
+        if quant_mode in PRQ_A4_MODES and (not swap_ab or use_per_token_activation):
             raise ValueError(
                 f"quant_mode={quant_mode!r} requires swap_ab=True and per-tensor scales"
             )
@@ -1145,7 +1144,7 @@ class CuteDslFusedMoERunner(TunableRunner):
                 gemm2_use_clc_scheduler=use_clc,
                 gemm1_epilogue_warps=fc1_epilogue_warps,
             )
-            if self.quant_mode in ("prq2_w2a4", "prq1_w1a4"):
+            if self.quant_mode in PRQ_A4_MODES:
                 kwargs.update(prq2_operand_a=operand_a)
             tactic = (tile_size, gemm1, gemm2)
         else:
@@ -1245,7 +1244,7 @@ class CuteDslFusedMoERunner(TunableRunner):
             swap_ab=self.swap_ab,
             **(
                 {"weight_dtype": prq_weight_dtype(self.quant_mode, self.prq1_codebook)}
-                if self.quant_mode in ("prq2_w2a4", "prq1_w1a4")
+                if self.quant_mode in PRQ_A4_MODES
                 else {}
             ),
             **kwargs,
@@ -1337,6 +1336,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         nrv2_weights: Optional[bool] = None,
         nrv1_weights: Optional[bool] = None,
         nrv1_codebook: Optional[str] = None,
+        prq3_weights: bool = False,
     ):
         prq2_weights = take_deprecated_kwarg(
             "nrv2_weights", nrv2_weights, "prq2_weights", prq2_weights, False
@@ -1360,6 +1360,10 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         self.prq1_codebook = prq1_codebook if prq1_weights else "dual32"
         if prq1_weights and (prq2_weights or not swap_ab):
             raise ValueError("PRQ1 W1A16 requires swap_ab=True and excludes PRQ2")
+        # PRQ3 W3A16: uint8 seeds [E, N, 3K/8], same scales.
+        if prq3_weights and (prq2_weights or prq1_weights or not swap_ab):
+            raise ValueError("PRQ3 W3A16 requires swap_ab=True and excludes PRQ1/2")
+        self.prq3_weights = prq3_weights
         validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
         if output_dtype != torch.bfloat16:
             raise ValueError("W4A16 only supports BF16 output")
@@ -1450,6 +1454,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             + (("swap_ab",) if self.swap_ab else ())
             + (("prq2",) if self.prq2_weights else ())
             + (("prq1",) if self.prq1_weights else ())
+            + (("prq3",) if self.prq3_weights else ())
             + ((self.prq1_codebook,) if self.prq1_codebook != "dual32" else ())
         )
 
@@ -1476,6 +1481,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             + (("swap_ab",) if self.swap_ab else ())
             + (("prq2",) if self.prq2_weights else ())
             + (("prq1",) if self.prq1_weights else ())
+            + (("prq3",) if self.prq3_weights else ())
             + ((self.prq1_codebook,) if self.prq1_codebook != "dual32" else ())
         )
 
@@ -1498,16 +1504,20 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             gemm_tactic: Tuple,
         ) -> bool:
             m = weight.shape[1]
-            seeds = self.prq2_weights or self.prq1_weights
+            seeds = self.prq2_weights or self.prq1_weights or self.prq3_weights
+            fmt = (
+                "prq1" if self.prq1_weights else "prq3" if self.prq3_weights else "prq2"
+            )
             k = (
-                prq_reduction_size(
-                    "prq1" if self.prq1_weights else "prq2", weight.shape[2]
-                )
+                prq_reduction_size(fmt, weight.shape[2])
                 if seeds
                 else weight.shape[2] * 2
             )
             mma_tiler_mnk, cluster_shape_mn, _ = gemm_tactic
             if seeds and mma_tiler_mnk[0] != 128:
+                return False
+            # A PRQ1/PRQ3 seed row of a K64 tile is not a multiple of 16 bytes.
+            if (self.prq1_weights or self.prq3_weights) and mma_tiler_mnk[2] < 128:
                 return False
             mma_tiler_m = mma_tiler_mnk[0]
             return Sm100W4A16GroupedGemmKernel.can_implement(
@@ -1604,6 +1614,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             prq2_weights=self.prq2_weights,
             prq1_weights=self.prq1_weights,
             prq1_codebook=self.prq1_codebook,
+            prq3_weights=self.prq3_weights,
         )
 
 

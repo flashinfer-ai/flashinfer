@@ -1788,6 +1788,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         prq2_slab_stages=0,
         prq1_weights=False,
         prq1_codebook="dual32",
+        prq3_weights=False,
         epilogue_warps=4,
         seed_box_words=4,
         scale_block_groups=0,
@@ -1834,17 +1835,19 @@ class Sm100BlockScaledGroupedGemmKernel:
         # word per 8 E2M1 values) with signed G128 E4M3 scales.
         # PRQ1 (1 bit, G128 scales) uses the same seed path: uint16 seeds [E, N, K/16]
         # (lcg64, 16 E2M1 values each), read as int32 words of two seeds.
-        prq2_weights = prq2_weights or prq1_weights
+        # PRQ3 (3 bit): uint8 seeds [E, N, 3K/8] read as int32 words; each
+        # 24-bit container holds two 12-bit seeds (see _seed_words).
+        prq2_weights = prq2_weights or prq1_weights or prq3_weights
         self.prq2_weights = prq2_weights
         self.prq1_weights = prq1_weights
+        self.prq3_weights = prq3_weights
         # PRQ1 codebook: "dual32" (default; two 32-bit LCGs: low word
         # 1664525 s + 1013904223, high word 1103515245 s + 12345) or "lcg64".
         if prq1_codebook not in ("lcg64", "dual32"):
             raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
         self.prq1_dual32 = prq1_weights and prq1_codebook == "dual32"
-        # Weights per int32 seed word, and per 16-byte chunk of four words.
-        self.seed_wpw = 32 if prq1_weights else 16
-        self.seed_chunk_k = 4 * self.seed_wpw
+        # Int32 seed words per 128 weights: PRQ1 4, PRQ2 8, PRQ3 12.
+        self.seed_unit_words = 4 if prq1_weights else 12 if prq3_weights else 8
         # Signed E4M3 scale group along K: 128, 32 or 16 weights. The decode
         # reads the scales of one G128 unit as one element of a uint8 (G128),
         # int32 (G32: four scales) or int64 (G16: eight scales) view of the
@@ -1859,8 +1862,11 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.prq2_tmem_a = prq2_tmem_a
         # Int32 words per row of one seed TMA box on the TMEM path (4, 8 or 16;
         # see prq2_seed_box_words). Other paths keep their own seed layout.
-        if seed_box_words not in (4, 8, 16, 32) or (
-            seed_box_words != 4 and not prq2_tmem_a
+        # PRQ3 TMEM boxes hold one G128 unit (12 words) per row.
+        if (
+            seed_box_words not in (4, 8, 16, 32, 12)
+            or (seed_box_words != 4 and not prq2_tmem_a)
+            or (prq2_tmem_a and prq3_weights) != (seed_box_words == 12)
         ):
             raise ValueError(f"Unsupported seed box width {seed_box_words}")
         self.seed_box_words = seed_box_words
@@ -1928,6 +1934,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 self.operand_alignment,
                 self.gather_input,
                 self.prq2_weights,
+                self.seed_unit_words,
             )
         self.k_steps = k_steps
         self.tile_k = self.gather_k * self.k_steps // 4
@@ -1936,8 +1943,9 @@ class Sm100BlockScaledGroupedGemmKernel:
             mma_tiler_mnk[1],
             self.tile_k,
         )
-        # One int32 seed word (16 PRQ2 or 32 PRQ1 weights) per 4 bytes.
-        self.seed_stage_bytes = 128 * self.tile_k * 4 // self.seed_wpw
+        # Int32 seed words per row of one stage, and the stage bytes.
+        self.seed_tile_words = self.tile_k * self.seed_unit_words // 128
+        self.seed_stage_bytes = 128 * self.seed_tile_words * 4
         self.unpack_weights = weight_dtype.width < activation_dtype.width
         self.a_storage_dtype = cutlass.Int8 if self.unpack_weights else weight_dtype
         self.mma_m = mma_tiler_mnk[0]
@@ -2211,7 +2219,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         ) < Sm100BlockScaledGroupedGemmKernel.prq2_a_stages(*args, False)
 
     @staticmethod
-    def prq2_seed_box_words(reduction, prq1_weights, tile_k=256):
+    def prq2_seed_box_words(reduction, prq1_weights, tile_k=256, prq3_weights=False):
         """Int32 words per row of a seed TMA box on the TMEM operand-A path.
 
         A 16-byte inner box issues one TMA row per 16 bytes of seeds; at large
@@ -2220,6 +2228,10 @@ class Sm100BlockScaledGroupedGemmKernel:
         64 bytes and one K256 stage) that divides K, so no box reads past the
         end of a row.
         """
+        if prq3_weights:
+            # One G128 unit (48 bytes) per box row: the 48-byte row stride
+            # keeps the 16-byte loads of eight rows on distinct banks.
+            return 12
         weights_per_word = 32 if prq1_weights else 16
         for words in (32, 16, 8):
             if (
@@ -2280,14 +2292,18 @@ class Sm100BlockScaledGroupedGemmKernel:
         sf_vec_size,
         prq2_weights=False,
         tmem_a=False,
-        seed_wpw=16,
+        seed_unit_words=8,
     ):
         # Each CTA owns 128 weight rows. Mixed FP4 weights occupy byte slots
         # for mxf8f6f4, and each SFB atom retains all 128 scale rows.
-        # PRQ2 adds a seed slab: one int32 seed word per 16 weights (PRQ1: 32).
-        # Planners without the codec use 16, an upper bound for PRQ1.
+        # PRQ adds a seed slab: seed_unit_words int32 words per 128 weights
+        # (PRQ1 4, PRQ2 8, PRQ3 12).
         return (
-            (128 * tile_k * 4 // seed_wpw * channel_tiles if prq2_weights else 0)
+            (
+                128 * tile_k * seed_unit_words // 32 * channel_tiles
+                if prq2_weights
+                else 0
+            )
             + 128
             * tile_k
             * max(weight_dtype.width, activation_dtype.width)
@@ -2393,6 +2409,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         operand_alignment=128,
         gather_input=False,
         prq2_weights=False,
+        seed_unit_words=8,
     ):
         """Return the operand-ring capacity and accumulator overlap eligibility."""
         logical_m, route_tile, tile_k = mma_tiler_mnk
@@ -2417,6 +2434,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             weight_dtype,
             sf_vec_size,
             prq2_weights,
+            seed_unit_words=seed_unit_words,
         )
         return cls._operand_stage_capacity(
             stage_bytes,
@@ -2445,6 +2463,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         operand_alignment=128,
         gather_input=False,
         prq2_weights=False,
+        seed_unit_words=8,
     ):
         """Maximize staged reduction coverage within the actual storage budget.
 
@@ -2479,6 +2498,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 operand_alignment,
                 gather_input,
                 prq2_weights,
+                seed_unit_words,
             )
             if preserve_overlap and not can_overlap:
                 continue
@@ -2548,7 +2568,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             self.sf_vec_size,
             self.prq2_weights,
             self.prq2_tmem_a,
-            self.seed_wpw,
+            self.seed_unit_words,
         ):
             raise ValueError(
                 "SM100 operand layout no longer matches the storage planner"
@@ -2632,6 +2652,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         sf_vec_size,
         k_steps=None,
         prq2_weights=False,
+        seed_unit_words=8,
     ):
         """M is output channels; N is allocated routed-token capacity.
 
@@ -2676,6 +2697,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             False,
             1,
             prq2_weights=prq2_weights,
+            seed_unit_words=seed_unit_words,
         )
         if stage_capacity < 1:
             return False
@@ -2726,7 +2748,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         if cutlass.const_expr(self.prq2_weights):
             # PRQ2 stores int32 seed pairs [E, N, K/16] (K-contiguous) and signed
             # G128 E4M3 scale bytes [E, N, K/128]. The FP4 view only carries shape.
-            words = reduction_size // self.seed_wpw
+            words = reduction_size * self.seed_unit_words // 128
             seeds = cute.make_tensor(
                 weight_ptr,
                 cute.make_layout(
@@ -2914,7 +2936,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 # reads them without bank conflicts. The global seeds keep their
                 # K-contiguous layout; a 3D TMA box regroups them.
                 w = self.seed_box_words
-                box_k = w * self.seed_wpw
+                box_k = w * 128 // self.seed_unit_words
                 chunks = cute.ceil_div(weights.shape[1], box_k)
                 seeds_by_chunk = cute.make_tensor(
                     seeds.iterator,
@@ -2941,10 +2963,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                     cpasync.CopyBulkTensorTileG2SOp(),
                     seeds,
                     cute.make_layout(
-                        (128, self.tile_k // self.seed_wpw),
-                        stride=(self.tile_k // self.seed_wpw, 1),
+                        (128, self.seed_tile_words),
+                        stride=(self.seed_tile_words, 1),
                     ),
-                    (128, self.tile_k // self.seed_wpw),
+                    (128, self.seed_tile_words),
                 )
             # The kernel reads only the shape of this FP4 view.
             tma_weights = weights
@@ -3451,23 +3473,41 @@ class Sm100BlockScaledGroupedGemmKernel:
 
         PRQ2: each uint16 half gives one LCG word (8 values). PRQ1: each uint16
         half gives one lcg64 (or dual32) word, low then high 32 bits
-        (16 values). G128 flips every word with ``sign``; G32/G16 take the
+        (16 values). PRQ3: whole container triplets (three words, 32
+        values). G128 flips every word with ``sign``; G32/G16 take the
         sign of word ``first_word + i`` of the G128 unit from the unit's raw
         ``scale`` (see ``_scale_sign``).
         """
         raw = []
-        for pair in pairs:
-            for h in cutlass.range_constexpr(2):
-                seed = (pair >> (16 * h)) & 0xFFFF
-                if cutlass.const_expr(self.prq1_dual32):
-                    raw.append(seed * 1664525 + 1013904223)
-                    raw.append(seed * 1103515245 + 12345)
-                elif cutlass.const_expr(self.prq1_weights):
-                    lo, hi = _prq1_lcg64(seed)
-                    raw.append(lo)
-                    raw.append(hi)
-                else:
-                    raw.append(seed * 1664525 + 1013904223)
+        if cutlass.const_expr(self.prq3_weights):
+            # PRQ3: three int32 words hold four 24-bit containers (32 weights),
+            # low bits first. Container c = even | odd << 12; each 12-bit seed
+            # gives the low 16 bits of the PRQ2 LCG word (four E2M1 values),
+            # even seed in the low half (PRMT 0x5410).
+            for t in cutlass.range_constexpr(len(pairs) // 3):
+                w0, w1, w2 = pairs[3 * t], pairs[3 * t + 1], pairs[3 * t + 2]
+                for c in (
+                    w0,
+                    ((w0 >> 24) & 0xFF) | (w1 << 8),
+                    ((w1 >> 16) & 0xFFFF) | (w2 << 16),
+                    w2 >> 8,
+                ):
+                    even = (c & 0xFFF) * 1664525 + 1013904223
+                    odd = ((c >> 12) & 0xFFF) * 1664525 + 1013904223
+                    raw.append((even & 0xFFFF) | (odd << 16))
+        else:
+            for pair in pairs:
+                for h in cutlass.range_constexpr(2):
+                    seed = (pair >> (16 * h)) & 0xFFFF
+                    if cutlass.const_expr(self.prq1_dual32):
+                        raw.append(seed * 1664525 + 1013904223)
+                        raw.append(seed * 1103515245 + 12345)
+                    elif cutlass.const_expr(self.prq1_weights):
+                        lo, hi = _prq1_lcg64(seed)
+                        raw.append(lo)
+                        raw.append(hi)
+                    else:
+                        raw.append(seed * 1664525 + 1013904223)
         if cutlass.const_expr(self.scale_group == 128):
             words = [word ^ sign for word in raw]
         else:
@@ -3530,11 +3570,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             if (group < k_groups) & (row0 + row < scales.shape[0]):
                 scale = self.scale_type(scales[row0 + row, group, expert])
             sign = self._scale_sign(scale, 0)
-            group_bytes = 128 * 4 // self.seed_wpw
+            group_bytes = 4 * self.seed_unit_words
             seed_row = (
                 seeds_address
                 + stage * self.seed_stage_bytes
-                + row * (self.tile_k * 4 // self.seed_wpw)
+                + row * (4 * self.seed_tile_words)
                 + g * group_bytes
             )
             pairs = []
@@ -3776,7 +3816,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             g = unit % self.a_groups
             scale = stage_scales[ui]
             sign = self._scale_sign(scale, 0)
-            chunks = 128 // self.seed_chunk_k
+            chunks = self.seed_unit_words // 4
             stage_address = (
                 seeds_address
                 + (seed_stage * self.channel_tiles + c) * self.seed_stage_bytes
@@ -3825,8 +3865,16 @@ class Sm100BlockScaledGroupedGemmKernel:
                     ],
                 ]
             unit_words = []
-            for pairs in loads:
-                unit_words.extend(self._seed_words(pairs, sign, scale, len(unit_words)))
+            if cutlass.const_expr(self.prq3_weights):
+                # Container triplets cross the 16-byte loads: decode the unit.
+                unit_words = self._seed_words(
+                    [word for load in loads for word in load], sign, scale
+                )
+            else:
+                for pairs in loads:
+                    unit_words.extend(
+                        self._seed_words(pairs, sign, scale, len(unit_words))
+                    )
             words.extend(unit_words)
             sfa_units.append((c, g, scale))
         for ui in cutlass.range_constexpr(self.a_part_units):
@@ -4091,10 +4139,10 @@ class Sm100BlockScaledGroupedGemmKernel:
             seed_layout = cute.make_layout(
                 (
                     128,
-                    self.tile_k // self.seed_wpw,
+                    self.seed_tile_words,
                     self.num_stages * self.channel_tiles,
                 ),
-                stride=(self.tile_k // self.seed_wpw, 1, self.seed_stage_bytes // 4),
+                stride=(self.seed_tile_words, 1, self.seed_stage_bytes // 4),
             )
             if cutlass.const_expr(self.prq2_tmem_a):
                 w = self.seed_box_words
@@ -4102,7 +4150,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     (
                         w,
                         128,
-                        self.tile_k // (w * self.seed_wpw),
+                        self.seed_tile_words // w,
                         self.num_stages * self.channel_tiles,
                     ),
                     stride=(1, w, 128 * w, self.seed_stage_bytes // 4),
@@ -4232,7 +4280,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                             (
                                 self.seed_box_words,
                                 128,
-                                self.tile_k // (self.seed_box_words * self.seed_wpw),
+                                self.seed_tile_words // self.seed_box_words,
                             ),
                             (0, None, None, None),
                         )
@@ -4246,7 +4294,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     else:
                         gSeed = cute.local_tile(
                             tma_seeds,
-                            (128, self.tile_k // self.seed_wpw),
+                            (128, self.seed_tile_words),
                             (None, None, None),
                         )
                         tSsS, tSgS = cpasync.tma_partition(

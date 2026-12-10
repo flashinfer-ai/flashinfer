@@ -39,6 +39,7 @@ from flashinfer.utils import get_compute_capability
 from ..moe_utils import (
     canonicalize_prq_name,
     normalize_cute_dsl_moe_activation_type,
+    prq_reduction_size,
     prq_scale_group,
     prq_seed_words,
     take_deprecated_kwarg,
@@ -103,7 +104,8 @@ def _run_blockscaled_gemm(
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
-    # False, or the seed codec ("prq2", "prq1", "prq1_dual32" or "prq1_lcg64")
+    # False, or the seed codec ("prq2", "prq3", "prq1", "prq1_dual32" or
+    # "prq1_lcg64")
     # from _prq2_weight_check.
     prq2_weights=False,
     prq2_operand_a: Optional[str] = None,
@@ -121,6 +123,10 @@ def _run_blockscaled_gemm(
     activation_cache_hint = cache_policies[activation_cache_policy]
     prq1_weights = prq2_weights in PRQ1_WEIGHT_DTYPES
     prq1_codebook = "lcg64" if prq2_weights == PRQ1_LCG64_WEIGHT_DTYPE else "dual32"
+    prq3_weights = prq2_weights == PRQ3_WEIGHT_DTYPE
+    # Int32 seed words per 128 weights.
+    seed_unit_words = 4 if prq1_weights else 12 if prq3_weights else 8
+    seed_reduction = _seed_reduction(weight, prq2_weights) if prq2_weights else 0
     prq2_weights = bool(prq2_weights)
     if output.dtype == torch.uint8:
         output_dtype = cutlass.Float4E2M1FN
@@ -132,8 +138,9 @@ def _run_blockscaled_gemm(
         scale_dtype = torch_to_cutlass_dtype(token_final_scales.dtype)
     channels, reduction, experts = (
         weight.shape[1],
-        weight.shape[2]
-        * (16 if prq2_weights else 2 if weight_dtype is cutlass.Float4E2M1FN else 1),
+        seed_reduction
+        if prq2_weights
+        else weight.shape[2] * (2 if weight_dtype is cutlass.Float4E2M1FN else 1),
         weight.shape[0],
     )
     routes = token_mapping.numel()
@@ -150,6 +157,7 @@ def _run_blockscaled_gemm(
         cluster_shape_mn=cluster_shape_mn,
         k_steps=k_steps,
         prq2_weights=prq2_weights,
+        seed_unit_words=seed_unit_words,
     ):
         raise ValueError(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
@@ -287,6 +295,7 @@ def _run_blockscaled_gemm(
         prq2_slab_stages,
         prq1_weights,
         prq1_codebook,
+        prq3_weights,
         epilogue_warps,
         prq2_operand_a == "tsfa",
         scale_block_groups,
@@ -297,6 +306,7 @@ def _run_blockscaled_gemm(
             reduction,
             prq1_weights,
             64 * (k_steps if k_steps is not None else (8 if mma_m <= 256 else 4)),
+            prq3_weights,
         )
         if prq2_tmem_a
         else 4
@@ -356,6 +366,7 @@ def _run_blockscaled_gemm(
             prq2_slab_stages=prq2_slab_stages,
             prq1_weights=prq1_weights,
             prq1_codebook=prq1_codebook,
+            prq3_weights=prq3_weights,
             epilogue_warps=epilogue_warps,
             seed_box_words=seed_box_words,
             force_tmem_sfa=prq2_tmem_a and prq2_operand_a == "tsfa",
@@ -381,7 +392,9 @@ PRQ1_WEIGHT_DTYPES = (
     PRQ1_DUAL32_WEIGHT_DTYPE,
     PRQ1_LCG64_WEIGHT_DTYPE,
 )
-SEED_WEIGHT_DTYPES = (PRQ2_WEIGHT_DTYPE, *PRQ1_WEIGHT_DTYPES)
+# PRQ3 (3 bit): uint8 seeds [E, N, 3K/8], two 12-bit seeds per 24-bit container.
+PRQ3_WEIGHT_DTYPE = "prq3"
+SEED_WEIGHT_DTYPES = (PRQ2_WEIGHT_DTYPE, PRQ3_WEIGHT_DTYPE, *PRQ1_WEIGHT_DTYPES)
 
 
 def _prq_seed_view(b, b_dtype):
@@ -391,12 +404,18 @@ def _prq_seed_view(b, b_dtype):
     return prq_seed_words(b, b_dtype[:4], "b")
 
 
+def _seed_reduction(b, b_dtype):
+    """Logical K of the kernel word view ``b`` of PRQ seeds."""
+    return prq_reduction_size(b_dtype[:4], b.shape[2] * b.element_size())
+
+
 def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
     """Seed weights: False, or the codec name (an entry of SEED_WEIGHT_DTYPES).
 
     ``b`` is the kernel word view of the uint8 seed bytes (``_prq_seed_view``):
     PRQ2 int32 seed pairs [E, N, K/16]; PRQ1 (1 bit) uint16 seeds [E, N, K/16]
-    (dual32, or lcg64 for "prq1_lcg64"). All use signed E4M3 scale bytes
+    (dual32, or lcg64 for "prq1_lcg64"); PRQ3 int32 words [E, N, 3K/32]
+    (24-bit containers of two 12-bit seeds). All use signed E4M3 scale bytes
     [E, N, K/G], G = 128, 32 or 16 (``prq_scale_group``).
     """
     if b_dtype not in SEED_WEIGHT_DTYPES:
@@ -404,16 +423,18 @@ def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
     if a_dtype != "float4_e2m1fn" or sf_vec_size != 16:
         raise ValueError("PRQ weights require NVFP4 activations")
     seed_dtypes = (
-        (torch.int32,) if b_dtype == PRQ2_WEIGHT_DTYPE else (torch.uint16, torch.int16)
+        (torch.uint16, torch.int16) if b_dtype in PRQ1_WEIGHT_DTYPES else (torch.int32,)
     )
     if b.dtype not in seed_dtypes or b.dim() != 3 or not b.is_contiguous():
         raise ValueError(
             "PRQ2 seeds must be contiguous int32 [E, N, K/16]; "
-            "PRQ1 seeds contiguous uint16 [E, N, K/16]"
+            "PRQ1 seeds contiguous uint16 [E, N, K/16]; "
+            "PRQ3 seeds contiguous int32 [E, N, 3K/32]"
         )
-    if b.shape[2] % 8:
+    k = _seed_reduction(b, b_dtype)
+    if k % 128:
         raise ValueError("PRQ seeds must cover a multiple of 128 weights per row")
-    prq_scale_group(b_scale, b, 16 * b.shape[2], "b_scale")
+    prq_scale_group(b_scale, b, k, "b_scale")
     return b_dtype
 
 
@@ -432,8 +453,10 @@ def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
             f"Swap-AB block-scaled MoE requires SM100, SM103 or SM107, got SM{arch[0]}{arch[1]}"
         )
     k = a.shape[1] * (2 if a_dtype == "float4_e2m1fn" else 1)
-    b_k = b.shape[2] * (
-        16 if b_dtype in SEED_WEIGHT_DTYPES else 2 if b_dtype == "float4_e2m1fn" else 1
+    b_k = (
+        _seed_reduction(b, b_dtype)
+        if b_dtype in SEED_WEIGHT_DTYPES
+        else b.shape[2] * (2 if b_dtype == "float4_e2m1fn" else 1)
     )
     if b_k != k:
         raise ValueError(f"A and B logical K dimensions must match, got {k} and {b_k}")

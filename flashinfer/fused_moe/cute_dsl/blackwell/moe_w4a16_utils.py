@@ -629,9 +629,64 @@ def decode_prq2_fragment_to_bf16(
     return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
 
 
+@dsl_user_op
+def decode_prq3_fragment_to_bf16(
+    container_words,
+    scale,
+    *,
+    loc=None,
+    ip=None,
+) -> cute.TensorSSA:
+    """Decode one PRQ3 transform fragment (32 values per three int32 words) to BF16.
+
+    The three words hold four 24-bit containers, low bits first; container
+    c = even | odd << 12. Each 12-bit seed gives the low 16 bits of the PRQ2
+    LCG word (four E2M1 values), the even seed in the low half. ``scale`` is
+    one signed scale byte, or a list of one per 16 values; its sign flips the
+    E2M1 sign bits and its magnitude is the E4M3 block scale.
+    """
+    triplets = len(container_words) // 3
+    scales = _per_piece(scale, 2 * triplets)
+    output_values: list[ir.Value] = []
+    for t in range(triplets):
+        w0, w1, w2 = (Uint32(w) for w in container_words[3 * t : 3 * t + 3])
+        words = []
+        for c in (
+            w0,
+            (w0 >> Uint32(24)) | (w1 << Uint32(8)),
+            (w1 >> Uint32(16)) | (w2 << Uint32(16)),
+            w2 >> Uint32(8),
+        ):
+            even = (c & Uint32(0xFFF)) * Uint32(1664525) + Uint32(1013904223)
+            odd = ((c >> Uint32(12)) & Uint32(0xFFF)) * Uint32(1664525) + Uint32(
+                1013904223
+            )
+            words.append((even & Uint32(0xFFFF)) | (odd << Uint32(16)))
+        for h in range(2):
+            piece_scale = Uint32(scales[2 * t + h])
+            sign = (Uint32(0) - ((piece_scale >> Uint32(7)) & Uint32(1))) & Uint32(
+                0x88888888
+            )
+            output_values.extend(
+                value.ir_value(loc=loc, ip=ip)
+                for value in e2m1x16_e4m3_to_bf16x16(
+                    words[2 * h] ^ sign,
+                    words[2 * h + 1] ^ sign,
+                    piece_scale & Uint32(0x7F),
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+    fragment_size = 32 * triplets
+    output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
+    output = vector.from_elements(output_type, output_values, loc=loc, ip=ip)
+    return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
+
+
 __all__ = [
     "decode_prq1_fragment_to_bf16",
     "decode_prq2_fragment_to_bf16",
+    "decode_prq3_fragment_to_bf16",
     "decode_nvfp4_fragment_to_bf16",
     "e2m1x16_e4m3_to_bf16x16",
 ]

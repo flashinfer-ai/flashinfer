@@ -94,7 +94,10 @@ PRQ_SEED_FORMATS = {
 }
 # _moe_core_impl / launcher weight dtypes of the PRQ quant modes. PRQ1 expands
 # with dual32 ("prq1", or "prq1_dual32") or lcg64 ("prq1_lcg64").
-PRQ_WEIGHT_DTYPES = ("prq2", "prq1", "prq1_dual32", "prq1_lcg64")
+PRQ_WEIGHT_DTYPES = ("prq2", "prq3", "prq1", "prq1_dual32", "prq1_lcg64")
+# PRQ quant modes with NVFP4 activations (swap-AB) and with BF16 activations.
+PRQ_A4_MODES = ("prq2_w2a4", "prq1_w1a4", "prq3_w3a4")
+PRQ_A16_MODES = ("prq2_w2a16", "prq1_w1a16", "prq3_w3a16")
 
 
 def prq_weight_dtype(quant_mode: str, prq1_codebook: str = "dual32"):

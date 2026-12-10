@@ -65,6 +65,7 @@ from .moe_w4a16_utils import (
     decode_prq2_fragment_to_bf16,
     decode_prq2_fragment_to_bf16_lean,
     decode_prq1_fragment_to_bf16,
+    decode_prq3_fragment_to_bf16,
     prq2_scale_bf16x2,
     decode_nvfp4_fragment_to_bf16,
 )
@@ -407,6 +408,7 @@ class Sm100W4A16GroupedGemmKernel:
         prq1_weights: bool = False,
         prq1_codebook: str = "dual32",
         scale_group: int = 128,
+        prq3_weights: bool = False,
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
         # PRQ2: operand A is int32 seed pairs [E, N, K/16] (16 weights each) and
@@ -415,13 +417,19 @@ class Sm100W4A16GroupedGemmKernel:
         # PRQ1 (1 bit, G128 scales): uint16 seeds [E, N, K/16] (16 weights each,
         # lcg64), read as int32 seed pairs [E, N, K/32]; same G128 scales. It
         # uses the PRQ2 seed path; one 16-byte chunk holds 128 weights, not 64.
-        self.prq2_weights = prq2_weights or prq1_weights
+        # PRQ3 (3 bit): uint8 seeds [E, N, 3K/8] read as int32 words, three per
+        # 32 weights (four 24-bit containers of two 12-bit seeds); unswizzled
+        # seed rows (3K/8 bytes per K tile row).
+        self.prq2_weights = prq2_weights or prq1_weights or prq3_weights
         self.prq1_weights = prq1_weights
+        self.prq3_weights = prq3_weights
         # PRQ1 codebook: "dual32" (default) or "lcg64" (same storage).
         if prq1_codebook not in ("lcg64", "dual32"):
             raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
         self.prq1_dual32 = bool(prq1_weights) and prq1_codebook == "dual32"
         self.seed_chunk_k = 128 if prq1_weights else 64
+        # Int32 seed words per 128 weights: PRQ1 4, PRQ2 8, PRQ3 12.
+        self.seed_unit_words = 4 if prq1_weights else 12 if prq3_weights else 8
         # PRQ scale group along K (128, 32 or 16). The transform reads the
         # scales of one G128 unit as one uint8 (G128), int32 (G32) or int64
         # (G16) element of the [E, N, K/G] scale bytes.
@@ -429,6 +437,8 @@ class Sm100W4A16GroupedGemmKernel:
             raise ValueError(f"Unsupported PRQ scale group {scale_group}")
         self.scale_group = scale_group
         self.scale_type = cutlass.Int64 if scale_group == 16 else cutlass.Int32
+        if prq3_weights and transform_fragment_size % 32:
+            raise ValueError("PRQ3 W3A16 needs transform fragments of 32k values")
         if prq1_weights and (
             not _HAS_DIRECT_FP4_TO_BF16_CVT or transform_fragment_size % 32
         ):
@@ -946,8 +956,8 @@ class Sm100W4A16GroupedGemmKernel:
         trans2mma_pipeline.producer_commit(trans2mma_producer_state)
 
     def _seed_words(self) -> int:
-        """Seed int32 words per row and K tile (16 for PRQ2, 8 for PRQ1)."""
-        return 4 * self.mma_tiler[2] // self.seed_chunk_k
+        """Seed int32 words per row and K tile (K256: PRQ2 16, PRQ1 8, PRQ3 24)."""
+        return self.mma_tiler[2] * self.seed_unit_words // 128
 
     def _seed_stage_layout(self, stages: int = 0):
         """(words, 128 rows[, stages]) int32 seed stage, row-major with the TMA
@@ -958,8 +968,10 @@ class Sm100W4A16GroupedGemmKernel:
         stride: tuple[int, ...] = (1, words)
         if stages:
             shape, stride = shape + (stages,), stride + (16 * self.mma_tiler[2],)
+        # PRQ3 rows (96 bytes at K256) are not a power of two: no swizzle.
+        bits = 0 if self.prq3_weights else int(log2(words // 4))
         return cute.make_composed_layout(
-            cute.make_swizzle(int(log2(words // 4)), 4, 3),
+            cute.make_swizzle(bits, 4, 3),
             0,
             cute.make_layout(shape, stride=stride),
         )
@@ -985,7 +997,7 @@ class Sm100W4A16GroupedGemmKernel:
         """
         rows = cute.size(prq2_scales, mode=[0])
         groups = cute.size(prq2_scales, mode=[1])
-        seed_bytes = 128 * self.mma_tiler[2] * 16 // self.seed_chunk_k
+        seed_bytes = 128 * 4 * self._seed_words()
         stage_bytes = 64 * self.mma_tiler[2]
         # A cluster padded past the last row tile (m_cluster_aligned False) gets
         # tiles that start beyond the expert's rows: keep the guarded loads there.
@@ -1193,7 +1205,19 @@ class Sm100W4A16GroupedGemmKernel:
                                 )
                         pairs = []
                         ck = self.seed_chunk_k
-                        if cutlass.const_expr(fragment % ck == 0):
+                        if cutlass.const_expr(self.prq3_weights):
+                            # Three int32 words per 32 weights in an unswizzled
+                            # row of 4 * _seed_words() bytes.
+                            for t in cutlass.range_constexpr(fragment // 32):
+                                coord = cA_frag[(32 * t, idx)]
+                                base = (
+                                    stage_address
+                                    + coord[0] * (4 * self._seed_words())
+                                    + coord[1] // 32 * 12
+                                )
+                                for j in cutlass.range_constexpr(3):
+                                    pairs.append(_ld_shared_b32(base + 4 * j))
+                        elif cutlass.const_expr(fragment % ck == 0):
                             # Four seed words of one row are one 16-byte chunk.
                             for quad in cutlass.range_constexpr(fragment // ck):
                                 coord = cA_frag[(ck * quad, idx)]
@@ -1204,7 +1228,9 @@ class Sm100W4A16GroupedGemmKernel:
                                     )
                                 )
                         for chunk in cutlass.range_constexpr(
-                            0 if fragment % ck == 0 else fragment // (ck // 4)
+                            0
+                            if fragment % ck == 0 or self.prq3_weights
+                            else fragment // (ck // 4)
                         ):
                             coord = cA_frag[((ck // 4) * chunk, idx)]
                             pairs.append(
@@ -1224,9 +1250,7 @@ class Sm100W4A16GroupedGemmKernel:
                             # seed pair, half a PRQ1 seed word), picked from
                             # the group's raw scale element by its K offset.
                             piece_scales = []
-                            for p in cutlass.range_constexpr(
-                                len(pairs) * (2 if self.prq1_weights else 1)
-                            ):
+                            for p in cutlass.range_constexpr(fragment // 16):
                                 k_in = cA_frag[(16 * p, idx)][1] % 128
                                 if cutlass.const_expr(self.mma_tiler[2] % 128 != 0):
                                     # K64 tiles: odd tiles start mid-unit.
@@ -1250,7 +1274,9 @@ class Sm100W4A16GroupedGemmKernel:
                                 piece_bf16x2 = [
                                     prq2_scale_bf16x2(b) for b in piece_scales
                                 ]
-                        if cutlass.const_expr(self.prq1_weights):
+                        if cutlass.const_expr(self.prq3_weights):
+                            decoded = decode_prq3_fragment_to_bf16(pairs, piece_scales)
+                        elif cutlass.const_expr(self.prq1_weights):
                             decoded = decode_prq1_fragment_to_bf16(
                                 pairs, piece_bf16x2, dual32=self.prq1_dual32
                             )
@@ -1634,7 +1660,7 @@ class Sm100W4A16GroupedGemmKernel:
             seeds = cute.make_tensor(
                 cute.recast_ptr(weight_ptr, dtype=cutlass.Int32),
                 cute.make_ordered_layout(
-                    (m, k // (self.seed_chunk_k // 4), self.group_count),
+                    (m, k * self.seed_unit_words // 128, self.group_count),
                     order=(1, 0, 2),
                 ),
             )
@@ -1883,9 +1909,7 @@ class Sm100W4A16GroupedGemmKernel:
                 self._seed_stage_layout(),
                 (self._seed_words(), 128),
             )
-            self.num_tma_load_bytes_a_scale = (
-                128 * self.mma_tiler[2] * 16 // self.seed_chunk_k
-            )
+            self.num_tma_load_bytes_a_scale = 128 * 4 * self._seed_words()
         self.num_tma_load_bytes_b = b_copy_size * cute.size(tiled_mma.thr_id.shape)
         self.tile_sched_params, grid = self._compute_grid(
             c,

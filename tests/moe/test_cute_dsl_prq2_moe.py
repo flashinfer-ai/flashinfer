@@ -565,6 +565,8 @@ def test_prq_seeds_must_be_uint8():
     seeds = prq_seed_words(words.view(torch.uint8), "prq2")
     assert seeds.dtype == torch.int32 and seeds.data_ptr() == words.data_ptr()
     assert prq_seed_words(words.view(torch.uint8), "prq1").dtype == torch.uint16
+    prq3 = torch.zeros(2, 128, 384, dtype=torch.uint8)
+    assert prq_seed_words(prq3, "prq3").shape == (2, 128, 96)
     one = torch.zeros(1, 128, 32, dtype=torch.uint8).as_strided(
         (1, 128, 32), (1, 32, 1)
     )
@@ -580,12 +582,20 @@ def test_prq_seeds_must_be_uint8():
 
 @pytest.mark.parametrize("operand_a", ["tmem", "shared"])
 @pytest.mark.parametrize("group", [32, 16])
-@pytest.mark.parametrize("fmt", ["prq2", "prq1"])
+@pytest.mark.parametrize("fmt", ["prq2", "prq1", "prq3"])
 def test_prq_group_scales_match_reference(fmt, group, operand_a):
     _require_sm100_family()
     inputs = _modelopt_inputs(fmt, group, 129, 8, 512, 768, 2, seed=group)
     actual = _run(inputs, fmt, 128, 128, prq2_operand_a=operand_a)
     assert_cute_dsl_moe_bits(actual, _modelopt_reference(inputs, fmt))
+
+
+@pytest.mark.parametrize("operand_a", ["tmem", "shared"])
+def test_prq3_g128_matches_reference(operand_a):
+    _require_sm100_family()
+    inputs = _modelopt_inputs("prq3", 128, 129, 8, 512, 768, 2, seed=7)
+    actual = _run(inputs, "prq3", 128, 128, prq2_operand_a=operand_a)
+    assert_cute_dsl_moe_bits(actual, _modelopt_reference(inputs, "prq3"))
 
 
 def _modelopt_reference(inputs, fmt):
@@ -623,7 +633,7 @@ def _modelopt_reference(inputs, fmt):
     ],
 )
 @pytest.mark.parametrize("group", [32, 16])
-@pytest.mark.parametrize("fmt", ["prq2", "prq1"])
+@pytest.mark.parametrize("fmt", ["prq2", "prq1", "prq3"])
 def test_prq_group_scales_operand_a_paths(
     fmt, group, tile_m, tile_n, k_steps, operand_a
 ):
@@ -692,6 +702,7 @@ def _run_modelopt_a16(
         swap_ab=True,
         prq2_weights=prq and fmt == "prq2",
         prq1_weights=prq and fmt == "prq1",
+        prq3_weights=prq and fmt == "prq3",
     ).clone()
 
 
@@ -707,7 +718,7 @@ def _run_modelopt_a16(
     "route_tile,cluster,tile_k", [(8, (1, 1), 256), (32, (2, 1), 256), (8, (1, 1), 64)]
 )
 @pytest.mark.parametrize("group", [128, 32, 16])
-@pytest.mark.parametrize("fmt", ["prq2", "prq1"])
+@pytest.mark.parametrize("fmt", ["prq2", "prq1", "prq3"])
 def test_prq_modelopt_a16_matches_expanded_w4a16(
     fmt,
     group,
@@ -729,8 +740,8 @@ def test_prq_modelopt_a16_matches_expanded_w4a16(
 
         if not _HAS_DIRECT_FP4_TO_BF16_CVT:
             pytest.skip("PRQ1 W1A16 needs CUDA >= 13.2")
-        if tile_k < 128:
-            pytest.skip("PRQ1 W1A16 tiles cover K >= 128")
+    if fmt != "prq2" and tile_k < 128:
+        pytest.skip("PRQ1/PRQ3 A16 tiles cover K >= 128")
     gemm = ((128, route_tile, tile_k), cluster, True)
     args = (fmt, group, tokens, experts, hidden, inter, top_k, activation)
     actual = _run_modelopt_a16(*args, True, (gemm, gemm), seed=tokens + group)
