@@ -134,8 +134,8 @@ allocated in the dies' memory, or do not read back there
 placed. The split tensors are driver memory: once they are freed it stays
 mapped until the next weight preparation or localization on that device
 (which releases it before quantizing), or a call of
-`flashinfer.experimental.firefly.locality.release_deferred(device)` (no
-argument: every device) outside any CUDA graph capture on the device (the
+`flashinfer.locality_domain.release_deferred(device)` (no argument: every
+device) outside any CUDA graph capture on the device (the
 release synchronizes the device, which would break a capture on any of its
 streams, so it does not happen at garbage collection).
 
@@ -201,7 +201,7 @@ before any capture, or it raises `RuntimeError`.
 | `reduce.py` | `ReduceRoutes`: the unfused finalize |
 | `activation.py` | the activations, accepting FlashInfer's `ActivationConfig` objects |
 | `weights.py` | weight quantization and the weight view (`localize_weights`: split copies on two-domain GPUs) |
-| `locality.py`, `probe.py` | locality domains (SM107; SM100 / SM103 where the driver reports two): the split allocation, its placement check, the SM-to-die probe |
+| `locality.py` | locality domains (SM107; SM100 / SM103 where the driver reports two): the weights' split layout and the SM table, over `flashinfer.locality_domain` (the split allocation, its placement check, the SM-to-die probe) |
 | `HANDWRITTEN_PTX.md` | where the kernels use inline PTX and why |
 
 `gemm.py` sets `.maxnreg` on the grouped GEMM through CuTe DSL's private
