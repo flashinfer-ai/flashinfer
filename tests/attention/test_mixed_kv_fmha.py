@@ -3,6 +3,35 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize("pages,heads", [(3, 1), (1, 3), (1, 1)])
+def test_packed_v_singleton_strides(pages, heads):
+    from flashinfer.attention.kernels.mixed_kv_fmha import _normalize_packed_v_strides
+
+    # Offset and padded row stride must survive the reinterpretation.
+    raw = torch.arange(pages * heads * 64 * 68, dtype=torch.int32).byte()
+    v = raw.reshape(pages, heads, 64, 68)[..., 2:66]
+    odd = v
+    for axis in (0, 1):
+        if odd.size(axis) == 1:
+            odd = odd.squeeze(axis).unsqueeze(-1).movedim(-1, axis)
+    with pytest.raises(RuntimeError):
+        odd.view(torch.uint16)
+    assert _normalize_packed_v_strides(v) is v
+    words = _normalize_packed_v_strides(odd).view(torch.uint16)
+    assert words.data_ptr() == v.data_ptr()
+    assert torch.equal(words, v.view(torch.uint16))
+
+
+@pytest.mark.parametrize("offset,row_stride", [(1, 64), (0, 65)])
+def test_packed_v_rejects_misaligned_live_rows(offset, row_stride):
+    from flashinfer.attention.kernels.mixed_kv_fmha import _normalize_packed_v_strides
+
+    raw = torch.empty(64 * row_stride + 1, dtype=torch.uint8)
+    v = raw.as_strided((1, 1, 64, 64), (1, 1, row_stride, 1), offset)
+    with pytest.raises(RuntimeError):
+        _normalize_packed_v_strides(v).view(torch.uint16)
+
+
 def _decode_v(packed, sf):
     lut = torch.tensor(
         [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6],
@@ -415,6 +444,9 @@ def _check_short_decode_graph(layout, width, batch, hk, hq, d):
     k = allocate(d, fp8)
     k.copy_(torch.randn(k.shape, device=dev))
     v = allocate(d // 2, torch.uint8).random_(0, 256)
+    if hk == 1 and layout == "NHD":
+        # A sharded single-head V can have a nominal one-byte head stride.
+        v = v.squeeze(1).unsqueeze(-1).movedim(-1, 1)
     sf = allocate(d // 16, fp8)
     logical = (torch.rand(sf.shape, device=dev) + 0.0625).to(fp8)
     sf.copy_(_writer_scale_layout(logical))

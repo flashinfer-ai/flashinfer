@@ -134,6 +134,16 @@ def _compact_context_grid(batch, qlen, tokens, group):
     return 0
 
 
+def _normalize_packed_v_strides(v):
+    # view(uint16) checks every outer stride, even on an axis with no offset.
+    # Keep the storage offset and all strides that can affect an address.
+    if v.size(1) == 1 and v.stride(1) % 2:
+        v = v.squeeze(1).unsqueeze(1)
+    if v.size(0) == 1 and v.stride(0) % 2:
+        v = v.squeeze(0).unsqueeze(0)
+    return v
+
+
 def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_scale):
     import torch
 
@@ -187,6 +197,7 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
         raise ValueError(
             "nonempty queries require a positive launch bound and page table"
         )
+    v = _normalize_packed_v_strides(v)
     if max_q_len == 1:
         from . import mixed_kv_bulk_decode
 
