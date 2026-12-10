@@ -581,7 +581,8 @@ def _run_cake_gdn_prefill(
                 f"GDN non-CP prefill requires contiguous FP32 {name} [tokens,heads]"
             )
 
-    if output_final_state and output_state is None:
+    allocated_output_state = output_final_state and output_state is None
+    if allocated_output_state:
         output_state = torch.empty(
             (num_seqs, num_o_heads, 128, 128),
             dtype=torch.float32,
@@ -778,6 +779,19 @@ def _run_cake_gdn_prefill(
     tensormap_workspace = _cake_gdn_tensormap_workspace(
         device_index, torch.cuda.current_stream(device_index).cuda_stream, grid_x
     )
+    # Without an initial state the Cake prefill kernels store a final state only
+    # for a sequence with tokens. When the host copy shows a zero-length sequence,
+    # a state allocated here starts as zero, that sequence's final state. Without
+    # the host copy no lengths are read and that row is left undefined (see
+    # ``cu_seqlens_cpu``).
+    if (
+        allocated_output_state
+        and initial_state is None
+        and seq_lens is not None
+        and 0 in seq_lens
+    ):
+        assert output_state is not None
+        output_state.zero_()
     entry(
         q,
         k,
@@ -1831,6 +1845,9 @@ def chunk_gated_delta_rule(
         without CP, and on SM8x by the ``use_cp="auto"`` and V32 rules, which
         need the exact longest sequence and keep the fused path without it.
         It is also required by the explicit experimental ``sm120_cute`` route.
+        On the Cake route without an ``initial_state``, a final state the call
+        allocates (``output_state=None``) holds zero for a zero-length sequence
+        only when this host copy is given; without it that row is undefined.
         When given, the Cake
         route validates it on the host (non-decreasing, first entry ``0``,
         last entry ``total_seq_len``; a mismatch raises before any launch),
