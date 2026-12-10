@@ -565,6 +565,12 @@ def test_prq_seeds_must_be_uint8():
     seeds = prq_seed_words(words.view(torch.uint8), "prq2")
     assert seeds.dtype == torch.int32 and seeds.data_ptr() == words.data_ptr()
     assert prq_seed_words(words.view(torch.uint8), "prq1").dtype == torch.uint16
+    one = torch.zeros(1, 128, 32, dtype=torch.uint8).as_strided(
+        (1, 128, 32), (1, 32, 1)
+    )
+    assert prq_seed_words(one, "prq2").shape == (1, 128, 8)
+    with pytest.raises(ValueError, match="32-byte"):
+        prq_seed_words(words.view(torch.uint8).view(-1)[4:260].view(1, 1, 256), "prq2")
     for group in (128, 32, 16):
         scales = torch.zeros(2, 128, 1024 // group, dtype=torch.uint8)
         assert prq_scale_group(scales, seeds, 1024) == group
@@ -579,9 +585,13 @@ def test_prq_group_scales_match_reference(fmt, group, operand_a):
     _require_sm100_family()
     inputs = _modelopt_inputs(fmt, group, 129, 8, 512, 768, 2, seed=group)
     actual = _run(inputs, fmt, 128, 128, prq2_operand_a=operand_a)
+    assert_cute_dsl_moe_bits(actual, _modelopt_reference(inputs, fmt))
+
+
+def _modelopt_reference(inputs, fmt):
     w1, s1 = expand_prq_to_nvfp4(fmt, *inputs["w1"])
     w2, s2 = expand_prq_to_nvfp4(fmt, *inputs["w2"])
-    expected = cute_dsl_moe_reference(
+    return cute_dsl_moe_reference(
         x=inputs["x"],
         x_sf=inputs["x_sf"],
         token_selected_experts=inputs["token_selected_experts"],
@@ -595,13 +605,12 @@ def test_prq_group_scales_match_reference(fmt, group, operand_a):
         w2_alpha=inputs["w2_alpha"],
         activation_type=ActivationType.Relu2,
     )
-    assert_cute_dsl_moe_bits(actual, expected)
 
 
 # Every operand-A placement (TMEM with shared or TMEM SFA and the shared scale
 # block, slab reuse, M512, shared A) at G32/G16: G128 scales repeated to G give
-# the G128 bits, and varied G scales give the bits of the shared-A placement.
-# FC2 K = 2688 leaves a 128-wide tail stage.
+# the G128 bits, and varied G scales give the bits of the shared-A placement
+# (the shared-A case itself: the reference). FC2 K = 2688 leaves a 128-wide tail stage.
 @pytest.mark.parametrize(
     "tile_m,tile_n,k_steps,operand_a",
     [
@@ -627,10 +636,12 @@ def test_prq_group_scales_operand_a_paths(
         _run(g128, fmt, tile_m, tile_n, **run),
     )
     varied = _modelopt_inputs(fmt, group, 1024, 16, 1024, 2688, 9, seed=43)
-    assert_cute_dsl_moe_bits(
-        _run(varied, fmt, tile_m, tile_n, **run),
-        _run(varied, fmt, tile_m, tile_n, prq2_operand_a="shared", **depth),
+    expected = (
+        _modelopt_reference(varied, fmt)
+        if operand_a == "shared"
+        else _run(varied, fmt, tile_m, tile_n, prq2_operand_a="shared", **depth)
     )
+    assert_cute_dsl_moe_bits(_run(varied, fmt, tile_m, tile_n, **run), expected)
 
 
 # A16: the W4A16 kernel on the PRQ seeds equals the same kernel on the expanded
@@ -692,11 +703,23 @@ def _run_modelopt_a16(
     ],
 )
 @pytest.mark.parametrize("tokens", [1, 32])
-@pytest.mark.parametrize("route_tile,cluster", [(8, (1, 1)), (32, (2, 1))])
+@pytest.mark.parametrize(
+    "route_tile,cluster,tile_k", [(8, (1, 1), 256), (32, (2, 1), 256), (8, (1, 1), 64)]
+)
 @pytest.mark.parametrize("group", [128, 32, 16])
 @pytest.mark.parametrize("fmt", ["prq2", "prq1"])
 def test_prq_modelopt_a16_matches_expanded_w4a16(
-    fmt, group, experts, hidden, inter, top_k, activation, tokens, route_tile, cluster
+    fmt,
+    group,
+    experts,
+    hidden,
+    inter,
+    top_k,
+    activation,
+    tokens,
+    route_tile,
+    cluster,
+    tile_k,
 ):
     _require_sm100_family()
     if fmt == "prq1":
@@ -706,7 +729,9 @@ def test_prq_modelopt_a16_matches_expanded_w4a16(
 
         if not _HAS_DIRECT_FP4_TO_BF16_CVT:
             pytest.skip("PRQ1 W1A16 needs CUDA >= 13.2")
-    gemm = ((128, route_tile, 256), cluster, True)
+        if tile_k < 128:
+            pytest.skip("PRQ1 W1A16 tiles cover K >= 128")
+    gemm = ((128, route_tile, tile_k), cluster, True)
     args = (fmt, group, tokens, experts, hidden, inter, top_k, activation)
     actual = _run_modelopt_a16(*args, True, (gemm, gemm), seed=tokens + group)
     expected = _run_modelopt_a16(*args, False, (gemm, gemm), seed=tokens + group)

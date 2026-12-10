@@ -168,9 +168,10 @@ def prq_seed_words(seeds: torch.Tensor, fmt: str, name: str = "w") -> torch.Tens
             f"{fmt.upper()} seeds {name} must be contiguous uint8 [E, N, {layout}]"
         )
     prq_reduction_size(fmt, seeds.shape[2])
-    if seeds.data_ptr() % 4:
-        raise ValueError(f"{fmt.upper()} seeds {name} must be 4-byte aligned")
-    return seeds.view(word)
+    if seeds.data_ptr() % 32:
+        raise ValueError(f"{fmt.upper()} seeds {name} must be 32-byte aligned")
+    # Flatten first: a singleton dimension may have a stride the dtype view rejects.
+    return seeds.reshape(-1).view(word).view(seeds.shape[0], seeds.shape[1], -1)
 
 
 # NVFP4 stores two E2M1 values per byte and one E4M3 scale per block.

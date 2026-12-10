@@ -557,7 +557,8 @@ def _run_grouped_gemm(
         cutlass.Float8E4M3FN,
         weight_sf.data_ptr(),
         cute.AddressSpace.gmem,
-        assumed_align=16,
+        # PRQ G32/G16 scales: natural element alignment (no bulk copy).
+        assumed_align=16 if scale_group == 128 else 128 // scale_group,
     )
     activation_ptr = make_ptr(
         cutlass.BFloat16,
@@ -778,8 +779,8 @@ def launch_w4a16_moe(
                 )
             # Signed E4M3 scales [E, N, K/G], G = 128, 32 or 16.
             scale_groups.append(prq_scale_group(sf, w, 16 * w.shape[2]))
-            # The tile scale block is one cp.async.bulk: 16-byte aligned rows.
-            if sf.data_ptr() % 16:
+            # The G128 tile scale block is one cp.async.bulk: 16-byte aligned.
+            if scale_groups[-1] == 128 and sf.data_ptr() % 16:
                 raise ValueError("PRQ scales must start at a 16-byte aligned address")
             if w.shape[0] != num_local_experts:
                 raise ValueError("PRQ seeds must have num_local_experts experts")

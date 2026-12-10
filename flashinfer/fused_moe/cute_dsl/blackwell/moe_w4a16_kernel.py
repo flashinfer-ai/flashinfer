@@ -1228,6 +1228,12 @@ class Sm100W4A16GroupedGemmKernel:
                                 len(pairs) * (2 if self.prq1_weights else 1)
                             ):
                                 k_in = cA_frag[(16 * p, idx)][1] % 128
+                                if cutlass.const_expr(self.mma_tiler[2] % 128 != 0):
+                                    # K64 tiles: odd tiles start mid-unit.
+                                    k_in = (
+                                        _k_tile * self.mma_tiler[2]
+                                        + cA_frag[(16 * p, idx)][1]
+                                    ) % 128
                                 piece_scales.append(
                                     cutlass.Int32(
                                         (

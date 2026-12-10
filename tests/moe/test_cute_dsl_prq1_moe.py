@@ -53,7 +53,9 @@ def _require_direct_bf16_cvt():
 def test_prq1_words_match_full_width_lcg64():
     s = torch.arange(1 << 16, dtype=torch.int64)
     seeds = torch.where(s >= 1 << 15, s - (1 << 16), s).to(torch.int16)
-    words = prq1_words(seeds.view(torch.uint16).reshape(1, 128, -1)).reshape(-1, 2)
+    words = prq1_words(seeds.view(torch.uint16).reshape(1, 128, -1), "lcg64").reshape(
+        -1, 2
+    )
     got = [lo | (hi << 32) for lo, hi in words.tolist()]
     assert got == [(LCG64_MUL * x + LCG64_ADD) % (1 << 64) for x in range(1 << 16)]
 
@@ -61,7 +63,7 @@ def test_prq1_words_match_full_width_lcg64():
 def test_prq1_expansion_nibble_order_and_sign():
     gen = torch.Generator().manual_seed(3)
     seeds, scales = make_prq1_weights(1, 128, 256, generator=gen, device="cpu")
-    payload, _ = expand_prq1_to_nvfp4(seeds, scales)
+    payload, _ = expand_prq1_to_nvfp4(seeds, scales, "lcg64")
     seed = int(seeds.view(torch.int16)[0, 5, 3]) & 0xFFFF
     word = (LCG64_MUL * seed + LCG64_ADD) % (1 << 64)
     if int(scales[0, 5, 0]) & 0x80:
@@ -271,7 +273,10 @@ def test_prq1_public_api_one_weight_set():
     experts, hidden, inter, top_k, tokens = 16, 1024, 1536, 9, 64
     inputs = _a4_inputs(tokens, experts, hidden, inter, top_k, False, seed=11)
     (w1, s1), (w2, s2) = inputs["w1"], inputs["w2"]
-    (e1, f1), (e2, f2) = expand_prq1_to_nvfp4(w1, s1), expand_prq1_to_nvfp4(w2, s2)
+    (e1, f1), (e2, f2) = (
+        expand_prq1_to_nvfp4(w1, s1, "lcg64"),
+        expand_prq1_to_nvfp4(w2, s2, "lcg64"),
+    )
     common = dict(
         token_selected_experts=inputs["token_selected_experts"],
         token_final_scales=inputs["token_final_scales"],

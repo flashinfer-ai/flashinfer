@@ -104,7 +104,7 @@ def prq2_words(seeds):
     return prq_words("prq2", seeds)
 
 
-def prq1_words(seeds, codebook="lcg64"):
+def prq1_words(seeds, codebook="dual32"):
     return prq_words("prq1", seeds, codebook)
 
 
@@ -134,5 +134,5 @@ def expand_prq2_to_nvfp4(seeds, scales):
     return expand_prq_to_nvfp4("prq2", seeds, scales)
 
 
-def expand_prq1_to_nvfp4(seeds, scales, codebook="lcg64"):
+def expand_prq1_to_nvfp4(seeds, scales, codebook="dual32"):
     return expand_prq_to_nvfp4("prq1", seeds, scales, codebook)
