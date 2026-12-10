@@ -549,10 +549,26 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "fc1_token_pool needs the pull dispatch with walking CTAs, no pull_walk_dedup and the default "
                 "Gather-B warps."
             )
+        idle_pull_row_bytes = (
+            self.hidden_size // 2 if self.quant_kind == "nvfp4" else self.hidden_size
+        )
+        self.idle_warp_pull = (
+            self.fc1_token_pool
+            and self.dispatch_protocol == "pull"
+            and self.pull_warps == 0
+            and not impl_desc.get("pull_walk_dedup", False)
+            and self.active_gather_b_warp_count == 4
+            and idle_pull_row_bytes % 512 == 0
+            and idle_pull_row_bytes <= 8192
+        )
+        self.idle_pull_warps_per_cta = 2 if self.idle_warp_pull else 0
+        self.idle_pull_wg2_regs = 128
         if self.pull_warps:
             # The pull warps fetch every row, so the pusher CTAs of the
             # communication grid only copy the index lists.
             default_pusher_ctas = type(self).pull_copy_cta_count
+        elif self.idle_warp_pull:
+            default_pusher_ctas = 0
         elif self.dispatch_protocol == "pull":
             default_pusher_ctas = type(self).pull_pusher_ctas(
                 self.architecture,
@@ -706,6 +722,15 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "refine_participant_groups": self.refine_participant_groups,
                 "dispatch_protocol": self.dispatch_protocol,
                 "pull_warps": self.pull_warps,
+                "idle_warp_pull": self.idle_warp_pull,
+                "idle_pull_lead_tiles": (
+                    ceil_div(
+                        self.launch_cluster_count,
+                        max(1, ceil_div(self.intermediate_gateup_size, self.mma_tiler_mnk[0])),
+                    )
+                    if isinstance(self.intermediate_gateup_size, int)
+                    else 3
+                ),
                 **(
                     {
                         "shared_expert_rows": (
@@ -746,7 +771,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         self.token_pool_capacity = self.token_comm.fc1_token_pool_capacity
         gather_consumer_warps = (
             0
-            if self.fc1_token_pool and not self.token_pool_capacity
+            if (self.fc1_token_pool and not self.token_pool_capacity)
+            or self.idle_warp_pull
             else self.active_gather_b_warp_count
         )
         self.scheduler_consumer_thread_count = (7 + gather_consumer_warps) * 32
@@ -789,6 +815,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "num_scheduler_consumer_threads": self.scheduler_consumer_thread_count,
                 "gather_b_warps": self.active_gather_b_warp_count,
                 "fc1_token_pool_bounded": self.token_pool_capacity > 0,
+                "idle_warp_pull_mailbox": self.idle_warp_pull and self.token_pool_capacity > 0,
                 # The walk writes each route's index lists as it fetches the route
                 # (``_open_walk_claim``), behind the token tile's readiness count.
                 "gather_index_after_gate": self.token_comm.pull_walks,
@@ -1515,7 +1542,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             # Right after it, for the same reason: one word for the capacity and one
             # per local expert, two to each eight-byte slot.
             smem_workspace.register_mbarrier(
-                self.token_pool_plan_region, ceil_div(1 + self.local_expert_count, 2)
+                self.token_pool_plan_region, ceil_div(1 + self.local_expert_count + 6, 2)
             )
         self.scheduler.register_smem_regions(smem_workspace)
         epilogue.register_smem_regions(smem_workspace)
@@ -2327,7 +2354,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         pull_activation = None
         pull_activation_sf = None
         staging_peer_rank_ptr_mapper = None
-        if cutlass.const_expr(self.pull_warps > 0 or self.reduce_topk_in_kernel):
+        if cutlass.const_expr(
+            self.pull_warps > 0 or self.idle_warp_pull or self.reduce_topk_in_kernel
+        ):
             if cutlass.const_expr(staging_peer_rank_ptr_mapper_host is None):
                 raise ValueError(
                     "The pull warps and the in-kernel top-k reduce require the staging allocation's peer offsets."
@@ -2335,7 +2364,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             staging_peer_rank_ptr_mapper = (
                 staging_peer_rank_ptr_mapper_host.make_device_object()
             )
-        if cutlass.const_expr(self.pull_warps > 0):
+        if cutlass.const_expr(self.pull_warps > 0 or self.idle_warp_pull):
             pull_activation = activation
             pull_activation_sf = activation_sf
 
@@ -3263,7 +3292,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 ),
                 dtype=Int32,
             ),
-            cute.make_layout(1 + self.local_expert_count),
+            cute.make_layout(1 + self.local_expert_count + 6),
         )
 
     @cute.jit
@@ -3306,6 +3335,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             capacity = cutlass.select_(carried <= capacity, capacity, Int32(0))
         if lane == Int32(0):
             plan[0] = capacity
+            plan[Int32(1 + self.local_expert_count + 5)] = cutlass.select_(
+                carried > capacity, Int32(1), Int32(0)
+            )
             if linear_cta_idx == Int32(0):
                 record = self._device_workspace.tensor(self.token_pool_record_region)
                 record[0] = carried
@@ -3792,13 +3824,45 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         if (warp_idx >= Int32(self.gather_b_warp_ids[0])) & (
             warp_idx <= Int32(self.gather_b_warp_ids[-1])
         ):
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            if cutlass.const_expr(self.idle_warp_pull):
+                cute.arch.warpgroup_reg_dealloc(self.idle_pull_wg2_regs)
+                lane = thread_idx % Int32(32)
+                overflow = self.token_comm.idle_warp_wait_and_check_overflow(
+                    self._device_workspace, lane
+                )
+                if not overflow:
+                    pull_warp_local = warp_idx - Int32(self.gather_b_warp_ids[0])
+                    if pull_warp_local < Int32(self.idle_pull_warps_per_cta):
+                        self.token_comm.run_idle_warp_pull_v8(
+                            self._device_workspace,
+                            lane,
+                            pull_activation,
+                            pull_activation_sf,
+                            staging_peer_rank_ptr_mapper,
+                        )
+                else:
+                    if cutlass.const_expr(self.token_pool_capacity > 0):
+                        config.mainloop.run_tma_gather_b1_mailbox(
+                            fc1_tma_b_atom=fc1_tma_b_atom,
+                            gather_index=gather_index,
+                            ab_pipeline=token_pipeline,
+                            ab_pipeline_state=gather_b_pipeline_state,
+                            gather_warp_idx=warp_idx - Int32(self.gather_b_warp_ids[0]),
+                            gather_row_offset=pingpong_buffer
+                            * Int32(self.gather_pong_row_offset),
+                            token_pool_plan=token_pool_plan,
+                        )
+            else:
+                cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             # Every sibling executes warpgroup register deallocation above;
             # only the active gather warps consume work and issue Gather4, and
             # none of them under a token pool of every data row, whose FC1 tokens
             # TMA-B loads. Under a pool with a capacity they gather the token
             # tiles past it.
-            if cutlass.const_expr(not self.fc1_token_pool or self.token_pool_capacity):
+            if cutlass.const_expr(
+                (not self.idle_warp_pull)
+                and (not self.fc1_token_pool or self.token_pool_capacity)
+            ):
                 if warp_idx < Int32(
                     self.gather_b_warp_ids[0] + self.active_gather_b_warp_count
                 ):
