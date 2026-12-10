@@ -42,7 +42,9 @@ int32 / int64 CPU tensor, or a list or tuple of Python ints; anything else is re
 pool: the call checks them on the host and runs from them, so the device tensor of the same name is not read and the
 two cannot disagree; a prefill then reads nothing back, and its host-to-device copies do not wait for the stream while
 each is at most 64 KB (8191 sequences; a ragged prefill also copies one row index per whole-chunk token it gathers, so
-8191 such tokens per call), after the pool's first call. They are refused inside a CUDA graph capture. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
+8191 such tokens per call), after the pool's first call. A verify, a stateless call and a call inside a CUDA graph
+capture read the device tensors: there ``cu_seqlens_host`` next to ``cu_seqlens`` is ignored, unchecked, and
+``ssm_state_indices_host``, or ``cu_seqlens_host`` alone, is refused. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
 
 Without ``initial_state`` the call is stateless (the form a trainer's forward pass takes): every sequence is whole and
 runs from the zero state through the pinned prefill kernel alone, also a sequence of one token, so no call shape is a
@@ -604,8 +606,16 @@ def recurrent_kda_batch_invariant(
     B, T = q.shape[:2]
     if B == 0 or T == 0:
         raise unsupported(CLASS, "an empty call", "at least one token")
+    unhosted = None
+    if cu_seqlens_host is not None or ssm_state_indices_host is not None:
+        if num_spec_tokens is not None or initial_state is None:
+            unhosted = "with a verify or without initial_state"
+        else:
+            with torch.cuda.device(dev):
+                if torch.cuda.is_current_stream_capturing():
+                    unhosted = "inside a CUDA graph capture"
     cu_host = None
-    if cu_seqlens_host is not None:
+    if cu_seqlens_host is not None and (unhosted is None or cu_seqlens is None):
         cu_host = _host_ints(cu_seqlens_host, "cu_seqlens_host")
     if cu_seqlens is not None or cu_host is not None:
         if B != 1:
@@ -649,20 +659,14 @@ def recurrent_kda_batch_invariant(
                 "cu_seqlens that are not increasing from 0 to the token count",
                 "nonempty sequences tiling the tokens",
             )
-    if cu_host is not None or ssm_state_indices_host is not None:
-        if num_spec_tokens is not None or initial_state is None:
-            raise unsupported(
-                CLASS,
-                "cu_seqlens_host or ssm_state_indices_host with a verify or without initial_state",
-                "a prefill or decode call on a state pool",
-            )
-        with torch.cuda.device(dev):
-            if torch.cuda.is_current_stream_capturing():
-                raise unsupported(
-                    CLASS,
-                    "cu_seqlens_host or ssm_state_indices_host inside a CUDA graph capture",
-                    "an eager call (a replay would not see new host values)",
-                )
+    if unhosted is not None and (
+        cu_host is not None or ssm_state_indices_host is not None
+    ):
+        raise unsupported(
+            CLASS,
+            f"ssm_state_indices_host, or cu_seqlens_host without cu_seqlens, {unhosted}",
+            "an eager prefill or decode call on a state pool (a replay would not see new host values)",
+        )
     if num_spec_tokens is not None:
         if (
             isinstance(num_spec_tokens, bool)

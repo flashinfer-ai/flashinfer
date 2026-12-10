@@ -378,7 +378,8 @@ def recurrent_kda(
             Serving frameworks that already hold the batch
             offsets on the host should pass them. The values are trusted, not
             checked against the device tensor. With ``batch_invariant=True``
-            they are checked instead; see ``ssm_state_indices_host``.
+            they are checked instead, and ignored where the call reads the
+            device tensor; see ``ssm_state_indices_host``.
             Keyword-only. Default: ``None``.
         seq_order (Optional[torch.Tensor]):
             Optional packed-prefill sequence order, as a contiguous CUDA int32
@@ -552,7 +553,11 @@ def recurrent_kda(
             the host and runs from it; ``ssm_state_indices`` is then not
             read. With ``batch_invariant=True`` ``cu_seqlens_host`` is taken
             the same way (same types, checked, the call runs from it and
-            ``cu_seqlens`` may be omitted) instead of being trusted.
+            ``cu_seqlens`` may be omitted) instead of being trusted. A verify,
+            a call without ``initial_state`` and a call inside a CUDA graph
+            capture read the device tensors: ``cu_seqlens_host`` next to
+            ``cu_seqlens`` is ignored there, and ``ssm_state_indices_host``,
+            or ``cu_seqlens_host`` alone, is refused.
 
     Returns:
         Tuple of ``(output, final_state)`` where ``final_state`` is ``None``

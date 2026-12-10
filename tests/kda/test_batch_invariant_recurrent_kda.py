@@ -1457,7 +1457,7 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
         dict(ssm_state_indices_host=[-1, 0]),
         dict(ssm_state_indices_host=ids),
         dict(ssm_state_indices_host=[0, 1], ssm_state_indices=ids[:1]),
-        dict(cu_seqlens_host=[0, 32, 64], initial_state=None),
+        dict(cu_seqlens_host=[0, 32, 64], initial_state=None, cu_seqlens=None),
         dict(ssm_state_indices_host=[0, 1], initial_state=None, ssm_state_indices=None),
     ]
     for kw in bad:
@@ -1471,16 +1471,77 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
             batch_invariant=True,
             **_fused(p),
         )
-    g = torch.cuda.CUDAGraph()
-    with (
-        pytest.raises(BatchInvariantUnsupportedError, match="capture"),
-        torch.cuda.graph(g),
+    for kw in (
+        dict(cu_seqlens_host=[0, 32, 64], cu_seqlens=None),
+        dict(ssm_state_indices_host=[0, 1]),
     ):
-        call(cu_seqlens_host=[0, 32, 64])
+        g = torch.cuda.CUDAGraph()
+        with (
+            pytest.raises(BatchInvariantUnsupportedError, match="capture"),
+            torch.cuda.graph(g),
+        ):
+            call(**kw)
     with pytest.raises(ValueError, match="batch_invariant"):
         call(batch_invariant=False, ssm_state_indices_host=[0, 1])
     torch.cuda.synchronize()
     assert same_bits(pool, before)
+
+
+@needs_device
+@pytest.mark.parametrize("hint", [[0, 1, 2, 3, 4], [0, 9, 64], "stale"])
+def test_host_offsets_hint_is_ignored_where_the_device_offsets_are_read(hint):
+    """A stateless call and a captured step read ``cu_seqlens``: the hint next to it is neither checked nor used."""
+    h = 16
+    p = params(h)
+    seqs = [make_seq(80, h, SEED + 350 + i, GATES["steep"]) for i in range(4)]
+    cat = [
+        torch.cat([s[key][:32] for s in seqs], 0)[None]
+        for key in ("q", "k", "v", "g", "beta")
+    ]
+    cu = torch.arange(5, dtype=torch.int64, device="cuda") * 32
+    kw = dict(cu_seqlens=cu, batch_invariant=True, **_fused(p))
+    ref = recurrent_kda(*cat, **kw)
+    got = recurrent_kda(*cat, cu_seqlens_host=hint, **kw)
+    if not isinstance(ref, torch.Tensor):
+        got, ref = got[0], ref[0]
+    assert same_bits(got, ref)
+
+    slots = [3, 1, 0, 2]
+    ids = torch.tensor(slots, dtype=torch.int32, device="cuda")
+    cu1 = torch.arange(5, dtype=torch.int64, device="cuda")
+    rows = []
+    for extra in ({}, dict(cu_seqlens_host=hint)):
+        pool = new_pool(seqs, slots)
+        bi_prefill([sub(s, 0, 40) for s in seqs], pool, slots, p)
+        static = {key: t[None].clone() for key, t in tokens(seqs, [40] * 4).items()}
+
+        def step(pool=pool, static=static, extra=extra):
+            return recurrent_kda(
+                *(static[key] for key in ("q", "k", "v", "g", "beta")),
+                initial_state=pool,
+                ssm_state_indices=ids,
+                cu_seqlens=cu1,
+                batch_invariant=True,
+                **_fused(p),
+                **extra,
+            )[0]
+
+        eager = step(extra={}).clone()
+        g = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(g):
+            out = step()
+        torch.cuda.synchronize()
+        got = [eager]
+        for t in range(41, 44):
+            for key, tok in tokens(seqs, [t] * 4).items():
+                static[key].copy_(tok[None])
+            g.replay()
+            torch.cuda.synchronize()
+            got.append(out.clone())
+        rows.append(torch.cat(got))
+        rows.append(pool.clone())
+    assert same_bits(rows[0], rows[2]) and same_bits(rows[1], rows[3])
 
 
 @needs_device
