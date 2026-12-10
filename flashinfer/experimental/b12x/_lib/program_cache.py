@@ -20,6 +20,7 @@ from .compile_plan import (
     evict_unretained_triton,
     program_keys,
     retained_program_keys,
+    triton_kernel_caches,
 )
 
 _CACHES = weakref.WeakSet()
@@ -179,6 +180,69 @@ def evict_unretained(keep):
                     mirror.pop(key, None)
             removed += len(obsolete)
     return removed + evict_unretained_triton(keep)
+
+
+def _cache_containers():
+    """(entries, mirrors, lock, key_cache) of every process-wide program cache."""
+    for cache in tuple(_CACHES):
+        yield cache._values, (), cache._lock, None
+    for cache, mirrors, lock in _MAPPING_CACHES:
+        yield cache, mirrors, lock, None
+    for kernel_cache, key_cache in triton_kernel_caches():
+        yield kernel_cache, (), None, key_cache
+
+
+def program_cache_snapshot():
+    """The keys that every process-wide program cache holds now.
+
+    Pass it to ``discard_added_programs`` to drop exactly what a later failed
+    preparation added. The snapshot holds its containers until it is dropped.
+    """
+    snapshot = {}
+    for entries, _, lock, _ in _cache_containers():
+        with lock if lock is not None else nullcontext():
+            snapshot[id(entries)] = (entries, frozenset(entries))
+    return snapshot
+
+
+def discard_added_programs(snapshot, owned, keep=frozenset()):
+    """Remove the cache entries added since ``snapshot`` whose programs all
+    belong to ``owned`` (the programs one failed job compiled or used) and are
+    not all in ``keep`` (live plans) or retained by a captured graph; return
+    their count.
+
+    Entries that existed at the snapshot are never removed. An entry that
+    another job added meanwhile is removed only if all its programs are also
+    in ``owned``.
+    """
+    owned = frozenset(owned)
+    keep = frozenset(keep) | retained_program_keys()
+    removed = 0
+    for entries, mirrors, lock, key_cache in _cache_containers():
+        known = snapshot.get(id(entries))
+        before = known[1] if known is not None and known[0] is entries else frozenset()
+        with lock if lock is not None else nullcontext():
+            added = []
+            for key, value in entries.items():
+                programs = frozenset(program_keys(value))
+                if (
+                    key not in before
+                    and programs
+                    and programs <= owned
+                    and not programs <= keep
+                ):
+                    added.append(key)
+            for key in added:
+                del entries[key]
+                for mirror in mirrors:
+                    mirror.pop(key, None)
+            if key_cache is not None and added:
+                dropped = set(added)
+                for key, value in tuple(key_cache.items()):
+                    if value in dropped:
+                        del key_cache[key]
+        removed += len(added)
+    return removed
 
 
 def _check(result):
