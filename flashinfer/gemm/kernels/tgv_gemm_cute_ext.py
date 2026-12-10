@@ -869,6 +869,9 @@ class TgvGemmCuteExtKernel:
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)  # phase 0: 32 of 160
         cute.arch.relinquish_tmem_alloc_permit(is_two_cta=self.use_2cta)
+        # tcgen05.alloc's smem write of the TMEM address must be ordered before the
+        # other lanes of this warp read it back.
+        cute.arch.sync_warp()
 
         # Bind acc_layout to the just-allocated TMEM ptr. Drop the trailing
         # AccStage=1 mode so the MMA atom sees (MMA, Mma_M, Mma_N).
