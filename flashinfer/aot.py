@@ -1450,6 +1450,7 @@ def gen_all_modules(
             has_sm100
             or has_sm100f
             or has_sm103
+            or has_sm107
             or has_sm110
             or has_sm120
             or has_sm120f
@@ -1469,8 +1470,6 @@ def gen_all_modules(
                         *dtype_combo, dim, dstate, ntokens, cs_dtype, na_dtype
                     )
                 )
-        if has_sm90:
-            jit_specs.append(gen_gdn_prefill_sm90_module())
         # FP4 KV cache quantization/dequantization
         jit_specs.append(gen_fp4_kv_dequantization_module())
         if has_sm100 or has_sm103 or has_sm110 or has_sm120 or has_sm121:
