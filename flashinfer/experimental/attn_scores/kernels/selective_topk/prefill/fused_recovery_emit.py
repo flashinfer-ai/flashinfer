@@ -110,8 +110,12 @@ def finish_recovery(
     threads: cutlass.Constexpr = 256,
     deterministic: cutlass.Constexpr = False,
     sort: cutlass.Constexpr = True,
+    vals=None,
+    values: cutlass.Constexpr = False,
 ):
     required = min(k, ends[row] - starts[row])
+    # Score output (``values``) is emitted by the unordered selectors only.
+    assert not (deterministic and values)
     if cutlass.const_expr(deterministic):
         lane = tid % 32
         count = cutlass.Int32(0)
@@ -167,7 +171,9 @@ def finish_recovery(
             maximum = max(maximum, cute.arch.shuffle_sync_bfly(maximum, 1 << step))
         span = (candidates.shape[1] - 8) // 8
         if (total >= required) & (maximum <= span):
-            select_stream(row, tid, candidates, total, required, hist, out, k, dtype)
+            select_stream(
+                row, tid, candidates, total, required, hist, out, k, dtype, vals, values
+            )
         else:
             sampled_fallback(
                 row,
@@ -187,6 +193,8 @@ def finish_recovery(
                 packed,
                 sample_storage,
                 threads,
+                vals,
+                values,
             )
 
 

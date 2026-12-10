@@ -23,6 +23,26 @@ the -1 padding. It sorts indices, not scores. Both flags are fixed at
 construction and default to False. Without `deterministic`, `sort` adds a
 final sort launch; with it, selection writes sorted rows directly.
 
+`return_logits=True` (H64 MXFP8 without a DS-V4 policy or `deterministic`)
+makes the engine also publish, per run, the score of every returned index and
+each query's valid length; read `logits` (`logits_dtype`, -inf padded,
+aligned with the indices) and `valid_lengths` after `run`. The selector and
+the recovery stage store the score next to each index they emit, so no key is
+scored twice. Queries that see at most TopK keys are the exception: no stage
+scores their keys, so in this mode the selector sends them through recovery,
+which emits them from its dense scores.
+
+`ordered=True` adds a stage that writes each query's indices in ascending order
+(scores move with them, the -1 padding goes last) and publishes
+`valid_lengths`. It ranks the selected indices with a bitmap over the keys, so
+it works for every configuration with at most 524,288 stored keys.
+`paired_head_sum=True` (H64 MXFP4/MXFP8, `relu_strict`) reduces the four FP32 head
+chains as `(c0+c2)+(c1+c3)`, the order of cuDNN DSA's dense MXFP8 indexer
+scores. With `return_logits`, `ordered` and `paired_head_sum` the output is the
+(indices, lengths, logits) triple of that reference, up to which of several
+keys tied at the cutoff score is kept. These three options require
+`backend="cutedsl"`.
+
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
 same scale granularity. For block-scaled input, pass Q scales as uint8[R,H,4]

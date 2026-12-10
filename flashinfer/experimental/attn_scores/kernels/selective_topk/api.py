@@ -65,6 +65,10 @@ class ThrowawayTopK:
         deterministic=False,
         sort=False,
         _prefix_rows=False,
+        values=False,
+        out_values=None,
+        out_lengths=None,
+        ordered=False,
     ):
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
@@ -280,6 +284,10 @@ class ThrowawayTopK:
             deterministic=deterministic,
             sort=sort,
             _prefix_rows=_prefix_rows,
+            values=values,
+            out_values=out_values,
+            out_lengths=out_lengths,
+            ordered=ordered,
         )
         self.__dict__.update(backend.__dict__)
         self.effective_logits_dtype = (

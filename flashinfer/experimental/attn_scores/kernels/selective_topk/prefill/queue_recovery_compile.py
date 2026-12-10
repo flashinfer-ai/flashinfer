@@ -38,6 +38,8 @@ def _compile_gemm(
     single_row_tasks=False,
     deterministic=False,
     sort=True,
+    emit_values=False,
+    flex_reduction=False,
 ):
     block_fp8 = qkv_dtype == "mxfp8"
     if block_fp8:
@@ -126,6 +128,14 @@ def _compile_gemm(
         ):
             raise ValueError("single-row recovery requires native H32 MXFP4 Top512")
         from .single_row_recovery import FP4PrefillMQALogitsKernel as GEMM
+    if emit_values:
+        if not block_fp8 or heads != 64 or deterministic:
+            raise ValueError("score output supports unordered H64 MXFP8 recovery only")
+        attrs.update(emit_values=True)
+    if flex_reduction:
+        if not GEMM.__module__.endswith(".fp4_queue_recovery"):
+            raise ValueError("flex_reduction requires the block-scaled recovery")
+        attrs.update(flex_reduction=True)
     kernel = GEMM(**attrs, deterministic=deterministic, sort=sort)
     # Fix contiguous head/feature dimensions for TMA and MMA, while rows remain dynamic.
     tensors = []

@@ -92,6 +92,17 @@ class FP8MQATopKWrapper:
         Prefer smaller indices at the cutoff when scores tie.
     sort : bool
         Return the selected indices in ascending order.
+    return_logits : bool
+        Also publish the score of every returned index and each query's
+        valid length (H64 MXFP8, ``backend="cutedsl"``). Read ``logits`` and
+        ``valid_lengths`` after ``run``.
+    ordered : bool
+        Return indices in ascending order with the -1 padding last; scores
+        move with them and ``valid_lengths`` is published.
+    paired_head_sum : bool
+        Reduce the four FP32 head chains as ``(c0+c2)+(c1+c3)`` (H64
+        MXFP4/MXFP8, ``relu_strict``), the order of cuDNN DSA's dense MXFP8
+        indexer scores.
 
     Notes
     -----
@@ -161,6 +172,9 @@ class FP8MQATopKWrapper:
         deterministic: bool = False,
         sort: bool = False,
         declare_specialized_contract: bool = False,
+        return_logits: bool = False,
+        ordered: bool = False,
+        paired_head_sum: bool = False,
     ) -> None:
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
@@ -194,6 +208,16 @@ class FP8MQATopKWrapper:
             deterministic=deterministic,
             sort=sort,
         )
+        if return_logits or ordered or paired_head_sum:
+            if backend != "cutedsl":
+                raise ValueError(
+                    "return_logits, ordered and paired_head_sum require backend='cutedsl'"
+                )
+            options.update(
+                return_logits=return_logits,
+                ordered=ordered,
+                paired_head_sum=paired_head_sum,
+            )
         self._capacity_plan: Any
         if backend == "specialized":
             # Agent-generated SM103 kernel for aligned full prefill
@@ -533,6 +557,27 @@ class FP8MQATopKWrapper:
     def candidate_valid_lens(self) -> torch.Tensor:
         """Live token counts in the published candidate domain, per query."""
         return self._capacity_plan.candidate_valid_lens
+
+    @property
+    def logits(self) -> torch.Tensor:
+        """Scores [Q, top_k] of the indices of the last ``run``, -inf padded.
+
+        Requires ``return_logits=True``. Q is the row count of the last plan.
+        Storage is shared across layers and graph replays.
+        """
+        if self._backend != "cutedsl":
+            raise RuntimeError("logits require backend='cutedsl'")
+        return self._capacity_plan.logits
+
+    @property
+    def valid_lengths(self) -> torch.Tensor:
+        """int32 [Q]: valid indices per query of the last ``run``.
+
+        Requires ``return_logits=True`` or ``ordered=True``.
+        """
+        if self._backend != "cutedsl":
+            raise RuntimeError("valid_lengths require backend='cutedsl'")
+        return self._capacity_plan.valid_lengths
 
     @property
     def top_k(self) -> int:

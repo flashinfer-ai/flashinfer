@@ -18,9 +18,25 @@ No thresholds depend on the dataset or KV length.
 import cutlass
 import cutlass.cute as cute
 
+from .selection import key_score
 
+
+# ``vals``/``vdtype`` are optional: when a dtype is given, every index stored
+# into ``out`` gets its score (recovered from the selection key) stored at the
+# same slot of ``vals``.
 @cute.jit
-def refine(ck, ci, m, need, above, tid, out, threads: cutlass.Constexpr):
+def refine(
+    ck,
+    ci,
+    m,
+    need,
+    above,
+    tid,
+    out,
+    threads: cutlass.Constexpr,
+    vals=None,
+    vdtype: cutlass.Constexpr = None,
+):
     lane = cute.arch.lane_idx()
     warp = tid // 32
     if need == 1:
@@ -40,6 +56,8 @@ def refine(ck, ci, m, need, above, tid, out, threads: cutlass.Constexpr):
                     slot = other_slot
             if lane == 0:
                 out[above] = ci[slot]
+                if cutlass.const_expr(vdtype is not None):
+                    vals[above] = vdtype(key_score(best))
     elif (m <= 64) & (m - need <= 4):
         if warp == 0:
             live0 = lane < m
@@ -71,13 +89,19 @@ def refine(ck, ci, m, need, above, tid, out, threads: cutlass.Constexpr):
             mask1 = cute.arch.vote_ballot_sync(live1)
             lower = (cutlass.Uint32(1) << lane) - 1
             if live0:
-                out[above + cutlass.Int32(cute.arch.popc(mask0 & lower))] = ci[lane]
+                pos0 = above + cutlass.Int32(cute.arch.popc(mask0 & lower))
+                out[pos0] = ci[lane]
+                if cutlass.const_expr(vdtype is not None):
+                    vals[pos0] = vdtype(key_score(key0))
             if live1:
-                out[
+                pos1 = (
                     above
                     + cutlass.Int32(cute.arch.popc(mask0))
                     + cutlass.Int32(cute.arch.popc(mask1 & lower))
-                ] = ci[lane + 32]
+                )
+                out[pos1] = ci[lane + 32]
+                if cutlass.const_expr(vdtype is not None):
+                    vals[pos1] = vdtype(key_score(key1))
     elif m <= 32:
         voter = cutlass.Uint32(0xFFFFFFFF)
         if lane < m:
@@ -88,6 +112,8 @@ def refine(ck, ci, m, need, above, tid, out, threads: cutlass.Constexpr):
             rank = cutlass.Int32(cute.arch.popc(cute.arch.vote_ballot_sync(less)))
             if (lane == 0) & (rank < need):
                 out[above + rank] = ci[item]
+                if cutlass.const_expr(vdtype is not None):
+                    vals[above + rank] = vdtype(key_score(target))
     else:
         for item in cutlass.range(warp, m, threads // 32):
             key = cutlass.Uint32(ck[item])
@@ -101,10 +127,23 @@ def refine(ck, ci, m, need, above, tid, out, threads: cutlass.Constexpr):
                 rank += cutlass.Int32(cute.arch.popc(cute.arch.vote_ballot_sync(less)))
             if (lane == 0) & (rank < need):
                 out[above + rank] = ci[item]
+                if cutlass.const_expr(vdtype is not None):
+                    vals[above + rank] = vdtype(key_score(key))
 
 
 @cute.jit
-def refine_quantized(ck, ci, m, need, above, tid, out, threads: cutlass.Constexpr):
+def refine_quantized(
+    ck,
+    ci,
+    m,
+    need,
+    above,
+    tid,
+    out,
+    threads: cutlass.Constexpr,
+    vals=None,
+    vdtype: cutlass.Constexpr = None,
+):
     # Coarsely quantized logits often fill a boundary bin with one score.
     # Each warp proves equality independently; no additional CTA barrier is
     # needed after the caller's boundary-candidate publication barrier.
@@ -119,5 +158,7 @@ def refine_quantized(ck, ci, m, need, above, tid, out, threads: cutlass.Constexp
     if uniform:
         for j in cutlass.range(tid, need, threads):
             out[above + j] = ci[j]
+            if cutlass.const_expr(vdtype is not None):
+                vals[above + j] = vdtype(key_score(first))
     else:
-        refine(ck, ci, m, need, above, tid, out, threads)
+        refine(ck, ci, m, need, above, tid, out, threads, vals, vdtype)

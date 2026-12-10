@@ -13,7 +13,7 @@
 
 import cutlass
 import cutlass.cute as cute
-from .selection import score_key, candidate_score
+from .selection import score_key, candidate_score, candidate_logit
 from .bank_local_index import bank_index
 
 
@@ -45,7 +45,11 @@ def select_stream(
     header_slots: cutlass.Constexpr = 8,
     storage_banks: cutlass.Constexpr = 0,
     warp_uniform_counts: cutlass.Constexpr = False,
+    vals=None,
+    values: cutlass.Constexpr = False,
 ):
+    # With ``values``, ``vals`` is the [rows, k] score tensor in ``dtype``; every
+    # emitted index gets its candidate score at the same slot, padding gets -inf.
     if cutlass.const_expr(storage_banks == 0):
         storage_banks = banks
     bank_threads = threads // banks
@@ -165,6 +169,8 @@ def select_stream(
         hist[1] = above
     for i in cutlass.range(required + tid, k, threads):
         out[row, i] = -1
+        if cutlass.const_expr(values):
+            vals[row, i] = dtype(float("-inf"))
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)
     for base in cutlass.range(0, loop_count, bank_threads):
         offset = base + local
@@ -201,10 +207,18 @@ def select_stream(
             out[row, pos] = bank_index(
                 entry, source.element_type == cutlass.Int32, bank, bank_local
             )
+            if cutlass.const_expr(values):
+                vals[row, pos] = candidate_logit(
+                    entry, dtype, source.element_type == cutlass.Int32
+                )
         if tie:
             pos = tie_base + cutlass.Int32(cute.arch.popc(mt & lower))
             if pos < required:
                 out[row, pos] = bank_index(
                     entry, source.element_type == cutlass.Int32, bank, bank_local
                 )
+                if cutlass.const_expr(values):
+                    vals[row, pos] = candidate_logit(
+                        entry, dtype, source.element_type == cutlass.Int32
+                    )
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)
