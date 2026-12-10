@@ -108,7 +108,9 @@ class _CapacitySelectiveTopKPlan:
         self._strategy = strategy
         if strategy == "ratchet":
             if max_batch_size != 1:
-                raise ValueError("strategy='ratchet' currently requires max_batch_size=1")
+                raise ValueError(
+                    "strategy='ratchet' currently requires max_batch_size=1"
+                )
             if publish_candidate_blocks or candidate_capacity:
                 raise ValueError(
                     "strategy='ratchet' does not support candidate block publishing/consumption"
@@ -118,9 +120,13 @@ class _CapacitySelectiveTopKPlan:
                     "strategy='ratchet' supports qkv_dtype in ('fp8', 'mxfp4') with num_heads in (32, 64)"
                 )
             if logits_dtype != torch.float32:
-                raise ValueError("strategy='ratchet' currently requires logits_dtype=torch.float32")
+                raise ValueError(
+                    "strategy='ratchet' currently requires logits_dtype=torch.float32"
+                )
             if qkv_dtype == "mxfp4" and (num_heads != 32 or top_k != 512):
-                raise ValueError("MXFP4 strategy='ratchet' requires num_heads=32 and top_k=512")
+                raise ValueError(
+                    "MXFP4 strategy='ratchet' requires num_heads=32 and top_k=512"
+                )
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
         if type(deterministic) is not bool:
@@ -462,7 +468,9 @@ class _CapacitySelectiveTopKPlan:
                             self._candidate_starts
                             if self._sparse_candidates
                             else self._starts,
-                            self._candidate_ends if self._sparse_candidates else self._ends,
+                            self._candidate_ends
+                            if self._sparse_candidates
+                            else self._ends,
                             k_scale=score_scale,
                             q_scale=self._q_scale,
                             top_k=self.top_k,

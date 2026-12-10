@@ -21,9 +21,9 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.ratchet 
 )
 
 
-_HAS_SM100 = (
-    torch.cuda.is_available()
-    and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+    (10, 0),
+    (10, 3),
 )
 _requires_sm100 = pytest.mark.skipif(
     not _HAS_SM100,
@@ -109,7 +109,24 @@ def _fp8_reference_scores(q, k, weights, k_scale):
 def _mxfp4_unpack_fp4_e2m1(packed: torch.Tensor) -> torch.Tensor:
     """Unpack packed uint8 MXFP4 [..., 64] -> float32 [..., 128]."""
     lut = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
         device=packed.device,
         dtype=torch.float32,
     )
@@ -185,7 +202,9 @@ def _assert_exact_topk(
         assert not missing, f"row {r}: missed {len(missing)} keys strictly above kth"
 
 
-def _make_fp8_inputs(m, n, heads, *, seed=0, tie_fraction=0.0, weight_dtype=torch.float32):
+def _make_fp8_inputs(
+    m, n, heads, *, seed=0, tie_fraction=0.0, weight_dtype=torch.float32
+):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     q = (torch.randn((m, heads, 128), generator=gen, device="cuda") * 0.5).to(
         torch.float8_e4m3fn
@@ -210,7 +229,9 @@ def _make_fp8_inputs(m, n, heads, *, seed=0, tie_fraction=0.0, weight_dtype=torc
 
 def _make_mxfp4_inputs(m, n, heads=32, *, seed=0, tie_fraction=0.0):
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    q = torch.randint(0, 256, (m, heads, 64), generator=gen, device="cuda", dtype=torch.uint8)
+    q = torch.randint(
+        0, 256, (m, heads, 64), generator=gen, device="cuda", dtype=torch.uint8
+    )
     k = torch.randint(0, 256, (n, 64), generator=gen, device="cuda", dtype=torch.uint8)
     q_scale = (
         torch.full((m, heads, 4), 127, device="cuda", dtype=torch.uint8)
@@ -362,8 +383,12 @@ def test_wrapper_strategy_ratchet_multilayer_and_cudagraph(qkv_dtype):
         scores0 = _fp8_reference_scores(q0, k0, w0, ks0)
         scores1 = _fp8_reference_scores(q1, k1, w1, ks1)
     else:
-        q0, k0, w0, qs0, ks0 = _make_mxfp4_inputs(m, n, heads, seed=101, tie_fraction=0.20)
-        q1, k1, w1, qs1, ks1 = _make_mxfp4_inputs(m, n, heads, seed=202, tie_fraction=0.0)
+        q0, k0, w0, qs0, ks0 = _make_mxfp4_inputs(
+            m, n, heads, seed=101, tie_fraction=0.20
+        )
+        q1, k1, w1, qs1, ks1 = _make_mxfp4_inputs(
+            m, n, heads, seed=202, tie_fraction=0.0
+        )
         scores0 = _mxfp4_reference_scores(q0, k0, w0, qs0, ks0)
         scores1 = _mxfp4_reference_scores(q1, k1, w1, qs1, ks1)
 
@@ -453,10 +478,14 @@ def test_ratchet_all_tie_plateau_deterministic(qkv_dtype):
 
     m, n, heads, top_k = 32, 32768, 32, 512
     if qkv_dtype == "fp8":
-        q, k, weights, k_scale = _make_fp8_inputs(m, n, heads, seed=99, tie_fraction=1.0)
+        q, k, weights, k_scale = _make_fp8_inputs(
+            m, n, heads, seed=99, tie_fraction=1.0
+        )
         q_scale = None
     else:
-        q, k, weights, q_scale, k_scale = _make_mxfp4_inputs(m, n, heads, seed=99, tie_fraction=1.0)
+        q, k, weights, q_scale, k_scale = _make_mxfp4_inputs(
+            m, n, heads, seed=99, tie_fraction=1.0
+        )
 
     starts = torch.zeros((m,), device="cuda", dtype=torch.int32)
     ends = torch.full((m,), n, device="cuda", dtype=torch.int32)

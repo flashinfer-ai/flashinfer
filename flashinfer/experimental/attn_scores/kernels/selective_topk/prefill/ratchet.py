@@ -446,40 +446,19 @@ class RatchetTopK:
         self.schedule = eff_schedule
         self.wave_ranges = _geometric_wave_ranges(nt, top_k, schedule=eff_schedule)
         self.use_jump = eff_schedule in ("safe_jump", "jump")
-        self.use_multijump = (
-            eff_schedule == "safe_jump"
-            and os.environ.get("FLASHINFER_RATCHET_MULTIJUMP", "1") != "0"
-        )
-        w0_jump_min_k = int(
-            os.environ.get("FLASHINFER_RATCHET_W0_JUMP_MIN_K", "2048") or "2048"
-        )
-        self.w0_jump_cert = (
-            os.environ.get("FLASHINFER_RATCHET_W0_JUMP_CERT", "centered")
-            .strip()
-            .lower()
-        )
-        if self.w0_jump_cert not in ("centered", "uncentered"):
-            raise ValueError(
-                f"Unsupported FLASHINFER_RATCHET_W0_JUMP_CERT={self.w0_jump_cert!r}"
-            )
+        self.use_multijump = eff_schedule == "safe_jump"
+        self.w0_jump_cert = "centered"
         self.use_w0_jump = (
             eff_schedule == "safe_jump"
-            and os.environ.get("FLASHINFER_RATCHET_W0_JUMP", "1") != "0"
-            and os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
             and len(self.wave_ranges) >= 3
-            and top_k >= w0_jump_min_k
+            and top_k >= 2048
             and (self.wave_ranges[0][1] * 256) <= (4096 if top_k == 512 else 8192)
         )
         self.jump_cfgs = {}
         if self.use_jump:
             self.jump_wave_idx = len(self.wave_ranges) - 2
             z_cluster = 11.0 if eff_schedule == "safe_jump" else 10.0
-            z_emp_env = os.environ.get("FLASHINFER_RATCHET_JUMP_Z_EMP")
-            z_emp = (
-                float(z_emp_env)
-                if z_emp_env is not None
-                else (4.0 if eff_schedule == "safe_jump" else 0.0)
-            )
+            z_emp = 4.0 if eff_schedule == "safe_jump" else 0.0
             jump_waves = (
                 list(range(1, len(self.wave_ranges) - 1))
                 if (self.use_multijump and len(self.wave_ranges) >= 4)
@@ -539,7 +518,7 @@ class RatchetTopK:
         # across the full sequence so 16K buried needles & contiguous tie blocks never miss
         # the prefix) and run the giant final wave W_{W-1} at 2,048-key super-tile granularity
         # (hoisted sTiles LDS + 256 KiB contiguous TMA):
-        #   - H64: final wave on all aligned configs (W2 super-tile opt-in only via env var).
+        #   - H64: final wave on all aligned configs.
         #   - H32 (top_k < 2048, i.e. non-pair_queries): final wave when prefix >= 160 tiles
         #     (H32 K=2048 pair_queries stays at tile_mult=1).
         aligned_8 = (
@@ -547,24 +526,12 @@ class RatchetTopK:
             and (len(self.wave_ranges) >= 2)
             and (nt % 8 == 0)
             and all((s % 8 == 0) and (t % 8 == 0) for s, t in self.wave_ranges)
-            and (os.environ.get("FLASHINFER_RATCHET_SUPERTILE", "1") != "0")
         )
-        h32_st_on = os.environ.get("FLASHINFER_RATCHET_H32_SUPERTILE", "1") != "0"
-        h64_w2_on = os.environ.get("FLASHINFER_RATCHET_H64_W2_SUPERTILE", "0") != "0"
         if aligned_8 and heads == 64:
-            if (
-                h64_w2_on
-                and len(self.wave_ranges) >= 4
-                and nt >= 4096
-                and sum(t for _, t in self.wave_ranges[:-2]) >= 160
-            ):
-                self.supertile_from_wave = len(self.wave_ranges) - 2
-            else:
-                self.supertile_from_wave = len(self.wave_ranges) - 1
+            self.supertile_from_wave = len(self.wave_ranges) - 1
         elif (
             aligned_8
             and heads == 32
-            and h32_st_on
             and top_k < 2048
             and sum(t for _, t in self.wave_ranges[:-1]) >= 160
         ):
@@ -634,16 +601,15 @@ class RatchetTopK:
             max_smem_tiles = ((max(t for _, t in self.wave_ranges) + 31) // 32) * 32
             self.final_max_smem_tiles = max_smem_tiles
 
-        # L2-resident final-wave K2 chunking for >= 1M FP8 H64 sequences whose final wave
+        # L2-resident final-wave K2 chunking for >= 768K FP8 H64 sequences whose final wave
         # K working set (> 52 MB) evicts B200 L2 cache across persistent Q-block waves.
         # Sub-waves share the exact same threshold & self.buf via ratchet_resume_cursor=True
         # (zero extra K3 stages, +3 KiB tile tables, bit-identical candidate set).
-        w3_chunks_n = int(os.environ.get("FLASHINFER_RATCHET_W3_L2_CHUNKS", "3") or "0")
+        w3_chunks_n = 3
         if (
             (not is_mxfp4)
             and (heads == 64)
             and len(self.waves) >= 2
-            and w3_chunks_n >= 2
             and self.wave_ranges[-1][1] > 1600
         ):
             last_w = self.waves[-1]
@@ -686,8 +652,7 @@ class RatchetTopK:
         self.buf = torch.empty((m, cols_filt), device=dev, dtype=torch.int64)
         max_dense_w0_keys = 4096 if top_k == 512 else 8192
         self.use_w0_dense = (
-            os.environ.get("FLASHINFER_RATCHET_W0_DENSE", "1") == "1"
-            and not (self.use_jump and self.jump_wave_idx == 0)
+            not (self.use_jump and self.jump_wave_idx == 0)
             and w0_keys <= max_dense_w0_keys
             and w0_keys <= 2 * cols_filt
         )
@@ -785,14 +750,14 @@ class RatchetTopK:
         k2_w0_fn = _compile_mxfp4_ratchet_k2(0, False, max_smem_tiles, cols0, prepare_sf, sms, _sig(k2_w0_args[:-2]), use_relu_trick=use_relu_trick, pdl=self.pdl, w0_dense=self.use_w0_dense)
         k2_filt_fn = _compile_mxfp4_ratchet_k2(64, True, max_smem_tiles, cols_filt, prepare_sf, sms, _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])), use_relu_trick=use_relu_trick, pdl=self.pdl)
 
-        seed_fast = os.environ.get("FLASHINFER_RATCHET_SEED_FAST", "1") != "0"
-        seed_cache12 = os.environ.get("FLASHINFER_RATCHET_SEED_CACHE12", "1") != "0"
-        seed_mb = int(os.environ.get("FLASHINFER_RATCHET_SEED_MIN_BLOCKS", "0") or "0")
+        seed_fast = True
+        seed_cache12 = True
+        seed_mb = 0
         w0_jump = 0 in self.jump_cfgs
         w0_j_rcfg, w0_j_ccfg = self.jump_cfgs.get(0, (0, 0))
         if self.use_w0_dense:
-            w0k3_fast = os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
-            w0k3_mb = int(os.environ.get("FLASHINFER_RATCHET_W0K3_MIN_BLOCKS", "0") or "0")
+            w0k3_fast = True
+            w0k3_mb = 0
             k3_w0_fn = compile_ratchet_dense_w0_selector(
                 512,
                 8,
@@ -1081,14 +1046,14 @@ class RatchetTopK:
             else None
         )
 
-        seed_fast = os.environ.get("FLASHINFER_RATCHET_SEED_FAST", "1") != "0"
-        seed_cache12 = os.environ.get("FLASHINFER_RATCHET_SEED_CACHE12", "1") != "0"
-        seed_mb = int(os.environ.get("FLASHINFER_RATCHET_SEED_MIN_BLOCKS", "0") or "0")
+        seed_fast = True
+        seed_cache12 = True
+        seed_mb = 0
         w0_jump = 0 in self.jump_cfgs
         w0_j_rcfg, w0_j_ccfg = self.jump_cfgs.get(0, (0, 0))
         if self.use_w0_dense:
-            w0k3_fast = os.environ.get("FLASHINFER_RATCHET_W0K3_FAST", "1") != "0"
-            w0k3_mb = int(os.environ.get("FLASHINFER_RATCHET_W0K3_MIN_BLOCKS", "0") or "0")
+            w0k3_fast = True
+            w0k3_mb = 0
             k3_w0_fn = compile_ratchet_dense_w0_selector(
                 top_k,
                 num_banks,
