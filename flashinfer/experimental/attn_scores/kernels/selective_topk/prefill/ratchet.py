@@ -91,9 +91,12 @@ def _geometric_wave_ranges(nt: int, top_k: int, schedule: str = "fast"):
             else:
                 cuts = [24, 112, 448, 1536]
         else:
-            # w0=32 (8,192 keys) fits 100% in K>=1024 8,192-entry SMEM cache across all lengths
-            if nt <= 1280:
+            # w0=32 (8,192 keys) fits 100% in K>=1024 8,192-entry SMEM cache across all lengths.
+            # Keep every wave's expansion ratio <= ~5.3x (avoid 6.6x-8x cliff at 256K-384K).
+            if nt <= 768:
                 cuts = [32, 160]
+            elif nt <= 1536:
+                cuts = [32, 112, 352]
             elif nt <= 2400:
                 cuts = [32, 144, 608]
             else:
