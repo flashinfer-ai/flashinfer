@@ -4,6 +4,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -36,9 +37,11 @@ sys.modules["flashinfer.moe_ep"] = SimpleNamespace(available_backends=lambda: []
 def pytest_configure(config):
     config.addinivalue_line("markers", "gpu_resources: test GPU requirements")
     config.addinivalue_line("markers", "arch_blackwell: test architecture")
+    config.addinivalue_line("markers", "megamoe_bi: strict BI qualification")
 """
     )
-    (tmp_path / "test_cases.py").write_text("""
+    (tmp_path / "test_cases.py").write_text(
+        """
 import pytest
 def test_ordinary(): pass
 @pytest.mark.gpu_resources(count=2)
@@ -49,7 +52,8 @@ def test_torchrun(): pass
 def test_mpi(): pass
 @pytest.mark.gpu_resources(count=1, launcher="torchrun", ranks=4)
 def test_shared_gpu(): pass
-""")
+"""
+    )
 
 
 def _environment(world=None, mpi=None):
@@ -148,13 +152,47 @@ def test_reserved_resource_guards_fail_instead_of_skipping(tmp_path, case):
     assert case_result.find("skipped") is None
 
 
-@pytest.mark.parametrize("mode,expected", [("single", 1), ("multi", 4)])
+def test_bi_qualification_plan_runs_without_site_packages(tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(ROOT / "tests/moe_ep/qualify_batch_invariant.py"),
+            "--suite",
+            "multi",
+            "--output-dir",
+            str(tmp_path),
+            "--plan",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["status"] == "planned"
+    assert [stage["suite"] for stage in plan["stages"]] == ["multi"]
+
+
+@pytest.mark.parametrize("mode,expected", [("single", 1), ("multi", 5)])
 def test_qualification_worker_selects_the_requested_resource_mode(
     tmp_path, mode, expected
 ):
     _suite(tmp_path)
+    source = tmp_path / "test_cases.py"
+    source.write_text(
+        source.read_text()
+        + """
+from tests.comm.test_helpers.distributed import gpu_cases
+@pytest.mark.megamoe_bi
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4], launcher="torchrun"))
+def test_sized_ep(ep_world_size): pass
+"""
+    )
     bootstrap = tmp_path / "qualify.py"
-    bootstrap.write_text(f"""
+    bootstrap.write_text(
+        f"""
 import sys
 from types import SimpleNamespace
 sys.modules["torch"] = SimpleNamespace(cuda=SimpleNamespace(set_device=lambda _: None))
@@ -162,7 +200,8 @@ from tests.moe_ep import qualify_batch_invariant as qualify
 qualify.preflight_gpu = lambda *args: "sm_100"
 qualify.suite_files = lambda *args: ["test_cases.py"]
 qualify.worker(SimpleNamespace(suite={mode!r}, output_dir={str(tmp_path / "qualified")!r}, arch=None, families=("bf16",)))
-""")
+"""
+    )
     env = _environment(
         "4" if mode == "multi" else None, "4" if mode == "multi" else None
     )
@@ -179,6 +218,13 @@ qualify.worker(SimpleNamespace(suite={mode!r}, output_dir={str(tmp_path / "quali
     report = json.loads((tmp_path / "qualified/rank-0.json").read_text())
     assert report["passed"] == expected
     assert not report["skipped"]
+
+    ep_cases = [
+        case.attrib["name"]
+        for case in ET.parse(tmp_path / "qualified/rank-0.xml").iter("testcase")
+        if case.attrib["name"].startswith("test_sized_ep")
+    ]
+    assert ep_cases == (["test_sized_ep[4]"] if mode == "multi" else [])
 
 
 def test_native_collection_retains_unlaunched_rank_requirements(tmp_path):
@@ -309,9 +355,11 @@ def test_mixed_comm_files_assign_resources_per_case(tmp_path, filename, expected
             ]
             node.args = ast.arguments(
                 posonlyargs=[],
-                args=[ast.arg(arg="world_size")]
-                if any("gpu_cases(" in ast.unparse(d) for d in node.decorator_list)
-                else [],
+                args=(
+                    [ast.arg(arg="world_size")]
+                    if any("gpu_cases(" in ast.unparse(d) for d in node.decorator_list)
+                    else []
+                ),
                 kwonlyargs=[],
                 kw_defaults=[],
                 defaults=[],
@@ -350,3 +398,167 @@ def test_mixed_comm_files_assign_resources_per_case(tmp_path, filename, expected
         for function, counts in expected.items():
             selected = {n for n in counts if (n > 1) == (mode == "multi")}
             assert by_function.get(function, set()) == selected
+
+
+def _bi_suite(tmp_path, *, capability=(10, 0), check_reports=False):
+    _suite(tmp_path)
+    conftest = tmp_path / "conftest.py"
+    conftest.write_text(
+        conftest.read_text()
+        .replace("device_count=lambda: 2", "device_count=lambda: 4")
+        .replace("(10, 0)", repr(capability))
+        + "\ncuda.can_device_access_peer = lambda source, destination: True\n"
+    )
+    source = tmp_path / "test_bf16_megamoe_batch_invariant.py"
+    world_sizes = (2,) if check_reports else (2, 4, 8)
+    providers = (
+        ("legacy", "standard", "passing") if check_reports else ("legacy", "standard")
+    )
+    action = (
+        "if provider == 'legacy':\n"
+        "        pytest.skip('missing backend')\n"
+        "    if provider == 'standard':\n"
+        "        pytest.xfail('known failure')"
+        if check_reports
+        else "pass"
+    )
+    source.write_text(
+        f"""
+import pytest
+from tests.comm.test_helpers.distributed import gpu_cases
+pytestmark = pytest.mark.megamoe_bi
+@pytest.mark.parametrize("ep_world_size", gpu_cases({world_sizes}, launcher="torchrun"))
+@pytest.mark.parametrize("provider", {providers})
+def test_bi(ep_world_size, provider):
+    {action}
+"""
+    )
+    return source
+
+
+@pytest.mark.parametrize(
+    "capability,cuda13,providers",
+    [
+        ((10, 0), False, {"legacy", "standard"}),
+        ((10, 7), True, {"standard"}),
+    ],
+    ids=["cuda12-blackwell", "cuda13-rubin"],
+)
+def test_native_bi_collection_preserves_supported_rank_coverage(
+    tmp_path, monkeypatch, capability, cuda13, providers
+):
+    from scripts.infra.test_sharding.runner import _collect_nodes
+
+    source = _bi_suite(tmp_path, capability=capability)
+    source.write_text(
+        source.read_text()
+        + """
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
+@pytest.mark.parametrize("kind", ["w4a16", "w8a16", "w8a16_e4m3", "w8a16_e5m2"])
+def test_a16(ep_world_size, kind): pass
+"""
+    )
+    conftest = tmp_path / "conftest.py"
+    with conftest.open("a") as patch:
+        patch.write(
+            '\nsys.modules["flashinfer.moe_ep.core.validation.common"] = '
+            f"SimpleNamespace(is_bf16_mxfp8_cutedsl_supported=lambda: {cuda13!r})\n"
+        )
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "")
+    nodes = _collect_nodes(ROOT, source, 15, 1)
+    kinds = {"w4a16", "w8a16", "w8a16_e4m3", "w8a16_e5m2"} if cuda13 else {"w4a16"}
+    assert {
+        (
+            node["nodeid"].split("::")[1],
+            node["gpu_resources"]["count"],
+            node["gpu_resources"]["ranks"],
+            node["gpu_resources"]["launcher"],
+        )
+        for node in nodes
+    } == {
+        (f"{case}[{value}-{count}]", count, count, "torchrun")
+        for count in (2, 4, 8)
+        for case, values in (("test_bi", providers), ("test_a16", kinds))
+        for value in values
+    }
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+def test_native_bi_runner_reports_rank_verdicts(tmp_path, capability):
+    pytest.importorskip("torch.distributed.run")
+    source = _bi_suite(tmp_path, capability=capability, check_reports=True)
+    # Exercise the real runner, torchrun and rank artifact merge.
+    output = tmp_path / "native"
+    env = _environment()
+    env.pop("MEGA_NO_DIST", None)
+    env.pop("CUTE_DSL_ARCH", None)
+    env["CUDA_VISIBLE_DEVICES"] = "0,1"
+    env["TORCHRUN_PREFIX"] = shlex.join(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1"]
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/infra/unit_test_runner.py"),
+            "run",
+            "--gpu-mode",
+            "multi",
+            "--workers",
+            "1",
+            "--test-path",
+            str(source),
+            "--junit-dir",
+            str(output),
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    unsupported = capability == (9, 0)
+    assert result.returncode == (0 if unsupported else 1), result.stdout + result.stderr
+    summary = json.loads((output / "run-summary.json").read_text())
+    cases = [
+        case
+        for xml in output.glob("shards/*/units/*/batches/*.xml")
+        for case in ET.parse(xml).iter("testcase")
+    ]
+    assert len(cases) == 3
+    if unsupported:
+        assert summary["outcomes"] == {"failed": 0, "passed": 0, "skipped": 3}
+        assert all(
+            case.find("skipped").attrib["message"]
+            == "MegaMoE BI requires SM100, SM103 or SM107"
+            for case in cases
+        )
+        return
+    assert summary["outcomes"] == {"failed": 2, "passed": 1, "skipped": 0}
+    assert all(case.find("skipped") is None for case in cases)
+    failures = [failure.text for case in cases for failure in case.findall("failure")]
+    assert len(failures) == 2
+    assert all("BI qualification forbids skipped cases" in text for text in failures)
+    assert any("missing backend" in text for text in failures)
+    assert any("known failure" in text for text in failures)
+
+
+def test_native_bi_rejects_non_peer_accessible_group(tmp_path):
+    source = _bi_suite(tmp_path)
+    conftest = tmp_path / "conftest.py"
+    conftest.write_text(
+        conftest.read_text().replace(
+            "lambda source, destination: True", "lambda source, destination: False"
+        )
+    )
+    (tmp_path / "selected.json").write_text(
+        json.dumps([f"{source.name}::test_bi[standard-2]"])
+    )
+    result = _run(
+        tmp_path,
+        "--flashinfer-node-file=selected.json",
+        source.name,
+        world="2",
+    )
+    assert result.returncode != 0
+    assert "full peer access" in result.stdout + result.stderr
