@@ -566,7 +566,8 @@ device. Outputs are bit-identical to the die-blind decode schedule's.
 
 `"on"` needs a resident cluster on each die, because a die never takes the
 other's FC1 work: it refuses a launching stream that cannot use every SM (a
-green context, an MPS share), and work running concurrently on one die delays
+green context, an MPS share), or whose SM count the driver cannot report, and
+work running concurrently on one die delays
 its launch until that work ends. The ranks agree on each launching stream at
 their first eager launch on it (a collective check, so they must take up their
 launch streams in the same order): if any rank's stream falls short, every rank

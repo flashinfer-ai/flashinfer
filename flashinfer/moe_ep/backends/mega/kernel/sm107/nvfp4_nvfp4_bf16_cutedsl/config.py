@@ -84,7 +84,8 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # this backend already placed for the mode (another layer's
     # get_transformed_weights()) are used as they are. "on" needs a resident
     # cluster on each die: it refuses a stream that cannot use every SM (a green
-    # context, an MPS share), and concurrent work holding one die's SMs delays
+    # context, an MPS share) or whose SM count the driver cannot report, and
+    # concurrent work holding one die's SMs delays
     # its launch until that work ends. Each rank's first eager launch on a
     # stream is a collective check of that stream (ranks take up their launch
     # streams in the same order); under capture the check is the rank's own.

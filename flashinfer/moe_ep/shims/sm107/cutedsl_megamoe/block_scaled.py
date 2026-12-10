@@ -740,16 +740,22 @@ class Sm107BlockScaledSymmBuffer:
         """die_aware "on" (n_split) needs a resident cluster on each die: its
         decode schedule never lets a die take the other's FC1 work (the
         scheduler's K6). A launch from a context that cannot use every SM (a
-        green context, an MPS share) could leave a die without one and stall."""
+        green context, an MPS share) could leave a die without one and stall,
+        so the stream must be known to reach every SM: an SM count the driver
+        cannot report is refused too."""
         from .die_id import usable_sm_count
 
         total = torch.cuda.get_device_properties(stream.device).multi_processor_count
         usable = usable_sm_count(stream.cuda_stream)
-        if usable is not None and usable < total:
+        if usable is None or usable < total:
+            reach = (
+                "the driver cannot report how many SMs it can use"
+                if usable is None
+                else f"it has {usable} of {total} (a green context or an MPS share)"
+            )
             raise RuntimeError(
                 "die_aware='on' needs a resident cluster on each die, so the "
-                f"launching stream must be able to use every SM; it has {usable} "
-                f"of {total} (a green context or an MPS share). Use "
+                f"launching stream must be able to use every SM; {reach}. Use "
                 "die_aware='expert_half' or 'off' there."
             )
 

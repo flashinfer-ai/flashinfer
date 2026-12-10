@@ -1315,11 +1315,13 @@ def test_sm107_nvfp4_die_aware_rank_failure_stops_every_rank(monkeypatch):
 
 
 @pytest.mark.arch_rubin
+@pytest.mark.parametrize("reported", [100, None], ids=["too-few-sms", "unknown"])
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
-def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(monkeypatch):
+def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(reported, monkeypatch):
     """With in-kernel top-k reduction every rank waits for its peers inside the
     kernel, so a launching stream that one rank must refuse (here rank 0's new
-    stream reaches too few SMs) is refused by every rank, and none launches."""
+    stream reaches too few SMs, or its SM count cannot be reported) is refused
+    by every rank, and none launches."""
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import die_id
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
@@ -1355,7 +1357,7 @@ def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(monkeypatch):
 
         monkeypatch.setattr(Sm107BlockScaledSymmBuffer, "launch", counted)
         if rank == 0:
-            monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: 100)
+            monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: reported)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with (

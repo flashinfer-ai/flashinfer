@@ -1216,3 +1216,31 @@ def test_die_aware_release_drains_the_placement_devices(monkeypatch):
     backend._note_placed(weights)
     backend.release_weights()
     assert drained == [3]
+
+
+@pytest.mark.parametrize(
+    "usable,refused",
+    [(212, None), (106, "106 of 212"), (None, "cannot report")],
+    ids=["whole-device", "green-context", "unknown"],
+)
+def test_die_aware_on_requires_a_stream_known_to_reach_every_sm(
+    monkeypatch, usable, refused
+):
+    """die_aware "on" launches only from a stream known to reach every SM: a
+    smaller SM count (green context, MPS share) and an SM count the driver
+    cannot report are both refused."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import die_id
+
+    monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: usable)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=212),
+    )
+    stream = SimpleNamespace(device=torch.device("cuda", 0), cuda_stream=1)
+    check = block_scaled.Sm107BlockScaledSymmBuffer._require_whole_device
+    if refused is None:
+        check(stream)
+    else:
+        with pytest.raises(RuntimeError, match=refused):
+            check(stream)
