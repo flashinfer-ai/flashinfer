@@ -1724,3 +1724,59 @@ class TestHopperPushDispatchPolicy:
                 ),
                 num_tokens=128,
             )
+
+    def test_nvfp4_schedule_switch_preserves_stream_compile_key(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_nvfp4
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_nvfp4 import (
+            MegaMoEHopperNvfp4Config,
+            MegaMoEHopperNvfp4Frontend,
+        )
+
+        cfg = MegaMoEHopperNvfp4Config(
+            rank=0,
+            world_size=4,
+            num_tokens_per_rank=32,
+            num_topk=4,
+            num_total_experts=16,
+            hidden=512,
+            intermediate=256,
+            swap_ab=True,
+            mma_tiler_mnk=(256, 32, 256),
+            cluster_shape_mnk=(1, 1, 1),
+            nvfp4_fc1_k256_overlap=None,
+        )
+        fe = MegaMoEHopperNvfp4Frontend(cfg)
+        fe._nvfp4_device_identity = ("NVIDIA H100", (9, 0), 132)
+        monkeypatch.setattr(
+            hopper_nvfp4,
+            "resolve_nvfp4_fc1_overlap",
+            lambda *, num_tokens, override, **_kw: num_tokens >= 32,
+        )
+
+        # Simulate eager warmup of both schedules at stream_max_active_clusters=132.
+        mega_false = SimpleNamespace(tag="false")
+        mega_true = SimpleNamespace(tag="true")
+        fe._nvfp4_fc1_k256_overlap = False
+        key_false = (*fe._mega_compile_key(), ("stream_max_active_clusters", 132))
+        fe._after_compile(mega_false, key_false)
+
+        fe._nvfp4_fc1_k256_overlap = True
+        key_true = (*fe._mega_compile_key(), ("stream_max_active_clusters", 132))
+        fe._after_compile(mega_true, key_true)
+
+        # Switching schedule back to False preserves the full stream-aware key
+        # so _ensure_mega_compiled hits self._mega_key == key without recompiling.
+        fake_inputs = SimpleNamespace(activation=SimpleNamespace(shape=(32, 512)))
+        fe._select_nvfp4_fc1_schedule(fake_inputs, num_tokens=16, selection_tokens=16)
+        assert fe._nvfp4_fc1_k256_overlap is False
+        assert fe._mega is mega_false
+        assert fe._mega_key == key_false
+        assert fe._mega_key_matches_config() is True
+
+        # Switching to a different SM partition (96 SMs) misses _prepare_compile
+        # instead of returning the stale 132-SM schedule entry.
+        key_false_96 = (*fe._mega_compile_key(), ("stream_max_active_clusters", 96))
+        assert fe._prepare_compile(key_false_96) is None
+        assert fe._prepare_compile(key_false) is mega_false

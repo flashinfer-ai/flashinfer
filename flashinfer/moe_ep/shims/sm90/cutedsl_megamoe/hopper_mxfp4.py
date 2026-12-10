@@ -493,6 +493,18 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         self._release_workspace()
         self._config = new_config
 
+    def _mega_key_matches_config(self) -> bool:
+        if self._mega_key is None:
+            return False
+        expected = self._mega_compile_key()
+        return self._mega_key == expected or (
+            len(self._mega_key) == len(expected) + 1
+            and self._mega_key[:-1] == expected
+            and isinstance(self._mega_key[-1], tuple)
+            and len(self._mega_key[-1]) == 2
+            and self._mega_key[-1][0] == "stream_max_active_clusters"
+        )
+
     def effective_tactic(self) -> Dict[str, Any]:
         """Return the complete tactic of the current compiled kernel.
 
@@ -502,11 +514,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         """
 
         mega = self._mega
-        if (
-            mega is None
-            or mega.compiled is None
-            or self._mega_key != self._mega_compile_key()
-        ):
+        if mega is None or mega.compiled is None or not self._mega_key_matches_config():
             raise RuntimeError(
                 f"{self._weight_format} effective tactic requires the current frontend config "
                 "to have an actual compiled kernel"

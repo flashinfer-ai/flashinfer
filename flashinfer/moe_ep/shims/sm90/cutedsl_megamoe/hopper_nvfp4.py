@@ -249,6 +249,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
         self._nvfp4_workspace_key: Optional[tuple] = None
         self._nvfp4_workspace_signature: Optional[tuple] = None
         self._nvfp4_schedule_cache: Dict[bool, _CompiledMega] = {}
+        self._nvfp4_schedule_keys: Dict[bool, tuple] = {}
         self._nvfp4_workspace_generation = 0
 
     def _select_nvfp4_fc1_schedule(
@@ -312,7 +313,9 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             # A warm schedule switch is rank-local and capture-safe. Only a
             # cache miss requires compilation outside CUDA Graph capture.
             self._mega = compiled
-            self._mega_key = self._mega_compile_key() if self._mega else None
+            self._mega_key = (
+                self._nvfp4_schedule_keys.get(enabled) if self._mega else None
+            )
 
     def prepare_launch(
         self,
@@ -524,6 +527,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             ensure_not_capturing("NVFP4 workspace release (symmetric-heap free)")
             free_sym_tensor(owner.shared_workspace)
         self._nvfp4_schedule_cache.clear()
+        self._nvfp4_schedule_keys.clear()
         self._nvfp4_workspace_owner = None
         self._nvfp4_workspace_key = None
         self._nvfp4_workspace_signature = None
@@ -563,9 +567,13 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
         ):
             self._release_workspace()
         cached = self._nvfp4_schedule_cache.get(self._nvfp4_fc1_k256_overlap)
-        if cached is not None:
+        if (
+            cached is not None
+            and self._nvfp4_schedule_keys.get(self._nvfp4_fc1_k256_overlap) == key
+        ):
             self._mega, self._mega_key = cached, key
-        return cached
+            return cached
+        return None
 
     @staticmethod
     def _kernel_class():
@@ -604,6 +612,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
 
     def _after_compile(self, mega: _CompiledMega, key: tuple) -> None:
         self._nvfp4_schedule_cache[self._nvfp4_fc1_k256_overlap] = mega
+        self._nvfp4_schedule_keys[self._nvfp4_fc1_k256_overlap] = key
         self._mega_key = key
 
 
