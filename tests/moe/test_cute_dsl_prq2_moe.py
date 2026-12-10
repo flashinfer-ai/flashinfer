@@ -656,8 +656,28 @@ def test_prq_group_scales_operand_a_paths(
 
 # A16: the W4A16 kernel on the PRQ seeds equals the same kernel on the expanded
 # NVFP4 weights for G32/G16 scales and non-unit per-expert alphas.
+def _at_offset(t, offset):
+    """A copy of ``t`` that starts ``offset`` bytes into a fresh buffer."""
+    buf = torch.empty(t.numel() + 64, dtype=t.dtype, device=t.device)
+    start = (-buf.data_ptr()) % 32 + offset
+    out = buf[start : start + t.numel()].view(t.shape)
+    out.copy_(t)
+    return out
+
+
 def _run_modelopt_a16(
-    fmt, group, tokens, experts, hidden, inter, top_k, activation, prq, tactic, seed
+    fmt,
+    group,
+    tokens,
+    experts,
+    hidden,
+    inter,
+    top_k,
+    activation,
+    prq,
+    tactic,
+    seed,
+    scale_offset=0,
 ):
     from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import launch_w4a16_moe
 
@@ -681,6 +701,8 @@ def _run_modelopt_a16(
     if not prq:
         w1, s1 = expand_prq_to_nvfp4(fmt, w1, s1)
         w2, s2 = expand_prq_to_nvfp4(fmt, w2, s2)
+    elif scale_offset:
+        s1, s2 = _at_offset(s1, scale_offset), _at_offset(s2, scale_offset)
     return launch_w4a16_moe(
         x=x,
         token_selected_experts=ids,
@@ -748,3 +770,17 @@ def test_prq_modelopt_a16_matches_expanded_w4a16(
     expected = _run_modelopt_a16(*args, False, (gemm, gemm), seed=tokens + group)
     assert torch.isfinite(actual.float()).all()
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+# The A16 kernel builds a TMA descriptor on the scale pointer: every G needs a
+# 16-byte aligned scale base. A 16-byte offset view gives the aligned bits.
+@pytest.mark.parametrize("group", [32, 16])
+def test_prq_a16_scale_views_need_16_byte_alignment(group):
+    _require_sm100_family()
+    gemm = ((128, 8, 256), (1, 1), True)
+    args = ("prq2", group, 8, 8, 512, 768, 2, ActivationType.Relu2, True)
+    expected = _run_modelopt_a16(*args, (gemm, gemm), seed=5)
+    actual = _run_modelopt_a16(*args, (gemm, gemm), seed=5, scale_offset=16)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    with pytest.raises(ValueError, match="aligned"):
+        _run_modelopt_a16(*args, (gemm, gemm), seed=5, scale_offset=4)

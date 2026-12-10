@@ -5077,6 +5077,48 @@ def _pre_fc2_nvfp4_qdq(hidden, global_scale):
 # Literal defaults mirror ActivationType.Swiglu and DEFAULT_SWIGLU_ALPHA/BETA
 # so exported source needs no FlashInfer globals; None leaves clamping disabled.
 @torch.no_grad()
+@torch.no_grad()
+def _prq_dequantize_weights(seeds, scales, prq_format, codebook="dual32"):
+    """Float32 weights [E, N, K] of PRQ seed bytes and signed E4M3 scales [E, N, K/G].
+
+    PRQ2: 16-bit seed s per 8 weights, word (1664525 s + 1013904223) mod 2^32.
+    PRQ1: 16-bit seed per 16 weights, words "dual32" (1664525 s + 1013904223,
+    1103515245 s + 12345) or "lcg64" (s * 16645251664525 + 10139042231013904223
+    mod 2^64, low word first). PRQ3: 24-bit containers of two 12-bit seeds
+    (even | odd << 12); each seed gives the low 16 bits of the PRQ2 word.
+    Words hold eight E2M1 values, low nibble first; a negative scale negates its group.
+    """
+    mask = 0xFFFFFFFF
+    b = seeds.contiguous().view(torch.uint8).to(torch.int64)
+    if prq_format == "prq3":
+        b = b.reshape(*b.shape[:-1], -1, 3)
+        c = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
+        lo = ((c & 4095) * 1664525 + 1013904223) & 0xFFFF
+        words = lo | ((((c >> 12) * 1664525 + 1013904223) & 0xFFFF) << 16)
+    else:
+        s = b[..., 0::2] | (b[..., 1::2] << 8)
+        if prq_format == "prq2":
+            words = (s * 1664525 + 1013904223) & mask
+        else:
+            if codebook == "lcg64":
+                mul, add = 16645251664525, 10139042231013904223
+                low = (mul & mask) * s + (add & mask)  # < 2**49, exact in int64
+                lo = low & mask
+                hi = ((mul >> 32) * s + (add >> 32) + (low >> 32)) & mask
+            else:
+                lo = (1664525 * s + 1013904223) & mask
+                hi = (1103515245 * s + 12345) & mask
+            words = torch.stack((lo, hi), dim=-1).flatten(-2)
+    nibbles = (words[..., None] >> (4 * torch.arange(8, device=words.device))) & 15
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=words.device
+    ).repeat(2) * torch.tensor([1.0] * 8 + [-1.0] * 8, device=words.device)
+    values = lut[nibbles].flatten(-2)
+    group = values.shape[-1] // scales.shape[-1]
+    decoded = scales.contiguous().view(torch.float8_e4m3fn).to(torch.float32)
+    return values * decoded.repeat_interleave(group, dim=-1)
+
+
 def _cute_dsl_fused_moe_reference(
     x,
     x_sf,
@@ -5215,7 +5257,19 @@ def _cute_dsl_fused_moe_reference(
     E_local = w1_weight.shape[0]
     # Dequantize input and weights with alpha factors.
     quant_mode = quant_mode.lower()
-    if quant_mode in ("nvfp4", "w4a4"):
+    if quant_mode[:3] in ("prq", "nrv"):
+        # PRQ seeds: A4 modes take NVFP4 x, A16 modes BF16 x.
+        prq_format = "prq" + quant_mode[3]
+        if quant_mode.endswith("a4"):
+            x_sf = x_sf.view(torch.float8_e4m3fn).reshape(x.shape[0], x.shape[1] // 8)
+            hs_deq = _dequantize_fp4_tensor(x, x_sf, is_ue8m0_scales=False)
+        else:
+            hs_deq = x.to(torch.float32)
+        codebook = _unused.get("prq1_codebook") or "dual32"
+        W1 = _prq_dequantize_weights(w1_weight, w1_weight_sf, prq_format, codebook)
+        W2 = _prq_dequantize_weights(w2_weight, w2_weight_sf, prq_format, codebook)
+        quant_mode = "prq"
+    elif quant_mode in ("nvfp4", "w4a4"):
         if x_sf is None:
             raise ValueError("x_sf is required when quant_mode='w4a4'")
         x_sf = x_sf.view(torch.float8_e4m3fn).reshape(x.shape[0], x.shape[1] // 8)
@@ -5230,35 +5284,40 @@ def _cute_dsl_fused_moe_reference(
         hs_deq = x.to(torch.float32)
     else:
         raise ValueError(f"Unsupported quant_mode {quant_mode!r}")
-    is_mxfp = quant_mode in ("w4a8", "mxfp8")
-    sf_vec_size = 32 if is_mxfp else 16
-    # FP4 weights pack two values per byte; FP8 weights are unpacked.
-    weight_packing = 1 if quant_mode == "mxfp8" else 2
+    if quant_mode != "prq":
+        is_mxfp = quant_mode in ("w4a8", "mxfp8")
+        sf_vec_size = 32 if is_mxfp else 16
+        # FP4 weights pack two values per byte; FP8 weights are unpacked.
+        weight_packing = 1 if quant_mode == "mxfp8" else 2
 
-    def mma_scales_to_logical(scales, weight):
-        # All CuTe DSL weight formats use the same 6D MMA scale layout.
-        scales = (
-            scales.permute(5, 2, 1, 0, 4, 3)
-            .contiguous()
-            .reshape(E_local, -1, scales.shape[4] * 4)
-        )
-        scales = scales[
-            :, : weight.shape[1], : weight.shape[2] * weight_packing // sf_vec_size
-        ]
-        return scales if is_mxfp else scales.view(torch.float8_e4m3fn)
+        def mma_scales_to_logical(scales, weight):
+            # All CuTe DSL weight formats use the same 6D MMA scale layout.
+            scales = (
+                scales.permute(5, 2, 1, 0, 4, 3)
+                .contiguous()
+                .reshape(E_local, -1, scales.shape[4] * 4)
+            )
+            scales = scales[
+                :, : weight.shape[1], : weight.shape[2] * weight_packing // sf_vec_size
+            ]
+            return scales if is_mxfp else scales.view(torch.float8_e4m3fn)
 
-    w1_weight_sf = mma_scales_to_logical(w1_weight_sf, w1_weight)
-    w2_weight_sf = mma_scales_to_logical(w2_weight_sf, w2_weight)
-    if quant_mode == "mxfp8":
-        W1 = _dequantize_fp4_hidden_states(
-            w1_weight, w1_weight_sf, is_weights_mxfp4=True
-        )
-        W2 = _dequantize_fp4_hidden_states(
-            w2_weight, w2_weight_sf, is_weights_mxfp4=True
-        )
-    else:
-        W1 = _dequantize_fp4_tensor(w1_weight, w1_weight_sf, is_ue8m0_scales=is_mxfp)
-        W2 = _dequantize_fp4_tensor(w2_weight, w2_weight_sf, is_ue8m0_scales=is_mxfp)
+        w1_weight_sf = mma_scales_to_logical(w1_weight_sf, w1_weight)
+        w2_weight_sf = mma_scales_to_logical(w2_weight_sf, w2_weight)
+        if quant_mode == "mxfp8":
+            W1 = _dequantize_fp4_hidden_states(
+                w1_weight, w1_weight_sf, is_weights_mxfp4=True
+            )
+            W2 = _dequantize_fp4_hidden_states(
+                w2_weight, w2_weight_sf, is_weights_mxfp4=True
+            )
+        else:
+            W1 = _dequantize_fp4_tensor(
+                w1_weight, w1_weight_sf, is_ue8m0_scales=is_mxfp
+            )
+            W2 = _dequantize_fp4_tensor(
+                w2_weight, w2_weight_sf, is_ue8m0_scales=is_mxfp
+            )
     # Literal enum values and layout sizes keep the exported reference standalone.
     if int(activation_type) in (swiglu, swiglu_step, geglu_tanh):
         swap_ab_gated_row_group_size = 16
@@ -5292,6 +5351,7 @@ def _cute_dsl_fused_moe_reference(
 
 
 cast(Any, _cute_dsl_fused_moe_reference)._trace_reference_dependencies = (
+    _prq_dequantize_weights,
     _unpack_fp4_e2m1,
     _ue8m0_to_float32,
     _decode_block_scales,
@@ -5545,6 +5605,110 @@ cute_dsl_fused_moe_trace.reference = _cute_dsl_fused_moe_reference
 cute_dsl_moe_wrapper_run_trace.reference = _cute_dsl_fused_moe_reference
 cute_dsl_fused_moe_trace.check = _cute_dsl_moe_check
 cute_dsl_moe_wrapper_run_trace.check = _cute_dsl_moe_check
+
+
+# PRQ modes take uint8 seed bytes [E, N, bytes] and signed E4M3 scales
+# [E, N, K/G] instead of packed FP4 weights and 6D MMA scales.
+_CUTE_DSL_PRQ_SEED_BYTES = "K/8 (PRQ1), K/4 (PRQ2) or 3K/8 (PRQ3)"
+
+
+def _cute_dsl_prq_trace(quant_mode):
+    a16 = quant_mode.endswith("a16")
+    dropped = (
+        "num_packed_hidden",
+        "num_packed_intermediate",
+        "sf_atom_m",
+        "sf_atom_m_inner",
+        "sf_atom_k",
+        "w1_sf_m_tiles",
+        "w1_sf_k_tiles",
+        "w2_sf_m_tiles",
+        "w2_sf_k_tiles",
+    )
+    axes = {n: a for n, a in cute_dsl_fused_moe_trace.axes.items() if n not in dropped}
+    axes.update(
+        w1_seed_bytes=Var(
+            description=f"FC1 seed bytes per row: {_CUTE_DSL_PRQ_SEED_BYTES}, K = hidden_size."
+        ),
+        w2_seed_bytes=Var(
+            description=(
+                f"FC2 seed bytes per row: {_CUTE_DSL_PRQ_SEED_BYTES}, "
+                "K = intermediate_size."
+            )
+        ),
+        w1_scale_groups=Var(description="hidden_size / G, G in {128, 32, 16}."),
+        w2_scale_groups=Var(description="intermediate_size / G, G in {128, 32, 16}."),
+    )
+    inputs = dict(cute_dsl_fused_moe_trace.inputs)
+    inputs["x"] = Tensor(
+        ["num_tokens", "input_width"],
+        description="BF16 input." if a16 else "Packed NVFP4 input.",
+    )
+    inputs["x_sf"] = Tensor(
+        ["num_tokens", "num_fp4_hidden_blocks"],
+        optional=a16,
+        description="Omitted." if a16 else "Linear NVFP4 activation scales.",
+    )
+    for name, rows, seeds, groups in (
+        ("w1", "gemm1_out_size", "w1_seed_bytes", "w1_scale_groups"),
+        ("w2", "hidden_size", "w2_seed_bytes", "w2_scale_groups"),
+    ):
+        inputs[f"{name}_weight"] = Tensor(
+            ["num_local_experts", rows, seeds],
+            dtype="uint8",
+            description="PRQ seed bytes, one bitstream per row, low bits first.",
+        )
+        inputs[f"{name}_weight_sf"] = Tensor(
+            ["num_local_experts", rows, groups],
+            description="Signed E4M3 group scales (uint8 or float8_e4m3fn).",
+        )
+    inputs["prq1_codebook"] = Scalar(
+        "string",
+        optional=True,
+        description="PRQ1 seed expansion: 'dual32' (default) or 'lcg64'.",
+    )
+    return TraceTemplate(
+        op_type="moe",
+        name_prefix=f"cute_dsl_fused_moe_{quant_mode}",
+        description=(
+            f"CuteDSL fused MoE on SM100 or SM103, quant_mode={quant_mode!r}: "
+            "PRQ seed weights decoded in the kernel, swap_ab=True, "
+            "precomputed top-k routing."
+        ),
+        axes=axes,
+        inputs=inputs,
+        outputs=dict(cute_dsl_fused_moe_trace.outputs),
+        tags=["status:experimental", "backend:cute-dsl", "quantization:prq"],
+        reference=_cute_dsl_fused_moe_reference,
+        check=_cute_dsl_moe_check,
+    )
+
+
+cute_dsl_fused_moe_prq_traces = {
+    mode: _cute_dsl_prq_trace(mode)
+    for mode in (
+        "prq1_w1a4",
+        "prq2_w2a4",
+        "prq3_w3a4",
+        "prq1_w1a16",
+        "prq2_w2a16",
+        "prq3_w3a16",
+    )
+}
+
+
+def cute_dsl_fused_moe_trace_dispatch(**kwargs):
+    """PRQ template for PRQ quant modes (and their NRV aliases), else the base one."""
+    mode = str(kwargs.get("quant_mode") or "w4a4").lower()
+    if mode.startswith("nrv"):
+        mode = "prq" + mode[3:]
+    return cute_dsl_fused_moe_prq_traces.get(mode, cute_dsl_fused_moe_trace)
+
+
+cute_dsl_fused_moe_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    cute_dsl_fused_moe_trace,
+    *cute_dsl_fused_moe_prq_traces.values(),
+)
 b12x_fused_moe_trace.reference = _b12x_fused_moe_reference
 
 

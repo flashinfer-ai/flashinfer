@@ -37,6 +37,8 @@ alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
 cute_dsl_fused_moe_bf16_h2048_e128_topk8.json
+cute_dsl_fused_moe_prq3_w3a16_topk2_e3_h256.json
+cute_dsl_fused_moe_prq3_w3a4_topk2_e3_h256.json
 cute_dsl_fused_moe_topk2_e3_h768.json
 decode_cp_a2a_lse_reduce_tokens_d512.json
 dsv41_fp4_quantize_pack_sparse_mla_cache_3d_hnd_ps8.json
@@ -1750,6 +1752,62 @@ with contextlib.suppress(Exception):
         clamped_relu2_limit=torch.tensor([16.0], device=device),
         routing_weights_before_fc2=True,
     )
+
+# ── CuTe-DSL PRQ3 seed weights (prq3_w3a4 and prq3_w3a16) ─────────────────
+# uint8 seed bytes [E, N, 3K/8] and signed E4M3 G32 scales [E, N, K/32].
+with contextlib.suppress(Exception):
+    from flashinfer.tllm_enums import ActivationType
+
+    _prq_T, _prq_H, _prq_I, _prq_E, _prq_K, _prq_G = 5, 256, 384, 3, 2, 32
+
+    def _prq_weights(rows, k):
+        seeds = torch.randint(
+            0, 256, (_prq_E, rows, 3 * k // 8), dtype=torch.uint8, device=device
+        )
+        scales = (
+            torch.full((_prq_E, rows, k // _prq_G), 0.25, device=device)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        return seeds, scales
+
+    _prq_w1, _prq_s1 = _prq_weights(_prq_I, _prq_H)
+    _prq_w2, _prq_s2 = _prq_weights(_prq_H, _prq_I)
+    _prq_common = dict(
+        token_selected_experts=(
+            torch.arange(_prq_T * _prq_K, device=device).reshape(_prq_T, _prq_K)
+            % _prq_E
+        ).int(),
+        token_final_scales=torch.full((_prq_T, _prq_K), 0.5, device=device),
+        w1_weight=_prq_w1,
+        w1_weight_sf=_prq_s1,
+        w1_alpha=torch.ones(_prq_E, device=device),
+        w2_weight=_prq_w2,
+        w2_weight_sf=_prq_s2,
+        w2_alpha=torch.ones(_prq_E, device=device),
+        num_experts=_prq_E,
+        top_k=_prq_K,
+        activation_type=ActivationType.Relu2.value,
+        swap_ab=True,
+    )
+    with contextlib.suppress(Exception):
+        flashinfer.cute_dsl_fused_moe(
+            x=torch.randn(_prq_T, _prq_H, device=device).to(torch.bfloat16),
+            x_sf=None,
+            fc2_input_scale=None,
+            quant_mode="prq3_w3a16",
+            **_prq_common,
+        )
+    with contextlib.suppress(Exception):
+        flashinfer.cute_dsl_fused_moe(
+            x=torch.zeros((_prq_T, _prq_H // 2), dtype=torch.uint8, device=device),
+            x_sf=torch.ones((_prq_T, _prq_H // 16), device=device)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8),
+            fc2_input_scale=torch.ones(1, device=device),
+            quant_mode="prq3_w3a4",
+            **_prq_common,
+        )
 
 # ── SM90 CuTe-DSL fused MoE (Qwen3-30B-A3B: E=128, topk=8, h=2048, i=768) ───
 # Unquantized bf16, pre-routed. SM90-only and JIT-built, so wrapped in

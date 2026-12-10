@@ -60,7 +60,7 @@ import torch
 from ...api_logging import _is_current_stream_capturing, flashinfer_api
 from ...trace.templates.moe import (
     cute_dsl_fused_moe_mxfp8_mxfp4_trace,
-    cute_dsl_fused_moe_trace,
+    cute_dsl_fused_moe_trace_dispatch,
     cute_dsl_moe_wrapper_run_trace,
     cute_dsl_mxfp8_mxfp4_moe_wrapper_run_trace,
 )
@@ -2330,7 +2330,7 @@ def _cute_dsl_fused_moe_impl(
 
 
 @supported_compute_capability([100, 103, 107])
-@flashinfer_api(trace=cute_dsl_fused_moe_trace)
+@flashinfer_api(trace=cute_dsl_fused_moe_trace_dispatch)
 def cute_dsl_fused_moe(
     x: torch.Tensor,
     x_sf: Optional[torch.Tensor],
@@ -2818,7 +2818,7 @@ def cute_dsl_fused_moe(
 
 
 @supported_compute_capability([100, 103, 107])
-@flashinfer_api(trace=cute_dsl_fused_moe_trace)
+@flashinfer_api(trace=cute_dsl_fused_moe_trace_dispatch)
 def cute_dsl_fused_moe_nvfp4(
     x: torch.Tensor,
     x_sf: Optional[torch.Tensor],
