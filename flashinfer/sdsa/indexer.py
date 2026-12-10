@@ -330,11 +330,11 @@ def indexer_threshold_select(
     it again at its radix-selected ``min(row_ends[r], top_k)``-th largest score,
     in the same launch. It runs without host synchronization, so it can be
     captured in a CUDA graph (run it once before capture to compile it). On SM90
-    the sweep is a
-    CUDA wgmma kernel for NVFP4 (packed query rows, 16-byte aligned values and
-    8-byte aligned scales) and a Triton kernel otherwise. With ``ranges``, a
-    second launch (Triton, a CTA per query tile) repairs the rows that miss, and
-    ``arrivals`` stays zeroed.
+    the sweep uses CUDA wgmma for NVFP4 with packed query rows, 16-byte
+    aligned values, and 8-byte aligned scales. Other layouts use Triton.
+    With ``ranges``, a second launch repairs sparse rows that miss. NVFP4
+    uses a cooperative CUDA launch if the stream can host the grid.
+    Other cases use one Triton CTA per query tile.
 
     Parameters
     ----------
@@ -412,7 +412,7 @@ def indexer_threshold_select(
     tables = (row_ends, tile_requests, block_table)
     outputs = (thresholds, counters, arrivals, ranges, candidates)
     if get_compute_capability(query.device)[0] == 9:
-        # The sweep and the Triton repair on the inputs' device and its stream.
+        # Use the inputs' device and its current stream.
         with torch.cuda.device(query.device):
             _select_sm90(keys, tables, outputs, max_context, top_k)
         return
@@ -443,15 +443,17 @@ def _select_sm90(
 ) -> None:
     """indexer_threshold_select on SM90: a sweep in which the CTAs of each query
     tile share its key tiles and reserve slots by atomic adds (CUDA for NVFP4,
-    one CTA per SM; Triton otherwise), then, with `ranges`, a Triton launch in
-    which a CTA per query tile repairs the rows that miss and stores every row's
-    range (`arrivals` stays zeroed)."""
+    one CTA per SM; Triton otherwise), then, with `ranges`, the repair. For
+    NVFP4, the sweep's last CTA of each tile stores its rows' ranges and flags
+    the tile in `arrivals` if a row misses, and a cooperative CUDA launch
+    repairs the flagged tiles. Otherwise, a Triton CTA per query tile repairs
+    the rows that miss and stores every row's range."""
     from .indexer_triton import sdsa_repair_kernel, sdsa_select_kernel
     from .shapes import CTAS_PER_SM
 
     query, query_scales, key_cache, key_scales = keys
     row_ends, tile_requests, block_table = tables
-    thresholds, counters, _, ranges, candidates = outputs
+    thresholds, counters, arrivals, ranges, candidates = outputs
     fmt = _key_format(*keys)
     tensors = (query, query_scales, row_ends, tile_requests, *outputs)
     if not all(t.is_contiguous() for t in tensors if isinstance(t, torch.Tensor)):
@@ -470,12 +472,23 @@ def _select_sm90(
     # With the repair, rows of at most top_k keys skip the sweep (the repair
     # stores their ranges as (-1, end)).
     dense = top_k if ranges is not None else 0
+    slots = candidates.shape[1]
+    cuda_repair = False
     if cuda:
+        module = _sm90_module()
+        # A missed row keeps 260 int32 state values in its slots.
+        cuda_repair = (
+            ranges is not None
+            and top_k > 0
+            and tiles <= 1024
+            and slots >= 130
+            and module.can_repair_nvfp4(query, sms)
+        )
         # One CTA per SM: CTAs per query tile split each tile's 128-key steps
         # (at most 512 steps each, the page indices a CTA stages).
         steps = -(-max_context // 128)
         workers = max(-(-steps // 512), min(steps, sms // tiles))
-        _sm90_module().select_nvfp4(
+        module.select_nvfp4(
             query,
             query_scales,
             key_cache,
@@ -486,6 +499,8 @@ def _select_sm90(
             thresholds,
             counters,
             candidates,
+            arrivals if cuda_repair else None,
+            ranges if cuda_repair else None,
             max_context,
             top_k,
             dense,
@@ -493,6 +508,25 @@ def _select_sm90(
         )
         if ranges is None:
             return
+    if cuda_repair:  # one CTA per SM, after the sweep classified the rows
+        module.repair_nvfp4(
+            query,
+            query_scales,
+            key_cache,
+            key_scales,
+            row_ends,
+            tile_requests,
+            block_table,
+            thresholds,
+            counters,
+            candidates,
+            arrivals,
+            ranges,
+            max_context,
+            top_k,
+            sms,
+        )
+        return
     query_scales, key_scales, key_scale_stride = _scale_args(
         query_scales, key_scales, key_cache
     )
@@ -512,7 +546,6 @@ def _select_sm90(
         counters,
         pairs,
     )
-    slots = candidates.shape[1]
     if not cuda:
         # CTAS_PER_SM per SM over all tiles, at most a 32-key step each.
         steps = -(-max_context // 32)

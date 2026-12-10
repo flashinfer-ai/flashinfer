@@ -163,6 +163,18 @@ Triton kernel scores BF16 keys only.
   and reserve the row's slots with one atomic add per 128 keys.
 - The CUDA kernels need packed query rows, 16-byte aligned values and 8-byte
   aligned scales. Other layouts run the Triton kernels.
+- NVFP4 repair: with `ranges`, the last sweep CTA of each query tile (counted in
+  `arrivals`) stores the range of each row that fits and flags the tile if a row
+  misses. Then one cooperative launch, one CTA per SM, repairs the flagged
+  tiles: it radix-selects each missed row's `min(end, top_k)`-th largest score,
+  8 bits per pass. Each pass runs the sweep pipeline over the flagged tiles, with
+  their steps split over all CTAs. It counts the keys in the range of each row's
+  digit prefix in 16-bit shared histograms, and adds these into a 256-bin
+  histogram in the row's own slots. A warp per row picks the next digit. When the
+  keys at or above that digit's range fit the candidate slots, the row's
+  threshold goes just below the range. After 4 passes the threshold is the exact
+  score. A last pass selects the missed rows again. If no row misses, the launch
+  reads the tile flags and ends.
 
 #### Selection
 
@@ -227,13 +239,14 @@ quantized the same way, so their scores stay comparable.
 - The CuTe-DSL kernels need CuTe DSL 4.7 or newer. On SM90, the NVFP4 scorer and
   select sweep are CUDA kernels (JIT module `sdsa_indexer_sm90`) when query rows
   are packed, values 16-byte aligned and scales 8-byte aligned. Triton kernels
-  run other NVFP4 layouts, the other formats, the repair and
-  `quantize_write_index_qk_nvfp4`. With `ranges`, the select runs the repair as
-  a second launch, and leaves `arrivals` zeroed. On other GPUs, `indexer_scores` takes only BF16 queries and keys, and
-  the other APIs need SM10x or SM90.
-- The repair is one CTA per query tile, as on SM10x. A tile whose rows all miss
-  (for example, thresholds from garbage in a dummy pass) costs 9 sweeps of its
-  keys on one CTA: about 16 ms per 128 rows at 128K keys on H100.
+  run other NVFP4 layouts, the other formats, and
+  `quantize_write_index_qk_nvfp4`. With `ranges`, the select runs the repair
+  as a second launch and leaves `arrivals` zeroed. On other GPUs,
+  `indexer_scores` takes only BF16 queries and keys, and the other APIs
+  need SM10x or SM90.
+- The cooperative SM90 NVFP4 repair takes at most 1024 query tiles and at
+  least 130 slots per row. The launch stream must host the full grid.
+  If these conditions fail, the repair uses one Triton CTA per query tile.
 - `gather_key_sample` takes sample rows of whole 128-key tiles.
 - `top_k_from_candidates` takes `top_k` below 65536.
 
