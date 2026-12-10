@@ -24,6 +24,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 LEAN_DIR = ROOT / "flashinfer/batch_invariant/lean"
 FAMILIES = ("bf16", "nvfp4", "mxfp4", "mxfp8", "a16")
+SUPPORTED_CAPABILITIES = {(10, 0), (10, 3), (10, 7)}
 
 
 def suite_files(suite, families):
@@ -70,17 +71,20 @@ def require_lean():
     return lake
 
 
-def preflight_gpu(world_size, expected_arch=None):
+def preflight_gpu(world_size, expected_arch=None, *, allow_unsupported=False):
     import torch
 
     if torch.cuda.device_count() < world_size:
         raise RuntimeError(f"BI qualification needs {world_size} physical visible GPUs")
     capabilities = [torch.cuda.get_device_capability(i) for i in range(world_size)]
-    if len(set(capabilities)) != 1 or capabilities[0] not in (
-        (10, 0),
-        (10, 3),
-        (10, 7),
+    homogeneous = len(set(capabilities)) == 1
+    if (
+        homogeneous
+        and capabilities[0] not in SUPPORTED_CAPABILITIES
+        and allow_unsupported
     ):
+        return None
+    if not homogeneous or capabilities[0] not in SUPPORTED_CAPABILITIES:
         raise RuntimeError(
             f"BI qualification needs one homogeneous supported architecture: {capabilities}"
         )
@@ -146,12 +150,6 @@ def configure_native_qualification(config, items, capability, collecting):
         resources_for_item,
     )
 
-    # The standalone CLI already installs this gate and owns its stage selection.
-    if any(
-        getattr(plugin, "is_megamoe_bi_qualification", False)
-        for plugin in config.pluginmanager.get_plugins()
-    ):
-        return
     arch = f"sm_{capability[0]}{capability[1]}"
     retained, excluded, qualified = [], [], []
     for item in items:
@@ -161,7 +159,9 @@ def configure_native_qualification(config, items, capability, collecting):
             retained.append(item)
             continue
         params = getattr(getattr(item, "callspec", None), "params", {})
-        if supported_case(item.nodeid, params, arch):
+        if capability not in SUPPORTED_CAPABILITIES or supported_case(
+            item.nodeid, params, arch
+        ):
             retained.append(item)
             qualified.append(item)
         else:
@@ -185,7 +185,12 @@ def configure_native_qualification(config, items, capability, collecting):
         raise pytest.UsageError(
             "BI qualification needs the declared physical torchrun group"
         )
-    preflight_gpu(world)
+    if preflight_gpu(world, allow_unsupported=True) is None:
+        # Keep planned IDs so every rank can report unavailable coverage.
+        mark = pytest.mark.skip(reason="MegaMoE BI requires SM100, SM103 or SM107")
+        for item in qualified:
+            item.add_marker(mark)
+        return
     gate = QualificationGate(
         arch, {item.nodeid.split("::", 1)[0] for item in qualified}
     )
@@ -194,8 +199,6 @@ def configure_native_qualification(config, items, capability, collecting):
 
 
 class QualificationGate:
-    is_megamoe_bi_qualification = True
-
     def __init__(self, arch=None, expected_sources=()):
         self.arch = arch
         self.passed = 0
@@ -204,7 +207,6 @@ class QualificationGate:
         self.expected_sources = set(expected_sources)
         self.passed_sources = set()
         self.selected_nodeids = None
-        self.world_size = None
 
     def pytest_collection_modifyitems(self, config, items):
         if self.arch is None:
@@ -213,13 +215,7 @@ class QualificationGate:
         for item in items:
             params = getattr(getattr(item, "callspec", None), "params", {})
             (
-                retained
-                if supported_case(item.nodeid, params, self.arch)
-                and (
-                    self.world_size is None
-                    or params.get("ep_world_size", self.world_size) == self.world_size
-                )
-                else excluded
+                retained if supported_case(item.nodeid, params, self.arch) else excluded
             ).append(item)
         if excluded:
             self.deselected.extend(item.nodeid for item in excluded)
@@ -302,8 +298,6 @@ def worker(args):
     rank = int(os.environ.get("RANK", "0"))
     files = suite_files(args.suite, args.families)
     gate = QualificationGate(arch, files)
-    if args.suite == "multi":
-        gate.world_size = world
     arguments = [
         *files,
         "-v",

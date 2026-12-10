@@ -285,10 +285,13 @@ executes that file's declared cases. The tests declare physical torchrun groups
 of 2, 4 and 8 GPUs; an allocation cannot execute a group larger than its visible
 GPU capacity, and the runner records that unavailable coverage.
 
-The `megamoe_bi` marker retains the stricter qualification contract in multi-GPU
-mode. Collection deselects unsupported arithmetic classes before exporting the
-plan. Execution checks a homogeneous supported GPU group, local peer access and
-the declared world size. Skips, xfails or missing passing source coverage fail
-the batch. The common runner owns rank launch, timeouts and per-rank artifacts.
+Direct torchrun selects BI cases matching its world size. In native multi-GPU
+runs, the `megamoe_bi` marker applies strict qualification. Collection deselects
+unsupported arithmetic classes on supported GPUs. A group of GPUs with the same
+unsupported architecture reports its planned cases as skipped. On supported
+hardware, execution checks that the group is homogeneous, has local peer access
+and matches the declared world size. Skips, xfails or missing passing source
+coverage fail the batch. The common runner owns rank launch, timeouts and
+per-rank artifacts.
 The standalone `tests/moe_ep/qualify_batch_invariant.py` command remains available
 for host/Lean, single-GPU and explicitly sized multi-GPU qualification.

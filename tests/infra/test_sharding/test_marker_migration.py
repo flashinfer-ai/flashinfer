@@ -162,6 +162,7 @@ def test_qualification_worker_selects_the_requested_resource_mode(
         source.read_text()
         + """
 from tests.comm.test_helpers.distributed import gpu_cases
+@pytest.mark.megamoe_bi
 @pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4], launcher="torchrun"))
 def test_sized_ep(ep_world_size): pass
 """
@@ -376,11 +377,13 @@ def test_mixed_comm_files_assign_resources_per_case(tmp_path, filename, expected
             assert by_function.get(function, set()) == selected
 
 
-def _bi_suite(tmp_path, *, check_reports=False):
+def _bi_suite(tmp_path, *, capability=(10, 0), check_reports=False):
     _suite(tmp_path)
     conftest = tmp_path / "conftest.py"
     conftest.write_text(
-        conftest.read_text().replace("device_count=lambda: 2", "device_count=lambda: 4")
+        conftest.read_text()
+        .replace("device_count=lambda: 2", "device_count=lambda: 4")
+        .replace("(10, 0)", repr(capability))
         + "\ncuda.can_device_access_peer = lambda source, destination: True\n"
     )
     source = tmp_path / "test_bf16_megamoe_batch_invariant.py"
@@ -418,9 +421,7 @@ def test_native_bi_collection_preserves_supported_rank_coverage(
 ):
     from scripts.infra.test_sharding.runner import _collect_nodes
 
-    source = _bi_suite(tmp_path)
-    conftest = tmp_path / "conftest.py"
-    conftest.write_text(conftest.read_text().replace("(10, 0)", repr(capability)))
+    source = _bi_suite(tmp_path, capability=capability)
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTEST_ADDOPTS", "")
     nodes = _collect_nodes(ROOT, source, 15, 1)
@@ -439,9 +440,10 @@ def test_native_bi_collection_preserves_supported_rank_coverage(
     )
 
 
-def test_native_bi_runner_reports_rank_skips_as_failures(tmp_path):
+@pytest.mark.parametrize("capability", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+def test_native_bi_runner_reports_rank_verdicts(tmp_path, capability):
     pytest.importorskip("torch.distributed.run")
-    source = _bi_suite(tmp_path, check_reports=True)
+    source = _bi_suite(tmp_path, capability=capability, check_reports=True)
     # Exercise the real runner, torchrun and rank artifact merge.
     output = tmp_path / "native"
     env = _environment()
@@ -471,23 +473,42 @@ def test_native_bi_runner_reports_rank_skips_as_failures(tmp_path):
         text=True,
         timeout=90,
     )
-    assert result.returncode == 1, result.stdout + result.stderr
+    unsupported = capability == (9, 0)
+    assert result.returncode == (0 if unsupported else 1), result.stdout + result.stderr
     summary = json.loads((output / "run-summary.json").read_text())
-    assert summary["outcomes"]["failed"] == 2
-    assert summary["outcomes"]["passed"] == 1
-    assert summary["outcomes"].get("skipped", 0) == 0
     cases = [
         case
         for xml in output.glob("shards/*/units/*/batches/*.xml")
         for case in ET.parse(xml).iter("testcase")
     ]
     assert len(cases) == 3
+    if unsupported:
+        assert summary["outcomes"] == {"failed": 0, "passed": 0, "skipped": 3}
+        assert all(
+            case.find("skipped").attrib["message"]
+            == "MegaMoE BI requires SM100, SM103 or SM107"
+            for case in cases
+        )
+        return
+    assert summary["outcomes"] == {"failed": 2, "passed": 1, "skipped": 0}
     assert all(case.find("skipped") is None for case in cases)
     failures = [failure.text for case in cases for failure in case.findall("failure")]
     assert len(failures) == 2
     assert all("BI qualification forbids skipped cases" in text for text in failures)
     assert any("missing backend" in text for text in failures)
     assert any("known failure" in text for text in failures)
+
+
+def test_direct_bi_selects_the_launched_ep_size(tmp_path):
+    source = _bi_suite(tmp_path)
+    result = _run(tmp_path, "--gpu-resources-mode=multi", source.name, world="2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    cases = list(ET.parse(tmp_path / "results.xml").iter("testcase"))
+    assert {case.attrib["name"] for case in cases} == {
+        "test_bi[legacy-2]",
+        "test_bi[standard-2]",
+    }
+    assert all(case.find("skipped") is None for case in cases)
 
 
 def test_native_bi_rejects_non_peer_accessible_group(tmp_path):
