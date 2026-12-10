@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, replace
 import functools
 import math
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 
 from ...autotuner import AutoTuner
+from ...utils import is_sm12x_supported
 from . import _calibration as calibration
 from . import _policy as policy
 from ._execution import (
     AttentionMetadata,
     ExecutionPlan,
+    dsv4_nvfp4_format_info,
+    format_info,
     get_sparse_mla_sm120_module,
+    metadata_candidates,
+    normalize_kv_scale_format,
     resolve_attention,
+    resolve_model_type,
 )
 
 
@@ -39,7 +46,7 @@ def _workspace_tensor_view(
     workspace_bytes = workspace_buffer.numel() * workspace_buffer.element_size()
     if byte_end > workspace_bytes:
         return None, byte_offset
-    flat = workspace_buffer.view(torch.uint8)
+    flat = workspace_buffer.view(-1).view(torch.uint8)
     view = flat[byte_offset:byte_end].view(dtype).view(shape)
     return view, byte_end
 
@@ -91,6 +98,7 @@ def resolve_execution(
     decode_only: bool = False,
     impl: str = "auto",
     use_decode_policy: bool = True,
+    read_only: bool = False,
 ) -> ExecutionPlan:
     m = metadata
     selected = (
@@ -154,6 +162,7 @@ def resolve_execution(
             has_attn_sink=m.has_sink,
             page_stride_bytes=m.page_stride_bytes,
             extra_page_stride_bytes=m.extra_page_stride_bytes,
+            read_only=read_only,
         )
         if nvfp4_selected is None:
             raise ValueError("no NVFP4 attention route serves this metadata")
@@ -181,6 +190,7 @@ def resolve_execution(
                 m.heads,
                 m.topk,
                 m.extra_topk,
+                read_only=read_only,
             )
         )
         sm, shared = device_caps(device)
@@ -204,6 +214,7 @@ def resolve_execution(
         extra_fp4=m.extra_fp4,
         compute_precision=precision,
         extra_page_block_size=m.extra_page_size,
+        read_only=read_only,
     )
     sm, shared = device_caps(device)
     selected = policy.filter_metadata_selection(
@@ -789,3 +800,373 @@ def functional_run(
         lse_scale,
     )
     return result
+
+
+_SM120_SKIP_OPS = frozenset({"sparse_mla_sm120", "sparse_mla_sm120_nvfp4"})
+_DSV41_INLINE_FORMATS = frozenset({"fp8_dsv41_inline", "fp8_dsv41_inline_fp4_ca"})
+_DSV41_FP4_CA_FORMATS = frozenset({"fp8_dsv41_fp4_ca", "fp8_dsv41_inline_fp4_ca"})
+_DSV41_FORMATS = frozenset({"fp8_dsv41", "fp8_dsv41_fp4_ca"}) | _DSV41_INLINE_FORMATS
+_SUPPORTED_WORKSPACE_KV_CACHE_FORMATS = frozenset({"fp8", "nvfp4"}) | _DSV41_FORMATS
+
+
+@contextlib.contextmanager
+def _suppress_lazy_calibration():
+    tuner = AutoTuner.get()
+    stack = tuner._get_skip_ops_stack()
+    current = stack[-1] if stack else frozenset()
+    stack.append(current | _SM120_SKIP_OPS)
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _check_int(value: int, name: str, *, minimum: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        bound = "positive" if minimum == 1 else f">= {minimum}"
+        raise ValueError(f"{name} must be a {bound} integer, got {value!r}")
+    return value
+
+
+def _check_bool(value: bool, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {value!r}")
+    return value
+
+
+def _resolve_cuda_device(
+    device: Optional[Union[torch.device, str, int]],
+) -> torch.device:
+    if isinstance(device, bool):
+        raise ValueError(f"device must be a CUDA device, got {device!r}")
+    if device is None:
+        if not torch.cuda.is_available():
+            raise ValueError("SM120 sparse MLA workspace sizing requires a CUDA device")
+        resolved = torch.device("cuda", torch.cuda.current_device())
+    elif isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"CUDA device index must be non-negative, got {device}")
+        if not torch.cuda.is_available():
+            raise ValueError("SM120 sparse MLA workspace sizing requires a CUDA device")
+        resolved = torch.device("cuda", device)
+    else:
+        resolved = torch.device(device)
+        if resolved.type != "cuda":
+            raise ValueError(
+                f"SM120 sparse MLA workspace sizing requires a CUDA device, got {resolved}"
+            )
+        if not torch.cuda.is_available():
+            raise ValueError("SM120 sparse MLA workspace sizing requires a CUDA device")
+        if resolved.index is None:
+            resolved = torch.device("cuda", torch.cuda.current_device())
+    if resolved.index >= torch.cuda.device_count():
+        raise ValueError(f"CUDA device index out of range: {resolved}")
+    if not is_sm12x_supported(resolved):
+        raise ValueError(
+            "SM120 sparse MLA requires SM120a (CUDA >= 12.8) or SM121a (CUDA >= 13.0)"
+        )
+    return resolved
+
+
+def pack_workspace_requirements(
+    requirements: Tuple[Tuple[Tuple[int, ...], torch.dtype, int, int], ...],
+) -> Tuple[int, int]:
+    """Return ``(size_bytes, alignment)`` matching :func:`_workspace_tensor_view`.
+
+    The returned ``size_bytes`` is exact for any contiguous ``uint8`` buffer
+    whose base pointer is aligned to ``alignment`` bytes.
+    """
+    offset = 0
+    max_alignment = 1
+    for shape, dtype, _, alignment in requirements:
+        elem_size = dtype.itemsize
+        req_alignment = math.lcm(alignment, elem_size)
+        max_alignment = math.lcm(max_alignment, req_alignment)
+        offset = ((offset + req_alignment - 1) // req_alignment) * req_alignment
+        offset += math.prod(shape) * elem_size
+    return offset, max_alignment
+
+
+def plan_workspace_requirement(
+    plan: ExecutionPlan, *, caller_lse: bool = False
+) -> Tuple[int, int]:
+    """Return ``(size_bytes, alignment)`` required by one resolved plan."""
+    workspace = tuple(
+        (tuple(shape), getattr(torch, str(dtype)), int(size), int(alignment))
+        for shape, dtype, size, alignment in plan.workspace()
+    )
+    requirements = workspace[:2] if caller_lse else workspace
+    return pack_workspace_requirements(requirements)
+
+
+def query_functional_workspace(
+    num_tokens: int,
+    num_heads: int,
+    topk: int,
+    *,
+    d_qk: int = 512,
+    extra_topk: int = 0,
+    page_size: int = 64,
+    extra_page_size: Optional[int] = None,
+    kv_cache_format: str = "fp8",
+    kv_scale_format: str = "auto",
+    caller_lse: bool = False,
+    capture_range: bool = True,
+    has_topk_length: bool = True,
+    has_extra_topk_length: Optional[bool] = None,
+    has_attn_sink: bool = False,
+    device: Optional[Union[torch.device, str, int]] = None,
+) -> Tuple[int, int]:
+    """Query required ``(size_bytes, alignment)`` for the functional SM120 route."""
+    tokens = _check_int(num_tokens, "num_tokens", minimum=1)
+    heads = _check_int(num_heads, "num_heads", minimum=1)
+    primary_topk = _check_int(topk, "topk", minimum=1)
+    secondary_topk = _check_int(extra_topk, "extra_topk", minimum=0)
+    qk_dim = _check_int(d_qk, "d_qk", minimum=1)
+    primary_page_size = _check_int(page_size, "page_size", minimum=1)
+    caller_lse = _check_bool(caller_lse, "caller_lse")
+    capture_range = _check_bool(capture_range, "capture_range")
+    has_lengths = _check_bool(has_topk_length, "has_topk_length")
+    has_sink = _check_bool(has_attn_sink, "has_attn_sink")
+    if has_extra_topk_length is None:
+        has_extra_lengths = secondary_topk > 0
+    else:
+        has_extra_lengths = _check_bool(has_extra_topk_length, "has_extra_topk_length")
+        if has_extra_lengths and secondary_topk == 0:
+            raise ValueError("has_extra_topk_length requires extra_topk > 0")
+
+    if secondary_topk > 0:
+        secondary_page_size = (
+            primary_page_size
+            if extra_page_size is None
+            else _check_int(extra_page_size, "extra_page_size", minimum=1)
+        )
+    else:
+        if extra_page_size is not None:
+            _check_int(extra_page_size, "extra_page_size", minimum=0)
+        secondary_page_size = 0
+
+    if kv_cache_format not in _SUPPORTED_WORKSPACE_KV_CACHE_FORMATS:
+        raise ValueError(
+            "kv_cache_format must be one of "
+            f"{sorted(_SUPPORTED_WORKSPACE_KV_CACHE_FORMATS)}, got {kv_cache_format!r}"
+        )
+    norm_scale = normalize_kv_scale_format(kv_scale_format)
+    is_dsv4_nvfp4 = kv_cache_format == "nvfp4"
+    extra_fp4 = kv_cache_format in _DSV41_FP4_CA_FORMATS
+    if extra_fp4 and secondary_topk == 0:
+        raise ValueError(f"kv_cache_format={kv_cache_format!r} requires extra_topk > 0")
+
+    if is_dsv4_nvfp4:
+        if qk_dim != 512:
+            raise ValueError(f"kv_cache_format='nvfp4' requires d_qk=512, got {qk_dim}")
+        if norm_scale != "auto":
+            raise ValueError(
+                "kv_cache_format='nvfp4' requires kv_scale_format='auto', "
+                f"got {kv_scale_format!r}"
+            )
+    elif kv_cache_format in _DSV41_FORMATS:
+        if qk_dim != 512:
+            raise ValueError(
+                f"kv_cache_format={kv_cache_format!r} requires d_qk=512, got {qk_dim}"
+            )
+        expected_scale = (
+            "ue8m0_g32_inline"
+            if kv_cache_format in _DSV41_INLINE_FORMATS
+            else "ue8m0_g32"
+        )
+        if norm_scale not in ("auto", expected_scale):
+            raise ValueError(
+                f"kv_cache_format={kv_cache_format!r} conflicts with "
+                f"kv_scale_format={kv_scale_format!r}"
+            )
+        norm_scale = expected_scale
+
+    # Validate the target CUDA/SM12x device before loading the JIT module.
+    target_device = _resolve_cuda_device(device)
+
+    # Enter target_device so scalar-only AOT/JIT dispatchers resolve the
+    # provider matching target_device even in heterogeneous multi-GPU processes.
+    with torch.cuda.device(target_device):
+        if is_dsv4_nvfp4:
+            model = policy._MODEL_TYPE_DSV4
+            facts = dsv4_nvfp4_format_info()
+            row_stride_bytes = int(facts["bytes_per_token"])
+            extra_row_stride_bytes = row_stride_bytes if secondary_topk > 0 else 0
+        else:
+            try:
+                model = resolve_model_type(qk_dim, norm_scale)
+            except RuntimeError as error:
+                raise ValueError(str(error)) from error
+            facts = format_info(model)
+            row_stride_bytes = int(facts["bytes_per_token"])
+            if secondary_topk > 0:
+                extra_row_stride_bytes = (
+                    int(facts["fp4_bytes_per_token"]) if extra_fp4 else row_stride_bytes
+                )
+            else:
+                extra_row_stride_bytes = 0
+
+        page_stride_bytes = calibration._profile_page_pitch(
+            primary_page_size, row_stride_bytes
+        )
+        extra_page_stride_bytes = (
+            calibration._profile_page_pitch(secondary_page_size, extra_row_stride_bytes)
+            if secondary_topk > 0
+            else 0
+        )
+        metadata = AttentionMetadata(
+            model=model,
+            tokens=tokens,
+            heads=heads,
+            topk=primary_topk,
+            extra_topk=secondary_topk,
+            page_size=primary_page_size,
+            extra_page_size=secondary_page_size,
+            page_stride_bytes=page_stride_bytes,
+            extra_page_stride_bytes=extra_page_stride_bytes,
+            row_stride_bytes=row_stride_bytes,
+            indices_stride=primary_topk,
+            extra_indices_stride=secondary_topk,
+            lse_stride=heads,
+            has_lengths=has_lengths,
+            has_extra_lengths=has_extra_lengths,
+            has_sink=has_sink,
+            extra_fp4=extra_fp4,
+            variant=0,
+            extra_row_stride_bytes=extra_row_stride_bytes,
+        )
+
+        if not capture_range:
+            if not calibration._target_capturing(target_device):
+                calibration.refresh_store()
+            with _suppress_lazy_calibration():
+                try:
+                    plan = resolve_execution(
+                        metadata,
+                        target_device,
+                        "default",
+                        is_dsv4_nvfp4,
+                        preference=0,
+                        read_only=True,
+                    )
+                except RuntimeError as error:
+                    raise ValueError(str(error)) from error
+            return plan_workspace_requirement(plan, caller_lse=caller_lse)
+
+        sm, shared = device_caps(target_device)
+        reqs: list[Tuple[int, int]] = []
+
+        if is_dsv4_nvfp4:
+            from ._dsv4_nvfp4_policy import _eligible as nvfp4_eligible
+
+            decode_ok, prefill_ok = nvfp4_eligible(
+                tokens,
+                heads,
+                primary_topk,
+                primary_page_size,
+                secondary_topk,
+                secondary_page_size,
+            )
+            if not decode_ok and not prefill_ok:
+                raise ValueError("no NVFP4 attention route serves this metadata")
+            module = get_sparse_mla_sm120_module()
+            t_decode = min(tokens, policy._DECODE_MAX_TOKENS)
+            try:
+                # cpb=1 yields the maximum active split count (chunks) across all
+                # calibrated and heuristic plans, and tokens=min(T, 64) maximizes
+                # slots over 1..min(T, 64).
+                plan = module.dsv4_nvfp4_resolve_attention(
+                    metadata._replace(tokens=t_decode, variant=0),
+                    3,
+                    1,
+                    sm,
+                    shared,
+                    False,
+                )
+                reqs.append(plan_workspace_requirement(plan, caller_lse=caller_lse))
+                if tokens > policy._DECODE_MAX_TOKENS:
+                    prefill_plan = module.dsv4_nvfp4_resolve_attention(
+                        metadata._replace(variant=1),
+                        3,
+                        0,
+                        sm,
+                        shared,
+                        False,
+                    )
+                    reqs.append(
+                        plan_workspace_requirement(prefill_plan, caller_lse=caller_lse)
+                    )
+            except RuntimeError as error:
+                raise ValueError(str(error)) from error
+        else:
+            with _suppress_lazy_calibration():
+                try:
+                    current_plan = resolve_execution(
+                        metadata,
+                        target_device,
+                        "default",
+                        False,
+                        preference=0,
+                        read_only=True,
+                    )
+                except RuntimeError as error:
+                    raise ValueError(str(error)) from error
+            reqs.append(plan_workspace_requirement(current_plan, caller_lse=caller_lse))
+
+            t_decode = min(tokens, policy._DECODE_MAX_TOKENS)
+            m_decode = metadata._replace(tokens=t_decode, variant=0)
+            try:
+                candidates = metadata_candidates(m_decode, "default", sm, shared)
+            except RuntimeError as error:
+                raise ValueError(str(error)) from error
+            if int(policy.KernelVariant.DECODE_SPLITK) in candidates:
+                try:
+                    decode_plan = resolve_attention(
+                        **m_decode._asdict(),
+                        precision="default",
+                        cpb=1,
+                        sm_count=sm,
+                        max_shared_bytes=shared,
+                    )
+                except RuntimeError as error:
+                    raise ValueError(str(error)) from error
+                reqs.append(
+                    plan_workspace_requirement(decode_plan, caller_lse=caller_lse)
+                )
+
+            if (
+                model in policy._DSV4_1_MODEL_TYPES
+                and not extra_fp4
+                and heads in (8, 16, 32, 64)
+            ):
+                # Mirror csrc/sparse_mla_sm120/decode_dispatch.cu (resolve_descriptor):
+                # resolve_decode_attention picks power-of-two splits in {1, 2, 4, 8}
+                # from sm_count vs tasks, which is non-monotonic in tokens. Evaluate
+                # the largest token count at each split threshold plus endpoints.
+                groups = 1 if heads <= 8 else 2
+                head_blocks = (heads + groups * 8 - 1) // (groups * 8)
+                capacity = sm * (1 if groups == 2 else 2)
+                boundary_tokens = {1, tokens}
+                for splits in (2, 4, 8):
+                    t_split = capacity // (head_blocks * splits)
+                    if t_split >= 1:
+                        boundary_tokens.add(min(tokens, t_split))
+                module = get_sparse_mla_sm120_module()
+                for t in sorted(boundary_tokens):
+                    try:
+                        splitkv_plan = module.resolve_decode_attention(
+                            metadata._replace(tokens=t, variant=0),
+                            1,
+                            sm,
+                            shared,
+                        )
+                    except RuntimeError as error:
+                        raise ValueError(str(error)) from error
+                    reqs.append(
+                        plan_workspace_requirement(splitkv_plan, caller_lse=caller_lse)
+                    )
+
+    max_bytes = max(size for size, _ in reqs)
+    req_alignment = math.lcm(*(align for _, align in reqs))
+    return max_bytes, req_alignment
