@@ -29,7 +29,7 @@
 //
 // Selection, as SM10x: a thread holds 32 scores of each of its two rows, as a 32-bit mask per
 // class. The four threads of a row add their counts in a quad scan, one atomic add per row and
-// step reserves the row's slots, and the stores run over the mask's set bits.
+// step reserves the row's slots. The stores read selected scores from shared memory.
 #include <cuda_fp16.h>
 
 #include <atomic>
@@ -51,7 +51,8 @@ constexpr int kMaxRun = 512;              // the most steps a CTA runs (its page
 constexpr int kOperandBytes = 128 * 256;  // 128 rows of 128 FP16 values
 constexpr int kThreads = 640;             // four consumer warpgroups and the producer
 constexpr int kValues = 32;               // a consumer thread's scores per row and step
-constexpr int kStagedBytes = 512 * kValues * 4;  // a row's scores per consumer thread
+constexpr int kStagedStride = kValues * 4 + 8;  // a row's scores per consumer thread, padded
+constexpr int kStagedBytes = 512 * kStagedStride;
 constexpr int kRawRingBytes = kAhead * kRawChunks * 128 * 16;
 constexpr int kPageTableBytes = 2 * kMaxRun * 4;
 constexpr int kSharedBytes = (1 + kStages) * kOperandBytes + kStagedBytes + kRawRingBytes +
@@ -84,10 +85,15 @@ __device__ __forceinline__ uint32_t swizzled(int row, int chunk) {
   return (chunk >> 3) * (128 * 128) + row * 128 + (((chunk & 7) ^ (row & 7)) << 4);
 }
 
-// A K-major operand descriptor with the 128-byte swizzle: 8-row groups 1024 bytes apart.
-__device__ __forceinline__ uint64_t descriptor(uint32_t addr) {
-  return static_cast<uint64_t>((addr & 0x3FFFF) >> 4) | (uint64_t{1} << 16) |
-         (uint64_t{1024 >> 4} << 32) | (uint64_t{1} << 62);
+// A K-major operand descriptor with the 128-byte swizzle: 8-row groups 1024 bytes apart. The
+// low word holds the address / 16 (shared addresses are below 2**18: no carry into bit 16), so
+// adding offset / 16 to it moves the descriptor.
+__device__ __forceinline__ uint32_t descriptor_low(uint32_t addr) {
+  return (addr >> 4) | (1u << 16);
+}
+
+__device__ __forceinline__ uint64_t descriptor(uint32_t low) {
+  return static_cast<uint64_t>(low) | (uint64_t{1024 >> 4} << 32) | (uint64_t{1} << 62);
 }
 
 // Eight NVFP4 values (four bytes, low nibble first) times their scales (FP16 pairs of E4M3 scales
@@ -211,8 +217,11 @@ __device__ __forceinline__ int row_end(const Params& p, int64_t row) {
 // Reserve slots for a class's selected keys of a thread's two rows (masks[h], with counters
 // counter[h]) and return the thread's first slot of each. The row's four threads add their counts
 // (both rows packed in one word) in a quad scan, and one atomic add per row reserves them.
+// `overlap` runs while the atomic adds are in flight.
+template <typename Overlap>
 __device__ __forceinline__ void reserve(const uint32_t (&masks)[2], int quad,
-                                        int32_t* const (&counter)[2], int (&slot)[2]) {
+                                        int32_t* const (&counter)[2], int (&slot)[2],
+                                        Overlap overlap) {
   const uint32_t count = __popc(masks[0]) | (__popc(masks[1]) << 16);
   uint32_t inclusive = count;
 #pragma unroll
@@ -226,6 +235,7 @@ __device__ __forceinline__ void reserve(const uint32_t (&masks)[2], int quad,
     if (total & 0xFFFF) base[0] = atomicAdd(counter[0], static_cast<int>(total & 0xFFFF));
     if (total >> 16) base[1] = atomicAdd(counter[1], static_cast<int>(total >> 16));
   }
+  overlap();
   const uint32_t before = inclusive - count;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
@@ -234,24 +244,43 @@ __device__ __forceinline__ void reserve(const uint32_t (&masks)[2], int quad,
   }
 }
 
-// Store a class's selected keys of one row from its staged scores (bit b of `mask` is score
-// staged[b ^ swizzle] of key key0 + 8 * (b / 2) + b % 2) in its slots from `slot`: candidates at
-// ties + slot below `capacity`, ties at ties - 1 - slot below `ties`.
+__device__ __forceinline__ void stage_pair(uint32_t addr, float x, float y) {
+  asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(addr), "f"(x), "f"(y) : "memory");
+}
+
+__device__ __forceinline__ float staged_score(uint32_t addr) {
+  float v;
+  asm volatile("ld.shared.f32 %0, [%1];" : "=f"(v) : "r"(addr));
+  return v;
+}
+
+// Store a class's selected keys of one row from its staged scores (bit b of `mask` is the score
+// at staged + 4b, of key key0 + 8 * (b / 2) + b % 2) in its slots from `slot`: candidates at
+// ties + slot below `capacity`, ties at ties - 1 - slot below `ties`. Two keys per iteration (the
+// loop is latency-bound), from the highest bit.
 template <bool kTies>
-__device__ __forceinline__ void store_keys(uint32_t mask, int slot, const float* staged,
-                                           int swizzle, float threshold, int key0,
-                                           int64_t* row_pairs, int capacity, int ties) {
-  const int stored = min(__popc(mask), max((kTies ? ties : capacity) - slot, 0));
-  for (int i = 0; i < stored; ++i, ++slot) {
-    const int b = __ffs(mask) - 1;
-    mask &= mask - 1;
-    float score = staged[b ^ swizzle];
-    // The score's distance above the threshold where exact (Sterbenz), as SM10x.
-    if (score <= threshold + threshold) score -= threshold;
-    const uint32_t key = static_cast<uint32_t>(key0 + 8 * (b >> 1) + (b & 1));
-    row_pairs[kTies ? ties - 1 - slot : ties + slot] =
-        static_cast<int64_t>(static_cast<uint64_t>(__float_as_uint(score)) << 32 | key);
+__device__ __forceinline__ void store_keys(uint32_t mask, int slot, uint32_t staged,
+                                           float threshold, int key0, int64_t* row_pairs,
+                                           int capacity, int ties) {
+  int stored = min(__popc(mask), max((kTies ? ties : capacity) - slot, 0));
+  constexpr int kStep = kTies ? -1 : 1;
+  uint2* out = reinterpret_cast<uint2*>(row_pairs + (kTies ? ties - 1 - slot : ties + slot));
+  const float twice = threshold + threshold;
+  // (key, score): the score's distance above the threshold where exact (Sterbenz), as SM10x.
+  auto next = [&]() {
+    const int b = 31 - __clz(mask);
+    mask ^= 1u << b;
+    float score = staged_score(staged + 4 * b);
+    if (score <= twice) score -= threshold;
+    return make_uint2(static_cast<uint32_t>(key0 + 8 * (b >> 1) + (b & 1)), __float_as_uint(score));
+  };
+#pragma unroll 1
+  for (; stored >= 2; stored -= 2, out += 2 * kStep) {
+    const uint2 first = next(), second = next();
+    out[0] = first;
+    out[kStep] = second;
   }
+  if (stored) out[0] = next();
 }
 
 // Score b (0-31) of row half h of a thread's accumulator: key 8 * (b / 2) + 2 * quad + b % 2.
@@ -259,10 +288,12 @@ __device__ __forceinline__ float score(const float (&acc)[64], int h, int b) {
   return acc[4 * (b >> 1) + 2 * h + (b & 1)];
 }
 
-// mask * 2 + (threshold < v): FSET and IADD3.
+// mask * 2 + (threshold < v): the sign of threshold - v, shifted in (FADD and SHF). Exact: the
+// rounded difference keeps the sign and is 0 only when equal (no flush to zero). Equal values and
+// NaN give 0 (not above).
 __device__ __forceinline__ uint32_t shift_in_above(uint32_t mask, float threshold, float v) {
   uint32_t out;
-  asm("{\n.reg .u32 t;\nset.lt.u32.f32 t, %1, %2;\nadd.u32 %0, %3, %3;\nsub.u32 %0, %0, t;\n}\n"
+  asm("{\n.reg .f32 d;\nsub.f32 d, %1, %2;\nshf.l.wrap.b32 %0, d, %3, 1;\n}\n"
       : "=r"(out)
       : "f"(threshold), "f"(v), "r"(mask));
   return out;
@@ -280,22 +311,23 @@ __device__ __forceinline__ bool tie_or(bool seen, float v, float threshold) {
 
 // Select from one step's scores: accumulator element 4j + 2h + c is row half h's key
 // 8j + 2 * quad + c of the step. A row's scores with a selected key are staged in the thread's
-// 128 bytes of shared memory, chunk c at chunk c ^ (thread % 8) (no bank conflicts).
+// row of shared memory, score b at byte 4b (rows 8 bytes apart in banks: no conflicts).
 __device__ __forceinline__ void select_step(const float (&acc)[64], int key_base, int quad,
                                             const float (&threshold)[2], const int (&end)[2],
-                                            const int64_t (&row)[2], float* staged, int swizzle,
+                                            const int64_t (&row)[2], uint32_t staged,
                                             const Params& p) {
   const int capacity = static_cast<int>(p.slots_per_row) - p.ties;
-  uint32_t above[2], tied[2] = {0, 0};
+  uint32_t above[2] = {0, 0}, tied[2] = {0, 0};
   bool tie_seen = false;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    above[h] = 0;
+    // Canonicalize -0 before using the subtraction's sign to classify scores.
+    const float mask_threshold = __fadd_rn(threshold[h], 0.0f);
 #pragma unroll
-    for (int b = kValues - 1; b >= 0; --b)
-      above[h] = shift_in_above(above[h], threshold[h], score(acc, h, b));
-#pragma unroll
-    for (int b = 0; b < kValues; ++b) tie_seen = tie_or(tie_seen, score(acc, h, b), threshold[h]);
+    for (int b = kValues - 1; b >= 0; --b) {
+      above[h] = shift_in_above(above[h], mask_threshold, score(acc, h, b));
+      tie_seen = tie_or(tie_seen, score(acc, h, b), threshold[h]);
+    }
   }
   // Ties (equal, or NaN) are rare: their masks only when a thread of the warp has one.
   const bool any_tie = __any_sync(0xFFFFFFFFu, tie_seen);
@@ -325,26 +357,29 @@ __device__ __forceinline__ void select_step(const float (&acc)[64], int key_base
   int32_t* const counter[2] = {p.counters + 2 * row[0], p.counters + 2 * row[1]};
   int32_t* const tie_counter[2] = {counter[0] + 1, counter[1] + 1};
   int slot[2], tie_slot[2];
-  reserve(above, quad, counter, slot);
-  if (any_tie) reserve(tied, quad, tie_counter, tie_slot);  // after `valid`, as the counts
+  // Half h's scores to the staged row (half 0 while the slot reservation is in flight).
+  auto stage = [&](int h) {
+#pragma unroll
+    for (int j = 0; j < kValues / 2; ++j) {
+      stage_pair(staged + 8 * j, acc[4 * j + 2 * h], acc[4 * j + 2 * h + 1]);
+    }
+  };
+  if (any_tie) reserve(tied, quad, tie_counter, tie_slot, [] {});  // after `valid`, as the counts
+  reserve(above, quad, counter, slot, [&] {
+    if ((above[0] | tied[0]) != 0) stage(0);
+  });
   const int key0 = key_base + 2 * quad;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    // Stage the row's scores only if a selected key has a slot to fill.
+    // Skip stores if no selected key has a slot to fill.
     const bool fill_above = above[h] != 0 && slot[h] < capacity;
     if (!fill_above && !(any_tie && tied[h] != 0 && tie_slot[h] < p.ties)) continue;
-#pragma unroll
-    for (int c = 0; c < kValues / 4; ++c) {
-      const float4 chunk = make_float4(acc[8 * c + 2 * h], acc[8 * c + 2 * h + 1],
-                                       acc[8 * c + 4 + 2 * h], acc[8 * c + 5 + 2 * h]);
-      reinterpret_cast<float4*>(staged)[c ^ swizzle] = chunk;
-    }
+    if (h == 1) stage(1);
     int64_t* row_pairs = p.pairs + row[h] * p.slots_per_row;
-    store_keys<false>(above[h], slot[h], staged, 4 * swizzle, threshold[h], key0, row_pairs,
-                      capacity, p.ties);
+    store_keys<false>(above[h], slot[h], staged, threshold[h], key0, row_pairs, capacity, p.ties);
     if (any_tie) {
-      store_keys<true>(tied[h], tie_slot[h], staged, 4 * swizzle, threshold[h], key0, row_pairs,
-                       capacity, p.ties);
+      store_keys<true>(tied[h], tie_slot[h], staged, threshold[h], key0, row_pairs, capacity,
+                       p.ties);
     }
   }
 }
@@ -355,7 +390,7 @@ __global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
                                                ~uintptr_t{1023});
   uint8_t* query = shared;
   uint8_t* stages = shared + kOperandBytes;
-  float* staged_all = reinterpret_cast<float*>(stages + kStages * kOperandBytes);
+  uint8_t* staged_all = stages + kStages * kOperandBytes;
   uint8_t* raw = stages + kStages * kOperandBytes + kStagedBytes;
   int32_t* page_table = reinterpret_cast<int32_t*>(raw + kRawRingBytes);
   uint64_t* full = reinterpret_cast<uint64_t*>(page_table + 2 * kMaxRun);
@@ -469,26 +504,26 @@ __global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
     threshold[h] = p.thresholds[row[h]];
     end[h] = row_end(p, row[h]);
   }
-  const uint32_t query_addr = smem_addr(query) + (group % 2) * 64 * 128;
-  const uint32_t keys_addr = smem_addr(stages);
-  float* staged = staged_all + thread * kValues;
+  const uint32_t query_low = descriptor_low(smem_addr(query) + (group % 2) * 64 * 128);
+  const uint32_t keys_low = descriptor_low(smem_addr(stages));
+  const uint32_t staged = smem_addr(staged_all) + thread * kStagedStride;
   float acc[64] = {};  // fence_operands reads it before the first wgmma
   for (int i = group / 2; i < count; i += 2) {
     const int stage = i % kStages;
     bar_wait(full + stage, (i / kStages) & 1);
     fence_operands(acc);
     asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+    const uint32_t stage_low = keys_low + stage * (kOperandBytes >> 4);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      const uint32_t offset = (k >> 2) * (128 * 128) + (k & 3) * 32;
-      wgmma_m64n128k16(acc, descriptor(query_addr + offset),
-                       descriptor(keys_addr + stage * kOperandBytes + offset), k > 0);
+      const uint32_t offset = ((k >> 2) * (128 * 128) + (k & 3) * 32) >> 4;
+      wgmma_m64n128k16(acc, descriptor(query_low + offset), descriptor(stage_low + offset), k > 0);
     }
     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
     fence_operands(acc);
     bar_arrive(empty + stage);
-    select_step(acc, (first + i) * kKeys, quad, threshold, end, row, staged, thread % 8, p);
+    select_step(acc, (first + i) * kKeys, quad, threshold, end, row, staged, p);
   }
 }
 
