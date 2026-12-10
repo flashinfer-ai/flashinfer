@@ -99,9 +99,9 @@ def _validate_variant(target: str, head_dim: int, rank: int, v_smooth: str) -> N
         raise ValueError(
             f"v_smooth={v_smooth!r} is not supported; expected 'head' or 'block'"
         )
-    if v_smooth == "block" and (target != "sm_90a" or rank == 0):
+    if v_smooth == "block" and rank == 0:
         raise ValueError(
-            f"v_smooth='block' is only supported on sm_90a with rank in (16, 32); "
+            f"v_smooth='block' requires rank > 0 (16 or 32); "
             f"got target={target!r}, rank={rank}"
         )
 
@@ -212,9 +212,14 @@ def _workspace_specs(
     g: _PlanGeometry,
 ) -> tuple[dict[str, tuple[int, tuple[int, ...], torch.dtype]], int]:
     bh_q, bh_kv = g.batch_size * g.num_q_heads, g.batch_size * g.num_kv_heads
+    num_stats = (
+        g.num_kv_blocks
+        if (g.target != "sm_90a" and g.v_smooth == "block")
+        else g.num_live_kv_blocks
+    )
     entries: list[tuple[str, tuple[int, ...], torch.dtype]] = [
-        ("partials", (bh_kv, g.num_live_kv_blocks, 5, g.head_dim), torch.float32),
-        ("v_mean_blk", (bh_kv, g.num_live_kv_blocks, g.head_dim), torch.float32),
+        ("partials", (bh_kv, num_stats, 5, g.head_dim), torch.float32),
+        ("v_mean_blk", (bh_kv, num_stats, g.head_dim), torch.float32),
         ("mean_k", (bh_kv, g.head_dim), torch.float32),
         ("v_scale_blk", (bh_kv, g.head_dim), torch.float32),
         ("v_mean_head", (bh_kv, g.head_dim), torch.float32),
@@ -327,8 +332,9 @@ def _select_programs(
             _jit, f"SM90_ATTN_R{rank}_{vs}_D{head_dim}"
         )
     else:
-        p_quant = getattr(_jit, f"SM100_QUANT_R{rank}_D{head_dim}")
-        raw_attn = getattr(_jit, f"SM100_ATTN_R{rank}_D{head_dim}")
+        vs_sfx = "_BLOCK" if v_smooth == "block" else ""
+        p_quant = getattr(_jit, f"SM100_QUANT_R{rank}{vs_sfx}_D{head_dim}")
+        raw_attn = getattr(_jit, f"SM100_ATTN_R{rank}{vs_sfx}_D{head_dim}")
         p_attn = raw_attn[target] if isinstance(raw_attn, dict) else raw_attn
     return p_part, p_fin, p_basis, p_quant, p_attn
 
@@ -546,6 +552,11 @@ class DecoFP8AttentionRunner:
         scale = (head_dim**-0.5) if softmax_scale is None else float(softmax_scale)
         self.softmax_scale_log2 = scale / math.log(2.0)
 
+    @property
+    def b_rot(self) -> torch.Tensor:
+        """View of the workspace ``b_rot`` tensor ``[B * H_kv, D, max(1, rank)]``."""
+        return self._views["b_rot"]
+
     def run(
         self,
         q: torch.Tensor,
@@ -556,6 +567,7 @@ class DecoFP8AttentionRunner:
         cu_seqlens_q: Optional[torch.Tensor] = None,
         cu_seqlens_kv: Optional[torch.Tensor] = None,
         softmax_scale: Optional[float] = None,
+        b_rot: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Execute the prepared 5-stage pipeline without allocating workspace memory."""
         is_varlen, B, sq, skv, H_q, H_kv, D, q_st, k_st, v_st = _parse_inputs(
@@ -606,9 +618,32 @@ class DecoFP8AttentionRunner:
         views = self._views
         cu_q = cu_seqlens_q if is_varlen else views["dummy_cu_q"]
         cu_kv = cu_seqlens_kv if is_varlen else views["dummy_cu_kv"]
-        bh_q, bh_kv = B * H_q, B * H_kv
+        bh_kv = B * H_kv
         is_vl, is_c = int(is_varlen), int(self.causal)
-        max_blocks = max(g.num_q_blocks, g.num_kv_blocks)
+        block_vs = self.v_smooth == "block"
+        num_stats = (
+            g.num_kv_blocks
+            if (self.target != "sm_90a" and block_vs)
+            else g.num_live_kv_blocks
+        )
+        grid_qkv = B * (H_q * g.num_q_blocks + 2 * H_kv * g.num_kv_blocks)
+        if b_rot is not None:
+            if self.rank == 0:
+                raise ValueError("b_rot cannot be provided when rank == 0")
+            want_shape = (bh_kv, D, self.rank)
+            if (
+                tuple(b_rot.shape) != want_shape
+                or b_rot.dtype != torch.float32
+                or b_rot.device != q.device
+                or not b_rot.is_contiguous()
+            ):
+                raise ValueError(
+                    f"b_rot must be a contiguous float32 CUDA tensor on {q.device} "
+                    f"with shape {want_shape}; got shape={tuple(b_rot.shape)}, dtype={b_rot.dtype}"
+                )
+            b_rot_in = b_rot
+        else:
+            b_rot_in = views["b_rot"]
 
         with tvm_ffi.use_torch_stream():
             self._e_part(
@@ -619,11 +654,11 @@ class DecoFP8AttentionRunner:
                 cu_kv,
                 skv,
                 H_kv,
-                g.num_live_kv_blocks,
+                num_stats,
                 is_vl,
                 *k_st,
                 *v_st,
-                bh_kv * g.num_live_kv_blocks,
+                bh_kv * num_stats,
                 1,
                 1,
             )
@@ -636,13 +671,13 @@ class DecoFP8AttentionRunner:
                 cu_kv,
                 skv,
                 H_kv,
-                g.num_live_kv_blocks,
+                num_stats,
                 is_vl,
                 bh_kv,
                 1,
                 1,
             )
-            if self._e_basis is not None:
+            if self._e_basis is not None and b_rot is None:
                 self._e_basis(
                     q,
                     k,
@@ -662,7 +697,6 @@ class DecoFP8AttentionRunner:
                     1,
                 )
             if self.target == "sm_90a":
-                block_vs = self.v_smooth == "block"
                 vs_in = views["v_scale_blk"] if block_vs else views["v_scale_head"]
                 vm_in = views["v_mean_blk"] if block_vs else views["v_mean_head"]
                 vm_aux = views["v_mean_scaled"] if block_vs else views["v_mean_head"]
@@ -674,7 +708,7 @@ class DecoFP8AttentionRunner:
                     views["mean_k"],
                     vs_in,
                     vm_in,
-                    views["b_rot"],
+                    b_rot_in,
                     views["q8"].view(torch.uint8).view(torch.uint32),
                     qc8_u32,
                     views["k8"].view(torch.uint8).view(torch.uint32),
@@ -697,7 +731,7 @@ class DecoFP8AttentionRunner:
                     *q_st,
                     *k_st,
                     *v_st,
-                    bh_q * max_blocks,
+                    grid_qkv,
                     1,
                     1,
                 )
@@ -729,14 +763,16 @@ class DecoFP8AttentionRunner:
                     1,
                 )
             else:
+                vs_in = views["v_scale_blk"] if block_vs else views["v_scale_head"]
+                vm_in = views["v_mean_blk"] if block_vs else views["v_mean_head"]
                 self._e_quant(
                     q,
                     k,
                     v,
                     views["mean_k"],
-                    views["v_scale_head"],
-                    views["v_mean_head"],
-                    views["b_rot"],
+                    vs_in,
+                    vm_in,
+                    b_rot_in,
                     views["q8"].view(torch.uint32),
                     views["qc8"].view(torch.uint32),
                     views["k8"].view(torch.uint32),
@@ -756,7 +792,7 @@ class DecoFP8AttentionRunner:
                     *q_st,
                     *k_st,
                     *v_st,
-                    bh_q * max_blocks,
+                    grid_qkv,
                     1,
                     1,
                 )
@@ -775,8 +811,8 @@ class DecoFP8AttentionRunner:
                     out,
                     views["q_scale"],
                     views["k_scale"],
-                    views["v_scale_head"],
-                    views["v_mean_head"],
+                    vs_in,
+                    vm_in,
                     cu_q,
                     cu_kv,
                     sq,
@@ -813,6 +849,7 @@ def deco_fp8_attention_launch(
     max_seqlen_kv: Optional[int] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    b_rot: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """One-shot Cake FP8 DeCo-Attention forward launch."""
     is_varlen, B, sq, skv, H_q, H_kv, D, _, _, _ = _parse_inputs(
@@ -849,4 +886,5 @@ def deco_fp8_attention_launch(
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_kv=cu_seqlens_kv,
         softmax_scale=softmax_scale,
+        b_rot=b_rot,
     )

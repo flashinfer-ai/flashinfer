@@ -13197,6 +13197,7 @@ def deco_fp8_attention(
     max_seqlen_kv: Optional[int] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    b_rot: Optional[torch.Tensor] = None,
     backend: Literal["auto", "cake"] = "auto",
 ) -> torch.Tensor:
     """Single-pass block-scaled FP8 DeCo-Attention forward pass.
@@ -13263,4 +13264,5 @@ def deco_fp8_attention(
         max_seqlen_kv=max_seqlen_kv,
         workspace_buffer=workspace_buffer,
         out=out,
+        b_rot=b_rot,
     )

@@ -290,14 +290,18 @@ def test_deco_compensation_reduces_error_on_dit_hard(head_dim: int) -> None:
     assert err_r32 < 0.055 and err_r32 < err_r0 * 0.7, (
         f"expected rank=32 ({err_r32:.4f}) to substantially beat rank=0 ({err_r0:.4f}) on {target}"
     )
-    if target == "sm_90a":
-        o_blk = flashinfer.deco_fp8_attention(
-            q, k, v, rank=16, v_smooth="block", backend="cake"
-        )
-        assert _rel_l2(o_blk, ref) < 0.06
+    rank_blk = 32 if target == "sm_107a" else 16
+    o_blk = flashinfer.deco_fp8_attention(
+        q, k, v, rank=rank_blk, v_smooth="block", backend="cake"
+    )
+    assert bool(torch.isfinite(o_blk).all())
+    assert _rel_l2(o_blk, ref) < 0.055
 
 
-def test_deco_runner_workspace_and_cuda_graph_bitwise() -> None:
+@pytest.mark.parametrize("v_smooth", ["head", "block"])
+def test_deco_runner_workspace_cached_basis_and_cuda_graph_bitwise(
+    v_smooth: str,
+) -> None:
     target = _current_target()
     rank = 32 if target == "sm_107a" else 16
     B, sq, skv, H_q, H_kv, D = 2, 320, 400, 8, 2, 128
@@ -305,7 +309,7 @@ def test_deco_runner_workspace_and_cuda_graph_bitwise() -> None:
         B, sq, skv, H_q, H_kv, D, layout="NHD", regime="dit_hard", seed=9
     )
     ws_bytes = deco_fp8_attention_workspace_bytes(
-        B, sq, skv, H_q, H_kv, D, rank=rank, device=q.device
+        B, sq, skv, H_q, H_kv, D, rank=rank, v_smooth=v_smooth, device=q.device
     )
     ws = torch.empty(ws_bytes, dtype=torch.uint8, device=q.device)
     out = torch.empty_like(q)
@@ -317,13 +321,20 @@ def test_deco_runner_workspace_and_cuda_graph_bitwise() -> None:
         num_kv_heads=H_kv,
         head_dim=D,
         rank=rank,
+        v_smooth=v_smooth,
         causal=True,
         kv_layout="NHD",
         workspace_buffer=ws,
         device=q.device,
     )
     eager = runner.run(q, k, v, out=out).clone()
+    cached_b = runner.b_rot.clone()
     torch.cuda.synchronize()
+    # Passing precomputed b_rot skips Stage 3 and must match eager output bit-for-bit.
+    runner.b_rot.fill_(float("nan"))
+    out_cached = runner.run(q, k, v, out=out, b_rot=cached_b).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(out_cached, eager)
 
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
