@@ -112,9 +112,10 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
     from flashinfer.moe_ep.backends.mega.kernel import routing_staging
 
     calls = []
-    original_quant, original_routes = (
+    original_quant, original_routes, original_packed = (
         staging_pkg.fused_quant_stage,
         routing_staging.stage_routes,
+        routing_staging.stage_packed_inputs,
     )
 
     def quant(*args, **kwargs):
@@ -125,7 +126,12 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
         calls.append("routes")
         return original_routes(*args, **kwargs)
 
+    def packed(*args, **kwargs):
+        calls.append("packed")
+        return original_packed(*args, **kwargs)
+
     monkeypatch.setattr(staging_pkg, "fused_quant_stage", quant)
+    monkeypatch.setattr(routing_staging, "stage_packed_inputs", packed)
     monkeypatch.setattr(routing_staging, "stage_routes", routes)
     capacity, hidden, intermediate, topk, local_experts = 129, 384, 256, 3, 4
     experts = local_experts * world
@@ -261,7 +267,8 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
             captures.append((graph, current_layer, t, output, q, sf))
         assert layer._ensure_workspace() is peer._ensure_workspace()
         assert ("quant" in calls) == (fused and quantize_input)
-        assert "routes" in calls
+        staged = ("quant" if quantize_input else "packed") if fused else "routes"
+        assert staged in calls
         for index in (0, 2, 1, 2, 0):
             graph, current_layer, t, output, q, sf = captures[index]
             t.topk_ids[:, 1:] = (t.topk_ids[:, 1:] + 1) % experts
