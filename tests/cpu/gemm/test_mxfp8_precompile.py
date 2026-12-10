@@ -18,7 +18,7 @@ import torch
 pytest.importorskip("cutlass")
 
 from flashinfer.gemm import gemm_mm_mxfp8_precompile as precompile
-from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_cache_key
+from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _mm_mxfp8_cache_key
 from flashinfer.gemm.kernels.utils import _rank_mm_mxfp8_autotune_tactics
 from flashinfer.jit import cute_dsl_core
 
@@ -136,7 +136,7 @@ def test_concurrent_preparation_rechecks_disk_and_deduplicates(cpu_cache, monkey
     assert len(pools) == 1
     payloads, workers = pools[0]
     assert len(payloads) == workers == 2
-    split = next(p for p in payloads if p["cache_key"][-1] == 2)
+    split = next(p for p in payloads if p["cache_key"][6] == 2)
     assert (split["sf_m"], split["sf_n"], split["sf_k"]) == (4, 1, 32)
     assert split["max_active_clusters"] == 74
     prepare(tactics)
@@ -163,7 +163,7 @@ def test_no_unnecessary_compile_pool(cpu_cache, monkeypatch, mode):
                 (
                     0,
                     _mm_mxfp8_cache_key(
-                        32, tile, cluster, swap, prefetch, False, torch.bfloat16, slices
+                        (tile, cluster, swap, prefetch, slices), False, torch.bfloat16
                     ),
                 )
             ] = object()
@@ -205,7 +205,7 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     payload = dict(
         kernel_name="test",
         cache_key=_mm_mxfp8_cache_key(
-            32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
+            (tile, cluster, swap, prefetch, slices), True, torch.bfloat16
         ),
         device_index=0,
         sf_m=1,
@@ -226,6 +226,7 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     assert compiled[0]["sf_dtype"] is cutlass.Float8E8M0FNU
     assert compiled[0]["ab_assumed_align"] == 16
     assert compiled[0]["swap_ab"] == swap
+    assert compiled[0]["dynamic_max_active_clusters"] is True
 
 
 def test_worker_budget_respects_cpu_and_cgroup(monkeypatch):
@@ -402,3 +403,33 @@ def test_budget_change_retunes_through_autotuner(monkeypatch):
     with autotune():
         assert tuner.choose_one("mxfp8_budget", [runner], config, inputs)[1] == fastest
     assert calls == []
+
+
+def test_precompile_artifacts_match_provider_inventory(cpu_cache, monkeypatch):
+    from flashinfer.jit.gemm.cute_dsl_mxfp8 import MM_MXFP8_OPERATION
+
+    configs = MM_MXFP8_OPERATION.configs("sm103a")
+    batches = []
+
+    def check_pool(payloads, workers):
+        batches.append(payloads)
+        for payload in payloads:
+            name = payload["kernel_name"]
+            assert configs[name] == payload["cache_key"]
+            spec = MM_MXFP8_OPERATION.make_spec(configs[name])
+            assert spec.kernel_name == name
+            assert spec.expected_meta["source_sha256"] == payload["source_sha256"]
+
+    monkeypatch.setattr(precompile, "_run_mm_mxfp8_precompile_pool", check_pool)
+    precompile.precompile_mm_mxfp8_tactics(
+        [PERSISTENT, SPLITK],
+        8,
+        512,
+        4096,
+        True,
+        torch.bfloat16,
+        {},
+        torch.device("cuda:0"),
+    )
+    assert len(batches) == 1
+    assert len(batches[0]) == 2

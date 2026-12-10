@@ -100,6 +100,73 @@ def _get_cute_dsl_version() -> str:
     )
 
 
+# Empirically measured host-RAM budget (RSS) per precompile worker -- 1 GiB
+_CUTE_DSL_WORKER_RAM_BYTES = 1 << 30
+
+
+def _cgroup_available_memory_bytes() -> Optional[int]:
+    """Headroom under the current cgroup memory limit, or None if
+    unlimited/unreadable.
+
+    Inside containers /proc/meminfo reports *host* memory, so the cgroup
+    limit is what actually prevents an OOM kill.
+    cgroup's memory.current is profiled here to estimate the headroom.
+    """
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            limit = f.read().strip()
+        if limit != "max":
+            with open("/sys/fs/cgroup/memory.current") as f:
+                current = int(f.read())
+            return max(0, int(limit) - current)
+    except (OSError, ValueError):
+        pass
+    # cgroup v1
+    try:
+        with open("/sys/fs/cgroup/memory/memory.limit_in_bytes") as f:
+            limit_v1 = int(f.read())
+        if limit_v1 < 1 << 60:  # values near 2**63 mean "unlimited"
+            with open("/sys/fs/cgroup/memory/memory.usage_in_bytes") as f:
+                usage = int(f.read())
+            return max(0, limit_v1 - usage)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _available_host_memory_bytes() -> Optional[int]:
+    """Best-effort available memory: the tighter of host MemAvailable and
+    the cgroup limit headroom, or None if neither is readable."""
+    candidates = []
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    candidates.append(int(line.split()[1]) * 1024)
+                    break
+    except OSError:
+        pass
+    cgroup = _cgroup_available_memory_bytes()
+    if cgroup is not None:
+        candidates.append(cgroup)
+    return min(candidates) if candidates else None
+
+
+def cap_cute_dsl_compile_workers(workers: int) -> int:
+    """Cap compiler processes using available host/cgroup memory (1 GiB each)."""
+    if workers <= 1:
+        return workers
+    available = _available_host_memory_bytes()
+    if available is not None:
+        mem_cap = available // _CUTE_DSL_WORKER_RAM_BYTES
+        if mem_cap < workers:
+            logger.warning(
+                f"Capping CuTe-DSL compile workers {workers} -> {mem_cap} (available host memory {available / (1 << 30):.1f} GiB)"
+            )
+            return mem_cap
+    return workers
+
+
 def _get_compile_arch() -> str:
     """The CuTe-DSL compilation target, e.g. ``sm100a``.
 
@@ -236,20 +303,51 @@ class JitSpecCuteDsl(JitSpec):
 
     @property
     def is_compiled(self) -> bool:
-        return self._cached_entry(load=False) is True
+        return bool(self._matching_object_paths())
+
+    def _matching_object_paths(self) -> list[Path]:
+        paths = [self.object_path] if self._cached_entry(load=False) else []
+        # DSL artifacts are single-target objects. Use exact architecture and
+        # compiler/source metadata matches, including for read-only providers.
+        for provider in jit_env.FLASHINFER_AOT_PROVIDERS:
+            if (
+                self.module_dir_name in provider.modules
+                and self.expected_meta["arch"] in provider.cuda_architectures
+            ):
+                paths.append(
+                    provider.jit_cache_dir
+                    / self.module_dir_name
+                    / self.object_path.name
+                )
+        return [
+            path
+            for path in paths
+            if path.is_file()
+            and _read_meta(path.parent / _META_FILENAME) == self.expected_meta
+        ]
 
     def get_library_path(self) -> Path:
-        return self.object_path
+        paths = self._matching_object_paths()
+        return paths[0] if paths else self.object_path
 
     def try_load(self) -> Optional[Any]:
-        """The cached kernel iff its object and metadata belong to the same generation."""
-        try:
-            return self._cached_entry(load=True)
-        except Exception as e:
-            logger.warning(
-                f"Failed to load cached CuTe-DSL kernel {self.object_path}: {e}. Recompiling."
-            )
-            return None
+        """The cached kernel iff its ``.o`` exists and meta.json matches."""
+        for path in self._matching_object_paths():
+            try:
+                kernel = (
+                    self._cached_entry(load=True)
+                    if path == self.object_path
+                    else self._load_object(path)
+                )
+                if kernel is None:
+                    continue
+                logger.debug(f"Loaded cached CuTe-DSL kernel from {path}")
+                return kernel
+            except Exception as e:
+                logger.warning(
+                    f"Failed to load cached CuTe-DSL kernel from {path}: {e}."
+                )
+        return None
 
     def build(self) -> None:
         """Compile via ``cute.compile`` and export the ``.o`` artifact.
@@ -343,11 +441,12 @@ class JitSpecCuteDsl(JitSpec):
         raise RuntimeError(f"No valid cached CuTe-DSL kernel for {self.name}")
 
     def _load_from_disk(self) -> Any:
+        return self._load_object(self.object_path)
+
+    def _load_object(self, path: Path) -> Any:
         import cutlass.cute as cute
 
-        module = cute.runtime.load_module(
-            str(self.object_path), enable_tvm_ffi=self.enable_tvm_ffi
-        )
+        module = cute.runtime.load_module(str(path), enable_tvm_ffi=self.enable_tvm_ffi)
         return getattr(module, self.symbol)
 
     def _export_object(self, object_path: Path) -> None:

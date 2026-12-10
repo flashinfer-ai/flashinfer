@@ -36,8 +36,19 @@ workspace paths:
 
 `CompilationContext` detects GPUs or reads `FLASHINFER_CUDA_ARCH_LIST`.
 Generators constrain targets with `supported_major_versions`; no supported
-architecture raises `RuntimeError`. FP4 CuTe-DSL worker parallelism uses
+architecture raises `RuntimeError`. CuTe-DSL AOT worker parallelism uses
+`FLASHINFER_CUTE_DSL_AOT_WORKERS`; runtime FP4 autotuner precompilation uses
 `FLASHINFER_MM_FP4_CUTE_DSL_COMPILE_WORKERS`.
+
+To package another CuTe-DSL operation, register a `CuteDslAOTOperation` in
+`flashinfer/jit/cute_dsl_aot.py`. Its adapter owns supported architectures,
+named configurations, and a `JitSpecCuteDsl` factory; the shared builder handles
+spawned compilation, strict exports, and packaging. See
+`flashinfer/jit/gemm/cute_dsl_fp4.py` and `cute_dsl_mxfp8.py` for FP4 and MXFP8
+adapters. MXFP8 packages the SM100 persistent/cluster split-K and native SM107
+families for SM100a/103a/107a; its experimental warp split-K path remains
+JIT-only because it specializes on N/K. Keep tactic enumeration
+and kernel construction in the operation implementation, outside `gemm_base.py`.
 
 A `gen_*_module()` computes a parameter-specific URI, writes under
 `FLASHINFER_GEN_SRC_DIR / uri`, and returns `gen_jit_spec(...)`. Read templates
@@ -232,6 +243,13 @@ python -m build --no-isolation --wheel flashinfer-jit-cache-provider
 export FLASHINFER_JIT_CACHE_PROVIDER_ARCHS="9.0a"
 python -m build --no-isolation --wheel flashinfer-jit-cache
 ```
+
+Provider builds explicitly enable `add_cute_dsl`; generic AOT builds default it
+to false. Matching CuTe objects also require the builder's Python ABI, Torch,
+TVM-FFI, and DSL fingerprint; otherwise runtime falls back to JIT.
+CuTe GEMM exports package BF16 output for vLLM v0.32.0 API modes while
+retaining autotuning tactics. FP16 and other API modes remain available
+through runtime JIT.
 
 The provider runs registered `gen_*_module()` functions through
 `flashinfer/aot.py` for one architecture. The shim contains metadata and exact
