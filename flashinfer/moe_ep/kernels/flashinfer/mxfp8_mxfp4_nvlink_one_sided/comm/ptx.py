@@ -150,6 +150,65 @@ def ld_global_u32_no_allocate(address: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def ld_global_v8_no_allocate(address: Int64, *, loc=None, ip=None):
+    """Load eight words with ``ld.global.L1::no_allocate.L2::256B.v8.b32`` (32B streaming read)."""
+    loaded = _asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.L2::256B.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        loc=loc,
+        ip=ip,
+    )
+    packed = vector.from_elements(
+        ir.VectorType.get([8], T.i32(), loc=loc),
+        [
+            llvm.extractvalue(T.i32(), loaded, [index], loc=loc, ip=ip)
+            for index in range(8)
+        ],
+        loc=loc,
+        ip=ip,
+    )
+    return cute.TensorSSA(packed, 8, Uint32)
+
+
+@dsl_user_op
+def st_global_v8_words(
+    address: Int64,
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    w4: Uint32,
+    w5: Uint32,
+    w6: Uint32,
+    w7: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Store eight words with ``st.global.L1::no_allocate.v8.b32`` (32B L1-bypass vectorized store)."""
+    _asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Uint32(w2).ir_value(loc=loc, ip=ip),
+            Uint32(w3).ir_value(loc=loc, ip=ip),
+            Uint32(w4).ir_value(loc=loc, ip=ip),
+            Uint32(w5).ir_value(loc=loc, ip=ip),
+            Uint32(w6).ir_value(loc=loc, ip=ip),
+            Uint32(w7).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def st_global_v4_words(
     address: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None
 ) -> None:
@@ -165,6 +224,49 @@ def st_global_v4_words(
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_global_v4_no_allocate(
+    address: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None
+) -> None:
+    """Store four words with ``st.global.L1::no_allocate.v4.u32`` (16B L1-bypass store)."""
+    _asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Uint32(w2).ir_value(loc=loc, ip=ip),
+            Uint32(w3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_global_v4_evict_first(
+    address: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None
+) -> None:
+    """Store four words with ``st.global.L1::no_allocate.L2::cache_hint.v4.u32`` (L1-bypass + L2 evict-first)."""
+    _asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Uint32(w2).ir_value(loc=loc, ip=ip),
+            Uint32(w3).ir_value(loc=loc, ip=ip),
+            Int64(0x12F0000000000000).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [$0], {$1, $2, $3, $4}, $5;",
+        "l,r,r,r,r,l",
         loc=loc,
         ip=ip,
     )

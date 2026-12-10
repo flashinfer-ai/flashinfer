@@ -884,11 +884,16 @@ SENTINEL_512_PATH = (
 )
 # 1024 tokens per rank: the pull dispatch with pipelined groups of 128 FC1 tiles
 # and lazy claims, on a token tile that grows with the EP size (N240 and
-# its N128 alternate at EP8).
-PULL_PATH = (
+# its N128 alternate at EP8, where expected load 192 >= 128 enters the token pool).
+PULL_NO_POOL_PATH = (
     "pull/counter N64 grouped+pipelined lazy walkers expertgate",
     "pull/counter N128 grouped+pipelined lazy walkers",
     "pull/counter N240|N128 grouped+pipelined lazy walkers",
+)
+PULL_PATH = (
+    "pull/counter N64 grouped+pipelined lazy walkers expertgate",
+    "pull/counter N128 grouped+pipelined lazy walkers",
+    "pull/counter N240|N128 grouped+pipelined lazy walkers pool",
 )
 GROUPED_PATH = PULL_PATH
 SENTINEL_1024_PATH = (
@@ -906,20 +911,28 @@ PULL_WARPS_PATH = (
 PULL_EXPERT_GATE_PATH = (
     "pull/counter N64 grouped+pipelined lazy walkers expertgate",
     "pull/counter N128 grouped+pipelined lazy walkers expertgate",
-    "pull/counter N240|N128 grouped+pipelined lazy walkers expertgate",
+    "pull/counter N240|N128 grouped+pipelined lazy walkers expertgate pool",
 )
-PULL_POOL_PATH = tuple(f"{path} pool" for path in PULL_PATH)
-PULL_N240_PATH = _same("pull/counter N240|N128 grouped+pipelined lazy walkers")
-PULL_POOL_N240_PATH = tuple(f"{path} pool" for path in PULL_N240_PATH)
+PULL_POOL_PATH = tuple(
+    path if path.endswith(" pool") else f"{path} pool" for path in PULL_PATH
+)
+PULL_N240_PATH = (
+    "pull/counter N240|N128 grouped+pipelined lazy walkers",
+    "pull/counter N240|N128 grouped+pipelined lazy walkers",
+    "pull/counter N240|N128 grouped+pipelined lazy walkers pool",
+)
+PULL_POOL_N240_PATH = tuple(
+    path if path.endswith(" pool") else f"{path} pool" for path in PULL_N240_PATH
+)
 # Kimi-K3 runs at EP8 only: the Sentinel protocols up to 212 tokens per rank,
 # where a rank's routed rows reach 12 MiB, then the pull dispatch on
-# token tiles that grow with the load, from 256 expected routes per local expert
+# token tiles that grow with the load, from 128 expected routes per local expert
 # into the token pool.
 KIMI_K3_PATHS = {
     1: (None, None, "sentinel/sentinel N64 grouped4096 lazy"),
     16: (None, None, "sentinel/sentinel N64 grouped4096 lazy"),
     256: (None, None, "pull/counter N64 grouped4096 walkers expertgate"),
-    1024: (None, None, "pull/counter N192|N128 grouped+pipelined lazy walkers"),
+    1024: (None, None, "pull/counter N192|N128 grouped+pipelined lazy walkers pool"),
     4096: (
         None,
         None,
@@ -930,7 +943,7 @@ KIMI_K3_ROUTINGS = ("perfect", "random")
 # SiTU cases: (problem, tokens per rank, sync_protocol, routing). V4.1-Flash runs
 # at every EP size: the Sentinel protocols at 128 tokens per rank, the Fence
 # protocols forced at 1024, and the default at 4096, the pull dispatch on the
-# N192 token tile, from EP4 into the token pool. Kimi-K3 runs at EP8: the
+# N192 token tile into the token pool. Kimi-K3 runs at EP8: the
 # Sentinel protocols at 16 tokens per rank, the Fence protocols forced at 1024
 # and by default at 4096, there on the N240 token tile into the token pool.
 SITU_CASES = {
@@ -946,10 +959,10 @@ SITU_PATHS = {
     "v41_t1024_pull": (
         "pull/counter N64 grouped+pipelined lazy walkers expertgate",
         "pull/counter N128 grouped+pipelined lazy walkers",
-        "pull/counter N192|N128 grouped+pipelined lazy walkers",
+        "pull/counter N192|N128 grouped+pipelined lazy walkers pool",
     ),
     "v41_t4096": (
-        "pull/counter N192|N128 grouped+pipelined lazy walkers",
+        "pull/counter N192|N128 grouped+pipelined lazy walkers pool",
         "pull/counter N192|N128 grouped+pipelined lazy walkers pool",
         "pull/counter N192|N128 grouped+pipelined lazy walkers pool",
     ),
@@ -972,7 +985,7 @@ PATHS: dict[str, dict[str, tuple[Optional[str], ...]]] = {
         "pull_1024": PULL_PATH,
         "pull_warps_1024": PULL_WARPS_PATH,
         "pull_token_pool_1024": PULL_POOL_PATH,
-        "pull_dedup_1024": PULL_PATH,
+        "pull_dedup_1024": PULL_NO_POOL_PATH,
         "pull_walker_acquire_1024": PULL_PATH,
         "pull_expert_gate_1024": PULL_EXPERT_GATE_PATH,
     },

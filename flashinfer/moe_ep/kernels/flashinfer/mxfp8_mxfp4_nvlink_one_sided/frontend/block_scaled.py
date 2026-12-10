@@ -154,14 +154,12 @@ EIGHT_GATHER_B_WARPS_MIN_EXPECTED_LOAD = 256
 
 # Expected routes per local expert from which the pull dispatch stores rows into
 # the token pool and FC1 loads its tokens by tiled TMA (``fc1_token_pool``)
-# instead of gathering them. From there an expert spans two or more token tiles,
-# whose MMAs re-read its weights from L2 and consume FC1's token operand faster
-# than Gather4 delivers it even from eight Gather-B warps: V4.1-Flash on eight
-# GPUs gains 6.7 / 6.3 us at 2048 / 4096 tokens per rank. With one token tile
-# per expert four Gather-B warps keep up (-0.5 / +0.6 us at 512 / 1024), and the
-# pool, one row per route against one landing row per source token, would only
-# cost memory.
-FC1_TOKEN_POOL_MIN_EXPECTED_LOAD = 256
+# instead of gathering them. With the idle Gather-B warpgroup executing the pull
+# directly into a fixed-depth token-pool ring (zero walking CTAs held in
+# ``token_comm``), entering the token pool at 128 expected routes/expert
+# (e.g., 1024 tokens/rank at EP8) saves both memory (ring-buffered pool) and
+# latency across balanced, uniform, and skewed routing.
+FC1_TOKEN_POOL_MIN_EXPECTED_LOAD = 128
 
 # Tokens per rank from which the pull dispatch's Fence combine pushes its FC2
 # rows with warp-wide stores rather than bulk copies (``combine_warp_stores``).
@@ -2035,6 +2033,8 @@ class BlockScaledSymmBuffer:
             impl_fields["pull_tile_ready"] = cfg.pull_tile_ready
         if cfg.resolved_fc1_token_pool:
             impl_fields["fc1_token_pool"] = True
+            if cfg.fc1_token_pool_capacity is None:
+                impl_fields["fc1_pool_ring_auto"] = True
             if cfg.resolved_fc1_token_pool_capacity:
                 impl_fields["fc1_token_pool_capacity"] = (
                     cfg.resolved_fc1_token_pool_capacity
