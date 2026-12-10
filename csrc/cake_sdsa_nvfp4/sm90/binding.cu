@@ -15,12 +15,15 @@
  */
 // The sm_90a module: kernels tuned on H100. "small" (CUDA) serves decode calls of few query rows,
 // "large" (Cake) the other decode calls, "prefill" (Cake) prefill chunks. It has no "mtp0". All
-// three take 1 to 32 query heads (tensor parallel shards) with no padding copy.
+// three take 1 to 32 query heads (tensor parallel shards) with no padding copy. "small_fp8" and
+// "prefill_fp8" are small and prefill over an FP8 E4M3 KV cache.
 #include "../binding.cuh"
 
 SDSA_NVFP4_DECLARE_KERNEL(small)
 SDSA_NVFP4_DECLARE_KERNEL(large)
 SDSA_NVFP4_DECLARE_KERNEL(prefill)
+SDSA_NVFP4_DECLARE_KERNEL(small_fp8)
+SDSA_NVFP4_DECLARE_KERNEL(prefill_fp8)
 // small checks its scratch for the call; prefill takes as many requests per pass as the workspace
 // holds
 void small_run_sized(tvm::ffi::TensorView query, tvm::ffi::TensorView kv_cache,
@@ -31,6 +34,14 @@ void prefill_run_sized(tvm::ffi::TensorView query, tvm::ffi::TensorView kv_cache
                        tvm::ffi::TensorView positions, tvm::ffi::TensorView block_table,
                        double bmm1_scale, double bmm2_scale, tvm::ffi::TensorView out,
                        char* workspace, int64_t workspace_bytes);
+void small_fp8_run_sized(tvm::ffi::TensorView query, tvm::ffi::TensorView kv_cache,
+                         tvm::ffi::TensorView positions, tvm::ffi::TensorView block_table,
+                         double bmm1_scale, double bmm2_scale, tvm::ffi::TensorView out,
+                         char* workspace, int64_t workspace_bytes);
+void prefill_fp8_run_sized(tvm::ffi::TensorView query, tvm::ffi::TensorView kv_cache,
+                           tvm::ffi::TensorView positions, tvm::ffi::TensorView block_table,
+                           double bmm1_scale, double bmm2_scale, tvm::ffi::TensorView out,
+                           char* workspace, int64_t workspace_bytes);
 
 namespace {
 using flashinfer::sdsa_nvfp4::Kernel;
@@ -41,6 +52,8 @@ const Kernel kKernels[] = {
     {small_run, small_workspace_bytes, small_run_sized, true},
     {large_run, large_workspace_bytes, nullptr, true},
     {prefill_run, prefill_workspace_bytes, prefill_run_sized, true},
+    {small_fp8_run, small_fp8_workspace_bytes, small_fp8_run_sized, true, true},
+    {prefill_fp8_run, prefill_fp8_workspace_bytes, prefill_fp8_run_sized, true, true},
 };
 
 void run(int64_t kernel, TensorView query, TensorView kv_cache, TensorView positions,

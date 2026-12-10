@@ -103,11 +103,15 @@ FP8, on Cake kernels tuned for nemotron-shortcut on SM90, SM100 and SM103 (CUDA
 once per request, then run trtllm-gen token-sparse attention (on SM90, calls
 of fewer heads or keys run on its kernels, padded).
 
+On SM90, ``core_attention_fp8`` reads an FP8 E4M3 KV cache directly for
+decode and prefill.
+
 .. currentmodule:: flashinfer.sdsa
 
 .. autosummary::
     :toctree: ../generated
 
+    core_attention_fp8
     core_attention_nvfp4
 
 

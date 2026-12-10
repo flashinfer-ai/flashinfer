@@ -3,7 +3,72 @@
 
 """TraceTemplates of the SDSA (Simplified DSA) APIs in :mod:`flashinfer.sdsa`."""
 
+import torch
+
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
+
+
+def _core_attention_fp8_init(
+    *,
+    rows: int,
+    heads: int,
+    requests: int,
+    blocks: int,
+    pages: int,
+    workspace_bytes: int,
+    top_k: int = 2048,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    torch.manual_seed(seed)
+    positions = torch.arange(top_k, device=device, dtype=torch.int32).repeat(rows, 1)
+    positions[:, blocks * 64 :] = -1
+    block_table = torch.arange(requests * blocks, device=device, dtype=torch.int32)
+    return {
+        "query": torch.randn(rows, heads, 256, device=device).to(torch.float8_e4m3fn),
+        "kv_cache": torch.randn(pages, 64, 512, device=device).to(torch.float8_e4m3fn),
+        "positions": positions,
+        "block_table": block_table.remainder(pages).view(requests, blocks),
+        "workspace_buffer": torch.zeros(
+            workspace_bytes, device=device, dtype=torch.uint8
+        ),
+        "bmm1_scale": 1 / 16,
+        "bmm2_scale": 1.0,
+    }
+
+
+_core_attention_fp8_init._trace_init_const_axes = ("top_k",)  # type: ignore[attr-defined]
+
+
+core_attention_fp8_trace = TraceTemplate(
+    op_type="sdsa_core_attention_fp8",
+    description="SDSA core attention over selected keys in a paged FP8 KV cache.",
+    axes={
+        "rows": Var(description="Query rows."),
+        "heads": Var(description="Query heads per row."),
+        "requests": Var(description="Block-table rows."),
+        "blocks": Var(description="Cache pages per request."),
+        "pages": Var(description="KV cache pages."),
+        "head_dim": Const(value=256, description="Values per head."),
+        "page_size": Const(value=64, description="Tokens per cache page."),
+        "kv_dim": Const(value=512, description="K values followed by V values."),
+        "top_k": Const(description="Selected key positions per row."),
+        "workspace_bytes": Var(description="Bytes of workspace."),
+    },
+    inputs={
+        "query": Tensor(["rows", "heads", "head_dim"]),
+        "kv_cache": Tensor(["pages", "page_size", "kv_dim"]),
+        "positions": Tensor(["rows", "top_k"]),
+        "block_table": Tensor(["requests", "blocks"]),
+        "workspace_buffer": Tensor(["workspace_bytes"]),
+        "bmm1_scale": Scalar("float32"),
+        "bmm2_scale": Scalar("float32", optional=True),
+    },
+    outputs={"out": Tensor(["rows", "heads", "head_dim"], dtype="bfloat16")},
+    tags=["arch:sm90"],
+    constraints=["rows % requests == 0"],
+    init=_core_attention_fp8_init,
+)
 
 indexer_scores_trace = TraceTemplate(
     op_type="sdsa_indexer_scores",
