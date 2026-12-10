@@ -19,6 +19,8 @@ import signal
 import subprocess
 import sys
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 LEAN_DIR = ROOT / "flashinfer/batch_invariant/lean"
 FAMILIES = ("bf16", "nvfp4", "mxfp4", "mxfp8", "a16")
@@ -137,7 +139,58 @@ def supported_case(nodeid, params, arch):
     return True
 
 
+def configure_native_qualification(config, items, capability, collecting):
+    """Preserve BI qualification while the native runner owns rank launching."""
+    from scripts.infra.test_sharding.gpu_resources import resources_for_item
+
+    # The standalone CLI already installs this gate and owns its stage selection.
+    if any(
+        getattr(plugin, "is_megamoe_bi_qualification", False)
+        for plugin in config.pluginmanager.get_plugins()
+    ):
+        return
+    arch = f"sm_{capability[0]}{capability[1]}"
+    retained, excluded, qualified = [], [], []
+    for item in items:
+        if item.get_closest_marker("megamoe_bi") is None:
+            retained.append(item)
+            continue
+        params = getattr(getattr(item, "callspec", None), "params", {})
+        if supported_case(item.nodeid, params, arch):
+            retained.append(item)
+            qualified.append(item)
+        else:
+            excluded.append(item)
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
+        items[:] = retained
+    if collecting or config.option.collectonly or not qualified:
+        return
+    if os.environ.get("MEGA_NO_DIST") == "1":
+        raise pytest.UsageError("BI qualification requires MEGA_NO_DIST unset")
+    requirements = [resources_for_item(item) for item in qualified]
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world < 2 or any(
+        resources is None
+        or resources.launcher != "torchrun"
+        or resources.count != world
+        or resources.ranks != world
+        for resources in requirements
+    ):
+        raise pytest.UsageError(
+            "BI qualification needs the declared physical torchrun group"
+        )
+    preflight_gpu(world)
+    gate = QualificationGate(
+        arch, {item.nodeid.split("::", 1)[0] for item in qualified}
+    )
+    gate.selected_nodeids = {item.nodeid for item in qualified}
+    config.pluginmanager.register(gate, "megamoe-bi-qualification")
+
+
 class QualificationGate:
+    is_megamoe_bi_qualification = True
+
     def __init__(self, arch=None, expected_sources=()):
         self.arch = arch
         self.passed = 0
@@ -145,6 +198,8 @@ class QualificationGate:
         self.deselected = []
         self.expected_sources = set(expected_sources)
         self.passed_sources = set()
+        self.selected_nodeids = None
+        self.world_size = None
 
     def pytest_collection_modifyitems(self, config, items):
         if self.arch is None:
@@ -153,18 +208,45 @@ class QualificationGate:
         for item in items:
             params = getattr(getattr(item, "callspec", None), "params", {})
             (
-                retained if supported_case(item.nodeid, params, self.arch) else excluded
+                retained
+                if supported_case(item.nodeid, params, self.arch)
+                and (
+                    self.world_size is None
+                    or params.get("ep_world_size", self.world_size) == self.world_size
+                )
+                else excluded
             ).append(item)
         if excluded:
             self.deselected.extend(item.nodeid for item in excluded)
             config.hook.pytest_deselected(items=excluded)
             items[:] = retained
 
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = yield
+        if report.skipped and (
+            self.selected_nodeids is None or item.nodeid in self.selected_nodeids
+        ):
+            # The native runner consumes case artifacts, not just pytest's exit status.
+            self.skipped.append(report.nodeid)
+            report.outcome = "failed"
+            report.longrepr = (
+                f"BI qualification forbids skipped cases: {report.longrepr}"
+            )
+            if hasattr(report, "wasxfail"):
+                del report.wasxfail
+        return report
+
     def pytest_collectreport(self, report):
         if report.skipped:
             self.skipped.append(report.nodeid)
 
     def pytest_runtest_logreport(self, report):
+        if (
+            self.selected_nodeids is not None
+            and report.nodeid not in self.selected_nodeids
+        ):
+            return
         if report.skipped:
             self.skipped.append(report.nodeid)
         elif report.when == "call" and report.passed:
@@ -183,8 +265,6 @@ class QualificationGate:
 
 
 def worker(args):
-    import pytest
-
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     arch = None
@@ -217,6 +297,8 @@ def worker(args):
     rank = int(os.environ.get("RANK", "0"))
     files = suite_files(args.suite, args.families)
     gate = QualificationGate(arch, files)
+    if args.suite == "multi":
+        gate.world_size = world
     arguments = [
         *files,
         "-v",
