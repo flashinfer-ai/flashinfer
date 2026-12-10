@@ -690,6 +690,7 @@ def _maybe_get_cached_w3_w1_permute_indices(
     cache_key = (
         "w3_w1",
         dst_w3_w1_weight.shape,
+        dst_w3_w1_weight.device,
         epilogue_tile_m,
         num_elts_per_sf,
         is_gated_act_gemm,
@@ -731,6 +732,7 @@ def get_w2_permute_indices_with_cache(
     cache_key = (
         "w2",
         dst_w2_weight.shape,
+        dst_w2_weight.device,
         epilogue_tile_m,
         num_elts_per_sf,
         is_gated_act_gemm,

@@ -200,15 +200,13 @@ def test_shared_cache_separates_w3_w1_from_w2():
 
 
 @pytest.mark.parametrize("helper", [_w3_w1, _w2], ids=["w3_w1", "w2"])
-def test_cache_key_ignores_device(helper):
-    # Documents current behaviour: the key has no device, so a dict shared
-    # across devices returns indices that live on the first caller's device.
-    # Every in-tree caller and vLLM/SGLang keep one dict per device-local
-    # layer, so this is a contract for callers rather than a bug today.
+def test_cache_key_separates_devices(helper):
     cache = {}
-    helper(cache, torch.empty(256, 4, dtype=torch.uint8))
+    cpu = helper(cache, torch.empty(256, 4, dtype=torch.uint8))
     meta = helper(cache, torch.empty(256, 4, dtype=torch.uint8, device="meta"))
-    assert meta.device.type == "cpu"
+    assert len(cache) == 2
+    assert cpu.device.type == "cpu"
+    assert meta.device.type == "meta"
 
 
 # ---------------------------------------------------------------------------
