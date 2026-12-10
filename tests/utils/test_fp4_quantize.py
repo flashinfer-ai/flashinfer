@@ -191,9 +191,12 @@ def _assert_mxfp4_quantization(x, quantized, scales, sf_layout):
         rtol=0,
         atol=0,
     )
-    # The existing host dequantizer decodes UE8M0 by bit shifting, including
-    # SF byte zero -> FP32 zero. Multiply on CPU to retain FP32 subnormals.
-    decode_scale = (sf_bytes.cpu().to(torch.int32) << 23).view(torch.float32)
+    # Decode UE8M0 as 2^(sf_byte - 127) on CPU to retain FP32 subnormals
+    # (including byte 0 -> 2^-127, matching __nv_fp8_e8m0).
+    decode_scale = torch.ldexp(
+        torch.ones(sf_bytes.shape, dtype=torch.float32),
+        sf_bytes.cpu().to(torch.int32) - 127,
+    )
     return (
         q_ref.cpu().reshape(x.shape[0], -1, 32) * decode_scale.unsqueeze(-1)
     ).reshape(x.shape)
