@@ -204,6 +204,10 @@ class GPUGroupQueue:
                 self.condition.wait()
         try:
             yield reservation
+        except BaseException:
+            # Stop waiters before exceptional cleanup releases these devices.
+            self.request_stop()
+            raise
         finally:
             if reservation is not None:
                 with self.condition:

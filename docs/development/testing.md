@@ -68,8 +68,9 @@ multi-GPU tests, mark only the cases that need extra devices; a module-wide
 GPU count also applies to otherwise unmarked host and single-GPU cases.
 Batches and logical units never mix
 incompatible resource declarations. Multi-GPU and externally launched batches
-run sequentially after ordinary workers drain, see only their reserved subset
-of the allocation, and retain their reservation through rank cleanup. An
+run sequentially by default after ordinary workers drain, see only their
+reserved subset of the allocation, and retain it through rank cleanup. See
+[GPU-group packing](#packing-independent-local-gpu-groups) for opt-in overlap. An
 explicit one-GPU declaration also prevents sharing on that GPU. A declaration
 exceeding the allocation is reported as unavailable coverage; a capable declared
 case that skips for insufficient GPUs or a missing launcher fails.
@@ -303,8 +304,10 @@ reservations during the native runner's distributed phase. Ordinary local work
 still drains first. Independent declared groups can then overlap when their
 physical GPU counts fit: two four-GPU groups can use an eight-GPU allocation.
 Each group receives its own CUDA visibility, physical capacity, worker port
-block, claim, timeout/checkpoints and rank-report directory. Reservations last
-through subprocess cleanup. Infrastructure errors stop new packed launches
+block, claim, timeout/checkpoints and rank-report directory. Automatically
+selected port blocks are leased across packed coordinators in the same local
+network namespace and exclude ports already occupied when the lease is acquired.
+Reservations last through subprocess cleanup. Infrastructure errors stop new packed launches
 before reservations are released. This does not change the declared rank count.
 
 Files explicitly marked `node_exclusive` remain whole-allocation barriers.

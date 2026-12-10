@@ -778,7 +778,7 @@ def test_worker_infrastructure_errors_leave_pending_work(
     )
     if packed:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
-        monkeypatch.delenv("MASTER_PORT", raising=False)
+        monkeypatch.setenv("MASTER_PORT", "29500")
         monkeypatch.delenv("TORCHRUN_PREFIX", raising=False)
     attempted = []
     diagnostic = (

@@ -374,7 +374,13 @@ raise RuntimeError("excluded module was imported")
 @pytest.mark.node_exclusive
 @pytest.mark.parametrize(
     "launcher,fixed_rendezvous",
-    [("self", None), ("torchrun", None), ("self", "port"), ("self", "prefix")],
+    [
+        ("self", None),
+        ("torchrun", None),
+        ("self", "port"),
+        ("self", "prefix"),
+        ("torchrun-coordinators", None),
+    ],
 )
 def test_packed_groups_overlap_on_disjoint_gpus_and_resume(
     tmp_path, monkeypatch, launcher, fixed_rendezvous
@@ -445,7 +451,7 @@ def test_group():
         "CUDA_VISIBLE_DEVICES": "4,5,6,7,8,9,10,11",
         "MONITOR_TEST_MEMORY": "false",
     }
-    if launcher == "torchrun":
+    if launcher.startswith("torchrun"):
         pytest.importorskip("torch")
         environment["TORCHRUN_PREFIX"] = (
             f"{sys.executable} -m torch.distributed.run --standalone"
@@ -456,8 +462,34 @@ def test_group():
         environment["TORCHRUN_PREFIX"] = (
             "torchrun --rdzv-endpoint=localhost:1234 --log-dir=/tmp/--standalone"
         )
-    first = _run(tmp_path, *arguments, env_override=environment)
-    assert first.returncode == 0, first.stdout + first.stderr
+    separate_coordinators = launcher == "torchrun-coordinators"
+    if separate_coordinators:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run_coordinator(index):
+            name = ("first", "second")[index]
+            mask = ",".join(
+                environment["CUDA_VISIBLE_DEVICES"].split(",")[
+                    index * 4 : (index + 1) * 4
+                ]
+            )
+            return _run(
+                tmp_path / name,
+                "run",
+                suite / f"test_{name}.py",
+                *arguments[2:],
+                env_override={**environment, "CUDA_VISIBLE_DEVICES": mask},
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(run_coordinator, range(2)))
+        assert all(result.returncode == 0 for result in results), "\n".join(
+            result.stdout + result.stderr for result in results
+        )
+        first = results[0]
+    else:
+        first = _run(tmp_path, *arguments, env_override=environment)
+        assert first.returncode == 0, first.stdout + first.stderr
     records = [json.loads((shared / name).read_text()) for name in ("first", "second")]
     if serialized:
         assert all(set(record["devices"]) == {"4", "5", "6", "7"} for record in records)
@@ -466,8 +498,9 @@ def test_group():
         assert set.union(*(set(record["devices"]) for record in records)) == set(
             environment["CUDA_VISIBLE_DEVICES"].split(",")
         )
-        assert {record["port"] for record in records} == {29500, 29600}
-    if not serialized:
+        ports = sorted(record["port"] for record in records)
+        assert ports[0] + 100 <= ports[1], "rendezvous/auxiliary port blocks overlap"
+    if not serialized and not separate_coordinators:
         resumed = _run(tmp_path, *arguments, env_override=environment)
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         assert "PYTEST BATCH START" not in resumed.stdout

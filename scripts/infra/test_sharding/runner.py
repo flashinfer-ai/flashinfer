@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -63,7 +64,12 @@ from .summary import (
     publish_summary,
     publish_summary_under_lock,
 )
-from .workers import BatchExecutionRequest, execute_batch, write_console
+from .workers import (
+    BatchExecutionRequest,
+    execute_batch,
+    reserve_master_port_block,
+    write_console,
+)
 
 
 _COLLECTION_HEARTBEAT_SECONDS = 30.0
@@ -1343,24 +1349,31 @@ class _ShardExecutor:
                 f"WORKER START worker={label} time={_timestamp()} device=reserved-gpus"
             )
             try:
-                while not self.stop_workers.is_set():
-                    with queue.reserve(index) as reservation:
-                        if reservation is None:
-                            return
-                        unit, assigned = reservation
-                        exclusive = any(
-                            batch.source_file in self.node_exclusive_sources
-                            for batch in unit.batches
-                        )
-                        stats.update(
-                            self._run_worker_unit(
-                                index,
-                                unit,
-                                node_exclusive=exclusive,
-                                worker_label=label,
-                                assigned_devices=assigned,
+                port_context = (
+                    nullcontext(int(os.environ["MASTER_PORT"]))
+                    if os.environ.get("MASTER_PORT")
+                    else reserve_master_port_block()
+                )
+                with port_context as rendezvous_port:
+                    while not self.stop_workers.is_set():
+                        with queue.reserve(index) as reservation:
+                            if reservation is None:
+                                return
+                            unit, assigned = reservation
+                            exclusive = any(
+                                batch.source_file in self.node_exclusive_sources
+                                for batch in unit.batches
                             )
-                        )
+                            stats.update(
+                                self._run_worker_unit(
+                                    index,
+                                    unit,
+                                    node_exclusive=exclusive,
+                                    worker_label=label,
+                                    assigned_devices=assigned,
+                                    rendezvous_port=rendezvous_port,
+                                )
+                            )
             except Exception:
                 queue.request_stop()
                 raise
@@ -1390,6 +1403,7 @@ class _ShardExecutor:
         node_exclusive: bool,
         worker_label: str | None = None,
         assigned_devices: tuple[str, ...] | None = None,
+        rendezvous_port: int | None = None,
     ) -> Counter[str]:
         before = {
             batch.id
@@ -1412,6 +1426,7 @@ class _ShardExecutor:
             unit,
             node_exclusive=node_exclusive,
             assigned_devices=assigned_devices,
+            rendezvous_port=rendezvous_port,
         )
         return self._new_unit_outcomes(unit, before)
 
@@ -1482,6 +1497,7 @@ class _ShardExecutor:
         *,
         node_exclusive: bool,
         assigned_devices: tuple[str, ...] | None = None,
+        rendezvous_port: int | None = None,
     ) -> None:
         claim_path = claims_dir(self.junit_dir) / f"{unit.id}.json"
         prior_elapsed = recover_unit_elapsed(
@@ -1504,6 +1520,7 @@ class _ShardExecutor:
                 timer,
                 node_exclusive=node_exclusive,
                 assigned_devices=assigned_devices,
+                rendezvous_port=rendezvous_port,
             )
             if completed:
                 self._report_unit_complete(worker_index, unit)
@@ -1539,6 +1556,7 @@ class _ShardExecutor:
         *,
         node_exclusive: bool,
         assigned_devices: tuple[str, ...] | None = None,
+        rendezvous_port: int | None = None,
     ) -> bool:
         for batch_position, batch in enumerate(unit.batches):
             if batch_is_final(self.junit_dir, unit, batch):
@@ -1572,7 +1590,7 @@ class _ShardExecutor:
                                 if device is not None
                             ]
                         ),
-                        isolate_rendezvous=assigned_devices is not None,
+                        rendezvous_port=rendezvous_port,
                         monitor_memory=self.execution.monitor_memory,
                         memory_interval=self.execution.memory_interval,
                         pytest_command_prefix=self.execution.pytest_command_prefix,

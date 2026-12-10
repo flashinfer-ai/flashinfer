@@ -240,7 +240,8 @@ def test_gpu_group_queue_preserves_host_heavy_serialization():
         assert unit.id == "heavy"
 
 
-def test_gpu_group_shutdown_wakes_waiting_reservations():
+@pytest.mark.parametrize("execution_error", [False, True])
+def test_gpu_group_stop_wakes_waiters_before_device_reuse(execution_error):
     from scripts.infra.test_sharding.scheduling import GPUGroupQueue
 
     queue = GPUGroupQueue(
@@ -259,9 +260,21 @@ def test_gpu_group_shutdown_wakes_waiting_reservations():
         with queue.reserve(1) as reservation:
             return reservation
 
-    with queue.reserve(0), ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(worker)
-        assert waiting.wait(5)
-        queue.request_stop()
-        assert future.result(timeout=5) is None
+    futures = []
+
+    def execute():
+        with queue.reserve(0):
+            futures.append(executor.submit(worker))
+            assert waiting.wait(5)
+            if execution_error:
+                raise OSError("cannot terminate test process group")
+            queue.request_stop()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if execution_error:
+            with pytest.raises(OSError, match="cannot terminate"):
+                execute()
+        else:
+            execute()
+        assert futures[0].result(timeout=5) is None
     assert not queue.active
