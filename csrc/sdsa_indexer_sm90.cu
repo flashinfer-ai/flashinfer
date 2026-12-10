@@ -30,6 +30,7 @@
 // Selection, as SM10x: a thread holds 32 scores of each of its two rows, as a 32-bit mask per
 // class. The four threads of a row add their counts in a quad scan, one atomic add per row and
 // step reserves the row's slots. The stores read selected scores from shared memory.
+#include <cooperative_groups.h>
 #include <cuda_fp16.h>
 
 #include <atomic>
@@ -38,6 +39,8 @@
 #include "tvm_ffi_utils.h"
 
 namespace {
+
+namespace cg = cooperative_groups;
 
 constexpr int kRows = 128;                // query rows per tile
 constexpr int kKeys = 128;                // keys per step: two pages
@@ -55,8 +58,16 @@ constexpr int kStagedStride = kValues * 4 + 8;  // a row's scores per consumer t
 constexpr int kStagedBytes = 512 * kStagedStride;
 constexpr int kRawRingBytes = kAhead * kRawChunks * 128 * 16;
 constexpr int kPageTableBytes = 2 * kMaxRun * 4;
-constexpr int kSharedBytes = (1 + kStages) * kOperandBytes + kStagedBytes + kRawRingBytes +
-                             kPageTableBytes + 2 * kStages * 8 + 16 + 1024;
+constexpr int kBins = 256;       // the repair's radix digits: 8 bits, 4 passes
+constexpr int kRepairRun = 256;  // the most steps of a repair item (16-bit shared counts)
+constexpr int kMaxTiles = 1024;  // the most query tiles the repair lists
+constexpr int kInfoInts = 8;     // an item's step count, first step and per-warp ends
+constexpr int kRepairSharedBytes = (1 + kStages) * kOperandBytes + kStagedBytes + kRawRingBytes +
+                                   kPageTableBytes + 2 * kStages * 8 +
+                                   (kInfoInts + kRows + kMaxTiles) * 4 + 1024;
+static_assert(kRows * kBins * 2 <= kStagedBytes, "a tile's 16-bit histograms fill the staging");
+constexpr int kSelectSharedBytes = kRepairSharedBytes - kMaxTiles * sizeof(int);
+static_assert(kRepairSharedBytes <= 227 * 1024, "shared memory");
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -201,11 +212,15 @@ struct Params {
   const int32_t* tile_requests;
   const int32_t* block_table;
   int64_t block_table_stride;
-  const float* thresholds;
+  float* thresholds;
   int32_t* counters;
   int64_t* pairs;
   int64_t slots_per_row;
   int32_t key_rows, workers, ties, dense;
+  // The repair's: a flag per query tile (zero outside the repair), each row's slot range.
+  int32_t* arrivals;
+  int32_t* ranges;
+  int32_t rows, tiles;
 };
 
 // A row's keys to sweep: none for a row of at most `dense` keys (all its keys are its Top-K).
@@ -384,133 +399,295 @@ __device__ __forceinline__ void select_step(const float (&acc)[64], int key_base
   }
 }
 
-__global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
-  extern __shared__ uint8_t raw_shared[];
+// Shared memory of the select and repair kernels.
+struct Smem {
+  uint8_t* query;
+  uint8_t* stages;
+  uint8_t* staged;  // select: the consumer threads' staged scores; count: 16-bit histograms
+  uint8_t* raw;
+  int32_t* page_table;
+  uint64_t* full;
+  uint64_t* empty;
+  int* info;     // an item's step count and first step, then 4 warps' largest row ends
+  int* row_end;  // each row's keys in the item (0 for a row it skips)
+  int* tiles;    // the repair's missed query tiles, in order
+};
+
+__device__ __forceinline__ Smem carve(uint8_t* raw_shared) {
+  Smem s;
   uint8_t* shared = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw_shared) + 1023) &
                                                ~uintptr_t{1023});
-  uint8_t* query = shared;
-  uint8_t* stages = shared + kOperandBytes;
-  uint8_t* staged_all = stages + kStages * kOperandBytes;
-  uint8_t* raw = stages + kStages * kOperandBytes + kStagedBytes;
-  int32_t* page_table = reinterpret_cast<int32_t*>(raw + kRawRingBytes);
-  uint64_t* full = reinterpret_cast<uint64_t*>(page_table + 2 * kMaxRun);
-  uint64_t* empty = full + kStages;
-  int* job_end_shared = reinterpret_cast<int*>(empty + kStages);
+  s.query = shared;
+  s.stages = shared + kOperandBytes;
+  s.staged = s.stages + kStages * kOperandBytes;
+  s.raw = s.stages + kStages * kOperandBytes + kStagedBytes;
+  s.page_table = reinterpret_cast<int32_t*>(s.raw + kRawRingBytes);
+  s.full = reinterpret_cast<uint64_t*>(s.page_table + 2 * kMaxRun);
+  s.empty = s.full + kStages;
+  s.info = reinterpret_cast<int*>(s.empty + kStages);
+  s.row_end = s.info + kInfoInts;
+  s.tiles = s.row_end + kRows;
+  return s;
+}
 
-  const int thread = threadIdx.x;
-  const int job = blockIdx.x, worker = blockIdx.y;
-  const int64_t first_row = static_cast<int64_t>(job) * kRows;
-  if (thread == 0) {
-    *job_end_shared = 0;
-    for (int s = 0; s < kStages; ++s) {
-      bar_init(full + s, 128);
-      bar_init(empty + s, 256);
+// All 640 threads, from the producer's and the consumers' separate code paths alike.
+__device__ __forceinline__ void cta_sync() { asm volatile("barrier.sync 0;" ::: "memory"); }
+
+// The four consumer warpgroups only.
+__device__ __forceinline__ void consumers_sync() {
+  asm volatile("barrier.sync 1, 512;" ::: "memory");
+}
+
+__device__ __forceinline__ void init_barriers(const Smem& s) {
+  if (threadIdx.x == 0) {
+    for (int stage = 0; stage < kStages; ++stage) {
+      bar_init(s.full + stage, 128);
+      bar_init(s.empty + stage, 256);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
-  __syncthreads();
+}
+
+// Set up an item, by the consumers: worker `worker` of `workers` on query tile `job`, over the
+// steps of the rows it keeps (row_keys(row) of their keys, 0 to skip a row). Stores the rows'
+// ends, the item's step count and first step (info[0] and info[1], for the producer), the step
+// run's page indices and the decoded query tile. Returns the step count.
+template <typename RowKeys>
+__device__ __forceinline__ int setup_item(const Params& p, const Smem& s, int job, int worker,
+                                          int workers, RowKeys row_keys) {
+  const int thread = threadIdx.x;
+  const int64_t first_row = static_cast<int64_t>(job) * kRows;
   if (thread < kRows) {
-    atomicMax(job_end_shared, row_end(p, first_row + thread));
+    const int end = row_keys(first_row + thread);
+    s.row_end[thread] = end;
+    const int most = __reduce_max_sync(0xFFFFFFFFu, end);
+    if (thread % 32 == 0) s.info[4 + thread / 32] = most;
   }
-  __syncthreads();
-  // A tile of only rows of at most `dense` keys exits here.
-  const int job_end = *job_end_shared;
+  consumers_sync();
+  const int job_end = max(max(s.info[4], s.info[5]), max(s.info[6], s.info[7]));
   const int job_steps = (job_end + kKeys - 1) / kKeys;
-  const int run = (job_steps + p.workers - 1) / p.workers;
+  const int run = (job_steps + workers - 1) / workers;
   const int first = worker * run;
-  const int count = min(run, job_steps - first);
-  if (count <= 0) return;
-
-  // The query tile, decoded once by all threads.
-  const int64_t request = p.tile_requests[job];
-  const int32_t* pages = p.block_table + request * p.block_table_stride;
-  // The run's page indices; pages at or past the tile's keys read page 0.
-  for (int j = thread; j < 2 * count; j += kThreads) {
-    const int page = 2 * first + j;
-    page_table[j] = page * kPage < job_end ? pages[page] : 0;
+  const int count = max(0, min(run, job_steps - first));
+  if (thread == 0) {
+    s.info[0] = count;
+    s.info[1] = first;
   }
-  if (thread < 2 * kRows) {
-    const int r = thread % kRows, h = thread / kRows;
-    const Half half = load_half(p.query + (first_row + r) * kPacked,
-                                p.query_scales + (first_row + r) * kScales, h);
-    store_half(query, r, h, half);
+  if (count > 0) {
+    const int32_t* pages =
+        p.block_table + static_cast<int64_t>(p.tile_requests[job]) * p.block_table_stride;
+    // Pages at or past the rows' keys read page 0.
+    for (int j = thread; j < 2 * count; j += 512) {
+      const int page = 2 * first + j;
+      s.page_table[j] = page * kPage < job_end ? pages[page] : 0;
+    }
+    if (thread < 2 * kRows) {
+      const int r = thread % kRows, h = thread / kRows;
+      const Half half = load_half(p.query + (first_row + r) * kPacked,
+                                  p.query_scales + (first_row + r) * kScales, h);
+      store_half(s.query, r, h, half);
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
-  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-  __syncthreads();
+  return count;
+}
 
-  if (thread >= 512) {
-    // Producer: thread n copies key n of each step (both halves) kAhead - 1 steps ahead and
-    // decodes it into the step's stage.
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 56;");
-    const int n = thread - 512;
-    // Raw bytes go by cp.async, kAhead - 1 steps ahead, to a ring of kAhead slots of kRawChunks
-    // planes; plane c < 4 holds the 128 threads' 16-byte chunks c side by side, and plane 4 their
-    // 8 scale bytes (no bank conflicts).
-    const uint32_t ring = smem_addr(raw) + 16 * n;
-    const uint8_t* values = p.keys + (n % kPage) * p.key_row_stride;
-    const uint8_t* scales = p.key_scales + (n % kPage) * kScales;
-    auto fetch = [&](int i) {
-      if (i < count) {
-        const int64_t block = page_table[2 * i + n / kPage];
-        const uint32_t slot = ring + (i % kAhead) * kRawChunks * 2048;
-        const uint8_t* src = values + block * p.key_page_stride;
+// The producer's part of an item: thread (h, n) decodes key n of each of the item's `count`
+// steps, loading the next steps' raw keys first. Steps are numbered from `step0` across items
+// (the stages' phases).
+__device__ __forceinline__ void produce_item(const Params& p, const Smem& s, int count, int step0) {
+  const int n = threadIdx.x - 512;
+  // Raw bytes go by cp.async, kAhead - 1 steps ahead, to a ring of kAhead slots of kRawChunks
+  // planes; plane c < 4 holds the 128 threads' 16-byte chunks c side by side, and plane 4 their
+  // 8 scale bytes (no bank conflicts).
+  const uint32_t ring = smem_addr(s.raw) + 16 * n;
+  const uint8_t* values = p.keys + (n % kPage) * p.key_row_stride;
+  const uint8_t* scales = p.key_scales + (n % kPage) * kScales;
+  auto fetch = [&](int i) {
+    if (i < count) {
+      const int64_t block = s.page_table[2 * i + n / kPage];
+      const uint32_t slot = ring + (i % kAhead) * kRawChunks * 2048;
+      const uint8_t* src = values + block * p.key_page_stride;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(slot + 2048 * c),
-                       "l"(src + 16 * c)
-                       : "memory");
-        }
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(slot - 8 * n + 2048 * 4),
-                     "l"(scales + block * p.scale_page_stride)
+      for (int c = 0; c < 4; ++c) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(slot + 2048 * c),
+                     "l"(src + 16 * c)
                      : "memory");
       }
-      asm volatile("cp.async.commit_group;" ::: "memory");
-    };
-#pragma unroll
-    for (int i = 0; i < kAhead - 1; ++i) fetch(i);
-    for (int i = 0; i < count; ++i) {
-      fetch(i + kAhead - 1);
-      asm volatile("cp.async.wait_group %0;" ::"n"(kAhead - 1) : "memory");
-      const uint8_t* slot = raw + (i % kAhead) * kRawChunks * 2048 + 16 * n;
-      const uint2 scales = *reinterpret_cast<const uint2*>(slot - 8 * n + 2048 * 4);
-      Half halves[2];
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        halves[h].packed[0] = *reinterpret_cast<const uint4*>(slot + 2048 * (2 * h));
-        halves[h].packed[1] = *reinterpret_cast<const uint4*>(slot + 2048 * (2 * h + 1));
-        halves[h].scales = h == 0 ? scales.x : scales.y;
-      }
-      const int stage = i % kStages;
-      if (i >= kStages) bar_wait(empty + stage, ((i / kStages) & 1) ^ 1);
-      store_half(stages + stage * kOperandBytes, n, 0, halves[0]);
-      store_half(stages + stage * kOperandBytes, n, 1, halves[1]);
-      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-      bar_arrive(full + stage);
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(slot - 8 * n + 2048 * 4),
+                   "l"(scales + block * p.scale_page_stride)
+                   : "memory");
     }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+#pragma unroll
+  for (int i = 0; i < kAhead - 1; ++i) fetch(i);
+  for (int i = 0; i < count; ++i) {
+    fetch(i + kAhead - 1);
+    asm volatile("cp.async.wait_group %0;" ::"n"(kAhead - 1) : "memory");
+    const uint8_t* slot = s.raw + (i % kAhead) * kRawChunks * 2048 + 16 * n;
+    const uint2 scales = *reinterpret_cast<const uint2*>(slot - 8 * n + 2048 * 4);
+    Half halves[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      halves[h].packed[0] = *reinterpret_cast<const uint4*>(slot + 2048 * (2 * h));
+      halves[h].packed[1] = *reinterpret_cast<const uint4*>(slot + 2048 * (2 * h + 1));
+      halves[h].scales = h == 0 ? scales.x : scales.y;
+    }
+    const int step = step0 + i, stage = step % kStages;
+    if (step >= kStages) bar_wait(s.empty + stage, ((step / kStages) & 1) ^ 1);
+    store_half(s.stages + stage * kOperandBytes, n, 0, halves[0]);
+    store_half(s.stages + stage * kOperandBytes, n, 1, halves[1]);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    bar_arrive(s.full + stage);
+  }
+}
+
+// A missed row's repair state in its slots, as int32: the histogram of its keys' next digit in
+// the range of its prefix, the prefix, the count of its keys above that range, and whether its
+// threshold is final.
+constexpr int kMissed = -2;  // -1 is the public dense-row sentinel
+constexpr int kPrefix = kBins, kAbove = kBins + 1, kResolved = kBins + 2, kStateInts = kBins + 4;
+
+__device__ __forceinline__ int32_t* row_state(const Params& p, int64_t row) {
+  return reinterpret_cast<int32_t*>(p.pairs + row * p.slots_per_row);
+}
+
+// Whether a row misses after sweep 0. A row that fits gets its range; one that misses gets
+// range start kMissed until the repair selects it again.
+__device__ __forceinline__ bool classify_row(const Params& p, int64_t r) {
+  const int capacity = static_cast<int>(p.slots_per_row) - p.ties;
+  const int end = min(p.row_ends[r], p.key_rows);
+  if (end <= p.dense) {
+    p.ranges[r] = -1;
+    p.ranges[p.rows + r] = end;
+    return false;
+  }
+  const int above = __ldcg(p.counters + 2 * r), tied = __ldcg(p.counters + 2 * r + 1);
+  const int rank = min(end, p.ties);
+  if (above <= capacity && above + min(tied, p.ties) >= rank) {
+    p.ranges[r] = p.ties - min(tied, p.ties);
+    p.ranges[p.rows + r] = p.ties + min(above, capacity);
+    return false;
+  }
+  p.ranges[r] = kMissed;
+  return true;
+}
+
+// End of a sweep 0 CTA, by the consumers (with the repair): the last CTA of query tile `job` to
+// arrive classifies its rows, zeroes the repair state of those that miss, and leaves
+// arrivals[job] -1 if one misses, else 0.
+__device__ __forceinline__ void arrive(const Params& p, const Smem& s, int job) {
+  consumers_sync();  // the CTA's counter atomics, ordered before the release by the barrier
+  if (threadIdx.x == 0) {
+    int before;
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
+                 : "=r"(before)
+                 : "l"(p.arrivals + job)
+                 : "memory");
+    s.info[2] = before == p.workers - 1;
+  }
+  consumers_sync();
+  if (!s.info[2]) return;
+  const int64_t first_row = static_cast<int64_t>(job) * kRows;
+  if (threadIdx.x < kRows) {
+    const bool missed = classify_row(p, first_row + threadIdx.x);
+    s.row_end[threadIdx.x] = missed;
+    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, missed);
+    if (threadIdx.x % 32 == 0) s.info[4 + threadIdx.x / 32] = ballot != 0;
+  }
+  consumers_sync();
+  if (!(s.info[4] | s.info[5] | s.info[6] | s.info[7])) {
+    if (threadIdx.x == 0) p.arrivals[job] = 0;
     return;
   }
+  // int2: a row's slots are 8-byte aligned (any slot count).
+  for (int i = threadIdx.x; i < kRows * (kStateInts / 2); i += 512) {
+    const int r = i / (kStateInts / 2);
+    if (s.row_end[r]) {
+      reinterpret_cast<int2*>(row_state(p, first_row + r))[i % (kStateInts / 2)] = make_int2(0, 0);
+    }
+  }
+  if (threadIdx.x == 0) p.arrivals[job] = -1;
+}
 
-  // Consumers: warpgroup g scores rows 64 (g % 2) to 64 (g % 2) + 63 against the steps of parity
-  // g / 2 (so one atomic add per row reserves 128 keys' slots); a thread holds rows r and r + 8.
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 104;");
-  const int group = thread / 128, warp = (thread / 32) % 4, lane = thread % 32;
-  const int quad = lane % 4;
-  int64_t row[2];
-  float threshold[2];
-  int end[2];
+// A score's bits, flipped so that their unsigned order is float order, and back.
+__device__ __forceinline__ uint32_t ordered(float v) {
+  const uint32_t bits = __float_as_uint(v + 0.f);
+  return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+}
+
+__device__ __forceinline__ float from_ordered(uint32_t o) {
+  return __uint_as_float(o ^ ((o >> 31) ? 0x80000000u : 0xFFFFFFFFu));
+}
+
+// Count one step's keys of a thread's two rows by their digit of pass kPass, for those whose
+// higher digits equal the row's prefix, in 16-bit counts of a tile's rows' histograms (row r's
+// digits 2w and 2w + 1 in word 128r + (w ^ r % 32): rows in different banks).
+template <int kPass>
+__device__ __forceinline__ void count_step(const float (&acc)[64], int key_base, int quad,
+                                           const int (&end)[2], const uint32_t (&prefix)[2],
+                                           const int (&local)[2], uint32_t hist) {
+  constexpr int kShift = 24 - 8 * kPass;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    row[h] = first_row + 64 * (group % 2) + 16 * warp + lane / 4 + 8 * h;
-    threshold[h] = p.thresholds[row[h]];
-    end[h] = row_end(p, row[h]);
+    const int limit = end[h] - key_base - 2 * quad;
+    if (limit <= 0) continue;
+    const bool whole = limit >= kKeys - 6;  // a thread's keys span 122 of the step's 128
+    const uint32_t row_hist = hist + local[h] * (kBins * 2);
+    const uint32_t swizzle = local[h] % 32;
+#pragma unroll
+    for (int b = 0; b < kValues; ++b) {
+      const uint32_t o = ordered(score(acc, h, b));
+      bool in_range = true;
+      if constexpr (kPass > 0) in_range = (o ^ prefix[h]) >> (kShift + 8) == 0;
+      if (in_range && (whole || 8 * (b >> 1) + (b & 1) < limit)) {
+        const uint32_t digit = (o >> kShift) & (kBins - 1);
+        asm volatile("red.shared.add.u32 [%0], %1;" ::"r"(row_hist + 4 * ((digit >> 1) ^ swizzle)),
+                     "r"(1u << ((digit & 1) << 4))
+                     : "memory");
+      }
+    }
   }
-  const uint32_t query_low = descriptor_low(smem_addr(query) + (group % 2) * 64 * 128);
-  const uint32_t keys_low = descriptor_low(smem_addr(stages));
-  const uint32_t staged = smem_addr(staged_all) + thread * kStagedStride;
+}
+
+// The consumers' part of an item (warpgroup g: rows 64 (g % 2) to 64 (g % 2) + 63, the item's
+// steps of parity g / 2; a thread holds rows r and r + 8): select (kCount false) or count the
+// digit of repair pass `pass`.
+// kPass 0 to 3 counts, -1 selects.
+template <int kPass>
+__device__ __forceinline__ void consume_item(const Params& p, const Smem& s, int job, int count,
+                                             int first, int step0) {
+  constexpr bool kCount = kPass >= 0;
+  const int thread = threadIdx.x;
+  const int group = thread / 128, warp = (thread / 32) % 4, lane = thread % 32;
+  const int quad = lane % 4;
+  int local[2], end[2];
+  int64_t row[2];
+  float threshold[2];
+  uint32_t prefix[2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    local[h] = 64 * (group % 2) + 16 * warp + lane / 4 + 8 * h;
+    row[h] = static_cast<int64_t>(job) * kRows + local[h];
+    end[h] = s.row_end[local[h]];
+    threshold[h] = 0.f;
+    prefix[h] = 0;
+    if (end[h] > 0) {
+      if constexpr (kCount) {
+        prefix[h] = static_cast<uint32_t>(__ldcg(row_state(p, row[h]) + kPrefix));
+      } else {
+        threshold[h] = __ldcg(p.thresholds + row[h]);
+      }
+    }
+  }
+  const uint32_t query_low = descriptor_low(smem_addr(s.query) + (group % 2) * 64 * 128);
+  const uint32_t keys_low = descriptor_low(smem_addr(s.stages));
+  const uint32_t staged = smem_addr(s.staged) + thread * kStagedStride;
   float acc[64] = {};  // fence_operands reads it before the first wgmma
   for (int i = group / 2; i < count; i += 2) {
-    const int stage = i % kStages;
-    bar_wait(full + stage, (i / kStages) & 1);
+    const int step = step0 + i, stage = step % kStages;
+    bar_wait(s.full + stage, (step / kStages) & 1);
     fence_operands(acc);
     asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
     const uint32_t stage_low = keys_low + stage * (kOperandBytes >> 4);
@@ -522,8 +699,237 @@ __global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
     fence_operands(acc);
-    bar_arrive(empty + stage);
-    select_step(acc, (first + i) * kKeys, quad, threshold, end, row, staged, p);
+    bar_arrive(s.empty + stage);
+    if constexpr (kCount) {
+      count_step<kPass>(acc, (first + i) * kKeys, quad, end, prefix, local, smem_addr(s.staged));
+    } else {
+      select_step(acc, (first + i) * kKeys, quad, threshold, end, row, staged, p);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kThreads, 1) select_kernel(const Params p) {
+  extern __shared__ uint8_t raw_shared[];
+  const Smem s = carve(raw_shared);
+  init_barriers(s);
+  __syncthreads();
+  if (threadIdx.x >= 512) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 56;");
+    cta_sync();
+    if (s.info[0] > 0) produce_item(p, s, s.info[0], 0);
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 104;");
+  const int count =
+      setup_item(p, s, blockIdx.x, blockIdx.y, p.workers, [&](int64_t r) { return row_end(p, r); });
+  cta_sync();
+  if (count > 0) consume_item<-1>(p, s, blockIdx.x, count, s.info[1], 0);
+  if (p.arrivals != nullptr) arrive(p, s, blockIdx.x);
+}
+
+// The repair (indexer._select_sm90), a cooperative launch of one CTA per SM after sweep 0,
+// which classified the rows and flagged the query tiles with a row that misses.
+//
+// A row misses if its candidates overflow their slots, or with its ties fall short of
+// rank = min(end, ties). Its rank-th largest score is radix-selected over all its keys, 8 bits
+// per pass: each pass sweeps the missed rows' query tiles again (their steps split over all
+// CTAs), counts their keys in the range of the row's prefix by the next digit in shared memory,
+// and adds the counts to the row's histogram in its slots. A warp per row then picks the digit
+// of the rank-th key. As soon as the keys at or above the picked digit's range fit the
+// candidate slots, the row's threshold goes just below that range; after 4 passes, at the
+// rank-th score. A last sweep selects the missed rows again, and their ranges are stored.
+
+// The flagged query tiles in order in s.tiles; returns their count (the same in every CTA).
+__device__ __forceinline__ int list_missed(const Params& p, const Smem& s) {
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  int total = 0;
+  for (int base = 0; base < p.tiles; base += kThreads) {
+    const int tile = base + threadIdx.x;
+    const bool missed = tile < p.tiles && __ldcg(p.arrivals + tile) != 0;
+    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, missed);
+    if (lane == 0) s.row_end[warp] = __popc(ballot);
+    __syncthreads();
+    int before = total;
+    for (int w = 0; w < kThreads / 32; ++w) {
+      if (w == warp) before = total;
+      total += s.row_end[w];
+    }
+    if (missed) s.tiles[before + __popc(ballot & ((1u << lane) - 1))] = tile;
+    __syncthreads();
+  }
+  return total;
+}
+
+// Add an item's shared counts to its rows' histograms, and zero them.
+__device__ __forceinline__ void flush_histograms(const Params& p, const Smem& s, int job) {
+  uint32_t* hist = reinterpret_cast<uint32_t*>(s.staged);
+  for (int w = threadIdx.x; w < kRows * kBins / 2; w += 512) {
+    const uint32_t word = hist[w];
+    if (word == 0) continue;
+    hist[w] = 0;
+    const int local = w / (kBins / 2);
+    const int bin = 2 * ((w % (kBins / 2)) ^ (local % 32));
+    int32_t* counts = row_state(p, static_cast<int64_t>(job) * kRows + local);
+    if (word & 0xFFFF) atomicAdd(counts + bin, static_cast<int>(word & 0xFFFF));
+    if (word >> 16) atomicAdd(counts + bin + 1, static_cast<int>(word >> 16));
+  }
+}
+
+// After count pass `pass`, a consumer warp per unresolved missed row (lane l: bins 8l to
+// 8l + 7) picks the digit of its rank-th key, the highest with that many keys at or above it,
+// and zeroes the histogram.
+__device__ __forceinline__ void choose_digits(const Params& p, const Smem& s, int missed,
+                                              int pass) {
+  const int capacity = static_cast<int>(p.slots_per_row) - p.ties;
+  const int lane = threadIdx.x % 32, warps = gridDim.x * 16;
+  for (int j = blockIdx.x * 16 + threadIdx.x / 32; j < missed * kRows; j += warps) {
+    const int64_t r = static_cast<int64_t>(s.tiles[j / kRows]) * kRows + j % kRows;
+    int32_t* state = row_state(p, r);
+    if (__ldcg(p.ranges + r) != kMissed || __ldcg(state + kResolved)) continue;
+    int2* lanes = reinterpret_cast<int2*>(state) + 4 * lane;  // 8-byte aligned slots
+    int bins[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int2 pair = __ldcg(lanes + i);
+      bins[2 * i] = pair.x;
+      bins[2 * i + 1] = pair.y;
+    }
+    const uint32_t prefix = static_cast<uint32_t>(__ldcg(state + kPrefix));
+    const int above = __ldcg(state + kAbove);
+    const int rank = min(min(p.row_ends[r], p.key_rows), p.ties) - above;
+    int suffix = 0;  // the keys in this lane's bins and higher ones
+#pragma unroll
+    for (int i = 0; i < 8; ++i) suffix += bins[i];
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int other = __shfl_down_sync(0xFFFFFFFFu, suffix, offset);
+      if (lane + offset < 32) suffix += other;
+    }
+    int reach = 0, at_or_above = 0, in_bin = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {  // bin 8 lane + i: `suffix` keys at or above it
+      if (suffix >= rank) {
+        ++reach;
+        at_or_above = suffix;
+        in_bin = bins[i];
+      }
+      suffix -= bins[i];
+    }
+    const int digit = max(__reduce_add_sync(0xFFFFFFFFu, reach) - 1, 0);
+    at_or_above = __shfl_sync(0xFFFFFFFFu, at_or_above, digit / 8);
+    in_bin = __shfl_sync(0xFFFFFFFFu, in_bin, digit / 8);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) lanes[i] = make_int2(0, 0);
+    const uint32_t value = prefix | (static_cast<uint32_t>(digit) << (24 - 8 * pass));
+    float threshold = from_ordered(value);
+    bool resolved = pass == 3;
+    if (!resolved && above + at_or_above <= capacity && value > 0) {
+      // Just below the digit's range: its keys and those above it are the candidates.
+      threshold = from_ordered(value - 1);
+      resolved = !isnan(threshold);
+    }
+    if (lane == 0) {
+      if (resolved) {
+        p.thresholds[r] = threshold;
+        p.counters[2 * r] = 0;
+        p.counters[2 * r + 1] = 0;
+        state[kResolved] = 1;
+      } else {
+        state[kPrefix] = static_cast<int32_t>(value);
+        state[kAbove] = above + at_or_above - in_bin;
+      }
+    }
+  }
+}
+
+// After the last sweep: the missed rows' ranges, and the flags cleared.
+__device__ __forceinline__ void finish(const Params& p, const Smem& s, int missed) {
+  const int capacity = static_cast<int>(p.slots_per_row) - p.ties;
+  const int stride = gridDim.x * 512;
+  for (int j = blockIdx.x * 512 + threadIdx.x; j < missed * kRows; j += stride) {
+    const int64_t r = static_cast<int64_t>(s.tiles[j / kRows]) * kRows + j % kRows;
+    if (__ldcg(p.ranges + r) != kMissed) continue;
+    const int above = __ldcg(p.counters + 2 * r), tied = __ldcg(p.counters + 2 * r + 1);
+    p.ranges[r] = p.ties - min(tied, p.ties);
+    p.ranges[p.rows + r] = p.ties + min(above, capacity);
+  }
+  for (int m = blockIdx.x * 512 + threadIdx.x; m < missed; m += stride) p.arrivals[s.tiles[m]] = 0;
+}
+
+__global__ void __launch_bounds__(kThreads, 1) repair_kernel(const Params p) {
+  extern __shared__ uint8_t raw_shared[];
+  const Smem s = carve(raw_shared);
+  cg::grid_group grid = cg::this_grid();
+  const int missed = list_missed(p, s);
+  if (missed == 0) return;
+  init_barriers(s);
+  for (int i = threadIdx.x; i < kStagedBytes / 16; i += kThreads) {
+    reinterpret_cast<int4*>(s.staged)[i] = make_int4(0, 0, 0, 0);
+  }
+  __syncthreads();
+  // Workers per missed tile: all CTAs, and at most kRepairRun steps each.
+  const int steps = (p.key_rows + kKeys - 1) / kKeys;
+  const int workers =
+      max((steps + kRepairRun - 1) / kRepairRun, max(1, static_cast<int>(gridDim.x) / missed));
+  const int items = missed * workers;
+  int step0 = 0;
+  // Passes 0 to 3 count, pass 4 selects.
+  if (threadIdx.x >= 512) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 56;");
+    for (int pass = 0; pass <= 4; ++pass) {
+      for (int i = blockIdx.x; i < items; i += gridDim.x) {
+        cta_sync();
+        cta_sync();
+        const int count = s.info[0];
+        produce_item(p, s, count, step0);
+        step0 += count;
+      }
+      grid.sync();
+      if (pass < 4) grid.sync();
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 104;");
+  for (int pass = 0; pass <= 4; ++pass) {
+    for (int i = blockIdx.x; i < items; i += gridDim.x) {
+      const int job = s.tiles[i / workers];
+      cta_sync();  // the previous item is done with the shared memory
+      const int count = setup_item(p, s, job, i % workers, workers, [&](int64_t r) {
+        const bool live =
+            __ldcg(p.ranges + r) == kMissed && (pass == 4 || !__ldcg(row_state(p, r) + kResolved));
+        return live ? min(p.row_ends[r], p.key_rows) : 0;
+      });
+      cta_sync();
+      const int first = s.info[1];
+      switch (pass) {
+        case 0:
+          consume_item<0>(p, s, job, count, first, step0);
+          break;
+        case 1:
+          consume_item<1>(p, s, job, count, first, step0);
+          break;
+        case 2:
+          consume_item<2>(p, s, job, count, first, step0);
+          break;
+        case 3:
+          consume_item<3>(p, s, job, count, first, step0);
+          break;
+        default:
+          consume_item<-1>(p, s, job, count, first, step0);
+      }
+      if (pass < 4) {
+        consumers_sync();
+        if (count > 0) flush_histograms(p, s, job);
+      }
+      step0 += count;
+    }
+    grid.sync();
+    if (pass < 4) {
+      choose_digits(p, s, missed, pass);
+      grid.sync();
+    } else {
+      finish(p, s, missed);
+    }
   }
 }
 
@@ -639,14 +1045,13 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
 
 }  // namespace
 
-// Sweep 0 of indexer_threshold_select for NVFP4 on sm_90a (see indexer._select_sm90).
-void sdsa_select_nvfp4(TensorView query, TensorView query_scales, TensorView key_cache,
-                       TensorView key_scales, TensorView row_ends, TensorView tile_requests,
-                       TensorView block_table, TensorView thresholds, TensorView counters,
-                       TensorView candidates, int64_t key_rows, int64_t ties, int64_t dense,
-                       int64_t workers) {
-  ffi::CUDADeviceGuard device_guard(query.device().device_id);
-  Params p;
+namespace {
+
+Params select_params(TensorView query, TensorView query_scales, TensorView key_cache,
+                     TensorView key_scales, TensorView row_ends, TensorView tile_requests,
+                     TensorView block_table, TensorView thresholds, TensorView counters,
+                     TensorView candidates, int64_t key_rows, int64_t ties) {
+  Params p = {};
   p.query = static_cast<const uint8_t*>(query.data_ptr());
   p.query_scales = static_cast<const uint8_t*>(query_scales.data_ptr());
   p.keys = static_cast<const uint8_t*>(key_cache.data_ptr());
@@ -658,34 +1063,113 @@ void sdsa_select_nvfp4(TensorView query, TensorView query_scales, TensorView key
   p.tile_requests = static_cast<const int32_t*>(tile_requests.data_ptr());
   p.block_table = static_cast<const int32_t*>(block_table.data_ptr());
   p.block_table_stride = block_table.stride(0);
-  p.thresholds = static_cast<const float*>(thresholds.data_ptr());
+  p.thresholds = static_cast<float*>(thresholds.data_ptr());
   p.counters = static_cast<int32_t*>(counters.data_ptr());
   p.pairs = static_cast<int64_t*>(candidates.data_ptr());
   p.slots_per_row = candidates.size(1);
   p.key_rows = static_cast<int32_t>(key_rows);
-  p.workers = static_cast<int32_t>(workers);
   p.ties = static_cast<int32_t>(ties);
-  p.dense = static_cast<int32_t>(dense);
-  const int tiles = static_cast<int>(tile_requests.size(0));
-  const int64_t steps = (key_rows + kKeys - 1) / kKeys;
-  TVM_FFI_ICHECK_LE((steps + workers - 1) / workers, kMaxRun) << "Too few select workers";
-  // The attribute is per device (context): set it once on each, marked only after it succeeds.
+  p.tiles = static_cast<int32_t>(tile_requests.size(0));
+  return p;
+}
+
+// Set the dynamic shared memory attribute once per device for each kernel.
+template <auto Kernel, int SharedBytes>
+bool reserve_shared(int device) {
   static std::atomic<uint64_t> configured{0};
-  const int device = query.device().device_id;
   const uint64_t bit = device >= 0 && device < 64 ? uint64_t{1} << device : 0;
   if (!(configured.load(std::memory_order_acquire) & bit)) {
-    TVM_FFI_ICHECK_EQ(cudaFuncSetAttribute(
-                          select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes),
-                      cudaSuccess)
-        << "Cannot reserve shared memory for the SM90 select";
+    if (cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SharedBytes) !=
+        cudaSuccess) {
+      return false;
+    }
     configured.fetch_or(bit, std::memory_order_release);
   }
-  select_kernel<<<dim3(tiles, static_cast<unsigned>(workers)), kThreads, kSharedBytes,
+  return true;
+}
+
+}  // namespace
+
+// Check residency on the launch stream before the sweep writes repair state.
+bool sdsa_can_repair_nvfp4(TensorView query, int64_t ctas) {
+  const int device = query.device().device_id;
+  ffi::CUDADeviceGuard device_guard(device);
+  int cooperative = 0;
+  TVM_FFI_ICHECK_EQ(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device),
+                    cudaSuccess);
+  if (!cooperative) return false;
+  if (!reserve_shared<repair_kernel, kRepairSharedBytes>(device)) {
+    cudaGetLastError();
+    return false;
+  }
+
+  // A one-block cluster lets the occupancy API account for stream SM partitions.
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeClusterDimension;
+  attr.val.clusterDim = {1, 1, 1};
+  cudaLaunchConfig_t config{dim3(static_cast<unsigned>(ctas)), dim3(kThreads), kRepairSharedBytes,
+                            get_stream(query.device()),        &attr,          1};
+  int resident = 0;
+  TVM_FFI_ICHECK_EQ(cudaOccupancyMaxActiveClusters(&resident, repair_kernel, &config), cudaSuccess);
+  return ctas <= resident;
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(can_repair_nvfp4, sdsa_can_repair_nvfp4);
+
+// Sweep 0 of indexer_threshold_select for NVFP4 on sm_90a (see indexer._select_sm90).
+void sdsa_select_nvfp4(TensorView query, TensorView query_scales, TensorView key_cache,
+                       TensorView key_scales, TensorView row_ends, TensorView tile_requests,
+                       TensorView block_table, TensorView thresholds, TensorView counters,
+                       TensorView candidates, tvm::ffi::Optional<TensorView> arrivals,
+                       tvm::ffi::Optional<TensorView> ranges, int64_t key_rows, int64_t ties,
+                       int64_t dense, int64_t workers) {
+  ffi::CUDADeviceGuard device_guard(query.device().device_id);
+  Params p = select_params(query, query_scales, key_cache, key_scales, row_ends, tile_requests,
+                           block_table, thresholds, counters, candidates, key_rows, ties);
+  p.workers = static_cast<int32_t>(workers);
+  p.dense = static_cast<int32_t>(dense);
+  if (ranges.has_value()) {  // the CUDA repair follows: classify the rows, flag the tiles
+    p.arrivals = static_cast<int32_t*>(arrivals.value().data_ptr());
+    p.ranges = static_cast<int32_t*>(ranges.value().data_ptr());
+    p.rows = static_cast<int32_t>(ranges.value().size(1));
+    TVM_FFI_ICHECK_GE(2 * p.slots_per_row, kStateInts) << "Too few slots for the SM90 repair";
+  }
+  const int64_t steps = (key_rows + kKeys - 1) / kKeys;
+  TVM_FFI_ICHECK_LE((steps + workers - 1) / workers, kMaxRun) << "Too few select workers";
+  TVM_FFI_ICHECK((reserve_shared<select_kernel, kSelectSharedBytes>(query.device().device_id)))
+      << "Cannot reserve shared memory for the SM90 select";
+  select_kernel<<<dim3(p.tiles, static_cast<unsigned>(workers)), kThreads, kSelectSharedBytes,
                   get_stream(query.device())>>>(p);
   TVM_FFI_ICHECK_EQ(cudaGetLastError(), cudaSuccess) << "SM90 select launch failed";
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(select_nvfp4, sdsa_select_nvfp4);
+
+// The repair after sweep 0 (run with arrivals and ranges) for NVFP4 on sm_90a (see
+// indexer._select_sm90): a cooperative launch of `ctas` CTAs, at most one per SM.
+void sdsa_repair_nvfp4(TensorView query, TensorView query_scales, TensorView key_cache,
+                       TensorView key_scales, TensorView row_ends, TensorView tile_requests,
+                       TensorView block_table, TensorView thresholds, TensorView counters,
+                       TensorView candidates, TensorView arrivals, TensorView ranges,
+                       int64_t key_rows, int64_t ties, int64_t ctas) {
+  ffi::CUDADeviceGuard device_guard(query.device().device_id);
+  Params p = select_params(query, query_scales, key_cache, key_scales, row_ends, tile_requests,
+                           block_table, thresholds, counters, candidates, key_rows, ties);
+  p.arrivals = static_cast<int32_t*>(arrivals.data_ptr());
+  p.ranges = static_cast<int32_t*>(ranges.data_ptr());
+  p.rows = static_cast<int32_t>(ranges.size(1));
+  TVM_FFI_ICHECK_LE(p.tiles, kMaxTiles) << "Too many query tiles for the SM90 repair";
+  TVM_FFI_ICHECK_GE(2 * p.slots_per_row, kStateInts) << "Too few slots for the SM90 repair";
+  void* args[] = {&p};
+  TVM_FFI_ICHECK_EQ(
+      cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(repair_kernel),
+                                  dim3(static_cast<unsigned>(ctas)), dim3(kThreads), args,
+                                  kRepairSharedBytes, get_stream(query.device())),
+      cudaSuccess)
+      << "SM90 repair launch failed";
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(repair_nvfp4, sdsa_repair_nvfp4);
 
 // indexer_scores for NVFP4 on sm_90a (see indexer.indexer_scores).
 void sdsa_score_nvfp4(TensorView query, TensorView query_scales, TensorView key_cache,
