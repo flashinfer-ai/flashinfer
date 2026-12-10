@@ -1178,12 +1178,18 @@ def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
     ``key_files`` are the kernel's own sources; edits to them or to the shared
     norm and CuTe helper sources invalidate the module.
     """
-    from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+    from ..jit.core import MissingJITCacheError
+    from ..jit.cute_dsl_core import _compile_in_process, build_and_load_cute_dsl_kernel
 
     kernel_name = "_".join(f"{k}{_norm_key_part(v)}" for k, v in config.items())
-    return build_and_load_cute_dsl_kernel(
-        module_name,
-        kernel_name,
-        compile_fn,
-        extra_key_files=(*key_files, *_NORM_SHARED_KEY_FILES),
-    )
+    try:
+        return build_and_load_cute_dsl_kernel(
+            module_name,
+            kernel_name,
+            compile_fn,
+            extra_key_files=(*key_files, *_NORM_SHARED_KEY_FILES),
+        )
+    except MissingJITCacheError:
+        # FLASHINFER_DISABLE_JIT with nothing cached: the jit-cache wheels ship no
+        # CuTe-DSL kernels, so compile in-process as the norm ops always have.
+        return _compile_in_process(compile_fn)

@@ -160,9 +160,18 @@ _NORM_SCRIPT = textwrap.dedent(
 )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA GPU")
+def _skip_unless_cute_dsl_gpu():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires a CUDA GPU")
+    import flashinfer.norm
+
+    if not flashinfer.norm._cute_dsl_supports_arch(*torch.cuda.get_device_capability()):
+        pytest.skip("CuTe DSL cannot target this compute capability")
+
+
 def test_second_process_reloads_without_compiling(tmp_path):
     """A second process reloads every exported norm kernel without compiling."""
+    _skip_unless_cute_dsl_gpu()
     env = {**os.environ, "FLASHINFER_WORKSPACE_BASE": str(tmp_path / "ws")}
     env.pop("FLASHINFER_CUTE_DSL_DISABLE_CACHE", None)
     script = tmp_path / "norm.py"
@@ -178,3 +187,52 @@ def test_second_process_reloads_without_compiling(tmp_path):
     assert first.keys() == second.keys()
     for name in first:
         assert torch.equal(first[name], second[name]), name
+
+
+_PUBLIC_NORM_SCRIPT = textwrap.dedent(
+    """
+    import sys, torch
+    import flashinfer
+
+    torch.manual_seed(0)
+    m, h = 37, 1024
+    out = {}
+    with torch.device("cuda"):
+        x = torch.randn(m, h, dtype=torch.bfloat16)
+        w = torch.randn(h, dtype=torch.bfloat16)
+        out["rmsnorm"] = flashinfer.rmsnorm(x, w)
+        out["gemma_rmsnorm"] = flashinfer.gemma_rmsnorm(x, w)
+        xi, ri = x.clone(), torch.randn(m, h, dtype=torch.bfloat16)
+        flashinfer.fused_add_rmsnorm(xi, ri, w)
+        out["fused_add_rmsnorm"] = torch.cat([xi, ri])
+        yq = torch.empty(m, h, dtype=torch.float8_e4m3fn)
+        flashinfer.rmsnorm_quant(yq, x, w, torch.tensor([0.5], dtype=torch.float32))
+        out["rmsnorm_quant"] = yq.view(torch.uint8)
+        gamma = torch.randn(h, dtype=torch.float32)
+        beta = torch.randn(h, dtype=torch.float32)
+        out["layernorm"] = flashinfer.layernorm(x, gamma, beta)
+    torch.cuda.synchronize()
+    torch.save({k: v.cpu() for k, v in out.items()}, sys.argv[1])
+    """
+)
+
+
+def test_disabled_jit_with_empty_cache_still_runs_norm_ops(tmp_path):
+    """FLASHINFER_DISABLE_JIT=1 on an empty workspace compiles the norms in-process."""
+    _skip_unless_cute_dsl_gpu()
+    script = tmp_path / "public_norm.py"
+    script.write_text(_PUBLIC_NORM_SCRIPT)
+    out = {}
+    for disable_jit in ("1", None):
+        env = {**os.environ, "FLASHINFER_WORKSPACE_BASE": str(tmp_path / "ws")}
+        env.pop("FLASHINFER_CUTE_DSL_DISABLE_CACHE", None)
+        env.pop("FLASHINFER_DISABLE_JIT", None)
+        if disable_jit:
+            env["FLASHINFER_DISABLE_JIT"] = disable_jit
+            assert not (tmp_path / "ws").exists()
+        out[disable_jit] = tmp_path / f"out_{disable_jit}.pt"
+        subprocess.run([sys.executable, script, out[disable_jit]], env=env, check=True)
+    disabled, enabled = (torch.load(out[k]) for k in ("1", None))
+    assert disabled.keys() == enabled.keys()
+    for name in disabled:
+        assert torch.equal(disabled[name], enabled[name]), name
