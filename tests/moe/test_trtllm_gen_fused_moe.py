@@ -4258,17 +4258,33 @@ def _build_w_ptr_table(weights, num_experts):
     return w_ptr, stride
 
 
-def _lora_case_runs(kw):
-    # Mirrors the in-test skips of test_moe_lora_delta.
-    if kw["activation_type"] == ActivationType.Situ and (
-        not isinstance(kw["moe_impl"], FP4Moe)
-        or kw["moe_impl"].quant_mode != QuantMode.FP4_MXFP4_MXFP8
+def _lora_skip_reason(
+    moe_impl, activation_type, delta_mode, num_tokens, weight_processing
+):
+    if activation_type == ActivationType.Situ and (
+        not isinstance(moe_impl, FP4Moe)
+        or moe_impl.quant_mode != QuantMode.FP4_MXFP4_MXFP8
     ):
-        return False
-    return kw["delta_mode"] != "performant" or (
-        kw["num_tokens"] == 128
-        and kw["weight_processing"]["layout"] == WeightLayout.BlockMajorK
-        and isinstance(kw["moe_impl"], (BF16Moe, FP8BlockScaleMoe))
+        return "SiTU LoRA coverage targets MXFP4 x MXFP8"
+    if delta_mode == "performant" and not (
+        num_tokens == 128
+        and weight_processing["layout"] == WeightLayout.BlockMajorK
+        and isinstance(moe_impl, (BF16Moe, FP8BlockScaleMoe))
+    ):
+        return "performant LoRA is covered on a reduced matrix"
+    return None
+
+
+def _lora_case_runs(kw):
+    return (
+        _lora_skip_reason(
+            kw["moe_impl"],
+            kw["activation_type"],
+            kw["delta_mode"],
+            kw["num_tokens"],
+            kw["weight_processing"],
+        )
+        is None
     )
 
 
@@ -4388,17 +4404,12 @@ def test_moe_lora_delta(
       * "fake": zero vs constant delta, so the test fails if LoRA is silently dropped;
       * "real": regular 2-slice delta built by bgmv_moe_gemm1_lora_delta inside run_moe_test;
       * "performant": shared-A + horizontally-fused-B delta via 1D [E] w_ptr tables."""
-    if activation_type == ActivationType.Situ and (
-        not isinstance(moe_impl, FP4Moe)
-        or moe_impl.quant_mode != QuantMode.FP4_MXFP4_MXFP8
-    ):
-        pytest.skip("SiTU LoRA coverage targets MXFP4 x MXFP8")
-    if delta_mode == "performant" and not (
-        num_tokens == 128
-        and weight_processing["layout"] == WeightLayout.BlockMajorK
-        and isinstance(moe_impl, (BF16Moe, FP8BlockScaleMoe))
-    ):
-        pytest.skip("performant LoRA is covered on a reduced matrix")
+    # Kept at runtime: test_moe_situ_lora_large_token_bucket calls this directly.
+    reason = _lora_skip_reason(
+        moe_impl, activation_type, delta_mode, num_tokens, weight_processing
+    )
+    if reason:
+        pytest.skip(reason)
 
     top_k = routing_config["top_k"]
     activation_kwargs = {

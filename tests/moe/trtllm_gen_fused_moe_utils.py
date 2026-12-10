@@ -3776,6 +3776,7 @@ def _runs_on_sm10x(kwargs):
             *(kwargs[name] for name in _STATIC_SKIP_ARGS),
             kwargs.get("routing_logits_dtype", torch.bfloat16),
             zero_hidden_states=kwargs.get("zero_hidden_states", False),
+            moe_gemm_backend=kwargs.get("moe_gemm_backend"),
         )
         is None
     )
@@ -3792,6 +3793,8 @@ def _pairwise_cover(rows):
             for j in range(i + 1, len(row))
         }
 
+    if rows and len(rows[0]) < 2:
+        return list(rows)
     candidates = [(row, pairs(row)) for row in rows]
     required = set().union(*(p for _, p in candidates))
     selected = []
@@ -3823,6 +3826,9 @@ def moe_parametrize(params, *, fixed=None, regular=None, pairwise=False, valid=N
         axis = []
         for entry in entries:
             if isinstance(entry, ParameterSet):
+                # Rows are re-registered as plain values, so marks would be lost.
+                if entry.marks:
+                    raise ValueError(f"moe_parametrize does not support marks: {entry}")
                 values, entry_id = tuple(entry.values), entry.id
             else:
                 values, entry_id = (entry,), None
@@ -3856,6 +3862,9 @@ def moe_parametrize(params, *, fixed=None, regular=None, pairwise=False, valid=N
     regular_cases = [
         (case,) for row, case in zip(rows, cases, strict=True) if row in regular_set
     ]
+
+    if not cases:
+        return pytest.mark.parametrize(",".join(names), [])
 
     def case_id(case):
         return case_ids[cases.index(case[0])]
