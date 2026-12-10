@@ -324,8 +324,8 @@ def indexer_threshold_select(
     makes it fit.
 
     With ``arrivals`` and ``ranges``, and a ``capacity`` of at least
-    ``top_k - 1``, every row fits. Any threshold then gives the same result, and
-    only decides how often a repair runs: on SM10x, the last CTA of a query tile
+    ``top_k - 1``, every row's Top-K is exact. The threshold only determines
+    how often a repair runs: on SM10x, the last CTA of a query tile
     to finish sweeps the tile again for each row that does not fit, and selects
     it again at its radix-selected ``min(row_ends[r], top_k)``-th largest score,
     in the same launch. It runs without host synchronization, so it can be
@@ -369,7 +369,10 @@ def indexer_threshold_select(
         int32 ``[tiles]``: zeroed once, and left zeroed by every call.
     ranges : torch.Tensor, optional
         int32 ``[2, rows]``, output: the range of slots holding each row's
-        candidates and ties. Other slots are unspecified.
+        candidates and ties. On SM90, a row with at most ``top_k`` valid keys
+        returns ``(-1, end)``, where ``end`` is its number of valid keys.
+        The sweep skips that row and leaves its threshold and counters unchanged.
+        Other slots are unspecified.
     """
     from .shapes import COUNTERS, PAGE, TILE
 
@@ -476,13 +479,10 @@ def _select_sm90(
     cuda_repair = False
     if cuda:
         module = _sm90_module()
-        # A missed row keeps 260 int32 state values in its slots.
         cuda_repair = (
             ranges is not None
             and top_k > 0
-            and tiles <= 1024
-            and slots >= 130
-            and module.can_repair_nvfp4(query, sms)
+            and module.can_repair_nvfp4(query, candidates, sms)
         )
         # One CTA per SM: CTAs per query tile split each tile's 128-key steps
         # (at most 512 steps each, the page indices a CTA stages).

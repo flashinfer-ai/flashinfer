@@ -33,7 +33,7 @@ All functions are in `flashinfer.sdsa`.
 | --- | --- |
 | `indexer_scores(query, key_cache, block_table, context_lengths, *, requests, scores, query_scales=None, key_scales=None)` | Write the FP32 score of each query row with each key of its request. |
 | `indexer_threshold_select(query, key_cache, row_ends, tile_requests, block_table, *, thresholds, counters, candidates, max_context, top_k, query_scales=None, key_scales=None, arrivals=None, ranges=None)` | Keep the keys at or above the threshold of each query row, as (key, score) pairs. |
-| `top_k_from_candidates(candidates, ranges, *, top_keys)` | Write the Top-K keys of each query row from the pairs in its range. |
+| `top_k_from_candidates(candidates, ranges, *, top_keys, block_table=None, tile_requests=None)` | Write each query row's Top-K as key positions or cache slots. |
 | `gather_key_sample(key_cache, block_table, offsets, sample_ends, *, sample_keys, samples_per_run, pages_per_run, key_scales=None, sample_scales=None)` | Copy a strided random sample of the keys of each request into dense rows. |
 | `thresholds_from_sample(sample_scores, sample_top, *, thresholds, counters)` | Set the threshold of each query row from its sampled Top scores, and zero its counters. |
 | `quantize_write_index_qk_nvfp4(key, slots, query, query_rows, *, key_cache, key_scales, packed_query, query_scales)` | Quantize BF16 or FP16 keys and queries to NVFP4: the keys at their cache slots, the queries at their rows. |
@@ -118,6 +118,12 @@ top_keys:    [rows, top_k] int32     output: the Top-K keys of each row
 `top_keys[r]`, in no set order. If the scores at the cutoff are equal, it takes
 any of them. A row of at most `top_k` pairs gets all its keys, then -1. In the
 example, the row's 4 pairs give the keys 0, 2, 3 and 4.
+
+On SM90, threshold select returns `(-1, end)` for a row with at most `top_k`
+valid keys. The sweep skips the row and leaves its threshold and counters unchanged.
+`top_k_from_candidates` then writes keys 0 through `end - 1`, followed by -1
+padding. Pass both `block_table` and `tile_requests` to write each key as a
+physical slot in the paged cache. Padding stays -1.
 
 ### How it works
 

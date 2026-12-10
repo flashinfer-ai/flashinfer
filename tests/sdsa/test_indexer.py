@@ -214,6 +214,7 @@ SELECT_SHAPES = (
         ("bf16_triton", True, 2048, 2),
         # Rows of at most top_k keys, alone and with longer rows in a tile.
         ("nvfp4", True, 64, 0),
+        ("nvfp4", True, 66, 0),  # enough slots for cooperative SM90 repair
         ("nvfp4_triton", True, 64, 0),
         ("bf16_triton", True, 64, 0),
     ],
