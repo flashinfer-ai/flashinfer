@@ -763,6 +763,9 @@ class RatchetTopK:
         k2_w0_fn = _compile_mxfp4_ratchet_k2(0, False, max_smem_tiles, cols0, prepare_sf, sms, _sig(k2_w0_args[:-2]), use_relu_trick=use_relu_trick, pdl=self.pdl, w0_dense=self.use_w0_dense)
         k2_filt_fn = _compile_mxfp4_ratchet_k2(64, True, max_smem_tiles, cols_filt, prepare_sf, sms, _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])), use_relu_trick=use_relu_trick, pdl=self.pdl)
 
+        seed_fast = os.environ.get("FLASHINFER_RATCHET_SEED_FAST", "1") != "0"
+        seed_cache12 = os.environ.get("FLASHINFER_RATCHET_SEED_CACHE12", "1") != "0"
+        seed_mb = int(os.environ.get("FLASHINFER_RATCHET_SEED_MIN_BLOCKS", "0") or "0")
         w0_jump = 0 in self.jump_cfgs
         w0_j_rcfg, w0_j_ccfg = self.jump_cfgs.get(0, (0, 0))
         if self.use_w0_dense:
@@ -793,6 +796,9 @@ class RatchetTopK:
                 deterministic=self.deterministic,
                 has_prior_bounds=False,
                 enable_jump=w0_jump,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             k3_w0_fb_fn = None
             k3_w0_fb_args = None
@@ -818,6 +824,9 @@ class RatchetTopK:
             has_prior_bounds=True,
             enable_jump=False,
             prev_wave_jumped=False,
+            seed_fast=seed_fast,
+            cache12=seed_cache12,
+            min_blocks_override=seed_mb,
         )
         need_merge_prev = any(
             (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
@@ -833,6 +842,9 @@ class RatchetTopK:
                 has_prior_bounds=True,
                 enable_jump=False,
                 prev_wave_jumped=True,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             if need_merge_prev
             else k3_merge_fn
@@ -847,6 +859,9 @@ class RatchetTopK:
                 has_prior_bounds=True,
                 enable_jump=True,
                 prev_wave_jumped=False,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             if (self.use_jump and self.jump_wave_idx > 0)
             else k3_merge_fn
@@ -861,6 +876,9 @@ class RatchetTopK:
                 has_prior_bounds=True,
                 enable_jump=True,
                 prev_wave_jumped=True,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             if len(self.jump_cfgs) > 1
             else k3_jump_fn
@@ -1027,6 +1045,9 @@ class RatchetTopK:
             else k2_filt_fn
         )
 
+        seed_fast = os.environ.get("FLASHINFER_RATCHET_SEED_FAST", "1") != "0"
+        seed_cache12 = os.environ.get("FLASHINFER_RATCHET_SEED_CACHE12", "1") != "0"
+        seed_mb = int(os.environ.get("FLASHINFER_RATCHET_SEED_MIN_BLOCKS", "0") or "0")
         w0_jump = 0 in self.jump_cfgs
         w0_j_rcfg, w0_j_ccfg = self.jump_cfgs.get(0, (0, 0))
         if self.use_w0_dense:
@@ -1057,6 +1078,9 @@ class RatchetTopK:
                 deterministic=self.deterministic,
                 has_prior_bounds=False,
                 enable_jump=w0_jump,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             k3_w0_fb_fn = None
             k3_w0_fb_args = None
@@ -1082,6 +1106,9 @@ class RatchetTopK:
             has_prior_bounds=True,
             enable_jump=False,
             prev_wave_jumped=False,
+            seed_fast=seed_fast,
+            cache12=seed_cache12,
+            min_blocks_override=seed_mb,
         )
         need_merge_prev = any(
             (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
@@ -1097,6 +1124,9 @@ class RatchetTopK:
                 has_prior_bounds=True,
                 enable_jump=False,
                 prev_wave_jumped=True,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             if need_merge_prev
             else k3_merge_fn
@@ -1111,6 +1141,9 @@ class RatchetTopK:
                 has_prior_bounds=True,
                 enable_jump=True,
                 prev_wave_jumped=False,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             if (self.use_jump and self.jump_wave_idx > 0)
             else k3_merge_fn
@@ -1125,6 +1158,9 @@ class RatchetTopK:
                 has_prior_bounds=True,
                 enable_jump=True,
                 prev_wave_jumped=True,
+                seed_fast=seed_fast,
+                cache12=seed_cache12,
+                min_blocks_override=seed_mb,
             )
             if len(self.jump_cfgs) > 1
             else k3_jump_fn
