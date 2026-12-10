@@ -109,8 +109,13 @@ def test_w4a8_knob_cache_round_trip_and_isolation(tmp_path, monkeypatch) -> None
     assert knob_cache.lookup_knobs(max_tokens=2048, **base) == prefill_knobs
 
     # Topology / geometry / device isolation.
-    assert knob_cache.lookup_knobs(max_tokens=16, **{**base, "topology": topo_ep4}) is None
-    assert knob_cache.lookup_knobs(max_tokens=16, **{**base, "device": "RTX 6000D"}) is None
+    assert (
+        knob_cache.lookup_knobs(max_tokens=16, **{**base, "topology": topo_ep4}) is None
+    )
+    assert (
+        knob_cache.lookup_knobs(max_tokens=16, **{**base, "device": "RTX 6000D"})
+        is None
+    )
     assert knob_cache.lookup_knobs(max_tokens=16, **{**base, "hidden": 5120}) is None
 
     # Disable switch returns None.
@@ -133,7 +138,9 @@ def test_w4a8_knob_cache_regime_isolation(tmp_path, monkeypatch) -> None:
     )
     # Only a prefill anchor is recorded: decode bucket must NOT inherit prefill tiles.
     knob_cache.record_knobs({"k1_tile": (64, 128, 128)}, max_tokens=1024, **key)
-    assert knob_cache.lookup_knobs(max_tokens=2048, **key) == {"k1_tile": (64, 128, 128)}
+    assert knob_cache.lookup_knobs(max_tokens=2048, **key) == {
+        "k1_tile": (64, 128, 128)
+    }
     assert knob_cache.lookup_knobs(max_tokens=16, **key) is None
     assert knob_cache.lookup_knobs(max_tokens=256, **key) is None
 
@@ -226,8 +233,12 @@ def test_w4a8_tuner_candidates_and_routing_cpu() -> None:
     )
     assert len(cands_cap) == 2
 
-    bal = tuner.make_routing_ids(32, 64, 6, route="balanced", rank=0, seed=0, device="cpu")
-    pl = tuner.make_routing_ids(32, 64, 6, route="power_law", rank=0, seed=0, device="cpu")
+    bal = tuner.make_routing_ids(
+        32, 64, 6, route="balanced", rank=0, seed=0, device="cpu"
+    )
+    pl = tuner.make_routing_ids(
+        32, 64, 6, route="power_law", rank=0, seed=0, device="cpu"
+    )
     assert bal.shape == (32, 6) and bal.dtype == torch.int32
     assert pl.shape == (32, 6) and pl.dtype == torch.int32
     assert int(bal.min()) >= 0 and int(bal.max()) < 64
@@ -249,9 +260,7 @@ def test_w4a8_tune_cli_dispatch_and_validation(monkeypatch) -> None:
 
     monkeypatch.setattr(tune.importlib, "import_module", fake_load)
 
-    assert (
-        tune.main([*_GEOMETRY, "--dtype", "sm120_mxfp4_mxfp8_cutedsl"]) == 23
-    )
+    assert tune.main([*_GEOMETRY, "--dtype", "sm120_mxfp4_mxfp8_cutedsl"]) == 23
     assert (
         tune.main(
             [*_GEOMETRY, "--arch", "sm120", "--dtype", "sm120_mxfp4_mxfp8_cutedsl"]

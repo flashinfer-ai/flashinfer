@@ -248,10 +248,9 @@ def test_xnuma_region_covers_every_bucket() -> None:
     # ret & stage when fsplit=2), and direct_ret eliminates ret/stage completely.
     tf_region = dataclasses.replace(region, tile_fwd=True)
     assert tf_region.ret_cta_slots == (512 * topk + 1) // 2
-    assert (
-        tf_region.offsets["stage"] - tf_region.offsets["ret"]
-        == 4 * 2 * tf_region.ret_cta_slots * (16 + 2 * hidden)
-    )
+    assert tf_region.offsets["stage"] - tf_region.offsets[
+        "ret"
+    ] == 4 * 2 * tf_region.ret_cta_slots * (16 + 2 * hidden)
     dr_region = dataclasses.replace(tf_region, direct_ret=True)
     assert dr_region.ret_stride == 0
     assert dr_region.offsets["stage"] == dr_region.offsets["ret"]
@@ -413,9 +412,13 @@ def test_push_dispatch_follows_decode_buckets(model) -> None:
             == expected
         )
         split = _spec(model, tokens, ep=8, same=7, cross=0, split=True)
-        entry = tuned_table.lookup(_shape(model, tokens, ep=8, same=7, cross=0, split=True))
+        entry = tuned_table.lookup(
+            _shape(model, tokens, ep=8, same=7, cross=0, split=True)
+        )
         if entry is not None and entry["knobs"].get("push_dispatch") is not None:
-            assert split.kernel.push_dispatch == (entry["knobs"]["push_dispatch"] == "on")
+            assert split.kernel.push_dispatch == (
+                entry["knobs"]["push_dispatch"] == "on"
+            )
         else:
             assert split.kernel.push_dispatch == expected
 
@@ -646,7 +649,20 @@ def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
         assert max_tokens == {}
         for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
             assert select_chunks(64, 8, 4, experts) == 0
-            for tokens in (128, 168, 256, 320, 384, 512, 1024, 2048, 4096, 8192, 16384, 32768):
+            for tokens in (
+                128,
+                168,
+                256,
+                320,
+                384,
+                512,
+                1024,
+                2048,
+                4096,
+                8192,
+                16384,
+                32768,
+            ):
                 assert select_chunks(tokens, 8, 4, experts) == 8, tokens
         for tokens in (512, 4096, 16384, 32768):
             assert select_chunks(tokens, 4, 3, 96) == 11, tokens
@@ -779,19 +795,27 @@ def test_p2p_split_fused_single_kernel_auto_switch(monkeypatch) -> None:
     # p2p_direct (EP4) stays split
     select_compile_spec.cache_clear()
     select_config_and_dispatch.cache_clear()
-    assert not _spec(DSV41, 8, ep=4, same=3, cross=0, split=False).kernel.fused_single_kernel
+    assert not _spec(
+        DSV41, 8, ep=4, same=3, cross=0, split=False
+    ).kernel.fused_single_kernel
 
     # Explicit knob override & env override
     monkeypatch.setenv("MEGAMOE_FUSED_SINGLE_KERNEL", "0")
     select_compile_spec.cache_clear()
     select_config_and_dispatch.cache_clear()
-    assert not _spec(DSV41, 8, ep=8, same=7, cross=0, split=True).kernel.fused_single_kernel
+    assert not _spec(
+        DSV41, 8, ep=8, same=7, cross=0, split=True
+    ).kernel.fused_single_kernel
 
     monkeypatch.setenv("MEGAMOE_FUSED_SINGLE_KERNEL", "1")
     select_compile_spec.cache_clear()
     select_config_and_dispatch.cache_clear()
-    assert _spec(DSV41, 32, ep=8, same=7, cross=0, split=True).kernel.fused_single_kernel
-    assert not _spec(DSV41, 8, ep=4, same=3, cross=0, split=False).kernel.fused_single_kernel
+    assert _spec(
+        DSV41, 32, ep=8, same=7, cross=0, split=True
+    ).kernel.fused_single_kernel
+    assert not _spec(
+        DSV41, 8, ep=4, same=3, cross=0, split=False
+    ).kernel.fused_single_kernel
 
     monkeypatch.delenv("MEGAMOE_FUSED_SINGLE_KERNEL", raising=False)
     select_compile_spec.cache_clear()

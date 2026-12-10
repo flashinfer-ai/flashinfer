@@ -61,20 +61,34 @@ def _make_problem(
         torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=g_x)
         * 0.125
     )
-    scores = torch.randn(tokens, experts, dtype=torch.float32, device="cuda", generator=g_x)
-    topk_weights, topk_ids = torch.topk(scores, topk, dim=-1, largest=True, sorted=False)
+    scores = torch.randn(
+        tokens, experts, dtype=torch.float32, device="cuda", generator=g_x
+    )
+    topk_weights, topk_ids = torch.topk(
+        scores, topk, dim=-1, largest=True, sorted=False
+    )
     topk_weights = torch.softmax(topk_weights, dim=-1).to(torch.float32)
 
     if prequantized:
         w13 = (
             torch.randn(
-                local_experts, 2 * intermediate, hidden, dtype=torch.float32, device="cuda", generator=g_w
+                local_experts,
+                2 * intermediate,
+                hidden,
+                dtype=torch.float32,
+                device="cuda",
+                generator=g_w,
             )
             * 0.5
         ).to(torch.float8_e4m3fn)
         w2 = (
             torch.randn(
-                local_experts, hidden, intermediate, dtype=torch.float32, device="cuda", generator=g_w
+                local_experts,
+                hidden,
+                intermediate,
+                dtype=torch.float32,
+                device="cuda",
+                generator=g_w,
             )
             * 0.5
         ).to(torch.float8_e4m3fn)
@@ -94,13 +108,23 @@ def _make_problem(
     else:
         w13 = (
             torch.randn(
-                local_experts, 2 * intermediate, hidden, dtype=torch.bfloat16, device="cuda", generator=g_w
+                local_experts,
+                2 * intermediate,
+                hidden,
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=g_w,
             )
             * 0.25
         )
         w2 = (
             torch.randn(
-                local_experts, hidden, intermediate, dtype=torch.bfloat16, device="cuda", generator=g_w
+                local_experts,
+                hidden,
+                intermediate,
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=g_w,
             )
             * 0.25
         )
@@ -123,7 +147,9 @@ def _make_problem(
     )
 
 
-def _torch_reference(problem: dict, *, all_w13: torch.Tensor, all_w2: torch.Tensor) -> torch.Tensor:
+def _torch_reference(
+    problem: dict, *, all_w13: torch.Tensor, all_w2: torch.Tensor
+) -> torch.Tensor:
     """Reference BF16-precision SwiGLU MoE over canonical (E, 2*I, H) / (E, H, I) weights."""
     x = problem["inputs"].hidden_states.float()
     ids = problem["inputs"].topk_ids.long()
@@ -148,7 +174,9 @@ def _torch_reference(problem: dict, *, all_w13: torch.Tensor, all_w2: torch.Tens
     return out
 
 
-def _make_layer(rank: int, world_size: int, problem: dict, *, knobs: dict | None = None):
+def _make_layer(
+    rank: int, world_size: int, problem: dict, *, knobs: dict | None = None
+):
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
@@ -294,7 +322,21 @@ def test_sm120_w8a8_four_rank_torch_oracle_and_graph_replay() -> None:
     "hidden,intermediate,experts,topk,tokens,knobs",
     (
         (2048, 1024, 32, 4, 64, None),
-        (2944, 2048, 32, 4, 512, {"k1_tile": (128, 128, 128), "k2_tile": (128, 64, 128), "k1_stages": 2, "k2_stages": 2, "k2_tail_reclaim": True, "rank_local_combine": True}),
+        (
+            2944,
+            2048,
+            32,
+            4,
+            512,
+            {
+                "k1_tile": (128, 128, 128),
+                "k2_tile": (128, 64, 128),
+                "k1_stages": 2,
+                "k2_stages": 2,
+                "k2_tail_reclaim": True,
+                "rank_local_combine": True,
+            },
+        ),
     ),
     ids=("ep8-decode-default", "ep8-h2944-prefill-m128-rlc"),
 )

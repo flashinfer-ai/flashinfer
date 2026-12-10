@@ -730,9 +730,7 @@ def _power_law_problem(
     hidden, intermediate, experts, topk = 5120, 2304, 384, 6
     local_experts = experts // world_size
     weight_generator = torch.Generator(device="cuda").manual_seed(777 + rank)
-    w13 = _packed_e2m1(
-        (local_experts, 2 * intermediate, hidden // 2), weight_generator
-    )
+    w13 = _packed_e2m1((local_experts, 2 * intermediate, hidden // 2), weight_generator)
     w2 = _packed_e2m1((local_experts, hidden, intermediate // 2), weight_generator)
     scale_dtype = torch.float8_e8m0fnu
     w13_scale = torch.full(

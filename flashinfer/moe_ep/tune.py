@@ -451,7 +451,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     else:
         family = _resolve_arch(args.arch)
-        if family in ("sm90", "sm120") or (family == "sm107" and args.dtype.startswith("bf16")):
+        if family in ("sm90", "sm120") or (
+            family == "sm107" and args.dtype.startswith("bf16")
+        ):
             print(f"--dtype {args.dtype} is unsupported on {family}", file=sys.stderr)
             return 2
         if args.dtype == "mxfp4":

@@ -188,9 +188,13 @@ def make_routing_ids(
         probs = probs / probs.sum()
         gen = torch.Generator(device=device).manual_seed(104729 + seed * 997 + rank)
         expanded = probs.unsqueeze(0).expand(tokens, num_experts)
-        ids = torch.multinomial(expanded, num_samples=topk, replacement=False, generator=gen)
+        ids = torch.multinomial(
+            expanded, num_samples=topk, replacement=False, generator=gen
+        )
         return ids.to(torch.int32)
-    raise ValueError(f"unsupported SM120 route distribution {route!r}; expected balanced or power_law")
+    raise ValueError(
+        f"unsupported SM120 route distribution {route!r}; expected balanced or power_law"
+    )
 
 
 def make_synthetic_inputs(
@@ -209,7 +213,9 @@ def make_synthetic_inputs(
 
     gen = torch.Generator(device="cuda").manual_seed(7919 + seed * 131 + rank)
     hidden_states = (
-        torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda", generator=gen)
+        torch.randn(
+            (tokens, hidden), dtype=torch.bfloat16, device="cuda", generator=gen
+        )
         * 0.125
     )
     topk_ids = make_routing_ids(
@@ -238,9 +244,7 @@ def _allowed_override_fields_and_m128() -> tuple[set[str], bool]:
     bootstrap_paths()
     from moe_sm120_mxfp4mxfp8_split import heuristic
 
-    fields = {
-        f.name for f in dataclasses.fields(heuristic.MegaMoEHeuristicOverrides)
-    }
+    fields = {f.name for f in dataclasses.fields(heuristic.MegaMoEHeuristicOverrides)}
     # Both vendored SM120 split kernels (W4A8 & W8A8, ABI 59+) support M=128
     # prefill tiles in K1/K2 (kernel_fc12/kernel_fc2_combine allow M in (64, 128)).
     valid_tiles = getattr(heuristic, "VALID_K1_TILES", None)

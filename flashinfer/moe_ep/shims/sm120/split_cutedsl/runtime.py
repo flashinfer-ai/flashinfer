@@ -262,8 +262,8 @@ def select_xnuma_record_flags(
 
 def select_xnuma_early_forwarder(
     kernel_config: Any,
-    tokens_per_rank: Optional[int] = None,
-    n_cross: Optional[int] = None,
+    tokens_per_rank: int | None = None,
+    n_cross: int | None = None,
 ) -> bool:
     """``p2p_split`` forwarder placement: forked at graph start on K2's Green
     Context (vendored ``heuristic.select_xnuma_early_forwarder``) instead of
@@ -563,7 +563,7 @@ class MegaMoESm120W4A8Frontend:
         self,
         *,
         split_compatible: bool = False,
-        tokens_per_rank: Optional[int] = None,
+        tokens_per_rank: int | None = None,
     ):
         from moe_sm120_mxfp4mxfp8_split.heuristic import MegaMoEHeuristicOverrides
 
@@ -657,7 +657,9 @@ class MegaMoESm120W4A8Frontend:
                 num_sms=num_sms,
                 sm_min_partition=minimum,
                 sm_partition_alignment=alignment,
-                overrides=self._heuristic_overrides(split_compatible=split_compatible, tokens_per_rank=tokens_per_rank),
+                overrides=self._heuristic_overrides(
+                    split_compatible=split_compatible, tokens_per_rank=tokens_per_rank
+                ),
                 jit=jit,
                 ep_numa_split=p2p_split,
                 ep_split_domain_size=split_domain_size,
@@ -1108,7 +1110,9 @@ class MegaMoESm120W4A8Frontend:
             # forwarder_rlc_kernel fits 3 CTAs/SM on SM120; reserve
             # ceil(n_cross * fsplit / 3) SMs so all forwarder CTAs co-reside
             # without starving behind persistent K2.
-            fwd_ctas = int(xnuma_preview.layout.n_cross) * int(xnuma_preview.layout.fsplit)
+            fwd_ctas = int(xnuma_preview.layout.n_cross) * int(
+                xnuma_preview.layout.fsplit
+            )
             k2_res_fwd = max(1, (fwd_ctas + 2) // 3)
         else:
             k2_res_fwd = 0
@@ -1249,9 +1253,7 @@ class MegaMoESm120W4A8Frontend:
         finalizer_executor = compiled_finalizer.to(None) if compiled_finalizer else None
         k3_executor = compiled_k3.to(None) if compiled_k3 is not None else None
         graph_owns_epoch_reset = (
-            spec.kernel.k2_tail_reclaim
-            or finalizer_executor is not None
-            or is_fused
+            spec.kernel.k2_tail_reclaim or finalizer_executor is not None or is_fused
         )
         all_kernels_ready = time.monotonic()
         from moe_sm120_mxfp4mxfp8_split.runtime import fused_fill
@@ -1297,9 +1299,7 @@ class MegaMoESm120W4A8Frontend:
             },
             launch_k1=lambda: k1_executor(**runtime_k1),
             launch_k2=(
-                (lambda: k2_executor(**runtime_k2))
-                if k2_executor is not None
-                else None
+                (lambda: k2_executor(**runtime_k2)) if k2_executor is not None else None
             ),
             launch_k2_drain=(
                 (lambda: drain_executor(**runtime_drain))
@@ -1668,17 +1668,13 @@ def allocate_workspace(
                 else (1 if (max(buckets) <= 4 or min(buckets) >= 512) else 2)
             )
             tile_fwd_vals = [
-                select_xnuma_tile_fwd(
-                    config.world_size, bucket, rlc=False, ocomb=oc
-                )
+                select_xnuma_tile_fwd(config.world_size, bucket, rlc=False, ocomb=oc)
                 for bucket, (_, oc) in workspace._xnuma_options.items()
             ]
             direct_ret_vals = [
-                select_xnuma_direct_ret(
-                    tile_fwd=tf, rlc=False, ocomb=oc, pack=False
-                )
+                select_xnuma_direct_ret(tile_fwd=tf, rlc=False, ocomb=oc, pack=False)
                 for tf, (_, oc) in zip(
-                    tile_fwd_vals, workspace._xnuma_options.values()
+                    tile_fwd_vals, workspace._xnuma_options.values(), strict=True
                 )
             ]
             compact_rec_vals = [
@@ -1715,7 +1711,9 @@ def allocate_workspace(
             # When MEGAMOE_XNUMA_FUSE_BUMP is enabled (default), before_compute
             # skips the standalone bump kernel and scatter increments epoch at
             # call end, so the shared epoch starts at 1 instead of 0.
-            init_epoch = 1 if os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1") != "0" else 0
+            init_epoch = (
+                1 if os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1") != "0" else 0
+            )
             workspace._xnuma_epoch = torch.full(
                 (1,), init_epoch, dtype=torch.int64, device="cuda"
             )
