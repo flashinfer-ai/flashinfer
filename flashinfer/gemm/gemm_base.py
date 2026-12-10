@@ -4330,12 +4330,16 @@ def get_gemm_sm120_module_cutlass_fp4():
 
         is_stream_k_tactic = _missing_stream_k_export
 
-    return _create_cutlass_fp4_gemm_module(
+    gemm_module = _create_cutlass_fp4_gemm_module(
         module,
         "flashinfer::cutlass_fp4_gemm_sm120",
         "cutlass_fp4_gemm_sm120",
         is_stream_k_tactic=is_stream_k_tactic,
     )
+    gemm_module.fp4_gemm_128x128x128_dp_tactic = (
+        lambda: module.fp4_gemm_128x128x128_dp_tactic()
+    )
+    return gemm_module
 
 
 def get_cutlass_fp4_gemm_module(
