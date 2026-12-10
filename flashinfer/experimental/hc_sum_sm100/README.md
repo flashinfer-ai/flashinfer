@@ -24,11 +24,10 @@ cluster launch support.
   of 64 with `L + 4 <= round_up(L, 128)` (for example 64, 192, 320).
 - Residual: contiguous `[T, 4*H]`; core input/output: `[T,H]`; final injection
   alpha and square sums: FP32 `[T,4]`.
-- Value buffers and native weights have 32-byte-aligned base addresses. The
-  small-T mix also needs 32-byte-aligned current sums; large-T mix accepts 16.
-  The tensor-only `hc_apply_sum` accepts 16-byte-aligned alpha/sums for row
-  partitions, and does not require retaining the whole mix workspace. An odd-row
-  slice is not automatically a supported small-T mix input.
+- Value buffers and native weights have 32-byte-aligned base addresses.
+  Mix accepts contiguous current FP32 square sums with a 16-byte-aligned
+  base at every token count. The tensor-only `hc_apply_sum` accepts
+  16-byte-aligned alpha and sums for row partitions.
 - Bootstrap sums observe stored residuals. Apply sums observe the FP32 update
   **before** the residual BF16/FP16 store. They are not the exact sum of squares
   of the stored residual. Consumers reconstruct inverse RMS using their epsilon.
@@ -178,13 +177,10 @@ clusters when the device can schedule one (checked in the current context) and
 otherwise falls back to register-ring launches of at most 24 rows each. The supported H/L geometry remains checked
 during preparation.
 
-The NCU harness reports pure-kernel durations, excluding initialization;
-`bench_hc_sum_w8a16_rotation.py` uses 64 independent weight sets. Independent
-Mix/Apply timings and storage compression do not establish end-to-end throughput.
-
 ## Scope and upstream admission
 
-Owner, tracking issue and graduation target remain to be assigned.
+The [tracking issue](https://github.com/flashinfer-ai/flashinfer/issues/10692) covers
+both weight formats. The owner is @StudyingShao and the target graduation release is v0.7.10.
 Before graduation: intended-hardware correctness/Graph coverage, matched NCU
 comparison, API/trace and packaging review, and a maintainer-approved stable
 contract. Backend code is JIT-only and is not registered in AOT.
@@ -216,8 +212,8 @@ outputs escape the layer stack; there is no per-token-count output cache.
 with `torch.tensor_split` semantics (the first `T % size` ranks get one extra
 row) and keeps their workspace alive. Independently partitioned core outputs
 should pass the corresponding residual to `apply` for identity validation.
-Odd-row partitions of sum tensors are realigned
-only if the next small-T mix needs it. `with_residual` rejects a mismatched tensor.
+Each FP32 sum row occupies 16 bytes, so both weight paths can pass an odd-row
+partition directly to the next Mix. `with_residual` rejects a mismatched tensor.
 Pointer/shape checks cannot detect in-place communication: the framework must
 invalidate prepared state whenever communication, row reordering, or another
 operation changes residual contents. This adapter deliberately makes no tensor

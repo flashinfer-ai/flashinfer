@@ -100,6 +100,8 @@ def check_alpha(actual, expected, raw_fp64, lowrank, small_rows=24):
         (4096, 320, 65),
         (6144, 192, 48),
         (6144, 192, 49),
+        (6144, 64, 49),
+        (6144, 64, 64),
         (512, 448, 64),
         (512, 576, 64),
         (2560, 320, 256),
@@ -380,10 +382,12 @@ def test_same_fp8_storage_across_small_large_boundary():
 @pytest.mark.parametrize(
     "rows,lowrank,sm_count,width,splits,up_tile",
     [
-        (25, 64, 4, 32, 1, (64, 32, 64)),
-        (25, 64, 8, 32, 2, (64, 32, 64)),
-        (50, 64, 16, 64, 4, (64, 64, 64)),
-        (50, 64, 8, 64, 2, (64, 64, 64)),
+        (25, 64, 4, 32, 1, (128, 32, 64)),
+        (25, 64, 8, 32, 2, (128, 32, 64)),
+        (32, 192, 16, 32, 2, (128, 32, 64)),
+        (33, 448, 64, 64, 4, (128, 64, 64)),
+        (50, 64, 16, 64, 4, (128, 64, 64)),
+        (50, 64, 8, 64, 2, (128, 64, 64)),
         (128, 192, 64, 64, 4, (128, 128, 64)),
         (129, 64, 8, 128, 1, (128, 128, 64)),
         (300, 64, 16, 128, 1, (256, 192, 64)),
@@ -458,10 +462,21 @@ def test_quantization_storage_and_zero_channels():
 
 
 @pytest.mark.parametrize(
-    "rows,lowrank", [(3, 64), (25, 64), (33, 64), (81, 64), (8, 2112)]
+    "h,rows,lowrank",
+    [
+        (512, 3, 64),
+        (512, 25, 64),
+        (512, 33, 64),
+        (512, 81, 64),
+        (512, 8, 2112),
+        (6144, 49, 64),
+        (8192, 32, 192),
+        (8192, 33, 448),
+        (8192, 64, 448),
+    ],
 )
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_runtime_graph_input_changes(rows, lowrank, deterministic, h=512):
+def test_runtime_graph_input_changes(h, rows, lowrank, deterministic):
     plan = prepare_hc_sum_w8a16_weights(*weights(h, lowrank), device="cuda")
     runtime = HCSumRuntime(plan, deterministic=deterministic)
     r = torch.randn(rows, 4 * h, device="cuda", dtype=torch.bfloat16)
@@ -518,12 +533,19 @@ def test_consecutive_mix_graph_scratch_reuse(rows, deterministic, h=512):
     plan = prepare_hc_sum_w8a16_weights(*weights(h, 64), device="cuda")
     runtime = HCSumRuntime(plan, deterministic=deterministic)
     residuals = [torch.randn(rows, 4 * h, device="cuda").bfloat16() for _ in range(2)]
-    states = [HCSumState(r, plan.bootstrap(r)) for r in residuals]
+    # The first state models a carried odd-row partition on the next Mix.
+    sums = torch.empty((rows + 1, 4), dtype=torch.float32, device="cuda")[1:]
+    assert sums.data_ptr() % 32 == 16
+    states = [
+        HCSumState(residuals[0], plan.bootstrap(residuals[0], out_sum=sums)),
+        HCSumState(residuals[1], plan.bootstrap(residuals[1])),
+    ]
     core = torch.randn(rows, h, device="cuda", dtype=torch.bfloat16)
 
     def run():
         # No bootstrap or Apply may serialize the direct Up -> Down edge.
         first, ctx0 = runtime.mix(residuals[0], states[0])
+        assert ctx0._mix_input_sum is sums
         second, ctx1 = runtime.mix(residuals[1], states[1])
         ctx0.apply(core)
         ctx1.apply(core)

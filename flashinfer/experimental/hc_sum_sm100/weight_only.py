@@ -119,7 +119,7 @@ class HCSumW8A16Plan:
 
     def _up_tactic(self, rows):
         if rows <= 64 and self.lowrank <= 512:
-            return (64, 32 if rows <= 32 else 64, 64)
+            return (128, 32 if rows <= 32 else 64, 64)
         wide_tiles = ((4 * self.hidden_size + 255) // 256) * ((rows + 191) // 192)
         # A wider 2-CTA tile is useful once at least two cluster waves are exposed.
         wide = rows >= 192 and wide_tiles >= self.sm_count

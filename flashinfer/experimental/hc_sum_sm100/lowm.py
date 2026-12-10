@@ -120,8 +120,9 @@ _SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
 
 _SUPPORTED_TORCH_DTYPES = (torch.bfloat16, torch.float16)
 
-#: Base-pointer alignment required of every tensor operand.
+#: Base-pointer alignment of matrix operands and output buffers.
 _TENSOR_ALIGN_BYTES = 32
+_CURRENT_SUM_ALIGN_BYTES = 16  # A row slice can start one FP32[4] row from the base.
 
 #: TMA global strides must be multiples of 16 bytes.
 _TMA_STRIDE_ALIGN_BYTES = 16
@@ -783,23 +784,32 @@ def _compile_tensors(dtype: torch.dtype, gate: bool):
         (_make_layout_tensor((1, k, m), dtype, 1), 1),
         (_make_layout_tensor((1, n, m), dtype, 1), 1),
     ]
-    stats = torch.empty((n, _HC_COUNT), dtype=torch.float32, device="cuda")
+    current_sums = torch.empty((n, _HC_COUNT), dtype=torch.float32, device="cuda")
     if gate:
         tensors += [
             (torch.empty((n, m), dtype=dtype, device="cuda"), 1),
             (torch.empty((n, m), dtype=dtype, device="cuda"), 1),
-            (stats, 1),
+            (current_sums, 1),
             (
                 torch.empty((m,), dtype=dtype, device="cuda").as_strided(
                     (m, n, 1), (1, 0, 0)
                 ),
                 0,
             ),
-            (torch.empty_like(stats), 1),
+            (torch.empty_like(current_sums), 1),
         ]
     else:
-        tensors += [(torch.empty_like(stats), 1), (stats, 1)]
-    return tuple(_from_dlpack_dynamic(t, leading) for t, leading in tensors)
+        tensors += [(torch.empty_like(current_sums), 1), (current_sums, 1)]
+    return tuple(
+        _from_dlpack_dynamic(
+            t,
+            leading,
+            assumed_align=_CURRENT_SUM_ALIGN_BYTES
+            if t is current_sums
+            else _TENSOR_ALIGN_BYTES,
+        )
+        for t, leading in tensors
+    )
 
 
 def _float_key(value: float) -> str:
@@ -899,17 +909,22 @@ def _check_rows(rows: int) -> None:
 
 
 def _check_branch_stats(
-    tensor: torch.Tensor, name: str, rows: int, device: torch.device
+    tensor: torch.Tensor,
+    name: str,
+    rows: int,
+    device: torch.device,
+    *,
+    alignment: int = _TENSOR_ALIGN_BYTES,
 ) -> None:
     if (
         tensor.shape != (rows, _HC_COUNT)
         or tensor.dtype != torch.float32
         or tensor.device != device
         or not tensor.is_contiguous()
-        or tensor.data_ptr() % _TENSOR_ALIGN_BYTES
+        or tensor.data_ptr() % alignment
     ):
         raise ValueError(
-            f"{name} must be a {_TENSOR_ALIGN_BYTES}-byte-aligned contiguous FP32 "
+            f"{name} must be a {alignment}-byte-aligned contiguous FP32 "
             f"[{rows}, {_HC_COUNT}] tensor on {device}"
         )
 
@@ -990,7 +1005,9 @@ def run_splitk_dense_silu_aux(
     if not _is_row_major(out, n):
         raise ValueError("out must be row-major (padded leading stride allowed)")
     _check_branch_stats(aux, "aux", rows, a.device)
-    _check_branch_stats(sum_sq, "sum_sq", rows, a.device)
+    _check_branch_stats(
+        sum_sq, "sum_sq", rows, a.device, alignment=_CURRENT_SUM_ALIGN_BYTES
+    )
     _check_rms_eps(rms_eps)
 
     with torch.cuda.device(a.device):
@@ -1091,7 +1108,9 @@ def run_splitk_dense_gate(
         raise ValueError("x and out must be row-major (padded leading stride allowed)")
     if norm_weight_permuted.shape != (n,) or not norm_weight_permuted.is_contiguous():
         raise ValueError(f"norm_weight_permuted must be contiguous [{n}]")
-    _check_branch_stats(sum_sq, "sum_sq", rows, a.device)
+    _check_branch_stats(
+        sum_sq, "sum_sq", rows, a.device, alignment=_CURRENT_SUM_ALIGN_BYTES
+    )
     _check_branch_stats(next_sum_sq, "next_sum_sq", rows, a.device)
     # Both statistics tensors are contiguous; reject partial overlap too.
     stat_bytes = sum_sq.numel() * sum_sq.element_size()

@@ -290,22 +290,19 @@ def test_tensor_apply_sliced_handoff(deterministic):
 
 
 @requires_sm100
-@pytest.mark.parametrize("rows", [24, 25])
-def test_current_sum_alignment_boundary(rows):
-    plan = _prepare(_checkpoint(512, 64, BF16))
-    residual = _randn((rows, 2048), BF16, 601)
+@pytest.mark.parametrize("dtype", [BF16, FP16])
+@pytest.mark.parametrize("rows", [8, 16, 24, 25])
+def test_current_sum_alignment_boundary(rows, dtype):
+    plan = _prepare(_checkpoint(512, 64, dtype))
+    residual = _randn((rows, 2048), dtype, 601)
     sums = torch.empty(rows * 4 + 4, device="cuda")[4:].view(rows, 4)
     assert sums.data_ptr() % 32 == 16
     plan.bootstrap(residual, out_sum=sums)
     workspace = plan.allocate_workspace(rows)
-    if rows == 24:
-        _rejects(lambda: plan.mix(residual, sums, workspace), "small-T32-byte sums")
-    else:
-        actual = tuple(t.clone() for t in plan.mix(residual, sums, workspace))
-        aligned = plan.bootstrap(residual)
-        expected = plan.mix(residual, aligned, workspace)
-        for a, b in zip(actual, expected, strict=True):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    actual = tuple(t.clone() for t in plan.mix(residual, sums, workspace))
+    expected = plan.mix(residual, sums.clone(), workspace)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
 @requires_sm100
@@ -1245,6 +1242,7 @@ def test_runtime_odd_row_partition_carries_exact_sums(deterministic):
     )
     assert state.sum_sq.data_ptr() % 32 == 16
     mixed, next_context = runtime.mix(state.residual, state)
+    assert next_context._mix_input_sum is state.sum_sq
     # Use a distinct explicit workspace and the same PRE-storage-cast sums.
     workspace = plan.allocate_workspace(2, deterministic=deterministic)
     expected, alpha = plan.mix(state.residual, state.sum_sq.clone(), workspace)

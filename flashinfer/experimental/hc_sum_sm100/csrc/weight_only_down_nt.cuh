@@ -369,10 +369,8 @@ cudaError_t configure(size_t& smem) {
 }
 
 template <int H, int NT>
-cudaError_t launch(const detail::DownParams& params, int64_t tiles, cudaStream_t stream) {
-  size_t smem = 0;
-  const cudaError_t err = configure<H, NT>(smem);
-  if (err != cudaSuccess) return err;
+cudaError_t launch(const detail::DownParams& params, int64_t tiles, size_t smem,
+                   cudaStream_t stream) {
   cudaLaunchAttribute attributes[2]{};
   attributes[0].id = cudaLaunchAttributeClusterDimension;
   attributes[0].val.clusterDim.x = kClusterSize;
@@ -393,8 +391,7 @@ cudaError_t launch(const detail::DownParams& params, int64_t tiles, cudaStream_t
 // Query the launch stream: device-only caching misses resource partitions and
 // a mutable process-wide cache would race between independent host callers.
 template <int H, int NT>
-bool cluster_supported(cudaStream_t stream) {
-  size_t smem = 0;
+bool cluster_supported(cudaStream_t stream, size_t& smem) {
   int clusters = 0;
   cudaError_t err = configure<H, NT>(smem);
   if (err == cudaSuccess) {
@@ -473,8 +470,9 @@ cudaError_t launch_down(const nv_bfloat16* residual, const float* sums, const ui
       if constexpr (NT * kTokenTile > kRowsCap) {
         return cudaErrorInvalidValue;
       } else {
-        if (!detail_launch::cluster_supported<H, NT>(stream)) return fallback();
-        return detail_launch::launch<H, NT>(params, tiles, stream);
+        size_t smem = 0;
+        if (!detail_launch::cluster_supported<H, NT>(stream, smem)) return fallback();
+        return detail_launch::launch<H, NT>(params, tiles, smem, stream);
       }
     };
     switch (ceil_div(rows, kTokenTile)) {

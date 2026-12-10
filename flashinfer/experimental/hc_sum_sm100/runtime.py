@@ -55,13 +55,8 @@ class HCSumRuntime:
             if prepared is not None and prepared.matches(residual)
             else plan.bootstrap(residual)
         )
-        # A contiguous odd-row partition starts at a 16-byte offset. The
-        # small-T CuTe vector load needs 32-byte alignment; keep exact carried
-        # statistics instead of recomputing from rounded residuals.
         if not isinstance(sums, torch.Tensor):
             raise ValueError("prepared sum_sq must be a Tensor")
-        if rows <= _small_rows(plan) and sums.data_ptr() % 32:
-            sums = sums.clone(memory_format=torch.contiguous_format)
         ws = plan._allocate_workspace(
             rows,
             deterministic=self.deterministic,

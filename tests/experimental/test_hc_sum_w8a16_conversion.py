@@ -359,8 +359,9 @@ def test_converter_mixed_patterns_graph_replay(width, backend):
 
 
 @requires_sm100
-def test_narrow_up_all_finite_fp8_codes():
-    from flashinfer.experimental.hc_sum_sm100.weight_only_large import _up_narrow_gemm
+@pytest.mark.parametrize("rows", [32, 64])
+def test_premma_up_all_finite_fp8_codes(rows):
+    from flashinfer.experimental.hc_sum_sm100.weight_only_premma import launch_gemm
 
     codes = torch.arange(256, dtype=torch.int64, device="cuda")
     codes = codes[(codes & 0x7F) != 0x7F].to(torch.uint8)
@@ -369,22 +370,18 @@ def test_narrow_up_all_finite_fp8_codes():
         + 97 * torch.arange(64, device="cuda")[None, :]
     ) % codes.numel()
     weight = codes[indices].contiguous()
-    activation = torch.eye(64, device="cuda", dtype=torch.bfloat16)
+    activation = torch.eye(64, device="cuda", dtype=torch.bfloat16)[:rows]
     scale = torch.ones(256, device="cuda", dtype=torch.float32)
-    output = torch.full((64, 256), float("nan"), device="cuda", dtype=torch.bfloat16)
-    _up_narrow_gemm[(1, 4)](
+    output = torch.full((rows, 256), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_gemm(
         activation,
         weight,
         scale,
         output,
-        64,
-        N=256,
-        K=64,
-        KPAD=64,
-        BM=64,
-        num_warps=4,
-        num_stages=3,
+        batches=1,
+        logical_k=64,
+        tile=(128, rows, 64),
     )
-    expected = weight.view(torch.float8_e4m3fn).bfloat16().T
+    expected = weight.view(torch.float8_e4m3fn).bfloat16().T[:rows]
     # GEMM accumulation need not preserve a negative zero's sign bit.
     torch.testing.assert_close(output, expected, rtol=0, atol=0)

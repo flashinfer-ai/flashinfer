@@ -38,8 +38,6 @@ import cutlass.utils.mixed_input_helpers as mixed_input_utils
 from cutlass.utils.mixed_input_helpers import TransformMode
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.arch import griddepcontrol_launch_dependents, griddepcontrol_wait
-from cutlass.cutlass_dsl import dsl_user_op
-from cutlass._mlir.dialects import llvm
 
 from .w8a16_fp8_gemm_sm100_utils import (
     convert_e4m3_fragment,
@@ -82,22 +80,6 @@ def _fast_divmod(x: cutlass.Int32, d: cutlass.Int32, magic: cutlass.Int64):
     else:
         q = ((x.to(cutlass.Int64) * magic) >> _FAST_DIVMOD_SHIFT).to(cutlass.Int32)
     return q, x - q * d
-
-
-@dsl_user_op
-def _prefetch_l2(addr: cutlass.Int64, *, loc=None, ip=None) -> None:
-    """prefetch.global.L2 of the 128 B line holding ``addr``."""
-    llvm.inline_asm(
-        None,
-        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
-        "prefetch.global.L2 [$0];",
-        "l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 class _TmemBudget(NamedTuple):
@@ -147,6 +129,15 @@ class _Sm100Stages(NamedTuple):
 class Sm100W8A16Fp8GemmKernel:
     """Warp-specialized persistent dense W8A16 GEMM for SM100 / SM103."""
 
+    _warp_role_order = (
+        "scheduler",
+        "activation",
+        "weight",
+        "transform",
+        "mma",
+        "epilogue",
+    )
+
     def __init__(
         self,
         mma_tiler_mnk: tuple[int, int, int],
@@ -163,17 +154,6 @@ class Sm100W8A16Fp8GemmKernel:
         # C is fp32 partials [n, m, splits] and the epilogue applies no scale / bias
         # (the reduce kernel does, see w8a16_fp8_splitk_reduce.py).
         self.partial_output = partial_output
-        # Internal adapters may specialize storage and plane semantics while
-        # retaining the same producer/consumer pipeline.
-        self.scale_per_row = False
-        self.weight_batches = False
-        self.weight_k_splits = 1
-        self.logical_k = None
-        # Warm L2 with each CTA's first weight tile at kernel entry (K-major
-        # weights): for adapters whose first weight read is on the critical path.
-        self.prefetch_first_weight_tile = False
-        # The CTA's first work item, derived once per kernel trace (see kernel()).
-        self._first_tile = None
         self.acc_dtype = cutlass.Float32
         self.mma_tiler = mma_tiler_mnk
         self.use_2cta_instrs = use_2cta_instrs
@@ -411,10 +391,6 @@ class Sm100W8A16Fp8GemmKernel:
         return tuple((None, half) if i == split_mode else None for i in range(5))
 
     @cute.jit
-    def _convert_weight_fragment(self, packed_fragment: cute.TensorSSA):
-        return convert_e4m3_fragment(packed_fragment, self.mma_dtype)
-
-    @cute.jit
     def _transform_tile(
         self,
         a_load2trans_pipeline: pipeline.PipelineTmaAsync,
@@ -474,7 +450,7 @@ class Sm100W8A16Fp8GemmKernel:
                             tArA_load[(None, idx)], cutlass.Uint8
                         ).load()
                         tArA_transform_store[(None, idx)].store(
-                            self._convert_weight_fragment(packed_fragment)
+                            convert_e4m3_fragment(packed_fragment, self.mma_dtype)
                         )
                     mixed_input_utils.store_transformed_a(
                         tArA_transform,
@@ -744,7 +720,7 @@ class Sm100W8A16Fp8GemmKernel:
             self.smem_layout_b,
             self.c_smem_layout_staged,
             self.epi_tile,
-            a,
+            self._kernel_context(a),
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -753,6 +729,28 @@ class Sm100W8A16Fp8GemmKernel:
             stream=stream,
             use_pdl=self.enable_pdl,
         )
+
+    def _kernel_context(self, a):
+        """Optional device context for a specialized kernel prologue."""
+        return None
+
+    def _kernel_prologue(
+        self,
+        context,
+        tensor_c,
+        cta_m_in_cluster,
+        act_in_cluster,
+        fd_total,
+        fd_major,
+        tidx,
+        warp_idx,
+    ):
+        """Return per-CTA state before allocating shared memory and pipelines."""
+        return None
+
+    @cute.jit
+    def _k_tile_count(self, gA_mkl: cute.Tensor):
+        return cutlass.Int32(cute.size(gA_mkl, mode=[3]) // self.splits)
 
     # --------------------------------------------------------------- kernel
     @cute.kernel
@@ -776,7 +774,7 @@ class Sm100W8A16Fp8GemmKernel:
         b_smem_layout: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
-        mA_raw: cute.Tensor,
+        context: Optional[cute.Tensor],
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -802,24 +800,16 @@ class Sm100W8A16Fp8GemmKernel:
             + block_in_cluster_coord_vmnk[0]
         )
         act_in_cluster = block_in_cluster_coord_vmnk[2]
-        # HC adapters reuse the first work item and prioritize its weight fetch.
-        # The default public GEMM keeps its original role-local derivation.
-        self._first_tile = None
-        if cutlass.const_expr(self.prefetch_first_weight_tile):
-            self._first_tile = self._first_work_tile_values(
-                tensor_c, cta_m_in_cluster, act_in_cluster, fd_total, fd_major
-            )
-            if cutlass.const_expr(self.a_major_mode == cute.nvgpu.OperandMajorMode.K):
-                if warp_idx >= self.transform_warp_id[0]:
-                    self._prefetch_first_weight_tile(
-                        mA_raw,
-                        tensor_c,
-                        cta_m_in_cluster,
-                        act_in_cluster,
-                        fd_total,
-                        fd_major,
-                        tidx - 32 * self.transform_warp_id[0],
-                    )
+        self._kernel_state = self._kernel_prologue(
+            context,
+            tensor_c,
+            cta_m_in_cluster,
+            act_in_cluster,
+            fd_total,
+            fd_major,
+            tidx,
+            warp_idx,
+        )
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
@@ -899,10 +889,7 @@ class Sm100W8A16Fp8GemmKernel:
             tensor_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None)
         )
         # k-tiles of one K-slice (the whole K when not split).
-        if cutlass.const_expr(self.logical_k is None):
-            k_tile_cnt = cutlass.Int32(cute.size(gA_mkl, mode=[3]) // self.splits)
-        else:
-            k_tile_cnt = cutlass.Int32(cute.ceil_div(self.logical_k, self.mma_tiler[2]))
+        k_tile_cnt = self._k_tile_count(gA_mkl)
 
         thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
         tCgA = thr_mma.partition_A(gA_mkl)
@@ -956,160 +943,134 @@ class Sm100W8A16Fp8GemmKernel:
         )
         if uses_tmem:
             tmem.wait_for_alloc()
-        # Prefetching adapters prioritize weight TMA; public GEMM keeps the
-        # scheduler -> activation TMA -> weight TMA role order.
-        if cutlass.const_expr(self.prefetch_first_weight_tile):
-            if warp_idx == self.weight_tma_warp_id:
-                self._weight_tma_warp(
-                    a_full_mcast_mask,
-                    a_load2trans_pipeline,
-                    act_in_cluster,
-                    cta_m_in_cluster,
-                    fd_major,
-                    fd_total,
-                    k_tile_cnt,
-                    sTile_info,
-                    tAgA,
-                    tAsA,
-                    tensor_c,
-                    tile_info_pipeline,
-                    tiled_mma,
-                    tma_atom_a,
-                )
-        else:
-            if warp_idx == self.schedule_warp_id:
-                self._scheduler_warp(
-                    act_in_cluster,
-                    bidz,
-                    cta_m_in_cluster,
-                    fd_major,
-                    fd_total,
-                    sTile_info,
-                    tensor_c,
-                    tile_info_pipeline,
-                )
+        for role in cutlass.range_constexpr(len(self._warp_role_order)):
+            if cutlass.const_expr(self._warp_role_order[role] == "scheduler"):
+                # ---- scheduler warp: hands (cta_coord_m, activation offset, valid, rows left)
+                if warp_idx == self.schedule_warp_id:
+                    self._scheduler_warp(
+                        act_in_cluster,
+                        bidz,
+                        cta_m_in_cluster,
+                        fd_major,
+                        fd_total,
+                        sTile_info,
+                        tensor_c,
+                        tile_info_pipeline,
+                    )
 
-        # ---- activation TMA warp (the only role that waits on the preceding grid).
-        if warp_idx == self.activation_tma_warp_id:
-            self._activation_tma_warp(
-                act_in_cluster,
-                b_full_mcast_mask,
-                b_load2mma_pipeline,
-                cta_m_in_cluster,
-                fd_major,
-                fd_total,
-                k_tile_cnt,
-                sTile_info,
-                tBgB,
-                tBsB,
-                tensor_c,
-                tile_info_pipeline,
-                tma_atom_b,
-            )
+            if cutlass.const_expr(self._warp_role_order[role] == "activation"):
+                # ---- activation TMA warp (the only role that waits on the preceding grid).
+                if warp_idx == self.activation_tma_warp_id:
+                    self._activation_tma_warp(
+                        act_in_cluster,
+                        b_full_mcast_mask,
+                        b_load2mma_pipeline,
+                        cta_m_in_cluster,
+                        fd_major,
+                        fd_total,
+                        k_tile_cnt,
+                        sTile_info,
+                        tBgB,
+                        tBsB,
+                        tensor_c,
+                        tile_info_pipeline,
+                        tma_atom_b,
+                    )
 
-        if cutlass.const_expr(not self.prefetch_first_weight_tile):
-            if warp_idx == self.weight_tma_warp_id:
-                self._weight_tma_warp(
-                    a_full_mcast_mask,
-                    a_load2trans_pipeline,
-                    act_in_cluster,
-                    cta_m_in_cluster,
-                    fd_major,
-                    fd_total,
-                    k_tile_cnt,
-                    sTile_info,
-                    tAgA,
-                    tAsA,
-                    tensor_c,
-                    tile_info_pipeline,
-                    tiled_mma,
-                    tma_atom_a,
-                )
+            if cutlass.const_expr(self._warp_role_order[role] == "weight"):
+                # ---- weight TMA warp.
+                if warp_idx == self.weight_tma_warp_id:
+                    self._weight_tma_warp(
+                        a_full_mcast_mask,
+                        a_load2trans_pipeline,
+                        act_in_cluster,
+                        cta_m_in_cluster,
+                        fd_major,
+                        fd_total,
+                        k_tile_cnt,
+                        sTile_info,
+                        tAgA,
+                        tAsA,
+                        tensor_c,
+                        tile_info_pipeline,
+                        tiled_mma,
+                        tma_atom_a,
+                    )
 
-        # ---- transform warps.
-        if warp_idx >= self.transform_warp_id[0]:
-            self._transform_warps(
-                a_load2trans_pipeline,
-                a_smem_layout_transform,
-                act_in_cluster,
-                copy_atom_a_input,
-                copy_atom_a_transform,
-                cta_m_in_cluster,
-                fd_major,
-                fd_total,
-                k_tile_cnt,
-                sA_input,
-                sTile_info,
-                tCtAcc_fake,
-                tensor_c,
-                tidx,
-                tile_info_pipeline,
-                tiled_mma,
-                tmem,
-                trans2mma_pipeline,
-                warp_idx,
-            )
+            if cutlass.const_expr(self._warp_role_order[role] == "transform"):
+                # ---- transform warps.
+                if warp_idx >= self.transform_warp_id[0]:
+                    self._transform_warps(
+                        a_load2trans_pipeline,
+                        a_smem_layout_transform,
+                        act_in_cluster,
+                        copy_atom_a_input,
+                        copy_atom_a_transform,
+                        cta_m_in_cluster,
+                        fd_major,
+                        fd_total,
+                        k_tile_cnt,
+                        sA_input,
+                        sTile_info,
+                        tCtAcc_fake,
+                        tensor_c,
+                        tidx,
+                        tile_info_pipeline,
+                        tiled_mma,
+                        tmem,
+                        trans2mma_pipeline,
+                        warp_idx,
+                    )
 
-        # ---- MMA warp.
-        if warp_idx == self.mma_warp_id:
-            self._mma_warp(
-                a_smem_layout_transform,
-                acc_pipeline,
-                act_in_cluster,
-                b_load2mma_pipeline,
-                cta_m_in_cluster,
-                fd_major,
-                fd_total,
-                is_leader_cta,
-                k_tile_cnt,
-                sTile_info,
-                tCrB,
-                tCtAcc_fake,
-                tensor_c,
-                tile_info_pipeline,
-                tiled_mma,
-                tmem,
-                trans2mma_pipeline,
-            )
+            if cutlass.const_expr(self._warp_role_order[role] == "mma"):
+                # ---- MMA warp.
+                if warp_idx == self.mma_warp_id:
+                    self._mma_warp(
+                        a_smem_layout_transform,
+                        acc_pipeline,
+                        act_in_cluster,
+                        b_load2mma_pipeline,
+                        cta_m_in_cluster,
+                        fd_major,
+                        fd_total,
+                        is_leader_cta,
+                        k_tile_cnt,
+                        sTile_info,
+                        tCrB,
+                        tCtAcc_fake,
+                        tensor_c,
+                        tile_info_pipeline,
+                        tiled_mma,
+                        tmem,
+                        trans2mma_pipeline,
+                    )
 
-        # ---- epilogue warps: D = scale * acc (+ bias[row]), cast, TMA store.
-        if warp_idx < self.mma_warp_id:
-            self._epilogue_warps(
-                acc_pipeline,
-                act_in_cluster,
-                bias,
-                cta_m_in_cluster,
-                epi_tile,
-                fd_major,
-                fd_total,
-                sBias,
-                sC,
-                sTile_info,
-                scale,
-                tCgC,
-                tCgC_simt,
-                tCtAcc_fake,
-                tensor_c,
-                tidx,
-                tile_info_pipeline,
-                tiled_mma,
-                tma_atom_c,
-                tmem,
-                warp_idx,
-            )
-
-        if cutlass.const_expr(self.prefetch_first_weight_tile):
-            if warp_idx == self.schedule_warp_id:
-                self._scheduler_warp(
-                    act_in_cluster,
-                    bidz,
-                    cta_m_in_cluster,
-                    fd_major,
-                    fd_total,
-                    sTile_info,
-                    tensor_c,
-                    tile_info_pipeline,
-                )
+            if cutlass.const_expr(self._warp_role_order[role] == "epilogue"):
+                # ---- epilogue warps: D = scale * acc (+ bias[row]), cast, TMA store.
+                if warp_idx < self.mma_warp_id:
+                    self._epilogue_warps(
+                        acc_pipeline,
+                        act_in_cluster,
+                        bias,
+                        cta_m_in_cluster,
+                        epi_tile,
+                        fd_major,
+                        fd_total,
+                        sBias,
+                        sC,
+                        sTile_info,
+                        scale,
+                        tCgC,
+                        tCgC_simt,
+                        tCtAcc_fake,
+                        tensor_c,
+                        tidx,
+                        tile_info_pipeline,
+                        tiled_mma,
+                        tma_atom_c,
+                        tmem,
+                        warp_idx,
+                    )
 
         if cutlass.const_expr(self.enable_pdl):
             if warp_idx == self.mma_warp_id:
@@ -1309,17 +1270,7 @@ class Sm100W8A16Fp8GemmKernel:
                     0,
                 )
             ]
-            if cutlass.const_expr(self.weight_batches):
-                row_offset = (tile_l // self.weight_k_splits) * cutlass.Int32(
-                    cute.size(tensor_c.shape[0])
-                )
-                tAgA_slice = cute.make_tensor(
-                    (tAgA_slice.iterator[0], tAgA_slice.iterator[1] + row_offset),
-                    tAgA_slice.layout,
-                )
-                k_tile_base = (tile_l % self.weight_k_splits) * k_tile_cnt
-            else:
-                k_tile_base = tile_l * k_tile_cnt
+            k_tile_base = tile_l * k_tile_cnt
             a_load2trans_producer_state.reset_count()
             peek_load2trans_empty_status = cutlass.Boolean(1)
             if a_load2trans_producer_state.count < k_tile_cnt:
@@ -1698,85 +1649,6 @@ class Sm100W8A16Fp8GemmKernel:
         c_pipeline.producer_tail()
 
     @cute.jit
-    def _prefetch_first_weight_tile(
-        self,
-        mA_raw: cute.Tensor,
-        tensor_c: cute.Tensor,
-        cta_m_in_cluster: cutlass.Int32,
-        act_in_cluster: cutlass.Int32,
-        fd_total: cutlass.Int64,
-        fd_major: cutlass.Int64,
-        thread: cutlass.Int32,
-    ):
-        """prefetch.global.L2 of what the first weight TMA loads of the CTA read: the
-        first ``num_load2trans_stage`` k-tiles of each row of its first work item,
-        one 128 B line per transform thread and step.  At kernel entry, the tile's
-        DRAM latency then overlaps the prologue (about 0.8 us to the first weight
-        TMA).  Per-line prefetches go through the LSU and issue quickly; one bulk
-        (TMA) prefetch per row would serialize in the TMA unit for microseconds.
-        K-major weights: a row is ``weight_k`` contiguous elements."""
-        work_tile, tile_l = self._first_work_tile(
-            tensor_c, cta_m_in_cluster, act_in_cluster, fd_total, fd_major
-        )
-        threads = 32 * self.num_transform_warps
-        tile_k = self.mma_tiler[2]
-        elem_bytes = self.a_dtype.width // 8
-        weight_k = cutlass.Int64(cute.size(mA_raw.shape[1]))
-        row_bytes = weight_k * elem_bytes
-        if cutlass.const_expr(self.logical_k is None):
-            k_tile_cnt = cutlass.Int32(
-                cute.ceil_div(cute.size(mA_raw.shape[1]), tile_k) // self.splits
-            )
-        else:
-            k_tile_cnt = cutlass.Int32(cute.ceil_div(self.logical_k, tile_k))
-        n_rows = cutlass.Int32(cute.size(tensor_c.shape[0]))
-        # Same plane / K-slice derivation as the weight TMA warp.
-        row_offset = cutlass.Int32(0)
-        if cutlass.const_expr(self.weight_batches):
-            row_offset = (tile_l // self.weight_k_splits) * n_rows
-            k_tile_base = (tile_l % self.weight_k_splits) * k_tile_cnt
-        else:
-            k_tile_base = tile_l * k_tile_cnt
-        k_tiles = k_tile_cnt
-        if k_tiles > self.num_load2trans_stage:
-            k_tiles = cutlass.Int32(self.num_load2trans_stage)
-        k_start = cutlass.Int64(k_tile_base) * tile_k
-        k_len = cutlass.Int64(k_tiles) * tile_k
-        if k_start + k_len > weight_k:
-            k_len = weight_k - k_start
-        seg_bytes = k_len * elem_bytes
-        row0 = work_tile.cta_coord_m * self.cta_tile_shape_mnk[0]
-        rows = cutlass.Int64(n_rows - row0)
-        if rows > self.cta_tile_shape_mnk[0]:
-            rows = cutlass.Int64(self.cta_tile_shape_mnk[0])
-        if work_tile.is_valid_tile and rows > 0 and seg_bytes > 0:
-            start = (
-                cutlass.Int64(mA_raw.iterator.toint())
-                + cutlass.Int64(row_offset + row0) * row_bytes
-                + k_start * elem_bytes
-            )
-            # A line every 128 B plus one at the last byte cover every line of a
-            # run whatever its alignment.
-            if seg_bytes == row_bytes:
-                # Whole rows: the tile is one contiguous run.
-                run_bytes = rows * row_bytes
-                lines = cutlass.Int32((run_bytes + 127) // 128 + 1)
-                for u in cutlass.range(thread, lines, threads, unroll=1):
-                    off = cutlass.Int64(u) * 128
-                    if off >= run_bytes:
-                        off = run_bytes - 1
-                    _prefetch_l2(start + off)
-            else:
-                lines = cutlass.Int32((seg_bytes + 127) // 128 + 1)
-                for r in cutlass.range(thread, cutlass.Int32(rows), threads, unroll=1):
-                    row_start = start + cutlass.Int64(r) * row_bytes
-                    for u in cutlass.range(0, lines, 1, unroll=1):
-                        off = cutlass.Int64(u) * 128
-                        if off >= seg_bytes:
-                            off = seg_bytes - 1
-                        _prefetch_l2(row_start + off)
-
-    @cute.jit
     def _grid_dims(self, tensor_c: cute.Tensor):
         """Cluster-tile grid of the problem: activation rows per K-slice, activation
         tiles, cluster counts along the fast (major) and slow (minor) raster axes, the
@@ -1856,7 +1728,7 @@ class Sm100W8A16Fp8GemmKernel:
         return cta_coord_m, act_start, distance_to_boundary, tile_l
 
     @cute.jit
-    def _first_work_tile_values(
+    def _first_work_tile(
         self,
         tensor_c: cute.Tensor,
         cta_m_in_cluster: cutlass.Int32,
@@ -1864,8 +1736,9 @@ class Sm100W8A16Fp8GemmKernel:
         fd_total: cutlass.Int64,
         fd_major: cutlass.Int64,
     ):
-        """(cta_coord_m, activation offset, group, rows to the activation end, K-slice)
-        of the CTA's first work item, from its cluster index."""
+        """The CTA's first work item, derived from its cluster index by every warp role
+        itself (the scheduler warp publishes from the second item on): saves the
+        scheduler-to-consumer hop at kernel start."""
         _, _, bidz = cute.arch.block_idx()
         lin = cutlass.Int32(bidz)
         (
@@ -1890,31 +1763,10 @@ class Sm100W8A16Fp8GemmKernel:
         group_idx = cutlass.Int32(1)  # 1 = no work (group_count is 1)
         if lin < total_work:
             group_idx = cutlass.Int32(0)
-        return cta_coord_m, act_start, group_idx, distance_to_boundary, tile_l
-
-    @cute.jit
-    def _first_work_tile(
-        self,
-        tensor_c: cute.Tensor,
-        cta_m_in_cluster: cutlass.Int32,
-        act_in_cluster: cutlass.Int32,
-        fd_total: cutlass.Int64,
-        fd_major: cutlass.Int64,
-    ):
-        """The CTA's first work item: every warp role starts from it without the
-        scheduler (which publishes from the second item on), saving that hop at
-        kernel start.  Inside kernel() it is the prologue's derivation
-        (``self._first_tile``), so the roles do not each run it from cold code."""
-        if cutlass.const_expr(self._first_tile is None):
-            values = self._first_work_tile_values(
-                tensor_c, cta_m_in_cluster, act_in_cluster, fd_total, fd_major
-            )
-        else:
-            values = self._first_tile
         work_tile = mixed_input_utils.ContiguousGroupWorkTileInfo(
-            1, values[0], values[1], values[2], values[3]
+            1, cta_coord_m, act_start, group_idx, distance_to_boundary
         )
-        return work_tile, values[4]
+        return work_tile, tile_l
 
     @cute.jit
     def _epilogue_tile(
@@ -2004,33 +1856,21 @@ class Sm100W8A16Fp8GemmKernel:
         ]
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
+        acc_pipeline.consumer_wait(acc_consumer_state)
         # Scale and bias are read after the accumulator wait so that under PDL
-        # they are ordered behind the preceding grid too. Per-row scales are
-        # immutable prepared weights (HC adapter): they are staged before the
-        # wait, so their cold load overlaps the mainloop instead of following it.
-        if cutlass.const_expr(not self.scale_per_row):
-            acc_pipeline.consumer_wait(acc_consumer_state)
-        scale_val = cutlass.Float32(1.0)
-        if cutlass.const_expr(not self.scale_per_row):
-            scale_val = cutlass.Float32(scale[0])
+        # they are ordered behind the preceding grid too.
+        scale_val = cutlass.Float32(scale[0])
         bias_buf = epi_tile_count % 2
-        if cutlass.const_expr(self.has_bias or self.scale_per_row):
-            # One fp32 row value (bias or scale), staged by the 128
+        if cutlass.const_expr(self.has_bias):
+            # One fp32 bias per weight row of this tile, staged by the 128
             # epilogue threads (rows past the weight read 0); the elements a
             # thread holds span several rows, so each is indexed by its row.
             bias_row = m_base + epi_tidx
             bias_val = cutlass.Float32(0.0)
             if bias_row < weight_rows:
-                if cutlass.const_expr(self.scale_per_row):
-                    bias_val = cutlass.Float32(
-                        scale[(tile_l // self.weight_k_splits) * weight_rows + bias_row]
-                    )
-                else:
-                    bias_val = cutlass.Float32(bias[bias_row])
+                bias_val = cutlass.Float32(bias[bias_row])
             sBias[(epi_tidx, bias_buf)] = bias_val
             self.epilog_sync_barrier.arrive_and_wait()
-        if cutlass.const_expr(self.scale_per_row):
-            acc_pipeline.consumer_wait(acc_consumer_state)
         subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
         # Unrolled (the count is static); the accumulator load is not pipelined
         # across subtiles: a subtile's cost is the smem write, the two named
@@ -2051,9 +1891,6 @@ class Sm100W8A16Fp8GemmKernel:
             # per element (the row comes from the identity partition) with it.
             if cutlass.const_expr(self.partial_output):
                 pass  # fp32 partials: the reduce applies scale and bias
-            elif cutlass.const_expr(self.scale_per_row):
-                for i in cutlass.range(cute.size(tTR_rAcc), unroll_full=True):
-                    tTR_rAcc[i] = tTR_rAcc[i] * sBias[(m_thr_slice[(i)][0], bias_buf)]
             elif cutlass.const_expr(self.has_bias):
                 for i in cutlass.range(cute.size(tTR_rAcc), unroll_full=True):
                     tTR_rAcc[i] = (

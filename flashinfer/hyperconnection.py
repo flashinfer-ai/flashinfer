@@ -75,8 +75,7 @@ class HCApplyContext:
     sum_sq: torch.Tensor
     partial_sums: torch.Tensor | None
     _workspace: Any
-    # Bootstrap/realignment may create a temporary hidden from the caller.
-    # Keep it through the core/Apply handoff, including PDL launches.
+    # Retain Mix input sums, including bootstrap temporaries, through Apply.
     _mix_input_sum: torch.Tensor | None = None
 
     def with_residual(self, residual):
