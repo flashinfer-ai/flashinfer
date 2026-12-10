@@ -59,6 +59,7 @@ def dsa_indexer_det_topk(
     candidate_blocks: Optional[torch.Tensor] = None,
     candidate_block_size: int = 8,
     candidate_out: Optional[torch.Tensor] = None,
+    finite_only: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Fused DSA indexer scoring and exact top-k selection (DeepSeek Sparse
     Attention indexer), the experimental FP8 / MXFP4 serving form on SM120:
@@ -189,6 +190,10 @@ def dsa_indexer_det_topk(
         A block's score is the largest score of its visible keys; the row's
         newest block, and a block with a NaN score, rank first.  Ties go to the
         larger block id.  The row's own top-k is returned as without it.
+    finite_only : bool
+        With paged MXFP4 and ``candidate_blocks``, select only keys with finite
+        scores. If fewer than ``top_k`` qualify, pad with index -1 and score -inf.
+        The usual larger-key-id tie-break still applies. Defaults to False.
 
     Returns
     -------
@@ -220,6 +225,8 @@ def dsa_indexer_det_topk(
         raise ValueError(
             "backend='sm120' takes all scales folded into w; pass softmax_scale=None"
         )
+    if finite_only and not paged:
+        raise ValueError("finite_only requires paged MXFP4 candidate_blocks")
     if paged:
         if block_table is None or context_lens is None:
             raise ValueError("the paged form needs both block_table and context_lens")
@@ -251,6 +258,7 @@ def dsa_indexer_det_topk(
             candidate_blocks=candidate_blocks,
             candidate_block_size=candidate_block_size,
             candidate_out=candidate_out,
+            finite_only=finite_only,
         )
     if k_scale is None:
         raise ValueError("backend='sm120' requires k_scale")

@@ -501,16 +501,16 @@ __device__ __forceinline__ void longsel_body(const SelParams& p, LongShared& sh,
 // another, so the kernel never triggers its dependents early: their CTAs
 // could take the SMs the long rows' CTAs still need.
 // kDrop: each CTA drops the logits lines it read from L2 (the scan's kKeep).
-template <bool kDrop>
+template <bool kDrop, bool kFiniteOnly = false>
 __global__ void __launch_bounds__(kSelThreads, 1)
     select_kernel(const __grid_constant__ SelParams p) {
   __shared__ __align__(16) LongShared sh;
   const int b = static_cast<int>(blockIdx.x);
   if (b < p.num_rows) {
-    rowsel_body<kDrop>(p, sh, b);
+    rowsel_body<kDrop, false, kFiniteOnly>(p, sh, b);
     return;
   }
-  if (p.long_ws == nullptr) return;
+  if (kFiniteOnly || p.long_ws == nullptr) return;
   const int slot = b - p.num_rows, nslots = static_cast<int>(gridDim.x) - p.num_rows;
   for (int round = 0;; ++round) {
     longsel_body(p, sh, slot, nslots, round);

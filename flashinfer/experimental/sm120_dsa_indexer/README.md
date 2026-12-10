@@ -74,6 +74,13 @@ and masking it:
 A row's scan and selection are thus bounded by its candidates, not by its
 context; only the preparation, one bit a block, grows with the context.
 
+For paged MXFP4 consumer rows, opt in with `finite_only=True` on
+`dsa_indexer_det_topk(..., backend="sm120")`. The same candidate scan feeds a
+single-CTA selector that excludes non-finite scores, breaks cutoff ties in favor
+of the larger key id, and pads unused slots with `-1` and `-inf`. This applies
+even when all visible keys would fit in top-k. The usual candidate limits apply.
+See [the runnable example](../../../examples/experimental/sm120_dsa_indexer.py).
+
 The source layer publishes those lists (`candidate_out`). Its rows are scanned
 and selected as usual, for their own top-k. In addition:
 - The scan's epilogue writes each block's score: the largest score among its

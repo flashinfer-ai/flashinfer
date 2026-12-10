@@ -1217,6 +1217,138 @@ def test_paged_candidates(fp4, heads, top_k, next_n, lens, P, bs, C):
     _check_candidates(idx, sc, q, w, ctx, paged, cand, bs, top_k)
 
 
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_paged_finite_candidates(enable_pdl):
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(29191)
+    lens = [9001, 7007, 6005, 5003, 11, 0, 8999, 5000]
+    rows, heads, top_k = len(lens), 32, 512
+    paged = _Paged(True, rows, max(lens), 128, gen, dev)
+    q, w, ctx = _decode_inputs(True, rows, 1, heads, lens, gen, dev)
+    w[0].zero_()
+    w[1].fill_(torch.nan)
+    w[2].fill_(torch.inf)
+    w[3].fill_(-torch.inf)
+    w[4].fill_(torch.inf)  # Non-finite scores even when all keys fit in top_k.
+    blocks = torch.arange(1125, -1, -1, device=dev, dtype=torch.int32)
+    cand = blocks.expand(rows, -1).contiguous()
+    cand[-1].fill_(-1)
+    cand[-1, :2] = 5  # A duplicate block contributes only eight keys.
+    idx, sc = _run_decode(
+        q,
+        w,
+        ctx,
+        paged,
+        top_k,
+        candidate_blocks=cand,
+        finite_only=True,
+        enable_pdl=enable_pdl,
+    )
+
+    tied_scores = torch.zeros(lens[0], device=dev)
+    _check_row(idx[0], sc[0], tied_scores, top_k, False, "crowded tie")
+    empty_scores = torch.empty(0, device=dev)
+    for r in range(1, 6):
+        _check_row(idx[r], sc[r], empty_scores, top_k, False, f"empty row {r}")
+    expected = _scores(q.value[6], w[6:7], paged.request_keys(6, lens[6]))[0]
+    _check_row(idx[6], sc[6], expected, top_k, False, "finite shortlist")
+    expected = _scores(q.value[-1], w[-1:], paged.request_keys(7, lens[-1]))[0]
+    _check_row(idx[-1, :8] - 40, sc[-1, :8], expected[40:48], 8, False, "duplicate")
+    assert (idx[-1, 8:] == -1).all()
+    assert (sc[-1, 8:] == -torch.inf).all()
+
+
+def test_paged_finite_candidates_cuda_graph():
+    """Replay a shortlist over changing scores and causal lengths."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(240)
+    paged = _Paged(True, 1, 64, 64, gen, dev)
+    q, w, ctx = _decode_inputs(True, 1, 1, 32, [8], gen, dev)
+    q.data.fill_(0x22)  # MXFP4 code 2 is 1.0.
+    q.scale.fill_(0x7F7F7F7F)
+    pages = paged.cache.flatten(1)
+    page = int(paged.table[0, 0])
+    pages[page, : 64 * 64].zero_()
+    pages[page, 64 * 64 :].fill_(0x7F)
+    pages[page, :64].fill_(0x22)  # Dot 128 for key 0, zero for the others.
+    cand = torch.tensor([[0]], dtype=torch.int32, device=dev)
+    idx = torch.empty(1, 8, dtype=torch.int32, device=dev)
+    sc = torch.empty(1, 8, dtype=torch.float32, device=dev)
+
+    def run():
+        return _run_decode(
+            q,
+            w,
+            ctx,
+            paged,
+            8,
+            candidate_blocks=cand,
+            finite_only=True,
+            indices=idx,
+            scores=sc,
+        )
+
+    w.fill_(1)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+
+    for length in (8, 4):
+        ctx.fill_(length)
+        w.fill_(1)
+        graph.replay()
+        assert torch.equal(
+            idx[0, :length].sort().values, torch.arange(length, device=dev)
+        )
+        assert sc[0, idx[0] == 0].item() == 4096
+
+        w.fill_(1e37)  # Only key 0 overflows the FP32 score.
+        graph.replay()
+        assert torch.equal(
+            idx[0, : length - 1].sort().values, torch.arange(1, length, device=dev)
+        )
+        assert (sc[0, : length - 1] == 0).all()
+        assert (idx[0, length - 1 :] == -1).all()
+        assert (sc[0, length - 1 :] == -torch.inf).all()
+
+    idx_only, no_scores = _run_decode(
+        q,
+        w,
+        ctx,
+        paged,
+        8,
+        candidate_blocks=cand,
+        finite_only=True,
+        return_scores=False,
+    )
+    assert no_scores is None
+    assert torch.equal(idx_only.sort().values, idx.sort().values)
+
+
+def test_paged_finite_candidates_validation():
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(3)
+    for fp4 in (False, True):
+        paged = _Paged(fp4, 1, 64, 64, gen, dev)
+        q, w, ctx = _decode_inputs(fp4, 1, 1, 32, [64], gen, dev)
+        cand = None if fp4 else torch.zeros(1, 1, dtype=torch.int32, device=dev)
+        with pytest.raises(
+            ValueError, match="finite_only requires paged MXFP4 candidate_blocks"
+        ):
+            _run_decode(q, w, ctx, paged, 8, candidate_blocks=cand, finite_only=True)
+    with pytest.raises(
+        ValueError, match="finite_only requires paged MXFP4 candidate_blocks"
+    ):
+        dsa_indexer_det_topk(
+            q.data, paged.cache, w, None, None, backend="sm120", finite_only=True
+        )
+
+
 @pytest.mark.parametrize("fp4", [False, True], ids=["fp8", "mxfp4"])
 def test_paged_candidates_all_blocks(fp4):
     """A row that lists every block of its keys ranks like the plain form."""

@@ -577,6 +577,7 @@ def dsa_indexer_det_topk_paged(
     candidate_blocks: Optional[torch.Tensor] = None,
     candidate_block_size: int = 8,
     candidate_out: Optional[torch.Tensor] = None,
+    finite_only: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """The paged form (see flashinfer.dsa_indexer.dsa_indexer_det_topk).
 
@@ -585,6 +586,8 @@ def dsa_indexer_det_topk_paged(
     bounds every row's keys (not checked on the device) and fixes the launches.
     """
     fp4 = q_scale is not None
+    if finite_only and (not fp4 or candidate_blocks is None):
+        raise ValueError("finite_only requires paged MXFP4 candidate_blocks")
     if q.dim() != 4:
         raise ValueError("q must be [B, next_n, H, D]")
     batch, next_n, num_heads, _ = q.shape
@@ -705,7 +708,9 @@ def dsa_indexer_det_topk_paged(
         and (next_n >= 4 or num_rows > (8 if fp4 else 16))
         else 1
     )
-    _module().run_decode(
+    module = _module()
+    run = module.run_prefill_candidates if finite_only else module.run_decode
+    run(
         q,
         pages,
         w,

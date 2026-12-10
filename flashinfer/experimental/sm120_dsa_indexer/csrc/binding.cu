@@ -1044,6 +1044,7 @@ void launch_scan(Kernel kernel, const ScanParams& p, const void* q, const void* 
 // of 4) and blk_len [num_rows] int32 are scratch, and blk_long_ws (when the
 // bound has more than kRowSelKeys blocks) the block rows' selection state,
 // like long_ws.
+template <bool kFiniteOnly>
 void RunDecode(TensorView q, TensorView kv, TensorView w, TensorView row_len,
                TensorView block_table, int64_t page_rows, int64_t unit_rows, int64_t units_per_req,
                int64_t top_k, int64_t max_context_len, Optional<TensorView> q_sf,
@@ -1102,6 +1103,9 @@ void RunDecode(TensorView q, TensorView kv, TensorView w, TensorView row_len,
   const bool cand = cand_blocks.has_value();
   const bool source = cand_out.has_value();
   TVM_FFI_ICHECK(!(cand && source)) << "a row takes candidate blocks or publishes them, not both";
+  if constexpr (kFiniteOnly) {
+    TVM_FFI_ICHECK(cand && fp4) << "finite_only requires paged MXFP4 candidate_blocks";
+  }
   int num_cands = 0;
   // The scan's rows: the keys, or in candidate mode the virtual rows.
   int64_t scan_len = max_context_len;
@@ -1277,9 +1281,14 @@ void RunDecode(TensorView q, TensorView kv, TensorView w, TensorView row_len,
   sp.cand = p.cand;
   sp.cand_stride = p.cand_stride;
   sp.cand_shift = p.cand_shift;
-  // A CTA a row, then (where a row may be long) one wave for the long rows.
-  launch_ex(keep ? select_kernel<true> : select_kernel<false>, num_rows + (may_long ? S : 0),
-            kSelThreads, 0, stream, enable_pdl, false, sp);
+  // Candidate rows are bounded by kRowSelKeys; only the default route can
+  // need an extra wave for multi-CTA selection.
+  if constexpr (kFiniteOnly) {
+    launch_ex(select_kernel<false, true>, num_rows, kSelThreads, 0, stream, enable_pdl, false, sp);
+  } else {
+    launch_ex(keep ? select_kernel<true> : select_kernel<false>, num_rows + (may_long ? S : 0),
+              kSelThreads, 0, stream, enable_pdl, false, sp);
+  }
   check_launch("decode select");
   if (source) {
     // The block rows, ranked like key rows: their ids are block ids.
@@ -1307,6 +1316,8 @@ int64_t DecodeRowSelKeys() { return kRowSelKeys; }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(launch_sms, flashinfer::sm120_dsa_indexer::LaunchSms);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rest_min_keys, flashinfer::sm120_dsa_indexer::RestMinKeys);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, flashinfer::sm120_dsa_indexer::Run);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_decode, flashinfer::sm120_dsa_indexer::RunDecode);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_decode, flashinfer::sm120_dsa_indexer::RunDecode<false>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_prefill_candidates,
+                              flashinfer::sm120_dsa_indexer::RunDecode<true>);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_long_words, flashinfer::sm120_dsa_indexer::DecodeLongWords);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_row_sel_keys, flashinfer::sm120_dsa_indexer::DecodeRowSelKeys);

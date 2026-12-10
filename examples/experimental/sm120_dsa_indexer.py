@@ -60,3 +60,27 @@ idx, scores = dsa_indexer_det_topk(
     context_lens=context_lens,
 )
 print("paged selected per row:", (idx >= 0).sum(1).tolist())  # min(top_k, context_len)
+
+# Paged MXFP4 consumer: select only finite scores from one listed 8-key block.
+# Packed value code 2 is 1.0; UE8M0 scale byte 0x7F also represents 1.0.
+q_mxfp4 = torch.full((1, 1, H, D // 2), 0x22, dtype=torch.uint8, device=dev)
+q_scale = torch.full((1, 1, H), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+page = torch.zeros((1, P, D // 2 + 4), dtype=torch.uint8, device=dev)
+page.flatten(1)[:, P * (D // 2) :].fill_(0x7F)
+page.flatten(1)[:, : D // 2].fill_(0x22)  # The first key's dot product is 128.
+idx, _ = dsa_indexer_det_topk(
+    q_mxfp4,
+    page,
+    torch.full((1, H), 1e37, device=dev),  # The first key's score overflows.
+    None,
+    None,
+    top_k=8,
+    backend="sm120",
+    q_scale=q_scale,
+    block_table=torch.zeros((1, 1), dtype=torch.int32, device=dev),
+    context_lens=torch.full((1, 1), 8, dtype=torch.int32, device=dev),
+    candidate_blocks=torch.zeros((1, 1), dtype=torch.int32, device=dev),
+    finite_only=True,
+)
+assert idx[0, :7].sort().values.tolist() == list(range(1, 8))
+assert idx[0, 7].item() == -1
