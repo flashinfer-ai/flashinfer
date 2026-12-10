@@ -1258,9 +1258,9 @@ _MLA_DECODE_BACKEND_DOMAINS = {
     },
 }
 
-# Largest batch x heads x q_len: the softmax slab overruns the workspace, so
-# the LSE guard subcheck is skipped and only the output path is checked.
 _MLA_DECODE_REGULAR_EXTRA = [
+    # Largest batch x heads x q_len: the softmax slab overruns the workspace,
+    # so the LSE guard subcheck is skipped and only the output path is checked.
     (
         supported_mla_layer_dimensions[0],
         1024,
@@ -1273,6 +1273,20 @@ _MLA_DECODE_REGULAR_EXTRA = [
         "trtllm-gen",
         False,
         True,
+    ),
+    # Smaller MLA dimensions with the LSE check active.
+    (
+        supported_mla_layer_dimensions[2],
+        2,
+        1.0,
+        torch.bfloat16,
+        32,
+        1,
+        False,
+        None,
+        "trtllm-gen",
+        False,
+        False,
     ),
 ]
 
