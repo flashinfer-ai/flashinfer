@@ -48,9 +48,11 @@ using MicroTransposed =
 // quantization-group size alone does not determine FP32 reduction order.
 // Host validation accepts H=8/16/32/64. FullHeadTiles is selected for H%32==0;
 // the remaining cases contain only whole eight-head PV warps.
-template <bool Mega, int PQuantGroup = 32, bool FullHeadTiles = false, bool Inline = true>
+template <bool Mega, int PQuantGroup = 32, bool FullHeadTiles = false, bool Inline = true,
+          ScaleMode Scale = ScaleMode::Ue8m0G32>
 __global__ __launch_bounds__(384, 1) void prefill(Params p) {
   static_assert(PQuantGroup == 32 || PQuantGroup == 64);
+  static_assert(Scale == ScaleMode::Ue8m0G32 || (!Mega && Inline));
   extern __shared__ __align__(128) unsigned char raw[];
   auto& sm = *reinterpret_cast<Shared*>(raw);
   const int lane = threadIdx.x % 32;
@@ -138,12 +140,15 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
                        : "memory");
         }
         // Publish READY through hardware completion of the preceding async
-        // copies. The loader can advance without waiting for those copies here.
-        k_pipeline.producer_commit(write_state, [](uint64_t const* barrier) {
-          unsigned address = __shfl_sync(0xffffffff, cute::cast_smem_ptr_to_uint(barrier), 0);
-          cutlass::arch::cpasync_barrier_arrive(
+        // copies. Use the .noinc variant directly so each producer thread
+        // arrives once (on copy completion) without an extra mbarrier.arrive.
+        {
+          unsigned address = __shfl_sync(
+              0xffffffff, cute::cast_smem_ptr_to_uint(k_pipeline.producer_get_barrier(write_state)),
+              0);
+          cutlass::arch::cpasync_barrier_arrive_noinc(
               reinterpret_cast<uint64_t const*>(__cvta_shared_to_generic(address)));
-        });
+        }
         ++write_state;
       }
     }
@@ -194,11 +199,13 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         }
         // Publish the async scale and payload copies through the same READY
         // handshake; hardware completes the copy-dependent arrival.
-        v_pipeline.producer_commit(write_state, [](uint64_t const* barrier) {
-          unsigned address = __shfl_sync(0xffffffff, cute::cast_smem_ptr_to_uint(barrier), 0);
-          cutlass::arch::cpasync_barrier_arrive(
+        {
+          unsigned address = __shfl_sync(
+              0xffffffff, cute::cast_smem_ptr_to_uint(v_pipeline.producer_get_barrier(write_state)),
+              0);
+          cutlass::arch::cpasync_barrier_arrive_noinc(
               reinterpret_cast<uint64_t const*>(__cvta_shared_to_generic(address)));
-        });
+        }
         ++write_state;
       }
     }
@@ -217,47 +224,99 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
     auto cQ = make_identity_tensor(Shape<_16, _256>{});
     auto tQcQ = thr_mma.partition_A(cQ);
     auto tQrQ = make_tensor<E4>(shape(tQcQ));
-    auto rQScale = make_tensor<float>(Shape<_2, _8>{});
+    constexpr int QScaleGroups = Scale == ScaleMode::ArbitraryFp32G128 ? 2 : 8;
+    auto rQScale = make_tensor<float>(Shape<_2, Int<QScaleGroups>>{});
     const int h0 = head_base + (warp % 2) * 16;
     const int d0 = (warp / 2) * 256;
-// No Q SMEM stage. Each A fragment has two rows, eight features/row/lane.
+    // No Q SMEM stage. Each A fragment has two rows, eight features/row/lane.
+    if constexpr (Scale == ScaleMode::ArbitraryFp32G128) {
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      float q[16];
+      for (int micro = 0; micro < 2; ++micro) {
+        float amax[2] = {1.e-4f, 1.e-4f};
 #pragma unroll
-      for (int v = 0; v < 16; v += 4) {
-        auto coord = tQcQ(v, 0, k);
-        int h = h0 + get<0>(coord), d = d0 + get<1>(coord);
-        uint2 packed =
-            h < p.heads
-                ? *reinterpret_cast<const uint2*>(p.q + (size_t(token) * p.heads + h) * 512 + d)
-                : make_uint2(0, 0);
-        auto q4 = make_tensor(make_rmem_ptr(reinterpret_cast<bf16*>(&packed)), Layout<_4>{});
+        for (int ks = 0; ks < 4; ++ks) {
+          int k = micro * 4 + ks;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          float x = to_float(q4(j));
-          if (Mega && d + j >= 448) {
-            float y = to_float(q4(j ^ 1));
-            x = to_float(to_bf16(mega_rotate<false>(x, y, d + j, cs)));
+          for (int v = 0; v < 16; v += 4) {
+            auto coord = tQcQ(v, 0, k);
+            int h = h0 + get<0>(coord), d = d0 + get<1>(coord);
+            uint2 packed =
+                h < p.heads
+                    ? *reinterpret_cast<const uint2*>(p.q + (size_t(token) * p.heads + h) * 512 + d)
+                    : make_uint2(0, 0);
+            auto q4 = make_tensor(make_rmem_ptr(reinterpret_cast<bf16*>(&packed)), Layout<_4>{});
+            int row = (v / 4) & 1;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) amax[row] = fmaxf(amax[row], fabsf(to_float(q4(j))));
           }
-          q[v + j] = x;
         }
-      }
+        float inv[2];
 #pragma unroll
-      for (int row = 0; row < 2; ++row) {
-        float amax = 1.e-4f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(q[(j / 4) * 8 + row * 4 + j % 4]));
-        amax = row_max4(amax);
-        uint32_t bits = (__float_as_uint(amax / 448.f) + 0x007fffff) & 0x7f800000;
-        float scale = __uint_as_float(bits);
-        rQScale(row, k) = scale;
+        for (int row = 0; row < 2; ++row) {
+          float scale = row_max4(amax[row]) / 448.f;
+          rQScale(row, micro) = scale;
+          inv[row] = 1.f / scale;
+        }
         auto rQ_packed = recast<uint32_t>(tQrQ);
 #pragma unroll
-        for (int part = 0; part < 2; ++part) {
-          int v = part * 8 + row * 4;
-          rQ_packed(part * 2 + row, 0, k) =
-              cvt_e4m3x4(q[v] / scale, q[v + 1] / scale, q[v + 2] / scale, q[v + 3] / scale);
+        for (int ks = 0; ks < 4; ++ks) {
+          int k = micro * 4 + ks;
+#pragma unroll
+          for (int v = 0; v < 16; v += 4) {
+            auto coord = tQcQ(v, 0, k);
+            int h = h0 + get<0>(coord), d = d0 + get<1>(coord);
+            uint2 packed =
+                h < p.heads
+                    ? *reinterpret_cast<const uint2*>(p.q + (size_t(token) * p.heads + h) * 512 + d)
+                    : make_uint2(0, 0);
+            auto q4 = make_tensor(make_rmem_ptr(reinterpret_cast<bf16*>(&packed)), Layout<_4>{});
+            int row = (v / 4) & 1;
+            int part = v / 8;
+            float s = inv[row];
+            rQ_packed(part * 2 + row, 0, k) = cvt_e4m3x4(to_float(q4(0)) * s, to_float(q4(1)) * s,
+                                                         to_float(q4(2)) * s, to_float(q4(3)) * s);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        float q[16];
+#pragma unroll
+        for (int v = 0; v < 16; v += 4) {
+          auto coord = tQcQ(v, 0, k);
+          int h = h0 + get<0>(coord), d = d0 + get<1>(coord);
+          uint2 packed =
+              h < p.heads
+                  ? *reinterpret_cast<const uint2*>(p.q + (size_t(token) * p.heads + h) * 512 + d)
+                  : make_uint2(0, 0);
+          auto q4 = make_tensor(make_rmem_ptr(reinterpret_cast<bf16*>(&packed)), Layout<_4>{});
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float x = to_float(q4(j));
+            if (Mega && d + j >= 448) {
+              float y = to_float(q4(j ^ 1));
+              x = to_float(to_bf16(mega_rotate<false>(x, y, d + j, cs)));
+            }
+            q[v + j] = x;
+          }
+        }
+#pragma unroll
+        for (int row = 0; row < 2; ++row) {
+          float amax = 1.e-4f;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(q[(j / 4) * 8 + row * 4 + j % 4]));
+          amax = row_max4(amax);
+          uint32_t bits = (__float_as_uint(amax / 448.f) + 0x007fffff) & 0x7f800000;
+          float scale = __uint_as_float(bits);
+          rQScale(row, k) = scale;
+          auto rQ_packed = recast<uint32_t>(tQrQ);
+#pragma unroll
+          for (int part = 0; part < 2; ++part) {
+            int v = part * 8 + row * 4;
+            rQ_packed(part * 2 + row, 0, k) =
+                cvt_e4m3x4(q[v] / scale, q[v + 1] / scale, q[v + 2] / scale, q[v + 3] / scale);
+          }
         }
       }
     }
@@ -279,54 +338,101 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
       // Contract the warp's 256 features in eight 32-feature MMA steps.
       // Each READY microtile supplies four steps; release it after the last read.
       // Capture all scales for this feature half on the first READY microtile.
-      auto rKScale = make_tensor<uint32_t>(Shape<_2, _2, _8>{});  // (micro, candidate-pair, N tile)
-#pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        const int micro = k / 4;
-        const int stage = read_state.index();
-        if (k % 4 == 0) {
-          k_pipeline.consumer_wait(read_state);
-          if (k == 0) {
-#pragma unroll
-            for (int n = 0; n < 8; ++n) {
-#pragma unroll
-              for (int c = 0; c < 2; ++c) {
-                int candidate = get<1>(tScS(c, 0, n));
-                uint2 packed =
-                    *reinterpret_cast<const uint2*>(sm.k_sf[slot] + candidate * 16 + d0 / 32);
-                rKScale(0, c, n) = packed.x;
-                rKScale(1, c, n) = packed.y;
-              }
-            }
-          }
-        }
-        auto sK =
-            make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.k[stage][warp / 2])), MicroLayout{});
-        auto sKTile = local_tile(sK, Shape<_64, _32>{}, make_coord(_0{}, k % 4));
-        auto tSrK = make_tensor<E4>(Shape<Shape<_4, _2>, _8, _1>{});
-        auto rPartial = thr_mma.partition_fragment_C(cS);
-        clear(rPartial);
+      if constexpr (Scale == ScaleMode::ArbitraryFp32G128) {
         auto copy_mma = make_tiled_mma(SM89_16x8x32_F32E4M3E4M3F32_TN{},
                                        Layout<Shape<_1, _1, _1>>{}, Tile<_16, _16, _32>{});
         auto copy_k = make_tiled_copy_B(Copy_Atom<SM75_U32x4_LDSM_N, E4>{}, copy_mma);
         auto thr_copy_k = copy_k.get_slice(lane);
-        auto tSrK_cv = thr_copy_k.retile_D(tSrK);
-        copy(copy_k, thr_copy_k.partition_S(sKTile), tSrK_cv);
-        gemm(mma, tQrQ(_, _, k), tSrK(_, _, 0), rPartial);
+        auto rPartial = thr_mma.partition_fragment_C(cS);
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int micro = 0; micro < 2; ++micro) {
+          const int stage = read_state.index();
+          k_pipeline.consumer_wait(read_state);
+          auto rKScale = make_tensor<float>(Shape<_2, _8>{});  // (candidate-pair, N tile)
+          const int g_off = ((d0 / 128) + micro) * 4;
 #pragma unroll
-          for (int v = 0; v < 4; ++v) {
-            auto coord = tScS(v, 0, n);
-            int row = get<0>(coord) / 8;
-            uint8_t sf = (rKScale(micro, v % 2, n) >> ((k % 4) * 8)) & 255;
-            float scale = rQScale(row, k) * ue8(sf);
-            tSrS(v, 0, n) += rPartial(v, 0, n) * scale;
+          for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+              int candidate = get<1>(tScS(c, 0, n));
+              rKScale(c, n) =
+                  *reinterpret_cast<const float*>(sm.k_sf[slot] + candidate * 16 + g_off);
+            }
           }
-        }
-        if (k % 4 == 3) {
+          clear(rPartial);
+          auto sK = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.k[stage][warp / 2])),
+                                MicroLayout{});
+#pragma unroll
+          for (int ks = 0; ks < 4; ++ks) {
+            auto sKTile = local_tile(sK, Shape<_64, _32>{}, make_coord(_0{}, ks));
+            auto tSrK = make_tensor<E4>(Shape<Shape<_4, _2>, _8, _1>{});
+            auto tSrK_cv = thr_copy_k.retile_D(tSrK);
+            copy(copy_k, thr_copy_k.partition_S(sKTile), tSrK_cv);
+            gemm(mma, tQrQ(_, _, micro * 4 + ks), tSrK(_, _, 0), rPartial);
+          }
           k_pipeline.consumer_release(read_state);
           ++read_state;
+#pragma unroll
+          for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+              int row = get<0>(tScS(v, 0, n)) / 8;
+              float scale = rQScale(row, micro) * rKScale(v % 2, n);
+              tSrS(v, 0, n) = fmaf(rPartial(v, 0, n), scale, tSrS(v, 0, n));
+            }
+          }
+        }
+      } else {
+        auto rKScale =
+            make_tensor<uint32_t>(Shape<_2, _2, _8>{});  // (micro, candidate-pair, N tile)
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int micro = k / 4;
+          const int stage = read_state.index();
+          if (k % 4 == 0) {
+            k_pipeline.consumer_wait(read_state);
+            if (k == 0) {
+#pragma unroll
+              for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                  int candidate = get<1>(tScS(c, 0, n));
+                  uint2 packed =
+                      *reinterpret_cast<const uint2*>(sm.k_sf[slot] + candidate * 16 + d0 / 32);
+                  rKScale(0, c, n) = packed.x;
+                  rKScale(1, c, n) = packed.y;
+                }
+              }
+            }
+          }
+          auto sK = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.k[stage][warp / 2])),
+                                MicroLayout{});
+          auto sKTile = local_tile(sK, Shape<_64, _32>{}, make_coord(_0{}, k % 4));
+          auto tSrK = make_tensor<E4>(Shape<Shape<_4, _2>, _8, _1>{});
+          auto rPartial = thr_mma.partition_fragment_C(cS);
+          clear(rPartial);
+          auto copy_mma = make_tiled_mma(SM89_16x8x32_F32E4M3E4M3F32_TN{},
+                                         Layout<Shape<_1, _1, _1>>{}, Tile<_16, _16, _32>{});
+          auto copy_k = make_tiled_copy_B(Copy_Atom<SM75_U32x4_LDSM_N, E4>{}, copy_mma);
+          auto thr_copy_k = copy_k.get_slice(lane);
+          auto tSrK_cv = thr_copy_k.retile_D(tSrK);
+          copy(copy_k, thr_copy_k.partition_S(sKTile), tSrK_cv);
+          gemm(mma, tQrQ(_, _, k), tSrK(_, _, 0), rPartial);
+#pragma unroll
+          for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+              auto coord = tScS(v, 0, n);
+              int row = get<0>(coord) / 8;
+              uint8_t sf = (rKScale(micro, v % 2, n) >> ((k % 4) * 8)) & 255;
+              float scale = rQScale(row, k) * ue8(sf);
+              tSrS(v, 0, n) += rPartial(v, 0, n) * scale;
+            }
+          }
+          if (k % 4 == 3) {
+            k_pipeline.consumer_release(read_state);
+            ++read_state;
+          }
         }
       }
       // Combine feature halves: warps 0/1 store their partial scores; warps 2/3
@@ -426,87 +532,161 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
       }
       // Visit all 16 output-feature groups (32 features each). Four groups
       // consume one 128-feature V microtile, followed by its FREE release.
-      // A native-layout word holds four adjacent feature-group scales for one
-      // candidate. Load it once per microtile and select its byte per group.
-      auto rVScale = make_tensor<uint32_t>(Shape<_8, _2>{});  // (candidate fragment, K tile)
+      if constexpr (Scale == ScaleMode::ArbitraryFp32G128) {
+        // Each 128-feature V microtile shares one FP32 scale per candidate.
+        auto tiled_copy = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
+        auto thr_copy = tiled_copy.get_slice(lane);
+        auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
 #pragma unroll
-      for (int group = 0; group < 16; ++group) {
-        const int micro = group / 4;
-        const int stage = read_state.index();
-        if (group % 4 == 0) {
+        for (int micro = 0; micro < 4; ++micro) {
+          const int stage = read_state.index();
           v_pipeline.consumer_wait(read_state);
+          auto rScaled = make_tensor_like(rP);
 #pragma unroll
           for (int k = 0; k < 2; ++k) {
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
               int n = get<1>(tPcP(v, 0, k));
-              rVScale(v, k) =
-                  *reinterpret_cast<const uint32_t*>(sm.v_sf[slot] + n * 16 + micro * 4);
+              float vs = *reinterpret_cast<const float*>(sm.v_sf[slot] + n * 16 + micro * 4);
+              rScaled(v, 0, k) = rP(v, 0, k) * vs;
             }
           }
-        }
-        // Fold V's per-candidate scale into P for this output-feature group:
-        // rScaled[h,n] = P[h,n] * V_scale[n,group]. Requantize that product
-        // over PQuantGroup candidates; MMA consumes the stored FP8 V bytes.
-        auto rScaled = make_tensor_like(rP);
+          float p_scale[64 / PQuantGroup];
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
+          for (int g = 0; g < 64 / PQuantGroup; ++g) {
+            float amax = 1.e-10f;
 #pragma unroll
-          for (int v = 0; v < 8; ++v)
-            rScaled(v, 0, k) = rP(v, 0, k) * ue8((rVScale(v, k) >> ((group % 4) * 8)) & 255);
-        }
-        // B's K mode is (candidate=32, candidate-group=2). Keep the
-        // 64-candidate load tile independent of the P quantization extent.
-        float p_scale[64 / PQuantGroup];
+            for (int k = 0; k < PQuantGroup / 32; ++k) {
 #pragma unroll
-        for (int g = 0; g < 64 / PQuantGroup; ++g) {
-          float amax = 1.e-10f;
-#pragma unroll
-          for (int k = 0; k < PQuantGroup / 32; ++k) {
-#pragma unroll
-            for (int v = 0; v < 8; ++v)
-              amax = fmaxf(amax, fabsf(rScaled(v, 0, g * (PQuantGroup / 32) + k)));
+              for (int v = 0; v < 8; ++v)
+                amax = fmaxf(amax, fabsf(rScaled(v, 0, g * (PQuantGroup / 32) + k)));
+            }
+            p_scale[g] = row_max4(amax) / 448.f;
           }
-          p_scale[g] = row_max4(amax) / 448.f;
-        }
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          auto rP8_packed = recast<uint32_t>(rP8(_, _, k));
-          float scale = p_scale[k / (PQuantGroup / 32)];
+          for (int k = 0; k < 2; ++k) {
+            auto rP8_packed = recast<uint32_t>(rP8(_, _, k));
+            float inv = 1.f / p_scale[k / (PQuantGroup / 32)];
 #pragma unroll
-          for (int i = 0; i < size(rP8_packed); ++i)
-            rP8_packed(i) =
-                cvt_e4m3x4(rScaled(i * 4, 0, k) / scale, rScaled(i * 4 + 1, 0, k) / scale,
-                           rScaled(i * 4 + 2, 0, k) / scale, rScaled(i * 4 + 3, 0, k) / scale);
-        }
-        auto sVStage =
-            make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.v[stage])), MicroTransposed{});
-        auto sV = local_tile(sVStage, Shape<_32, _64>{}, make_coord(group % 4, _0{}));
-        auto rV = thr_mma.partition_fragment_A(sV);
-        auto tiled_copy = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
-        auto thr_copy = tiled_copy.get_slice(lane);
-        auto rV_cv = thr_copy.retile_D(rV);
-        copy(tiled_copy, thr_copy.partition_S(sV), rV_cv);
-        auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
-#pragma unroll
-        for (int g = 0; g < 64 / PQuantGroup; ++g) {
-          clear(rPV);
-          if constexpr (PQuantGroup == 64)
-            gemm(mma, rV, rP8, rPV);
-          else
-            gemm(mma, rV(_, _, g), rP8(_, _, g), rPV);
-          float scale0 = __shfl_sync(0xffffffff, p_scale[g], (lane % 4) * 8);
-          float scale1 = __shfl_sync(0xffffffff, p_scale[g], (lane % 4) * 8 + 4);
-#pragma unroll
-          for (int m = 0; m < 2; ++m) {
-#pragma unroll
-            for (int v = 0; v < 4; ++v)
-              rO(v, group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 == 0 ? scale0 : scale1);
+            for (int i = 0; i < size(rP8_packed); ++i) {
+              rP8_packed(i) =
+                  cvt_e4m3x4(rScaled(i * 4, 0, k) * inv, rScaled(i * 4 + 1, 0, k) * inv,
+                             rScaled(i * 4 + 2, 0, k) * inv, rScaled(i * 4 + 3, 0, k) * inv);
+            }
           }
-        }
-        if (group % 4 == 3) {
+          auto sVStage =
+              make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.v[stage])), MicroTransposed{});
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            int group = micro * 4 + sub;
+            auto sV = local_tile(sVStage, Shape<_32, _64>{}, make_coord(sub, _0{}));
+            auto rV = thr_mma.partition_fragment_A(sV);
+            auto rV_cv = thr_copy.retile_D(rV);
+            copy(tiled_copy, thr_copy.partition_S(sV), rV_cv);
+#pragma unroll
+            for (int g = 0; g < 64 / PQuantGroup; ++g) {
+              clear(rPV);
+              if constexpr (PQuantGroup == 64) {
+                gemm(mma, rV, rP8, rPV);
+              } else {
+                gemm(mma, rV(_, _, g), rP8(_, _, g), rPV);
+              }
+              float scale0 = __shfl_sync(0xffffffff, p_scale[g], (lane % 4) * 8);
+              float scale1 = __shfl_sync(0xffffffff, p_scale[g], (lane % 4) * 8 + 4);
+#pragma unroll
+              for (int m = 0; m < 2; ++m) {
+#pragma unroll
+                for (int v = 0; v < 4; ++v)
+                  rO(v, group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 == 0 ? scale0 : scale1);
+              }
+            }
+          }
           v_pipeline.consumer_release(read_state);
           ++read_state;
+        }
+      } else {
+        // A native-layout word holds four adjacent feature-group scales for one
+        // candidate. Load it once per microtile and select its byte per group.
+        auto rVScale = make_tensor<uint32_t>(Shape<_8, _2>{});  // (candidate fragment, K tile)
+#pragma unroll
+        for (int group = 0; group < 16; ++group) {
+          const int micro = group / 4;
+          const int stage = read_state.index();
+          if (group % 4 == 0) {
+            v_pipeline.consumer_wait(read_state);
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+#pragma unroll
+              for (int v = 0; v < 8; ++v) {
+                int n = get<1>(tPcP(v, 0, k));
+                rVScale(v, k) =
+                    *reinterpret_cast<const uint32_t*>(sm.v_sf[slot] + n * 16 + micro * 4);
+              }
+            }
+          }
+          // Fold V's per-candidate scale into P for this output-feature group:
+          // rScaled[h,n] = P[h,n] * V_scale[n,group]. Requantize that product
+          // over PQuantGroup candidates; MMA consumes the stored FP8 V bytes.
+          auto rScaled = make_tensor_like(rP);
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v)
+              rScaled(v, 0, k) = rP(v, 0, k) * ue8((rVScale(v, k) >> ((group % 4) * 8)) & 255);
+          }
+          // B's K mode is (candidate=32, candidate-group=2). Keep the
+          // 64-candidate load tile independent of the P quantization extent.
+          float p_scale[64 / PQuantGroup];
+#pragma unroll
+          for (int g = 0; g < 64 / PQuantGroup; ++g) {
+            float amax = 1.e-10f;
+#pragma unroll
+            for (int k = 0; k < PQuantGroup / 32; ++k) {
+#pragma unroll
+              for (int v = 0; v < 8; ++v)
+                amax = fmaxf(amax, fabsf(rScaled(v, 0, g * (PQuantGroup / 32) + k)));
+            }
+            p_scale[g] = row_max4(amax) / 448.f;
+          }
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            auto rP8_packed = recast<uint32_t>(rP8(_, _, k));
+            float scale = p_scale[k / (PQuantGroup / 32)];
+#pragma unroll
+            for (int i = 0; i < size(rP8_packed); ++i)
+              rP8_packed(i) =
+                  cvt_e4m3x4(rScaled(i * 4, 0, k) / scale, rScaled(i * 4 + 1, 0, k) / scale,
+                             rScaled(i * 4 + 2, 0, k) / scale, rScaled(i * 4 + 3, 0, k) / scale);
+          }
+          auto sVStage =
+              make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.v[stage])), MicroTransposed{});
+          auto sV = local_tile(sVStage, Shape<_32, _64>{}, make_coord(group % 4, _0{}));
+          auto rV = thr_mma.partition_fragment_A(sV);
+          auto tiled_copy = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
+          auto thr_copy = tiled_copy.get_slice(lane);
+          auto rV_cv = thr_copy.retile_D(rV);
+          copy(tiled_copy, thr_copy.partition_S(sV), rV_cv);
+          auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
+#pragma unroll
+          for (int g = 0; g < 64 / PQuantGroup; ++g) {
+            clear(rPV);
+            if constexpr (PQuantGroup == 64)
+              gemm(mma, rV, rP8, rPV);
+            else
+              gemm(mma, rV(_, _, g), rP8(_, _, g), rPV);
+            float scale0 = __shfl_sync(0xffffffff, p_scale[g], (lane % 4) * 8);
+            float scale1 = __shfl_sync(0xffffffff, p_scale[g], (lane % 4) * 8 + 4);
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+#pragma unroll
+              for (int v = 0; v < 4; ++v)
+                rO(v, group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 == 0 ? scale0 : scale1);
+            }
+          }
+          if (group % 4 == 3) {
+            v_pipeline.consumer_release(read_state);
+            ++read_state;
+          }
         }
       }
     }

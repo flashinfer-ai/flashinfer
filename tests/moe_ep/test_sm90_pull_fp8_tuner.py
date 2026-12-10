@@ -146,6 +146,116 @@ class TestEightRankOverrides:
             max_tokens, fp8_scale_mode=scale_mode, world_size=world_size
         )
 
+    def test_ep8_and_internode_blockwise_workload_rules(self, monkeypatch):
+        pkg = _pkg()
+        pkg.bootstrap_paths()
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            TAIL_SPLIT_ENV,
+            select_heuristic_config,
+        )
+
+        monkeypatch.delenv(TAIL_SPLIT_ENV, raising=False)
+        # Wide EP8 blockwise (DSV4-Pro): mu >= 32 (T >= 256) uses native N256
+        # with 2-CTA token cluster, tail-split pairs, and one-wave grouping.
+        for tokens in (256, 512, 1024, 2048, 4096, 8192):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=7168,
+                intermediate=6144,
+                world_size=8,
+                num_total_experts=384,
+                num_topk=6,
+                ranks_per_node=8,
+            ).config
+            assert not cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
+            assert tuple(cfg.cluster_shape_mnk) == (2, 1, 1)
+            assert cfg.tail_split_pairs is True
+            assert cfg.group_hint is None
+            assert cfg.token_back_mode == "epi_warps"
+
+        # Narrow EP8 blockwise (Qwen3.8 Flash Next): mu >= 128 (T >= 1024) uses
+        # native N256 without cluster and with one-wave grouping.
+        for tokens in (1024, 2048, 4096, 8192, 16384, 32768):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=2560,
+                intermediate=1280,
+                world_size=8,
+                num_total_experts=512,
+                num_topk=10,
+                ranks_per_node=8,
+            ).config
+            assert not cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
+            assert tuple(cfg.cluster_shape_mnk) == (1, 1, 1)
+            assert cfg.tail_split_pairs is False
+            assert cfg.group_hint is None
+            assert cfg.token_back_mode == "epi_warps"
+
+        # Internode non-DSV4 blockwise (Qwen3.8 Flash Next EP16): stays on
+        # epi_warps for GIN early return and scales tile/cluster by mu.
+        for tokens, exp_cga in ((8, (2, 1, 1)), (16, (1, 1, 1)), (32, (1, 1, 1))):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=2560,
+                intermediate=1280,
+                world_size=16,
+                num_total_experts=512,
+                num_topk=10,
+                ranks_per_node=8,
+            ).config
+            assert cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (256, 16, 128)
+            assert tuple(cfg.cluster_shape_mnk) == exp_cga
+            assert cfg.token_back_mode == "epi_warps"
+        cfg64 = select_heuristic_config(
+            "blockwise",
+            64,
+            hidden=2560,
+            intermediate=1280,
+            world_size=16,
+            num_total_experts=512,
+            num_topk=10,
+            ranks_per_node=8,
+        ).config
+        assert cfg64.swap_ab and tuple(cfg64.mma_tiler_mnk) == (256, 32, 128)
+        for tokens in (128, 256, 512, 1024, 4096, 16384, 32768):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=2560,
+                intermediate=1280,
+                world_size=16,
+                num_total_experts=512,
+                num_topk=10,
+                ranks_per_node=8,
+            ).config
+            assert not cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
+            assert tuple(cfg.cluster_shape_mnk) == (1, 1, 1)
+            assert cfg.tail_split_pairs is False
+            assert cfg.group_hint is None
+            assert cfg.token_back_mode == "epi_warps"
+
+        cfg_wide = select_heuristic_config(
+            "blockwise",
+            1024,
+            hidden=4096,
+            intermediate=2048,
+            world_size=16,
+            num_total_experts=512,
+            num_topk=10,
+            ranks_per_node=8,
+        ).config
+        assert not cfg_wide.swap_ab
+        assert tuple(cfg_wide.mma_tiler_mnk) == (64, 256, 128)
+        assert tuple(cfg_wide.cluster_shape_mnk) == (2, 1, 1)
+        assert cfg_wide.token_back_mode == "epi_warps"
+
 
 class TestIsValid:
     def test_geometry_rules(self):
@@ -837,3 +947,836 @@ class TestShimAndBackendWiring:
                     dataclasses.replace(base, knobs="auto", compact_pull_buffer=compact)
                 )
                 assert backend._autotune_pending
+
+
+class TestHopperPushDispatchPolicy:
+    def test_workload_push_policy_and_wave_aligned_group_hint(self):
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            HopperMoeWorkload,
+            select_hopper_bf16_push_policy,
+            select_hopper_fp8_push_policy,
+            validate_hopper_dispatch_mode,
+            wave_aligned_swapab_group_hint,
+        )
+
+        # Wide synthetic EP8 (E=512, K=8, H=6144, I=3584) blockwise decode: T=1..16 -> Push N8; T>=32 -> Pull.
+        for t in (1, 2, 4, 8, 16):
+            w = HopperMoeWorkload(t, 8, 8, 512, 6144, 3584)
+            p = select_hopper_fp8_push_policy(w, scale_mode="blockwise")
+            assert p is not None and p.mma_tiler_mnk == (256, 8, 128)
+            assert p.sf_pushers == 1
+        assert (
+            select_hopper_fp8_push_policy(
+                HopperMoeWorkload(32, 8, 8, 512, 6144, 3584), scale_mode="blockwise"
+            )
+            is None
+        )
+        assert (
+            select_hopper_fp8_push_policy(
+                HopperMoeWorkload(64, 8, 8, 512, 6144, 3584), scale_mode="blockwise"
+            )
+            is None
+        )
+
+        # Narrow synthetic EP8 (E=256, K=8, H=3072, I=768) blockwise decode: T=1..16 -> Push N8; T=32 -> Push N16; T>=64 -> Pull.
+        for t in (1, 2, 4, 8, 16):
+            p = select_hopper_fp8_push_policy(
+                HopperMoeWorkload(t, 8, 8, 256, 3072, 768), scale_mode="blockwise"
+            )
+            assert p is not None and p.mma_tiler_mnk == (256, 8, 128)
+        p32 = select_hopper_fp8_push_policy(
+            HopperMoeWorkload(32, 8, 8, 256, 3072, 768), scale_mode="blockwise"
+        )
+        assert p32 is not None and p32.mma_tiler_mnk == (256, 16, 128)
+        assert (
+            select_hopper_fp8_push_policy(
+                HopperMoeWorkload(64, 8, 8, 256, 3072, 768), scale_mode="blockwise"
+            )
+            is None
+        )
+
+        # Large-weight wide synthetic EP8 (H=6144, I=3584, H*I=22M) per_tensor decode: T=1 -> Push N8; T>=2 -> Pull.
+        p_pt = select_hopper_fp8_push_policy(
+            HopperMoeWorkload(1, 8, 8, 512, 6144, 3584), scale_mode="per_tensor"
+        )
+        assert p_pt is not None and p_pt.mma_tiler_mnk == (256, 8, 128)
+        assert p_pt.sf_pushers == 0
+        for t in (2, 4, 8, 16, 32):
+            assert (
+                select_hopper_fp8_push_policy(
+                    HopperMoeWorkload(t, 8, 8, 512, 6144, 3584), scale_mode="per_tensor"
+                )
+                is None
+            )
+
+        # Smaller wide synthetic EP8 (H=6144, I=1536, H*I=9.4M) per_tensor decode: T=1..8 -> Push; T=16 (mu=4) -> Pull.
+        for t in (1, 2, 4, 8):
+            assert (
+                select_hopper_fp8_push_policy(
+                    HopperMoeWorkload(t, 8, 8, 256, 6144, 1536), scale_mode="per_tensor"
+                )
+                is not None
+            )
+        assert (
+            select_hopper_fp8_push_policy(
+                HopperMoeWorkload(16, 8, 8, 256, 6144, 1536), scale_mode="per_tensor"
+            )
+            is None
+        )
+
+        # Narrow synthetic EP8 per_tensor decode: T=1..32 -> Push.
+        for t in (1, 2, 4, 8, 16, 32):
+            p_qpt = select_hopper_fp8_push_policy(
+                HopperMoeWorkload(t, 8, 8, 256, 3072, 768), scale_mode="per_tensor"
+            )
+            assert p_qpt is not None and p_qpt.sf_pushers == 0
+
+        # Shared H100/H200 board classifier and balanced-route comm policy selectors.
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            classify_hopper_board,
+            select_fp8_forward_geometry,
+        )
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            select_hopper_fp8_comm_policy,
+        )
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+            select_hopper_bf16_comm_policy,
+        )
+
+        assert classify_hopper_board("NVIDIA H100 80GB HBM3") == "h100"
+        assert classify_hopper_board("NVIDIA H200") == "h200"
+        assert classify_hopper_board("") == "other"
+        # Dynamic max_active_clusters scales wave-aligned group_hint for non-132-SM GPUs.
+        g_114 = select_fp8_forward_geometry(
+            HopperMoeWorkload(64, 8, 8, 256, 3072, 768),
+            generate_c=False,
+            deterministic=False,
+            scale_mode="blockwise",
+            max_active_clusters=57,
+        )
+        assert g_114.group_hint is not None and g_114.group_hint <= 57
+        # H200 dense balanced inference selects rank_dedup="both" + reuse_dispatch_warps.
+        cp_h200 = select_hopper_fp8_comm_policy(
+            HopperMoeWorkload(16384, 4, 8, 256, 4096, 2048),
+            scale_mode="blockwise",
+            device_name="NVIDIA H200",
+            gate_up_clamp=10.0,
+        )
+        assert cp_h200.rank_dedup == "both"
+        assert cp_h200.token_back_mode == "reuse_dispatch_warps"
+        # H100 per_tensor dispatch window selects rank_dedup="dispatch".
+        cp_h100 = select_hopper_fp8_comm_policy(
+            HopperMoeWorkload(2560, 16, 8, 128, 2048, 512),
+            scale_mode="per_tensor",
+            device_name="NVIDIA H100 80GB HBM3",
+        )
+        assert cp_h100.rank_dedup == "dispatch"
+        # BF16 H100 stripe rule selects dispatch + stripe=1.
+        bf_h100 = select_hopper_bf16_comm_policy(
+            HopperMoeWorkload(2048, 4, 8, 128, 1536, 768),
+            device_name="NVIDIA H100 80GB HBM3",
+            inference_dispatch_stripe_rows=1,
+        )
+        assert bf_h100.rank_dedup == "dispatch"
+        assert bf_h100.rank_source_stripe_rows == 1
+
+        # Training / deterministic / single-rank stay Pull.
+        w_small = HopperMoeWorkload(8, 8, 8, 256, 6144, 1536)
+        assert select_hopper_fp8_push_policy(w_small, generate_c=True) is None
+        assert select_hopper_fp8_push_policy(w_small, deterministic=True) is None
+        assert (
+            select_hopper_fp8_push_policy(HopperMoeWorkload(8, 8, 1, 256, 6144, 1536))
+            is None
+        )
+        with pytest.raises(ValueError, match="inference-only"):
+            validate_hopper_dispatch_mode("push", generate_c=True, deterministic=False)
+
+        # BF16 decode: narrow T<=4 Push, wide T=1 Push / T>=2 Pull.
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(4, 8, 8, 256, 3072, 768))
+            is not None
+        )
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 8, 8, 256, 6144, 1536))
+            is not None
+        )
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(2, 8, 8, 256, 6144, 1536))
+            is None
+        )
+
+        # Wave-aligned group hint aligns multi-wave FC1 work to fc1_m.
+        gh = wave_aligned_swapab_group_hint(
+            max_active_clusters=128,
+            intermediate_gateup=4096,
+            tile_m=256,
+            token_tile=8,
+            cluster_m=1,
+            experts_per_rank=32,
+            mean_tokens_per_expert=1.0,
+            routed_tokens_per_rank=32,
+        )
+        assert gh > 0 and gh % 16 == 0
+
+    def test_shim_config_selects_push_intranode_and_keeps_internode_pull(
+        self, monkeypatch
+    ):
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
+            resolve_hopper_fp8_mega_moe_config,
+        )
+
+        monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+
+        # Intranode EP8 decode -> Push
+        cfg_push = resolve_hopper_fp8_mega_moe_config(
+            256, 8, 8, 3072, 768, 0, 8, fp8_scale_mode="blockwise"
+        )
+        assert cfg_push.dispatch_mode == "push"
+        assert cfg_push.swap_ab is True
+        assert cfg_push.mma_tiler_mnk == (256, 8, 128)
+        assert cfg_push.cluster_shape_mnk == (1, 1, 1)
+
+        # Env override forces Pull
+        monkeypatch.setenv("FLASHINFER_MOE_EP_DISPATCH_MODE", "pull")
+        cfg_pull = resolve_hopper_fp8_mega_moe_config(
+            256, 8, 8, 3072, 768, 0, 8, fp8_scale_mode="blockwise"
+        )
+        assert cfg_pull.dispatch_mode == "pull"
+        monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
+
+        # Internode EP16 (GIN) ALWAYS stays Pull even at T=8
+        cfg_gin = resolve_hopper_fp8_mega_moe_config(
+            256,
+            8,
+            8,
+            3072,
+            768,
+            0,
+            16,
+            fp8_scale_mode="blockwise",
+            ranks_per_node=8,
+            enable_nccl_gin=True,
+        )
+        assert cfg_gin.dispatch_mode == "pull"
+        assert cfg_gin.enable_nccl_gin is True
+
+        # Training ALWAYS stays Pull
+        cfg_train = resolve_hopper_fp8_mega_moe_config(
+            256, 8, 8, 3072, 768, 0, 8, fp8_scale_mode="blockwise", generate_c=True
+        )
+        assert cfg_train.dispatch_mode == "pull"
+
+    def test_hopper_fp4_push_policy_and_shim_resolution(self, monkeypatch):
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            HopperMoeWorkload,
+            select_hopper_fp4_push_policy,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+            _resolve_hopper_mxfp4_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_nvfp4 import (
+            _resolve_hopper_nvfp4_mega_moe_config,
+        )
+
+        monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+
+        # K=128 non-256-aligned I synthetic shape: T<=2 Push, T>=4 Pull on both EP4 & EP8.
+        for ep in (4, 8):
+            for t in (1, 2):
+                p = select_hopper_fp4_push_policy(
+                    HopperMoeWorkload(t, 8, ep, 256, 2048, 384), weight_format="nvfp4"
+                )
+                assert p is not None and p.mma_tiler_mnk == (256, 8, 128)
+                assert p.sm_reserve == "resident"
+            assert (
+                select_hopper_fp4_push_policy(
+                    HopperMoeWorkload(4, 8, ep, 256, 2048, 384), weight_format="nvfp4"
+                )
+                is None
+            )
+
+        # K=256 synthetic shape (e_local<=16 @ EP8 -> T<=64; e_local=32 @ EP4 -> T<=8).
+        for t in (1, 8, 32, 64):
+            p = select_hopper_fp4_push_policy(
+                HopperMoeWorkload(t, 8, 8, 128, 3072, 1024), weight_format="mxfp4"
+            )
+            assert p is not None and p.mma_tiler_mnk[2] == 256
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(8, 8, 4, 128, 3072, 1024), weight_format="mxfp4"
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(16, 8, 4, 128, 3072, 1024), weight_format="mxfp4"
+            )
+            is None
+        )
+
+        # K=256 large weight synthetic shape (H*I >= 20M): H100 uses Push only at T=1; T>=2 and H200 stay Pull.
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(1, 6, 8, 256, 6144, 3584),
+                weight_format="nvfp4",
+                device_name="NVIDIA H100 80GB HBM3",
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 6, 8, 256, 6144, 3584),
+                weight_format="nvfp4",
+                device_name="NVIDIA H100 80GB HBM3",
+            )
+            is None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(1, 6, 8, 256, 6144, 3584),
+                weight_format="nvfp4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+        # e_local > 32 wide shape (H > 4096, H*I < 20M): H100 keeps T<=4, H200 keeps T<=1.
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 8, 4, 256, 6144, 2048),
+                weight_format="mxfp4",
+                device_name="NVIDIA H100 80GB HBM3",
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 8, 4, 256, 6144, 2048),
+                weight_format="mxfp4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+
+        # Shim resolution: MXFP4 & NVFP4 auto-select Push in decode, Pull when forced or single-rank.
+        import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner as mxfp4_tuner
+
+        monkeypatch.setattr(
+            mxfp4_tuner,
+            "_current_hopper_device_identity",
+            lambda: ("NVIDIA H200", (9, 0), 132),
+        )
+        cfg_mx = _resolve_hopper_mxfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_mx.dispatch_mode == "push"
+        assert cfg_mx.mma_tiler_mnk == (256, 8, 256)
+
+        cfg_nv = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_nv.dispatch_mode == "push"
+        assert cfg_nv.mma_tiler_mnk == (256, 8, 256)
+        assert cfg_nv.nvfp4_fc1_k256_overlap is True
+
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_int4 import (
+            _resolve_hopper_int4_mega_moe_config,
+        )
+
+        cfg_i4 = _resolve_hopper_int4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_i4.dispatch_mode == "push"
+        assert cfg_i4.mma_tiler_mnk == (256, 8, 256)
+        cfg_i4_pull = _resolve_hopper_int4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, dispatch_mode="pull"
+        )
+        assert cfg_i4_pull.dispatch_mode == "pull"
+        # INT4 e_local=32 on H200: T<=4 Push for narrow (H<=4096), T=8 Pull; EP4 keeps T<=1.
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(4, 8, 8, 256, 3072, 1024),
+                weight_format="int4",
+                device_name="NVIDIA H200",
+            )
+            is not None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(8, 8, 8, 256, 3072, 1024),
+                weight_format="int4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+        assert (
+            select_hopper_fp4_push_policy(
+                HopperMoeWorkload(2, 8, 4, 128, 4096, 1536),
+                weight_format="int4",
+                device_name="NVIDIA H200",
+            )
+            is None
+        )
+
+        # FP8 heuristic_config forwards max_active_clusters for inference grouping.
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            resolve_hopper_fp8_config,
+        )
+
+        fp8_args = dict(
+            hidden=6144,
+            intermediate=4096,
+            world_size=8,
+            num_total_experts=512,
+            num_topk=8,
+        )
+        for clusters, expected_group in ((57, 56), (66, 64), (72, 72)):
+            sel = resolve_hopper_fp8_config(
+                "blockwise", 32, max_active_clusters=clusters, **fp8_args
+            )
+            assert sel.config.group_hint == expected_group
+        sel_train = resolve_hopper_fp8_config(
+            "blockwise",
+            32,
+            generate_c=True,
+            deterministic=True,
+            max_active_clusters=57,
+            **fp8_args,
+        )
+        assert sel_train.config.group_hint == 264
+
+        monkeypatch.setenv("FLASHINFER_MOE_EP_DISPATCH_MODE", "pull")
+        cfg_nv_pull = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0
+        )
+        assert cfg_nv_pull.dispatch_mode == "pull"
+        monkeypatch.delenv("FLASHINFER_MOE_EP_DISPATCH_MODE", raising=False)
+
+        cfg_ep1 = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 1, gate_up_clamp=10.0
+        )
+        assert cfg_ep1.dispatch_mode == "pull"
+
+        # split_reduce_tail=True (output_addend path) is Pull-only: auto falls back
+        # to Pull and explicit dispatch_mode="push" raises ValueError.
+        cfg_mx_split = _resolve_hopper_mxfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, split_reduce_tail=True
+        )
+        assert cfg_mx_split.dispatch_mode == "pull"
+        assert cfg_mx_split.split_reduce_tail is True
+        with pytest.raises(ValueError, match="split_reduce_tail"):
+            _resolve_hopper_mxfp4_mega_moe_config(
+                128,
+                8,
+                8,
+                3072,
+                1024,
+                0,
+                8,
+                gate_up_clamp=10.0,
+                dispatch_mode="push",
+                split_reduce_tail=True,
+            )
+
+    def test_stream_max_active_clusters(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import cutlass.utils as cutlass_utils
+        import torch
+
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import comm
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        seen = []
+
+        class _StreamAwareHw:
+            def __init__(self, device_id: int = 0):
+                self.device_id = device_id
+
+            def get_max_active_clusters(self, cluster_size: int, stream=None) -> int:
+                seen.append((self.device_id, cluster_size, stream))
+                return 96 // cluster_size if stream is not None else 132 // cluster_size
+
+        # Never pass synthetic stream handles (0x1234 / 0x5678) into the real
+        # CUDA driver's cuStreamGetGreenCtx on GPU runners (dereferences handle).
+        monkeypatch.setattr(comm, "_STREAM_MAX_CLUSTERS_CACHE", {})
+        monkeypatch.setattr(
+            comm,
+            "_stream_green_ctx_cache_key",
+            lambda ptr: (0, 0) if ptr == 0 else None,
+        )
+        monkeypatch.setattr(cutlass_utils, "HardwareInfo", _StreamAwareHw)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+        monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0x1234)
+        assert get_stream_max_active_clusters(2) == 48
+        assert seen[-1][0] == 2 and seen[-1][1] == 2 and seen[-1][2] is not None
+
+        # Zero raw stream handle (default stream) skips stream arg.
+        monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0)
+        assert get_stream_max_active_clusters(1) == 132
+        assert seen[-1][2] is None
+
+        # Legacy 0-arg / 1-arg HardwareInfo doubles still work via TypeError fallback.
+        monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0x5678)
+        monkeypatch.setattr(
+            cutlass_utils,
+            "HardwareInfo",
+            lambda: SimpleNamespace(get_max_active_clusters=lambda cs: 64 // cs),
+        )
+        assert get_stream_max_active_clusters(2) == 32
+
+        for green_key in ((0xCAFE, 7), (0xCAFE, -1)):
+            monkeypatch.setattr(
+                comm, "_stream_green_ctx_cache_key", lambda _: green_key
+            )
+            with pytest.raises(RuntimeError, match="stream-aware"):
+                get_stream_max_active_clusters(2)
+
+    def test_cluster_scale_forwarding_and_validation(self, monkeypatch):
+        import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner as mxfp4_tuner
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_bf16 import (
+            MegaMoEHopperBf16Config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
+            resolve_hopper_fp8_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_int4 import (
+            _resolve_hopper_int4_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+            _resolve_hopper_mxfp4_mega_moe_config,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_nvfp4 import (
+            _resolve_hopper_nvfp4_mega_moe_config,
+        )
+
+        monkeypatch.setattr(
+            mxfp4_tuner,
+            "_current_hopper_device_identity",
+            lambda: ("NVIDIA H200", (9, 0), 132),
+        )
+
+        # cluster_scale forwarding + validation across all Hopper precisions.
+        cfg_fp8 = resolve_hopper_fp8_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, fp8_scale_mode="blockwise", cluster_scale=0.5
+        )
+        assert cfg_fp8.cluster_scale == pytest.approx(0.5)
+        assert cfg_fp8.dispatch_mode == "push"
+
+        cfg_mx = _resolve_hopper_mxfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=0.5
+        )
+        assert cfg_mx.cluster_scale == pytest.approx(0.5)
+        cfg_mx_pull = _resolve_hopper_mxfp4_mega_moe_config(
+            128,
+            8,
+            8,
+            3072,
+            1024,
+            0,
+            8,
+            gate_up_clamp=10.0,
+            dispatch_mode="pull",
+            cluster_scale=0.5,
+        )
+        assert cfg_mx_pull.cluster_scale == pytest.approx(0.5)
+        assert cfg_mx_pull.dispatch_mode == "pull"
+
+        cfg_nv = _resolve_hopper_nvfp4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=0.5
+        )
+        assert cfg_nv.cluster_scale == pytest.approx(0.5)
+
+        cfg_int4 = _resolve_hopper_int4_mega_moe_config(
+            128, 8, 8, 3072, 1024, 0, 8, cluster_scale=0.5
+        )
+        assert cfg_int4.cluster_scale == pytest.approx(0.5)
+
+        for bad in (0.0, -0.25, 1.25):
+            with pytest.raises(ValueError, match="cluster_scale"):
+                resolve_hopper_fp8_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, cluster_scale=bad
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                MegaMoEHopperBf16Config(
+                    rank=0,
+                    world_size=8,
+                    num_tokens_per_rank=8,
+                    num_topk=8,
+                    num_total_experts=128,
+                    hidden=3072,
+                    intermediate=1024,
+                    cluster_scale=bad,
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                _resolve_hopper_mxfp4_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=bad
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                _resolve_hopper_nvfp4_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, cluster_scale=bad
+                )
+            with pytest.raises(ValueError, match="cluster_scale"):
+                _resolve_hopper_int4_mega_moe_config(
+                    128, 8, 8, 3072, 1024, 0, 8, cluster_scale=bad
+                )
+
+    def test_push_policy_respects_constructor_caps_and_partial_direct_output(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        import torch
+
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            HopperMoeWorkload,
+            select_hopper_bf16_push_policy,
+            select_hopper_fp4_push_policy,
+            select_hopper_fp8_push_policy,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_bf16 import (
+            MegaMoEHopperBf16Config,
+            MegaMoEHopperBf16Frontend,
+            MegaMoEHopperBf16Inputs,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
+            MegaMoEHopperFp8Config,
+            MegaMoEHopperFp8Frontend,
+            MegaMoEHopperFp8Inputs,
+            resolve_hopper_fp8_mega_moe_config,
+        )
+
+        # 1. Auto Push policy must reject experts_per_rank > 256 and world_size > 64.
+        over_e = HopperMoeWorkload(8, 8, 2, 1024, 256, 256)
+        assert over_e.experts_per_rank == 512
+        assert select_hopper_fp8_push_policy(over_e, scale_mode="blockwise") is None
+        assert select_hopper_fp8_push_policy(over_e, scale_mode="per_tensor") is None
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 8, 2, 1024, 256, 256))
+            is None
+        )
+        for fmt in ("mxfp4", "nvfp4", "int4"):
+            assert (
+                select_hopper_fp4_push_policy(
+                    HopperMoeWorkload(1, 8, 2, 1024, 256, 256), weight_format=fmt
+                )
+                is None
+            )
+
+        over_ws = HopperMoeWorkload(1, 4, 128, 256, 256, 256)
+        assert select_hopper_fp8_push_policy(over_ws, scale_mode="blockwise") is None
+        assert select_hopper_bf16_push_policy(over_ws) is None
+        assert select_hopper_fp4_push_policy(over_ws, weight_format="mxfp4") is None
+
+        # Boundary E_per_rank == 256 remains eligible for Push.
+        at_256 = HopperMoeWorkload(4, 8, 2, 512, 256, 256)
+        assert at_256.experts_per_rank == 256
+        assert select_hopper_fp8_push_policy(at_256, scale_mode="blockwise") is not None
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 8, 2, 512, 256, 256))
+            is not None
+        )
+
+        # End-to-end FP8 config resolution keeps Pull instead of raising later.
+        cfg_pull = resolve_hopper_fp8_mega_moe_config(
+            1024, 8, 8, 256, 256, 0, 2, fp8_scale_mode="blockwise"
+        )
+        assert cfg_pull.dispatch_mode == "pull"
+
+        # 2. Partial-batch direct_output validation for FP8 and BF16 frontends.
+        class _FakeCudaTensor:
+            def __init__(
+                self, shape, dtype, *, contiguous=True, ptr=0x1000, strides=None
+            ):
+                self.shape = tuple(shape)
+                self.ndim = len(self.shape)
+                self.dtype = dtype
+                self.is_cuda = True
+                self.device = SimpleNamespace(index=0)
+                self._contiguous = contiguous
+                self._ptr = ptr
+                self._strides = strides
+
+            def is_contiguous(self):
+                return self._contiguous
+
+            def data_ptr(self):
+                return self._ptr
+
+            def numel(self):
+                n = 1
+                for d in self.shape:
+                    n *= d
+                return n
+
+            def stride(self, dim=None):
+                if self._strides is not None:
+                    s = self._strides
+                else:
+                    s = []
+                    acc = 1
+                    for d in reversed(self.shape):
+                        s.append(acc)
+                        acc *= d
+                    s.reverse()
+                    s = tuple(s)
+                return s[dim] if dim is not None else s
+
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            "flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8.torch.Tensor",
+            _FakeCudaTensor,
+            raising=False,
+        )
+
+        # Verify FP8 _validate_inputs accepts (16, H) output_activation for buf_tokens=128.
+        cfg_fp8 = MegaMoEHopperFp8Config(
+            rank=0,
+            world_size=4,
+            num_tokens_per_rank=128,
+            num_topk=4,
+            num_total_experts=16,
+            hidden=256,
+            intermediate=256,
+            fp8_scale_mode="blockwise",
+            swap_ab=True,
+            mma_tiler_mnk=(256, 32, 128),
+        )
+        fe_fp8 = MegaMoEHopperFp8Frontend(cfg_fp8)
+        e_loc = cfg_fp8.num_experts_per_rank
+        fp8_base = dict(
+            activation=_FakeCudaTensor((128, 256), torch.float8_e4m3fn),
+            activation_sf=_FakeCudaTensor((128, 4), torch.float32),
+            topk_idx=_FakeCudaTensor((128, 4), torch.int64),
+            topk_weights=_FakeCudaTensor((128, 4), torch.float32),
+            fc1_weight=_FakeCudaTensor(
+                (e_loc, 256, 512), torch.float8_e4m3fn, strides=(256 * 512, 1, 256)
+            ),
+            fc1_weight_sf=_FakeCudaTensor((e_loc, 4, 2), torch.float32),
+            fc1_activation_dequant_scale=_FakeCudaTensor((1,), torch.float32),
+            fc1_weight_dequant_scale=_FakeCudaTensor((e_loc,), torch.float32),
+            fc2_weight=_FakeCudaTensor(
+                (e_loc, 256, 256), torch.float8_e4m3fn, strides=(256 * 256, 1, 256)
+            ),
+            fc2_weight_sf=_FakeCudaTensor((e_loc, 2, 2), torch.float32),
+            fc2_activation_dequant_scale=_FakeCudaTensor((1,), torch.float32),
+            fc2_weight_dequant_scale=_FakeCudaTensor((e_loc,), torch.float32),
+        )
+        # Valid partial output (16 < 128) succeeds:
+        fe_fp8._validate_inputs(
+            MegaMoEHopperFp8Inputs(
+                **fp8_base,
+                output_activation=_FakeCudaTensor((16, 256), torch.bfloat16),
+            ),
+            num_tokens=128,
+        )
+        # Oversized output (129 > 128) still fails:
+        with pytest.raises(ValueError, match="output_activation"):
+            fe_fp8._validate_inputs(
+                MegaMoEHopperFp8Inputs(
+                    **fp8_base,
+                    output_activation=_FakeCudaTensor((129, 256), torch.bfloat16),
+                ),
+                num_tokens=128,
+            )
+
+        # Verify BF16 _validate_inputs accepts (16, H) output_activation for buf_tokens=128.
+        cfg_bf16 = MegaMoEHopperBf16Config(
+            rank=0,
+            world_size=4,
+            num_tokens_per_rank=128,
+            num_topk=4,
+            num_total_experts=16,
+            hidden=256,
+            intermediate=256,
+            swap_ab=True,
+            mma_tiler_mnk=(256, 32, 64),
+        )
+        fe_bf16 = MegaMoEHopperBf16Frontend(cfg_bf16)
+        bf16_base = dict(
+            activation=_FakeCudaTensor((128, 256), torch.bfloat16),
+            topk_idx=_FakeCudaTensor((128, 4), torch.int64),
+            topk_weights=_FakeCudaTensor((128, 4), torch.float32),
+            fc1_weight=_FakeCudaTensor(
+                (e_loc, 256, 512), torch.bfloat16, strides=(256 * 512, 1, 256)
+            ),
+            fc2_weight=_FakeCudaTensor(
+                (e_loc, 256, 256), torch.bfloat16, strides=(256 * 256, 1, 256)
+            ),
+        )
+        fe_bf16._validate_inputs(
+            MegaMoEHopperBf16Inputs(
+                **bf16_base,
+                output_activation=_FakeCudaTensor((16, 256), torch.bfloat16),
+            ),
+            num_tokens=128,
+        )
+        with pytest.raises(ValueError, match="output_activation"):
+            fe_bf16._validate_inputs(
+                MegaMoEHopperBf16Inputs(
+                    **bf16_base,
+                    output_activation=_FakeCudaTensor((129, 256), torch.bfloat16),
+                ),
+                num_tokens=128,
+            )
+
+    def test_nvfp4_schedule_switch_preserves_stream_compile_key(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_nvfp4
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_nvfp4 import (
+            MegaMoEHopperNvfp4Config,
+            MegaMoEHopperNvfp4Frontend,
+        )
+
+        cfg = MegaMoEHopperNvfp4Config(
+            rank=0,
+            world_size=4,
+            num_tokens_per_rank=32,
+            num_topk=4,
+            num_total_experts=16,
+            hidden=512,
+            intermediate=256,
+            swap_ab=True,
+            mma_tiler_mnk=(256, 32, 256),
+            cluster_shape_mnk=(1, 1, 1),
+            nvfp4_fc1_k256_overlap=None,
+        )
+        fe = MegaMoEHopperNvfp4Frontend(cfg)
+        fe._nvfp4_device_identity = ("NVIDIA H100", (9, 0), 132)
+        monkeypatch.setattr(
+            hopper_nvfp4,
+            "resolve_nvfp4_fc1_overlap",
+            lambda *, num_tokens, override, **_kw: num_tokens >= 32,
+        )
+
+        # Simulate eager warmup of both schedules at stream_max_active_clusters=132.
+        mega_false = SimpleNamespace(tag="false")
+        mega_true = SimpleNamespace(tag="true")
+        fe._nvfp4_fc1_k256_overlap = False
+        key_false = (*fe._mega_compile_key(), ("stream_max_active_clusters", 132))
+        fe._after_compile(mega_false, key_false)
+
+        fe._nvfp4_fc1_k256_overlap = True
+        key_true = (*fe._mega_compile_key(), ("stream_max_active_clusters", 132))
+        fe._after_compile(mega_true, key_true)
+
+        # Switching schedule back to False preserves the full stream-aware key
+        # so _ensure_mega_compiled hits self._mega_key == key without recompiling.
+        fake_inputs = SimpleNamespace(activation=SimpleNamespace(shape=(32, 512)))
+        fe._select_nvfp4_fc1_schedule(fake_inputs, num_tokens=16, selection_tokens=16)
+        assert fe._nvfp4_fc1_k256_overlap is False
+        assert fe._mega is mega_false
+        assert fe._mega_key == key_false
+        assert fe._mega_key_matches_config() is True
+
+        # Switching to a different SM partition (96 SMs) misses _prepare_compile
+        # instead of returning the stale 132-SM schedule entry.
+        key_false_96 = (*fe._mega_compile_key(), ("stream_max_active_clusters", 96))
+        assert fe._prepare_compile(key_false_96) is None
+        assert fe._prepare_compile(key_false) is mega_false

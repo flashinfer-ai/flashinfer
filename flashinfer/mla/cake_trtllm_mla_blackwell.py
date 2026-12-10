@@ -207,6 +207,21 @@ MODULES: dict[str, dict[str, Any]] = {
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
+    "cake_trtllm_mla_blackwell_6e23f45712d6d04944bf": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_6e23f45712d6d04944bf_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_100a", "sm_103a"],
+    },
+    "cake_trtllm_mla_blackwell_45e12c35798e9b7a4667": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_45e12c35798e9b7a4667_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_100a"],
+    },
+    "cake_trtllm_mla_blackwell_1c0e061f357797219b65": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_1c0e061f357797219b65_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_103a"],
+    },
 }
 FAMILIES: dict[str, dict[str, Any]] = {
     "cake_trtllm_mla_blackwell_family_3542f15da2f1ae0fc00c": {
@@ -294,13 +309,19 @@ FAMILIES: dict[str, dict[str, Any]] = {
             "-DCAKE_VARIANT_NS_0=variant_cake_trtllm_mla_blackwell_88179fe5ff3ecd4952de_sm_103a_24d3bb8e20ac",
             "-DCAKE_VARIANT_NS_1=variant_cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29_sm_103a_475cfbbf5b57",
             "-DCAKE_VARIANT_NS_2=variant_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835_sm_103a_475cfbbf5b57",
+            "-DCAKE_VARIANT_NS_3=variant_cake_trtllm_mla_blackwell_6e23f45712d6d04944bf_sm_103a_475cfbbf5b57",
+            "-DCAKE_VARIANT_NS_4=variant_cake_trtllm_mla_blackwell_1c0e061f357797219b65_sm_103a_24d3bb8e20ac",
             "-DCAKE_PROGRAM_KERNEL_1=kernel_cake_trtllm_mla_blackwell_af1a9fc22424703e2072",
+            "-DCAKE_PROGRAM_KERNEL_4=kernel_cake_trtllm_mla_blackwell_1c0e061f357797219b65",
             "-DCAKE_FP8_HEAD_REDUCE_MAX_ROWS=2",
+            "-DCAKE_FP8_PERSISTENT_MIN_ROWS=76",
         ],
         "dependencies": [
             "cake_trtllm_mla_blackwell_af1a9fc22424703e2072",
             "cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29",
             "cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835",
+            "cake_trtllm_mla_blackwell_6e23f45712d6d04944bf",
+            "cake_trtllm_mla_blackwell_1c0e061f357797219b65",
         ],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_fp8_page64_pdl",
@@ -440,6 +461,8 @@ FAMILIES: dict[str, dict[str, Any]] = {
             "cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e",
             "cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29",
             "cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835",
+            "cake_trtllm_mla_blackwell_6e23f45712d6d04944bf",
+            "cake_trtllm_mla_blackwell_45e12c35798e9b7a4667",
         ],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_fp8_page64_pdl",
@@ -1228,6 +1251,22 @@ _FP8_HEAD_REDUCE_MAX_ROWS: dict[str, int] = {"sm_100a": 2, "sm_103a": 2}
 _FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW = 8
 _FP8_HEAD_REDUCE_MAX_CTAS = 128
 _FP8_HEAD_REDUCE_MAX_ITEMS = 112
+_FP8_WARP_SPLIT_MAX_ROWS: dict[str, int] = {"sm_100a": 4, "sm_103a": 4}
+_FP8_WARP_SPLIT_MIN_SPLITS = 4
+_FP8_WARP_SPLIT_CTAS = 256
+_FP8_PERSISTENT_MIN_ROWS: dict[str, int] = {"sm_100a": 74, "sm_103a": 76}
+
+
+def fp8_warp_split_reduce(
+    work_items: int, num_split: int, num_ctas: int, arch: str
+) -> bool:
+    """Whether the FP8 page-64 binding launches the single-barrier online warp_split
+    reducer (CAKE_VARIANT_NS_3, 256 CTAs per query row, 8 warps, 7.06 KiB SMEM)."""
+    return (
+        work_items <= _FP8_WARP_SPLIT_MAX_ROWS.get(arch, 0)
+        and num_split >= _FP8_WARP_SPLIT_MIN_SPLITS
+        and num_ctas == _FP8_WARP_SPLIT_CTAS
+    )
 
 
 def plan_num_split(work_items: int, max_seq_len: int, num_sms: int) -> int:
@@ -1275,6 +1314,11 @@ def plan_fp8_reduce_ctas(
     partial rows each, so the binding launches the slice build with it.
     """
     slice_ctas = min(64, max(1, (num_sms * 2) // max(1, work_items * 2)))
+    if (
+        work_items <= _FP8_WARP_SPLIT_MAX_ROWS.get(arch, 0)
+        and num_split >= _FP8_WARP_SPLIT_MIN_SPLITS
+    ):
+        return _FP8_WARP_SPLIT_CTAS
     if (
         work_items > _FP8_HEAD_REDUCE_MAX_ROWS.get(arch, 0)
         or num_split < _FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW * work_items

@@ -1190,6 +1190,8 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         """
         if self.fp8_scale_mode != "mxfp4_hybrid":
             return "fp8_scale_mode other than mxfp4_hybrid"
+        if not self.has_in_kernel_dispatch_warps:
+            return "push dispatch"
         if (
             self.token_back_by_dispatch
             or self.fc2_in_kernel_topk_reduce

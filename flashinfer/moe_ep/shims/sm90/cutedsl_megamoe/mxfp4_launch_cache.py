@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 import torch
 
 _MAX_ENTRIES = 1024
-_INPUTS = attrgetter(
+_FP8_INPUTS = attrgetter(
     "activation",
     "activation_sf",
     "topk_idx",
@@ -35,6 +35,21 @@ _INPUTS = attrgetter(
     "fc2_activation_dequant_scale",
     "fc2_weight_dequant_scale",
 )
+_BF16_INPUTS = attrgetter(
+    "activation",
+    "topk_idx",
+    "topk_weights",
+    "fc1_weight",
+    "fc2_weight",
+)
+
+
+def _input_tensors(inputs: Any) -> tuple:
+    if hasattr(inputs, "activation_sf"):
+        return _FP8_INPUTS(inputs)
+    return _BF16_INPUTS(inputs)
+
+
 _TAIL_KWARGS = ("topk_idx", "topk_weights", "shared_workspace", "stream")
 
 
@@ -137,7 +152,7 @@ def launch_cached(
     entries = None if mega is None else mega.direct_launches
     if not entries:
         return False
-    key = tuple(map(id, _INPUTS(inputs)))
+    key = tuple(map(id, _input_tensors(inputs)))
     entry = entries.get(key)
     if entry is None:
         return False
@@ -181,7 +196,7 @@ def adopt_launch(frontend: Any, inputs: Any) -> None:
     entries = mega.direct_launches
     if entries is None:
         entries = mega.direct_launches = {}
-    tensors = _INPUTS(inputs)
+    tensors = _input_tensors(inputs)
     key = tuple(map(id, tensors))
     if key in entries:
         return

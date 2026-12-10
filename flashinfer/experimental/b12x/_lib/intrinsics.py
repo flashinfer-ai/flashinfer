@@ -508,6 +508,32 @@ def store_shared_remote(
 
 
 @dsl_user_op
+def store_shared_u32_complete(
+    val: Uint32, smem_addr: Int32, mbar_ptr: cute.Pointer, *, loc=None, ip=None
+) -> None:
+    """Store one shared word and complete four pipeline transaction bytes.
+
+    Uses st.shared + fence + mbarrier.complete_tx instead of st.async: st.async
+    is undefined unless %cluster_nctarank > 1, and callers launch 1-CTA clusters.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            smem_addr.ir_value(loc=loc, ip=ip),
+            val.ir_value(loc=loc, ip=ip),
+            shared_ptr_to_u32(mbar_ptr, loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.b32 [$0], $1;\n"
+        "fence.acq_rel.cta;\n"
+        "mbarrier.complete_tx.relaxed.cta.shared::cta.b64 [$2], 4;",
+        "r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
 def elem_pointer(x: cute.Tensor, coord, *, loc=None, ip=None) -> cute.Pointer:
     """Get pointer to element at coordinate in tensor."""
     return x.iterator + cute.crd2idx(coord, x.layout, loc=loc, ip=ip)
@@ -1365,6 +1391,29 @@ def cp_async_bulk_g2s_mbar(
 
 
 @dsl_user_op
+def mbarrier_complete_tx(mbar_u32: Int32, nbytes: Int32, *, loc=None, ip=None) -> None:
+    """Complete ``nbytes`` expected transaction bytes on a CTA mbarrier.
+
+    For a stage whose expect-tx count covers bytes that no copy delivers (a
+    K-tail stage loads fewer bytes than a full tile).
+    """
+    llvm.inline_asm(
+        None,
+        [
+            Int32(mbar_u32).ir_value(loc=loc, ip=ip),
+            Int32(nbytes).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.complete_tx.relaxed.cta.shared::cta.b64 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
     """Create an L2 evict-first policy for one-pass streaming cache rows."""
     return Uint64(
@@ -1458,7 +1507,9 @@ def ld_shared_u16_zx(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
             [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
             "ld.shared.u16 $0, [$1];",
             "=r,r",
-            has_side_effects=False,
+            # Like the other ld_shared_* helpers: the load must stay ordered
+            # against barriers, proxy fences and slot reuse.
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -1726,6 +1777,26 @@ def red_add_global_release_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def round_satfinite_bf16_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    """Round a weighted contribution exactly as the BF16 scatter does."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 p; .reg .b16 lo, hi; "
+            "cvt.rn.satfinite.bf16x2.f32 p, $1, $1; "
+            "mov.b32 {lo, hi}, p; cvt.f32.bf16 $0, lo; }",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -5146,13 +5217,62 @@ def cvt_fp32x2_to_e2m1x2(v0: Float32, v1: Float32, *, loc=None, ip=None) -> Uint
     )
 
 
+@dsl_user_op
+def quotient_fixup_f32(
+    v: Float32, d: Float32, inv_d: Float32, *, loc=None, ip=None
+) -> Float32:
+    """v / d from the reciprocal product plus one FMA residual correction.
+
+    ``v * inv_d`` alone can miss an exact quotient (an E2M1 midpoint such as
+    5.0) by one ulp. The residual ``v - q * d`` is exact in one FMA, and
+    ``q + r * inv_d`` lands on every exact quotient, so a following
+    round-to-nearest-even conversion sees the true tie.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(v).ir_value(loc=loc, ip=ip),
+                Float32(d).ir_value(loc=loc, ip=ip),
+                Float32(inv_d).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .f32 q, nq, r;
+                mul.rn.f32 q, $1, $3;
+                neg.f32 nq, q;
+                fma.rn.f32 r, nq, $2, $1;
+                fma.rn.f32 $0, r, $3, q;
+            }
+            """,
+            "=f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def quant_dequant_2(
     v0: Float32, v1: Float32, sf_f32: Float32, eff_scale: Float32
 ) -> Tuple[Float32, Float32]:
-    """Quantize-dequantize pair roundtrip through FP4."""
+    """Quantize-dequantize pair roundtrip through FP4.
+
+    The quotients get one FMA residual correction (``quotient_fixup_f32``): a
+    plain product with the rounded reciprocal moves exact E2M1 midpoints (for
+    example 5.0 x scale, common with BF16 values and E4M3 scales) off the tie,
+    so the code rounded one FP4 step up or down instead of to even, unlike the
+    staged and dynamic quantizers. ``div.rn`` and threshold compares are exact
+    too but slow the M1 micro kernel, whose requant runs on one thread per task.
+    """
     inv_scale = Float32(1.0) / eff_scale
-    fp4_byte = cvt_fp32x2_to_e2m1x2(v0 * inv_scale, v1 * inv_scale)
+    fp4_byte = cvt_fp32x2_to_e2m1x2(
+        quotient_fixup_f32(v0, eff_scale, inv_scale),
+        quotient_fixup_f32(v1, eff_scale, inv_scale),
+    )
     h2 = fp4_decode_2(fp4_byte)
     f0, f1 = f16x2_to_f32x2(h2)
     return f0 * sf_f32, f1 * sf_f32
@@ -5669,6 +5789,40 @@ def _f16x2_dot_sum_f32acc(a_h2: Uint32, b_h2: Uint32) -> Float32:
     a0, a1 = f16x2_to_f32x2(a_h2)
     b0, b1 = f16x2_to_f32x2(b_h2)
     return a0 * b0 + a1 * b1
+
+
+@dsl_user_op
+def _f16x2_dot_sum_f32acc_packed(
+    a_h2: Uint32, b_h2: Uint32, *, loc=None, ip=None
+) -> Float32:
+    """Multiply in FP16, then add the two products in FP32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Uint32(a_h2).ir_value(loc=loc, ip=ip),
+                Uint32(b_h2).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 products;
+                .reg .b16 lo, hi;
+                .reg .f32 p0, p1;
+                mul.rn.f16x2 products, $1, $2;
+                mov.b32 {lo, hi}, products;
+                cvt.f32.f16 p0, lo;
+                cvt.f32.f16 p1, hi;
+                add.f32 $0, p0, p1;
+            }
+            """,
+            "=f,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -6265,6 +6419,128 @@ def quantize_and_pack_16_div_rn(y_f32: cute.Tensor, scale: Float32) -> Uint64:
     packed_lo = cvt_e2m1x8_f32(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7])
     packed_hi = cvt_e2m1x8_f32(q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15])
     return (Uint64(packed_hi) << Uint64(32)) | Uint64(packed_lo)
+
+
+@cute.jit
+def nrv2_fp4_word(seed: Uint32, signed_scale: Uint32) -> Uint32:
+    """Expand one seed and fold its signed scale into eight FP4 sign bits."""
+    word = seed * Uint32(1664525) + Uint32(1013904223)
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    return word ^ sign
+
+
+@cute.jit
+def nrv3_fp4_word(container: Uint32, signed_scale: Uint32) -> Uint32:
+    """P3: expand two 12-bit seeds (container = even | odd << 12) into eight FP4.
+
+    Each seed gives the low 16 bits of the NRV2 LCG word; PRMT 0x5410 joins
+    them (even seed in the low half). See ``nrv_codec.expand_words``.
+    """
+    even = (container & Uint32(4095)) * Uint32(1664525) + Uint32(1013904223)
+    odd = ((container >> Uint32(12)) & Uint32(4095)) * Uint32(1664525) + Uint32(
+        1013904223
+    )
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    return byte_perm(even, odd, Int32(0x5410)) ^ sign
+
+
+@dsl_user_op
+def nrv1_lcg64(
+    seed: Uint32, codebook: str, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """P1: 64-bit LCG of a uint16 seed as (low, high) words, 2 instructions.
+
+    ``mad.wide.u32`` gives mul_lo * s + ADD (mod 2^64); ``mad.lo.u32`` adds
+    mul_hi * s to the high half. NRV1_LCG64[codebook] holds (MUL, ADD).
+    """
+    mul, add = NRV1_LCG64[codebook]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(seed).ir_value(loc=loc, ip=ip)],
+        f"""
+        {{
+            .reg .b64 w;
+            .reg .b32 h;
+            mad.wide.u32 w, $2, 0x{mul & 0xFFFFFFFF:08X}, 0x{add:016X}U;
+            mov.b64 {{$0, h}}, w;
+            mad.lo.u32 $1, $2, {mul >> 32}, h;
+        }}
+        """,
+        "=&r,=r,r",  # $0 is written before $2 is read again
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
+
+
+# P1 seed codebooks (expanders), a compile-time choice per weight tensor:
+# "dual32" (the default: low word LCG 1664525/1013904223,
+# high word LCG 1103515245/12345), "lcg64" (one 64-bit LCG) or "knuth64"
+# (the Knuth MMIX LCG,
+# ModelOpt AutoQuant checkpoints). Dense codecs name it (nrv_codec_name), MoE
+# plans carry it (PackedSource.p1_codebook); every P1 kernel cache key holds it
+# (names: nrv_codec.P1_CODEBOOKS).
+# (MUL, ADD) of the 64-bit LCG expanders (nrv_codec.P1, nrv_codec.P1_KNUTH64).
+NRV1_LCG64 = {
+    "lcg64": (16645251664525, 10139042231013904223),
+    "knuth64": (6364136223846793005, 1442695040888963407),
+}
+
+
+@cute.jit
+def nrv1_dual32(seed: Uint32) -> Tuple[Uint32, Uint32]:
+    """P1 dual32: two 32-bit LCG words of a uint16 seed (2 IMAD), low and high."""
+    lo = seed * Uint32(1664525) + Uint32(1013904223)
+    hi = seed * Uint32(1103515245) + Uint32(12345)
+    return lo, hi
+
+
+@cute.jit
+def nrv1_seed_words(
+    seed: Uint32, codebook: cutlass.Constexpr[str]
+) -> Tuple[Uint32, Uint32]:
+    """P1: the (low, high) E2M1 words of a uint16 seed with the codebook's expander."""
+    if cutlass.const_expr(codebook == "dual32"):
+        lo, hi = nrv1_dual32(seed)
+    else:
+        lo, hi = nrv1_lcg64(seed, codebook)
+    return lo, hi
+
+
+@cute.jit
+def nrv1_fp4_words(
+    seed: Uint32, signed_scale: Uint32, codebook: cutlass.Constexpr[str]
+) -> Tuple[Uint32, Uint32]:
+    """P1: expand one uint16 seed into sixteen FP4 (two words), sign folded."""
+    lo, hi = nrv1_seed_words(seed, codebook)
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    return lo ^ sign, hi ^ sign
+
+
+@cute.jit
+def nrv1_fp4_word_sel(
+    seed: Uint32, signed_scale: Uint32, odd: Uint32, codebook: cutlass.Constexpr[str]
+) -> Uint32:
+    """P1: one sign-folded E2M1 word of a seed: the low word (odd = 0) or the high
+    word (odd = 0xFFFFFFFF). A4 fragment lanes need only one word per seed. With
+    dual32 each word is its own 32-bit LCG, so the lane computes one IMAD with its
+    parity's constants (half the decode work and live registers of expanding both
+    words: GB10 Gemma 4 I704 N512 phase 1 spilled 152 B vs 32 B). The 64-bit LCGs expand both
+    (the high word needs the 64-bit carry) and selects."""
+    sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
+    if cutlass.const_expr(codebook == "dual32"):
+        mul = Uint32(1664525) ^ (Uint32(1664525 ^ 1103515245) & odd)
+        add = Uint32(1013904223) ^ (Uint32(1013904223 ^ 12345) & odd)
+        word = seed * mul + add
+    else:
+        lo, hi = nrv1_lcg64(seed, codebook)
+        word = lo ^ ((lo ^ hi) & odd)
+    return word ^ sign
 
 
 @cute.jit

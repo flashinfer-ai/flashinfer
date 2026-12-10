@@ -35,7 +35,32 @@ from typing import Callable, List, Literal, Optional, Tuple, Type
 from b12x._lib.program_cache import program_cache
 
 
-from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
+from b12x._lib.quant.block_codec import (
+    DENSE_BLOCK_CODECS as _DENSE_BLOCK_CODECS,
+    NRV_DENSE_CODECS as _NRV_DENSE_CODECS,
+    dense_block_codec as _dense_block_codec,
+    nrv_family,
+    nrv_group_size,
+    nrv_p1_codebook,
+    nrv_scale_unit,
+)
+
+# NRV dense codecs (b12x._lib.quant.block_codec): P2 (nrv2), P1 (nrv1, one
+# uint16 seed per K16, 32 bytes per row and K256) and P3 (nrv3, 12-bit seeds
+# packed 8 per 3 int32, 96 bytes per row and K256), each at G128, G32, G16.
+# Stored bytes of K weights = K * payload_bytes // block_weights (P3 has no
+# integer weights-per-byte factor).
+DENSE_BLOCK_CODECS = (
+    *_DENSE_BLOCK_CODECS,
+    *(name for name in _NRV_DENSE_CODECS if name not in _DENSE_BLOCK_CODECS),
+)
+NRV_DENSE_CODECS = tuple(_NRV_DENSE_CODECS)
+
+
+def dense_block_codec(name):
+    return _NRV_DENSE_CODECS.get(name) or _dense_block_codec(name)
+
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -78,19 +103,26 @@ from b12x._lib.utils import (
 )
 from b12x._lib.intrinsics import (
     FLOAT8_E4M3_MAX,
+    byte_perm,
     bfloat2_to_float2_scaled,
     cp_async_bulk_g2s_mbar,
+    mbarrier_complete_tx,
     cp_async4_shared_global,
     cvt_f32x4_to_e4m3x4,
     elem_pointer,
     fabs_f32,
     fmax_f32,
     nvfp4_pair_to_bf16x2_sm120,
+    nrv2_fp4_word,
+    nrv1_fp4_word_sel,
+    nrv1_seed_words,
+    nrv3_fp4_word,
     iq2_xs_descriptor_pair_to_bf16x2x2,
     iq2_xxs_descriptor_pair,
     q8_0_pair_to_bf16x2,
     mxfp8_pair_to_bf16x2_sm120,
     get_ptr_as_int64,
+    ld_shared_u8,
     ld_global_b16,
     ld_global_v4_u32,
     ld_shared_v4_u32,
@@ -683,6 +715,83 @@ def _expand_packed_b_stage_smem(
                 )
 
 
+def _nrv3_container(words, row, local_k, stage):
+    """P3: 24-bit container (two 12-bit seeds) of the K8 word at tile-local K.
+
+    ``words`` is the uint32 view of the staged seed rows. The container of K8
+    word j starts at seed bit 24j; the reference funnel shift reads word bit >> 5
+    and the high word ((local_k & ~15) * 3 + 32) >> 5 (offsets [1,1,2,2] in each
+    K32 group of 3 words), so it never reads past the group. Model and ledger:
+    tests/experimental/b12x/gemm/test_nrv3_ledger.py.
+    """
+    bit = local_k // 8 * 24
+    lo = Uint32(words[row, bit // 32, stage])
+    hi = Uint32(words[row, (local_k // 16 * 48 + 32) // 32, stage])
+    shift = Uint32(bit % 32)
+    # shf.r.wrap(lo, hi, shift) without a 32-bit shift at shift 0.
+    return (lo >> shift) | ((hi << Uint32(1)) << (Uint32(31) - shift))
+
+
+def _nrv_raster_swizzle(weight_codec, mma_tiler_mn, tile_k, n, k) -> int:
+    """Tile-scheduler swizzle of the NRV A4 kernel (1 = plain M-major order).
+
+    In prefill both operands outgrow L2 (a 27B dense model down at M 4096: A 36 MB, B 45
+    MB), so the plain order re-reads A from DRAM once per N column (GB10: 5.6 ms
+    vs 2.3 ms swizzled). Swizzled groups keep A and B tiles L2-resident. Deep K
+    prefers 8, short K 4 (GB10 screen, M 1024-4096). Only the tile order changes.
+    The swizzle must divide the N-tile count: the scheduler rounds N tiles up to
+    it, and padded tiles would only add work.
+    """
+    if weight_codec not in NRV_DENSE_CODECS or tuple(mma_tiler_mn) != (128, 128):
+        return 1
+    if tile_k != 128:
+        return 1
+    n_tiles = (n + 127) // 128
+    for swizzle in (8, 4, 2) if k >= 8192 else (4, 2):
+        if n_tiles % swizzle == 0:
+            return swizzle
+    return 1
+
+
+def _launch_raster_swizzle(launch) -> int:
+    policy = launch._policy
+    if policy.split_k_slices > 1 or policy.large_m_unroll:
+        return 1
+    return _nrv_raster_swizzle(
+        launch._weight_codec,
+        launch._mma_tiler_mn,
+        launch._tile_k,
+        launch._n,
+        launch._k,
+    )
+
+
+# W2-s NRV A4: alpha = [alpha, G, 0, 0, T_G as 32 u32 words] (FP32 storage, 36 words; T_G at
+# byte 16 for cp.async). T_G[|g|] is the per-weight LUT of b12x._lib.nrv_codec.w2s_scale_table,
+# built on the host at pack time; each CTA copies it to shared memory once.
+W2S_ALPHA_WORDS = 4 + 128 // 4
+
+
+@cute.jit
+def _w2s_scale_word(
+    word: Uint32, table: Int32, uniform: cutlass.Constexpr[bool]
+) -> Uint32:
+    """Map the four |g| bytes of an SFB word through T_G (shared memory at ``table``);
+    uniform: all four bytes are equal."""
+    out = Uint32(ld_shared_u8(table + Int32(word & Uint32(0x7F))))
+    if cutlass.const_expr(uniform):
+        out = out * Uint32(0x01010101)
+    else:
+        for b in cutlass.range_constexpr(1, 4):
+            out = out | (
+                Uint32(
+                    ld_shared_u8(table + Int32((word >> Uint32(8 * b)) & Uint32(0x7F)))
+                )
+                << Uint32(8 * b)
+            )
+    return out
+
+
 class DenseGemmKernel:
     """Implements batched matrix multiplication (C = A x SFA x B x SFB) for
     Blackwell GeForce architecture using warp-level MMA.
@@ -753,28 +862,88 @@ class DenseGemmKernel:
         fused_quant_bf16: Optional[bool] = None,
         block_fp8: bool = False,
         weight_only: Optional[str] = None,
+        weight_codec: Optional[str] = None,
         alpha_reciprocal: bool = False,
+        raster_swizzle: int = 1,
+        nrv_k: int = 0,
+        nrv_w2s: bool = False,
     ):
-        if weight_only not in (None, "nvfp4", "mxfp8", "iq2_xs", "iq2_xxs", "q8_0"):
-            raise ValueError("weight_only must be nvfp4, mxfp8, or iq2_xs")
+        if weight_only not in (
+            None,
+            "nvfp4",
+            "mxfp8",
+            "iq2_xs",
+            "iq2_xxs",
+            "q8_0",
+            *NRV_DENSE_CODECS,
+        ):
+            raise ValueError(f"unsupported weight_only format {weight_only!r}")
+        if weight_codec not in (None, *NRV_DENSE_CODECS):
+            raise ValueError("unsupported compact dense weight codec")
+        # P1 (NRV1) and P3 (NRV3) reuse every NRV2 path; only seed storage and
+        # expansion differ, and each difference is behind a compile-time flag.
+        nrv_codec = weight_only if weight_only in NRV_DENSE_CODECS else weight_codec
+        self.nrv1 = nrv_codec is not None and nrv_family(nrv_codec) == "nrv1"
+        self.nrv3 = nrv_codec is not None and nrv_family(nrv_codec) == "nrv3"
+        # P1 seed codebook (dual32, lcg64, knuth64), part of the codec name.
+        self.p1_codebook = "dual32" if nrv_codec is None else nrv_p1_codebook(nrv_codec)
+        # Signed scale groups: G128 (two scale bytes per row and K256 unit) or
+        # G32 / G16 (128 / G bytes per row and K128 unit, nrv_scale_unit).
+        self.nrv_group = 128 if nrv_codec is None else nrv_group_size(nrv_codec)
+        self.nrv_unit_k, self.nrv_unit_bytes = (
+            (256, 2) if nrv_codec is None else nrv_scale_unit(nrv_codec)
+        )
+        self.nrv2_a4 = weight_codec in NRV_DENSE_CODECS
+        self.raster_swizzle = raster_swizzle
+        if self.nrv2_a4 and (weight_only is not None or swap_ab or load_path != "tma"):
+            raise ValueError("NRV2 A4 requires unswapped packed activation execution")
+        # NRV K tail: nrv_k is the logical K when K % 256 != 0 (K % 64 == 0),
+        # else 0. Whole K256 blocks load as before; each B-row block stores
+        # the tail as K64 units [B, tail_row_bytes] after them. K tiles past
+        # nrv_k_bulk copy those units with bulk copies and read their scales
+        # from global memory (_copy_nrv_tail_b, _load_nrv_tail_b_fragment).
+        self.nrv_k = nrv_k
+        self.nrv_k_bulk = nrv_k - nrv_k % 256
+        self.nrv_tail_row_bytes = (
+            dense_block_codec(nrv_codec).payload_bytes // 4 if nrv_codec else 0
+        )
+        if nrv_k % 256 and (
+            nrv_codec is None or nrv_k % 64 or (tile_k or 128) not in (64, 128, 256)
+        ):
+            raise ValueError("NRV K tail requires an NRV codec, K % 64 and K64 tiles")
         self.weight_only = weight_only
         self.a16 = weight_only is not None
         self.a16_fp4 = weight_only == "nvfp4"
-        self.a16_block = weight_only in BLOCK_CODECS
+        self.a16_block = weight_only in DENSE_BLOCK_CODECS
         self.a16_iq2_xxs = weight_only == "iq2_xxs"
+        self.a16_nrv2 = weight_only in NRV_DENSE_CODECS
         self.a16_q8 = weight_only == "q8_0"
         self.a16_lut_bytes = (
-            block_codec(weight_only).lut_bytes() if self.a16_block else 0
+            dense_block_codec(weight_only).lut_bytes() if self.a16_block else 0
+        )
+        # Use the XXS stage budget for its storage-compatible NRV2 decoder.
+        # NRV2 needs no LUT, so no dummy table is allocated or loaded.
+        self.a16_lut_budget_bytes = (
+            dense_block_codec("iq2_xxs").lut_bytes()
+            if self.a16_nrv2
+            else self.a16_lut_bytes
         )
         self.a16_block_transposed = self.a16_block and swap_ab
-        self.a16_pack_factor = (
-            block_codec(weight_only).pack_factor
-            if self.a16_block
-            else 2
-            if self.a16_fp4
-            else 1
-        )
+        # Stored bytes per weight as an exact ratio (a16_unit_bytes bytes per
+        # a16_unit_k weights): P3 has 96 bytes per K256, no integer factor.
+        if self.a16_block:
+            codec = dense_block_codec(weight_only)
+            self.a16_unit_k, self.a16_unit_bytes = (
+                codec.block_weights,
+                codec.payload_bytes,
+            )
+        else:
+            self.a16_unit_k, self.a16_unit_bytes = (2, 1) if self.a16_fp4 else (1, 1)
         self.alpha_reciprocal = bool(alpha_reciprocal)
+        # W2-s NRV A4: alpha = [alpha, G, T_G]; the SFB bytes |g| become T_G[|g|].
+        self.nrv_w2s = bool(nrv_w2s)
+        if self.nrv_w2s and not self.nrv2_a4:
+            raise ValueError("W2-s scales need the NRV A4 dense path")
         if self.a16:
             if (
                 load_path != "tma"
@@ -883,6 +1052,9 @@ class DenseGemmKernel:
         if tile_k is None:
             tile_k = sf_vec_size * 8
         self.tile_shape_mnk = (mma_tiler_mn[0], mma_tiler_mn[1], tile_k)
+        if self.nrv2_a4 and tile_k > 256:
+            # NRV seed rows are laid out in K256 blocks; a tile must not span two.
+            raise ValueError("NRV A4 dense tiles need tile_k <= 256")
         self.manual_bk64_sf = not self.a16 and sf_vec_size == 32 and tile_k == 64
         self.mma_tile_shape_mnk = (
             (mma_tiler_mn[1], mma_tiler_mn[0], tile_k)
@@ -999,6 +1171,9 @@ class DenseGemmKernel:
         ) * self.num_threads_per_warp
 
         self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+        if self.nrv_w2s:
+            # The W2-s LUT (128 bytes) and its alignment, in every resident CTA.
+            self.smem_capacity -= 256 * self.occupancy
 
         self.ab_stage = None
         self.epi_stage = None
@@ -1089,12 +1264,20 @@ class DenseGemmKernel:
             self.a16_scale_bytes = (
                 (
                     128
-                    * block_codec(self.weight_only).metadata_bytes
+                    * dense_block_codec(self.weight_only).metadata_bytes
                     * (self.tile_shape_mnk[2] // 32 if self.a16_q8 else 1)
                 )
                 if self.a16_block
                 else max(1, self.tile_shape_mnk[2] // (self.sf_vec_size * 4)) * 512
             )
+            if self.a16_nrv2:
+                # Whole staged scale units (K256 for G128, K128 for G32/G16).
+                self.a16_scale_bytes = (
+                    (self.tile_shape_mnk[2] + self.nrv_unit_k - 1)
+                    // self.nrv_unit_k
+                    * 128
+                    * self.nrv_unit_bytes
+                )
             sfa_smem_layout_per_stage = cute.make_layout((1, 1))
             sfb_smem_layout_per_stage = cute.make_layout((self.a16_scale_bytes, 1))
         elif self.block_fp8:
@@ -1155,11 +1338,11 @@ class DenseGemmKernel:
                     sfb_smem_layout_per_stage,
                     self.epi_tile,
                     self.c_dtype,
-                    self.smem_capacity - self.a16_lut_bytes * self.occupancy,
+                    self.smem_capacity - self.a16_lut_budget_bytes * self.occupancy,
                     self.occupancy,
                     epi_stage_cap=1,
                     minimum_ab_stage=0,
-                    b_storage_bits=8 // self.a16_pack_factor
+                    b_storage_bits=8 * self.a16_unit_bytes // self.a16_unit_k
                     if self.a16_block
                     else None,
                 )
@@ -1238,13 +1421,44 @@ class DenseGemmKernel:
             self.sfb_smem_layout_staged = cute.make_layout(
                 (self.a16_scale_bytes, 1, self.ab_stage)
             )
-            self.a16_packed_k = self.tile_shape_mnk[2] // self.a16_pack_factor
+            self.a16_packed_k = (
+                self.tile_shape_mnk[2] * self.a16_unit_bytes // self.a16_unit_k
+            )
             self.a16_b_smem_layout = cute.make_layout(
                 (self.tile_shape_mnk[1], self.a16_packed_k, self.ab_stage),
                 stride=(
                     self.a16_packed_k,
                     1,
                     self.tile_shape_mnk[1] * self.a16_packed_k,
+                ),
+            )
+        if self.nrv2_a4:
+            # Seed bytes per row and K tile: P2 K/4, P1 K/8, P3 3K/8.
+            # (weight_codec is an __init__ argument; this runs at setup time.)
+            nrv_codec = dense_block_codec(
+                "nrv1" if self.nrv1 else "nrv3" if self.nrv3 else "nrv2"
+            )
+            self.nrv2_packed_k = (
+                self.tile_shape_mnk[2]
+                * nrv_codec.payload_bytes
+                // nrv_codec.block_weights
+            )
+            if self.nrv_group < 128 and self.tile_shape_mnk[2] % 128:
+                raise ValueError("NRV G32/G16 A4 requires a K tile divisible by 128")
+            # Scale units per K tile times rows times bytes per row and unit.
+            # G32/G16 (K128 units) need at most the NVFP4 SFB tile bytes.
+            self.nrv2_scale_bytes = (
+                (self.tile_shape_mnk[2] + self.nrv_unit_k - 1)
+                // self.nrv_unit_k
+                * self.sfb_tile_shape_nk[0]
+                * self.nrv_unit_bytes
+            )
+            self.nrv2_b_smem_layout = cute.make_layout(
+                (self.tile_shape_mnk[1], self.nrv2_packed_k, self.ab_stage),
+                stride=(
+                    self.nrv2_packed_k,
+                    1,
+                    self.tile_shape_mnk[1] * self.tile_shape_mnk[2] // 2,
                 ),
             )
         if self.b_packed:
@@ -1309,14 +1523,20 @@ class DenseGemmKernel:
             w_gscale = alpha
         # Setup static attributes
         self.a_dtype = a.element_type
-        self.b_dtype = cutlass.BFloat16 if self.a16 else b.element_type
+        self.b_dtype = (
+            cutlass.BFloat16
+            if self.a16
+            else cutlass.Float4E2M1FN
+            if self.nrv2_a4
+            else b.element_type
+        )
         self.c_dtype = c.element_type
         self.sf_dtype = sfa.element_type
 
         self.a_layout = utils.LayoutEnum.from_tensor(a)
         self.b_layout = (
             utils.LayoutEnum.ROW_MAJOR
-            if self.b_tile_major or self.a16_block
+            if self.b_tile_major or self.a16_block or self.nrv2_a4
             else utils.LayoutEnum.from_tensor(b)
         )
         self.c_layout = utils.LayoutEnum.from_tensor(c)
@@ -1351,12 +1571,22 @@ class DenseGemmKernel:
                     cute.size(b.shape[1]),
                     cute.size(b.shape[2]),
                 )
-            self.sfb_layout = blockscaled_utils.tile_atom_to_shape_SF(
-                b_logical_shape, self.sf_vec_size
-            )
-            sfb_tensor = cute.make_tensor(sfb.iterator, self.sfb_layout)
+            if cutlass.const_expr(self.nrv2_a4):
+                sfb_tensor = sfb
+            else:
+                self.sfb_layout = blockscaled_utils.tile_atom_to_shape_SF(
+                    b_logical_shape, self.sf_vec_size
+                )
+                sfb_tensor = cute.make_tensor(sfb.iterator, self.sfb_layout)
 
-        if cutlass.const_expr(self.a16):
+        if cutlass.const_expr(self.nrv2_a4):
+            tma_atom_b, tma_tensor_b = self._make_tma_atoms_and_tensors(
+                b,
+                self.nrv2_b_smem_layout,
+                (self.tile_shape_mnk[1], self.nrv2_packed_k),
+                1,
+            )
+        elif cutlass.const_expr(self.a16):
             tma_atom_b, tma_tensor_b = self._make_tma_atoms_and_tensors(
                 b,
                 self.a16_b_smem_layout,
@@ -1414,6 +1644,7 @@ class DenseGemmKernel:
             or self.a16
             or self.manual_bk64_sf
             or self.direct_sfb_representative
+            or self.nrv2_a4
         ):
             tma_atom_sfb = tma_atom_b
             tma_tensor_sfb = sfb_tensor
@@ -1439,6 +1670,7 @@ class DenseGemmKernel:
             self.split_k_slices,
             self.large_m_unroll,
             self.a16,
+            self.raster_swizzle,
         )
 
         @cute.struct
@@ -1486,6 +1718,8 @@ class DenseGemmKernel:
         # as a stand-in so the kernel signature stays uniform.
         if cutlass.const_expr(self.a16):
             b_packed_smem_layout_arg = self.a16_b_smem_layout
+        elif cutlass.const_expr(self.nrv2_a4):
+            b_packed_smem_layout_arg = self.nrv2_b_smem_layout
         elif cutlass.const_expr(self.b_packed):
             b_packed_smem_layout_arg = self.b_packed_smem_layout_staged
         else:
@@ -1706,6 +1940,462 @@ class DenseGemmKernel:
             )
 
     @cute.jit
+    def _stage_nrv2_metadata(
+        self, source, target, stage, n_tile, k_tile, size_n, barrier
+    ):
+        """Copy signed scale units without expansion.
+
+        A unit holds ``nrv_unit_bytes`` scale bytes per row: two G128 scales
+        per K256, or 128 / G scales per K128 for G32 and G16.
+        """
+        rows = self.sfb_tile_shape_nk[0]
+        unit_k, unit_bytes = self.nrv_unit_k, self.nrv_unit_bytes
+        base_n = Int64(n_tile // self.sfb_tiles_per_block) * rows
+        for unit in cutlass.range_constexpr(
+            (self.tile_shape_mnk[2] + unit_k - 1) // unit_k
+        ):
+            block_k = Int64(k_tile) * self.tile_shape_mnk[2] // unit_k + unit
+            destination = shared_ptr_to_u32(
+                elem_pointer(target, (unit * rows * unit_bytes, 0, stage))
+            )
+            if base_n + rows <= size_n:
+                self._nrv_scale_copy(
+                    destination,
+                    get_ptr_as_int64(source, (block_k * size_n + base_n) * unit_bytes),
+                    Int32(rows * unit_bytes),
+                    shared_ptr_to_u32(barrier),
+                    k_tile,
+                )
+            else:
+                for chunk in cutlass.range_constexpr(rows // 8):
+                    row = base_n + Int64(chunk * 8)
+                    if row >= size_n:
+                        row = Int64(0)
+                    self._nrv_scale_copy(
+                        destination + Int32(chunk * 8 * unit_bytes),
+                        get_ptr_as_int64(source, (block_k * size_n + row) * unit_bytes),
+                        Int32(8 * unit_bytes),
+                        shared_ptr_to_u32(barrier),
+                        k_tile,
+                    )
+
+    @cute.jit
+    def _nrv_tail_tile(self, k_tile):
+        """True for a K tile past the whole K256 blocks of an NRV K tail."""
+        return Int32(k_tile) * self.tile_shape_mnk[2] >= self.nrv_k_bulk
+
+    @cute.jit
+    def _nrv_scale_copy(self, destination, source, nbytes, barrier, k_tile):
+        """Stage one scale unit; a K-tail tile completes the bytes instead.
+
+        K-tail tiles read their scales from global memory, so their staged
+        scale bytes are never loaded.
+        """
+        if cutlass.const_expr(self.nrv_k % 256 != 0):
+            if self._nrv_tail_tile(k_tile):
+                mbarrier_complete_tx(barrier, nbytes)
+            else:
+                cp_async_bulk_g2s_mbar(destination, source, nbytes, barrier)
+        else:
+            cp_async_bulk_g2s_mbar(destination, source, nbytes, barrier)
+
+    @cute.jit
+    def _copy_nrv_tail_b(self, source, target, stage, n_tile, k_tile, size_n, barrier):
+        """Load the K64 tail units of one K tile into the packed B stage.
+
+        Every B-row block (B = 128 if N % 128 == 0, else 8) stores its whole
+        K256 blocks, then the tail units [B, tail_row_bytes]. Unit j of the
+        tile lands at byte j * tile_n * tail_row_bytes of the stage (the tail
+        view of _make_nrv_tail_view). Absent units and rows past N complete
+        their expected bytes without a copy.
+        """
+        rows = self.tile_shape_mnk[1]
+        tile_k = self.tile_shape_mnk[2]
+        unit_bytes = self.nrv_tail_row_bytes
+        block = 128 if size_n % 128 == 0 else 8
+        row_storage = self.nrv_k // 64 * unit_bytes  # seed bytes per row
+        tail_start = self.nrv_k_bulk // 256 * 4 * unit_bytes  # per row
+        first = (Int32(k_tile) * tile_k - self.nrv_k_bulk) // 64
+        units = (self.nrv_k - Int32(k_tile) * tile_k) // 64
+        n_start = Int64(n_tile) * rows
+        stage_base = shared_ptr_to_u32(elem_pointer(target, (0, 0, stage)))
+        copied = Int32(0)
+        for j in cutlass.range_constexpr(tile_k // 64):
+            if Int32(j) < units:
+                unit = Int64(first + Int32(j))
+                if cutlass.const_expr(block >= rows):
+                    cp_async_bulk_g2s_mbar(
+                        stage_base + Int32(j * rows * unit_bytes),
+                        get_ptr_as_int64(
+                            source,
+                            n_start // block * (block * row_storage)
+                            + block * tail_start
+                            + unit * (block * unit_bytes)
+                            + n_start % block * unit_bytes,
+                        ),
+                        Int32(rows * unit_bytes),
+                        barrier,
+                    )
+                    copied += Int32(rows * unit_bytes)
+                else:
+                    for chunk in cutlass.range_constexpr(rows // block):
+                        row = n_start + Int64(chunk * block)
+                        if row < size_n:
+                            cp_async_bulk_g2s_mbar(
+                                stage_base
+                                + Int32((j * rows + chunk * block) * unit_bytes),
+                                get_ptr_as_int64(
+                                    source,
+                                    row * row_storage
+                                    + block * tail_start
+                                    + unit * (block * unit_bytes),
+                                ),
+                                Int32(block * unit_bytes),
+                                barrier,
+                            )
+                            copied += Int32(block * unit_bytes)
+        missing = Int32(rows * tile_k // 64 * unit_bytes) - copied
+        if missing > Int32(0):
+            mbarrier_complete_tx(barrier, missing)
+
+    def _make_nrv_tail_view(self, packed, stage_stride):
+        """Byte view of a tail stage: K64 unit j holds [tile_n, tail_row_bytes]."""
+        rows = self.tile_shape_mnk[1]
+        unit_bytes = self.nrv_tail_row_bytes
+        return cute.make_tensor(
+            packed.iterator,
+            cute.make_layout(
+                (rows, (unit_bytes, self.tile_shape_mnk[2] // 64), self.ab_stage),
+                stride=(unit_bytes, (1, rows * unit_bytes), stage_stride),
+            ),
+        )
+
+    @cute.jit
+    def _nrv_tail_scale(self, scales, n, k, size_n, count):
+        """``count`` signed scale bytes (K groups from K ``k``) of row ``n``.
+
+        Returns the bytes of the groups of K16 blocks k, k+16, ... packed
+        low first: G128 repeats one byte, G32 gives [b0, b0, b1, b1], G16
+        [b0, b1, b2, b3]. The metadata is whole units [unit, N, unit_bytes],
+        then one partial unit [N, ceil((K % unit) / G)]; K >= nrv_k gives 0.
+        """
+        unit_k, unit_bytes = self.nrv_unit_k, self.nrv_unit_bytes
+        group = self.nrv_group
+        full = self.nrv_k // unit_k
+        partial = (self.nrv_k % unit_k + group - 1) // group
+        meta = (Int64(k // unit_k) * size_n + n) * unit_bytes + (k % unit_k) // group
+        if k // unit_k >= full:
+            meta = (
+                Int64(full * unit_bytes) * size_n
+                + Int64(n) * partial
+                + (k % unit_k) // group
+            )
+        bytes_ = cute.recast_tensor(scales, Uint8)
+        word = Uint32(0)
+        if Int64(n) < size_n:
+            if k < self.nrv_k:
+                for i in cutlass.range_constexpr(count):
+                    word = word | (
+                        Uint32(bytes_[meta + i * 16 // group]) << Uint32(8 * i)
+                    )
+        return word
+
+    @cute.jit
+    def _nrv2_scale_fragment(self, words, data_shape):
+        raw = cute.recast_tensor(words, cutlass.Float8E4M3FN)
+        physical = cute.make_layout((4, data_shape[1], data_shape[2]))
+        repeated = cute.make_layout((16, 4), stride=(0, 1))
+        return cute.make_tensor(
+            raw.iterator, cute.composition(physical, (repeated, None, None))
+        )
+
+    @cute.jit
+    def _load_nrv2_b_fragment(
+        self,
+        fragment,
+        coordinates,
+        scale_words,
+        packed,
+        metadata,
+        stage,
+        n_tile,
+        k_tile,
+        size_n,
+        tail_packed,
+        tail_scales,
+        w2s_table,
+    ):
+        """Decode compact shared seeds directly into native B operand registers."""
+        if cutlass.const_expr(self.nrv_k % 256 != 0):
+            if self._nrv_tail_tile(k_tile):
+                self._load_nrv_tail_b_fragment(
+                    fragment,
+                    coordinates,
+                    scale_words,
+                    tail_packed,
+                    tail_scales,
+                    stage,
+                    n_tile,
+                    k_tile,
+                    size_n,
+                )
+            else:
+                self._load_nrv_bulk_b_fragment(
+                    fragment,
+                    coordinates,
+                    scale_words,
+                    packed,
+                    metadata,
+                    stage,
+                    n_tile,
+                    k_tile,
+                    size_n,
+                )
+        else:
+            self._load_nrv_bulk_b_fragment(
+                fragment,
+                coordinates,
+                scale_words,
+                packed,
+                metadata,
+                stage,
+                n_tile,
+                k_tile,
+                size_n,
+            )
+        if cutlass.const_expr(self.nrv_w2s):
+            # G128 bulk tiles repeat one byte; G32/G16 and K-tail tiles hold four.
+            for rr in cutlass.range_constexpr(cute.size(scale_words)):
+                scale_words[rr] = _w2s_scale_word(
+                    scale_words[rr],
+                    w2s_table,
+                    self.nrv_group == 128 and self.nrv_k % 256 == 0,
+                )
+
+    @cute.jit
+    def _load_nrv_bulk_b_fragment(
+        self,
+        fragment,
+        coordinates,
+        scale_words,
+        packed,
+        metadata,
+        stage,
+        n_tile,
+        k_tile,
+        size_n,
+    ):
+        if cutlass.const_expr(self.nrv_group < 128):
+            self._load_nrv_small_group_b_fragment(
+                fragment,
+                coordinates,
+                scale_words,
+                packed,
+                metadata,
+                stage,
+                n_tile,
+                size_n,
+            )
+        else:
+            self._load_nrv_g128_b_fragment(
+                fragment,
+                coordinates,
+                scale_words,
+                packed,
+                metadata,
+                stage,
+                n_tile,
+                k_tile,
+                size_n,
+            )
+
+    @cute.jit
+    def _load_nrv_tail_b_fragment(
+        self,
+        fragment,
+        coordinates,
+        scale_words,
+        packed,
+        scales,
+        stage,
+        n_tile,
+        k_tile,
+        size_n,
+    ):
+        """K-tail tile of any group size: seeds from the tail view, scales from
+        global memory, one SFB byte per K16 block and one sign per K8 word.
+        K at or past the logical K gets scale 0 (the activations there are
+        TMA zero fill), so the tile adds exact zeros there.
+        """
+        words_per_atom = cute.size(fragment, mode=[0]) // 8
+        words = cute.recast_tensor(fragment, Uint32)
+        for rr in cutlass.range_constexpr(cute.size(coordinates, mode=[1])):
+            rc = cute.idx2crd(rr, coordinates.shape[1])
+            row, local_k = coordinates[cute.idx2crd(0, coordinates.shape[0]), rc]
+            raw = self._nrv_tail_scale(
+                scales,
+                Int64(n_tile) * self.tile_shape_mnk[1] + row,
+                Int32(k_tile) * self.tile_shape_mnk[2] + local_k // 64 * 64,
+                size_n,
+                4,
+            )
+            scale_words[rr] = raw & Uint32(0x7F7F7F7F)
+            for ww in cutlass.range_constexpr(words_per_atom):
+                vc = cute.idx2crd(ww * 8, coordinates.shape[0])
+                row, local_k = coordinates[vc, rc]
+                word_coord = cute.idx2crd(ww, words.shape[0])
+                # Bit 7 of the shifted word is the sign of this K16 block.
+                words[word_coord, rc] = self._nrv_word(
+                    packed, row, local_k, stage, raw >> Uint32(local_k % 64 // 16 * 8)
+                )
+
+    @cute.jit
+    def _load_nrv_g128_b_fragment(
+        self,
+        fragment,
+        coordinates,
+        scale_words,
+        packed,
+        metadata,
+        stage,
+        n_tile,
+        k_tile,
+        size_n,
+    ):
+        """G128: one signed scale per K128, replicated to the four SFB bytes."""
+        seeds = cute.recast_tensor(packed, cutlass.Uint16)
+        bases = cute.recast_tensor(metadata, cutlass.Uint16)
+        words_per_atom = cute.size(fragment, mode=[0]) // 8
+        words = cute.recast_tensor(fragment, Uint32)
+        for rr in cutlass.range_constexpr(cute.size(coordinates, mode=[1])):
+            rc = cute.idx2crd(rr, coordinates.shape[1])
+            row, local_k = coordinates[cute.idx2crd(0, coordinates.shape[0]), rc]
+            scale = Uint32(0)
+            if n_tile * self.tile_shape_mnk[1] + row < size_n:
+                scale_row = (
+                    row + (n_tile % self.sfb_tiles_per_block) * self.tile_shape_mnk[1]
+                )
+                scale = (
+                    Uint32(
+                        bases[
+                            local_k // 256 * self.sfb_tile_shape_nk[0] + scale_row,
+                            0,
+                            stage,
+                        ]
+                    )
+                    >> ((k_tile * self.tile_shape_mnk[2] + local_k) // 128 % 2 * 8)
+                ) & Uint32(255)
+            scale_words[rr] = (scale & Uint32(127)) * Uint32(0x01010101)
+            for ww in cutlass.range_constexpr(words_per_atom):
+                vc = cute.idx2crd(ww * 8, coordinates.shape[0])
+                row, local_k = coordinates[vc, rc]
+                word_coord = cute.idx2crd(ww, words.shape[0])
+                if cutlass.const_expr(self.nrv1):
+                    # P1: the seed of K16 unit local_k // 16 gives the K8 word
+                    # local_k // 8 as its low (even) or high (odd) LCG half.
+                    odd = Uint32(0) - (Uint32(local_k // 8) & Uint32(1))
+                    words[word_coord, rc] = nrv1_fp4_word_sel(
+                        Uint32(seeds[row, local_k // 16, stage]),
+                        scale,
+                        odd,
+                        self.p1_codebook,
+                    )
+                elif cutlass.const_expr(self.nrv3):
+                    # P3: two 12-bit seeds (24 bits) per K8 word.
+                    seed_words = cute.recast_tensor(packed, Uint32)
+                    words[word_coord, rc] = nrv3_fp4_word(
+                        _nrv3_container(seed_words, row, local_k, stage), scale
+                    )
+                else:
+                    seed = Uint32(seeds[row, local_k // 8, stage])
+                    words[word_coord, rc] = nrv2_fp4_word(seed, scale)
+
+    @cute.jit
+    def _nrv_word(self, packed, row, local_k, stage, signed_scale):
+        """One sign-folded E2M1 word (K8 at tile-local K) of P2, P1 or P3 seeds."""
+        word = Uint32(0)
+        if cutlass.const_expr(self.nrv1):
+            # P1: the seed of K16 unit local_k // 16 gives the K8 word
+            # local_k // 8 as its low (even) or high (odd) half.
+            seeds = cute.recast_tensor(packed, cutlass.Uint16)
+            odd = Uint32(0) - (Uint32(local_k // 8) & Uint32(1))
+            word = nrv1_fp4_word_sel(
+                Uint32(seeds[row, local_k // 16, stage]),
+                signed_scale,
+                odd,
+                self.p1_codebook,
+            )
+        elif cutlass.const_expr(self.nrv3):
+            # P3: two 12-bit seeds (24 bits) per K8 word.
+            seed_words = cute.recast_tensor(packed, Uint32)
+            word = nrv3_fp4_word(
+                _nrv3_container(seed_words, row, local_k, stage), signed_scale
+            )
+        else:
+            seeds = cute.recast_tensor(packed, cutlass.Uint16)
+            word = nrv2_fp4_word(Uint32(seeds[row, local_k // 8, stage]), signed_scale)
+        return word
+
+    @cute.jit
+    def _load_nrv_small_group_b_fragment(
+        self,
+        fragment,
+        coordinates,
+        scale_words,
+        packed,
+        metadata,
+        stage,
+        n_tile,
+        size_n,
+    ):
+        """G32/G16 A4: one SFB byte per K16 block and one sign per K8 word.
+
+        The staged unit of a row holds 128 / G signed scales of one K128 (the
+        K tile is a multiple of 128). A K64 MMA atom reads four scales (G16)
+        or two scales repeated as [0, 0, 1, 1] (G32, PRMT 0x1100).
+        """
+        rows = self.sfb_tile_shape_nk[0]
+        group = self.nrv_group
+        unit_bytes = self.nrv_unit_bytes
+        words_per_atom = cute.size(fragment, mode=[0]) // 8
+        words = cute.recast_tensor(fragment, Uint32)
+        for rr in cutlass.range_constexpr(cute.size(coordinates, mode=[1])):
+            rc = cute.idx2crd(rr, coordinates.shape[1])
+            row, local_k = coordinates[cute.idx2crd(0, coordinates.shape[0]), rc]
+            atom_k = local_k // 64 * 64
+            raw = Uint32(0)
+            if n_tile * self.tile_shape_mnk[1] + row < size_n:
+                scale_row = (
+                    row + (n_tile % self.sfb_tiles_per_block) * self.tile_shape_mnk[1]
+                )
+                offset = (atom_k // 128 * rows + scale_row) * unit_bytes + (
+                    atom_k % 128
+                ) // group
+                if cutlass.const_expr(group == 16):
+                    raw = Uint32(
+                        cute.recast_tensor(metadata, Uint32)[offset // 4, 0, stage]
+                    )
+                else:
+                    raw = byte_perm(
+                        Uint32(
+                            cute.recast_tensor(metadata, cutlass.Uint16)[
+                                offset // 2, 0, stage
+                            ]
+                        ),
+                        Uint32(0),
+                        Int32(0x1100),
+                    )
+            scale_words[rr] = raw & Uint32(0x7F7F7F7F)
+            for ww in cutlass.range_constexpr(words_per_atom):
+                vc = cute.idx2crd(ww * 8, coordinates.shape[0])
+                row, local_k = coordinates[vc, rc]
+                word_coord = cute.idx2crd(ww, words.shape[0])
+                # Bit 7 of the shifted word is the sign of this K16 block.
+                words[word_coord, rc] = self._nrv_word(
+                    packed, row, local_k, stage, raw >> Uint32(local_k % 64 // 16 * 8)
+                )
+
+    @cute.jit
     def _load_a16_b_fragment(
         self,
         fragment: cute.Tensor,
@@ -1718,6 +2408,72 @@ class DenseGemmKernel:
         k_tile: Int32,
         size_n: cutlass.Constexpr,
         size_k: cutlass.Constexpr,
+        tail_packed: cute.Tensor,
+        tail_scales: cute.Tensor,
+    ):
+        if cutlass.const_expr(self.nrv_k % 256 != 0):
+            # NRV K tail: tail tiles read the tail view and global scales.
+            if self._nrv_tail_tile(k_tile):
+                self._load_a16_b_fragment_impl(
+                    fragment,
+                    coordinates,
+                    tail_packed,
+                    scales,
+                    lut,
+                    stage,
+                    n_tile,
+                    k_tile,
+                    size_n,
+                    size_k,
+                    tail_scales,
+                    True,
+                )
+            else:
+                self._load_a16_b_fragment_impl(
+                    fragment,
+                    coordinates,
+                    packed,
+                    scales,
+                    lut,
+                    stage,
+                    n_tile,
+                    k_tile,
+                    size_n,
+                    size_k,
+                    tail_scales,
+                    False,
+                )
+        else:
+            self._load_a16_b_fragment_impl(
+                fragment,
+                coordinates,
+                packed,
+                scales,
+                lut,
+                stage,
+                n_tile,
+                k_tile,
+                size_n,
+                size_k,
+                tail_scales,
+                False,
+            )
+
+    @cute.jit
+    def _load_a16_b_fragment_impl(
+        self,
+        fragment: cute.Tensor,
+        coordinates: cute.Tensor,
+        packed: cute.Tensor,
+        scales: cute.Tensor,
+        lut: cute.Tensor,
+        stage: Int32,
+        n_tile: Int32,
+        k_tile: Int32,
+        size_n: cutlass.Constexpr,
+        size_k: cutlass.Constexpr,
+        tail_scales: cute.Tensor,
+        nrv_tail: cutlass.Constexpr,
     ):
         pairs = cute.recast_tensor(fragment, Uint32)
         packed_u16 = cute.recast_tensor(packed, cutlass.Uint16)
@@ -1743,6 +2499,68 @@ class DenseGemmKernel:
                         p1 = q8_0_pair_to_bf16x2(
                             Uint32(packed_u16[local_n, (local_k + 8) // 2, stage]), base
                         )
+                    elif cutlass.const_expr(self.a16_nrv2):
+                        # A uint16 seed defines eight E2M1 nibbles. The two
+                        # metadata bytes scale the lower and upper K128 halves.
+                        if cutlass.const_expr(self.nrv_group < 128):
+                            # G32/G16: 128 / G bytes per row and K128 unit;
+                            # both K8 halves of the pair share one K16 group.
+                            unit_k = (
+                                local_k // 128 if self.tile_shape_mnk[2] >= 128 else 0
+                            )
+                            scale = Uint32(
+                                scales[
+                                    (unit_k * 128 + scale_n) * self.nrv_unit_bytes
+                                    + block_k % 128 // self.nrv_group,
+                                    0,
+                                    stage,
+                                ]
+                            )
+                        else:
+                            scale = (
+                                Uint32(bases[scale_n, 0, stage]) >> (block_k // 128 * 8)
+                            ) & Uint32(255)
+                        if cutlass.const_expr(nrv_tail):
+                            # K-tail tile: the scale of this row and K group
+                            # from global memory (0 at or past the logical K).
+                            scale = self._nrv_tail_scale(
+                                tail_scales,
+                                Int64(n_tile) * self.tile_shape_mnk[1] + local_n,
+                                Int32(k_tile) * self.tile_shape_mnk[2] + local_k,
+                                size_n,
+                                1,
+                            )
+                        if cutlass.const_expr(self.nrv1):
+                            # P1: one seed per K16. The MMA pair reads K at
+                            # local_k (local_k % 16 < 8: low LCG word) and at
+                            # local_k + 8 (high LCG word) of the same seed.
+                            word0, word1 = nrv1_seed_words(
+                                Uint32(packed_u16[local_n, local_k // 16, stage]),
+                                self.p1_codebook,
+                            )
+                        elif cutlass.const_expr(self.nrv3):
+                            # P3: K8 words at local_k and local_k + 8, each
+                            # from two 12-bit seeds; the sign stays in scale.
+                            word0 = nrv3_fp4_word(
+                                _nrv3_container(packed_u32, local_n, local_k, stage),
+                                Uint32(0),
+                            )
+                            word1 = nrv3_fp4_word(
+                                _nrv3_container(
+                                    packed_u32, local_n, local_k + 8, stage
+                                ),
+                                Uint32(0),
+                            )
+                        else:
+                            seed0 = Uint32(packed_u16[local_n, local_k // 8, stage])
+                            seed1 = Uint32(
+                                packed_u16[local_n, (local_k + 8) // 8, stage]
+                            )
+                            word0 = Uint32(1664525) * seed0 + Uint32(1013904223)
+                            word1 = Uint32(1664525) * seed1 + Uint32(1013904223)
+                        shift = (local_k % 8) * 4
+                        p0 = nvfp4_pair_to_bf16x2_sm120(word0 >> shift, scale)
+                        p1 = nvfp4_pair_to_bf16x2_sm120(word1 >> shift, scale)
                     else:
                         if cutlass.const_expr(self.a16_iq2_xxs):
                             grids = Uint32(
@@ -1880,6 +2698,7 @@ class DenseGemmKernel:
                 and not (self.block_fp8 or self.a16)
                 and not self.manual_bk64_sf
                 and not self.direct_sfb_representative
+                and not self.nrv2_a4
             ):
                 cpasync.prefetch_descriptor(tma_atom_sfb)
             if cutlass.const_expr(not self.use_m1_non_tma_c):
@@ -1902,7 +2721,12 @@ class DenseGemmKernel:
             )
         else:
             b_tma_smem_layout = b_smem_layout
-        if cutlass.const_expr(self.a16):
+        if cutlass.const_expr(self.nrv2_a4):
+            tma_copy_bytes = cute.size_in_bytes(self.a_dtype, a_smem_layout)
+            tma_copy_bytes += cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
+            tma_copy_bytes += self.tile_shape_mnk[1] * self.nrv2_packed_k
+            tma_copy_bytes += self.nrv2_scale_bytes
+        elif cutlass.const_expr(self.a16):
             tma_copy_bytes = cute.size_in_bytes(self.a_dtype, a_smem_layout)
             tma_copy_bytes += (
                 self.tile_shape_mnk[1] * self.a16_packed_k + self.a16_scale_bytes
@@ -1945,6 +2769,21 @@ class DenseGemmKernel:
         # Allocate shared memory
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
+        w2s_table = Int32(0)
+        if cutlass.const_expr(self.nrv_w2s):
+            # W2-s LUT: alpha words 4..35 -> shared memory, once per CTA (before the roles split).
+            w2s_lut = smem.allocate_tensor(
+                Uint8, cute.make_layout((128,)), byte_alignment=16
+            )
+            w2s_table = shared_ptr_to_u32(w2s_lut.iterator)
+            if Int32(tidx) < Int32(8):
+                cp_async4_shared_global(
+                    w2s_table + Int32(tidx) * Int32(16),
+                    get_ptr_as_int64(alpha, Int32(4) + Int32(tidx) * Int32(4)),
+                )
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
         a16_lut = directSFA_mkl
         if cutlass.const_expr(self.a16_lut_bytes > 0):
             a16_lut = smem.allocate_tensor(
@@ -2020,6 +2859,31 @@ class DenseGemmKernel:
             sB = storage.sB.get_tensor(
                 b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner
             )
+        if cutlass.const_expr(self.nrv2_a4):
+            sBPacked = cute.make_tensor(
+                cute.recast_ptr(storage.sB.data_ptr(), dtype=Uint8),
+                b_packed_smem_layout_staged,
+            )
+            nrv2_metadata = cute.make_tensor(
+                cute.recast_ptr(storage.sSFB.data_ptr(), dtype=Uint8),
+                cute.make_layout(
+                    (self.nrv2_scale_bytes, 1, self.ab_stage),
+                    stride=(
+                        1,
+                        self.nrv2_scale_bytes,
+                        cute.cosize(cute.filter_zeros(sfb_smem_layout)),
+                    ),
+                ),
+            )
+        if cutlass.const_expr(self.a16 or self.nrv2_a4):
+            sBTail = sBPacked
+            if cutlass.const_expr(self.nrv_k % 256 != 0):
+                sBTail = self._make_nrv_tail_view(
+                    sBPacked,
+                    self.tile_shape_mnk[1] * self.a16_packed_k
+                    if self.a16
+                    else self.tile_shape_mnk[1] * self.tile_shape_mnk[2] // 2,
+                )
         if cutlass.const_expr(self.b_packed):
             # Packed TMA destination ALIASED into sB's storage (bottom 96 B of
             # each row span, stage stride = full sB stage): no separate buffer,
@@ -2051,7 +2915,13 @@ class DenseGemmKernel:
             cute.slice_(self.tile_shape_mnk, (None, 0, None)),
             (None, None, None),
         )
-        if cutlass.const_expr(self.a16):
+        if cutlass.const_expr(self.nrv2_a4):
+            gB_nkl = cute.local_tile(
+                mB_nkl,
+                (self.tile_shape_mnk[1], self.nrv2_packed_k),
+                (None, None, None),
+            )
+        elif cutlass.const_expr(self.a16):
             gB_nkl = cute.local_tile(
                 mB_nkl,
                 (self.tile_shape_mnk[1], self.a16_packed_k),
@@ -2081,7 +2951,7 @@ class DenseGemmKernel:
                 self.sfa_tile_shape_mk,
                 (None, None, None),
             )
-        if cutlass.const_expr(not self.a16):
+        if cutlass.const_expr(not self.a16 and not self.nrv2_a4):
             gSFB_nkl = cute.local_tile(
                 mSFB_nkl,
                 self.sfb_tile_shape_nk,
@@ -2137,7 +3007,9 @@ class DenseGemmKernel:
         # TMA partitions for B (targets the packed staging buffer when b_packed)
         b_cta_layout = cute.make_layout(cute.slice_(cta_layout_mnk, (None, 0, 0)).shape)
         b_cta_crd = cluster_coord_mnk[0]
-        if cutlass.const_expr(self.load_path == "tma" and (self.b_packed or self.a16)):
+        if cutlass.const_expr(
+            self.load_path == "tma" and (self.b_packed or self.a16 or self.nrv2_a4)
+        ):
             tBsB, tBgB = cpasync.tma_partition(
                 tma_atom_b,
                 b_cta_crd,
@@ -2179,6 +3051,7 @@ class DenseGemmKernel:
             and not (self.block_fp8 or self.a16)
             and not self.manual_bk64_sf
             and not self.direct_sfb_representative
+            and not self.nrv2_a4
         ):
             tBsSFB, tBgSFB = cpasync.tma_partition(
                 tma_atom_sfb,
@@ -2253,6 +3126,22 @@ class DenseGemmKernel:
 
         tCrA = tiled_mma.make_fragment_A(tCsA[None, None, None, 0])
         tCrB = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
+        if cutlass.const_expr(self.nrv2_a4):
+            nrv2_b_coordinates = thr_mma.partition_B(
+                cute.make_identity_tensor(
+                    (self.tile_shape_mnk[1], self.tile_shape_mnk[2])
+                )
+            )
+            nrv2_scale_words = cute.make_rmem_tensor(
+                (
+                    cute.size(nrv2_b_coordinates, mode=[1]),
+                    cute.size(nrv2_b_coordinates, mode=[2]),
+                ),
+                Uint32,
+            )
+            nrv2_scale_fragment = self._nrv2_scale_fragment(
+                nrv2_scale_words, tCrB.shape
+            )
         if cutlass.const_expr(self.a16):
             if cutlass.const_expr(self.swap_ab):
                 tCgC = thr_mma.partition_C(
@@ -2541,6 +3430,8 @@ class DenseGemmKernel:
                         tCsSFB_tile_copy_view = tCsSFB_copy_view_full
                         tCrSFB_tile = tCrSFB_full
                         tCrSFB_tile_copy_view = tCrSFB_copy_view_full
+                if cutlass.const_expr(self.nrv2_a4):
+                    tCrSFB_tile = nrv2_scale_fragment
                 accumulators.fill(0.0)
                 if cutlass.const_expr(self.block_fp8):
                     stage_accumulators.fill(0.0)
@@ -2596,7 +3487,22 @@ class DenseGemmKernel:
                         tCsA_p[None, None, 0],
                         tCrA_copy_view[None, None, 0],
                     )
-                if cutlass.const_expr(self.a16):
+                if cutlass.const_expr(self.nrv2_a4):
+                    self._load_nrv2_b_fragment(
+                        tCrB[None, None, 0],
+                        nrv2_b_coordinates[None, None, 0],
+                        nrv2_scale_words[None, 0],
+                        sBPacked,
+                        nrv2_metadata,
+                        mainloop_consumer_state.index,
+                        tile_coord_mnl[1],
+                        k_tile_start,
+                        cute.size(directB_nkl, mode=[0]),
+                        sBTail,
+                        directSFB_nkl,
+                        w2s_table,
+                    )
+                elif cutlass.const_expr(self.a16):
                     self._load_a16_b_fragment(
                         a16_weight_fragments[None, None, 0],
                         a16_b_coordinates[None, None, 0],
@@ -2607,7 +3513,11 @@ class DenseGemmKernel:
                         tile_coord_mnl[1],
                         k_tile_start,
                         cute.size(directB_nkl, mode=[0]),
-                        cute.size(directB_nkl, mode=[1]) * self.a16_pack_factor,
+                        cute.size(directB_nkl, mode=[1])
+                        * self.a16_unit_k
+                        // self.a16_unit_bytes,
+                        sBTail,
+                        directSFB_nkl,
                     )
                 else:
                     cute.copy(
@@ -2629,7 +3539,9 @@ class DenseGemmKernel:
                         tCsSFA_p_filtered,
                         tCrSFA_copy_view_filtered,
                     )
-                    if cutlass.const_expr(self.direct_sfb_representative):
+                    if cutlass.const_expr(self.nrv2_a4):
+                        pass
+                    elif cutlass.const_expr(self.direct_sfb_representative):
                         self._fill_replicated_sfb_fragment(
                             tCrSFB_tile[None, None, 0],
                             sSFB[
@@ -2692,6 +3604,19 @@ class DenseGemmKernel:
                                 packed_b_lookahead_state.advance()
 
                         if k_block_idx == num_k_blocks - 1:
+                            if cutlass.const_expr(
+                                self.load_path == "tma"
+                                and (self.b_packed or self.a16 or self.nrv2_a4)
+                            ):
+                                # The MMA warps read this stage through the generic
+                                # proxy (ldmatrix, ld.shared). The release lets the
+                                # load warp refill it through the async proxy (TMA,
+                                # cp.async.bulk). Without this fence the two proxies
+                                # are not ordered: a refill can land before the last
+                                # ldmatrix of this stage has read shared memory.
+                                cute.arch.fence_proxy("async.shared", space="cta")
+                                # Lane 0 arrives for the warp: all lanes first.
+                                cute.arch.sync_warp()
                             mainloop_pipeline.consumer_release(mainloop_consumer_state)
                             mainloop_consumer_state.advance()
 
@@ -2835,7 +3760,24 @@ class DenseGemmKernel:
                                 tCsA_p[None, None, k_block_next],
                                 tCrA_copy_view[None, None, k_block_next],
                             )
-                        if cutlass.const_expr(self.a16):
+                        if cutlass.const_expr(self.nrv2_a4):
+                            self._load_nrv2_b_fragment(
+                                tCrB[None, None, k_block_next],
+                                nrv2_b_coordinates[None, None, k_block_next],
+                                nrv2_scale_words[None, k_block_next],
+                                sBPacked,
+                                nrv2_metadata,
+                                mainloop_consumer_state.index,
+                                tile_coord_mnl[1],
+                                k_tile_start
+                                + Int32(k_tile)
+                                + (1 if k_block_next == 0 else 0),
+                                cute.size(directB_nkl, mode=[0]),
+                                sBTail,
+                                directSFB_nkl,
+                                w2s_table,
+                            )
+                        elif cutlass.const_expr(self.a16):
                             self._load_a16_b_fragment(
                                 a16_weight_fragments[None, None, k_block_next],
                                 a16_b_coordinates[None, None, k_block_next],
@@ -2848,7 +3790,11 @@ class DenseGemmKernel:
                                 + Int32(k_tile)
                                 + (1 if k_block_next == 0 else 0),
                                 cute.size(directB_nkl, mode=[0]),
-                                cute.size(directB_nkl, mode=[1]) * self.a16_pack_factor,
+                                cute.size(directB_nkl, mode=[1])
+                                * self.a16_unit_k
+                                // self.a16_unit_bytes,
+                                sBTail,
+                                directSFB_nkl,
                             )
                         else:
                             cute.copy(
@@ -2874,7 +3820,9 @@ class DenseGemmKernel:
                                     tCsSFA_p_filtered,
                                     tCrSFA_copy_view_filtered,
                                 )
-                                if cutlass.const_expr(self.direct_sfb_representative):
+                                if cutlass.const_expr(self.nrv2_a4):
+                                    pass
+                                elif cutlass.const_expr(self.direct_sfb_representative):
                                     self._fill_replicated_sfb_fragment(
                                         tCrSFB_tile[None, None, 0],
                                         sSFB[
@@ -2905,6 +3853,13 @@ class DenseGemmKernel:
                     )
 
                     if k_block_idx == num_k_blocks - 1:
+                        if cutlass.const_expr(
+                            self.load_path == "tma"
+                            and (self.b_packed or self.a16 or self.nrv2_a4)
+                        ):
+                            # Same proxy fence as in the K loop above.
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.arch.sync_warp()
                         mainloop_pipeline.consumer_release(mainloop_consumer_state)
                         mainloop_consumer_state.advance()
 
@@ -2921,7 +3876,22 @@ class DenseGemmKernel:
                                 tCsA_p[None, None, k_block_next],
                                 tCrA_copy_view[None, None, k_block_next],
                             )
-                        if cutlass.const_expr(self.a16):
+                        if cutlass.const_expr(self.nrv2_a4):
+                            self._load_nrv2_b_fragment(
+                                tCrB[None, None, k_block_next],
+                                nrv2_b_coordinates[None, None, k_block_next],
+                                nrv2_scale_words[None, k_block_next],
+                                sBPacked,
+                                nrv2_metadata,
+                                mainloop_consumer_state.index,
+                                tile_coord_mnl[1],
+                                k_tile_start + Int32(k_tile_iter_cnt - 1),
+                                cute.size(directB_nkl, mode=[0]),
+                                sBTail,
+                                directSFB_nkl,
+                                w2s_table,
+                            )
+                        elif cutlass.const_expr(self.a16):
                             self._load_a16_b_fragment(
                                 a16_weight_fragments[None, None, k_block_next],
                                 a16_b_coordinates[None, None, k_block_next],
@@ -2932,7 +3902,11 @@ class DenseGemmKernel:
                                 tile_coord_mnl[1],
                                 k_tile_start + Int32(k_tile_iter_cnt - 1),
                                 cute.size(directB_nkl, mode=[0]),
-                                cute.size(directB_nkl, mode=[1]) * self.a16_pack_factor,
+                                cute.size(directB_nkl, mode=[1])
+                                * self.a16_unit_k
+                                // self.a16_unit_bytes,
+                                sBTail,
+                                directSFB_nkl,
                             )
                         else:
                             cute.copy(
@@ -3705,6 +4679,7 @@ class DenseGemmKernel:
                     and not (self.block_fp8 or self.a16)
                     and not self.manual_bk64_sf
                     and not self.direct_sfb_representative
+                    and not self.nrv2_a4
                 ):
                     sfb_tile_coord_n = tile_coord_mnl[1] // self.sfb_tiles_per_block
                     tBgSFB_nkl = tBgSFB[
@@ -3765,6 +4740,19 @@ class DenseGemmKernel:
                     mainloop_pipeline.producer_acquire(mainloop_producer_state)
 
                     k_tile_global = k_tile_start + mainloop_producer_state.count
+                    if cutlass.const_expr(self.nrv2_a4):
+                        if Int32(tidx % self.num_threads_per_warp) == 0:
+                            self._stage_nrv2_metadata(
+                                directSFB_nkl,
+                                nrv2_metadata,
+                                mainloop_producer_state.index,
+                                tile_coord_mnl[1],
+                                k_tile_global,
+                                cute.size(directB_nkl, mode=[0]),
+                                mainloop_pipeline.producer_get_barrier(
+                                    mainloop_producer_state
+                                ),
+                            )
                     if cutlass.const_expr(self.load_path == "tma"):
                         tBgB_k = tBgB_nkl[(None, k_tile_global)]
                         tBsB_pipe = tBsB[(None, mainloop_producer_state.index)]
@@ -3790,6 +4778,7 @@ class DenseGemmKernel:
                             not (self.block_fp8 or self.a16)
                             and not self.manual_bk64_sf
                             and not self.direct_sfb_representative
+                            and not self.nrv2_a4
                         ):
                             tBgSFB_k = tBgSFB_nkl[(None, k_tile_global)]
                             tBsSFB_pipe = tBsSFB[(None, mainloop_producer_state.index)]
@@ -4391,10 +5380,14 @@ class DenseGemmKernel:
                     if cutlass.const_expr(self.a16):
                         if Int32(tidx % self.num_threads_per_warp) == 0:
                             logical_k = (
-                                cute.size(directB_nkl, mode=[1]) * self.a16_pack_factor
+                                cute.size(directB_nkl, mode=[1])
+                                * self.a16_unit_k
+                                // self.a16_unit_bytes
                             )
                             if cutlass.const_expr(self.a16_block):
-                                if cutlass.const_expr(self.a16_iq2_xxs or self.a16_q8):
+                                if cutlass.const_expr(
+                                    self.a16_iq2_xxs or self.a16_nrv2 or self.a16_q8
+                                ):
                                     size_n = cute.size(directB_nkl, mode=[0])
                                     base_n = (
                                         Int64(tile_coord_mnl[1])
@@ -4403,14 +5396,19 @@ class DenseGemmKernel:
                                         * 128
                                     )
                                     block_k = 32 if self.a16_q8 else 256
+                                    # Scale bytes per row and unit: 2, or
+                                    # 128 / G per K128 for NRV G32 / G16.
+                                    unit_bytes = 2
+                                    if cutlass.const_expr(self.a16_nrv2):
+                                        block_k = self.nrv_unit_k
+                                        unit_bytes = self.nrv_unit_bytes
+                                    units = self.a16_scale_bytes // (128 * unit_bytes)
                                     barrier = shared_ptr_to_u32(
                                         mainloop_pipeline.producer_get_barrier(
                                             mainloop_producer_state
                                         )
                                     )
-                                    for unit in cutlass.range_constexpr(
-                                        self.a16_scale_bytes // 256
-                                    ):
+                                    for unit in cutlass.range_constexpr(units):
                                         base_k = (
                                             Int64(k_tile_global)
                                             * self.tile_shape_mnk[2]
@@ -4423,7 +5421,7 @@ class DenseGemmKernel:
                                             elem_pointer(
                                                 sSFB,
                                                 (
-                                                    unit * 256,
+                                                    unit * 128 * unit_bytes,
                                                     0,
                                                     mainloop_producer_state.index,
                                                 ),
@@ -4432,14 +5430,16 @@ class DenseGemmKernel:
                                         base_chunk = 0
                                         base_row = Int64(0)
                                         if base_n + 128 <= size_n:
-                                            cp_async_bulk_g2s_mbar(
+                                            self._nrv_scale_copy(
                                                 dst,
                                                 get_ptr_as_int64(
                                                     directSFB_nkl,
-                                                    (base_k * size_n + base_n) * 2,
+                                                    (base_k * size_n + base_n)
+                                                    * unit_bytes,
                                                 ),
-                                                Int32(256),
+                                                Int32(128 * unit_bytes),
                                                 barrier,
+                                                k_tile_global,
                                             )
                                         else:
                                             # N8 alignment permits whole 16-byte transfers;
@@ -4452,15 +5452,19 @@ class DenseGemmKernel:
                                                 )
                                                 if base_row >= size_n:
                                                     base_row = Int64(0)
-                                                cp_async_bulk_g2s_mbar(
-                                                    dst + Int32(base_chunk * 16),
+                                                self._nrv_scale_copy(
+                                                    dst
+                                                    + Int32(
+                                                        base_chunk * 8 * unit_bytes
+                                                    ),
                                                     get_ptr_as_int64(
                                                         directSFB_nkl,
                                                         (base_k * size_n + base_row)
-                                                        * 2,
+                                                        * unit_bytes,
                                                     ),
-                                                    Int32(16),
+                                                    Int32(8 * unit_bytes),
                                                     barrier,
+                                                    k_tile_global,
                                                 )
                                 else:
                                     scale_offset = (
@@ -4738,7 +5742,34 @@ class DenseGemmKernel:
                                 ),
                             )
                     if cutlass.const_expr(self.load_path == "tma"):
-                        if cutlass.const_expr(
+                        if cutlass.const_expr(self.nrv_k % 256 != 0):
+                            # NRV K tail: TMA loads the whole K256 blocks, bulk
+                            # copies load the K64 tail units.
+                            if self._nrv_tail_tile(k_tile_global):
+                                if Int32(tidx % self.num_threads_per_warp) == 0:
+                                    self._copy_nrv_tail_b(
+                                        directB_nkl,
+                                        sBPacked,
+                                        mainloop_producer_state.index,
+                                        tile_coord_mnl[1],
+                                        k_tile_global,
+                                        cute.size(directB_nkl, mode=[0]),
+                                        shared_ptr_to_u32(
+                                            mainloop_pipeline.producer_get_barrier(
+                                                mainloop_producer_state
+                                            )
+                                        ),
+                                    )
+                            else:
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB_k,
+                                    tBsB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
+                        elif cutlass.const_expr(
                             not (self.fused_quant_a and self.b_tile_major)
                         ):
                             if cutlass.const_expr(
@@ -4755,14 +5786,17 @@ class DenseGemmKernel:
                                         Int64(tile_coord_mnl[1])
                                         * self.tile_shape_mnk[1]
                                     )
+                                    # Payload bytes per row and K256 block: 64 for
+                                    # IQ2_XXS / IQ2_XS / P2, 32 for P1 (NRV1).
+                                    row_bytes = self.a16_packed_k
                                     descriptor_offset = (
                                         Int64(tile_coord_mnl[2]) * size_n * storage_k
                                         + (
-                                            n_start // 128 * (storage_k // 64)
+                                            n_start // 128 * (storage_k // row_bytes)
                                             + Int64(k_tile_global)
                                         )
-                                        * 8192
-                                        + n_start % 128 * 64
+                                        * (128 * row_bytes)
+                                        + n_start % 128 * row_bytes
                                     )
                                     cp_async_bulk_g2s_mbar(
                                         shared_ptr_to_u32(
@@ -4774,7 +5808,7 @@ class DenseGemmKernel:
                                         get_ptr_as_int64(
                                             directB_nkl, descriptor_offset
                                         ),
-                                        Int32(self.tile_shape_mnk[1] * 64),
+                                        Int32(self.tile_shape_mnk[1] * row_bytes),
                                         shared_ptr_to_u32(
                                             mainloop_pipeline.producer_get_barrier(
                                                 mainloop_producer_state
@@ -4815,6 +5849,7 @@ class DenseGemmKernel:
                             not (self.block_fp8 or self.a16)
                             and not self.manual_bk64_sf
                             and not self.direct_sfb_representative
+                            and not self.nrv2_a4
                         ):
                             cute.copy(
                                 tma_atom_sfb,
@@ -5043,6 +6078,7 @@ class DenseGemmKernel:
         split_k_slices: int,
         large_m_unroll: bool,
         split_k_all_m: bool = False,
+        raster_swizzle: int = 1,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
@@ -5052,7 +6088,9 @@ class DenseGemmKernel:
             num_ctas_mnl,
             cluster_shape_mnl,
             swizzle_size=(
-                16 if tile_shape_mnk == (128, 128, 64) and not large_m_unroll else 1
+                16
+                if tile_shape_mnk == (128, 128, 64) and not large_m_unroll
+                else raster_swizzle
             ),
         )
         if cutlass.const_expr(split_k_slices > 1 or split_k_all_m):
@@ -5128,7 +6166,8 @@ class DenseGemmKernel:
     ) -> bool:
         if weight_only is not None:
             return (
-                weight_only in ("nvfp4", "mxfp8", "iq2_xs", "iq2_xxs", "q8_0")
+                weight_only
+                in ("nvfp4", "mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *NRV_DENSE_CODECS)
                 and ab_dtype == cutlass.BFloat16
                 and sf_dtype == cutlass.Uint8
                 and sf_vec_size == (16 if weight_only == "nvfp4" else 32)
@@ -5136,7 +6175,7 @@ class DenseGemmKernel:
                 and (
                     mma_tiler_mn
                     in ((16, 64), (16, 128), (32, 64), (32, 128), (64, 64), (64, 128))
-                    or weight_only in BLOCK_CODECS
+                    or weight_only in DENSE_BLOCK_CODECS
                     and mma_tiler_mn in ((8, 64), (8, 128))
                 )
                 and cluster_shape_mn == (1, 1)
@@ -5145,12 +6184,15 @@ class DenseGemmKernel:
                 and c_major == "n"
                 and load_path == "tma"
                 and not block_fp8
-                and swap_ab == (weight_only in BLOCK_CODECS and mma_tiler_mn[0] == 8)
+                and swap_ab
+                == (weight_only in DENSE_BLOCK_CODECS and mma_tiler_mn[0] == 8)
                 and n % 8 == 0
                 and k
                 % (
-                    block_codec(weight_only).block_weights
-                    if weight_only in BLOCK_CODECS
+                    64  # NRV K tail: K64 units after the whole K256 blocks
+                    if weight_only in NRV_DENSE_CODECS
+                    else dense_block_codec(weight_only).block_weights
+                    if weight_only in DENSE_BLOCK_CODECS
                     else 32
                 )
                 == 0
@@ -5239,6 +6281,11 @@ class DenseGemmKernel:
             tile_k = mxfp6_tile_k() if is_mxfp6_ab_dtype(ab_dtype) else 128
         else:
             tile_k = sf_vec_size * 8
+        if ab_dtype == cutlass.Float4E2M1FN and sf_vec_size == 16 and k % tile_k:
+            # NVFP4 (and NRV A4) K tail: unswapped TMA zero-fills A and its
+            # scales past K, and the weight scales (or NRV tail scales) there
+            # are zero, so a partial last K tile (K % 64) adds exact zeros.
+            return k % 64 == 0 and load_path == "tma" and not swap_ab
         return k % tile_k == 0
 
 
@@ -5276,21 +6323,34 @@ class _DenseGemmLaunch:
         plain_fp8: bool = False,
         block_fp8: bool = False,
         weight_only: Optional[str] = None,
+        weight_codec: Optional[str] = None,
         alpha_reciprocal: bool = False,
         input_k: Optional[int] = None,
+        nrv_w2s: bool = False,
     ):
+        self._nrv_w2s = bool(nrv_w2s)
         self._weight_only = weight_only
+        self._weight_codec = weight_codec
+        self._descriptor_codec = (
+            weight_codec if weight_codec is not None else weight_only
+        )
         self._alpha_reciprocal = alpha_reciprocal
         self._input_k = k if input_k is None else input_k
-        self._storage_k = k // (
-            block_codec(weight_only).pack_factor
-            if weight_only in BLOCK_CODECS
-            else 2
+        # Stored bytes per row (exact; P3 = 3K/8 has no integer pack factor).
+        storage_codec = weight_codec if weight_codec is not None else weight_only
+        self._storage_k = (
+            k
+            * dense_block_codec(storage_codec).payload_bytes
+            // dense_block_codec(storage_codec).block_weights
+            if storage_codec in DENSE_BLOCK_CODECS
+            else k // 2
             if weight_only == "nvfp4"
-            else 1
+            else k
         )
         self._n = n
         self._k = k
+        # NRV K tail (K % 256 != 0): logical K for the kernel, else 0.
+        self._nrv_k = k if storage_codec in NRV_DENSE_CODECS and k % 256 else 0
         self._l = l
         self._c_l = c_l
         self._a_major = a_major
@@ -5417,6 +6477,19 @@ class _DenseGemmLaunch:
             self._plain_fp8,
         )
 
+        for codec in (self._weight_codec, self._weight_only):
+            if codec in NRV_DENSE_CODECS and nrv_family(codec) == "nrv1":
+                key = key + (("nrv1_prng", nrv_p1_codebook(codec)),)
+                break
+        if self._weight_codec is not None:
+            return (
+                key
+                + (
+                    self._weight_codec,
+                    ("raster_swizzle", _launch_raster_swizzle(self)),
+                )
+                + ((("nrv_w2s",),) if self._nrv_w2s else ())
+            )
         return (
             key
             if self._weight_only is None
@@ -5450,13 +6523,21 @@ class _DenseGemmLaunch:
                 order=(0, 1, 2) if self._a_major == "m" else (1, 0, 2),
             ),
         )
-        if cutlass.const_expr(self._weight_only in BLOCK_CODECS):
+        if cutlass.const_expr(self._descriptor_codec in DENSE_BLOCK_CODECS):
             descriptor_tile_n = 128 if self._n % 128 == 0 else 8
-            spec = block_codec(self._weight_only)
+            spec = dense_block_codec(self._descriptor_codec)
+            # NRV K tail: the TMA view covers the whole K256 blocks only (at
+            # least one, never loaded when K < 256); the row-block stride
+            # still spans the tail units (_storage_k is exact).
             b_layout = cute.make_layout(
                 (
                     (descriptor_tile_n, self._n // descriptor_tile_n),
-                    (spec.payload_bytes, self._k // spec.block_weights),
+                    (
+                        spec.payload_bytes,
+                        max(1, self._k // spec.block_weights)
+                        if self._nrv_k
+                        else self._k // spec.block_weights,
+                    ),
                     self._l,
                 ),
                 stride=(
@@ -5518,7 +6599,10 @@ class _DenseGemmLaunch:
         )
         alpha_tensor = cute.make_tensor(
             alpha_ptr,
-            layout=cute.make_ordered_layout((1,), order=(0,)),
+            # W2-s: [alpha, G].
+            layout=cute.make_ordered_layout(
+                (W2S_ALPHA_WORDS if self._nrv_w2s else 1,), order=(0,)
+            ),
         )
         if cutlass.const_expr(self._weight_only is not None):
             scale_bytes = (
@@ -5526,11 +6610,17 @@ class _DenseGemmLaunch:
                 * ((self._k // self._sf_vec_size + 3) // 4)
                 * 512
             )
-            if cutlass.const_expr(self._weight_only in BLOCK_CODECS):
+            if cutlass.const_expr(self._weight_only in DENSE_BLOCK_CODECS):
                 scale_bytes = (
                     self._n
-                    * (self._k // block_codec(self._weight_only).block_weights)
-                    * 2
+                    * (
+                        (self._k + nrv_group_size(self._weight_only) - 1)
+                        // nrv_group_size(self._weight_only)
+                    )
+                    if self._nrv_k
+                    else self._n
+                    * (self._k // dense_block_codec(self._weight_only).block_weights)
+                    * dense_block_codec(self._weight_only).base_bytes
                     if self._weight_only != "iq2_xs"
                     else ((self._n + 127) // 128) * (self._k // 256) * 1280
                 )
@@ -5538,14 +6628,21 @@ class _DenseGemmLaunch:
                 sfa_ptr,
                 layout=cute.make_layout(
                     (
-                        max(1, block_codec(self._weight_only).lut_bytes())
-                        if self._weight_only in BLOCK_CODECS
+                        max(1, dense_block_codec(self._weight_only).lut_bytes())
+                        if self._weight_only in DENSE_BLOCK_CODECS
                         else 1,
                     )
                 ),
             )
             sfb_tensor = cute.make_tensor(
                 sfb_ptr, layout=cute.make_layout((scale_bytes,))
+            )
+        elif cutlass.const_expr(self._weight_codec in NRV_DENSE_CODECS):
+            sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+            group = nrv_group_size(self._weight_codec)
+            sfb_tensor = cute.make_tensor(
+                sfb_ptr,
+                layout=cute.make_layout((self._n * ((self._k + group - 1) // group),)),
             )
         elif cutlass.const_expr(self._block_fp8):
             sfa_tensor = cute.make_tensor(
@@ -5595,7 +6692,11 @@ class _DenseGemmLaunch:
             plain_fp8=self._plain_fp8,
             block_fp8=self._block_fp8,
             weight_only=self._weight_only,
+            weight_codec=self._weight_codec,
             alpha_reciprocal=self._alpha_reciprocal,
+            raster_swizzle=_launch_raster_swizzle(self),
+            nrv_k=self._nrv_k,
+            nrv_w2s=self._nrv_w2s,
         )(
             a_tensor,
             a_tensor,
@@ -6824,9 +7925,11 @@ def _get_compiled_dense_gemm(
     block_fp8: bool = False,
     target_occupancy_override: Optional[int] = None,
     weight_only: Optional[str] = None,
+    weight_codec: Optional[str] = None,
     alpha_reciprocal: bool = False,
     input_k: Optional[int] = None,
     device_ordinal: Optional[int] = None,
+    nrv_w2s: bool = False,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -6882,13 +7985,18 @@ def _get_compiled_dense_gemm(
         return [
             make_ptr(ab_dtype, a_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(
-                cutlass.Uint8 if weight_only else ab_dtype,
+                cutlass.Uint8 if weight_only or weight_codec else ab_dtype,
                 b_data_ptr,
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             ),
             make_ptr(sf_dtype, sfa_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(sf_dtype, sfb_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                cutlass.Uint8 if weight_codec else sf_dtype,
+                sfb_data_ptr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             make_ptr(c_dtype, c_data_ptr, cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(
                 cutlass.Float8E4M3FN,
@@ -6944,8 +8052,10 @@ def _get_compiled_dense_gemm(
         plain_fp8=plain_fp8,
         block_fp8=block_fp8,
         weight_only=weight_only,
+        weight_codec=weight_codec,
         alpha_reciprocal=alpha_reciprocal,
         input_k=input_k,
+        nrv_w2s=nrv_w2s,
         target_occupancy=(
             target_occupancy_override
             if target_occupancy_override is not None
@@ -6965,7 +8075,9 @@ def _get_compiled_dense_gemm(
             )
         ),
     )
-    if weight_only is not None and torch.cuda.is_current_stream_capturing():
+    if (
+        weight_only is not None or weight_codec is not None
+    ) and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("A16 dense GEMM must be prewarmed before CUDA graph capture")
     compile_key = launch.compile_key()
     raise_if_kernel_resolution_frozen(
@@ -8426,6 +9538,11 @@ def dense_gemm(
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
+    if ab_dtype == "float4_e2m1fn" and k % 128:
+        # NVFP4 K tail (K % 64): only the unswapped TMA path zero-fills the
+        # operands past K (DenseGemmKernel.can_implement; as _lower_dense_gemm).
+        load_path = "tma" if load_path is None else load_path
+        swap_ab = False if swap_ab is None else swap_ab
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
         default_plan = _select_default_dense_gemm_plan(
             m,
@@ -8444,6 +9561,14 @@ def dense_gemm(
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn
+            if (
+                ab_dtype == "float4_e2m1fn"
+                and swap_ab is False
+                and mma_tiler_mn[1] < 64
+            ):
+                # Unswapped FP4 (NVFP4 K tail, or a caller that disables the
+                # swap; as _lower_dense_gemm): unswapped FP4 tiles are >= 64 wide.
+                mma_tiler_mn = (max(64, mma_tiler_mn[0]), 64)
         if load_path is None:
             load_path = default_plan.load_path
         if swap_ab is None:
@@ -9053,6 +10178,8 @@ class _DenseLowering:
     target_occupancy_override: int | None
     direct_sfa_live16: bool
     direct_m1_wo_a_inputs: bool
+    weight_codec: str | None = None
+    nrv_w2s: bool = False  # W2-s NRV A4 (alpha = [alpha, G])
 
     def to_dict(self):
         from dataclasses import asdict
@@ -9170,7 +10297,11 @@ def _lower_dense_gemm(
             raise ValueError(
                 "_tile_k_override is restricted to NVFP4 or MXFP8 autotuning"
             )
-        if _tile_k_override not in valid_tile_k or k % _tile_k_override:
+        if _tile_k_override not in valid_tile_k or (
+            k % _tile_k_override
+            # NVFP4 K tail (K % 64): a partial last K128 tile (can_implement).
+            and not (format_name == "NVFP4" and _tile_k_override == 128 and k % 64 == 0)
+        ):
             if format_name == "NVFP4":
                 requirement = "128, 256, or 512"
             else:
@@ -9305,6 +10436,11 @@ def _lower_dense_gemm(
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
+    if ab_dtype == "float4_e2m1fn" and k % 128:
+        # NVFP4 K tail (K % 64): only the unswapped TMA path zero-fills the
+        # operands past K (DenseGemmKernel.can_implement).
+        load_path = "tma" if load_path is None else load_path
+        swap_ab = False if swap_ab is None else swap_ab
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
         default_plan = _select_default_dense_gemm_plan(
             m,
@@ -9323,6 +10459,15 @@ def _lower_dense_gemm(
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn
+            if (
+                ab_dtype == "float4_e2m1fn"
+                and swap_ab is False
+                and mma_tiler_mn[1] < 64
+            ):
+                # Unswapped FP4 (NVFP4 K tail, or a caller such as NRV A4 that
+                # disables the swap): the default narrow tile is a swapped-plan
+                # tile; unswapped FP4 tiles are at least 64 wide.
+                mma_tiler_mn = (max(64, mma_tiler_mn[0]), 64)
         if load_path is None:
             load_path = default_plan.load_path
         if swap_ab is None:
@@ -9638,6 +10783,8 @@ def _compile_dense_lowering(payload, device_ordinal):
                 if p.plain_fp8 or p.quantize_c
                 else p.direct_m1_wo_a_inputs,
                 target_occupancy_override=p.target_occupancy_override,
+                weight_codec=p.weight_codec,
+                nrv_w2s=p.nrv_w2s,
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -9706,14 +10853,23 @@ class _DenseExecutionState:
             b, (p.n, p.b_storage_k, p.l), value_dtype, self.device, "B"
         )
         for name, scale in (("SFA", sfa), ("SFB", sfb)):
-            if scale.device != self.device or scale.dtype != getattr(torch, p.sf_dtype):
+            scale_dtype = (
+                torch.uint8
+                if name == "SFB" and p.weight_codec
+                else getattr(torch, p.sf_dtype)
+            )
+            if scale.device != self.device or scale.dtype != scale_dtype:
                 raise ValueError(f"{name} differs from prepared dense dtype/device")
         if (alpha is None) != p.alpha_is_one:
             raise ValueError("dense scalar-alpha presence differs from preparation")
+        if p.nrv_w2s and (alpha is None or alpha.data_ptr() % 16):
+            # The W2-s kernel reads [alpha, G, T_G] (36 words) with 16-byte loads.
+            raise ValueError("W2-s dense needs its 16-byte-aligned [alpha, G, T_G]")
         if alpha is not None and (
             alpha.device != self.device
             or alpha.dtype != getattr(torch, p.alpha_dtype)
-            or alpha.numel() != 1
+            or alpha.numel()
+            != (W2S_ALPHA_WORDS if p.nrv_w2s else 1)  # W2-s: [alpha, G, T_G]
             or not alpha.is_contiguous()
         ):
             raise ValueError("dense alpha must retain its declared scalar dtype/device")

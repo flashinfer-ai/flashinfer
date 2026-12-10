@@ -96,7 +96,11 @@ def validate_query(query):
     counts = (query.batch, query.max_rows, query.in_features, query.out_features)
     if any(type(value) is not int or value <= 0 for value in counts):
         raise ValueError("dense GEMM shape coordinates must be positive integers")
-    alignment = 256 if query.recipe == "mxfp4" else 128
+    # NVFP4 (and NRV A4, which plans as NVFP4) takes K % 64: TMA zero-fills
+    # the activations and weight scales of a partial last K tile.
+    alignment = (
+        256 if query.recipe == "mxfp4" else 64 if query.recipe == "nvfp4" else 128
+    )
     if query.in_features % alignment:
         raise ValueError("dense GEMM requires recipe-aligned K")
     fp6 = query.recipe.startswith(("mxfp6_", "w6a8_"))
@@ -458,7 +462,15 @@ def validate_config(query, config, device):
         block_fp8=query.recipe == "block_fp8",
     ):
         raise ValueError("dense GEMM tile/layout violates the production MMA contract")
-    if query.in_features % config.tile_k:
+    if query.in_features % config.tile_k and not (
+        # NVFP4 K tail (K % 64): a partial last K128 tile on unswapped TMA loads
+        # (DenseGemmKernel.can_implement).
+        query.recipe == "nvfp4"
+        and query.in_features % 64 == 0
+        and config.tile_k == 128
+        and config.load_path == "tma"
+        and not config.swap_ab
+    ):
         raise ValueError("dense GEMM K must divide into complete staged tiles")
     if query.recipe in ("nvfp4", "mxfp4"):
         # FP4 allocates at least one A/B/scale stage and one complete C tile.

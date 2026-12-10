@@ -90,6 +90,57 @@ def test_trellis_direct_table_preserves_cooperative_residency(
         assert kernel.fc1.trellis_direct_lut and kernel.fc2.trellis_direct_lut
 
 
+@pytest.mark.parametrize(
+    "weight_layout,scale_format",
+    [("iq2_xxs", "iq2_xxs"), ("iq2_xs", "iq2_xs"), ("q8_0", "q8_0")],
+)
+def test_block_codec_kernel_does_not_stage_the_e4m3_lut(
+    monkeypatch, weight_layout, scale_format
+):
+    """The LUT ABI slot of a block-codec kernel holds the codec table (IQ2) or an
+    unrelated pointer. The kernel must not stage the 4 KB t256 E4M3 value table
+    from it: for IQ2_XXS (2 KB selectors) that read past the table (a crash)."""
+    from b12x._lib.quant.block_codec import block_codec
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(
+            multi_processor_count=48, shared_memory_per_block_optin=101376
+        ),
+    )
+    monkeypatch.setenv("B12X_LUT_E4M3_SMEM", "1")
+    kernel = W4A16FusedMoeKernel(
+        size_m=1024,
+        hidden_size=2560,
+        intermediate_size=768,
+        num_experts=512,
+        top_k=10,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=128,
+        fc2_tile_n=128,
+        fc2_tile_k=128,
+        moe_block_size=16,
+        max_m_blocks=1024,
+        weight_layout=weight_layout,
+        scale_format=scale_format,
+        w13_layout="packed",
+    )
+    assert not kernel.lut_e4m3_smem
+    assert not kernel.fc1.lut_e4m3_smem and not kernel.fc2.lut_e4m3_smem
+    if weight_layout.startswith("iq2"):
+        # The only global read of the LUT slot stages exactly the codec table.
+        assert kernel.iq2_lut_bytes == block_codec(weight_layout).lut_bytes(
+            selectors=True
+        )
+
+
 class _Variant:
     def __init__(self, count):
         self.count = count
@@ -359,6 +410,8 @@ def test_repacked_grid_override_namespace_uses_prepared_capacity(
         w4a8_repacked=True,
         w4a8_n64_repacked=False,
         w13_sfb_rp=torch.empty(0, dtype=torch.uint8),
+        # BF16 output skips the M1 FP32-atomic check that runs before grid resolution.
+        scatter_output=torch.empty(0, dtype=torch.bfloat16),
         deterministic_output=False,
         planned_direct_routing=False,
     )
@@ -661,3 +714,277 @@ def test_heuristic_decode_config_keeps_deterministic_queries_off_micro(
         assert config.dynamic_route_mode == "grouped"
     else:
         assert config.backend == "micro"
+
+
+def test_relu2_direct_requires_explicit_supported_plan(monkeypatch):
+    from b12x.moe.fused_moe import _impl
+
+    monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "materialized_queue")
+    query = dict(
+        quant_mode="nvfp4",
+        activation="relu2",
+        routed_rows=9,
+        num_experts=240,
+        n=2048,
+        deterministic_output=False,
+        planned_tile_m=16,
+    )
+    assert not _impl._dynamic_direct_routing_candidate(**query)
+    assert not _impl._dynamic_direct_routing_selected(route_mode="grouped", **query)
+    assert _impl._dynamic_direct_routing_selected(route_mode="direct", **query)
+    for change in (
+        {"routed_rows": 18},
+        {"num_experts": 2},
+        {"n": 1024},
+        {"planned_tile_m": 32},
+        {"deterministic_output": True},
+    ):
+        with pytest.raises(RuntimeError, match="unsupported"):
+            _impl._dynamic_direct_routing_selected(
+                route_mode="direct", **{**query, **change}
+            )
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "ready_queue")
+    with pytest.raises(RuntimeError, match="unsupported"):
+        _impl._dynamic_direct_routing_selected(route_mode="direct", **query)
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "materialized_queue")
+    monkeypatch.setenv("B12X_DYNAMIC_TILE_MN", "32x128")
+    with pytest.raises(RuntimeError, match="unsupported"):
+        _impl._dynamic_direct_routing_selected(route_mode="direct", **query)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"num_tokens": 3, "top_k": 3},
+        {"num_tokens": 9, "top_k": 1},
+        {"hidden_size": 2048},
+        {"source_format": "fp4_e8m0_k32"},
+    ],
+)
+def test_relu2_direct_query_rejects_unvalidated_scope(change):
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig, validate_moe_decode_config
+
+    query = SimpleNamespace(
+        **{
+            "activation": "relu2",
+            "quant_mode": "nvfp4",
+            "source_format": "nrv2",
+            "io_dtype": "bfloat16",
+            "num_tokens": 1,
+            "top_k": 9,
+            "routed_rows": 9,
+            "num_experts": 240,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "deterministic_output": False,
+            **change,
+        }
+    )
+    config = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="direct",
+        nvfp4_share_input=True,
+    )
+    with pytest.raises(ValueError, match="requires a supported M1 geometry"):
+        validate_moe_decode_config(query, config, None)
+
+
+@pytest.mark.parametrize(
+    "tokens,topk,hidden", [(3, 3, 1024), (9, 1, 1024), (1, 9, 2048)]
+)
+def test_legacy_explicit_relu2_direct_validates_full_query(
+    monkeypatch, tokens, topk, hidden
+):
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe import _impl
+
+    weight_plan = moe.plan_weights(
+        quant_modes=("nvfp4",),
+        source_format="nrv2",
+        activation="relu2",
+        params_dtype=torch.bfloat16,
+        num_experts=240,
+        hidden_size=hidden,
+        intermediate_size=2048,
+        nrv2_group_size=128,
+    )
+    config = moe.MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="direct",
+        nvfp4_share_input=True,
+    )
+
+    def unexpected_lowering(**kwargs):
+        pytest.fail("Invalid legacy direct query reached execution lowering")
+
+    monkeypatch.setattr(_impl, "plan_tp_moe_execution", unexpected_lowering)
+    with pytest.raises(ValueError, match="requires a supported M1 geometry"):
+        moe.plan_execution(
+            num_tokens=tokens,
+            num_topk=topk,
+            device="cpu",
+            weight_plan=weight_plan,
+            quant_mode="nvfp4",
+            decode_config=config,
+            deterministic_output=False,
+        )
+
+
+def test_direct_candidate_shapes_share_one_scope(monkeypatch):
+    from b12x.moe.fused_moe import _impl
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        _NRV2_M1_DIRECT_SHAPES,
+        _validate_relu2_direct_scope,
+    )
+
+    monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
+    monkeypatch.setenv("B12X_DYNAMIC_WORK_SOURCE", "materialized_queue")
+    config = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16,
+        dynamic_route_mode="direct",
+        nvfp4_share_input=True,
+    )
+    for experts, intermediate in _NRV2_M1_DIRECT_SHAPES:
+        query = SimpleNamespace(
+            activation="relu2",
+            quant_mode="nvfp4",
+            source_format="nrv2",
+            io_dtype="bfloat16",
+            num_tokens=1,
+            top_k=9,
+            routed_rows=9,
+            num_experts=experts,
+            hidden_size=1024,
+            intermediate_size=intermediate,
+            deterministic_output=False,
+        )
+        _validate_relu2_direct_scope(query, config)
+        query.source_format = "modelopt_nvfp4"
+        _validate_relu2_direct_scope(query, config)
+        args = dict(
+            quant_mode="nvfp4",
+            activation="relu2",
+            routed_rows=9,
+            num_experts=experts,
+            n=intermediate,
+            deterministic_output=False,
+            planned_tile_m=16,
+        )
+        assert not _impl._dynamic_direct_routing_candidate(**args)
+        assert _impl._dynamic_direct_routing_selected(route_mode="direct", **args)
+    for experts, intermediate in ((304, 1536), (496, 2304), (240, 2560)):
+        query.num_experts, query.intermediate_size = experts, intermediate
+        with pytest.raises(ValueError, match="requires a supported M1 geometry"):
+            _validate_relu2_direct_scope(query, config)
+        with pytest.raises(RuntimeError, match="unsupported"):
+            _impl._dynamic_direct_routing_selected(
+                route_mode="direct",
+                **{
+                    **args,
+                    "num_experts": experts,
+                    "n": intermediate,
+                },
+            )
+
+
+def _nrv_a4_query(scale_format, **change):
+    return SimpleNamespace(
+        **{
+            "activation": "relu2",
+            "quant_mode": "nvfp4",
+            "quant_modes": ("nvfp4", "w4a16"),
+            "source_format": "nrv2",
+            "io_dtype": "bfloat16",
+            "num_tokens": 1,
+            "top_k": 9,
+            "routed_rows": 9,
+            "num_experts": 256,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "deterministic_output": False,
+            "shared_input_scales": True,
+            "w4a16_scale_format": scale_format,
+            "controls": {},
+            **change,
+        }
+    )
+
+
+@pytest.mark.parametrize("scale_format", ["nrv1_r128", "nrv3_r128", "nrv2_r32"])
+@pytest.mark.parametrize("backend", ["micro", "dynamic"])
+def test_staged_only_nrv_formats_reject_micro_and_unstaged_dynamic(
+    scale_format, backend
+):
+    """P1, P3 and P2 G32/G16 run A4 only in the fused loop or the staged phases."""
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig, validate_moe_decode_config
+
+    config = MoeDecodeConfig(
+        backend=backend,
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=16 if backend == "dynamic" else None,
+        dynamic_route_mode="grouped" if backend == "dynamic" else None,
+    )
+    with pytest.raises(ValueError, match="fused W4A16"):
+        validate_moe_decode_config(_nrv_a4_query(scale_format), config, None)
+
+
+@pytest.mark.parametrize("scale_format", ["nrv1_r128", "nrv3_r128", "nrv2_r16"])
+def test_staged_only_nrv_formats_keep_fused_loop_without_staged_phases(scale_format):
+    """N512 top-k 9 over 256 experts passes the 15-routes M16 limit; without the
+    staged phases (deterministic_output=False) the fused loop is the only A4 kernel."""
+    from b12x.moe.fused_moe._impl import _nrv2_a4_fused_block
+
+    query = _nrv_a4_query(scale_format, num_tokens=512, routed_rows=512 * 9)
+    assert _nrv2_a4_fused_block(query) == 16
+    # Above the fused loop's capacity no A4 kernel remains without staging.
+    assert _nrv2_a4_fused_block(_nrv_a4_query(scale_format, num_tokens=2048)) is None
+
+
+@pytest.mark.parametrize("scale_format", ["nrv1_r128", "nrv2_r128"])
+def test_nrv_a4_fused_loop_refuses_dynamic_down_scale(scale_format):
+    """The fused loop quantizes the FC2 input with one global scale: with
+    B12X_ENABLE_DYNAMIC_DOWN_SCALE=1 it is neither selected nor accepted."""
+    from b12x.moe.fused_moe._impl import _nrv2_a4_fused_block
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig, validate_moe_decode_config
+
+    controls = {"dynamic_down_scale": True}
+    query = _nrv_a4_query(scale_format, controls=controls)
+    assert _nrv2_a4_fused_block(_nrv_a4_query(scale_format)) == 8
+    assert _nrv2_a4_fused_block(query) is None
+    config = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+    )
+    with pytest.raises(ValueError, match="DYNAMIC_DOWN_SCALE"):
+        validate_moe_decode_config(query, config, None)
+
+
+@pytest.mark.parametrize("scale_format", ["nrv2_r128_w2g64", "nrv1_r128", "nrv2_r32"])
+def test_micro_policy_excludes_nrv_a4_formats_it_cannot_read(scale_format):
+    """The micro kernel reads only P2 seeds with G128 FC2 scales: with dynamic
+    down scaling (no fused loop) the planner must pick another kernel."""
+    from b12x.moe.fused_moe._impl import _policy_micro_supported
+
+    query = _nrv_a4_query(
+        scale_format,
+        num_experts=128,
+        hidden_size=2816,
+        intermediate_size=768,
+        top_k=8,
+        routed_rows=8,
+        controls={"dynamic_down_scale": True},
+    )
+    assert not _policy_micro_supported(query)
