@@ -64,7 +64,7 @@
 #define CAKE_PROGRAM_SHIM cake_host_shim_cc810d7a556b9e7b
 #endif
 #ifndef CAKE_VARIANT_NS_0
-#define CAKE_VARIANT_NS_0 variant_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9_sm_100a_15a61ea7a637
+#define CAKE_VARIANT_NS_0 variant_cake_trtllm_mla_blackwell_e4dd118274f4ce587592_sm_100a_15a61ea7a637
 #endif
 #ifndef CAKE_VARIANT_NS_1
 #define CAKE_VARIANT_NS_1 variant_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed_sm_100a_7c214d2f7fd0
@@ -100,7 +100,7 @@
 #define CAKE_STR_(x) #x
 #define CAKE_STR(x) CAKE_STR_(x)
 
-extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k_nope, const __grid_constant__ CUtensorMap tmap_k_rope, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ O, float* __restrict__ partial_lse, int* __restrict__ seq_lens_kv, int* __restrict__ page_table, float* __restrict__ sinks, float softmax_scale_log2, float bmm2_scale, int num_split, int total_work_items, int max_pages_per_seq, int enable_sink, int q_len, int page_shift);
+extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_e4dd118274f4ce587592(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k_nope, const __grid_constant__ CUtensorMap tmap_k_rope, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ O, float* __restrict__ partial_lse, int* __restrict__ seq_lens_kv, int* __restrict__ page_table, float* __restrict__ sinks, float softmax_scale_log2, float bmm2_scale, int num_split, int total_work_items, int max_pages_per_seq, int enable_sink, int q_len, int page_shift);
 extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed(__nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_lse, __nv_bfloat16* __restrict__ O, float* __restrict__ sinks, int num_q_heads, int num_split, float bmm2_scale, int enable_sink);
 extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_26168a31cc8a607d8a15(__nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_lse, __nv_bfloat16* __restrict__ O, float* __restrict__ sinks, int num_q_heads, int num_split, float bmm2_scale, int enable_sink);
 extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_a310b2fcce209bd2556b(__nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_lse, __nv_bfloat16* __restrict__ O, float* __restrict__ sinks, int num_q_heads, int num_split, float bmm2_scale, int enable_sink, int* __restrict__ seq_lens, int q_len, int table_width, int page_shift);
@@ -456,7 +456,7 @@ void Run(TensorView arg_tmap_q, TensorView arg_tmap_k_nope, TensorView arg_tmap_
   void* kargs[] = {&p_tmap_q, &p_tmap_k_nope, &p_tmap_k_rope, &p_tmap_v, &p_O, &p_partial_lse, &p_seq_lens_kv, &p_page_table, &p_sinks, &v_softmax_scale_log2, &v_bmm2_scale, &v_num_split, &v_total_work_items, &v_max_pages_per_seq, &v_enable_sink, &v_q_len, &v_page_shift};
 
   static const bool smem_ready = CakeSetMaxDynamicSmem(
-      reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9), 231424);
+      reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_e4dd118274f4ce587592), 231424);
   (void)smem_ready;
   dim3 grid((uint32_t)grid_x, (uint32_t)grid_y, (uint32_t)grid_z);
   dim3 block(384u, 1u, 1u);
@@ -480,9 +480,9 @@ void Run(TensorView arg_tmap_q, TensorView arg_tmap_k_nope, TensorView arg_tmap_
   config.attrs = attrs;
   config.numAttrs = n;
   cudaError_t launch_status = cudaLaunchKernelExC(
-      &config, reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9), kargs);
+      &config, reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_e4dd118274f4ce587592), kargs);
   TVM_FFI_CHECK(launch_status == cudaSuccess, RuntimeError)
-      << "cudaLaunchKernelExC for kernel_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9 failed: "
+      << "cudaLaunchKernelExC for kernel_cake_trtllm_mla_blackwell_e4dd118274f4ce587592 failed: "
       << cudaGetErrorString(launch_status);
 }
 }  // namespace CAKE_VARIANT_NS_0

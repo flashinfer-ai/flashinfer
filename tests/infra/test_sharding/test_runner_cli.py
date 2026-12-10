@@ -2041,6 +2041,29 @@ def test_collapse_drops_nested_file(tmp_path: Path) -> None:
     assert runner.collapse_test_paths([child, parent]) == (parent.resolve(),)
 
 
+def test_collapse_accepts_a_shard_sized_file_list(tmp_path: Path) -> None:
+    files = []
+    for index in range(runner.MAX_TEST_PATHS):
+        path = tmp_path / f"test_{index}.py"
+        path.write_text("def test_case(): pass\n", encoding="utf-8")
+        files.append(path)
+
+    assert len(runner.collapse_test_paths(files)) == runner.MAX_TEST_PATHS
+
+
+def test_collapse_rejects_more_than_the_cap(tmp_path: Path) -> None:
+    files = [
+        tmp_path / f"test_{index}.py" for index in range(runner.MAX_TEST_PATHS + 1)
+    ]
+
+    with pytest.raises(runner.RunnerStateError, match="too many test paths"):
+        runner.collapse_test_paths(files)
+
+
+def test_cap_covers_a_declared_multi_gpu_partition() -> None:
+    assert runner.MAX_TEST_PATHS >= 64
+
+
 def test_missing_test_path_fails_closed(tmp_path: Path) -> None:
     present = tmp_path / "suite"
     present.mkdir()

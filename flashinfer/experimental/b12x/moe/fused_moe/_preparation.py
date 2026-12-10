@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
+from b12x._lib.nrv_codec import P1_ROWS_SCALE_FORMATS, split_p1_rows_scale_format
 
 import math
 from collections.abc import Mapping
@@ -20,7 +21,13 @@ from b12x.preparation.types import (
     _CompositePlan,
 )
 
-from ._impl import TPMoEScratchCaps, plan_b12x_fp4_moe_weights, plan_tp_moe_scratch
+from ._impl import (
+    TPMoEScratchCaps,
+    _nrv2_group_size,
+    _nrv2_w2_group_size,
+    plan_b12x_fp4_moe_weights,
+    plan_tp_moe_scratch,
+)
 from ._tuning import FC2_TUNING, ROUTE_TUNING, MoeDecodeConfig, MoeDecodeQuery, TUNING
 from .planning import ActivationMode, _packed_recipe
 from .weights import PreparedExperts
@@ -179,6 +186,15 @@ def _query(
                 experts.plan.source, experts.plan.activation.mode
             )
             quant_modes = (quant_mode,)
+    if (
+        quant_mode == "multi"
+        and plan.source_format == "nrv2"
+        and experts.plan.activation.mode is ActivationMode.A4
+    ):
+        # NRV2 A4 retains the W4A16 route only for A16 at N <= cutoff and for
+        # the fused A4 loop (backend "w4a16" on an NVFP4 query).
+        quant_mode = _packed_recipe(experts.plan.source, experts.plan.activation.mode)
+        quant_modes = (quant_mode,)
     deterministic_output = routing.deterministic_output
     if deterministic_output is None:
         from ._impl import _dynamic_deterministic_output_enabled
@@ -223,6 +239,8 @@ def _query(
         controls=controls,
         shared_input_scales=experts._impl.can_share_input(input_scales_static=True),
         nvfp4_inline_scales=plan.nvfp4_inline_scales,
+        nrv_w2s=bool(getattr(plan, "nrv_w2s", False)),
+        nrv_static_input=bool(getattr(plan, "nrv_static_input", False)),
     )
 
 
@@ -235,7 +253,21 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
     return {
         "quant_modes": tuple(plan.quant_modes),
         "source_format": plan.source_format,
+        "nrv2_group_size": (
+            _nrv2_group_size(plan.w4a16_scale_format)
+            if plan.source_format == "nrv2"
+            else None
+        ),
+        "nrv2_w2_group_size": (
+            _nrv2_w2_group_size(plan.w4a16_scale_format)
+            if plan.source_format == "nrv2"
+            else None
+        ),
         "nvfp4_inline_scales": plan.nvfp4_inline_scales,
+        "nrv_codec": plan.nrv_codec,
+        "p1_codebook": plan.p1_codebook,
+        "nrv_w2s": plan.nrv_w2s,
+        "nrv_static_input": plan.nrv_static_input,
         "w4a16_compressed_scales": plan.w4a16_compressed_scales,
         "w4a8_csf_inline": plan.w4a8_csf_inline,
         "activation": plan.activation,
@@ -299,6 +331,11 @@ def _lower_caps(
         # Large calls read the scales expanded once per call (see b12x_moe_fp4).
         weight_plan = replace(weight_plan, w4a16_compressed_scales=False)
     mode = query.quant_mode
+    from ._tuning import nrv2_a4_fused_selected
+
+    nrv2_a4 = nrv2_a4_fused_selected(query, config)
+    if nrv2_a4:
+        mode = "w4a16"
     if mode == "nvfp4_auto":
         mode = "w4a16" if config.backend == "w4a16" else "nvfp4"
     elif mode == "multi":
@@ -331,10 +368,13 @@ def _lower_caps(
         swiglu_limit=_decode_scalar(query.swiglu_limit),
         swiglu_alpha=_decode_scalar(query.swiglu_alpha),
         w4a16_block_size_m=(
-            config.w4a16_block_size_m
+            (config.w4a16_block_size_m or 8)
+            if nrv2_a4
+            else config.w4a16_block_size_m
             if config.w4a16_block_size_m is not None
             else query.w4a16_block_size_m
         ),
+        w4a16_nrv2_a4=nrv2_a4,
         w4a16_fast_math=query.fast_math,
         w4a8_csf_inline=bool(
             weight_plan.w4a8_csf_inline
@@ -460,7 +500,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     tokens = int(scratch.launch_plan.max_tokens_per_launch)
     weight_layout = caps.w4a16_weight_layout or "packed"
     scale_format = caps.w4a16_scale_format or "e4m3_k16"
-    if weight_layout not in {"packed", "modelopt", "iq2_xs", "iq2_xxs", "q8_0"}:
+    if weight_layout not in {"packed", "modelopt", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}:
         raise ValueError(f"unsupported standard W4A16 weight layout {weight_layout!r}")
     element_dtype = "bf16" if core.dtype == torch.bfloat16 else "fp16"
     w13_layout = caps.w13_layout if weight_layout == "modelopt" else "packed"
@@ -503,6 +543,11 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             pipeline_stages=caps.decode_config.w4a16_pipeline_stages,
             skip_empty_m_blocks=caps.w4a16_skip_empty_m_blocks,
             small_m_occupancy=caps.w4a16_small_m_occupancy,
+            nrv2_a4=caps.w4a16_nrv2_a4,
+            nrv_w2s=bool(caps.w4a16_nrv2_a4 and caps.weight_plan.nrv_w2s),
+            nrv2_a4_static=bool(
+                caps.w4a16_nrv2_a4 and caps.weight_plan.nrv_static_input
+            ),
         )
         packed = compile_w4a16_fused_moe(
             **compiler_args,
@@ -517,11 +562,12 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
         )
         direct = direct_mapped = None
-        if weight_layout in BLOCK_CODECS:
+        if weight_layout in (*BLOCK_CODECS, "nrv2"):
             if (
                 caps.decode_config.w4a16_route_mode != "packed"
+                and not caps.w4a16_nrv2_a4
                 and tokens <= 8
-                and core.activation in {"silu", "relu2"}
+                and core.activation in {"silu", "relu2", "gelu_tanh"}
                 and not caps.deterministic_output
                 and not caps.collect_activation_amax
                 and not caps.apply_router_weight_on_input
@@ -679,6 +725,41 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         )
     return {
         "n": n,
+        "nrv2": caps.weight_plan.source_format == "nrv2" and quant_mode == "nvfp4",
+        "nrv2_w2_g64": caps.weight_plan.source_format == "nrv2"
+        and quant_mode == "nvfp4"
+        and caps.weight_plan.w4a16_scale_format in _impl._NRV_ROWS_W2G64_SCALE_FORMATS,
+        "nrv1": caps.weight_plan.source_format == "nrv2"
+        and quant_mode == "nvfp4"
+        and caps.weight_plan.w4a16_scale_format in P1_ROWS_SCALE_FORMATS,
+        "p1_codebook": caps.weight_plan.p1_codebook,
+        "nrv_w2s": caps.weight_plan.nrv_w2s and quant_mode == "nvfp4",
+        "nrv3": caps.weight_plan.source_format == "nrv2"
+        and quant_mode == "nvfp4"
+        and caps.weight_plan.w4a16_scale_format
+        in ("nrv3_r128", "nrv3_r128_w2g64", "nrv3_r32", "nrv3_r16"),
+        # P2 G32/G16 (nrv2_r32 / nrv2_r16): the staged phases read small groups.
+        # P1 and P3 G32/G16 (nrv1_r32 / nrv1_r16, nrv3_r32 / nrv3_r16) as well.
+        "nrv2_group": {
+            "nrv2_r32": 32,
+            "nrv2_r16": 16,
+            "nrv1_r32": 32,
+            "nrv1_r16": 16,
+            "nrv3_r32": 32,
+            "nrv3_r16": 16,
+        }.get(split_p1_rows_scale_format(caps.weight_plan.w4a16_scale_format)[1], 128)
+        if caps.weight_plan.source_format == "nrv2" and quant_mode == "nvfp4"
+        else 128,
+        "fp32_atomic_output": _impl._m1_fp32_atomic_eligible(
+            plan.implementation,
+            quant_mode,
+            plan.activation,
+            caps.weight_plan.source_format,
+            plan.routed_rows,
+            plan.num_topk,
+            plan.deterministic_output,
+            plan.decode_config.nvfp4_materialize_intermediate,
+        ),
         "w4a8_repacked": prepared_w4a8,
         "w4a8_n64_repacked": n64_repacked,
         "direct_routing": direct_routing,
@@ -814,14 +895,14 @@ def _program_carriers(
             )
             single_token = plan.max_tokens_per_launch == 1
             share_expert_scales = (
-                plan.activation in ("relu2", "silu")
+                plan.activation in ("relu2", "silu", "gelu_tanh")
                 and input_scale_count == 1
                 and intermediate_scale_count == 1
             )
             share_input_options = (
                 (False, True)
                 if (
-                    plan.activation in ("relu2", "silu")
+                    plan.activation in ("relu2", "silu", "gelu_tanh")
                     and single_token
                     and input_scale_count == 1
                 )
@@ -870,6 +951,14 @@ def _program_carriers(
                 w4a8_n64_repacked=dynamic["w4a8_n64_repacked"],
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 nvfp4_inline_scales=dynamic["nvfp4_inline_scales"],
+                nrv2=dynamic["nrv2"],
+                nrv2_w2_g64=dynamic["nrv2_w2_g64"],
+                nrv1=dynamic["nrv1"],
+                p1_codebook=dynamic["p1_codebook"],
+                nrv_w2s=dynamic["nrv_w2s"],
+                nrv3=dynamic["nrv3"],
+                nrv2_group=dynamic["nrv2_group"],
+                fp32_atomic_output=dynamic["fp32_atomic_output"],
                 direct_routing=dynamic["direct_routing"],
                 external_route_plan=dynamic["external_route_plan"],
                 share_input_across_experts=dynamic["share_input_across_experts"],
@@ -994,7 +1083,12 @@ def compile_mxfp4_csf_programs(payload, ordinal):
 
 @program_cache(scope="preparation")
 def compile_fused_moe(
-    query_payload, config_payload, weight_payload, scale_counts, ordinal
+    query_payload,
+    config_payload,
+    weight_payload,
+    scale_counts,
+    ordinal,
+    fp32_atomic_source,
 ):
     """Compile and return actual primary native launch carriers from metadata."""
     query = _decode_query(query_payload)
@@ -1004,6 +1098,10 @@ def compile_fused_moe(
         torch, str(weight_args["params_dtype"]).removeprefix("torch.")
     )
     weight_plan = plan_b12x_fp4_moe_weights(**weight_args)
+    from . import _impl
+
+    if fp32_atomic_source != _impl._m1_fp32_atomic_source(weight_plan.source_format):
+        raise ValueError("M1 FP32 atomic source policy changed during preparation")
     caps = _lower_caps(query, config, weight_plan, torch.device("cuda", ordinal))
     scratch = plan_tp_moe_scratch(caps, prewarm_launches=True)
     w4a16 = (
@@ -1176,11 +1274,24 @@ def plan(
             }
         )
     )
-    weight_payload = _weight_payload(experts)
-    scale_counts = (
-        int(experts._impl.a1_gscale.numel()),
-        int(experts._impl.a2_gscale.numel()),
+    from . import _impl
+    from ._tuning import _NRV2_A4_FUSED_MAX_TOKENS, _nrv_fused_only
+
+    largest = _query(
+        experts, capacity, capacity.max_tokens, routing, controls, invocation
     )
+    if _nrv_fused_only(largest) and capacity.max_tokens > _NRV2_A4_FUSED_MAX_TOKENS:
+        # G128 FC2 rows with I % 128 == 64 (a partial last group): only the fused
+        # W4A16 loop reads them, up to its token limit.
+        raise ValueError(
+            "NRV2 A4 with G128 FC2 and I % 128 == 64 supports at most "
+            f"{_NRV2_A4_FUSED_MAX_TOKENS} tokens (fused W4A16 loop), got capacity "
+            f"{capacity.max_tokens}; use FC2 G64 for larger N"
+        )
+
+    fp32_atomic_source = _impl._m1_fp32_atomic_source(experts.plan._impl.source_format)
+    weight_payload = _weight_payload(experts)
+    scale_counts = experts._impl._micro_scale_counts()
     x4t_payload = _x4t_scale_program_payload(experts)
     lsc = experts._impl.nvfp4_csf
     lsc_payload = (
@@ -1203,6 +1314,7 @@ def plan(
         declaration_invocation = FrozenMapping(
             {
                 **invocation.to_dict(),
+                "fp32_atomic_source": fp32_atomic_source,
                 "routing": FrozenMapping(
                     {
                         "route_num_experts": query.route_num_experts,
@@ -1241,6 +1353,7 @@ def plan(
                     weight_payload,
                     scale_counts,
                     device.ordinal,
+                    fp32_atomic_source,
                 ),
                 CompileJob.create(
                     "b12x.moe.fused_moe._preparation:compile_route_topk",
@@ -1315,6 +1428,7 @@ def plan(
                 weight_payload,
                 scale_counts,
                 device.ordinal,
+                fp32_atomic_source,
             )
             scratch = replace(
                 plan_tp_moe_scratch(caps, prewarm_launches=False),
@@ -1674,7 +1788,7 @@ def plan_fc2(
 ) -> Plan:
     if not isinstance(experts, PreparedExperts):
         raise TypeError("FC2 preparation requires canonical PreparedExperts")
-    if experts.plan._impl.source_format in BLOCK_CODECS:
+    if experts.plan._impl.source_format in (*BLOCK_CODECS, "nrv2"):
         raise NotImplementedError("standalone IQ2_XS FC2 is unsupported; use fused MoE")
     if not isinstance(invocation, FC2Invocation):
         raise TypeError("FC2 preparation requires FC2Invocation")

@@ -1445,3 +1445,221 @@ def test_qk_l2norm_in_kernel_captures_into_a_graph():
     torch.cuda.synchronize()
     eager_out, eager_state = _call(inputs, "cake", use_qk_l2norm_in_kernel=True)
     assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+
+
+@needs_cudnn
+@pytest.mark.parametrize(
+    "mode,state_dtype,use_l2norm",
+    [
+        ("dense", torch.float32, False),
+        ("dense", torch.float32, True),
+        ("dense", torch.bfloat16, False),
+        ("pool_inplace", torch.float32, False),
+        ("pool_disjoint", torch.float32, True),
+        ("pool_inplace", torch.bfloat16, False),
+        ("pool_inplace", torch.bfloat16, True),
+    ],
+    ids=[
+        "dense_fp32",
+        "dense_fp32_l2norm",
+        "dense_bf16",
+        "pool_fp32_inplace",
+        "pool_fp32_disjoint_l2norm",
+        "pool_bf16_inplace",
+        "pool_bf16_inplace_l2norm",
+    ],
+)
+def test_auto_routes_qualified_calls_to_cake_bitwise(
+    monkeypatch, mode, state_dtype, use_l2norm
+):
+    """On SM100 / SM103, ``backend="auto"`` with ``cu_seqlens_cpu`` routes qualified dense, state-pool and
+    in-kernel L2-norm calls to Cake: bitwise equal to ``backend="cake"`` and within tolerance of ``backend="cudnn"``."""
+    import flashinfer.cudnn as cudnn_mod
+
+    lengths, H = [1, 1, 1024], 8
+    inputs = _inputs(lengths, H, [1, 1, 0], seed=301 + int(use_l2norm))
+    if use_l2norm:
+        inputs = _raw_qk(inputs, seed=302)
+    device = _device()
+
+    extra: dict = {
+        "cu_seqlens_cpu": inputs["cu_seqlens_cpu"],
+        "output_final_state": True,
+        "use_qk_l2norm_in_kernel": use_l2norm,
+    }
+    base = {k: v for k, v in inputs.items() if k != "cu_seqlens_cpu"}
+
+    if mode == "dense":
+        init = inputs["initial_state"].to(state_dtype).contiguous()
+
+        def run(bname):
+            out_s = torch.empty_like(init)
+            return chunk_gated_delta_product(
+                **{**base, "initial_state": init},
+                output_state=out_s,
+                backend=bname,
+                **extra,
+            )
+
+    else:
+        n_pool = 7
+        slot_stride = H * V * K + 16
+        gen = torch.Generator(device=device).manual_seed(303)
+        raw = (
+            0.1 * torch.randn(n_pool * slot_stride, generator=gen, device=device)
+        ).to(state_dtype)
+        slots = torch.tensor([5, 2, 4], dtype=torch.int32, device=device)
+
+        def run(bname):
+            init_p = raw.clone().as_strided(
+                (n_pool, H, V, K), (slot_stride, V * K, K, 1)
+            )
+            out_p = (
+                init_p
+                if mode == "pool_inplace"
+                else torch.zeros_like(raw).as_strided(
+                    (n_pool, H, V, K), (slot_stride, V * K, K, 1)
+                )
+            )
+            return chunk_gated_delta_product(
+                **{**base, "initial_state": init_p},
+                output_state=out_p,
+                state_indices=slots,
+                backend=bname,
+                **extra,
+            )
+
+    ref_out, ref_state = run("cudnn")
+    cake_out, cake_state = run("cake")
+
+    called: list[str] = []
+    orig_cake = backend.cake_chunk_gated_delta_product
+
+    def spy_cake(*a, **kw):
+        called.append("cake")
+        return orig_cake(*a, **kw)
+
+    monkeypatch.setattr(backend, "cake_chunk_gated_delta_product", spy_cake)
+    monkeypatch.setattr(
+        cudnn_mod,
+        "cudnn_chunk_gated_delta_product",
+        lambda *a, **kw: pytest.fail("qualified auto call must not reach cuDNN"),
+    )
+    auto_out, auto_state = run("auto")
+    assert called == ["cake"]
+    assert torch.equal(auto_out, cake_out) and torch.equal(auto_state, cake_state)
+    _check_close("auto output vs cudnn", auto_out, ref_out, lengths)
+    _check_close("auto state vs cudnn", auto_state, ref_state, lengths)
+
+
+@needs_cudnn
+def test_auto_falls_back_to_cudnn_when_unqualified(monkeypatch):
+    """Calls omitting ``cu_seqlens_cpu`` or outside Cake's qualified contract stay on cuDNN, including dense BF16
+    ``initial_state`` without ``output_state`` (whose return dtype stays bfloat16)."""
+    import flashinfer.cudnn as cudnn_mod
+
+    lengths, H = [128, 64], 4
+    inputs = _inputs(lengths, H, [1, 1], seed=401)
+    base = {k: v for k, v in inputs.items() if k != "cu_seqlens_cpu"}
+    host = inputs["cu_seqlens_cpu"]
+
+    called: list[str] = []
+    orig_cudnn = cudnn_mod.cudnn_chunk_gated_delta_product
+
+    def spy_cudnn(*a, **kw):
+        called.append("cudnn")
+        return orig_cudnn(*a, **kw)
+
+    monkeypatch.setattr(cudnn_mod, "cudnn_chunk_gated_delta_product", spy_cudnn)
+    monkeypatch.setattr(
+        backend,
+        "cake_chunk_gated_delta_product",
+        lambda *a, **kw: pytest.fail("unqualified auto call must not reach Cake"),
+    )
+
+    # 1. Missing cu_seqlens_cpu
+    chunk_gated_delta_product(**base, output_final_state=True, backend="auto")
+    # 2. Both g and beta omitted
+    chunk_gated_delta_product(
+        **{**base, "g": None, "beta": None},
+        cu_seqlens_cpu=host,
+        output_final_state=True,
+        backend="auto",
+    )
+    # 3. FP16 activations
+    half = {k: base[k].to(torch.float16) for k in ("q", "k", "v")}
+    chunk_gated_delta_product(
+        **{**base, **half},
+        cu_seqlens_cpu=host,
+        output_final_state=True,
+        backend="auto",
+    )
+    # 4. Dense BF16 initial_state with output_state=None keeps bfloat16 return dtype
+    _, bf16_state = chunk_gated_delta_product(
+        **{**base, "initial_state": base["initial_state"].to(torch.bfloat16)},
+        cu_seqlens_cpu=host,
+        output_final_state=True,
+        backend="auto",
+    )
+    assert bf16_state.dtype == torch.bfloat16
+    # 5. num_householder != 3
+    inputs_n2 = _inputs(lengths, H, [1, 1], seed=402, n=2)
+    base_n2 = {k: v for k, v in inputs_n2.items() if k != "cu_seqlens_cpu"}
+    chunk_gated_delta_product(
+        **base_n2,
+        cu_seqlens_cpu=inputs_n2["cu_seqlens_cpu"],
+        output_final_state=True,
+        backend="auto",
+    )
+    assert len(called) == 5
+
+
+@needs_cudnn
+@pytest.mark.parametrize("with_cu_cpu", [True, False], ids=["cake_auto", "cudnn_auto"])
+def test_auto_cuda_graph_capture_is_consistent(with_cu_cpu):
+    """Warm-up and CUDA graph capture under ``backend="auto"`` stay on the same backend: Cake with
+    ``cu_seqlens_cpu`` (zero D2H sync) and cuDNN without it."""
+    lengths, H = [1, 1, 1024], 8
+    inputs = _inputs(lengths, H, [1, 1, 0], seed=501)
+    base = {k: v for k, v in inputs.items() if k != "cu_seqlens_cpu"}
+    extra = {"cu_seqlens_cpu": inputs["cu_seqlens_cpu"]} if with_cu_cpu else {}
+    out = torch.empty(sum(lengths), H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.empty(len(lengths), H, V, K, dtype=torch.float32, device=_device())
+
+    def invoke():
+        return chunk_gated_delta_product(
+            **base,
+            output=out,
+            output_state=state,
+            output_final_state=True,
+            backend="auto",
+            **extra,
+        )
+
+    stream = torch.cuda.Stream(device=_device())
+    stream.wait_stream(torch.cuda.current_stream(_device()))
+    with torch.cuda.stream(stream):
+        invoke()
+    stream.synchronize()
+    eager_out, eager_state = out.clone(), state.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        invoke()
+
+    out.fill_(float("nan"))
+    state.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+    if with_cu_cpu:
+        old_sync = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            invoke()
+        finally:
+            torch.cuda.set_sync_debug_mode(old_sync)
+        torch.cuda.synchronize()
+    expected_backend = "cake" if with_cu_cpu else "cudnn"
+    ref_out, ref_state = _call(inputs, expected_backend)
+    assert torch.equal(out, ref_out) and torch.equal(state, ref_state)

@@ -28,6 +28,8 @@ Three forwards on one layer additionally guard counter cleanup, launch-cache
 reuse, and reuse of the same symmetric workspace.  A separate test captures
 one fully specified fused tactic in an outer ``torch.cuda.CUDAGraph`` and
 replays it in rank lockstep and compares the output with the same oracle.
+The ``relu2`` case swaps in a non-gated ``relu(x)^2`` FC1 and also checks the
+unfinalized per-route rows (``finalize_mode=FinalizeMode.NONE``).
 """
 
 from __future__ import annotations
@@ -91,7 +93,7 @@ def _make_scale_plane(
     return scale.to(torch.uint8).contiguous()
 
 
-def _make_raw_weights(rank: int):
+def _make_raw_weights(rank: int, activation: str = "swiglu"):
     """Return this rank's canonical raw packed MXFP4/E8M0 production pack."""
     import torch
 
@@ -113,11 +115,12 @@ def _make_raw_weights(rank: int):
         return _pack_e2m1_codes(codes).cuda()
 
     global_expert_begin = rank * LOCAL_EXPERTS
-    w13 = payload(2 * INTERMEDIATE, HIDDEN)
+    fc1_rows = (2 if activation == "swiglu" else 1) * INTERMEDIATE
+    w13 = payload(fc1_rows, HIDDEN)
     w2 = payload(HIDDEN, INTERMEDIATE)
     w13_scale = _make_scale_plane(
         global_expert_begin=global_expert_begin,
-        rows=2 * INTERMEDIATE,
+        rows=fc1_rows,
         k32_groups=HIDDEN // 32,
     ).cuda()
     w2_scale = _make_scale_plane(
@@ -249,7 +252,7 @@ def _humming_fp8_operand(payload, raw_scale, *, gate_up: bool):
     return operand, residual.to(torch.float32) * 64.0
 
 
-def _prepare_global_humming_operands(raw_global):
+def _prepare_global_humming_operands(raw_global, *, activation="swiglu"):
     ranks, local_experts = raw_global.w13.shape[:2]
 
     def flatten(tensor):
@@ -258,7 +261,7 @@ def _prepare_global_humming_operands(raw_global):
     fc1, fc1_common = _humming_fp8_operand(
         flatten(raw_global.w13),
         flatten(raw_global.w13_scale),
-        gate_up=True,
+        gate_up=activation == "swiglu",
     )
     fc2, fc2_common = _humming_fp8_operand(
         flatten(raw_global.w2),
@@ -266,7 +269,7 @@ def _prepare_global_humming_operands(raw_global):
         gate_up=False,
     )
     return (
-        fc1.reshape(ranks, local_experts, 2 * INTERMEDIATE, HIDDEN),
+        fc1.reshape(ranks, local_experts, -1, HIDDEN),
         fc1_common.reshape(ranks, local_experts),
         fc2.reshape(ranks, local_experts, HIDDEN, INTERMEDIATE),
         fc2_common.reshape(ranks, local_experts),
@@ -311,14 +314,21 @@ def _global_route_reference(
     *,
     require_all_experts=True,
     fc2_scale_k=K64,
+    activation="swiglu",
+    weighted=True,
+    reduce=True,
 ):
-    """Compute all ranks' fused output from raw operands and global routing."""
+    """Compute all ranks' fused output from raw operands and global routing:
+    ``[ranks, tokens, hidden]``, or the per-route FC2 rows
+    ``[ranks, tokens, topk, hidden]`` with ``reduce=False``."""
     import torch
     from tests.moe_ep._sm90_fp8_wgmma_reference import fma_add
 
     world_size, num_tokens, topk = topk_ids.shape
     assert topk == world_size
-    fc1, fc1_common, fc2, fc2_common = _prepare_global_humming_operands(raw_global)
+    fc1, fc1_common, fc2, fc2_common = _prepare_global_humming_operands(
+        raw_global, activation=activation
+    )
     input_fp8, input_scale = _quantize_input_per_token(hidden)
     terms = torch.zeros(
         world_size,
@@ -352,13 +362,17 @@ def _global_route_reference(
             * input_scale[source_rank, source_token]
             * fc1_common[target_rank, local_expert]
         )
-        paired = fc1_output.reshape(-1, INTERMEDIATE // 8, 2, 8)
-        gate = paired[:, :, 0].clamp(max=GATE_UP_CLAMP)
-        up = paired[:, :, 1].clamp(min=-GATE_UP_CLAMP, max=GATE_UP_CLAMP)
-        swiglu = _swiglu_sm90_formula(gate, up).reshape(-1, INTERMEDIATE)
-        swiglu.mul_(topk_weights[source_rank, source_token, source_slot].unsqueeze(1))
+        if activation == "relu2":
+            act = torch.relu(fc1_output).square()
+        else:
+            paired = fc1_output.reshape(-1, INTERMEDIATE // 8, 2, 8)
+            gate = paired[:, :, 0].clamp(max=GATE_UP_CLAMP)
+            up = paired[:, :, 1].clamp(min=-GATE_UP_CLAMP, max=GATE_UP_CLAMP)
+            act = _swiglu_sm90_formula(gate, up).reshape(-1, INTERMEDIATE)
+        if weighted:
+            act.mul_(topk_weights[source_rank, source_token, source_slot].unsqueeze(1))
 
-        grouped = swiglu.reshape(-1, INTERMEDIATE // fc2_scale_k, fc2_scale_k)
+        grouped = act.reshape(-1, INTERMEDIATE // fc2_scale_k, fc2_scale_k)
         fc2_scale = (grouped.abs().amax(dim=2, keepdim=True) / E4M3_MAX).clamp_min(
             1.0e-30
         )
@@ -378,6 +392,8 @@ def _global_route_reference(
         fc2_output = fc2_accum * fc2_common[target_rank, local_expert]
         terms[source_rank, source_token, source_slot] = fc2_output.to(torch.bfloat16)
 
+    if not reduce:
+        return terms.to(torch.float32)
     # The fused kernel emits one BF16 term per top-k slot; its standalone
     # reducer accumulates those terms into the final BF16 token output.
     return terms.to(torch.float32).sum(dim=2)
@@ -413,7 +429,11 @@ def _assert_cross_rank_coverage(topk_ids, world_size: int) -> None:
     assert (counts > 0).all()
 
 
-def _assert_matches_reference(actual, expected, *, launch: int) -> None:
+def _assert_matches_reference(
+    actual, expected, *, launch: int, relative_to_amax: bool = False
+) -> None:
+    """``relative_to_amax`` compares outputs that are not O(1) (ReLU^2)
+    relative to the reference amax."""
     import torch
 
     assert actual.shape == expected.shape
@@ -427,6 +447,13 @@ def _assert_matches_reference(actual, expected, *, launch: int) -> None:
         f"rel_l2={rel_l2.item():.5g} max|d|={diff.abs().max().item():.5g} "
         f"amax(ref)={expected.abs().max().item():.5g}"
     )
+    if relative_to_amax:
+        scale = expected.abs().max().clamp_min(1.0e-6)
+        torch.testing.assert_close(
+            actual_fp32 / scale, expected / scale, atol=2.0e-2, rtol=3.0e-2
+        )
+        assert rel_l2.item() < 3.5e-2
+        return
     torch.testing.assert_close(actual_fp32, expected, atol=2.0e-2, rtol=2.0e-2)
     assert rel_l2.item() < 2.5e-2
 
@@ -456,7 +483,14 @@ def _fused_tactic() -> dict:
 
 
 def _run_raw_oracle(
-    routing_pattern, *, tactic=None, capture_graph=False, fc2_act_scale_k=K64
+    routing_pattern,
+    *,
+    tactic=None,
+    capture_graph=False,
+    fc2_act_scale_k=K64,
+    activation="swiglu",
+    unfinalized=False,
+    weights_before_fc2=False,
 ):
     """``tactic="heuristic"`` with ``fc2_act_scale_k=None`` builds the config
     with every selector and the h block at their defaults."""
@@ -466,6 +500,7 @@ def _run_raw_oracle(
 
     from flashinfer.moe_ep import (
         BootstrapConfig,
+        FinalizeMode,
         FleetParams,
         MegaConfig,
         MoEEpLayer,
@@ -509,10 +544,17 @@ def _run_raw_oracle(
     )
     if fc2_act_scale_k is not None:
         selectors["fc2_act_scale_k"] = fc2_act_scale_k
+    if unfinalized:
+        assert not capture_graph
+        selectors.update(
+            apply_routing_weights_before_fc2=weights_before_fc2,
+            finalize_mode=FinalizeMode.NONE,
+        )
     config = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig(
         intermediate_size=INTERMEDIATE,
         top_k=world_size,
-        gate_up_clamp=GATE_UP_CLAMP,
+        activation=activation,
+        gate_up_clamp=GATE_UP_CLAMP if activation == "swiglu" else None,
         **selectors,
     )
     fc2_act_scale_k = config.fc2_act_scale_k
@@ -522,7 +564,7 @@ def _run_raw_oracle(
         )
 
         fc2_act_scale_k = default_fp4_fc2_act_scale_k(
-            world_size * LOCAL_EXPERTS, world_size
+            world_size * LOCAL_EXPERTS, world_size, activation
         )
     registry_kernel = create_mega_kernel(config)
     runtime = bootstrap_moe_ep_runtime(
@@ -534,7 +576,7 @@ def _run_raw_oracle(
     graph = None
     captured_output = None
     try:
-        raw = _make_raw_weights(rank)
+        raw = _make_raw_weights(rank, activation)
         raw_global = _gather_raw_weights(raw)
         launches = [
             _make_tokens_and_routes(
@@ -593,16 +635,63 @@ def _run_raw_oracle(
                 topk_weights=weights,
             )
 
-        first = layer.forward(tensors(launches[0])).clone()
-        second = layer.forward(tensors(launches[1])).clone()
-        second_repeat = layer.forward(tensors(launches[1])).clone()
+        def run(item):
+            if not unfinalized:
+                return layer.forward(tensors(item)).clone()
+            _, ids, weights = item
+            n = weights.shape[0]
+            rows, row_weights, route_map = layer.forward_unfinalized(tensors(item))
+            expected_weights = (
+                torch.ones_like(weights) if weights_before_fc2 else weights.clone()
+            ).masked_fill_(ids < 0, 0)
+            # Identity route map, staged (or unit) weights, [n * top_k, hidden]
+            # rows, and a zero row and weight for each masked route. Every
+            # rank votes before asserting so that a one-rank failure cannot
+            # leave its peers waiting in a later collective.
+            ok = (
+                rows.shape == (n * world_size, HIDDEN)
+                and route_map.dtype == torch.int32
+                and torch.equal(
+                    route_map,
+                    torch.arange(
+                        n * world_size, dtype=torch.int32, device=rows.device
+                    ).view(n, world_size),
+                )
+                and torch.equal(row_weights, expected_weights)
+                and not rows.view(n, world_size, HIDDEN)[ids < 0].any()
+            )
+            vote = torch.tensor([int(ok)], dtype=torch.int32, device=rows.device)
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN)
+            assert vote.item() == 1, "forward_unfinalized outputs differ on a rank"
+            # The rows alias the workspace: snapshot them before relaunching.
+            return rows.view(n, world_size, HIDDEN).clone()
+
+        first = run(launches[0])
+        second = run(launches[1])
+        second_repeat = run(launches[1])
         torch.cuda.synchronize()
         torch.testing.assert_close(second_repeat, second, atol=0.0, rtol=0.0)
+        if unfinalized:
+            # Replay on the same workspace with one route masked and a NaN
+            # score: the route's stale row and score must not be returned.
+            hidden, ids, weights = launches[1]
+            ids = ids.clone()
+            weights = weights.clone()
+            ids[0, 0] = -1
+            weights[0, 0] = float("nan")
+            launches.append((hidden, ids, weights))
+            hidden_global.append(hidden_global[1])
+            ids_global.append(_all_gather_stack(ids))
+            weights_global.append(_all_gather_stack(weights))
+            third = run(launches[2])
         if isinstance(tactic, dict):
             # The pull fields do not change outputs: check that the requested
             # ones reached the kernel instead of the serial, unrotated pull
             # (tactic="heuristic" resolves them in the shim).
-            token_comm = layer._staged_workspace._frontend._mega.kernel.token_comm
+            # forward_unfinalized() leaves no staged workspace; it runs on the
+            # layer default.
+            workspace = layer._staged_workspace or layer._workspace
+            token_comm = workspace._frontend._mega.kernel.token_comm
             assert token_comm.pull_batch == tactic.get("dispatch_pull_batch", 1)
             assert token_comm.pull_rotate == tactic.get("dispatch_pull_rotate", False)
             assert token_comm.compact_pull_buffer == tactic.get(
@@ -624,21 +713,31 @@ def _run_raw_oracle(
             _all_gather_stack(first),
             _all_gather_stack(second),
         ]
+        if unfinalized:
+            actual_global.append(_all_gather_stack(third))
         expected_global = [
             _global_route_reference(
                 hidden_global[launch],
                 ids_global[launch],
                 weights_global[launch],
                 raw_global,
-                require_all_experts=routing_pattern == "cross_rank",
+                require_all_experts=routing_pattern == "cross_rank" and launch < 2,
                 fc2_scale_k=fc2_act_scale_k,
+                activation=activation,
+                weighted=not unfinalized or weights_before_fc2,
+                reduce=not unfinalized,
             )
-            for launch in range(2)
+            for launch in range(len(actual_global))
         ]
         for launch, (actual, expected) in enumerate(
             zip(actual_global, expected_global, strict=True)
         ):
-            _assert_matches_reference(actual, expected, launch=launch)
+            _assert_matches_reference(
+                actual,
+                expected,
+                launch=launch,
+                relative_to_amax=activation == "relu2",
+            )
         # Expert-specific weights and rank-specific activations must prevent a
         # rank-0-only or wrong-owner implementation from passing accidentally.
         if world_size > 1 and routing_pattern != "all_masked":
@@ -690,6 +789,53 @@ def test_moe_ep_sm90_pull_mxfp4_h128_independent_oracle(monkeypatch, tile_k):
         fc1_early_done_publish=True,
     )
     _run_raw_oracle("cross_rank", tactic=tactic, fc2_act_scale_k=128)
+
+
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize(
+    "unfinalized, weights_before_fc2",
+    ((False, True), (True, False), (True, True)),
+    ids=("reduced", "unfinalized", "unfinalized-preweighted"),
+)
+@pytest.mark.parametrize(
+    "mma_tiler_mnk",
+    (None, (256, 64, 256), (128, 32, 128)),
+    ids=("heuristic", "m256", "m128"),
+)
+def test_moe_ep_sm90_pull_mxfp4_relu2_independent_oracle(
+    monkeypatch, unfinalized, weights_before_fc2, mma_tiler_mnk
+):
+    """Non-gated ReLU^2 FC1 with its 1x128 h block, routed and reduced or
+    returned as unweighted per-route rows."""
+    import sys
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "HIDDEN", 1024)
+    monkeypatch.setattr(module, "INTERMEDIATE", 512)
+    monkeypatch.setattr(module, "TOKENS_PER_RANK", 129)
+    if mma_tiler_mnk is None:
+        tactic = "heuristic"
+    elif mma_tiler_mnk == (128, 32, 128):
+        tactic = _fused_tactic()
+    else:
+        tactic = dict(
+            _fused_tactic(),
+            mma_tiler_mnk=mma_tiler_mnk,
+            group_hint=330,
+            num_sched_stages=1,
+            load_balance_mode="atomic_counter",
+            fc1_store_offload=False,
+            fc1_early_done_publish=True,
+        )
+    _run_raw_oracle(
+        "cross_rank",
+        tactic=tactic,
+        fc2_act_scale_k=None,
+        activation="relu2",
+        unfinalized=unfinalized,
+        weights_before_fc2=weights_before_fc2,
+    )
 
 
 @pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)

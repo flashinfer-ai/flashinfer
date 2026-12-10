@@ -15,8 +15,14 @@ from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 from ..hopper.workload import (
+    classify_hopper_board,
     compact_reducing_projection,
-    HopperMoeWorkload, select_fp8_forward_geometry, workload_from_forward_context,
+    HopperMoeWorkload,
+    HopperPushDispatchPolicy,
+    select_fp8_forward_geometry,
+    select_hopper_fp8_push_policy,
+    use_h200_high_topk_dispatch,
+    workload_from_forward_context,
 )
 from ..common.grouping_policy import WHOLE_GROUP_HINT
 
@@ -744,6 +750,7 @@ def select_heuristic_config(
     num_topk: Optional[int] = None,
     num_experts: Optional[int] = None,
     ranks_per_node: Optional[int] = None,
+    max_active_clusters: Optional[int] = None,
 ) -> HopperFp8ConfigSelection:
     """Select a launch; ``intermediate`` is the FC1 gate/up width.
 
@@ -760,6 +767,45 @@ def select_heuristic_config(
         ranks_per_node is not None and world_size is not None
         and ranks_per_node < world_size
     )
+    if (
+        internode
+        and normalized_scale_mode == "blockwise"
+        and fc2_activation_scale_k == 128
+        and (num_total_experts, num_topk)
+        != (_TUNED_NUM_EXPERTS, _TUNED_NUM_TOPK)
+    ):
+        internode_workload = workload_from_forward_context(
+            tokens_per_rank, num_topk=num_topk, world_size=world_size,
+            num_total_experts=num_total_experts, hidden=hidden,
+            intermediate_gateup=intermediate,
+        )
+        if internode_workload is not None:
+            mu = internode_workload.mean_tokens_per_expert
+            if mu >= 32:
+                if internode_workload.hidden < 4096:
+                    # Narrow internode blockwise rows (e.g. H=2560/I=640) match
+                    # the EP8 workload policy: native N256 without a 2-CTA token
+                    # cluster avoids cluster sync overhead and keeps 64-row
+                    # ready/segment granularity.
+                    config = _config(
+                        swap_ab=False,
+                        pingpong=False,
+                        tile=(64, 256, 128),
+                        cga=(1, 1, 1),
+                    )
+                else:
+                    config = _EP16_BW_LARGE
+            elif mu > 12:
+                config = HEURISTIC_CONFIGS["blockwise"][64]
+            elif mu > 4:
+                config = HEURISTIC_CONFIGS["blockwise"][16]
+            else:
+                config = HEURISTIC_CONFIGS["blockwise"][8]
+            return HopperFp8ConfigSelection(
+                config=_apply_tail_split_env_override(config),
+                source="heuristic",
+                token_bucket=token_bucket(tokens_per_rank),
+            )
     workload = None
     if not internode and fc2_activation_scale_k == 128:
         workload = workload_from_forward_context(
@@ -779,6 +825,7 @@ def select_heuristic_config(
     geometry = select_fp8_forward_geometry(
         workload, generate_c=generate_c, deterministic=deterministic,
         scale_mode=normalized_scale_mode,
+        max_active_clusters=max_active_clusters,
     )
     config = HopperFp8Config(**geometry.config_kwargs(fp8=True))
     if (
@@ -833,6 +880,7 @@ def resolve_hopper_fp8_config(
     num_topk: Optional[int] = None,
     num_experts: Optional[int] = None,
     ranks_per_node: Optional[int] = None,
+    max_active_clusters: Optional[int] = None,
 ) -> HopperFp8ConfigSelection:
     """Select the heuristic unless geometry or scheduling was set manually."""
     manual = any(
@@ -847,6 +895,7 @@ def resolve_hopper_fp8_config(
             hidden=hidden, intermediate=intermediate, world_size=world_size,
             num_total_experts=num_total_experts, num_topk=num_topk,
             num_experts=num_experts, ranks_per_node=ranks_per_node,
+            max_active_clusters=max_active_clusters,
         )
         if resolved_accum_mode == selection.config.accum_mode:
             return selection
@@ -885,12 +934,149 @@ def resolve_hopper_fp8_config(
     )
 
 
+@dataclass(frozen=True)
+class HopperFp8CommPolicy:
+    """Resolved balanced-route rank-dedup / token-back policy for Hopper FP8."""
+
+    rank_dedup: str = "off"
+    token_back_mode: Optional[str] = None
+    striped_dispatch: bool = False
+    parallel_short_scales: bool = False
+    whole_training: bool = False
+
+
+def select_hopper_fp8_comm_policy(
+    workload: Optional[HopperMoeWorkload],
+    *,
+    scale_mode: str,
+    device_name: str,
+    automatic_rank_dedup: bool = True,
+    rank_return_dtype: str = "bf16",
+    generate_c: bool = False,
+    deterministic: bool = False,
+    gate_up_clamp: Optional[float] = None,
+    training_direct_min_copies: Optional[int] = None,
+    explicit_training_combine: bool = False,
+) -> HopperFp8CommPolicy:
+    """Select balanced-route rank-dedup and token-back overrides by Hopper board tier."""
+    if workload is None:
+        return HopperFp8CommPolicy()
+    board = classify_hopper_board(device_name)
+    normalized_scale = scale_mode.replace("-", "_")
+    if board == "h200":
+        if not (
+            (automatic_rank_dedup or explicit_training_combine)
+            and rank_return_dtype == "bf16"
+            and (
+                gate_up_clamp is None
+                or (normalized_scale == "blockwise" and gate_up_clamp == 10.0)
+            )
+        ):
+            return HopperFp8CommPolicy()
+        if (
+            workload.world_size == 4
+            and normalized_scale == "blockwise"
+            and not generate_c
+            and gate_up_clamp is None
+            and use_h200_residual_combine(workload)
+        ):
+            return HopperFp8CommPolicy("both", "reuse_dispatch_warps")
+        if gate_up_clamp is None and use_h200_high_topk_dispatch(
+            workload.world_size,
+            workload.num_topk,
+            workload.mean_tokens_per_expert,
+            blockwise_training=generate_c and normalized_scale == "blockwise",
+        ):
+            return HopperFp8CommPolicy("dispatch")
+        if (
+            normalized_scale == "blockwise"
+            and not generate_c
+            and gate_up_clamp is None
+            and use_h200_repaired_combine(workload)
+        ):
+            return HopperFp8CommPolicy("both", "reuse_dispatch_warps")
+        if (
+            generate_c
+            and gate_up_clamp == 10.0
+            and use_h200_training_whole_return(workload)
+        ):
+            return HopperFp8CommPolicy("both", "reuse_dispatch_warps", whole_training=True)
+        if (
+            not generate_c
+            and gate_up_clamp == 10.0
+            and use_dense_whole_token_return(
+                workload.mean_tokens_per_expert,
+                workload.num_topk,
+                workload.world_size,
+                workload.hidden,
+                workload.intermediate,
+            )
+        ):
+            return HopperFp8CommPolicy("both", "reuse_dispatch_warps")
+        return HopperFp8CommPolicy()
+
+    if board != "h100":
+        return HopperFp8CommPolicy()
+
+    if normalized_scale == "blockwise":
+        if (
+            automatic_rank_dedup
+            and rank_return_dtype == "bf16"
+            and not generate_c
+            and gate_up_clamp is None
+            and (
+                use_h100_repaired_combine(workload)
+                or use_h100_warp_route_masks(workload)
+            )
+        ):
+            return HopperFp8CommPolicy("both", "reuse_dispatch_warps")
+        striped_dispatch = (
+            rank_return_dtype == "bf16"
+            and not generate_c
+            and gate_up_clamp is None
+            and use_blockwise_striped_dispatch(workload)
+        )
+        if striped_dispatch or (
+            automatic_rank_dedup
+            and rank_return_dtype == "bf16"
+            and not generate_c
+            and gate_up_clamp is None
+            and use_h100_high_fanout_dispatch(workload)
+        ):
+            return HopperFp8CommPolicy(
+                "dispatch",
+                striped_dispatch=striped_dispatch,
+                parallel_short_scales=automatic_rank_dedup
+                and use_parallel_short_row_scales(workload),
+            )
+        return HopperFp8CommPolicy()
+
+    if (
+        rank_return_dtype == "fp32"
+        and not generate_c
+        and gate_up_clamp is None
+        and use_per_tensor_fp32_combine(workload)
+    ):
+        return HopperFp8CommPolicy("both", "reuse_dispatch_warps")
+    if (
+        rank_return_dtype == "bf16"
+        and gate_up_clamp == 10.0
+        and training_direct_min_copies == workload.num_topk
+    ):
+        return HopperFp8CommPolicy("both", "reuse_dispatch_warps")
+    if use_per_tensor_dispatch(workload):
+        return HopperFp8CommPolicy("dispatch")
+    return HopperFp8CommPolicy()
+
+
 __all__ = [
     "EP16_OVERRIDES",
     "EP8_OVERRIDES",
     "HEURISTIC_CONFIGS",
+    "HopperFp8CommPolicy",
     "HopperFp8Config",
     "HopperFp8ConfigSelection",
+    "HopperPushDispatchPolicy",
     "RankDedupPolicy",
     "TAIL_SPLIT_ENV",
     "TOKEN_BUCKETS",
@@ -899,6 +1085,8 @@ __all__ = [
     "rank_source_stripe_rows",
     "resolve_hopper_fp8_config",
     "select_heuristic_config",
+    "select_hopper_fp8_comm_policy",
+    "select_hopper_fp8_push_policy",
     "tail_split_env_enabled",
     "token_bucket",
 ]

@@ -331,7 +331,9 @@ def test_prims_ts_scale_variants_are_registered(family, bound, scale_types):
     }
     for base in bases:
         assert (
-            _prims_ts_scale_trace_variant(base, names, (False, False), bound=bound)
+            _prims_ts_scale_trace_variant(
+                base._base if bound else base, names, (False, False), bound=bound
+            )
             is base
         )
     for template in templates:

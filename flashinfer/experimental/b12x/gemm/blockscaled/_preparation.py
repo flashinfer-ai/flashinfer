@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from b12x._lib.quant.block_codec import BLOCK_CODECS, IQ2_CODECS, block_codec
+from b12x._lib.quant.block_codec import IQ2_CODECS, nrv_metadata_shape
 
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -17,9 +17,13 @@ from b12x._lib.utils import current_cuda_stream, cuda_stream_to_int, make_ptr
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
 from ._tuning import (
+    DENSE_BLOCK_CODECS,
+    NRV_RECIPES,
     BlockscaledConfig,
     BlockscaledQuery,
     TUNING,
+    dense_block_codec,
+    dense_storage_bytes,
     effective_a16_config,
     functional_mxfp8_quantization,
 )
@@ -33,13 +37,23 @@ def _decode_query(payload):
     return BlockscaledQuery(**values)
 
 
+def _nrv2_dense_overrides(query):
+    overrides = {"load_path": "tma", "swap_ab": False}
+    # The FP4 heuristic picks 64x64 for very wide outputs at M 2..64. For NRV2
+    # the 64x128 tile of M1 is faster there (a 27B dense model gate_up, GB10:
+    # M8 297 -> M1-like 249 us).
+    if 1 < query.num_tokens <= 64 and query.out_features > 1536:
+        overrides["mma_tiler_mn"] = (64, 128)
+    return overrides
+
+
 def _lower_dense_with_hint(query, config, device, expected_m):
     from b12x.gemm._preparation import _default_lowering
     from b12x.gemm._tuning import DenseGemmQuery
 
     functional = functional_mxfp8_quantization(query, config)
     inner = DenseGemmQuery(
-        recipe=query.recipe,
+        recipe="nvfp4" if query.recipe in NRV_RECIPES else query.recipe,
         entry_point="gemm.blockscaled.mm",
         weight_storage="native",
         output_dtype="bfloat16",
@@ -50,8 +64,22 @@ def _lower_dense_with_hint(query, config, device, expected_m):
         output_mode="functional" if functional else "provided",
         alpha_mode="unit" if functional else "tensor",
         expected_m=expected_m,
+        overrides=FrozenMapping(_nrv2_dense_overrides(query))
+        if query.recipe in NRV_RECIPES
+        else FrozenMapping(),
     )
-    return _default_lowering(inner, device.identity)
+    lowered = _default_lowering(inner, device.identity)
+    if query.recipe in NRV_RECIPES:
+        lowered = replace(
+            lowered,
+            b_storage_k=dense_storage_bytes(query.recipe, query.padded_in_features),
+            weight_codec=query.recipe,
+            sfb_k_reuse=False,
+            direct_sfa_live16=False,
+            direct_m1_wo_a_inputs=False,
+            nrv_w2s=query.global_scale_kind == "w2s",
+        )
+    return lowered
 
 
 def _has_mxfp8_prefill_regime(query):
@@ -93,7 +121,8 @@ def compile_packed(
 
     query = _decode_query(query_payload)
     config = BlockscaledConfig.from_config(FrozenMapping(config_payload))
-    fp4 = query.recipe == "nvfp4"
+    fp4 = query.recipe in ("nvfp4", *NRV_RECIPES)
+    nvfp4_weight = query.recipe == "nvfp4"
     with torch.cuda.device(ordinal):
         if config.mode == "a16":
             if config.tile_n == 4:
@@ -121,7 +150,7 @@ def compile_packed(
                 cutlass.Uint8,
                 cutlass.Float32 if slices > 1 else cutlass.BFloat16,
                 cutlass.Float32,
-                16 if fp4 else 32,
+                16 if nvfp4_weight else 32,
                 16,
                 bk,
                 (config.tile_m or 16, bn),
@@ -130,10 +159,10 @@ def compile_packed(
                 sm_count,
                 f"sm_{capability[0]}{capability[1]}a",
                 "tma",
-                query.recipe in BLOCK_CODECS and config.tile_m == 8,
+                query.recipe in DENSE_BLOCK_CODECS and config.tile_m == 8,
                 False,
                 False,
-                alpha_is_one=not fp4,
+                alpha_is_one=not nvfp4_weight,
                 target_occupancy_override=1,
                 weight_only=query.recipe,
                 alpha_reciprocal=query.global_scale_kind == "reciprocal",
@@ -184,6 +213,7 @@ def compile_packed(
                 K=query.padded_in_features,
                 FP4=fp4,
                 RECIPROCAL=query.global_scale_kind == "reciprocal",
+                W2S=query.global_scale_kind == "w2s",
                 GROUP=16 if fp4 else 32,
                 CHUNKS=16,
                 grid=(
@@ -232,7 +262,7 @@ def _workspace_bytes(query, config):
         query.num_tokens,
         query.out_features,
         query.padded_in_features,
-        query.recipe == "nvfp4",
+        query.recipe in ("nvfp4", *NRV_RECIPES),
         (64, 64, 1),
     )[-1]
 
@@ -300,8 +330,9 @@ class _PackedExecutionState:
         from ._linear import _source_2d, _pad_k
 
         q, config = self.query, self.config
-        fp4 = q.recipe == "nvfp4"
-        iq2 = q.recipe in BLOCK_CODECS
+        fp4 = q.recipe in ("nvfp4", *NRV_RECIPES)
+        nvfp4_weight = q.recipe == "nvfp4"
+        iq2 = q.recipe in DENSE_BLOCK_CODECS
         if source.device != self.device or source.dtype != torch.bfloat16:
             raise ValueError("packed source differs from prepared dtype/device")
         if source.ndim < 2 or source.shape[-1] != q.in_features:
@@ -330,8 +361,10 @@ class _PackedExecutionState:
             workspace = self.workspace
         if (activation_scale is not None) != q.activation_scale_available:
             raise ValueError("activation-scale presence differs from preparation")
-        stored_k = q.padded_in_features // (
-            block_codec(q.recipe).pack_factor if iq2 else 2 if fp4 else 1
+        stored_k = (
+            dense_storage_bytes(q.recipe, q.padded_in_features)
+            if iq2
+            else q.padded_in_features // (2 if fp4 else 1)
         )
         _check_tensor(
             "weight",
@@ -345,8 +378,10 @@ class _PackedExecutionState:
             if tuple(scales.shape) != (
                 ((q.out_features + 127) // 128, q.in_features // 256, 1280)
                 if q.recipe == "iq2_xs"
+                else nrv_metadata_shape(q.recipe, q.out_features, q.in_features)
+                if q.recipe in NRV_RECIPES
                 else (
-                    q.in_features // block_codec(q.recipe).block_weights,
+                    q.in_features // dense_block_codec(q.recipe).block_weights,
                     q.out_features,
                     2,
                 )
@@ -358,13 +393,19 @@ class _PackedExecutionState:
                 scales, q.out_features, q.padded_in_features, 16 if fp4 else 32
             )
         _check_tensor("weight scale", scale_bytes, self.device, torch.uint8)
-        if fp4:
+        w2s = q.global_scale_kind == "w2s"
+        if nvfp4_weight:
             _check_tensor(
                 "weight global scale", global_scale, self.device, torch.float32
             )
             if global_scale.numel() != 1:
                 raise ValueError("weight global scale must be scalar")
-        elif global_scale is not None:
+        elif w2s and config.mode != "a16":
+            # NRV W2-s: [G, G, T_G] (BlockQuantLinearWeight.w2s_alpha); A16 ignores it.
+            _check_tensor("W2-s alpha", global_scale, self.device, torch.float32)
+            if global_scale.numel() != 36:
+                raise ValueError("W2-s alpha must hold [G, G, T_G] (36 words)")
+        elif global_scale is not None and not w2s:
             raise ValueError("this weight recipe has no global scale")
         if m == 0:
             return _validate_output(source, out, q.out_features)
@@ -394,7 +435,11 @@ class _PackedExecutionState:
                 return result.view(*source.shape[:-1], q.out_features)
             _check_tensor("source", source, self.device, torch.bfloat16)
             out = _validate_output(source, out, q.out_features)
-            reads = (source, values, scale_bytes) + ((global_scale,) if fp4 else ())
+            reads = (source, values, scale_bytes) + (
+                (global_scale,)
+                if nvfp4_weight or (w2s and global_scale is not None)
+                else ()
+            )
             if q.recipe in IQ2_CODECS:
                 reads += (self.iq2_lut,)
             if any(_overlap(out, tensor) for tensor in reads):
@@ -409,6 +454,9 @@ class _PackedExecutionState:
                     raise ValueError(
                         "workspace must not overlap packed operands/output"
                     )
+                # Offsets below are byte offsets: slice a flat view, so a
+                # caller workspace of any contiguous shape (e.g. [1, n]) works.
+                workspace = workspace.view(-1)
             if config.mode == "a16":
                 import cutlass
                 import cutlass.cute as cute
@@ -425,7 +473,7 @@ class _PackedExecutionState:
                     self.iq2_lut if q.recipe in IQ2_CODECS else scale_bytes,
                     scale_bytes,
                     target,
-                    global_scale if fp4 else self.alpha_one,
+                    global_scale if nvfp4_weight else self.alpha_one,
                     cuda_stream_to_int(stream),
                 )
                 if slices > 1:
@@ -459,7 +507,8 @@ class _PackedExecutionState:
                         "activation scale must not overlap output/workspace"
                     )
             sf_start, alpha_start, partial_start, needed = self.offsets
-            packed_values = workspace[: m * stored_k].view(
+            activation_k = q.padded_in_features // (2 if fp4 else 1)
+            packed_values = workspace[: m * activation_k].view(
                 torch.uint8 if fp4 else torch.float8_e4m3fn
             )
             scale_size = (
@@ -468,13 +517,17 @@ class _PackedExecutionState:
                 * 512
             )
             packed_scales = workspace[sf_start : sf_start + scale_size]
-            alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
+            # W2-s: [alpha, G, T_G] (the quantizer writes all 36 words).
+            alpha = workspace[alpha_start : alpha_start + (144 if w2s else 4)].view(
+                torch.float32
+            )
             partials = workspace[partial_start:needed].view(torch.float32)
             constants = (
                 q.in_features,
                 q.padded_in_features,
                 fp4,
                 q.global_scale_kind == "reciprocal",
+                w2s,
                 16 if fp4 else 32,
                 16,
             )
@@ -484,7 +537,11 @@ class _PackedExecutionState:
                 packed_values,
                 packed_scales,
                 activation_scale if fp4 else alpha,
-                global_scale if fp4 else alpha,
+                global_scale
+                if nvfp4_weight or w2s
+                else self.alpha_one
+                if fp4
+                else alpha,
                 alpha,
                 m,
                 *constants,
@@ -498,7 +555,7 @@ class _PackedExecutionState:
                 packed_scales.view(1, -1), m, q.padded_in_features
             )
             core.run(
-                (packed_values.view(m, stored_k, 1), scale_view),
+                (packed_values.view(m, activation_k, 1), scale_view),
                 (values.view(q.out_features, stored_k, 1), scales),
                 out=out.view(m, q.out_features, 1),
                 alpha=alpha,
@@ -506,6 +563,160 @@ class _PackedExecutionState:
                 split_k_workspace=partials,
             )
             return out
+
+    def run_prequantized(
+        self,
+        values,
+        scales,
+        weight_values,
+        weight_scales,
+        *,
+        out=None,
+        workspace=None,
+        stream=None,
+        weight_global=None,
+    ):
+        """Run the NRV A4 GEMM on an activation that a producer already quantized.
+
+        ``values`` is the packed E2M1 activation ``[M, K/2]`` (uint8) and ``scales``
+        its E4M3 per-16 block scales in the F8_128x4 swizzled layout, padded to
+        128 rows: the format of the plan's own quantizer and of vLLM's NVFP4
+        producers, with activation global scale 1 (so alpha is 1). The weight
+        and the prepared GEMM are the same as in ``run``; only the quantizer
+        launch is skipped.
+        """
+        from ._a16 import _check_tensor, _overlap, _stream_context
+        from b12x._lib.dense_gemm import _cached_alpha_one
+        from b12x._lib.intrinsics import as_grouped_scale_view
+
+        q, config = self.query, self.config
+        if q.recipe not in NRV_RECIPES or config.mode != "quantized":
+            raise ValueError("prequantized execution requires an NRV A4 plan")
+        if (weight_global is not None) != (q.global_scale_kind == "w2s"):
+            raise ValueError("W2-s alpha presence differs from preparation")
+        if weight_global is not None:
+            # [G, G, T_G]: alpha = G (activation global 1), the table global and the LUT.
+            _check_tensor("W2-s alpha", weight_global, self.device, torch.float32)
+            if weight_global.numel() != 36:
+                raise ValueError("W2-s alpha must hold [G, G, T_G] (36 words)")
+        if q.padded_in_features != q.in_features:
+            raise ValueError("prequantized execution requires unpadded K")
+        k = q.in_features
+        _check_tensor("activation values", values, self.device, torch.uint8)
+        if values.ndim != 2 or values.shape[1] != k // 2 or not values.is_contiguous():
+            raise ValueError("activation values must be contiguous uint8 [M, K/2]")
+        m = values.shape[0]
+        if m and (m > q.num_tokens or (q.expected_m is not None and m != q.num_tokens)):
+            raise ValueError(
+                "packed execution exceeds its capacity or differs from its exact M"
+            )
+        scale_size = triton.cdiv(m, 128) * triton.cdiv(k // 16, 4) * 512
+        if scales.dtype not in (torch.uint8, torch.float8_e4m3fn, torch.int32):
+            raise ValueError("activation scales must use E4M3/uint8/int32 storage")
+        if not scales.is_contiguous():
+            # vLLM's NVFP4 producers (scaled_fp4_quant with the swizzled layout,
+            # the fused activation quantizers) return this contiguous storage.
+            raise ValueError(
+                "activation scales must be the contiguous F8_128x4 swizzled byte "
+                "storage padded to 128 rows (as scaled_fp4_quant returns it), not a "
+                "strided view such as as_grouped_scale_view; pass its storage"
+            )
+        _check_tensor("activation scales", scales, self.device)
+        # The K extent fixes the stride between 128-row tiles: a 2-D producer
+        # tensor ([rows, K/16 padded to 4] bytes) must match it and may hold
+        # extra 128-row tiles; flat storage must be exactly the M x K extent.
+        scale_row_bytes = triton.cdiv(k // 16, 4) * 4
+        scale_bytes_total = scales.numel() * scales.element_size()
+        if (
+            scale_bytes_total != scale_size
+            if scales.ndim == 1
+            else scales.ndim != 2
+            or scales.shape[1] * scales.element_size() != scale_row_bytes
+            or scale_bytes_total < scale_size
+        ):
+            raise ValueError(
+                "activation scales must be F8_128x4 storage padded to 128 rows: "
+                f"[rows >= {triton.cdiv(m, 128) * 128}, {scale_row_bytes} bytes] "
+                f"or exactly {scale_size} flat bytes"
+            )
+        if (out is None) != (q.output_mode == "functional"):
+            raise ValueError("packed output form differs from preparation")
+        _, _, partial_start, needed = self.offsets
+        if q.workspace_form == "provided":
+            # Only split-K partials use the workspace here: the producer already
+            # supplied the quantized activation and its scales.
+            if workspace is None and needed > partial_start:
+                raise ValueError(
+                    "packed execution requires its caller-provided workspace"
+                )
+        elif workspace is not None:
+            raise ValueError(
+                "owned-workspace execution does not accept a caller workspace"
+            )
+        else:
+            workspace = self.workspace
+        # P3 has 96 seed bytes per K256 (no integer pack factor); G32/G16
+        # metadata is [K/128, N, 128/G].
+        stored_k = dense_storage_bytes(q.recipe, k)
+        _check_tensor("weight", weight_values, self.device, torch.uint8)
+        if weight_values.shape != (q.out_features, stored_k):
+            raise ValueError("packed weight geometry differs from preparation")
+        if tuple(weight_scales.shape) != nrv_metadata_shape(
+            q.recipe, q.out_features, k
+        ):
+            raise ValueError("NRV metadata geometry differs from preparation")
+        _check_tensor("weight scale", weight_scales, self.device, torch.uint8)
+        scale_bytes = weight_scales
+        if out is not None:
+            _check_tensor("out", out, self.device, torch.bfloat16)
+            if tuple(out.shape) != (m, q.out_features):
+                raise ValueError(f"out must have shape {(m, q.out_features)}")
+        with torch.cuda.device(self.device), _stream_context(stream, self.device):
+            # Allocated on the execution stream (as run() does).
+            if out is None:
+                out = torch.empty(
+                    (m, q.out_features), device=self.device, dtype=torch.bfloat16
+                )
+        if m == 0:
+            return out
+        reads = (values, scales, weight_values, scale_bytes) + (
+            () if weight_global is None else (weight_global,)  # W2-s alpha and LUT
+        )
+        if any(_overlap(out, tensor) for tensor in reads):
+            raise ValueError("output must not overlap packed inputs")
+        partials = None
+        if workspace is not None:
+            _check_tensor("workspace", workspace, self.device, torch.uint8)
+            if workspace.numel() < self.required_workspace:
+                raise ValueError("workspace is smaller than the prepared requirement")
+            # Byte offsets: slice the flat bytes whatever the caller's shape. Only
+            # the split-K partials are written, so only they must not overlap
+            # (a producer may keep values and scales in the workspace prefix).
+            if needed > partial_start:
+                partials = workspace.view(-1)[partial_start:needed].view(torch.float32)
+                if any(_overlap(partials, tensor) for tensor in (*reads, out)):
+                    raise ValueError(
+                        "workspace partials must not overlap packed operands/output"
+                    )
+        scale_view = as_grouped_scale_view(
+            scales.view(torch.uint8).view(-1)[:scale_size].view(1, -1), m, k
+        )
+        with torch.cuda.device(self.device), _stream_context(stream, self.device):
+            self.dense.run(
+                (values.view(m, k // 2, 1), scale_view),
+                (weight_values.view(q.out_features, stored_k, 1), weight_scales),
+                out=out.view(m, q.out_features, 1),
+                alpha=(
+                    self.alpha_one
+                    if self.alpha_one is not None
+                    else _cached_alpha_one(self.device)
+                )
+                if weight_global is None
+                else weight_global,
+                stream=stream,
+                split_k_workspace=partials,
+            )
+        return out
 
 
 def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=None):
@@ -568,8 +779,10 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             persistent.append(
                 PersistentMemory(("blockscaled.owned", current_plan()), owned, resident)
             )
-        if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0") and (
-            config.mode == "a16" or functional_mxfp8_quantization(query, config)
+        if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *NRV_RECIPES) and (
+            config.mode == "a16"
+            or query.recipe in NRV_RECIPES
+            or functional_mxfp8_quantization(query, config)
         ):
             resident = dense._ALPHA_ONE_CACHE.get(("cuda", device.ordinal))
             persistent.append(
@@ -588,7 +801,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             persistent.append(
                 PersistentMemory(
                     ("iq2.execution_lut", device.ordinal, query.recipe),
-                    block_codec(query.recipe).lut_bytes(),
+                    dense_block_codec(query.recipe).lut_bytes(),
                     0
                     if resident is None
                     else resident.numel() * resident.element_size(),
@@ -643,7 +856,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 query.num_tokens,
                 query.out_features,
                 query.padded_in_features,
-                query.recipe == "nvfp4",
+                query.recipe in ("nvfp4", *NRV_RECIPES),
                 (64, 64, 1),
             )
         )
@@ -698,8 +911,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             programs,
             core,
             dense._cached_alpha_one(resolved_device)
-            if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0")
-            and config.mode == "a16"
+            if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *NRV_RECIPES)
+            and (config.mode == "a16" or query.recipe in NRV_RECIPES)
             else None,
             offsets,
             needed,
@@ -763,7 +976,11 @@ def _query_bf16_from_call(
         out_features=weight.out_features,
         activation_mode=activation_mode,
         activation_scale_available=activation_global_scale is not None,
-        global_scale_kind=weight.global_scale_kind if fp4 else "none",
+        global_scale_kind=weight.global_scale_kind
+        if fp4
+        else "w2s"
+        if getattr(weight, "w2s_alpha", None) is not None
+        else "none",
         source_contiguous=source.is_contiguous(),
         source_aligned=source.data_ptr() % 16 == 0,
         output_mode="functional" if out is None else "provided",
@@ -1219,7 +1436,9 @@ class _PackedRegimeState:
         )
 
     def resolve(self, source: torch.Tensor) -> _PackedExecutionState:
-        rows = source.numel() // self.capacity.query.in_features
+        return self.resolve_rows(source.numel() // self.capacity.query.in_features)
+
+    def resolve_rows(self, rows: int) -> _PackedExecutionState:
         if rows > self.capacity.query.num_tokens:
             raise ValueError(
                 f"packed execution rows {rows} exceed capacity "

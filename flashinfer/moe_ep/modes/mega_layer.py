@@ -7,7 +7,7 @@ import warnings
 import weakref
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import torch
 import torch.nn as nn
@@ -239,6 +239,75 @@ class MoEEpMegaLayer(nn.Module):
                 max_tokens_per_rank=max_tokens_per_rank,
                 tuning_live_tokens=None,
             )
+        )
+
+    def tune_workspace(
+        self,
+        t: MoEEpTensors,
+        max_tokens_per_rank: int,
+        *,
+        kernel_variant: Literal["auto", "inference", "genphase"] = "auto",
+    ) -> Any | None:
+        """Select fixed variant and knobs before allocating a serving workspace.
+
+        Call on all EP ranks before capture with the same capacity and a
+        representative local batch of physical routes. The active
+        autotune_v2 context controls whether a cache miss runs a search.
+        Specify ``kernel_variant`` to search only that variant's knobs.
+        Cache hits use input metadata without allocating a workspace or
+        launching a forward. Trials on a miss may write to t.output.
+        Returns None if the backend has no variant tuner, the operation is
+        skipped, or replay has no matching result.
+
+        For a returned config ``winner``, allocate the serving workspace with
+        ``create_workspace(max_tokens_per_rank, kernel_variant=winner.kernel_variant,
+        knobs=winner.knobs)`` and warm it before capture.
+        """
+        if self._destroyed:
+            raise MoEEpConfigError("MegaMoE layer has been destroyed")
+        if not self._kernel.supports_variant_tuning:
+            return None
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise MoEEpConfigError("MegaMoE workspace tuning cannot run during capture")
+
+        from ..backends.mega.kernel.variant_selection import VariantBackend
+        from ..core.selection import Collective
+
+        def prepare():
+            if isinstance(max_tokens_per_rank, bool) or not isinstance(
+                max_tokens_per_rank, int
+            ):
+                raise TypeError("max_tokens_per_rank must be an int")
+            if max_tokens_per_rank <= 0:
+                raise ValueError("max_tokens_per_rank must be positive")
+            if kernel_variant not in ("auto", "inference", "genphase"):
+                raise ValueError(
+                    "kernel_variant must be 'auto', 'inference', or 'genphase'"
+                )
+            fleet = dataclasses.replace(
+                self._fleet_params,
+                max_tokens_per_rank=max_tokens_per_rank,
+                tuning_live_tokens=None,
+            )
+            kernel = self._kernel.workspace_tuning_backend(
+                self._megakernel_config, kernel_variant
+            )
+            assert isinstance(kernel, VariantBackend)
+            kernel.bind_ep_bootstrap(self._bootstrap)
+            quantize_input = self._resolve_quantize_input(t)
+            kernel.validate_forward(t, fleet, quantize_input=quantize_input)
+            self._validate_caller_output(t, fleet)
+            return kernel, fleet, self.get_transformed_weights(), quantize_input
+
+        kernel, fleet, weights, quantize_input = Collective(self._bootstrap).prepare(
+            prepare
+        )
+        return kernel.tune_workspace(
+            fleet,
+            t,
+            weights,
+            quantize_input=quantize_input,
+            kernel_variant=kernel_variant,
         )
 
     def create_workspace(
@@ -716,6 +785,23 @@ class MoEEpMegaLayer(nn.Module):
             backend_workspace, kernel = self._workspace, self._kernel
         return kernel.get_tuned_config(backend_workspace)
 
+    @staticmethod
+    def _validate_caller_output(t: MoEEpTensors, fleet_params: FleetParams) -> None:
+        caller_output = t.output
+        if caller_output is not None and (
+            caller_output.dtype != torch.bfloat16
+            or caller_output.device != t.hidden_states.device
+            or caller_output.ndim != 2
+            or caller_output.shape[0] < t.num_tokens
+            or caller_output.shape[1] != fleet_params.token_hidden_size
+        ):
+            raise MoEEpConfigError(
+                "MegaMoE caller output must be a bf16 CUDA tensor with shape "
+                f"at least ({t.num_tokens}, {fleet_params.token_hidden_size}); "
+                f"got shape={tuple(caller_output.shape)}, "
+                f"dtype={caller_output.dtype}, device={caller_output.device}"
+            )
+
     def _resolve_quantize_input(self, t: "MoEEpTensors") -> bool:
         if not self._mega_config.quantize_input:
             return False
@@ -845,20 +931,7 @@ class MoEEpMegaLayer(nn.Module):
                 transformed_weights,
             )
 
-        caller_output = t.output
-        if caller_output is not None and (
-            caller_output.dtype != torch.bfloat16
-            or caller_output.device != t.hidden_states.device
-            or caller_output.ndim != 2
-            or caller_output.shape[0] < t.num_tokens
-            or caller_output.shape[1] != fleet_params.token_hidden_size
-        ):
-            raise MoEEpConfigError(
-                "MegaMoE caller output must be a bf16 CUDA tensor with shape "
-                f"at least ({t.num_tokens}, {fleet_params.token_hidden_size}); "
-                f"got shape={tuple(caller_output.shape)}, "
-                f"dtype={caller_output.dtype}, device={caller_output.device}"
-            )
+        self._validate_caller_output(t, fleet_params)
 
         kernel.set_compile_tokens_per_rank(
             backend_workspace,

@@ -30,9 +30,7 @@ Causal windows are bottom-right aligned: for row ``q``, the inclusive right
 position is ``q + (S_kv - S_q)`` and ``window_left`` is measured from that
 position.
 
-PrimTS context entry points are intentionally excluded from ``fi_trace`` for
-now; unlike the decode APIs, their ``@flashinfer_experimental_api`` decorators do not
-register trace templates.
+Mixed-KV wrapper runs support ``fi_trace(wrapper.run, ...)`` after planning.
 """
 
 from dataclasses import dataclass, replace
@@ -56,6 +54,10 @@ from ..vc_attention import (
 from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.trace.templates.attention import (
+    prims_ts_context_wrapper_trace_dispatch,
+    prims_ts_paged_context_wrapper_trace_dispatch,
+)
 from ...common.attention_args import (
     prepare_lse,
     validate_lse_mode,
@@ -94,10 +96,12 @@ from .validation import (
 from .geometry import (
     ContextPlanGeometry,
     PagedContextPlanGeometry,
+    select_mixed_dtype_cluster_size,
     resolve_context_plan_geometry,
     resolve_geometry,
     resolve_paged_geometry,
     resolve_paged_plan_geometry,
+    two_cta_umma_geometry_eligible,
 )
 from .compile import (
     build_context_sage_state,
@@ -123,7 +127,7 @@ class ContextPlanState:
     empty_i32: torch.Tensor
     variable_window_padded_starts: Optional[torch.Tensor]
     variable_window_cta_starts: torch.Tensor
-    compiled: Callable[..., None]
+    compiled: Callable
     policy: tuple[tuple[str, object], ...]
     vc_scale_shapes: Optional[dict[str, tuple[int, ...]]] = None
     # Output scale of VC runs: the per-channel V scale times the planned or passed scale.
@@ -140,7 +144,7 @@ class PagedContextPlanState:
     geometry: PagedContextPlanGeometry
     softmax_scale: GlobalScale
     output_scale: GlobalScale
-    compiled: Callable[..., None]
+    compiled: Callable
     policy: tuple[tuple[str, object], ...]
     lse_mode: str = "none"
     use_attention_sinks: bool = False
@@ -363,10 +367,13 @@ class BatchPrefillTSWrapper:
             resolved_v_dtype = torch.float8_e4m3fn
         else:
             resolved_v_dtype = k_dtype
-        if k_dtype != q_dtype:
+        if k_dtype != q_dtype and (
+            sage is not None
+            or vc_config is not None
+            or head_dim_vo not in (None, head_dim)
+        ):
             raise NotImplementedError(
-                "attention-ts context requires Q and K to use the same dtype; "
-                f"got q_dtype={q_dtype} and k_dtype={k_dtype}"
+                "Mixed KV storage requires plain attention with equal head dimensions"
             )
         if k_dtype == torch.int8 and sage is None and vc_config is None:
             raise NotImplementedError(
@@ -383,7 +390,8 @@ class BatchPrefillTSWrapper:
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             head_dim_vo=head_dim_vo,
-            qk_dtype=k_dtype,
+            qk_dtype=q_dtype,
+            k_dtype=k_dtype,
             pv_dtype=resolved_v_dtype,
             packed_query=packed_query,
             mask_type=mask_type,
@@ -409,7 +417,7 @@ class BatchPrefillTSWrapper:
             raise NotImplementedError(
                 "VC-Attention does not support LSE or attention sinks"
             )
-        validate_quant_output(geometry.qk_dtype, geometry.out_dtype, out_scale_dtype)
+        validate_quant_output(geometry, out_scale_dtype)
         if vc_config is not None and out_scale_dtype is not None:
             raise NotImplementedError("VC-Attention writes a 16-bit output")
         geometry = replace(geometry, vc=vc_config, out_scale_dtype=out_scale_dtype)
@@ -536,7 +544,7 @@ class BatchPrefillTSWrapper:
             sage=sage_state,
         )
 
-    @flashinfer_experimental_api
+    @flashinfer_experimental_api(trace=prims_ts_context_wrapper_trace_dispatch)
     def run(
         self,
         q: torch.Tensor,
@@ -545,6 +553,7 @@ class BatchPrefillTSWrapper:
         qo_indptr: Optional[torch.Tensor] = None,
         kv_indptr: Optional[torch.Tensor] = None,
         *,
+        kv_scale_factors: tuple[torch.Tensor, torch.Tensor] | None = None,
         q_scales: Optional[torch.Tensor] = None,
         k_scales: Optional[torch.Tensor] = None,
         variable_window_token_starts: Optional[torch.Tensor] = None,
@@ -621,6 +630,8 @@ class BatchPrefillTSWrapper:
         if state is None:
             raise RuntimeError("plan() must be called before run()")
         geometry = state.geometry
+        if kv_scale_factors is not None:
+            raise ValueError("kv_scale_factors require paged NVFP4 K/V")
         if geometry.mask_type != "variable_window" and (
             variable_window_token_starts is not None
             or variable_window_token_ends is not None
@@ -833,6 +844,7 @@ class BatchPrefillTSWrapper:
             runtime_kv_indptr,
             runtime_q_scales,
             runtime_k_scales,
+            None,
             runtime_window_starts,
             runtime_window_ends,
             runtime_window_cta_starts,
@@ -853,7 +865,8 @@ class BatchPrefillPagedTSWrapper:
 
     plan() retains model semantics and optional exact-uniform/zero-offset/zero-V-tail
     promises. run() supplies Q offsets, a row-strided page table, KV lengths, and
-    host execution bounds. Cache normalization changes metadata without copying.
+    host execution bounds. NHD inputs use transposed K/V views and compact HND
+    copies of NVFP4 block scales.
     Replanning invalidates graphs; complete prior launches and replays first."""
 
     @flashinfer_experimental_api
@@ -925,11 +938,6 @@ class BatchPrefillPagedTSWrapper:
             resolved_v_dtype = torch.float8_e4m3fn
         else:
             resolved_v_dtype = k_dtype
-        if k_dtype != q_dtype:
-            raise NotImplementedError(
-                "attention-ts paged context requires Q and K to use the same "
-                f"dtype; got q_dtype={q_dtype} and k_dtype={k_dtype}"
-            )
         geometry = resolve_paged_plan_geometry(
             device=device,
             batch_size=batch_size,
@@ -938,7 +946,8 @@ class BatchPrefillPagedTSWrapper:
             num_qo_heads=num_qo_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
-            qk_dtype=k_dtype,
+            qk_dtype=q_dtype,
+            k_dtype=k_dtype,
             pv_dtype=resolved_v_dtype,
             page_size=page_size,
             mask_type=mask_type,
@@ -948,7 +957,7 @@ class BatchPrefillPagedTSWrapper:
             has_q_offset=has_q_offset,
             paged_v_tail_is_zero=paged_v_tail_is_zero,
         )
-        validate_quant_output(geometry.qk_dtype, geometry.out_dtype, out_scale_dtype)
+        validate_quant_output(geometry, out_scale_dtype)
         geometry = replace(geometry, out_scale_dtype=out_scale_dtype)
         enable_pdl = resolve_enable_pdl(enable_pdl, geometry.device)
         if softmax_scale is None:
@@ -956,9 +965,22 @@ class BatchPrefillPagedTSWrapper:
         softmax_scale = normalize_scale(softmax_scale, "softmax_scale", geometry.device)
         output_scale = normalize_scale(output_scale, "output_scale", geometry.device)
         validate_context_softmax_scale(softmax_scale)
+        if geometry.is_fp8_q_nvfp4_kv and (
+            torch.cuda.get_device_capability(geometry.device) != (10, 0)
+            or (
+                geometry.head_dim == 256
+                and not two_cta_umma_geometry_eligible(geometry)
+            )
+        ):
+            raise NotImplementedError(
+                "Native paged FP8 Q / NVFP4 KV requires SM100 and, at D256, "
+                "an even Q/KV head ratio, page size <= 64, and a launch within grid limits"
+            )
+        cluster_size = select_mixed_dtype_cluster_size(geometry, self.kv_layout)
         compiled, policy = get_compiled_paged_context(
             paged_context_compile_spec(
                 geometry,
+                two_cta_umma=cluster_size == 2,
                 lse_mode=lse_mode,
                 use_attention_sinks=use_attention_sinks,
                 scale_types=scale_types(softmax_scale, output_scale),
@@ -980,7 +1002,7 @@ class BatchPrefillPagedTSWrapper:
             use_attention_sinks=use_attention_sinks,
         )
 
-    @flashinfer_experimental_api
+    @flashinfer_experimental_api(trace=prims_ts_paged_context_wrapper_trace_dispatch)
     def run(
         self,
         q: torch.Tensor,
@@ -990,6 +1012,7 @@ class BatchPrefillPagedTSWrapper:
         block_tables: torch.Tensor,
         seq_lens_kv: torch.Tensor,
         *,
+        kv_scale_factors: tuple[torch.Tensor, torch.Tensor] | None = None,
         max_q_len: int | None = None,
         max_kv_len: int | None = None,
         out: Optional[torch.Tensor] = None,
@@ -1045,6 +1068,13 @@ class BatchPrefillPagedTSWrapper:
         vector of finite or -inf natural-log sink logits after QK scaling, with zero
         V contribution. Sink values and cache zero-tail promises are caller-owned.
 
+        Packed uint8 NVFP4 K/V takes kv_scale_factors=(K_SF, V_SF). Both
+        scale tensors follow the cache layout with D/16 E4M3 values per row.
+        K scales are linear and V scales have the TRT-LLM four-token interleave.
+        NHD scales are copied to compact HND scale rows for the folded TMA loads.
+        Apply the quantizer's K and V global factors through softmax_scale and
+        output_scale, respectively.
+
         Quantized-output plans also write ``out_scale`` (total_q token rows)
         and return it after ``out``, as BatchPrefillTSWrapper.run describes."""
 
@@ -1058,6 +1088,35 @@ class BatchPrefillPagedTSWrapper:
         if self.kv_layout == "NHD":
             k_cache = k_cache.transpose(1, 2)
             v_cache = v_cache.transpose(1, 2)
+            if geometry.is_fp8_q_nvfp4_kv and kv_scale_factors is not None:
+                if (
+                    not isinstance(kv_scale_factors, tuple)
+                    or len(kv_scale_factors) != 2
+                    or any(
+                        not isinstance(sf, torch.Tensor) or sf.ndim != 4
+                        for sf in kv_scale_factors
+                    )
+                ):
+                    raise ValueError("NVFP4 requires two rank-four scale tensors")
+
+                def pack_hnd_scales(sf: torch.Tensor) -> torch.Tensor:
+                    if sf.size(2) == 1:
+                        # contiguous() ignores singleton strides. Reinsert the head
+                        # axis so its stride matches the folded HND scale descriptor.
+                        return sf.squeeze(2).contiguous().unsqueeze(1)
+                    return sf.transpose(1, 2).contiguous()
+
+                ks, vs = kv_scale_factors
+                kv_scale_factors = (pack_hnd_scales(ks), pack_hnd_scales(vs))
+        k_scales = v_scales = None
+        if geometry.is_fp8_q_nvfp4_kv:
+            from ...common.paged_kv import normalize_paged_kv_scale_factors
+
+            k_scales, v_scales, _, _ = normalize_paged_kv_scale_factors(
+                kv_scale_factors, k_cache=k_cache, logical_head_dim=geometry.head_dim
+            )
+        elif kv_scale_factors is not None:
+            raise ValueError("kv_scale_factors require packed NVFP4 K/V")
         if validate:
             validate_paged_runtime_inputs(q, k_cache, v_cache, geometry)
             actual_q, actual_kv = validate_paged_runtime_metadata(
@@ -1132,6 +1191,8 @@ class BatchPrefillPagedTSWrapper:
             seq_lens_kv,
             max_q_len,
             max_kv_len,
+            k_scales,
+            v_scales,
         )
         if out_scale is None:
             return (out, lse) if return_lse else out
@@ -1297,8 +1358,8 @@ def batch_prefill(
         head_dim=geometry.head_dim,
         head_dim_vo=geometry.head_dim_vo,
         q_dtype=geometry.qk_dtype,
-        k_dtype=geometry.qk_dtype,
-        v_dtype=geometry.pv_dtype,
+        k_dtype=k.dtype,
+        v_dtype=v.dtype,
         out_dtype=geometry.out_dtype,
         out_scale_dtype=None if out_scale is None else out_scale.dtype,
         packed_query=geometry.packed_query,
@@ -1487,8 +1548,8 @@ def batch_prefill_with_paged_kv_cache(
         num_kv_heads=geometry.num_kv_heads,
         head_dim=geometry.head_dim,
         q_dtype=geometry.qk_dtype,
-        k_dtype=geometry.qk_dtype,
-        v_dtype=geometry.pv_dtype,
+        k_dtype=k_cache.dtype,
+        v_dtype=v_cache.dtype,
         out_dtype=geometry.out_dtype,
         out_scale_dtype=None if out_scale is None else out_scale.dtype,
         page_size=page_size,

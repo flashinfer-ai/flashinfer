@@ -159,7 +159,13 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
         )
 
     supports_live_token_tuning = True
+    supports_direct_output = True
     _knob_cache_module = "flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.knob_cache"
+
+    def _forget_local_workspace_state(self, workspace: Any) -> None:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import mxfp4_launch_cache
+
+        mxfp4_launch_cache.forget_launches(workspace._frontend)
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
         k = self._kernel_config
@@ -336,6 +342,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
         transformed_weights: TransformedMegaWeights,
         *,
         output: torch.Tensor | None,
+        direct_output: bool = False,
     ) -> torch.Tensor:
         # Backend talks only to the pull_style_cutedsl_megakernel shim.
         from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_fp8_mega_moe
@@ -391,6 +398,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             gate_up_clamp=_resolve_gate_up_clamp(kcfg),
             activation_clamp=kcfg.activation_clamp,
             fast_math=kcfg.fast_math,
+            direct_output=direct_output,
         )
         # output=None -> zero-copy: the kernel's reduced result stays in the
         # workspace and the caller consumes the [:n] view under stream
