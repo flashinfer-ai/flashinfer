@@ -213,6 +213,7 @@ def _select(scores, rows, key_base, ends, thresholds, counters_ptr, out):
 @triton.jit
 def sdsa_select_kernel(
     query_ptr,
+    query_stride,
     query_scale_ptr,
     key_ptr,
     key_page_stride,
@@ -246,8 +247,9 @@ def sdsa_select_kernel(
     first = worker * run
     if first >= job_steps:
         return
-    width = DIM // 2 if FMT == "nvfp4" else DIM
-    query = _values(query_ptr, rows * width, query_scale_ptr, rows * 8, rows >= 0, FMT)
+    query = _values(
+        query_ptr, rows * query_stride, query_scale_ptr, rows * 8, rows >= 0, FMT
+    )
     thresholds = tl.load(thresholds_ptr + rows)
     request = tl.load(tile_requests_ptr + job).to(tl.int64)
     pages_ptr = block_table_ptr + request * block_table_stride
@@ -268,6 +270,7 @@ def sdsa_select_kernel(
 @triton.jit
 def sdsa_repair_kernel(
     query_ptr,
+    query_stride,
     query_scale_ptr,
     key_ptr,
     key_page_stride,
@@ -288,8 +291,8 @@ def sdsa_repair_kernel(
     ties,
     FMT: tl.constexpr,
 ):
-    """After sweep 0, one CTA per query tile: a row misses if its candidates
-    overflow their slots, or with its ties fall short of min(end, ties). Its
+    """After sweep 0, one CTA per query tile: a row misses if its threshold is
+    NaN, its candidates overflow, or its slots fall short of min(end, ties). Its
     min(end, ties)-th largest score is radix-selected over all of its keys, 4
     bits per sweep, and the row is selected again at that cutoff. Then every
     row's range of written slots is stored: (-1, end) for a row of at most
@@ -301,16 +304,17 @@ def sdsa_repair_kernel(
     row_ends, dense = ends, ends <= ties
     above = tl.load(counters_ptr + rows * 2)
     tied = tl.load(counters_ptr + rows * 2 + 1)
+    thresholds = tl.load(thresholds_ptr + rows)
     rank = tl.minimum(ends, ties)
     missed = (above > capacity) | (above + tl.minimum(tied, ties) < rank)
+    missed |= (ties > 0) & (thresholds != thresholds)
     missed &= ~dense
     if tl.max(missed.to(tl.int32)) > 0:
         ends = tl.where(missed, ends, 0)
         job_end = tl.max(ends)
         job_steps = tl.cdiv(job_end, STEP)
-        width = DIM // 2 if FMT == "nvfp4" else DIM
         query = _values(
-            query_ptr, rows * width, query_scale_ptr, rows * 8, rows >= 0, FMT
+            query_ptr, rows * query_stride, query_scale_ptr, rows * 8, rows >= 0, FMT
         )
         request = tl.load(tile_requests_ptr + job).to(tl.int64)
         pages_ptr = block_table_ptr + request * block_table_stride
@@ -349,7 +353,7 @@ def sdsa_repair_kernel(
         cutoff = (value ^ (0xFFFFFFFF - (value >> 31) * 0x7FFFFFFF)).to(
             tl.float32, bitcast=True
         )
-        thresholds = tl.where(missed, cutoff, tl.load(thresholds_ptr + rows))
+        thresholds = tl.where(missed, cutoff, thresholds)
         tl.store(thresholds_ptr + rows, cutoff, mask=missed)
         out = (pairs_ptr, slots_per_row, ties, capacity)
         tl.store(counters_ptr + rows * 2, 0, mask=missed)

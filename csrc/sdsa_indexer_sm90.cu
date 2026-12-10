@@ -553,8 +553,8 @@ __device__ __forceinline__ int32_t* row_state(const Params& p, int64_t row) {
   return reinterpret_cast<int32_t*>(p.pairs + row * p.slots_per_row);
 }
 
-// Whether a row misses after sweep 0. A row that fits gets its range; one that misses gets
-// range start kMissed until the repair selects it again.
+// A sparse row with a NaN threshold needs repair because every key ties.
+// A row that fits gets its range; a row that misses gets range start kMissed.
 __device__ __forceinline__ bool classify_row(const Params& p, int64_t r) {
   const int capacity = static_cast<int>(p.slots_per_row) - p.ties;
   const int end = min(p.row_ends[r], p.key_rows);
@@ -565,7 +565,8 @@ __device__ __forceinline__ bool classify_row(const Params& p, int64_t r) {
   }
   const int above = __ldcg(p.counters + 2 * r), tied = __ldcg(p.counters + 2 * r + 1);
   const int rank = min(end, p.ties);
-  if (above <= capacity && above + min(tied, p.ties) >= rank) {
+  if (above <= capacity && above + min(tied, p.ties) >= rank &&
+      (tied == 0 || !isnan(__ldcg(p.thresholds + r)))) {
     p.ranges[r] = p.ties - min(tied, p.ties);
     p.ranges[p.rows + r] = p.ties + min(above, capacity);
     return false;
