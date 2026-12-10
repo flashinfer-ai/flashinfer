@@ -652,9 +652,7 @@ __device__ __forceinline__ void count_step(const float (&acc)[64], int key_base,
 }
 
 // The consumers' part of an item (warpgroup g: rows 64 (g % 2) to 64 (g % 2) + 63, the item's
-// steps of parity g / 2; a thread holds rows r and r + 8): select (kCount false) or count the
-// digit of repair pass `pass`.
-// kPass 0 to 3 counts, -1 selects.
+// steps of parity g / 2; a thread holds rows r and r + 8). kPass 0 to 3 counts, -1 selects.
 template <int kPass>
 __device__ __forceinline__ void consume_item(const Params& p, const Smem& s, int job, int count,
                                              int first, int step0) {
@@ -1090,8 +1088,10 @@ bool reserve_shared(int device) {
 
 }  // namespace
 
-// Check residency on the launch stream before the sweep writes repair state.
-bool sdsa_can_repair_nvfp4(TensorView query, int64_t ctas) {
+// Check state capacity and stream residency before the sweep writes repair state.
+bool sdsa_can_repair_nvfp4(TensorView query, TensorView candidates, int64_t ctas) {
+  // The Python selector requires query.size(0) == kRows * tile_requests.size(0).
+  if (query.size(0) / kRows > kMaxTiles || candidates.size(1) < kStateInts / 2) return false;
   const int device = query.device().device_id;
   ffi::CUDADeviceGuard device_guard(device);
   int cooperative = 0;
