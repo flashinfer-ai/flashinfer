@@ -693,6 +693,59 @@ def test_tactic_configs(dist_not_initialized):
     ] * 2
 
 
+def test_ring3w_and_compute_matched_pull_warps(dist_not_initialized, monkeypatch):
+    """High-wave-concurrency configs (>16 3-wave slots) get 32-slot rings and 4 pull warps; wider I keeps 16/2."""
+    pytest.importorskip("cutlass")
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseSymmBuffer,
+        block_scaled,
+    )
+
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 148 // cluster_size
+    )
+    bootstrap = BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False)
+
+    def _build(intermediate: int, hidden: int, num_experts: int, top_k: int):
+        backend = create_mega_kernel(
+            Config(
+                intermediate_size=intermediate,
+                top_k=top_k,
+                activation_clamp=CLAMP,
+            )
+        )
+        backend.bind_ep_bootstrap(bootstrap)
+        fleet = FleetParams(
+            num_experts=num_experts,
+            max_tokens_per_rank=4096,
+            token_hidden_size=hidden,
+        )
+        cfg = backend._engine_config(fleet)
+        return Sm100GenphaseSymmBuffer._build_kernel(cfg)
+
+    # Narrow intermediate (I=1536 -> 12 FC1 M-blocks, 7 TBs/wave on 74 clusters):
+    # 3 * 7 = 21 > 16 -> 32-slot ring, 4 upfront WG2 pull warps, 1 lead row.
+    k_narrow = _build(intermediate=1536, hidden=4096, num_experts=128, top_k=8)
+    assert k_narrow.idle_warp_pull is True
+    assert k_narrow.idle_pull_warps_per_cta == 4
+    assert k_narrow.fc1_pool_ring_slots == 32
+    assert k_narrow.token_comm.idle_pull_lead_rows == 1
+
+    # Wide intermediates (I=2048 -> 16 M-blocks, I=2304 -> 18 M-blocks, 5 TBs/wave):
+    # 3 * 5 = 15 <= 16 -> 16-slot ring, 2 default WG2 pull warps, 2 lead rows.
+    for inter, hidden, experts, topk in (
+        (2048, 4096, 384, 6),
+        (2304, 5120, 384, 6),
+    ):
+        k_wide = _build(
+            intermediate=inter, hidden=hidden, num_experts=experts, top_k=topk
+        )
+        assert k_wide.idle_warp_pull is True
+        assert k_wide.idle_pull_warps_per_cta == 2
+        assert k_wide.fc1_pool_ring_slots == 16
+        assert k_wide.token_comm.idle_pull_lead_rows == 2
+
+
 def test_situ_config(dist_not_initialized):
     """SiTU reaches the engine config as its own configuration, one per pair of betas.
 

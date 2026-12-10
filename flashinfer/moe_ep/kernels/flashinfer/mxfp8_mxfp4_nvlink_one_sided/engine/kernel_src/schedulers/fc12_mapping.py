@@ -363,8 +363,8 @@ class _Fc12PipelineCursorState:
 
     def __init__(
         self,
-        group_first_expert: Int32,
-        group_last_expert_exclusive: Int32,
+        group_tb_end: Int32,
+        total_tb: Int32,
         fc1_group_begin: Int32,
         fc1_group_end: Int32,
         fc2_lag_begin: Int32,
@@ -375,8 +375,8 @@ class _Fc12PipelineCursorState:
         fc1_cursor: "_PhaseFc12CursorState",
         fc2_cursor: "_PhaseFc12CursorState",
     ) -> None:
-        self.group_first_expert = group_first_expert
-        self.group_last_expert_exclusive = group_last_expert_exclusive
+        self.group_tb_end = group_tb_end
+        self.total_tb = total_tb
         self.fc1_group_begin = fc1_group_begin
         self.fc1_group_end = fc1_group_end
         self.fc2_lag_begin = fc2_lag_begin
@@ -389,8 +389,8 @@ class _Fc12PipelineCursorState:
 
     def _scalar_fields(self) -> Tuple:
         return (
-            self.group_first_expert,
-            self.group_last_expert_exclusive,
+            self.group_tb_end,
+            self.total_tb,
             self.fc1_group_begin,
             self.fc1_group_end,
             self.fc2_lag_begin,
@@ -607,8 +607,8 @@ def create_fc12_task_mapping_state(
             expert_token_sizes=expert_token_sizes,
             expert_token_prefix_sum=expert_token_prefix_sum,
             cursor_state=_Fc12PipelineCursorState(
-                group_first_expert=Int32(0),
-                group_last_expert_exclusive=Int32(0),
+                group_tb_end=Int32(0),
+                total_tb=Int32(-1),
                 fc1_group_begin=Int32(0),
                 fc1_group_end=Int32(0),
                 fc2_lag_begin=Int32(0),
@@ -1354,25 +1354,45 @@ def map_fc12_linear_work_id(
 
 
 @cute.jit
+def _count_total_token_blocks(mapping_state: Fc12TaskMappingState) -> Int32:
+    lane_idx = Int32(cute.arch.lane_idx())
+    total_tb = Int32(0)
+    batch_base = Int32(0)
+    while batch_base < Int32(mapping_state.expert_count):
+        (_, _, lane_token_blocks, _, _, _, _) = _load_expert_batch_metrics(
+            mapping_state,
+            batch_base,
+            Int32(0),
+            Int32(mapping_state.expert_count),
+            lane_idx,
+        )
+        total_tb = total_tb + Int32(cute.arch.warp_redux_sync(lane_token_blocks, "add"))
+        batch_base = batch_base + Int32(32)
+    return total_tb
+
+
+@cute.jit
 def _advance_pipeline_segment(
     mapping_state: Fc12TaskMappingState,
 ) -> _Fc12PipelineCursorState:
-    """Move to the next segment: the next schedule group's FC1 tiles and the current group's FC2 tiles."""
+    """Move to the next segment: next token-block group's FC1 tiles and current group's FC2 tiles."""
     cursor = mapping_state.cursor_state
+    if cursor.total_tb < Int32(0):
+        cursor.total_tb = _count_total_token_blocks(mapping_state)
     cursor.fc2_lag_begin = cursor.fc2_lag_end
     cursor.fc2_lag_end = cursor.fc2_group_end
     cursor.fc1_group_begin = cursor.fc1_group_end
-    cursor.group_first_expert = cursor.group_last_expert_exclusive
-    iket.range_push("scheduler.group_scan")
-    (cursor.group_last_expert_exclusive, cursor.fc1_group_end, cursor.fc2_group_end) = (
-        _build_group_range(
-            mapping_state,
-            cursor.group_first_expert,
-            cursor.fc1_group_begin,
-            cursor.fc2_lag_end,
-        )
+    group_tb = max(
+        1,
+        (mapping_state.group_hint + mapping_state.num_fc1_intermediate_blocks - 1)
+        // mapping_state.num_fc1_intermediate_blocks,
     )
-    iket.range_pop()
+    next_tb_end = cutlass.min(cursor.group_tb_end + Int32(group_tb), cursor.total_tb)
+    cursor.group_tb_end = next_tb_end
+    cursor.fc1_group_end = next_tb_end * Int32(
+        mapping_state.num_fc1_intermediate_blocks
+    )
+    cursor.fc2_group_end = next_tb_end * Int32(mapping_state.num_fc2_hidden_blocks)
     cursor.segment_start = cursor.segment_end
     cursor.segment_end = (
         cursor.segment_start
@@ -1603,15 +1623,19 @@ def map_fc12_pipelined_work_id(
 
     segment_end = cursor.segment_end
     more_segments = (
-        cursor.group_last_expert_exclusive < Int32(mapping_state.expert_count)
-    ) | (cursor.fc2_group_end > cursor.fc2_lag_end)
+        (cursor.total_tb < Int32(0))
+        | (cursor.group_tb_end < cursor.total_tb)
+        | (cursor.fc2_group_end > cursor.fc2_lag_end)
+    )
     while linear_work_id >= segment_end and more_segments:
         mapping_state.cursor_state = _advance_pipeline_segment(mapping_state)
         cursor = mapping_state.cursor_state
         segment_end = cursor.segment_end
         more_segments = (
-            cursor.group_last_expert_exclusive < Int32(mapping_state.expert_count)
-        ) | (cursor.fc2_group_end > cursor.fc2_lag_end)
+            (cursor.total_tb < Int32(0))
+            | (cursor.group_tb_end < cursor.total_tb)
+            | (cursor.fc2_group_end > cursor.fc2_lag_end)
+        )
     cursor = mapping_state.cursor_state
 
     if linear_work_id < cursor.segment_end:

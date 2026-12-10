@@ -1160,6 +1160,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             "token_back_push_data": OptionalRequirement(bool),
             "combine_protocol": OptionalRequirement(str),
             "combine_warp_stores": OptionalRequirement(bool),
+            "combine_push_evict_first": OptionalRequirement(bool),
             "token_tile_plan_n": OptionalRequirement(int),
             "shared_expert_marker": OptionalRequirement(Optional[int]),
         }
@@ -1278,6 +1279,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         # through, and every epilogue thread fences them at system scope before the
         # tail signal publishes them.
         self.combine_warp_stores = impl_desc.get("combine_warp_stores", False)
+        self.combine_push_evict_first = impl_desc.get("combine_push_evict_first", False)
         if self.combine_warp_stores and self.combine_protocol != "counter":
             raise ValueError("combine_warp_stores requires the counter combine.")
         if (
@@ -3618,7 +3620,8 @@ def fc2_ublk_store_function_impl(
         for token_idx in cutlass.range_constexpr(epi._EpilogueTokenTileSize):
             smem_stage[token_idx, warp_hidden_base + lane_idx] = data_subtile[token_idx]
 
-    cute.arch.fence_proxy("async.shared", space="cta")
+    if cutlass.const_expr(not (sentinel_push or warp_push)):
+        cute.arch.fence_proxy("async.shared", space="cta")
     smem_read_write_bar.arrive_and_wait()
 
     copy_elems = cutlass.Int32(epi._EpilogueFc2HiddenTileSize)
@@ -3649,6 +3652,7 @@ def fc2_ublk_store_function_impl(
                     epi._EpilogueFc2HiddenTileSize,
                     sentinel_push,
                     epi.reduce_topk_in_epilogue,
+                    epi.combine_push_evict_first,
                 )
         else:
             owned_subtile = cutlass.Int32(
@@ -3665,8 +3669,9 @@ def fc2_ublk_store_function_impl(
                     else:
                         cp_async_bulk_s2g(dst_ptr, src_row.iterator, copy_bytes)
 
-    cute.arch.cp_async_bulk_commit_group()
-    cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
+    if cutlass.const_expr(not (sentinel_push or warp_push)):
+        cute.arch.cp_async_bulk_commit_group()
+        cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
     smem_read_write_bar.arrive_and_wait()
 
 
@@ -3680,6 +3685,7 @@ def _push_bf16_rows(
     elements: cutlass.Constexpr[int],
     sentinel: cutlass.Constexpr[bool],
     reduce: cutlass.Constexpr[bool] = False,
+    evict_first: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Push a warp's 16 staged BF16 rows to their owners' combine slots with warp-wide stores.
 
@@ -3741,8 +3747,16 @@ def _push_bf16_rows(
                     words[2],
                     words[3],
                 )
+            elif cutlass.const_expr(evict_first):
+                sentinel_ptx.st_global_v4_evict_first(
+                    row_destination + cutlass.Int64(vector) * cutlass.Int64(16),
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3],
+                )
             else:
-                sentinel_ptx.st_global_v4_words(
+                sentinel_ptx.st_global_v4_no_allocate(
                     row_destination + cutlass.Int64(vector) * cutlass.Int64(16),
                     words[0],
                     words[1],
