@@ -3276,11 +3276,11 @@ class GenphaseTokenComm(KernelComponent):
         waits for. A thread stores whole 16-byte vectors of 32-bit elements, each
         single-copy atomic, and a warp covers 512 contiguous bytes per plane.
 
-        First the CTA counts the staged ids of the peer's local experts with
-        shared-memory atomics into its count row, which goes to the peer's count
-        inbox ``[source = this rank]``, one count per local expert bucket, the
-        padding ones zero; then the planes. The peer plans from the count rows
-        and needs its own source's plane only for the scatter.
+        In one pass over the staged routes, the CTA writes the canonicalized
+        index and score planes to the peer's inbox while accumulating the peer's
+        per-expert counts with shared-memory atomics; after a CTA barrier, it
+        stores the count row into the peer's count inbox ``[source = this rank]``,
+        one count per local expert bucket with padding buckets zero.
 
         The ``inbox_sent`` add that follows covers every thread's stores through
         the CTA barrier before it; the helper forwards it to the peer as
@@ -3329,46 +3329,11 @@ class GenphaseTokenComm(KernelComponent):
                 cute.make_layout((self.topk_slab_elements,)),
             )
 
-        # The count row goes first: the peer's plan needs every source's row, and
-        # its own source's plane only for the scatter that follows the plan.
+        # Single pass over the staged routes: emit the index and score planes
+        # while accumulating the peer's local-expert histogram in SMEM. The
+        # rounds cover the capacity's vectors, a compile-time count; only the
+        # vectors of the launch's rows are visited.
         vectors = plane_routes // Int32(4)
-        for vector_round in cutlass.range_constexpr(
-            ceil_div(self.routes_per_rank // 4, self.threads_per_cta)
-        ):
-            vector = Int32(vector_round * self.threads_per_cta) + thread_idx
-            if vector < vectors:
-                for element in cutlass.range_constexpr(4):
-                    raw_index = index_stage[vector * Int32(4) + Int32(element)]
-                    peer_expert = Int32(raw_index) - peer_expert_begin
-                    if not self._is_unowned_expert(raw_index):
-                        if Uint32(peer_expert) < Uint32(self.experts_per_rank):
-                            cute.arch.atomic_add(
-                                counts.iterator + peer_expert,
-                                Int32(1),
-                                sem="relaxed",
-                                scope="cta",
-                            )
-        cute.arch.sync_threads()
-        count_row = (
-            device_workspace.ptr(self.topk_count_inbox_region).toint()
-            + Int64(local_rank) * Int64(buckets * 4)
-            + peer_offset
-        )
-        for vector_round in cutlass.range_constexpr(
-            ceil_div(buckets // 4, self.threads_per_cta)
-        ):
-            vector = Int32(vector_round * self.threads_per_cta) + thread_idx
-            if vector < Int32(buckets // 4):
-                row_counts = lds128_v4_b32(counts.iterator + vector * Int32(4))
-                sentinel_ptx.st_volatile_v4_words(
-                    count_row + Int64(vector) * Int64(16),
-                    Uint32(row_counts[0]),
-                    Uint32(row_counts[1]),
-                    Uint32(row_counts[2]),
-                    Uint32(row_counts[3]),
-                )
-        # The rounds cover the capacity's vectors, a compile-time count; only the
-        # vectors of the launch's rows are stored.
         for vector_round in cutlass.range_constexpr(
             ceil_div(self.routes_per_rank // 4, self.threads_per_cta)
         ):
@@ -3380,6 +3345,14 @@ class GenphaseTokenComm(KernelComponent):
                     words[element] = Uint32(self.invalid_expert_marker)
                     if not self._is_unowned_expert(raw_index):
                         words[element] = Uint32(raw_index)
+                        peer_expert = Int32(raw_index) - peer_expert_begin
+                        if Uint32(peer_expert) < Uint32(self.experts_per_rank):
+                            cute.arch.atomic_add(
+                                counts.iterator + peer_expert,
+                                Int32(1),
+                                sem="relaxed",
+                                scope="cta",
+                            )
                 sentinel_ptx.st_volatile_v4_words(
                     index_slab + Int64(vector) * Int64(16),
                     words[0],
@@ -3399,6 +3372,25 @@ class GenphaseTokenComm(KernelComponent):
                         words[2],
                         words[3],
                     )
+        cute.arch.sync_threads()
+        count_row = (
+            device_workspace.ptr(self.topk_count_inbox_region).toint()
+            + Int64(local_rank) * Int64(buckets * 4)
+            + peer_offset
+        )
+        for vector_round in cutlass.range_constexpr(
+            ceil_div(buckets // 4, self.threads_per_cta)
+        ):
+            vector = Int32(vector_round * self.threads_per_cta) + thread_idx
+            if vector < Int32(buckets // 4):
+                row_counts = lds128_v4_b32(counts.iterator + vector * Int32(4))
+                sentinel_ptx.st_volatile_v4_words(
+                    count_row + Int64(vector) * Int64(16),
+                    Uint32(row_counts[0]),
+                    Uint32(row_counts[1]),
+                    Uint32(row_counts[2]),
+                    Uint32(row_counts[3]),
+                )
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
             red_async_add_release_gpu_s32(
