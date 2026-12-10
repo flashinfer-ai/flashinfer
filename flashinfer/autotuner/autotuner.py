@@ -3178,7 +3178,9 @@ class AutoTuner:
                         )
                     if runners[r_id].can_resolve_tactic(inputs, tactic):
                         try:
-                            tactic = runners[r_id].resolve_tactic(inputs, tactic)
+                            tactic = runners[r_id].resolve_tactic_for_profile(
+                                inputs, tactic, validation_profile
+                            )
                         except Exception:
                             continue
                     if blocked(runner_name, tactic):

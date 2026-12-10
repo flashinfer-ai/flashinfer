@@ -29,6 +29,8 @@ from flashinfer.autotuner import (
     autotune,
 )
 
+from flashinfer.autotuner.autotuner import OptimizationProfile, StaticDim
+
 from .utils import DummyRunner, reset_autotuner
 
 
@@ -206,6 +208,7 @@ def test_resolved_descriptor_is_blocklisted_in_every_cache_source(
 
 def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
     remapping = False
+    resolved_profiles = []
 
     class LocalDescriptorRunner(TunableRunner):
         def can_resolve_tactic(self, inputs, tactic):
@@ -214,6 +217,10 @@ def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
         def resolve_tactic(self, inputs, tactic):
             assert tactic in (1, (9, "rank-local"))
             return (9, "rank-local")
+
+        def resolve_tactic_for_profile(self, inputs, tactic, profile):
+            resolved_profiles.append(profile)
+            return self.resolve_tactic(inputs, tactic)
 
         def get_valid_tactics(self, inputs, profile):
             return [1]
@@ -230,14 +237,22 @@ def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
     assert tactic == 1
     remapping = True
 
+    profile = OptimizationProfile([[StaticDim(8), StaticDim(16)]], [None])
     for _ in range(2):
         _fresh_process()
         with autotune_v2(mode="replay"):
-            _, tactic = AutoTuner.get().choose_one(
-                _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+            hit, _, tactic, _ = AutoTuner.get().search_cache(
+                _OP,
+                [LocalDescriptorRunner()],
+                profile.get_opt_shapes(),
+                _CONFIG,
+                inputs,
+                validation_profile=profile,
             )
+        assert hit
         assert tactic == (9, "rank-local")
         assert all(hit.tactic == 1 for hit in AutoTuner.get()._managed_decoded.values())
+    assert resolved_profiles == [profile, profile]
     entry = json.loads(_entry_files(cache_root)[0].read_text())
     assert entry["tactic"] == 1
     AutoTuner.get().save_configs(str(cache_root / "legacy.json"))

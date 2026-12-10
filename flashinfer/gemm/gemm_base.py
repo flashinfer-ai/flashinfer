@@ -409,19 +409,13 @@ def get_gemm_module():
             ) -> tuple[List[tuple], dict]:
                 # Keep the descriptor/identity snapshot local to this lookup: a
                 # runner can be shared across problems and serving threads.
-                # Enumerate at the bucketed M that keys the tuned tactic, so the
-                # candidates are the same for every M of the bucket. A cache
-                # lookup may supply a nearby winner's already-bucketed M rather
-                # than deriving it from the caller's runtime shape.
+                # Map either the runtime M or the winner's profile M to
+                # the same bucket used to enumerate its tuned tactics.
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs[:6]
                 bias = self._bias(inputs)
-                bucket_m = (
-                    AutoTuner.get().get_effective_map_to_tuning_buckets(
-                        _FP8_GEMM_SM100_TUNING_CONFIG
-                    )(a.shape[-2])
-                    if algo_m is None
-                    else algo_m
-                )
+                bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
+                    _FP8_GEMM_SM100_TUNING_CONFIG
+                )(a.shape[-2] if algo_m is None else algo_m)
                 key = (
                     _cublaslt_device_key(a.device),
                     a.shape[0],
