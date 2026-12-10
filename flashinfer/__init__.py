@@ -217,7 +217,8 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
     module = importlib.import_module(module_name, __name__)
     value = module if attribute is None else getattr(module, attribute)
-    globals()[name] = value
+    if not getattr(value, "_trace_apply", False):
+        globals()[name] = value
     return value
 
 

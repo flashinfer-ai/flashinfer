@@ -98,3 +98,31 @@ def test_module_valued_and_absolute_rows(monkeypatch):
     finally:
         for name in ("_lazy_probe_module", "_lazy_probe_absolute"):
             vars(flashinfer).pop(name, None)
+
+
+@pytest.mark.cpu_only
+def test_trace_apply_wrapped_lazy_export_is_not_pinned(monkeypatch):
+    import flashinfer
+
+    probe_mod = types.ModuleType("flashinfer._lazy_trace_apply_probe")
+
+    def original():
+        return "orig"
+
+    def wrapped():
+        return "wrapped"
+
+    wrapped._trace_apply = True
+    probe_mod.target = wrapped
+    monkeypatch.setitem(sys.modules, probe_mod.__name__, probe_mod)
+    rows = dict(flashinfer._LAZY_EXPORTS)
+    rows["_lazy_trace_apply_probe_target"] = (probe_mod.__name__, "target")
+    monkeypatch.setattr(flashinfer, "_LAZY_EXPORTS", rows)
+    try:
+        assert flashinfer._lazy_trace_apply_probe_target is wrapped
+        assert "_lazy_trace_apply_probe_target" not in vars(flashinfer)
+        probe_mod.target = original
+        assert flashinfer._lazy_trace_apply_probe_target is original
+        assert vars(flashinfer)["_lazy_trace_apply_probe_target"] is original
+    finally:
+        vars(flashinfer).pop("_lazy_trace_apply_probe_target", None)

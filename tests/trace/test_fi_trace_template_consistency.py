@@ -1966,6 +1966,38 @@ def test_prims_ts_q_token_kv_block_sparse_trace_and_root_exports():
         "block_topk",
     ]
     assert fixed_defn["inputs"]["seq_lens"]["dtype"] == "int64"
+    assert "_i64_" in fixed_defn["name"]
+    fixed_i32_defn = flashinfer.fi_trace(
+        wrapper.run,
+        q=q_fixed,
+        paged_kv_cache=(k_cache, v_cache),
+        block_table=block_table,
+        indexer_block_ids=indexer_block_ids,
+        seq_lens=seq_lens.to(torch.int32),
+    )
+    assert fixed_i32_defn["inputs"]["seq_lens"]["dtype"] == "int32"
+    assert fixed_i32_defn["name"] != fixed_defn["name"]
+    assert "_i64_" not in fixed_i32_defn["name"]
+
+    # Int64 vs Int32 query_positions must also yield distinct packed trace names.
+    one_shot_i64 = (
+        flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache.fi_trace(
+            q=q,
+            paged_kv_cache=(k_cache, v_cache),
+            block_table=block_table,
+            indexer_block_ids=indexer_block_ids,
+            token_to_request=token_to_request,
+            query_positions=query_positions.to(torch.int64),
+            workspace_buffer=workspace,
+            max_seq_len_kv=max_kv,
+            group_size=4,
+            kv_block_size=4,
+            qo_indptr=qo_indptr,
+        )
+    )
+    assert one_shot_i64["inputs"]["query_positions"]["dtype"] == "int64"
+    assert "_i64_" in one_shot_i64["name"]
+    assert one_shot_i64["name"] != one_shot["name"]
 
     # Distinct KV storage ABIs (native BF16 vs separate-scale NVFP4 vs
     # interleaved NVFP4) must produce distinct trace names without collision.
@@ -2057,6 +2089,32 @@ def test_prims_ts_q_token_kv_block_sparse_trace_and_root_exports():
             max_seq_len_kv=max_kv,
             qo_indptr=qo_indptr,
             kv_scale_factors=(k_sf, k_sf.to(torch.bfloat16)),
+        )
+    # Mismatched NVFP4 row widths and non-int32 packed qo_indptr must be rejected.
+    with pytest.raises(ValueError, match="row width"):
+        flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache.fi_trace(
+            q=q256,
+            paged_kv_cache=(k_int, k_int),
+            block_table=block_table,
+            indexer_block_ids=indexer_block_ids,
+            token_to_request=token_to_request,
+            query_positions=query_positions,
+            workspace_buffer=workspace,
+            max_seq_len_kv=max_kv,
+            qo_indptr=qo_indptr,
+            kv_scale_factors=(k_sf, k_sf),
+        )
+    with pytest.raises(ValueError, match="qo_indptr"):
+        flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache.fi_trace(
+            q=q,
+            paged_kv_cache=(k_cache, v_cache),
+            block_table=block_table,
+            indexer_block_ids=indexer_block_ids,
+            token_to_request=token_to_request,
+            query_positions=query_positions,
+            workspace_buffer=workspace,
+            max_seq_len_kv=max_kv,
+            qo_indptr=qo_indptr.to(torch.int64),
         )
 
 

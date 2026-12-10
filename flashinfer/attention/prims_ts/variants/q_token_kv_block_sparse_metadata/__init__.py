@@ -991,7 +991,8 @@ def get_q_token_kv_block_sparse_workspace_size(
     split_kv : bool, optional
         Whether automatic split-KV is enabled (default True).
     share_pattern_across_kv_heads : bool, optional
-        Whether KV heads share one sparse pattern per query route (default True).
+        Whether KV heads share each query token's indexer row; each query token
+        still supplies one row when True (default True).
     count_current_block_in_topk : bool, optional
         Whether the query token's current block counts toward ``block_topk`` (default True).
     q : torch.Tensor, optional

@@ -2125,6 +2125,7 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     kv_abi: str,
     out_dtype: str | None,
     use_seq_lens: bool = False,
+    routing_dtype: str = "int32",
     kv_block_size: int = 4,
     max_seq_len_kv: int = 1,
     planned_group_size: int = 1,
@@ -2239,9 +2240,9 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     inputs["indexer_block_ids"] = Tensor(indexer_shape, dtype="int32")
     if packed or not use_seq_lens:
         inputs["token_to_request"] = Tensor(["total_q"], dtype="int32")
-        inputs["query_positions"] = Tensor(["total_q"])
+        inputs["query_positions"] = Tensor(["total_q"], dtype=routing_dtype)
     else:
-        inputs["seq_lens"] = Tensor(["batch_size"])
+        inputs["seq_lens"] = Tensor(["batch_size"], dtype=routing_dtype)
     if packed:
         inputs["qo_indptr"] = Tensor(["len_qo_indptr"], dtype="int32")
     inputs["sm_scale"] = Scalar("float32", optional=True)
@@ -2296,6 +2297,7 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     q_layout_tag = (
         "packed" if packed else ("fixed_seq_lens" if use_seq_lens else "fixed")
     )
+    routing_tag = "_i64" if routing_dtype == "int64" else ""
     pat_tag = "shared" if shared_pattern else "per_head"
     abi_tag = f"{q_tag}_q_{kv_abi}_kv"
     out_tag = f"_{out_dtype}" if out_dtype else ""
@@ -2303,7 +2305,7 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     cur_tag = "_excl_cur" if (bound and not count_current_block_in_topk) else ""
     prefix = (
         f"prims_ts_q_token_kv_block_sparse_{'wrapper_' if bound else ''}"
-        f"{q_layout_tag}_{pat_tag}_{abi_tag}{out_tag}{split_tag}{cur_tag}"
+        f"{q_layout_tag}{routing_tag}_{pat_tag}_{abi_tag}{out_tag}{split_tag}{cur_tag}"
     )
     return TraceTemplate(
         op_type="q_token_kv_block_sparse",
@@ -2361,12 +2363,13 @@ _PRIMS_TS_Q_TOKEN_ONE_SHOT_TRACE_EXAMPLES = [
 
 def _validate_q_token_trace_inputs(
     kwargs: dict[str, object], *, packed: bool, kv_abi: str, api_name: str
-) -> bool:
-    """Validate QToken routing and NVFP4 scale-factor contracts before tracing.
+) -> tuple[bool, str]:
+    """Validate QToken routing, packed offsets, and K/V ABI before tracing.
 
-    Returns ``use_seq_lens`` (``True`` only for fixed-Q ``seq_lens`` routing).
-    Rejecting incomplete or conflicting inputs here prevents ``FLASHINFER_TRACE_DUMP``
-    from persisting malformed definitions under valid trace names.
+    Returns ``(use_seq_lens, routing_dtype)`` where ``use_seq_lens`` is
+    ``True`` only for fixed-Q ``seq_lens`` routing and ``routing_dtype`` is
+    ``"int32"`` or ``"int64"``. Rejecting invalid inputs here prevents
+    ``FLASHINFER_TRACE_DUMP`` from reserving valid trace names for bad calls.
     """
     seq_lens = kwargs.get("seq_lens")
     token_to_request = kwargs.get("token_to_request")
@@ -2403,6 +2406,61 @@ def _validate_q_token_trace_inputs(
             f"Tracing {api_name} requires tensor argument(s): {', '.join(missing)}"
         )
 
+    if packed:
+        qo_indptr = kwargs["qo_indptr"]
+        assert isinstance(qo_indptr, torch.Tensor)
+        if (
+            qo_indptr.ndim != 1
+            or qo_indptr.dtype != torch.int32
+            or qo_indptr.numel() < 2
+        ):
+            raise ValueError(
+                f"Tracing {api_name} requires 1D int32 qo_indptr with length >= 2"
+            )
+
+    if use_seq_lens:
+        routing_tensor = kwargs["seq_lens"]
+        routing_name = "seq_lens"
+    else:
+        t2r = kwargs["token_to_request"]
+        assert isinstance(t2r, torch.Tensor)
+        if t2r.dtype != torch.int32:
+            raise ValueError(f"Tracing {api_name} requires int32 token_to_request")
+        routing_tensor = kwargs["query_positions"]
+        routing_name = "query_positions"
+    assert isinstance(routing_tensor, torch.Tensor)
+    if routing_tensor.dtype == torch.int32:
+        routing_dtype = "int32"
+    elif routing_tensor.dtype == torch.int64:
+        routing_dtype = "int64"
+    else:
+        raise ValueError(f"Tracing {api_name} requires int32 or int64 {routing_name}")
+
+    q = kwargs["q"]
+    assert isinstance(q, torch.Tensor)
+    head_dim = int(q.shape[-1])
+    cache = kwargs.get("paged_kv_cache")
+    if (
+        not isinstance(cache, (tuple, list))
+        or len(cache) != 2
+        or not all(isinstance(t, torch.Tensor) and t.ndim == 4 for t in cache)
+    ):
+        raise ValueError(
+            f"Tracing {api_name} requires paged_kv_cache=(k_cache, v_cache) 4D tensors"
+        )
+    k_width, v_width = int(cache[0].shape[-1]), int(cache[1].shape[-1])
+    if kv_abi == "nvfp4":
+        expected_width = head_dim // 2
+    elif kv_abi == "nvfp4_interleaved":
+        expected_width = head_dim // 2 + head_dim // 16
+    else:
+        expected_width = head_dim
+    if k_width != expected_width or v_width != expected_width:
+        raise ValueError(
+            f"Tracing {api_name} with kv_abi={kv_abi!r} and head_dim={head_dim} "
+            f"requires K/V row width {expected_width}, got ({k_width}, {v_width})"
+        )
+
     kv_scale_factors = kwargs.get("kv_scale_factors")
     if kv_abi == "nvfp4":
         if (
@@ -2421,7 +2479,7 @@ def _validate_q_token_trace_inputs(
         raise ValueError(
             f"Tracing {api_name} with kv_abi={kv_abi!r} requires kv_scale_factors=None"
         )
-    return use_seq_lens
+    return use_seq_lens, routing_dtype
 
 
 def prims_ts_q_token_kv_block_sparse_trace_dispatch(**kwargs):
@@ -2430,7 +2488,7 @@ def prims_ts_q_token_kv_block_sparse_trace_dispatch(**kwargs):
     packed = kwargs.get("qo_indptr") is not None
     shared_pattern = bool(kwargs.get("share_pattern_across_kv_heads", True))
     q_tag, kv_abi, out_dtype = _q_token_kv_block_sparse_dtypes(kwargs)
-    use_seq_lens = _validate_q_token_trace_inputs(
+    use_seq_lens, routing_dtype = _validate_q_token_trace_inputs(
         kwargs,
         packed=packed,
         kv_abi=kv_abi,
@@ -2444,6 +2502,7 @@ def prims_ts_q_token_kv_block_sparse_trace_dispatch(**kwargs):
         kv_abi=kv_abi,
         out_dtype=out_dtype,
         use_seq_lens=use_seq_lens,
+        routing_dtype=routing_dtype,
     )
     return _prims_ts_scale_trace(
         base, kwargs, names=("sm_scale", "v_scale"), bound=False
@@ -2490,7 +2549,7 @@ def prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch(**kwargs):
         raise RuntimeError("plan() must be called before run()")
     packed = bool(config.packed_query)
     q_tag, kv_abi, out_dtype = _q_token_kv_block_sparse_dtypes(kwargs, config)
-    use_seq_lens = _validate_q_token_trace_inputs(
+    use_seq_lens, routing_dtype = _validate_q_token_trace_inputs(
         kwargs,
         packed=packed,
         kv_abi=kv_abi,
@@ -2504,6 +2563,7 @@ def prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch(**kwargs):
         kv_abi=kv_abi,
         out_dtype=out_dtype,
         use_seq_lens=use_seq_lens,
+        routing_dtype=routing_dtype,
         kv_block_size=int(config.kv_block_size),
         max_seq_len_kv=int(config.max_seq_len_kv),
         planned_group_size=int(config.group_size),
