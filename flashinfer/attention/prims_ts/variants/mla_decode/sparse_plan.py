@@ -21,6 +21,7 @@ from ...common.attention_args import validate_positive_int
 from ...common.scales import GlobalScale
 from ...common.tensors import resolve_cuda_device, validate_runtime_device
 from ...common.workspace import append_workspace_section
+from .rubin_h96_sparse import rubin_h96_sparse_shape_eligible
 from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
@@ -601,10 +602,29 @@ def resolve_sparse_mla_plan(
     )
     sections = {}
     byte_end = 0
-    for name, shape, dtype in (
+    buffers = [
         ("core", (core_bytes,), torch.int8),
         ("public_lse", (max_rows, num_qo_heads), torch.float32),
+    ]
+    if rubin_h96_sparse_shape_eligible(
+        device,
+        num_qo_heads=num_qo_heads,
+        qk_rope_head_dim=qk_rope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        q_dtype=q_dtype,
+        kv_cache_format=kv_cache_format,
+        max_topk=max_topk,
+        max_extra_topk=max_extra_topk,
+        max_rows=max_rows,
+        sm_count=sm_count,
+        use_attention_sinks=use_attention_sinks,
+        return_lse=return_lse,
+        output_quant_block_size=output_quant_block_size,
+        rescale_threshold=softmax_rescale_threshold_log2,
     ):
+        # Row counter of the SM107 H96 kernel (rubin_h96_sparse.py).
+        buffers.append(("rubin_h96_counter", (1,), torch.int32))
+    for name, shape, dtype in buffers:
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
     return device, profile, spec, sections, byte_end, capacity, output_quant
 

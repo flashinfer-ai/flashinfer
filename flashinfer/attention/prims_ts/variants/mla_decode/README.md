@@ -127,6 +127,19 @@ Native D576 E4M3 H64/H128 plans without extra pool, sinks or `assume_valid_prefi
 Keep-AB reload schedule (K released before V is reloaded from L2; H128 only at four or more KV
 splits). The 1CTA persistent/CLC scheduler requires `split_kv=1`; split plans run nonpersistent.
 
+On SM107, sparse plans with H96, D576 E4M3 Q, a native E4M3 pool, `max_topk <= 2048`, room for
+at least four query rows per SM, host-float scales, no extra pool, sinks, LSE or output
+quantization, and an explicit `MLAAttentionTuning(softmax_rescale_threshold_log2=T)` with
+`0 < T <= 8` also compile a dedicated kernel ([kernel/rubin_h96.py](kernel/rubin_h96.py), dispatch in
+[rubin_h96_sparse.py](rubin_h96_sparse.py)) with the numerics that T requests from these schedules
+(T binades of anchor headroom, E4M3 P at `448 * 2**-T`); `tuning=None` plans are unaffected.
+`run()` uses it for launches of at least four rows per SM with compact Q, no caller `lse` and an
+output scale of at least `2**-126 * 512 * max_topk`. It
+is persistent with a row counter in the plan workspace, keeps Q's latent channels in TMEM (QK A
+operand) and computes PV as O^T (swap-AB, P^T shared by four d-blocks through the B collector).
+One CTA serves a whole row, so smaller launches keep the split-KV schedules above (they win below
+one wave, and up to about four waves when rows read disjoint HBM-resident pools).
+
 Static persistent 2CTA launches use up to the physical cluster limit. The
 compilation key retains that limit, so different row buckets that choose
 the same profile reuse one compiled kernel. BF16 persistent 2CTA uses CLC
@@ -198,6 +211,7 @@ flowchart LR
 | [`__init__.py`](__init__.py) | Public wrappers, one-shot helpers, workspace-size helpers, `MLAAttentionTuning` |
 | [`launch.py`](launch.py) | Dense validators, cached launch spec (policy, split count, workspace), compile, launch |
 | [`sparse_plan.py`](sparse_plan.py) | Sparse plan resolution, D576 reload plan, output-quantization arguments |
+| [`rubin_h96_sparse.py`](rubin_h96_sparse.py), [`kernel/rubin_h96.py`](kernel/rubin_h96.py) | SM107 H96 D576 E4M3 sparse eligibility, compile cache and runner; the warp-specialized kernel |
 | [`kernel/selection.py`](kernel/selection.py), [`kernel/sparse_selection.py`](kernel/sparse_selection.py) | Dense 1CTA/2CTA choice; sparse profile choice and grid fill |
 | [`kernel/latency_1cta/`](kernel/latency_1cta) | `config.py` profiles, `kernel.py` task graphs, `tasks/` (`common`, `load`, `page_offsets`, `mma`, `softmax`, `correction`, `scheduler`), `resources/` SMEM Q/KV/P/page offsets and TMEM S/P/O/stats/correction, `reduction.py`, `parallel_reduction.py` |
 | [`kernel/throughput_2cta/`](kernel/throughput_2cta) | `config.py`, `kernel.py`, `tasks/` (`common`, `load`, `mma`, `softmax`, `correction`, `epilogue`, `scheduler`), `resources/` (page window, SMEM Q/K/V/P, TMEM S/O/correction, GmemO), `work_queue.py`, `nvfp4_kv_load.py`, `work_partition.py`, reducers |
@@ -208,9 +222,11 @@ flowchart LR
 | Validated on | Stack |
 |---|---|
 | GB300 (SM103); NVFP4 paths also on Rubin (SM107) | PyTorch 26.08, CUDA 13.4, CuTe DSL 4.7.0 (correctness smoke on 4.8.1) |
+| Rubin R100 (SM107): H96 D576 E4M3 sparse kernel | PyTorch 2.9.1, CUDA 13.0, CuTe DSL 4.8.0 |
 
 ```bash
 pytest -q tests/attention/test_attention_ts_mla_decode.py tests/attention/test_attention_ts_mla_cp.py \
-  tests/attention/test_attention_ts_sparse_mla.py tests/jit/test_prims_ts_mla_prebuild.py \
+  tests/attention/test_attention_ts_sparse_mla.py tests/attention/test_attention_ts_sparse_mla_rubin_h96.py \
+  tests/jit/test_prims_ts_mla_prebuild.py \
   tests/trace/test_prims_ts_global_scales.py
 ```
