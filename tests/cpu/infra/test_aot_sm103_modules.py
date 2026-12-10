@@ -686,3 +686,21 @@ def test_q_token_wide_metadata_smem_enters_target_device_for_scalar_aot_dispatch
     qt_meta.validate_wide_metadata_fits(16, 4096, 4, 3)
     assert seen_during_call == [3]
     assert active_devices == []
+
+    # Verify resolve_metadata_module_for_device unwraps heterogeneous proxies
+    # on the planned device and returns plain modules untouched.
+    plain_module = object()
+    monkeypatch.setattr(qt_meta, "get_metadata_module", lambda: plain_module)
+    assert qt_meta.resolve_metadata_module_for_device(2) is plain_module
+    assert active_devices == []
+
+    resolved_module = object()
+
+    class FakeHeterogeneous:
+        def _resolve_for_current_device(self):
+            assert active_devices == [2]
+            return resolved_module
+
+    monkeypatch.setattr(qt_meta, "get_metadata_module", lambda: FakeHeterogeneous())
+    assert qt_meta.resolve_metadata_module_for_device(2) is resolved_module
+    assert active_devices == []
