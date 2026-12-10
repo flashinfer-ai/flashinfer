@@ -188,29 +188,188 @@ cast(Any, _mm_mxfp8_reference)._trace_reference_dependencies = (
 )
 
 
-def _mm_fp4_reference(A, B, a_descale, b_descale, block_size=16):
-    """Dequantize FP4 inputs and compute C = A @ B."""
+def _unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:
+    """Decode [rows, cols] uint8 or float4_e2m1fn_x2, two E2M1 codes per byte
+    (low nibble first), to float32 [rows, 2 * cols]."""
+    # Same values as _E2M1_VALUES in this module. This function is copied into
+    # the trace JSON, which must run without the module, so the table is local.
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+         -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=packed.device,
+    )  # fmt: skip
+    # float4_e2m1fn_x2 cannot be cast to an integer type, only viewed as bytes.
+    codes = packed.contiguous().view(torch.uint8)
+    # Index with int32: a uint8 index would be read as a mask. The low and high
+    # nibbles are decoded separately, so each index tensor has one element per
+    # byte (half the output's elements).
+    lo = lut[(codes & 0xF).to(torch.int32)]
+    hi = lut[(codes >> 4).to(torch.int32)]
+    return torch.stack([lo, hi], dim=-1).reshape(packed.shape[0], packed.shape[1] * 2)
 
-    def _unpack_fp4(packed, rows, cols):
-        lo = (packed & 0x0F).to(torch.float32)
-        hi = ((packed >> 4) & 0x0F).to(torch.float32)
-        out = torch.stack([lo, hi], dim=-1).reshape(rows, cols)
+
+def _mm_fp4_alpha_problem(alpha: torch.Tensor | None) -> str | None:
+    """What the reference cannot read in alpha, or None.
+
+    alpha must be a float32 tensor holding one value (of any shape); another
+    dtype or more values are refused. The template declares alpha float32.
+    """
+    if alpha is None:
+        return None
+    if alpha.dtype != torch.float32:
+        return f"alpha must be float32, got {alpha.dtype}"
+    if alpha.numel() != 1:
+        return (
+            f"this template takes one global alpha; got {alpha.numel()} values "
+            "(per-token alpha is not covered)"
+        )
+    return None
+
+
+def _mm_fp4_input_problem(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    alpha: torch.Tensor | None,
+    block_size: int,
+) -> str | None:
+    """What _mm_fp4_reference cannot read in these inputs, or None.
+
+    The reference raises ValueError with this text, and mm_fp4_trace_dispatch
+    traces only calls for which it is None, so the two cannot disagree.
+    """
+    fp4 = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
+    if A.dtype not in fp4 or B.dtype not in fp4:
+        return f"FP4 operands must be uint8 or float4_e2m1fn_x2, got {A.dtype} and {B.dtype}"
+    if A.dim() != 2 or B.dim() != 2 or B.shape[0] != A.shape[1]:
+        return (
+            f"A {tuple(A.shape)} and B {tuple(B.shape)} are not [M, K/2] and [K/2, N]"
+        )
+    # The decode views float4_e2m1fn_x2 as bytes; check that this torch can.
+    for t in (A, B):
+        if t.dtype != torch.uint8:
+            try:
+                t[:1, :1].contiguous().view(torch.uint8)
+            except (RuntimeError, TypeError):
+                return "this torch cannot view float4_e2m1fn_x2 operands as bytes"
+    M, K, N = A.shape[0], A.shape[1] * 2, B.shape[1]
+    # mm_fp4 reads A's bytes as one contiguous row-major buffer.
+    if not A.is_contiguous():
+        return "A must be contiguous, as mm_fp4 reads it"
+    # B is the transposed view of the [N, K/2] weight, as mm_fp4 takes it
+    if not B.T.is_contiguous():
+        return (
+            "B must be the transposed view of the [N, K/2] weight, as mm_fp4 takes it"
+        )
+    if block_size not in (16, 32):
+        return f"block_size must be 16 or 32, got {block_size}"
+    if K % block_size:
+        return f"K = {K} is not a multiple of block_size = {block_size}"
+    # mm_fp4 reads the scale bytes as E4M3 (block_size 16) or UE8M0 (32),
+    # whatever the tensor's dtype. So with block_size 32 a float8_e4m3fn
+    # tensor is read as UE8M0 bytes.
+    for buf in (a_descale, b_descale):
+        if buf.dtype not in (torch.uint8, torch.float8_e4m3fn):
+            return f"scales must be uint8 or float8_e4m3fn bytes, got {buf.dtype}"
+    # The template records the padded rows and columns, so it needs 2-D buffers.
+    if a_descale.dim() != 2 or b_descale.dim() != 2:
+        return (
+            f"scale buffers must be 2-D, got a_descale {tuple(a_descale.shape)} "
+            f"and b_descale {tuple(b_descale.shape)}"
+        )
+    # mm_fp4 reads a_descale as one contiguous row-major buffer.
+    if not a_descale.is_contiguous():
+        return "a_descale must be contiguous, as mm_fp4 reads it"
+    b_buf = b_descale.T  # b_descale is the transposed view of B's scale buffer
+    if not b_buf.is_contiguous():
+        return "b_descale must be the transposed view of B's scale buffer, as mm_fp4 takes it"
+    # The 128x4 layout pads rows to a multiple of 128 (the quantizers' row
+    # tile) and scale columns to a multiple of 4.
+    cols = (K // block_size + 3) // 4 * 4
+    for name, buf, rows in (("a_descale", a_descale, M), ("b_descale", b_buf, N)):
+        padded = ((rows + 127) // 128 * 128, cols)
+        if buf.numel() != padded[0] * cols:
+            return (
+                f"{name} holds {buf.numel()} scales; the 128x4 buffer for {rows} rows "
+                f"and K = {K} holds {padded[0] * cols}"
+            )
+        # The template records these shapes as its padded axes, so the same count
+        # in the other orientation is refused too.
+        if tuple(buf.shape) != padded:
+            # b_descale is passed transposed, so its message gives the shape as passed
+            got, want = (
+                (buf.shape, padded)
+                if name == "a_descale"
+                else (buf.T.shape, padded[::-1])
+            )
+            return f"{name} has shape {tuple(got)}; expected {want}"
+    return _mm_fp4_alpha_problem(alpha)
+
+
+def _mm_fp4_reference(A, B, a_descale, b_descale, alpha=None, block_size=16, out=None):
+    """Dequantize FP4 inputs and compute C = A @ B, times alpha when given.
+
+    A is [M, K//2] and B is [K//2, N]: E2M1 codes, two per byte along K.
+    B is the transposed view of the [N, K//2] weight. a_descale is the
+    contiguous 2-D 128x4-swizzled scale buffer of the [M, K//block_size]
+    grid. b_descale is the transposed view of the 2-D buffer of the
+    [N, K//block_size] grid.
+    Scales are E4M3 for block_size 16 (NVFP4) and UE8M0 for 32 (MXFP4).
+    A UE8M0 byte 0xFF is NaN (OCP MX spec).
+    The ``use_8x4_sf_layout=True`` scale layout and the shuffled weight of ``backend="trtllm"`` are
+    not read here. ``mm_fp4_trace_dispatch`` does not trace those calls.
+    The output is multiplied by ``alpha`` (the NVFP4 global scale) when given.
+    ``alpha`` must be a float32 tensor holding one value. A
+    per-token ``alpha``, which ``mm_fp4`` accepts, raises ValueError.
+    """
+    problem = _mm_fp4_input_problem(A, B, a_descale, b_descale, alpha, block_size)
+    if problem:
+        raise ValueError(problem)
+    M = A.shape[0]
+    K = A.shape[1] * 2
+    N = B.shape[1]
+
+    def _block_scales(buf, rows):
+        sf = _unswizzle_sf_128x4(
+            buf.contiguous().view(torch.uint8), rows, K // block_size
+        )
+        if block_size == 32:
+            # The OCP MX spec makes UE8M0 byte 0xFF NaN, not 2**128.
+            sf = torch.where(sf == 255, float("nan"), _e8m0_to_float(sf))
+        else:
+            sf = sf.contiguous().view(torch.float8_e4m3fn).to(torch.float32)
+        return sf.repeat_interleave(block_size, dim=1)
+
+    b_buf = b_descale.T  # b_descale is the transposed view of B's scale buffer
+    # UE8M0 scales reach 2**127, so an MXFP4 product can pass float32's range
+    # before the scales of A and B cancel in the matmul; float64 holds it.
+    dt = torch.float64 if block_size == 32 else torch.float32
+    A_scaled = _unpack_e2m1(A).to(dt) * _block_scales(a_descale, M).to(dt)  # [M, K]
+    W_scaled = _unpack_e2m1(B.T).to(dt) * _block_scales(b_buf, N).to(dt)  # [N, K]
+    # Autocast would run this matmul in float16 or bfloat16, which can round
+    # or overflow C before alpha is applied.
+    with torch.autocast(device_type=A_scaled.device.type, enabled=False):
+        C = torch.matmul(A_scaled, W_scaled.T)
+    if alpha is not None:
+        # reshape(()): a one-value alpha of any shape leaves C [M, N]
+        C = C * alpha.reshape(()).to(C.device)  # alpha is float32 (checked above)
+    C = C.to(torch.bfloat16)
+    if out is not None:  # mm_fp4's out= buffer, as the output declares
+        out.copy_(C)
         return out
+    return C
 
-    M, K_packed = A.shape
-    K = K_packed * 2
-    _, N_packed = B.shape
-    N = N_packed * 2
 
-    A_fp32 = _unpack_fp4(A, M, K)
-    B_fp32 = _unpack_fp4(B, K, N)
-
-    # Apply per-block scales.
-    a_scale = a_descale.to(torch.float32).repeat_interleave(block_size, dim=1)  # [M, K]
-    b_scale = b_descale.to(torch.float32).repeat_interleave(block_size, dim=1)  # [K, N]
-    A_scaled = A_fp32 * a_scale
-    B_scaled = B_fp32 * b_scale
-    return torch.matmul(A_scaled, B_scaled).to(torch.bfloat16)
+cast(Any, _mm_fp4_reference)._trace_reference_dependencies = (
+    _mm_fp4_alpha_problem,
+    _mm_fp4_input_problem,
+    _unpack_e2m1,
+    _e8m0_to_float,
+    _unswizzle_batched_sf_128x4,
+    _unswizzle_sf_128x4,
+)
 
 
 def _mm_bf16_init(
@@ -456,80 +615,204 @@ def _mm_fp4_init(
     N: int = 2048,
     K: int = 7168,
     block_size: int = 16,
-    K_div_block_size: int = 0,  # derived
-    N_div_block_size: int = 0,  # derived
+    K_div_2: int = 0,  # derived
+    M_padded: int = 0,  # derived
+    N_padded: int = 0,  # derived
+    K_div_block_size_padded: int = 0,  # derived
     device: str = "cuda",
     seed: int = 0,
 ):
-    """Build inputs for ``flashinfer.mm_fp4``. NvFP4 uses block_size=16.
+    """Build NVFP4 inputs (block_size=16) for ``flashinfer.mm_fp4``.
 
-    Sourced from ``tests/gemm/test_mm_fp4.py::_test_mm_fp4`` (nvfp4
-    branch): ``input`` and ``mat2`` are ``randn`` bf16, quantized via
+    Follows the nvfp4 branch of ``tests/gemm/test_mm_fp4.py::_test_mm_fp4``:
+    ``input`` and ``mat2`` are ``randn`` bf16, quantized via
     ``flashinfer.nvfp4_quantize`` with ``global_sf = (448 * 6) / amax``.
-    Requires SM100+ at runtime; CPU smoke tests skip.
+    ``b`` and ``b_descale`` are the transposed views ``mm_fp4`` takes, and
+    ``alpha`` is ``1 / (global_sf_input * global_sf_mat2)``. Raises
+    ValueError for any block_size other than 16, and NotImplementedError when
+    CUDA is unavailable, ``device`` is not a CUDA device, or mm_fp4 does not
+    support that device's compute capability.
     """
-    del K_div_block_size, N_div_block_size
+    del K_div_2, M_padded, N_padded, K_div_block_size_padded
+    if block_size != 16:
+        raise ValueError(
+            f"this init builds NVFP4 inputs only (block_size 16), got {block_size}"
+        )
     from flashinfer import nvfp4_quantize  # noqa: PLC0415
     from flashinfer.quantization.fp4_quantization import SfLayout  # noqa: PLC0415
 
+    if not torch.cuda.is_available() or torch.device(device).type != "cuda":
+        raise NotImplementedError("mm_fp4 init requires a CUDA device")
+    from flashinfer import mm_fp4  # noqa: PLC0415
+
+    major, minor = torch.cuda.get_device_capability(torch.device(device))
+    if not mm_fp4.is_compute_capability_supported(major * 10 + minor):
+        raise NotImplementedError(f"mm_fp4 is not supported on SM{major}{minor}")
     torch.manual_seed(seed)
     input_bf16 = torch.randn(M, K, dtype=torch.bfloat16, device=device)
     mat2_bf16 = torch.randn(N, K, dtype=torch.bfloat16, device=device)
     global_sf_input = (
-        torch.tensor([448.0 * 6.0], device=device)
+        torch.tensor([448.0 * 6.0], dtype=torch.float32, device=device)
         / input_bf16.float().abs().nan_to_num().max()
     )
     global_sf_mat2 = (
-        torch.tensor([448.0 * 6.0], device=device)
+        torch.tensor([448.0 * 6.0], dtype=torch.float32, device=device)
         / mat2_bf16.float().abs().nan_to_num().max()
     )
-    a, a_descale = nvfp4_quantize(
-        input_bf16, global_sf_input, sfLayout=SfLayout.layout_128x4, do_shuffle=False
-    )
-    mat2_fp4, mat2_descale = nvfp4_quantize(
-        mat2_bf16, global_sf_mat2, sfLayout=SfLayout.layout_128x4, do_shuffle=False
-    )
+    # nvfp4_quantize works on the current CUDA device (its .cuda() calls), so
+    # make the requested device current: every input then lives on it.
+    with torch.cuda.device(device):
+        a, a_descale = nvfp4_quantize(
+            input_bf16,
+            global_sf_input,
+            sfLayout=SfLayout.layout_128x4,
+            do_shuffle=False,
+            nvfp4_4over6=None,
+        )
+        mat2_fp4, mat2_descale = nvfp4_quantize(
+            mat2_bf16,
+            global_sf_mat2,
+            sfLayout=SfLayout.layout_128x4,
+            do_shuffle=False,
+            nvfp4_4over6=None,
+        )
     return {
         "a": a,
-        "b": mat2_fp4.T.contiguous(),
+        "b": mat2_fp4.T,
         "a_descale": a_descale,
-        "b_descale": mat2_descale.T.contiguous(),
+        "b_descale": mat2_descale.T,
+        "alpha": 1.0 / (global_sf_input * global_sf_mat2),
         "block_size": int(block_size),
     }
 
 
-mm_fp4_trace = TraceTemplate(
+# The init exported with each definition defaults to that definition's N and K.
+cast(Any, _mm_fp4_init)._trace_init_const_axes = ("N", "K")
+
+
+def _mm_fp4_as_bytes(kwargs):
+    """``kwargs`` with float4_e2m1fn_x2 operands and float8_e4m3fn block scales
+    viewed as their uint8 bytes.
+
+    mm_fp4 takes either dtype for the same bytes. The view copies nothing and
+    keeps the strides, so the transposed b and b_descale stay transposed views.
+    """
+    byte_dtypes = {
+        "a": getattr(torch, "float4_e2m1fn_x2", None),
+        "b": getattr(torch, "float4_e2m1fn_x2", None),
+        "a_descale": torch.float8_e4m3fn,
+        "b_descale": torch.float8_e4m3fn,
+    }
+    for key, dtype in byte_dtypes.items():
+        t = kwargs.get(key)
+        if isinstance(t, torch.Tensor) and dtype is not None and t.dtype == dtype:
+            kwargs = dict(kwargs)
+            kwargs[key] = t.view(torch.uint8)
+    return kwargs
+
+
+class _MmFp4TraceTemplate(TraceTemplate):
+    """mm_fp4 schema that records and applies alpha as [1] and the FP4
+    operands and block scales as uint8."""
+
+    def canonical_inputs(self, namespace):
+        """The Apply namespace with a one-value alpha reshaped to [1] and
+        float4_e2m1fn_x2 operands and float8_e4m3fn scales viewed as uint8.
+
+        The dispatch traces an alpha of any shape that holds one value, such as
+        ``torch.tensor(2.0)``, and operands and scales of either dtype. A
+        solution built from the definition reads ``alpha`` as [1] and the
+        operands and scales as uint8.
+        The original call keeps the caller's tensors.
+        """
+        namespace = _mm_fp4_as_bytes(namespace)
+        alpha = namespace.get("alpha")
+        if isinstance(alpha, torch.Tensor) and tuple(alpha.shape) != (1,):
+            namespace = dict(namespace)
+            namespace["alpha"] = alpha.reshape(1)
+        return namespace
+
+    def build_fi_trace_fn(self, fi_api: str):
+        build_definition = super().build_fi_trace_fn(fi_api)
+
+        def fi_trace(save_dir=None, name=None, **kwargs):
+            # Record the operands and scales as uint8 whichever dtype the call
+            # passed.
+            kwargs = _mm_fp4_as_bytes(kwargs)
+            return build_definition(save_dir=save_dir, name=name, **kwargs)
+
+        return fi_trace
+
+
+mm_fp4_trace = _MmFp4TraceTemplate(
     op_type="gemm_fp4",
     description=(
-        "FP4 GEMM C = A @ B. "
-        "A and B are fp4 (e2m1fn_x2 packed as uint8); scale tensors use block_size."
+        "FP4 GEMM C = (A @ B) * alpha. "
+        "A and B are fp4 (e2m1fn_x2 packed as uint8); scale tensors use block_size. "
+        "B and b_descale are transposed views, as mm_fp4 takes them and init builds "
+        "them, so inputs rebuilt from these shapes must be transposed views too. "
+        "A per-token alpha is not traced."
     ),
     axes={
         "M": Var(),
         "N": Const(),
-        "K": Const(),
+        # A is packed two codes per byte, so K is twice its last dimension.
+        "K": Const(extract=lambda kw: int(kw["a"].shape[-1]) * 2),
+        # Derived axes. abbrev="" keeps the Const ones out of the definition name.
+        "K_div_2": Const(abbrev="", description="K // 2 (FP4 packed dim)."),
+        "M_padded": Var(description="M rounded up to 128 (scale buffer rows)."),
+        "N_padded": Const(
+            abbrev="",
+            description="N rounded up to 128 (rows of B's scale buffer; columns of "
+            "the transposed b_descale).",
+        ),
+        "K_div_block_size_padded": Const(
+            abbrev="",
+            description="K // block_size rounded up to 4 (scale buffer columns).",
+        ),
+        # mm_fp4's default 16 when the call omits block_size, as Trace Apply binds it.
         "block_size": Const(
-            description="FP4 quantization block size (16 for nvfp4, 32 for mxfp4)."
+            description="FP4 quantization block size (16 for nvfp4, 32 for mxfp4).",
+            extract=lambda kw: int(kw.get("block_size", 16)),
         ),
     },
     inputs={
         "A": Tensor(
-            ["M", "K"],
+            ["M", "K_div_2"],
             param="a",
-            description="Input A tensor, fp4 e2m1fn_x2 packed as uint8.",
+            description="Input A tensor, fp4 e2m1fn_x2 packed as uint8, [M, K//2].",
         ),
         "B": Tensor(
-            ["K", "N"],
+            ["K_div_2", "N"],
             param="b",
-            description="Input B tensor, fp4 e2m1fn_x2 packed as uint8, column-major.",
+            description=(
+                "Input B tensor, fp4 e2m1fn_x2 packed as uint8, [K//2, N]: "
+                "the transposed view of the [N, K//2] weight."
+            ),
         ),
         "a_descale": Tensor(
-            ["M", "K_div_block_size"],
-            description="Block scale for A, shape [M, K//block_size], float8_e4m3fn or uint8.",
+            ["M_padded", "K_div_block_size_padded"],
+            description=(
+                "Block scale for A: the 128x4-swizzled buffer of the "
+                "[M, K//block_size] grid, rows padded to 128 and columns to 4. "
+                "E4M3 bytes for nvfp4, UE8M0 bytes for mxfp4, as uint8 (a "
+                "float8_e4m3fn buffer is recorded and passed as its bytes)."
+            ),
         ),
         "b_descale": Tensor(
-            ["K", "N_div_block_size"],
-            description="Block scale for B, shape [K, N//block_size], float8_e4m3fn or uint8.",
+            ["K_div_block_size_padded", "N_padded"],
+            description=(
+                "Block scale for B: the transposed view of the 128x4-swizzled "
+                "buffer of the [N, K//block_size] grid. "
+                "E4M3 bytes for nvfp4, UE8M0 bytes for mxfp4, as uint8 (a "
+                "float8_e4m3fn buffer is recorded and passed as its bytes)."
+            ),
+        ),
+        "alpha": Tensor(
+            ["1"],
+            dtype="float32",
+            optional=True,
+            description="Optional global scale: a tensor holding one float32 value.",
         ),
         "block_size": Scalar(
             "int32",
@@ -537,13 +820,80 @@ mm_fp4_trace = TraceTemplate(
         ),
     },
     outputs={
-        "C": Tensor(["M", "N"], dtype="bfloat16"),
+        # mm_fp4 writes C into its out= buffer when one is given.
+        "C": Tensor(["M", "N"], dtype="bfloat16", param="out"),
     },
+    constraints=[
+        "K == K_div_2 * 2",
+        "M_padded == (M + 127) // 128 * 128",
+        "N_padded == (N + 127) // 128 * 128",
+        "K_div_block_size_padded == (K // block_size + 3) // 4 * 4",
+    ],
     tags=["status:verified", "quantization:fp4"],
     reference=_mm_fp4_reference,
     check=_fp4_gemm_check,
     init=_mm_fp4_init,
 )
+
+
+def mm_fp4_trace_dispatch(**kwargs):
+    """Return the TraceTemplate for an ``mm_fp4`` call, or None.
+
+    The reference reads 128x4 scales and an unshuffled ``b``, takes one
+    ``alpha`` value and returns bfloat16. The init builds NVFP4 inputs.
+    These calls get None:
+
+    - ``use_8x4_sf_layout=True``, ``backend="trtllm"`` (whose ``b`` is
+      shuffled), ``backend="cake"`` (which takes one alpha per row of ``a``),
+      or ``batch_invariant=True`` (another implementation).
+    - An output dtype other than bfloat16, or an ``out`` whose dtype differs
+      from a given ``out_dtype`` or whose shape is not [M, N].
+    - A ``block_size`` other than 16, or ``use_nvfp4=False``.
+    - An ``alpha`` that is not a float32 tensor holding one value. That is
+      a per-token alpha, a Python float (the template cannot record it as
+      its tensor input), or another dtype (mm_fp4 refuses it).
+    - Inputs the reference refuses (both use ``_mm_fp4_input_problem``).
+
+    Tracing then records nothing, and Trace Apply (which routes a traced
+    call to a registered solution) keeps the original call.
+
+    ``mm_fp4.fi_init`` calls this with axis values only (no operand
+    tensors). It gets the template, whose init checks those values."""
+    operands = [kwargs.get(k) for k in ("a", "b", "a_descale", "b_descale")]
+    if not any(isinstance(x, torch.Tensor) for x in operands):
+        return mm_fp4_trace
+    if (
+        kwargs.get("use_8x4_sf_layout")
+        or kwargs.get("backend") in ("trtllm", "cake")
+        or kwargs.get("batch_invariant")
+    ):
+        return None
+    out = kwargs.get("out")
+    out_dtype = kwargs.get("out_dtype")
+    if out is not None and out_dtype is not None and out.dtype != out_dtype:
+        return None
+    if (out.dtype if out is not None else out_dtype) not in (None, torch.bfloat16):
+        return None
+    if kwargs.get("block_size", 16) != 16 or not kwargs.get("use_nvfp4", True):
+        return None
+    alpha = kwargs.get("alpha")
+    if alpha is not None and not isinstance(alpha, torch.Tensor):
+        return None  # a Python float is not the one-value tensor input
+    if _mm_fp4_alpha_problem(alpha):
+        return None
+    a = kwargs.get("a")
+    # Leave out any call the reference would refuse (same checks as the reference).
+    if not all(isinstance(x, torch.Tensor) for x in operands) or _mm_fp4_input_problem(
+        *operands, alpha, kwargs.get("block_size", 16)
+    ):
+        return None
+    # The output C is [M, N]; an out buffer of another shape cannot hold it.
+    if out is not None and tuple(out.shape) != (a.shape[0], kwargs["b"].shape[1]):
+        return None
+    return mm_fp4_trace
+
+
+mm_fp4_trace_dispatch.templates = [mm_fp4_trace]  # type: ignore[attr-defined]
 
 
 # ── BF16 x FP4 GEMM (mm_bf16_fp4, weight-only) ──────────────────────────────

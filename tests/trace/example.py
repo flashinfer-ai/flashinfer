@@ -948,11 +948,25 @@ except Exception:
 # ── GEMM fp4 (Blackwell SM100+: M×7168@2048×7168, block=16) ─────────────────
 try:
     M, K, N, BS4 = 128, 7168, 2048, 16
-    a_fp4 = torch.zeros(M, K, dtype=torch.uint8, device=device)
-    b_fp4 = torch.zeros(K, N, dtype=torch.uint8, device=device)
-    a_d4 = torch.ones(M, K // BS4, dtype=torch.float8_e4m3fn, device=device)
-    b_d4 = torch.ones(K, N // BS4, dtype=torch.float8_e4m3fn, device=device)
-    flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, block_size=BS4)
+    # Packed codes [M, K/2] and [N, K/2]: every byte 0x22 holds two E2M1 codes
+    # of 1.0, so the output is not all zeros. M and N are multiples of 128 and
+    # K/BS4 is a multiple of 4, so each scale tensor is the whole 128x4 buffer.
+    # The scales are all ones, so their byte order does not matter. The scales
+    # are uint8 E4M3 bytes, as nvfp4_quantize returns them. b and its scales
+    # are the transposed views mm_fp4 takes.
+    a_fp4 = torch.full((M, K // 2), 0x22, dtype=torch.uint8, device=device)
+    b_fp4 = torch.full((N, K // 2), 0x22, dtype=torch.uint8, device=device).T
+    a_d4 = torch.ones(M, K // BS4, dtype=torch.float8_e4m3fn, device=device).view(
+        torch.uint8
+    )
+    b_d4 = (
+        torch.ones(N, K // BS4, dtype=torch.float8_e4m3fn, device=device)
+        .view(torch.uint8)
+        .T
+    )
+    # A unit alpha: the CUTLASS backend, which "auto" can select, needs a tensor.
+    alpha4 = torch.ones(1, dtype=torch.float32, device=device)
+    flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, alpha=alpha4, block_size=BS4)
 except Exception:
     pass  # Requires Blackwell (SM100+)
 

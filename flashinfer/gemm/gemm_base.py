@@ -55,7 +55,7 @@ from ..trace.templates.gemm import (
     group_gemm_fp8_nt_groupwise_contiguous_trace,
     mm_bf16_trace,
     mm_tf32_trace,
-    mm_fp4_trace,
+    mm_fp4_trace_dispatch,
     mm_fp8_trace,
     mm_mxfp8_trace,
 )
@@ -11817,7 +11817,7 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
     heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
     bypass=_batch_invariant_requested,
 )
-@flashinfer_api(trace=mm_fp4_trace)
+@flashinfer_api(trace=mm_fp4_trace_dispatch)
 def mm_fp4(
     a: torch.Tensor,
     b: torch.Tensor,
