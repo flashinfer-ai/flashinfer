@@ -4,7 +4,7 @@
 """SDSA (Simplified DSA): sparse attention in which a one-head indexer selects
 the Top-K keys of each query token and an MQA core attends to these keys."""
 
-from .core_attention import core_attention_nvfp4
+from .core_attention import core_attention_fp8, core_attention_nvfp4
 from .indexer import (
     gather_key_sample,
     indexer_scores,
@@ -15,6 +15,7 @@ from .indexer import (
 )
 
 __all__ = [
+    "core_attention_fp8",
     "core_attention_nvfp4",
     "gather_key_sample",
     "indexer_scores",
