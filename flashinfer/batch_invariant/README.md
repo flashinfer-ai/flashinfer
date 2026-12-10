@@ -133,7 +133,7 @@ per-tensor scales needs another wrapper (`tests/attention/test_batch_invariant_a
 
 For `mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4`, `mm_mxfp8_mxfp4` and
 `gemm_fp8_nt_groupwise`, FlashInfer requests the `BATCH_INVARIANT` numerical note from
-cuDNN Frontend 1.34.0 or newer when `batch_invariant=True`.
+cuDNN Frontend 1.35.0 or newer when `batch_invariant=True`.
 cuDNN owns plan selection for both rollout and training forward. The required
 Frontend build must support the requested operand and scale formats on the input device.
 Its CuTe DSL implementation requires `nvidia-cutlass-dsl>=4.8.0`.
