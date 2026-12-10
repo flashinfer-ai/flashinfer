@@ -5619,12 +5619,20 @@ def test_layer_forward_captured_in_every_dispatcher_form(pair):
             eager_fills = _fills(lambda: layer(act, W))
             g, out = _capture(layer, act, W)
             nan = float("nan")
-            for _ in range(2):
-                out.fill_(nan)
-                g.replay()
-                torch.cuda.synchronize()
-                assert torch.equal(bits(out), ref), (pair.name, name, mode, form)
-            assert _fills(g.replay) == eager_fills, (pair.name, name, mode, form)
+            try:
+                for _ in range(2):
+                    out.fill_(nan)
+                    g.replay()
+                    torch.cuda.synchronize()
+                    assert torch.equal(bits(out), ref), (pair.name, name, mode, form)
+                assert _fills(g.replay) == eager_fills, (pair.name, name, mode, form)
+            finally:
+                # End this case's captured-resource lifetime before another
+                # eager profile/capture cycle starts. Keep the replay assertions.
+                try:
+                    torch.cuda.synchronize()
+                finally:
+                    g.reset()
             assert torch.equal(bits(layer(act, W)), ref)
     # the forms the dispatcher picks at these shapes where the sm_107 ranking places them: the decode records swapped,
     # the mid records grouped (another part's ranking is recorded, not asserted)
