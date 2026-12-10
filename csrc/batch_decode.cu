@@ -140,7 +140,7 @@ void BatchDecodeWithPagedKVCacheRun(TensorView float_workspace_buffer,
   check_16b_aligned_rows(q, "q");
   check_16b_aligned_rows(paged_k_cache, "paged_k_cache");
   check_16b_aligned_rows(paged_v_cache, "paged_v_cache");
-  check_16b_aligned_rows(o, "o");
+  check_contiguous_16b_aligned(o, "o");
 
   DecodePlanInfo plan_info;
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));

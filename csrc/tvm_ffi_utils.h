@@ -360,6 +360,13 @@ inline void check_16b_aligned_rows(const TensorView& t, const char* name) {
   check_16b_alignment(t, name);
 }
 
+// The FA2 kernels write the output with packed strides instead of the tensor's strides, so for
+// them the output must be contiguous as well as aligned for the vector stores.
+inline void check_contiguous_16b_aligned(const TensorView& t, const char* name) {
+  check_contiguous(t, name);
+  check_16b_alignment(t, name);
+}
+
 inline void check_same_device(const TensorView& t, const TensorView& reference, const char* name,
                               const char* reference_name) {
   TVM_FFI_CHECK(t.device().device_type == reference.device().device_type &&

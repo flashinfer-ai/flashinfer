@@ -41,7 +41,7 @@ void single_prefill_with_kv_cache(ffi::TensorView q, ffi::TensorView k, ffi::Ten
   check_16b_aligned_rows(q, "q");
   check_16b_aligned_rows(k, "k");
   check_16b_aligned_rows(v, "v");
-  check_16b_alignment(o, "o");
+  check_contiguous_16b_aligned(o, "o");
 
   unsigned int head_dim_qk = q.size(2);
   unsigned int kv_len, qo_len, num_kv_heads, num_qo_heads;

@@ -47,7 +47,7 @@ void single_decode_with_kv_cache(TensorView q, TensorView k, TensorView v, Tenso
   check_16b_alignment(q, "q");
   check_16b_alignment(k, "k");
   check_16b_alignment(v, "v");
-  check_16b_alignment(o, "o");
+  check_contiguous_16b_aligned(o, "o");
   TVM_FFI_ICHECK_EQ(q.size(1), k.size(2));
   TVM_FFI_ICHECK_EQ(v.dtype(), k.dtype());
   unsigned int num_qo_heads = q.size(0);
