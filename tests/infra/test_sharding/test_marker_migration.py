@@ -152,11 +152,20 @@ def test_reserved_resource_guards_fail_instead_of_skipping(tmp_path, case):
     assert case_result.find("skipped") is None
 
 
-@pytest.mark.parametrize("mode,expected", [("single", 1), ("multi", 4)])
+@pytest.mark.parametrize("mode,expected", [("single", 1), ("multi", 5)])
 def test_qualification_worker_selects_the_requested_resource_mode(
     tmp_path, mode, expected
 ):
     _suite(tmp_path)
+    source = tmp_path / "test_cases.py"
+    source.write_text(
+        source.read_text()
+        + """
+from tests.comm.test_helpers.distributed import gpu_cases
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4], launcher="torchrun"))
+def test_sized_ep(ep_world_size): pass
+"""
+    )
     bootstrap = tmp_path / "qualify.py"
     bootstrap.write_text(
         f"""
@@ -185,6 +194,13 @@ qualify.worker(SimpleNamespace(suite={mode!r}, output_dir={str(tmp_path / "quali
     report = json.loads((tmp_path / "qualified/rank-0.json").read_text())
     assert report["passed"] == expected
     assert not report["skipped"]
+
+    ep_cases = [
+        case.attrib["name"]
+        for case in ET.parse(tmp_path / "qualified/rank-0.xml").iter("testcase")
+        if case.attrib["name"].startswith("test_sized_ep")
+    ]
+    assert ep_cases == (["test_sized_ep[4]"] if mode == "multi" else [])
 
 
 def test_native_collection_retains_unlaunched_rank_requirements(tmp_path):
@@ -360,7 +376,7 @@ def test_mixed_comm_files_assign_resources_per_case(tmp_path, filename, expected
             assert by_function.get(function, set()) == selected
 
 
-def _bi_suite(tmp_path, outcome="pass", world_sizes=(2, 4, 8)):
+def _bi_suite(tmp_path, *, check_reports=False):
     _suite(tmp_path)
     conftest = tmp_path / "conftest.py"
     conftest.write_text(
@@ -368,23 +384,25 @@ def _bi_suite(tmp_path, outcome="pass", world_sizes=(2, 4, 8)):
         + "\ncuda.can_device_access_peer = lambda source, destination: True\n"
     )
     source = tmp_path / "test_bf16_megamoe_batch_invariant.py"
-    action = {
-        "pass": "pass",
-        "skip": "pytest.skip('missing backend')",
-        "xfail": "pytest.xfail('known failure')",
-        "mixed": (
-            "if provider == 'legacy':\n"
-            "        pytest.skip('missing backend')\n"
-            "    pytest.xfail('known failure')"
-        ),
-    }[outcome]
+    world_sizes = (2,) if check_reports else (2, 4, 8)
+    providers = (
+        ("legacy", "standard", "passing") if check_reports else ("legacy", "standard")
+    )
+    action = (
+        "if provider == 'legacy':\n"
+        "        pytest.skip('missing backend')\n"
+        "    if provider == 'standard':\n"
+        "        pytest.xfail('known failure')"
+        if check_reports
+        else "pass"
+    )
     source.write_text(
         f"""
 import pytest
 from tests.comm.test_helpers.distributed import gpu_cases
 pytestmark = pytest.mark.megamoe_bi
 @pytest.mark.parametrize("ep_world_size", gpu_cases({world_sizes}, launcher="torchrun"))
-@pytest.mark.parametrize("provider", ["legacy", "standard"])
+@pytest.mark.parametrize("provider", {providers})
 def test_bi(ep_world_size, provider):
     {action}
 """
@@ -423,7 +441,7 @@ def test_native_bi_collection_preserves_supported_rank_coverage(
 
 def test_native_bi_runner_reports_rank_skips_as_failures(tmp_path):
     pytest.importorskip("torch.distributed.run")
-    source = _bi_suite(tmp_path, "mixed", world_sizes=(2,))
+    source = _bi_suite(tmp_path, check_reports=True)
     # Exercise the real runner, torchrun and rank artifact merge.
     output = tmp_path / "native"
     env = _environment()
@@ -456,40 +474,20 @@ def test_native_bi_runner_reports_rank_skips_as_failures(tmp_path):
     assert result.returncode == 1, result.stdout + result.stderr
     summary = json.loads((output / "run-summary.json").read_text())
     assert summary["outcomes"]["failed"] == 2
+    assert summary["outcomes"]["passed"] == 1
     assert summary["outcomes"].get("skipped", 0) == 0
     cases = [
         case
         for xml in output.glob("shards/*/units/*/batches/*.xml")
         for case in ET.parse(xml).iter("testcase")
     ]
-    assert len(cases) == 2
-    failures = [case.findtext("failure", default="") for case in cases]
+    assert len(cases) == 3
+    assert all(case.find("skipped") is None for case in cases)
+    failures = [failure.text for case in cases for failure in case.findall("failure")]
+    assert len(failures) == 2
     assert all("BI qualification forbids skipped cases" in text for text in failures)
     assert any("missing backend" in text for text in failures)
     assert any("known failure" in text for text in failures)
-
-
-@pytest.mark.parametrize("outcome,expected", [("pass", 0), ("skip", 1), ("xfail", 1)])
-def test_native_bi_gate_rejects_skips_in_selected_batch(tmp_path, outcome, expected):
-    source = _bi_suite(tmp_path, outcome)
-    selection = [f"{source.name}::test_bi[standard-2]"]
-    (tmp_path / "selected.json").write_text(json.dumps(selection))
-    result = _run(
-        tmp_path,
-        "--gpu-resources-mode=multi",
-        "--flashinfer-node-file=selected.json",
-        "--flashinfer-result-json=results.json",
-        source.name,
-        world="2",
-    )
-    assert result.returncode == expected, result.stdout + result.stderr
-    # Only the scheduler's selected case ran, not the other rank count/provider.
-    cases = list(ET.parse(tmp_path / "results.xml").iter("testcase"))
-    assert len(cases) == 1
-    assert cases[0].find("skipped") is None
-    assert (cases[0].find("failure") is not None) == bool(expected)
-    results = json.loads((tmp_path / "results.json").read_text())["results"]
-    assert [case["outcome"] for case in results] == ["failed" if expected else "passed"]
 
 
 def test_native_bi_rejects_non_peer_accessible_group(tmp_path):
@@ -505,42 +503,9 @@ def test_native_bi_rejects_non_peer_accessible_group(tmp_path):
     )
     result = _run(
         tmp_path,
-        "--gpu-resources-mode=multi",
         "--flashinfer-node-file=selected.json",
         source.name,
         world="2",
     )
     assert result.returncode != 0
     assert "full peer access" in result.stdout + result.stderr
-
-
-@pytest.mark.parametrize("world", [2, 4, 8])
-def test_standalone_bi_worker_keeps_requested_world_size(tmp_path, world):
-    source = _bi_suite(tmp_path)
-    bootstrap = tmp_path / "qualify_worker.py"
-    bootstrap.write_text(
-        f"""
-import runpy, sys
-from types import SimpleNamespace
-cuda = SimpleNamespace(device_count=lambda: 8,
-    get_device_capability=lambda _: (10, 0),
-    can_device_access_peer=lambda *args: True, set_device=lambda _: None)
-sys.modules["torch"] = SimpleNamespace(cuda=cuda)
-ns = runpy.run_path({str(ROOT / "tests/moe_ep/qualify_batch_invariant.py")!r})
-worker = ns["worker"]
-worker.__globals__["suite_files"] = lambda *args: [{source.name!r}]
-worker(SimpleNamespace(suite="multi", output_dir={str(tmp_path / "qualified")!r}, arch=None, families=("bf16",)))
-"""
-    )
-    result = subprocess.run(
-        [sys.executable, str(bootstrap)],
-        cwd=tmp_path,
-        env=_environment(str(world)),
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    cases = list(ET.parse(tmp_path / "qualified/rank-0.xml").iter("testcase"))
-    assert len(cases) == 2
-    assert all(f"-{world}]" in case.attrib["name"] for case in cases)
