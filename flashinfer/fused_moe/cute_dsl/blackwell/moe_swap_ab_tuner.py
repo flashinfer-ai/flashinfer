@@ -116,16 +116,16 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
     import cutlass
 
     from ....cute_dsl.utils import torch_to_cutlass_dtype
-    from ..moe_utils import get_max_num_permuted_tokens
+    from ..moe_utils import get_max_num_permuted_tokens, prq_reduction_size
     from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
     x = inputs[0]
     w1_weight, w2_weight = runner._weights_for_tuning(inputs)
     is_mxfp8 = runner.quant_mode in ("w4a8", "mxfp8")
     prq2 = runner.quant_mode in ("prq2_w2a4", "prq1_w1a4")
-    # Elements per stored weight element: FP8 1, packed FP4 2, PRQ2 int32 seed
-    # pair 16, PRQ1 uint16 seed 16.
-    weight_packing = 16 if prq2 else 1 if runner.quant_mode == "mxfp8" else 2
+    # Elements per stored weight byte: FP8 1, packed FP4 2; PRQ uint8 seed bytes
+    # through prq_reduction_size.
+    weight_packing = 1 if runner.quant_mode == "mxfp8" else 2
     activation_dtype = cutlass.Float8E4M3FN if is_mxfp8 else cutlass.Float4E2M1FN
     weight_dtype = (
         cutlass.Float8E4M3FN if runner.quant_mode == "mxfp8" else cutlass.Float4E2M1FN
@@ -153,7 +153,11 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
             if not Sm100BlockScaledGroupedGemmKernel.can_implement(
                 m=weight.shape[1],
                 n=route_slots,
-                k=weight.shape[2] * weight_packing,
+                k=(
+                    prq_reduction_size(runner.quant_mode[:4], weight.shape[2])
+                    if prq2
+                    else weight.shape[2] * weight_packing
+                ),
                 output_dtype=output_dtype,
                 activation_dtype=activation_dtype,
                 weight_dtype=weight_dtype,

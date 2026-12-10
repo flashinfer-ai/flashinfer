@@ -22,6 +22,7 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
 )
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
+    prq_seed_words,
     take_deprecated_kwarg,
     allocate_moe_sort_buffers,
     get_max_num_permuted_tokens,
@@ -724,12 +725,14 @@ def launch_w4a16_moe(
 ) -> torch.Tensor:
     """Run BF16 activations against online-decoded NVFP4 expert weights.
 
-    ``prq2_weights=True``: the weights are PRQ2 int32 seed pairs [E, N, K/16]
-    and signed G128 E4M3 scales [E, N, K/128] (the same tensors as
-    ``prq2_w2a4``); requires swap_ab and one-CTA M128 tactics.
-    ``prq1_weights=True``: PRQ1 (1 bit, G128 scales) uint16 seeds [E, N, K/16] (lcg64, 16 weights each) and the same signed G128 scales (the same tensors
-    as ``prq1_w1a4``); same requirements. ``prq1_codebook="dual32"`` expands
-    the same seeds with the dual32 codebook (see ``cute_dsl_fused_moe``).
+    ``prq2_weights=True``: the weights are PRQ2 uint8 seed bytes [E, N, K/4]
+    (one 16-bit seed per 8 weights) and signed G128 E4M3 scales [E, N, K/128]
+    (the same tensors as ``prq2_w2a4``); requires swap_ab and one-CTA M128
+    tactics.
+    ``prq1_weights=True``: PRQ1 uint8 seed bytes [E, N, K/8] (one 16-bit seed
+    per 16 weights) and the same signed scales (the same tensors as
+    ``prq1_w1a4``); same requirements. ``prq1_codebook`` selects the seed
+    expansion (see ``cute_dsl_fused_moe``).
     The old keywords ``nrv2_weights``, ``nrv1_weights`` and ``nrv1_codebook``
     are deprecated aliases.
     """
@@ -751,6 +754,9 @@ def launch_w4a16_moe(
     if (prq2_weights or prq1_weights) and not swap_ab:
         raise ValueError("PRQ W2A16/W1A16 requires swap_ab=True")
     if prq2_weights or prq1_weights:
+        fmt = "prq1" if prq1_weights else "prq2"
+        w1_weight = prq_seed_words(w1_weight, fmt, "w1_weight")
+        w2_weight = prq_seed_words(w2_weight, fmt, "w2_weight")
         arch = get_compute_capability(x.device)
         if arch not in ((10, 0), (10, 3)):
             raise ValueError(

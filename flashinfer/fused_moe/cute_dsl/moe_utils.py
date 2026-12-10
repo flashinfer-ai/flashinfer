@@ -81,6 +81,53 @@ def take_deprecated_kwarg(old_name: str, old_value, new_name: str, new_value, de
     return old_value
 
 
+# PRQ seeds are one uint8 bitstream per weight row, low bits first (the ModelOpt
+# export layout): PRQ1 [N, K/8], PRQ2 [N, K/4], PRQ3 [N, 3K/8]. The kernels read
+# the same bytes as little-endian words: PRQ1 uint16 (one seed per 16 weights),
+# PRQ2 int32 (two seeds per 16 weights), PRQ3 int32 (three words per 32 weights).
+# Name: (seed bytes per 32 weights, kernel word dtype, row layout).
+PRQ_SEED_FORMATS = {
+    "prq1": (4, torch.uint16, "K/8"),
+    "prq2": (8, torch.int32, "K/4"),
+    "prq3": (12, torch.int32, "3K/8"),
+}
+# Scale group sizes along K (one signed E4M3 scale per group).
+PRQ_GROUP_SIZES = (128, 32, 16)
+
+
+def prq_reduction_size(fmt: str, seed_bytes: int) -> int:
+    """Logical K of a PRQ row of ``seed_bytes`` uint8 seed bytes."""
+    per32 = PRQ_SEED_FORMATS[fmt][0]
+    if seed_bytes % per32:
+        raise ValueError(
+            f"{fmt.upper()} seed rows must hold a multiple of {per32} bytes"
+        )
+    return seed_bytes // per32 * 32
+
+
+def prq_seed_words(seeds: torch.Tensor, fmt: str, name: str = "w") -> torch.Tensor:
+    """View uint8 PRQ seed bytes ``[E, N, bytes]`` as the kernel word dtype.
+
+    No copy. Seeds of any other dtype are refused: earlier releases took the
+    uint16/int32 words; ``words.view(torch.uint8)`` gives the bytes.
+    """
+    per32, word, layout = PRQ_SEED_FORMATS[fmt]
+    if seeds.dtype != torch.uint8:
+        raise TypeError(
+            f"{fmt.upper()} seeds {name} must be uint8 seed bytes [E, N, {layout}] "
+            f"(the row bitstream, low bits first), got {seeds.dtype}; "
+            "pass uint16/int32 seed words as words.view(torch.uint8)"
+        )
+    if seeds.dim() != 3 or not seeds.is_contiguous():
+        raise ValueError(
+            f"{fmt.upper()} seeds {name} must be contiguous uint8 [E, N, {layout}]"
+        )
+    prq_reduction_size(fmt, seeds.shape[2])
+    if seeds.data_ptr() % 4:
+        raise ValueError(f"{fmt.upper()} seeds {name} must be 4-byte aligned")
+    return seeds.view(word)
+
+
 # NVFP4 stores two E2M1 values per byte and one E4M3 scale per block.
 NVFP4_VALUES_PER_BYTE = 2
 NVFP4_BLOCK_SIZE = 16

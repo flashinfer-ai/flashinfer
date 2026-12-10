@@ -2465,6 +2465,13 @@ def cute_dsl_fused_moe(
         (SM100/SM103) with ``swap_ab=True``. The existing path requires fused
         finalize and does not support SiTU. Neither mode supports Rubin or
         per-token scales.
+        PRQ modes (``swap_ab=True``, SM100/SM103): ``"prq2_w2a4"`` and
+        ``"prq1_w1a4"`` take packed NVFP4 input, ``"prq2_w2a16"`` and
+        ``"prq1_w1a16"`` BF16 input. ``w1_weight`` / ``w2_weight`` are uint8
+        seed bytes, one bitstream per row, low bits first: PRQ2
+        ``[E, N, K/4]``, PRQ1 ``[E, N, K/8]``. ``w1_weight_sf`` /
+        ``w2_weight_sf`` are signed E4M3 scales ``[E, N, K/128]`` (uint8 or
+        ``float8_e4m3fn``). ``w1_alpha`` / ``w2_alpha`` scale each expert.
     situ_beta : Optional[float]
         When set with ``ActivationType.Swiglu``, use the SiTU gate
         ``beta * tanh(gate / beta) * sigmoid(gate)``.

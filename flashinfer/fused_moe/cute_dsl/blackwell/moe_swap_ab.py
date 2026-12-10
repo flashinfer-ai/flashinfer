@@ -39,6 +39,7 @@ from flashinfer.utils import get_compute_capability
 from ..moe_utils import (
     canonicalize_prq_name,
     normalize_cute_dsl_moe_activation_type,
+    prq_seed_words,
     take_deprecated_kwarg,
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
@@ -361,10 +362,18 @@ PRQ1_DUAL32_WEIGHT_DTYPE = "prq1_dual32"
 SEED_WEIGHT_DTYPES = (PRQ2_WEIGHT_DTYPE, PRQ1_WEIGHT_DTYPE, PRQ1_DUAL32_WEIGHT_DTYPE)
 
 
+def _prq_seed_view(b, b_dtype):
+    """PRQ uint8 seed bytes -> the kernel word view (no copy); others unchanged."""
+    if b_dtype not in SEED_WEIGHT_DTYPES:
+        return b
+    return prq_seed_words(b, b_dtype[:4], "b")
+
+
 def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
     """Seed weights: False, or the codec name ("prq2", "prq1" or "prq1_dual32").
 
-    PRQ2: int32 seed pairs [E, N, K/16]; PRQ1 (1 bit, G128 scales): uint16 seeds [E, N, K/16]
+    ``b`` is the kernel word view of the uint8 seed bytes (``_prq_seed_view``):
+    PRQ2 int32 seed pairs [E, N, K/16]; PRQ1 (1 bit) uint16 seeds [E, N, K/16]
     (lcg64, or dual32 for "prq1_dual32"). All use uint8 signed G128
     scales [E, N, K/128].
     """
@@ -476,6 +485,7 @@ def launch_gather_gemm(
     prq2_operand_a = take_deprecated_kwarg(
         "nrv2_operand_a", nrv2_operand_a, "prq2_operand_a", prq2_operand_a, None
     )
+    b = _prq_seed_view(b, b_dtype)
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
     if a.dtype == torch.uint8:
         reduction = a.shape[1] * 2
@@ -700,6 +710,7 @@ def launch_finalize_gemm(
     prq2_operand_a = take_deprecated_kwarg(
         "nrv2_operand_a", nrv2_operand_a, "prq2_operand_a", prq2_operand_a, None
     )
+    b = _prq_seed_view(b, b_dtype)
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
     prq2_weights = _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size)
     a_dtype_cutlass = get_cutlass_dtype(a_dtype)

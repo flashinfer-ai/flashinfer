@@ -228,7 +228,7 @@ def test_prq2_expansion_matches_lcg_rule():
     gen = torch.Generator().manual_seed(3)
     seeds, scales = make_prq2_weights(1, 128, 128, generator=gen, device="cpu")
     payload, sf = expand_prq2_to_nvfp4(seeds, scales)
-    first = int(seeds[0, 0, 0]) & 0xFFFF
+    first = int(seeds.view(torch.int32)[0, 0, 0]) & 0xFFFF
     word = (first * 1664525 + 1013904223) & 0xFFFFFFFF
     if int(scales[0, 0, 0]) & 0x80:
         word ^= 0x88888888

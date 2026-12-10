@@ -60,6 +60,7 @@ from .blackwell.moe_w4a16_kernel import Sm100W4A16GroupedGemmKernel
 from .moe_utils import (
     W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES,
     canonicalize_prq_name,
+    prq_reduction_size,
     deprecated_alias_property,
     take_deprecated_kwarg,
     normalize_cute_dsl_moe_activation_type,
@@ -1501,7 +1502,13 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         ) -> bool:
             m = weight.shape[1]
             seeds = self.prq2_weights or self.prq1_weights
-            k = weight.shape[2] * (16 if seeds else 2)
+            k = (
+                prq_reduction_size(
+                    "prq1" if self.prq1_weights else "prq2", weight.shape[2]
+                )
+                if seeds
+                else weight.shape[2] * 2
+            )
             mma_tiler_mnk, cluster_shape_mn, _ = gemm_tactic
             if seeds and mma_tiler_mnk[0] != 128:
                 return False
