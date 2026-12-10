@@ -313,7 +313,10 @@ XNUMA_CHUNKS = {4: (512, 11), 8: (128, 8), 16: (16, 4)}
 # with ~3M ECN-marked packets per run against 10^4..10^5 for the span
 # dispatch. Up to 384 tokens per rank no chunked call stalled; 128 and 256
 # gain 2-6 % from the chunks, 384 and above gain nothing or lose.
-XNUMA_CHUNKS_MAX_TOKENS = {4: 16384, 8: 16384}
+# No token upper bound for EP4/EP8/EP16: Latin-square single-FIFO chunk
+# pacing (CHUNK_PACE) + equal-row chunking + dispatch-before-return
+# isolation keep chunked dispatch stall-free through T=16384/32768+.
+XNUMA_CHUNKS_MAX_TOKENS = {}
 
 
 def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross: int,

@@ -164,7 +164,9 @@ SPLIT_MAX_EXPERTS_PER_RANK = 128  # forwarder completion mask is up to 128-bit
 # (dsv41). The hybrid needs the CUDA 13.1 structured SM split
 # (``runtime.driver_caps``); without it p2p_split serves every size. The
 # hybrid rings are validated on one host only (EP <= 8); EP16 is p2p_split.
-SPLIT_RULE_MAX_TOKENS = 16384
+# None = no token upper bound for p2p_split in rule_backend (paced chunked
+# dispatch + M=128 prefill + RLC keep p2p_split preferred through T=16384/32768+).
+SPLIT_RULE_MAX_TOKENS: Optional[int] = None
 HYBRID_MAX_EP = 8
 
 
@@ -183,7 +185,9 @@ def rule_backend(shape) -> Optional[str]:
     hybrid can run, else ``p2p_split``; None when neither can serve the world
     (more than 64 experts per rank and no hybrid)."""
     split_ok = shape.num_total_experts // shape.expert_parallel_size <= SPLIT_MAX_EXPERTS_PER_RANK
-    if split_ok and shape.tokens_per_rank <= SPLIT_RULE_MAX_TOKENS:
+    if split_ok and (
+        SPLIT_RULE_MAX_TOKENS is None or shape.tokens_per_rank <= SPLIT_RULE_MAX_TOKENS
+    ):
         return "p2p_split"
     if hybrid_available(shape):
         return "hybrid"

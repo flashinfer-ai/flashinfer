@@ -531,7 +531,7 @@ def test_host_p2p_domain_runs_p2p_direct_over_both_sockets(monkeypatch) -> None:
     assert tuned_table.topology_of(one_domain) == "ep8_1domain"
 
 
-@pytest.mark.parametrize("tokens", (16, 128, 512, 4096))
+@pytest.mark.parametrize("tokens", (16, 128, 512, 4096, 16384, 32768))
 def test_cross_numa_default_is_p2p_split_on_any_sm_count(tokens: int) -> None:
     """Decode-to-prefill sizes of a cross-NUMA EP8 on another device (e.g.
     156-SM RTX 6000D) stay on p2p_split (its table anchors, else the vendored
@@ -628,20 +628,29 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
 
 
 def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
-    """With CHUNK_PACE + overlap_sender (standalone b2536ac1 / 80b9a932),
-    chunked p2p_split dispatch scales cleanly through T=16384 on EP4 & EP8."""
+    """With CHUNK_PACE + equal-row chunking + dispatch-before-return isolation,
+    chunked p2p_split dispatch has no token upper bound on EP4, EP8, or EP16."""
     from moe_sm120_mxfp4mxfp8_split.heuristic import (
-        XNUMA_CHUNKS_MAX_TOKENS,
-        select_xnuma_chunks,
+        XNUMA_CHUNKS_MAX_TOKENS as W4_MAX_TOKENS,
+        select_xnuma_chunks as w4_select_xnuma_chunks,
+    )
+    from moe_sm120_mxfp8_split.heuristic import (
+        XNUMA_CHUNKS_MAX_TOKENS as W8_MAX_TOKENS,
+        select_xnuma_chunks as w8_select_xnuma_chunks,
     )
 
-    assert XNUMA_CHUNKS_MAX_TOKENS[4] == 16384
-    assert XNUMA_CHUNKS_MAX_TOKENS[8] == 16384
-    for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
-        assert select_xnuma_chunks(64, 8, 4, experts) == 0
-        for tokens in (128, 168, 256, 320, 384, 512, 1024, 2048, 4096, 8192):
-            assert select_xnuma_chunks(tokens, 8, 4, experts) == 8, tokens
-    assert select_xnuma_chunks(4096, 16, 12, 24) == 4
+    for max_tokens, select_chunks in (
+        (W4_MAX_TOKENS, w4_select_xnuma_chunks),
+        (W8_MAX_TOKENS, w8_select_xnuma_chunks),
+    ):
+        assert max_tokens == {}
+        for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
+            assert select_chunks(64, 8, 4, experts) == 0
+            for tokens in (128, 168, 256, 320, 384, 512, 1024, 2048, 4096, 8192, 16384, 32768):
+                assert select_chunks(tokens, 8, 4, experts) == 8, tokens
+        for tokens in (512, 4096, 16384, 32768):
+            assert select_chunks(tokens, 4, 3, 96) == 11, tokens
+        assert select_chunks(4096, 16, 12, 24) == 4
 
 
 def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(
