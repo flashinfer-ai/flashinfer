@@ -109,6 +109,7 @@ from .fused_moe.backends.specialized.registry import gen_specialized_moe_aot_mod
 from .jit.nvfp4_attention_sm120 import gen_nvfp4_attention_sm120_module
 from .jit.fp8_quantization import gen_mxfp8_quantization_sm100_module
 from .jit.cudnn_frost import FROST_DTYPES, gen_cudnn_frost_moe_module
+from .jit.fused_qk_norm_rope import gen_fused_qk_norm_rope_module
 from .jit.fused_moe import (
     gen_alphamoe_fused_router_module,
     gen_alphamoe_sm100_module,
@@ -210,6 +211,9 @@ from .jit.cake_concat_mla_kv_quant_fp8 import (
 )
 from .jit.cake_grouped_mxfp8_quantize import (
     aot_specs as gen_cake_grouped_mxfp8_quantize_aot_modules,
+)
+from .jit.cake_deco_fp8_attention import (
+    aot_specs as gen_cake_deco_fp8_attention_aot_modules,
 )
 from .jit.cake_bf16_bmm_swap_ab import (
     aot_specs as gen_cake_bf16_bmm_swap_ab_aot_modules,
@@ -817,8 +821,9 @@ def gen_all_modules(
         jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
-    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x and 9.x targets.
-    if has_sm80 or has_sm90:
+    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
+    # targets.
+    if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
     # Cake SM120 block-64 block-sparse attention (backend="vsa_sm120_blk64" of
     # BlockSparseAttentionWrapper): the bfloat16 and float16 programs, one
@@ -866,6 +871,19 @@ def gen_all_modules(
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_100a"))
     if has_sm103a_exact:
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_103a"))
+
+    # Cake FP8 DeCo-Attention (deco_fp8_attention): five-stage pipeline across
+    # SM90, SM100, SM103 and SM107.
+    if sm_capabilities.get("sm90a_exact", False):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_90a"))
+    if has_sm100a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_100a"))
+    if has_sm103a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_103a"))
+    if sm_capabilities.get("sm107a_exact", False) and get_cuda_version() >= Version(
+        "13.4"
+    ):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_107a"))
 
     # Register the physical source-closed portfolio independently for each
     # exact Blackwell target. Each JitSpec contains one generated selector TU.
@@ -1303,6 +1321,7 @@ def gen_all_modules(
             gen_api_log_stats_module(),
             gen_cascade_module(),
             gen_mhc_module(),
+            gen_fused_qk_norm_rope_module(),
             gen_norm_module(),
             gen_page_module(),
             gen_quantization_module(),

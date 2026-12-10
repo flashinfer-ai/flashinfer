@@ -170,9 +170,9 @@ or NIXL-only, directly:
 
 ```shell
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_layer_multirank.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 ```
 
 **4. Host-only mock tests** (no GPU fabric / no NIXL build needed) are part of
@@ -1254,7 +1254,7 @@ To run just the layer graph tests (`--backend=nixl_ep` selects NIXL instead):
 ```bash
 torchrun --nproc_per_node=4 -m pytest \
     tests/moe_ep/test_split_layer_cudagraph_multirank.py \
-    -v -m "nvep and gpu_4" --backend=nccl_ep
+    -v -m "nvep and gpu_resources" --backend=nccl_ep
 ```
 
 ## Fault tolerance
@@ -1417,7 +1417,7 @@ Or directly (needs ≥4 GPUs):
 # stalled-rank pytest half — every process survives
 torchrun --nproc_per_node=4 -m pytest \
   tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \
-  -m "nvep and gpu_4" --backend=nccl_ep      # then --backend=nixl_ep
+  -m "nvep and gpu_resources" --backend=nccl_ep      # then --backend=nixl_ep
 
 # hard-kill half — a rank really dies, so judge by SMOKE_RESULT count, not exit code
 torchrun --nproc_per_node=4 --max-restarts=0 \

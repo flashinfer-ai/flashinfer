@@ -3,7 +3,7 @@
 Launched via torchrun:
     torchrun --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \\
-        -m "nvep and gpu_4" --backend=nccl_ep      # or nixl_ep
+        -m "nvep and gpu_resources" --backend=nccl_ep      # or nixl_ep
 
 Injection method: a STALLED rank, not a killed one. NIXL's own elastic test
 kills a worker with SIGTERM, but under ``torchrun -m pytest`` that tears down
@@ -123,7 +123,7 @@ def _build_layer(comm_backend, rank, world_size, num_tokens, num_experts, hidden
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_fault_tolerance_detect_reconcile_degrade_readmit(comm_backend):
     """Walk the whole FT state machine with one stalled rank."""
     import torch
@@ -238,7 +238,7 @@ def test_fault_tolerance_detect_reconcile_degrade_readmit(comm_backend):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_readmit_restores_full_strength(comm_backend):
     """clear_faults(readmit=True) puts a merely-delayed rank back in service.
 

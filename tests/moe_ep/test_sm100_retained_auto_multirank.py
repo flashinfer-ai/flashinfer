@@ -179,7 +179,7 @@ def _check(actual, expected, *, exact=False):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize(
     "kind", ["bf16_nvfp4", "nvfp4", "bf16", "bf16_mxfp8_e4m3", "bf16_mxfp8_e5m2"]
 )
@@ -335,7 +335,7 @@ def test_retained_ep1_without_a_process_group(
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.filterwarnings("error:The CUDA Graph is empty:UserWarning")
 def test_retained_nvfp4_cake_tuning_matches_both_output_modes(

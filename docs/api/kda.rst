@@ -345,6 +345,30 @@ CUDA 12.9 or newer uses one ``sm_100f`` module on CC 10.0 and CC 10.3.
 Unsupported devices or contracts raise an error without falling back to
 another KDA implementation.
 
+Host copy of ``cu_seqlens`` for serving
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The packed prefill routes that schedule on the host (small-BH, Cake, and the
+CuTe DSL decomposed variant) read ``cu_seqlens`` back from the device, which
+synchronizes the stream, so the call waits for every kernel queued before it.
+A serving step that changes the offsets every call cannot reuse a cached read
+anyway. On the small-BH, Cake, PTX, TIRx and persistent routes the read is
+cached per offsets tensor only when the tensor has a version counter, so it is
+never cached under ``torch.inference_mode``. A framework that already holds the
+batch offsets on the host (for example vLLM's ``query_start_loc_cpu``) should
+pass them as ``recurrent_kda(..., cu_seqlens_host=...)``, a 1-D CPU tensor or
+a sequence of ints with the same values as ``cu_seqlens``. The values are
+trusted and not compared with the device tensor, so the host and device copies
+must describe the same batch. The hint is honoured by the small-BH, Cake,
+CuTe DSL (including persistent), PTX and TIRx routes; the SM120 and cuDNN
+routes ignore it.
+Without the hint, the CuTe DSL decomposed and engine routes memoize the
+offsets contents per int64 tensor object. Under ``torch.inference_mode`` there
+is no version counter, so an int64 offsets buffer refilled in place with a
+different segmentation is not detected; offsets of another dtype are cast and
+re-read on every call. Pass ``cu_seqlens_host`` (always honoured) or use a new
+tensor.
+
 Frozen / speculative-verify mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -462,15 +486,15 @@ Cake runs these calls with a state on the launch of
 :func:`flashinfer.prepare_bf16_kda_prefill`:
 
 * ``lower_bound=None`` with an FP32 state pool;
-* on CC 10.3, ``lower_bound=None`` with a BF16 state, at most 32
-  sequence-head tasks, and a longest sequence of at least 3,072 tokens; with
-  an explicit ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks
-  or 2,048 tokens at up to 64 tasks. The affine split route for one
-  fixed-layout sequence of at least 8,192 tokens keeps its calls;
-* on CC 10.3 with an explicit ``prefill_workspace``, ``lower_bound`` in
-  ``[-5.0, 0.0)`` with an FP32 state pool, at most 64 sequence-head tasks
-  (fewer than 64 in the fixed layout), and a longest sequence of at least 512
-  tokens.
+* ``lower_bound=None`` with a BF16 state, at most 32 sequence-head tasks, and
+  a longest sequence of at least 3,072 tokens; with an explicit
+  ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks or 2,048
+  tokens at up to 64 tasks. Without an explicit ``prefill_workspace``, the
+  affine split route keeps its calls of one fixed-layout sequence of at least
+  8,192 tokens;
+* with an explicit ``prefill_workspace``, ``lower_bound`` in ``[-5.0, 0.0)``
+  with an FP32 state pool, at most 64 sequence-head tasks (fewer than 64 in
+  the fixed layout), and a longest sequence of at least 512 tokens.
 
 The standard AOT build does not include the modules of this launch. With JIT
 enabled, the first call that needs one of them compiles it, which can take
@@ -526,9 +550,11 @@ second 32-token chunk when the carried state matters. That work uses scalar
 state decay. On either capability, fixed-layout
 calls with at most eight total sequence/head tasks, at most eight heads, and at
 least 2,048 tokens per sequence use the small-BH owner/helper schedule when all
-eight CTAs per task can reside concurrently. Calls outside that measured region
-continue through the existing direct or fallback route; it is not a public-input
-allowlist.
+eight CTAs per task can reside concurrently. Calls with an FP32 state pool, an
+explicit ``prefill_workspace``, and ``lower_bound`` in ``[-5.0, 0.0)`` run on
+the prepared launch instead (see the list above). Calls outside that measured
+region continue through the existing direct or fallback route; it is not a
+public-input allowlist.
 
 The dense beta-TMA BT16 one-wave route uses the S9 chain schedule when both
 value-split CTAs for every task fit in one device wave.

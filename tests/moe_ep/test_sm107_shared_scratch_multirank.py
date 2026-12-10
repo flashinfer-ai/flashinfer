@@ -86,7 +86,7 @@ def _check_failed_group_cleanup(layer, profiles, rank, monkeypatch, failure):
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.parametrize(
     "kind,profiles",
     [

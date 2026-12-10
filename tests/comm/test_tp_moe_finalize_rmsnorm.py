@@ -17,6 +17,7 @@ from flashinfer.comm import (
     supports_tp_moe_finalize_rmsnorm,
     tp_moe_finalize_rmsnorm,
 )
+from tests.comm.test_helpers.distributed import gpu_cases
 
 TOPK = 8
 HIDDEN_SIZE = 4096
@@ -840,7 +841,7 @@ def _path_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("path", ["auto", "expert", "token", "token1"])
 @pytest.mark.parametrize("routing_fp32", [False, True])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
@@ -874,7 +875,7 @@ def test_tp_moe_finalize_rmsnorm_paths(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_tp_moe_finalize_rmsnorm_eager_and_cudagraph(world_size: int) -> None:
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("TP MoE finalize requires SM100, SM103, or SM107")
@@ -889,7 +890,7 @@ def test_tp_moe_finalize_rmsnorm_eager_and_cudagraph(world_size: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("site", ["workspace", "scratch"])
 def test_tp_moe_finalize_rmsnorm_allocation_failure_is_rank_consistent(
     world_size: int, site: str
@@ -1093,7 +1094,7 @@ def _cake_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("backend", ["cake", "auto"])
 @pytest.mark.parametrize("routing_fp32", [False, True])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
@@ -1513,7 +1514,7 @@ def _per_expert_h8192_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]))
 @pytest.mark.parametrize("path", ["auto", "expert", "token", "token1"])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
 def test_tp_moe_finalize_rmsnorm_hidden8192_per_expert_fp32(

@@ -22,6 +22,7 @@ import warnings
 import pytest
 import torch
 import torch.distributed as dist
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 def _weights(e, n, k, generator):
@@ -466,13 +467,14 @@ def _sm120_gpus(n):
 _CUTEDSL = os.environ.get("FLASHINFER_TEST_SM120_CUTEDSL") == "1"
 
 
-@pytest.mark.parametrize("ep", [2, 4, 8])
+@pytest.mark.parametrize("ep", gpu_cases([2, 4, 8]))
 def test_sm120_nosync(ep):
     if not _sm120_gpus(ep):
         pytest.skip(f"requires {ep} SM120 GPUs")
     _run(_args(ep=ep))
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("routing", ["hot", "empty", "invalid"])
 def test_sm120_nosync_skewed_routing(routing):
     """Every route on the same experts, every route masked, and out-of-range or repeated ids."""
@@ -481,7 +483,7 @@ def test_sm120_nosync_skewed_routing(routing):
     _run(_args(routing=routing, repeats=3))
 
 
-@pytest.mark.parametrize("ep", [2, 4, 8])
+@pytest.mark.parametrize("ep", gpu_cases([2, 4, 8]))
 def test_sm120_nosync_w4a4(ep):
     """activation="mxfp4": the staged rows and the FC1 output are E2M1; checked against the
     reference with that quantization."""
@@ -491,6 +493,7 @@ def test_sm120_nosync_w4a4(ep):
 
 
 @pytest.mark.parametrize("routing", ["hot", "empty", "invalid"])
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_w4a4_skewed_routing(routing):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
@@ -498,6 +501,7 @@ def test_sm120_nosync_w4a4_skewed_routing(routing):
 
 
 @pytest.mark.parametrize("tokens_per_item", [8, 16, 24, 32])
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_w4a4_tokens_per_item(tokens_per_item):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
@@ -515,6 +519,7 @@ def test_sm120_nosync_w4a4_tokens_per_item(tokens_per_item):
     [(4096, 2048, 256, 6), (5120, 2304, 384, 6), (4096, 2048, 288, 8)],
     ids=["dsv4_flash", "dsv41_flash", "glm53_flash"],
 )
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_w4a4_model_shapes(hidden, intermediate, experts, topk):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
@@ -530,6 +535,7 @@ def test_sm120_nosync_w4a4_model_shapes(hidden, intermediate, experts, topk):
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("uneven", [False, True], ids=["even", "uneven"])
 def test_sm120_nosync_switch(uneven):
     """Capacity 512: calls up to 224 tokens per rank run the nosync kernel, larger ones the
@@ -548,6 +554,7 @@ def test_sm120_nosync_switch(uneven):
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_threshold():
     """A lower NosyncOptions.max_tokens_per_rank moves the switch point."""
     if not _sm120_gpus(4):
@@ -580,6 +587,7 @@ def test_nosync_token_limit():
     assert nosync_token_limit(128, 16, 64, 8, 8) == 16
 
 
+@pytest.mark.gpu_resources(count=8)
 @pytest.mark.parametrize(
     "experts,topk,limit,tokens",
     [
@@ -601,7 +609,7 @@ def test_sm120_nosync_tokens_per_expert(experts, topk, limit, tokens):
     )
 
 
-@pytest.mark.parametrize("ep", [4, 8])
+@pytest.mark.parametrize("ep", gpu_cases([4, 8]))
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,topk",
     [(4096, 2048, 256, 6), (5120, 2304, 384, 6), (4096, 2048, 288, 8)],
@@ -623,6 +631,7 @@ def test_sm120_nosync_model_shapes(ep, hidden, intermediate, experts, topk):
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("tokens_per_item", [8, 16, 24, 32, 64])
 def test_sm120_nosync_tokens_per_item(tokens_per_item):
     """Every work-item width, forced, at token counts below and above it."""
@@ -631,6 +640,7 @@ def test_sm120_nosync_tokens_per_item(tokens_per_item):
     _run(_args(tokens=[1, 20, 64, 128], tokens_per_item=tokens_per_item))
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("hidden", [256, 768])
 def test_sm120_nosync_cutedsl_fallback(hidden):
     """cutedsl as the fallback, at hidden sizes whose MXFP8 scale row (hidden / 32 bytes) is not a
@@ -650,7 +660,7 @@ def test_sm120_nosync_cutedsl_fallback(hidden):
 _NIC = os.environ.get("FLASHINFER_TEST_MEGAMOE_SM120_NIC") == "1"
 
 
-@pytest.mark.parametrize("ep", [2, 4, 8])
+@pytest.mark.parametrize("ep", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("routing", ["random", "hot", "empty", "invalid"])
 def test_sm120_nosync_nic_transport(ep, routing):
     """Every pair over NCCL GIN (transport="nic"): same results as P2P."""
@@ -663,6 +673,7 @@ def test_sm120_nosync_nic_transport(ep, routing):
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_w4a4_nic_transport():
     """activation="mxfp4" over NCCL GIN: the packed rows, slot tables and partials."""
     if not _NIC:
@@ -680,6 +691,7 @@ def test_sm120_nosync_w4a4_nic_transport():
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_sm120_nosync_auto_transport():
     """transport="auto": P2P where NCCL maps the pair, GIN elsewhere, with uneven rows, across
     the switch point."""
@@ -705,6 +717,7 @@ def test_sm120_nosync_auto_transport():
     "transport,activation",
     [("auto", "mxfp8"), ("nic", "mxfp8"), ("nic", "mxfp4")],
 )
+@pytest.mark.gpu_resources(count=8)
 def test_sm120_nosync_chunked_rows(transport, activation):
     """Chunked GIN rows at DeepSeek-V4.1-Flash's shape: from ~86 tokens per rank (MXFP8 rows) a
     GIN source's rows come in chunks of local experts, each FC1 item gated on its chunk; below, one
@@ -733,6 +746,7 @@ def test_sm120_nosync_chunked_rows(transport, activation):
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 @pytest.mark.parametrize("transport", ["p2p", "nic"])
 def test_sm120_nosync_wide_build(transport):
     """The build for groups of 9 to 32 ranks, on one host: same results as the default build."""
@@ -758,6 +772,9 @@ def test_sm120_nosync_wide_build(transport):
 _MULTIHOST = os.environ.get("FLASHINFER_TEST_MEGAMOE_SM120_MULTIHOST") == "1"
 
 
+@pytest.mark.gpu_resources(
+    count=16, launcher="torchrun", ranks=16, architecture=120, nodes=(2,)
+)
 @pytest.mark.parametrize("routing", ["random", "hot", "empty", "invalid"])
 @pytest.mark.parametrize("cake_transport", ["all_gin", "lsa_where_reachable"])
 def test_sm120_nosync_multihost(routing, cake_transport):
@@ -783,6 +800,9 @@ def test_sm120_nosync_multihost(routing, cake_transport):
     _worker(int(os.environ["RANK"]), args)
 
 
+@pytest.mark.gpu_resources(
+    count=16, launcher="torchrun", ranks=16, architecture=120, nodes=(2,)
+)
 @pytest.mark.parametrize("activation", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,topk",
@@ -812,6 +832,7 @@ def test_sm120_nosync_multihost_model_shapes(
     _worker(int(os.environ["RANK"]), args)
 
 
+@pytest.mark.gpu_resources(count=8)
 @pytest.mark.parametrize("cake_transport", ["all_gin", "lsa_where_reachable"])
 def test_sm120_nosync_follows_cake_table(cake_transport):
     """transport=None: the nosync kernel takes the per-pair table the cake backend resolved
@@ -834,6 +855,7 @@ def test_sm120_nosync_follows_cake_table(cake_transport):
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_follows_cake_table_after_create_workspace():
     """transport=None on a P2P table (cake "all_lsa"): the default workspace can still be
     configured (create_workspace with knobs) after the layer is built; the nosync kernel takes
@@ -850,6 +872,7 @@ def test_sm120_nosync_follows_cake_table_after_create_workspace():
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("epoch_start", [2**31 - 3, 2**32 - 3], ids=["int32", "uint32"])
 def test_sm120_nosync_epoch_wrap(epoch_start):
     """The calls cross the epoch's signed (2^31) and unsigned (2^32) wrap: no stale flag passes a
@@ -1068,7 +1091,7 @@ def _run_standalone(args):
 
 
 @pytest.mark.parametrize("activation", ["mxfp8", "mxfp4", "nvfp4"])
-@pytest.mark.parametrize("ep", [2, 4])
+@pytest.mark.parametrize("ep", gpu_cases([2, 4]))
 def test_sm120_nosync_standalone_activations(activation, ep):
     """The kernel as the only backend of the layer (no cake fallback), per activation format:
     NVFP4 is available only this way (the cake and cutedsl backends do not take NVFP4 weights)."""
@@ -1078,6 +1101,7 @@ def test_sm120_nosync_standalone_activations(activation, ep):
 
 
 @pytest.mark.parametrize("tokens_per_item", [8, 16, 32])
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_nvfp4_tokens_per_item(tokens_per_item):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
@@ -1097,6 +1121,7 @@ def test_sm120_nosync_nvfp4_tokens_per_item(tokens_per_item):
     [(4096, 2048, 256, 6), (5120, 2304, 384, 6), (4096, 2048, 288, 8)],
     ids=["dsv4_flash", "dsv41_flash", "glm53_flash"],
 )
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_nvfp4_model_shapes(hidden, intermediate, experts, topk):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
@@ -1231,6 +1256,7 @@ def _shared_expert_worker(rank, ep):
     dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=4)
 def test_sm120_nosync_off_with_cake_shared_expert():
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
@@ -1307,6 +1333,7 @@ def _geometry_worker(rank, ep):
     dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_sm120_nosync_off_for_unsupported_geometry():
     if not _sm120_gpus(2):
         pytest.skip("requires 2 SM120 GPUs")

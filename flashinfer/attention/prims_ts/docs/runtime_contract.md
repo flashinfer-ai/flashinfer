@@ -29,10 +29,11 @@ not need a new plan.
 
 | Family | Workspace | Size query | Initialization |
 | --- | --- | --- | --- |
-| Context | None (no split reduction) | None | None |
-| Paged decode | Caller or plan-allocated byte arena | `get_prims_ts_batch_decode_workspace_size` | Control area must be zero before the first launch |
-| QToken-KV-block sparse | Caller arena passed to `plan()`: route metadata and decode scratch in disjoint regions | `get_q_token_kv_block_sparse_workspace_size` | The first eager `run()` initializes split-KV scratch |
-| Dense MLA | Split-KV scratch | `get_prims_ts_batch_mla_decode_workspace_size` | Not required |
+| Context | None for paged / dense / causal / SWA; optional caller arena for contiguous VC, Sage, or variable-window scratch | `get_prims_ts_batch_prefill_workspace_size` | Not required |
+| Paged decode | Caller or plan-allocated byte arena | `get_prims_ts_batch_decode_workspace_size`, `get_prims_ts_batch_decode_max_workspace_size` | Control area must be zero before the first launch |
+| QToken-KV-block sparse | Caller arena passed to `plan()`: route metadata and decode scratch in disjoint regions | `get_q_token_kv_block_sparse_workspace_size`, `get_q_token_kv_block_sparse_max_workspace_size` | Zero the buffer once for shared workspaces, or let the first eager `run()` zero the tail control area |
+| Block sparse | Optional caller or plan-allocated route + Sage scratch arena | `get_prims_ts_block_sparse_workspace_size` | Not required |
+| Dense MLA | Split-KV scratch | `get_prims_ts_batch_mla_decode_workspace_size`, `get_prims_ts_batch_mla_decode_max_workspace_size` | Not required |
 | Sparse MLA | Split-KV scratch | `get_prims_ts_sparse_mla_decode_workspace_size` (takes the `plan()` arguments) | Not required |
 
 A workspace is a contiguous `torch.int8` or `torch.uint8` CUDA tensor on the
@@ -48,9 +49,9 @@ The decode arena ([`decode/launch.py`](../variants/decode/launch.py)
 `make_decode_workspace_layout` / `bind_decode_workspace`, sections from
 [`common/workspace.py`](../common/workspace.py)) puts the split-KV partial
 outputs and their FP32 statistics at offset 0. The zero-at-rest control area
-(query offsets, sink slot, split-completion counters) is laid out last and
-anchored to the end of the buffer, whatever its size. Every section starts on a
-256-byte boundary.
+(query offsets, sink slot, split-completion counters, route-order counter) is
+laid out last with a fixed per-device counter reserve and anchored to the end of
+the buffer, whatever its size. Every section starts on a 256-byte boundary.
 
 ```mermaid
 flowchart LR
@@ -80,12 +81,15 @@ Initialization rules:
 - `BatchDecodePagedTSWrapper.plan()` zeroes the control area unless
   `initialize_workspace=False`, which hands that duty to the caller.
 - `batch_decode_with_paged_kv_cache` with a caller `workspace_buffer` does not
-  zero it. Zero it before the first launch, and again whenever a layout input
-  (including `batch_size`) changes, because section offsets can move while the
-  compiled callable is reused.
-- Plans for one device may share one buffer of at least the largest queried
-  size: zero the whole buffer once, bind the same full tensor (not slices) to
-  every plan, and plan and launch them on one stream.
+  zero it. Zero it before the first launch, and re-zero whenever you switch to
+  a smaller slice, a different buffer extent, or an incompatible attention
+  family (such as Context, Block-Sparse, or MLA) that may overwrite the tail
+  control area.
+- Decode and QToken plans for one device may share one unchanged full buffer of
+  at least the largest queried size (`get_prims_ts_batch_decode_max_workspace_size`
+  or `get_q_token_kv_block_sparse_max_workspace_size`): zero the whole buffer
+  once, pass the same full tensor (not slices) to every plan, and launch them
+  on one stream.
 
 ## `validate=False` obligations
 
