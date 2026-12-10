@@ -438,8 +438,11 @@ def test_benchmark_masked_grouped_gemm_deepgemm_partial_tiles(
 def test_group_gemm_fp8_nt_groupwise_validates_ceil_scale_shapes(
     monkeypatch, scale_major_mode
 ):
+    import inspect
+
     from flashinfer.gemm import gemm_base
 
+    fn = inspect.unwrap(gemm_base.group_gemm_fp8_nt_groupwise)
     called = []
 
     class _DummyMod:
@@ -465,9 +468,7 @@ def test_group_gemm_fp8_nt_groupwise_validates_ceil_scale_shapes(
     # Floor-divided (2, 1, 1) must be rejected before launch
     bad_b_scale = torch.ones((group_size, 1, 1), dtype=torch.float32)
     with pytest.raises(ValueError, match="b_scale shape mismatch"):
-        gemm_base.group_gemm_fp8_nt_groupwise(
-            a, b, a_scale, bad_b_scale, m_indptr, scale_major_mode=scale_major_mode
-        )
+        fn(a, b, a_scale, bad_b_scale, m_indptr, scale_major_mode=scale_major_mode)
     assert not called
 
     # Ceil-divided shape passes validation and dispatches
@@ -476,7 +477,5 @@ def test_group_gemm_fp8_nt_groupwise_validates_ceil_scale_shapes(
         if scale_major_mode == "MN"
         else torch.ones((group_size, 2, 1), dtype=torch.float32)
     )
-    gemm_base.group_gemm_fp8_nt_groupwise(
-        a, b, a_scale, good_b_scale, m_indptr, scale_major_mode=scale_major_mode
-    )
+    fn(a, b, a_scale, good_b_scale, m_indptr, scale_major_mode=scale_major_mode)
     assert len(called) == 1
