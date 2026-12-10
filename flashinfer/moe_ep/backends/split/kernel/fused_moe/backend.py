@@ -23,7 +23,7 @@ from .validate import validate_compute_consistency
 from .weights import materialize_fused_moe_weights
 
 if TYPE_CHECKING:
-    from ......fused_moe.api import RoutingInputMode
+    from ......fused_moe.api import MoEConfig, RoutingInputMode
     from ......fused_moe.layer import MoELayer
 
 
@@ -94,27 +94,33 @@ class FusedMoeSplitKernelBackend(SplitKernelBackend):
         weights: MoEWeightPack,
         fleet_params: FleetParams,
     ):
+        # The views for the configuration the compute layer runs, so that the
+        # preparation-time eligibility check (Firefly's) agrees with MoELayer's.
         self._transformed_weights = materialize_fused_moe_weights(
-            weights, self._moe_config
+            weights, self._compute_config(fleet_params)
         )
         return self._transformed_weights
+
+    def _compute_config(self, fleet_params: FleetParams) -> "MoEConfig":
+        """The configuration of the compute layer: the received routing's own
+        for RANK_MAJOR or HIGH_THROUGHPUT; otherwise top_k 1, as every received
+        row is one route to one local expert."""
+        cfg = self._moe_config
+        received_routing = (
+            fleet_params.layout is EpLayout.RANK_MAJOR
+            or fleet_params.algorithm is EpAlgorithm.HIGH_THROUGHPUT
+        )
+        if received_routing:
+            return cfg
+        return dataclasses.replace(
+            cfg, routing=dataclasses.replace(cfg.routing, top_k=1)
+        )
 
     def _ensure_compute(self, fleet_params: FleetParams) -> "MoELayer":
         if self._compute is None:
             from ......fused_moe.layer import MoELayer
 
-            cfg = self._moe_config
-            received_routing = (
-                fleet_params.layout is EpLayout.RANK_MAJOR
-                or fleet_params.algorithm is EpAlgorithm.HIGH_THROUGHPUT
-            )
-            if received_routing:
-                compute_cfg = cfg
-            else:
-                compute_cfg = dataclasses.replace(
-                    cfg, routing=dataclasses.replace(cfg.routing, top_k=1)
-                )
-            self._compute = MoELayer(compute_cfg)
+            self._compute = MoELayer(self._compute_config(fleet_params))
         return self._compute
 
     def _global_ids_routing_mode(self, compute: "MoELayer") -> "RoutingInputMode":

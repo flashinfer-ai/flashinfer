@@ -206,6 +206,54 @@ def test_firefly_preparation_errors_propagate(monkeypatch):
     preparers["firefly"].assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "layout,algorithm,eligible",
+    [
+        ("EXPERT_MAJOR", "LOW_LATENCY", True),
+        ("RANK_MAJOR", "LOW_LATENCY", False),
+        ("EXPERT_MAJOR", "HIGH_THROUGHPUT", False),
+    ],
+)
+def test_split_backend_checks_firefly_on_its_compute_config(
+    monkeypatch, layout, algorithm, eligible
+):
+    """The split backend prepares the views for the configuration its compute
+    layer runs: top_k 1 where each received row is one route (expert-major,
+    low latency), the received routing's own top_k otherwise. Firefly's
+    eligibility (top_k <= 32) follows the same configuration."""
+    import dataclasses
+
+    from flashinfer.fused_moe.api import RoutingConfig
+    from flashinfer.moe_ep import FleetParams
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.backend import (
+        FusedMoeSplitKernelBackend,
+    )
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.config import (
+        FusedMoeKernelConfig,
+    )
+    from flashinfer.moe_ep.config import EpAlgorithm, EpLayout
+
+    cfg, weights, preparers = _firefly_case(monkeypatch, (10, 0), ("firefly",))
+    cfg = dataclasses.replace(cfg, routing=RoutingConfig(num_experts=64, top_k=33))
+    backend = FusedMoeSplitKernelBackend(FusedMoeKernelConfig(moe_config=cfg))
+    fleet = FleetParams(
+        num_experts=64,
+        max_tokens_per_rank=128,
+        token_hidden_size=256,
+        layout=EpLayout[layout],
+        algorithm=EpAlgorithm[algorithm],
+    )
+    assert backend._compute_config(fleet).routing.top_k == (1 if eligible else 33)
+    if eligible:
+        pack = backend.preprocess_weights(weights, fleet)
+        assert set(pack.native_views) == {"firefly_nvfp4"}
+        preparers["firefly"].assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="FireflyNvfp4Config: .*topk=33"):
+            backend.preprocess_weights(weights, fleet)
+        preparers["firefly"].assert_not_called()
+
+
 def test_prequantized_weights_raise():
     import torch
 
