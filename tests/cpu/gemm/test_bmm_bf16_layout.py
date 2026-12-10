@@ -26,7 +26,7 @@ def _matrix(cols=16, offset=0):
     return storage[offset:].view(2, 8, cols)
 
 
-@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+@pytest.mark.parametrize("backend", ["cudnn", "auto", "cutlass"])
 @pytest.mark.parametrize("operand", ["A", "B", "out"])
 def test_rejects_misaligned_operand(monkeypatch, backend, operand):
     monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _: (10, 0))
@@ -38,17 +38,18 @@ def test_rejects_misaligned_operand(monkeypatch, backend, operand):
         bmm_bf16(a, b, out=out, backend=backend)
 
 
-@pytest.mark.parametrize("backend", ["cudnn", "auto"])
-def test_rejects_strided_output(monkeypatch, backend):
+@pytest.mark.parametrize("backend", ["cudnn", "auto", "cutlass"])
+@pytest.mark.parametrize("layout", ["column_stride", "row_padding"])
+def test_rejects_strided_output(monkeypatch, backend, layout):
     monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _: (10, 0))
     a = _matrix()
     b = _matrix().transpose(-1, -2)
-    out = _matrix()[..., ::2]
+    out = _matrix()[..., ::2] if layout == "column_stride" else _matrix()[..., :8]
     with pytest.raises(ValueError, match="contiguous out"):
         bmm_bf16(a, b, out=out, backend=backend)
 
 
-@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+@pytest.mark.parametrize("backend", ["cudnn", "auto", "cutlass"])
 def test_accepts_aligned_offset_views(backend):
     a = _matrix(offset=8)
     b = _matrix(offset=8).transpose(-1, -2)
