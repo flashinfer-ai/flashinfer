@@ -1307,12 +1307,20 @@ def _check_same_dtype(
     residual: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> None:
-    """Reject operands the norm kernels would silently reinterpret at input.dtype()."""
-    for name, tensor in (("weight", weight), ("residual", residual), ("out", out)):
-        if tensor is not None and tensor.dtype != input.dtype:
-            raise ValueError(
-                f"{name} dtype {tensor.dtype} must match input dtype {input.dtype}"
-            )
+    """Reject operands the norm kernels would silently reinterpret at input.dtype().
+
+    This runs on every eager call of the norm entry points, so the dtypes are
+    compared inline and the message is only built on a mismatch.
+    """
+    dtype = input.dtype
+    if weight.dtype != dtype:
+        raise ValueError(f"weight dtype {weight.dtype} must match input dtype {dtype}")
+    if residual is not None and residual.dtype != dtype:
+        raise ValueError(
+            f"residual dtype {residual.dtype} must match input dtype {dtype}"
+        )
+    if out is not None and out.dtype != dtype:
+        raise ValueError(f"out dtype {out.dtype} must match input dtype {dtype}")
 
 
 @flashinfer_api(trace=rmsnorm_trace)
