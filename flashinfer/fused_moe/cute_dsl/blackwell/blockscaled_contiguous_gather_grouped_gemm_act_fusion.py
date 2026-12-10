@@ -2460,6 +2460,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Conditionally wait for A buffer full
                         a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                        # A/SFA were written by cp.async (generic proxy) and are read by
+                        # tcgen05.mma / tcgen05.cp (async proxy): order them with a proxy fence.
+                        cute.arch.fence_proxy(
+                            "async.shared",
+                            space="cta",
+                        )
 
                         a_sync_transform_pipeline.producer_commit(
                             a_sync_transform_producer_state
@@ -2821,6 +2827,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                                 a_consumer_state, peek_a_full_status
                             )
                         b_pipeline.consumer_wait(b_consumer_state, peek_b_full_status)
+                        if cutlass.const_expr(not self.use_2cta_instrs):
+                            # A/SFA were written by cp.async (generic proxy) and are read by
+                            # tcgen05.mma / tcgen05.cp (async proxy) below: order them with a
+                            # proxy fence. The 2-CTA path fences in the A sync transform warp.
+                            cute.arch.fence_proxy(
+                                "async.shared",
+                                space="cta",
+                            )
 
                         #  Copy SFA/SFB from smem to tmem
                         s2t_stage_coord = (
