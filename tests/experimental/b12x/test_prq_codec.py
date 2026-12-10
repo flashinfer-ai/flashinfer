@@ -505,7 +505,8 @@ def test_prq2_weights_reject_invalid_scale_inputs():
 
 
 def test_prq_expert_scale_2_rejects_invalid_values():
-    pytest.importorskip("cuda.bindings")  # the W4A16 kernel package imports it
+    for module in ("cuda.bindings", "cutlass"):  # the W4A16 kernel package imports both
+        pytest.importorskip(module)
     from b12x.moe._shared.kernels.w4a16.prq2 import _expert_scale_2
 
     for bad in (0.0, -1.0, float("nan"), float("inf")):

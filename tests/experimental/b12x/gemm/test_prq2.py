@@ -999,7 +999,9 @@ def test_prq_weight_scale_2_matches_folded_block_scales(
         with prepared(source, weight, **options) as plan:
             out[name] = blockscaled.mm(source, weight, plan=plan, **call)
             if path == "nvfp4_input":  # the plan's own quantized activation
-                state = require_prepared(plan, "gemm.blockscaled_precision", device)
+                state = require_prepared(
+                    plan, "gemm.blockscaled_precision", source.device
+                )
                 state = getattr(state, "resolve_rows", lambda rows: state)(m)
                 sf_start = state.offsets[0]
                 scale_size = (m + 127) // 128 * ((k // 16 + 3) // 4) * 512

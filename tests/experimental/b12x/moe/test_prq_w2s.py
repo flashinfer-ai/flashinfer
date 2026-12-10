@@ -1031,7 +1031,7 @@ def test_w2s_backend_rules():
         ("p2", 32, SILU, 128, "a4", "fused"),
         ("p3", 32, RELU2, 512, "a4", "staged"),
         ("p1", 128, SILU, 512, "a4", "staged"),
-        ("p2", 128, SILU, 4, "a4", "micro"),
+        ("p2", 128, SILU, 4, "a4", "micro"),  # micro: no deterministic output
         ("p2", 128, SILU, 256, "a4", "dynamic"),  # unstaged dynamic kernel
         ("p2", 128, RELU2, 128, "a4", "static"),  # prq_static_input
         ("p2", 128, RELU2, 128, "a4", "w2s"),
@@ -1109,7 +1109,8 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
         prq_w2s=path == "w2s",
         prq_static_input=path == "static",
     )
-    args = ((e, h, i), topk, act, x, ids, probs, config, path != "nondet", mode)
+    deterministic = path not in ("nondet", "micro")
+    args = ((e, h, i), topk, act, x, ids, probs, config, deterministic, mode)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as s:
         out = {k: _run(moe, s, source, w, *args).float() for k, w in cases.items()}
     if path == "w2s":
@@ -1120,7 +1121,7 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
 
     # FP32 atomics (nondet) may change the last bit; a power of two commutes
     # with every other rounding step.
-    tol = 1e-3 if path == "nondet" else 0.0
+    tol = 0.0 if deterministic else 1e-3
     assert rel("ones", "none") <= tol
     assert rel("scaled", "folded") <= max(tol, 1e-3)
     assert rel("scaled", "none") > 0.1
