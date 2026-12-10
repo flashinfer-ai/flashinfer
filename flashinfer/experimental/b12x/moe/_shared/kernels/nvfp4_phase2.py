@@ -44,41 +44,41 @@ from b12x._lib.intrinsics import (
 )
 
 
-from b12x.moe._shared.kernels.nvfp4_phase1 import (
-    _nrv2_pipeline,
-    nrv1_b_fragments,
-    nrv1_b_fragments_halves,
-    nrv1_half_max_ring,
-    nrv1_half_slot_bytes,
-    nrv1_max_ring,
-    NRV3_SHARED_LIMIT,
-    NRV3_SLICE_BYTES,
-    nrv2_b_fragments_small_groups,
-    nrv2_small_group_slot_bytes,
-    stage_nrv2_seed_block_small_groups,
-    nrv1_b_fragments_small_groups,
-    nrv1_small_group_slot_bytes,
-    stage_nrv1_seed_block_small_groups,
-    nrv3_b_fragments,
-    nrv3_b_fragments_small_groups,
-    nrv3_freed_windows,
-    nrv3_pipeline,
-    nrv3_small_group_pipeline,
-    nrv3_small_group_slot_bytes,
-    nrv3_window_count,
-    stage_nrv1_seed_block_halves,
-    stage_nrv3_seed_window,
-    stage_nrv3_seed_window_small_groups,
-    nrv2_b_fragments,
-    nrv_w2s_build_table,
-    nrv_w2s_sfb,
+from b12x.moe._shared.kernels.prq_staging import (
+    _prq2_pipeline,
+    prq1_b_fragments,
+    prq1_b_fragments_halves,
+    prq1_half_max_ring,
+    prq1_half_slot_bytes,
+    prq1_max_ring,
+    PRQ3_SHARED_LIMIT,
+    PRQ3_SLICE_BYTES,
+    prq2_b_fragments_small_groups,
+    prq2_small_group_slot_bytes,
+    stage_prq2_seed_block_small_groups,
+    prq1_b_fragments_small_groups,
+    prq1_small_group_slot_bytes,
+    stage_prq1_seed_block_small_groups,
+    prq3_b_fragments,
+    prq3_b_fragments_small_groups,
+    prq3_freed_windows,
+    prq3_pipeline,
+    prq3_small_group_pipeline,
+    prq3_small_group_slot_bytes,
+    prq3_window_count,
+    stage_prq1_seed_block_halves,
+    stage_prq3_seed_window,
+    stage_prq3_seed_window_small_groups,
+    prq2_b_fragments,
+    prq_w2s_build_table,
+    prq_w2s_sfb,
     W2S_TABLE_BYTES,
-    nrv2_b_fragments_units,
-    nrv2_unit_window_count,
-    stage_nrv2_seed_block_units,
-    nrv2_window_count,
-    nrv2_slot_bytes,
-    stage_nrv2_seed_block,
+    prq2_b_fragments_units,
+    prq2_unit_window_count,
+    stage_prq2_seed_block_units,
+    prq2_window_count,
+    prq2_slot_bytes,
+    stage_prq2_seed_block,
 )
 
 
@@ -114,7 +114,7 @@ class Nvfp4MaterializedPhase2Kernel:
         *,
         source_tile_m: int = 128,
         deterministic_output: bool = False,
-        nrv2: bool = False,
+        prq2: bool = False,
         _compute_tile_m: int = 64,
     ):
         if _compute_tile_m not in (64, 128):
@@ -141,163 +141,163 @@ class Nvfp4MaterializedPhase2Kernel:
             raise ValueError(
                 f"materialized phase 2 source_tile_m must be 64 or 128, got {source_tile_m}"
             )
-        self.nrv2 = bool(nrv2)
-        self.nrv1 = False  # P1 seeds (set_nrv1); compile-time
-        self.p1_codebook = "dual32"  # P1 seed codebook (set_nrv1)
-        self.nrv3 = False  # P3 seeds (set_nrv3); compile-time
-        self.nrv3_chunks = 0  # P3 window bytes / 16 (set_nrv3)
-        self.nrv3_units = 0  # P3 K64 slices per row (set_nrv3)
-        self.nrv2_small_g16 = 0  # P2 G32/G16: G / 16 (set_nrv2_small_groups)
-        self.nrv2_small_units = 0  # P2 G32/G16: K64 units per row (I / 64)
-        self.nrv3_small_g16 = 0  # P3 G32/G16: G / 16 (set_nrv3_small_groups)
-        self.nrv1_small_g16 = 0  # P1 G32/G16: G / 16 (set_nrv1_small_groups)
-        self.nrv1_small_halves = 0  # P1 G32/G16: K64 halves per row (I / 64)
+        self.prq2 = bool(prq2)
+        self.prq1 = False  # P1 seeds (set_prq1); compile-time
+        self.p1_codebook = "dual32"  # P1 seed codebook (set_prq1)
+        self.prq3 = False  # P3 seeds (set_prq3); compile-time
+        self.prq3_chunks = 0  # P3 window bytes / 16 (set_prq3)
+        self.prq3_units = 0  # P3 K64 slices per row (set_prq3)
+        self.prq2_small_g16 = 0  # P2 G32/G16: G / 16 (set_prq2_small_groups)
+        self.prq2_small_units = 0  # P2 G32/G16: K64 units per row (I / 64)
+        self.prq3_small_g16 = 0  # P3 G32/G16: G / 16 (set_prq3_small_groups)
+        self.prq1_small_g16 = 0  # P1 G32/G16: G / 16 (set_prq1_small_groups)
+        self.prq1_small_halves = 0  # P1 G32/G16: K64 halves per row (I / 64)
         self.source_tile_m = int(source_tile_m)
         self.source_halves = self.source_tile_m // self.tile_m
         self.deterministic_output = bool(deterministic_output)
-        if self.nrv2:
+        if self.prq2:
             # A ring of K64 stages and two seed slots of 128-byte row lines for
-            # the task's 128 weight rows (see nvfp4_phase1).
+            # the task's 128 weight rows (see prq_staging).
             # Two CTAs per SM must fit in 100 KB.
-            self.nrv2_chunks, self.nrv2_slots, self.stages = _nrv2_pipeline(
+            self.prq2_chunks, self.prq2_slots, self.stages = _prq2_pipeline(
                 False, self.tile_m, phase=2
             )
             self.a_offset = 0
             self.sfa_offset = self.a_payload_bytes
             self.stage_bytes = self.sfa_offset + self.a_scale_bytes
-            self.nrv2_slot_bytes = nrv2_slot_bytes(self.nrv2_chunks)
+            self.prq2_slot_bytes = prq2_slot_bytes(self.prq2_chunks)
             # A seed block joins the cp.async group of the A slice issued with it,
             # ring - 1 slices ahead; it must land before its first slice, so
             # ring - 1 <= chunks * (slots - 1).
             # Rows start up to chunks - 2 units after a window boundary (odd K128),
             # so window w is first read at slice w * chunks - (chunks - 2).
-            self.nrv2_g64_units = 0
-            self.set_nrv2_k_parity(odd=False)
+            self.prq2_g64_units = 0
+            self.set_prq2_k_parity(odd=False)
             self.b_offset = self.stages * self.stage_bytes
-            self.pipeline_bytes = self.b_offset + self.nrv2_slots * self.nrv2_slot_bytes
+            self.pipeline_bytes = self.b_offset + self.prq2_slots * self.prq2_slot_bytes
             self.shared_bytes = self.pipeline_bytes
             self.shared_words = (self.shared_bytes + 3) // 4
 
-    def set_nrv2_fc2_g64(self, k64_units: int):
+    def set_prq2_fc2_g64(self, k64_units: int):
         """Compile for FC2 G64 scales (one per K64 unit) and K = 64 * k64_units
         (Gemma 4 I 704 = 11 units): rows start up to chunks - 1 units after a
         window boundary when the unit count is odd."""
         self._check_layout_open()
-        if not self.nrv2:
-            raise ValueError("FC2 G64 requires NRV2 weights")
-        self.nrv2_g64_units = int(k64_units)
-        if self.nrv3:
-            # P3: the same windows; set_nrv3 already took the I/64 unit count (rows
+        if not self.prq2:
+            raise ValueError("FC2 G64 requires PRQ2 weights")
+        self.prq2_g64_units = int(k64_units)
+        if self.prq3:
+            # P3: the same windows; set_prq3 already took the I/64 unit count (rows
             # start 8-byte aligned when it is odd).
-            if self.nrv2_g64_units != self.nrv3_units:
-                raise ValueError("P3 FC2 G64 needs set_nrv3 with the same K/64")
+            if self.prq2_g64_units != self.prq3_units:
+                raise ValueError("P3 FC2 G64 needs set_prq3 with the same K/64")
             return
-        if self.nrv1:
+        if self.prq1:
             # P1: 8-byte halves (K64 each); slots keep 16 scale bytes per row.
-            self.nrv2_slot_bytes = nrv1_half_slot_bytes(self.nrv2_chunks)
-            self.pipeline_bytes = self.b_offset + self.nrv2_slots * self.nrv2_slot_bytes
+            self.prq2_slot_bytes = prq1_half_slot_bytes(self.prq2_chunks)
+            self.pipeline_bytes = self.b_offset + self.prq2_slots * self.prq2_slot_bytes
             self.shared_bytes = self.pipeline_bytes
             self.shared_words = (self.shared_bytes + 3) // 4
-            self.nrv2_max_ring = nrv1_half_max_ring(
-                self.nrv2_g64_units, self.nrv2_chunks, self.nrv2_slots
+            self.prq2_max_ring = prq1_half_max_ring(
+                self.prq2_g64_units, self.prq2_chunks, self.prq2_slots
             )
-            assert self.stages <= self.nrv2_max_ring
+            assert self.stages <= self.prq2_max_ring
             return
-        self.nrv2_max_ring = (
-            self.nrv2_chunks * (self.nrv2_slots - 1) - (self.nrv2_chunks - 1) + 1
+        self.prq2_max_ring = (
+            self.prq2_chunks * (self.prq2_slots - 1) - (self.prq2_chunks - 1) + 1
         )
-        assert self.stages <= self.nrv2_max_ring
+        assert self.stages <= self.prq2_max_ring
 
-    def set_nrv1(self, codebook: str = "dual32"):
-        """Compile for P1 (NRV1) seeds (see Nvfp4MaterializedPhase1Kernel.set_nrv1).
-        Call right after construction, then set_nrv2_k_parity(odd=..., k128_tiles=I/128)."""
+    def set_prq1(self, codebook: str = "dual32"):
+        """Compile for P1 (PRQ1) seeds (see Nvfp4MaterializedPhase1Kernel.set_prq1).
+        Call right after construction, then set_prq2_k_parity(odd=..., k128_tiles=I/128)."""
         self._check_layout_open()
-        if not self.nrv2:
-            raise ValueError("P1 (NRV1) seeds require the NRV2 phase pipeline")
-        if self.nrv2_g64_units:
-            raise ValueError("call set_nrv1 before set_nrv2_fc2_g64")
-        self.nrv1 = True
+        if not self.prq2:
+            raise ValueError("P1 (PRQ1) seeds require the PRQ2 phase pipeline")
+        if self.prq2_g64_units:
+            raise ValueError("call set_prq1 before set_prq2_fc2_g64")
+        self.prq1 = True
         self.p1_codebook = codebook
 
-    def set_nrv3(self, k64_units: int):
-        """Compile for P3 (NRV3) seeds (see Nvfp4MaterializedPhase1Kernel.set_nrv3),
+    def set_prq3(self, k64_units: int):
+        """Compile for P3 (PRQ3) seeds (see Nvfp4MaterializedPhase1Kernel.set_prq3),
         K = I = 64 * k64_units.  Call right after construction, then
-        set_nrv2_fc2_g64 for FC2 G64; set_nrv2_k_parity is not needed."""
+        set_prq2_fc2_g64 for FC2 G64; set_prq2_k_parity is not needed."""
         self._check_layout_open()
-        if not self.nrv2 or self.nrv1:
+        if not self.prq2 or self.prq1:
             raise ValueError(
-                "P3 (NRV3) seeds require the NRV2 phase pipeline without P1"
+                "P3 (PRQ3) seeds require the PRQ2 phase pipeline without P1"
             )
-        if self.nrv2_g64_units:
-            raise ValueError("call set_nrv3 before set_nrv2_fc2_g64")
-        self.nrv3 = True
-        self.nrv2_k_odd = False
-        self.nrv3_units = int(k64_units)
-        self.nrv3_chunks, self.nrv2_slots, self.stages, self.nrv2_max_ring = (
-            nrv3_pipeline(
-                self.nrv3_units, False, self.stage_bytes, self.stages, self.nrv2_slots
+        if self.prq2_g64_units:
+            raise ValueError("call set_prq3 before set_prq2_fc2_g64")
+        self.prq3 = True
+        self.prq2_k_odd = False
+        self.prq3_units = int(k64_units)
+        self.prq3_chunks, self.prq2_slots, self.stages, self.prq2_max_ring = (
+            prq3_pipeline(
+                self.prq3_units, False, self.stage_bytes, self.stages, self.prq2_slots
             )
         )
-        self.nrv2_slot_bytes = nrv2_slot_bytes(self.nrv3_chunks)
+        self.prq2_slot_bytes = prq2_slot_bytes(self.prq3_chunks)
         self.b_offset = self.stages * self.stage_bytes
-        self.pipeline_bytes = self.b_offset + self.nrv2_slots * self.nrv2_slot_bytes
+        self.pipeline_bytes = self.b_offset + self.prq2_slots * self.prq2_slot_bytes
         self.shared_bytes = self.pipeline_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
 
-    def set_nrv3_small_groups(self, group_size: int):
+    def set_prq3_small_groups(self, group_size: int):
         """Compile for P3 G32/G16 FC2 scales (see the phase 1 kernel); K = I = 64 *
-        nrv3_units from set_nrv3 (odd for I % 128 == 64).  Call after set_nrv3,
-        without set_nrv2_fc2_g64."""
+        prq3_units from set_prq3 (odd for I % 128 == 64).  Call after set_prq3,
+        without set_prq2_fc2_g64."""
         self._check_layout_open()
-        if not self.nrv3 or self.nrv2_g64_units or int(group_size) not in (16, 32):
+        if not self.prq3 or self.prq2_g64_units or int(group_size) not in (16, 32):
             raise ValueError(
-                "P3 G32/G16 FC2 scales need set_nrv3, no FC2 G64, and G 16 or 32"
+                "P3 G32/G16 FC2 scales need set_prq3, no FC2 G64, and G 16 or 32"
             )
-        self.nrv3_small_g16 = int(group_size) // 16
-        _, slots, stages = _nrv2_pipeline(False, self.tile_m, phase=2)
-        self.nrv3_chunks, self.nrv2_slots, self.stages, self.nrv2_max_ring = (
-            nrv3_small_group_pipeline(
-                self.nrv3_units, False, self.stage_bytes, stages, slots, int(group_size)
+        self.prq3_small_g16 = int(group_size) // 16
+        _, slots, stages = _prq2_pipeline(False, self.tile_m, phase=2)
+        self.prq3_chunks, self.prq2_slots, self.stages, self.prq2_max_ring = (
+            prq3_small_group_pipeline(
+                self.prq3_units, False, self.stage_bytes, stages, slots, int(group_size)
             )
         )
-        self.nrv2_slot_bytes = nrv3_small_group_slot_bytes(
-            self.nrv3_chunks, int(group_size)
+        self.prq2_slot_bytes = prq3_small_group_slot_bytes(
+            self.prq3_chunks, int(group_size)
         )
         self.b_offset = self.stages * self.stage_bytes
-        self.pipeline_bytes = self.b_offset + self.nrv2_slots * self.nrv2_slot_bytes
+        self.pipeline_bytes = self.b_offset + self.prq2_slots * self.prq2_slot_bytes
         self.shared_bytes = self.pipeline_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
 
-    def set_nrv2_small_groups(self, group_size: int, k64_units: int):
+    def set_prq2_small_groups(self, group_size: int, k64_units: int):
         """Compile for P2 G32/G16 FC2 scales (see the phase 1 kernel) and K = I =
         64 * k64_units (an odd count, e.g. Gemma 4 I 704 = 11, shifts rows by up to
-        chunks - 1 units).  Call after set_nrv2_k_parity."""
+        chunks - 1 units).  Call after set_prq2_k_parity."""
         self._check_layout_open()
         if (
-            not self.nrv2
-            or self.nrv1
-            or self.nrv3
-            or self.nrv2_g64_units
+            not self.prq2
+            or self.prq1
+            or self.prq3
+            or self.prq2_g64_units
             or int(group_size) not in (16, 32)
         ):
             raise ValueError("G32/G16 scales need the P2 phase pipeline and G 16 or 32")
-        self.nrv2_small_g16 = int(group_size) // 16
-        self.nrv2_small_units = int(k64_units)
-        self.nrv2_slot_bytes = nrv2_small_group_slot_bytes(
-            self.nrv2_chunks, int(group_size)
+        self.prq2_small_g16 = int(group_size) // 16
+        self.prq2_small_units = int(k64_units)
+        self.prq2_slot_bytes = prq2_small_group_slot_bytes(
+            self.prq2_chunks, int(group_size)
         )
-        if self.nrv2_small_units % 2:
-            self.nrv2_max_ring = (
-                self.nrv2_chunks * (self.nrv2_slots - 1) - (self.nrv2_chunks - 1) + 1
+        if self.prq2_small_units % 2:
+            self.prq2_max_ring = (
+                self.prq2_chunks * (self.prq2_slots - 1) - (self.prq2_chunks - 1) + 1
             )
-        seed_bytes = self.nrv2_slots * self.nrv2_slot_bytes
-        self.stages = min(self.stages, self.nrv2_max_ring)
+        seed_bytes = self.prq2_slots * self.prq2_slot_bytes
+        self.stages = min(self.stages, self.prq2_max_ring)
         while (
             self.stages > 2
-            and self.stages * self.stage_bytes + seed_bytes > NRV3_SHARED_LIMIT
+            and self.stages * self.stage_bytes + seed_bytes > PRQ3_SHARED_LIMIT
         ):
             self.stages -= 1
-        if self.stages * self.stage_bytes + seed_bytes > NRV3_SHARED_LIMIT:
+        if self.stages * self.stage_bytes + seed_bytes > PRQ3_SHARED_LIMIT:
             raise ValueError(
                 "no P2 G32/G16 phase-2 layout fits the shared memory limit"
             )
@@ -306,36 +306,36 @@ class Nvfp4MaterializedPhase2Kernel:
         self.shared_bytes = self.pipeline_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
 
-    def set_nrv1_small_groups(self, group_size: int, k64_units: int):
+    def set_prq1_small_groups(self, group_size: int, k64_units: int):
         """Compile for P1 G32/G16 FC2 scales (see the phase 1 kernel), K = I = 64 *
-        k64_units (odd for Gemma 4 I 704).  Call after set_nrv1 and
-        set_nrv2_k_parity, without set_nrv2_fc2_g64."""
+        k64_units (odd for Gemma 4 I 704).  Call after set_prq1 and
+        set_prq2_k_parity, without set_prq2_fc2_g64."""
         self._check_layout_open()
         if (
-            not self.nrv1
-            or self.nrv3
-            or self.nrv2_g64_units
+            not self.prq1
+            or self.prq3
+            or self.prq2_g64_units
             or int(group_size) not in (16, 32)
         ):
             raise ValueError(
                 "P1 G32/G16 scales need the P1 phase pipeline and G 16 or 32"
             )
-        self.nrv1_small_g16 = int(group_size) // 16
-        self.nrv1_small_halves = int(k64_units)
-        self.nrv2_slot_bytes = nrv1_small_group_slot_bytes(
-            self.nrv2_chunks, int(group_size)
+        self.prq1_small_g16 = int(group_size) // 16
+        self.prq1_small_halves = int(k64_units)
+        self.prq2_slot_bytes = prq1_small_group_slot_bytes(
+            self.prq2_chunks, int(group_size)
         )
-        self.nrv2_max_ring = nrv1_half_max_ring(
-            self.nrv1_small_halves, self.nrv2_chunks, self.nrv2_slots
+        self.prq2_max_ring = prq1_half_max_ring(
+            self.prq1_small_halves, self.prq2_chunks, self.prq2_slots
         )
-        seed_bytes = self.nrv2_slots * self.nrv2_slot_bytes
-        self.stages = min(self.stages, self.nrv2_max_ring)
+        seed_bytes = self.prq2_slots * self.prq2_slot_bytes
+        self.stages = min(self.stages, self.prq2_max_ring)
         while (
             self.stages > 2
-            and self.stages * self.stage_bytes + seed_bytes > NRV3_SHARED_LIMIT
+            and self.stages * self.stage_bytes + seed_bytes > PRQ3_SHARED_LIMIT
         ):
             self.stages -= 1
-        if self.stages * self.stage_bytes + seed_bytes > NRV3_SHARED_LIMIT:
+        if self.stages * self.stage_bytes + seed_bytes > PRQ3_SHARED_LIMIT:
             raise ValueError(
                 "no P1 G32/G16 phase-2 layout fits the shared memory limit"
             )
@@ -344,53 +344,53 @@ class Nvfp4MaterializedPhase2Kernel:
         self.shared_bytes = self.pipeline_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
 
-    nrv_w2s = False  # W2-s A4 prefill scales (set_nrv_w2s)
+    prq_w2s = False  # W2-s A4 prefill scales (set_prq_w2s)
 
     def _check_layout_open(self):
-        # set_nrv_w2s places the W2-s table after the final layout; a later
+        # set_prq_w2s places the W2-s table after the final layout; a later
         # layout setter would recompute shared_bytes without it.
         if getattr(self, "_w2s_layout_final", False):
-            raise RuntimeError("call set_nrv_w2s after every other NRV setter")
+            raise RuntimeError("call set_prq_w2s after every other PRQ setter")
 
-    def set_nrv_w2s(self):
-        """Compile the W2-s block scales (nvfp4_phase1.nrv_w2s_sfb) with G = down_alpha[E + e].
-        Call after every other NRV setter: the table goes after the final shared layout."""
+    def set_prq_w2s(self):
+        """Compile the W2-s block scales (prq_staging.prq_w2s_sfb) with G = down_alpha[E + e].
+        Call after every other PRQ setter: the table goes after the final shared layout."""
         self._check_layout_open()  # a second call would add a second table
-        if not self.nrv2:
-            raise ValueError("W2-s needs the NRV phase pipeline")
-        self.nrv_w2s = True
+        if not self.prq2:
+            raise ValueError("W2-s needs the PRQ phase pipeline")
+        self.prq_w2s = True
         self.w2s_table_offset = (self.shared_bytes + 15) // 16 * 16
         self.shared_bytes = self.w2s_table_offset + W2S_TABLE_BYTES
         self.shared_words = (self.shared_bytes + 3) // 4
         self._w2s_layout_final = True
 
-    def set_nrv2_k_parity(self, *, odd: bool, k128_tiles: int | None = None):
+    def set_prq2_k_parity(self, *, odd: bool, k128_tiles: int | None = None):
         """Compile for an odd K128 count (see Nvfp4MaterializedPhase1Kernel)."""
         self._check_layout_open()
-        if self.nrv3:
-            return  # P3 row shifts come from K (set_nrv3)
-        self.nrv2_k_odd = bool(odd)
-        if self.nrv1:
+        if self.prq3:
+            return  # P3 row shifts come from K (set_prq3)
+        self.prq2_k_odd = bool(odd)
+        if self.prq1:
             if k128_tiles is None:
-                raise ValueError("P1 (NRV1) set_nrv2_k_parity needs k128_tiles")
-            self.nrv2_max_ring = nrv1_max_ring(
-                int(k128_tiles), self.nrv2_chunks, self.nrv2_slots
+                raise ValueError("P1 (PRQ1) set_prq2_k_parity needs k128_tiles")
+            self.prq2_max_ring = prq1_max_ring(
+                int(k128_tiles), self.prq2_chunks, self.prq2_slots
             )
-            halves = self.nrv2_g64_units or self.nrv1_small_halves
+            halves = self.prq2_g64_units or self.prq1_small_halves
             if halves:
-                self.nrv2_max_ring = nrv1_half_max_ring(
-                    halves, self.nrv2_chunks, self.nrv2_slots
+                self.prq2_max_ring = prq1_half_max_ring(
+                    halves, self.prq2_chunks, self.prq2_slots
                 )
-            assert self.stages <= self.nrv2_max_ring
+            assert self.stages <= self.prq2_max_ring
             return
         # FC2 G64 and an odd K64 count of G32/G16 shift rows by up to chunks - 1
-        # units (set_nrv2_fc2_g64, set_nrv2_small_groups): keep that ring.
-        if self.nrv2_g64_units or self.nrv2_small_units % 2:
-            shift_slack = self.nrv2_chunks - 1
+        # units (set_prq2_fc2_g64, set_prq2_small_groups): keep that ring.
+        if self.prq2_g64_units or self.prq2_small_units % 2:
+            shift_slack = self.prq2_chunks - 1
         else:
-            shift_slack = self.nrv2_chunks - 2 if odd else 0
-        self.nrv2_max_ring = self.nrv2_chunks * (self.nrv2_slots - 1) - shift_slack + 1
-        assert self.stages <= self.nrv2_max_ring
+            shift_slack = self.prq2_chunks - 2 if odd else 0
+        self.prq2_max_ring = self.prq2_chunks * (self.prq2_slots - 1) - shift_slack + 1
+        assert self.stages <= self.prq2_max_ring
 
     @cute.jit
     def __call__(
@@ -450,8 +450,8 @@ class Nvfp4MaterializedPhase2Kernel:
         ring: cutlass.Constexpr[int],
         ring_rows: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.nrv2):
-            # NRV2: an A ring of `ring` K64 stages of ring_rows rows (payload, then scales).
+        if cutlass.const_expr(self.prq2):
+            # PRQ2: an A ring of `ring` K64 stages of ring_rows rows (payload, then scales).
             stage_base = smem_base + (k64_slice % Int32(ring)) * Int32(ring_rows * 36)
             a_base = stage_base
             sfa_base = stage_base + Int32(ring_rows * 32)
@@ -504,8 +504,8 @@ class Nvfp4MaterializedPhase2Kernel:
                 get_ptr_as_int64(intermediate_u32, sf_word),
             )
 
-        if cutlass.const_expr(self.nrv2):
-            pass  # seeds arrive in row blocks (_stage_nrv2_block)
+        if cutlass.const_expr(self.prq2):
+            pass  # seeds arrive in row blocks (_stage_prq2_block)
         else:
             # B payload: the published down payload is [E][K][I/2 bytes] with the
             # contraction (intermediate) dim contiguous, so each hidden output
@@ -558,7 +558,7 @@ class Nvfp4MaterializedPhase2Kernel:
                 )
 
     @cute.jit
-    def _stage_nrv2_block(
+    def _stage_prq2_block(
         self,
         down_b_u32: cute.Tensor,
         sfb_down: cute.Tensor,
@@ -573,132 +573,132 @@ class Nvfp4MaterializedPhase2Kernel:
         row_base = (
             Int64(expert_idx) * Int64(output_n128_tiles) + Int64(output_tile)
         ) * Int64(128)
-        if cutlass.const_expr(self.nrv3_small_g16 > 0):
+        if cutlass.const_expr(self.prq3_small_g16 > 0):
             # P3 G32/G16: I/64 slices, the scale words of the window's slices.
-            stage_nrv3_seed_window_small_groups(
+            stage_prq3_seed_window_small_groups(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.nrv3_units),
-                self.nrv3_small_g16,
+                Int32(self.prq3_units),
+                self.prq3_small_g16,
                 Int32(128),
                 block,
-                self.nrv3_chunks,
+                self.prq3_chunks,
                 tid,
             )
-        elif cutlass.const_expr(self.nrv3):
+        elif cutlass.const_expr(self.prq3):
             # P3: aligned memory windows; FC2 G64 (I/64 slices and scales) or G128.
-            g64 = self.nrv2_g64_units > 0
-            stage_nrv3_seed_window(
+            g64 = self.prq2_g64_units > 0
+            stage_prq3_seed_window(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.nrv2_g64_units) if g64 else intermediate_tiles * Int32(2),
-                Int32(self.nrv2_g64_units) if g64 else intermediate_tiles,
+                Int32(self.prq2_g64_units) if g64 else intermediate_tiles * Int32(2),
+                Int32(self.prq2_g64_units) if g64 else intermediate_tiles,
                 1 if g64 else 2,
                 Int32(128),
                 block,
-                self.nrv3_chunks,
+                self.prq3_chunks,
                 tid,
             )
-        elif cutlass.const_expr(self.nrv1_small_g16 > 0):
+        elif cutlass.const_expr(self.prq1_small_g16 > 0):
             # P1 G32/G16: rows of I/64 halves, the window's scale words per row.
-            stage_nrv1_seed_block_small_groups(
+            stage_prq1_seed_block_small_groups(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.nrv1_small_halves),
-                self.nrv1_small_g16,
+                Int32(self.prq1_small_halves),
+                self.prq1_small_g16,
                 Int32(128),
                 block,
-                self.nrv2_chunks,
+                self.prq2_chunks,
                 tid,
             )
-        elif cutlass.const_expr(self.nrv1 and self.nrv2_g64_units > 0):
+        elif cutlass.const_expr(self.prq1 and self.prq2_g64_units > 0):
             # P1 FC2 G64: rows of I/64 8-byte halves, one G64 scale per half.
-            stage_nrv1_seed_block_halves(
+            stage_prq1_seed_block_halves(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.nrv2_g64_units),
+                Int32(self.prq2_g64_units),
                 block,
-                self.nrv2_chunks,
+                self.prq2_chunks,
                 tid,
             )
-        elif cutlass.const_expr(self.nrv2_small_g16 > 0):
+        elif cutlass.const_expr(self.prq2_small_g16 > 0):
             # P2 G32/G16: I/64 units per row, the window's scale words per row.
-            stage_nrv2_seed_block_small_groups(
+            stage_prq2_seed_block_small_groups(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.nrv2_small_units),
-                self.nrv2_small_g16,
+                Int32(self.prq2_small_units),
+                self.prq2_small_g16,
                 Int32(128),
                 block,
-                self.nrv2_chunks,
+                self.prq2_chunks,
                 tid,
             )
-        elif cutlass.const_expr(self.nrv1):
+        elif cutlass.const_expr(self.prq1):
             # P1: units = scale groups = K128 tiles per row (I/8 bytes per row).
-            stage_nrv2_seed_block_units(
+            stage_prq2_seed_block_units(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
                 intermediate_tiles,
                 intermediate_tiles,
                 1,
                 Int32(128),
                 block,
-                self.nrv2_chunks,
+                self.prq2_chunks,
                 tid,
             )
-        elif cutlass.const_expr(self.nrv2_g64_units > 0):
-            stage_nrv2_seed_block_units(
+        elif cutlass.const_expr(self.prq2_g64_units > 0):
+            stage_prq2_seed_block_units(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.nrv2_g64_units),
-                Int32(self.nrv2_g64_units),
+                Int32(self.prq2_g64_units),
+                Int32(self.prq2_g64_units),
                 1,
                 Int32(128),
                 block,
-                self.nrv2_chunks,
+                self.prq2_chunks,
                 tid,
             )
         else:
-            stage_nrv2_seed_block(
+            stage_prq2_seed_block(
                 down_b_u32,
                 sfb_down,
                 smem_base
                 + Int32(self.b_offset)
-                + (block % Int32(self.nrv2_slots)) * Int32(self.nrv2_slot_bytes),
+                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
                 intermediate_tiles,
                 block,
-                self.nrv2_chunks,
+                self.prq2_chunks,
                 tid,
-                self.nrv2_k_odd,
+                self.prq2_k_odd,
             )
 
     @cute.jit
@@ -755,7 +755,7 @@ class Nvfp4MaterializedPhase2Kernel:
             fragment[3] = d3
 
     @cute.jit
-    def _nrv2_k_loop(
+    def _prq2_k_loop(
         self,
         ring: cutlass.Constexpr[int],
         ring_rows: cutlass.Constexpr[int],
@@ -779,56 +779,56 @@ class Nvfp4MaterializedPhase2Kernel:
         facc,
         w2s_g,
     ):
-        """NRV2 K sweep: seed row blocks in rotating slots, A in a ring of `ring` K64 stages.
+        """PRQ2 K sweep: seed row blocks in rotating slots, A in a ring of `ring` K64 stages.
 
         ring * ring_rows * 36 bytes fit in the A region (self.stages * self.stage_bytes)."""
-        if cutlass.const_expr(self.nrv_w2s):
+        if cutlass.const_expr(self.prq_w2s):
             # The first slice syncs before its decode; the previous task's last read
             # was before its final slice sync.
-            nrv_w2s_build_table(
+            prq_w2s_build_table(
                 smem_base + Int32(self.w2s_table_offset),
                 tid,
                 self.threads_per_cta,
                 w2s_g,
             )
         intermediate_k64_tiles = intermediate_tiles * Int32(2)
-        num_windows = nrv2_window_count(intermediate_tiles, self.nrv2_chunks)
-        if cutlass.const_expr(self.nrv2_g64_units > 0):
+        num_windows = prq2_window_count(intermediate_tiles, self.prq2_chunks)
+        if cutlass.const_expr(self.prq2_g64_units > 0):
             # FC2 G64: K = 64 * units (a half last K128 unit of the intermediate
             # is never read).
-            intermediate_k64_tiles = Int32(self.nrv2_g64_units)
-            num_windows = nrv2_unit_window_count(
-                intermediate_k64_tiles, self.nrv2_chunks
+            intermediate_k64_tiles = Int32(self.prq2_g64_units)
+            num_windows = prq2_unit_window_count(
+                intermediate_k64_tiles, self.prq2_chunks
             )
-        if cutlass.const_expr(self.nrv2_small_g16 > 0):
+        if cutlass.const_expr(self.prq2_small_g16 > 0):
             # P2 G32/G16: K = 64 * units (odd for I % 128 == 64).
-            intermediate_k64_tiles = Int32(self.nrv2_small_units)
-            num_windows = nrv2_unit_window_count(
-                intermediate_k64_tiles, self.nrv2_chunks
+            intermediate_k64_tiles = Int32(self.prq2_small_units)
+            num_windows = prq2_unit_window_count(
+                intermediate_k64_tiles, self.prq2_chunks
             )
-        if cutlass.const_expr(self.nrv3_small_g16 > 0):
+        if cutlass.const_expr(self.prq3_small_g16 > 0):
             # P3 G32/G16: K = 64 * units (odd for I % 128 == 64).
-            intermediate_k64_tiles = Int32(self.nrv3_units)
+            intermediate_k64_tiles = Int32(self.prq3_units)
         # K64 slices per seed window: chunks (P2), 2 * chunks (P1: a unit is K128).
-        window_slices = self.nrv2_chunks * (2 if self.nrv1 else 1)
-        if cutlass.const_expr(self.nrv1_small_g16 > 0):
+        window_slices = self.prq2_chunks * (2 if self.prq1 else 1)
+        if cutlass.const_expr(self.prq1_small_g16 > 0):
             # P1 G32/G16: K = 64 * halves, windows of 2 * chunks halves.
-            intermediate_k64_tiles = Int32(self.nrv1_small_halves)
-        if cutlass.const_expr(self.nrv3):
-            num_windows = nrv3_window_count(intermediate_k64_tiles, self.nrv3_chunks)
-        elif cutlass.const_expr(self.nrv1_small_g16 > 0):
-            num_windows = nrv2_unit_window_count(
-                intermediate_k64_tiles, 2 * self.nrv2_chunks
+            intermediate_k64_tiles = Int32(self.prq1_small_halves)
+        if cutlass.const_expr(self.prq3):
+            num_windows = prq3_window_count(intermediate_k64_tiles, self.prq3_chunks)
+        elif cutlass.const_expr(self.prq1_small_g16 > 0):
+            num_windows = prq2_unit_window_count(
+                intermediate_k64_tiles, 2 * self.prq2_chunks
             )
-        elif cutlass.const_expr(self.nrv1 and self.nrv2_g64_units > 0):
-            num_windows = nrv2_unit_window_count(
-                intermediate_k64_tiles, 2 * self.nrv2_chunks
+        elif cutlass.const_expr(self.prq1 and self.prq2_g64_units > 0):
+            num_windows = prq2_unit_window_count(
+                intermediate_k64_tiles, 2 * self.prq2_chunks
             )
-        elif cutlass.const_expr(self.nrv1):
-            num_windows = nrv2_unit_window_count(intermediate_tiles, self.nrv2_chunks)
-        for b in cutlass.range_constexpr(self.nrv2_slots - 1):
+        elif cutlass.const_expr(self.prq1):
+            num_windows = prq2_unit_window_count(intermediate_tiles, self.prq2_chunks)
+        for b in cutlass.range_constexpr(self.prq2_slots - 1):
             if Int32(b) < num_windows:
-                self._stage_nrv2_block(
+                self._stage_prq2_block(
                     down_b_u32,
                     sfb_down,
                     smem_base,
@@ -866,16 +866,16 @@ class Nvfp4MaterializedPhase2Kernel:
             a_base = stage_base
             sfa_base = stage_base + Int32(ring_rows * 32)
             # Block b + slots - 1 goes to the slot that block b - 1 freed.
-            if cutlass.const_expr(self.nrv3):
+            if cutlass.const_expr(self.prq3):
                 # P3: at slice 0 and when one more window is free for every row
-                # (a window boundary in slice k - 1; nrv3_max_ring).
-                freed = nrv3_freed_windows(k64_slice, self.nrv3_chunks)
-                if freed * Int32(16 * self.nrv3_chunks) > (
+                # (a window boundary in slice k - 1; prq3_max_ring).
+                freed = prq3_freed_windows(k64_slice, self.prq3_chunks)
+                if freed * Int32(16 * self.prq3_chunks) > (
                     k64_slice - Int32(1)
-                ) * Int32(NRV3_SLICE_BYTES):
-                    next_block = freed + Int32(self.nrv2_slots - 1)
+                ) * Int32(PRQ3_SLICE_BYTES):
+                    next_block = freed + Int32(self.prq2_slots - 1)
                     if next_block < num_windows:
-                        self._stage_nrv2_block(
+                        self._stage_prq2_block(
                             down_b_u32,
                             sfb_down,
                             smem_base,
@@ -889,10 +889,10 @@ class Nvfp4MaterializedPhase2Kernel:
             else:
                 if k64_slice % Int32(window_slices) == Int32(0):
                     next_block = k64_slice // Int32(window_slices) + Int32(
-                        self.nrv2_slots - 1
+                        self.prq2_slots - 1
                     )
                     if next_block < num_windows:
-                        self._stage_nrv2_block(
+                        self._stage_prq2_block(
                             down_b_u32,
                             sfb_down,
                             smem_base,
@@ -930,51 +930,51 @@ class Nvfp4MaterializedPhase2Kernel:
             b_lo = cute.make_rmem_tensor((4,), Uint32)
             b_hi = cute.make_rmem_tensor((4,), Uint32)
             sfb_w = cute.make_rmem_tensor((4,), Uint32)
-            if cutlass.const_expr(self.nrv3_small_g16 > 0):
-                nrv3_b_fragments_small_groups(
+            if cutlass.const_expr(self.prq3_small_g16 > 0):
+                prq3_b_fragments_small_groups(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_k64_tiles,
-                    self.nrv3_small_g16,
+                    self.prq3_small_g16,
                     Int32(128),
                     k64_slice,
-                    self.nrv3_chunks,
+                    self.prq3_chunks,
                     warp_idx,
                     lane,
                     b_lo,
                     b_hi,
                     sfb_w,
                 )
-            elif cutlass.const_expr(self.nrv3):
-                nrv3_b_fragments(
+            elif cutlass.const_expr(self.prq3):
+                prq3_b_fragments(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_k64_tiles,
                     intermediate_k64_tiles
-                    if self.nrv2_g64_units > 0
+                    if self.prq2_g64_units > 0
                     else intermediate_tiles,
-                    1 if self.nrv2_g64_units > 0 else 2,
+                    1 if self.prq2_g64_units > 0 else 2,
                     Int32(128),
                     k64_slice,
-                    self.nrv3_chunks,
+                    self.prq3_chunks,
                     warp_idx,
                     lane,
                     b_lo,
                     b_hi,
                     sfb_w,
                 )
-            elif cutlass.const_expr(self.nrv1_small_g16 > 0):
-                nrv1_b_fragments_small_groups(
+            elif cutlass.const_expr(self.prq1_small_g16 > 0):
+                prq1_b_fragments_small_groups(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_k64_tiles,
-                    self.nrv1_small_g16,
+                    self.prq1_small_g16,
                     Int32(128),
                     k64_slice,
-                    self.nrv2_chunks,
+                    self.prq2_chunks,
                     warp_idx,
                     lane,
                     b_lo,
@@ -982,14 +982,14 @@ class Nvfp4MaterializedPhase2Kernel:
                     sfb_w,
                     self.p1_codebook,
                 )
-            elif cutlass.const_expr(self.nrv1 and self.nrv2_g64_units > 0):
-                nrv1_b_fragments_halves(
+            elif cutlass.const_expr(self.prq1 and self.prq2_g64_units > 0):
+                prq1_b_fragments_halves(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_k64_tiles,
                     k64_slice,
-                    self.nrv2_chunks,
+                    self.prq2_chunks,
                     warp_idx,
                     lane,
                     b_lo,
@@ -997,14 +997,14 @@ class Nvfp4MaterializedPhase2Kernel:
                     sfb_w,
                     self.p1_codebook,
                 )
-            elif cutlass.const_expr(self.nrv1):
-                nrv1_b_fragments(
+            elif cutlass.const_expr(self.prq1):
+                prq1_b_fragments(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_tiles,
                     k64_slice,
-                    self.nrv2_chunks,
+                    self.prq2_chunks,
                     warp_idx,
                     lane,
                     b_lo,
@@ -1013,33 +1013,33 @@ class Nvfp4MaterializedPhase2Kernel:
                     Int32(128),
                     self.p1_codebook,
                 )
-            elif cutlass.const_expr(self.nrv2_small_g16 > 0):
-                nrv2_b_fragments_small_groups(
+            elif cutlass.const_expr(self.prq2_small_g16 > 0):
+                prq2_b_fragments_small_groups(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_k64_tiles,
-                    self.nrv2_small_g16,
+                    self.prq2_small_g16,
                     Int32(128),
                     k64_slice,
-                    self.nrv2_chunks,
+                    self.prq2_chunks,
                     warp_idx,
                     lane,
                     b_lo,
                     b_hi,
                     sfb_w,
                 )
-            elif cutlass.const_expr(self.nrv2_g64_units > 0):
-                nrv2_b_fragments_units(
+            elif cutlass.const_expr(self.prq2_g64_units > 0):
+                prq2_b_fragments_units(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_k64_tiles,
                     intermediate_k64_tiles,
                     1,
                     Int32(128),
                     k64_slice,
-                    self.nrv2_chunks,
+                    self.prq2_chunks,
                     warp_idx,
                     lane,
                     b_lo,
@@ -1047,27 +1047,27 @@ class Nvfp4MaterializedPhase2Kernel:
                     sfb_w,
                 )
             else:
-                nrv2_b_fragments(
+                prq2_b_fragments(
                     smem_base + Int32(self.b_offset),
-                    self.nrv2_slots,
-                    self.nrv2_slot_bytes,
+                    self.prq2_slots,
+                    self.prq2_slot_bytes,
                     intermediate_tiles,
                     k64_slice,
-                    self.nrv2_chunks,
+                    self.prq2_chunks,
                     warp_idx,
                     lane,
                     b_lo,
                     b_hi,
                     sfb_w,
-                    self.nrv2_k_odd,
+                    self.prq2_k_odd,
                 )
-            if cutlass.const_expr(self.nrv_w2s):
-                nrv_w2s_sfb(
+            if cutlass.const_expr(self.prq_w2s):
+                prq_w2s_sfb(
                     sfb_w,
                     smem_base + Int32(self.w2s_table_offset),
-                    self.nrv2_small_g16 == 0
-                    and self.nrv1_small_g16 == 0
-                    and self.nrv3_small_g16 == 0,
+                    self.prq2_small_g16 == 0
+                    and self.prq1_small_g16 == 0
+                    and self.prq3_small_g16 == 0,
                 )
             for blk in cutlass.range_constexpr(min(self.tile_m, ring_rows) // 16):
                 if Int32(blk * 16) < valid_rows:
@@ -1103,9 +1103,9 @@ class Nvfp4MaterializedPhase2Kernel:
         q = lane >> Int32(2)
         c = lane & Int32(3)
 
-        # NRV2 stages only the A rows its MMA blocks read (whole M16 blocks).
+        # PRQ2 stages only the A rows its MMA blocks read (whole M16 blocks).
         a_rows = Int32(self.tile_m)
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             a_rows = (valid_rows + Int32(15)) & Int32(-16)
         else:
             self._stage_slice(
@@ -1137,21 +1137,21 @@ class Nvfp4MaterializedPhase2Kernel:
             for nt in cutlass.range_constexpr(4):
                 facc[blk][nt].fill(0.0)
 
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             # Short tiles use a deeper A ring in the same bytes (8 stages of 32 rows).
             # GB10, top-9 routed layer N 8-128: 3 -> 8 stages is 11-13% faster; 12 stages gain
             # nothing more.  Two K-loop instances only: each one adds compile memory.
             # W2-s: G is row 1 of the alpha's A4 global block (only W2-s weights have it).
             w2s_g = cutlass.Float32(0.0)
-            if cutlass.const_expr(self.nrv_w2s):
+            if cutlass.const_expr(self.prq_w2s):
                 w2s_g = down_alpha[expert_idx + Int32(down_alpha.shape[0])].to(
                     cutlass.Float32
                 )
             if a_rows <= Int32(32):
-                self._nrv2_k_loop(
+                self._prq2_k_loop(
                     min(
                         8,
-                        self.nrv2_max_ring,
+                        self.prq2_max_ring,
                         self.stages * self.stage_bytes // (32 * 36),
                     ),
                     32,
@@ -1176,7 +1176,7 @@ class Nvfp4MaterializedPhase2Kernel:
                     w2s_g,
                 )
             else:
-                self._nrv2_k_loop(
+                self._prq2_k_loop(
                     self.stages,
                     self.tile_m,
                     intermediate_u32,

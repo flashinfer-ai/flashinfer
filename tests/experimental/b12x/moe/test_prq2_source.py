@@ -1,17 +1,17 @@
-"""NRV2 source, activation, and prepared-owner contracts."""
+"""PRQ2 source, activation, and prepared-owner contracts."""
 
 import pytest
 import torch
 
 from b12x.moe.fused_moe.source import PackedSource
-from b12x.moe.fused_moe.weights import NRV2Weights
+from b12x.moe.fused_moe.weights import PRQ2Weights
 from b12x.moe._shared.execution import (
     OperandEncoding,
     PreparedWeightLayout,
     make_moe_spec,
     plan_moe_weight_preparation,
 )
-from tests.experimental.b12x.moe.nrv2_validation import (  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import (  # noqa: F401
     drop_cached_expert_views,
     ieee_fp32_matmul,
 )
@@ -20,27 +20,27 @@ from tests.experimental.b12x.moe.nrv2_validation import (  # noqa: F401
 def _spec(group=128, activation="relu2", dtype="bfloat16"):
     return make_moe_spec(
         quant_mode="w4a16",
-        source_format="nrv2",
+        source_format="prq2",
         activation=activation,
         io_dtype=dtype,
         w13_layout="w13",
-        nrv2_group_size=group,
+        prq2_group_size=group,
     )
 
 
 @pytest.mark.parametrize("group", [16, 32, 64, 128])
 def test_source_group_reaches_compact_preparation_contract(group):
-    source = PackedSource(format="nrv2", nrv2_group_size=group)
-    spec = _spec(source.nrv2_group_size)
+    source = PackedSource(format="prq2", prq2_group_size=group)
+    spec = _spec(source.prq2_group_size)
     plan = plan_moe_weight_preparation(
         spec, num_experts=2, hidden_size=128, intermediate_size=256
     )
-    assert spec.weight_encoding is OperandEncoding.NRV2
+    assert spec.weight_encoding is OperandEncoding.PRQ2
     assert spec.activation_encoding is OperandEncoding.BF16
     assert spec.activation_scale is None
-    assert plan.w4a16_scale_format == f"nrv2_g{group}"
-    assert plan.w4a16_weight_layout == "nrv2"
-    assert plan.required_weight_layout("w4a16") is PreparedWeightLayout.NRV2_COMPACT
+    assert plan.w4a16_scale_format == f"prq2_g{group}"
+    assert plan.w4a16_weight_layout == "prq2"
+    assert plan.required_weight_layout("w4a16") is PreparedWeightLayout.PRQ2_COMPACT
     assert plan.discards_source_parameters
 
 
@@ -49,30 +49,30 @@ def test_a4_only_plan_reads_the_row_planes(group):
     """quant_modes=("nvfp4",) alone (no A16 cutoff) still names the row format."""
     spec = make_moe_spec(
         quant_mode="nvfp4",
-        source_format="nrv2",
+        source_format="prq2",
         activation="relu2",
         io_dtype="bfloat16",
         w13_layout="w13",
-        nrv2_group_size=group,
+        prq2_group_size=group,
     )
     plan = plan_moe_weight_preparation(
         spec, num_experts=2, hidden_size=256, intermediate_size=256
     )
     assert plan.quant_modes == frozenset({"nvfp4"})
-    assert plan.w4a16_scale_format == f"nrv2_r{group}"
+    assert plan.w4a16_scale_format == f"prq2_r{group}"
 
 
 @pytest.mark.parametrize("group", [True, 0, 8, 256, 32.0])
 def test_source_rejects_invalid_group(group):
     with pytest.raises(ValueError, match="scale group"):
-        PackedSource(format="nrv2", nrv2_group_size=group)
+        PackedSource(format="prq2", prq2_group_size=group)
 
 
 def test_group_changes_plan_identity_and_is_not_applied_to_other_formats():
-    assert PackedSource(format="nrv2").nrv2_group_size == 128
+    assert PackedSource(format="prq2").prq2_group_size == 128
     assert _spec(16) != _spec(128)
-    with pytest.raises(ValueError, match="requires? NRV2 weights"):
-        PackedSource(format="iq2_xs", nrv2_group_size=128)
+    with pytest.raises(ValueError, match="requires? PRQ2 weights"):
+        PackedSource(format="iq2_xs", prq2_group_size=128)
 
 
 @pytest.mark.parametrize(
@@ -104,7 +104,7 @@ def _weights(group, device="cpu"):
             dtype=torch.float8_e4m3fn, device=device
         )
 
-    return NRV2Weights(*projection(256, 128), *projection(128, 256))
+    return PRQ2Weights(*projection(256, 128), *projection(128, 256))
 
 
 def test_typed_bundle_preserves_seed_and_signed_scale_storage():
@@ -112,7 +112,7 @@ def test_typed_bundle_preserves_seed_and_signed_scale_storage():
     assert weights.w13_seeds.dtype == torch.uint8
     assert weights.w13_scales.float().min().item() < 0
     with pytest.raises(TypeError, match="w13_seeds"):
-        NRV2Weights(
+        PRQ2Weights(
             weights.w13_seeds.to(torch.int16),
             weights.w13_scales,
             weights.w2_seeds,
@@ -127,7 +127,7 @@ def test_public_plan_to_prepared_owner(group):
 
     device = require_b12x()
     plan = moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=group),
+        source=moe.PackedSource(format="prq2", prq2_group_size=group),
         activation=moe.ActivationSpec(
             mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
         ),
@@ -136,8 +136,8 @@ def test_public_plan_to_prepared_owner(group):
     prepared = moe.prepare_weights(plan=plan, weights=_weights(group, device))
     value = prepared._impl.representation_for("w4a16")
     assert prepared.plan is plan
-    assert value.weight_layout == "nrv2"
-    assert value.scale_format == f"nrv2_g{group}"
+    assert value.weight_layout == "prq2"
+    assert value.scale_format == f"prq2_g{group}"
     assert not value.is_gated
     assert value.w13.data_ptr() == prepared._impl.w1_fp4.data_ptr()
     assert value.w13_scale.data_ptr() == prepared._impl.w1_blockscale.data_ptr()
@@ -173,14 +173,14 @@ def _check_public_execution(
         require_prepared,
     )
     from b12x.testing.reference.helpers import require_b12x
-    from tests.experimental.b12x.moe.test_nrv2 import decode, raw_weights
+    from tests.experimental.b12x.moe.test_prq2 import decode, raw_weights
 
     device = require_b12x()
     e, h, i, topk = geometry
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, group)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, group)]
     weight_plan = moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=group),
+        source=moe.PackedSource(format="prq2", prq2_group_size=group),
         activation=moe.ActivationSpec(
             mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
         ),
@@ -188,7 +188,7 @@ def _check_public_execution(
     )
     experts = moe.prepare_weights(
         plan=weight_plan,
-        weights=moe.NRV2Weights(
+        weights=moe.PRQ2Weights(
             up_seed.view(torch.uint8), up_scale, down_seed.view(torch.uint8), down_scale
         ),
     )
@@ -237,11 +237,11 @@ def _check_public_execution(
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
-        request = declaration.request(name=f"nrv2-g{group}", prepare_call=primer)
+        request = declaration.request(name=f"prq2-g{group}", prepare_call=primer)
         session.prepare((request,))
         state = require_prepared(request.plan, "moe.decode")
         state = state.variants[tokens] if hasattr(state, "variants") else state
-        assert state.scratch.caps.w4a16_scale_format == f"nrv2_g{group}"
+        assert state.scratch.caps.w4a16_scale_format == f"prq2_g{group}"
         if config is not None:
             assert state.config.to_dict() == config.to_dict()
         scratch = allocate(state)
@@ -284,7 +284,7 @@ def test_public_plan_rejects_activation_quantization(mode):
 
     with pytest.raises(ValueError, match="explicit A16/A4"):
         moe.plan_weights(
-            source=moe.PackedSource(format="nrv2"),
+            source=moe.PackedSource(format="prq2"),
             activation=moe.ActivationSpec(
                 mode=mode, nonlinearity="relu2", io_dtype=torch.bfloat16
             ),
@@ -300,7 +300,7 @@ def test_a16_only_small_groups_need_i_divisible_by_128():
 
     def plan(mode, i):
         return moe.plan_weights(
-            source=moe.PackedSource(format="nrv2", nrv2_group_size=32),
+            source=moe.PackedSource(format="prq2", prq2_group_size=32),
             activation=moe.ActivationSpec(
                 mode=mode, nonlinearity="silu", io_dtype=torch.bfloat16
             ),
@@ -323,7 +323,7 @@ def test_a16_only_small_groups_need_i_divisible_by_128():
     ],
 )
 @pytest.mark.usefixtures("ieee_fp32_matmul")
-def test_matched_nrv2_tiles_preserve_g128_scales(
+def test_matched_prq2_tiles_preserve_g128_scales(
     tokens, tiles, block, stages, route, monkeypatch
 ):
     from b12x.moe import fused_moe as moe
@@ -363,7 +363,7 @@ def test_matched_nrv2_tiles_preserve_g128_scales(
     ],
 )
 @pytest.mark.usefixtures("ieee_fp32_matmul")
-def test_prefill_nrv2_projection_rounding(
+def test_prefill_prq2_projection_rounding(
     experts, tokens, input_seed, up_seed, down_seed, monkeypatch
 ):
     """Check both BF16 stages and exact routes under cancellation."""
@@ -373,8 +373,8 @@ def test_prefill_nrv2_projection_rounding(
     from b12x.moe import fused_moe as moe
     from b12x.preparation import PreparationSession, PreparedCall
     from b12x.testing.reference.helpers import require_b12x
-    from tests.experimental.b12x.moe.test_nrv2 import decode
-    from tests.experimental.b12x.moe.nrv2_validation import check_prefill_stages
+    from tests.experimental.b12x.moe.test_prq2 import decode
+    from tests.experimental.b12x.moe.prq2_validation import check_prefill_stages
 
     device = require_b12x()
     hidden, intermediate, group, top_k = 1024, 2048, 128, 9
@@ -407,7 +407,7 @@ def test_prefill_nrv2_projection_rounding(
     up = projection(intermediate, hidden, up_seed)
     down = projection(hidden, intermediate, down_seed)
     plan = moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=group),
+        source=moe.PackedSource(format="prq2", prq2_group_size=group),
         activation=moe.ActivationSpec(
             mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
         ),
@@ -417,7 +417,7 @@ def test_prefill_nrv2_projection_rounding(
     )
     weights = moe.prepare_weights(
         plan=plan,
-        weights=moe.NRV2Weights(
+        weights=moe.PRQ2Weights(
             up[0].view(torch.uint8), up[1], down[0].view(torch.uint8), down[1]
         ),
     )
@@ -456,7 +456,7 @@ def test_prefill_nrv2_projection_rounding(
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
-        request = declaration.request(name="nrv2-rounding", prepare_call=primer)
+        request = declaration.request(name="prq2-rounding", prepare_call=primer)
         session.prepare((request,))
         assert scratch is not None
 
@@ -517,7 +517,7 @@ def test_prefill_nrv2_projection_rounding(
                 (~torch.isclose(actual, reference, rtol=0.05, atol=0.015)).sum()
             )
             print(
-                "NRV2_BF16_VALIDATION "
+                "PRQ2_BF16_VALIDATION "
                 + json.dumps(
                     {
                         "case": kind,
@@ -538,30 +538,30 @@ def test_a4_source_plan_retains_compact_g128_and_quantized_activation():
 
     spec = make_moe_spec(
         quant_mode="nvfp4",
-        source_format="nrv2",
+        source_format="prq2",
         activation="relu2",
         io_dtype="bfloat16",
         w13_layout="w13",
-        nrv2_group_size=128,
+        prq2_group_size=128,
     )
     plan = plan_moe_weight_preparation(
         spec, num_experts=2, hidden_size=128, intermediate_size=256
     )
     assert spec.activation_encoding is OperandEncoding.FP4_E2M1
     assert spec.activation_scale is ScaleEncoding.E4M3_K16
-    assert spec.source_weight_scale is ScaleEncoding.NRV2_G128
+    assert spec.source_weight_scale is ScaleEncoding.PRQ2_G128
     assert plan.quant_modes == frozenset({"nvfp4"})
-    assert plan.required_weight_layout("nvfp4") is PreparedWeightLayout.NRV2_COMPACT
+    assert plan.required_weight_layout("nvfp4") is PreparedWeightLayout.PRQ2_COMPACT
     assert plan.discards_source_parameters
     with pytest.raises(ValueError, match="G128"):
         plan_moe_weight_preparation(
             make_moe_spec(
                 quant_mode="nvfp4",
-                source_format="nrv2",
+                source_format="prq2",
                 activation="relu2",
                 io_dtype="bfloat16",
                 w13_layout="w13",
-                nrv2_group_size=64,
+                prq2_group_size=64,
             ),
             num_experts=2,
             hidden_size=128,
@@ -649,9 +649,9 @@ def test_w2a4_matches_expanded_nvfp4(
         require_prepared,
     )
     from b12x.testing.reference.helpers import require_b12x
-    from tests.experimental.b12x.moe.test_nrv2 import raw_weights
-    from tests.experimental.b12x.moe.nrv2_validation import (
-        expand_nrv2_projection,
+    from tests.experimental.b12x.moe.test_prq2 import raw_weights
+    from tests.experimental.b12x.moe.prq2_validation import (
+        expand_prq2_projection,
         check_a4_equivalence,
         check_a4_dynamic_routes,
     )
@@ -668,7 +668,7 @@ def test_w2a4_matches_expanded_nvfp4(
         monkeypatch.setattr(
             _impl,
             "_m1_fp32_atomic_source",
-            lambda source: source in {"nrv2", "modelopt_nvfp4"},
+            lambda source: source in {"prq2", "modelopt_nvfp4"},
         )
 
     device = require_b12x()
@@ -701,14 +701,14 @@ def test_w2a4_matches_expanded_nvfp4(
             down_scale.view(torch.uint8),
         )
     ]
-    up, up_sf = expand_nrv2_projection(up_seed, up_scale)
-    down, down_sf = expand_nrv2_projection(down_seed, down_scale)
+    up, up_sf = expand_prq2_projection(up_seed, up_scale)
+    down, down_sf = expand_prq2_projection(down_seed, down_scale)
     one = torch.ones(1, dtype=torch.float32, device=device)
     unit_weights = one.expand(e).contiguous()
     inputs = (
         (
-            "nrv2",
-            moe.NRV2Weights(
+            "prq2",
+            moe.PRQ2Weights(
                 up_seed.view(torch.uint8),
                 up_scale,
                 down_seed.view(torch.uint8),
@@ -770,9 +770,9 @@ def test_w2a4_matches_expanded_nvfp4(
                 ),
             )
             experts = moe.prepare_weights(plan=weight_plan, weights=weights)
-            if source == "nrv2":
+            if source == "prq2":
                 assert experts.plan.activation.a16_max_tokens == 0
-                # The W4A16 route on the same planes serves the fused NRV2 A4 loop.
+                # The W4A16 route on the same planes serves the fused PRQ2 A4 loop.
                 assert experts._impl.plan.quant_modes == frozenset({"nvfp4", "w4a16"})
                 value = experts._impl.representation_for("nvfp4")
                 assert value.w13.shape == (e, i, h // 16)
@@ -954,7 +954,7 @@ def test_w2a4_matches_expanded_nvfp4(
 @pytest.mark.parametrize("offset", [0, 1, 2, 8])
 @pytest.mark.parametrize("dtype", [torch.uint16, torch.float8_e4m3fn])
 def test_a4_compact_planes_copy_offset_views_before_reinterpretation(offset, dtype):
-    from b12x.moe.fused_moe.weights import _aligned_nrv2_a4_plane
+    from b12x.moe.fused_moe.weights import _aligned_prq2_a4_plane
 
     size = 2 * 128 * 16
     if dtype == torch.uint16:
@@ -964,7 +964,7 @@ def test_a4_compact_planes_copy_offset_views_before_reinterpretation(offset, dty
         storage = bits.repeat((size + offset + 7) // 8)[: size + offset].view(dtype)
     source = storage[offset:].reshape(2, 128, 16)
     assert source.is_contiguous()
-    packed = _aligned_nrv2_a4_plane(source)
+    packed = _aligned_prq2_a4_plane(source)
     assert packed.is_contiguous() and packed.storage_offset() == 0
     assert packed.data_ptr() % 16 == 0
     assert torch.equal(packed.view(torch.uint8), source.view(torch.uint8))
@@ -979,7 +979,7 @@ def test_a4_compact_planes_copy_offset_views_before_reinterpretation(offset, dty
 def test_m1_fp32_atomic_scope_and_pool_identity():
     from b12x.moe.fused_moe import _impl
 
-    eligible = ("dynamic", "nvfp4", "relu2", "nrv2", 9, 9, False)
+    eligible = ("dynamic", "nvfp4", "relu2", "prq2", 9, 9, False)
     assert _impl._m1_fp32_atomic_eligible(*eligible)
     for index, value in [
         (0, "micro"),
@@ -1016,7 +1016,7 @@ def test_a4_owned_scale_version_survives_inference_mode():
 
     device = require_b12x()
     plan = moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=128),
+        source=moe.PackedSource(format="prq2", prq2_group_size=128),
         activation=moe.ActivationSpec(
             mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16
         ),
@@ -1048,7 +1048,7 @@ def test_native_packed_micro_geometry_preserves_intermediate_extent(
         (64, 128),
         1,
         activation="relu2",
-        weight_layout="nrv2",
+        weight_layout="prq2",
         single_token=True,
         share_input_across_experts=True,
         _native_packed_m1=True,
@@ -1074,14 +1074,14 @@ def test_staged_m128_keeps_m64_default_and_rejects_source64(phase):
     for source in (64, 128):
         ordinary = cls(source_tile_m=source, **options)
         assert ordinary.tile_m == 64 and ordinary.source_halves == source // 64
-    private = cls(source_tile_m=128, nrv2=True, _compute_tile_m=128, **options)
+    private = cls(source_tile_m=128, prq2=True, _compute_tile_m=128, **options)
     assert private.tile_m == 128 and private.source_halves == 1
     with pytest.raises(ValueError):
-        cls(source_tile_m=64, nrv2=True, _compute_tile_m=128, **options)
+        cls(source_tile_m=64, prq2=True, _compute_tile_m=128, **options)
 
 
 def test_staged_prefill_geometry_admits_qualified_shape_and_top_k_pairs():
-    from b12x.moe.fused_moe._tuning import _nrv2_staged_prefill_geometry as admit
+    from b12x.moe.fused_moe._tuning import _prq2_staged_prefill_geometry as admit
 
     assert admit(240, 1024, 2048, 9)  # top-k 9
     assert admit(512, 1024, 2560, 22)  # top-k 22
@@ -1191,7 +1191,7 @@ def _a4_capacity_outputs(
     return outputs
 
 
-@pytest.mark.parametrize("source", ["nrv2", "modelopt_nvfp4"])
+@pytest.mark.parametrize("source", ["prq2", "modelopt_nvfp4"])
 def test_staged_capacity_plan_serves_short_inputs(source):
     """A staged M4096 plan runs M1, M2, M7 and M64 with the prepared staged program.
 
@@ -1202,20 +1202,20 @@ def test_staged_capacity_plan_serves_short_inputs(source):
     """
     from b12x.moe import fused_moe as moe
     from b12x.testing.reference.helpers import require_b12x
-    from tests.experimental.b12x.moe.test_nrv2 import raw_weights
-    from tests.experimental.b12x.moe.nrv2_validation import expand_nrv2_projection
+    from tests.experimental.b12x.moe.test_prq2 import raw_weights
+    from tests.experimental.b12x.moe.prq2_validation import expand_prq2_projection
 
     device = require_b12x()
     geometry = e, h, i, topk = (240, 1024, 1536, 9)
     up_seed, up_scale = [t.to(device) for t in raw_weights(e, i, h, 128)]
     down_seed, down_scale = [t.to(device) for t in raw_weights(e, h, i, 128)]
-    if source == "nrv2":
-        weights = moe.NRV2Weights(
+    if source == "prq2":
+        weights = moe.PRQ2Weights(
             up_seed.view(torch.uint8), up_scale, down_seed.view(torch.uint8), down_scale
         )
     else:
-        up, up_sf = expand_nrv2_projection(up_seed, up_scale)
-        down, down_sf = expand_nrv2_projection(down_seed, down_scale)
+        up, up_sf = expand_prq2_projection(up_seed, up_scale)
+        down, down_sf = expand_prq2_projection(down_seed, down_scale)
         one = torch.ones(1, dtype=torch.float32, device=device)
         unit = one.expand(e).contiguous()
         weights = moe.PackedWeights(
@@ -1259,7 +1259,7 @@ def test_staged_capacity_plan_serves_short_inputs(source):
 
 @pytest.mark.parametrize("mode,tokens", [("a4", 64), ("a4", 1), ("a16", 8)])
 def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens, tmp_path):
-    """autotune=True: the NRV2 tuning space holds the heuristic M8/M16 route block,
+    """autotune=True: the PRQ2 tuning space holds the heuristic M8/M16 route block,
     so preparation measures candidates instead of rejecting the default."""
     import os
 
@@ -1282,9 +1282,9 @@ def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens, tmp_path
         )
         return seeds.to(device).view(torch.uint8), scales.to(device)
 
-    weights = NRV2Weights(*plane(i, h), *plane(h, i))
+    weights = PRQ2Weights(*plane(i, h), *plane(h, i))
     plan = moe.plan_weights(
-        source=PackedSource(format="nrv2"),
+        source=PackedSource(format="prq2"),
         activation=moe.ActivationSpec(
             mode=mode, nonlinearity="relu2", io_dtype=torch.bfloat16
         ),
@@ -1331,13 +1331,13 @@ def test_autotuned_preparation_covers_the_heuristic_block(mode, tokens, tmp_path
     ) as s:
         if hasattr(execution, "variants"):
             request = execution.request(
-                name="nrv2-autotune",
+                name="prq2-autotune",
                 prepare_calls={n: prime for n in execution.token_counts},
                 benchmark_calls={n: race for n in execution.token_counts},
             )
         else:
             request = execution.request(
-                name="nrv2-autotune", prepare_call=prime, benchmark_call=race
+                name="prq2-autotune", prepare_call=prime, benchmark_call=race
             )
         result = s.prepare((request,))
         assert execution.prepared is not None
@@ -1364,7 +1364,7 @@ def test_staged_only_gated_formats_default_to_staged_m128(codec, group, act):
     e, h, i = 128, 2816, 768
     plan = moe.plan_weights(
         source=PackedSource(
-            format="nrv2", nrv2_group_size=group, w13_layout="w13", nrv_codec=codec
+            format="prq2", prq2_group_size=group, w13_layout="w13", prq_codec=codec
         ),
         activation=moe.ActivationSpec(
             mode="a4", nonlinearity=act, io_dtype=torch.bfloat16
@@ -1394,15 +1394,15 @@ def test_staged_only_gated_formats_default_to_staged_m128(codec, group, act):
     assert staged.nvfp4_materialize_intermediate and staged.nvfp4_share_input
 
 
-def test_nrv2_tuning_space_holds_the_m16_route_block():
-    """The NRV2 space races the heuristic and a forced M16 block, or only the block
+def test_prq2_tuning_space_holds_the_m16_route_block():
+    """The PRQ2 space races the heuristic and a forced M16 block, or only the block
     a query declares (CPU: the space itself, no kernel)."""
     from types import SimpleNamespace
 
     from b12x.moe.fused_moe._tuning import _tuning_parameters
 
     device = SimpleNamespace(sm_count=48)
-    free = SimpleNamespace(source_format="nrv2", w4a16_block_size_m=None)
+    free = SimpleNamespace(source_format="prq2", w4a16_block_size_m=None)
     assert _tuning_parameters(free, device)["w4a16_block_size_m"] == (None, 16)
-    pinned = SimpleNamespace(source_format="nrv2", w4a16_block_size_m=8)
+    pinned = SimpleNamespace(source_format="prq2", w4a16_block_size_m=8)
     assert _tuning_parameters(pinned, device)["w4a16_block_size_m"] == (8,)

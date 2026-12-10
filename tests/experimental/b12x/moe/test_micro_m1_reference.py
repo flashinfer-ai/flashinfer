@@ -47,13 +47,13 @@ def _midpoint_input(h, device):
 
 
 @pytest.mark.parametrize("activation", ["relu2", "silu"])
-@pytest.mark.parametrize("source", ["nvfp4", "nrv2"])
+@pytest.mark.parametrize("source", ["nvfp4", "prq2"])
 def test_m1_micro_rounds_midpoints_to_even(source, activation):
     from b12x.moe import fused_moe as moe
     from b12x.preparation import PreparationSession, PreparedCall, require_prepared
     from b12x.testing.reference.helpers import require_b12x
-    from tests.experimental.b12x.moe.test_nrv2 import decode
-    from tests.experimental.b12x.moe.test_nrv2_gated import _expand, _raw_projection
+    from tests.experimental.b12x.moe.test_prq2 import decode
+    from tests.experimental.b12x.moe.test_prq2_gated import _expand, _raw_projection
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
     device = require_b12x()
@@ -78,8 +78,8 @@ def test_m1_micro_rounds_midpoints_to_even(source, activation):
         )
         packed = moe.PackedSource(format="modelopt_nvfp4")
     else:
-        weights = moe.NRV2Weights(s13.view(torch.uint8), c13, s2.view(torch.uint8), c2)
-        packed = moe.PackedSource(format="nrv2", nrv2_group_size=128)
+        weights = moe.PRQ2Weights(s13.view(torch.uint8), c13, s2.view(torch.uint8), c2)
+        packed = moe.PackedSource(format="prq2", prq2_group_size=128)
     experts = moe.prepare_weights(
         plan=moe.plan_weights(
             source=packed,

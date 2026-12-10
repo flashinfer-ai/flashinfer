@@ -22,7 +22,7 @@ from b12x._lib.compiler import (
     compile as b12x_compile,
 )
 from b12x._lib.compile_plan import attach_programs
-from b12x._lib.nrv_codec import (
+from b12x._lib.prq_codec import (
     P1_ROWS_SCALE_FORMATS,
     P3,
     p2_row_planes_max_stages,
@@ -48,10 +48,10 @@ from b12x._lib.intrinsics import (
     fmax_f32,
     fmin_f32,
     fp8_e4m3_to_f32,
-    nrv1_fp4_word_sel,
-    nrv1_seed_words,
-    nrv2_fp4_word,
-    nrv3_fp4_word,
+    prq1_fp4_word_sel,
+    prq1_seed_words,
+    prq2_fp4_word,
+    prq3_fp4_word,
     byte_perm,
     nvfp4_mma_m16n8k64_f32_e2m1,
     quantize_block_fp4,
@@ -153,10 +153,10 @@ from b12x.moe._shared.kernels.w4a16.host import (
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x.moe._shared.kernels.nvfp4_phase1 import (
+from b12x.moe._shared.kernels.prq_staging import (
     W2S_TABLE_BYTES,
-    nrv_w2s_build_table,
-    nrv_w2s_map_word,
+    prq_w2s_build_table,
+    prq_w2s_map_word,
 )
 from b12x.moe._shared.kernels.activations import (
     GELU_TANH,
@@ -251,8 +251,8 @@ _DEVICE_MAX_REG_BYTES = 256 * 1024
 _DEFAULT_MAX_SHARED_MEM = 101_376
 _SCALAR_ACC_FRAGMENT_WIDTH = 1
 _WEIGHT_LAYOUTS = {"packed", "modelopt", "trellis_t256", "iq2_xs", "iq2_xxs", "q8_0"}
-_WEIGHT_LAYOUTS.add("nrv2")  # PRQ seed rows (API name NRV2)
-_COMPACT_BLOCK_LAYOUTS = (*BLOCK_CODECS, "nrv2")
+_WEIGHT_LAYOUTS.add("prq2")  # PRQ seed rows
+_COMPACT_BLOCK_LAYOUTS = (*BLOCK_CODECS, "prq2")
 _MODEL_OPT_W13_LAYOUTS = {"w13", "w31"}
 _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
 # Native t256 tiles contain 256 tail-biting codes at one compile-time
@@ -266,49 +266,49 @@ _LUT_E4M3_SMEM_REGION_BYTES = _LUT_E4M3_VALUE_TABLE_ENTRIES
 # shared memory from compressed bytes instead of a pre-expanded scale copy.
 _CSF_SCALE_FORMAT = "e4m3_k16_csf"
 _CSF_HEADER_BYTES = 1024
-_NRV2_ROWS_SCALE_FORMAT = "nrv2_r128"
-# Row-major A4 planes with one scale per 64 weights (FC2 of nrv2_r128_w2g64 only).
-_NRV2_ROWS64_SCALE_FORMAT = "nrv2_r64"
+_PRQ2_ROWS_SCALE_FORMAT = "prq2_r128"
+# Row-major A4 planes with one scale per 64 weights (FC2 of prq2_r128_w2g64 only).
+_PRQ2_ROWS64_SCALE_FORMAT = "prq2_r64"
 # P2 row-major A4 planes with one scale per 32 or 16 weights (P2_B32 / P2_B16,
-# FC1 and FC2), read only by the A4 loop (nrv2_rows_g16).
-_NRV2_ROWS32_SCALE_FORMAT = "nrv2_r32"
-_NRV2_ROWS16_SCALE_FORMAT = "nrv2_r16"
-_NRV2_ROWS_SCALE_FORMATS = (
-    _NRV2_ROWS_SCALE_FORMAT,
-    _NRV2_ROWS64_SCALE_FORMAT,
-    _NRV2_ROWS32_SCALE_FORMAT,
-    _NRV2_ROWS16_SCALE_FORMAT,
+# FC1 and FC2), read only by the A4 loop (prq2_rows_g16).
+_PRQ2_ROWS32_SCALE_FORMAT = "prq2_r32"
+_PRQ2_ROWS16_SCALE_FORMAT = "prq2_r16"
+_PRQ2_ROWS_SCALE_FORMATS = (
+    _PRQ2_ROWS_SCALE_FORMAT,
+    _PRQ2_ROWS64_SCALE_FORMAT,
+    _PRQ2_ROWS32_SCALE_FORMAT,
+    _PRQ2_ROWS16_SCALE_FORMAT,
 )
-# Row formats that take the nrv2_r128 A16 tiles and tuning rules (128x64 at small
+# Row formats that take the prq2_r128 A16 tiles and tuning rules (128x64 at small
 # M, 128x128, 64x256): G32/G16 stage one scale set per K64 slice of a K128 tile.
-_NRV2_ROWS_A16_TILE_FORMATS = (
-    _NRV2_ROWS_SCALE_FORMAT,
-    _NRV2_ROWS32_SCALE_FORMAT,
-    _NRV2_ROWS16_SCALE_FORMAT,
+_PRQ2_ROWS_A16_TILE_FORMATS = (
+    _PRQ2_ROWS_SCALE_FORMAT,
+    _PRQ2_ROWS32_SCALE_FORMAT,
+    _PRQ2_ROWS16_SCALE_FORMAT,
 )
 # Row formats whose groups fit in a K64 slice: K % 64 == 0 suffices (the A4 loop
 # reads one scale set per K64 slice and skips the second slice of a half tile).
-_NRV2_ROWS_K64_SCALE_FORMATS = (
-    _NRV2_ROWS64_SCALE_FORMAT,
-    _NRV2_ROWS32_SCALE_FORMAT,
-    _NRV2_ROWS16_SCALE_FORMAT,
+_PRQ2_ROWS_K64_SCALE_FORMATS = (
+    _PRQ2_ROWS64_SCALE_FORMAT,
+    _PRQ2_ROWS32_SCALE_FORMAT,
+    _PRQ2_ROWS16_SCALE_FORMAT,
 )
-# Fused-MoE format: FC1 nrv2_r128, FC2 nrv2_r64 (Gemma 4 FC2 K = I = 704).
-_NRV2_ROWS_W2G64_SCALE_FORMAT = "nrv2_r128_w2g64"
-_NRV2_ROWS_SLOT_BYTES = 128
-# P1 (NRV1) row planes ([E,N,K/16] uint16 seeds, [E,N,K/128] scales), G128.
-# compile_w4a16_fused_moe runs it as nrv2_r128 with the GEMM nrv1 flag.
-_NRV1_ROWS_SCALE_FORMAT = "nrv1_r128"
-_NRV1_ROWS_W2G64_SCALE_FORMAT = "nrv1_r128_w2g64"
-# P3 (NRV3) row planes ([E,N,3K/32] int32 packed 12-bit seeds, [E,N,K/128]
+# Fused-MoE format: FC1 prq2_r128, FC2 prq2_r64 (Gemma 4 FC2 K = I = 704).
+_PRQ2_ROWS_W2G64_SCALE_FORMAT = "prq2_r128_w2g64"
+_PRQ2_ROWS_SLOT_BYTES = 128
+# P1 (PRQ1) row planes ([E,N,K/16] uint16 seeds, [E,N,K/128] scales), G128.
+# compile_w4a16_fused_moe runs it as prq2_r128 with the GEMM prq1 flag.
+_PRQ1_ROWS_SCALE_FORMAT = "prq1_r128"
+_PRQ1_ROWS_W2G64_SCALE_FORMAT = "prq1_r128_w2g64"
+# P3 (PRQ3) row planes ([E,N,3K/32] int32 packed 12-bit seeds, [E,N,K/128]
 # scales; FC2 [E,H,I/64] scales for _w2g64). 48 seed bytes per row and K128.
-_NRV3_ROWS_SCALE_FORMAT = "nrv3_r128"
-_NRV3_ROWS_W2G64_SCALE_FORMAT = "nrv3_r128_w2g64"
+_PRQ3_ROWS_SCALE_FORMAT = "prq3_r128"
+_PRQ3_ROWS_W2G64_SCALE_FORMAT = "prq3_r128_w2g64"
 # P3 row planes with one scale per 32 or 16 weights (P3_B32 / P3_B16, FC1 and
-# FC2); compile_w4a16_fused_moe runs them as nrv2_r32 / nrv2_r16 with the nrv3 flag.
-_NRV3_ROWS_SMALL_GROUP_SCALE_FORMATS = ("nrv3_r32", "nrv3_r16")
-# Largest M that uses the 128x64 tiles on the NRV2 row-major planes.
-_NRV2_ROWS_NARROW_MAX_M = 2
+# FC2); compile_w4a16_fused_moe runs them as prq2_r32 / prq2_r16 with the prq3 flag.
+_PRQ3_ROWS_SMALL_GROUP_SCALE_FORMATS = ("prq3_r32", "prq3_r16")
+# Largest M that uses the 128x64 tiles on the PRQ2 row-major planes.
+_PRQ2_ROWS_NARROW_MAX_M = 2
 _SCALE_FORMATS = {
     "e4m3_k16": "e4m3_k16",
     _CSF_SCALE_FORMAT: _CSF_SCALE_FORMAT,
@@ -317,26 +317,26 @@ _SCALE_FORMATS = {
     "iq2_xs": "iq2_xs",
     "iq2_xxs": "iq2_xxs",
     "q8_0": "q8_0",
-    **{f"nrv2_g{g}": f"nrv2_g{g}" for g in (16, 32, 64, 128)},
+    **{f"prq2_g{g}": f"prq2_g{g}" for g in (16, 32, 64, 128)},
     # Row-major A4 planes ([E,N,K/16] seeds, [E,N,K/128] scales) read in place.
-    _NRV2_ROWS_SCALE_FORMAT: _NRV2_ROWS_SCALE_FORMAT,
-    _NRV2_ROWS64_SCALE_FORMAT: _NRV2_ROWS64_SCALE_FORMAT,
-    _NRV2_ROWS32_SCALE_FORMAT: _NRV2_ROWS32_SCALE_FORMAT,
-    _NRV2_ROWS16_SCALE_FORMAT: _NRV2_ROWS16_SCALE_FORMAT,
-    _NRV2_ROWS_W2G64_SCALE_FORMAT: _NRV2_ROWS_W2G64_SCALE_FORMAT,
-    # P1 rows: nrv1_r128[_w2g64], nrv1_r32, nrv1_r16 (dual32) and
-    # nrv1_<codebook>_r128[_w2g64], _r32, _r16.
+    _PRQ2_ROWS_SCALE_FORMAT: _PRQ2_ROWS_SCALE_FORMAT,
+    _PRQ2_ROWS64_SCALE_FORMAT: _PRQ2_ROWS64_SCALE_FORMAT,
+    _PRQ2_ROWS32_SCALE_FORMAT: _PRQ2_ROWS32_SCALE_FORMAT,
+    _PRQ2_ROWS16_SCALE_FORMAT: _PRQ2_ROWS16_SCALE_FORMAT,
+    _PRQ2_ROWS_W2G64_SCALE_FORMAT: _PRQ2_ROWS_W2G64_SCALE_FORMAT,
+    # P1 rows: prq1_r128[_w2g64], prq1_r32, prq1_r16 (dual32) and
+    # prq1_<codebook>_r128[_w2g64], _r32, _r16.
     **{f: f for f in P1_ROWS_SCALE_FORMATS},
-    _NRV3_ROWS_SCALE_FORMAT: _NRV3_ROWS_SCALE_FORMAT,
-    _NRV3_ROWS_W2G64_SCALE_FORMAT: _NRV3_ROWS_W2G64_SCALE_FORMAT,
-    **{f: f for f in _NRV3_ROWS_SMALL_GROUP_SCALE_FORMATS},
+    _PRQ3_ROWS_SCALE_FORMAT: _PRQ3_ROWS_SCALE_FORMAT,
+    _PRQ3_ROWS_W2G64_SCALE_FORMAT: _PRQ3_ROWS_W2G64_SCALE_FORMAT,
+    **{f: f for f in _PRQ3_ROWS_SMALL_GROUP_SCALE_FORMATS},
 }
 
 
-def _split_nrv2_scale_format(scale_format: str) -> tuple[str, str]:
+def _split_prq2_scale_format(scale_format: str) -> tuple[str, str]:
     """(FC1, FC2) GEMM scale formats of a fused-MoE scale format."""
-    if scale_format == _NRV2_ROWS_W2G64_SCALE_FORMAT:
-        return _NRV2_ROWS_SCALE_FORMAT, _NRV2_ROWS64_SCALE_FORMAT
+    if scale_format == _PRQ2_ROWS_W2G64_SCALE_FORMAT:
+        return _PRQ2_ROWS_SCALE_FORMAT, _PRQ2_ROWS64_SCALE_FORMAT
     return scale_format, scale_format
 
 
@@ -446,10 +446,10 @@ def _round_words_256(words: int) -> int:
     return (int(words) + 63) // 64 * 64
 
 
-def nrv2_a4_fc1_scratch_words(
+def prq2_a4_fc1_scratch_words(
     *, max_m_blocks: int, size_m: int, hidden_size: int
 ) -> int:
-    """FC1 scratch (FP32 words) of the fused NRV2 A4 kernel: the NVFP4 input rows
+    """FC1 scratch (FP32 words) of the fused PRQ2 A4 kernel: the NVFP4 input rows
     (rounded to 256 bytes), then one readiness counter per route block and the
     FC2 tile queue counter."""
     return (
@@ -712,11 +712,11 @@ _LARGE_BATCH_TILE_CONFIGS = (
 )
 
 
-_NRV3_WINDOW_BYTES = 64  # P3 seed windows: 64-byte aligned memory blocks
-_NRV3_WINDOW_SLOTS = 4  # ring of windows per row (4 x 64 = the two 128-byte slots)
+_PRQ3_WINDOW_BYTES = 64  # P3 seed windows: 64-byte aligned memory blocks
+_PRQ3_WINDOW_SLOTS = 4  # ring of windows per row (4 x 64 = the two 128-byte slots)
 
 
-def _nrv3_ring_max_lag(tile_units: int) -> int:
+def _prq3_ring_max_lag(tile_units: int) -> int:
     """Most tiles in flight behind a P3 window load (stages - 1).
 
     Row bytes start s * 8 bytes into a 64-byte window (s = 0..7). Tile t needs
@@ -725,8 +725,8 @@ def _nrv3_ring_max_lag(tile_units: int) -> int:
     overwrite a window that tile t reads: with s = 7 the worst case, this holds
     while U (L + 1) < 4 * 8 - 8 + 2, i.e. L <= 25 // U - 1 (3 at K128, 7 at K64).
     """
-    units = _NRV3_WINDOW_BYTES // 8
-    return (units * _NRV3_WINDOW_SLOTS - units + 1) // tile_units - 1
+    units = _PRQ3_WINDOW_BYTES // 8
+    return (units * _PRQ3_WINDOW_SLOTS - units + 1) // tile_units - 1
 
 
 def _covering_count(total: int, quantum: int) -> int:
@@ -776,23 +776,23 @@ def _w4a16_num_regs(
         int(cta_k_blocks),
         bool(uses_m_block_8),
     )
-    if weight_layout == "nrv2":
+    if weight_layout == "prq2":
         # GB10 G128 M1/M8 kernels use 96-102 registers with this two-stage tile.
         # Keep the existing 128-register compact-codec budget for this case.
         if (
-            scale_format in ("nrv2_g128", *_NRV2_ROWS_A16_TILE_FORMATS)
+            scale_format in ("prq2_g128", *_PRQ2_ROWS_A16_TILE_FORMATS)
             and key == (256, 1, 8, 8, True)
             and (
                 pipeline_stages in (None, 2)
                 or (
-                    scale_format in _NRV2_ROWS_A16_TILE_FORMATS
+                    scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
                     and pipeline_stages in (3, 4)
                 )
             )
         ):
             return 128
-        if scale_format in _NRV2_ROWS_SCALE_FORMATS and key == (128, 1, 8, 8, True):
-            # NRV2 A4 (128 threads on the 128x128 tile): two CTAs per SM.
+        if scale_format in _PRQ2_ROWS_SCALE_FORMATS and key == (128, 1, 8, 8, True):
+            # PRQ2 A4 (128 threads on the 128x128 tile): two CTAs per SM.
             return 128
         return 255
     if weight_layout in _COMPACT_BLOCK_LAYOUTS:
@@ -832,7 +832,7 @@ def _w4a16_pipeline_stages(
             raise ValueError("W4A16 pipeline_stages must be 2, 3, 4 or 5")
         return pipeline_stages
     if (
-        scale_format in _NRV2_ROWS_A16_TILE_FORMATS
+        scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
         and uses_m_block_8
         and tile_n == 128
         and tile_k == 128
@@ -941,8 +941,8 @@ def _shared_memory_footprint(
     uses_m_block_8: bool = False,
     pipeline_stages: int | None = None,
     small_m_occupancy: int | None = None,
-    nrv2_a4: bool = False,
-    nrv2_a4_rows: int = 8,
+    prq2_a4: bool = False,
+    prq2_a4_rows: int = 8,
 ) -> int:
     cta_m = int(cta_m_blocks) * 16
     cta_n = int(tile_n)
@@ -957,18 +957,18 @@ def _shared_memory_footprint(
         small_m_occupancy=small_m_occupancy,
     )
     activation_rows = (
-        (int(nrv2_a4_rows) if nrv2_a4 else 8)
-        if uses_m_block_8 and (stages == 3 or nrv2_a4)
+        (int(prq2_a4_rows) if prq2_a4 else 8)
+        if uses_m_block_8 and (stages == 3 or prq2_a4)
         else cta_m
     )
     sh_block_meta_size = activation_rows * 16
     sh_a_size = stages * (activation_rows * cta_k) * 2
     staged_weight_bits = int(weight_bits)
     sh_b_size = stages * (cta_k * cta_n * staged_weight_bits // 8)
-    if weight_layout == "nrv2":
-        sh_b_size = stages * _nrv2_stage_bytes(
+    if weight_layout == "prq2":
+        sh_b_size = stages * _prq2_stage_bytes(
             cta_k, cta_n, scale_format
-        ) + _nrv2_slot_bytes(cta_n, scale_format)
+        ) + _prq2_slot_bytes(cta_n, scale_format)
     elif weight_layout in BLOCK_CODECS:
         sh_b_size = stages * _iq2_xs_stage_bytes(cta_k, cta_n, weight_layout)
     sh_red_size = cta_m * (cta_n + 8) * 2
@@ -1013,8 +1013,8 @@ def _determine_blocks_per_sm(
     weight_bits: int = 4,
     pipeline_stages: int | None = None,
     small_m_occupancy: int | None = None,
-    nrv2_a4: bool = False,
-    nrv2_a4_rows: int = 8,
+    prq2_a4: bool = False,
+    prq2_a4_rows: int = 8,
 ) -> int:
     num_regs = _w4a16_num_regs(
         cta_threads=cta_threads,
@@ -1037,14 +1037,14 @@ def _determine_blocks_per_sm(
         uses_m_block_8=uses_m_block_8,
         pipeline_stages=pipeline_stages,
         small_m_occupancy=small_m_occupancy,
-        nrv2_a4=nrv2_a4,
-        nrv2_a4_rows=nrv2_a4_rows,
+        prq2_a4=prq2_a4,
+        prq2_a4_rows=prq2_a4_rows,
     )
     blocks_per_sm_limit = min(
         _DEVICE_MAX_REG_BYTES // register_bytes,
         int(max_shared_mem) // (smem_bytes + 1536),
     )
-    if nrv2_a4:
+    if prq2_a4:
         # SM12x: per-SM shared memory = opt-in block limit + 1 KiB, and each CTA
         # reserves 1 KiB; the fused A4 kernel adds a 16-byte readiness slot (the
         # same check as W4A16FusedMoeKernel). The generic 1.5 KiB margin above
@@ -1091,42 +1091,42 @@ def _determine_blocks_per_sm(
     return int(blocks_per_sm_limit)
 
 
-def _nrv2_tile_supported(tile_k: int, tile_n: int, scale_format: str) -> bool:
-    if scale_format == _NRV2_ROWS64_SCALE_FORMAT:
-        # A16 tile selection: one G64 scale per K64 tile. (The NRV2 A4 128x128
+def _prq2_tile_supported(tile_k: int, tile_n: int, scale_format: str) -> bool:
+    if scale_format == _PRQ2_ROWS64_SCALE_FORMAT:
+        # A16 tile selection: one G64 scale per K64 tile. (The PRQ2 A4 128x128
         # tile reads two per K128 tile; W4A16GemmKernel admits it for A4 only.)
         return (int(tile_k), int(tile_n)) in ((64, 128), (64, 256))
-    # G32/G16 rows (nrv2_r32 / nrv2_r16) take the nrv2_r128 tiles: one aligned scale
+    # G32/G16 rows (prq2_r32 / prq2_r16) take the prq2_r128 tiles: one aligned scale
     # word per row and K64 slice (two per K128 tile). K64/N128 stays for K % 128 ==
     # 64 (Gemma 4 FC2 K = I = 704), whose only small-batch candidate it is.
-    if scale_format in (_NRV2_ROWS32_SCALE_FORMAT, _NRV2_ROWS16_SCALE_FORMAT) and (
+    if scale_format in (_PRQ2_ROWS32_SCALE_FORMAT, _PRQ2_ROWS16_SCALE_FORMAT) and (
         int(tile_k),
         int(tile_n),
     ) == (64, 128):
         return True
     return (int(tile_k), int(tile_n)) == (128, 64) or (
-        scale_format in ("nrv2_g128", *_NRV2_ROWS_A16_TILE_FORMATS)
+        scale_format in ("prq2_g128", *_PRQ2_ROWS_A16_TILE_FORMATS)
         and (int(tile_k), int(tile_n)) in ((128, 128), (64, 256))
     )
 
 
-def _nrv2_stage_bytes(tile_k: int, tile_n: int, scale_format: str) -> int:
+def _prq2_stage_bytes(tile_k: int, tile_n: int, scale_format: str) -> int:
     groups = _covering_count(int(tile_k), _scale_group_size(scale_format))
-    if scale_format in _NRV2_ROWS_SCALE_FORMATS:
+    if scale_format in _PRQ2_ROWS_SCALE_FORMATS:
         # One scale set per K64 slice for G <= 64 (G32/G16 keep their 64 / G
         # groups of a slice in one aligned word).
         groups = _covering_count(int(tile_k), max(_scale_group_size(scale_format), 64))
         # Per row: the aligned 4-byte scale word and its byte offset; plus one
         # 16-byte descriptor of the slot and tile that the stage reads. The
-        # seeds live in two slots outside the stages (_nrv2_slot_bytes).
+        # seeds live in two slots outside the stages (_prq2_slot_bytes).
         return groups * int(tile_n) * 5 + 16
     return int(tile_k) * int(tile_n) // 4 + groups * int(tile_n)
 
 
-def _nrv2_slot_bytes(tile_n: int, scale_format: str) -> int:
+def _prq2_slot_bytes(tile_n: int, scale_format: str) -> int:
     """Two 128-byte seed slots per row (row-major A4 planes), shared by all stages."""
-    if scale_format in _NRV2_ROWS_SCALE_FORMATS:
-        return 2 * _NRV2_ROWS_SLOT_BYTES * int(tile_n)
+    if scale_format in _PRQ2_ROWS_SCALE_FORMATS:
+        return 2 * _PRQ2_ROWS_SLOT_BYTES * int(tile_n)
     return 0
 
 
@@ -1152,7 +1152,7 @@ def _candidate_tile_fits(
         return False
     if weight_layout in _COMPACT_BLOCK_LAYOUTS and int(tile_k) > 128:
         return False
-    if weight_layout == "nrv2" and not _nrv2_tile_supported(
+    if weight_layout == "prq2" and not _prq2_tile_supported(
         tile_k, tile_n, scale_format
     ):
         return False
@@ -1163,20 +1163,20 @@ def _candidate_tile_fits(
     exact_n = int(problem_n) % int(tile_n) == 0
     # Native NVFP4 (ModelOpt E4M3 K16) with K % 128 == 64 (Gemma 4 FC2, I = 704):
     # the last K128 tile is half full (W4A16GemmKernel modelopt_k_half_tail).
-    # NRV row planes read a half last K128 tile and a partial last scale group
-    # (W4A16GemmKernel nrv_rows_k_half_tail).
-    nrv_rows = weight_layout == "nrv2" and scale_format in _NRV2_ROWS_SCALE_FORMATS
+    # PRQ row planes read a half last K128 tile and a partial last scale group
+    # (W4A16GemmKernel prq_rows_k_half_tail).
+    prq_rows = weight_layout == "prq2" and scale_format in _PRQ2_ROWS_SCALE_FORMATS
     exact_k = (
         int(problem_k) % int(tile_k) == 0
         or _modelopt_k_half_tail(weight_layout, scale_format, problem_k, tile_k)
-        or (nrv_rows and int(problem_k) % int(tile_k) == 64)
+        or (prq_rows and int(problem_k) % int(tile_k) == 64)
     )
-    exact_scale_k = int(problem_k) % scale_group_size == 0 or nrv_rows
+    exact_scale_k = int(problem_k) % scale_group_size == 0 or prq_rows
     if not allow_logical_tail:
         if not exact_n or not exact_k:
             return False
         if not exact_scale_k or (
-            int(tile_k) % scale_group_size != 0 and weight_layout != "nrv2"
+            int(tile_k) % scale_group_size != 0 and weight_layout != "prq2"
         ):
             return False
     elif (
@@ -1386,7 +1386,7 @@ class W4A16FusedMoeCompileResult:
     max_m_blocks: int
     blocks_per_sm: int
     weight_layout: str = "packed"
-    nrv2_native_bf16_cvt: bool = False
+    prq2_native_bf16_cvt: bool = False
     w13_layout: str = "w13"
     direct_topk_routes: bool = False
     use_expert_map: bool = False
@@ -1411,9 +1411,9 @@ class W4A16FusedMoeCompileResult:
     trellis_direct_lut: bool = False
     fc1_pipeline_stages: int = -1
     fc2_pipeline_stages: int = -1
-    nrv2_a4: bool = False
-    nrv_w2s: bool = False
-    nrv2_a4_static: bool = False
+    prq2_a4: bool = False
+    prq_w2s: bool = False
+    prq2_a4_static: bool = False
 
 
 @dataclass(frozen=True)
@@ -1568,59 +1568,59 @@ class W4A16GemmKernel:
         pipeline_stages: int | None = None,
         skip_empty_m_blocks: bool | None = None,
         small_m_occupancy: int | None = None,
-        nrv2_a4: bool = False,
-        nrv_w2s: bool = False,
-        nrv2_a4_static: bool = False,
+        prq2_a4: bool = False,
+        prq_w2s: bool = False,
+        prq2_a4_static: bool = False,
         activation_fast_math: bool = False,
-        nrv2_a4_wait_tiles: int = 0,
-        nrv2_a4_signal: bool = False,
-        nrv1: bool = False,
-        nrv3: bool = False,
+        prq2_a4_wait_tiles: int = 0,
+        prq2_a4_signal: bool = False,
+        prq1: bool = False,
+        prq3: bool = False,
         p1_codebook: str = "dual32",
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
-        # NRV2 A4: NVFP4 activations (quantized in registers from the BF16 A
-        # tile) against the NRV2 row planes, one m16n8k64 MMA per warp, K64 and
+        # PRQ2 A4: NVFP4 activations (quantized in registers from the BF16 A
+        # tile) against the PRQ2 row planes, one m16n8k64 MMA per warp, K64 and
         # N16 per stage. Half the threads of the BF16 tile, so that each warp
         # owns one K64 slice of the K128 stage.
-        self.nrv2_a4 = bool(nrv2_a4)
-        # W2-s: the A4 block-scale bytes |g| go through T_G (nvfp4_phase1.nrv_w2s_*),
+        self.prq2_a4 = bool(prq2_a4)
+        # W2-s: the A4 block-scale bytes |g| go through T_G (prq_staging.prq_w2s_*),
         # built per tile from global_scale[e] = G (the per-expert prefill global).
-        self.nrv_w2s = bool(nrv_w2s)
-        if self.nrv_w2s and not self.nrv2_a4:
-            raise ValueError("W2-s scales need the NRV A4 loop")
+        self.prq_w2s = bool(prq_w2s)
+        if self.prq_w2s and not self.prq2_a4:
+            raise ValueError("W2-s scales need the PRQ A4 loop")
         # Static activation scales: the A4 input and the FC2 requantization use the
         # multipliers of global_scale's A4 block (rows 2, 3) instead of 1.
-        self.nrv2_a4_static = bool(nrv2_a4_static)
-        if self.nrv2_a4_static and not self.nrv2_a4:
-            raise ValueError("static activation scales need the NRV A4 loop")
-        # nrv2_a4_silu: the gated (paired gate/up) FC1 epilogue, SiLU or GELU-tanh.
-        self.nrv2_a4_silu = self.nrv2_a4 and epilogue_activation in ("silu", GELU_TANH)
-        self.nrv2_a4_gelu = self.nrv2_a4 and epilogue_activation == GELU_TANH
-        # FC1 of NRV2 A4 accumulates K sequentially (see _nrv2_a4_k64_step).
-        self.nrv2_a4_seq = self.nrv2_a4 and epilogue_activation in (
+        self.prq2_a4_static = bool(prq2_a4_static)
+        if self.prq2_a4_static and not self.prq2_a4:
+            raise ValueError("static activation scales need the PRQ A4 loop")
+        # prq2_a4_silu: the gated (paired gate/up) FC1 epilogue, SiLU or GELU-tanh.
+        self.prq2_a4_silu = self.prq2_a4 and epilogue_activation in ("silu", GELU_TANH)
+        self.prq2_a4_gelu = self.prq2_a4 and epilogue_activation == GELU_TANH
+        # FC1 of PRQ2 A4 accumulates K sequentially (see _prq2_a4_k64_step).
+        self.prq2_a4_seq = self.prq2_a4 and epilogue_activation in (
             "relu2",
             "silu",
             GELU_TANH,
         )
         # Small-capacity FC1 (size_m <= 32) with K 1024 (two aligned 128-byte row
         # windows, no row shift): load whole rows per tile (GB10 Nemotron-H N 8/32).
-        self.nrv2_a4_whole_rows = bool(
-            self.nrv2_a4_seq and size_k == 1024 and int(size_m) <= 32
+        self.prq2_a4_whole_rows = bool(
+            self.prq2_a4_seq and size_k == 1024 and int(size_m) <= 32
         )
         self.activation_fast_math = bool(activation_fast_math)
         # Route-block readiness instead of the FC1 -> FC2 grid barrier: FC1 tiles
         # count their completion per route block; an FC2 tile waits until its
-        # block counts nrv2_a4_wait_tiles FC1 tiles (the fused kernel's job).
-        self.nrv2_a4_wait_tiles = int(nrv2_a4_wait_tiles)
-        self.nrv2_a4_signal = bool(nrv2_a4_signal)
+        # block counts prq2_a4_wait_tiles FC1 tiles (the fused kernel's job).
+        self.prq2_a4_wait_tiles = int(prq2_a4_wait_tiles)
+        self.prq2_a4_signal = bool(prq2_a4_signal)
         # Shared-memory byte offset of the pending FC1 readiness slot (the fused
         # kernel places it after both phases' regions).
-        self.nrv2_a4_pending_smem_off = 0
-        if self.nrv2_a4 and not (
-            weight_layout == "nrv2"
-            and scale_format in _NRV2_ROWS_SCALE_FORMATS
+        self.prq2_a4_pending_smem_off = 0
+        if self.prq2_a4 and not (
+            weight_layout == "prq2"
+            and scale_format in _PRQ2_ROWS_SCALE_FORMATS
             and element_dtype == "bf16"
             and moe_block_size in (8, 16)
             and (tile_k, tile_n) == (128, 128)
@@ -1635,19 +1635,19 @@ class W4A16GemmKernel:
             and (
                 scale_format
                 in (
-                    _NRV2_ROWS_SCALE_FORMAT,
-                    _NRV2_ROWS32_SCALE_FORMAT,
-                    _NRV2_ROWS16_SCALE_FORMAT,
+                    _PRQ2_ROWS_SCALE_FORMAT,
+                    _PRQ2_ROWS32_SCALE_FORMAT,
+                    _PRQ2_ROWS16_SCALE_FORMAT,
                 )
                 or epilogue_activation is None
             )
         ):
             raise ValueError(
-                "NRV2 A4 needs nrv2_r128/r32/r16 BF16 weights, M8 or M16 route blocks, "
+                "PRQ2 A4 needs prq2_r128/r32/r16 BF16 weights, M8 or M16 route blocks, "
                 "a 128x128 tile, and no top-k weight multiply before the activation requant"
             )
-        if epilogue_activation in ("silu", GELU_TANH) and not self.nrv2_a4:
-            raise ValueError("a gated GEMM epilogue exists only for NRV2 A4")
+        if epilogue_activation in ("silu", GELU_TANH) and not self.prq2_a4:
+            raise ValueError("a gated GEMM epilogue exists only for PRQ2 A4")
         if weight_layout not in _WEIGHT_LAYOUTS:
             raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
         trellis_bits = int(trellis_bits)
@@ -1662,7 +1662,7 @@ class W4A16GemmKernel:
         else:
             w13_layout = "packed"
             if not (
-                weight_layout == "nrv2" and scale_format in _NRV2_ROWS_SCALE_FORMATS
+                weight_layout == "prq2" and scale_format in _PRQ2_ROWS_SCALE_FORMATS
             ):
                 source_n_rotation = 0
         if weight_layout == "trellis_t256":
@@ -1681,29 +1681,29 @@ class W4A16GemmKernel:
                 raise ValueError(
                     "trellis_t256 W4A16 weights require scale_format='e4m3_k32'"
                 )
-        elif weight_layout == "nrv2":
+        elif weight_layout == "prq2":
             if element_dtype != "bf16" or not (
-                scale_format.startswith("nrv2_g")
-                or scale_format in _NRV2_ROWS_SCALE_FORMATS
+                scale_format.startswith("prq2_g")
+                or scale_format in _PRQ2_ROWS_SCALE_FORMATS
             ):
                 raise ValueError(
-                    "NRV2 requires BF16 activations and signed NRV2 scales"
+                    "PRQ2 requires BF16 activations and signed PRQ2 scales"
                 )
             r64_a4_tile = (
-                self.nrv2_a4
-                and scale_format in _NRV2_ROWS_K64_SCALE_FORMATS
+                self.prq2_a4
+                and scale_format in _PRQ2_ROWS_K64_SCALE_FORMATS
                 and (int(tile_k), int(tile_n)) == (128, 128)
             )
             if (
                 # Row planes take K % 64 (a partial last G128 group and a half
-                # last K128 tile, see nrv_rows_k_half_tail); paired planes K128.
-                size_k % (64 if scale_format in _NRV2_ROWS_SCALE_FORMATS else 128)
+                # last K128 tile, see prq_rows_k_half_tail); paired planes K128.
+                size_k % (64 if scale_format in _PRQ2_ROWS_SCALE_FORMATS else 128)
                 or size_n % 64
                 or not (
-                    _nrv2_tile_supported(tile_k, tile_n, scale_format) or r64_a4_tile
+                    _prq2_tile_supported(tile_k, tile_n, scale_format) or r64_a4_tile
                 )
             ):
-                raise ValueError("NRV2 requires K128/N64 geometry and supported tiles")
+                raise ValueError("PRQ2 requires K128/N64 geometry and supported tiles")
         elif weight_layout in BLOCK_CODECS:
             if element_dtype != "bf16":
                 raise ValueError("IQ2_XS W4A16 requires BF16 activations")
@@ -1752,7 +1752,7 @@ class W4A16GemmKernel:
                     "Trellis pair decoding requires the trellis_bits=3 base "
                     "specialization"
                 )
-        if epilogue_activation not in (None, "relu2") and not self.nrv2_a4_silu:
+        if epilogue_activation not in (None, "relu2") and not self.prq2_a4_silu:
             raise ValueError(
                 "W4A16 GEMM epilogue activation currently supports only relu2"
             )
@@ -1772,20 +1772,20 @@ class W4A16GemmKernel:
             )
         scale_group_size = _scale_group_size(scale_format)
         has_n_tile_tail = int(size_n) % int(tile_n) != 0
-        # NRV row planes with K % 128 == 64 (Gemma 4 I = 704; any FC1/FC2 K % 64):
+        # PRQ row planes with K % 128 == 64 (Gemma 4 I = 704; any FC1/FC2 K % 64):
         # the last K128 tile holds one K64 slice. A4 skips the second slice
-        # (_nrv2_a4_k64_step); A16 zero-fills its activations (finite stale seeds
+        # (_prq2_a4_k64_step); A16 zero-fills its activations (finite stale seeds
         # times zero). A G128 row has ceil(K/128) scales (partial last group).
-        nrv_rows_k_half_tail = bool(
-            weight_layout == "nrv2"
-            and scale_format in _NRV2_ROWS_SCALE_FORMATS
+        prq_rows_k_half_tail = bool(
+            weight_layout == "prq2"
+            and scale_format in _PRQ2_ROWS_SCALE_FORMATS
             and int(size_k) % int(tile_k) == 64
         )
-        self.nrv2_a4_k_half_tail = bool(nrv2_a4) and nrv_rows_k_half_tail
-        self.nrv_rows_a16_k_half_tail = not bool(nrv2_a4) and nrv_rows_k_half_tail
-        has_k_tile_tail = int(size_k) % int(tile_k) != 0 and not nrv_rows_k_half_tail
+        self.prq2_a4_k_half_tail = bool(prq2_a4) and prq_rows_k_half_tail
+        self.prq_rows_a16_k_half_tail = not bool(prq2_a4) and prq_rows_k_half_tail
+        has_k_tile_tail = int(size_k) % int(tile_k) != 0 and not prq_rows_k_half_tail
         has_scale_k_tail = int(size_k) % scale_group_size != 0 and not (
-            weight_layout == "nrv2" and scale_format in _NRV2_ROWS_SCALE_FORMATS
+            weight_layout == "prq2" and scale_format in _PRQ2_ROWS_SCALE_FORMATS
         )
         has_logical_tail = has_n_tile_tail or has_k_tile_tail or has_scale_k_tail
         # Native NVFP4 K128 tiles with a half last tile: the K-tail part of the
@@ -1816,7 +1816,7 @@ class W4A16GemmKernel:
         else:
             if size_n % tile_n != 0:
                 raise ValueError("size_n must be divisible by tile_n")
-            if size_k % tile_k != 0 and not nrv_rows_k_half_tail:
+            if size_k % tile_k != 0 and not prq_rows_k_half_tail:
                 raise ValueError("size_k must be divisible by tile_k")
             if scale_format == "e8m0_k32" and (size_k % 32 != 0 or tile_k % 32 != 0):
                 raise ValueError(
@@ -1830,7 +1830,7 @@ class W4A16GemmKernel:
             raise ValueError(f"unsupported moe_block_size {moe_block_size}")
         if moe_block_size != 8 and moe_block_size % 16 != 0:
             raise ValueError("moe_block_size must be 8 or a multiple of 16")
-        cta_threads = tile_n * tile_k // (128 if self.nrv2_a4 else 64)
+        cta_threads = tile_n * tile_k // (128 if self.prq2_a4 else 64)
         if cta_threads not in (128, 256):
             raise ValueError("W4A16 GEMM expects 128 or 256 CTA threads")
         self.size_m = int(size_m)
@@ -1844,7 +1844,7 @@ class W4A16GemmKernel:
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
-            "nrv2",
+            "prq2",
         }:
             raise ValueError(
                 "dynamic_num_experts is only supported for packed and "
@@ -1894,58 +1894,58 @@ class W4A16GemmKernel:
             weight_layout in _COMPACT_BLOCK_LAYOUTS and moe_block_size == 8
         ) or _w4a16_small_m_splitk_enabled()
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
-        self.nrv2 = weight_layout == "nrv2"
+        self.prq2 = weight_layout == "prq2"
         # Read the row-major A4 planes instead of the A16 paired-row planes.
-        self.nrv2_rows = self.nrv2 and scale_format in _NRV2_ROWS_SCALE_FORMATS
-        # P1 (NRV1, b12x._lib.nrv_codec.P1) row planes: one uint16 seed per K16
+        self.prq2_rows = self.prq2 and scale_format in _PRQ2_ROWS_SCALE_FORMATS
+        # P1 (PRQ1, b12x._lib.prq_codec.P1) row planes: one uint16 seed per K16
         # (16 weights) where P2 has one int32 seed pair. A seed
         # gives the same two E2M1 words as a P2 pair. A row holds K/8 bytes, so
         # rows start on 8-byte boundaries when K % 128 == 64 (Gemma 4 FC2 K 704).
-        # P1 staging (_stage_nrv1_seeds) counts 8-byte "halves" (K64) and reads
+        # P1 staging (_stage_prq1_seeds) counts 8-byte "halves" (K64) and reads
         # 16-byte chunks of absolute 128-byte line windows, for A16 and A4.
-        self.nrv1 = bool(nrv1)
-        # P1 seed codebook (b12x._lib.nrv_codec.P1_CODEBOOKS), compile-time.
+        self.prq1 = bool(prq1)
+        # P1 seed codebook (b12x._lib.prq_codec.P1_CODEBOOKS), compile-time.
         self.p1_codebook = str(p1_codebook)
-        if self.nrv1 and not (
-            self.nrv2_rows and size_k % 64 == 0 and self.tile_k in (64, 128)
+        if self.prq1 and not (
+            self.prq2_rows and size_k % 64 == 0 and self.tile_k in (64, 128)
         ):
             raise ValueError(
-                "NRV1 needs NRV2 row planes, K % 64 == 0 and K64/K128 tiles"
+                "PRQ1 needs PRQ2 row planes, K % 64 == 0 and K64/K128 tiles"
             )
-        # P3 (NRV3, b12x._lib.nrv_codec.P3) row planes: int32 [E,N,3K/32], one
+        # P3 (PRQ3, b12x._lib.prq_codec.P3) row planes: int32 [E,N,3K/32], one
         # 24-bit container (two 12-bit seeds) per K8, P3.seed_bytes(K) bytes per
         # row (24 per K64). Rows start on 8-byte boundaries (16-byte when
-        # K % 128 == 0). _stage_nrv3_seeds loads whole 64-byte aligned memory
+        # K % 128 == 0). _stage_prq3_seeds loads whole 64-byte aligned memory
         # windows (full DRAM sectors, not 48-byte row pieces) into a 4-slot ring
         # per row (the two 128-byte slots); the decode adds the row's start
-        # offset in its first window (_nrv2_row_shift, 8-byte units, 0..7).
-        self.nrv3 = bool(nrv3)
-        if self.nrv3 and (
-            self.nrv1
-            or not (self.nrv2_rows and size_k % 64 == 0 and self.tile_k in (64, 128))
+        # offset in its first window (_prq2_row_shift, 8-byte units, 0..7).
+        self.prq3 = bool(prq3)
+        if self.prq3 and (
+            self.prq1
+            or not (self.prq2_rows and size_k % 64 == 0 and self.tile_k in (64, 128))
         ):
             raise ValueError(
-                "NRV3 needs NRV2 row planes, K % 64 == 0 and K64/K128 tiles"
+                "PRQ3 needs PRQ2 row planes, K % 64 == 0 and K64/K128 tiles"
             )
         # 8-byte ring units per tile and per row (byte counts from P3.seed_bytes).
-        self.nrv3_tile_units = P3.seed_bytes(self.tile_k) // 8 if self.nrv3 else 0
-        self.nrv3_row_units = P3.seed_bytes(size_k) // 8 if self.nrv3 else 0
-        self.nrv3_tile_bytes = P3.seed_bytes(self.tile_k) if self.nrv3 else 0
+        self.prq3_tile_units = P3.seed_bytes(self.tile_k) // 8 if self.prq3 else 0
+        self.prq3_row_units = P3.seed_bytes(size_k) // 8 if self.prq3 else 0
+        self.prq3_tile_bytes = P3.seed_bytes(self.tile_k) if self.prq3 else 0
         # 16-byte copies when every tile starts on a 16-byte boundary of a
         # 16-byte aligned row (K % 128 == 0 and K128 tiles); else 8-byte copies.
-        self.nrv3_copy16 = bool(
-            self.nrv3 and size_k % 128 == 0 and P3.seed_bytes(self.tile_k) % 16 == 0
+        self.prq3_copy16 = bool(
+            self.prq3 and size_k % 128 == 0 and P3.seed_bytes(self.tile_k) % 16 == 0
         )
-        # P2 rows with G32/G16 scales (nrv2_r32, nrv2_r16): G / 16, else 0. The
+        # P2 rows with G32/G16 scales (prq2_r32, prq2_r16): G / 16, else 0. The
         # four K16 blocks of a K64 slice use 64 / G groups, which lie in one
         # aligned scale word (K % 64 == 0); A4 loop only (per-word signs, one
         # SFA byte per K16 block).
-        self.nrv2_rows_g16 = (
+        self.prq2_rows_g16 = (
             _scale_group_size(scale_format) // 16
-            if self.nrv2_rows and _scale_group_size(scale_format) in (16, 32)
+            if self.prq2_rows and _scale_group_size(scale_format) in (16, 32)
             else 0
         )
-        if self.nrv2_rows_g16 and (size_k % 64 or self.tile_k not in (64, 128)):
+        if self.prq2_rows_g16 and (size_k % 64 or self.tile_k not in (64, 128)):
             raise ValueError(
                 "P1/P2/P3 G32/G16 row planes need K % 64 == 0 and K64/K128 tiles"
             )
@@ -1956,20 +1956,20 @@ class W4A16GemmKernel:
         # same seed at each K16 step. The activation fragment takes the same K
         # permutation (_load_a_registers_m8). The final value set must be
         # decided after the stage geometry (b_sh_wr_iters) below.
-        self.nrv1_a16_perm = (
-            self.nrv1
-            and not self.nrv2_a4
+        self.prq1_a16_perm = (
+            self.prq1
+            and not self.prq2_a4
             # G32/G16 rows have several scale groups per lane K32: unpermuted decode.
-            and not self.nrv2_rows_g16
+            and not self.prq2_rows_g16
         )
-        # Two scale sets per K128 stage, one per K64 slice: G64 (NRV2 A4 FC2 on
-        # nrv2_r64 rows), and G32/G16 (nrv2_r32, nrv2_r16).
-        self.nrv2_rows_two_scales = bool(
-            self.nrv2_rows
+        # Two scale sets per K128 stage, one per K64 slice: G64 (PRQ2 A4 FC2 on
+        # prq2_r64 rows), and G32/G16 (prq2_r32, prq2_r16).
+        self.prq2_rows_two_scales = bool(
+            self.prq2_rows
             and self.tile_k // max(_scale_group_size(scale_format), 64) == 2
         )
-        # Match Ganesh's NRV2 consumer; older toolchains retain byte expansion.
-        self.nrv2_native_bf16_cvt = self.nrv2 and (
+        # Match Ganesh's PRQ2 consumer; older toolchains retain byte expansion.
+        self.prq2_native_bf16_cvt = self.prq2 and (
             cutlass.CUDA_VERSION.major,
             cutlass.CUDA_VERSION.minor,
         ) >= (13, 2)
@@ -1978,21 +1978,21 @@ class W4A16GemmKernel:
         self.q8 = weight_layout == "q8_0"
         self.block_pack_factor = (
             4
-            if self.nrv2
+            if self.prq2
             else block_codec(weight_layout).pack_factor
             if self.weight_layout_block
             else 1
         )
         self.block_k = (
             _scale_group_size(scale_format)
-            if self.nrv2
+            if self.prq2
             else block_codec(weight_layout).block_weights
             if self.weight_layout_block
             else 256
         )
         self.block_metadata_bytes = (
             1
-            if self.nrv2
+            if self.prq2
             else block_codec(weight_layout).metadata_bytes
             if self.weight_layout_block
             else 0
@@ -2078,14 +2078,14 @@ class W4A16GemmKernel:
         # wave count; used by the exact-geometry hybrid decode schedule.
         self.schedule_whole_tiles = bool(schedule_whole_tiles)
         self.schedule_route_block_factor = int(schedule_route_block_factor)
-        # NRV2 only: route-packed large-M GEMMs run every mn-tile over the full K in
+        # PRQ2 only: route-packed large-M GEMMs run every mn-tile over the full K in
         # one CTA (no cross-CTA split-K tail). Each route then has one FP32 summation
         # order, independent of its position in the route pack, so the route values
         # do not change from call to call (the fused FP32 route sum, when enabled,
         # still adds them in an unordered way). Other codecs keep their schedule.
         self.prefill_whole_tiles = bool(
-            weight_layout == "nrv2"
-            and (int(moe_block_size) > 8 or self.nrv2_a4_seq)
+            weight_layout == "prq2"
+            and (int(moe_block_size) > 8 or self.prq2_a4_seq)
             and not self.direct_topk_routes
             and not self.dense_route_fast_path
         )
@@ -2113,18 +2113,18 @@ class W4A16GemmKernel:
         if self.fused_sum_fp32 and not self.fused_topk_sum:
             raise ValueError("fused_sum_fp32 requires fused_topk_sum")
         self.cta_m_blocks = int(_covering_count(moe_block_size, 16))
-        # NRV2 A4 runs the M8 machinery also at M16 route blocks: the K64 step
+        # PRQ2 A4 runs the M8 machinery also at M16 route blocks: the K64 step
         # issues one N8 token MMA per 8-row half (shared weight fragments), and
         # the epilogues run once per half (_finish_tile).
-        self.nrv2_a4_rows = int(moe_block_size) if self.nrv2_a4 else 8
-        self.uses_m_block_8 = moe_block_size == 8 or self.nrv2_a4
+        self.prq2_a4_rows = int(moe_block_size) if self.prq2_a4 else 8
+        self.uses_m_block_8 = moe_block_size == 8 or self.prq2_a4
         # P1 A16 M8: three stages and two CTAs per
         # SM (<= 128 registers via min_blocks_per_mp). The P1 decode is
         # latency-bound at one CTA (two warps per SM sub-partition); P1 seeds
         # fill a 128-byte slot window per 8 K128 tiles, so three stages keep it.
-        self.nrv1_a16_double_occupancy = (
-            bool(nrv1)
-            and not self.nrv2_a4
+        self.prq1_a16_double_occupancy = (
+            bool(prq1)
+            and not self.prq2_a4
             and self.uses_m_block_8
             and pipeline_stages is None
         )
@@ -2133,30 +2133,30 @@ class W4A16GemmKernel:
         # CTAs fit per SM (four also fit, but were slower on GB10; Gemma 4 I704:
         # FC1 64x128 / FC2 128x64 tiles).
         self.rows_slot_bytes = (
-            _NRV2_ROWS_SLOT_BYTES // 2
-            if self.nrv1_a16_double_occupancy and self.cta_threads == 128
-            else _NRV2_ROWS_SLOT_BYTES
+            _PRQ2_ROWS_SLOT_BYTES // 2
+            if self.prq1_a16_double_occupancy and self.cta_threads == 128
+            else _PRQ2_ROWS_SLOT_BYTES
         )
         self.stages = _w4a16_pipeline_stages(
             weight_layout=weight_layout,
             tile_n=self.tile_n,
             tile_k=self.tile_k,
             uses_m_block_8=self.uses_m_block_8,
-            pipeline_stages=3 if self.nrv1_a16_double_occupancy else pipeline_stages,
+            pipeline_stages=3 if self.prq1_a16_double_occupancy else pipeline_stages,
             scale_format=scale_format,
             small_m_occupancy=small_m_occupancy,
         )
-        if self.nrv2_rows and self.stages - 1 > (
+        if self.prq2_rows and self.stages - 1 > (
             self.rows_slot_bytes * 8 // self.tile_k - 1
-            if self.nrv1
-            else _nrv3_ring_max_lag(self.nrv3_tile_units)
-            if self.nrv3
+            if self.prq1
+            else _prq3_ring_max_lag(self.prq3_tile_units)
+            if self.prq3
             else p2_row_planes_max_stages(self.tile_k, self.size_k) - 1
         ):
             # A slot is refilled stages - 1 tiles ahead; the previous block in it
             # must be complete by then.
             raise ValueError(
-                "NRV row planes allow at most 128*4/tile_k + 1 pipeline stages "
+                "PRQ row planes allow at most 128*4/tile_k + 1 pipeline stages "
                 "(P2 with an odd K/64 count: 128*4/tile_k)"
             )
         self.max_m_blocks = int(max_m_blocks)
@@ -2188,10 +2188,10 @@ class W4A16GemmKernel:
             ),
             pipeline_stages=self.stages,
             small_m_occupancy=small_m_occupancy,
-            nrv2_a4=self.nrv2_a4,
-            nrv2_a4_rows=self.nrv2_a4_rows,
+            prq2_a4=self.prq2_a4,
+            prq2_a4_rows=self.prq2_a4_rows,
         )
-        if self.nrv1_a16_double_occupancy:
+        if self.prq1_a16_double_occupancy:
             smem_bytes = (
                 _shared_memory_footprint(
                     cta_m_blocks=self.cta_m_blocks,
@@ -2202,14 +2202,14 @@ class W4A16GemmKernel:
                     uses_m_block_8=self.uses_m_block_8,
                     pipeline_stages=self.stages,
                 )
-                - 2 * (_NRV2_ROWS_SLOT_BYTES - self.rows_slot_bytes) * self.tile_n
+                - 2 * (_PRQ2_ROWS_SLOT_BYTES - self.rows_slot_bytes) * self.tile_n
             )
             # SM12x: per-SM shared memory = opt-in block limit + 1 KiB; each CTA
-            # reserves 1 KiB (as for NRV2 A4 in _determine_blocks_per_sm).
+            # reserves 1 KiB (as for PRQ2 A4 in _determine_blocks_per_sm).
             self.blocks_per_sm = max(
                 1,
                 min(
-                    3 if self.rows_slot_bytes < _NRV2_ROWS_SLOT_BYTES else 2,
+                    3 if self.rows_slot_bytes < _PRQ2_ROWS_SLOT_BYTES else 2,
                     (int(max_shared_mem) + 1024) // (smem_bytes + 16 + 1024),
                 ),
             )
@@ -2217,9 +2217,9 @@ class W4A16GemmKernel:
         # W4A16 shared-memory geometry, in int4 units unless noted.
         self.a_sh_stride = 16 * self.cta_k_blocks // 8
         self.a_sh_stage = self.a_sh_stride * (
-            # NRV2 A4 reads token rows 0..7 (M8) or 0..15 (M16) only.
-            self.nrv2_a4_rows
-            if self.nrv2_a4
+            # PRQ2 A4 reads token rows 0..7 (M8) or 0..15 (M16) only.
+            self.prq2_a4_rows
+            if self.prq2_a4
             else 8
             if self.uses_m_block_8 and self.stages == 3
             else 16 * self.cta_m_blocks
@@ -2236,11 +2236,11 @@ class W4A16GemmKernel:
         self.b_sh_stride_threads = self.b_sh_stride
         self.b_sh_stage = self.b_sh_stride * self.cta_k_blocks
         self.b_sh_wr_iters = self.b_sh_stage // self.cta_threads
-        if self.nrv1_a16_perm and self.b_sh_wr_iters != 2:
-            self.nrv1_a16_perm = False
-        if self.nrv2_a4 and self.b_sh_wr_iters != 4:
+        if self.prq1_a16_perm and self.b_sh_wr_iters != 2:
+            self.prq1_a16_perm = False
+        if self.prq2_a4 and self.b_sh_wr_iters != 4:
             raise ValueError(
-                "NRV2 A4 needs four K16 steps (one K64) per warp and stage"
+                "PRQ2 A4 needs four K16 steps (one K64) per warp and stage"
             )
         # Native t256 uses 4*bits bytes per 32 codes;
         # packed/modelopt use 16 bytes for the same logical unit.
@@ -2257,8 +2257,8 @@ class W4A16GemmKernel:
                         self.trellis_pair_low_bits + self.trellis_pair_high_bits
                     )
         self.b_sh_stage_bytes = self.b_sh_stage * self.b_unit_bytes
-        if self.nrv2:
-            self.b_sh_stage_bytes = _nrv2_stage_bytes(
+        if self.prq2:
+            self.b_sh_stage_bytes = _prq2_stage_bytes(
                 self.tile_k, self.tile_n, scale_format
             )
         elif self.weight_layout_block:
@@ -2303,10 +2303,10 @@ class W4A16GemmKernel:
         sh_b_size = _covering_count(
             self.stages * self.b_sh_stage_bytes
             + (
-                _nrv2_slot_bytes(self.tile_n, scale_format)
+                _prq2_slot_bytes(self.tile_n, scale_format)
                 * self.rows_slot_bytes
-                // _NRV2_ROWS_SLOT_BYTES
-                if self.nrv2
+                // _PRQ2_ROWS_SLOT_BYTES
+                if self.prq2
                 else 0
             ),
             16,
@@ -2367,11 +2367,11 @@ class W4A16GemmKernel:
                 (self.stages - 1) * 16 * self.csf.atoms * self.csf.slabs, 16
             )
             self.shared_int4 = self.sh_csf_address_off + 1
-        if self.nrv_w2s:
+        if self.prq_w2s:
             # Its own region: no other phase region of the tile reaches it.
             self.sh_w2s_off = self.shared_int4
             self.shared_int4 += W2S_TABLE_BYTES // 16
-        if self.nrv2_a4_static:
+        if self.prq2_a4_static:
             # The FC2 input multiplier (row 3 of the FC1 A4 global block) for the
             # FC1 epilogue requantization; one 16-byte unit of its own.
             self.sh_static_gs_off = self.shared_int4
@@ -2438,31 +2438,31 @@ class W4A16GemmKernel:
         )
         return (
             key
-            + (self.modelopt_row_prefetch, self.nrv2_native_bf16_cvt)
+            + (self.modelopt_row_prefetch, self.prq2_native_bf16_cvt)
             + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
             + (
                 (
-                    "nrv2_a4",
-                    self.nrv2_a4_silu,
-                    self.nrv2_a4_gelu,  # SiLU and GELU-tanh share nrv2_a4_silu
-                    self.nrv2_a4_seq,
+                    "prq2_a4",
+                    self.prq2_a4_silu,
+                    self.prq2_a4_gelu,  # SiLU and GELU-tanh share prq2_a4_silu
+                    self.prq2_a4_seq,
                     self.activation_fast_math,
-                    self.nrv2_a4_wait_tiles,
-                    self.nrv2_a4_signal,
-                    self.nrv2_a4_whole_rows,
-                    self.nrv2_a4_rows,
-                    self.nrv_w2s,
-                    self.nrv2_a4_static,
+                    self.prq2_a4_wait_tiles,
+                    self.prq2_a4_signal,
+                    self.prq2_a4_whole_rows,
+                    self.prq2_a4_rows,
+                    self.prq_w2s,
+                    self.prq2_a4_static,
                 )
-                if self.nrv2_a4
+                if self.prq2_a4
                 else ()
             )
             + (
-                ("nrv1", self.p1_codebook, self.nrv1_a16_perm, self.rows_slot_bytes)
-                if self.nrv1
+                ("prq1", self.p1_codebook, self.prq1_a16_perm, self.rows_slot_bytes)
+                if self.prq1
                 else ()
             )
-            + (("nrv3",) if self.nrv3 else ())
+            + (("prq3",) if self.prq3 else ())
         )
 
     @cute.jit
@@ -2752,12 +2752,12 @@ class W4A16GemmKernel:
         k_tiles = Int32(self.k_tiles)
         global_mn_tiles = route_blocks * n_tiles
 
-        if cutlass.const_expr(self.nrv2_a4_wait_tiles > 0):
-            # NRV2 A4 FC2: whole-K tiles taken from a grid-wide queue (counter
+        if cutlass.const_expr(self.prq2_a4_wait_tiles > 0):
+            # PRQ2 A4 FC2: whole-K tiles taken from a grid-wide queue (counter
             # after the route-block readiness counters) in route-block order, so
             # CTAs that end FC1 early take more FC2 tiles. No split-K.
             queue_addr = trellis_lut_addr + Int64(route_blocks) * Int64(4)
-            task = self._nrv2_a4_next_task(queue_addr, smem_base, tid)
+            task = self._prq2_a4_next_task(queue_addr, smem_base, tid)
             while task < global_mn_tiles:
                 queue_block = task // n_tiles
                 queue_n_tile = task - queue_block * n_tiles
@@ -2790,7 +2790,7 @@ class W4A16GemmKernel:
                         Int32(0),
                         active_size_m,
                     )
-                task = self._nrv2_a4_next_task(queue_addr, smem_base, tid)
+                task = self._prq2_a4_next_task(queue_addr, smem_base, tid)
             return
 
         tail_mn_tiles = global_mn_tiles
@@ -2995,7 +2995,7 @@ class W4A16GemmKernel:
                         route_block_idx += Int32(1)
 
     @cute.jit
-    def _read_moe_block_data_nrv2_a4(
+    def _read_moe_block_data_prq2_a4(
         self,
         packed_route_indices: cute.Tensor,
         topk_weights_flat: cute.Tensor,
@@ -3125,8 +3125,8 @@ class W4A16GemmKernel:
             cute.arch.sync_threads()
             return Int32(1)
 
-        if cutlass.const_expr(self.nrv2_a4):
-            return self._read_moe_block_data_nrv2_a4(
+        if cutlass.const_expr(self.prq2_a4):
+            return self._read_moe_block_data_prq2_a4(
                 packed_route_indices,
                 topk_weights_flat,
                 smem_base,
@@ -3506,7 +3506,7 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _a_shared_read_offset(self, tid: Int32, lanes_per_row: cutlass.Constexpr[int]):
-        if cutlass.const_expr(self.nrv1_a16_perm and lanes_per_row == 8):
+        if cutlass.const_expr(self.prq1_a16_perm and lanes_per_row == 8):
             # P1 A16 M8: lane (token g = lane / 4, q = lane % 4) reads the
             # 16-byte chunk q (K 8q..8q+7) of its warp's K32 in token row g.
             a_sh_rd = Int32(self.a_sh_stride) * ((tid & Int32(31)) >> Int32(2)) + (
@@ -3550,14 +3550,14 @@ class W4A16GemmKernel:
         active_size_m: Int32,
         dynamic_pair_override: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.nrv2_a4):
-            # NRV2 A4: the weight windows of the first stages depend only on the
+        if cutlass.const_expr(self.prq2_a4):
+            # PRQ2 A4: the weight windows of the first stages depend only on the
             # expert and N tile; issue them before the route read so that the
             # route latency overlaps the DRAM latency. The A copies follow in
             # _prefetch_initial_tiles (one cp.async group per stage, after this one).
             for p in cutlass.range_constexpr(self.stages - 1):
                 if Int32(p) < reduce_tile_count:
-                    self._stage_nrv2_rows(
+                    self._stage_prq2_rows(
                         b_i32_flat,
                         scales_i32_flat,
                         smem_base,
@@ -3570,11 +3570,11 @@ class W4A16GemmKernel:
                         reduce_k_tile + reduce_tile_count,
                     )
             cute.arch.cp_async_commit_group()
-            if cutlass.const_expr(self.nrv_w2s):
+            if cutlass.const_expr(self.prq_w2s):
                 # The previous tile's last table read precedes its epilogue sync;
                 # the syncs of _tile_common_prologue publish this one. G is row 1
-                # of the A4 global block (fused_moe._impl.nrv_a4_global_block).
-                nrv_w2s_build_table(
+                # of the A4 global block (fused_moe._impl.prq_a4_global_block).
+                prq_w2s_build_table(
                     self._int4_addr(smem_base, Int32(self.sh_w2s_off)),
                     tid,
                     self.cta_threads,
@@ -3582,7 +3582,7 @@ class W4A16GemmKernel:
                         cutlass.Float32
                     ),
                 )
-            if cutlass.const_expr(self.nrv2_a4_static):
+            if cutlass.const_expr(self.prq2_a4_static):
                 # Row 3: one value for every expert and tile (rewrites are identical);
                 # the syncs of _tile_common_prologue publish it.
                 if tid == Int32(0):
@@ -3618,21 +3618,21 @@ class W4A16GemmKernel:
             active_size_m,
         )
         a_sh_rd = self._a_shared_read_offset(tid, 8)
-        if cutlass.const_expr(self.nrv2_a4_wait_tiles > 0):
-            # NRV2 A4 FC2: the LUT ABI slot address carries the route-block readiness
-            # counters (NRV2 has no LUT). Wait for the FC1 tiles of this block.
+        if cutlass.const_expr(self.prq2_a4_wait_tiles > 0):
+            # PRQ2 A4 FC2: the LUT ABI slot address carries the route-block readiness
+            # counters (PRQ2 has no LUT). Wait for the FC1 tiles of this block.
             if tid == Int32(0):
                 ready_addr = trellis_lut_addr + Int64(route_block_idx) * Int64(4)
                 ready = ld_global_acquire_i32(ready_addr)
-                while ready < Int32(self.nrv2_a4_wait_tiles):
+                while ready < Int32(self.prq2_a4_wait_tiles):
                     ready = ld_global_acquire_i32(ready_addr)
             cute.arch.sync_threads()
         # LLVM 23 also promotes this 16-f32 accumulator across the pipelined
         # control-flow joins, repeatedly packing adjacent values through i64
         # temporaries.  Keep the values in independent scalar fragments, as in
         # the large-M path below, so those PHIs remain scalar.
-        # NRV2 A4 M16: one 16-value set per 8-row half.
-        acc_values = 16 * (self.nrv2_a4_rows // 8)
+        # PRQ2 A4 M16: one 16-value set per 8-row half.
+        acc_values = 16 * (self.prq2_a4_rows // 8)
         acc = [
             cute.make_rmem_tensor((_SCALAR_ACC_FRAGMENT_WIDTH,), cutlass.Float32)
             for _ in range(acc_values // _SCALAR_ACC_FRAGMENT_WIDTH)
@@ -3724,10 +3724,10 @@ class W4A16GemmKernel:
             dynamic_pair_override,
             True,
         )
-        if cutlass.const_expr(self.nrv2_a4_seq and self.nrv2_a4_signal):
+        if cutlass.const_expr(self.prq2_a4_seq and self.prq2_a4_signal):
             # The previous tile's stores drained during this main loop: its
             # release no longer waits on them.
-            self._nrv2_a4_release_pending(smem_base, tid, trellis_lut_addr)
+            self._prq2_a4_release_pending(smem_base, tid, trellis_lut_addr)
 
         self._finish_tile(
             acc,
@@ -3747,20 +3747,20 @@ class W4A16GemmKernel:
             lock_slot,
             True,
         )
-        if cutlass.const_expr(self.nrv2_a4_seq and self.nrv2_a4_signal):
+        if cutlass.const_expr(self.prq2_a4_seq and self.prq2_a4_signal):
             # The tile's stores ended with a block barrier (drain). Releasing them
             # here stalls the CTA until they complete (about 3-4 us per FC1 tile on
             # GB10), so thread 0 only records the block; the release happens after
-            # the next tile's main loop or at the end of FC1 (_nrv2_a4_release_pending).
+            # the next tile's main loop or at the end of FC1 (_prq2_a4_release_pending).
             if tid == Int32(0):
                 st_shared_i32(
-                    smem_base + Int32(self.nrv2_a4_pending_smem_off),
+                    smem_base + Int32(self.prq2_a4_pending_smem_off),
                     route_block_idx + Int32(1),
                 )
 
     @cute.jit
-    def _nrv2_a4_second_half_routes(self, smem_base: Int32, tid: Int32):
-        # NRV2 A4 M16: the M8 epilogues read route slots 0..7 (route index and
+    def _prq2_a4_second_half_routes(self, smem_base: Int32, tid: Int32):
+        # PRQ2 A4 M16: the M8 epilogues read route slots 0..7 (route index and
         # FP32 route weight); copy slots 8..15 there for the second half. The
         # first half's epilogue ended with a block barrier.
         if tid < Int32(8):
@@ -3780,12 +3780,12 @@ class W4A16GemmKernel:
         cute.arch.sync_threads()
 
     @cute.jit
-    def _nrv2_a4_next_task(
+    def _prq2_a4_next_task(
         self, queue_addr: Int64, smem_base: Int32, tid: Int32
     ) -> Int32:
         # Thread 0 takes the next FC2 tile; the shared slot (FC1's pending slot,
         # unused after FC1) broadcasts it.
-        slot = smem_base + Int32(self.nrv2_a4_pending_smem_off)
+        slot = smem_base + Int32(self.prq2_a4_pending_smem_off)
         if tid == Int32(0):
             st_shared_i32(slot, atomic_add_global_i32(queue_addr, Int32(1)))
         cute.arch.sync_threads()
@@ -3794,13 +3794,13 @@ class W4A16GemmKernel:
         return task
 
     @cute.jit
-    def _nrv2_a4_release_pending(self, smem_base: Int32, tid: Int32, ready_addr: Int64):
-        # NRV2 A4 FC1: count the CTA's recorded FC1 tile (shared slot holds its
+    def _prq2_a4_release_pending(self, smem_base: Int32, tid: Int32, ready_addr: Int64):
+        # PRQ2 A4 FC1: count the CTA's recorded FC1 tile (shared slot holds its
         # route block + 1, 0 = none) on the route-block readiness counter. A GPU-scope
         # release by thread 0 after the tile's drain barrier publishes all of the
         # tile's stores (cumulativity).
         if tid == Int32(0):
-            slot = smem_base + Int32(self.nrv2_a4_pending_smem_off)
+            slot = smem_base + Int32(self.prq2_a4_pending_smem_off)
             pending = Int32(ld_shared_u32(slot))
             if pending > Int32(0):
                 red_add_global_release_i32(
@@ -4038,7 +4038,7 @@ class W4A16GemmKernel:
         uses_m_block_8: cutlass.Constexpr[bool],
     ):
         # P1 A16 permuted decode keeps per-stage words and scales in columns 2..9.
-        b_frag = cute.make_rmem_tensor((2, 10 if self.nrv1_a16_perm else 2), Uint32)
+        b_frag = cute.make_rmem_tensor((2, 10 if self.prq1_a16_perm else 2), Uint32)
         live_m_blocks = (block_valid_rows + Int32(15)) // Int32(16)
         tile_idx = Int32(0)
         while tile_idx < k_tiles:
@@ -4242,22 +4242,22 @@ class W4A16GemmKernel:
                 )
 
     @cute.jit
-    def _nrv2_a4_k64_step(self, acc, smem_base, tid, pipe, tile_idx):
+    def _prq2_a4_k64_step(self, acc, smem_base, tid, pipe, tile_idx):
         """The warp's K64 work of one K128 stage.
 
-        FC1 (sequential K, nrv2_a4_seq): warp w owns N16 blocks 2w and 2w + 1 and
+        FC1 (sequential K, prq2_a4_seq): warp w owns N16 blocks 2w and 2w + 1 and
         runs both K64 slices of the stage in order, so every FC1 output is one
         FP32 chain over K in K64 order, as in the staged NVFP4 phase-1 kernel
         (with whole-tile scheduling, no split-K). The NVFP4 quantization of the
         activation then sees the same FP32 values as the B12X A4 control.
         FC2: K-warp row r owns slice r of N16 blocks 4 (w % 2) .. + 3."""
         warp = tid >> Int32(5)
-        if cutlass.const_expr(self.nrv2_a4_seq):
+        if cutlass.const_expr(self.prq2_a4_seq):
             for k_slice in cutlass.range_constexpr(2):
-                if cutlass.const_expr(self.nrv2_a4_k_half_tail and k_slice == 1):
+                if cutlass.const_expr(self.prq2_a4_k_half_tail and k_slice == 1):
                     # K % 128 == 64: the last K128 tile has no second K64 slice.
                     if tile_idx != Int32(self.k_tiles - 1):
-                        self._nrv2_a4_k64_slice(
+                        self._prq2_a4_k64_slice(
                             acc,
                             smem_base,
                             tid,
@@ -4268,7 +4268,7 @@ class W4A16GemmKernel:
                             2,
                         )
                 else:
-                    self._nrv2_a4_k64_slice(
+                    self._prq2_a4_k64_slice(
                         acc,
                         smem_base,
                         tid,
@@ -4280,10 +4280,10 @@ class W4A16GemmKernel:
                     )
         else:
             k_warp = warp // Int32(self.tb_n_warps)
-            if cutlass.const_expr(self.nrv2_a4_k_half_tail):
+            if cutlass.const_expr(self.prq2_a4_k_half_tail):
                 # K % 128 == 64: the last K128 tile has no second K64 slice.
                 if tile_idx != Int32(self.k_tiles - 1) or k_warp == Int32(0):
-                    self._nrv2_a4_k64_slice(
+                    self._prq2_a4_k64_slice(
                         acc,
                         smem_base,
                         tid,
@@ -4294,7 +4294,7 @@ class W4A16GemmKernel:
                         4,
                     )
             else:
-                self._nrv2_a4_k64_slice(
+                self._prq2_a4_k64_slice(
                     acc,
                     smem_base,
                     tid,
@@ -4306,7 +4306,7 @@ class W4A16GemmKernel:
                 )
 
     @cute.jit
-    def _nrv2_a4_k64_slice(
+    def _prq2_a4_k64_slice(
         self,
         acc,
         smem_base,
@@ -4319,7 +4319,7 @@ class W4A16GemmKernel:
     ):
         """One K64 slice (K [64 k_warp, 64 k_warp + 64) of the K128 stage) of N16
         blocks nt_base .. nt_base + blocks - 1 as m16n8k64 kind::mxf4nvf4 MMAs with swapped operands:
-        weight rows are the M16 A operand (NRV2 seeds -> E2M1 words, SFA = the
+        weight rows are the M16 A operand (PRQ2 seeds -> E2M1 words, SFA = the
         unsigned G128 scale in all four K16 bytes, the sign folded into the
         nibbles), tokens are the N8 B operand. Accumulator registers and the
         weight-row/token mapping are those of the BF16 M8 path. M16 route blocks
@@ -4328,8 +4328,8 @@ class W4A16GemmKernel:
         lane = tid & Int32(31)
         q = lane >> Int32(2)
         c = lane & Int32(3)
-        halves = self.nrv2_a4_rows // 8
-        # Token B operand from the NVFP4 A tile (see _nrv2_a4_quantize_input):
+        halves = self.prq2_a4_rows // 8
+        # Token B operand from the NVFP4 A tile (see _prq2_a4_quantize_input):
         # lane (q, c) holds token q (+ 8 h), K 32j + 8c .. 32j + 8c + 7 (bytes
         # 32r + 16j + 4c of the K128 unit), and the SFB word holds the four K16
         # scales of the warp's K64 (bytes 64 + 4r).
@@ -4374,9 +4374,9 @@ class W4A16GemmKernel:
                 + k_warp * Int32(4)
             )
 
-        region = self._nrv2_rows_stage_region(smem_base, pipe)
-        if cutlass.const_expr(self.nrv2_rows_two_scales):
-            # G64 rows: the K64 slice's own scale set (_stage_nrv2_rows_aligned).
+        region = self._prq2_rows_stage_region(smem_base, pipe)
+        if cutlass.const_expr(self.prq2_rows_two_scales):
+            # G64 rows: the K64 slice's own scale set (_stage_prq2_rows_aligned).
             region = region + k_warp * Int32(self.tile_n * 5)
         slots = smem_base + Int32(self.sh_b_off * 16)
         unit_base = Int32(2) * tile_idx + k_warp
@@ -4394,16 +4394,16 @@ class W4A16GemmKernel:
             sc1 = (w1 >> (((offsets >> Uint32(8)) & Uint32(3)) * Uint32(8))) & Uint32(
                 255
             )
-            # G32/G16 (nrv2_rows_g16): words c and c + 4 lie in K16 blocks c / 2
+            # G32/G16 (prq2_rows_g16): words c and c + 4 lie in K16 blocks c / 2
             # and 2 + c / 2 of the slice; each takes the sign of its own group.
             sc0_hi = sc0
             sc1_hi = sc1
-            if cutlass.const_expr(self.nrv2_rows_g16 > 0):
+            if cutlass.const_expr(self.prq2_rows_g16 > 0):
                 s0 = w0 >> ((offsets & Uint32(3)) * Uint32(8))
                 s1 = w1 >> (((offsets >> Uint32(8)) & Uint32(3)) * Uint32(8))
-                lo_byte = Uint32((c >> Int32(1)) // Int32(self.nrv2_rows_g16))
+                lo_byte = Uint32((c >> Int32(1)) // Int32(self.prq2_rows_g16))
                 hi_byte = Uint32(
-                    (Int32(2) + (c >> Int32(1))) // Int32(self.nrv2_rows_g16)
+                    (Int32(2) + (c >> Int32(1))) // Int32(self.prq2_rows_g16)
                 )
                 sc0 = (s0 >> (lo_byte * Uint32(8))) & Uint32(255)
                 sc1 = (s1 >> (lo_byte * Uint32(8))) & Uint32(255)
@@ -4414,30 +4414,30 @@ class W4A16GemmKernel:
             row0 = (
                 slots
                 + ((unit0 >> Int32(3)) & Int32(1))
-                * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
-                + self._nrv2_rows_word_offset(n0, unit0 & Int32(7), Int32(0))
+                * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
+                + self._prq2_rows_word_offset(n0, unit0 & Int32(7), Int32(0))
                 + c * Int32(2)
             )
             row1 = (
                 slots
                 + ((unit1 >> Int32(3)) & Int32(1))
-                * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
-                + self._nrv2_rows_word_offset(n0 + Int32(8), unit1 & Int32(7), Int32(0))
+                * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
+                + self._prq2_rows_word_offset(n0 + Int32(8), unit1 & Int32(7), Int32(0))
                 + c * Int32(2)
             )
-            if cutlass.const_expr(self.nrv1):
+            if cutlass.const_expr(self.prq1):
                 # Words c and c + 4 of the K64 slice (row half 2t + k_warp):
                 # seeds c / 2 and c / 2 + 2 of the half, low word for even c.
                 half = Int32(2) * tile_idx + k_warp
                 seed_off = (c >> Int32(1)) * Int32(2)
                 p1_row0 = (
-                    self._nrv1_seed_addr(
+                    self._prq1_seed_addr(
                         slots, n0, half, Int32((offsets >> Uint32(2)) & Uint32(15))
                     )
                     + seed_off
                 )
                 p1_row1 = (
-                    self._nrv1_seed_addr(
+                    self._prq1_seed_addr(
                         slots,
                         n0 + Int32(8),
                         half,
@@ -4446,66 +4446,66 @@ class W4A16GemmKernel:
                     + seed_off
                 )
                 odd = Uint32(0) - Uint32(c & Int32(1))
-                a0 = nrv1_fp4_word_sel(
+                a0 = prq1_fp4_word_sel(
                     Uint32(ld_shared_u16_zx(p1_row0)), sc0, odd, self.p1_codebook
                 )
-                a1 = nrv1_fp4_word_sel(
+                a1 = prq1_fp4_word_sel(
                     Uint32(ld_shared_u16_zx(p1_row1)), sc1, odd, self.p1_codebook
                 )
                 # sc0_hi/sc1_hi: the groups of K16 block 2 + c / 2 (G32/G16), else sc0/sc1.
-                a2 = nrv1_fp4_word_sel(
+                a2 = prq1_fp4_word_sel(
                     Uint32(ld_shared_u16_zx(p1_row0 + Int32(4))),
                     sc0_hi,
                     odd,
                     self.p1_codebook,
                 )
-                a3 = nrv1_fp4_word_sel(
+                a3 = prq1_fp4_word_sel(
                     Uint32(ld_shared_u16_zx(p1_row1 + Int32(4))),
                     sc1_hi,
                     odd,
                     self.p1_codebook,
                 )
-            elif cutlass.const_expr(self.nrv3):
+            elif cutlass.const_expr(self.prq3):
                 # Words c and c + 4 of the K64 slice s = container c of K32
-                # groups 2s and 2s + 1 (_nrv3_container), rows n0 and n0 + 8.
+                # groups 2s and 2s + 1 (_prq3_container), rows n0 and n0 + 8.
                 group = Int32(2) * (Int32(self.tile_k // 64) * tile_idx + k_warp)
                 r0 = Int32((offsets >> Uint32(2)) & Uint32(7))
                 r1 = Int32((offsets >> Uint32(10)) & Uint32(7))
-                a0 = nrv3_fp4_word(self._nrv3_container(slots, n0, r0, group, c), sc0)
-                a1 = nrv3_fp4_word(
-                    self._nrv3_container(slots, n0 + Int32(8), r1, group, c), sc1
+                a0 = prq3_fp4_word(self._prq3_container(slots, n0, r0, group, c), sc0)
+                a1 = prq3_fp4_word(
+                    self._prq3_container(slots, n0 + Int32(8), r1, group, c), sc1
                 )
                 # (sc0_hi/sc1_hi = sc0/sc1 unless G32/G16: K16 block 2 + c / 2.)
-                a2 = nrv3_fp4_word(
-                    self._nrv3_container(slots, n0, r0, group + Int32(1), c), sc0_hi
+                a2 = prq3_fp4_word(
+                    self._prq3_container(slots, n0, r0, group + Int32(1), c), sc0_hi
                 )
-                a3 = nrv3_fp4_word(
-                    self._nrv3_container(slots, n0 + Int32(8), r1, group + Int32(1), c),
+                a3 = prq3_fp4_word(
+                    self._prq3_container(slots, n0 + Int32(8), r1, group + Int32(1), c),
                     sc1_hi,
                 )
             else:
-                a0 = nrv2_fp4_word(Uint32(ld_shared_u16_zx(row0)), sc0)
-                a1 = nrv2_fp4_word(Uint32(ld_shared_u16_zx(row1)), sc1)
-                a2 = nrv2_fp4_word(Uint32(ld_shared_u16_zx(row0 + Int32(8))), sc0_hi)
-                a3 = nrv2_fp4_word(Uint32(ld_shared_u16_zx(row1 + Int32(8))), sc1_hi)
+                a0 = prq2_fp4_word(Uint32(ld_shared_u16_zx(row0)), sc0)
+                a1 = prq2_fp4_word(Uint32(ld_shared_u16_zx(row1)), sc1)
+                a2 = prq2_fp4_word(Uint32(ld_shared_u16_zx(row0 + Int32(8))), sc0_hi)
+                a3 = prq2_fp4_word(Uint32(ld_shared_u16_zx(row1 + Int32(8))), sc1_hi)
             sfa_byte = sc0
             if (c & Int32(1)) != Int32(0):
                 sfa_byte = sc1
             sfa = (sfa_byte & Uint32(127)) * Uint32(0x01010101)
-            if cutlass.const_expr(self.nrv2_rows_g16 > 0):
+            if cutlass.const_expr(self.prq2_rows_g16 > 0):
                 # One UE4M3 byte per K16 block of the lane's row (n0 for even c,
                 # n0 + 8 for odd c): G16 bytes 0..3, G32 bytes [0, 0, 1, 1].
                 row_word = w0 >> ((offsets & Uint32(3)) * Uint32(8))
                 if (c & Int32(1)) != Int32(0):
                     row_word = w1 >> (((offsets >> Uint32(8)) & Uint32(3)) * Uint32(8))
-                if cutlass.const_expr(self.nrv2_rows_g16 == 2):
+                if cutlass.const_expr(self.prq2_rows_g16 == 2):
                     row_word = byte_perm(row_word, Uint32(0), Int32(0x1100))
                 sfa = row_word & Uint32(0x7F7F7F7F)
-            if cutlass.const_expr(self.nrv_w2s):
-                sfa = nrv_w2s_map_word(
+            if cutlass.const_expr(self.prq_w2s):
+                sfa = prq_w2s_map_word(
                     sfa,
                     self._int4_addr(smem_base, Int32(self.sh_w2s_off)),
-                    self.nrv2_rows_g16 == 0,
+                    self.prq2_rows_g16 == 0,
                 )
             for h in cutlass.range_constexpr(halves):
                 base = 16 * h + jj * 4
@@ -4564,10 +4564,10 @@ class W4A16GemmKernel:
         dynamic_pair_override: cutlass.Constexpr[int],
         live_m_blocks: Int32,
     ):
-        if cutlass.const_expr(self.nrv2_a4):
+        if cutlass.const_expr(self.prq2_a4):
             # The whole K64 slice of the stage at the first K16 step.
             if cutlass.const_expr(kk == 0):
-                self._nrv2_a4_k64_step(acc0, smem_base, tid, pipe, tile_idx)
+                self._prq2_a4_k64_step(acc0, smem_base, tid, pipe, tile_idx)
             return
         if cutlass.const_expr(
             uses_m_block_8
@@ -4621,17 +4621,17 @@ class W4A16GemmKernel:
 
         for jj in cutlass.range_constexpr(4):
             if cutlass.const_expr(
-                self.nrv2_rows and self.nrv1_a16_perm and uses_m_block_8
+                self.prq2_rows and self.prq1_a16_perm and uses_m_block_8
             ):
-                self._load_decode_nrv1_perm_fragment(
+                self._load_decode_prq1_perm_fragment(
                     b_frag, smem_base, tid, pipe, kk, jj
                 )
-            elif cutlass.const_expr(self.nrv2_rows):
-                self._load_decode_nrv2_rows_fragment(
+            elif cutlass.const_expr(self.prq2_rows):
+                self._load_decode_prq2_rows_fragment(
                     b_frag, smem_base, tid, pipe, Int32(kk), jj
                 )
-            elif cutlass.const_expr(self.nrv2):
-                self._load_decode_nrv2_fragment(
+            elif cutlass.const_expr(self.prq2):
+                self._load_decode_prq2_fragment(
                     b_frag, smem_base, tid, pipe, Int32(kk), jj
                 )
             elif cutlass.const_expr(self.weight_layout_block):
@@ -4743,15 +4743,15 @@ class W4A16GemmKernel:
         lock_slot: Int32,
         uses_m_block_8: cutlass.Constexpr[bool],
     ):
-        if cutlass.const_expr(self.nrv2_a4 and self.nrv2_a4_rows == 16):
-            # NRV2 A4 M16 (whole tiles, no split-K): fold and store each 8-row
+        if cutlass.const_expr(self.prq2_a4 and self.prq2_a4_rows == 16):
+            # PRQ2 A4 M16 (whole tiles, no split-K): fold and store each 8-row
             # half with the M8 epilogue. Before the second half, rows 8..15 of the
             # block's routes and FP32 route weights move to slots 0..7.
             for h in cutlass.range_constexpr(2):
                 part = acc0[16 * h : 16 * h + 16]
                 if cutlass.const_expr(h == 1):
-                    self._nrv2_a4_second_half_routes(smem_base, tid)
-                if cutlass.const_expr(not self.nrv2_a4_seq):
+                    self._prq2_a4_second_half_routes(smem_base, tid)
+                if cutlass.const_expr(not self.prq2_a4_seq):
                     self._fold_cta_partials_m8(part, smem_base, tid)
                 self._store_tile_m8(
                     part,
@@ -4763,7 +4763,7 @@ class W4A16GemmKernel:
                     global_scale_f32,
                 )
             return
-        if cutlass.const_expr(self.nrv2_a4_seq):
+        if cutlass.const_expr(self.prq2_a4_seq):
             pass  # each warp owns whole-K outputs
         elif cutlass.const_expr(uses_m_block_8):
             self._fold_cta_partials_m8(acc0, smem_base, tid)
@@ -5198,8 +5198,8 @@ class W4A16GemmKernel:
         pipe: Int32,
         kk: Int32,
     ):
-        if cutlass.const_expr(self.nrv1_a16_perm):
-            # K-permuted fragment (see _load_decode_nrv1_perm_fragment): with
+        if cutlass.const_expr(self.prq1_a16_perm):
+            # K-permuted fragment (see _load_decode_prq1_perm_fragment): with
             # a[0..7] = K 8q..8q+7 of the lane's chunk, step kk takes
             # b0 = (a[4kk], a[4kk + 1]) and b1 = (a[4kk + 2], a[4kk + 3]).
             a_addr = (
@@ -5287,8 +5287,8 @@ class W4A16GemmKernel:
         kk: Int32,
         uses_m_block_8: cutlass.Constexpr[bool],
     ):
-        if cutlass.const_expr(self.nrv2_a4):
-            # A4 reads its token fragments directly in _nrv2_a4_k64_step.
+        if cutlass.const_expr(self.prq2_a4):
+            # A4 reads its token fragments directly in _prq2_a4_k64_step.
             return
         if cutlass.const_expr(uses_m_block_8):
             self._load_a_registers_m8_bundle(regs, smem_base, a_sh_rd, pipe, kk)
@@ -5319,7 +5319,7 @@ class W4A16GemmKernel:
             self._copy_a_register_bundle_large_m(dst, src)
 
     @cute.jit
-    def _stage_nrv2(
+    def _stage_prq2(
         self, weights, scales, smem_base, tid, pipe, tile_idx, expert_idx, output_n_tile
     ):
         # Seeds: [E,K/16,N/16,8,2] uint32. Scales: [E,K/G,N/16,8,2] uint8.
@@ -5373,7 +5373,7 @@ class W4A16GemmKernel:
                 )
 
     @cute.jit
-    def _nrv2_rows_stage_region(self, smem_base, pipe):
+    def _prq2_rows_stage_region(self, smem_base, pipe):
         # The per-stage scale words, byte offsets and descriptor follow the two slots.
         return (
             smem_base
@@ -5382,11 +5382,11 @@ class W4A16GemmKernel:
         )
 
     @cute.jit
-    def _nrv2_rows_word_offset(self, n_local, chunk, word):
+    def _prq2_rows_word_offset(self, n_local, chunk, word):
         # A slot row holds one 128-byte block of the seed row (eight 16-byte
         # chunks). Chunks are XOR-swizzled by (n & 7) so that rows r = 0..7 of
         # one fragment load hit distinct banks.
-        if cutlass.const_expr(self.rows_slot_bytes < _NRV2_ROWS_SLOT_BYTES):
+        if cutlass.const_expr(self.rows_slot_bytes < _PRQ2_ROWS_SLOT_BYTES):
             # 64-byte slot rows (P1 A16 half slots): four chunks, swizzled by
             # (n / 2) % 4 so that rows 0..7 (16 words apart) hit distinct banks.
             return (
@@ -5395,28 +5395,28 @@ class W4A16GemmKernel:
                 + word * Int32(4)
             )
         return (
-            n_local * Int32(_NRV2_ROWS_SLOT_BYTES)
+            n_local * Int32(_PRQ2_ROWS_SLOT_BYTES)
             + (chunk ^ (n_local & Int32(7))) * Int32(16)
             + word * Int32(4)
         )
 
     @cute.jit
-    def _nrv2_row_shift(self, source_n: Int32) -> Int32:
+    def _prq2_row_shift(self, source_n: Int32) -> Int32:
         """16-byte units by which a seed row starts after a 128-byte line.
         Expert strides are whole lines (N % 8 == 0), so only the row counts."""
-        if cutlass.const_expr(self.nrv1):
+        if cutlass.const_expr(self.prq1):
             # P1: 8-byte halves (K64) after a slot window (128 or 64 bytes).
             return (source_n * Int32(self.size_k // 64)) & Int32(
                 self.rows_slot_bytes // 8 - 1
             )
-        if cutlass.const_expr(self.nrv3):
+        if cutlass.const_expr(self.prq3):
             # P3: 8-byte units by which a row starts after a 64-byte window, 0..7.
             # Expert strides are whole windows (N % 16 == 0, rows of 8k bytes).
-            return (source_n * Int32(self.nrv3_row_units)) & Int32(7)
+            return (source_n * Int32(self.prq3_row_units)) & Int32(7)
         return (source_n * Int32(self.size_k // 64)) & Int32(7)
 
     @cute.jit
-    def _stage_nrv2_rows_aligned(
+    def _stage_prq2_rows_aligned(
         self,
         weights,
         scales,
@@ -5429,7 +5429,7 @@ class W4A16GemmKernel:
         range_start,
         range_end,
     ):
-        """NRV2 A4 seed staging in 128-byte windows aligned to absolute lines.
+        """PRQ2 A4 seed staging in 128-byte windows aligned to absolute lines.
 
         Row r with shift s reads K64 unit u from window (u + s) // 8, position
         (u + s) % 8, in slot window % 2. A row loads its next window at the
@@ -5440,10 +5440,10 @@ class W4A16GemmKernel:
         counts per row). With an odd K64 count (FC2 G64, K 704) s can be odd;
         then the stage also loads the window that its second unit starts.
         The stage keeps the scale words and their byte offsets as in
-        _stage_nrv2_rows; bits 2..4 of an offset byte hold the row shift."""
-        region = self._nrv2_rows_stage_region(smem_base, pipe)
-        if cutlass.const_expr(self.nrv1):
-            self._stage_nrv1_seeds(
+        _stage_prq2_rows; bits 2..4 of an offset byte hold the row shift."""
+        region = self._prq2_rows_stage_region(smem_base, pipe)
+        if cutlass.const_expr(self.prq1):
+            self._stage_prq1_seeds(
                 weights,
                 smem_base,
                 tid,
@@ -5453,8 +5453,8 @@ class W4A16GemmKernel:
                 output_n_tile,
                 range_start,
             )
-        elif cutlass.const_expr(self.nrv3):
-            self._stage_nrv3_seeds(
+        elif cutlass.const_expr(self.prq3):
+            self._stage_prq3_seeds(
                 weights,
                 smem_base,
                 tid,
@@ -5465,7 +5465,7 @@ class W4A16GemmKernel:
                 range_start,
             )
         else:
-            self._stage_nrv2_seeds_aligned(
+            self._stage_prq2_seeds_aligned(
                 weights,
                 smem_base,
                 tid,
@@ -5490,14 +5490,14 @@ class W4A16GemmKernel:
                     + (n_local & Int32(7)) * Int32(2)
                     + ((n_local >> Int32(3)) & Int32(1))
                 )
-                # G64/G32/G16 rows (nrv2_rows_two_scales): one scale set per
+                # G64/G32/G16 rows (prq2_rows_two_scales): one scale set per
                 # K64 slice of the stage, set s at region + s * tile_n * 5; the
                 # slice's 64 / G groups start at group + s * 64 / G. A missing
                 # second slice of a half last tile reads the row's last slice
                 # (unused).
                 slice_groups = max(1, 64 // self.block_k)
                 for set_idx in cutlass.range_constexpr(
-                    2 if self.nrv2_rows_two_scales else 1
+                    2 if self.prq2_rows_two_scales else 1
                 ):
                     set_group = group + Int32(set_idx * slice_groups)
                     if cutlass.const_expr(set_idx == 1):
@@ -5515,12 +5515,12 @@ class W4A16GemmKernel:
                         set_region + Int32(self.tile_n * 4) + pair_slot,
                         cutlass.Uint8(
                             (byte_index & Int64(3)).to(Int32)
-                            | (self._nrv2_row_shift(source_n) << Int32(2))
+                            | (self._prq2_row_shift(source_n) << Int32(2))
                         ),
                     )
 
     @cute.jit
-    def _stage_nrv2_seeds_aligned(
+    def _stage_prq2_seeds_aligned(
         self,
         weights,
         smem_base,
@@ -5531,22 +5531,22 @@ class W4A16GemmKernel:
         range_start,
         range_end,
     ):
-        """P2 seed windows of _stage_nrv2_rows_aligned (own scope: CuTe DSL joins)."""
+        """P2 seed windows of _stage_prq2_rows_aligned (own scope: CuTe DSL joins)."""
         units = Int32(self.size_k // 64)
         for i in cutlass.range_constexpr(
-            self.tile_n * (_NRV2_ROWS_SLOT_BYTES // 16) // self.cta_threads
+            self.tile_n * (_PRQ2_ROWS_SLOT_BYTES // 16) // self.cta_threads
         ):
             chunk_id = Int32(i * self.cta_threads) + tid
-            n_local = chunk_id // Int32(_NRV2_ROWS_SLOT_BYTES // 16)
-            chunk = chunk_id % Int32(_NRV2_ROWS_SLOT_BYTES // 16)
+            n_local = chunk_id // Int32(_PRQ2_ROWS_SLOT_BYTES // 16)
+            chunk = chunk_id % Int32(_PRQ2_ROWS_SLOT_BYTES // 16)
             source_n = self._source_n_from_logical(
                 output_n_tile * Int32(self.tile_n) + n_local
             )
-            shift = self._nrv2_row_shift(source_n)
+            shift = self._prq2_row_shift(source_n)
             first = Int32(2) * tile_idx + shift
             window = first >> Int32(3)
             load = (first & Int32(7)) == Int32(0) or tile_idx == range_start
-            if cutlass.const_expr(self.nrv2_a4_whole_rows):
+            if cutlass.const_expr(self.prq2_a4_whole_rows):
                 # Small-capacity FC1 with rows of two windows (K 1024): read both
                 # windows at the tile's first stage, one contiguous panel per tile.
                 load = tile_idx == range_start
@@ -5561,8 +5561,8 @@ class W4A16GemmKernel:
                         smem_base
                         + Int32(self.sh_b_off * 16)
                         + ((window + Int32(1)) & Int32(1))
-                        * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
-                        + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                        * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
+                        + self._prq2_rows_word_offset(n_local, chunk, Int32(0)),
                         get_ptr_as_int64(weights, offset2),
                         (unit2 >= Int32(0)).to(Int32)
                         * (unit2 < units).to(Int32)
@@ -5577,8 +5577,8 @@ class W4A16GemmKernel:
                 cp_async4_shared_global_pred(
                     smem_base
                     + Int32(self.sh_b_off * 16)
-                    + (window & Int32(1)) * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
-                    + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                    + (window & Int32(1)) * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
+                    + self._prq2_rows_word_offset(n_local, chunk, Int32(0)),
                     get_ptr_as_int64(weights, offset),
                     (unit >= Int32(0)).to(Int32)
                     * (unit < units).to(Int32)
@@ -5602,8 +5602,8 @@ class W4A16GemmKernel:
                         smem_base
                         + Int32(self.sh_b_off * 16)
                         + (window2 & Int32(1))
-                        * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
-                        + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                        * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
+                        + self._prq2_rows_word_offset(n_local, chunk, Int32(0)),
                         get_ptr_as_int64(weights, offset2),
                         (unit2 >= Int32(0)).to(Int32)
                         * (unit2 < units).to(Int32)
@@ -5612,7 +5612,7 @@ class W4A16GemmKernel:
                     )
 
     @cute.jit
-    def _stage_nrv1_seeds(
+    def _stage_prq1_seeds(
         self,
         weights,
         smem_base,
@@ -5645,7 +5645,7 @@ class W4A16GemmKernel:
             source_n = self._source_n_from_logical(
                 output_n_tile * Int32(self.tile_n) + n_local
             )
-            shift = self._nrv2_row_shift(source_n)
+            shift = self._prq2_row_shift(source_n)
             for j in cutlass.range_constexpr(hpt):
                 a = Int32(hpt) * tile_idx + shift + Int32(j)
                 load = (a & Int32(win_halves - 1)) == Int32(0)
@@ -5664,19 +5664,19 @@ class W4A16GemmKernel:
                         + Int32(self.sh_b_off * 16)
                         + (window & Int32(1))
                         * Int32(self.rows_slot_bytes * self.tile_n)
-                        + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                        + self._prq2_rows_word_offset(n_local, chunk, Int32(0)),
                         get_ptr_as_int64(weights, offset),
                         (h0 >= Int32(-1)).to(Int32) * (h0 < halves).to(Int32),
                     )
         if tid == Int32(0):
             st_shared_u32(
-                self._nrv2_rows_stage_region(smem_base, pipe)
+                self._prq2_rows_stage_region(smem_base, pipe)
                 + Int32(self.b_sh_stage_bytes - 16),
                 Uint32(tile_idx),
             )
 
     @cute.jit
-    def _nrv1_seed_addr(self, slots, n_local, half, shift):
+    def _prq1_seed_addr(self, slots, n_local, half, shift):
         """Shared address of row-relative half `half` (8 bytes) of row n_local."""
         a = half + shift
         win_halves = self.rows_slot_bytes // 8
@@ -5684,14 +5684,14 @@ class W4A16GemmKernel:
             slots
             + ((a >> Int32(win_halves.bit_length() - 1)) & Int32(1))
             * Int32(self.rows_slot_bytes * self.tile_n)
-            + self._nrv2_rows_word_offset(
+            + self._prq2_rows_word_offset(
                 n_local, (a >> Int32(1)) & Int32(win_halves // 2 - 1), Int32(0)
             )
             + (a & Int32(1)) * Int32(8)
         )
 
     @cute.jit
-    def _stage_nrv3_seeds(
+    def _stage_prq3_seeds(
         self,
         weights,
         smem_base,
@@ -5705,7 +5705,7 @@ class W4A16GemmKernel:
         """P3 seed staging in whole 64-byte aligned memory windows (tune C4).
 
         Row bytes start at absolute byte A (row start) = W0 * 64 + 8 s (s =
-        _nrv2_row_shift). Tile t covers row bytes [B t, B t + B) (B =
+        _prq2_row_shift). Tile t covers row bytes [B t, B t + B) (B =
         P3.seed_bytes(tile_k)) and needs windows (8 s + B t) >> 6 .. (8 s + B t +
         B - 1) >> 6 relative to W0. A tile loads its last window when the tile
         before did not need it, and the first tile of the range also loads its
@@ -5715,10 +5715,10 @@ class W4A16GemmKernel:
         units), so no copy reads past the tensor. The stage descriptor holds
         tile_idx (the A16 decode reads it)."""
         slots = smem_base + Int32(self.sh_b_off * 16)
-        piece = 16 if self.nrv3_copy16 else 8
-        per_window = _NRV3_WINDOW_BYTES // piece
-        row_bytes = Int32(self.nrv3_row_units * 8)
-        tile_bytes = Int32(self.nrv3_tile_bytes)
+        piece = 16 if self.prq3_copy16 else 8
+        per_window = _PRQ3_WINDOW_BYTES // piece
+        row_bytes = Int32(self.prq3_row_units * 8)
+        tile_bytes = Int32(self.prq3_tile_bytes)
         copies = self.tile_n * 2 * per_window
         for i in cutlass.range_constexpr(_covering_count(copies, self.cta_threads)):
             copy_id = Int32(i * self.cta_threads) + tid
@@ -5731,7 +5731,7 @@ class W4A16GemmKernel:
                 source_n = self._source_n_from_logical(
                     output_n_tile * Int32(self.tile_n) + n_local
                 )
-                shift = self._nrv2_row_shift(source_n) * Int32(8)
+                shift = self._prq2_row_shift(source_n) * Int32(8)
                 rel = shift + tile_bytes * tile_idx  # tile start, bytes after window 0
                 last_w = (rel + tile_bytes - Int32(1)) >> Int32(6)
                 window = last_w
@@ -5743,7 +5743,7 @@ class W4A16GemmKernel:
                     load = tile_idx == range_start and window < last_w
                 # Row byte of this piece (may be negative or past the row end).
                 row_byte = (
-                    window * Int32(_NRV3_WINDOW_BYTES)
+                    window * Int32(_PRQ3_WINDOW_BYTES)
                     + piece_idx * Int32(piece)
                     - shift
                 )
@@ -5751,15 +5751,15 @@ class W4A16GemmKernel:
                 if load and inside:
                     offset = (
                         (Int64(expert_idx) * Int64(self.size_n) + Int64(source_n))
-                        * Int64(self.nrv3_row_units * 8)
+                        * Int64(self.prq3_row_units * 8)
                         + Int64(row_byte)
                     ) >> Int64(2)  # int32 words
-                    dst = self._nrv3_byte_addr(
+                    dst = self._prq3_byte_addr(
                         slots,
                         n_local,
-                        window * Int32(_NRV3_WINDOW_BYTES) + piece_idx * Int32(piece),
+                        window * Int32(_PRQ3_WINDOW_BYTES) + piece_idx * Int32(piece),
                     )
-                    if cutlass.const_expr(self.nrv3_copy16):
+                    if cutlass.const_expr(self.prq3_copy16):
                         cp_async4_shared_global(dst, get_ptr_as_int64(weights, offset))
                     else:
                         cp_async_u64_shared_global(
@@ -5767,23 +5767,23 @@ class W4A16GemmKernel:
                         )
         if tid == Int32(0):
             st_shared_u32(
-                self._nrv2_rows_stage_region(smem_base, pipe)
+                self._prq2_rows_stage_region(smem_base, pipe)
                 + Int32(self.b_sh_stage_bytes - 16),
                 Uint32(tile_idx),
             )
 
     @cute.jit
-    def _nrv3_container(self, slots, n_local, shift, group, c):
+    def _prq3_container(self, slots, n_local, shift, group, c):
         """24-bit container c (0..3) of K32 group `group` of row n_local.
 
         A group is 12 bytes (row words 3g .. 3g + 2). Container c starts at
         byte 3c: low word 3g + 3c / 4, high word 3g + [1, 1, 2, 2][c] (word
         remap), then PRMT shifts by (3c) % 4 bytes. Bits 24..31 are don't-care
-        (nrv3_fp4_word reads bits 0..23)."""
+        (prq3_fp4_word reads bits 0..23)."""
         lo = Int32(3) * group + ((Int32(3) * c) >> Int32(2))
         hi = Int32(3) * group + (c >> Int32(1)) + Int32(1)
-        lo_word = ld_shared_u32(self._nrv3_word_addr(slots, n_local, shift, lo))
-        hi_word = ld_shared_u32(self._nrv3_word_addr(slots, n_local, shift, hi))
+        lo_word = ld_shared_u32(self._prq3_word_addr(slots, n_local, shift, lo))
+        hi_word = ld_shared_u32(self._prq3_word_addr(slots, n_local, shift, hi))
         return byte_perm(
             lo_word,
             hi_word,
@@ -5791,28 +5791,28 @@ class W4A16GemmKernel:
         )
 
     @cute.jit
-    def _nrv3_word_addr(self, slots, n_local, shift, word):
+    def _prq3_word_addr(self, slots, n_local, shift, word):
         """Shared address of row-relative int32 word `word` of row n_local whose
         bytes start `shift` 8-byte units into its first window."""
-        return self._nrv3_byte_addr(slots, n_local, shift * Int32(8) + word * Int32(4))
+        return self._prq3_byte_addr(slots, n_local, shift * Int32(8) + word * Int32(4))
 
     @cute.jit
-    def _nrv3_byte_addr(self, slots, n_local, rel):
+    def _prq3_byte_addr(self, slots, n_local, rel):
         """Shared address of byte `rel` (from the row's first window) in the window
         ring: slot (rel >> 6) % 4, row n_local, 16-byte chunk XOR (n_local >> 1) & 3
         (8 rows of a fragment load hit 8 distinct bank groups)."""
-        pos = rel & Int32(_NRV3_WINDOW_BYTES - 1)
+        pos = rel & Int32(_PRQ3_WINDOW_BYTES - 1)
         return (
             slots
-            + ((rel >> Int32(6)) & Int32(_NRV3_WINDOW_SLOTS - 1))
-            * Int32(self.tile_n * _NRV3_WINDOW_BYTES)
-            + n_local * Int32(_NRV3_WINDOW_BYTES)
+            + ((rel >> Int32(6)) & Int32(_PRQ3_WINDOW_SLOTS - 1))
+            * Int32(self.tile_n * _PRQ3_WINDOW_BYTES)
+            + n_local * Int32(_PRQ3_WINDOW_BYTES)
             + (((pos >> Int32(4)) ^ ((n_local >> Int32(1)) & Int32(3))) << Int32(4))
             + (pos & Int32(15))
         )
 
     @cute.jit
-    def _stage_nrv2_rows(
+    def _stage_prq2_rows(
         self,
         weights,
         scales,
@@ -5825,8 +5825,8 @@ class W4A16GemmKernel:
         range_start,
         range_end,
     ):
-        if cutlass.const_expr(self.nrv2_a4 or self.nrv1 or self.nrv3):
-            self._stage_nrv2_rows_aligned(
+        if cutlass.const_expr(self.prq2_a4 or self.prq1 or self.prq3):
+            self._stage_prq2_rows_aligned(
                 weights,
                 scales,
                 smem_base,
@@ -5839,14 +5839,14 @@ class W4A16GemmKernel:
                 range_end,
             )
             return
-        region = self._nrv2_rows_stage_region(smem_base, pipe)
+        region = self._prq2_rows_stage_region(smem_base, pipe)
         # Row-major A4 planes: seeds [E,N,K/16] int32, scales [E,N,K/128] uint8.
         # A K tile gives only tile_k/4 contiguous bytes of a row. Stage instead
         # the K tiles of one 128-byte block of every row in one go, at the first
         # tile of the block that this CTA computes, so that 8 lanes read one
         # whole 128-byte line. Blocks alternate between two slots that all
         # stages share. The MMA fragments and order do not change.
-        tiles_per_block = _NRV2_ROWS_SLOT_BYTES * 4 // self.tile_k
+        tiles_per_block = _PRQ2_ROWS_SLOT_BYTES * 4 // self.tile_k
         chunks_per_tile = self.tile_k // 64
         block = tile_idx // Int32(tiles_per_block)
         block_tile0 = block * Int32(tiles_per_block)
@@ -5854,15 +5854,15 @@ class W4A16GemmKernel:
         slot_region = (
             smem_base
             + Int32(self.sh_b_off * 16)
-            + slot * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+            + slot * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
         )
         if tile_idx == block_tile0 or tile_idx == range_start:  # noqa: SIM109 (DSL Int32 compare)
             for i in cutlass.range_constexpr(
-                self.tile_n * (_NRV2_ROWS_SLOT_BYTES // 16) // self.cta_threads
+                self.tile_n * (_PRQ2_ROWS_SLOT_BYTES // 16) // self.cta_threads
             ):
                 chunk_id = Int32(i * self.cta_threads) + tid
-                n_local = chunk_id // Int32(_NRV2_ROWS_SLOT_BYTES // 16)
-                chunk = chunk_id % Int32(_NRV2_ROWS_SLOT_BYTES // 16)
+                n_local = chunk_id // Int32(_PRQ2_ROWS_SLOT_BYTES // 16)
+                chunk = chunk_id % Int32(_PRQ2_ROWS_SLOT_BYTES // 16)
                 chunk_tile = block_tile0 + chunk // Int32(chunks_per_tile)
                 offset = (
                     Int64(expert_idx) * Int64(self.size_n)
@@ -5875,11 +5875,11 @@ class W4A16GemmKernel:
                     Int64(block_tile0) * Int64(self.tile_k // 16)
                     + Int64(chunk) * Int64(4)
                 )
-                if cutlass.const_expr(self.nrv_rows_a16_k_half_tail):
+                if cutlass.const_expr(self.prq_rows_a16_k_half_tail):
                     # K % 128 == 64: no chunk past the row's last K64 unit.
                     cp_async4_shared_global_pred(
                         slot_region
-                        + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                        + self._prq2_rows_word_offset(n_local, chunk, Int32(0)),
                         get_ptr_as_int64(weights, offset),
                         (chunk_tile >= tile_idx).to(Int32)
                         * (chunk_tile < range_end).to(Int32)
@@ -5891,7 +5891,7 @@ class W4A16GemmKernel:
                 else:
                     cp_async4_shared_global_pred(
                         slot_region
-                        + self._nrv2_rows_word_offset(n_local, chunk, Int32(0)),
+                        + self._prq2_rows_word_offset(n_local, chunk, Int32(0)),
                         get_ptr_as_int64(weights, offset),
                         (chunk_tile >= tile_idx).to(Int32)
                         * (chunk_tile < range_end).to(Int32),
@@ -5906,8 +5906,8 @@ class W4A16GemmKernel:
             )
         # One G128 scale byte per row. Rows are not 4-byte aligned for every K,
         # so copy the aligned word that holds the byte and record its offset.
-        # G32/G16 rows (nrv2_rows_two_scales on K128 tiles): one set per K64 slice,
-        # set s at region + s * tile_n * 5, as _stage_nrv2_rows_aligned.
+        # G32/G16 rows (prq2_rows_two_scales on K128 tiles): one set per K64 slice,
+        # set s at region + s * tile_n * 5, as _stage_prq2_rows_aligned.
         scale_region = region
         group = tile_idx * Int32(self.tile_k) // Int32(self.block_k)
         slice_groups = max(1, 64 // self.block_k)
@@ -5929,7 +5929,7 @@ class W4A16GemmKernel:
                     + ((n_local >> Int32(3)) & Int32(1))
                 )
                 for set_idx in cutlass.range_constexpr(
-                    2 if self.nrv2_rows_two_scales else 1
+                    2 if self.prq2_rows_two_scales else 1
                 ):
                     set_group = group + Int32(set_idx * slice_groups)
                     if cutlass.const_expr(set_idx == 1):
@@ -5949,10 +5949,10 @@ class W4A16GemmKernel:
                     )
 
     @cute.jit
-    def _nrv2_scale_pair_of(self, pair):
-        """_nrv2_scale_pair of a word whose two low bytes already hold the same E4M3
+    def _prq2_scale_pair_of(self, pair):
+        """_prq2_scale_pair of a word whose two low bytes already hold the same E4M3
         scale byte (G32/G16 A16: built with one PRMT)."""
-        if cutlass.const_expr(self.nrv2_native_bf16_cvt):
+        if cutlass.const_expr(self.prq2_native_bf16_cvt):
             return Uint32(
                 llvm.inline_asm(
                     T.i32(),
@@ -5965,11 +5965,11 @@ class W4A16GemmKernel:
                     asm_dialect=llvm.AsmDialect.AD_ATT,
                 )
             )
-        return self._nrv2_scale_pair(pair & Uint32(255))
+        return self._prq2_scale_pair(pair & Uint32(255))
 
     @cute.jit
-    def _nrv2_scale_pair(self, byte):
-        if cutlass.const_expr(self.nrv2_native_bf16_cvt):
+    def _prq2_scale_pair(self, byte):
+        if cutlass.const_expr(self.prq2_native_bf16_cvt):
             pair = (byte & Uint32(255)) * Uint32(0x0101)
             return Uint32(
                 llvm.inline_asm(
@@ -5998,8 +5998,8 @@ class W4A16GemmKernel:
         return bits * Uint32(0x00010001)
 
     @cute.jit
-    def _nrv2_e2m1_pair(self, byte):
-        if cutlass.const_expr(self.nrv2_native_bf16_cvt):
+    def _prq2_e2m1_pair(self, byte):
+        if cutlass.const_expr(self.prq2_native_bf16_cvt):
             return Uint32(
                 llvm.inline_asm(
                     T.i32(),
@@ -6019,13 +6019,13 @@ class W4A16GemmKernel:
         return Uint32(low | (high << 8) | signs)
 
     @cute.jit
-    def _nrv2_pair(self, seed, shift, scale):
+    def _prq2_pair(self, seed, shift, scale):
         # LCG wraps in uint32. Each seed defines eight E2M1 nibbles.
         word = Uint32(1664525) * seed + Uint32(1013904223)
-        return bfloat2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
+        return bfloat2_mul(self._prq2_e2m1_pair(word >> shift), scale)
 
     @cute.jit
-    def _load_decode_nrv2_rows_fragment(
+    def _load_decode_prq2_rows_fragment(
         self, frag, smem_base, tid, pipe, kk, jj: cutlass.Constexpr[int]
     ):
         lane = tid & Int32(31)
@@ -6033,27 +6033,27 @@ class W4A16GemmKernel:
         kt = Int32(self.b_sh_wr_iters) * (warp // Int32(self.tb_n_warps)) + kk
         nt = Int32(4) * (warp % Int32(self.tb_n_warps)) + Int32(jj)
         row = lane // Int32(4)
-        region = self._nrv2_rows_stage_region(smem_base, pipe)
+        region = self._prq2_rows_stage_region(smem_base, pipe)
         n0 = nt * Int32(16) + row
         desc = ld_shared_i32_relaxed(region + Int32(self.b_sh_stage_bytes - 16))
         slot_region = (
             smem_base
             + Int32(self.sh_b_off * 16)
-            + (desc >> Int32(4)) * Int32(_NRV2_ROWS_SLOT_BYTES * self.tile_n)
+            + (desc >> Int32(4)) * Int32(_PRQ2_ROWS_SLOT_BYTES * self.tile_n)
         )
-        if cutlass.const_expr(self.nrv1 or self.nrv3):
+        if cutlass.const_expr(self.prq1 or self.prq3):
             pass  # P1 and P3 seeds are read below.
         else:
             chunk = (desc & Int32(15)) + (kt >> Int32(2))
             word = kt & Int32(3)
             q0 = ld_shared_u32(
-                slot_region + self._nrv2_rows_word_offset(n0, chunk, word)
+                slot_region + self._prq2_rows_word_offset(n0, chunk, word)
             )
             q1 = ld_shared_u32(
-                slot_region + self._nrv2_rows_word_offset(n0 + Int32(8), chunk, word)
+                slot_region + self._prq2_rows_word_offset(n0 + Int32(8), chunk, word)
             )
         scale_region = region
-        if cutlass.const_expr(self.nrv2_rows_g16 > 0 and self.nrv2_rows_two_scales):
+        if cutlass.const_expr(self.prq2_rows_g16 > 0 and self.prq2_rows_two_scales):
             # K128 tile: K16 steps 0..3 read set 0, steps 4..7 set 1 (per K64 slice).
             scale_region = region + (kt >> Int32(2)) * Int32(self.tile_n * 5)
         offsets = Uint32(
@@ -6065,35 +6065,35 @@ class W4A16GemmKernel:
         w1 = ld_shared_u32(scale_region + (n0 + Int32(8)) * Int32(4))
         b0 = (w0 >> ((offsets & Uint32(3)) * Uint32(8))) & Uint32(255)
         b1 = (w1 >> (((offsets >> Uint32(8)) & Uint32(3)) * Uint32(8))) & Uint32(255)
-        if cutlass.const_expr(self.nrv2_rows_g16 > 0):
+        if cutlass.const_expr(self.prq2_rows_g16 > 0):
             # G32/G16 A16: K16 step kt uses group (kt % 4) / (G / 16) of its K64
             # slice's aligned scale word (one slice per K64 tile, two per K128).
             # One PRMT puts that byte in both low bytes (the pair the E4M3x2 cvt
             # reads), instead of shift, mask and multiply. G16 slices start at byte
             # 0 of their word (K % 64 == 0), so no offset arithmetic; G32 slices
             # start at byte 0 or 2.
-            step = Int32((kt & Int32(3)) // Int32(self.nrv2_rows_g16))
-            if cutlass.const_expr(self.nrv2_rows_g16 == 1):
+            step = Int32((kt & Int32(3)) // Int32(self.prq2_rows_g16))
+            if cutlass.const_expr(self.prq2_rows_g16 == 1):
                 sel0 = step * Int32(0x11)
                 sel1 = sel0
             else:
                 sel0 = (Int32(offsets & Uint32(3)) + step) * Int32(0x11)
                 sel1 = (Int32((offsets >> Uint32(8)) & Uint32(3)) + step) * Int32(0x11)
-            s0 = self._nrv2_scale_pair_of(byte_perm(w0, Uint32(0), sel0))
-            s1 = self._nrv2_scale_pair_of(byte_perm(w1, Uint32(0), sel1))
+            s0 = self._prq2_scale_pair_of(byte_perm(w0, Uint32(0), sel0))
+            s1 = self._prq2_scale_pair_of(byte_perm(w1, Uint32(0), sel1))
         else:
-            s0 = self._nrv2_scale_pair(b0)
-            s1 = self._nrv2_scale_pair(b1)
+            s0 = self._prq2_scale_pair(b0)
+            s1 = self._prq2_scale_pair(b1)
         shift = (lane & Int32(3)) * Int32(8)
-        if cutlass.const_expr(self.nrv1):
+        if cutlass.const_expr(self.prq1):
             # P1: K16 step kt of tile desc (= tile_idx) is seed kt % 4 of row
-            # half (tile_k / 64) * tile + kt / 4 (_stage_nrv1_seeds).
+            # half (tile_k / 64) * tile + kt / 4 (_stage_prq1_seeds).
             half = desc * Int32(self.tile_k // 64) + (kt >> Int32(2))
             slots = smem_base + Int32(self.sh_b_off * 16)
             seed = (kt & Int32(3)) * Int32(2)
             p0 = Uint32(
                 ld_shared_u16_zx(
-                    self._nrv1_seed_addr(
+                    self._prq1_seed_addr(
                         slots, n0, half, Int32((offsets >> Uint32(2)) & Uint32(15))
                     )
                     + seed
@@ -6101,7 +6101,7 @@ class W4A16GemmKernel:
             )
             p1 = Uint32(
                 ld_shared_u16_zx(
-                    self._nrv1_seed_addr(
+                    self._prq1_seed_addr(
                         slots,
                         n0 + Int32(8),
                         half,
@@ -6110,13 +6110,13 @@ class W4A16GemmKernel:
                     + seed
                 )
             )
-            lo0, hi0 = nrv1_seed_words(p0, self.p1_codebook)
-            lo1, hi1 = nrv1_seed_words(p1, self.p1_codebook)
-            frag[0, 0] = bfloat2_mul(self._nrv2_e2m1_pair(lo0 >> shift), s0)
-            frag[0, 1] = bfloat2_mul(self._nrv2_e2m1_pair(hi0 >> shift), s0)
-            frag[1, 0] = bfloat2_mul(self._nrv2_e2m1_pair(lo1 >> shift), s1)
-            frag[1, 1] = bfloat2_mul(self._nrv2_e2m1_pair(hi1 >> shift), s1)
-        elif cutlass.const_expr(self.nrv3):
+            lo0, hi0 = prq1_seed_words(p0, self.p1_codebook)
+            lo1, hi1 = prq1_seed_words(p1, self.p1_codebook)
+            frag[0, 0] = bfloat2_mul(self._prq2_e2m1_pair(lo0 >> shift), s0)
+            frag[0, 1] = bfloat2_mul(self._prq2_e2m1_pair(hi0 >> shift), s0)
+            frag[1, 0] = bfloat2_mul(self._prq2_e2m1_pair(lo1 >> shift), s1)
+            frag[1, 1] = bfloat2_mul(self._prq2_e2m1_pair(hi1 >> shift), s1)
+        elif cutlass.const_expr(self.prq3):
             # P3: K16 step kt of tile desc (= tile_idx) is containers 2k, 2k + 1
             # (k = (tile_k / 16) * tile + kt) = containers 0, 1 (even k) or 2, 3
             # (odd k) of K32 group k / 2: row words w, w + 1 with w = 3 (k / 2)
@@ -6129,46 +6129,46 @@ class W4A16GemmKernel:
             slots = smem_base + Int32(self.sh_b_off * 16)
             r0 = Int32((offsets >> Uint32(2)) & Uint32(7))
             r1 = Int32((offsets >> Uint32(10)) & Uint32(7))
-            l0 = ld_shared_u32(self._nrv3_word_addr(slots, n0, r0, word))
-            h0 = ld_shared_u32(self._nrv3_word_addr(slots, n0, r0, word + Int32(1)))
-            l1 = ld_shared_u32(self._nrv3_word_addr(slots, n0 + Int32(8), r1, word))
+            l0 = ld_shared_u32(self._prq3_word_addr(slots, n0, r0, word))
+            h0 = ld_shared_u32(self._prq3_word_addr(slots, n0, r0, word + Int32(1)))
+            l1 = ld_shared_u32(self._prq3_word_addr(slots, n0 + Int32(8), r1, word))
             h1 = ld_shared_u32(
-                self._nrv3_word_addr(slots, n0 + Int32(8), r1, word + Int32(1))
+                self._prq3_word_addr(slots, n0 + Int32(8), r1, word + Int32(1))
             )
             frag[0, 0] = bfloat2_mul(
-                self._nrv2_e2m1_pair(
-                    nrv3_fp4_word(byte_perm(l0, h0, sel), Uint32(0)) >> shift
+                self._prq2_e2m1_pair(
+                    prq3_fp4_word(byte_perm(l0, h0, sel), Uint32(0)) >> shift
                 ),
                 s0,
             )
             frag[0, 1] = bfloat2_mul(
-                self._nrv2_e2m1_pair(
-                    nrv3_fp4_word(byte_perm(l0, h0, sel + Int32(0x3333)), Uint32(0))
+                self._prq2_e2m1_pair(
+                    prq3_fp4_word(byte_perm(l0, h0, sel + Int32(0x3333)), Uint32(0))
                     >> shift
                 ),
                 s0,
             )
             frag[1, 0] = bfloat2_mul(
-                self._nrv2_e2m1_pair(
-                    nrv3_fp4_word(byte_perm(l1, h1, sel), Uint32(0)) >> shift
+                self._prq2_e2m1_pair(
+                    prq3_fp4_word(byte_perm(l1, h1, sel), Uint32(0)) >> shift
                 ),
                 s1,
             )
             frag[1, 1] = bfloat2_mul(
-                self._nrv2_e2m1_pair(
-                    nrv3_fp4_word(byte_perm(l1, h1, sel + Int32(0x3333)), Uint32(0))
+                self._prq2_e2m1_pair(
+                    prq3_fp4_word(byte_perm(l1, h1, sel + Int32(0x3333)), Uint32(0))
                     >> shift
                 ),
                 s1,
             )
         else:
-            frag[0, 0] = self._nrv2_pair(q0 & Uint32(65535), shift, s0)
-            frag[0, 1] = self._nrv2_pair(q0 >> 16, shift, s0)
-            frag[1, 0] = self._nrv2_pair(q1 & Uint32(65535), shift, s1)
-            frag[1, 1] = self._nrv2_pair(q1 >> 16, shift, s1)
+            frag[0, 0] = self._prq2_pair(q0 & Uint32(65535), shift, s0)
+            frag[0, 1] = self._prq2_pair(q0 >> 16, shift, s0)
+            frag[1, 0] = self._prq2_pair(q1 & Uint32(65535), shift, s1)
+            frag[1, 1] = self._prq2_pair(q1 >> 16, shift, s1)
 
     @cute.jit
-    def _load_decode_nrv1_perm_fragment(
+    def _load_decode_prq1_perm_fragment(
         self,
         frag,
         smem_base,
@@ -6193,15 +6193,15 @@ class W4A16GemmKernel:
             nt = Int32(4) * (warp % Int32(self.tb_n_warps)) + Int32(jj)
             row = lane >> Int32(2)
             n0 = nt * Int32(16) + row
-            region = self._nrv2_rows_stage_region(smem_base, pipe)
+            region = self._prq2_rows_stage_region(smem_base, pipe)
             desc = ld_shared_i32_relaxed(region + Int32(self.b_sh_stage_bytes - 16))
             # K16 step of the lane's seed in the stage (warp K32 + seed q / 2).
             kt = Int32(self.b_sh_wr_iters) * (warp // Int32(self.tb_n_warps)) + (
                 (lane >> Int32(1)) & Int32(1)
             )
             scale_region = region
-            if cutlass.const_expr(self.nrv2_rows_two_scales):
-                # G64 rows: the K64 slice's own scale set (_stage_nrv2_rows_aligned).
+            if cutlass.const_expr(self.prq2_rows_two_scales):
+                # G64 rows: the K64 slice's own scale set (_stage_prq2_rows_aligned).
                 scale_region = region + (kt >> Int32(2)) * Int32(self.tile_n * 5)
             offsets = Uint32(
                 ld_shared_u16_zx(
@@ -6217,14 +6217,14 @@ class W4A16GemmKernel:
             b1 = (w1 >> (((offsets >> Uint32(8)) & Uint32(3)) * Uint32(8))) & Uint32(
                 255
             )
-            s0 = self._nrv2_scale_pair(b0)
-            s1 = self._nrv2_scale_pair(b1)
+            s0 = self._prq2_scale_pair(b0)
+            s1 = self._prq2_scale_pair(b1)
             half = desc * Int32(self.tile_k // 64) + (kt >> Int32(2))
             seed = (kt & Int32(3)) * Int32(2)
             slots = smem_base + Int32(self.sh_b_off * 16)
             p0 = Uint32(
                 ld_shared_u16_zx(
-                    self._nrv1_seed_addr(
+                    self._prq1_seed_addr(
                         slots, n0, half, Int32((offsets >> Uint32(2)) & Uint32(15))
                     )
                     + seed
@@ -6232,7 +6232,7 @@ class W4A16GemmKernel:
             )
             p1 = Uint32(
                 ld_shared_u16_zx(
-                    self._nrv1_seed_addr(
+                    self._prq1_seed_addr(
                         slots,
                         n0 + Int32(8),
                         half,
@@ -6242,22 +6242,22 @@ class W4A16GemmKernel:
                 )
             )
             odd = Uint32(0) - (Uint32(lane) & Uint32(1))
-            frag[0, 2 + jj] = nrv1_fp4_word_sel(p0, Uint32(0), odd, self.p1_codebook)
-            frag[1, 2 + jj] = nrv1_fp4_word_sel(p1, Uint32(0), odd, self.p1_codebook)
+            frag[0, 2 + jj] = prq1_fp4_word_sel(p0, Uint32(0), odd, self.p1_codebook)
+            frag[1, 2 + jj] = prq1_fp4_word_sel(p1, Uint32(0), odd, self.p1_codebook)
             frag[0, 6 + jj] = s0
             frag[1, 6 + jj] = s1
         for r in cutlass.range_constexpr(2):
             frag[r, 0] = bfloat2_mul(
-                self._nrv2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk)),
+                self._prq2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk)),
                 frag[r, 6 + jj],
             )
             frag[r, 1] = bfloat2_mul(
-                self._nrv2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk + 8)),
+                self._prq2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk + 8)),
                 frag[r, 6 + jj],
             )
 
     @cute.jit
-    def _load_decode_nrv2_fragment(
+    def _load_decode_prq2_fragment(
         self, frag, smem_base, tid, pipe, kk, jj: cutlass.Constexpr[int]
     ):
         lane = tid & Int32(31)
@@ -6283,13 +6283,13 @@ class W4A16GemmKernel:
             )
         )
         scale_bytes = Uint32(ld_shared_u16_zx(scale_addr))
-        s0 = self._nrv2_scale_pair(scale_bytes & Uint32(255))
-        s1 = self._nrv2_scale_pair(scale_bytes >> 8)
+        s0 = self._prq2_scale_pair(scale_bytes & Uint32(255))
+        s1 = self._prq2_scale_pair(scale_bytes >> 8)
         shift = (lane & Int32(3)) * Int32(8)
-        frag[0, 0] = self._nrv2_pair(q0 & Uint32(65535), shift, s0)
-        frag[0, 1] = self._nrv2_pair(q0 >> 16, shift, s0)
-        frag[1, 0] = self._nrv2_pair(q1 & Uint32(65535), shift, s1)
-        frag[1, 1] = self._nrv2_pair(q1 >> 16, shift, s1)
+        frag[0, 0] = self._prq2_pair(q0 & Uint32(65535), shift, s0)
+        frag[0, 1] = self._prq2_pair(q0 >> 16, shift, s0)
+        frag[1, 0] = self._prq2_pair(q1 & Uint32(65535), shift, s1)
+        frag[1, 1] = self._prq2_pair(q1 >> 16, shift, s1)
 
     @cute.jit
     def _load_iq2_xs_fragment(
@@ -6472,7 +6472,7 @@ class W4A16GemmKernel:
         tile_idx: Int32,
         dynamic_pair_override: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.weight_layout_block or self.nrv2_a4):
+        if cutlass.const_expr(self.weight_layout_block or self.prq2_a4):
             return
         q0, q1, q2, q3, s0, s1, s2, s3 = self._load_b_scale_registers(
             smem_base,
@@ -7162,8 +7162,8 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _source_n_from_logical(self, logical_n: Int32) -> Int32:
-        if cutlass.const_expr(self.nrv2_a4_silu):
-            # Paired NRV2 A4 tile t: columns 0..63 are gate rows I + 64t + j of the
+        if cutlass.const_expr(self.prq2_a4_silu):
+            # Paired PRQ2 A4 tile t: columns 0..63 are gate rows I + 64t + j of the
             # up-first [up, gate] planes, columns 64..127 the up rows 64t + j.
             half = Int32(self.size_n // 2)
             pair = logical_n >> Int32(7)
@@ -7402,7 +7402,7 @@ class W4A16GemmKernel:
         stage_b: cutlass.Constexpr[bool] = True,
     ):
         # range_start/range_end: the absolute K tiles [start, end) of this CTA's
-        # current mn-tile (used by the NRV2 row-major staging only).
+        # current mn-tile (used by the PRQ2 row-major staging only).
         for i in cutlass.range_constexpr(self.a_sh_wr_iters):
             row = a_rows_per_iter * Int32(i) + a_gl_rd_row
             route_index = Int32(0)
@@ -7450,8 +7450,8 @@ class W4A16GemmKernel:
                         )
                 else:
                     st_shared_v4_u32(a_dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-            elif cutlass.const_expr(self.nrv_rows_a16_k_half_tail):
-                # NRV rows, K % 128 == 64: zero the activations past K.
+            elif cutlass.const_expr(self.prq_rows_a16_k_half_tail):
+                # PRQ rows, K % 128 == 64: zero the activations past K.
                 a_k_int4 = tile_idx * Int32(self.a_gl_rd_delta_o) + a_gl_rd_col0
                 if row < block_valid_rows and a_k_int4 < a_gl_stride:
                     cp_async4_shared_global(a_dst, a_src)
@@ -7465,9 +7465,9 @@ class W4A16GemmKernel:
                         )
                 else:
                     st_shared_v4_u32(a_dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-            elif cutlass.const_expr(self.nrv2_a4):
+            elif cutlass.const_expr(self.prq2_a4):
                 # The NVFP4 A tile uses 72 of the 256 bytes of a K128 unit
-                # (_nrv2_a4_quantize_input): copy its first five 16-byte units.
+                # (_prq2_a4_quantize_input): copy its first five 16-byte units.
                 cp_async4_shared_global_pred(
                     a_dst,
                     a_src,
@@ -7481,9 +7481,9 @@ class W4A16GemmKernel:
                     (row < block_valid_rows).to(Int32),
                 )
 
-        if cutlass.const_expr(self.nrv2_rows):
+        if cutlass.const_expr(self.prq2_rows):
             if cutlass.const_expr(stage_b):
-                self._stage_nrv2_rows(
+                self._stage_prq2_rows(
                     b_i32_flat,
                     scales_i32_flat,
                     smem_base,
@@ -7495,8 +7495,8 @@ class W4A16GemmKernel:
                     range_start,
                     range_end,
                 )
-        elif cutlass.const_expr(self.nrv2):
-            self._stage_nrv2(
+        elif cutlass.const_expr(self.prq2):
+            self._stage_prq2(
                 b_i32_flat,
                 scales_i32_flat,
                 smem_base,
@@ -8216,7 +8216,7 @@ class W4A16GemmKernel:
         expert_idx: Int32,
         dynamic_pair_override: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.nrv2_a4):
+        if cutlass.const_expr(self.prq2_a4):
             # The K64 step runs at kk 0: issue the refill before it and wait
             # for the next stage after it.
             if cutlass.const_expr(kk <= 1):
@@ -8346,7 +8346,7 @@ class W4A16GemmKernel:
                     csf_heads,
                     reduce_k_tile,
                     reduce_k_tile + k_tiles,
-                    stage_b=not self.nrv2_a4,
+                    stage_b=not self.prq2_a4,
                 )
             else:
                 cute.arch.cp_async_commit_group()
@@ -8656,7 +8656,7 @@ class W4A16GemmKernel:
                     q1 = self._elem2_mul(q1, scale_bf2)
                     q2 = self._elem2_mul(q2, scale_bf2)
                     q3 = self._elem2_mul(q3, scale_bf2)
-                if cutlass.const_expr(self.epilogue_relu2 and not self.nrv2_a4):
+                if cutlass.const_expr(self.epilogue_relu2 and not self.prq2_a4):
                     q0 = self._relu2_elem2(q0)
                     q1 = self._relu2_elem2(q1)
                     q2 = self._relu2_elem2(q2)
@@ -8734,7 +8734,7 @@ class W4A16GemmKernel:
                     q1 = self._elem2_mul(q1, scale_bf2)
                     q2 = self._elem2_mul(q2, scale_bf2)
                     q3 = self._elem2_mul(q3, scale_bf2)
-                if cutlass.const_expr(self.epilogue_relu2 and not self.nrv2_a4):
+                if cutlass.const_expr(self.epilogue_relu2 and not self.prq2_a4):
                     q0 = self._relu2_elem2(q0)
                     q1 = self._relu2_elem2(q1)
                     q2 = self._relu2_elem2(q2)
@@ -8774,11 +8774,11 @@ class W4A16GemmKernel:
         cute.arch.sync_threads()
 
     @cute.jit
-    def _nrv2_a4_silu(self, gate, up):
+    def _prq2_a4_silu(self, gate, up):
         """SiLU(gate) * up, or GELU-tanh(gate) * up, of the B12X NVFP4 phase-1
         epilogue (alpha 1, no limit)."""
         sigmoid_arg = gate
-        if cutlass.const_expr(self.nrv2_a4_gelu):
+        if cutlass.const_expr(self.prq2_a4_gelu):
             sigmoid_arg = cutlass.Float32(GELU_TANH_SIGMOID_SCALE) * (
                 gate + cutlass.Float32(GELU_TANH_CUBIC) * gate * gate * gate
             )
@@ -8789,7 +8789,7 @@ class W4A16GemmKernel:
         return gate * sigmoid * up
 
     @cute.jit
-    def _store_tile_m8_nrv2_a4(
+    def _store_tile_m8_prq2_a4(
         self,
         acc,
         c_bf16_flat: cute.Tensor,
@@ -8799,7 +8799,7 @@ class W4A16GemmKernel:
         block_valid_rows: Int32,
         global_scale_f32: cutlass.Float32,
     ):
-        """FC1 epilogue of NRV2 A4: the activation in FP32 (ReLU2, or SiLU(gate) * up
+        """FC1 epilogue of PRQ2 A4: the activation in FP32 (ReLU2, or SiLU(gate) * up
         of a paired tile), rounded to BF16 (as the B12X A4 phases), then NVFP4 with
         global scale 1 (quantize_block_fp4 arithmetic), stored as the NVFP4 A tile
         of FC2: in each K128 unit (256 bytes of the BF16 row) bytes 0..63 hold the
@@ -8816,20 +8816,20 @@ class W4A16GemmKernel:
         warp = tid >> Int32(5)
         q = lane >> Int32(2)
         c = lane & Int32(3)
-        cols = self.tile_n // 2 if self.nrv2_a4_silu else self.tile_n
+        cols = self.tile_n // 2 if self.prq2_a4_silu else self.tile_n
         requant_gs = cutlass.Float32(1.0)
-        if cutlass.const_expr(self.nrv2_a4_static):
+        if cutlass.const_expr(self.prq2_a4_static):
             requant_gs = ld_shared_f32(
                 self._int4_addr(smem_base, Int32(self.sh_static_gs_off))
             )
         exchange = smem_base + Int32(self.sh_red_off * 16)
-        codes = exchange + Int32(2 * 32 * 8 * 4 if self.nrv2_a4_silu else 0)
+        codes = exchange + Int32(2 * 32 * 8 * 4 if self.prq2_a4_silu else 0)
         scales = codes + Int32(8 * cols)
         zero = cutlass.Float32(0.0)
         # Sequential-K FC1: warp w holds N16 blocks 2w, 2w + 1 (acc 0..7); a paired
         # SiLU tile has its gate blocks 0..3 in warps 0, 1 and the up blocks 4..7
         # in warps 2, 3.
-        if cutlass.const_expr(self.nrv2_a4_silu):
+        if cutlass.const_expr(self.prq2_a4_silu):
             if warp >= Int32(2):
                 for v in cutlass.range_constexpr(8):
                     st_shared_f32(
@@ -8841,7 +8841,7 @@ class W4A16GemmKernel:
                         ],
                     )
             cute.arch.sync_threads()
-        active_warps = 2 if self.nrv2_a4_silu else 4
+        active_warps = 2 if self.prq2_a4_silu else 4
         if warp < Int32(active_warps):
             for jj in cutlass.range_constexpr(2):
                 block = Int32(2) * warp + Int32(jj)
@@ -8853,7 +8853,7 @@ class W4A16GemmKernel:
                         ]
                         * global_scale_f32
                     )
-                    if cutlass.const_expr(self.nrv2_a4_silu):
+                    if cutlass.const_expr(self.prq2_a4_silu):
                         up = (
                             ld_shared_f32(
                                 exchange
@@ -8865,7 +8865,7 @@ class W4A16GemmKernel:
                             )
                             * global_scale_f32
                         )
-                        act[v] = self._nrv2_a4_silu(value, up)
+                        act[v] = self._prq2_a4_silu(value, up)
                     else:
                         value = fmax_f32(value, zero)
                         act[v] = value * value
@@ -8883,7 +8883,7 @@ class W4A16GemmKernel:
                             amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << offset)
                         )
                     pair = Uint32(0)
-                    if cutlass.const_expr(self.nrv2_a4_static):
+                    if cutlass.const_expr(self.prq2_a4_static):
                         # quantize_block_fp4 with the static multiplier, as the
                         # staged phase 1 requantizes (thresholds of quantize_and_pack_16).
                         scale_u32 = cvt_f32_to_e4m3(
@@ -8926,10 +8926,10 @@ class W4A16GemmKernel:
         # 8 rows x (cols / 8) code words; the first cols / 64 words of a row also
         # carry its scale words.
         words = cols // 8
-        out_row = self.size_n // 2 if self.nrv2_a4_silu else self.size_n
+        out_row = self.size_n // 2 if self.prq2_a4_silu else self.size_n
         unit_tile = output_n_tile
         code_base = Int32(0)
-        if cutlass.const_expr(self.nrv2_a4_silu):
+        if cutlass.const_expr(self.prq2_a4_silu):
             unit_tile = output_n_tile >> Int32(1)
             code_base = (output_n_tile & Int32(1)) * Int32(16)
         for i in cutlass.range_constexpr(_covering_count(8 * words, self.cta_threads)):
@@ -8974,7 +8974,7 @@ class W4A16GemmKernel:
         cute.arch.sync_threads()
 
     @cute.jit
-    def _store_tile_m8_nrv2_a4_out(
+    def _store_tile_m8_prq2_a4_out(
         self,
         acc,
         c_bf16_flat: cute.Tensor,
@@ -8984,7 +8984,7 @@ class W4A16GemmKernel:
         block_valid_rows: Int32,
         global_scale_f32: cutlass.Float32,
     ):
-        """FC2 epilogue of NRV2 A4: each FP32 sum times its FP32 route weight,
+        """FC2 epilogue of PRQ2 A4: each FP32 sum times its FP32 route weight,
         rounded to BF16 once (the B12X A4 phase-2 arithmetic), then the shared
         BF16 drain without its BF16 weight multiply."""
         (
@@ -9075,9 +9075,9 @@ class W4A16GemmKernel:
         global_scale_f32: cutlass.Float32,
     ):
         if cutlass.const_expr(
-            self.nrv2_a4 and (self.epilogue_relu2 or self.nrv2_a4_silu)
+            self.prq2_a4 and (self.epilogue_relu2 or self.prq2_a4_silu)
         ):
-            self._store_tile_m8_nrv2_a4(
+            self._store_tile_m8_prq2_a4(
                 acc,
                 c_bf16_flat,
                 smem_base,
@@ -9087,8 +9087,8 @@ class W4A16GemmKernel:
                 global_scale_f32,
             )
             return
-        if cutlass.const_expr(self.nrv2_a4):
-            self._store_tile_m8_nrv2_a4_out(
+        if cutlass.const_expr(self.prq2_a4):
+            self._store_tile_m8_prq2_a4_out(
                 acc,
                 c_bf16_flat,
                 smem_base,
@@ -9654,11 +9654,11 @@ class W4A16FusedMoeKernel:
         skip_empty_m_blocks: bool | None = None,
         trellis_decode_table: str = "auto",
         small_m_occupancy: int | None = None,
-        nrv2_a4: bool = False,
-        nrv_w2s: bool = False,
-        nrv2_a4_static: bool = False,
-        nrv1: bool = False,
-        nrv3: bool = False,
+        prq2_a4: bool = False,
+        prq_w2s: bool = False,
+        prq2_a4_static: bool = False,
+        prq1: bool = False,
+        prq3: bool = False,
         p1_codebook: str = "dual32",
     ):
         activation = normalize_moe_activation(activation)
@@ -9726,7 +9726,7 @@ class W4A16FusedMoeKernel:
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
-            "nrv2",
+            "prq2",
         }
         self.top_k = int(top_k)
         self.moe_block_size = int(moe_block_size)
@@ -9764,17 +9764,17 @@ class W4A16FusedMoeKernel:
             )
         self.activation = activation
         self.activation_is_gated = is_gated
-        # NRV2 A4 gated: FC1 pairs gate/up columns in one tile and quantizes
+        # PRQ2 A4 gated: FC1 pairs gate/up columns in one tile and quantizes
         # SiLU(gate) * up in its epilogue (no activation phase).
-        self.nrv2_a4_gated = bool(nrv2_a4) and is_gated
-        if bool(nrv2_a4) and (
+        self.prq2_a4_gated = bool(prq2_a4) and is_gated
+        if bool(prq2_a4) and (
             activation not in ("relu2", "silu", GELU_TANH)
             or swiglu_limit is not None
             or swiglu_alpha not in (None, 1.0)
             or swiglu_beta not in (None, 0.0)
         ):
             raise ValueError(
-                "NRV2 A4 supports ReLU2, plain SiLU and GELU-tanh "
+                "PRQ2 A4 supports ReLU2, plain SiLU and GELU-tanh "
                 "(no SwiGLU limit or alpha/beta)"
             )
         self.activation_is_situ = activation == SITU
@@ -9910,7 +9910,7 @@ class W4A16FusedMoeKernel:
         # rotates its packed scale rows by I, which the weight rotation matches.
         self.fc1_up_first = bool(
             is_gated
-            and not self.nrv2_a4_gated
+            and not self.prq2_a4_gated
             and weight_layout == "modelopt"
             and w13_layout == "w13"
             and _normalize_scale_format(scale_format) == "e4m3_k16"
@@ -9918,22 +9918,22 @@ class W4A16FusedMoeKernel:
         fc1_source_n_rotation = (
             int(intermediate_size)
             if is_gated
-            and not self.nrv2_a4_gated
+            and not self.prq2_a4_gated
             and (
                 (
                     weight_layout == "modelopt"
                     and w13_layout == "w13"
                     and not self.fc1_up_first
                 )
-                # Gated NRV2 A4 planes keep up-first ([up, gate]) FC1 rows (G128,
-                # and G32/G16: nrv2_r32 / nrv2_r16).
+                # Gated PRQ2 A4 planes keep up-first ([up, gate]) FC1 rows (G128,
+                # and G32/G16: prq2_r32 / prq2_r16).
                 or (
-                    weight_layout == "nrv2"
-                    and _split_nrv2_scale_format(scale_format)[0]
+                    weight_layout == "prq2"
+                    and _split_prq2_scale_format(scale_format)[0]
                     in (
-                        _NRV2_ROWS_SCALE_FORMAT,
-                        _NRV2_ROWS32_SCALE_FORMAT,
-                        _NRV2_ROWS16_SCALE_FORMAT,
+                        _PRQ2_ROWS_SCALE_FORMAT,
+                        _PRQ2_ROWS32_SCALE_FORMAT,
+                        _PRQ2_ROWS16_SCALE_FORMAT,
                     )
                 )
             )
@@ -9953,13 +9953,13 @@ class W4A16FusedMoeKernel:
             element_dtype=element_dtype,
             epilogue_activation=(
                 (GELU_TANH if self.activation_is_gelu_tanh else "silu")
-                if self.nrv2_a4_gated
+                if self.prq2_a4_gated
                 else None
                 if is_gated
                 else "relu2"
             ),
             weight_layout=weight_layout,
-            scale_format=_split_nrv2_scale_format(scale_format)[0],
+            scale_format=_split_prq2_scale_format(scale_format)[0],
             w13_layout=w13_layout,
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
@@ -9967,7 +9967,7 @@ class W4A16FusedMoeKernel:
             trellis_rate_axis=("n" if self.fc1_trellis_pair_kind is not None else None),
             source_n_rotation=fc1_source_n_rotation,
             single_token_route_fast_path=(
-                size_m == 1 and not self.direct_topk_routes and not nrv2_a4
+                size_m == 1 and not self.direct_topk_routes and not prq2_a4
             ),
             direct_topk_routes=self.direct_topk_routes,
             dual_a=self.dual_a,
@@ -9977,13 +9977,13 @@ class W4A16FusedMoeKernel:
             pipeline_stages=pipeline_stages,
             skip_empty_m_blocks=skip_empty_m_blocks,
             small_m_occupancy=small_m_occupancy,
-            nrv2_a4=nrv2_a4,
-            nrv_w2s=nrv_w2s,
-            nrv2_a4_static=nrv2_a4_static,
+            prq2_a4=prq2_a4,
+            prq_w2s=prq_w2s,
+            prq2_a4_static=prq2_a4_static,
             activation_fast_math=bool(fast_math),
-            nrv2_a4_signal=bool(nrv2_a4),
-            nrv1=nrv1,
-            nrv3=nrv3,
+            prq2_a4_signal=bool(prq2_a4),
+            prq1=prq1,
+            prq3=prq3,
             p1_codebook=p1_codebook,
         )
         self.fc2 = W4A16GemmKernel(
@@ -10003,14 +10003,14 @@ class W4A16FusedMoeKernel:
             ),
             element_dtype=element_dtype,
             weight_layout=weight_layout,
-            scale_format=_split_nrv2_scale_format(scale_format)[1],
+            scale_format=_split_prq2_scale_format(scale_format)[1],
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
             trellis_pair_kind=self.fc2_trellis_pair_kind,
             trellis_rate_axis=("k" if self.fc2_trellis_pair_kind is not None else None),
             single_token_route_fast_path=(
-                size_m == 1 and not self.direct_topk_routes and not nrv2_a4
+                size_m == 1 and not self.direct_topk_routes and not prq2_a4
             ),
             direct_topk_routes=self.direct_topk_routes,
             fused_topk_sum=(
@@ -10028,12 +10028,12 @@ class W4A16FusedMoeKernel:
             pipeline_stages=pipeline_stages,
             skip_empty_m_blocks=skip_empty_m_blocks,
             small_m_occupancy=small_m_occupancy,
-            nrv2_a4=nrv2_a4,
-            nrv_w2s=nrv_w2s,
-            nrv2_a4_static=nrv2_a4_static,
-            nrv2_a4_wait_tiles=(fc1_cols // fc1_tile_n) if nrv2_a4 else 0,
-            nrv1=nrv1,
-            nrv3=nrv3,
+            prq2_a4=prq2_a4,
+            prq_w2s=prq_w2s,
+            prq2_a4_static=prq2_a4_static,
+            prq2_a4_wait_tiles=(fc1_cols // fc1_tile_n) if prq2_a4 else 0,
+            prq1=prq1,
+            prq3=prq3,
             p1_codebook=p1_codebook,
         )
         self.cta_threads = max(self.fc1.cta_threads, self.fc2.cta_threads)
@@ -10049,17 +10049,17 @@ class W4A16FusedMoeKernel:
             if weight_layout in BLOCK_CODECS
             else 0
         )
-        if self.fc1.nrv2_a4_seq and self.fc1.nrv2_a4_signal:
+        if self.fc1.prq2_a4_seq and self.fc1.prq2_a4_signal:
             # One 16-byte slot past both phases' regions: FC1's pending readiness block.
-            self.fc1.nrv2_a4_pending_smem_off = self.shared_words * 4
-            self.fc2.nrv2_a4_pending_smem_off = self.shared_words * 4
+            self.fc1.prq2_a4_pending_smem_off = self.shared_words * 4
+            self.fc2.prq2_a4_pending_smem_off = self.shared_words * 4
             self.shared_words += 4
             # SM12x: per-SM shared memory = opt-in block limit + 1 KiB; each CTA
             # also reserves 1 KiB. The cooperative grid needs blocks_per_sm CTAs.
             if self.blocks_per_sm * (self.shared_words * 4 + 1024) > (
                 int(self.fc1.max_shared_mem) + 1024
             ):
-                raise ValueError("NRV2 A4 readiness slot would reduce resident CTAs")
+                raise ValueError("PRQ2 A4 readiness slot would reduce resident CTAs")
         self.iq2_xs_lut_off = self.shared_words * 4
         if self.weight_layout in IQ2_CODECS:
             self.shared_words += self.iq2_lut_bytes // 4
@@ -10075,9 +10075,9 @@ class W4A16FusedMoeKernel:
             self.weight_layout == "trellis_t256"
             and self.trellis_codebook == LUT_E4M3
             and _lut_e4m3_smem_enabled()
-            # NRV2 A4 never reads the E4M3 value table; at M16 route blocks
+            # PRQ2 A4 never reads the E4M3 value table; at M16 route blocks
             # its 4 KiB would leave room for one CTA per SM only.
-            and not (bool(nrv2_a4) and self.moe_block_size == 16)
+            and not (bool(prq2_a4) and self.moe_block_size == 16)
         )
         lut_offset = (self.shared_words * 4 + 15) // 16 * 16
         # The cooperative grid must retain its occupancy contract. A direct
@@ -10813,13 +10813,13 @@ class W4A16FusedMoeKernel:
                         fc2_bf16_flat[zidx] = zzero
                         zidx += zstride
 
-        if cutlass.const_expr(self.fc1.nrv2_a4):
-            # NRV2 A4 scratch in FC1's split-K buffer, which the whole-tile A4 FC1
+        if cutlass.const_expr(self.fc1.prq2_a4):
+            # PRQ2 A4 scratch in FC1's split-K buffer, which the whole-tile A4 FC1
             # does not use: the route-block readiness counters (FC1 -> FC2), then
             # the NVFP4 input rows. FC2 starts per route block while other CTAs
             # still run FC1, so neither may live in a buffer that FC2 writes.
             # Compiled kernels are shared across capacities: place the regions by
-            # runtime values only, as the host sizes them (nrv2_a4_fc1_scratch_words):
+            # runtime values only, as the host sizes them (prq2_a4_fc1_scratch_words):
             # the NVFP4 input rows first, then one counter per live route block.
             input_words = (active_m * Int32(self.hidden_size) + Int32(1)) // Int32(2)
             input_q_flat = cute.make_tensor(
@@ -10840,12 +10840,12 @@ class W4A16FusedMoeKernel:
                 cute.make_layout((route_blocks + Int32(1),)),
             )
             input_gs = cutlass.Float32(1.0)
-            if cutlass.const_expr(self.fc1.nrv2_a4_static):
+            if cutlass.const_expr(self.fc1.prq2_a4_static):
                 # Row 2 of the FC1 A4 global block: the static input multiplier.
                 input_gs = w13_global_scale[
                     Int32(2) * Int32(w13_global_scale.shape[0])
                 ].to(cutlass.Float32)
-            self._nrv2_a4_quantize_input(
+            self._prq2_a4_quantize_input(
                 a_bf16_flat, input_q_flat, tid, cta, grid_x, active_m, input_gs
             )
             zidx = cta * Int32(self.cta_threads) + tid
@@ -10860,12 +10860,12 @@ class W4A16FusedMoeKernel:
             a_alt_bf16_flat = input_q_flat
             fc1_phase_lut = get_ptr_as_int64(ready_flat, Int32(0))
             fc2_phase_lut = fc1_phase_lut
-            if cutlass.const_expr(self.fc1.nrv2_a4_seq and self.fc1.nrv2_a4_signal):
+            if cutlass.const_expr(self.fc1.prq2_a4_seq and self.fc1.prq2_a4_signal):
                 if tid == Int32(0):
                     st_shared_i32(
-                        smem_base + Int32(self.fc1.nrv2_a4_pending_smem_off), Int32(0)
+                        smem_base + Int32(self.fc1.prq2_a4_pending_smem_off), Int32(0)
                     )
-        if cutlass.const_expr(self.activation_is_gated and not self.nrv2_a4_gated):
+        if cutlass.const_expr(self.activation_is_gated and not self.prq2_a4_gated):
             self.fc1._run_persistent_gemm(
                 a_bf16_flat,
                 a_alt_bf16_flat,
@@ -10955,11 +10955,11 @@ class W4A16FusedMoeKernel:
                 fc1_emit_tile,
                 expert_bound,
             )
-        if cutlass.const_expr(self.fc1.nrv2_a4_seq and self.fc1.nrv2_a4_signal):
+        if cutlass.const_expr(self.fc1.prq2_a4_seq and self.fc1.prq2_a4_signal):
             # The CTA's last FC1 tile (its stores ended with a drain barrier).
-            self.fc1._nrv2_a4_release_pending(smem_base, tid, fc1_phase_lut)
-        if cutlass.const_expr(not self.fc1.nrv2_a4):
-            # NRV2 A4: FC2 tiles wait on route-block readiness instead.
+            self.fc1._prq2_a4_release_pending(smem_base, tid, fc1_phase_lut)
+        if cutlass.const_expr(not self.fc1.prq2_a4):
+            # PRQ2 A4: FC2 tiles wait on route-block readiness instead.
             self._grid_barrier(locks_i32_flat, tid, grid_x)
         if cutlass.const_expr(self.collect_activation_amax):
             self._collect_activation_amax_epilogue(
@@ -11025,7 +11025,7 @@ class W4A16FusedMoeKernel:
             )
 
     @cute.jit
-    def _nrv2_a4_quantize_input(
+    def _prq2_a4_quantize_input(
         self,
         a_bf16_flat,
         out_bf16_flat,
@@ -11035,7 +11035,7 @@ class W4A16FusedMoeKernel:
         active_m: Int32,
         input_gs: cutlass.Float32,
     ):
-        """NVFP4 input rows of NRV2 A4 (the dynamic front-end arithmetic:
+        """NVFP4 input rows of PRQ2 A4 (the dynamic front-end arithmetic:
         quantize_block_fp4 with the input multiplier: 1, or the static one).
         Row r, K128 unit u occupies
         bytes [256u, 256u + 72) of row r of the BF16-shaped output: 64 bytes of
@@ -12850,19 +12850,19 @@ def _scale_group_size(scale_format: str) -> int:
     scale_format = split_p1_rows_scale_format(_normalize_scale_format(scale_format))[1]
     if scale_format.endswith("_w2g64"):
         raise ValueError(f"split {scale_format} into its FC1 and FC2 formats first")
-    # P3 rows share the P2 row groups (the kernels read them as nrv2_r*).
-    scale_format = scale_format.replace("nrv3_r", "nrv2_r")
-    if scale_format in (_NRV2_ROWS_SCALE_FORMAT, _NRV1_ROWS_SCALE_FORMAT):
+    # P3 rows share the P2 row groups (the kernels read them as prq2_r*).
+    scale_format = scale_format.replace("prq3_r", "prq2_r")
+    if scale_format in (_PRQ2_ROWS_SCALE_FORMAT, _PRQ1_ROWS_SCALE_FORMAT):
         return 128
-    if scale_format == _NRV2_ROWS64_SCALE_FORMAT:
+    if scale_format == _PRQ2_ROWS64_SCALE_FORMAT:
         return 64
-    if scale_format in (_NRV2_ROWS32_SCALE_FORMAT, "nrv1_r32"):
+    if scale_format in (_PRQ2_ROWS32_SCALE_FORMAT, "prq1_r32"):
         return 32
-    if scale_format in (_NRV2_ROWS16_SCALE_FORMAT, "nrv1_r16"):
+    if scale_format in (_PRQ2_ROWS16_SCALE_FORMAT, "prq1_r16"):
         return 16
-    if scale_format.startswith("nrv2_g"):
-        return int(scale_format.removeprefix("nrv2_g"))
-    if scale_format.startswith("nrv"):
+    if scale_format.startswith("prq2_g"):
+        return int(scale_format.removeprefix("prq2_g"))
+    if scale_format.startswith("prq"):
         raise ValueError(f"no scale group size for {scale_format!r}")
     return (
         32
@@ -13333,9 +13333,9 @@ def compile_w4a16_gemm(
                 size_k=size_k,
                 size_n=size_n,
                 scale_format=scale_format,
-                # NRV row planes: a partial last scale group (K % G != 0).
-                allow_k_tail=weight_layout == "nrv2"
-                and scale_format in _NRV2_ROWS_SCALE_FORMATS,
+                # PRQ row planes: a partial last scale group (K % G != 0).
+                allow_k_tail=weight_layout == "prq2"
+                and scale_format in _PRQ2_ROWS_SCALE_FORMATS,
             ),
         ),
         assumed_align=16,
@@ -13478,33 +13478,33 @@ def compile_w4a16_fused_moe(
     trellis_decode_table: str = "auto",
     _require_cached: bool = False,
     small_m_occupancy: int | None = None,
-    nrv2_a4: bool = False,
-    nrv_w2s: bool = False,
-    nrv2_a4_static: bool = False,
+    prq2_a4: bool = False,
+    prq_w2s: bool = False,
+    prq2_a4_static: bool = False,
 ) -> W4A16FusedMoeCompileResult:
     if small_m_occupancy is None:
         small_m_occupancy = _w4a16_small_m_occupancy()
     scale_format = _normalize_scale_format(scale_format)
-    nrv1 = scale_format in P1_ROWS_SCALE_FORMATS
-    nrv3 = scale_format in (
-        _NRV3_ROWS_SCALE_FORMAT,
-        _NRV3_ROWS_W2G64_SCALE_FORMAT,
-        *_NRV3_ROWS_SMALL_GROUP_SCALE_FORMATS,
+    prq1 = scale_format in P1_ROWS_SCALE_FORMATS
+    prq3 = scale_format in (
+        _PRQ3_ROWS_SCALE_FORMAT,
+        _PRQ3_ROWS_W2G64_SCALE_FORMAT,
+        *_PRQ3_ROWS_SMALL_GROUP_SCALE_FORMATS,
     )
     requested_scale_format = scale_format
-    # The P1 seed codebook rides in the scale format (nrv1_knuth64_r128, ...).
+    # The P1 seed codebook rides in the scale format (prq1_knuth64_r128, ...).
     p1_codebook, scale_format = split_p1_rows_scale_format(scale_format)
-    if nrv1:
-        if weight_layout != "nrv2":
-            raise ValueError("nrv1 scales require NRV2-layout (row-plane) weights")
-        # P1 runs the nrv2_r128[_w2g64] tile and stage choices with the GEMM nrv1 flag.
-        scale_format = scale_format.replace("nrv1_", "nrv2_")
-    if nrv3:
-        if weight_layout != "nrv2":
-            raise ValueError("nrv3 scales require NRV2-layout (row-plane) weights")
-        # P3 runs the nrv2_r128[_w2g64] tile and stage choices with the GEMM nrv3 flag.
-        scale_format = scale_format.replace("nrv3_", "nrv2_")
-    fc1_scale_format, fc2_scale_format = _split_nrv2_scale_format(scale_format)
+    if prq1:
+        if weight_layout != "prq2":
+            raise ValueError("prq1 scales require PRQ2-layout (row-plane) weights")
+        # P1 runs the prq2_r128[_w2g64] tile and stage choices with the GEMM prq1 flag.
+        scale_format = scale_format.replace("prq1_", "prq2_")
+    if prq3:
+        if weight_layout != "prq2":
+            raise ValueError("prq3 scales require PRQ2-layout (row-plane) weights")
+        # P3 runs the prq2_r128[_w2g64] tile and stage choices with the GEMM prq3 flag.
+        scale_format = scale_format.replace("prq3_", "prq2_")
+    fc1_scale_format, fc2_scale_format = _split_prq2_scale_format(scale_format)
     intermediate_rotation = bool(intermediate_rotation)
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
@@ -13605,7 +13605,7 @@ def compile_w4a16_fused_moe(
         "iq2_xs",
         "iq2_xxs",
         "q8_0",
-        "nrv2",
+        "prq2",
     } or (full_rotation and weight_layout == "trellis_t256")
     if direct_topk_routes and (
         int(size_m) > direct_topk_m_cap
@@ -13627,8 +13627,8 @@ def compile_w4a16_fused_moe(
         and scale_format == "e8m0_k32"
         and int(intermediate_size) % 128 != 0
     )
-    if nrv2_a4:
-        # NRV2 A4 pins its tile below; skip the generic selection (it has no
+    if prq2_a4:
+        # PRQ2 A4 pins its tile below; skip the generic selection (it has no
         # candidate for every A4 geometry, for example FC2 G64 rows).
         fc1_tile_k = fc1_tile_n = fc2_tile_k = fc2_tile_n = 128
         fc1_cta_threads = fc2_cta_threads = 128
@@ -13698,14 +13698,14 @@ def compile_w4a16_fused_moe(
                     "fused W4A16 FC1/FC2 selected different thread counts: "
                     f"{fc1_cta_threads} vs {fc2_cta_threads}"
                 )
-        # NRV2 row-major A4 planes at M <= 2: 128x64 tiles double the mn-tile count,
+        # PRQ2 row-major A4 planes at M <= 2: 128x64 tiles double the mn-tile count,
         # which balances the persistent waves at one CTA per SM (GB10 screen:
         # Nemotron-H E432/I2304 M1 +4.4% -> +1.2% against IQ2; no shape slower at M <= 2).
         if (
-            weight_layout == "nrv2"
-            and scale_format in _NRV2_ROWS_A16_TILE_FORMATS
+            weight_layout == "prq2"
+            and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
             and int(moe_block_size) == 8
-            and int(size_m) <= _NRV2_ROWS_NARROW_MAX_M
+            and int(size_m) <= _PRQ2_ROWS_NARROW_MAX_M
             and all(
                 _candidate_tile_fits(
                     problem_n=n,
@@ -13865,11 +13865,11 @@ def compile_w4a16_fused_moe(
                 fc2_tile_n = 512
                 fc2_tile_k = ultra_fc2_tile_k
                 fc2_cta_threads = 256
-    if nrv2_a4:
-        # NRV2 A4: the 128x128 NRV2 row tile with 128 threads (one K64 per warp).
+    if prq2_a4:
+        # PRQ2 A4: the 128x128 PRQ2 row tile with 128 threads (one K64 per warp).
         if force_tile_config is not None:
             raise ValueError(
-                "NRV2 A4 uses a fixed tile; force_tile_config is not supported"
+                "PRQ2 A4 uses a fixed tile; force_tile_config is not supported"
             )
         if (
             direct_topk_routes
@@ -13881,7 +13881,7 @@ def compile_w4a16_fused_moe(
             or intermediate_hadamard
         ):
             raise ValueError(
-                "NRV2 A4 runs packed routes only, without activation amax or rotations"
+                "PRQ2 A4 runs packed routes only, without activation amax or rotations"
             )
         fc1_tile_k, fc1_tile_n, fc1_cta_threads = 128, 128, 128
         fc2_tile_k, fc2_tile_n, fc2_cta_threads = 128, 128, 128
@@ -13893,15 +13893,15 @@ def compile_w4a16_fused_moe(
             # was 1.7% slower, so K 1024 keeps three).
             pipeline_stages = int(
                 os.environ.get(
-                    "B12X_NRV2_A4_STAGES",
+                    "B12X_PRQ2_A4_STAGES",
                     "4"
                     if int(size_m) == 1
-                    and scale_format in _NRV2_ROWS_A16_TILE_FORMATS
+                    and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
                     and int(hidden_size) >= 2048
                     else "3",
                 )
             )
-    # NRV2 A16 (elif: not nrv2_a4) on the row-major A4 planes at route blocks
+    # PRQ2 A16 (elif: not prq2_a4) on the row-major A4 planes at route blocks
     # of 16 to 64 rows. The generic occupancy pick falls back to 128x64 tiles with 128 threads here: the two
     # 128-byte seed slots per row make 64x256 too large at 4 stages and block 64,
     # and FC1 N = 2688 (E512/I2688) has no 256-wide tile. Use 128x128 with 4 stages at
@@ -13913,8 +13913,8 @@ def compile_w4a16_fused_moe(
     # keeps its tiles but takes these stages, so that the calibrated custom op,
     # which re-pins the selected tiles, compiles the same launch.
     elif (
-        weight_layout == "nrv2"
-        and scale_format in _NRV2_ROWS_A16_TILE_FORMATS
+        weight_layout == "prq2"
+        and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
         and int(moe_block_size) > 8
         and pipeline_stages is None
     ):
@@ -13927,7 +13927,7 @@ def compile_w4a16_fused_moe(
         } <= set(rows_tiles):
             pipeline_stages = rows_stages
 
-        def _nrv2_rows_tile(problem_n: int, problem_k: int):
+        def _prq2_rows_tile(problem_n: int, problem_k: int):
             for tile_k, tile_n in rows_tiles:
                 if _candidate_tile_fits(
                     problem_n=problem_n,
@@ -13948,28 +13948,28 @@ def compile_w4a16_fused_moe(
 
         rows_fc1 = rows_fc2 = None
         if force_tile_config is None:
-            rows_fc1 = _nrv2_rows_tile(fc1_cols, hidden_size)
-            rows_fc2 = _nrv2_rows_tile(hidden_size, intermediate_size)
+            rows_fc1 = _prq2_rows_tile(fc1_cols, hidden_size)
+            rows_fc2 = _prq2_rows_tile(hidden_size, intermediate_size)
         if rows_fc1 is not None and rows_fc2 is not None:
             fc1_tile_k, fc1_tile_n = rows_fc1
             fc2_tile_k, fc2_tile_n = rows_fc2
             fc1_cta_threads = fc2_cta_threads = 256
             pipeline_stages = rows_stages
     if (
-        not nrv2_a4
-        and weight_layout == "nrv2"
-        and scale_format in _NRV2_ROWS_A16_TILE_FORMATS
+        not prq2_a4
+        and weight_layout == "prq2"
+        and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
         and direct_topk_routes
         and int(size_m) == 1
         and pipeline_stages is None
         and force_tile_config is None
-        and not nrv1
+        and not prq1
         and (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) == (128, 64, 128, 64)
     ):
-        # NRV2 A16 one-token direct routes: four stages on the 128x64 tiles
+        # PRQ2 A16 one-token direct routes: four stages on the 128x64 tiles
         # (GB10 sweep: Nemotron-H N1 65.5 -> 63.4 us, E512/I640 83.2 -> 80.9 us).
         # P1 keeps the automatic choice (three stages, several CTAs per SM; see
-        # W4A16GemmKernel.nrv1_a16_double_occupancy).
+        # W4A16GemmKernel.prq1_a16_double_occupancy).
         pipeline_stages = 4
     if force_tile_config is not None:
         # Some weight layouts are packed for a specific CTA N-tile. An explicit
@@ -14054,11 +14054,11 @@ def compile_w4a16_fused_moe(
         skip_empty_m_blocks=skip_empty_m_blocks,
         trellis_decode_table=trellis_decode_table,
         small_m_occupancy=small_m_occupancy,
-        nrv2_a4=bool(nrv2_a4),
-        nrv_w2s=bool(nrv_w2s),
-        nrv2_a4_static=bool(nrv2_a4_static),
-        nrv1=nrv1,
-        nrv3=nrv3,
+        prq2_a4=bool(prq2_a4),
+        prq_w2s=bool(prq_w2s),
+        prq2_a4_static=bool(prq2_a4_static),
+        prq1=prq1,
+        prq3=prq3,
         p1_codebook=p1_codebook,
     )
     cache_key = (
@@ -14340,15 +14340,15 @@ def compile_w4a16_fused_moe(
         rotation_input_dtype=rotation_input_dtype,
         cta_threads=kernel.cta_threads,
         shared_memory_bytes=kernel.shared_words * 4,
-        nrv2_native_bf16_cvt=kernel.fc1.nrv2_native_bf16_cvt,
+        prq2_native_bf16_cvt=kernel.fc1.prq2_native_bf16_cvt,
         broadcast_suh=bool(broadcast_suh),
         small_m_direct_launches=tuple(small_m_direct_launches),
         trellis_direct_lut=kernel.trellis_direct_lut,
         fc1_pipeline_stages=kernel.fc1.stages,
         fc2_pipeline_stages=kernel.fc2.stages,
-        nrv2_a4=bool(nrv2_a4),
-        nrv_w2s=bool(nrv_w2s),
-        nrv2_a4_static=bool(nrv2_a4_static),
+        prq2_a4=bool(prq2_a4),
+        prq_w2s=bool(prq_w2s),
+        prq2_a4_static=bool(prq2_a4_static),
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -16469,20 +16469,20 @@ def _w4a16_stream_is_capturing(
     return int(status) != 0
 
 
-# Constant route tensors of the one-token NRV2 A4 launch, per (device, top-k):
+# Constant route tensors of the one-token PRQ2 A4 launch, per (device, top-k):
 # a few bytes each, kept for the life of the process on purpose. A captured M1
 # graph reads them by address, so dropping them (e.g. in a kernel-cache clear)
 # would let the allocator reuse that memory under a live graph.
-_nrv2_a4_single_token_route_cache: dict = {}
+_prq2_a4_single_token_route_cache: dict = {}
 
 
-def _nrv2_a4_single_token_routes(device, topk: int, torch_stream):
+def _prq2_a4_single_token_routes(device, topk: int, torch_stream):
     """Constant packed routes of one token over top-k M8 blocks: slot 8b holds
     route b, the other slots the packer's unused value (live routes = topk); the
     padded slot count is 8 * topk. Built once per (device, topk) on the launch
     stream, which waits for the copies before it returns."""
     key = (device, int(topk))
-    cached = _nrv2_a4_single_token_route_cache.get(key)
+    cached = _prq2_a4_single_token_route_cache.get(key)
     if cached is None:
         slots = torch.full((int(topk), 8), int(topk), dtype=torch.int32)
         slots[:, 0] = torch.arange(int(topk), dtype=torch.int32)
@@ -16493,7 +16493,7 @@ def _nrv2_a4_single_token_routes(device, topk: int, torch_stream):
             )
         torch_stream.synchronize()
         # Keep the first published tensors: a graph may already read them.
-        cached = _nrv2_a4_single_token_route_cache.setdefault(key, cached)
+        cached = _prq2_a4_single_token_route_cache.setdefault(key, cached)
     return cached
 
 
@@ -16554,7 +16554,7 @@ def run_w4a16_moe(
     route_mode: str = "auto",
     route_pack_launches=None,
     stream: cuda.CUstream | None = None,
-    nrv2_a4: bool = False,
+    prq2_a4: bool = False,
 ) -> torch.Tensor:
     activation = normalize_moe_activation(activation)
     is_gated = validate_activation(activation)
@@ -16565,23 +16565,23 @@ def run_w4a16_moe(
         swiglu_beta,
     )
     # W2-s: the A4 loop maps its block scales through T_G and uses the prefill globals.
-    # NRV A4 globals (W2-s and/or static activation scales): rows 0 of their A4
-    # global blocks (fused_moe._impl.nrv_a4_global_block).
-    nrv_a4_globals = (
-        bool(nrv2_a4) and getattr(prepared, "a4_w13_global_scale", None) is not None
+    # PRQ A4 globals (W2-s and/or static activation scales): rows 0 of their A4
+    # global blocks (fused_moe._impl.prq_a4_global_block).
+    prq_a4_globals = (
+        bool(prq2_a4) and getattr(prepared, "a4_w13_global_scale", None) is not None
     )
-    nrv_w2s = nrv_a4_globals and bool(getattr(prepared, "a4_w2s", False))
-    nrv2_a4_static = nrv_a4_globals and bool(
+    prq_w2s = prq_a4_globals and bool(getattr(prepared, "a4_w2s", False))
+    prq2_a4_static = prq_a4_globals and bool(
         getattr(prepared, "a4_static_input", False)
     )
-    if nrv2_a4 and route_block_size_m is None:
-        route_block_size_m = 8  # the NRV2 A4 loop runs M8 route blocks only
+    if prq2_a4 and route_block_size_m is None:
+        route_block_size_m = 8  # the PRQ2 A4 loop runs M8 route blocks only
     full_rotation = bool(full_rotation)
     route_mode = str(route_mode).lower()
     if route_mode not in {"auto", "direct", "packed"}:
         raise ValueError("W4A16 route_mode must be 'auto', 'direct', or 'packed'")
-    if nrv2_a4 and route_mode == "auto":
-        route_mode = "packed"  # the NRV2 A4 loop runs packed routes only
+    if prq2_a4 and route_mode == "auto":
+        route_mode = "packed"  # the PRQ2 A4 loop runs packed routes only
     rotation_input_dtype = _normalize_element_dtype(a_input.dtype)
     prepared_dtype = getattr(prepared, "params_dtype", a_input.dtype)
     if full_rotation:
@@ -17034,7 +17034,7 @@ def run_w4a16_moe(
         (not collect_activation_amax)
         and route_mode != "packed"
         and (fused_launch is None or preplanned_tc_decode)
-        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
         and (
             is_gated
             or (weight_layout in _COMPACT_BLOCK_LAYOUTS and activation == "relu2")
@@ -17055,7 +17055,7 @@ def run_w4a16_moe(
     direct_layout_ok = weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"} or (
         mapped_direct and full_rotation and weight_layout == "trellis_t256"
     )
-    direct_layout_ok = direct_layout_ok or weight_layout == "nrv2"
+    direct_layout_ok = direct_layout_ok or weight_layout == "prq2"
     direct_topk_eligible = (
         (not collect_activation_amax)
         and route_mode != "packed"
@@ -17168,7 +17168,7 @@ def run_w4a16_moe(
                 )
             block_expert_ids = block_expert_ids[:route_blocks_capacity]
     single_token_a4 = bool(
-        nrv2_a4
+        prq2_a4
         and m == 1
         and not use_direct_topk_routes
         and expert_map is None
@@ -17177,7 +17177,7 @@ def run_w4a16_moe(
         and topk_ids.is_contiguous()
         and int(block_size_m) == 8
         and (
-            _nrv2_a4_single_token_route_cache.get((topk_ids.device, topk)) is not None
+            _prq2_a4_single_token_route_cache.get((topk_ids.device, topk)) is not None
             or not _w4a16_stream_is_capturing(stream, current_stream=current_stream)
         )
         and (block_expert_ids is None or int(block_expert_ids.numel()) >= topk)
@@ -17189,7 +17189,7 @@ def run_w4a16_moe(
         if packed_route_count is None:
             packed_route_count = packed_route_indices
     elif single_token_a4:
-        # NRV2 A4, one token: each route is its own M8 block (block b = route b,
+        # PRQ2 A4, one token: each route is its own M8 block (block b = route b,
         # expert topk_ids[b]), which is what the route packer would produce up
         # to block order. Constant route slots replace its two launches.
         ids = topk_ids.view(-1)
@@ -17197,7 +17197,7 @@ def run_w4a16_moe(
         torch_stream = torch.cuda.current_stream(ids.device)
         if launch_stream != torch_stream.cuda_stream:
             torch_stream = torch.cuda.ExternalStream(launch_stream, device=ids.device)
-        packed_route_indices, packed_route_count = _nrv2_a4_single_token_routes(
+        packed_route_indices, packed_route_count = _prq2_a4_single_token_routes(
             topk_ids.device, topk, torch_stream
         )
         # The fused loops and the top-k sum skip only negative expert IDs. Drop
@@ -17392,9 +17392,9 @@ def run_w4a16_moe(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=full_rotation and suh_gate_table.numel() == hidden_size,
             force_tile_config=prepared_tile_config,
-            nrv2_a4=bool(nrv2_a4),
-            nrv_w2s=nrv_w2s,
-            nrv2_a4_static=nrv2_a4_static,
+            prq2_a4=bool(prq2_a4),
+            prq_w2s=prq_w2s,
+            prq2_a4_static=prq2_a4_static,
             _require_cached=_w4a16_stream_is_capturing(
                 stream,
                 current_stream=current_stream,
@@ -17441,9 +17441,9 @@ def run_w4a16_moe(
             full_rotation,
             intermediate_hadamard,
             rotation_input_dtype,
-            bool(nrv2_a4),
-            nrv_w2s,
-            nrv2_a4_static,
+            bool(prq2_a4),
+            prq_w2s,
+            prq2_a4_static,
         )
         actual_fused = (
             int(fused_launch.hidden_size),
@@ -17488,9 +17488,9 @@ def run_w4a16_moe(
             bool(getattr(fused_launch, "full_rotation", False)),
             bool(getattr(fused_launch, "intermediate_hadamard", False)),
             getattr(fused_launch, "rotation_input_dtype", fused_launch.element_dtype),
-            bool(getattr(fused_launch, "nrv2_a4", False)),
-            bool(getattr(fused_launch, "nrv_w2s", False)),
-            bool(getattr(fused_launch, "nrv2_a4_static", False)),
+            bool(getattr(fused_launch, "prq2_a4", False)),
+            bool(getattr(fused_launch, "prq_w2s", False)),
+            bool(getattr(fused_launch, "prq2_a4_static", False)),
         )
         if actual_fused != expected_fused or int(fused_launch.max_m_blocks) < int(
             required_m_blocks
@@ -17547,11 +17547,11 @@ def run_w4a16_moe(
         sms=sms,
         weight_layout=weight_layout,
     )
-    if nrv2_a4:
+    if prq2_a4:
         # Readiness counters and the NVFP4 input rows (see _moe_body).
         fc1_scratch_elements = max(
             fc1_scratch_elements,
-            nrv2_a4_fc1_scratch_words(
+            prq2_a4_fc1_scratch_words(
                 max_m_blocks=int(required_m_blocks),
                 size_m=int(m),
                 hidden_size=hidden_size,
@@ -17600,8 +17600,8 @@ def run_w4a16_moe(
         fc2_out,
         w13_scale_or_pair_modes,
         w2_scale_or_pair_modes,
-        prepared.a4_w13_global_scale if nrv_a4_globals else prepared.w13_global_scale,
-        prepared.a4_w2_global_scale if nrv_a4_globals else prepared.w2_global_scale,
+        prepared.a4_w13_global_scale if prq_a4_globals else prepared.w13_global_scale,
+        prepared.a4_w2_global_scale if prq_a4_globals else prepared.w2_global_scale,
         packed_route_indices,
         block_expert_ids,
         packed_route_count,
@@ -17682,7 +17682,7 @@ def run_w4a16_moe(
         fused_launch is not None
         or _intermediate_rotation
         or weight_layout in {"trellis_t256", "iq2_xs", "iq2_xxs", "q8_0"}
-        or weight_layout == "nrv2"
+        or weight_layout == "prq2"
         or (mapped_direct and use_direct_topk_routes)
         or use_prefill_fused_sum
     ):

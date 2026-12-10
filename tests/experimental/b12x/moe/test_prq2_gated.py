@@ -1,4 +1,4 @@
-"""Gated NRV2 W2A4 (SwiGLU and GeGLU) against the expanded NVFP4 control.
+"""Gated PRQ2 W2A4 (SwiGLU and GeGLU) against the expanded NVFP4 control.
 
 The control is the same model with expanded ModelOpt NVFP4 weights. It runs the
 same activation quantizers, routing, activation, and projection kernels. A
@@ -11,14 +11,14 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
 _SCALE_VALUES = (0.0, -0.0, 2**-9, -(2**-9), 0.03125, -0.03125, 0.0625, -0.0625)
 
 
 def _raw_projection(e, n, k, device, generator):
-    """Random seeds and signed scales (as test_nrv2.raw_weights), made per expert on the GPU."""
+    """Random seeds and signed scales (as test_prq2.raw_weights), made per expert on the GPU."""
     seeds = torch.empty(e, n, k // 8, dtype=torch.uint16, device=device)
     scales = torch.empty(e, n, k // 128, dtype=torch.float8_e4m3fn, device=device)
     values = torch.tensor(_SCALE_VALUES, device=device)
@@ -42,18 +42,18 @@ def _gated_weights(e, h, i, device, *, seed=151):
 
 
 def _expand(seeds, scales):
-    """expand_nrv2_projection per expert, to bound the int64 temporaries."""
-    from tests.experimental.b12x.moe.nrv2_validation import expand_nrv2_projection
+    """expand_prq2_projection per expert, to bound the int64 temporaries."""
+    from tests.experimental.b12x.moe.prq2_validation import expand_prq2_projection
 
     parts = [
-        expand_nrv2_projection(seeds[j : j + 1], scales[j : j + 1])
+        expand_prq2_projection(seeds[j : j + 1], scales[j : j + 1])
         for j in range(seeds.shape[0])
     ]
     return torch.cat([p for p, _ in parts]), torch.cat([s for _, s in parts])
 
 
-def pad_nrv2_intermediate(w13_seeds, w13_scales, w2_seeds, w2_scales, padded):
-    """Pad a gated NRV2 expert set from I to ``padded`` rows (offline only).
+def pad_prq2_intermediate(w13_seeds, w13_scales, w2_seeds, w2_scales, padded):
+    """Pad a gated PRQ2 expert set from I to ``padded`` rows (offline only).
 
     New FC1 rows get zero scales, so their up and gate outputs are exactly zero
     and the activation output is zero. New FC2 columns read only these zeros.
@@ -85,8 +85,8 @@ def pad_nrv2_intermediate(w13_seeds, w13_scales, w2_seeds, w2_scales, padded):
 
 
 def _reference(x, ids, probs, w13_seeds, w13_scales, w2_seeds, w2_scales, activation):
-    """FP32 routed gated MoE with dequantized NRV2 weights and BF16 inputs."""
-    from tests.experimental.b12x.moe.test_nrv2 import decode
+    """FP32 routed gated MoE with dequantized PRQ2 weights and BF16 inputs."""
+    from tests.experimental.b12x.moe.test_prq2 import decode
 
     w13 = decode(w13_seeds, w13_scales, 128).float()
     w2 = decode(w2_seeds, w2_scales, 128).float()
@@ -108,7 +108,7 @@ def _reference(x, ids, probs, w13_seeds, w13_scales, w2_seeds, w2_scales, activa
 
 @contextmanager
 def _run_pair(weights, geometry, activation, x, ids, probs, config, deterministic):
-    """Prepare NRV2 and expanded NVFP4; yield their calls inside the preparation session."""
+    """Prepare PRQ2 and expanded NVFP4; yield their calls inside the preparation session."""
     from b12x.moe import fused_moe as moe
     from b12x.preparation import (
         FrozenMapping,
@@ -125,8 +125,8 @@ def _run_pair(weights, geometry, activation, x, ids, probs, config, deterministi
     unit = one.expand(e).contiguous()
     sources = (
         (
-            "nrv2",
-            moe.NRV2Weights(
+            "prq2",
+            moe.PRQ2Weights(
                 up_seed.view(torch.uint8),
                 up_scale,
                 down_seed.view(torch.uint8),
@@ -164,7 +164,7 @@ def _run_pair(weights, geometry, activation, x, ids, probs, config, deterministi
                 ),
             )
             experts = moe.prepare_weights(plan=plan, weights=value)
-            if source == "nrv2":
+            if source == "prq2":
                 prepared = experts._impl.representation_for("nvfp4")
                 assert prepared.w13.shape == (e, 2 * i, h // 16)
                 assert prepared.w13.untyped_storage().data_ptr() == (
@@ -246,7 +246,7 @@ _CASES = [
     pytest.param(1, _GEMMA4, "micro", id="gemma4-m1-micro"),
     pytest.param(8, _GEMMA4, "micro", id="gemma4-m8-micro"),
     pytest.param(4096, _GEMMA4, "staged", id="gemma4-m4096-staged"),
-    # Short staged tiles (1-32 rows) take the deep A ring of the NRV2 phases.
+    # Short staged tiles (1-32 rows) take the deep A ring of the PRQ2 phases.
     pytest.param(8, _GEMMA4, "staged", id="gemma4-m8-staged"),
     pytest.param(64, _GEMMA4, "dynamic16", id="gemma4-m64-dynamic16"),
     pytest.param(512, _GEMMA4, "dynamic128", id="gemma4-m512-dynamic128"),
@@ -267,7 +267,7 @@ _CASES = [
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 @pytest.mark.parametrize("tokens,geometry,backend", _CASES)
 def test_gated_w2a4_matches_expanded_nvfp4(tokens, geometry, backend, activation):
-    """Compact gated NRV2 equals expanded NVFP4, eager and in a replayed graph."""
+    """Compact gated PRQ2 equals expanded NVFP4, eager and in a replayed graph."""
     from b12x.testing.reference.helpers import require_b12x
 
     device = require_b12x()
@@ -308,7 +308,7 @@ def test_gated_w2a4_matches_expanded_nvfp4(tokens, geometry, backend, activation
 
 def _check_pair(calls, states, x, ids, probs, e):
     from b12x._lib.runtime_control import kernel_resolution_guard
-    from tests.experimental.b12x.moe.nrv2_validation import check_a4_equivalence
+    from tests.experimental.b12x.moe.prq2_validation import check_a4_equivalence
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
     for _ in range(2):
@@ -398,18 +398,18 @@ def test_gelu_tanh_matches_fp32_reference(backend, tokens):
 def test_gemma4_padding_preserves_unpadded_math():
     """Zero-scale padding of I=704 to 768 keeps the FP32 reference unchanged."""
     e, h, i, topk = 4, 256, 704, 2
-    from tests.experimental.b12x.moe.test_nrv2 import raw_weights
+    from tests.experimental.b12x.moe.test_prq2 import raw_weights
 
     up_seed, up_scale = raw_weights(e, 2 * i, h, 128)
     full_down_seed, down_scale = raw_weights(e, h, 768, 128)
     # An I=704 FC2 checkpoint keeps a partial last G128 group (6 scale groups).
     down_seed = full_down_seed[..., : i // 8].contiguous()
-    padded = pad_nrv2_intermediate(up_seed, up_scale, down_seed, down_scale, 768)
+    padded = pad_prq2_intermediate(up_seed, up_scale, down_seed, down_scale, 768)
     assert padded[0].shape == (e, 2 * 768, h // 8) and padded[2].shape == (e, h, 96)
     x = torch.randn(3, h).bfloat16()
     ids = torch.tensor([[0, 1], [2, 3], [1, 2]], dtype=torch.int32)
     probs = torch.full((3, topk), 0.5)
-    from tests.experimental.b12x.moe.test_nrv2 import decode
+    from tests.experimental.b12x.moe.test_prq2 import decode
 
     w13 = decode(up_seed, up_scale, 128).float()
     w2 = decode(full_down_seed, down_scale, 128).float()[..., :i]
@@ -440,7 +440,7 @@ def test_gemma4_padding_preserves_unpadded_math():
 def test_dynamic_int64_route_ids_out_of_range_contribute_zero(
     backend, tokens, route_planner, deterministic, geometry
 ):
-    """The unstaged dynamic and micro kernels (NRV2 and the NVFP4 control) read
+    """The unstaged dynamic and micro kernels (PRQ2 and the NVFP4 control) read
     int64 route ids. 1 << 32 (expert 0 if narrowed first) and an id equal to the
     expert count contribute zero: the output equals the run with those slots at
     -1. A first run with valid ids leaves stale route rows, so a deterministic

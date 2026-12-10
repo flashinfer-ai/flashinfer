@@ -1,11 +1,11 @@
-"""CPU byte ledger of the dense NRV TMA / mbarrier sites (P2, P1, P3). No GPU.
+"""CPU byte ledger of the dense PRQ TMA / mbarrier sites (P2, P1, P3). No GPU.
 
 A wrong seed byte count in the dense GEMM gives an mbarrier expect-tx that the
 copies never meet (or overrun): the GPU hangs (seen with P1 dense A16).
 P3 stores 96 seed bytes per row and K256 (3K/8), so no integer "weights per
 byte" factor exists. This file checks, without CuTe:
 
-1. the byte formulas (gemm/blockscaled/_tuning.py) against b12x._lib.nrv_codec,
+1. the byte formulas (gemm/blockscaled/_tuning.py) against b12x._lib.prq_codec,
 2. that dense_gemm.py derives every seed byte count from the codec payload
    (source ledger of the sites listed in SITES),
 3. CPU models of the stored layouts and copies at those byte counts.
@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import P1, P2, P3
+from b12x._lib.prq_codec import P1, P2, P3
 from b12x.gemm.blockscaled._tuning import (
     _a16_tile_k_values,
     dense_block_codec,
@@ -33,8 +33,8 @@ DENSE_GEMM = (
     Path(__file__).resolve().parents[4]
     / "flashinfer/experimental/b12x/_lib/dense_gemm.py"
 )
-CODECS = {"nrv2": P2, "nrv1": P1, "nrv3": P3}
-ROW_BYTES_K256 = {"nrv2": 64, "nrv1": 32, "nrv3": 96}
+CODECS = {"prq2": P2, "prq1": P1, "prq3": P3}
+ROW_BYTES_K256 = {"prq2": 64, "prq1": 32, "prq3": 96}
 
 
 @pytest.mark.parametrize("recipe", sorted(CODECS))
@@ -46,11 +46,11 @@ def test_storage_bytes_match_codec(recipe, k):
 
 def test_p3_qwen_mlp_row_bytes():
     # a 27B dense model MLP: gate_up K 5120, down K 17408.
-    assert dense_storage_bytes("nrv3", 5120) == 1920
-    assert dense_storage_bytes("nrv3", 17408) == 6528
+    assert dense_storage_bytes("prq3", 5120) == 1920
+    assert dense_storage_bytes("prq3", 17408) == 6528
     # The integer pack factor (the old formula) is wrong for P3: 256 // 96 = 2.
-    assert dense_block_codec("nrv3").pack_factor == 2
-    assert 5120 // dense_block_codec("nrv3").pack_factor != 1920
+    assert dense_block_codec("prq3").pack_factor == 2
+    assert 5120 // dense_block_codec("prq3").pack_factor != 1920
 
 
 @pytest.mark.parametrize("recipe", sorted(CODECS))
@@ -58,7 +58,7 @@ def test_a16_tile_k_rows_are_tma_sized(recipe):
     for tile_k in _a16_tile_k_values(recipe):
         row = dense_storage_bytes(recipe, tile_k)
         assert row % 16 == 0 and row <= 128, (recipe, tile_k, row)
-    if recipe == "nrv3":
+    if recipe == "prq3":
         assert _a16_tile_k_values(recipe) == (128, 256)  # K64 = 24 B
 
 
@@ -96,16 +96,16 @@ SITES = [
     ),
     (
         "4 A4 packed K",
-        r"self\.tile_shape_mnk\[2\] \* nrv_codec\.payload_bytes // nrv_codec\.block_weights",
+        r"self\.tile_shape_mnk\[2\] \* prq_codec\.payload_bytes // prq_codec\.block_weights",
     ),
     (
         "4 A4 codec from flags",
-        r'"nrv1" if self\.nrv1 else "nrv3" if self\.nrv3 else "nrv2"',
+        r'"prq1" if self\.prq1 else "prq3" if self\.prq3 else "prq2"',
     ),
-    ("4 A4 tx", r"tma_copy_bytes \+= self\.tile_shape_mnk\[1\] \* self\.nrv2_packed_k"),
+    ("4 A4 tx", r"tma_copy_bytes \+= self\.tile_shape_mnk\[1\] \* self\.prq2_packed_k"),
     (
         "4 A4 smem layout",
-        r"\(self\.tile_shape_mnk\[1\], self\.nrv2_packed_k, self\.ab_stage\)",
+        r"\(self\.tile_shape_mnk\[1\], self\.prq2_packed_k, self\.ab_stage\)",
     ),
     ("7 bulk copy row bytes", r"row_bytes = self\.a16_packed_k"),
     ("7 bulk copy size", r"Int32\(self\.tile_shape_mnk\[1\] \* row_bytes\)"),
@@ -148,7 +148,7 @@ def test_tx_equals_box_bytes(recipe, tile_n):
         assert packed == CODECS[recipe].seed_bytes(tile_k)
         box = tile_n * packed
         assert box == tile_n * packed  # A16 and A4 use the same seed box
-        assert box <= tile_n * tile_k // 2  # nrv2_b_smem_layout stage stride
+        assert box <= tile_n * tile_k // 2  # prq2_b_smem_layout stage stride
 
 
 @pytest.mark.parametrize("recipe", sorted(CODECS))
@@ -177,7 +177,7 @@ def test_bulk_copy_reads_one_k256_tile(recipe, tile_n):
 def test_descriptor_layout_matches_retile(recipe, n):
     """The A16 descriptor layout ((tile_n, N/tile_n), (payload, K/256)) with
     strides ((payload, tile_n * storage_k), (1, tile_n * payload)) addresses the
-    pack_nrv2_weight retile [N/B, K/256, B, payload] (B = 128, or 8)."""
+    pack_prq2_weight retile [N/B, K/256, B, payload] (B = 128, or 8)."""
     k = 768
     payload = dense_block_codec(recipe).payload_bytes
     storage_k = dense_storage_bytes(recipe, k)
@@ -200,7 +200,7 @@ def test_descriptor_layout_matches_retile(recipe, n):
 # size: A16 and A4 stage the same tile_n x 3 * tile_k / 8 boxes as above. The
 # models below check that every read stays inside the staged row (A16/A4 smem)
 # or the K256 row block (GEMV), and gives the codec words.
-GEMV = DENSE_GEMM.parents[1] / "gemm/blockscaled/_iq2_xs_gemv.py"
+GEMV = DENSE_GEMM.parents[1] / "gemm/blockscaled/_prq_gemv.py"
 P3_READ_SITES = [
     (DENSE_GEMM, r"bit = local_k // 8 \* 24"),
     (DENSE_GEMM, r"lo = Uint32\(words\[row, bit // 32, stage\]\)"),
@@ -214,9 +214,9 @@ P3_READ_SITES = [
     ),
     (
         GEMV,
-        r"self\._nrv_seed_offset\(group, column, 48\) \+ Int64\(\s*group % 32 \* 3 // 2\s*\)",
+        r"self\._prq_seed_offset\(group, column, 48\) \+ Int64\(\s*group % 32 \* 3 // 2\s*\)",
     ),
-    # The K256 block offset (K tail: test_nrv_k_tail.test_gemv_seed_offset_model).
+    # The K256 block offset (K tail: test_prq_k_tail.test_gemv_seed_offset_model).
     (GEMV, r"\) \* \(tile \* words\) \+ column % tile \* words"),
     (GEMV, r"pair >> \(\(Uint32\(group\) & Uint32\(1\)\) \* Uint32\(8\)\)"),
 ]
@@ -227,15 +227,15 @@ def test_p3_read_site_matches_model(path, pattern):
     assert re.search(pattern, _flat_source(path)), pattern
 
 
-def _nrv3_word(container):
-    """CPU model of intrinsics.nrv3_fp4_word with a zero sign."""
+def _prq3_word(container):
+    """CPU model of intrinsics.prq3_fp4_word with a zero sign."""
     even = ((container & 4095) * 1664525 + 1013904223) & 0xFFFFFFFF
     odd = (((container >> 12) & 4095) * 1664525 + 1013904223) & 0xFFFFFFFF
     return (even & 0xFFFF) | ((odd & 0xFFFF) << 16)
 
 
 def _p3_rows(n, k):
-    from b12x._lib.nrv_codec import expand_words, pack_p3_seeds
+    from b12x._lib.prq_codec import expand_words, pack_p3_seeds
 
     gen = torch.Generator().manual_seed(7)
     seeds = torch.randint(4096, (n, k // 4), generator=gen)
@@ -246,12 +246,12 @@ def _p3_rows(n, k):
 
 @pytest.mark.parametrize("tile_k", [128, 256])
 def test_p3_smem_container_model(tile_k):
-    """dense_gemm._nrv3_container on one staged row of 3 * tile_k / 8 bytes, at
+    """dense_gemm._prq3_container on one staged row of 3 * tile_k / 8 bytes, at
     every K (MMA lanes read K8-unaligned local_k too)."""
     n, k = 4, 1024
     packed, words = _p3_rows(n, k)
     row_words = 3 * tile_k // 32
-    assert row_words * 4 == dense_storage_bytes("nrv3", tile_k)
+    assert row_words * 4 == dense_storage_bytes("prq3", tile_k)
     for row in range(n):
         for kt in range(k // tile_k):
             stage = [
@@ -268,12 +268,12 @@ def test_p3_smem_container_model(tile_k):
                     (lo >> shift) | (((hi << 1) << (31 - shift)) & 0xFFFFFFFF)
                 ) & 0xFFFFFFFF
                 want = int(words[row, (kt * tile_k + local_k) // 8])
-                assert _nrv3_word(container) == want
+                assert _prq3_word(container) == want
 
 
 @pytest.mark.parametrize("n", [128, 24])
 def test_p3_gemv_container_model(n):
-    """_iq2_xs_gemv P3 reads (uint16 units) on the retiled storage
+    """_prq_gemv P3 reads (uint16 units) on the retiled storage
     [N/B, K/256, B, 96]: two uint16 inside the row's 48 per K256 block."""
     k = 512
     packed, words = _p3_rows(n, k)
@@ -295,4 +295,4 @@ def test_p3_gemv_container_model(n):
             assert half + 1 < 48
             pair = int(storage[base + half]) | (int(storage[base + half + 1]) << 16)
             container = pair >> ((group & 1) * 8)
-            assert _nrv3_word(container) == int(words[column, group])
+            assert _prq3_word(container) == int(words[column, group])

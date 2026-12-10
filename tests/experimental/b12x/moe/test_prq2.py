@@ -1,13 +1,13 @@
-"""NRV2 compact storage and fused MoE checks against an independent oracle."""
+"""PRQ2 compact storage and fused MoE checks against an independent oracle."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from b12x.moe._shared.kernels.w4a16.nrv2 import pack_nrv2_matrix
+from b12x.moe._shared.kernels.w4a16.prq2 import pack_prq2_matrix
 
-from tests.experimental.b12x.moe.nrv2_validation import ieee_fp32_matmul  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import ieee_fp32_matmul  # noqa: F401
 
 
 def raw_weights(e, n, k, group):
@@ -54,7 +54,7 @@ def decode(seeds, scales, group):
 def test_compact_storage_preserves_seeds_and_signed_scales(group):
     e, n, k = 3, 128, 256
     seeds, scales = raw_weights(e, n, k, group)
-    packed, metadata = pack_nrv2_matrix(seeds, scales, group_size=group)
+    packed, metadata = pack_prq2_matrix(seeds, scales, group_size=group)
     restored = (
         packed.reshape(e, k // 16, n // 16, 8, 2)
         .transpose(-2, -1)
@@ -97,28 +97,28 @@ def test_compact_storage_accepts_an_odd_storage_offset():
     view = backing[1:].view(seeds.shape)
     view.copy_(seeds)
     assert view.is_contiguous() and view.storage_offset() == 1
-    packed, metadata = pack_nrv2_matrix(view, scales, group_size=128)
-    expected = pack_nrv2_matrix(seeds, scales, group_size=128)
+    packed, metadata = pack_prq2_matrix(view, scales, group_size=128)
+    expected = pack_prq2_matrix(seeds, scales, group_size=128)
     assert torch.equal(packed, expected[0]) and torch.equal(metadata, expected[1])
 
 
 def test_invalid_layout_and_scales_fail_before_execution():
     seeds, scales = raw_weights(2, 128, 256, 128)
     with pytest.raises(ValueError, match="scale group"):
-        pack_nrv2_matrix(seeds, scales, group_size=24)
+        pack_prq2_matrix(seeds, scales, group_size=24)
     with pytest.raises(ValueError, match="divisible"):
-        pack_nrv2_matrix(seeds[:, :127], scales[:, :127], group_size=128)
+        pack_prq2_matrix(seeds[:, :127], scales[:, :127], group_size=128)
     invalid = scales.view(torch.uint8).clone()
     invalid[0, 0, 0] = 127
     with pytest.raises(ValueError, match="finite"):
-        pack_nrv2_matrix(seeds, invalid.view(torch.float8_e4m3fn), group_size=128)
+        pack_prq2_matrix(seeds, invalid.view(torch.float8_e4m3fn), group_size=128)
 
 
 def test_gated_a16_rejects_wrong_fc1_dtypes_before_reordering():
     """Gated A16 reorders FC1 rows through int16/uint8 views: int32 seeds with
     H/8 columns, or scales of another dtype or shape, must fail before that."""
     from b12x.testing.reference.helpers import require_b12x
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
 
     device = require_b12x()
     e, h, i = 2, 256, 128
@@ -135,7 +135,7 @@ def test_gated_a16_rejects_wrong_fc1_dtypes_before_reordering():
         activation_mode="a16",
     )
     with pytest.raises(ValueError, match="seeds must be"):
-        prepare_nrv2_moe_weights(wide, up_scale, down_seed, down_scale, **kwargs)
+        prepare_prq2_moe_weights(wide, up_scale, down_seed, down_scale, **kwargs)
     for bad in (
         up_scale.view(torch.uint8),
         up_scale.view(torch.int8),
@@ -143,16 +143,16 @@ def test_gated_a16_rejects_wrong_fc1_dtypes_before_reordering():
         up_scale[:, :, :1].contiguous(),
     ):
         with pytest.raises(ValueError, match="scales must be"):
-            prepare_nrv2_moe_weights(up_seed, bad, down_seed, down_scale, **kwargs)
-    prepare_nrv2_moe_weights(up_seed, up_scale, down_seed, down_scale, **kwargs)
+            prepare_prq2_moe_weights(up_seed, bad, down_seed, down_scale, **kwargs)
+    prepare_prq2_moe_weights(up_seed, up_scale, down_seed, down_scale, **kwargs)
 
 
 @pytest.mark.parametrize("group", [16, 32, 64, 128])
 @pytest.mark.parametrize("tokens", [1, 4, 17])
 @pytest.mark.usefixtures("ieee_fp32_matmul")
-def test_fused_nrv2_relu2_routes(group, tokens):
+def test_fused_prq2_relu2_routes(group, tokens):
     from b12x.testing.reference.helpers import require_b12x
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
     from b12x.moe._shared.kernels.w4a16.host import make_w4a16_packed_buffers
     from b12x.moe._shared.kernels.w4a16.kernel import run_w4a16_moe
 
@@ -160,7 +160,7 @@ def test_fused_nrv2_relu2_routes(group, tokens):
     e, h, i, topk = 4, 256, 384, 2
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, group)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, group)]
-    prepared = prepare_nrv2_moe_weights(
+    prepared = prepare_prq2_moe_weights(
         up_seed.view(torch.uint8),
         up_scale,
         down_seed.view(torch.uint8),

@@ -1,4 +1,4 @@
-"""Dense NRV K tail: K % 64 == 0 with K % 256 != 0 (P1, P2, P3 at G128, G32, G16).
+"""Dense PRQ K tail: K % 64 == 0 with K % 256 != 0 (P1, P2, P3 at G128, G32, G16).
 
 pack_weight keeps every whole K256 block in the layout of K % 256 == 0 and
 stores the tail of each B-row block (B = 128 if N % 128 == 0, else 8) as K64
@@ -17,17 +17,17 @@ import sys
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import P2, P3, decode, p1_active, pack_p3_seeds
+from b12x._lib.prq_codec import P2, P3, decode, p1_active, pack_p3_seeds
 from tests.infra.test_helpers.parametrize import parametrize_product
 
-from .test_nrv2 import (
+from .test_prq2 import (
     _assert_close,
     _device,
     _fp4_scale_offsets,
     _quantized_activation_reference,
 )
 
-FAMILIES = ("nrv2", "nrv1", "nrv3")
+FAMILIES = ("prq2", "prq1", "prq3")
 GROUPS = (128, 32, 16)
 CASES = [(family, group) for family in FAMILIES for group in GROUPS]
 CASE_IDS = [f"{family}_g{group}" for family, group in CASES]
@@ -44,7 +44,7 @@ oracle_grid = parametrize_product(
     regular=ORACLE_REGULAR,
     ids=lambda case: f"{case[0][0]}_g{case[0][1]}-k{case[1][0]}-n{case[1][1]}",
 )
-ROW_BYTES = {"nrv2": 64, "nrv1": 32, "nrv3": 96}  # seed bytes per row and K256
+ROW_BYTES = {"prq2": 64, "prq1": 32, "prq3": 96}  # seed bytes per row and K256
 
 
 def _block_codec_module():
@@ -52,7 +52,7 @@ def _block_codec_module():
         Path(__file__).resolve().parents[4]
         / "flashinfer/experimental/b12x/_lib/quant/block_codec.py"
     )
-    spec = importlib.util.spec_from_file_location("nrv_tail_block_codec", path)
+    spec = importlib.util.spec_from_file_location("prq_tail_block_codec", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     try:
@@ -63,13 +63,13 @@ def _block_codec_module():
 
 
 def _codec(family):
-    return {"nrv2": P2, "nrv1": p1_active(), "nrv3": P3}[family]
+    return {"prq2": P2, "prq1": p1_active(), "prq3": P3}[family]
 
 
 def _seeds(family, n, k):
-    if family == "nrv3":
+    if family == "prq3":
         return pack_p3_seeds((torch.arange(n * (k // 4)) % 4096).reshape(n, k // 4))
-    per_seed = 8 if family == "nrv2" else 16
+    per_seed = 8 if family == "prq2" else 16
     seeds = (torch.arange(n * (k // per_seed)) % 65536).reshape(n, k // per_seed)
     return seeds.to(torch.uint16)
 
@@ -131,7 +131,7 @@ def _metadata(scales, group, k):
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("group", GROUPS)
 def test_decode_trims_partial_group(family, group):
-    """nrv_codec.decode at K 192 with ceil(K/G) scales equals per-group scaling."""
+    """prq_codec.decode at K 192 with ceil(K/G) scales equals per-group scaling."""
     k = 192
     seeds = _seeds(family, 4, k)
     scales = (torch.arange(4 * ((k + group - 1) // group)) % 7 - 3).float()
@@ -149,9 +149,9 @@ def test_decode_trims_partial_group(family, group):
 @pytest.mark.parametrize("k", TAIL_K + (512,))
 def test_metadata_shape(group, k):
     module = _block_codec_module()
-    name = module.nrv_codec_name("nrv2", group)
+    name = module.prq_codec_name("prq2", group)
     scales = torch.zeros(24, (k + group - 1) // group, dtype=torch.uint8)
-    assert module.nrv_metadata_shape(name, 24, k) == tuple(
+    assert module.prq_metadata_shape(name, 24, k) == tuple(
         _metadata(scales, group, k).shape
     )
 
@@ -160,12 +160,12 @@ def test_metadata_shape(group, k):
 @pytest.mark.parametrize("k", TAIL_K)
 @pytest.mark.parametrize("n", [16, 256])
 def test_gemv_seed_offset_model(family, k, n):
-    """_iq2_xs_gemv.IQ2XSGemv._nrv_seed_offset plus the in-block term of each codec."""
+    """_prq_gemv.PRQGemv._prq_seed_offset plus the in-block term of each codec."""
     words = ROW_BYTES[family] // 2
     inner = {
-        "nrv2": lambda g: g,
-        "nrv1": lambda g: g // 2,
-        "nrv3": lambda g: g * 3 // 2,
+        "prq2": lambda g: g,
+        "prq1": lambda g: g // 2,
+        "prq3": lambda g: g * 3 // 2,
     }
     row_words = k * words // 256
     # Each uint16 holds its (row, word) id modulo 2^15.
@@ -197,7 +197,7 @@ def test_gemv_seed_offset_model(family, k, n):
 @pytest.mark.parametrize("group", GROUPS)
 @pytest.mark.parametrize("k", TAIL_K)
 def test_tail_scale_model(group, k):
-    """DenseGemmKernel._nrv_tail_scale and IQ2XSGemv._nrv_scale: one byte per group."""
+    """DenseGemmKernel._prq_tail_scale and PRQGemv._prq_scale: one byte per group."""
     n = 24
     raw = torch.arange(n * ((k + group - 1) // group)) % 251
     raw = raw.reshape(n, -1).to(torch.uint8)
@@ -220,7 +220,7 @@ def test_tail_scale_model(group, k):
 @pytest.mark.parametrize("n,tile_n", [(256, 128), (256, 64), (136, 128), (136, 64)])
 @pytest.mark.parametrize("tile_k", [64, 128, 256])
 def test_tail_copy_model(family, k, n, tile_n, tile_k):
-    """DenseGemmKernel._copy_nrv_tail_b sources and the tail view of each stage."""
+    """DenseGemmKernel._copy_prq_tail_b sources and the tail view of each stage."""
     row_bytes = ROW_BYTES[family]
     unit_bytes = row_bytes // 4
     row_storage = k * row_bytes // 256
@@ -301,7 +301,7 @@ def test_storage_has_no_padding(family, group, k, n):
 
 def _a16_tiles(family):
     tiles = [(16, 128, 256), (8, 64, 128), (16, 64, 128), (1, 4, 256)]
-    if family == "nrv2":
+    if family == "prq2":
         tiles.append((16, 128, 64))
     return tiles
 
@@ -350,7 +350,7 @@ def test_a4_matches_oracle(family, group, k, n):
 
 def _expanded_fp4(family, seeds, scales, group, k):
     """Equivalent NVFP4 operand: per-word signs, one SF16 byte per K16 block."""
-    from b12x._lib.nrv_codec import expand_words
+    from b12x._lib.prq_codec import expand_words
 
     words = expand_words(_codec(family), seeds)
     n = words.shape[0]
@@ -486,8 +486,8 @@ def test_stock_nvfp4_k_tail(k, m, mode):
     from ._blockscaled import prepared
 
     n = 2816
-    seeds, scales, reference = _weights("nrv2", n, k, 16)
-    payload, expanded_scales = _expanded_fp4("nrv2", seeds, scales, 16, k)
+    seeds, scales, reference = _weights("prq2", n, k, 16)
+    payload, expanded_scales = _expanded_fp4("prq2", seeds, scales, 16, k)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     weight = blockscaled.pack_weight(
         payload.to(device),
@@ -557,7 +557,7 @@ def test_native_nvfp4_k_tail(m, n, k):
     torch.testing.assert_close(serialized, oracle, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("family,group", [("nrv2", 128), ("nrv1", 32), ("nrv3", 16)])
+@pytest.mark.parametrize("family,group", [("prq2", 128), ("prq1", 32), ("prq3", 16)])
 @pytest.mark.parametrize("m", [1, 128])
 def test_mm_nvfp4_input_k_tail(family, group, m):
     """A producer-quantized activation at the Gemma 4 down K (2112) gives the bits of mm."""

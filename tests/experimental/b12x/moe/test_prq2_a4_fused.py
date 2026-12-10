@@ -1,11 +1,11 @@
-"""NRV2 A4 in the fused W4A16 loop (run_w4a16_moe(nrv2_a4=True)) against an NVFP4 oracle."""
+"""PRQ2 A4 in the fused W4A16 loop (run_w4a16_moe(prq2_a4=True)) against an NVFP4 oracle."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from tests.experimental.b12x.moe.test_nrv2 import decode, raw_weights
+from tests.experimental.b12x.moe.test_prq2 import decode, raw_weights
 
 _GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -36,27 +36,27 @@ def _nvfp4(values: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("activation", ["relu2", "silu", "gelu_tanh"])
 @pytest.mark.parametrize("tokens", [1, 2, 4, 5, 17])
-def test_fused_nrv2_a4_matches_nvfp4_oracle(activation, tokens):
+def test_fused_prq2_a4_matches_nvfp4_oracle(activation, tokens):
     # I 384: FC2 rows of three K128 units start off the 64-byte windows.
     _check_fused_case(activation, tokens, i=384, w2_group=128)
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 @pytest.mark.parametrize("tokens", [1, 5, 17, 64])
-def test_fused_nrv2_a4_fc2_g64_half_k_tile(activation, tokens):
+def test_fused_prq2_a4_fc2_g64_half_k_tile(activation, tokens):
     """FC2 G64 (two scales per K128 tile) at I 192 = 1.5 K128 tiles, as Gemma 4 I 704."""
     _check_fused_case(activation, tokens, i=192, w2_group=64)
 
 
 @pytest.mark.parametrize("activation", ["relu2", "silu", "gelu_tanh"])
 @pytest.mark.parametrize("tokens", [17, 40])
-def test_fused_nrv2_a4_m16_route_blocks(activation, tokens):
+def test_fused_prq2_a4_m16_route_blocks(activation, tokens):
     """M16 route blocks: one N8 token MMA per 8-row half, epilogue per half."""
     _check_fused_case(activation, tokens, i=384, w2_group=128, block=16)
 
 
 @pytest.mark.parametrize("tokens", [17, 40])
-def test_fused_nrv2_a4_m16_fc2_g64(tokens):
+def test_fused_prq2_a4_m16_fc2_g64(tokens):
     _check_fused_case("gelu_tanh", tokens, i=192, w2_group=64, block=16)
 
 
@@ -64,7 +64,7 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
     from b12x.testing.reference.helpers import require_b12x
     from b12x.moe._shared.kernels.w4a16.host import make_w4a16_packed_buffers
     from b12x.moe._shared.kernels.w4a16.kernel import run_w4a16_moe
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
 
     device = require_b12x()
     e, h, topk = 4, 256, 2
@@ -72,7 +72,7 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
     rows13 = 2 * i if gated else i
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, rows13, h, 128)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, w2_group)]
-    prepared = prepare_nrv2_moe_weights(
+    prepared = prepare_prq2_moe_weights(
         up_seed.view(torch.uint8),
         up_scale,
         down_seed.view(torch.uint8),
@@ -123,7 +123,7 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
         expert_counts=buffers.expert_counts,
         fast_math=False,
         route_mode="packed",
-        nrv2_a4=True,
+        prq2_a4=True,
         route_block_size_m=block,
     ).float()
 
@@ -133,7 +133,7 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
         for route in range(topk):
             expert = int(ids[token, route])
             hidden = (xq[token].double() @ up[expert].double().T).float()
-            if gated:  # NRV2 FC1 rows are up-first: [up, gate]
+            if gated:  # PRQ2 FC1 rows are up-first: [up, gate]
                 gate = hidden[i:]
                 if activation == "gelu_tanh":
                     act = (
@@ -164,13 +164,13 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
     from b12x.testing.reference.helpers import require_b12x
     from b12x.moe._shared.kernels.w4a16.host import make_w4a16_packed_buffers
     from b12x.moe._shared.kernels.w4a16.kernel import run_w4a16_moe
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
 
     device = require_b12x()
     e, h, i, topk = 4, 256, 384, 3
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, 128)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, 128)]
-    prepared = prepare_nrv2_moe_weights(
+    prepared = prepare_prq2_moe_weights(
         up_seed.view(torch.uint8),
         up_scale,
         down_seed.view(torch.uint8),
@@ -209,7 +209,7 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
             expert_offsets=buffers.expert_offsets,
             expert_counts=buffers.expert_counts,
             fast_math=False,
-            nrv2_a4=True,  # route_mode "auto" resolves to packed routes
+            prq2_a4=True,  # route_mode "auto" resolves to packed routes
             stream=stream,
         )
         torch.cuda.synchronize()
@@ -220,7 +220,7 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
     from b12x.moe._shared.kernels.w4a16 import kernel as w4a16_kernel
 
     # The side stream goes first, so it builds the cached route tensors (a miss).
-    w4a16_kernel._nrv2_a4_single_token_route_cache.pop((ids.device, topk), None)
+    w4a16_kernel._prq2_a4_single_token_route_cache.pop((ids.device, topk), None)
     side = torch.cuda.Stream(device=device)
     actual = run(cuda.CUstream(side.cuda_stream))
     expected = run(None)

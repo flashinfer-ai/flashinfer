@@ -1,7 +1,7 @@
-"""P1 (NRV1) G128 storage and dense A16/A4 execution through the packed API.
+"""P1 (PRQ1) G128 storage and dense A16/A4 execution through the packed API.
 
 P1 stores one uint16 seed per K16. The P1 words of a seed (dual32 by
-default, lcg64 or knuth64 with B12X_NRV1_PRNG) hold 16
+default, lcg64 or knuth64 with B12X_PRQ1_PRNG) hold 16
 E2M1 nibbles, LSB first; a signed E4M3 scale covers each K128 group.
 """
 
@@ -13,7 +13,7 @@ import sys
 import pytest
 import torch
 
-from .test_nrv2 import (
+from .test_prq2 import (
     _assert_close,
     _device,
     _fp4_scale_offsets,
@@ -27,14 +27,14 @@ E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6]
 
 def _p1_words(seeds):
     """Packed E2M1 words [N,K/8]: word 2j (K 16j..16j+7) = low word, 2j+1 = high word.
-    With B12X_NRV1_PRNG=dual32 the kernels use the dual32 expander instead."""
+    With B12X_PRQ1_PRNG=dual32 the kernels use the dual32 expander instead."""
     s = seeds.to(torch.int64)
-    if os.environ.get("B12X_NRV1_PRNG", "dual32") == "dual32":
+    if os.environ.get("B12X_PRQ1_PRNG", "dual32") == "dual32":
         lo = (1664525 * s + 1013904223) & 0xFFFFFFFF
         hi = (1103515245 * s + 12345) & 0xFFFFFFFF
         return torch.stack((lo, hi), -1).flatten(-2)
     mul, add = P1_MUL, P1_ADD
-    if os.environ.get("B12X_NRV1_PRNG") == "knuth64":
+    if os.environ.get("B12X_PRQ1_PRNG") == "knuth64":
         mul, add = 6364136223846793005, 1442695040888963407
     # Vectorized 64-bit LCG with int64 tensors: (mul_lo * s) < 2^48 is exact and ADD,
     # as a signed int64, keeps the low 64 bits; the high word adds mul_hi * s.
@@ -47,8 +47,8 @@ def _p1_words(seeds):
 
 def _p1_name(base):
     """Dense codec name of a P1 weight packed with the default codebook: the name
-    always carries it (nrv1_dual32, or nrv1_knuth64 under B12X_NRV1_PRNG)."""
-    return f"{base}_{os.environ.get('B12X_NRV1_PRNG', 'dual32')}"
+    always carries it (prq1_dual32, or prq1_knuth64 under B12X_PRQ1_PRNG)."""
+    return f"{base}_{os.environ.get('B12X_PRQ1_PRNG', 'dual32')}"
 
 
 def _weights(n, k, *, all_scales=False):
@@ -68,12 +68,12 @@ def _weights(n, k, *, all_scales=False):
     return seeds, scales, reference
 
 
-def _load_nrv_codec():
+def _load_prq_codec():
     path = (
         Path(__file__).resolve().parents[4]
-        / "flashinfer/experimental/b12x/_lib/nrv_codec.py"
+        / "flashinfer/experimental/b12x/_lib/prq_codec.py"
     )
-    spec = importlib.util.spec_from_file_location("nrv1_test_nrv_codec", path)
+    spec = importlib.util.spec_from_file_location("prq1_test_prq_codec", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     try:
@@ -83,8 +83,8 @@ def _load_nrv_codec():
     return module
 
 
-def test_nrv1_oracle_matches_codec_reference():
-    codec = _load_nrv_codec()
+def test_prq1_oracle_matches_codec_reference():
+    codec = _load_prq_codec()
     n, k = 8, 512
     seeds, scales, _ = _weights(n, k)
     seeds[0, :4] = torch.tensor([0, 1, 32767, 65535]).to(torch.uint16)
@@ -114,7 +114,7 @@ def test_nrv1_oracle_matches_codec_reference():
         (4096, 5376, 4096),
     ],
 )
-def test_nrv1_a16_dispatch_reuses_nrv2_choice(m, n, k):
+def test_prq1_a16_dispatch_reuses_prq2_choice(m, n, k):
     from b12x.gemm.blockscaled._tuning import (
         BlockscaledQuery,
         _a16_default_config,
@@ -135,16 +135,16 @@ def test_nrv1_a16_dispatch_reuses_nrv2_choice(m, n, k):
             codegen={},
         )
 
-    config = _a16_default_config(query("nrv1"), device)
+    config = _a16_default_config(query("prq1"), device)
     if m <= 16 and n % 128 == 0 and k % 256 == 0:
-        # NRV decode tiles: N128/K256, M8 up to 8 tokens, else M16 (no SIMT GEMV).
+        # PRQ decode tiles: N128/K256, M8 up to 8 tokens, else M16 (no SIMT GEMV).
         expected = (8 if m <= 8 else 16, 128, 256, 1)
         assert (config.tile_m, config.tile_n, config.tile_k, config.split_k) == expected
-    assert config == _a16_default_config(query("nrv2"), device)
-    _validate_config(query("nrv1"), config, device)
+    assert config == _a16_default_config(query("prq2"), device)
+    _validate_config(query("prq1"), config, device)
 
 
-def test_nrv1_a16_rejects_tile_k64(monkeypatch):
+def test_prq1_a16_rejects_tile_k64(monkeypatch):
     from b12x.gemm.blockscaled._tuning import (
         BlockscaledConfig,
         BlockscaledQuery,
@@ -155,7 +155,7 @@ def test_nrv1_a16_rejects_tile_k64(monkeypatch):
 
     device = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
     config = BlockscaledConfig(mode="a16", tile_m=16, tile_n=64, tile_k=64, split_k=1)
-    for recipe in ("nrv2", "nrv1"):
+    for recipe in ("prq2", "prq1"):
         query = BlockscaledQuery(
             recipe=recipe,
             num_tokens=16,
@@ -165,7 +165,7 @@ def test_nrv1_a16_rejects_tile_k64(monkeypatch):
             activation_mode="a16",
             codegen={},
         )
-        if recipe == "nrv2":
+        if recipe == "prq2":
             _validate_config(query, config, device)
         else:
             monkeypatch.setattr(
@@ -193,7 +193,7 @@ def test_nrv1_a16_rejects_tile_k64(monkeypatch):
         ("auto", True, False),
     ],
 )
-def test_nrv1_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
+def test_prq1_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
     from b12x.gemm.blockscaled._tuning import (
         TUNING,
         BlockscaledQuery,
@@ -204,7 +204,7 @@ def test_nrv1_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
     from b12x.preparation import DeviceIdentity
 
     query = BlockscaledQuery(
-        recipe="nrv1",
+        recipe="prq1",
         num_tokens=1,
         in_features=256,
         padded_in_features=256,
@@ -237,7 +237,7 @@ def test_nrv1_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
     "tile_m,tile_n,tile_k",
     [(16, 128, 256), (16, 64, 128), (8, 64, 128), (8, 64, 256), (1, 4, 256)],
 )
-def test_nrv1_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
+def test_prq1_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     device = _device()
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
@@ -246,9 +246,9 @@ def test_nrv1_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     n, k = 1024, 1024
     seeds, scales, reference = _weights(n, k, all_scales=True)
     weight = blockscaled.pack_weight(
-        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="prq1"
     )
-    assert weight.codec == _p1_name("nrv1") and weight.values.shape == (n, k // 8)
+    assert weight.codec == _p1_name("prq1") and weight.values.shape == (n, k // 8)
     restored = (
         weight.values.cpu()
         .view(n // 128, k // 256, 128, 32)
@@ -289,14 +289,14 @@ def test_nrv1_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
         (8, 136, 768),
     ],
 )
-def test_nrv1_a16_default_dispatch_matches_reference(m, n, k):
+def test_prq1_a16_default_dispatch_matches_reference(m, n, k):
     device = _device()
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
     seeds, scales, reference = _weights(n, k)
     weight = blockscaled.pack_weight(
-        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="prq1"
     )
     generator = torch.Generator(device=device).manual_seed(911 + m)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)
@@ -315,7 +315,7 @@ def test_nrv1_a16_default_dispatch_matches_reference(m, n, k):
         (136, 8, (2, 4, 256, 1)),
     ],
 )
-def test_nrv1_capacity_reuses_program(n, capacity, config):
+def test_prq1_capacity_reuses_program(n, capacity, config):
     device = _device()
     from b12x.gemm import blockscaled
     from b12x.preparation.types import require_prepared
@@ -324,7 +324,7 @@ def test_nrv1_capacity_reuses_program(n, capacity, config):
     k = 768
     seeds, scales, reference = _weights(n, k)
     weight = blockscaled.pack_weight(
-        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="prq1"
     )
     reference = reference.to(device)
     torch.manual_seed(42)
@@ -347,7 +347,7 @@ def test_nrv1_capacity_reuses_program(n, capacity, config):
             assert state.programs["gemm"] is program
 
 
-def test_nrv1_rejects_nonfinite_scale_and_unsupported_geometry():
+def test_prq1_rejects_nonfinite_scale_and_unsupported_geometry():
     device = _device()
     from b12x.gemm import blockscaled
 
@@ -357,29 +357,29 @@ def test_nrv1_rejects_nonfinite_scale_and_unsupported_geometry():
     invalid[0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
         blockscaled.pack_weight(
-            seeds.view(torch.uint8), invalid.to(scales.dtype), recipe="nrv1"
+            seeds.view(torch.uint8), invalid.to(scales.dtype), recipe="prq1"
         )
     with pytest.raises(ValueError, match="G128"):
         blockscaled.pack_weight(
-            seeds.view(torch.uint8), scales[:, :1].contiguous(), recipe="nrv1"
+            seeds.view(torch.uint8), scales[:, :1].contiguous(), recipe="prq1"
         )
-    # K % 64 suffices (K tail, test_nrv_k_tail.py); K 96 is rejected.
+    # K % 64 suffices (K tail, test_prq_k_tail.py); K 96 is rejected.
     with pytest.raises(ValueError, match="K64"):
         blockscaled.pack_weight(
-            seeds[:, :6].contiguous().view(torch.uint8), scales, recipe="nrv1"
+            seeds[:, :6].contiguous().view(torch.uint8), scales, recipe="prq1"
         )
-    # A global scale selects W2-s prefill scales (test_nrv_w2s.py); it must be
+    # A global scale selects W2-s prefill scales (test_prq_w2s.py); it must be
     # one finite positive value.
     with pytest.raises(ValueError, match="W2-s global"):
         blockscaled.pack_weight(
             seeds.view(torch.uint8),
             scales,
-            recipe="nrv1",
+            recipe="prq1",
             global_scale=-torch.ones(1, device=device),
         )
 
 
-def _expanded_nrv1_fp4(seeds, scales):
+def _expanded_prq1_fp4(seeds, scales):
     """Build a full NVFP4 comparison operand only inside the numerical test."""
     n, seed_k = seeds.shape
     k = seed_k * 16
@@ -408,18 +408,18 @@ def _expanded_nrv1_fp4(seeds, scales):
         (4096, 128, 256, 1.0),
     ],
 )
-def test_nrv1_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
+def test_prq1_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     device = _device()
     from b12x.gemm import blockscaled
     from b12x.preparation.types import require_prepared
     from ._blockscaled import prepared
 
     seeds, scales, reference = _weights(n, k)
-    payload, expanded_scales = _expanded_nrv1_fp4(seeds, scales)
+    payload, expanded_scales = _expanded_prq1_fp4(seeds, scales)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     activation_scale = torch.full_like(unit, gain)
     compact = blockscaled.pack_weight(
-        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="prq1"
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -439,7 +439,7 @@ def test_nrv1_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     with prepared(source, compact, **options) as plan:
         assert plan.selection.config.mode == "quantized"
         state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
-        assert state.dense.lowering.weight_codec == _p1_name("nrv1")
+        assert state.dense.lowering.weight_codec == _p1_name("prq1")
         actual = blockscaled.mm(
             source, compact, plan=plan, activation_global_scale=activation_scale
         )
@@ -450,7 +450,7 @@ def test_nrv1_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
         _assert_close(actual, control)
 
 
-def test_nrv1_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
+def test_prq1_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
     """Exercise every seed and finite signed scale without activation quantization loss."""
     device = _device()
     from b12x.gemm import blockscaled
@@ -459,7 +459,7 @@ def test_nrv1_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
     n, k = 1024, 1024
     seeds, scales, reference = _weights(n, k, all_scales=True)
     weight = blockscaled.pack_weight(
-        seeds.to(device).view(torch.uint8), scales.to(device), recipe="nrv1"
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="prq1"
     )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6
@@ -505,12 +505,12 @@ def test_a16_block_bulk_copy_reads_one_k256_tile(row_bytes, tile_n):
 # K 1280 and 2560: the per-expert K range of the AutoQuant (knuth64) checkpoint.
 @pytest.mark.parametrize("n,k", [(1024, 1024), (256, 1280), (256, 2560)])
 @pytest.mark.parametrize("group", [128, 32, 16])
-def test_nrv1_codebooks_run_side_by_side_in_one_process(group, n, k):
+def test_prq1_codebooks_run_side_by_side_in_one_process(group, n, k):
     """dual32, lcg64 and knuth64 are per-weight compile-time choices: weights of
     all three run in one process (A16 tiles, A16 GEMV, A4), each against its own
     exact codec reference, with every seed and signed scale. Calls interleave."""
     device = _device()
-    codec = _load_nrv_codec()
+    codec = _load_prq_codec()
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
@@ -524,12 +524,12 @@ def test_nrv1_codebooks_run_side_by_side_in_one_process(group, n, k):
         weights[book] = blockscaled.pack_weight(
             seeds.to(device).view(torch.uint8),
             scales.to(device),
-            recipe="nrv1",
+            recipe="prq1",
             p1_codebook=book,
         )
-        base = "nrv1" if group == 128 else f"nrv1_g{group}"
+        base = "prq1" if group == 128 else f"prq1_g{group}"
         # An explicit codebook is always in the name, dual32 too, so a later
-        # B12X_NRV1_PRNG cannot change how the bytes decode.
+        # B12X_PRQ1_PRNG cannot change how the bytes decode.
         assert weights[book].codec == f"{base}_{book}"
         references[book] = codec.decode(codec.p1_codec(book), seeds, scales, group)
     # The three codebooks decode the same seeds to different weights, also at the
@@ -582,34 +582,34 @@ def test_nrv1_codebooks_run_side_by_side_in_one_process(group, n, k):
 
 
 @pytest.mark.parametrize("book", ["dual32", "knuth64"])
-def test_nrv1_plan_names_the_prepared_codebook(book, monkeypatch):
-    """A plain nrv1 declaration names the codebook of its preparation, so its
-    kernels and the codec check keep it after a B12X_NRV1_PRNG change."""
+def test_prq1_plan_names_the_prepared_codebook(book, monkeypatch):
+    """A plain prq1 declaration names the codebook of its preparation, so its
+    kernels and the codec check keep it after a B12X_PRQ1_PRNG change."""
     from types import SimpleNamespace
 
     from b12x.gemm.blockscaled._tuning import BlockscaledQuery
 
-    monkeypatch.setenv("B12X_NRV1_PRNG", book)
+    monkeypatch.setenv("B12X_PRQ1_PRNG", book)
     query = BlockscaledQuery(
-        recipe="nrv1_g32",
+        recipe="prq1_g32",
         num_tokens=1,
         in_features=256,
         padded_in_features=256,
         out_features=128,
         codegen={},
     )
-    assert query.recipe == f"nrv1_g32_{book}"
+    assert query.recipe == f"prq1_g32_{book}"
     pytest.importorskip("cutlass")  # _linear imports the CuTe DSL
     from b12x.gemm.blockscaled._linear import check_plan_codec
 
     plan = SimpleNamespace(query=query)
     # A legacy unsuffixed weight name follows the current default codebook.
-    check_plan_codec(plan, "nrv1_g32")
+    check_plan_codec(plan, "prq1_g32")
     other = "knuth64" if book == "dual32" else "dual32"
-    monkeypatch.setenv("B12X_NRV1_PRNG", other)
-    check_plan_codec(plan, f"nrv1_g32_{book}")
+    monkeypatch.setenv("B12X_PRQ1_PRNG", other)
+    check_plan_codec(plan, f"prq1_g32_{book}")
     with pytest.raises(ValueError, match="differs from the plan recipe"):
-        check_plan_codec(plan, f"nrv1_g32_{other}")
+        check_plan_codec(plan, f"prq1_g32_{other}")
     # After the switch the legacy name follows the other codebook: rejected.
     with pytest.raises(ValueError, match="differs from the plan recipe"):
-        check_plan_codec(plan, "nrv1_g32")
+        check_plan_codec(plan, "prq1_g32")

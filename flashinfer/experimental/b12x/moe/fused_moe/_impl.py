@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x._lib.nrv_codec import (
+from b12x._lib.prq_codec import (
     P1_CODEBOOKS,
     P1_ROWS_SCALE_FORMATS,
     split_p1_rows_scale_format,
@@ -66,7 +66,7 @@ from b12x.moe._shared.kernels.situ import (
 )
 from b12x.moe._shared.kernels.activations import (
     GELU_TANH,
-    NRV2_A4_ACTIVATIONS,
+    PRQ2_A4_ACTIVATIONS,
     SITU,
     SWIGLUOAI_UNINTERLEAVE,
     is_gated_moe_activation,
@@ -115,15 +115,15 @@ from ._route_pack_cache import route_pack_prewarm_key
 from ._tuning import (
     MoeDecodeConfig,
     MoeDecodeQuery,
-    _NRV2_A4_FUSED_MAX_TOKENS,
-    _NRV_K64_SCALE_FORMATS,
-    _nrv_fused_only,
-    _nrv_staged_only_format,
-    _nrv_staged_phases_selected,
-    _NRV2_M1_DIRECT_SHAPES,
-    _nrv2_m1_packed_geometry,
-    _nrv2_staged_prefill_geometry,
-    _nrv2_staged_prefill_tokens,
+    _PRQ2_A4_FUSED_MAX_TOKENS,
+    _PRQ_K64_SCALE_FORMATS,
+    _prq_fused_only,
+    _prq_staged_only_format,
+    _prq_staged_phases_selected,
+    _PRQ2_M1_DIRECT_SHAPES,
+    _prq2_m1_packed_geometry,
+    _prq2_staged_prefill_geometry,
+    _prq2_staged_prefill_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -171,21 +171,21 @@ _W4A16_SCALE_FORMATS = {
     "iq2_xs": "iq2_xs",
     "iq2_xxs": "iq2_xxs",
     "q8_0": "q8_0",
-    "nrv2_g16": "nrv2_g16",
-    "nrv2_g32": "nrv2_g32",
-    "nrv2_g64": "nrv2_g64",
-    "nrv2_g128": "nrv2_g128",
-    "nrv2_r128": "nrv2_r128",
-    "nrv2_r128_w2g64": "nrv2_r128_w2g64",
-    "nrv2_r32": "nrv2_r32",
-    "nrv2_r16": "nrv2_r16",
+    "prq2_g16": "prq2_g16",
+    "prq2_g32": "prq2_g32",
+    "prq2_g64": "prq2_g64",
+    "prq2_g128": "prq2_g128",
+    "prq2_r128": "prq2_r128",
+    "prq2_r128_w2g64": "prq2_r128_w2g64",
+    "prq2_r32": "prq2_r32",
+    "prq2_r16": "prq2_r16",
     **{
         f: f for f in P1_ROWS_SCALE_FORMATS
-    },  # nrv1[_<codebook>]_r128[_w2g64], _r32, _r16
-    "nrv3_r128": "nrv3_r128",
-    "nrv3_r128_w2g64": "nrv3_r128_w2g64",
-    "nrv3_r32": "nrv3_r32",
-    "nrv3_r16": "nrv3_r16",
+    },  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
+    "prq3_r128": "prq3_r128",
+    "prq3_r128_w2g64": "prq3_r128_w2g64",
+    "prq3_r32": "prq3_r32",
+    "prq3_r16": "prq3_r16",
     "e4m3_k16": "e4m3_k16",
     "e4m3_k16_csf": "e4m3_k16_csf",
     "e4m3_k32": "e4m3_k32",
@@ -494,10 +494,10 @@ class B12XFP4ExpertWeights:
     # compressed scales inline: (w13, w2) Mxfp4CsfInlinePlane. The canonical scale
     # fields keep the caller's expansion scratch, which these launches never read.
     mxfp4_csf_inline: tuple | None = None
-    # NRV A4 prefill with W2-s block scales (G: row 1 of the alphas' A4 global block).
-    nrv_w2s: bool = False
-    # NRV A4 prefill with static activation scales (a1/a2_gscale = 1 / input_scale).
-    nrv_static_input: bool = False
+    # PRQ A4 prefill with W2-s block scales (G: row 1 of the alphas' A4 global block).
+    prq_w2s: bool = False
+    # PRQ A4 prefill with static activation scales (a1/a2_gscale = 1 / input_scale).
+    prq_static_input: bool = False
     _uniform_a1_scale: bool = field(default=False, init=False, repr=False)
     _a1_scale_version: int | None = field(default=None, init=False, repr=False)
     _m1_unit_scale_versions: tuple | None = field(default=None, init=False, repr=False)
@@ -583,9 +583,9 @@ class B12XFP4ExpertWeights:
                         f"plan {name}={expected_value}"
                     )
             actual = {key}
-            if self.source_format == "nrv2" and representation.quant_mode == "nvfp4":
-                # One row-major NRV2 representation serves A4 and the A16
-                # token cutoff (the W2A16 kernel reads it as nrv2_r128).
+            if self.source_format == "prq2" and representation.quant_mode == "nvfp4":
+                # One row-major PRQ2 representation serves A4 and the A16
+                # token cutoff (the W2A16 kernel reads it as prq2_r128).
                 actual |= {
                     (mode, representation.layout)
                     for mode in self.plan.quant_modes
@@ -604,7 +604,7 @@ class B12XFP4ExpertWeights:
                 f"expected={sorted((m, l.value) for m, l in expected)}, "
                 f"actual={sorted((m, l.value) for m, l in actual)}"
             )
-        source_mode_selected = self.source_format != "nrv2" and bool(
+        source_mode_selected = self.source_format != "prq2" and bool(
             {"nvfp4", "w4a8_nvfp4"} & self.plan.quant_modes
         )
         if source_mode_selected or representation is None:
@@ -647,14 +647,14 @@ class B12XFP4ExpertWeights:
                         self, "_a1_scale_version", self.a1_gscale._version
                     )
 
-        if self.nrv_w2s or self.nrv_static_input:
+        if self.prq_w2s or self.prq_static_input:
             # The kernels read G, and the fused A4 loop its multipliers, from the
             # alphas' A4 global block: the alphas must be its row 0.
             for alphas in (self.w1_alphas, self.w2_alphas):
-                if not _is_nrv_a4_global_block_row(alphas, self.num_experts):
+                if not _is_prq_a4_global_block_row(alphas, self.num_experts):
                     raise ValueError(
-                        "NRV W2-s/static-scale alphas must be row 0 of an A4 global "
-                        "block (nrv_a4_global_block)"
+                        "PRQ W2-s/static-scale alphas must be row 0 of an A4 global "
+                        "block (prq_a4_global_block)"
                     )
 
         if (
@@ -663,10 +663,10 @@ class B12XFP4ExpertWeights:
         ):
             globals_ = (self.a1_gscale, self.a2_gscale, self.w1_alphas, self.w2_alphas)
             if not any(t.is_meta for t in globals_):
-                # NRV globals (unit, W2-s, static-scale or scale_2) are prepared
+                # PRQ globals (unit, W2-s, static-scale or scale_2) are prepared
                 # here and immutable like the unit globals; the M1 epilogue
                 # applies them as the other dynamic paths do.
-                if self.source_format == "nrv2" or all(
+                if self.source_format == "prq2" or all(
                     bool(torch.all(t == 1.0).item()) for t in globals_
                 ):
                     object.__setattr__(
@@ -688,7 +688,7 @@ class B12XFP4ExpertWeights:
             for t, version in zip(globals_, versions)
         ):
             raise ValueError(
-                "M1 FP32 atomic output requires prepared, unchanged unit (or NRV "
+                "M1 FP32 atomic output requires prepared, unchanged unit (or PRQ "
                 "W2-s / static-scale) globals"
             )
 
@@ -716,7 +716,7 @@ class B12XFP4ExpertWeights:
 
     def _micro_scale_counts(self) -> tuple[int, int]:
         if (
-            self.source_format == "nrv2"
+            self.source_format == "prq2"
             and self.a1_gscale is self.a2_gscale
             and self.immutable_input_scales
             and self._uniform_a1_scale
@@ -761,11 +761,11 @@ class B12XFP4ExpertWeights:
         representation = self.representation
         if (
             representation is not None
-            # One NRV2 representation serves A4 and the A16 token cutoff.
+            # One PRQ2 representation serves A4 and the A16 token cutoff.
             and (
                 representation.quant_mode == quant_mode
                 or (
-                    self.source_format == "nrv2"
+                    self.source_format == "prq2"
                     and representation.quant_mode == "nvfp4"
                 )
             )
@@ -971,8 +971,8 @@ class TPMoEScratchCaps:
     w4a16_skip_empty_m_blocks: bool = True
     w4a16_small_m_occupancy: int = 1
     w4a8_csf_inline: bool = False
-    # NRV2 A4 in the fused W4A16 loop (NVFP4 query, backend "w4a16").
-    w4a16_nrv2_a4: bool = False
+    # PRQ2 A4 in the fused W4A16 loop (NVFP4 query, backend "w4a16").
+    w4a16_prq2_a4: bool = False
     frozen: bool = True
 
     def __post_init__(self) -> None:
@@ -1293,7 +1293,7 @@ class TPMoEScratchPlan:
             binding,
             scales_expanded=bool(scales_expanded),
             w4a8_csf_inline=self.caps.w4a8_csf_inline,
-            w4a16_nrv2_a4=self.caps.w4a16_nrv2_a4,
+            w4a16_prq2_a4=self.caps.w4a16_prq2_a4,
         )
 
 
@@ -1323,9 +1323,9 @@ class TPMoEFP4Binding:
     decode_config: MoeDecodeConfig | None = None
     plan: object = None
     deterministic_output: bool = False
-    # NRV2 A4 in the fused W4A16 loop (TPMoEScratchCaps.w4a16_nrv2_a4), for a
+    # PRQ2 A4 in the fused W4A16 loop (TPMoEScratchCaps.w4a16_prq2_a4), for a
     # binding without a prepared launcher that carries it.
-    w4a16_nrv2_a4: bool = False
+    w4a16_prq2_a4: bool = False
     unit_scale_contract: bool = False
     swiglu_limit: float | None = None
     swiglu_alpha: float | None = None
@@ -1728,40 +1728,40 @@ def _normalize_w4a16_scale_format(scale_format: str) -> str:
         ) from exc
 
 
-# Row-major A4 seed planes of every NRV codec (P2 nrv2, P1 nrv1, P3 nrv3). P1
-# formats name the seed codebook: nrv1_r128 (dual32), nrv1_knuth64_r128,
-# nrv1_knuth64_r32, ...
+# Row-major A4 seed planes of every PRQ codec (P2 prq2, P1 prq1, P3 prq3). P1
+# formats name the seed codebook: prq1_r128 (dual32), prq1_knuth64_r128,
+# prq1_knuth64_r32, ...
 _P1_CODEBOOK_ROWS_FORMATS = tuple(
-    f for f in P1_ROWS_SCALE_FORMATS if f not in ("nrv1_r128", "nrv1_r128_w2g64")
+    f for f in P1_ROWS_SCALE_FORMATS if f not in ("prq1_r128", "prq1_r128_w2g64")
 )
-_NRV_ROWS_W2G64_SCALE_FORMATS = (
-    "nrv2_r128_w2g64",
-    "nrv1_r128_w2g64",
-    "nrv3_r128_w2g64",
+_PRQ_ROWS_W2G64_SCALE_FORMATS = (
+    "prq2_r128_w2g64",
+    "prq1_r128_w2g64",
+    "prq3_r128_w2g64",
     *(f for f in _P1_CODEBOOK_ROWS_FORMATS if f.endswith("_w2g64")),
 )
 # P2 rows with G32/G16 scales (P2_B32/B16): A4 loop and staged phases only.
-_NRV2_ROWS_SMALL_GROUP_FORMATS = {"nrv2_r32": 32, "nrv2_r16": 16}
+_PRQ2_ROWS_SMALL_GROUP_FORMATS = {"prq2_r32": 32, "prq2_r16": 16}
 # P3 rows with G32/G16 scales (P3_B32/B16): the same kernels with the P3 decode.
-_NRV3_ROWS_SMALL_GROUP_FORMATS = {"nrv3_r32": 32, "nrv3_r16": 16}
+_PRQ3_ROWS_SMALL_GROUP_FORMATS = {"prq3_r32": 32, "prq3_r16": 16}
 # P1 rows with G32/G16 scales (P1_B32/B16): A4 loop, staged phases, A16 route.
-_NRV1_ROWS_SMALL_GROUP_FORMATS = {"nrv1_r32": 32, "nrv1_r16": 16}
-_NRV_ROWS_SCALE_FORMATS = (
-    "nrv2_r128",
-    *_NRV2_ROWS_SMALL_GROUP_FORMATS,
-    *_NRV3_ROWS_SMALL_GROUP_FORMATS,
-    "nrv1_r128",
-    *_NRV1_ROWS_SMALL_GROUP_FORMATS,
-    "nrv3_r128",
+_PRQ1_ROWS_SMALL_GROUP_FORMATS = {"prq1_r32": 32, "prq1_r16": 16}
+_PRQ_ROWS_SCALE_FORMATS = (
+    "prq2_r128",
+    *_PRQ2_ROWS_SMALL_GROUP_FORMATS,
+    *_PRQ3_ROWS_SMALL_GROUP_FORMATS,
+    "prq1_r128",
+    *_PRQ1_ROWS_SMALL_GROUP_FORMATS,
+    "prq3_r128",
     *_P1_CODEBOOK_ROWS_FORMATS,
-    *_NRV_ROWS_W2G64_SCALE_FORMATS,
+    *_PRQ_ROWS_W2G64_SCALE_FORMATS,
 )
 
 
-def _nrv3_planes(
+def _prq3_planes(
     w13: torch.Tensor, quant_mode: str, hidden: int, experts: int, rows: tuple[int, ...]
 ) -> bool:
-    """P3 (NRV3) A4 planes: int32 with 3H/32 seed words per row (P2 has H/16).
+    """P3 (PRQ3) A4 planes: int32 with 3H/32 seed words per row (P2 has H/16).
 
     P3 and P2 planes share int32 storage; the element count tells them apart.
     """
@@ -1772,35 +1772,35 @@ def _nrv3_planes(
     )
 
 
-def _nrv2_group_size(scale_format: str) -> int:
-    """FC1 G of an NRV2 W2A16 scale format: nrv2_g{G}, or nrv2_r128[_w2g64]
+def _prq2_group_size(scale_format: str) -> int:
+    """FC1 G of an PRQ2 W2A16 scale format: prq2_g{G}, or prq2_r128[_w2g64]
     (row-major A4 planes)."""
-    if _nrv2_rows_scale_format(scale_format):
+    if _prq2_rows_scale_format(scale_format):
         scale_format = split_p1_rows_scale_format(scale_format)[1]
         return {
-            **_NRV2_ROWS_SMALL_GROUP_FORMATS,
-            **_NRV1_ROWS_SMALL_GROUP_FORMATS,
-            **_NRV3_ROWS_SMALL_GROUP_FORMATS,
+            **_PRQ2_ROWS_SMALL_GROUP_FORMATS,
+            **_PRQ1_ROWS_SMALL_GROUP_FORMATS,
+            **_PRQ3_ROWS_SMALL_GROUP_FORMATS,
         }.get(scale_format, 128)
-    return int(scale_format.removeprefix("nrv2_g"))
+    return int(scale_format.removeprefix("prq2_g"))
 
 
-def _nrv2_w2_group_size(scale_format: str) -> int:
-    """FC2 G of an NRV2 W2A16 scale format (64 for nrv2_r128_w2g64)."""
-    if scale_format in _NRV_ROWS_W2G64_SCALE_FORMATS:
+def _prq2_w2_group_size(scale_format: str) -> int:
+    """FC2 G of an PRQ2 W2A16 scale format (64 for prq2_r128_w2g64)."""
+    if scale_format in _PRQ_ROWS_W2G64_SCALE_FORMATS:
         return 64
-    return _nrv2_group_size(scale_format)
+    return _prq2_group_size(scale_format)
 
 
-def _nrv2_rows_scale_format(scale_format: str | None) -> bool:
-    """Row-major NRV2 A4 planes (FC2 G128 or G64)."""
-    return scale_format in _NRV_ROWS_SCALE_FORMATS
+def _prq2_rows_scale_format(scale_format: str | None) -> bool:
+    """Row-major PRQ2 A4 planes (FC2 G128 or G64)."""
+    return scale_format in _PRQ_ROWS_SCALE_FORMATS
 
 
 def _w4a16_scale_format_for_source(source_format: str) -> str:
     source_format = _normalize_fp4_source_format(source_format)
-    if source_format == "nrv2":
-        return "nrv2_g128"
+    if source_format == "prq2":
+        return "prq2_g128"
     if source_format in BLOCK_CODECS:
         return source_format
     if source_format in _TRELLIS_SOURCE_FORMATS:
@@ -1815,7 +1815,7 @@ def _w4a16_weight_layout_for_source(
 ) -> str:
     """Return the default W4A16 layout selected by weight preparation."""
     source_format = _normalize_fp4_source_format(source_format)
-    if source_format in (*BLOCK_CODECS, "nrv2"):
+    if source_format in (*BLOCK_CODECS, "prq2"):
         return source_format
     if source_format in _TRELLIS_SOURCE_FORMATS:
         return "trellis_t256"
@@ -1835,7 +1835,7 @@ _W4A16_WEIGHT_LAYOUTS = {
     "iq2_xs",
     "iq2_xxs",
     "q8_0",
-    "nrv2",
+    "prq2",
 }
 
 
@@ -1932,7 +1932,7 @@ def _validate_fp4_source_format_for_quant_mode(
     if quant_mode == "w4a16":
         return
     if source_format == "modelopt_nvfp4" or (
-        source_format == "nrv2" and quant_mode == "nvfp4"
+        source_format == "prq2" and quant_mode == "nvfp4"
     ):
         return
     if source_format == "fp4_e8m0_k32" and quant_mode == "w4a8_mx":
@@ -2345,7 +2345,7 @@ def _dynamic_direct_routing_selected(
         and quant_mode == "nvfp4"
         and activation == "relu2"
         and (routed_rows, planned_tile_m) == (9, 16)
-        and (num_experts, n) in _NRV2_M1_DIRECT_SHAPES
+        and (num_experts, n) in _PRQ2_M1_DIRECT_SHAPES
         and not deterministic_output
     ):
         direct_supported = _nvfp4_dynamic_direct_candidate(
@@ -2445,7 +2445,7 @@ def _dynamic_materialized_intermediate_bytes(
 ) -> int:
     """Return the byte extent of the materialized payload and scale planes."""
     if quant_mode == "nvfp4":
-        # ceil: the NRV2 I tail (I % 128 == 64) keeps a half last K128 unit.
+        # ceil: the PRQ2 I tail (I % 128 == 64) keeps a half last K128 unit.
         return rows_padded * -(-n // 128) * 72
     materialized_n = align_up(n, 128) if _is_w4a8_quant_mode(quant_mode) else n
     return rows_padded * (materialized_n + materialized_n // 32)
@@ -2854,11 +2854,11 @@ def _w4a8_mx_micro_preferred(
 
 def _policy_micro_supported(query: MoeDecodeQuery) -> bool:
     if (
-        query.source_format == "nrv2"
+        query.source_format == "prq2"
         and query.quant_mode == "nvfp4"
         and (
-            query.w4a16_scale_format in _NRV_K64_SCALE_FORMATS
-            or _nrv_staged_only_format(query)
+            query.w4a16_scale_format in _PRQ_K64_SCALE_FORMATS
+            or _prq_staged_only_format(query)
         )
     ):
         # The micro kernel decodes only P2 seeds with G128 FC2 scales.
@@ -2930,7 +2930,7 @@ def _w4a16_direct_routing_supported(query: MoeDecodeQuery) -> bool:
             intermediate_size=query.intermediate_size,
         )
     )
-    if weight_layout in (*BLOCK_CODECS, "nrv2"):
+    if weight_layout in (*BLOCK_CODECS, "prq2"):
         from b12x.moe._shared.kernels.w4a16.kernel import (
             _TC_DECODE_MAX_M,
         )
@@ -2982,7 +2982,7 @@ def _heuristic_w4a16_route_mode(
     query: MoeDecodeQuery,
     device: DeviceIdentity | None,
 ) -> str:
-    if query.source_format in (*BLOCK_CODECS, "nrv2"):
+    if query.source_format in (*BLOCK_CODECS, "prq2"):
         return (
             "direct"
             if query.num_tokens == 1
@@ -3022,20 +3022,20 @@ def _heuristic_w4a16_route_mode(
     )
 
 
-# Token range where NRV2 A4 runs in the fused W4A16 loop (GB10 screens):
-# faster than the staged A4 phases and than NRV2 A16 at N 8-128, at N 1 faster
+# Token range where PRQ2 A4 runs in the fused W4A16 loop (GB10 screens):
+# faster than the staged A4 phases and than PRQ2 A16 at N 8-128, at N 1 faster
 # than the M1 micro/dynamic A4 kernels, and at N 2-7 faster than dynamic16.
-_NRV2_A4_FUSED_TOKENS = (1, 128)
+_PRQ2_A4_FUSED_TOKENS = (1, 128)
 # Above N 128 the fused loop runs M16 route blocks while an expert gets at most
 # this many routes on average (one M16 block per expert; GB10 smoke, ro flush:
 # Nemotron-H N256-512, top-22 N256, E512/I640 N256-768 faster than the staged
 # phases and than A16; at 16+ routes per expert the staged phases win).
-_NRV2_A4_FUSED_M16_MAX_ROUTES_PER_EXPERT = 15
-_NRV2_A4_FUSED_M16_MIN_ROUTES_PER_EXPERT = 8
+_PRQ2_A4_FUSED_M16_MAX_ROUTES_PER_EXPERT = 15
+_PRQ2_A4_FUSED_M16_MIN_ROUTES_PER_EXPERT = 8
 
 
-def _nrv2_a4_fused_block(query: MoeDecodeQuery) -> int | None:
-    """Route block of the fused NRV2 A4 loop for this token count, or None."""
+def _prq2_a4_fused_block(query: MoeDecodeQuery) -> int | None:
+    """Route block of the fused PRQ2 A4 loop for this token count, or None."""
     if query.controls.get("dynamic_down_scale", False):
         # The fused loop quantizes the FC2 input with one global scale, not the
         # per-tile scale that B12X_ENABLE_DYNAMIC_DOWN_SCALE=1 requests.
@@ -3045,49 +3045,49 @@ def _nrv2_a4_fused_block(query: MoeDecodeQuery) -> int | None:
     experts = int(query.num_experts)
     if tokens == 1:
         return 8
-    if _nrv_fused_only(query):
+    if _prq_fused_only(query):
         # G128 FC2 with I % 128 == 64 (only the fused loop reads it): M8 blocks
         # up to 128 tokens, M16 up to the loop's token limit.
-        if tokens <= _NRV2_A4_FUSED_TOKENS[1]:
+        if tokens <= _PRQ2_A4_FUSED_TOKENS[1]:
             return 8
-        return 16 if tokens <= _NRV2_A4_FUSED_MAX_TOKENS else None
-    if _NRV2_A4_FUSED_TOKENS[0] <= tokens <= _NRV2_A4_FUSED_TOKENS[1]:
+        return 16 if tokens <= _PRQ2_A4_FUSED_MAX_TOKENS else None
+    if _PRQ2_A4_FUSED_TOKENS[0] <= tokens <= _PRQ2_A4_FUSED_TOKENS[1]:
         # From 8 routes per expert on average (Gemma 4 N128: 128 x 8 / 128), most
         # experts need two M8 blocks; one M16 block reads their weights once
         # (GB10 smoke: Gemma N128 976 vs 1014 us). Fewer routes keep M8.
         # This also covers FC2 G64, P1, P3 and P2 G32/G16, which have no micro
         # kernel: the fused loop serves N 1 to 128 for them.
-        return 16 if _NRV2_A4_FUSED_M16_MIN_ROUTES_PER_EXPERT * experts <= routes else 8
+        return 16 if _PRQ2_A4_FUSED_M16_MIN_ROUTES_PER_EXPERT * experts <= routes else 8
     if (
-        _nrv_staged_only_format(query)
-        and tokens <= _NRV2_A4_FUSED_MAX_TOKENS
-        and not _nrv_staged_phases_selected(query)
+        _prq_staged_only_format(query)
+        and tokens <= _PRQ2_A4_FUSED_MAX_TOKENS
+        and not _prq_staged_phases_selected(query)
     ):
         # P1, P3 and P2 G32/G16 have no other A4 kernel when the default policy
         # does not select the staged phases (deterministic_output=True and
         # materialization on): keep the fused loop at any load.
         return 16
     if (
-        _NRV2_A4_FUSED_TOKENS[1] < tokens <= _NRV2_A4_FUSED_MAX_TOKENS
-        and routes <= _NRV2_A4_FUSED_M16_MAX_ROUTES_PER_EXPERT * experts
+        _PRQ2_A4_FUSED_TOKENS[1] < tokens <= _PRQ2_A4_FUSED_MAX_TOKENS
+        and routes <= _PRQ2_A4_FUSED_M16_MAX_ROUTES_PER_EXPERT * experts
     ):
         return 16
     return None
 
 
-def _nrv2_a4_fused_preferred(query: MoeDecodeQuery, device) -> bool:
+def _prq2_a4_fused_preferred(query: MoeDecodeQuery, device) -> bool:
     return bool(
         device is not None
         and device.compute_capability in ((12, 0), (12, 1))
         and query.quant_mode == "nvfp4"
-        and query.source_format == "nrv2"
-        and _nrv2_rows_scale_format(query.w4a16_scale_format)
+        and query.source_format == "prq2"
+        and _prq2_rows_scale_format(query.w4a16_scale_format)
         and query.io_dtype == "bfloat16"
         and query.activation in {"relu2", "silu", "gelu_tanh"}
         and query.swiglu_limit is None
         and not query.apply_router_weight_on_input
         and not query.collect_activation_amax
-        and _nrv2_a4_fused_block(query) is not None
+        and _prq2_a4_fused_block(query) is not None
     )
 
 
@@ -3121,13 +3121,13 @@ def _heuristic_moe_decode_config(
             dynamic_route_mode=None,
             w4a16_route_mode=_heuristic_w4a16_route_mode(query, device),
         )
-    if _nrv2_a4_fused_preferred(query, device):
+    if _prq2_a4_fused_preferred(query, device):
         return MoeDecodeConfig(
             backend="w4a16",
             route_planner="internal",
             max_active_clusters=None,
             w4a16_route_mode="packed",
-            w4a16_block_size_m=16 if _nrv2_a4_fused_block(query) == 16 else None,
+            w4a16_block_size_m=16 if _prq2_a4_fused_block(query) == 16 else None,
         )
     if query.quant_mode in _MX_BYTE_CONTAINER_QUANT_MODES:
         # The MX byte-container recipes exist only in the unified dynamic
@@ -3625,7 +3625,7 @@ def _tensor_numel(shape: Tuple[int, ...]) -> int:
 
 # Tests may replace this private selector for an expanded NVFP4 arithmetic control.
 def _m1_fp32_atomic_source(source_format: str) -> bool:
-    return source_format == "nrv2"
+    return source_format == "prq2"
 
 
 def _m1_fp32_atomic_eligible(
@@ -3905,11 +3905,11 @@ def _plan_core_workspace(
         topk = max(int(num_topk), 1)
         token_capacity = (routed_capacity + topk - 1) // topk
         direct_route_slots_by_block: dict[int, int] = {}
-        if weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}:
+        if weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}:
             direct_m_cap = _MAX_DIRECT_TOPK_ROUTE_M
             if dtype == torch.bfloat16 and (
                 is_gated_moe_activation(activation)
-                or (weight_layout in (*BLOCK_CODECS, "nrv2") and activation == "relu2")
+                or (weight_layout in (*BLOCK_CODECS, "prq2") and activation == "relu2")
             ):
                 direct_m_cap = _TC_DECODE_MAX_M
             for direct_m in range(1, min(token_capacity, direct_m_cap) + 1):
@@ -3974,7 +3974,7 @@ def _plan_core_workspace(
         # route geometry here as well.
         direct_decode_capacity = routed_capacity // max(int(num_topk), 1)
         if (
-            weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+            weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
             and dtype == torch.bfloat16
             and is_gated_moe_activation(activation)
             and direct_decode_capacity >= 1
@@ -4013,17 +4013,17 @@ def _plan_core_workspace(
                         weight_layout=weight_layout,
                     ),
                 )
-        if weight_layout == "nrv2" and _nrv2_rows_scale_format(w4a16_scale_format):
-            # The fused NRV2 A4 loop (A4 planes, N <= _NRV2_A4_FUSED_TOKENS[1])
+        if weight_layout == "prq2" and _prq2_rows_scale_format(w4a16_scale_format):
+            # The fused PRQ2 A4 loop (A4 planes, N <= _PRQ2_A4_FUSED_TOKENS[1])
             # keeps its NVFP4 input rows and route-block readiness counters in
-            # FC1 scratch (kernel.nrv2_a4_fc1_scratch_words).
-            from b12x.moe._shared.kernels.w4a16.kernel import nrv2_a4_fc1_scratch_words
+            # FC1 scratch (kernel.prq2_a4_fc1_scratch_words).
+            from b12x.moe._shared.kernels.w4a16.kernel import prq2_a4_fc1_scratch_words
 
             fc1_c_tmp_elements = max(
                 fc1_c_tmp_elements,
-                nrv2_a4_fc1_scratch_words(
+                prq2_a4_fc1_scratch_words(
                     max_m_blocks=route_blocks_capacity,
-                    size_m=min(direct_decode_capacity, _NRV2_A4_FUSED_MAX_TOKENS),
+                    size_m=min(direct_decode_capacity, _PRQ2_A4_FUSED_MAX_TOKENS),
                     hidden_size=int(k),
                 ),
             )
@@ -4359,7 +4359,7 @@ def _plan_core_workspace(
     )
     packed_input_shape = (1, dynamic_rows_padded, packed_input_cols)
     packed_input_dtype = torch.uint8
-    # Atomic scatter reserves one row. Native M1 NRV2 uses it for FP32 sums;
+    # Atomic scatter reserves one row. Native M1 PRQ2 uses it for FP32 sums;
     # other atomic paths write directly into caller output. Ordered reduction
     # needs one row per routed pair.
     route_output_rows = max(int(routed_rows), 1) if deterministic_output else 1
@@ -6433,8 +6433,8 @@ def _get_weight_views(
     global _LAST_WEIGHTS
     quant_mode = _normalize_quant_mode(quant_mode)
     if quant_mode == "nvfp4" and w1_fp4.dtype in (torch.int32, torch.int16):
-        # NRV2 A4 retains row-major seed pairs and signed G128 scale bytes.
-        # NRV1 (P1) planes are int16 [E,N,K/16]; the dynamic launch reads them
+        # PRQ2 A4 retains row-major seed pairs and signed G128 scale bytes.
+        # PRQ1 (P1) planes are int16 [E,N,K/16]; the dynamic launch reads them
         # as int32 words (_launch_dynamic_moe_kernel_impl).
         views = _WeightViews(
             w13=w1_fp4.permute(1, 2, 0),
@@ -7100,19 +7100,19 @@ def plan_b12x_fp4_moe_weights(
     trellis_rate_granularity: str | None = None,
     trellis_pair_kinds: Sequence[str] | frozenset[str] | None = None,
     intermediate_hadamard_blocks: tuple[int, int] | None = None,
-    nrv2_group_size: int | None = None,
-    nrv2_w2_group_size: int | None = None,
-    nrv_codec: str = "p2",
+    prq2_group_size: int | None = None,
+    prq2_w2_group_size: int | None = None,
+    prq_codec: str = "p2",
     p1_codebook: str = "dual32",
-    nrv_w2s: bool = False,
-    nrv_static_input: bool = False,
+    prq_w2s: bool = False,
+    prq_static_input: bool = False,
 ) -> MoEWeightPreparationPlan:
     """Plan the one canonical weight allocation used by selected recipes."""
 
     source_format = _normalize_fp4_source_format(source_format)
-    if (nrv_w2s or nrv_static_input) and source_format != "nrv2":
+    if (prq_w2s or prq_static_input) and source_format != "prq2":
         raise ValueError(
-            "nrv_w2s and nrv_static_input need source_format='nrv2', "
+            "prq_w2s and prq_static_input need source_format='prq2', "
             f"got {source_format!r}"
         )
     activation = normalize_moe_activation(activation)
@@ -7127,8 +7127,8 @@ def plan_b12x_fp4_moe_weights(
             activation=activation,
             io_dtype=str(params_dtype).removeprefix("torch."),
             w13_layout=w13_layout,
-            nrv2_group_size=nrv2_group_size,
-            nrv2_w2_group_size=nrv2_w2_group_size,
+            prq2_group_size=prq2_group_size,
+            prq2_w2_group_size=prq2_w2_group_size,
         )
         for mode in modes
     )
@@ -7152,10 +7152,10 @@ def plan_b12x_fp4_moe_weights(
         nvfp4_inline_scales=bool(nvfp4_inline_scales),
         w4a16_compressed_scales=bool(w4a16_compressed_scales),
         w4a8_csf_inline=bool(w4a8_csf_inline),
-        nrv_codec=nrv_codec,
+        prq_codec=prq_codec,
         p1_codebook=p1_codebook,
-        nrv_w2s=bool(nrv_w2s),
-        nrv_static_input=bool(nrv_static_input),
+        prq_w2s=bool(prq_w2s),
+        prq_static_input=bool(prq_static_input),
     )
 
 
@@ -7582,14 +7582,14 @@ def prepare_b12x_iq2_xs_weights(*, plan, weights) -> B12XFP4ExpertWeights:
     )
 
 
-def nrv_a4_global_block(
+def prq_a4_global_block(
     weight_global: torch.Tensor | None,
     multiplier: torch.Tensor,
     next_multiplier: torch.Tensor,
     num_experts: int,
     weight_scale_2: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """The A4 globals of one NRV projection as one float32 [4, E] block:
+    """The A4 globals of one PRQ projection as one float32 [4, E] block:
 
     row 0: the epilogue alpha weight_global * weight_scale_2 / multiplier (as the
            ModelOpt NVFP4 runtime alphas, _prepare_modelopt_nvfp4_runtime_alphas);
@@ -7604,7 +7604,7 @@ def nrv_a4_global_block(
     if weight_global is not None and weight_global.dtype != torch.float32:
         # A BF16 G already lost bits that select T_G bytes; never round it again.
         raise ValueError(
-            f"NRV W2-s prefill globals must be float32, got {weight_global.dtype}"
+            f"PRQ W2-s prefill globals must be float32, got {weight_global.dtype}"
         )
     g = (
         torch.ones(e, dtype=torch.float32, device=device)
@@ -7621,12 +7621,12 @@ def nrv_a4_global_block(
     return block
 
 
-def _nrv_a4_global_block_of(alphas: torch.Tensor) -> torch.Tensor:
-    """The whole [4 * E] A4 global block of its row-0 view (nrv_a4_global_block)."""
+def _prq_a4_global_block_of(alphas: torch.Tensor) -> torch.Tensor:
+    """The whole [4 * E] A4 global block of its row-0 view (prq_a4_global_block)."""
     return alphas.as_strided((4 * alphas.numel(),), (1,), alphas.storage_offset())
 
 
-def _is_nrv_a4_global_block_row(alphas: torch.Tensor, num_experts: int) -> bool:
+def _is_prq_a4_global_block_row(alphas: torch.Tensor, num_experts: int) -> bool:
     return (
         alphas.dtype == torch.float32
         and alphas.is_contiguous()
@@ -7636,13 +7636,13 @@ def _is_nrv_a4_global_block_row(alphas: torch.Tensor, num_experts: int) -> bool:
     )
 
 
-def prepare_b12x_nrv2_weights(
+def prepare_b12x_prq2_weights(
     *, plan, weights, group_size, w2_group_size=None, codec="p2", p1_codebook=None
 ) -> B12XFP4ExpertWeights:
-    """Own compact NRV2 planes through the canonical expert package."""
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    """Own compact PRQ2 planes through the canonical expert package."""
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
 
-    value = prepare_nrv2_moe_weights(
+    value = prepare_prq2_moe_weights(
         weights.w13_seeds,
         weights.w13_scales,
         weights.w2_seeds,
@@ -7666,17 +7666,17 @@ def prepare_b12x_nrv2_weights(
         )
     # W2-s: per-expert prefill globals G = A_w / 2688 become the A4 alphas (staged
     # phases) and the A4 globals of the fused loop. The A16 decode keeps the scale_2 globals.
-    w2s = bool(getattr(plan, "nrv_w2s", False))
+    w2s = bool(getattr(plan, "prq_w2s", False))
     if w2s != (weights.w13_prefill_global is not None):
         raise ValueError(
-            "PackedSource(nrv_w2s=True) and NRV2Weights prefill globals go together"
+            "PackedSource(prq_w2s=True) and PRQ2Weights prefill globals go together"
         )
     # Static activation scales: the A4 quantizer multipliers 1 / input_scale (a1/a2
     # gscale vectors, uniform, so the input stays shared); the alphas divide by them.
     static = weights.w13_input_scale is not None
-    if static != bool(getattr(plan, "nrv_static_input", False)):
+    if static != bool(getattr(plan, "prq_static_input", False)):
         raise ValueError(
-            "PackedSource(nrv_static_input=True) and NRV2Weights input scales go together"
+            "PackedSource(prq_static_input=True) and PRQ2Weights input scales go together"
         )
     w1_alphas, w2_alphas = value.w13_global_scale, value.w2_global_scale
     a1_gscale = a2_gscale = unit
@@ -7697,17 +7697,17 @@ def prepare_b12x_nrv2_weights(
                 for name, gs in (("w13", gs1), ("w2", gs2)):
                     if not bool(torch.isfinite(gs).all()) or not bool((gs > 0).all()):
                         raise ValueError(
-                            f"NRV {name}_input_scale must give a finite positive 1 / input_scale"
+                            f"PRQ {name}_input_scale must give a finite positive 1 / input_scale"
                         )
             g13 = weights.w13_prefill_global if w2s else None
             g2 = weights.w2_prefill_global if w2s else None
             # scale_2 (ones without it) joins the alphas only, never G.
-            block13 = nrv_a4_global_block(g13, gs1, gs2, e, value.w13_global_scale)
-            block2 = nrv_a4_global_block(g2, gs2, one, e, value.w2_global_scale)
+            block13 = prq_a4_global_block(g13, gs1, gs2, e, value.w13_global_scale)
+            block2 = prq_a4_global_block(g2, gs2, one, e, value.w2_global_scale)
         for name, block in (("w13", block13), ("w2", block2)):
             if not bool(torch.isfinite(block).all()) or not bool((block > 0).all()):
                 raise ValueError(
-                    f"NRV {name} prefill globals must be finite and positive"
+                    f"PRQ {name} prefill globals must be finite and positive"
                 )
         w1_alphas, w2_alphas = block13[0], block2[0]
         if static:
@@ -7733,11 +7733,11 @@ def prepare_b12x_nrv2_weights(
         w2_blockscale=value.w2_scale,
         w1_alphas=w1_alphas,
         w2_alphas=w2_alphas,
-        nrv_w2s=w2s,
-        nrv_static_input=static,
+        prq_w2s=w2s,
+        prq_static_input=static,
         representation=_PreparedWeightRepresentation(
             quant_mode="nvfp4" if "nvfp4" in plan.quant_modes else "w4a16",
-            layout=PreparedWeightLayout.NRV2_COMPACT,
+            layout=PreparedWeightLayout.PRQ2_COMPACT,
             value=value,
         ),
     )
@@ -8031,14 +8031,14 @@ def plan_tp_moe_execution(
     apply_router_weight_on_input: bool = False,
     deterministic_output: bool | None = None,
     decode_config: MoeDecodeConfig,
-    nrv2_a4: bool = False,
+    prq2_a4: bool = False,
 ) -> TPMoEPlan:
     """Lower one recipe from an authoritative weight-preparation plan.
 
     ``implementation`` names the concrete kernel family. ``spec`` and
     ``execution`` carry the independent numeric and scheduling decisions.
-    ``nrv2_a4`` marks NRV2 A4 lowered into the fused W4A16 loop
-    (TPMoEScratchCaps.w4a16_nrv2_a4): the spec then states NVFP4 activations.
+    ``prq2_a4`` marks PRQ2 A4 lowered into the fused W4A16 loop
+    (TPMoEScratchCaps.w4a16_prq2_a4): the spec then states NVFP4 activations.
     """
     if not isinstance(weight_plan, MoEWeightPreparationPlan):
         raise TypeError("weight_plan must be a MoEWeightPreparationPlan")
@@ -8149,14 +8149,14 @@ def plan_tp_moe_execution(
         io_dtype=str(dtype).removeprefix("torch."),
         w13_layout=w13_layout,
         apply_router_weight_on_input=apply_router_weight_on_input,
-        nrv2_group_size=(
-            _nrv2_group_size(weight_plan.w4a16_scale_format)
-            if source_format == "nrv2"
+        prq2_group_size=(
+            _prq2_group_size(weight_plan.w4a16_scale_format)
+            if source_format == "prq2"
             else None
         ),
-        nrv2_w2_group_size=(
-            _nrv2_w2_group_size(weight_plan.w4a16_scale_format)
-            if source_format == "nrv2"
+        prq2_w2_group_size=(
+            _prq2_w2_group_size(weight_plan.w4a16_scale_format)
+            if source_format == "prq2"
             else None
         ),
     )
@@ -8227,10 +8227,10 @@ def plan_tp_moe_execution(
             f"weight plan does not support execution layout "
             f"{execution.weight_layout.value!r}"
         )
-    if nrv2_a4 and implementation == "w4a16" and source_format == "nrv2":
+    if prq2_a4 and implementation == "w4a16" and source_format == "prq2":
         # The fused W4A16 kernel family runs NVFP4 arithmetic (E2M1 activations,
         # E4M3 K16 MMA scales): the spec is the canonical NVFP4 one, with the
-        # NRV source scales; the execution keeps the W4A16 lowering.
+        # PRQ source scales; the execution keeps the W4A16 lowering.
         spec = make_moe_spec(quant_mode="nvfp4", **spec_args)
     return TPMoEPlan(
         spec=spec,
@@ -8609,7 +8609,7 @@ def _w4a16_preplanned_launches(
     if (
         not collect_activation_amax
         and route_mode != "packed"
-        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
         and is_gated_moe_activation(workspace.activation)
         and token_count <= _TC_DECODE_MAX_M
         and prefer_tc_decode
@@ -8620,7 +8620,7 @@ def _w4a16_preplanned_launches(
     if (
         not collect_activation_amax
         and route_mode == "direct"
-        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+        and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
     ):
         direct = workspace.planned_direct_topk_launches.get(token_count)
         if direct is not None:
@@ -9645,7 +9645,7 @@ def plan_tp_moe_scratch(
         apply_router_weight_on_input=caps.apply_router_weight_on_input,
         deterministic_output=deterministic_output,
         decode_config=caps.decode_config,
-        nrv2_a4=caps.w4a16_nrv2_a4,
+        prq2_a4=caps.w4a16_prq2_a4,
     )
     resolved_block_size_m = _resolve_trellis_route_block_size(caps)
     core_workspace_plan = _plan_core_workspace(
@@ -9830,7 +9830,7 @@ def _prewarm_w4a16_planned_launches(
         # can dispatch to it instead of the general fused launch.
         build_tc_decode = bool(
             not collect_activation_amax
-            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
         )
@@ -10018,7 +10018,7 @@ def _prewarm_w4a16_planned_launches(
                     )
         mapped_tc_decode = bool(
             not full_rotation
-            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
         )
@@ -10130,7 +10130,7 @@ def _prewarm_w4a16_planned_launches(
 
         build_direct_topk = bool(
             not collect_activation_amax
-            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv2"}
+            and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "prq2"}
             and not is_gated_moe_activation(workspace.activation)
         )
         if build_direct_topk:
@@ -11076,8 +11076,8 @@ def _get_micro_kernel(
         swiglu_beta=swiglu_beta,
     )
     micro_trellis = weight_layout == "trellis_t256"
-    if weight_layout == "nrv2":
-        micro_kwargs["weight_layout"] = "nrv2"
+    if weight_layout == "prq2":
+        micro_kwargs["weight_layout"] = "prq2"
     if micro_trellis:
         micro_kwargs["weight_layout"] = weight_layout
         micro_kwargs["trellis_bits"] = int(trellis_bits)
@@ -11089,10 +11089,10 @@ def _get_micro_kernel(
     if compile_time_phase:
         micro_kwargs["compile_time_phase"] = int(compile_time_phase)
     if (
-        weight_layout == "nrv2"
+        weight_layout == "prq2"
         and quant_mode == "nvfp4"
         and activation == "relu2"
-        and _nrv2_m1_packed_geometry(m, k, num_topk, weight_E, n)
+        and _prq2_m1_packed_geometry(m, k, num_topk, weight_E, n)
         and share_input_across_experts
         and single_token
         and not dynamic_down_scale
@@ -11382,7 +11382,7 @@ class _DynamicMoELaunch:
             tile_write_count_ptr,
             layout=cute.make_layout((max_phys_tiles,), stride=(1,)),
         )
-        if cutlass.const_expr(self._kernel.nrv2):
+        if cutlass.const_expr(self._kernel.prq2):
             b_w13 = cute.make_tensor(
                 cute.recast_ptr(b_w13.iterator, dtype=cutlass.Float4E2M1FN),
                 cute.make_layout(
@@ -11856,13 +11856,13 @@ def _get_dynamic_kernel(
     w4a8_n64_repacked: bool = False,
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_inline_scales: bool = False,
-    nrv2: bool = False,
-    nrv2_w2_g64: bool = False,
-    nrv1: bool = False,
-    nrv3: bool = False,
-    nrv2_group: int = 128,
+    prq2: bool = False,
+    prq2_w2_g64: bool = False,
+    prq1: bool = False,
+    prq3: bool = False,
+    prq2_group: int = 128,
     p1_codebook: str = "dual32",
-    nrv_w2s: bool = False,
+    prq_w2s: bool = False,
     fp32_atomic_output: bool = False,
     direct_routing: bool = False,
     external_route_plan: bool = False,
@@ -11889,34 +11889,34 @@ def _get_dynamic_kernel(
             and deterministic_output
             and share_input_across_experts
             and not direct_routing
-            and _nrv2_staged_prefill_tokens(m)
-            and _nrv2_staged_prefill_geometry(E, k, n, num_topk)
+            and _prq2_staged_prefill_tokens(m)
+            and _prq2_staged_prefill_geometry(E, k, n, num_topk)
             and planned_tile_m in {None, 128}
         )
     ):
         raise ValueError(
             "Staged ReLU2 requires the explicit M1..M131072/M128 staged scope"
         )
-    if nrv2 and (
+    if prq2 and (
         quant_mode != "nvfp4"
-        or activation not in NRV2_A4_ACTIVATIONS
+        or activation not in PRQ2_A4_ACTIVATIONS
         or nvfp4_inline_scales
     ):
-        raise ValueError("NRV2 A4 requires NVFP4 ReLU2, SiLU, or GELU-tanh execution")
-    if nrv1 and (not nrv2 or not nvfp4_materialize_intermediate):
-        # P1 (NRV1): only the staged phase kernels decode P1 seeds.
-        raise ValueError("NRV1 A4 runs only the staged phase kernels")
-    if nrv3 and (not nrv2 or nrv1 or not nvfp4_materialize_intermediate):
-        # P3 (NRV3): only the staged phase kernels decode P3 seeds.
-        raise ValueError("NRV3 A4 runs only the staged phase kernels")
-    if nrv2_group != 128 and (
-        nrv2_group not in (16, 32)
-        or not nrv2
-        or nrv2_w2_g64
+        raise ValueError("PRQ2 A4 requires NVFP4 ReLU2, SiLU, or GELU-tanh execution")
+    if prq1 and (not prq2 or not nvfp4_materialize_intermediate):
+        # P1 (PRQ1): only the staged phase kernels decode P1 seeds.
+        raise ValueError("PRQ1 A4 runs only the staged phase kernels")
+    if prq3 and (not prq2 or prq1 or not nvfp4_materialize_intermediate):
+        # P3 (PRQ3): only the staged phase kernels decode P3 seeds.
+        raise ValueError("PRQ3 A4 runs only the staged phase kernels")
+    if prq2_group != 128 and (
+        prq2_group not in (16, 32)
+        or not prq2
+        or prq2_w2_g64
         or not nvfp4_materialize_intermediate
     ):
         # P2 G32/G16: only the staged phase kernels read the small scale groups.
-        raise ValueError("NRV G32/G16 A4 runs only the P1/P2/P3 staged phase kernels")
+        raise ValueError("PRQ G32/G16 A4 runs only the P1/P2/P3 staged phase kernels")
     # Both MX byte-container recipes ride the nvfp4-shaped launch ABI (no
     # repack/residual operands) and the MXFP8 activation scratch with UE8M0
     # K/32 scales (sf_vec_size 32).  w6a8_mx passes Float8E4M3FN views of the
@@ -12005,19 +12005,19 @@ def _get_dynamic_kernel(
     if is_w4a8 or is_byte_container:
         # None of these recipes build the swapped FC1 (their ctors reject it).
         swap_ab = False
-    if separate_w13_halves or nrv2:
-        # NRV2 reads I % 128 == 64 through separate up/gate row views instead.
+    if separate_w13_halves or prq2:
+        # PRQ2 reads I % 128 == 64 through separate up/gate row views instead.
         swap_ab = False
-    nrv2_i_tail = bool(nrv2 and int(n) % 128 != 0)
-    if nrv2_i_tail and not nrv2_w2_g64 and nrv2_group == 128:
-        # G32/G16 FC2 reads I % 128 == 64 as K64 units (set_nrv2_small_groups).
-        raise ValueError("NRV2 A4 with I % 128 != 0 requires the FC2 G64 scales")
+    prq2_i_tail = bool(prq2 and int(n) % 128 != 0)
+    if prq2_i_tail and not prq2_w2_g64 and prq2_group == 128:
+        # G32/G16 FC2 reads I % 128 == 64 as K64 units (set_prq2_small_groups).
+        raise ValueError("PRQ2 A4 with I % 128 != 0 requires the FC2 G64 scales")
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
 
     # The key is also the program's compile spec, so every element is spelled
     # canonically: values that compare equal must serialize identically.
     staged_m128 = bool(
-        nrv2
+        prq2
         and materialize_intermediate
         and quant_mode == "nvfp4"
         and activation == "relu2"
@@ -12025,15 +12025,15 @@ def _get_dynamic_kernel(
         and share_input_across_experts
         and not direct_routing
         and not external_route_plan
-        and _nrv2_staged_prefill_tokens(m)
-        and _nrv2_staged_prefill_geometry(E, k, n, num_topk)
+        and _prq2_staged_prefill_tokens(m)
+        and _prq2_staged_prefill_geometry(E, k, n, num_topk)
         and mma_tiler_mn == (128, 128)
     )
-    if nrv_w2s and not nrv2:
-        raise ValueError("W2-s scales need NRV weights")
+    if prq_w2s and not prq2:
+        raise ValueError("W2-s scales need PRQ weights")
     cache_key = (
-        *(("nrv_w2s",) if nrv_w2s else ()),
-        *(("nrv2_staged_compute_m128_v1",) if staged_m128 else ()),
+        *(("prq_w2s",) if prq_w2s else ()),
+        *(("prq2_staged_compute_m128_v1",) if staged_m128 else ()),
         str(quant_mode),
         "dynamic",
         int(E),
@@ -12062,12 +12062,12 @@ def _get_dynamic_kernel(
         bool(materialize_intermediate),
         int(trellis_bits),
         bool(trellis_intermediate_hadamard),
-        *(("nrv2_g128",) if nrv2 else ()),
-        *(("nrv1_p1", str(p1_codebook)) if nrv1 else ()),
-        *(("nrv3_p3",) if nrv3 else ()),
-        *((f"nrv2_small_g{int(nrv2_group)}",) if nrv2_group != 128 else ()),
-        *(("nrv2_w2g64",) if nrv2_w2_g64 else ()),
-        *(("nrv2_i_tail",) if nrv2_i_tail else ()),
+        *(("prq2_g128",) if prq2 else ()),
+        *(("prq1_p1", str(p1_codebook)) if prq1 else ()),
+        *(("prq3_p3",) if prq3 else ()),
+        *((f"prq2_small_g{int(prq2_group)}",) if prq2_group != 128 else ()),
+        *(("prq2_w2g64",) if prq2_w2_g64 else ()),
+        *(("prq2_i_tail",) if prq2_i_tail else ()),
         *(("nvfp4_inline_scales_v2",) if nvfp4_inline_scales else ()),
         *(("w4a8_csf_inline",) if w4a8_csf_inline else ()),
     )
@@ -12107,14 +12107,14 @@ def _get_dynamic_kernel(
     )
     if fp32_atomic_output:
         kernel_kwargs["fp32_atomic_output"] = True
-    if nrv2:
-        kernel_kwargs["nrv2"] = True
-    if nrv2_w2_g64:
-        kernel_kwargs["nrv2_w2_g64"] = True
-    if nrv2_i_tail:
-        kernel_kwargs["nrv2_i_tail"] = True
-    if nrv_w2s and not materialize_intermediate:
-        kernel_kwargs["nrv_w2s"] = True  # the unstaged NRV2 tile maps its own scales
+    if prq2:
+        kernel_kwargs["prq2"] = True
+    if prq2_w2_g64:
+        kernel_kwargs["prq2_w2_g64"] = True
+    if prq2_i_tail:
+        kernel_kwargs["prq2_i_tail"] = True
+    if prq_w2s and not materialize_intermediate:
+        kernel_kwargs["prq_w2s"] = True  # the unstaged PRQ2 tile maps its own scales
     kernel_kwargs["share_input_across_experts"] = share_input_across_experts
     kernel_kwargs["deterministic_output"] = bool(deterministic_output)
     kernel_kwargs["num_topk"] = int(num_topk)
@@ -12155,72 +12155,72 @@ def _get_dynamic_kernel(
             fast_math=fast_math,
             source_tile_m=128,
             activation="relu2",
-            nrv2=True,
+            prq2=True,
             swiglu_limit=swiglu_limit,
             _compute_tile_m=128,
         )
         kernel.materialized_phase2_kernel = type(kernel.materialized_phase2_kernel)(
             source_tile_m=128,
             deterministic_output=True,
-            nrv2=True,
+            prq2=True,
             _compute_tile_m=128,
         )
-    if (nrv1 or nrv3) and not getattr(kernel, "nvfp4_split_materialized", False):
-        raise ValueError("NRV1/NRV3 A4 runs only the staged phase kernels")
-    if nrv2 and getattr(kernel, "nvfp4_split_materialized", False):
-        if nrv3:
-            # P3 seeds: aligned memory windows (nvfp4_phase1.nrv3_b_fragments); the
+    if (prq1 or prq3) and not getattr(kernel, "nvfp4_split_materialized", False):
+        raise ValueError("PRQ1/PRQ3 A4 runs only the staged phase kernels")
+    if prq2 and getattr(kernel, "nvfp4_split_materialized", False):
+        if prq3:
+            # P3 seeds: aligned memory windows (prq_staging.prq3_b_fragments); the
             # phases take K/64 and I/64 (FC2 G64 rows of odd I/64 start 8-byte
             # aligned) and need no K128 parity.
-            kernel.materialized_phase1_kernel.set_nrv3(int(k) // 64)
-            kernel.materialized_phase2_kernel.set_nrv3(int(n) // 64)
-        if nrv1:
-            # P1 seeds: 16-byte units of K128 (nvfp4_phase1.nrv1_b_fragments).
-            kernel.materialized_phase1_kernel.set_nrv1(p1_codebook)
-            kernel.materialized_phase2_kernel.set_nrv1(p1_codebook)
-        # The NRV2 phases read 64-byte row windows; an odd K128 count shifts every
+            kernel.materialized_phase1_kernel.set_prq3(int(k) // 64)
+            kernel.materialized_phase2_kernel.set_prq3(int(n) // 64)
+        if prq1:
+            # P1 seeds: 16-byte units of K128 (prq_staging.prq1_b_fragments).
+            kernel.materialized_phase1_kernel.set_prq1(p1_codebook)
+            kernel.materialized_phase2_kernel.set_prq1(p1_codebook)
+        # The PRQ2 phases read 64-byte row windows; an odd K128 count shifts every
         # other row, which needs the shifted decode (compile-time choice).
-        # (set_nrv2_k_parity returns at once for P3.)
-        kernel.materialized_phase1_kernel.set_nrv2_k_parity(
+        # (set_prq2_k_parity returns at once for P3.)
+        kernel.materialized_phase1_kernel.set_prq2_k_parity(
             odd=(int(k) // 128) % 2 == 1, k128_tiles=int(k) // 128
         )
-        kernel.materialized_phase2_kernel.set_nrv2_k_parity(
+        kernel.materialized_phase2_kernel.set_prq2_k_parity(
             odd=(int(n) // 128) % 2 == 1, k128_tiles=int(n) // 128
         )
-        if nrv2_i_tail:
+        if prq2_i_tail:
             if (int(n) * (int(k) // 128)) % 4:
-                raise ValueError("the NRV2 I tail needs I * H / 128 divisible by 4")
-            kernel.materialized_phase1_kernel.set_nrv2_i_tail(int(n))
-        if nrv2_w2_g64:
-            kernel.materialized_phase2_kernel.set_nrv2_fc2_g64(int(n) // 64)
-        if nrv2_group != 128 and nrv3:
-            # P3 G32/G16 scales (nvfp4_phase1.nrv3_b_fragments_small_groups), after
-            # set_nrv3 and the I tail.
-            kernel.materialized_phase1_kernel.set_nrv3_small_groups(
-                int(nrv2_group), int(k) // 64
+                raise ValueError("the PRQ2 I tail needs I * H / 128 divisible by 4")
+            kernel.materialized_phase1_kernel.set_prq2_i_tail(int(n))
+        if prq2_w2_g64:
+            kernel.materialized_phase2_kernel.set_prq2_fc2_g64(int(n) // 64)
+        if prq2_group != 128 and prq3:
+            # P3 G32/G16 scales (prq_staging.prq3_b_fragments_small_groups), after
+            # set_prq3 and the I tail.
+            kernel.materialized_phase1_kernel.set_prq3_small_groups(
+                int(prq2_group), int(k) // 64
             )
-            kernel.materialized_phase2_kernel.set_nrv3_small_groups(int(nrv2_group))
-        elif nrv2_group != 128 and nrv1:
+            kernel.materialized_phase2_kernel.set_prq3_small_groups(int(prq2_group))
+        elif prq2_group != 128 and prq1:
             # P1 G32/G16: rows of K64 halves with the window's scale words
-            # (nvfp4_phase1.nrv1_b_fragments_small_groups), after the K parity
+            # (prq_staging.prq1_b_fragments_small_groups), after the K parity
             # and the I tail.
-            kernel.materialized_phase1_kernel.set_nrv1_small_groups(
-                int(nrv2_group), int(k) // 64
+            kernel.materialized_phase1_kernel.set_prq1_small_groups(
+                int(prq2_group), int(k) // 64
             )
-            kernel.materialized_phase2_kernel.set_nrv1_small_groups(
-                int(nrv2_group), int(n) // 64
+            kernel.materialized_phase2_kernel.set_prq1_small_groups(
+                int(prq2_group), int(n) // 64
             )
-        elif nrv2_group != 128:
-            # P2 G32/G16 scales (nvfp4_phase1.nrv2_b_fragments_small_groups), after
+        elif prq2_group != 128:
+            # P2 G32/G16 scales (prq_staging.prq2_b_fragments_small_groups), after
             # the K parity (ring bound) and the I tail.
-            kernel.materialized_phase1_kernel.set_nrv2_small_groups(int(nrv2_group))
-            kernel.materialized_phase2_kernel.set_nrv2_small_groups(
-                int(nrv2_group), int(n) // 64
+            kernel.materialized_phase1_kernel.set_prq2_small_groups(int(prq2_group))
+            kernel.materialized_phase2_kernel.set_prq2_small_groups(
+                int(prq2_group), int(n) // 64
             )
-        if nrv_w2s:
+        if prq_w2s:
             # Last: the W2-s table goes after the final shared layout.
-            kernel.materialized_phase1_kernel.set_nrv_w2s()
-            kernel.materialized_phase2_kernel.set_nrv_w2s()
+            kernel.materialized_phase1_kernel.set_prq_w2s()
+            kernel.materialized_phase2_kernel.set_prq_w2s()
     if is_w4a8:
         launch = _DynamicMoEW4A8Launch(
             kernel,
@@ -12342,11 +12342,11 @@ def _get_dynamic_kernel(
     # extent is 3K/4 one-byte elements (the kernel expands to full-K
     # byte-containers in smem).  MXFP8 weights keep gmem K extent == logical K.
     b_w13_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Int32 if nrv2 else weight_dtype,
+        cutlass.Int32 if prq2 else weight_dtype,
         (
             dynamic_w1_n,
-            (3 * k // 32 if nrv3 else k // (32 if nrv1 else 16))
-            if nrv2
+            (3 * k // 32 if prq3 else k // (32 if prq1 else 16))
+            if prq2
             else 3 * k // 4
             if is_w6a8
             else k,
@@ -12357,11 +12357,11 @@ def _get_dynamic_kernel(
     )
     sfb_w13_fake = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     b_down_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Int32 if nrv2 else weight_dtype,
+        cutlass.Int32 if prq2 else weight_dtype,
         (
             k,
-            (3 * n // 32 if nrv3 else n // (32 if nrv1 else 16))
-            if nrv2
+            (3 * n // 32 if prq3 else n // (32 if prq1 else 16))
+            if prq2
             else 3 * n // 4
             if is_w6a8
             else dynamic_down_n,
@@ -12589,13 +12589,13 @@ def _launch_dynamic_flat(
     planned_num_tokens: int,
     w4a8_csf_inline: bool = False,
     p1_codebook: str = "dual32",
-    nrv_w2s: bool = False,
+    prq_w2s: bool = False,
 ) -> None:
     """Launch the compiled dynamic MoE kernel over bound workspace and weight views."""
     quant_mode = _normalize_quant_mode(quant_mode)
-    if nrv_w2s:
+    if prq_w2s:
         # The op received whole [4 * E] A4 global blocks (_launch_dynamic): the
-        # kernels take row 0 and read G one row past it (nrv_a4_global_block).
+        # kernels take row 0 and read G one row past it (prq_a4_global_block).
         w1_alpha = w1_alpha[: w1_alpha.numel() // 4]
         w2_alpha = w2_alpha[: w2_alpha.numel() // 4]
     # Output rows follow the reduction contract, never an independent caller
@@ -12605,7 +12605,7 @@ def _launch_dynamic_flat(
             "dynamic",
             quant_mode,
             activation,
-            "nrv2" if w13_fp4.dtype in (torch.int32, torch.int16) else "modelopt_nvfp4",
+            "prq2" if w13_fp4.dtype in (torch.int32, torch.int16) else "modelopt_nvfp4",
             routed_rows,
             num_topk,
             deterministic_output,
@@ -12797,43 +12797,43 @@ def _launch_dynamic_flat(
             effective_mac,
             policy_max_active_clusters,
         )
-    # P1 (NRV1) planes are int16 [E,N,K/16]; the kernels read them as int32 words.
-    nrv1 = quant_mode == "nvfp4" and w13_fp4.dtype == torch.int16
-    nrv2 = quant_mode == "nvfp4" and w13_fp4.dtype in (torch.int32, torch.int16)
-    # P3 (NRV3) planes are int32 [N,3K/32,E] views (P2: [N,K/16,E]). Check the
+    # P1 (PRQ1) planes are int16 [E,N,K/16]; the kernels read them as int32 words.
+    prq1 = quant_mode == "nvfp4" and w13_fp4.dtype == torch.int16
+    prq2 = quant_mode == "nvfp4" and w13_fp4.dtype in (torch.int32, torch.int16)
+    # P3 (PRQ3) planes are int32 [N,3K/32,E] views (P2: [N,K/16,E]). Check the
     # mode first: other recipes (e.g. compact N64 W4A8) pass 2-D weights here.
-    nrv3 = bool(
-        nrv2
+    prq3 = bool(
+        prq2
         and w13_fp4.dtype == torch.int32
         and w13_fp4.ndim == 3
         and w13_fp4.shape[1] * 32 == 3 * int(k)
     )
-    if nrv1:
+    if prq1:
         # [N,K/16,E] int16 views of [E,N,K/16] planes: pair adjacent K seeds
         # into int32 words along the contiguous axis, then restore the order.
         w13_fp4 = w13_fp4.permute(2, 0, 1).view(torch.int32).permute(1, 2, 0)
         down_fp4 = down_fp4.permute(2, 0, 1).view(torch.int32).permute(1, 2, 0)
-    # P2/P1 G32/G16 (nrv2_r32/r16, nrv1_r32/r16): the w13 scales hold K/32 or
+    # P2/P1 G32/G16 (prq2_r32/r16, prq1_r32/r16): the w13 scales hold K/32 or
     # K/16 groups per row (G128 holds K/128, so the byte count tells the group apart).
-    nrv2_group = 128
-    # P3 G32/G16 (nrv3_r32/r16) as well: the group count does not depend on the codec.
-    if nrv2:
+    prq2_group = 128
+    # P3 G32/G16 (prq3_r32/r16) as well: the group count does not depend on the codec.
+    if prq2:
         w13_groups = (
             w13_sf.numel() * w13_sf.element_size() // (int(E) * int(w13_fp4.shape[0]))
         )
         if w13_groups in (int(k) // 32, int(k) // 16):
-            nrv2_group = int(k) // w13_groups
-    # NRV2 FC2 G64 (nrv2_r128_w2g64): the down scales hold I / 64 groups per row.
-    nrv2_w2_g64 = bool(
-        nrv2
-        and nrv2_group == 128
+            prq2_group = int(k) // w13_groups
+    # PRQ2 FC2 G64 (prq2_r128_w2g64): the down scales hold I / 64 groups per row.
+    prq2_w2_g64 = bool(
+        prq2
+        and prq2_group == 128
         and int(n) % 64 == 0
         and int(n) // 64 != (int(n) + 127) // 128
         and down_sf.numel() * down_sf.element_size() >= int(E) * int(k) * (int(n) // 64)
     )
-    if nrv2 and int(n) % 128 and not nrv2_w2_g64 and nrv2_group == 128:
+    if prq2 and int(n) % 128 and not prq2_w2_g64 and prq2_group == 128:
         raise ValueError(
-            "NRV2 A4 with I % 128 != 0 requires the FC2 G64 scales "
+            "PRQ2 A4 with I % 128 != 0 requires the FC2 G64 scales "
             f"(down scale bytes {down_sf.numel() * down_sf.element_size()}, "
             f"E {int(E)}, H {int(k)}, I {int(n)}, shape {tuple(down_sf.shape)})"
         )
@@ -12855,13 +12855,13 @@ def _launch_dynamic_flat(
         w4a8_n64_repacked=w4a8_n64_repacked,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         nvfp4_inline_scales=nvfp4_inline_scales,
-        nrv2=nrv2,
-        nrv2_w2_g64=nrv2_w2_g64,
-        nrv1=nrv1,
-        nrv3=nrv3,
+        prq2=prq2,
+        prq2_w2_g64=prq2_w2_g64,
+        prq1=prq1,
+        prq3=prq3,
         p1_codebook=p1_codebook,
-        nrv_w2s=nrv_w2s,
-        nrv2_group=nrv2_group,
+        prq_w2s=prq_w2s,
+        prq2_group=prq2_group,
         fp32_atomic_output=scatter_output.dtype == torch.float32,
         direct_routing=direct_routing,
         external_route_plan=external_route_plan,
@@ -13022,12 +13022,12 @@ def _encode_dynamic_launch_policy(
     nvfp4_inline_scales: bool = False,
     w4a8_csf_inline: bool = False,
     p1_codebook: str | None = None,
-    nrv_w2s: bool = False,
+    prq_w2s: bool = False,
 ) -> int:
     # The P1 seed codebook rides here (bits 40-41; the bits below keep their old
     # meaning): the launch op is at PyTorch's 64-argument limit. Code 0 = none
     # given (every policy before these bits, and dual32 in the first layout):
-    # the default codebook (nrv_codec.p1_default_codebook); 1 = lcg64 and
+    # the default codebook (prq_codec.p1_default_codebook); 1 = lcg64 and
     # 2 = knuth64 (as in the first layout); 3 = explicit dual32.
     book_code = 0 if p1_codebook is None else _POLICY_P1_CODES[p1_codebook]
     try:
@@ -13049,7 +13049,7 @@ def _encode_dynamic_launch_policy(
         | (int(bool(w4a8_csf_inline)) << 8)
         | ((int(policy_max_active_clusters) + 1) << 9)
         | (book_code << 40)
-        | (int(bool(nrv_w2s)) << 42)
+        | (int(bool(prq_w2s)) << 42)
     )
 
 
@@ -13077,7 +13077,7 @@ _POLICY_P1_CODES = {"lcg64": 1, "knuth64": 2, "dual32": 3}
 
 def _policy_p1_codebook(code: int) -> str:
     """P1 codebook of launch-policy bits 40-41 (_encode_dynamic_launch_policy)."""
-    from b12x._lib.nrv_codec import p1_default_codebook
+    from b12x._lib.prq_codec import p1_default_codebook
 
     if code == 0:
         return p1_default_codebook()
@@ -13193,7 +13193,7 @@ def _tp_moe_dynamic_launch_op(
         w4a8_csf_inline,
         policy_max_active_clusters,
         p1_codebook,
-        nrv_w2s,
+        prq_w2s,
     ) = _decode_dynamic_launch_policy(launch_policy)
     _launch_dynamic_flat(
         packed_a_view=packed_a_view,
@@ -13269,7 +13269,7 @@ def _tp_moe_dynamic_launch_op(
         planned_num_tokens=planned_num_tokens,
         w4a8_csf_inline=w4a8_csf_inline,
         p1_codebook=p1_codebook,
-        nrv_w2s=nrv_w2s,
+        prq_w2s=prq_w2s,
     )
 
 
@@ -13380,7 +13380,7 @@ def _launch_dynamic(
     planned_num_tokens: int | None = None,
     w4a8_csf_inline: tuple | None = None,
     p1_codebook: str = "dual32",
-    nrv_w2s: bool = False,
+    prq_w2s: bool = False,
 ) -> None:
     del stream
     if dynamic_route_mode not in {"direct", "grouped"}:
@@ -13396,7 +13396,7 @@ def _launch_dynamic(
         nvfp4_inline_scales=nvfp4_inline_scales is not None,
         w4a8_csf_inline=w4a8_csf_inline is not None,
         p1_codebook=p1_codebook,
-        nrv_w2s=nrv_w2s,
+        prq_w2s=prq_w2s,
     )
     if deterministic_output and workspace.route_output.numel() < routed_rows * k:
         raise RuntimeError(
@@ -13410,7 +13410,7 @@ def _launch_dynamic(
             "dynamic",
             quant_mode,
             activation,
-            "nrv2"
+            "prq2"
             if weights.w13_fp4.dtype in (torch.int32, torch.int16)
             else "modelopt_nvfp4",
             routed_rows,
@@ -13511,10 +13511,10 @@ def _launch_dynamic(
             # W2-s: pass the whole A4 global blocks across the op boundary, so a
             # copy of an op input keeps G (row 1); the launcher selects row 0.
             (
-                _nrv_a4_global_block_of(weights.w1_alpha),
-                _nrv_a4_global_block_of(weights.w2_alpha),
+                _prq_a4_global_block_of(weights.w1_alpha),
+                _prq_a4_global_block_of(weights.w2_alpha),
             )
-            if nrv_w2s
+            if prq_w2s
             else (weights.w1_alpha, weights.w2_alpha)
         ),
         a,
@@ -13640,9 +13640,9 @@ def _launch_compact_micro_flat(
     # boundary rotations, and the trellis geometry is recovered from the
     # operand extents.
     if w1_storage.dtype == torch.int16:
-        raise ValueError("NRV1 (p1) has no micro kernel; A16 serves M1 decode")
-    if _nrv3_planes(w1_storage, quant_mode, k, weight_E, (n, 2 * n)):
-        raise ValueError("NRV3 (p3) has no micro kernel; A16 serves M1 decode")
+        raise ValueError("PRQ1 (p1) has no micro kernel; A16 serves M1 decode")
+    if _prq3_planes(w1_storage, quant_mode, k, weight_E, (n, 2 * n)):
+        raise ValueError("PRQ3 (p3) has no micro kernel; A16 serves M1 decode")
     w4a8_trellis = quant_mode == "w4a8_mx"
     trellis_bits = 0
     trellis_intermediate_hadamard = False
@@ -13755,7 +13755,7 @@ def _launch_compact_micro_flat(
         weight_layout=(
             "trellis_t256"
             if w4a8_trellis
-            else "nrv2"
+            else "prq2"
             if quant_mode == "nvfp4" and w1_storage.dtype == torch.int32
             else None
         ),
@@ -14673,8 +14673,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 if binding.route_pack_launches is not None
                 else plan.decode_config.w4a16_route_mode or "auto"
             ),
-            nrv2_a4=bool(
-                getattr(binding.fused_launch, "nrv2_a4", False) or binding.w4a16_nrv2_a4
+            prq2_a4=bool(
+                getattr(binding.fused_launch, "prq2_a4", False) or binding.w4a16_prq2_a4
             ),
         )
         return _finalize_trellis_output(binding, result)
@@ -14965,7 +14965,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             planned_tile_m=planned_tile_m,
             planned_num_tokens=plan.routed_rows // plan.num_topk,
             p1_codebook=experts.plan.p1_codebook,
-            nrv_w2s=experts.nrv_w2s,
+            prq_w2s=experts.prq_w2s,
             dynamic_route_mode=decode_config.dynamic_route_mode or "",
             share_input_across_experts=(
                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)

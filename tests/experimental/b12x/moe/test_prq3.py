@@ -1,16 +1,16 @@
-"""NRV3 (P3, 12-bit seeds, b12x._lib.nrv_codec.P3) fused MoE on the A4 planes.
+"""PRQ3 (P3, 12-bit seeds, b12x._lib.prq_codec.P3) fused MoE on the A4 planes.
 
 P3 stores one 12-bit seed per 4 weights, packed 8 seeds in 3 int32 per 32
-weights (seeds int32[E,N,3K/32], 48 bytes per row and K128), and the NRV2 signed
+weights (seeds int32[E,N,3K/32], 48 bytes per row and K128), and the PRQ2 signed
 E4M3 G128 scales (FC2 G64 at Gemma 4 I 704: 264-byte rows, 8-byte aligned).
 Plans are A4 with an A16 cutoff, as P1: A16 (W2A16 kernel on the row planes)
 serves N <= cutoff, the fused A4 loop N <= 128, the staged phases larger N.
 Gates: A16 against the FP32 decoded reference, A4 against an expanded NVFP4
-control (nrv2_validation.expand_nrv2_projection(codec="p3")).
+control (prq2_validation.expand_prq2_projection(codec="p3")).
 
 K3 (W4A16 kernel): A16 N <= 8 and the fused A4 loop N <= 128, plus CPU models
-of the P3 ring staging and decode addresses (_stage_nrv3_seeds, _nrv3_word_addr,
-_nrv3_container in moe/_shared/kernels/w4a16/kernel.py). K4 adds the staged
+of the P3 ring staging and decode addresses (_stage_prq3_seeds, _prq3_word_addr,
+_prq3_container in moe/_shared/kernels/w4a16/kernel.py). K4 adds the staged
 phases (N > 128).
 """
 
@@ -20,9 +20,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import P3, pack_p3_seeds
+from b12x._lib.prq_codec import P3, pack_p3_seeds
 from b12x.moe import fused_moe as moe
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
 def _plan(
@@ -31,11 +31,11 @@ def _plan(
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2",
-            nrv2_group_size=group,
+            format="prq2",
+            prq2_group_size=group,
             w13_layout="w13",
-            nrv_codec="p3",
-            nrv2_w2_group_size=w2_group,
+            prq_codec="p3",
+            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode=mode,
@@ -47,12 +47,12 @@ def _plan(
     )
 
 
-def test_p3_plans_select_nrv3_r128():
+def test_p3_plans_select_prq3_r128():
     plan = _plan(8, (2, 128, 256))._impl
-    assert plan.w4a16_scale_format == "nrv3_r128"
-    assert plan.nrv_codec == "p3"
+    assert plan.w4a16_scale_format == "prq3_r128"
+    assert plan.prq_codec == "p3"
     g64 = _plan(8, (2, 256, 704), "gelu_tanh", w2_group=64)._impl
-    assert g64.w4a16_scale_format == "nrv3_r128_w2g64"
+    assert g64.w4a16_scale_format == "prq3_r128_w2g64"
 
 
 @pytest.mark.parametrize(
@@ -76,7 +76,7 @@ def _random_p3(e, n13, h, i, gen, device, w2_group=128):
             .to(device)
         )
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
         w2_seeds=seeds(h, i).view(torch.uint8),
@@ -94,7 +94,7 @@ def test_p3_random_weights_have_kernel_geometry():
 
 
 def _decoded_p3(seeds, scales):
-    from b12x._lib.nrv_codec import E2M1_VALUES, expand_words
+    from b12x._lib.prq_codec import E2M1_VALUES, expand_words
 
     words = expand_words(P3, seeds)
     shifts = 4 * torch.arange(8, device=seeds.device)
@@ -106,8 +106,8 @@ def _decoded_p3(seeds, scales):
 
 def _reference_p3(weights, x, ids, route_weights, i, activation, *, a4=False):
     """FP32 reference: A16 (BF16 activations) or A4 (NVFP4 activations, the
-    test_nrv1._a4_reference_p1 recipe) with the P3 decode."""
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    test_prq1._a4_reference_p1 recipe) with the P3 decode."""
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
     out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
     xq = _nvfp4(x.float()) if a4 else x.float()
@@ -137,13 +137,13 @@ def _reference_p3(weights, x, ids, route_weights, i, activation, *, a4=False):
 
 
 def _nvfp4_control(weights, geometry, activation, device):
-    from .nrv2_validation import expand_nrv2_projection
+    from .prq2_validation import expand_prq2_projection
 
     e, h, i = geometry
-    up, up_sf = expand_nrv2_projection(
+    up, up_sf = expand_prq2_projection(
         weights.w13_seeds, weights.w13_scales, codec="p3"
     )
-    down, down_sf = expand_nrv2_projection(
+    down, down_sf = expand_prq2_projection(
         weights.w2_seeds, weights.w2_scales, codec="p3"
     )
     one = torch.ones(1, dtype=torch.float32, device=device)
@@ -173,7 +173,7 @@ def _require_gb10():
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device) not in ((12, 1), (12, 0)):
-        pytest.skip("NRV3 runs on SM121 (GB10) and SM120")
+        pytest.skip("PRQ3 runs on SM121 (GB10) and SM120")
     return device
 
 
@@ -188,7 +188,7 @@ def _routes(tokens, e, topk, h, gen, device, gain):
     return x, ids, route_weights
 
 
-# (geometry, top-k, activation, token counts): the test_nrv1.py shapes. A16 serves
+# (geometry, top-k, activation, token counts): the test_prq1.py shapes. A16 serves
 # N <= 8, the fused A4 loop N <= 128 (the staged phases above, K4).
 CASES = [
     ((240, 1024, 1536), 9, "relu2", (1, 2, 8, 64, 128)),  # Nemotron-H
@@ -203,8 +203,8 @@ def test_p3_a16_and_a4_match_their_references(geometry, topk, activation, token_
     device = _require_gb10()
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import check_a4_equivalence
-    from .test_nrv2_hybrid import _assert_bf16_bound, _run
+    from .prq2_validation import check_a4_equivalence
+    from .test_prq2_hybrid import _assert_bf16_bound, _run
 
     e, h, i = geometry
     gated = activation != "relu2"
@@ -244,7 +244,7 @@ def test_p3_gemma4_fc2_g64_at_i_704(tokens):
     row starts, 8-byte copies). A16 (N <= 8) meets the BF16 bound; the fused A4
     loop meets the NVFP4-oracle bound."""
     device = _require_gb10()
-    from .test_nrv2_hybrid import _assert_bf16_bound, _run
+    from .test_prq2_hybrid import _assert_bf16_bound, _run
 
     e, h, i, topk, activation = 128, 2816, 704, 8, "gelu_tanh"
     gen = torch.Generator().manual_seed(7043)
@@ -252,7 +252,7 @@ def test_p3_gemma4_fc2_g64_at_i_704(tokens):
     experts = moe.prepare_weights(
         plan=_plan(8, (e, h, i), activation, w2_group=64), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == "nrv3_r128_w2g64"
+    assert experts.plan._impl.w4a16_scale_format == "prq3_r128_w2g64"
     x, ids, route_weights = _routes(tokens, e, topk, h, gen, device, 0.5)
     _, actual = _run(experts, x, ids, route_weights)
     previous = torch.backends.cuda.matmul.fp32_precision
@@ -291,7 +291,7 @@ def test_p3_a16_decode_up_to_128_rows_matches_the_reference(
     geometry, topk, activation, w2_group, tokens
 ):
     device = _require_gb10()
-    from .test_nrv2_hybrid import _assert_bf16_bound, _run
+    from .test_prq2_hybrid import _assert_bf16_bound, _run
 
     e, h, i = geometry
     gated = activation != "relu2"
@@ -326,21 +326,21 @@ _KERNEL = (
     Path(__file__).resolve().parents[4]
     / "flashinfer/experimental/b12x/moe/_shared/kernels/w4a16/kernel.py"
 )
-_SLOT_BYTES = 128  # kernel._NRV2_ROWS_SLOT_BYTES
+_SLOT_BYTES = 128  # kernel._PRQ2_ROWS_SLOT_BYTES
 _M32 = 0xFFFFFFFF
 
 
 def _kernel_ring_max_lag():
-    """kernel._nrv3_ring_max_lag, taken from the source (kernel.py needs CUDA)."""
+    """kernel._prq3_ring_max_lag, taken from the source (kernel.py needs CUDA)."""
     tree = ast.parse(_KERNEL.read_text())
     nodes = [
         n
         for n in tree.body
-        if (isinstance(n, ast.FunctionDef) and n.name == "_nrv3_ring_max_lag")
+        if (isinstance(n, ast.FunctionDef) and n.name == "_prq3_ring_max_lag")
         or (
             isinstance(n, ast.Assign)
             and getattr(n.targets[0], "id", "")
-            in ("_NRV2_ROWS_SLOT_BYTES", "_NRV3_WINDOW_BYTES", "_NRV3_WINDOW_SLOTS")
+            in ("_PRQ2_ROWS_SLOT_BYTES", "_PRQ3_WINDOW_BYTES", "_PRQ3_WINDOW_SLOTS")
         )
     ]
     assert len(nodes) == 4
@@ -349,12 +349,12 @@ def _kernel_ring_max_lag():
         compile(ast.Module(body=nodes, type_ignores=[]), str(_KERNEL), "exec"),
         namespace,
     )
-    assert namespace["_NRV2_ROWS_SLOT_BYTES"] == _SLOT_BYTES
-    return namespace["_nrv3_ring_max_lag"]
+    assert namespace["_PRQ2_ROWS_SLOT_BYTES"] == _SLOT_BYTES
+    return namespace["_prq3_ring_max_lag"]
 
 
 def _byte_addr(n_local, rel, tile_n):
-    """kernel._nrv3_byte_addr(slots=0): slot (rel >> 6) % 4, 64-byte rows, chunk ^ ((n >> 1) & 3)."""
+    """kernel._prq3_byte_addr(slots=0): slot (rel >> 6) % 4, 64-byte rows, chunk ^ ((n >> 1) & 3)."""
     pos = rel & 63
     return (
         ((rel >> 6) & 3) * tile_n * 64
@@ -365,12 +365,12 @@ def _byte_addr(n_local, rel, tile_n):
 
 
 def _word_addr(n_local, shift, word, tile_n):
-    """kernel._nrv3_word_addr(slots=0, n_local, shift, word)."""
+    """kernel._prq3_word_addr(slots=0, n_local, shift, word)."""
     return _byte_addr(n_local, shift * 8 + word * 4, tile_n)
 
 
 def _row_shift(source_n, k):
-    """kernel._nrv2_row_shift (P3): 8-byte units of the row start after a 64-byte window."""
+    """kernel._prq2_row_shift (P3): 8-byte units of the row start after a 64-byte window."""
     return (source_n * (P3.seed_bytes(k) // 8)) & 7
 
 
@@ -387,15 +387,15 @@ def _prmt(a, b, selector):
     return out
 
 
-def _nrv3_fp4_word(container):
-    """intrinsics.nrv3_fp4_word(container, 0)."""
+def _prq3_fp4_word(container):
+    """intrinsics.prq3_fp4_word(container, 0)."""
     even = ((container & 4095) * 1664525 + 1013904223) & _M32
     odd = (((container >> 12) & 4095) * 1664525 + 1013904223) & _M32
     return _prmt(even, odd, 0x5410)
 
 
 def _stage_copies(tile_idx, k, tile_k, tile_n, e, n_total, expert, rows, range_start=0):
-    """kernel._stage_nrv3_seeds (tune C4): (n_local, ring byte, global byte, size) per copy."""
+    """kernel._stage_prq3_seeds (tune C4): (n_local, ring byte, global byte, size) per copy."""
     tile_bytes = P3.seed_bytes(tile_k)
     row_bytes = P3.seed_bytes(k)
     copy16 = k % 128 == 0 and tile_bytes % 16 == 0
@@ -477,13 +477,13 @@ def test_p3_staging_copies_cover_each_row_once_and_aligned(k, tile_k):
 def _p3_rows(k, rows, gen):
     seeds = torch.randint(0, 4096, (rows, k // 4), generator=gen)
     packed = pack_p3_seeds(seeds)
-    from b12x._lib.nrv_codec import expand_words
+    from b12x._lib.prq_codec import expand_words
 
     return packed, expand_words(P3, packed)  # int32 [rows, 3K/32], words [rows, K/8]
 
 
 def _decode_a16(ring, n_local, shift, tile_idx, kt, tile_k, tile_n):
-    """kernel._load_decode_nrv2_rows_fragment, P3 branch: words 2k, 2k + 1."""
+    """kernel._load_decode_prq2_rows_fragment, P3 branch: words 2k, 2k + 1."""
     k16 = tile_idx * (tile_k // 16) + kt
     odd = k16 & 1
     word = 3 * (k16 >> 1) + odd
@@ -492,15 +492,15 @@ def _decode_a16(ring, n_local, shift, tile_idx, kt, tile_k, tile_n):
     hi = int.from_bytes(
         ring[_word_addr(n_local, shift, word + 1, tile_n) :][:4], "little"
     )
-    return _nrv3_fp4_word(_prmt(lo, hi, sel)), _nrv3_fp4_word(
+    return _prq3_fp4_word(_prmt(lo, hi, sel)), _prq3_fp4_word(
         _prmt(lo, hi, sel + 0x3333)
     )
 
 
 def _decode_a4(ring, n_local, shift, tile_idx, k_warp, c, tile_k, tile_n):
-    """kernel._nrv2_a4_k64_slice, P3 branch: words c and c + 4 of K64 slice."""
+    """kernel._prq2_a4_k64_slice, P3 branch: words c and c + 4 of K64 slice."""
 
-    def container(group):  # kernel._nrv3_container
+    def container(group):  # kernel._prq3_container
         lo = 3 * group + ((3 * c) >> 2)
         hi = 3 * group + (c >> 1) + 1
         lo_w = int.from_bytes(
@@ -512,7 +512,7 @@ def _decode_a4(ring, n_local, shift, tile_idx, k_warp, c, tile_k, tile_n):
         return _prmt(lo_w, hi_w, 0x3210 + ((3 * c) & 3) * 0x1111)
 
     group = 2 * ((tile_k // 64) * tile_idx + k_warp)
-    return _nrv3_fp4_word(container(group)), _nrv3_fp4_word(container(group + 1))
+    return _prq3_fp4_word(container(group)), _prq3_fp4_word(container(group + 1))
 
 
 def _run_ring(k, tile_k, in_flight, seed=0):
@@ -575,9 +575,9 @@ def _run_ring(k, tile_k, in_flight, seed=0):
 
 @pytest.mark.parametrize("k,tile_k", GEOMETRIES)
 def test_p3_ring_decode_matches_codec_at_the_stage_limit(k, tile_k):
-    """A16 and A4 decode from the staged ring give nrv_codec.expand_words for every
+    """A16 and A4 decode from the staged ring give prq_codec.expand_words for every
     K8 word, with the most tiles in flight that the kernel admits
-    (stages - 1 <= _nrv3_ring_max_lag); one more tile in flight overwrites data."""
+    (stages - 1 <= _prq3_ring_max_lag); one more tile in flight overwrites data."""
     lag = _kernel_ring_max_lag()(P3.seed_bytes(tile_k) // 8)
     assert lag == {64: 7, 128: 3}[tile_k]
     assert _run_ring(k, tile_k, lag) == 0
@@ -589,25 +589,25 @@ def test_p3_kernel_byte_counts_come_from_the_codec():
     """BYTE RULE: the kernel's P3 byte counts use P3.seed_bytes, never an integer
     weights-per-byte factor."""
     src = _KERNEL.read_text()
-    assert "self.nrv3_tile_units = P3.seed_bytes(self.tile_k) // 8" in src
-    assert "self.nrv3_row_units = P3.seed_bytes(size_k) // 8" in src
+    assert "self.prq3_tile_units = P3.seed_bytes(self.tile_k) // 8" in src
+    assert "self.prq3_row_units = P3.seed_bytes(size_k) // 8" in src
     assert P3.seed_bytes(128) == 48 and P3.seed_bytes(64) == 24
     assert P3.seed_bytes(2688) == 1008 and P3.seed_bytes(2688) % 48 == 0
 
 
-def test_p3_explicit_w4a16_tiles_use_the_nrv2_rules_and_the_window_limit():
+def test_p3_explicit_w4a16_tiles_use_the_prq2_rules_and_the_window_limit():
     """moe.fused_moe._tuning: an explicit W4A16 tile/pipeline choice on P1/P3 row planes
-    is checked with the nrv2_r128[_w2g64] tile rules (as compile_w4a16_fused_moe maps
-    them); P3 also checks stages - 1 <= _nrv3_ring_max_lag."""
+    is checked with the prq2_r128[_w2g64] tile rules (as compile_w4a16_fused_moe maps
+    them); P3 also checks stages - 1 <= _prq3_ring_max_lag."""
     from b12x.moe.fused_moe._tuning import _w4a16_tile_scale_format
 
-    assert _w4a16_tile_scale_format("nrv3_r128") == ("nrv2_r128", True)
-    assert _w4a16_tile_scale_format("nrv3_r128_w2g64") == ("nrv2_r128_w2g64", True)
-    assert _w4a16_tile_scale_format("nrv1_r128") == ("nrv2_r128", False)
-    assert _w4a16_tile_scale_format("nrv2_r128") == ("nrv2_r128", False)
+    assert _w4a16_tile_scale_format("prq3_r128") == ("prq2_r128", True)
+    assert _w4a16_tile_scale_format("prq3_r128_w2g64") == ("prq2_r128_w2g64", True)
+    assert _w4a16_tile_scale_format("prq1_r128") == ("prq2_r128", False)
+    assert _w4a16_tile_scale_format("prq2_r128") == ("prq2_r128", False)
     assert _w4a16_tile_scale_format(None) == ("e4m3_k16", False)
     src = " ".join((_KERNEL.parents[3] / "fused_moe/_tuning.py").read_text().split())
     src = src.replace("( ", "(").replace(" )", ")")
-    assert "stages - 1 > _nrv3_ring_max_lag(P3.seed_bytes(tile_k) // 8)" in src
+    assert "stages - 1 > _prq3_ring_max_lag(P3.seed_bytes(tile_k) // 8)" in src
     lag = _kernel_ring_max_lag()
     assert lag(P3.seed_bytes(128) // 8) == 3 and lag(P3.seed_bytes(64) // 8) == 7

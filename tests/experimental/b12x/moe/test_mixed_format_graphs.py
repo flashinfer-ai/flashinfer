@@ -1,4 +1,4 @@
-"""Several NRV formats in one process, each captured in its own CUDA graph (a model can mix formats per layer).
+"""Several PRQ formats in one process, each captured in its own CUDA graph (a model can mix formats per layer).
 
 Guard for the mixed-format graph replay contract: P1, P2 and P3 experts (A4 planes, A16 decode) are
 prepared and bound in one process, with several routings per format; each format's calls are captured
@@ -27,7 +27,7 @@ def _weights(codec, gen, device):
 
     def seeds(n, k):
         if codec == "p3":
-            from b12x._lib.nrv_codec import pack_p3_seeds
+            from b12x._lib.prq_codec import pack_p3_seeds
 
             return pack_p3_seeds(
                 torch.randint(0, 4096, (E, n, k // 4), generator=gen)
@@ -39,7 +39,7 @@ def _weights(codec, gen, device):
             .to(device)
         )
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=seeds(I, H).view(torch.uint8),
         w13_scales=scales(E, I, H // 128),
         w2_seeds=seeds(H, I).view(torch.uint8),
@@ -50,7 +50,7 @@ def _weights(codec, gen, device):
 def _experts(codec, gen, device):
     plan = moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2", nrv2_group_size=128, w13_layout="w13", nrv_codec=codec
+            format="prq2", prq2_group_size=128, w13_layout="w13", prq_codec=codec
         ),
         activation=moe.ActivationSpec(
             mode="a4",
@@ -159,7 +159,7 @@ def _capture_allocations(graph, runs, device):
     return [e for e in events[start + 1 :] if e["action"] == "alloc"]
 
 
-def test_mixed_nrv_formats_replay_exactly_after_all_captures():
+def test_mixed_prq_formats_replay_exactly_after_all_captures():
     from b12x.testing.reference.helpers import require_b12x
 
     require_b12x()

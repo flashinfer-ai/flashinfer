@@ -26,7 +26,8 @@ from b12x.gemm._shared.wo_mxfp8 import (
     pack_mxfp8_scales_for_dense_gemm,
 )
 from ._a16 import NVFP4LinearWeight, pack_nvfp4_weight
-from ._iq2_xs import IQ2XSLinearWeight, pack_iq2_xs_weight, pack_nrv2_weight
+from ._iq2_xs import IQ2XSLinearWeight, pack_iq2_xs_weight
+from ._prq import pack_prq2_weight
 
 
 @dataclass(frozen=True)
@@ -433,31 +434,31 @@ def pack_weight(
     Omit ``scale`` and ``global_scale``.
     Preparation losslessly rearranges descriptors and metadata for A16 GEMM.
 
-    ``recipe='nrv2'`` takes uint8 seed bytes ``[N,K/4]`` and signed E4M3
+    ``recipe='prq2'`` takes uint8 seed bytes ``[N,K/4]`` and signed E4M3
     ``scale`` values ``[N,ceil(K/G)]``; the scale shape selects the group G
     (128, 32 or 16). K must be divisible by 64 and N by 8 (K % 256 != 0 uses
-    K64 tail units). All three NRV recipes share these rules.
-    ``recipe='nrv1'`` (P1) takes uint8 seed bytes ``[N,K/8]`` and the same scales;
+    K64 tail units). All three PRQ recipes share these rules.
+    ``recipe='prq1'`` (P1) takes uint8 seed bytes ``[N,K/8]`` and the same scales;
     ``p1_codebook`` ("dual32" default, "lcg64", "knuth64") names its seed
     codebook, a compile-time choice per weight.
-    ``recipe='nrv3'`` (P3) takes uint8 seed bytes ``[N,3K/8]``
-    (b12x._lib.nrv_codec.pack_p3_seeds(s).view(torch.uint8)) and the same scales.
+    ``recipe='prq3'`` (P3) takes uint8 seed bytes ``[N,3K/8]``
+    (b12x._lib.prq_codec.pack_p3_seeds(s).view(torch.uint8)) and the same scales.
     Seed bytes are the little-endian seed words of each row.
-    For an NRV recipe, ``global_scale`` (one FP32 G = A_w / 2688) selects the W2-s
-    A4 prefill scales (b12x._lib.nrv_codec.w2s_scale_table); A16 ignores it.
-    ``weight_scale_2`` (one FP32 value, NRV recipes only, not with W2-s) multiplies
+    For an PRQ recipe, ``global_scale`` (one FP32 G = A_w / 2688) selects the W2-s
+    A4 prefill scales (b12x._lib.prq_codec.w2s_scale_table); A16 ignores it.
+    ``weight_scale_2`` (one FP32 value, PRQ recipes only, not with W2-s) multiplies
     the E4M3 block scales, as the NVFP4 weight global does.
     """
 
-    if p1_codebook is not None and recipe != "nrv1":
-        raise ValueError("p1_codebook is specific to recipe='nrv1'")
-    if weight_scale_2 is not None and recipe not in ("nrv2", "nrv1", "nrv3"):
-        raise ValueError("weight_scale_2 is specific to the NRV recipes")
-    if recipe in ("nrv2", "nrv1", "nrv3"):
+    if p1_codebook is not None and recipe != "prq1":
+        raise ValueError("p1_codebook is specific to recipe='prq1'")
+    if weight_scale_2 is not None and recipe not in ("prq2", "prq1", "prq3"):
+        raise ValueError("weight_scale_2 is specific to the PRQ recipes")
+    if recipe in ("prq2", "prq1", "prq3"):
         # A global scale selects the W2-s A4 prefill scales (G = A_w / 2688).
         if global_scale_kind != "multiplier":
             raise ValueError(f"{recipe.upper()} takes only a multiplier W2-s global")
-        return pack_nrv2_weight(
+        return pack_prq2_weight(
             weight,
             scale,
             codec=recipe,
@@ -953,31 +954,31 @@ def tensor_fp8_linear(
     return output.view(*source.shape[:-1], out_features)
 
 
-def _same_nrv_codec(recipe, codec):
+def _same_prq_codec(recipe, codec):
     """A plan recipe and a packed weight codec with the same seeds, scale group
-    and P1 codebook, for example a plan ``nrv1_dual32`` and a legacy weight
-    ``nrv1`` under the default codebook. The plan recipe names its codebook
+    and P1 codebook, for example a plan ``prq1_dual32`` and a legacy weight
+    ``prq1`` under the default codebook. The plan recipe names its codebook
     (BlockscaledQuery fixes it); new P1 weights name theirs too."""
     from b12x._lib.quant.block_codec import (
-        NRV_DENSE_CODECS,
-        nrv_family,
-        nrv_group_size,
-        nrv_p1_codebook,
+        PRQ_DENSE_CODECS,
+        prq_family,
+        prq_group_size,
+        prq_p1_codebook,
     )
 
     return (
-        recipe in NRV_DENSE_CODECS
-        and codec in NRV_DENSE_CODECS
-        and nrv_family(recipe) == nrv_family(codec)
-        and nrv_group_size(recipe) == nrv_group_size(codec)
-        and nrv_p1_codebook(recipe) == nrv_p1_codebook(codec)
+        recipe in PRQ_DENSE_CODECS
+        and codec in PRQ_DENSE_CODECS
+        and prq_family(recipe) == prq_family(codec)
+        and prq_group_size(recipe) == prq_group_size(codec)
+        and prq_p1_codebook(recipe) == prq_p1_codebook(codec)
     )
 
 
 def check_plan_codec(plan, codec):
     """Reject a packed weight whose codec differs from the plan's recipe.
 
-    NRV2 G128 and IQ2_XXS weights have the same payload and metadata shapes, so
+    PRQ2 G128 and IQ2_XXS weights have the same payload and metadata shapes, so
     the geometry checks of the packed call cannot tell them apart.
     """
     from b12x.preparation.types import _CompositePlan
@@ -988,7 +989,7 @@ def check_plan_codec(plan, codec):
         if (
             recipe is not None
             and recipe != codec
-            and not _same_nrv_codec(recipe, codec)
+            and not _same_prq_codec(recipe, codec)
         ):
             raise ValueError(
                 f"packed weight codec {codec!r} differs from the plan recipe {recipe!r}"
@@ -1048,7 +1049,7 @@ def blockscaled_mm(
             plan=plan,
             global_scale_kind=rhs.global_scale_kind
             if fp4
-            else rhs.global_scale_kind
+            else getattr(rhs, "global_scale_kind", "none")
             if isinstance(rhs, IQ2XSLinearWeight)
             else "none",
             out=out,

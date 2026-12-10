@@ -1,19 +1,19 @@
-"""P3 (NRV3) G128 storage and dense A16/A4 execution through the packed API.
+"""P3 (PRQ3) G128 storage and dense A16/A4 execution through the packed API.
 
 P3 stores one 12-bit seed per K4, packed 8 seeds in 3 int32 per K32
-(b12x._lib.nrv_codec.pack_p3_seeds; 96 bytes per row and K256). Each seed gives
-the low 16 bits of the NRV2 LCG word (4 E2M1 nibbles, LSB first); two seeds
+(b12x._lib.prq_codec.pack_p3_seeds; 96 bytes per row and K256). Each seed gives
+the low 16 bits of the PRQ2 LCG word (4 E2M1 nibbles, LSB first); two seeds
 join with PRMT 0x5410 into one K8 word. A signed E4M3 scale covers each K128.
 
-GPU cases skip on CPU. Byte counts and the seed extraction: test_nrv3_ledger.py.
+GPU cases skip on CPU. Byte counts and the seed extraction: test_prq3_ledger.py.
 """
 
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import E2M1_VALUES, P3, decode, expand_words, pack_p3_seeds
+from b12x._lib.prq_codec import E2M1_VALUES, P3, decode, expand_words, pack_p3_seeds
 
-from .test_nrv2 import (
+from .test_prq2 import (
     _assert_close,
     _device,
     _fp4_scale_offsets,
@@ -39,7 +39,7 @@ def _weights(n, k, *, all_scales=False):
     return packed, scales, reference
 
 
-def test_nrv3_oracle_matches_codec_reference():
+def test_prq3_oracle_matches_codec_reference():
     packed, scales, reference = _weights(16, 4096)
     assert packed.shape == (16, 384) and packed.dtype == torch.int32
     assert torch.equal(reference, decode(P3, packed, scales, 128).bfloat16())
@@ -75,18 +75,18 @@ def _query(recipe, m, n, k, mode="a16"):
         (4096, 5376, 4096),
     ],
 )
-def test_nrv3_a16_dispatch_reuses_nrv2_choice(m, n, k):
+def test_prq3_a16_dispatch_reuses_prq2_choice(m, n, k):
     from b12x.gemm.blockscaled._tuning import _a16_default_config, _validate_config
     from b12x.preparation import DeviceIdentity
 
     device = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
-    config = _a16_default_config(_query("nrv3", m, n, k), device)
-    assert config == _a16_default_config(_query("nrv2", m, n, k), device)
+    config = _a16_default_config(_query("prq3", m, n, k), device)
+    assert config == _a16_default_config(_query("prq2", m, n, k), device)
     assert config.tile_k in (128, 256)
-    _validate_config(_query("nrv3", m, n, k), config, device)
+    _validate_config(_query("prq3", m, n, k), config, device)
 
 
-def test_nrv3_a16_rejects_tile_k64(monkeypatch):
+def test_prq3_a16_rejects_tile_k64(monkeypatch):
     from b12x.gemm.blockscaled._tuning import (
         TUNING,
         BlockscaledConfig,
@@ -95,7 +95,7 @@ def test_nrv3_a16_rejects_tile_k64(monkeypatch):
     from b12x.preparation import DeviceIdentity
 
     device = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
-    query = _query("nrv3", 16, 256, 768)
+    query = _query("prq3", 16, 256, 768)
     monkeypatch.setattr(
         "b12x.gemm.blockscaled._tuning._codegen_snapshot", lambda: query.codegen
     )
@@ -122,7 +122,7 @@ def test_nrv3_a16_rejects_tile_k64(monkeypatch):
         ("auto", True, False),
     ],
 )
-def test_nrv3_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
+def test_prq3_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
     from b12x.gemm.blockscaled._tuning import (
         TUNING,
         BlockscaledQuery,
@@ -133,7 +133,7 @@ def test_nrv3_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
     from b12x.preparation import DeviceIdentity
 
     query = BlockscaledQuery(
-        recipe="nrv3",
+        recipe="prq3",
         num_tokens=1,
         in_features=256,
         padded_in_features=256,
@@ -166,7 +166,7 @@ def test_nrv3_w2a4_precision_contract(mode, scaled, valid, monkeypatch):
     "tile_m,tile_n,tile_k",
     [(16, 128, 256), (16, 64, 128), (8, 64, 128), (8, 64, 256), (1, 4, 256)],
 )
-def test_nrv3_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
+def test_prq3_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     device = _device()
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
@@ -175,9 +175,9 @@ def test_nrv3_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
     n, k = 1024, 1024
     packed, scales, reference = _weights(n, k, all_scales=True)
     weight = blockscaled.pack_weight(
-        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="prq3"
     )
-    assert weight.codec == "nrv3" and weight.values.shape == (n, 3 * k // 8)
+    assert weight.codec == "prq3" and weight.values.shape == (n, 3 * k // 8)
     restored = (
         weight.values.cpu()
         .view(n // 128, k // 256, 128, 96)
@@ -220,14 +220,14 @@ def test_nrv3_storage_and_every_seed_matches_oracle(tile_m, tile_n, tile_k):
         (128, 5120, 17408),
     ],
 )
-def test_nrv3_a16_default_dispatch_matches_reference(m, n, k):
+def test_prq3_a16_default_dispatch_matches_reference(m, n, k):
     device = _device()
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
     packed, scales, reference = _weights(n, k)
     weight = blockscaled.pack_weight(
-        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="prq3"
     )
     generator = torch.Generator(device=device).manual_seed(911 + m)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)
@@ -237,7 +237,7 @@ def test_nrv3_a16_default_dispatch_matches_reference(m, n, k):
     _assert_close(actual, expected)
 
 
-def _expanded_nrv3_fp4(packed, scales):
+def _expanded_prq3_fp4(packed, scales):
     """Build a full NVFP4 comparison operand only inside the numerical test."""
     n = packed.shape[0]
     k = packed.shape[1] * 32 // 3
@@ -266,18 +266,18 @@ def _expanded_nrv3_fp4(packed, scales):
         (4096, 128, 256, 1.0),
     ],
 )
-def test_nrv3_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
+def test_prq3_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     device = _device()
     from b12x.gemm import blockscaled
     from b12x.preparation.types import require_prepared
     from ._blockscaled import prepared
 
     packed, scales, reference = _weights(n, k)
-    payload, expanded_scales = _expanded_nrv3_fp4(packed, scales)
+    payload, expanded_scales = _expanded_prq3_fp4(packed, scales)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     activation_scale = torch.full_like(unit, gain)
     compact = blockscaled.pack_weight(
-        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="prq3"
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -297,7 +297,7 @@ def test_nrv3_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
     with prepared(source, compact, **options) as plan:
         assert plan.selection.config.mode == "quantized"
         state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
-        assert state.dense.lowering.weight_codec == "nrv3"
+        assert state.dense.lowering.weight_codec == "prq3"
         actual = blockscaled.mm(
             source, compact, plan=plan, activation_global_scale=activation_scale
         )
@@ -308,7 +308,7 @@ def test_nrv3_w2a4_matches_quantized_reference_and_nvfp4(m, n, k, gain):
         _assert_close(actual, control)
 
 
-def test_nrv3_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
+def test_prq3_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
     """Every seed and finite signed scale, without activation quantization loss."""
     device = _device()
     from b12x.gemm import blockscaled
@@ -317,7 +317,7 @@ def test_nrv3_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
     n, k = 1024, 1024
     packed, scales, reference = _weights(n, k, all_scales=True)
     weight = blockscaled.pack_weight(
-        packed.to(device).view(torch.uint8), scales.to(device), recipe="nrv3"
+        packed.to(device).view(torch.uint8), scales.to(device), recipe="prq3"
     )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6

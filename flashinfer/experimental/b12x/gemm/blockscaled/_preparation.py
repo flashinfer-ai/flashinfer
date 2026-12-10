@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from b12x._lib.quant.block_codec import IQ2_CODECS, nrv_metadata_shape
+from b12x._lib.quant.block_codec import IQ2_CODECS, prq_metadata_shape
 
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -18,7 +18,7 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory
 from b12x.preparation.types import _CompositePlan
 from ._tuning import (
     DENSE_BLOCK_CODECS,
-    NRV_RECIPES,
+    PRQ_RECIPES,
     BlockscaledConfig,
     BlockscaledQuery,
     TUNING,
@@ -37,9 +37,9 @@ def _decode_query(payload):
     return BlockscaledQuery(**values)
 
 
-def _nrv2_dense_overrides(query):
+def _prq2_dense_overrides(query):
     overrides = {"load_path": "tma", "swap_ab": False}
-    # The FP4 heuristic picks 64x64 for very wide outputs at M 2..64. For NRV2
+    # The FP4 heuristic picks 64x64 for very wide outputs at M 2..64. For PRQ2
     # the 64x128 tile of M1 is faster there (a 27B dense model gate_up, GB10:
     # M8 297 -> M1-like 249 us).
     if 1 < query.num_tokens <= 64 and query.out_features > 1536:
@@ -53,7 +53,7 @@ def _lower_dense_with_hint(query, config, device, expected_m):
 
     functional = functional_mxfp8_quantization(query, config)
     inner = DenseGemmQuery(
-        recipe="nvfp4" if query.recipe in NRV_RECIPES else query.recipe,
+        recipe="nvfp4" if query.recipe in PRQ_RECIPES else query.recipe,
         entry_point="gemm.blockscaled.mm",
         weight_storage="native",
         output_dtype="bfloat16",
@@ -64,12 +64,12 @@ def _lower_dense_with_hint(query, config, device, expected_m):
         output_mode="functional" if functional else "provided",
         alpha_mode="unit" if functional else "tensor",
         expected_m=expected_m,
-        overrides=FrozenMapping(_nrv2_dense_overrides(query))
-        if query.recipe in NRV_RECIPES
+        overrides=FrozenMapping(_prq2_dense_overrides(query))
+        if query.recipe in PRQ_RECIPES
         else FrozenMapping(),
     )
     lowered = _default_lowering(inner, device.identity)
-    if query.recipe in NRV_RECIPES:
+    if query.recipe in PRQ_RECIPES:
         lowered = replace(
             lowered,
             b_storage_k=dense_storage_bytes(query.recipe, query.padded_in_features),
@@ -77,7 +77,7 @@ def _lower_dense_with_hint(query, config, device, expected_m):
             sfb_k_reuse=False,
             direct_sfa_live16=False,
             direct_m1_wo_a_inputs=False,
-            nrv_w2s=query.global_scale_kind == "w2s",
+            prq_w2s=query.global_scale_kind == "w2s",
         )
     return lowered
 
@@ -121,12 +121,15 @@ def compile_packed(
 
     query = _decode_query(query_payload)
     config = BlockscaledConfig.from_config(FrozenMapping(config_payload))
-    fp4 = query.recipe in ("nvfp4", *NRV_RECIPES)
+    fp4 = query.recipe in ("nvfp4", *PRQ_RECIPES)
     nvfp4_weight = query.recipe == "nvfp4"
     with torch.cuda.device(ordinal):
         if config.mode == "a16":
             if config.tile_n == 4:
-                from ._iq2_xs_gemv import compile_gemv
+                if query.recipe in PRQ_RECIPES:
+                    from ._prq_gemv import compile_gemv
+                else:
+                    from ._iq2_xs_gemv import compile_gemv
 
                 return {
                     "gemm": compile_gemv(
@@ -264,7 +267,7 @@ def _workspace_bytes(query, config):
         query.num_tokens,
         query.out_features,
         query.padded_in_features,
-        query.recipe in ("nvfp4", *NRV_RECIPES),
+        query.recipe in ("nvfp4", *PRQ_RECIPES),
         (64, 64, 1),
     )[-1]
 
@@ -332,7 +335,7 @@ class _PackedExecutionState:
         from ._linear import _source_2d, _pad_k
 
         q, config = self.query, self.config
-        fp4 = q.recipe in ("nvfp4", *NRV_RECIPES)
+        fp4 = q.recipe in ("nvfp4", *PRQ_RECIPES)
         nvfp4_weight = q.recipe == "nvfp4"
         iq2 = q.recipe in DENSE_BLOCK_CODECS
         if source.device != self.device or source.dtype != torch.bfloat16:
@@ -380,8 +383,8 @@ class _PackedExecutionState:
             if tuple(scales.shape) != (
                 ((q.out_features + 127) // 128, q.in_features // 256, 1280)
                 if q.recipe == "iq2_xs"
-                else nrv_metadata_shape(q.recipe, q.out_features, q.in_features)
-                if q.recipe in NRV_RECIPES
+                else prq_metadata_shape(q.recipe, q.out_features, q.in_features)
+                if q.recipe in PRQ_RECIPES
                 else (
                     q.in_features // dense_block_codec(q.recipe).block_weights,
                     q.out_features,
@@ -404,7 +407,7 @@ class _PackedExecutionState:
             if global_scale.numel() != 1:
                 raise ValueError("weight global scale must be scalar")
         elif w2s and config.mode != "a16":
-            # NRV W2-s: [G, G, T_G] (BlockQuantLinearWeight.w2s_alpha); A16 ignores it.
+            # PRQ W2-s: [G, G, T_G] (PRQLinearWeight.w2s_alpha); A16 ignores it.
             _check_tensor("W2-s alpha", global_scale, self.device, torch.float32)
             if global_scale.numel() != 36:
                 raise ValueError("W2-s alpha must hold [G, G, T_G] (36 words)")
@@ -573,7 +576,7 @@ class _PackedExecutionState:
         stream=None,
         weight_global=None,
     ):
-        """Run the NRV A4 GEMM on an activation that a producer already quantized.
+        """Run the PRQ A4 GEMM on an activation that a producer already quantized.
 
         ``values`` is the packed E2M1 activation ``[M, K/2]`` (uint8) and ``scales``
         its E4M3 per-16 block scales in the F8_128x4 swizzled layout, padded to
@@ -587,8 +590,8 @@ class _PackedExecutionState:
         from b12x._lib.intrinsics import as_grouped_scale_view
 
         q, config = self.query, self.config
-        if q.recipe not in NRV_RECIPES or config.mode != "quantized":
-            raise ValueError("prequantized execution requires an NRV A4 plan")
+        if q.recipe not in PRQ_RECIPES or config.mode != "quantized":
+            raise ValueError("prequantized execution requires an PRQ A4 plan")
         words = {"w2s": 36, "multiplier": 1}.get(q.global_scale_kind)
         if (weight_global is not None) != (words is not None):
             raise ValueError("weight global presence differs from preparation")
@@ -660,10 +663,10 @@ class _PackedExecutionState:
         _check_tensor("weight", weight_values, self.device, torch.uint8)
         if weight_values.shape != (q.out_features, stored_k):
             raise ValueError("packed weight geometry differs from preparation")
-        if tuple(weight_scales.shape) != nrv_metadata_shape(
+        if tuple(weight_scales.shape) != prq_metadata_shape(
             q.recipe, q.out_features, k
         ):
-            raise ValueError("NRV metadata geometry differs from preparation")
+            raise ValueError("PRQ metadata geometry differs from preparation")
         _check_tensor("weight scale", weight_scales, self.device, torch.uint8)
         scale_bytes = weight_scales
         if out is not None:
@@ -778,9 +781,9 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             persistent.append(
                 PersistentMemory(("blockscaled.owned", current_plan()), owned, resident)
             )
-        if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *NRV_RECIPES) and (
+        if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *PRQ_RECIPES) and (
             config.mode == "a16"
-            or query.recipe in NRV_RECIPES
+            or query.recipe in PRQ_RECIPES
             or functional_mxfp8_quantization(query, config)
         ):
             resident = dense._ALPHA_ONE_CACHE.get(("cuda", device.ordinal))
@@ -855,7 +858,7 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 query.num_tokens,
                 query.out_features,
                 query.padded_in_features,
-                query.recipe in ("nvfp4", *NRV_RECIPES),
+                query.recipe in ("nvfp4", *PRQ_RECIPES),
                 (64, 64, 1),
             )
         )
@@ -910,8 +913,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             programs,
             core,
             dense._cached_alpha_one(resolved_device)
-            if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *NRV_RECIPES)
-            and (config.mode == "a16" or query.recipe in NRV_RECIPES)
+            if query.recipe in ("mxfp8", "iq2_xs", "iq2_xxs", "q8_0", *PRQ_RECIPES)
+            and (config.mode == "a16" or query.recipe in PRQ_RECIPES)
             else None,
             offsets,
             needed,

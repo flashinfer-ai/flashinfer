@@ -1,11 +1,11 @@
-"""NRV2 hybrid: A4 prefill and A16 decode on one stored W2A4 weight set."""
+"""PRQ2 hybrid: A4 prefill and A16 decode on one stored W2A4 weight set."""
 
 import pytest
 import torch
 
 from b12x.moe import fused_moe as moe
 from b12x.moe._shared.execution import PreparedWeightLayout
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
 def _plan(
@@ -21,10 +21,10 @@ def _plan(
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2",
-            nrv2_group_size=group,
+            format="prq2",
+            prq2_group_size=group,
             w13_layout=w13_layout,
-            nrv2_w2_group_size=w2_group,
+            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode=mode,
@@ -37,21 +37,21 @@ def _plan(
 
 
 @pytest.mark.parametrize("cutoff", [1, 128])
-def test_cutoff_selects_nrv2_r128_on_the_a4_layout(cutoff):
+def test_cutoff_selects_prq2_r128_on_the_a4_layout(cutoff):
     plain, hybrid = _plan(0)._impl, _plan(cutoff)._impl
-    # NRV2 A4 plans keep the W4A16 route (fused A4 loop) on the same planes.
+    # PRQ2 A4 plans keep the W4A16 route (fused A4 loop) on the same planes.
     assert plain.quant_modes == frozenset({"nvfp4", "w4a16"})
     assert plain.required_weight_layout("w4a16") is plain.required_weight_layout(
         "nvfp4"
     )
     assert hybrid.quant_modes == frozenset({"nvfp4", "w4a16"})
-    assert hybrid.w4a16_scale_format == "nrv2_r128"
+    assert hybrid.w4a16_scale_format == "prq2_r128"
     # One prepared layout serves both modes, so no W2A16 copy is planned.
     layout = hybrid.required_weight_layout("nvfp4")
-    assert layout is PreparedWeightLayout.NRV2_COMPACT
+    assert layout is PreparedWeightLayout.PRQ2_COMPACT
     assert hybrid.required_weight_layout("w4a16") is layout
     # Plain W2A16 keeps its own paired G128 format.
-    assert _plan(0, mode="a16")._impl.w4a16_scale_format == "nrv2_g128"
+    assert _plan(0, mode="a16")._impl.w4a16_scale_format == "prq2_g128"
 
 
 @pytest.mark.parametrize(
@@ -70,7 +70,7 @@ def test_unsupported_cutoffs_are_rejected(cutoff, mode, group, match):
 def test_gated_silu_requires_up_first_rows_and_keeps_one_layout():
     gated = _plan(128, nonlinearity="silu")._impl
     assert gated.quant_modes == frozenset({"nvfp4", "w4a16"})
-    assert gated.w4a16_scale_format == "nrv2_r128"
+    assert gated.w4a16_scale_format == "prq2_r128"
     assert gated.required_weight_layout("w4a16") is gated.required_weight_layout(
         "nvfp4"
     )
@@ -82,7 +82,7 @@ def test_gelu_tanh_plans_keep_the_a16_route_on_one_layout():
     for cutoff in (0, 128):
         gated = _plan(cutoff, nonlinearity="gelu_tanh")._impl
         assert gated.quant_modes == frozenset({"nvfp4", "w4a16"})
-        assert gated.w4a16_scale_format == "nrv2_r128"
+        assert gated.w4a16_scale_format == "prq2_r128"
         assert gated.required_weight_layout("w4a16") is gated.required_weight_layout(
             "nvfp4"
         )
@@ -103,7 +103,7 @@ def test_gelu_tanh_plans_keep_the_a16_route_on_one_layout():
     assert "w4a16" in modelopt_gelu._impl.quant_modes
 
 
-# GPU check: the A16 output on the A4 planes meets the NRV2 A16 BF16 output bound
+# GPU check: the A16 output on the A4 planes meets the PRQ2 A16 BF16 output bound
 # against a decoded reference up to the cutoff; above the cutoff it equals plain W2A4.
 H, TOPK, E, I = 1024, 9, 240, 1536
 
@@ -146,9 +146,9 @@ def _run(experts, x, ids, weights):
     ) as session:
         if hasattr(plan, "variants"):
             calls = {n: prepare_for(n) for n in plan.token_counts}
-            request = plan.request(name="nrv2-hybrid", prepare_calls=calls)
+            request = plan.request(name="prq2-hybrid", prepare_calls=calls)
         else:
-            request = plan.request(name="nrv2-hybrid", prepare_call=prepare_for(len(x)))
+            request = plan.request(name="prq2-hybrid", prepare_call=prepare_for(len(x)))
         session.prepare((request,))
         output = torch.empty_like(x)
         binding = moe.bind(
@@ -172,9 +172,9 @@ def test_hybrid_a16_meets_the_bf16_bound_and_prefill_matches_w2a4(cutoff, token_
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("The NRV2 hybrid runs on SM12x")
+        pytest.skip("The PRQ2 hybrid runs on SM12x")
     gen = torch.Generator().manual_seed(1234)
-    weights = moe.NRV2Weights(
+    weights = moe.PRQ2Weights(
         w13_seeds=torch.randint(0, 65536, (E, I, H // 8), generator=gen)
         .to(torch.uint16)
         .to(device)
@@ -230,7 +230,7 @@ def test_hybrid_a16_meets_the_bf16_bound_and_prefill_matches_w2a4(cutoff, token_
             )
 
 
-def _random_nrv2(e, n13, h, i, gen, device, w2_group=128):
+def _random_prq2(e, n13, h, i, gen, device, w2_group=128):
     def seeds(*shape):
         return torch.randint(0, 65536, shape, generator=gen).to(torch.uint16).to(device)
 
@@ -241,7 +241,7 @@ def _random_nrv2(e, n13, h, i, gen, device, w2_group=128):
             .to(device)
         )
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=seeds(e, n13, h // 8).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
         w2_seeds=seeds(e, h, i // 8).view(torch.uint8),
@@ -250,7 +250,7 @@ def _random_nrv2(e, n13, h, i, gen, device, w2_group=128):
 
 
 def _decoded(seeds, scales):
-    """BF16 weights [..., N, K] of NRV2 seeds and signed scales (test oracle); G from shapes."""
+    """BF16 weights [..., N, K] of PRQ2 seeds and signed scales (test oracle); G from shapes."""
     if seeds.dtype == torch.uint8:  # seed bytes -> uint16 seeds
         seeds = seeds.contiguous().view(torch.uint16)
     words = (seeds.to(torch.int64) * 1664525 + 1013904223) & 0xFFFFFFFF
@@ -287,7 +287,7 @@ def _reference(weights, x, ids, route_weights, i, activation):
 
 
 def _assert_bf16_bound(actual, expected):
-    """The NRV2 A16 output bound of test_nrv2.py::test_fused_nrv2_relu2_routes."""
+    """The PRQ2 A16 output bound of test_prq2.py::test_fused_prq2_relu2_routes."""
     actual = actual.float()
     delta = (actual - expected).norm() / expected.norm().clamp_min(1e-10)
     assert torch.isfinite(actual).all()
@@ -306,10 +306,10 @@ def test_gated_a16_on_the_a4_planes_meets_the_bf16_bound(activation):
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("The NRV2 hybrid runs on SM12x")
+        pytest.skip("The PRQ2 hybrid runs on SM12x")
     e, h, i, topk = 64, 1024, 640, 8
     gen = torch.Generator().manual_seed(4321)
-    weights = _random_nrv2(e, 2 * i, h, i, gen, device)
+    weights = _random_prq2(e, 2 * i, h, i, gen, device)
     geometry = (e, h, i)
     hybrid = moe.prepare_weights(
         plan=_plan(128, geometry=geometry, nonlinearity=activation), weights=weights
@@ -344,11 +344,11 @@ def test_fc2_g64_plans_admit_i_704_on_the_a4_planes_only():
             cutoff, geometry=geometry, nonlinearity="gelu_tanh", w2_group=64
         )._impl
         assert plan.quant_modes == frozenset({"nvfp4", "w4a16"})
-        assert plan.w4a16_scale_format == "nrv2_r128_w2g64"
+        assert plan.w4a16_scale_format == "prq2_r128_w2g64"
     # G128 FC2 at I % 128 == 64 (a partial last group, K-tail lane) is admitted on the
     # A4 planes and runs in the fused W4A16 loop; G64 needs A4 planes and FC1 G128.
     plan = _plan(0, geometry=geometry, nonlinearity="gelu_tanh")._impl
-    assert plan.w4a16_scale_format == "nrv2_r128"
+    assert plan.w4a16_scale_format == "prq2_r128"
     with pytest.raises(ValueError, match="H by 256"):
         _plan(0, geometry=(4, 384, 704), nonlinearity="gelu_tanh", w2_group=64)
     # The I % 128 == 64 tail runs for gated FC1 only: ReLU2 keeps I % 128.
@@ -360,13 +360,13 @@ def test_fc2_g64_plans_admit_i_704_on_the_a4_planes_only():
     with pytest.raises(ValueError, match="I >= 128"):
         _plan(0, geometry=(4, 256, 64), nonlinearity="gelu_tanh", w2_group=64)
     with pytest.raises(ValueError, match="FC2 scale group"):
-        moe.PackedSource(format="nrv2", nrv2_group_size=64, nrv2_w2_group_size=32)
+        moe.PackedSource(format="prq2", prq2_group_size=64, prq2_w2_group_size=32)
 
 
 def _a4_reference(weights, x, ids, route_weights, i, activation):
-    """FP32 reference of the A4 kernels (test_nrv2_a4_fused oracle): NVFP4 input,
+    """FP32 reference of the A4 kernels (test_prq2_a4_fused oracle): NVFP4 input,
     BF16 activation rounding, NVFP4 requant of the activation, FC2."""
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
     out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
     xq = _nvfp4(x.float())
@@ -395,10 +395,10 @@ def test_gemma4_fc2_g64_a16_and_a4_at_i_704(activation):
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("The NRV2 hybrid runs on SM12x")
+        pytest.skip("The PRQ2 hybrid runs on SM12x")
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(704)
-    weights = _random_nrv2(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_prq2(e, 2 * i, h, i, gen, device, w2_group=64)
     geometry = (e, h, i)
     hybrid = moe.prepare_weights(
         plan=_plan(128, geometry=geometry, nonlinearity=activation, w2_group=64),
@@ -449,10 +449,10 @@ def test_gemma4_fc2_g64_a4_prefill_at_i_704(activation, tokens):
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("The NRV2 hybrid runs on SM12x")
+        pytest.skip("The PRQ2 hybrid runs on SM12x")
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(705)
-    weights = _random_nrv2(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_prq2(e, 2 * i, h, i, gen, device, w2_group=64)
     a4 = moe.prepare_weights(
         plan=_plan(0, geometry=(e, h, i), nonlinearity=activation, w2_group=64),
         weights=weights,

@@ -1,10 +1,10 @@
 """P2 G32/G16 (P2_B32 / P2_B16) A4: plan contracts and CPU models of the index math.
 
 The staged phases stage, per row and seed window, the aligned scale words that
-hold the window's groups (nvfp4_phase1.stage_nrv2_seed_block_small_groups) and
+hold the window's groups (prq_staging.stage_prq2_seed_block_small_groups) and
 decode one sign per B word and one SFB byte per K16 block
-(nrv2_b_fragments_small_groups).  The fused A4 loop keeps one aligned scale word
-per row and K64 slice (W4A16GemmKernel nrv2_rows_g16).  The models below repeat
+(prq2_b_fragments_small_groups).  The fused A4 loop keeps one aligned scale word
+per row and K64 slice (W4A16GemmKernel prq2_rows_g16).  The models below repeat
 that integer math and check that every read byte was copied and is the right
 group.  GPU numerics are checked by the kernel gates on GB10.
 """
@@ -18,17 +18,17 @@ from b12x.moe._shared.execution import (
     make_moe_spec,
     plan_moe_weight_preparation,
 )
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
 def _spec(quant_mode, group, activation="relu2"):
     return make_moe_spec(
         quant_mode=quant_mode,
-        source_format="nrv2",
+        source_format="prq2",
         activation=activation,
         io_dtype="bfloat16",
         w13_layout="w13",
-        nrv2_group_size=group,
+        prq2_group_size=group,
     )
 
 
@@ -39,8 +39,8 @@ def test_a4_plan_runs_p2_small_groups_on_row_planes(group, activation):
     plan = plan_moe_weight_preparation(
         specs, num_experts=2, hidden_size=256, intermediate_size=256
     )
-    assert specs[0].source_weight_scale is ScaleEncoding(f"nrv2_g{group}")
-    assert plan.w4a16_scale_format == f"nrv2_r{group}"
+    assert specs[0].source_weight_scale is ScaleEncoding(f"prq2_g{group}")
+    assert plan.w4a16_scale_format == f"prq2_r{group}"
 
 
 @pytest.mark.parametrize("group", [16, 32])
@@ -48,7 +48,7 @@ def test_a16_only_plan_keeps_the_paired_format(group):
     plan = plan_moe_weight_preparation(
         _spec("w4a16", group), num_experts=2, hidden_size=128, intermediate_size=256
     )
-    assert plan.w4a16_scale_format == f"nrv2_g{group}"
+    assert plan.w4a16_scale_format == f"prq2_g{group}"
 
 
 def test_gated_a4_small_groups_admit_i_64_but_relu2_keeps_i_128():
@@ -68,14 +68,14 @@ def test_gated_a4_small_groups_admit_i_64_but_relu2_keeps_i_128():
 
 
 def test_a4_small_groups_admit_an_a16_cutoff():
-    """A16 decode runs on the same nrv2_r32/r16 planes (W4A16 A16 mode, K64 tiles)."""
+    """A16 decode runs on the same prq2_r32/r16 planes (W4A16 A16 mode, K64 tiles)."""
     import torch
 
     pytest.importorskip("cuda.bindings")  # b12x.moe.fused_moe imports the CUDA driver
     from b12x.moe import fused_moe as moe
 
     moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=32, w13_layout="w13"),
+        source=moe.PackedSource(format="prq2", prq2_group_size=32, w13_layout="w13"),
         activation=moe.ActivationSpec(
             mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16, a16_max_tokens=8
         ),
@@ -94,7 +94,7 @@ def test_a4_g64_stays_rejected():
 
 
 def _row_bytes(group, chunks):
-    # nvfp4_phase1.nrv2_small_group_row_bytes
+    # prq_staging.prq2_small_group_row_bytes
     groups = 4 * chunks // (group // 16)
     max_offset = 0 if group == 16 else 2
     words = (max_offset + groups + 3) // 4
@@ -136,7 +136,7 @@ def test_staged_small_group_reads_hit_copied_group_bytes(g16, chunks, units):
                 unit = k64 + _shift(row, units, chunks)
                 window = unit // chunks
                 copied = _staged_bytes(row_base, row, units, g16, window, chunks)
-                # nrv2_b_fragments_small_groups / nrv2_small_group_scales.
+                # prq2_b_fragments_small_groups / prq2_small_group_scales.
                 first_unit = max(window * chunks + k64 - unit, 0)
                 offset = (row * groups + first_unit * per_unit) & 3
                 first = offset + (k64 - first_unit) * per_unit
@@ -191,7 +191,7 @@ def _plan(geometry, nonlinearity, group):
 
     e, h, i = geometry
     return moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=group, w13_layout="w13"),
+        source=moe.PackedSource(format="prq2", prq2_group_size=group, w13_layout="w13"),
         activation=moe.ActivationSpec(
             mode="a4", nonlinearity=nonlinearity, io_dtype=torch.bfloat16
         ),
@@ -223,7 +223,7 @@ def _random_p2(e, n13, h, i, gen, device, group, replicate_from=None):
             )
         return s.to(device)
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(n13, h),
         w2_seeds=seeds(h, i).view(torch.uint8),
@@ -234,7 +234,7 @@ def _random_p2(e, n13, h, i, gen, device, group, replicate_from=None):
 def _with_scales(weights, w13_scales, w2_scales):
     from b12x.moe import fused_moe as moe
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=weights.w13_seeds,
         w13_scales=w13_scales,
         w2_seeds=weights.w2_seeds,
@@ -247,13 +247,13 @@ def _nvfp4_control(weights, geometry, activation, device):
     import torch
     from b12x.moe import fused_moe as moe
 
-    from .nrv2_validation import expand_nrv2_projection
+    from .prq2_validation import expand_prq2_projection
 
     e, h, i = geometry
-    up, up_sf = expand_nrv2_projection(
+    up, up_sf = expand_prq2_projection(
         weights.w13_seeds, weights.w13_scales, codec="p2"
     )
-    down, down_sf = expand_nrv2_projection(
+    down, down_sf = expand_prq2_projection(
         weights.w2_seeds, weights.w2_scales, codec="p2"
     )
     one = torch.ones(1, dtype=torch.float32, device=device)
@@ -279,7 +279,7 @@ def _nvfp4_control(weights, geometry, activation, device):
 
 
 def _run(experts, x, ids, weights, override=None, graph=False):
-    """test_nrv2_hybrid._run with an optional MoeDecodeConfig override. graph: also
+    """test_prq2_hybrid._run with an optional MoeDecodeConfig override. graph: also
     capture the call in a CUDA graph, replay it into a fresh output, and return
     (plan, eager output, replayed output)."""
     import torch
@@ -314,11 +314,11 @@ def _run(experts, x, ids, weights, override=None, graph=False):
     ) as session:
         if hasattr(plan, "variants"):
             request = plan.request(
-                name="nrv2-small-groups",
+                name="prq2-small-groups",
                 prepare_calls={n: prepare_call for n in plan.token_counts},
             )
         else:
-            request = plan.request(name="nrv2-small-groups", prepare_call=prepare_call)
+            request = plan.request(name="prq2-small-groups", prepare_call=prepare_call)
         session.prepare((request,))
         output = torch.empty_like(x)
         binding = moe.bind(
@@ -345,7 +345,7 @@ def _run(experts, x, ids, weights, override=None, graph=False):
 
 
 def _staged_config():
-    """The plugin's staged ReLU2 prefill config (nrv2_vllm b12x_moe._staged_prefill_config):
+    """The plugin's staged ReLU2 prefill config (prq2_vllm b12x_moe._staged_prefill_config):
     above the fused A4 loop, P2 G32/G16 always runs these phases."""
     from b12x.moe import fused_moe as moe
 
@@ -388,8 +388,8 @@ def test_small_group_a4_matches_the_nvfp4_control(
 
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import check_a4_equivalence
-    from .test_nrv3_staged import _routes
+    from .prq2_validation import check_a4_equivalence
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(3203 + group)
@@ -399,7 +399,7 @@ def test_small_group_a4_matches_the_nvfp4_control(
     experts = moe.prepare_weights(
         plan=_plan(geometry, activation, group), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == f"nrv2_r{group}"
+    assert experts.plan._impl.w4a16_scale_format == f"prq2_r{group}"
     control = _nvfp4_control(weights, geometry, activation, device)
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     _, actual = _run(experts, x, ids, route_weights)
@@ -427,8 +427,8 @@ def test_replicated_small_groups_equal_the_g128_kernel(
 
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import check_a4_equivalence
-    from .test_nrv3_staged import _routes
+    from .prq2_validation import check_a4_equivalence
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(1283 + group)
@@ -471,9 +471,9 @@ def _fp32_reference(weights, x, ids, route_weights, activation, group, a4):
     """FP32 MoE reference on the decoded P2 weights. a4: NVFP4-quantize the input
     and the intermediate as the A4 kernels do; else BF16 activations (A16)."""
     import torch
-    from b12x._lib.nrv_codec import E2M1_VALUES, P2, expand_words
+    from b12x._lib.prq_codec import E2M1_VALUES, P2, expand_words
 
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
     def decode(seeds, scales):
         words = expand_words(P2, seeds)
@@ -532,7 +532,7 @@ def test_small_group_gemma4_i_704(tokens, group):
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from .test_nrv3_staged import _routes
+    from .test_prq3_staged import _routes
 
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(7040 + group)
@@ -540,7 +540,7 @@ def test_small_group_gemma4_i_704(tokens, group):
     experts = moe.prepare_weights(
         plan=_plan((e, h, i), "gelu_tanh", group), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == f"nrv2_r{group}"
+    assert experts.plan._impl.w4a16_scale_format == f"prq2_r{group}"
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     x = x * 4
     _, actual = _run(experts, x, ids, route_weights)
@@ -563,14 +563,14 @@ def test_small_group_a16_decode_on_the_a4_planes(
     geometry, topk, activation, tokens, group
 ):
     """Decode at or below a16_max_tokens runs W4A16 (BF16 activations) on the
-    nrv2_r32/r16 planes; the same handle runs A4 above it. FP32 reference; CUDA
+    prq2_r32/r16 planes; the same handle runs A4 above it. FP32 reference; CUDA
     graph replay equals eager."""
     import torch
 
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from .test_nrv3_staged import _routes
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     if group == 128 and i % 128:
@@ -582,7 +582,7 @@ def test_small_group_a16_decode_on_the_a4_planes(
         e, (1 if activation == "relu2" else 2) * i, h, i, gen, device, group
     )
     plan = moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=group, w13_layout="w13"),
+        source=moe.PackedSource(format="prq2", prq2_group_size=group, w13_layout="w13"),
         activation=moe.ActivationSpec(
             mode="a4",
             nonlinearity=activation,
@@ -592,7 +592,7 @@ def test_small_group_a16_decode_on_the_a4_planes(
         geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=i),
     )
     experts = moe.prepare_weights(plan=plan, weights=weights)
-    assert experts.plan._impl.w4a16_scale_format == f"nrv2_r{group}"
+    assert experts.plan._impl.w4a16_scale_format == f"prq2_r{group}"
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     exec_plan, actual, replayed = _run(experts, x, ids, route_weights, graph=True)
     query = (
@@ -618,7 +618,7 @@ def test_small_group_a4_graph_replay_equals_eager(tokens, group):
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from .test_nrv3_staged import _routes
+    from .test_prq3_staged import _routes
 
     (e, h, i), topk, activation = GPU_CASES[0]
     gen = torch.Generator().manual_seed(2200 + group)
@@ -637,14 +637,14 @@ def test_small_group_a4_graph_replay_equals_eager(tokens, group):
 def test_replicated_small_groups_a16_equal_the_g128_kernel(
     geometry, topk, activation, tokens, group
 ):
-    """A16 decode: G32/G16 rows take the nrv2_r128 tiles, so planes that repeat the
+    """A16 decode: G32/G16 rows take the prq2_r128 tiles, so planes that repeat the
     G128 bytes give the G128 outputs bit for bit (same tiles, same K order)."""
     import torch
 
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from .test_nrv3_staged import _routes
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(1650 + group)
@@ -666,7 +666,7 @@ def test_replicated_small_groups_a16_equal_the_g128_kernel(
 
     def a16_plan(g):
         return moe.plan_weights(
-            source=moe.PackedSource(format="nrv2", nrv2_group_size=g, w13_layout="w13"),
+            source=moe.PackedSource(format="prq2", prq2_group_size=g, w13_layout="w13"),
             activation=moe.ActivationSpec(
                 mode="a4",
                 nonlinearity=activation,
@@ -711,7 +711,7 @@ def test_a4_activation_ties_round_to_nearest_even(activation, tokens):
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
     e, h, i, topk = 8, 1024, 768, 2
     gen = torch.Generator().manual_seed(4242)

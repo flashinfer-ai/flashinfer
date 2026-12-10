@@ -514,7 +514,7 @@ def linear_nvfp4_input(
     stream=None,
     weight_global=None,
 ):
-    """Packed NRV A4 GEMM on a producer-quantized NVFP4 activation (see run_prequantized).
+    """Packed PRQ A4 GEMM on a producer-quantized NVFP4 activation (see run_prequantized).
     ``weight_global``: the W2-s alpha [G, G, T_G] or the scale_2 [1] of the weight.
 
     With ``out`` the result is written in place and ``out`` is returned; the plan

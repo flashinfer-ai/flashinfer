@@ -86,9 +86,9 @@ META = OpMeta(
         "iq2_xs",
         "iq2_xxs",
         "q8_0",
-        "nrv1",
-        "nrv2",
-        "nrv3",
+        "prq1",
+        "prq2",
+        "prq3",
     ),
     requires=("triton",),
     provenance=Provenance(

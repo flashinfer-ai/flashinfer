@@ -1,13 +1,13 @@
 """P3 G32/G16 (P3_B32 / P3_B16) A4 and A16: plan contracts, CPU models, GPU gates.
 
-The staged phases keep the P3 seed windows (stage_nrv3_seed_window) and also stage,
+The staged phases keep the P3 seed windows (stage_prq3_seed_window) and also stage,
 per row and window, the aligned scale words of the slices the window touches
-(nvfp4_phase1.stage_nrv3_seed_window_small_groups).  A fragment reads the scales
+(prq_staging.stage_prq3_seed_window_small_groups).  A fragment reads the scales
 of slice k from the window that holds the slice's first byte and decodes one sign
-per B word and one SFB byte per K16 block (nrv3_b_fragments_small_groups).  The
-CPU model below repeats that integer math and the _nrv2_k_loop schedule, and
+per B word and one SFB byte per K16 block (prq3_b_fragments_small_groups).  The
+CPU model below repeats that integer math and the _prq2_k_loop schedule, and
 checks every decoded word and scale against the P3 codec.  The fused A4 loop and
-the A16 route read the P2 G32/G16 scale words (W4A16GemmKernel nrv2_rows_g16)
+the A16 route read the P2 G32/G16 scale words (W4A16GemmKernel prq2_rows_g16)
 with the P3 seed decode.  GPU numerics are checked by the kernel gates on GB10.
 
 Scope: the GPU gates run the Nemotron-H routed shapes (ReLU2).  Gated
@@ -22,9 +22,9 @@ import os
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import E2M1_VALUES, P3, expand_words, pack_p3_seeds
+from b12x._lib.prq_codec import E2M1_VALUES, P3, expand_words, pack_p3_seeds
 
-from .test_nrv3_staged import (
+from .test_prq3_staged import (
     SHARED_LIMIT,
     SLICE,
     M32,
@@ -36,7 +36,7 @@ from .test_nrv3_staged import (
     slot_offset,
     window_count,
 )
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
 # --- plan contracts ---------------------------------------------------------------
@@ -50,11 +50,11 @@ def test_p3_a4_plan_selects_the_small_group_row_format(group):
     specs = [
         make_moe_spec(
             quant_mode=q,
-            source_format="nrv2",
+            source_format="prq2",
             activation=activation,
             io_dtype="bfloat16",
             w13_layout="w13",
-            nrv2_group_size=group,
+            prq2_group_size=group,
         )
         for q in ("nvfp4", "w4a16")
     ]
@@ -62,9 +62,9 @@ def test_p3_a4_plan_selects_the_small_group_row_format(group):
         specs, num_experts=2, hidden_size=256, intermediate_size=256
     )
     assert (
-        dataclasses.replace(plan, nrv_codec="p3").w4a16_scale_format == f"nrv3_r{group}"
+        dataclasses.replace(plan, prq_codec="p3").w4a16_scale_format == f"prq3_r{group}"
     )
-    assert plan.w4a16_scale_format == f"nrv2_r{group}"  # P2 unchanged
+    assert plan.w4a16_scale_format == f"prq2_r{group}"  # P2 unchanged
 
 
 def _public_plan(
@@ -76,7 +76,7 @@ def _public_plan(
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2", nrv2_group_size=group, w13_layout="w13", nrv_codec="p3"
+            format="prq2", prq2_group_size=group, w13_layout="w13", prq_codec="p3"
         ),
         activation=moe.ActivationSpec(
             mode=mode,
@@ -91,9 +91,9 @@ def _public_plan(
 @pytest.mark.parametrize("group", [16, 32])
 def test_p3_public_plan_admits_small_groups_with_an_a16_cutoff(group):
     plan = _public_plan(group)._impl
-    assert plan.w4a16_scale_format == f"nrv3_r{group}" and plan.nrv_codec == "p3"
+    assert plan.w4a16_scale_format == f"prq3_r{group}" and plan.prq_codec == "p3"
     gemma = _public_plan(group, "gelu_tanh", (2, 2816, 704))._impl
-    assert gemma.w4a16_scale_format == f"nrv3_r{group}"
+    assert gemma.w4a16_scale_format == f"prq3_r{group}"
 
 
 @pytest.mark.parametrize(
@@ -112,7 +112,7 @@ def test_p3_small_group_rejections_stay(kwargs, match):
 
 
 def scale_row_bytes(group, chunks):
-    """nvfp4_phase1.nrv3_small_group_row_bytes."""
+    """prq_staging.prq3_small_group_row_bytes."""
     window = 16 * chunks
     slices = max((x + window - 1) // SLICE + 1 for x in (0, 8, 16))
     groups = slices * (4 // (group // 16))
@@ -121,12 +121,12 @@ def scale_row_bytes(group, chunks):
 
 
 def sg_slot_bytes(chunks, group):
-    """nvfp4_phase1.nrv3_small_group_slot_bytes."""
+    """prq_staging.prq3_small_group_slot_bytes."""
     return seed_area(chunks) + 128 * scale_row_bytes(group, chunks)
 
 
 def sg_pipeline(units, gated, stage_bytes, stages, slots, group):
-    """nvfp4_phase1.nrv3_small_group_pipeline."""
+    """prq_staging.prq3_small_group_pipeline."""
     chunks = 2 if gated else 4
     halves = 2 if gated else 1
     slot = sg_slot_bytes(chunks, group)
@@ -162,7 +162,7 @@ def test_scale_rows_hold_every_touched_slice():
 def stage_window_sg(
     plane, scales, slot, row_base, units, g16, row_limit, block, chunks
 ):
-    """Model of stage_nrv3_seed_window_small_groups: (dst, bytes) copies."""
+    """Model of stage_prq3_seed_window_small_groups: (dst, bytes) copies."""
     window = 16 * chunks
     row_bytes = units * SLICE
     per = 4 // g16
@@ -199,7 +199,7 @@ def stage_window_sg(
 
 
 def b_fragments_sg(buf, tags, slots, slot_bytes, units, g16, row_limit, k64, chunks):
-    """Model of nrv3_b_fragments_small_groups: {(row, word): (container, sign
+    """Model of prq3_b_fragments_small_groups: {(row, word): (container, sign
     byte, SFB word)} for all lanes."""
     window_bytes = 16 * chunks
     per = 4 // g16
@@ -234,7 +234,7 @@ def b_fragments_sg(buf, tags, slots, slot_bytes, units, g16, row_limit, k64, chu
         first_slice = max(window * window_bytes - rshift, 0) // SLICE
         offset = (b_row * groups + first_slice * per) & 3
         base = (window % slots) * slot_bytes + seed_area(chunks) + b_row * scale_row
-        first = offset + (k64 - first_slice) * per  # nrv2_small_group_scales
+        first = offset + (k64 - first_slice) * per  # prq2_small_group_scales
         blocks = [read(base + first + b // g16, window) for b in range(4)]
         sfb = sum((blocks[b] & 0x7F) << (8 * b) for b in range(4))
         lo_byte = ((c * 3) >> 2) << 2
@@ -363,7 +363,7 @@ def test_p3_small_group_model_rejects_a_ring_too_deep():
 
 
 def _p2_pipeline(gated, tile_m):
-    """nvfp4_phase1._nrv2_pipeline."""
+    """prq_staging._prq2_pipeline."""
     return (4, 2, 4) if gated else (4, 3, 3 if tile_m == 128 else 4)
 
 
@@ -393,46 +393,47 @@ def test_p3_small_group_layout_fits_two_ctas(gated, tile_m, units, group):
 
 
 def test_p3_small_group_constants_match_the_kernel():
-    """On a CuTe host: kernel helpers and set_nrv3_small_groups layouts match the models."""
+    """On a CuTe host: kernel helpers and set_prq3_small_groups layouts match the models."""
     pytest.importorskip("cutlass")
     from b12x.moe._shared.kernels import nvfp4_phase1 as p1
+    from b12x.moe._shared.kernels import prq_staging as ps
     from b12x.moe._shared.kernels import nvfp4_phase2 as p2
 
     for group, chunks in itertools.product((16, 32), (2, 4)):
-        assert p1.nrv3_small_group_row_bytes(group, chunks) == scale_row_bytes(
+        assert ps.prq3_small_group_row_bytes(group, chunks) == scale_row_bytes(
             group, chunks
         )
-        assert p1.nrv3_small_group_slot_bytes(chunks, group) == sg_slot_bytes(
+        assert ps.prq3_small_group_slot_bytes(chunks, group) == sg_slot_bytes(
             chunks, group
         )
     for group, activation, units in itertools.product(
         (16, 32), ("relu2", "silu", "gelu_tanh"), (16, 40, 44, 64)
     ):
-        k = p1.Nvfp4MaterializedPhase1Kernel(activation=activation, nrv2=True)
-        _, base_slots, base_stages = p1._nrv2_pipeline(k.is_gated, k.tile_m, phase=1)
-        k.set_nrv3(units)
-        k.set_nrv3_small_groups(group, units)
+        k = p1.Nvfp4MaterializedPhase1Kernel(activation=activation, prq2=True)
+        _, base_slots, base_stages = ps._prq2_pipeline(k.is_gated, k.tile_m, phase=1)
+        k.set_prq3(units)
+        k.set_prq3_small_groups(group, units)
         expect = sg_pipeline(
             units, k.is_gated, k.stage_bytes, base_stages, base_slots, group
         )
-        assert (k.nrv3_chunks, k.nrv2_slots, k.stages, k.nrv2_max_ring) == expect
-        assert k.nrv2_slot_bytes == sg_slot_bytes(k.nrv3_chunks, group)
+        assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
+        assert k.prq2_slot_bytes == sg_slot_bytes(k.prq3_chunks, group)
         assert k.shared_bytes <= max(SHARED_LIMIT, k.epilogue_bytes)
     for group, units in itertools.product((16, 32), (10, 11, 12, 21, 24, 42)):
-        k = p2.Nvfp4MaterializedPhase2Kernel(nrv2=True)
-        _, base_slots, base_stages = p1._nrv2_pipeline(False, k.tile_m, phase=2)
-        k.set_nrv3(units)
-        k.set_nrv3_small_groups(group)
+        k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
+        _, base_slots, base_stages = ps._prq2_pipeline(False, k.tile_m, phase=2)
+        k.set_prq3(units)
+        k.set_prq3_small_groups(group)
         expect = sg_pipeline(
             units, False, k.stage_bytes, base_stages, base_slots, group
         )
-        assert (k.nrv3_chunks, k.nrv2_slots, k.stages, k.nrv2_max_ring) == expect
+        assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
         assert k.shared_bytes <= SHARED_LIMIT
     with pytest.raises(ValueError, match="FC2 G64"):
-        k = p2.Nvfp4MaterializedPhase2Kernel(nrv2=True)
-        k.set_nrv3(11)
-        k.set_nrv2_fc2_g64(11)
-        k.set_nrv3_small_groups(32)
+        k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
+        k.set_prq3(11)
+        k.set_prq2_fc2_g64(11)
+        k.set_prq3_small_groups(32)
 
 
 # --- fused A4 loop and A16: per-word groups of one aligned scale word ----------------
@@ -496,7 +497,7 @@ def _random_p3(e, n13, h, i, gen, device, group, replicate_from=None):
             )
         return s.to(device)
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(n13, h),
         w2_seeds=seeds(h, i).view(torch.uint8),
@@ -507,7 +508,7 @@ def _random_p3(e, n13, h, i, gen, device, group, replicate_from=None):
 def _with_scales(weights, w13_scales, w2_scales):
     from b12x.moe import fused_moe as moe
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=weights.w13_seeds,
         w13_scales=w13_scales,
         w2_seeds=weights.w2_seeds,
@@ -521,7 +522,7 @@ def _plan(geometry, activation, group, cutoff=0):
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2", nrv2_group_size=group, w13_layout="w13", nrv_codec="p3"
+            format="prq2", prq2_group_size=group, w13_layout="w13", prq_codec="p3"
         ),
         activation=moe.ActivationSpec(
             mode="a4",
@@ -537,13 +538,13 @@ def _p3_control(weights, geometry, activation, device):
     """ModelOpt NVFP4 experts with the expanded P3 payload and per-K16 scales."""
     from b12x.moe import fused_moe as moe
 
-    from .nrv2_validation import expand_nrv2_projection
+    from .prq2_validation import expand_prq2_projection
 
     e, h, i = geometry
-    up, up_sf = expand_nrv2_projection(
+    up, up_sf = expand_prq2_projection(
         weights.w13_seeds, weights.w13_scales, codec="p3"
     )
-    down, down_sf = expand_nrv2_projection(
+    down, down_sf = expand_prq2_projection(
         weights.w2_seeds, weights.w2_scales, codec="p3"
     )
     one = torch.ones(1, dtype=torch.float32, device=device)
@@ -608,7 +609,7 @@ GPU_TOKENS = [1, 8, 128, 512]
 
 
 def _staged_override(tokens, activation):
-    from .test_nrv2_small_groups import _staged_config
+    from .test_prq2_small_groups import _staged_config
 
     return _staged_config() if tokens > 128 and activation == "relu2" else None
 
@@ -624,15 +625,15 @@ def test_p3_small_group_a4_matches_the_fp32_a4_reference(
     expanded NVFP4 control runs as a report line only: at Nemotron-H 432 x 2304, N 128,
     G16 its own path is 2.4x further from this reference (relative L2 0.0055) than
     P3 (0.0023), which made the control bound fail by 0.0006 (gate-p3g-2).  The
-    report runs only with NRV_SMALL_GROUP_NVFP4_REPORT=1 (it expands all experts)."""
+    report runs only with PRQ_SMALL_GROUP_NVFP4_REPORT=1 (it expands all experts)."""
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import check_a4_equivalence
-    from .test_nrv2_small_groups import _check_close, _run
-    from .test_nrv3_staged import _routes
+    from .prq2_validation import check_a4_equivalence
+    from .test_prq2_small_groups import _check_close, _run
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(3303 + group)
@@ -642,7 +643,7 @@ def test_p3_small_group_a4_matches_the_fp32_a4_reference(
     experts = moe.prepare_weights(
         plan=_plan(geometry, activation, group), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == f"nrv3_r{group}"
+    assert experts.plan._impl.w4a16_scale_format == f"prq3_r{group}"
     _no_weight_copy(experts, weights)
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     plan, actual = _run(experts, x, ids, route_weights)
@@ -650,7 +651,7 @@ def test_p3_small_group_a4_matches_the_fp32_a4_reference(
     assert query.quant_mode == "nvfp4"
     expected = _fp32_reference(weights, x, ids, route_weights, activation, a4=True)
     _check_close(actual, expected, f"A4 N={tokens}")
-    if os.environ.get("NRV_SMALL_GROUP_NVFP4_REPORT") != "1":
+    if os.environ.get("PRQ_SMALL_GROUP_NVFP4_REPORT") != "1":
         return  # the report-only control expands every expert (> 8 GB at 432 x 2304)
     control = _p3_control(weights, geometry, activation, device)
     _, nvfp4 = _run(
@@ -683,9 +684,9 @@ def test_p3_replicated_small_groups_equal_the_g128_kernel(
 
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import check_a4_equivalence
-    from .test_nrv2_small_groups import _g128_scales, _run
-    from .test_nrv3_staged import _routes
+    from .prq2_validation import check_a4_equivalence
+    from .test_prq2_small_groups import _g128_scales, _run
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(1283 + group)
@@ -726,7 +727,7 @@ def test_p3_replicated_small_groups_equal_the_g128_kernel(
 def _fp32_reference(weights, x, ids, route_weights, activation, a4):
     """FP32 MoE reference on the decoded P3 weights (any scale group). a4: NVFP4
     input and intermediate as the A4 kernels; else BF16 activations (A16)."""
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
     def decode(seeds, scales):
         words = expand_words(P3, seeds)
@@ -777,12 +778,12 @@ def test_p3_small_group_a16_decode_on_the_a4_planes(
     geometry, topk, activation, tokens, group
 ):
     """Decode at or below a16_max_tokens (128) runs W4A16 (BF16 activations) on the
-    nrv3_r32/r16 planes. FP32 reference; CUDA graph replay equals eager."""
+    prq3_r32/r16 planes. FP32 reference; CUDA graph replay equals eager."""
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from .test_nrv2_small_groups import _check_close, _run
-    from .test_nrv3_staged import _routes
+    from .test_prq2_small_groups import _check_close, _run
+    from .test_prq3_staged import _routes
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(1600 + group)
@@ -792,7 +793,7 @@ def test_p3_small_group_a16_decode_on_the_a4_planes(
     experts = moe.prepare_weights(
         plan=_plan(geometry, activation, group, cutoff=128), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == f"nrv3_r{group}"
+    assert experts.plan._impl.w4a16_scale_format == f"prq3_r{group}"
     _no_weight_copy(experts, weights)
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     exec_plan, actual, replayed = _run(experts, x, ids, route_weights, graph=True)
@@ -816,8 +817,8 @@ def test_p3_small_group_a4_graph_replay_equals_eager(case, tokens, group):
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from .test_nrv2_small_groups import _run
-    from .test_nrv3_staged import _routes
+    from .test_prq2_small_groups import _run
+    from .test_prq3_staged import _routes
 
     (e, h, i), topk, activation = GPU_CASES[case]
     gen = torch.Generator().manual_seed(2200 + group)

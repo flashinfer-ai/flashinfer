@@ -1,8 +1,8 @@
-"""P3 (NRV3) staged phase kernels (nvfp4_phase1/2 set_nrv3): CPU models and GPU checks.
+"""P3 (PRQ3) staged phase kernels (nvfp4_phase1/2 set_prq3): CPU models and GPU checks.
 
-The CPU models copy the index arithmetic of stage_nrv3_seed_window,
-nrv3_b_fragments, and nrv3_seed_addr (nvfp4_phase1.py) and the K-loop schedule
-of _nrv2_k_loop.  They check, for every case, that each cp.async is 16-byte
+The CPU models copy the index arithmetic of stage_prq3_seed_window,
+prq3_b_fragments, and prq3_seed_addr (prq_staging.py) and the K-loop schedule
+of _prq2_k_loop.  They check, for every case, that each cp.async is 16-byte
 aligned, stays inside the seed and scale planes, and copies a chunk of one
 aligned memory window that holds a byte of its row; that every byte a fragment
 load reads was copied by the window it expects and landed before the read; that
@@ -16,13 +16,13 @@ import itertools
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import P3, expand_words, pack_p3_seeds
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from b12x._lib.prq_codec import P3, expand_words, pack_p3_seeds
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 SLICE = 24  # P3 seed bytes per row and K64 slice (P3.seed_bytes(64))
 SCALE_ROW = 8  # two aligned scale words per row and slot
 M32 = 0xFFFFFFFF
-# nvfp4_phase1.NRV3_SHARED_LIMIT: the gated P2 phase 1 layout (4 A stages of M64,
+# prq_staging.PRQ3_SHARED_LIMIT: the gated P2 phase 1 layout (4 A stages of M64,
 # two halves of two 64-byte-line slots), which runs two CTAs per SM.
 SHARED_LIMIT = 4 * 64 * 36 + 2 * 2 * (128 * 64 + 128 * SCALE_ROW)
 
@@ -32,39 +32,39 @@ def seed_area(chunks):
 
 
 def slot_bytes(chunks):
-    """nvfp4_phase1.nrv2_slot_bytes."""
+    """prq_staging.prq2_slot_bytes."""
     return seed_area(chunks) + 128 * SCALE_ROW
 
 
 def slot_offset(row, chunk, chunks):
-    """nvfp4_phase1.nrv2_slot_offset."""
+    """prq_staging.prq2_slot_offset."""
     return row * 16 * chunks + ((chunk ^ ((row // (8 // chunks)) & (chunks - 1))) << 4)
 
 
 def row_shift(row, units, chunks):
-    """nvfp4_phase1.nrv3_row_shift."""
+    """prq_staging.prq3_row_shift."""
     return (row * units * SLICE) & (16 * chunks - 1)
 
 
 def window_count(units, chunks):
-    """nvfp4_phase1.nrv3_window_count."""
+    """prq_staging.prq3_window_count."""
     row_bytes = units * SLICE
     lowbit = min(row_bytes & -row_bytes, 16 * chunks)
     return (row_bytes + 32 * chunks - 1 - lowbit) // (16 * chunks)
 
 
 def freed(k64, chunks):
-    """nvfp4_phase1.nrv3_freed_windows."""
+    """prq_staging.prq3_freed_windows."""
     return k64 * SLICE // (16 * chunks)
 
 
 def issues(k64, chunks):
-    """_nrv2_k_loop P3 issue test: freed * window > 24 (k - 1)."""
+    """_prq2_k_loop P3 issue test: freed * window > 24 (k - 1)."""
     return freed(k64, chunks) * 16 * chunks > (k64 - 1) * SLICE
 
 
 def max_ring(units, slots, chunks):
-    """nvfp4_phase1.nrv3_max_ring."""
+    """prq_staging.prq3_max_ring."""
     window = 16 * chunks
     row_bytes = SLICE * units
     max_shift = window - min(row_bytes & -row_bytes, window)
@@ -84,7 +84,7 @@ def max_ring(units, slots, chunks):
 
 
 def pipeline(units, gated, stage_bytes, stages, slots):
-    """nvfp4_phase1.nrv3_pipeline."""
+    """prq_staging.prq3_pipeline."""
     chunks = 2 if gated else 4
     halves = 2 if gated else 1
     for n in (slots + 1, slots):
@@ -101,7 +101,7 @@ def pipeline(units, gated, stage_bytes, stages, slots):
 def stage_window(
     plane, scales, slot, row_base, units, groups, group_units, row_limit, block, chunks
 ):
-    """Model of stage_nrv3_seed_window: (dst, bytes) copies; checks alignment and bounds."""
+    """Model of stage_prq3_seed_window: (dst, bytes) copies; checks alignment and bounds."""
     window = 16 * chunks
     row_bytes = units * SLICE
     copies = []
@@ -148,7 +148,7 @@ def stage_window(
 
 
 def seed_addr(slots, chunks, row, byte):
-    """nvfp4_phase1.nrv3_seed_addr (slots_base 0): (address, window)."""
+    """prq_staging.prq3_seed_addr (slots_base 0): (address, window)."""
     assert byte >= 0
     window = byte // (16 * chunks)
     addr = (window % slots) * slot_bytes(chunks) + slot_offset(
@@ -171,7 +171,7 @@ def u32(buf, tags, slots, chunks, row, byte, k64):
 
 
 def b_fragments(buf, tags, slots, units, groups, group_units, row_limit, k64, chunks):
-    """Model of nrv3_b_fragments: {(row, word): (container, scale byte)} for all lanes."""
+    """Model of prq3_b_fragments: {(row, word): (container, scale byte)} for all lanes."""
     window_bytes = 16 * chunks
     out = {}
     for warp, g, lane in itertools.product(range(4), range(4), range(32)):
@@ -209,7 +209,7 @@ def b_fragments(buf, tags, slots, units, groups, group_units, row_limit, k64, ch
 
 
 def run_model(units, group_units, slots, ring, row_base, row_limit, chunks, seed=0):
-    """Simulate the _nrv2_k_loop schedule of one 128-row task and check every read."""
+    """Simulate the _prq2_k_loop schedule of one 128-row task and check every read."""
     groups = units // group_units
     rows = row_base + 256  # one task plus slack rows after it
     gen = torch.Generator().manual_seed(seed)
@@ -334,7 +334,7 @@ def test_p3_byte_counts_use_the_codec():
 
 
 def _p2_pipeline(gated, tile_m):
-    """nvfp4_phase1._nrv2_pipeline."""
+    """prq_staging._prq2_pipeline."""
     return (4, 2, 4) if gated else (4, 3, 3 if tile_m == 128 else 4)
 
 
@@ -346,7 +346,7 @@ LAYOUTS += [(False, m, u) for m in (64, 128) for u in (11, 12, 16, 21, 22, 24, 4
 
 @pytest.mark.parametrize("gated,tile_m,units", LAYOUTS)
 def test_p3_phase_shared_memory_fits_two_ctas(gated, tile_m, units):
-    """set_nrv3 layout: A ring (stages capped by the P3 ring bound) + seed slots fit
+    """set_prq3 layout: A ring (stages capped by the P3 ring bound) + seed slots fit
     the largest P2 phase layout (two CTAs per SM)."""
     _, slots, stages = _p2_pipeline(gated, tile_m)
     halves = 2 if gated else 1
@@ -358,7 +358,7 @@ def test_p3_phase_shared_memory_fits_two_ctas(gated, tile_m, units):
         <= SHARED_LIMIT
         <= 50 * 1024
     )
-    # The short-tile ring (_nrv2_k_loop for a_rows <= 32) never drops below 2.
+    # The short-tile ring (_prq2_k_loop for a_rows <= 32) never drops below 2.
     assert min(8, ring, n_stages * stage_bytes // (32 * 36)) >= 2
 
 
@@ -383,61 +383,62 @@ def test_p3_layout_choices():
 
 
 def test_phase_setters_keep_the_final_layout():
-    """On a CuTe host: set_nrv_w2s runs once, and a later K-parity call keeps the
+    """On a CuTe host: set_prq_w2s runs once, and a later K-parity call keeps the
     ring that FC2 G64 or an odd K64 count of P2 G32/G16 needs."""
     pytest.importorskip("cutlass")
     from b12x.moe._shared.kernels import nvfp4_phase1 as p1
     from b12x.moe._shared.kernels import nvfp4_phase2 as p2
 
     for k in (
-        p1.Nvfp4MaterializedPhase1Kernel(activation="relu2", nrv2=True),
-        p2.Nvfp4MaterializedPhase2Kernel(nrv2=True),
+        p1.Nvfp4MaterializedPhase1Kernel(activation="relu2", prq2=True),
+        p2.Nvfp4MaterializedPhase2Kernel(prq2=True),
     ):
-        k.set_nrv_w2s()
+        k.set_prq_w2s()
         shared = k.shared_bytes
-        with pytest.raises(RuntimeError, match="set_nrv_w2s"):
-            k.set_nrv_w2s()
+        with pytest.raises(RuntimeError, match="set_prq_w2s"):
+            k.set_prq_w2s()
         assert k.shared_bytes == shared
     for setup in (
-        lambda k: k.set_nrv2_fc2_g64(11),
-        lambda k: k.set_nrv2_small_groups(16, 11),
+        lambda k: k.set_prq2_fc2_g64(11),
+        lambda k: k.set_prq2_small_groups(16, 11),
     ):
-        k = p2.Nvfp4MaterializedPhase2Kernel(nrv2=True)
+        k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
         setup(k)
-        ring = k.nrv2_max_ring
-        k.set_nrv2_k_parity(odd=True)
-        assert k.nrv2_max_ring == ring and k.stages <= ring
+        ring = k.prq2_max_ring
+        k.set_prq2_k_parity(odd=True)
+        assert k.prq2_max_ring == ring and k.stages <= ring
 
 
 def test_p3_constants_match_the_kernel():
-    """On a CuTe host: the kernel helpers and set_nrv3 layouts match the models."""
+    """On a CuTe host: the kernel helpers and set_prq3 layouts match the models."""
     pytest.importorskip("cutlass")
     from b12x.moe._shared.kernels import nvfp4_phase1 as p1
+    from b12x.moe._shared.kernels import prq_staging as ps
     from b12x.moe._shared.kernels import nvfp4_phase2 as p2
 
-    assert p1.NRV3_SLICE_BYTES == SLICE and p1.NRV3_SHARED_LIMIT == SHARED_LIMIT
+    assert ps.PRQ3_SLICE_BYTES == SLICE and ps.PRQ3_SHARED_LIMIT == SHARED_LIMIT
     for units, slots, chunks in itertools.product(range(1, 70), (2, 3, 4, 5), (2, 4)):
-        assert p1.nrv3_max_ring(units, slots, chunks) == max_ring(units, slots, chunks)
+        assert ps.prq3_max_ring(units, slots, chunks) == max_ring(units, slots, chunks)
     for activation, units in itertools.product(
         ("relu2", "silu", "gelu_tanh"), (12, 16, 22, 44, 64)
     ):
-        k = p1.Nvfp4MaterializedPhase1Kernel(activation=activation, nrv2=True)
-        p2_slots, p2_stages = k.nrv2_slots, k.stages
-        k.set_nrv3(units)
+        k = p1.Nvfp4MaterializedPhase1Kernel(activation=activation, prq2=True)
+        p2_slots, p2_stages = k.prq2_slots, k.stages
+        k.set_prq3(units)
         expect = pipeline(units, k.is_gated, k.stage_bytes, p2_stages, p2_slots)
-        assert (k.nrv3_chunks, k.nrv2_slots, k.stages, k.nrv2_max_ring) == expect
+        assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
         assert (
-            k.nrv2_slot_bytes == slot_bytes(k.nrv3_chunks)
+            k.prq2_slot_bytes == slot_bytes(k.prq3_chunks)
             and k.shared_bytes <= SHARED_LIMIT
         )
     for units in (10, 11, 21, 42):
-        k = p2.Nvfp4MaterializedPhase2Kernel(nrv2=True)
-        p2_slots, p2_stages = k.nrv2_slots, k.stages
-        k.set_nrv3(units)
+        k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
+        p2_slots, p2_stages = k.prq2_slots, k.stages
+        k.set_prq3(units)
         if units % 2:
-            k.set_nrv2_fc2_g64(units)
+            k.set_prq2_fc2_g64(units)
         expect = pipeline(units, False, k.stage_bytes, p2_stages, p2_slots)
-        assert (k.nrv3_chunks, k.nrv2_slots, k.stages, k.nrv2_max_ring) == expect
+        assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
         assert k.shared_bytes <= SHARED_LIMIT
 
 
@@ -462,11 +463,11 @@ def _plan(geometry, nonlinearity, w2_group=None):
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2",
-            nrv2_group_size=128,
+            format="prq2",
+            prq2_group_size=128,
             w13_layout="w13",
-            nrv_codec="p3",
-            nrv2_w2_group_size=w2_group,
+            prq_codec="p3",
+            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode="a4",
@@ -493,7 +494,7 @@ def _random_p3(e, n13, h, i, gen, device, w2_group=128):
             .to(device)
         )
 
-    return moe.NRV2Weights(
+    return moe.PRQ2Weights(
         w13_seeds=seeds(n13, h).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
         w2_seeds=seeds(h, i).view(torch.uint8),
@@ -504,13 +505,13 @@ def _random_p3(e, n13, h, i, gen, device, w2_group=128):
 def _nvfp4_control(weights, geometry, activation, device):
     from b12x.moe import fused_moe as moe
 
-    from .nrv2_validation import expand_nrv2_projection
+    from .prq2_validation import expand_prq2_projection
 
     e, h, i = geometry
-    up, up_sf = expand_nrv2_projection(
+    up, up_sf = expand_prq2_projection(
         weights.w13_seeds, weights.w13_scales, codec="p3"
     )
-    down, down_sf = expand_nrv2_projection(
+    down, down_sf = expand_prq2_projection(
         weights.w2_seeds, weights.w2_scales, codec="p3"
     )
     one = torch.ones(1, dtype=torch.float32, device=device)
@@ -560,14 +561,14 @@ def test_p3_staged_phases_match_the_nvfp4_control(geometry, topk, activation, to
 
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import check_a4_equivalence
-    from .test_nrv2_hybrid import _run
+    from .prq2_validation import check_a4_equivalence
+    from .test_prq2_hybrid import _run
 
     e, h, i = geometry
     gen = torch.Generator().manual_seed(3303)
     weights = _random_p3(e, (1 if activation == "relu2" else 2) * i, h, i, gen, device)
     experts = moe.prepare_weights(plan=_plan(geometry, activation), weights=weights)
-    assert experts.plan._impl.w4a16_scale_format == "nrv3_r128"
+    assert experts.plan._impl.w4a16_scale_format == "prq3_r128"
     control = _nvfp4_control(weights, geometry, activation, device)
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     plan, actual = _run(experts, x, ids, route_weights)
@@ -580,7 +581,7 @@ def test_p3_staged_phases_match_the_nvfp4_control(geometry, topk, activation, to
 
 
 def _decoded_p3(seeds, scales):
-    from b12x._lib.nrv_codec import E2M1_VALUES
+    from b12x._lib.prq_codec import E2M1_VALUES
 
     words = expand_words(P3, seeds)
     shifts = 4 * torch.arange(8, device=seeds.device)
@@ -597,9 +598,9 @@ def test_p3_staged_gemma4_i_704_fc2_g64(tokens):
     device = _require_gpu()
     from b12x.moe import fused_moe as moe
 
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
-    from .test_nrv2_hybrid import _run
+    from .test_prq2_hybrid import _run
 
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(7043)
@@ -607,7 +608,7 @@ def test_p3_staged_gemma4_i_704_fc2_g64(tokens):
     experts = moe.prepare_weights(
         plan=_plan((e, h, i), "gelu_tanh", w2_group=64), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == "nrv3_r128_w2g64"
+    assert experts.plan._impl.w4a16_scale_format == "prq3_r128_w2g64"
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     x = x * 4
     _, actual = _run(experts, x, ids, route_weights)

@@ -28,7 +28,7 @@ class WeightEncoding(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
-    NRV2 = "nrv2"
+    PRQ2 = "prq2"
 
 
 class ScaleEncoding(str, Enum):
@@ -42,11 +42,11 @@ class ScaleEncoding(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
-    NRV2_G16 = "nrv2_g16"
-    NRV2_G32 = "nrv2_g32"
-    NRV2_G64 = "nrv2_g64"
-    NRV2_G128 = "nrv2_g128"
-    NRV2_G128_W2G64 = "nrv2_g128_w2g64"
+    PRQ2_G16 = "prq2_g16"
+    PRQ2_G32 = "prq2_g32"
+    PRQ2_G64 = "prq2_g64"
+    PRQ2_G128 = "prq2_g128"
+    PRQ2_G128_W2G64 = "prq2_g128_w2g64"
 
 
 class WeightPacking(str, Enum):
@@ -60,7 +60,7 @@ class WeightPacking(str, Enum):
     IQ2_XS_COMPACT = "iq2_xs_compact"
     IQ2_XXS_COMPACT = "iq2_xxs_compact"
     Q8_0_COMPACT = "q8_0_compact"
-    NRV2_COMPACT = "nrv2_compact"
+    PRQ2_COMPACT = "prq2_compact"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -162,7 +162,7 @@ class BlockQuantWeights:
 IQ2XSWeights = BlockQuantWeights
 
 
-def _aligned_nrv2_a4_plane(tensor: torch.Tensor) -> torch.Tensor:
+def _aligned_prq2_a4_plane(tensor: torch.Tensor) -> torch.Tensor:
     """Retain aligned, exactly sized owned storage or copy a compact A4 plane.
 
     A view into a larger buffer (for example a prefix of a checkpoint blob) is
@@ -179,11 +179,11 @@ def _aligned_nrv2_a4_plane(tensor: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass(frozen=True)
-class NRV2Weights:
-    """Compact NRV2 seeds and signed E4M3 scales for both expert projections.
+class PRQ2Weights:
+    """Compact PRQ2 seeds and signed E4M3 scales for both expert projections.
 
     Seeds are uint8 bytes of the little-endian seed words: uint8[E,N,K/4] (P2),
-    uint8[E,N,K/8] (P1) or uint8[E,N,3K/8] (P3, nrv_codec.pack_p3_seeds(s).view(torch.uint8)).
+    uint8[E,N,K/8] (P1) or uint8[E,N,3K/8] (P3, prq_codec.pack_p3_seeds(s).view(torch.uint8)).
     Scales use E4M3[E,N,ceil(K/G)],
     where PackedSource declares G. Preparation preserves signed scale values.
     """
@@ -193,7 +193,7 @@ class NRV2Weights:
     w2_seeds: torch.Tensor
     w2_scales: torch.Tensor
     # W2-s A4 prefill: per-expert FP32 globals [E] (G = A_w / 2688,
-    # b12x._lib.nrv_codec.w2s_global), or None (block scale |g|, global 1).
+    # b12x._lib.prq_codec.w2s_global), or None (block scale |g|, global 1).
     w13_prefill_global: Optional[torch.Tensor] = None
     w2_prefill_global: Optional[torch.Tensor] = None
     # Static A4 activation scales: one FP32 value per projection, in the
@@ -209,9 +209,9 @@ class NRV2Weights:
 
     def __post_init__(self) -> None:
         if (self.w13_prefill_global is None) != (self.w2_prefill_global is None):
-            raise ValueError("NRV2Weights needs both prefill globals or neither")
+            raise ValueError("PRQ2Weights needs both prefill globals or neither")
         if (self.w13_input_scale is None) != (self.w2_input_scale is None):
-            raise ValueError("NRV2Weights needs both input scales or neither")
+            raise ValueError("PRQ2Weights needs both input scales or neither")
         for name in ("w13_input_scale", "w2_input_scale"):
             value = getattr(self, name)
             if value is not None and (
@@ -219,22 +219,22 @@ class NRV2Weights:
                 or value.dtype != torch.float32
                 or value.numel() != 1
             ):
-                raise TypeError(f"NRV2Weights.{name} must be one float32 value")
-        from b12x._lib.nrv_codec import seed_bytes_error
+                raise TypeError(f"PRQ2Weights.{name} must be one float32 value")
+        from b12x._lib.prq_codec import seed_bytes_error
 
         for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
             tensor = getattr(self, name)
             if name.endswith("seeds"):
-                error = seed_bytes_error(f"NRV2Weights.{name}", "[E,N,bytes]", tensor)
+                error = seed_bytes_error(f"PRQ2Weights.{name}", "[E,N,bytes]", tensor)
                 if error:
                     raise TypeError(error)
             dtypes = (
                 (torch.uint8,) if name.endswith("seeds") else (torch.float8_e4m3fn,)
             )
             if not isinstance(tensor, torch.Tensor) or tensor.dtype not in dtypes:
-                raise TypeError(f"NRV2Weights.{name} must be a {dtypes} tensor")
+                raise TypeError(f"PRQ2Weights.{name} must be a {dtypes} tensor")
             if tensor.ndim != 3:
-                raise ValueError(f"NRV2Weights.{name} must have three dimensions")
+                raise ValueError(f"PRQ2Weights.{name} must have three dimensions")
 
 
 @dataclass(frozen=True)
@@ -383,7 +383,7 @@ __all__ = [
     "PackedWeights",
     "IQ2XSWeights",
     "BlockQuantWeights",
-    "NRV2Weights",
+    "PRQ2Weights",
     "PreparedExperts",
     "PreparedWeightFormat",
     "ScaleEncoding",
