@@ -103,14 +103,15 @@ def _reference(input, weight, bias, use_pdl):
 
 
 def _parity_regular_cases(axes):
-    # Every program on every other shape (each shape by half of the programs),
-    # alternating the wide operands.
+    # Every program on every other shape. Program i is tile i // 4, bias
+    # (i // 2) % 2, PDL i % 2: each shape runs every tile with two of its four
+    # bias/PDL variants, and the wide operands alternate across tiles.
     shapes, programs, wides = axes
     return [
-        (shape, program, wides[(j // 2) % 2])
+        (shape, program, wides[(i // 4 + j // 2) % 2])
         for i, program in enumerate(programs)
         for j, shape in enumerate(shapes)
-        if (i + j) % 2 == 0
+        if (i % 2 + (i // 2) % 2 + i // 4 + j) % 2 == 0
     ]
 
 

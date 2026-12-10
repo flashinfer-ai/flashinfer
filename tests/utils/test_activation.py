@@ -52,7 +52,17 @@ _ACT_AND_MUL_GRID = {
 }
 
 
-@parametrize_product(_ACT_AND_MUL_GRID, regular=pairwise_product_cases)
+def _act_and_mul_regular(axes):
+    # 128 rows at dim 1710 / 3420 take the unrolled split kernel at vector width
+    # 2 / 4; pairwise misses those with PDL off.
+    cases = list(pairwise_product_cases(axes))
+    for case in ((1710, 1, 128, False), (3420, 1, 128, False)):
+        if case not in cases:
+            cases.append(case)
+    return cases
+
+
+@parametrize_product(_ACT_AND_MUL_GRID, regular=_act_and_mul_regular)
 def test_fused_silu_mul(dim, batch_size, seq_len, enable_pdl):
     x = torch.randn(batch_size, seq_len, 2 * dim).to(0).to(torch.float16)
     major, _ = get_compute_capability(x.device)
@@ -63,7 +73,7 @@ def test_fused_silu_mul(dim, batch_size, seq_len, enable_pdl):
     torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
-@parametrize_product(_ACT_AND_MUL_GRID, regular=pairwise_product_cases)
+@parametrize_product(_ACT_AND_MUL_GRID, regular=_act_and_mul_regular)
 def test_fused_gelu_tanh_mul(dim, batch_size, seq_len, enable_pdl):
     x = torch.randn(batch_size, seq_len, 2 * dim).to(0).to(torch.float16)
     major, _ = get_compute_capability(x.device)
@@ -74,7 +84,7 @@ def test_fused_gelu_tanh_mul(dim, batch_size, seq_len, enable_pdl):
     torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
-@parametrize_product(_ACT_AND_MUL_GRID, regular=pairwise_product_cases)
+@parametrize_product(_ACT_AND_MUL_GRID, regular=_act_and_mul_regular)
 def test_fused_gelu_mul(dim, batch_size, seq_len, enable_pdl):
     x = torch.randn(batch_size, seq_len, 2 * dim).to(0).to(torch.float16)
     major, _ = get_compute_capability(x.device)
