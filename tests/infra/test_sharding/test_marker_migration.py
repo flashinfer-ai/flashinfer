@@ -4,6 +4,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -359,7 +360,7 @@ def test_mixed_comm_files_assign_resources_per_case(tmp_path, filename, expected
             assert by_function.get(function, set()) == selected
 
 
-def _bi_suite(tmp_path, outcome="pass"):
+def _bi_suite(tmp_path, outcome="pass", world_sizes=(2, 4, 8)):
     _suite(tmp_path)
     conftest = tmp_path / "conftest.py"
     conftest.write_text(
@@ -371,13 +372,18 @@ def _bi_suite(tmp_path, outcome="pass"):
         "pass": "pass",
         "skip": "pytest.skip('missing backend')",
         "xfail": "pytest.xfail('known failure')",
+        "mixed": (
+            "if provider == 'legacy':\n"
+            "        pytest.skip('missing backend')\n"
+            "    pytest.xfail('known failure')"
+        ),
     }[outcome]
     source.write_text(
         f"""
 import pytest
 from tests.comm.test_helpers.distributed import gpu_cases
 pytestmark = pytest.mark.megamoe_bi
-@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
+@pytest.mark.parametrize("ep_world_size", gpu_cases({world_sizes}, launcher="torchrun"))
 @pytest.mark.parametrize("provider", ["legacy", "standard"])
 def test_bi(ep_world_size, provider):
     {action}
@@ -390,20 +396,16 @@ def test_bi(ep_world_size, provider):
     "capability,providers", [((10, 0), {"legacy", "standard"}), ((10, 7), {"standard"})]
 )
 def test_native_bi_collection_preserves_supported_rank_coverage(
-    tmp_path, capability, providers
+    tmp_path, monkeypatch, capability, providers
 ):
+    from scripts.infra.test_sharding.runner import _collect_nodes
+
     source = _bi_suite(tmp_path)
     conftest = tmp_path / "conftest.py"
     conftest.write_text(conftest.read_text().replace("(10, 0)", repr(capability)))
-    result = _run(
-        tmp_path,
-        "--collect-only",
-        "--gpu-resources-mode=multi",
-        "--flashinfer-collection-json=collection.json",
-        source.name,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    nodes = json.loads((tmp_path / "collection.json").read_text())["nodes"]
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "")
+    nodes = _collect_nodes(ROOT, source, 15, 1)
     assert len(nodes) == 3 * len(providers)
     assert {
         (
@@ -417,6 +419,54 @@ def test_native_bi_collection_preserves_supported_rank_coverage(
         any(f"[{provider}-" in node["nodeid"] for provider in providers)
         for node in nodes
     )
+
+
+def test_native_bi_runner_reports_rank_skips_as_failures(tmp_path):
+    pytest.importorskip("torch.distributed.run")
+    source = _bi_suite(tmp_path, "mixed", world_sizes=(2,))
+    # Exercise the real runner, torchrun and rank artifact merge.
+    output = tmp_path / "native"
+    env = _environment()
+    env.pop("MEGA_NO_DIST", None)
+    env.pop("CUTE_DSL_ARCH", None)
+    env["CUDA_VISIBLE_DEVICES"] = "0,1"
+    env["TORCHRUN_PREFIX"] = shlex.join(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1"]
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/infra/unit_test_runner.py"),
+            "run",
+            "--gpu-mode",
+            "multi",
+            "--workers",
+            "1",
+            "--test-path",
+            str(source),
+            "--junit-dir",
+            str(output),
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    summary = json.loads((output / "run-summary.json").read_text())
+    assert summary["outcomes"]["failed"] == 2
+    assert summary["outcomes"].get("skipped", 0) == 0
+    cases = [
+        case
+        for xml in output.glob("shards/*/units/*/batches/*.xml")
+        for case in ET.parse(xml).iter("testcase")
+    ]
+    assert len(cases) == 2
+    failures = [case.findtext("failure", default="") for case in cases]
+    assert all("BI qualification forbids skipped cases" in text for text in failures)
+    assert any("missing backend" in text for text in failures)
+    assert any("known failure" in text for text in failures)
 
 
 @pytest.mark.parametrize("outcome,expected", [("pass", 0), ("skip", 1), ("xfail", 1)])

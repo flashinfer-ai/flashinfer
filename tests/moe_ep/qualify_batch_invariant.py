@@ -141,7 +141,10 @@ def supported_case(nodeid, params, arch):
 
 def configure_native_qualification(config, items, capability, collecting):
     """Preserve BI qualification while the native runner owns rank launching."""
-    from scripts.infra.test_sharding.gpu_resources import resources_for_item
+    from scripts.infra.test_sharding.gpu_resources import (
+        matches_gpu_mode,
+        resources_for_item,
+    )
 
     # The standalone CLI already installs this gate and owns its stage selection.
     if any(
@@ -152,7 +155,9 @@ def configure_native_qualification(config, items, capability, collecting):
     arch = f"sm_{capability[0]}{capability[1]}"
     retained, excluded, qualified = [], [], []
     for item in items:
-        if item.get_closest_marker("megamoe_bi") is None:
+        if item.get_closest_marker("megamoe_bi") is None or not matches_gpu_mode(
+            item, "multi"
+        ):
             retained.append(item)
             continue
         params = getattr(getattr(item, "callspec", None), "params", {})

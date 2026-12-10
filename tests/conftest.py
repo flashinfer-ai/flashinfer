@@ -315,7 +315,12 @@ def pytest_collection_modifyitems(config, items):
     collecting_resources = (
         config.getoption("--flashinfer-collection-json", default=None) is not None
     )
-    if mode == "multi" and any(item.get_closest_marker("megamoe_bi") for item in items):
+    native_batch = config.getoption("--flashinfer-node-file", default=None) is not None
+    # The native runner selects GPU lanes from resource declarations. Its pytest
+    # subprocesses use the default direct-pytest resource mode.
+    if (mode == "multi" or collecting_resources or native_batch) and any(
+        item.get_closest_marker("megamoe_bi") for item in items
+    ):
         from tests.moe_ep.qualify_batch_invariant import configure_native_qualification
 
         configure_native_qualification(config, items, cc, collecting_resources)
