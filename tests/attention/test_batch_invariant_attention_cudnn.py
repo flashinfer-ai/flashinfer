@@ -22,7 +22,9 @@ H_Q, H_KV = 8, 2
 # low-bit KV caches, custom masks and D256 are SM100 / SM103 members (SM107's and SM12x's rows serve fp16 / bf16 at D64 / D128)
 _SM100_SM103 = ((10, 0), (10, 3))
 # per-tensor fp8 KV also on SM107 (cuDNN-FE #3336)
-_FP8_KV = _SM100_SM103 + ((10, 7),)
+# NVFP4 and per-(token, KV head) scales: SM90 (cuDNN-FE #3365 / #3366), SM100, SM103
+_LOW_BIT = ((9, 0),) + _SM100_SM103
+_FP8_KV = _LOW_BIT + ((10, 7),)
 _HALF_ONLY = ((10, 7), (12, 0), (12, 1))
 # where ``backend="auto"`` runs cuDNN's class: FlashInfer's has no kernel there
 _CUDNN_ROUTED = ((9, 0), (12, 0), (12, 1))
@@ -407,9 +409,10 @@ _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _skip_unless_low_bit(probe, what):
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip(f"cuDNN's class takes {what} on SM100 / SM103")
-    if not probe():
+    cc = torch.cuda.get_device_capability()
+    if cc not in (_FP8_KV if probe is cudnn_class.sm100_fp8_kv else _LOW_BIT):
+        pytest.skip(f"cuDNN's class does not take {what} on this architecture")
+    if not probe(cc):
         pytest.skip(f"this cuDNN-FE's batch-invariant SDPA does not serve {what}")
 
 
@@ -568,6 +571,7 @@ def test_token_head_scales_phases_agree_and_match_reference(d, kv_dtype):
         "th_ragged",
         "fp8_swizzle",
         "swizzle_page_6",
+        "fp8_page_4_sm90",
         "th_k_scale",
         "nvfp4_without_sf",
         "nvfp4_older_frontend",
@@ -576,9 +580,10 @@ def test_token_head_scales_phases_agree_and_match_reference(d, kv_dtype):
 )
 def test_low_bit_outside_the_class_raises(case, monkeypatch):
     """Low-bit caches outside cuDNN's class are refused with the typed error, at plan() or at run()."""
-    if torch.cuda.get_device_capability() not in _SM100_SM103:
-        pytest.skip("cuDNN's class takes low-bit KV caches on SM100 / SM103")
-    if not (cudnn_class.sm100_nvfp4_kv() and cudnn_class.sm100_token_head_kv()):
+    cc = torch.cuda.get_device_capability()
+    if cc not in _LOW_BIT:
+        pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM100 / SM103")
+    if not (cudnn_class.sm100_nvfp4_kv(cc) and cudnn_class.sm100_token_head_kv(cc)):
         pytest.skip(
             "this cuDNN-FE's batch-invariant SDPA does not serve NVFP4 / per-key scales"
         )
@@ -591,7 +596,9 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
         reqs, _ = _nvfp4_problem(d, dtype, lengths=(40, 24))
     else:
         reqs, _ = _th_problem(d, dtype, torch.float8_e4m3fn, lengths=(40, 24))
-    if case == "fp8_swizzle":
+    if case == "fp8_page_4_sm90" and cc != (9, 0):
+        pytest.skip("SM100 / SM103 serve low-bit KV at pages below 8")
+    if case in ("fp8_swizzle", "fp8_page_4_sm90"):
         reqs = _problem(d, dtype, lengths=(40, 24), kv_dtype=torch.float8_e4m3fn)
     i32 = dict(dtype=torch.int32, device="cuda")
     with pytest.raises(BatchInvariantUnsupportedError):
@@ -636,6 +643,8 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
             kw = dict(swizzle=True)
         elif case == "swizzle_page_6":
             kw = dict(swizzle=True, page=6)
+        elif case == "fp8_page_4_sm90":
+            kw = dict(page=4)
         elif case == "th_k_scale":
             kw = dict(k_scale=0.5)
         elif case == "nvfp4_without_sf":
@@ -645,8 +654,8 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
 
 def test_low_bit_fingerprints():
     """Each low-bit member has its own receipt; the scale values and the V block-scale layout do not enter it."""
-    if torch.cuda.get_device_capability() not in _SM100_SM103:
-        pytest.skip("cuDNN's class takes low-bit KV caches on SM100 / SM103")
+    if torch.cuda.get_device_capability() not in _LOW_BIT:
+        pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM100 / SM103")
     tags = {
         cudnn_class.fingerprint(128, kv_dtype=kv, use_token_head_sf=th)
         for kv, th in (
@@ -1375,8 +1384,8 @@ def test_fingerprint_names_the_class_the_wrappers_run():
         )
         == fp
     )
-    # an fp8 KV cache names its own member (D64 / D128 on SM100 / SM103); the scales are inputs
-    if torch.cuda.get_device_capability() in _SM100_SM103:
+    # an fp8 KV cache names its own member (D64 / D128); the scales are inputs
+    if torch.cuda.get_device_capability() in _FP8_KV:
         e4m3 = fingerprint(
             op, head_dim=128, device=torch.device("cuda"), kv_dtype=torch.float8_e4m3fn
         )
