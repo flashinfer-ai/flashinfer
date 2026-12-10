@@ -459,9 +459,11 @@ def chunk_gated_delta_rule_batch_invariant(
         (b - a) % CHUNK for a, b in zip(offs, offs[1:], strict=False)
     )
     slot_list = None
-    if default:
+    if whole and capturing(dev):
+        pass
+    elif default:
         slot_list = list(range(N))
-    elif not (whole and capturing(dev)):
+    else:
         slot_list = slots.tolist()
         if (
             len(set(slot_list)) != N
