@@ -1753,7 +1753,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         prq2_tmem_a=False,
         prq2_slab_stages=0,
         prq1_weights=False,
-        prq1_codebook="lcg64",
+        prq1_codebook="dual32",
         epilogue_warps=4,
         seed_box_words=4,
         scale_block_groups=0,
@@ -1802,8 +1802,8 @@ class Sm100BlockScaledGroupedGemmKernel:
         prq2_weights = prq2_weights or prq1_weights
         self.prq2_weights = prq2_weights
         self.prq1_weights = prq1_weights
-        # PRQ1 codebook: "lcg64" (default) or "dual32" (two 32-bit
-        # LCGs: low word 1664525 s + 1013904223, high word 1103515245 s + 12345).
+        # PRQ1 codebook: "dual32" (default; two 32-bit LCGs: low word
+        # 1664525 s + 1013904223, high word 1103515245 s + 12345) or "lcg64".
         if prq1_codebook not in ("lcg64", "dual32"):
             raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
         self.prq1_dual32 = prq1_weights and prq1_codebook == "dual32"

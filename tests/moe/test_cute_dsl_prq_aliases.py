@@ -29,7 +29,7 @@ STRING_ALIASES = [
     ("nrv2_w2a16", "prq2_w2a16"),
     ("nrv1_w1a16", "prq1_w1a16"),
     ("nrv2", "prq2"),
-    ("nrv1", "prq1"),
+    ("nrv1", "prq1_lcg64"),
     ("nrv1_dual32", "prq1_dual32"),
 ]
 

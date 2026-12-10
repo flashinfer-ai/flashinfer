@@ -121,7 +121,7 @@ def _run_a4(
         activation_type=activation.value,
         swiglu_limit=swiglu_limit,
         weight_dtype=(
-            ("prq1_dual32" if codebook == "dual32" else "prq1")
+            ("prq1_dual32" if codebook == "dual32" else "prq1_lcg64")
             if prq1
             else "float4_e2m1fn"
         ),

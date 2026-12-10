@@ -87,7 +87,9 @@ from ...quantization.nvfp4_quantization_utils import (
 )
 from ...utils import supported_compute_capability
 from .moe_utils import (
+    PRQ_WEIGHT_DTYPES,
     canonicalize_prq_name,
+    prq_weight_dtype,
     deprecated_alias_property,
     take_deprecated_kwarg,
     moe_output_memset_inplace,
@@ -822,20 +824,14 @@ def _moe_core_impl(
             if probe_weight is not None and probe_weight.dtype == torch.float8_e4m3fn
             else "float4_e2m1fn"
         )
-    if weight_dtype not in (
-        "float4_e2m1fn",
-        "float8_e4m3fn",
-        "prq2",
-        "prq1",
-        "prq1_dual32",
-    ):
+    if weight_dtype not in ("float4_e2m1fn", "float8_e4m3fn", *PRQ_WEIGHT_DTYPES):
         raise ValueError(f"Unsupported weight_dtype {weight_dtype!r}")
-    if weight_dtype in ("prq2", "prq1", "prq1_dual32") and (
+    if weight_dtype in PRQ_WEIGHT_DTYPES and (
         is_mxfp8 or not swap_ab or localized_weights
     ):
         # PRQ2 seeds decode into operand A of the swap-AB kernels only.
         raise ValueError("PRQ2 weights require NVFP4 activations and swap_ab=True")
-    if weight_dtype in ("prq2", "prq1", "prq1_dual32") and any(
+    if weight_dtype in PRQ_WEIGHT_DTYPES and any(
         w.shape[0] != num_local_experts for w in (w1_weight, w2_weight)
     ):
         raise ValueError("PRQ seeds must have num_local_experts experts")
@@ -1065,7 +1061,7 @@ def _moe_core_impl(
             "k_steps": gemm2_k_steps,
             "use_clc_scheduler": gemm2_use_clc_scheduler,
         }
-        if weight_dtype in ("prq2", "prq1", "prq1_dual32"):
+        if weight_dtype in PRQ_WEIGHT_DTYPES:
             # One placement for both GEMMs, or a (gemm1, gemm2) pair.
             operand_a = (
                 (prq2_operand_a, prq2_operand_a)
@@ -1755,7 +1751,7 @@ class CuteDslMoEWrapper:
             raise ValueError(
                 f"prq1_codebook={prq1_codebook!r} needs 'lcg64' or 'dual32'"
             )
-        self.prq1_codebook = prq1_codebook if quant_mode == "prq1_w1a4" else "lcg64"
+        self.prq1_codebook = prq1_codebook if quant_mode == "prq1_w1a4" else "dual32"
         _check_prq2_supported(quant_mode, swap_ab, device)
         if swap_ab:
             from ..prepare import _cute_dsl_gated_weight_group_size
@@ -1975,9 +1971,7 @@ class CuteDslMoEWrapper:
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
-            weight_dtype={"prq2_w2a4": "prq2", "prq1_w1a4": "prq1"}.get(self.quant_mode)
-            if self.prq1_codebook == "lcg64"
-            else "prq1_dual32",
+            weight_dtype=prq_weight_dtype(self.quant_mode, self.prq1_codebook),
             prq2_operand_a=kwargs.get("prq2_operand_a"),
             gemm1_epilogue_warps=kwargs.get("gemm1_epilogue_warps", 4),
         )
@@ -2143,7 +2137,7 @@ class CuteDslMoEWrapper:
 
         if self.swap_ab:
             op_name += "::SwapAB"
-        if self.prq1_codebook != "lcg64":
+        if self.prq1_codebook != "dual32":
             op_name += f"::{self.prq1_codebook}"
         if runner is None:
             raise RuntimeError(f"{self.quant_mode} runner was not initialized")
@@ -2644,7 +2638,7 @@ def cute_dsl_fused_moe(
     if prq1_codebook not in ("lcg64", "dual32"):
         raise ValueError(f"prq1_codebook={prq1_codebook!r} needs 'lcg64' or 'dual32'")
     if quant_mode not in ("prq1_w1a4", "prq1_w1a16"):
-        prq1_codebook = "lcg64"  # neutral value: no codebook tag in the tuner keys
+        prq1_codebook = "dual32"  # neutral value: no codebook tag in the tuner keys
 
     if num_local_experts is None:
         num_local_experts = num_experts
@@ -2804,7 +2798,7 @@ def cute_dsl_fused_moe(
 
     if swap_ab:
         op_name += "::SwapAB"
-    if prq1_codebook != "lcg64":
+    if prq1_codebook != "dual32":
         op_name += f"::{prq1_codebook}"
     if tactic is not None:
         return runners[0](inputs, tactic=tactic, aux_stream=aux_stream, **recipe_kwargs)

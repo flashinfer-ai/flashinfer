@@ -405,7 +405,7 @@ class Sm100W4A16GroupedGemmKernel:
         enable_iket: bool = False,
         prq2_weights: bool = False,
         prq1_weights: bool = False,
-        prq1_codebook: str = "lcg64",
+        prq1_codebook: str = "dual32",
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
         # PRQ2: operand A is int32 seed pairs [E, N, K/16] (16 weights each) and
@@ -416,7 +416,7 @@ class Sm100W4A16GroupedGemmKernel:
         # uses the PRQ2 seed path; one 16-byte chunk holds 128 weights, not 64.
         self.prq2_weights = prq2_weights or prq1_weights
         self.prq1_weights = prq1_weights
-        # PRQ1 codebook: "lcg64" (default) or "dual32" (same storage).
+        # PRQ1 codebook: "dual32" (default) or "lcg64" (same storage).
         if prq1_codebook not in ("lcg64", "dual32"):
             raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
         self.prq1_dual32 = bool(prq1_weights) and prq1_codebook == "dual32"

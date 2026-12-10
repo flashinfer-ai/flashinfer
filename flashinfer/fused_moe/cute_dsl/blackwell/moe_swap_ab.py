@@ -102,8 +102,8 @@ def _run_blockscaled_gemm(
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
-    # False, or the seed codec ("prq2", "prq1" or "prq1_dual32") from
-    # _prq2_weight_check.
+    # False, or the seed codec ("prq2", "prq1", "prq1_dual32" or "prq1_lcg64")
+    # from _prq2_weight_check.
     prq2_weights=False,
     prq2_operand_a: Optional[str] = None,
     epilogue_warps: int = 4,
@@ -118,8 +118,8 @@ def _run_blockscaled_gemm(
             f"Unsupported block-scaled cache policy: {activation_cache_policy!r}"
         )
     activation_cache_hint = cache_policies[activation_cache_policy]
-    prq1_weights = prq2_weights in (PRQ1_WEIGHT_DTYPE, PRQ1_DUAL32_WEIGHT_DTYPE)
-    prq1_codebook = "dual32" if prq2_weights == PRQ1_DUAL32_WEIGHT_DTYPE else "lcg64"
+    prq1_weights = prq2_weights in PRQ1_WEIGHT_DTYPES
+    prq1_codebook = "lcg64" if prq2_weights == PRQ1_LCG64_WEIGHT_DTYPE else "dual32"
     prq2_weights = bool(prq2_weights)
     if output.dtype == torch.uint8:
         output_dtype = cutlass.Float4E2M1FN
@@ -356,10 +356,17 @@ def _run_blockscaled_gemm(
 
 
 PRQ2_WEIGHT_DTYPE = "prq2"
+# PRQ1 seeds expand with the dual32 codebook ("prq1", or the explicit
+# "prq1_dual32"), or with lcg64 ("prq1_lcg64"); the storage is the same.
 PRQ1_WEIGHT_DTYPE = "prq1"
-# PRQ1 seeds with the dual32 codebook (same storage, other expansion).
 PRQ1_DUAL32_WEIGHT_DTYPE = "prq1_dual32"
-SEED_WEIGHT_DTYPES = (PRQ2_WEIGHT_DTYPE, PRQ1_WEIGHT_DTYPE, PRQ1_DUAL32_WEIGHT_DTYPE)
+PRQ1_LCG64_WEIGHT_DTYPE = "prq1_lcg64"
+PRQ1_WEIGHT_DTYPES = (
+    PRQ1_WEIGHT_DTYPE,
+    PRQ1_DUAL32_WEIGHT_DTYPE,
+    PRQ1_LCG64_WEIGHT_DTYPE,
+)
+SEED_WEIGHT_DTYPES = (PRQ2_WEIGHT_DTYPE, *PRQ1_WEIGHT_DTYPES)
 
 
 def _prq_seed_view(b, b_dtype):
@@ -370,11 +377,11 @@ def _prq_seed_view(b, b_dtype):
 
 
 def _prq2_weight_check(b, b_scale, b_dtype, a_dtype, sf_vec_size):
-    """Seed weights: False, or the codec name ("prq2", "prq1" or "prq1_dual32").
+    """Seed weights: False, or the codec name (an entry of SEED_WEIGHT_DTYPES).
 
     ``b`` is the kernel word view of the uint8 seed bytes (``_prq_seed_view``):
     PRQ2 int32 seed pairs [E, N, K/16]; PRQ1 (1 bit) uint16 seeds [E, N, K/16]
-    (lcg64, or dual32 for "prq1_dual32"). All use uint8 signed G128
+    (dual32, or lcg64 for "prq1_lcg64"). All use uint8 signed G128
     scales [E, N, K/128].
     """
     if b_dtype not in SEED_WEIGHT_DTYPES:

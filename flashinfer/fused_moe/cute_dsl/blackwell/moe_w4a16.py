@@ -396,7 +396,7 @@ def _get_compiled_kernel(
     gather_input: bool,
     prq2_weights: bool = False,
     prq1_weights: bool = False,
-    prq1_codebook: str = "lcg64",
+    prq1_codebook: str = "dual32",
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
@@ -518,7 +518,7 @@ def _run_grouped_gemm(
     sched_counter_event: Optional[torch.cuda.Event] = None,
     prq2_weights: bool = False,
     prq1_weights: bool = False,
-    prq1_codebook: str = "lcg64",
+    prq1_codebook: str = "dual32",
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
@@ -718,7 +718,7 @@ def launch_w4a16_moe(
     swap_ab: bool = False,
     prq2_weights: bool = False,
     prq1_weights: bool = False,
-    prq1_codebook: str = "lcg64",
+    prq1_codebook: str = "dual32",
     nrv2_weights: Optional[bool] = None,
     nrv1_weights: Optional[bool] = None,
     nrv1_codebook: Optional[str] = None,
@@ -743,12 +743,12 @@ def launch_w4a16_moe(
         "nrv1_weights", nrv1_weights, "prq1_weights", prq1_weights, False
     )
     prq1_codebook = take_deprecated_kwarg(
-        "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "lcg64"
+        "nrv1_codebook", nrv1_codebook, "prq1_codebook", prq1_codebook, "dual32"
     )
     if prq1_codebook not in ("lcg64", "dual32"):
         raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
     if not prq1_weights:
-        prq1_codebook = "lcg64"
+        prq1_codebook = "dual32"  # neutral value for the other formats
     if prq2_weights and prq1_weights:
         raise ValueError("prq2_weights and prq1_weights are exclusive")
     if (prq2_weights or prq1_weights) and not swap_ab:

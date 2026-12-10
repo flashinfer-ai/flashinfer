@@ -35,7 +35,8 @@ _DEPRECATED_NRV_NAMES = {
     "nrv2_w2a16": "prq2_w2a16",
     "nrv1_w1a16": "prq1_w1a16",
     "nrv2": "prq2",
-    "nrv1": "prq1",
+    # The NRV1 weight dtype expanded with lcg64; PRQ1 defaults to dual32.
+    "nrv1": "prq1_lcg64",
     "nrv1_dual32": "prq1_dual32",
 }
 
@@ -91,6 +92,20 @@ PRQ_SEED_FORMATS = {
     "prq2": (8, torch.int32, "K/4"),
     "prq3": (12, torch.int32, "3K/8"),
 }
+# _moe_core_impl / launcher weight dtypes of the PRQ quant modes. PRQ1 expands
+# with dual32 ("prq1", or "prq1_dual32") or lcg64 ("prq1_lcg64").
+PRQ_WEIGHT_DTYPES = ("prq2", "prq1", "prq1_dual32", "prq1_lcg64")
+
+
+def prq_weight_dtype(quant_mode: str, prq1_codebook: str = "dual32"):
+    """The weight dtype of a PRQ quant mode, or None for the other modes."""
+    if quant_mode.startswith("prq1"):
+        return "prq1_lcg64" if prq1_codebook == "lcg64" else "prq1"
+    if quant_mode.startswith("prq"):
+        return quant_mode[:4]
+    return None
+
+
 # Scale group sizes along K (one signed E4M3 scale per group).
 PRQ_GROUP_SIZES = (128, 32, 16)
 

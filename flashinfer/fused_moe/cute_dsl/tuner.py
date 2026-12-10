@@ -61,6 +61,7 @@ from .moe_utils import (
     W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES,
     canonicalize_prq_name,
     prq_reduction_size,
+    prq_weight_dtype,
     deprecated_alias_property,
     take_deprecated_kwarg,
     normalize_cute_dsl_moe_activation_type,
@@ -622,10 +623,10 @@ class CuteDslFusedMoERunner(TunableRunner):
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
         # PRQ1 seed expansion ("dual32" or "lcg64"); see cute_dsl_fused_moe.
-        # Other quant modes keep the neutral "lcg64" (no codebook tag in the keys).
+        # Other quant modes keep the neutral "dual32" (no codebook tag in the keys).
         if prq1_codebook not in ("lcg64", "dual32"):
             raise ValueError(f"Unsupported PRQ1 codebook {prq1_codebook!r}")
-        self.prq1_codebook = prq1_codebook if quant_mode == "prq1_w1a4" else "lcg64"
+        self.prq1_codebook = prq1_codebook if quant_mode == "prq1_w1a4" else "dual32"
         self.use_cuda_graph = use_cuda_graph
         self.localized_weights = localized_weights
         self.localized_streams = localized_streams
@@ -804,7 +805,7 @@ class CuteDslFusedMoERunner(TunableRunner):
                 if self.routing_weights_before_fc2
                 else ()
             )
-            + ((self.prq1_codebook,) if self.prq1_codebook != "lcg64" else ())
+            + ((self.prq1_codebook,) if self.prq1_codebook != "dual32" else ())
         )
 
     nrv1_codebook = deprecated_alias_property("nrv1_codebook", "prq1_codebook")
@@ -830,7 +831,7 @@ class CuteDslFusedMoERunner(TunableRunner):
             extras += ("swap_ab",)
         if self.use_cuda_graph:
             extras += ("cuda_graph",)
-        if self.prq1_codebook != "lcg64":
+        if self.prq1_codebook != "dual32":
             extras += (self.prq1_codebook,)
         return extras + self._localization_signature()
 
@@ -1243,11 +1244,7 @@ class CuteDslFusedMoERunner(TunableRunner):
             clamped_relu2_limit=self.clamped_relu2_limit,
             swap_ab=self.swap_ab,
             **(
-                {
-                    "weight_dtype": "prq1_dual32"
-                    if self.quant_mode == "prq1_w1a4" and self.prq1_codebook == "dual32"
-                    else {"prq2_w2a4": "prq2", "prq1_w1a4": "prq1"}[self.quant_mode]
-                }
+                {"weight_dtype": prq_weight_dtype(self.quant_mode, self.prq1_codebook)}
                 if self.quant_mode in ("prq2_w2a4", "prq1_w1a4")
                 else {}
             ),
@@ -1360,7 +1357,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         self.prq2_weights = prq2_weights
         # PRQ1 W1A16: uint16 seeds [E, N, K/16] (lcg64), same scales.
         self.prq1_weights = prq1_weights
-        self.prq1_codebook = prq1_codebook if prq1_weights else "lcg64"
+        self.prq1_codebook = prq1_codebook if prq1_weights else "dual32"
         if prq1_weights and (prq2_weights or not swap_ab):
             raise ValueError("PRQ1 W1A16 requires swap_ab=True and excludes PRQ2")
         validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
@@ -1453,7 +1450,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             + (("swap_ab",) if self.swap_ab else ())
             + (("prq2",) if self.prq2_weights else ())
             + (("prq1",) if self.prq1_weights else ())
-            + ((self.prq1_codebook,) if self.prq1_codebook != "lcg64" else ())
+            + ((self.prq1_codebook,) if self.prq1_codebook != "dual32" else ())
         )
 
     nrv2_weights = deprecated_alias_property("nrv2_weights", "prq2_weights")
@@ -1479,7 +1476,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             + (("swap_ab",) if self.swap_ab else ())
             + (("prq2",) if self.prq2_weights else ())
             + (("prq1",) if self.prq1_weights else ())
-            + ((self.prq1_codebook,) if self.prq1_codebook != "lcg64" else ())
+            + ((self.prq1_codebook,) if self.prq1_codebook != "dual32" else ())
         )
 
     def get_valid_tactics(  # type: ignore[override]
