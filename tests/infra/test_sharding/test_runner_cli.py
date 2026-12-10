@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -722,9 +723,39 @@ def test_final_status_reports_elapsed_against_deadline(
     assert "deadline_elapsed=35.5s deadline=120s" in output
 
 
+@pytest.mark.parametrize("devices", [("GPU-second", "4"), ("GPU-second", "4", "bad")])
+def test_device_architecture_probe_preserves_cuda_mask_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, devices: tuple[str, ...]
+) -> None:
+    (tmp_path / "torch.py").write_text(
+        """
+import os
+
+class cuda:
+    @staticmethod
+    def device_count():
+        return 2
+
+    @staticmethod
+    def get_device_capability(index):
+        device = os.environ["CUDA_VISIBLE_DEVICES"].split(",")[index]
+        return {"GPU-second": (10, 7), "4": (9, 0)}[device]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    expected = {"GPU-second": 107, "4": 90} if len(devices) == 2 else {}
+    assert runner._device_architectures(devices) == expected
+
+
 @pytest.mark.parametrize(
     "timeout_policy,error",
-    [("skip", "exception"), ("fail", "exception"), ("fail", "cleanup")],
+    [
+        ("skip", "exception"),
+        ("fail", "exception"),
+        ("fail", "cleanup"),
+        ("fail", "cleanup_concurrent"),
+    ],
 )
 def test_worker_infrastructure_errors_leave_pending_work(
     tmp_path: Path,
@@ -732,7 +763,8 @@ def test_worker_infrastructure_errors_leave_pending_work(
     timeout_policy: str,
     error: str,
 ) -> None:
-    packed = error == "cleanup"
+    packed = error.startswith("cleanup")
+    concurrent = error == "cleanup_concurrent"
     resources = GpuResources(2) if packed else None
     nodes = tuple(
         CollectedNode.from_nodeid(
@@ -773,13 +805,30 @@ def test_worker_infrastructure_errors_leave_pending_work(
         monitor_memory=False,
         pack_gpu_groups=packed,
     )
-    monkeypatch.setattr(
-        runner, "visible_devices", lambda: ["4", "5"] if packed else [None]
-    )
+    devices = list("4567" if concurrent else "45") if packed else [None]
+    monkeypatch.setattr(runner, "visible_devices", lambda: devices)
     if packed:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
-        monkeypatch.setenv("MASTER_PORT", "29500")
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(devices))
         monkeypatch.delenv("TORCHRUN_PREFIX", raising=False)
+    if concurrent:
+        monkeypatch.delenv("MASTER_PORT", raising=False)
+        monkeypatch.setattr(
+            runner, "reserve_master_port_block", lambda: nullcontext(29500)
+        )
+        second_reserved = threading.Event()
+        reserve = runner.GPUGroupQueue.reserve
+
+        @contextmanager
+        def reserve_until_stop(queue, index):
+            with reserve(queue, index) as reservation:
+                if reservation is not None and reservation[0].id == "unit-1":
+                    second_reserved.set()
+                    assert queue.stop.wait(5), "the first group did not stop the queue"
+                yield reservation
+
+        monkeypatch.setattr(runner.GPUGroupQueue, "reserve", reserve_until_stop)
+    elif packed:
+        monkeypatch.setenv("MASTER_PORT", "29500")
     attempted = []
     diagnostic = (
         "cannot clean residual pytest process group"
@@ -790,6 +839,8 @@ def test_worker_infrastructure_errors_leave_pending_work(
     def fail_batch(request):
         attempted.append(request.unit.id)
         if packed:
+            if concurrent and request.unit.id == "unit-0":
+                assert second_reserved.wait(5), "the second group did not reserve GPUs"
             assert request.device == "4,5" and request.gpu_capacity == 2
             return BatchExecution("infrastructure", diagnostic)
         raise OSError(diagnostic)

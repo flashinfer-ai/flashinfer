@@ -169,13 +169,19 @@ def test_exclusive_file_drains_one_gpu_and_can_be_stolen() -> None:
         assert not resources.draining
 
 
-def _gpu_group(identifier, count):
+def _gpu_group(identifier, count, architecture=None):
     from dataclasses import replace
     from scripts.infra.test_sharding.gpu_resources import GpuResources
 
     unit = _queue_test_unit(identifier)
     return replace(
-        unit, batches=(replace(unit.batches[0], gpu_resources=GpuResources(count)),)
+        unit,
+        batches=(
+            replace(
+                unit.batches[0],
+                gpu_resources=GpuResources(count, architecture=architecture),
+            ),
+        ),
     )
 
 
@@ -197,19 +203,42 @@ def test_gpu_groups_reserve_disjoint_subsets_and_release_after_failure():
     assert not queue.active
 
 
-@pytest.mark.parametrize("barrier_count", [2, 8])
-def test_gpu_group_barrier_drains_active_groups_before_next_unit(barrier_count):
+def test_gpu_groups_reserve_matching_architectures_concurrently():
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("4567"),
+        [_gpu_group("sm107", 2, 107), _gpu_group("sm90", 2, 90)],
+        device_architectures={"4": 90, "5": 107, "6": 90, "7": 107},
+    )
+    with (
+        queue.reserve(0) as (first, first_devices),
+        queue.reserve(1) as (
+            second,
+            second_devices,
+        ),
+    ):
+        assert (first.id, first_devices) == ("sm107", ("5", "7"))
+        assert (second.id, second_devices) == ("sm90", ("4", "6"))
+
+
+@pytest.mark.parametrize("barrier", ["explicit", "oversized", "unknown-architecture"])
+def test_gpu_group_barrier_drains_active_groups_before_next_unit(barrier):
     from scripts.infra.test_sharding.scheduling import GPUGroupQueue
 
     queue = GPUGroupQueue(
         tuple("4567"),
         [
             _gpu_group("first", 2),
-            _gpu_group("barrier", barrier_count),
+            _gpu_group(
+                "barrier",
+                8 if barrier == "oversized" else 2,
+                107 if barrier == "unknown-architecture" else None,
+            ),
             _gpu_group("last", 2),
         ],
         exclusive_sources=frozenset({"barrier.py"})
-        if barrier_count == 2
+        if barrier == "explicit"
         else frozenset(),
     )
     with queue.reserve(0):

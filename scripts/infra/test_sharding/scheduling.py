@@ -146,6 +146,7 @@ class GPUGroupQueue:
     stop: threading.Event = field(default_factory=threading.Event)
     condition: threading.Condition = field(default_factory=threading.Condition)
     active: dict[int, tuple[Unit, tuple[str, ...]]] = field(default_factory=dict)
+    device_architectures: dict[str, int] = field(default_factory=dict)
 
     def request_stop(self) -> None:
         with self.condition:
@@ -162,7 +163,6 @@ class GPUGroupQueue:
         ):
             return None
         busy = {device for _, devices in self.active.values() for device in devices}
-        free = tuple(device for device in self.devices if device not in busy)
         host_busy = any(
             self._marked(unit, self.host_heavy_sources)
             for unit, _ in self.active.values()
@@ -176,16 +176,36 @@ class GPUGroupQueue:
                 ),
                 default=1,
             )
-            if exclusive or count > len(self.devices):
+            # Batches in a unit share their resource declaration.
+            resources = unit.batches[0].gpu_resources if unit.batches else None
+            architecture = resources.architecture if resources else None
+            eligible = (
+                self.devices
+                if architecture is None
+                else tuple(
+                    device
+                    for device in self.devices
+                    if self.device_architectures.get(device) == architecture
+                )
+            )
+            if exclusive or count > len(eligible):
                 # Do not backfill beyond a whole-node barrier.
                 if self.active:
                     return None
-                devices = self.devices
-            elif count > len(free) or (
-                host_busy and self._marked(unit, self.host_heavy_sources)
-            ):
-                continue
+                # With no compatible subset, keep the serial placement so the
+                # worker can report the existing resource or architecture skip.
+                devices = (
+                    eligible
+                    + tuple(device for device in self.devices if device not in eligible)
+                    if len(eligible) >= count
+                    else self.devices
+                )
             else:
+                free = tuple(device for device in eligible if device not in busy)
+                if count > len(free) or (
+                    host_busy and self._marked(unit, self.host_heavy_sources)
+                ):
+                    continue
                 devices = free[:count]
             self.pending.pop(index)
             reservation = (unit, devices)

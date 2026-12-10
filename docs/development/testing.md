@@ -311,6 +311,9 @@ Reservations last through subprocess cleanup. Infrastructure errors stop new pac
 before reservations are released. This does not change the declared rank count.
 
 Files explicitly marked `node_exclusive` remain whole-allocation barriers.
+Architecture-declared groups are packed onto GPUs of the requested compute
+capability. If there is no confirmed compatible subset, the group keeps serial
+placement. A phase with only single-GPU self-managed work also runs serially.
 Host-memory-heavy sources retain their mutual exclusion. These are categorical
 constraints, not measured memory admission; mark allocation-wide tests explicitly.
 Groups larger than the allocation record unavailable coverage without launching.
@@ -320,6 +323,7 @@ opt-in; without it the distributed phase remains serial.
 Group worker slots are bounded by visible GPU count and queued units, separately
 from the ordinary `--workers` pool. Automatic JIT budgets account for the visible
 GPU count to avoid giving each concurrent rank the full host compilation budget.
-An explicit `MASTER_PORT`, or a non-standalone `TORCHRUN_PREFIX`, forces one group
-worker so independently launched tests cannot share a fixed rendezvous.
+An explicit `MASTER_PORT`, or a non-standalone `TORCHRUN_PREFIX` when a pending
+batch uses torchrun, forces one group worker so independently launched tests
+cannot share a fixed rendezvous.
 Multi-node placement and coordination are unchanged.

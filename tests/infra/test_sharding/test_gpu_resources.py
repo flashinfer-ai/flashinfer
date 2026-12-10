@@ -12,7 +12,8 @@ from tests.infra.test_sharding.test_runner_cli import _run
 MASK = "4,5,6,7"
 
 
-def test_resource_batches_resume_without_changing_visibility(tmp_path):
+@pytest.mark.parametrize("gpu_mode", ["all", "single"])
+def test_resource_batches_resume_without_changing_visibility(tmp_path, gpu_mode):
     suite = tmp_path / "suite"
     suite.mkdir()
     (suite / "test_multi.py").write_text("""
@@ -30,7 +31,13 @@ def test_one_gpu():
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "4"
 """)
     env = {"CUDA_VISIBLE_DEVICES": MASK}
-    first = _run(tmp_path, "run", suite, "--workers", "4", env_override=env)
+    args = ("run", suite, "--workers", "4", "--gpu-mode", gpu_mode)
+    if gpu_mode == "single":
+        args += ("--pack-gpu-groups",)
+        # The serial runner passes this through to the single-GPU test.
+        # Entering the packed phase would try to parse it as a port number.
+        env["MASTER_PORT"] = "unused"
+    first = _run(tmp_path, *args, env_override=env)
     assert first.returncode == 0, first.stdout + first.stderr
     manifest = json.loads((tmp_path / "junit/manifest.json").read_text())
     plan = Plan.from_dict(manifest["plan"])
@@ -39,8 +46,8 @@ def test_one_gpu():
         for unit in plan.units
         for batch in unit.batches
         if batch.gpu_resources
-    } == {2, 4}
-    resumed = _run(tmp_path, "run", suite, "--workers", "4", env_override=env)
+    } == ({2, 4} if gpu_mode == "all" else set())
+    resumed = _run(tmp_path, *args, env_override=env)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert "PYTEST BATCH START" not in resumed.stdout
 
@@ -378,7 +385,8 @@ raise RuntimeError("excluded module was imported")
         ("self", None),
         ("torchrun", None),
         ("self", "port"),
-        ("self", "prefix"),
+        ("self-ignores-prefix", None),
+        ("torchrun", "prefix"),
         ("torchrun-coordinators", None),
     ],
 )
@@ -401,7 +409,9 @@ def test_packed_groups_overlap_on_disjoint_gpus_and_resume(
     shared = tmp_path / "groups"
     shared.mkdir()
     resources = (
-        "count=4" if launcher == "self" else 'count=4, launcher="torchrun", ranks=4'
+        "count=4"
+        if launcher.startswith("self")
+        else 'count=4, launcher="torchrun", ranks=4'
     )
     for name, peer in [("first", "second"), ("second", "first")]:
         (suite / f"test_{name}.py").write_text(f"""
@@ -460,8 +470,11 @@ def test_group():
         environment["MASTER_PORT"] = "29500"
     elif fixed_rendezvous == "prefix":
         environment["TORCHRUN_PREFIX"] = (
-            "torchrun --rdzv-endpoint=localhost:1234 --log-dir=/tmp/--standalone"
+            f"{sys.executable} -m torch.distributed.run --nnodes=1 --rdzv-backend=c10d "
+            f"--rdzv-endpoint=127.0.0.1:0 --log-dir={tmp_path}/--standalone"
         )
+    elif launcher == "self-ignores-prefix":
+        environment["TORCHRUN_PREFIX"] = "'"
     separate_coordinators = launcher == "torchrun-coordinators"
     if separate_coordinators:
         from concurrent.futures import ThreadPoolExecutor
