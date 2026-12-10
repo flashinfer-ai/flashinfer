@@ -13,23 +13,23 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Cake kernels of SDSA core attention over an NVFP4 KV cache
-(:func:`flashinfer.sdsa.core_attention_nvfp4`).
+Cake kernels for SDSA core attention over an NVFP4 KV cache
+(:func:`flashinfer.sdsa.core_attention_nvfp4`) or an FP8 KV cache on SM90
+(:func:`flashinfer.sdsa.core_attention_fp8`).
 
 They serve the geometry of nemotron-shortcut: an FP8 E4M3 query of 32 heads,
 head dimension 256, one NVFP4 KV head in 64-token pages, Top-K 2048 keys per
 query row, BF16 output. Each target has the kernels tuned on one GPU:
 
 * ``sm90`` (compute capability 9.0, tuned on H100): ``small`` (CUDA), ``large``
-  and ``prefill``;
+  and ``prefill`` for NVFP4, plus ``small_fp8`` and ``prefill_fp8`` for FP8;
 * ``sm100`` (compute capability 10.0, tuned on GB200): ``mtp0``, ``small`` and
   ``large``;
 * ``sm103`` (compute capability 10.3, tuned on GB300): ``mtp0``, ``large`` and
   ``prefill``.
 
-Every kernel takes exactly 32 query heads, except the sm90 ``small`` and
-``large``, which take 1 to 32; calls with another head count are the caller's
-to run on trtllm-gen (or padded to 32 heads on sm90).
+The SM90 kernels take 1 to 32 query heads. The SM100 and SM103 kernels
+take exactly 32 heads.
 
 A call's choice is a function of its rows per request and requests
 (:func:`select_kernel`, tables in :data:`ROUTING`): a kernel, or trtllm-gen
@@ -58,7 +58,10 @@ MTP0 = "mtp0"
 SMALL = "small"
 LARGE = "large"
 PREFILL = "prefill"
-KERNEL_IDS = {MTP0: 0, SMALL: 1, LARGE: 2, PREFILL: 3}
+# The sm90 kernels over an FP8 E4M3 KV cache (flashinfer.sdsa.core_attention_fp8).
+SMALL_FP8 = "small_fp8"
+PREFILL_FP8 = "prefill_fp8"
+KERNEL_IDS = {MTP0: 0, SMALL: 1, LARGE: 2, PREFILL: 3, SMALL_FP8: 4, PREFILL_FP8: 5}
 # A routing choice that is not a Cake kernel: the call runs on trtllm-gen.
 TRTLLM_GEN = "trtllm-gen"
 
@@ -181,6 +184,15 @@ def select_kernel(
     return kernel
 
 
+def select_fp8_kernel(rows_per_request: int) -> str:
+    """The sm90 kernel of a call over an FP8 KV cache: decode rows (up to
+    :data:`MAX_DECODE_ROWS` per request) on ``small_fp8``, prefill chunks on
+    ``prefill_fp8``."""
+    if rows_per_request < 1:
+        raise ValueError(f"a call needs rows, got {rows_per_request} rows per request")
+    return SMALL_FP8 if rows_per_request <= MAX_DECODE_ROWS else PREFILL_FP8
+
+
 def target_of(device: torch.device) -> Optional[str]:
     """The kernels' target for a device, or ``None`` when no kernels serve it."""
     if device.type != "cuda":
@@ -210,8 +222,7 @@ def module(target: str):
         return load_cake_sdsa_nvfp4_module(target)
     except (RuntimeError, OSError) as error:  # a failed JIT build
         logger.error(
-            "The Cake SDSA NVFP4 kernels for %s failed to build, so core_attention_nvfp4 "
-            "runs every call on trtllm-gen (none on sm90): %s",
+            "The Cake SDSA kernels for %s failed to build: %s",
             target,
             error,
         )
@@ -231,7 +242,8 @@ def run(
     out: torch.Tensor,
 ) -> None:
     """Launch one kernel on the current stream. ``query`` and ``out`` have 32
-    heads (1 to 32 for the sm90 ``small`` and ``large``); ``workspace`` holds at
+    heads (1 to 32 for the sm90 kernels); ``kv_cache`` is NVFP4, or FP8 for the
+    ``*_fp8`` kernels; ``workspace`` holds at
     least the kernel's ``workspace_bytes`` (sm103 and sm90 ``prefill`` use more
     of it when it is larger). ``query``, ``kv_cache``, ``workspace`` and ``out`` start
     at 32-byte aligned addresses (the kernels' widest vector accesses)."""

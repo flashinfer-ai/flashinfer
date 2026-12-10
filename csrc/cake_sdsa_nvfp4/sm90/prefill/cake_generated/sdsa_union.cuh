@@ -55,7 +55,7 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 extern "C" {
 
 __global__ __launch_bounds__(512) void
-kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict__ ul, uint8_t* __restrict__ mb, int* __restrict__ nt_g, int rows, int Lp)
+kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict__ ul, uint8_t* __restrict__ mb, int* __restrict__ nt_g, int rows, int Lp, const int* __restrict__ bt, int tw)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -748,6 +748,13 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
     __syncthreads();
     unsigned int* ulq = ul + ((long long)q * 8320);
     unsigned int base = (unsigned int)(b * Lp);
+    // FlashInfer (FP8 K/V, bt set): the attention reads each key from its cache slot instead of its
+    // converted row; padding takes the slot of position 0
+    auto key_row = [&](int p) -> unsigned int {
+        return bt != nullptr ? (unsigned int)bt[(long long)b * tw + (p >> 6)] * 64u + (unsigned int)(p & 63)
+                             : base + (unsigned int)p;
+    };
+    const unsigned int pad_row = bt != nullptr ? (unsigned int)bt[(long long)b * tw] * 64u : base;
     int k0 = (int)(pre_lo & 65535);
     int k1 = (int)(pre_lo >> 16) + nb * 64;
     int k2 = (int)pre_hi + (nb + n1) * 64;
@@ -763,7 +770,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_0 == 1);
         k1 = k1 + (int)(c1v_0 == 2);
         k2 = k2 + (int)(c1v_0 == 3);
-        stg[gi_0] = base + (unsigned int)pos[0];
+        stg[gi_0] = key_row(pos[0]);
         mbyte[gi_0] = (uint8_t)(m4[0] & 15);
     }
     unsigned int c1v_1 = cls[0] >> 2 & 3;
@@ -778,7 +785,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_1 == 1);
         k1 = k1 + (int)(c1v_1 == 2);
         k2 = k2 + (int)(c1v_1 == 3);
-        stg[gi_1] = base + (unsigned int)pos[1];
+        stg[gi_1] = key_row(pos[1]);
         mbyte[gi_1] = (uint8_t)(m4[0] >> 4 & 15);
     }
     unsigned int c1v_2 = cls[0] >> 4 & 3;
@@ -793,7 +800,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_2 == 1);
         k1 = k1 + (int)(c1v_2 == 2);
         k2 = k2 + (int)(c1v_2 == 3);
-        stg[gi_2] = base + (unsigned int)pos[2];
+        stg[gi_2] = key_row(pos[2]);
         mbyte[gi_2] = (uint8_t)(m4[0] >> 8 & 15);
     }
     unsigned int c1v_3 = cls[0] >> 6 & 3;
@@ -808,7 +815,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_3 == 1);
         k1 = k1 + (int)(c1v_3 == 2);
         k2 = k2 + (int)(c1v_3 == 3);
-        stg[gi_3] = base + (unsigned int)pos[3];
+        stg[gi_3] = key_row(pos[3]);
         mbyte[gi_3] = (uint8_t)(m4[0] >> 12 & 15);
     }
     unsigned int c1v_4 = cls[1] & 3;
@@ -823,7 +830,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_4 == 1);
         k1 = k1 + (int)(c1v_4 == 2);
         k2 = k2 + (int)(c1v_4 == 3);
-        stg[gi_4] = base + (unsigned int)pos[4];
+        stg[gi_4] = key_row(pos[4]);
         mbyte[gi_4] = (uint8_t)(m4[1] & 15);
     }
     unsigned int c1v_5 = cls[1] >> 2 & 3;
@@ -838,7 +845,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_5 == 1);
         k1 = k1 + (int)(c1v_5 == 2);
         k2 = k2 + (int)(c1v_5 == 3);
-        stg[gi_5] = base + (unsigned int)pos[5];
+        stg[gi_5] = key_row(pos[5]);
         mbyte[gi_5] = (uint8_t)(m4[1] >> 4 & 15);
     }
     unsigned int c1v_6 = cls[1] >> 4 & 3;
@@ -853,7 +860,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_6 == 1);
         k1 = k1 + (int)(c1v_6 == 2);
         k2 = k2 + (int)(c1v_6 == 3);
-        stg[gi_6] = base + (unsigned int)pos[6];
+        stg[gi_6] = key_row(pos[6]);
         mbyte[gi_6] = (uint8_t)(m4[1] >> 8 & 15);
     }
     unsigned int c1v_7 = cls[1] >> 6 & 3;
@@ -868,7 +875,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_7 == 1);
         k1 = k1 + (int)(c1v_7 == 2);
         k2 = k2 + (int)(c1v_7 == 3);
-        stg[gi_7] = base + (unsigned int)pos[7];
+        stg[gi_7] = key_row(pos[7]);
         mbyte[gi_7] = (uint8_t)(m4[1] >> 12 & 15);
     }
     unsigned int c1v_8 = cls[2] & 3;
@@ -883,7 +890,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_8 == 1);
         k1 = k1 + (int)(c1v_8 == 2);
         k2 = k2 + (int)(c1v_8 == 3);
-        stg[gi_8] = base + (unsigned int)pos[8];
+        stg[gi_8] = key_row(pos[8]);
         mbyte[gi_8] = (uint8_t)(m4[2] & 15);
     }
     unsigned int c1v_9 = cls[2] >> 2 & 3;
@@ -898,7 +905,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_9 == 1);
         k1 = k1 + (int)(c1v_9 == 2);
         k2 = k2 + (int)(c1v_9 == 3);
-        stg[gi_9] = base + (unsigned int)pos[9];
+        stg[gi_9] = key_row(pos[9]);
         mbyte[gi_9] = (uint8_t)(m4[2] >> 4 & 15);
     }
     unsigned int c1v_10 = cls[2] >> 4 & 3;
@@ -913,7 +920,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_10 == 1);
         k1 = k1 + (int)(c1v_10 == 2);
         k2 = k2 + (int)(c1v_10 == 3);
-        stg[gi_10] = base + (unsigned int)pos[10];
+        stg[gi_10] = key_row(pos[10]);
         mbyte[gi_10] = (uint8_t)(m4[2] >> 8 & 15);
     }
     unsigned int c1v_11 = cls[2] >> 6 & 3;
@@ -928,7 +935,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_11 == 1);
         k1 = k1 + (int)(c1v_11 == 2);
         k2 = k2 + (int)(c1v_11 == 3);
-        stg[gi_11] = base + (unsigned int)pos[11];
+        stg[gi_11] = key_row(pos[11]);
         mbyte[gi_11] = (uint8_t)(m4[2] >> 12 & 15);
     }
     unsigned int c1v_12 = cls[3] & 3;
@@ -943,7 +950,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_12 == 1);
         k1 = k1 + (int)(c1v_12 == 2);
         k2 = k2 + (int)(c1v_12 == 3);
-        stg[gi_12] = base + (unsigned int)pos[12];
+        stg[gi_12] = key_row(pos[12]);
         mbyte[gi_12] = (uint8_t)(m4[3] & 15);
     }
     unsigned int c1v_13 = cls[3] >> 2 & 3;
@@ -958,7 +965,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_13 == 1);
         k1 = k1 + (int)(c1v_13 == 2);
         k2 = k2 + (int)(c1v_13 == 3);
-        stg[gi_13] = base + (unsigned int)pos[13];
+        stg[gi_13] = key_row(pos[13]);
         mbyte[gi_13] = (uint8_t)(m4[3] >> 4 & 15);
     }
     unsigned int c1v_14 = cls[3] >> 4 & 3;
@@ -973,7 +980,7 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_14 == 1);
         k1 = k1 + (int)(c1v_14 == 2);
         k2 = k2 + (int)(c1v_14 == 3);
-        stg[gi_14] = base + (unsigned int)pos[14];
+        stg[gi_14] = key_row(pos[14]);
         mbyte[gi_14] = (uint8_t)(m4[3] >> 8 & 15);
     }
     unsigned int c1v_15 = cls[3] >> 6 & 3;
@@ -988,20 +995,20 @@ kernel_kf_cake_sdsa_union(int* __restrict__ positions, unsigned int* __restrict_
         k0 = k0 + (int)(c1v_15 == 1);
         k1 = k1 + (int)(c1v_15 == 2);
         k2 = k2 + (int)(c1v_15 == 3);
-        stg[gi_15] = base + (unsigned int)pos[15];
+        stg[gi_15] = key_row(pos[15]);
         mbyte[gi_15] = (uint8_t)(m4[3] >> 12 & 15);
     }
     #pragma unroll 1
     for (int k = c0n + tid_1; k < nb * 64; k += 512) {
-        stg[k] = base;
+        stg[k] = pad_row;
     }
     #pragma unroll 1
     for (int k_1 = c1n + tid_1; k_1 < n1 * 64; k_1 += 512) {
-        stg[nb * 64 + k_1] = base;
+        stg[nb * 64 + k_1] = pad_row;
     }
     #pragma unroll 1
     for (int k_2 = c2n + tid_1; k_2 < n2 * 64; k_2 += 512) {
-        stg[(nb + n1) * 64 + k_2] = base;
+        stg[(nb + n1) * 64 + k_2] = pad_row;
     }
     int _max_5 = ((n1) > (n2) ? (n1) : (n2));
     int _max_4 = ((nb) > (_max_5) ? (nb) : (_max_5));

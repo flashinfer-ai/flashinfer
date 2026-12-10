@@ -23,6 +23,10 @@
 // of padding heads. Calls of exactly 32 heads run the campaign's kernels (sdsa_union, sdsa_attn),
 // about 1% faster than sdsa_*_h32.
 //
+// prefill_fp8 runs over an FP8 E4M3 KV cache ([pages, 64, 512]: K then V per token), whose token
+// rows are what the conversion writes: no conversion, the union kernel emits each key's cache slot
+// (through the block table) and the attention kernel reads the cache.
+//
 // A pass converts the pages of as many whole requests as the workspace holds with their quads'
 // tile streams. A request too large for that is converted alone, then its rows run in chunks of
 // as many quads as the rest of the workspace holds.
@@ -123,10 +127,13 @@ int64_t Carve(const Variant& v, char* base, int64_t requests, int64_t request_by
 int64_t prefill_workspace_bytes() {
   return Carve(kVariants[0], nullptr, 1, 2048 * 64 * kConvertedTokenBytes, 64, nullptr);
 }
+// FP8: the tile streams of 64 quads of 32 heads
+int64_t prefill_fp8_workspace_bytes() { return Carve(kVariants[0], nullptr, 0, 0, 64, nullptr); }
 
-void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positions,
-                       TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
-                       char* workspace, int64_t workspace_bytes) {
+namespace {
+void RunPrefill(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,
+                double bmm1_scale, double bmm2_scale, TensorView out, char* workspace,
+                int64_t workspace_bytes, bool fp8) {
   const int64_t R = query.size(0);
   const int64_t B = block_table.size(0);
   const int64_t table_width = block_table.size(1);
@@ -137,7 +144,7 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
   const Variant& v = VariantOf(nh, B, rows, sms);
   const int64_t quad_rows = v.quad_rows();
   const int64_t quads_per_request = (rows + quad_rows - 1) / quad_rows;
-  const int64_t request_bytes = table_width * 64 * kConvertedTokenBytes;
+  const int64_t request_bytes = fp8 ? 0 : table_width * 64 * kConvertedTokenBytes;
   int Lp = static_cast<int>(table_width * 64);
   char* scratch = workspace;
   const int64_t budget = workspace_bytes;
@@ -152,10 +159,11 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
   const cudaStream_t stream = Stream(device);
   SetMaxDynamicSmem(v.attn, kAttnSmem, device);
   if (v.union_smem > 48 * 1024) SetMaxDynamicSmem(v.union_kernel, v.union_smem, device);
-  // Stock arithmetic: K and V are RN_E4M3(value / 6), so the scores and the output take the 6
+  // Stock arithmetic: NVFP4 K and V are RN_E4M3(value / 6), so the scores and the output take the 6
   // back; the scores are in the log2 domain, and l sums 448 p.
-  const float score_scale = static_cast<float>(bmm1_scale * 6.0 * 1.4426950408889634);
-  const float out_scale = static_cast<float>(bmm2_scale * 6.0);
+  const double kv_scale = fp8 ? 1.0 : 6.0;
+  const float score_scale = static_cast<float>(bmm1_scale * kv_scale * 1.4426950408889634);
+  const float out_scale = static_cast<float>(bmm2_scale * kv_scale);
   cudaLaunchAttribute pdl[1];
   pdl[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   pdl[0].val.programmaticStreamSerializationAllowed = 1;
@@ -177,11 +185,15 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
   };
   // Rows [first_row, first_row + requests * request_rows) of the call, as `requests` requests of
   // `request_rows` rows over the converted pages in s.
+  // The generated union kernels need the block table arguments to emit FP8 cache slots.
   auto union_of = [&](Scratch s, int64_t first_row, int64_t requests, int64_t request_rows) {
     const int64_t quads = requests * ((request_rows + quad_rows - 1) / quad_rows);
     int* first_positions = Ptr<int>(positions) + first_row * kTopK;
     int rows_arg = static_cast<int>(request_rows);
-    void* args[] = {&first_positions, &s.union_keys, &s.row_masks, &s.tiles, &rows_arg, &Lp};
+    const int* bt_arg = fp8 ? Ptr<int>(block_table) + (first_row / rows) * table_width : nullptr;
+    int tw_arg = static_cast<int>(table_width);
+    void* args[] = {&first_positions, &s.union_keys, &s.row_masks, &s.tiles,
+                    &rows_arg,        &Lp,           &bt_arg,      &tw_arg};
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(static_cast<unsigned>(quads));
     cfg.blockDim = dim3(v.union_threads);
@@ -206,8 +218,9 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
     int quads_arg = static_cast<int>(quads);
     int nh_arg = static_cast<int>(nh);
     float score_arg = score_scale, out_scale_arg = out_scale;
-    void* args[] = {&q_arg,    &s.converted, &s.union_keys, &s.row_masks, &s.tiles,       &out_arg,
-                    &rows_arg, &quads_arg,   &Lp,           &score_arg,   &out_scale_arg, &nh_arg};
+    uint8_t* kv_arg = fp8 ? Ptr<uint8_t>(kv_cache) : s.converted;
+    void* args[] = {&q_arg,    &kv_arg,    &s.union_keys, &s.row_masks, &s.tiles,       &out_arg,
+                    &rows_arg, &quads_arg, &Lp,           &score_arg,   &out_scale_arg, &nh_arg};
     CheckCuda(cudaLaunchKernelExC(&cfg, v.attn, args), "prefill attention launch");
   };
 
@@ -221,7 +234,7 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
       Scratch s;
       Carve(v, scratch, n, request_bytes, n * quads_per_request, &s);
       union_of(s, b * rows, n, rows);
-      convert(s, b, n, true);
+      if (!fp8) convert(s, b, n, true);
       attend(s, b * rows, n, rows);
     }
     return;
@@ -235,13 +248,36 @@ void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positio
   Scratch s;
   Carve(v, scratch, 1, request_bytes, chunk_quads, &s);
   for (int64_t b = 0; b < B; ++b) {
-    convert(s, b, 1, false);
+    if (!fp8) convert(s, b, 1, false);
     for (int64_t r = 0; r < rows; r += chunk_rows) {
       const int64_t n = std::min(chunk_rows, rows - r);
       union_of(s, b * rows + r, 1, n);
       attend(s, b * rows + r, 1, n);
     }
   }
+}
+
+}  // namespace
+
+void prefill_run_sized(TensorView query, TensorView kv_cache, TensorView positions,
+                       TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
+                       char* workspace, int64_t workspace_bytes) {
+  RunPrefill(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out, workspace,
+             workspace_bytes, false);
+}
+
+void prefill_fp8_run_sized(TensorView query, TensorView kv_cache, TensorView positions,
+                           TensorView block_table, double bmm1_scale, double bmm2_scale,
+                           TensorView out, char* workspace, int64_t workspace_bytes) {
+  RunPrefill(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out, workspace,
+             workspace_bytes, true);
+}
+
+void prefill_fp8_run(TensorView query, TensorView kv_cache, TensorView positions,
+                     TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
+                     char* workspace) {
+  prefill_fp8_run_sized(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out,
+                        workspace, prefill_fp8_workspace_bytes());
 }
 
 void prefill_run(TensorView query, TensorView kv_cache, TensorView positions,

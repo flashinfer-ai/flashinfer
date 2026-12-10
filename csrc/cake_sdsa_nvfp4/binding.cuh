@@ -21,8 +21,9 @@
 //   workspace_bytes(kernel) -> the workspace bytes the kernel needs (0 or more); -1 if the
 //                              module does not have that kernel
 //
-// kernel: 0 "mtp0", 1 "small", 2 "large", 3 "prefill". Query and out have 32 heads (1 to 32
-// for a kernel with any_heads).
+// kernel: 0 "mtp0", 1 "small", 2 "large", 3 "prefill", 4 "small_fp8", 5 "prefill_fp8". Query and
+// out have 32 heads (1 to 32 for a kernel with any_heads). The *_fp8 kernels (fp8_kv) take an FP8
+// E4M3 cache [pages, 64, 512] (per token: K then V) instead of the NVFP4 one.
 #include <tvm/ffi/function.h>
 
 #include "common.cuh"
@@ -45,6 +46,8 @@ struct Kernel {
                     char*, int64_t) = nullptr;
   // Takes query and out of 1 to 32 heads (else exactly 32).
   bool any_heads = false;
+  // Takes an FP8 E4M3 cache [pages, 64, 512] (else NVFP4 [pages, 2, 64, 144]).
+  bool fp8_kv = false;
 };
 
 inline bool HasDtype(const TensorView& t, uint8_t code, uint8_t bits) {
@@ -53,18 +56,28 @@ inline bool HasDtype(const TensorView& t, uint8_t code, uint8_t bits) {
 
 inline void CheckCall(const TensorView& query, const TensorView& kv_cache,
                       const TensorView& positions, const TensorView& block_table,
-                      const TensorView& workspace, const TensorView& out, bool any_heads) {
+                      const TensorView& workspace, const TensorView& out, bool any_heads,
+                      bool fp8_kv) {
   TVM_FFI_CHECK(
       query.ndim() == 3 && query.size(2) == kHeadDim &&
           (any_heads ? query.size(1) >= 1 && query.size(1) <= kHeads : query.size(1) == kHeads),
       ValueError)
       << (any_heads ? "query must be [rows, 1-32, 256]" : "query must be [rows, 32, 256]");
   TVM_FFI_CHECK(HasDtype(query, kDLFloat8_e4m3fn, 8), TypeError) << "query must be float8_e4m3fn";
-  TVM_FFI_CHECK(kv_cache.ndim() == 4 && kv_cache.size(1) == 2 && kv_cache.size(2) == kPageSize &&
-                    kv_cache.size(3) == kPageRowBytes,
-                ValueError)
-      << "kv_cache must be [pages, 2, 64, 144]";
-  TVM_FFI_CHECK(HasDtype(kv_cache, kDLUInt, 8), TypeError) << "kv_cache must be uint8";
+  if (fp8_kv) {
+    TVM_FFI_CHECK(
+        kv_cache.ndim() == 3 && kv_cache.size(1) == kPageSize && kv_cache.size(2) == 2 * kHeadDim,
+        ValueError)
+        << "kv_cache must be [pages, 64, 512]";
+    TVM_FFI_CHECK(HasDtype(kv_cache, kDLFloat8_e4m3fn, 8), TypeError)
+        << "kv_cache must be float8_e4m3fn";
+  } else {
+    TVM_FFI_CHECK(kv_cache.ndim() == 4 && kv_cache.size(1) == 2 && kv_cache.size(2) == kPageSize &&
+                      kv_cache.size(3) == kPageRowBytes,
+                  ValueError)
+        << "kv_cache must be [pages, 2, 64, 144]";
+    TVM_FFI_CHECK(HasDtype(kv_cache, kDLUInt, 8), TypeError) << "kv_cache must be uint8";
+  }
   TVM_FFI_CHECK(
       positions.ndim() == 2 && positions.size(0) == query.size(0) && positions.size(1) == kTopK,
       ValueError)
@@ -98,7 +111,8 @@ void Run(const Kernel (&kernels)[N], int64_t kernel, TensorView query, TensorVie
   TVM_FFI_CHECK(kernel >= 0 && kernel < static_cast<int64_t>(N) && kernels[kernel].run != nullptr,
                 ValueError)
       << "this module has no SDSA NVFP4 kernel " << kernel;
-  CheckCall(query, kv_cache, positions, block_table, workspace, out, kernels[kernel].any_heads);
+  CheckCall(query, kv_cache, positions, block_table, workspace, out, kernels[kernel].any_heads,
+            kernels[kernel].fp8_kv);
   const int64_t need = kernels[kernel].workspace_bytes();
   TVM_FFI_CHECK(workspace.size(0) >= need, ValueError)
       << "the kernel needs a workspace of " << need << " bytes, got " << workspace.size(0);

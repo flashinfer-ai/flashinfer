@@ -69,6 +69,7 @@ gdn2_prefill_qk4_v8_d128.json
 gdp_prefill_n2_qk4_v8_d128.json
 sdsa_gather_key_sample_page_size64_dim128.json
 sdsa_group_union_masks_top_k2048.json
+sdsa_core_attention_fp8_head_dim256_page_size64_kv_dim512_top_k2048.json
 sdsa_gather_nvfp4_kv_cache_by_position_heads1_ps64_pd128_sd16_k512_one1_cd512_sides2.json
 sdsa_compact_nvfp4_kv_cache_heads1_ps64_pd128_sd16_k512_one1_cd512_sides2.json
 recurrent_kda_q8_v16_d128.json
@@ -3891,7 +3892,19 @@ finally:
         dist.destroy_process_group()
 
 # ── Token-sparse attention inputs: K/V slot lists, group unions and masks ─────
+from flashinfer.sdsa import core_attention_fp8
 from flashinfer.sdsa.token_sparse import group_union_masks, token_sparse_kv_indices
+
+core_attention_fp8.fi_trace(
+    save_dir=SAVE_DIR,
+    query=torch.empty(4, 32, 256, dtype=torch.float8_e4m3fn, device="meta"),
+    kv_cache=torch.empty(64, 64, 512, dtype=torch.float8_e4m3fn, device="meta"),
+    positions=torch.empty(4, 2048, dtype=torch.int32, device="meta"),
+    block_table=torch.empty(2, 32, dtype=torch.int32, device="meta"),
+    workspace_buffer=torch.empty(192 << 20, dtype=torch.uint8, device="meta"),
+    bmm1_scale=1 / 16,
+    bmm2_scale=1.0,
+)
 
 token_sparse_kv_indices.fi_trace(
     save_dir=SAVE_DIR,

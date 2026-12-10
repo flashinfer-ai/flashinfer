@@ -45,7 +45,6 @@ namespace sdsa {
 
 constexpr int NH = 32, HD = 256, TOPK = 2048, TILE = 64;
 constexpr int PAGE_BYTES = 18432, KS_OFF = 8192, VD_OFF = 9216, VS_OFF = 17408;
-constexpr int NCV = 3;  // converted ring stages
 // warpgroups per CTA: converters + consumers (G == 1: 4 + 1, G == 2: 3 + 1, G == 4: 2 + 2)
 template <int G>
 constexpr int nconv() {
@@ -62,25 +61,36 @@ constexpr int R_KD = 0, R_VD = 64 * 144, R_KS = 2 * 64 * 144, R_VS = R_KS + 64 *
 // V8^T element (dim d, slot 32 ks + 16 kc + s') at ks*V_KS + kc*V_LBO + (d/8)*V_SBO + (d%8)*16 + s'
 constexpr int C_K = 0, C_V = 16384, V_LBO = 4624, V_SBO = 144, V_KS = 2 * V_LBO,
               C_MSK = C_V + 2 * V_KS, CONV_BYTES = ((C_MSK + 32 + 127) / 128) * 128;
+// FP8 K/V (cache rows of 512 B: K then V, E4M3) raw stage: K rows then V rows of the tile's 64 key
+// slots, 256 B each, 16 B chunk c of row n at chunk c ^ (n & 7) (conflict-free converter reads),
+// then the row masks.
+constexpr int F_KD = 0, F_VD = 64 * 256, F_MSK = 2 * 64 * 256, F_RAW_BYTES = F_MSK + 128;
+DEVI int swz(int row, int chunk) { return row * 256 + ((chunk ^ (row & 7)) << 4); }
 // Shared memory per G: Q (G == 4: one 16 KB copy per consumer; G <= 2: one copy shared by both) |
 // NCV converted stages | NR raw stages (gathers run NR - 1 tiles ahead) | LUT | barriers | key
-// table (G <= 2).
-template <int G>
+// table (G <= 2). FP8's larger raw stages take one converted stage less for G >= 2.
+template <int G, bool FP8>
 struct Lay {
-  static constexpr int NR = G == 1 ? 4 : 3, DPF = NR - 1;
+  static constexpr int NCV = FP8 && G >= 2 ? 2 : 3;  // converted ring stages
+  static constexpr int NR = FP8 ? 3 : (G == 1 ? 4 : 3), DPF = NR - 1;
+  static constexpr int RAW = FP8 ? F_RAW_BYTES : RAW_BYTES, MSK = FP8 ? F_MSK : R_MSK;
   static constexpr int SM_Q = 0, SM_CONV = (G == 4 ? 2 : 1) * 16384,
-                       SM_RAW = SM_CONV + NCV * CONV_BYTES, SM_LUT = SM_RAW + NR * RAW_BYTES,
+                       SM_RAW = SM_CONV + NCV * CONV_BYTES, SM_LUT = SM_RAW + NR * RAW,
                        SM_BAR = SM_LUT + 2048, SM_MISC = SM_BAR + 128, SM_KT = SM_MISC + 256;
 };
 // key table (one entry per key slot of the CTA: (page << 10) | (token << 4) | row mask, 0 = no
 // key): smem for G <= 2, global scratch for G == 4
-template <int G>
+template <int G, bool FP8>
 constexpr int smem_bytes() {
-  return Lay<G>::SM_KT + (G <= 2 ? G * TOPK * 4 : 0);
+  return Lay<G, FP8>::SM_KT + (G <= 2 ? G * TOPK * 4 : 0);
 }
-static_assert(RAW_BYTES % 128 == 0, "raw stage alignment");
-static_assert(smem_bytes<1>() <= 232448 && smem_bytes<2>() <= 232448 && smem_bytes<4>() <= 232448,
+static_assert(RAW_BYTES % 128 == 0 && F_RAW_BYTES % 128 == 0, "raw stage alignment");
+static_assert(smem_bytes<1, false>() <= 232448 && smem_bytes<2, false>() <= 232448 &&
+                  smem_bytes<4, false>() <= 232448,
               "smem");
+static_assert(smem_bytes<1, true>() <= 232448 && smem_bytes<2, true>() <= 232448 &&
+                  smem_bytes<4, true>() <= 232448,
+              "FP8 smem");
 
 struct Params {
   const uint8_t* q;
@@ -279,6 +289,70 @@ DEVI void gather_key(uint8_t* st, uint32_t st32, int gn, int gq, int grow, uint3
   }
 }
 
+// FP8: the 4 threads of key slot gn copy chunks 4gq .. 4gq+3 of its K row and V row.
+DEVI void gather_key_fp8(uint8_t* st, int gn, int gq, uint32_t e, const uint8_t* kv) {
+  const uint8_t* src = kv + ((size_t)(e >> 10) * 64 + ((e >> 4) & 63)) * 512;
+  const uint32_t sz = e ? 16u : 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = 4 * gq + i;
+    cp16(st + F_KD + swz(gn, c), src + 16 * c, sz);
+    cp16(st + F_VD + swz(gn, c), src + 256 + 16 * c, sz);
+  }
+  if (gq == 0) st[F_MSK + gn] = (uint8_t)(e & 15u);
+}
+
+// FP8 convert_half: the same units and stores, the bytes copied (K) or transposed (V) as they are.
+template <int G, bool DO_K = true, bool DO_V = true>
+DEVI void copy_half_fp8(const uint8_t* rs, uint8_t* cs, int ct, int ch) {
+  const int lane = ct & 31, cw = ct >> 5;
+#pragma unroll
+  for (int it = 0; it < (DO_K ? 2 : 0); ++it) {
+    const int kg = (lane >> 3) + 4 * ch;
+    const int pp = cw + 4 * it;
+    const int n = 8 * kg + (lane & 7);
+    const uint4 o0 = *reinterpret_cast<const uint4*>(rs + F_KD + swz(n, 2 * pp));
+    const uint4 o1 = *reinterpret_cast<const uint4*>(rs + F_KD + swz(n, 2 * pp + 1));
+    *reinterpret_cast<uint4*>(cs + C_K + (2 * pp) * 1024 + kg * 128 + (n & 7) * 16) = o0;
+    *reinterpret_cast<uint4*>(cs + C_K + (2 * pp + 1) * 1024 + kg * 128 + (n & 7) * 16) = o1;
+  }
+  const int qq = lane & 3, kc = (lane >> 2) & 1, b = lane >> 3;
+  if (DO_V) {
+    const int ks = ch, ds = cw;
+    const int bb = 4 * ds + b;
+    const int nb = 32 * ks + 16 * kc + 2 * qq;
+    uint32_t x[4][4];  // [4-dim group][key j]
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+      const int n = nb + (jj & 1) + 8 * (jj >> 1);
+      const uint4 raw = *reinterpret_cast<const uint4*>(rs + F_VD + swz(n, bb));
+      x[0][jj] = raw.x;
+      x[1][jj] = raw.y;
+      x[2][jj] = raw.z;
+      x[3][jj] = raw.w;
+    }
+    uint8_t* vb = cs + C_V + ks * V_KS + kc * V_LBO + 4 * qq;
+#pragma unroll
+    for (int dq = 0; dq < 4; ++dq) {
+      uint32_t y[4];
+      transpose4(x[dq], y);
+#pragma unroll
+      for (int dd = 0; dd < 4; ++dd) {
+        const int d = 16 * bb + 4 * dq + dd;
+        *reinterpret_cast<uint32_t*>(vb + (d >> 3) * V_SBO + (d & 7) * 16) = y[dd];
+      }
+    }
+  }
+  if (DO_K && cw == 0) {
+    const uint32_t m = rs[F_MSK + 32 * ch + lane];
+#pragma unroll
+    for (int rr = 0; rr < G; ++rr) {
+      const uint32_t bal = __ballot_sync(0xffffffffu, (m >> rr) & 1u);
+      if (lane == 0) *reinterpret_cast<uint32_t*>(cs + C_MSK + 8 * rr + 4 * ch) = bal;
+    }
+  }
+}
+
 // Convert keys 32ch .. 32ch+31 of raw stage rs into converted stage cs (one converter warpgroup):
 // their K rows and row masks (DO_K) and the V8^T k-step ch (DO_V).
 template <int G, bool DO_K = true, bool DO_V = true>
@@ -402,7 +476,8 @@ DEVI int sched_tile(int k, int n2, int n0, int n1, int& cls) {
 }
 
 // POS (bmm1 scale > 0): maxima on raw scores, the scale folded into exp2's argument by FFMA.
-template <int G, bool POS>
+// FP8: E4M3 K/V rows (copied, no conversion), else NVFP4.
+template <int G, bool POS, bool FP8>
 __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) {
   extern __shared__ __align__(128) uint8_t smem[];
   constexpr int NTHR_ = nthreads<G>();
@@ -414,7 +489,8 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
   const int b = grp / p.ngroups, gi = grp - b * p.ngroups;
   const int row0 = b * p.rows + gi * G;
   const int nrows = min(G, p.rows - gi * G);
-  using L = Lay<G>;
+  using L = Lay<G, FP8>;
+  constexpr int NCV = L::NCV, RAW_BYTES = L::RAW;
   constexpr int NR = L::NR, DPF = L::DPF, SM_Q = L::SM_Q, SM_CONV = L::SM_CONV, SM_RAW = L::SM_RAW,
                 SM_LUT = L::SM_LUT, SM_BAR = L::SM_BAR, SM_MISC = L::SM_MISC, SM_KT = L::SM_KT;
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + SM_BAR);
@@ -610,7 +686,7 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
 
   // ---- role prologue: converters build the LUT, consumers start their Q copy; one CTA-wide
   // barrier ----
-  if (tid < 256) {
+  if (!FP8 && tid < 256) {
     // LUT: E4M3 bytes of RN_satfinite(fl(fl(m * sf) * fl(1/6))) for the 8 E2M1 magnitudes m, per
     // scale byte
 #pragma unroll
@@ -654,6 +730,13 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
     const int gn = 32 * ch + (ct >> 2), gq = ct & 3;
     const int grow = gn ^ ((gn >> 4) & 1);
     const uint32_t raw32 = smem_u32(smem + SM_RAW);
+    auto gather = [&](int stage, uint32_t e) {
+      if constexpr (FP8)
+        gather_key_fp8(smem + SM_RAW + stage * RAW_BYTES, gn, gq, e, p.kv);
+      else
+        gather_key(smem + SM_RAW + stage * RAW_BYTES, raw32 + stage * RAW_BYTES, gn, gq, grow, e,
+                   p.kv);
+    };
     auto entry = [&](int t) -> uint32_t {
       int cls;
       const int pt = G == 4 ? sched_tile(t, tn2, tn0, tn1, cls) : t;
@@ -677,9 +760,7 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
     constexpr int PD = 3;  // key entries read PD tiles before their gather
 #pragma unroll
     for (int d = 0; d < DPF; ++d) {
-      if (gatherer && d < ntiles)
-        gather_key(smem + SM_RAW + d * RAW_BYTES, raw32 + d * RAW_BYTES, gn, gq, grow, entry(d),
-                   p.kv);
+      if (gatherer && d < ntiles) gather(d, entry(d));
       cp_commit();
     }
     uint32_t eb[PD];
@@ -694,9 +775,7 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
       else
         bar_sync(1 + ch, 128);
       if (gatherer && t + DPF < ntiles) {
-        const int sg = (t + DPF) % NR;
-        gather_key(smem + SM_RAW + sg * RAW_BYTES, raw32 + sg * RAW_BYTES, gn, gq, grow, eb[0],
-                   p.kv);
+        gather((t + DPF) % NR, eb[0]);
       }
       cp_commit();
 #pragma unroll
@@ -706,7 +785,21 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
       mbar_wait(&empty[s], ((t / NCV) & 1) ^ 1);
       const uint8_t* rs = smem + SM_RAW + (t % NR) * RAW_BYTES;
       uint8_t* cs = smem + SM_CONV + s * CONV_BYTES;
-      if constexpr (G == 1) {
+      if constexpr (FP8 && G == 1) {
+        if (ch < 2)
+          copy_half_fp8<G, true, false>(rs, cs, ct, ch);
+        else
+          copy_half_fp8<G, false, true>(rs, cs, ct, ch - 2);
+      } else if constexpr (FP8 && G == 2) {
+        if (ch == 0) {
+          copy_half_fp8<G, true, false>(rs, cs, ct, 0);
+          copy_half_fp8<G, true, false>(rs, cs, ct, 1);
+        } else {
+          copy_half_fp8<G, false, true>(rs, cs, ct, ch - 1);
+        }
+      } else if constexpr (FP8) {
+        copy_half_fp8<G>(rs, cs, ct, ch);
+      } else if constexpr (G == 1) {
         if (ch < 2)
           convert_half<G, true, false>(rs, cs, lut, ct, ch);
         else
@@ -934,7 +1027,20 @@ struct SdsaPlan {
   int G, ngroups, log2s, items, range;
 };
 
-static SdsaPlan sdsa_plan(int B, int rows, int table_width) {
+// Words of a row's union bitmap that fit before the barriers (G = 2: from SM_CONV; G = 4: also the
+// key list of G * TOPK + 3 * TILE words after the bitmaps). The LUT, built after the union, may be
+// overrun.
+template <int G, bool FP8>
+constexpr long long bitmap_words() {
+  using L = sdsa::Lay<G, FP8>;
+  return G == 2 ? (L::SM_BAR - L::SM_CONV) / 4 / G
+                : ((L::SM_BAR - L::SM_CONV) / 4 - (G * sdsa::TOPK + 3 * sdsa::TILE)) / G;
+}
+// NVFP4 keeps its campaign values (22416 and 8192 words); they fit.
+static_assert(bitmap_words<2, false>() >= 22416 && bitmap_words<4, false>() >= 8192, "bitmaps");
+static_assert(bitmap_words<2, true>() >= 21312 && bitmap_words<4, true>() >= 8192, "bitmaps");
+
+static SdsaPlan sdsa_plan(int B, int rows, int table_width, bool fp8) {
   SdsaPlan pl;
   // Rows of a request share keys (G >= 2) only when a batch is large enough for the union's fixed
   // cost; otherwise every row runs on its own keys (G = 1).
@@ -944,10 +1050,10 @@ static SdsaPlan sdsa_plan(int B, int rows, int table_width) {
   const int groups = B * pl.ngroups;
   int l2 = 0;
   while (l2 < 5 && groups * (2 << l2) <= 132) ++l2;
-  // G >= 2: a split's position range must fit the smem bitmaps (G = 2: 22416 words per row, G = 4:
-  // 8192)
+  // G >= 2: a split's position range must fit the smem bitmaps (G = 2: 22416 words per row, 21312
+  // for FP8; G = 4: 8192)
   const long long ctx = (long long)table_width * 64;
-  const long long rmax = pl.G == 2 ? 22416LL * 32 : 8192LL * 32;
+  const long long rmax = pl.G == 2 ? (fp8 ? 21312LL : 22416LL) * 32 : 8192LL * 32;
   auto range_of = [&](int l) {
     return (((ctx + (1LL << l) - 1) >> l) + 127) / 128 * 128;
   };  // 4-word multiple
@@ -959,35 +1065,45 @@ static SdsaPlan sdsa_plan(int B, int rows, int table_width) {
 }
 
 // Scratch needed (floats / words) for a call.
-size_t sdsa_scratch_words(int R, int B, int table_width) {
-  const SdsaPlan pl = sdsa_plan(B, R / B, table_width);
+size_t sdsa_scratch_words(int R, int B, int table_width, bool fp8) {
+  const SdsaPlan pl = sdsa_plan(B, R / B, table_width, fp8);
   size_t n = 0;
   if (pl.log2s > 0) n += (size_t)R * (1 << pl.log2s) * (sdsa::NH * sdsa::HD + 64);
   if (pl.G > 2) n += (size_t)pl.items * (pl.G * sdsa::TOPK + 3 * sdsa::TILE);
   return n;
 }
 
-template <int G>
+template <int G, bool FP8>
 static void launch_attn(const sdsa::Params& p, int items, cudaStream_t stream) {
   using namespace sdsa;
   int device = 0;
   flashinfer::sdsa_nvfp4::CheckCuda(cudaGetDevice(&device), "cudaGetDevice");
-  flashinfer::sdsa_nvfp4::SetMaxDynamicSmem(reinterpret_cast<const void*>(attn_kernel<G, true>),
-                                            smem_bytes<G>(), device);
-  flashinfer::sdsa_nvfp4::SetMaxDynamicSmem(reinterpret_cast<const void*>(attn_kernel<G, false>),
-                                            smem_bytes<G>(), device);
+  constexpr int smem = smem_bytes<G, FP8>();
+  const void* kernel = p.c_scale > 0.f ? reinterpret_cast<const void*>(attn_kernel<G, true, FP8>)
+                                       : reinterpret_cast<const void*>(attn_kernel<G, false, FP8>);
+  flashinfer::sdsa_nvfp4::SetMaxDynamicSmem(kernel, smem, device);
   if (p.c_scale > 0.f)
-    attn_kernel<G, true><<<items, nthreads<G>(), smem_bytes<G>(), stream>>>(p);
+    attn_kernel<G, true, FP8><<<items, nthreads<G>(), smem, stream>>>(p);
   else
-    attn_kernel<G, false><<<items, nthreads<G>(), smem_bytes<G>(), stream>>>(p);
+    attn_kernel<G, false, FP8><<<items, nthreads<G>(), smem, stream>>>(p);
+}
+
+template <bool FP8>
+static void launch_attn_g(int G, const sdsa::Params& p, int items, cudaStream_t stream) {
+  if (G == 1)
+    launch_attn<1, FP8>(p, items, stream);
+  else if (G == 2)
+    launch_attn<2, FP8>(p, items, stream);
+  else
+    launch_attn<4, FP8>(p, items, stream);
 }
 
 void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, void* out,
                  uint32_t* scratch, int R, int B, int table_width, int nh, float bmm1, float bmm2,
-                 cudaStream_t stream) {
+                 bool fp8, cudaStream_t stream) {
   using namespace sdsa;
   const int rows = R / B;
-  const SdsaPlan pl = sdsa_plan(B, rows, table_width);
+  const SdsaPlan pl = sdsa_plan(B, rows, table_width, fp8);
   const int S = 1 << pl.log2s;
   Params p;
   p.q = static_cast<const uint8_t*>(q);
@@ -1011,14 +1127,14 @@ void sdsa_launch(const void* q, const void* kv, const int* pos, const int* bt, v
   p.ngroups = pl.ngroups;
   p.log2s = pl.log2s;
   p.range = pl.range;
-  p.c_scale = bmm1 * 6.0f * 1.4426950408889634f;
-  p.out_scale = bmm2 * 6.0f / 448.0f;
-  if (pl.G == 1)
-    launch_attn<1>(p, pl.items, stream);
-  else if (pl.G == 2)
-    launch_attn<2>(p, pl.items, stream);
+  // NVFP4 K/V convert to RN_E4M3(value / 6): the scores and the output take the 6 back
+  const float kv_scale = fp8 ? 1.0f : 6.0f;
+  p.c_scale = bmm1 * kv_scale * 1.4426950408889634f;
+  p.out_scale = bmm2 * kv_scale / 448.0f;
+  if (fp8)
+    launch_attn_g<true>(pl.G, p, pl.items, stream);
   else
-    launch_attn<4>(p, pl.items, stream);
+    launch_attn_g<false>(pl.G, p, pl.items, stream);
   // the merge must not run after a failed attention launch; main.cu checks the merge launch
   flashinfer::sdsa_nvfp4::CheckCuda(cudaGetLastError(), "small attention launch");
   if (S > 1) {
