@@ -157,17 +157,45 @@ def _tensor_output_keys(template: Any) -> list[str]:
 
 
 def _alloc_like(
-    template: Any, json_key: str, namespace: dict[str, Any]
+    template: Any, json_key: str, namespace: dict[str, Any], axes: dict[str, int] | None
 ) -> torch.Tensor:
-    """Best-effort output buffer allocation for a DPS solution when the caller
-    provided none. Uses the output's ``dtype_from`` input."""
+    """Allocate an omitted DPS destination using its trace descriptor."""
+    from flashinfer.trace.template import Tensor, _get_tensor
+
     desc = template.outputs[json_key]
-    src = getattr(desc, "dtype_from", None)
-    if src and isinstance(namespace.get(src), torch.Tensor):
-        return torch.empty_like(namespace[src])
-    raise RuntimeError(
-        f"Trace Apply: cannot allocate output buffer for {json_key!r} "
-        f"(DPS solution, no caller buffer, no usable dtype_from)."
+    src = namespace.get(desc.dtype_from)
+    if isinstance(src, torch.Tensor):
+        return torch.empty_like(src)
+
+    dtype = namespace.get(desc.dtype_from_scalar) if desc.dtype_from else None
+    if dtype is None and desc.dtype is not None:
+        dtype = getattr(torch, desc.dtype, None)
+    if not isinstance(dtype, torch.dtype):
+        raise RuntimeError(f"Trace Apply: cannot resolve dtype for output {json_key!r}")
+
+    # Explicit dtypes carry no device. Only infer one when tensor inputs agree.
+    devices = {
+        tensor.device
+        for key, inp in template.inputs.items()
+        if isinstance(inp, Tensor)
+        and (tensor := _get_tensor(namespace, inp.param or key, inp.tuple_idx))
+        is not None
+    }
+    if len(devices) != 1:
+        raise RuntimeError(
+            f"Trace Apply: cannot resolve device for output {json_key!r}"
+        )
+    if axes is None:
+        extractors = template._build_axis_extractors()
+        axes = {
+            dim: size
+            for dim in desc.dim_names
+            if dim in extractors and (size := extractors[dim](namespace)) is not None
+        }
+    if any(dim not in axes for dim in desc.dim_names):
+        raise RuntimeError(f"Trace Apply: cannot resolve shape for output {json_key!r}")
+    return torch.empty(
+        tuple(axes[dim] for dim in desc.dim_names), dtype=dtype, device=devices.pop()
     )
 
 
@@ -180,6 +208,7 @@ def adapt_and_call(
     is_inplace: bool,
     dests: dict[str, str],
     positional: bool = False,
+    axes: dict[str, int] | None = None,
 ) -> Any:
     """Invoke the solution and reconcile its outputs with the API convention.
 
@@ -196,9 +225,14 @@ def adapt_and_call(
       for; the solution writes them; return them.
     - ``positional``: C++/CUDA (TVM-FFI) solutions take positional args; Python
       take keyword.
+    - A template whose API returns a fixed tuple names it in ``return_outputs``:
+      returned values bind to those outputs by name, not by output position,
+      and DPS returns those destination buffers (``None`` for one not passed).
     Returns ``None`` for in-place APIs, else the (single or tuple) output value.
     """
     out_keys = _tensor_output_keys(template)
+    return_outputs = getattr(template, "return_outputs", None)
+    ret_keys = list(return_outputs) if return_outputs else out_keys
 
     def dest_buf(json_key: str):
         param = dests.get(json_key)
@@ -216,13 +250,16 @@ def adapt_and_call(
             if buf is None:
                 if getattr(template.outputs[jk], "optional", False):
                     continue
-                buf = _alloc_like(template, jk, namespace)
+                buf = _alloc_like(template, jk, namespace, axes)
             out_bufs[jk] = buf
         if positional:
             fn(*ordered_input_values(template, namespace), *out_bufs.values())
         else:
             fn(**build_candidate_kwargs(template, namespace), **out_bufs)
-        produced = list(out_bufs.values())
+        if return_outputs:
+            produced = [out_bufs.get(k) for k in ret_keys]
+        else:
+            produced = list(out_bufs.values())
     else:
         if positional:
             ret = fn(*ordered_input_values(template, namespace))
@@ -233,8 +270,8 @@ def adapt_and_call(
         # solution's own arity as the returned arity.
         produced = []
         for i, val in enumerate(values):
-            if i < len(out_keys) and isinstance(val, torch.Tensor):
-                buf = dest_buf(out_keys[i])
+            if i < len(ret_keys) and isinstance(val, torch.Tensor):
+                buf = dest_buf(ret_keys[i])
                 if buf is not None and val.data_ptr() != buf.data_ptr():
                     buf.copy_(val)
                     val = buf

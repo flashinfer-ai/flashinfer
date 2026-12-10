@@ -19,6 +19,8 @@
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
 #endif  // __GNUC__
 
+#include <cstdint>
+
 #include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/epilogue/collective/default_epilogue.hpp"
 #include "cutlass/epilogue/thread/linear_combination.h"
@@ -41,8 +43,14 @@
 #include "cutlass/util/reference/host/tensor_norm.h"
 #include "cutlass/util/tensor_view_io.h"
 #include "cutlass_extensions/compute_occupancy.h"
+#include "cutlass_extensions/epilogue/collective/default_epilogue_array_per_token_scale.hpp"
+#include "cutlass_extensions/epilogue/collective/sm90_epilogue_array_tma_warpspecialized_mixed_input.hpp"
+#include "cutlass_extensions/epilogue/fusion/sm90_ptr_array_per_token_scale_callbacks_tma_warpspecialized.hpp"
 #include "cutlass_extensions/epilogue_helpers.h"
 #include "cutlass_extensions/gemm/collective/collective_builder_mixed_input.hpp"
+#include "cutlass_extensions/gemm/kernel/sm90_gemm_array_tma_single_warpgroup_persistent.hpp"
+#include "cutlass_extensions/gemm/kernel/sm90_gemm_array_tma_warpspecialized_cooperative_precomputed.hpp"
+#include "cutlass_extensions/gemm/kernel/sm90_gemm_array_tma_warpspecialized_pingpong_precomputed.hpp"
 #include "cutlass_extensions/gemm_configs.h"
 
 #ifdef __GNUC__  // Check if the compiler is GCC or Clang
@@ -50,6 +58,7 @@
 #endif  // __GNUC__
 
 #include "moe_gemm_tma_ws_mixed_input_launcher.h"
+#include "moe_gemm_tma_ws_mixed_input_prebuild.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/logger.h"
@@ -60,15 +69,94 @@ namespace tensorrt_llm {
 namespace kernels {
 namespace cutlass_kernels_oss {
 using namespace tensorrt_llm::kernels::cutlass_kernels;
+#ifdef ENABLE_FP4
+using SafeFP4 = Fp4Type;
+#else
+struct SafeFP4 {};
+#endif
 namespace tk = tensorrt_llm::common;
 namespace tkc = tensorrt_llm::cutlass_extensions;
 
 using namespace cute;
 
+namespace mixed_input_detail {
+
+// Largest K for which the H20 prebuilt-D module runs post-MMA GEMMs with the source-free,
+// producer-acquire epilogue (see sm90_generic_mixed_moe_gemm_kernelLauncher).
+static constexpr int64_t kH20PostMmaProducerAcquireMaxK = 3072;
+
+template <bool UseSingleWarpgroup, class TileShape, class ClusterShape, class ElementAccumulator,
+          class ElementC, class LayoutC, int AlignmentC, class ElementD, class LayoutD,
+          int AlignmentD, class EpilogueSchedule, class FusionOperation, bool EnableSource,
+          bool ProducerAcquiresPrebuiltD>
+struct EpilogueSelector;
+
+template <class TileShape, class ClusterShape, class ElementAccumulator, class ElementC,
+          class LayoutC, int AlignmentC, class ElementD, class LayoutD, int AlignmentD,
+          class EpilogueSchedule, class FusionOperation, bool EnableSource,
+          bool ProducerAcquiresPrebuiltD>
+struct EpilogueSelector<false, TileShape, ClusterShape, ElementAccumulator, ElementC, LayoutC,
+                        AlignmentC, ElementD, LayoutD, AlignmentD, EpilogueSchedule,
+                        FusionOperation, EnableSource, ProducerAcquiresPrebuiltD> {
+  using Type = typename tensorrt_llm::cutlass_extensions::epilogue::collective::
+      MixedInputSm90TmaEpilogueBuilder<
+          cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, TileShape, ClusterShape,
+          cutlass::epilogue::collective::EpilogueTileAuto, ElementAccumulator, ElementAccumulator,
+          ElementC, typename cutlass::layout::LayoutTranspose<LayoutC>::type*, AlignmentC, ElementD,
+          typename cutlass::layout::LayoutTranspose<LayoutD>::type*, AlignmentD, EpilogueSchedule,
+          FusionOperation, detail::kUsePrebuiltDDescriptor, EnableSource,
+          ProducerAcquiresPrebuiltD>::CollectiveOp;
+};
+
+template <class TileShape, class ClusterShape, class ElementAccumulator, class ElementC,
+          class LayoutC, int AlignmentC, class ElementD, class LayoutD, int AlignmentD,
+          class EpilogueSchedule, class FusionOperation, bool EnableSource,
+          bool ProducerAcquiresPrebuiltD>
+struct EpilogueSelector<true, TileShape, ClusterShape, ElementAccumulator, ElementC, LayoutC,
+                        AlignmentC, ElementD, LayoutD, AlignmentD, EpilogueSchedule,
+                        FusionOperation, EnableSource, ProducerAcquiresPrebuiltD> {
+  static_assert(EnableSource && !ProducerAcquiresPrebuiltD,
+                "The single-warpgroup epilogue has no source-disabled or producer-D variant.");
+  using EpilogueLayoutC = typename cutlass::layout::LayoutTranspose<LayoutC>::type;
+  using EpilogueLayoutD = typename cutlass::layout::LayoutTranspose<LayoutD>::type;
+  using Epilogue = cutlass::epilogue::collective::SmemEpilogueArrayPerTokenScale<
+      TileShape, ElementC, cutlass::detail::TagToStrideC_t<EpilogueLayoutC*>, ElementD,
+      cutlass::detail::TagToStrideC_t<EpilogueLayoutD*>, ElementAccumulator, ElementAccumulator>;
+  using Type = cutlass::epilogue::collective::detail::Sm90TmaWarpSpecializedAdapter<Epilogue>;
+};
+
+template <bool UseSingleWarpgroup, class ProblemShape, class CollectiveMainloop,
+          class CollectiveEpilogue, int CtasPerSm, bool RollingRefill>
+struct GemmKernelSelector;
+
+template <class ProblemShape, class CollectiveMainloop, class CollectiveEpilogue, int CtasPerSm,
+          bool RollingRefill>
+struct GemmKernelSelector<false, ProblemShape, CollectiveMainloop, CollectiveEpilogue, CtasPerSm,
+                          RollingRefill> {
+  using Type =
+      cutlass::gemm::kernel::GemmUniversalPrecomputedScheduler<ProblemShape, CollectiveMainloop,
+                                                               CollectiveEpilogue>;
+};
+
+template <class ProblemShape, class CollectiveMainloop, class CollectiveEpilogue, int CtasPerSm,
+          bool RollingRefill>
+struct GemmKernelSelector<true, ProblemShape, CollectiveMainloop, CollectiveEpilogue, CtasPerSm,
+                          RollingRefill> {
+  using Type = cutlass::gemm::kernel::SingleWarpgroupPersistentGemm<
+      ProblemShape, CollectiveMainloop, CollectiveEpilogue, CtasPerSm, 3,
+      RollingRefill ? cutlass::gemm::kernel::SingleWarpgroupPipelineMode::RollingRefill
+                    : cutlass::gemm::kernel::SingleWarpgroupPipelineMode::PrefillAll>;
+};
+
+}  // namespace mixed_input_detail
+
 template <typename T, typename WeightType, typename GemmOutputType, typename EpilogueTag,
           typename CTAShape, typename ClusterShape, typename MainloopScheduleType,
-          typename EpilogueScheduleType, cutlass::WeightOnlyQuantOp QuantOp>
-void sm90_generic_mixed_moe_gemm_kernelLauncher(
+          typename EpilogueScheduleType, cutlass::WeightOnlyQuantOp QuantOp,
+          cutlass::gemm::collective::MixedInputScaleMode ScaleMode,
+          tkc::MainloopScheduleType KernelType, bool ElideEpilogueSource,
+          bool ProducerAcquiresPrebuiltD>
+void sm90_generic_mixed_moe_gemm_kernelLauncher_impl(
     GroupedGemmInput<T, WeightType, GemmOutputType, GemmOutputType> inputs,
     TmaWarpSpecializedGroupedGemmInput hopper_inputs, int sm_count_, size_t* workspace_size) {
   TLLM_LOG_DEBUG(__PRETTY_FUNCTION__);
@@ -102,14 +190,12 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
   using StrideB = cute::remove_pointer_t<cutlass::detail::TagToStrideB_t<LayoutB*>>;
 
   // Scale configuration
-  constexpr bool use_wfp4a16 = std::is_same_v<ElementB, cutlass::float_e2m1_t>;
-  constexpr int group_size = use_wfp4a16 ? cutlass::gemm::collective::detail::mxfp4_group_size
-                                         : cutlass::gemm::collective::detail::int4_group_size;
-  constexpr int PackedScalesNum = get<2>(CTAShape{}) / group_size;
+  constexpr bool use_mxfp4_weight = std::is_same_v<ElementB, cutlass::float_e2m1_t>;
+  constexpr int group_size = use_mxfp4_weight ? cutlass::gemm::collective::detail::mxfp4_group_size
+                                              : cutlass::gemm::collective::detail::int4_group_size;
   using ElementScale =
-      std::conditional_t<use_wfp4a16, cutlass::float_ue8m0_t,
+      std::conditional_t<use_mxfp4_weight, cutlass::float_ue8m0_t,
                          TmaWarpSpecializedGroupedGemmInput::INT4GroupwiseParams::SFA>;
-  using ElementScalePacked = cutlass::Array<ElementScale, PackedScalesNum>;
   using LayoutScale = cutlass::layout::RowMajor;
 
   // C/D matrix configuration
@@ -130,8 +216,6 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
       cutlass::arch::Sm90;  // Tag indicating the minimum SM that supports the intended feature
   using OperatorClass = cutlass::arch::OpClassTensorOp;  // Operator class tag
   using TileShape = CTAShape;                            // Threadblock-level tile size
-  using StageCountType =
-      cutlass::gemm::collective::StageCountAuto;  // Stage count maximized based on the tile size
   using KernelSchedule = std::conditional_t<
       std::is_same_v<MainloopScheduleType, cutlass::gemm::KernelTmaWarpSpecializedPingpong>,
       cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpong,
@@ -140,29 +224,68 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
       std::is_same_v<KernelSchedule, cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpong>,
       cutlass::epilogue::PtrArrayTmaWarpSpecializedPingpong,
       cutlass::epilogue::PtrArrayTmaWarpSpecializedCooperative>;  // Epilogue to launch
+  constexpr bool use_fused_e8m0_scale =
+      ScaleMode == cutlass::gemm::collective::MixedInputScaleMode::kPreMmaE8M0;
+  constexpr bool use_single_warpgroup =
+      KernelType == tkc::MainloopScheduleType::SINGLE_WARPGROUP_PREFILL ||
+      KernelType == tkc::MainloopScheduleType::SINGLE_WARPGROUP_ROLLING;
+  constexpr bool use_rolling_refill =
+      KernelType == tkc::MainloopScheduleType::SINGLE_WARPGROUP_ROLLING;
+  constexpr int SmallKTileN = cute::size<1>(TileShape{});
+  constexpr int SmallKCtasPerSm =
+      SmallKTileN <= 16 ? 5 : (SmallKTileN == 32 ? 4 : (SmallKTileN == 40 ? 3 : 2));
 
-  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
-      cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp, TileShape, ClusterShape,
-      cutlass::epilogue::collective::EpilogueTileAuto, ElementAccumulator, ElementAccumulator,
-      ElementC, typename cutlass::layout::LayoutTranspose<LayoutC>::type*, AlignmentC, ElementD,
-      typename cutlass::layout::LayoutTranspose<LayoutD>::type*, AlignmentD,
-      EpilogueSchedule>::CollectiveOp;
+  static_assert(
+      !ProducerAcquiresPrebuiltD || (detail::kUsePrebuiltDDescriptor && !use_single_warpgroup),
+      "Only an immutable prebuilt D descriptor can be acquired by the producer.");
+  static_assert(!use_single_warpgroup || use_fused_e8m0_scale,
+                "The single-warpgroup kernel is only valid for pre-MMA E8M0 scaling.");
+  static_assert(!use_single_warpgroup || (!ElideEpilogueSource && !ProducerAcquiresPrebuiltD),
+                "The single-warpgroup kernel has no epilogue source or producer-D policy.");
+  static_assert(!use_single_warpgroup || cute::size(ClusterShape{}) == 1,
+                "The single-warpgroup kernel requires a 1x1x1 cluster.");
+  static_assert(!use_single_warpgroup ||
+                    (cute::size<0>(TileShape{}) == 128 && cute::size<2>(TileShape{}) == 128 &&
+                     (SmallKTileN == 8 || SmallKTileN == 16 || SmallKTileN == 32 ||
+                      SmallKTileN == 40 || SmallKTileN == 64)),
+                "Unsupported single-warpgroup tile shape.");
+
+  using FusionOperation =
+      std::conditional_t<use_fused_e8m0_scale,
+                         cutlass::epilogue::fusion::PtrArrayPerTokenScaledAcc<
+                             ElementD, ElementAccumulator, ElementAccumulator>,
+                         cutlass::epilogue::fusion::LinearCombination<
+                             ElementD, ElementAccumulator, ElementC, ElementAccumulator>>;
+
+  // The post-MMA LinearCombination always runs with beta = 0 and null beta pointers (see
+  // fusion_args below), so its source operand is never read: ElideEpilogueSource builds it with
+  // EnableSource=false. The per-token-scale fusion (pre-MMA E8M0, including every
+  // single-warpgroup kernel) has no source operand and keeps its epilogue type.
+  constexpr bool enable_source = !(ElideEpilogueSource && FusionOperation::IsSourceSupported);
+
+  using CollectiveEpilogue = typename mixed_input_detail::EpilogueSelector<
+      use_single_warpgroup, TileShape, ClusterShape, ElementAccumulator, ElementC, LayoutC,
+      AlignmentC, ElementD, LayoutD, AlignmentD, EpilogueSchedule, FusionOperation, enable_source,
+      ProducerAcquiresPrebuiltD>::Type;
 
   // =========================================================== MIXED INPUT WITH SCALES
   // =========================================================================== The Scale
   // information must get paired with the operand that will be scaled. In this example, B is scaled
   // so we make a tuple of B's information and the scale information.
+  using StageCountType =
+      std::conditional_t<use_single_warpgroup, cutlass::gemm::collective::StageCount<3>,
+                         cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
+                             sizeof(typename CollectiveEpilogue::SharedStorage))>>;
   using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilderMixedInput<
-      ArchTag, OperatorClass, cute::tuple<ElementB, ElementScalePacked>, LayoutB_Transpose*,
-      AlignmentB, ElementA, LayoutA_Transpose*, AlignmentA, ElementAccumulator, TileShape,
-      ClusterShape,
-      cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
-          sizeof(typename CollectiveEpilogue::SharedStorage))>,
-      KernelSchedule>::CollectiveOp;
+      ArchTag, OperatorClass, cute::tuple<ElementB, ElementScale>, LayoutB_Transpose*, AlignmentB,
+      ElementA, LayoutA_Transpose*, AlignmentA, ElementAccumulator, TileShape, ClusterShape,
+      StageCountType, KernelSchedule, ScaleMode>::CollectiveOp;
 
+  using ProblemShape = cutlass::gemm::GroupProblemShape<Shape<int, int, int>>;
   using GemmKernel =
-      cutlass::gemm::kernel::GemmUniversal<cutlass::gemm::GroupProblemShape<Shape<int, int, int>>,
-                                           CollectiveMainloop, CollectiveEpilogue>;
+      typename mixed_input_detail::GemmKernelSelector<use_single_warpgroup, ProblemShape,
+                                                      CollectiveMainloop, CollectiveEpilogue,
+                                                      SmallKCtasPerSm, use_rolling_refill>::Type;
 
   using GemmGrouped = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
   using StrideC = typename GemmKernel::InternalStrideC;
@@ -174,45 +297,111 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
   Args arguments;
 
   decltype(arguments.epilogue.thread) fusion_args;
-  fusion_args.alpha = use_wfp4a16 ? 1 : 0;
-  fusion_args.beta = 0;
-  fusion_args.alpha_ptr = nullptr;
-  fusion_args.beta_ptr = nullptr;
-  fusion_args.alpha_ptr_array = use_wfp4a16 ? nullptr : inputs.alpha_scales;
-  fusion_args.beta_ptr_array = nullptr;
-  // One alpha and beta per each group
-  fusion_args.dAlpha = {cute::_0{}, cute::_0{}, use_wfp4a16 ? 0 : 1};
-  fusion_args.dBeta = {cute::_0{}, cute::_0{}, use_wfp4a16 ? 0 : 1};
+  if constexpr (use_fused_e8m0_scale) {
+    fusion_args.token_scale_default = ElementAccumulator(1);
+    fusion_args.token_scale_ptr_array = inputs.alpha_scales;
+  } else {
+    fusion_args.alpha = use_mxfp4_weight ? 1 : 0;
+    fusion_args.beta = 0;
+    fusion_args.alpha_ptr = nullptr;
+    fusion_args.beta_ptr = nullptr;
+    fusion_args.alpha_ptr_array = use_mxfp4_weight ? nullptr : inputs.alpha_scales;
+    fusion_args.beta_ptr_array = nullptr;
+    // One alpha and beta per each group
+    fusion_args.dAlpha = {cute::_0{}, cute::_0{}, use_mxfp4_weight ? 0 : 1};
+    fusion_args.dBeta = {cute::_0{}, cute::_0{}, use_mxfp4_weight ? 0 : 1};
+  }
 
   cutlass::KernelHardwareInfo hw_info;
   hw_info.device_id = 0;
-  hw_info.sm_count = sm_count_;
+  hw_info.sm_count = use_single_warpgroup ? sm_count_ * SmallKCtasPerSm : sm_count_;
 
-  arguments = Args{
-      cutlass::gemm::GemmUniversalMode::kGrouped,
-      {inputs.num_experts, hopper_inputs.int4_groupwise_params.shape.problem_shapes, nullptr},
-      {reinterpret_cast<ElementB const**>(hopper_inputs.ptr_weight),
-       reinterpret_cast<StrideB*>(hopper_inputs.stride_weight),
-       reinterpret_cast<ElementA const**>(hopper_inputs.ptr_act),
-       reinterpret_cast<StrideA*>(hopper_inputs.stride_act),
-       reinterpret_cast<ElementScalePacked const**>(hopper_inputs.int4_groupwise_params.ptr_s_a),
-       reinterpret_cast<StrideS*>(hopper_inputs.int4_groupwise_params.stride_s_a), group_size},
-      {fusion_args, reinterpret_cast<ElementC const**>(hopper_inputs.ptr_c),
-       reinterpret_cast<StrideC*>(hopper_inputs.stride_c),
-       reinterpret_cast<ElementD**>(hopper_inputs.ptr_d),
-       reinterpret_cast<StrideD*>(hopper_inputs.stride_d)},
-      hw_info};
+  if constexpr (use_single_warpgroup) {
+    arguments = Args{
+        cutlass::gemm::GemmUniversalMode::kGrouped,
+        {inputs.num_experts, hopper_inputs.int4_groupwise_params.shape.problem_shapes, nullptr},
+        {reinterpret_cast<ElementB const**>(hopper_inputs.ptr_weight),
+         reinterpret_cast<StrideB*>(hopper_inputs.stride_weight),
+         reinterpret_cast<ElementA const**>(hopper_inputs.ptr_act),
+         reinterpret_cast<StrideA*>(hopper_inputs.stride_act),
+         reinterpret_cast<ElementScale const**>(hopper_inputs.int4_groupwise_params.ptr_s_a),
+         reinterpret_cast<StrideS*>(hopper_inputs.int4_groupwise_params.stride_s_a), group_size},
+        {fusion_args, nullptr, reinterpret_cast<StrideC*>(hopper_inputs.stride_c),
+         reinterpret_cast<ElementD**>(hopper_inputs.ptr_d),
+         reinterpret_cast<StrideD*>(hopper_inputs.stride_d), reinterpret_cast<ElementD*>(inputs.C),
+         inputs.n, inputs.n, ElementAccumulator(0)},
+        hw_info};
+  } else {
+    arguments = Args{
+        cutlass::gemm::GemmUniversalMode::kGrouped,
+        {inputs.num_experts, hopper_inputs.int4_groupwise_params.shape.problem_shapes, nullptr},
+        {reinterpret_cast<ElementB const**>(hopper_inputs.ptr_weight),
+         reinterpret_cast<StrideB*>(hopper_inputs.stride_weight),
+         reinterpret_cast<ElementA const**>(hopper_inputs.ptr_act),
+         reinterpret_cast<StrideA*>(hopper_inputs.stride_act),
+         reinterpret_cast<ElementScale const**>(hopper_inputs.int4_groupwise_params.ptr_s_a),
+         reinterpret_cast<StrideS*>(hopper_inputs.int4_groupwise_params.stride_s_a), group_size},
+        // A source-disabled epilogue (public ElementC void) takes no C pointer.
+        {fusion_args,
+         enable_source ? reinterpret_cast<ElementC const**>(hopper_inputs.ptr_c) : nullptr,
+         reinterpret_cast<StrideC*>(hopper_inputs.stride_c),
+         reinterpret_cast<ElementD**>(hopper_inputs.ptr_d),
+         reinterpret_cast<StrideD*>(hopper_inputs.stride_d), nullptr},
+        hw_info};
+  }
 
   // Optimize tile scheduling for better L2 locality
   using RasterOrderOptions =
       typename cutlass::gemm::kernel::detail::PersistentTileSchedulerSm90Params::RasterOrderOptions;
-  arguments.scheduler.max_swizzle_size = 2;
-  arguments.scheduler.raster_order = RasterOrderOptions::Heuristic;
+  arguments.scheduler.max_swizzle_size = detail::kPrecomputedSchedulerMaxSwizzle;
+  arguments.scheduler.raster_order = RasterOrderOptions::AlongM;
 
   assert(group_size == int(inputs.groupwise_quant_group_size));
   if (workspace_size != nullptr) {
     *workspace_size = gemm.get_workspace_size(arguments);
     return;
+  }
+
+  if constexpr (use_single_warpgroup) {
+    TLLM_CHECK_WITH_INFO(inputs.k > 0 && inputs.k % 128 == 0,
+                         "Single-warpgroup GEMM requires K to be a positive multiple of 128.");
+    if constexpr (use_rolling_refill) {
+      TLLM_CHECK_WITH_INFO(inputs.k > 384,
+                           "Rolling-refill single-warpgroup GEMM requires K > 384.");
+    } else {
+      TLLM_CHECK_WITH_INFO(inputs.k <= 384, "Prefill single-warpgroup GEMM requires K <= 384.");
+    }
+    TLLM_CHECK_WITH_INFO(inputs.n > 0 && inputs.n % 128 == 0,
+                         "Single-warpgroup GEMM requires output channels to be 128 aligned.");
+    TLLM_CHECK_WITH_INFO(
+        inputs.C != nullptr && reinterpret_cast<std::uintptr_t>(inputs.C) % 16 == 0,
+        "Single-warpgroup GEMM requires a 16B-aligned contiguous output base.");
+  }
+
+  static constexpr int CurrentTileShapeM = cute::size<0>(TileShape{});
+  static constexpr int CurrentTileShapeN = cute::size<1>(TileShape{});
+  static constexpr int CurrentClusterShapeM = cute::size<0>(ClusterShape{});
+  static constexpr int CurrentClusterShapeN = cute::size<1>(ClusterShape{});
+  int64_t const total_routed_tokens = hopper_inputs.precomputed_scheduler_total_routed_tokens;
+  TLLM_CHECK_WITH_INFO(total_routed_tokens >= 0,
+                       "Precomputed scheduler requires a nonnegative routed token count.");
+  if (total_routed_tokens == 0) {
+    return;
+  }
+  auto precomputed_workspace =
+      detail::partition_precomputed_scheduler_workspace<CurrentTileShapeM, CurrentTileShapeN,
+                                                        CurrentClusterShapeM, CurrentClusterShapeN,
+                                                        use_single_warpgroup>(
+          hopper_inputs, inputs.num_experts, total_routed_tokens, inputs.n, hw_info.sm_count);
+  arguments.scheduler.precomputed_work_tiles = precomputed_workspace.work_tiles;
+  if constexpr (use_single_warpgroup) {
+    arguments.scheduler.precomputed_work_tiles_per_worker =
+        precomputed_workspace.work_tiles_per_worker;
+  }
+  arguments.mainloop.ptr_A_prebuilt_tma_desc = precomputed_workspace.prebuilt_tma_desc_A;
+  arguments.mainloop.ptr_B_prebuilt_tma_descs = precomputed_workspace.prebuilt_tma_desc_B;
+  if constexpr (!use_single_warpgroup) {
+    arguments.epilogue.ptr_D_prebuilt_tma_descs = precomputed_workspace.prebuilt_tma_desc_D;
   }
 
   if (gemm.get_workspace_size(arguments) > hopper_inputs.gemm_workspace_size) {
@@ -223,6 +412,20 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
   // This is not initialized during workspace size calculation so check after
   TLLM_CHECK_WITH_INFO(hopper_inputs.swap_ab,
                        "swap_ab must be true for mixed dtype WS grouped GEMM");
+
+  {
+    // The kernel's shared memory must fit the active device (99 KiB on SM120 / SM121).
+    int smem_size = static_cast<int>(sizeof(typename GemmKernel::SharedStorage));
+    int device = 0;
+    tensorrt_llm::common::check_cuda_error(cudaGetDevice(&device));
+    int maxSmem = 0;
+    tensorrt_llm::common::check_cuda_error(
+        cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    TLLM_CHECK_WITH_INFO(
+        smem_size <= maxSmem,
+        "Mixed dtype WS grouped GEMM requires %d bytes shared memory but device supports %d",
+        smem_size, maxSmem);
+  }
 
   auto can_implement = gemm.can_implement(arguments);
   if (can_implement != cutlass::Status::kSuccess) {
@@ -239,6 +442,13 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
     throw std::runtime_error("[Mixed dtype WS grouped GEMM] " + err_msg);
   }
 
+  detail::build_precomputed_work_tile_map<CurrentTileShapeM, CurrentTileShapeN,
+                                          CurrentClusterShapeM, CurrentClusterShapeN,
+                                          use_single_warpgroup>(
+      precomputed_workspace, hopper_inputs.int4_groupwise_params.shape.problem_shapes,
+      inputs.num_experts, total_routed_tokens, inputs.n, gemm.params().mainloop,
+      gemm.params().epilogue, inputs.stream);
+
   auto run_status = gemm.run(inputs.stream);
   if (run_status != cutlass::Status::kSuccess) {
     std::string err_msg = "Failed to run cutlass mixed dtype WS grouped gemm. Error: " +
@@ -246,6 +456,72 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher(
     throw std::runtime_error("[Mixed dtype WS grouped GEMM] " + err_msg);
   }
   return;
+}
+
+template <typename T, typename WeightType, typename GemmOutputType, typename EpilogueTag,
+          typename CTAShape, typename ClusterShape, typename MainloopScheduleType,
+          typename EpilogueScheduleType, cutlass::WeightOnlyQuantOp QuantOp,
+          cutlass::gemm::collective::MixedInputScaleMode ScaleMode>
+void sm90_generic_mixed_moe_gemm_kernelLauncher(
+    GroupedGemmInput<T, WeightType, GemmOutputType, GemmOutputType> inputs,
+    TmaWarpSpecializedGroupedGemmInput hopper_inputs, int sm_count_, size_t* workspace_size) {
+  // Epilogue policy of the regular kernels; each module compiles only the instances it uses:
+  //  - H100 prebuilt-D module: for every K and scale mode, the mainloop producer acquires the
+  //    immutable prebuilt D descriptor. Post-MMA GEMMs, whose beta is always 0, also elide the
+  //    epilogue source (a no-op for the source-free pre-MMA E8M0 epilogue).
+  //  - H20 prebuilt-D module: post-MMA GEMMs with K <= kH20PostMmaProducerAcquireMaxK take both;
+  //    larger K and every pre-MMA E8M0 GEMM keep the source-capable epilogue with the
+  //    consumer-late acquire of the prebuilt D descriptor.
+  //  - Generic module: the source-capable epilogue with mutable D descriptors.
+  // Neither choice changes the epilogue workspace or the D descriptor storage of a module, so the
+  // k = 0 maximum-workspace query also sizes the K > kH20PostMmaProducerAcquireMaxK instance.
+  constexpr bool use_pre_mma_e8m0 =
+      ScaleMode == cutlass::gemm::collective::MixedInputScaleMode::kPreMmaE8M0;
+  if constexpr (detail::kIsH100PrebuiltDModule) {
+    sm90_generic_mixed_moe_gemm_kernelLauncher_impl<
+        T, WeightType, GemmOutputType, EpilogueTag, CTAShape, ClusterShape, MainloopScheduleType,
+        EpilogueScheduleType, QuantOp, ScaleMode, tkc::MainloopScheduleType::AUTO,
+        /*ElideEpilogueSource=*/true, /*ProducerAcquiresPrebuiltD=*/true>(
+        inputs, hopper_inputs, sm_count_, workspace_size);
+  } else if constexpr (detail::kIsH20PrebuiltDModule && !use_pre_mma_e8m0) {
+    if (inputs.k <= mixed_input_detail::kH20PostMmaProducerAcquireMaxK) {
+      sm90_generic_mixed_moe_gemm_kernelLauncher_impl<
+          T, WeightType, GemmOutputType, EpilogueTag, CTAShape, ClusterShape, MainloopScheduleType,
+          EpilogueScheduleType, QuantOp, ScaleMode, tkc::MainloopScheduleType::AUTO,
+          /*ElideEpilogueSource=*/true, /*ProducerAcquiresPrebuiltD=*/true>(
+          inputs, hopper_inputs, sm_count_, workspace_size);
+    } else {
+      sm90_generic_mixed_moe_gemm_kernelLauncher_impl<
+          T, WeightType, GemmOutputType, EpilogueTag, CTAShape, ClusterShape, MainloopScheduleType,
+          EpilogueScheduleType, QuantOp, ScaleMode, tkc::MainloopScheduleType::AUTO,
+          /*ElideEpilogueSource=*/false, /*ProducerAcquiresPrebuiltD=*/false>(
+          inputs, hopper_inputs, sm_count_, workspace_size);
+    }
+  } else {
+    // Generic module, and H20 pre-MMA E8M0 GEMMs (which keep their prebuilt D descriptor).
+    sm90_generic_mixed_moe_gemm_kernelLauncher_impl<
+        T, WeightType, GemmOutputType, EpilogueTag, CTAShape, ClusterShape, MainloopScheduleType,
+        EpilogueScheduleType, QuantOp, ScaleMode, tkc::MainloopScheduleType::AUTO,
+        /*ElideEpilogueSource=*/false, /*ProducerAcquiresPrebuiltD=*/false>(
+        inputs, hopper_inputs, sm_count_, workspace_size);
+  }
+}
+
+template <typename T, typename WeightType, typename GemmOutputType, typename EpilogueTag,
+          typename CTAShape, typename ClusterShape, typename MainloopScheduleType,
+          typename EpilogueScheduleType, cutlass::WeightOnlyQuantOp QuantOp,
+          cutlass::gemm::collective::MixedInputScaleMode ScaleMode,
+          tkc::MainloopScheduleType KernelType>
+void sm90_generic_mixed_moe_small_k_kernelLauncher(
+    GroupedGemmInput<T, WeightType, GemmOutputType, GemmOutputType> inputs,
+    TmaWarpSpecializedGroupedGemmInput hopper_inputs, int sm_count_, size_t* workspace_size) {
+  static_assert(KernelType == tkc::MainloopScheduleType::SINGLE_WARPGROUP_PREFILL ||
+                    KernelType == tkc::MainloopScheduleType::SINGLE_WARPGROUP_ROLLING,
+                "Small-K launcher requires a single-warpgroup schedule.");
+  sm90_generic_mixed_moe_gemm_kernelLauncher_impl<
+      T, WeightType, GemmOutputType, EpilogueTag, CTAShape, ClusterShape, MainloopScheduleType,
+      EpilogueScheduleType, QuantOp, ScaleMode, KernelType, /*ElideEpilogueSource=*/false,
+      /*ProducerAcquiresPrebuiltD=*/false>(inputs, hopper_inputs, sm_count_, workspace_size);
 }
 
 }  // namespace cutlass_kernels_oss

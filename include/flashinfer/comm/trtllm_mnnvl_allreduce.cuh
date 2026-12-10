@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cuda/std/limits>
 #include <iostream>
 #include <tuple>
 #include <type_traits>
@@ -44,6 +45,10 @@ enum class QuantType : int {
   kNone = 0,
   kFP8 = 1,
   kFP4 = 2,
+  kDynamicFP8 = 3,
+  // E4M3 data with one UE8M0 scale per 32 elements (SWIZZLED_128x4 or LINEAR scales).
+  kMXFP8 = 4,
+  kPerTokenGroupFP8Packed = 5,
 };
 
 struct AllReduceFusionParams {
@@ -68,6 +73,8 @@ struct AllReduceFusionParams {
   float* outputScale = nullptr;
   QuantizationSFLayout sfLayout = QuantizationSFLayout::SWIZZLED_128x4;
   QuantType quantType = QuantType::kNone;
+  int blockQuantGroupSize = 0;
+  int tmaAlignedMn = 0;
 
   void* residualOut;
   void* output;
@@ -96,6 +103,8 @@ struct AllReduceKernelParams {
   void* quantOutPtr;
   void* scalingFactorOutPtr;
   QuantizationSFLayout sfLayout;
+  int blockQuantGroupSize;
+  int tmaAlignedMn;
   uint32_t* bufferFlags;
 };
 
@@ -103,6 +112,27 @@ namespace utils {
 
 constexpr uint16_t kNEGZERO_FP16 = 0x8000U;
 constexpr uint32_t kNEGZERO_FP32 = 0x80000000U;
+constexpr int kMaxClusterSize = 8;
+constexpr float kFP8E4M3Max = 448.0f;
+// E4M3FN's smallest positive subnormal is 2^-9. Clamp dynamic
+// scales to min_subnormal / max_finite so zero/tiny rows do not
+// produce a zero scale.
+constexpr float kFP8E4M3MinSubnormal = 1.0f / 512.0f;
+constexpr float kDynamicFP8MinScale = kFP8E4M3MinSubnormal / kFP8E4M3Max;
+
+inline __host__ __device__ bool useWarpGroupReduction(int groupSize, int eltsPerThread,
+                                                      int blockSize) {
+  int groupThreads = groupSize / eltsPerThread;
+  return blockSize % 32 == 0 && groupSize % eltsPerThread == 0 && groupThreads <= 32 &&
+         (groupThreads & (groupThreads - 1)) == 0;
+}
+
+inline size_t groupQuantSmemSize(int blockSize, int groupSize, int eltsPerThread) {
+  if (useWarpGroupReduction(groupSize, eltsPerThread, blockSize)) {
+    return 0;
+  }
+  return blockSize * eltsPerThread / groupSize * sizeof(unsigned int);
+}
 
 template <typename T>
 union Fp16BitCast {
@@ -275,9 +305,11 @@ __device__ struct __attribute__((aligned(32))) LamportFlags {
   __device__ void ctaArrive() {
     if constexpr (UseCGA) {
       cg::cluster_group cluster = cg::this_cluster();
+      // Every thread waits: the RMSNorm reduction that follows writes peer CTAs' shared
+      // memory, which is only valid once all CTAs of the cluster are running.
       __cluster_barrier_arrive();
+      __cluster_barrier_wait();
       if (cluster.block_rank() == 0 && threadIdx.x < 32) {
-        __cluster_barrier_wait();
         arriveCounter(threadIdx.x);
       }
       return;
@@ -613,6 +645,30 @@ inline __device__ T warpReduceSumFull(T val) {
 }
 
 template <typename T>
+inline __device__ T warpReduceMaxFull(T val) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    val = fmaxf(val, __shfl_xor_sync(kFINAL_MASK, val, mask, kWARP_SIZE));
+  }
+  return val;
+}
+
+template <typename T>
+inline __device__ T warpReduceMaxPartial(T val) {
+  int laneId = threadIdx.x & kLANE_ID_MASK;
+  int warpSize = blockDim.x - (threadIdx.x & ~(kWARP_SIZE - 1));
+  unsigned int active_mask = (1U << warpSize) - 1;
+
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    int targetLane = laneId ^ mask;
+    auto tmp = __shfl_xor_sync(active_mask, val, mask, kWARP_SIZE);
+    val = targetLane < warpSize ? fmaxf(val, tmp) : val;
+  }
+  return val;
+}
+
+template <typename T>
 inline __device__ T warpReduceSumPartial(T val) {
   int laneId = threadIdx.x & kLANE_ID_MASK;
   // We make sure only the last warp will call this function
@@ -626,6 +682,67 @@ inline __device__ T warpReduceSumPartial(T val) {
     val += targetLane < warpSize ? tmp : 0;
   }
   return val;
+}
+
+template <typename T, bool SYNC = false>
+inline __device__ T blockReduceMaxPartial(T val) {
+  __shared__ T smem[kWARP_SIZE];
+  int laneId = threadIdx.x & kLANE_ID_MASK;
+  int warpId = threadIdx.x >> kLOG2_WARP_SIZE;
+  int warpNum = (blockDim.x + kWARP_SIZE - 1) >> kLOG2_WARP_SIZE;
+
+  val = (warpId == warpNum - 1) ? warpReduceMaxPartial(val) : warpReduceMaxFull(val);
+  if (laneId == 0) {
+    smem[warpId] = val;
+  }
+  __syncthreads();
+
+  if (warpId == 0) {
+    val = (laneId < warpNum) ? smem[laneId]
+                             : fromFloat<T>(-cuda::std::numeric_limits<float>::infinity());
+    val = (warpNum == 1) ? warpReduceMaxPartial(val) : warpReduceMaxFull(val);
+
+    if constexpr (SYNC) {
+      if (laneId == 0) {
+        smem[warpId] = val;
+      }
+    }
+  }
+  if constexpr (SYNC) {
+    __syncthreads();
+    val = smem[0];
+  }
+  return val;
+}
+
+template <typename T>
+inline __device__ T blockReduceMaxFull(T val) {
+  __shared__ T smem[kWARP_SIZE];
+  int lane_id = threadIdx.x & kLANE_ID_MASK;
+  int warp_id = threadIdx.x >> kLOG2_WARP_SIZE;
+  int warp_num = blockDim.x >> kLOG2_WARP_SIZE;
+
+  val = warpReduceMaxFull(val);
+  if (lane_id == 0) {
+    smem[warp_id] = val;
+  }
+  __syncthreads();
+
+  val = (lane_id < warp_num) ? smem[lane_id]
+                             : fromFloat<T>(-cuda::std::numeric_limits<float>::infinity());
+  val = warpReduceMaxFull(val);
+
+  return val;
+}
+
+template <typename T, bool SYNC = false>
+inline __device__ T blockReduceMax(T val) {
+  bool hasPartialWarp = (blockDim.x & kLANE_ID_MASK) != 0;
+  if (hasPartialWarp) {
+    return blockReduceMaxPartial<T, SYNC>(val);
+  } else {
+    return blockReduceMaxFull<T>(val);
+  }
 }
 
 // SYNC:
@@ -697,7 +814,7 @@ std::tuple<int, int, int> adjustGridConfig(int numTokens, int dim, int eltsPerTh
                                            bool useCluster) {
   // Step 1: start from the widest cluster we are willing to launch. MNNVL JIT only
   // targets SM90/SM100, but RMSNorm may request a no-CGA fallback for multi-load rows.
-  int clusterSize = useCluster ? 8 : 1;
+  int clusterSize = useCluster ? kMaxClusterSize : 1;
   int blockSize = 128;
   int threadsNeeded = ceil_div(dim, eltsPerThread);
   int loadsPerThread = 1;
@@ -739,7 +856,7 @@ std::tuple<int, int, int> adjustGridConfig(int numTokens, int dim, int eltsPerTh
   // Step 6: for very wide rows, first increase cluster width on SM90+ and then increase
   // per-thread loads. The goal is to keep block_size within CUDA's 1024-thread limit.
   while (blockSize > 1024) {
-    if (useCluster && clusterSize < 8) {
+    if (useCluster && clusterSize < kMaxClusterSize) {
       clusterSize = clusterSize << 1;
     } else if (loadsPerThread < 8) {
       loadsPerThread += 1;
@@ -750,8 +867,43 @@ std::tuple<int, int, int> adjustGridConfig(int numTokens, int dim, int eltsPerTh
   }
   return {blockSize, clusterSize, loadsPerThread};
 }
+
+std::tuple<int, int, int> adjustGroupQuantGridConfig(int numTokens, int dim, int eltsPerThread,
+                                                     int groupSize) {
+  auto const preferredGridConfig = adjustGridConfig(numTokens, dim, eltsPerThread, true);
+  int const preferredClusterSize = std::get<1>(preferredGridConfig);
+  int const threadsNeeded = dim / eltsPerThread;
+  auto isValid = [&](int clusterSize) {
+    if (threadsNeeded % clusterSize != 0) {
+      return false;
+    }
+    int const blockSize = threadsNeeded / clusterSize;
+    return blockSize <= 1024 && (blockSize * eltsPerThread) % groupSize == 0;
+  };
+
+  // Preserve the regular grid heuristic when possible, then prefer fewer CTAs.
+  // Every returned CTA covers complete groups and the cluster covers the row
+  // exactly; the one-shot kernel cannot safely carry inactive threads through
+  // the shared-memory reduction.
+  for (int clusterSize = preferredClusterSize; clusterSize >= 1; clusterSize /= 2) {
+    if (isValid(clusterSize)) {
+      return {threadsNeeded / clusterSize, clusterSize, 1};
+    }
+  }
+  for (int clusterSize = preferredClusterSize * 2; clusterSize <= kMaxClusterSize;
+       clusterSize *= 2) {
+    if (isValid(clusterSize)) {
+      return {threadsNeeded / clusterSize, clusterSize, 1};
+    }
+  }
+
+  // Return an exact single-CTA partition. Dispatch rejects it if it exceeds
+  // the CUDA thread limit, without launching a partially active CTA.
+  return {threadsNeeded, 1, 1};
+}
 };  // namespace utils
 
+using utils::blockReduceMax;
 using utils::blockReduceSum;
 using utils::fromFloat;
 using utils::isLamportDirty;
@@ -779,6 +931,88 @@ inline __device__ void quant_fp8(PackedVec<PackedType, T> packedAccum, void* qua
         __nv_fp8_e4m3(toFloat<T>(packedAccum.elements[i]) * invOutputScale);
   }
   reinterpret_cast<QuantizedPackedType*>(&quantOut[threadOffset])[0] = quantizedAccum.packed;
+}
+
+template <int ELTS_PER_THREAD>
+inline __device__ void quant_per_token_group_fp8_packed(
+    float const* values, bool inBounds, uint32_t tokenIdx, uint32_t tokenDim, uint32_t tokenOffset,
+    uint32_t blockFirstElement, uint32_t blockValidElements, int groupSize, int tmaAlignedMn,
+    void* quantOutPtr, void* sfOutPtr, unsigned int* smemGroupAbsmax) {
+  static_assert(ELTS_PER_THREAD == 8 || ELTS_PER_THREAD == 4, "ELTS_PER_THREAD must be 8 or 4");
+  // Dispatch guarantees an exact row partition: every launched thread owns a full vector,
+  // every CTA spans whole quantization groups, and warp-reduced groups use full warps with a
+  // power-of-two thread count per group. Partial-warp CTAs use shared memory. The
+  // inBounds/blockValidElements plumbing is retained for a future tail-capable path; relaxing
+  // the dispatch checks also requires updating both reductions below.
+  bool const useWarpShuffle = utils::useWarpGroupReduction(groupSize, ELTS_PER_THREAD, blockDim.x);
+  int const groupThreads = groupSize / ELTS_PER_THREAD;
+  float localAbsmax = 0.F;
+
+  if (useWarpShuffle) {
+    if (inBounds) {
+#pragma unroll
+      for (int i = 0; i < ELTS_PER_THREAD; ++i) {
+        localAbsmax = fmaxf(localAbsmax, fabsf(values[i]));
+      }
+    }
+    for (int offset = groupThreads / 2; offset > 0; offset /= 2) {
+      localAbsmax = fmaxf(localAbsmax, __shfl_xor_sync(0xffffffffu, localAbsmax, offset));
+    }
+  } else {
+    int const groupsInBlock = blockValidElements / groupSize;
+    for (int group = threadIdx.x; group < groupsInBlock; group += blockDim.x) {
+      smemGroupAbsmax[group] = 0;
+    }
+    __syncthreads();
+
+    if (inBounds) {
+#pragma unroll
+      for (int i = 0; i < ELTS_PER_THREAD; ++i) {
+        int const localGroup =
+            (tokenOffset - blockFirstElement + static_cast<uint32_t>(i)) / groupSize;
+        atomicMax(&smemGroupAbsmax[localGroup], __float_as_uint(fabsf(values[i])));
+      }
+    }
+    __syncthreads();
+  }
+
+  if (inBounds) {
+    using QuantizedPackedType = std::conditional_t<ELTS_PER_THREAD == 8, float2, float>;
+    QuantizedPackedType quantized;
+#pragma unroll
+    for (int i = 0; i < ELTS_PER_THREAD; ++i) {
+      float groupAbsmax = localAbsmax;
+      if (!useWarpShuffle) {
+        int const localGroup =
+            (tokenOffset - blockFirstElement + static_cast<uint32_t>(i)) / groupSize;
+        groupAbsmax = __uint_as_float(smemGroupAbsmax[localGroup]);
+      }
+      float const scale = trtllm_allreduce_fusion::details::compute_ue8m0_scale(groupAbsmax);
+      float q = values[i] / scale;
+      q = fminf(fmaxf(q, -utils::kFP8E4M3Max), utils::kFP8E4M3Max);
+      reinterpret_cast<__nv_fp8_e4m3*>(&quantized)[i] = static_cast<__nv_fp8_e4m3>(q);
+    }
+    reinterpret_cast<QuantizedPackedType*>(&reinterpret_cast<__nv_fp8_e4m3*>(
+        quantOutPtr)[tokenIdx * tokenDim + tokenOffset])[0] = quantized;
+  }
+
+  if (useWarpShuffle) {
+    int const vectorIdxInGroup = (tokenOffset / ELTS_PER_THREAD) % groupThreads;
+    if (inBounds && vectorIdxInGroup == 0) {
+      int const groupIdxInRow = tokenOffset / groupSize;
+      trtllm_allreduce_fusion::details::write_packed_ue8m0_scale(sfOutPtr, tokenIdx, gridDim.x,
+                                                                 tokenDim, groupSize, tmaAlignedMn,
+                                                                 groupIdxInRow, localAbsmax);
+    }
+  } else {
+    int const groupsInBlock = blockValidElements / groupSize;
+    for (int localGroup = threadIdx.x; localGroup < groupsInBlock; localGroup += blockDim.x) {
+      int const groupIdxInRow = blockFirstElement / groupSize + localGroup;
+      trtllm_allreduce_fusion::details::write_packed_ue8m0_scale(
+          sfOutPtr, tokenIdx, gridDim.x, tokenDim, groupSize, tmaAlignedMn, groupIdxInRow,
+          __uint_as_float(smemGroupAbsmax[localGroup]));
+    }
+  }
 }
 
 template <typename T, typename PackedType, int ELTS_PER_THREAD>
@@ -911,8 +1145,10 @@ __global__ void __launch_bounds__(1024)
     float threadSum = 0.F;
 #pragma unroll
     for (int i = 0; i < kELTS_PER_THREAD; i++) {
-      // FIXME: Use float square if accuracy issue
-      threadSum += toFloat<T>(packedAccum.elements[i] * packedAccum.elements[i]);
+      // Square in fp32: a half x*x overflows to inf for |x| > 255.94, which turns
+      // rsqrtf into 0 and zeroes the whole token (the two-shot kernel already does this).
+      float const value = toFloat<T>(packedAccum.elements[i]);
+      threadSum += value * value;
     }
     float blockSum = blockReduceSum<float, true>(threadSum);
 
@@ -953,6 +1189,62 @@ __global__ void __launch_bounds__(1024)
         tokenDim, packedIdx, params.sfLayout);
   }
 #endif
+  else if constexpr (QType == QuantType::kPerTokenGroupFP8Packed) {
+    float values[kELTS_PER_THREAD];
+#pragma unroll
+    for (int i = 0; i < kELTS_PER_THREAD; ++i) {
+      values[i] = toFloat<T>(packedAccum.elements[i]);
+    }
+    uint32_t const blockFirstElement = cluster.block_rank() * blockDim.x * kELTS_PER_THREAD;
+    uint32_t const blockElements = blockDim.x * kELTS_PER_THREAD;
+    uint32_t const remainingElements = tokenDim - blockFirstElement;
+    uint32_t const blockValidElements =
+        remainingElements < blockElements ? remainingElements : blockElements;
+    extern __shared__ unsigned int smemGroupAbsmax[];
+    quant::quant_per_token_group_fp8_packed<kELTS_PER_THREAD>(
+        values, true, token, tokenDim, packedIdx * kELTS_PER_THREAD, blockFirstElement,
+        blockValidElements, params.blockQuantGroupSize, params.tmaAlignedMn, params.quantOutPtr,
+        params.scalingFactorOutPtr, smemGroupAbsmax);
+  } else if constexpr (QType == QuantType::kMXFP8) {
+    trtllm_allreduce_fusion::utils::mxfp8_quantize_store<T, kELTS_PER_THREAD>(
+        packedAccum.elements, token, packedIdx * kELTS_PER_THREAD, tokenDim, params.sfLayout,
+        params.quantOutPtr, params.scalingFactorOutPtr);
+  } else if constexpr (QType == QuantType::kDynamicFP8) {
+    float threadMax = 0.F;
+#pragma unroll
+    for (int i = 0; i < kELTS_PER_THREAD; i++) {
+      threadMax = fmaxf(threadMax, fabsf(toFloat<T>(packedAccum.elements[i])));
+    }
+    float tokenMax = blockReduceMax<float, true>(threadMax);
+    __shared__ float sharedMax[utils::kMaxClusterSize];
+    int const numBlocks = cluster.num_blocks();
+    int const blockRank = cluster.block_rank();
+    if (numBlocks > 1) {
+      float fullMax = 0.F;
+      if (threadIdx.x < numBlocks) {
+        cluster.map_shared_rank(&sharedMax[0], threadIdx.x)[blockRank] = tokenMax;
+      }
+      cluster.barrier_wait(cluster.barrier_arrive());
+      for (int i = 0; i < numBlocks; ++i) {
+        fullMax = fmaxf(fullMax, sharedMax[i]);
+      }
+      tokenMax = fullMax;
+    }
+    float tokenScale = fmaxf(tokenMax / utils::kFP8E4M3Max, utils::kDynamicFP8MinScale);
+    if (threadIdx.x == 0 && blockRank == 0) {
+      reinterpret_cast<float*>(params.scalingFactorOutPtr)[token] = tokenScale;
+    }
+    using PackedQuantizedType = std::conditional_t<std::is_same_v<T, float>, float, float2>;
+    PackedQuantizedType quantPacked;
+#pragma unroll
+    for (int i = 0; i < kELTS_PER_THREAD; i++) {
+      float q = toFloat<T>(packedAccum.elements[i]) / tokenScale;
+      q = fminf(fmaxf(q, -utils::kFP8E4M3Max), utils::kFP8E4M3Max);
+      reinterpret_cast<__nv_fp8_e4m3*>(&quantPacked)[i] = static_cast<__nv_fp8_e4m3>(q);
+    }
+    reinterpret_cast<PackedQuantizedType*>(
+        &reinterpret_cast<__nv_fp8_e4m3*>(params.quantOutPtr)[threadOffset])[0] = quantPacked;
+  }
   flag.waitAndUpdate(
       {static_cast<uint32_t>(params.numTokens * tokenDim * WorldSize * kELT_SIZE), 0, 0, 0});
 }
@@ -965,8 +1257,32 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
   int const tokenDim = params.tokenDim;
   int const eltsPerThread = sizeof(float4) / sizeof(T);
 
-  auto [blockSize, clusterSize, loadsPerThread] =
-      adjustGridConfig(numTokens, tokenDim, eltsPerThread, true);
+  if (params.quantType == QuantType::kPerTokenGroupFP8Packed) {
+    if (params.blockQuantGroupSize <= 0 || tokenDim % params.blockQuantGroupSize != 0) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceOneShot] tokenDim must be divisible by a positive group size");
+      return cudaErrorInvalidValue;
+    }
+    if (params.scalingFactorOut == nullptr) {
+      FLASHINFER_ERROR("[MNNVL AllReduceOneShot] scale_out is required for group FP8");
+      return cudaErrorInvalidValue;
+    }
+  }
+
+  auto gridConfig = params.quantType == QuantType::kPerTokenGroupFP8Packed
+                        ? utils::adjustGroupQuantGridConfig(numTokens, tokenDim, eltsPerThread,
+                                                            params.blockQuantGroupSize)
+                        : adjustGridConfig(numTokens, tokenDim, eltsPerThread, true);
+  auto [blockSize, clusterSize, loadsPerThread] = gridConfig;
+  if (params.quantType == QuantType::kMXFP8) {
+    // Keep every 32-element scale group inside one CTA (and warp): its threads reduce the
+    // group amax with warp shuffles. Narrowing the cluster widens the CTA.
+    int const threadsPerSf = trtllm_allreduce_fusion::details::kMXFP8SFVecSize / eltsPerThread;
+    while (blockSize % threadsPerSf != 0 && clusterSize > 1) {
+      clusterSize /= 2;
+      blockSize = ceil_div(ceil_div(tokenDim, eltsPerThread), clusterSize);
+    }
+  }
   dim3 grid(numTokens, clusterSize, 1);
 
   FLASHINFER_LOG_DEBUG(
@@ -977,6 +1293,15 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
       numTokens, clusterSize, blockSize, clusterSize, loadsPerThread,
       ceil_div(tokenDim, eltsPerThread));
 
+  if (params.quantType == QuantType::kPerTokenGroupFP8Packed &&
+      (blockSize > 1024 || loadsPerThread != 1 ||
+       clusterSize * blockSize * eltsPerThread != tokenDim ||
+       (blockSize * eltsPerThread) % params.blockQuantGroupSize != 0)) {
+    FLASHINFER_ERROR("[MNNVL AllReduceOneShot] no exact CTA partition for token_dim " +
+                     std::to_string(tokenDim) + " and group_size " +
+                     std::to_string(params.blockQuantGroupSize));
+    return cudaErrorInvalidValue;
+  }
   FLASHINFER_CHECK(blockSize <= 1024 && loadsPerThread == 1,
                    "Hidden Dimension %d exceeds the maximum supported hidden dimension (%d)",
                    tokenDim, 1024 * 8 * eltsPerThread);
@@ -986,10 +1311,36 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
     return cudaErrorInvalidValue;
   }
   if (params.quantType != QuantType::kNone) {
-    if (params.quantOut == nullptr || params.outputScale == nullptr) {
+    if (params.quantOut == nullptr) {
       FLASHINFER_ERROR(
-          "[MNNVL AllReduceOneShot] quantOut and outputScale must be non-null when "
-          "quantization is enabled");
+          "[MNNVL AllReduceOneShot] quantOut must be non-null when quantization is enabled");
+      return cudaErrorInvalidValue;
+    }
+    if (params.quantType != QuantType::kDynamicFP8 && params.quantType != QuantType::kMXFP8 &&
+        params.quantType != QuantType::kPerTokenGroupFP8Packed && params.outputScale == nullptr) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceOneShot] outputScale must be non-null for static quantization");
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (params.quantType == QuantType::kDynamicFP8 && params.scalingFactorOut == nullptr) {
+    FLASHINFER_ERROR("[MNNVL AllReduceOneShot] scale_out is required for dynamic FP8");
+    return cudaErrorInvalidValue;
+  }
+  if (params.quantType == QuantType::kMXFP8) {
+    if (params.scalingFactorOut == nullptr) {
+      FLASHINFER_ERROR("[MNNVL AllReduceOneShot] scale_out is required for MXFP8 quantization");
+      return cudaErrorInvalidValue;
+    }
+    if (tokenDim % trtllm_allreduce_fusion::details::kMXFP8SFVecSize != 0) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceOneShot] MXFP8 quantization requires tokenDim divisible by 32");
+      return cudaErrorInvalidValue;
+    }
+    if (params.sfLayout != QuantizationSFLayout::SWIZZLED_128x4 &&
+        params.sfLayout != QuantizationSFLayout::LINEAR) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceOneShot] MXFP8 supports SWIZZLED_128x4 or LINEAR scale layouts");
       return cudaErrorInvalidValue;
     }
   }
@@ -1010,6 +1361,15 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
     }
 #endif
   }
+  if (clusterSize > utils::kMaxClusterSize) {
+    FLASHINFER_ERROR("[MNNVL AllReduceOneShot] cluster_size " + std::to_string(clusterSize) +
+                     " exceeds shared max buffer " + std::to_string(utils::kMaxClusterSize));
+    return cudaErrorInvalidValue;
+  }
+  size_t const groupSmemSize =
+      params.quantType == QuantType::kPerTokenGroupFP8Packed
+          ? utils::groupQuantSmemSize(blockSize, params.blockQuantGroupSize, eltsPerThread)
+          : 0;
 
   cudaLaunchAttribute attrs[2];
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -1022,7 +1382,7 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
   cudaLaunchConfig_t config{
       .gridDim = grid,
       .blockDim = blockSize,
-      .dynamicSmemBytes = 0,
+      .dynamicSmemBytes = groupSmemSize,
       .stream = params.stream,
       .attrs = attrs,
       .numAttrs = 2,
@@ -1031,32 +1391,41 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
 #define LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, RMSNORM, QTYPE) \
   FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(                  \
       &config, &oneshotAllreduceFusionKernel<WORLD_SIZE, T, RMSNORM, QTYPE>, kernelParams));
-#define DISPATCH_ALLREDUCE_KERNEL(WORLD_SIZE)                                        \
-  if (params.rmsNormFusion) {                                                        \
-    switch (params.quantType) {                                                      \
-      case QuantType::kFP8:                                                          \
-        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kFP8);                  \
-        break;                                                                       \
-      case QuantType::kFP4:                                                          \
-        if constexpr (std::is_same_v<T, half> || std::is_same_v<T, __nv_bfloat16>) { \
-          LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kFP4);                \
-        } else {                                                                     \
-          FLASHINFER_ERROR(                                                          \
-              "[MNNVL AllReduceOneShot] FP4 quantization is only "                   \
-              "supported for FP16/BF16");                                            \
-          return cudaErrorInvalidValue;                                              \
-        }                                                                            \
-        break;                                                                       \
-      case QuantType::kNone:                                                         \
-        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kNone);                 \
-        break;                                                                       \
-      default:                                                                       \
-        FLASHINFER_ERROR("[MNNVL AllReduceOneShot] Unsupported quant type " +        \
-                         std::to_string(static_cast<int>(params.quantType)));        \
-        return cudaErrorInvalidValue;                                                \
-    }                                                                                \
-  } else {                                                                           \
-    LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, false, QuantType::kNone);                    \
+#define DISPATCH_ALLREDUCE_KERNEL(WORLD_SIZE)                                          \
+  if (params.rmsNormFusion) {                                                          \
+    switch (params.quantType) {                                                        \
+      case QuantType::kFP8:                                                            \
+        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kFP8);                    \
+        break;                                                                         \
+      case QuantType::kFP4:                                                            \
+        if constexpr (std::is_same_v<T, half> || std::is_same_v<T, __nv_bfloat16>) {   \
+          LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kFP4);                  \
+        } else {                                                                       \
+          FLASHINFER_ERROR(                                                            \
+              "[MNNVL AllReduceOneShot] FP4 quantization is only "                     \
+              "supported for FP16/BF16");                                              \
+          return cudaErrorInvalidValue;                                                \
+        }                                                                              \
+        break;                                                                         \
+      case QuantType::kDynamicFP8:                                                     \
+        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kDynamicFP8);             \
+        break;                                                                         \
+      case QuantType::kPerTokenGroupFP8Packed:                                         \
+        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kPerTokenGroupFP8Packed); \
+        break;                                                                         \
+      case QuantType::kMXFP8:                                                          \
+        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kMXFP8);                  \
+        break;                                                                         \
+      case QuantType::kNone:                                                           \
+        LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, true, QuantType::kNone);                   \
+        break;                                                                         \
+      default:                                                                         \
+        FLASHINFER_ERROR("[MNNVL AllReduceOneShot] Unsupported quant type " +          \
+                         std::to_string(static_cast<int>(params.quantType)));          \
+        return cudaErrorInvalidValue;                                                  \
+    }                                                                                  \
+  } else {                                                                             \
+    LAUNCH_ALLREDUCE_KERNEL(WORLD_SIZE, false, QuantType::kNone);                      \
   }
 
   AllReduceKernelParams<T> kernelParams{
@@ -1078,6 +1447,8 @@ cudaError_t oneshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
       .quantOutPtr = params.quantOut,
       .scalingFactorOutPtr = params.scalingFactorOut,
       .sfLayout = params.sfLayout,
+      .blockQuantGroupSize = params.blockQuantGroupSize,
+      .tmaAlignedMn = params.tmaAlignedMn,
       .bufferFlags = params.bufferFlags,
   };
 
@@ -1218,7 +1589,7 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
       ceil_div(params.tokenDim, clusterSize * kELTS_PER_LOAD) * kELTS_PER_LOAD;
   uint32_t const baseTokenOffset = clusterBlockRank * blockChunkSize;
 
-  extern __shared__ uint8_t smem[];
+  extern __shared__ __align__(alignof(float4)) uint8_t smem[];
   uint32_t const smemBufferSize = blockSize * elemsPerThread * sizeof(T);
   T* smemInput = reinterpret_cast<T*>(&smem[0]);
   T* smemResidual = reinterpret_cast<T*>(&smem[smemBufferSize]);
@@ -1316,6 +1687,8 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
   }
 
   float const rcpRms = rsqrtf(fullSum / params.tokenDim + params.epsilon);
+  float rNorm[LoadsPerThread * kELTS_PER_LOAD];
+  float threadMax = 0.F;
 #pragma unroll
   for (uint32_t i = 0; i < LoadsPerThread; i++) {
     uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
@@ -1325,8 +1698,15 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
       PackedVec<PackedType, T> out;
 #pragma unroll
       for (int j = 0; j < kELTS_PER_LOAD; j++) {
-        out.elements[j] = fromFloat<T>((params.weightBias + toFloat<T>(gamma.elements[j])) *
-                                       rInput[i * kELTS_PER_LOAD + j] * rcpRms);
+        float normVal = (params.weightBias + toFloat<T>(gamma.elements[j])) *
+                        rInput[i * kELTS_PER_LOAD + j] * rcpRms;
+        threadMax = fmaxf(threadMax, fabsf(normVal));
+        out.elements[j] = fromFloat<T>(normVal);
+        if constexpr (QType == QuantType::kPerTokenGroupFP8Packed) {
+          rNorm[i * kELTS_PER_LOAD + j] = toFloat<T>(out.elements[j]);
+        } else {
+          rNorm[i * kELTS_PER_LOAD + j] = normVal;
+        }
       }
       if (params.outputPtr != nullptr) {
         reinterpret_cast<PackedType*>(&params.outputPtr[token * params.tokenDim + tokenOffset])[0] =
@@ -1344,6 +1724,69 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
             params.tokenDim, tokenOffset / kELTS_PER_LOAD, params.sfLayout);
       }
 #endif
+      else if constexpr (QType == QuantType::kMXFP8) {
+        trtllm_allreduce_fusion::utils::mxfp8_quantize_store<T, kELTS_PER_LOAD>(
+            out.elements, token, tokenOffset, params.tokenDim, params.sfLayout, params.quantOutPtr,
+            params.scalingFactorOutPtr);
+      }
+    }
+  }
+
+  if constexpr (QType == QuantType::kPerTokenGroupFP8Packed) {
+    static_assert(LoadsPerThread == 1,
+                  "Per-token-group FP8 quantization requires one load per thread");
+    static_assert((3 * kELTS_PER_LOAD * sizeof(T)) % alignof(unsigned int) == 0,
+                  "Group-FP8 scratch must be uint32-aligned");
+    uint32_t const tokenOffset = baseTokenOffset + threadOffset * kELTS_PER_LOAD;
+    bool const inBounds = tokenOffset < params.tokenDim;
+    uint32_t const blockElements = blockDim.x * kELTS_PER_LOAD;
+    uint32_t const remainingElements = params.tokenDim - baseTokenOffset;
+    uint32_t const blockValidElements =
+        remainingElements < blockElements ? remainingElements : blockElements;
+    auto* smemGroupAbsmax = reinterpret_cast<unsigned int*>(&smem[3 * smemBufferSize]);
+    quant::quant_per_token_group_fp8_packed<kELTS_PER_LOAD>(
+        rNorm, inBounds, token, params.tokenDim, tokenOffset, baseTokenOffset, blockValidElements,
+        params.blockQuantGroupSize, params.tmaAlignedMn, params.quantOutPtr,
+        params.scalingFactorOutPtr, smemGroupAbsmax);
+  } else if constexpr (QType == QuantType::kDynamicFP8) {
+    float tokenMax = blockReduceMax<float, true>(threadMax);
+    __shared__ float sharedMax[utils::kMaxClusterSize];
+    if constexpr (UseCGA) {
+      namespace cg = cooperative_groups;
+      cg::cluster_group cluster = cg::this_cluster();
+      if (clusterSize > 1) {
+        float fullMax = 0.F;
+        int const blockRank = cluster.block_rank();
+        if (threadIdx.x < clusterSize) {
+          cluster.map_shared_rank(&sharedMax[0], threadIdx.x)[blockRank] = tokenMax;
+        }
+        cluster.barrier_wait(cluster.barrier_arrive());
+        for (int i = 0; i < clusterSize; ++i) {
+          fullMax = fmaxf(fullMax, sharedMax[i]);
+        }
+        tokenMax = fullMax;
+      }
+    }
+    float tokenScale = fmaxf(tokenMax / utils::kFP8E4M3Max, utils::kDynamicFP8MinScale);
+    if (threadIdx.x == 0 && clusterBlockRank == 0) {
+      reinterpret_cast<float*>(params.scalingFactorOutPtr)[token] = tokenScale;
+    }
+    using PackedQuantizedType = std::conditional_t<std::is_same_v<T, float>, float, float2>;
+#pragma unroll
+    for (uint32_t i = 0; i < LoadsPerThread; i++) {
+      uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
+      uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
+      if (tokenOffset < params.tokenDim) {
+        PackedQuantizedType quantPacked;
+#pragma unroll
+        for (int j = 0; j < kELTS_PER_LOAD; j++) {
+          float q = rNorm[i * kELTS_PER_LOAD + j] / tokenScale;
+          q = fminf(fmaxf(q, -utils::kFP8E4M3Max), utils::kFP8E4M3Max);
+          reinterpret_cast<__nv_fp8_e4m3*>(&quantPacked)[j] = static_cast<__nv_fp8_e4m3>(q);
+        }
+        reinterpret_cast<PackedQuantizedType*>(&reinterpret_cast<__nv_fp8_e4m3*>(
+            params.quantOutPtr)[token * params.tokenDim + tokenOffset])[0] = quantPacked;
+      }
     }
   }
 
@@ -1367,10 +1810,47 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
     return cudaErrorInvalidValue;
   }
   if (params.quantType != QuantType::kNone) {
-    if (params.quantOut == nullptr || params.outputScale == nullptr) {
+    if (params.quantOut == nullptr) {
       FLASHINFER_ERROR(
-          "[MNNVL AllReduceTwoShot] quantOut and outputScale must be non-null when "
-          "quantization is enabled");
+          "[MNNVL AllReduceTwoShot] quantOut must be non-null when quantization is enabled");
+      return cudaErrorInvalidValue;
+    }
+    if (params.quantType != QuantType::kDynamicFP8 && params.quantType != QuantType::kMXFP8 &&
+        params.quantType != QuantType::kPerTokenGroupFP8Packed && params.outputScale == nullptr) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceTwoShot] outputScale must be non-null for static quantization");
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (params.quantType == QuantType::kDynamicFP8 && params.scalingFactorOut == nullptr) {
+    FLASHINFER_ERROR("[MNNVL AllReduceTwoShot] scale_out is required for dynamic FP8");
+    return cudaErrorInvalidValue;
+  }
+  if (params.quantType == QuantType::kPerTokenGroupFP8Packed) {
+    if (params.blockQuantGroupSize <= 0 || tokenDim % params.blockQuantGroupSize != 0) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceTwoShot] tokenDim must be divisible by a positive group size");
+      return cudaErrorInvalidValue;
+    }
+    if (params.scalingFactorOut == nullptr) {
+      FLASHINFER_ERROR("[MNNVL AllReduceTwoShot] scale_out is required for group FP8");
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (params.quantType == QuantType::kMXFP8) {
+    if (params.scalingFactorOut == nullptr) {
+      FLASHINFER_ERROR("[MNNVL AllReduceTwoShot] scale_out is required for MXFP8 quantization");
+      return cudaErrorInvalidValue;
+    }
+    if (tokenDim % trtllm_allreduce_fusion::details::kMXFP8SFVecSize != 0) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceTwoShot] MXFP8 quantization requires tokenDim divisible by 32");
+      return cudaErrorInvalidValue;
+    }
+    if (params.sfLayout != QuantizationSFLayout::SWIZZLED_128x4 &&
+        params.sfLayout != QuantizationSFLayout::LINEAR) {
+      FLASHINFER_ERROR(
+          "[MNNVL AllReduceTwoShot] MXFP8 supports SWIZZLED_128x4 or LINEAR scale layouts");
       return cudaErrorInvalidValue;
     }
   }
@@ -1414,6 +1894,8 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
       .quantOutPtr = params.quantOut,
       .scalingFactorOutPtr = params.scalingFactorOut,
       .sfLayout = params.sfLayout,
+      .blockQuantGroupSize = params.blockQuantGroupSize,
+      .tmaAlignedMn = params.tmaAlignedMn,
       .bufferFlags = params.bufferFlags,
   };
 
@@ -1474,7 +1956,10 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
 #undef DISPATCH_ALLREDUCE_KERNEL
 #undef LAUNCH_ALLREDUCE_KERNEL
 
-  auto gridConfig = adjustGridConfig(numTokens, tokenDim, numEltsPerThread, true);
+  auto gridConfig = params.quantType == QuantType::kPerTokenGroupFP8Packed
+                        ? utils::adjustGroupQuantGridConfig(numTokens, tokenDim, numEltsPerThread,
+                                                            params.blockQuantGroupSize)
+                        : adjustGridConfig(numTokens, tokenDim, numEltsPerThread, true);
   int rnBlockSize = std::get<0>(gridConfig);
   int rnClusterSize = std::get<1>(gridConfig);
   int rnLoadsPerThread = std::get<2>(gridConfig);
@@ -1488,16 +1973,58 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
     rnUseCGA = false;
   }
 
+  if (params.quantType == QuantType::kPerTokenGroupFP8Packed &&
+      (rnBlockSize > 1024 || rnLoadsPerThread != 1 ||
+       rnClusterSize * rnBlockSize * numEltsPerThread != tokenDim ||
+       (rnBlockSize * numEltsPerThread) % params.blockQuantGroupSize != 0)) {
+    FLASHINFER_ERROR("[MNNVL AllReduceTwoShotRMSNorm] no exact CTA partition for token_dim " +
+                     std::to_string(tokenDim) + " and group_size " +
+                     std::to_string(params.blockQuantGroupSize));
+    return cudaErrorInvalidValue;
+  }
+  if (params.quantType == QuantType::kMXFP8) {
+    // Keep every 32-element scale group inside one CTA and one warp (see the oneshot dispatch).
+    // With a cluster each CTA owns a contiguous chunk of blockSize packed loads, so narrow the
+    // cluster; without one, a CTA covers the row in strides of blockSize loads, so round the
+    // CTA up (the extra threads skip the out-of-range tail).
+    int const threadsPerSf = trtllm_allreduce_fusion::details::kMXFP8SFVecSize / numEltsPerThread;
+    int const threadsNeeded = ceil_div(tokenDim, numEltsPerThread);
+    while (rnUseCGA && rnBlockSize % threadsPerSf != 0 && rnClusterSize > 1) {
+      rnClusterSize /= 2;
+      rnBlockSize = ceil_div(threadsNeeded, rnClusterSize);
+    }
+    if (rnClusterSize == 1) {
+      rnUseCGA = false;
+    }
+    if (rnBlockSize > 1024 && !rnUseCGA) {
+      rnLoadsPerThread = ceil_div(threadsNeeded, 1024);
+      rnBlockSize = ceil_div(threadsNeeded, rnLoadsPerThread);
+    }
+    if (!rnUseCGA) {
+      rnBlockSize = round_up(rnBlockSize, threadsPerSf);
+    }
+  }
+
   if (rnBlockSize > 1024 || rnLoadsPerThread > 8) {
     FLASHINFER_ERROR("[MNNVL AllReduceTwoShotRMSNorm] Unsupported hidden dimension " +
                      std::to_string(tokenDim));
+    return cudaErrorInvalidValue;
+  }
+  if (rnClusterSize > utils::kMaxClusterSize) {
+    FLASHINFER_ERROR("[MNNVL AllReduceTwoShotRMSNorm] cluster_size " +
+                     std::to_string(rnClusterSize) + " exceeds shared max buffer " +
+                     std::to_string(utils::kMaxClusterSize));
     return cudaErrorInvalidValue;
   }
 
   int const rnNumThreads = rnClusterSize * rnBlockSize;
   int const dimPadded = round_up(tokenDim, numEltsPerThread * rnNumThreads);
   int const iters = dimPadded / rnNumThreads;
-  size_t const smemSize = 3 * rnBlockSize * iters * sizeof(T);
+  size_t const groupSmemSize =
+      params.quantType == QuantType::kPerTokenGroupFP8Packed
+          ? utils::groupQuantSmemSize(rnBlockSize, params.blockQuantGroupSize, numEltsPerThread)
+          : 0;
+  size_t const smemSize = 3 * rnBlockSize * iters * sizeof(T) + groupSmemSize;
 
   dim3 rnGrid(numTokens, rnClusterSize, 1);
   cudaLaunchConfig_t rnConfig;
@@ -1545,6 +2072,22 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
             "supported for FP16/BF16");                                            \
         return cudaErrorInvalidValue;                                              \
       }                                                                            \
+      break;                                                                       \
+    case QuantType::kDynamicFP8:                                                   \
+      LAUNCH_RMSNORM_KERNEL(USE_CGA, LOADS_PER_THREAD, QuantType::kDynamicFP8);    \
+      break;                                                                       \
+    case QuantType::kPerTokenGroupFP8Packed:                                       \
+      if constexpr (LOADS_PER_THREAD == 1) {                                       \
+        LAUNCH_RMSNORM_KERNEL(USE_CGA, 1, QuantType::kPerTokenGroupFP8Packed);     \
+      } else {                                                                     \
+        FLASHINFER_ERROR(                                                          \
+            "[MNNVL AllReduceTwoShotRMSNorm] group FP8 requires one load per "     \
+            "thread");                                                             \
+        return cudaErrorInvalidValue;                                              \
+      }                                                                            \
+      break;                                                                       \
+    case QuantType::kMXFP8:                                                        \
+      LAUNCH_RMSNORM_KERNEL(USE_CGA, LOADS_PER_THREAD, QuantType::kMXFP8);         \
       break;                                                                       \
     case QuantType::kNone:                                                         \
       LAUNCH_RMSNORM_KERNEL(USE_CGA, LOADS_PER_THREAD, QuantType::kNone);          \

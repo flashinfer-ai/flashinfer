@@ -1,12 +1,120 @@
+import contextlib
+import ctypes
+import functools
+from dataclasses import dataclass
+
+import torch
 import cutlass
 import cutlass.cute as cute
+import cutlass._mlir.dialects.cute_nvgpu as _cute_nvgpu_ir
+from cutlass.cute import core as cute_core
+from cutlass.cute.atom import Trait, make_atom
 from cutlass.cute.nvgpu import warp, warpgroup
+from cutlass.cute.typing import Shape
 from cutlass.cutlass_dsl import T
 from cutlass._mlir.dialects import llvm
 
 
 def round_down(a: int, b: int) -> int:
     return (a // b) * b
+
+
+def state_dtype_to_cutlass(dtype: torch.dtype) -> type[cutlass.Numeric]:
+    state_dtypes = {
+        torch.float32: cutlass.Float32,
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float16: cutlass.Float16,
+        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+        torch.float8_e5m2: cutlass.Float8E5M2,
+    }
+    if dtype not in state_dtypes:
+        raise ValueError(
+            f"Unsupported state dtype {dtype}, expected float32, bfloat16, "
+            "float16, float8_e4m3fn, or float8_e5m2"
+        )
+    return state_dtypes[dtype]
+
+
+@dataclass(frozen=True)
+class WarpMmaTF32Op(warp.WarpMmaOp):
+    shape_mnk: Shape
+
+    def __post_init__(self) -> None:
+        if self.shape_mnk != (16, 8, 8):
+            raise ValueError(
+                f"WarpMmaTF32Op only supports (16, 8, 8), got {self.shape_mnk}"
+            )
+
+    def _make_trait(self, *, loc=None, ip=None, **kwargs):
+        shape_mnk = cute_core._pack_shape(self.shape_mnk, loc=loc, ip=ip)
+        ty = _cute_nvgpu_ir.MmaAtomSM80Type.get(
+            shape_mnk.type.attribute,
+            cutlass.TFloat32.mlir_type,
+            cutlass.TFloat32.mlir_type,
+            cutlass.Float32.mlir_type,
+        )
+        return WarpMmaTF32Trait(make_atom(ty, loc=loc, ip=ip))
+
+    def _verify_fragment_A(self, input, *, loc=None, ip=None):
+        return True
+
+    def _verify_fragment_B(self, input, *, loc=None, ip=None):
+        return True
+
+
+class WarpMmaTF32Trait(Trait):
+    pass
+
+
+class TF32:
+    @staticmethod
+    @cute.jit
+    def round_to_tf32_f32(value: cutlass.Float32) -> cutlass.Float32:
+        bits = llvm.inline_asm(
+            T.i32(),
+            [value.ir_value()],
+            "cvt.rz.tf32.f32 $0, $1;",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+        return cutlass.Float32(llvm.bitcast(T.f32(), bits))
+
+    @staticmethod
+    @cute.jit
+    def convert_fp32_to_tf32_residual(tensor: cute.Tensor):
+        residual = cute.make_rmem_tensor_like(tensor, cutlass.Float32)
+        for i in cutlass.range_constexpr(cute.size(residual)):
+            value = tensor[i]
+            residual[i] = value - TF32.round_to_tf32_f32(value)
+        return cute.recast_tensor(residual, cutlass.TFloat32)
+
+    @staticmethod
+    @cute.jit
+    def convert_tf32_c_to_kpermuted_a(tCrC: cute.Tensor, tCrA: cute.Tensor):
+        for i in cutlass.range(cute.size(tCrA), unroll_full=True):
+            tCrA[i] = tCrC[i]
+        for m in cutlass.range_constexpr(cute.size(tCrA, mode=[1])):
+            for k in cutlass.range_constexpr(cute.size(tCrA, mode=[2])):
+                tmp = tCrA[(1, 0), m, k]
+                tCrA[(1, 0), m, k] = tCrA[(0, 1), m, k]
+                tCrA[(0, 1), m, k] = tmp
+
+    @staticmethod
+    @cute.jit
+    def load_tf32_kpermuted_b(
+        tCrB: cute.Tensor,
+        sB_NK: cute.Tensor,
+        lane_idx: cutlass.Int32,
+    ):
+        sB_8x8 = cute.flat_divide(sB_NK, (8, 8))
+        n = lane_idx // 4
+        k = lane_idx - n * 4
+        for iter_n in cutlass.range_constexpr(cute.size(tCrB, mode=[1])):
+            for iter_k in cutlass.range_constexpr(cute.size(tCrB, mode=[2])):
+                tCrB[0, iter_n, iter_k] = sB_8x8[n, k * 2, iter_n, iter_k]
+                tCrB[1, iter_n, iter_k] = sB_8x8[n, k * 2 + 1, iter_n, iter_k]
 
 
 @cute.jit
@@ -119,6 +227,40 @@ def load_tensor_as_a(
     for i in cutlass.range(cute.size(tArA), unroll_full=True):
         tArA[i] = dst_dtype(tArSrc[i])
     return tArA
+
+
+@cute.jit
+def load_tensor_as_b(
+    sTensor: cute.Tensor,
+    tiled_mma,
+    thread_idx: cutlass.Int32,
+    b_shape,
+    src_dtype,
+    is_src_k_major: bool,
+    dst_dtype=None,
+) -> cute.Tensor:
+    if cutlass.const_expr(dst_dtype is None):
+        dst_dtype = src_dtype
+    if cutlass.const_expr(is_src_k_major):
+        ldsm_atom = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), src_dtype
+        )
+    else:
+        ldsm_atom = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), src_dtype
+        )
+    tiled_copy = cute.make_tiled_copy_B(ldsm_atom, tiled_mma)
+    thr_copy = tiled_copy.get_slice(thread_idx)
+    tBrSrc = cute.make_rmem_tensor(tiled_mma.partition_shape_B(b_shape), src_dtype)
+    tBrSrc_cv = thr_copy.retile(tBrSrc)
+    tBsB = thr_copy.partition_S(sTensor)
+    cute.copy(tiled_copy, tBsB, tBrSrc_cv)
+    if cutlass.const_expr(dst_dtype is src_dtype):
+        return tBrSrc
+    tBrB = cute.make_rmem_tensor_like(tBrSrc, dst_dtype)
+    for i in cutlass.range(cute.size(tBrB), unroll_full=True):
+        tBrB[i] = dst_dtype(tBrSrc[i])
+    return tBrB
 
 
 class SM80:
@@ -269,3 +411,151 @@ class SM90:
         operand_as_acc = cute.make_tensor(operand.iterator, acc.layout)
         operand_as_acc.store(acc.load().to(dtype))
         return operand
+
+
+_NSMID_SRC = b"""extern "C" __global__ void nsmid_probe(unsigned int* out) {
+    unsigned int n;
+    asm volatile("mov.u32 %0, %%nsmid;" : "=r"(n));
+    *out = n;
+}
+"""
+
+
+def _check_cuda(res):
+    if res[0].value != 0:
+        raise RuntimeError(f"%nsmid probe failed: {res[0]}")
+    return res[1] if len(res) == 2 else None
+
+
+def _cuda_device_index(device: torch.device) -> int:
+    # An index-less torch.device("cuda") follows set_device(), so never key on it.
+    if device.type != "cuda":
+        raise ValueError(f"%nsmid probe needs a CUDA device, got {device}")
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
+class _TransientProbeError(RuntimeError):
+    """A probe failure that may succeed on retry (for example out of memory)."""
+
+
+def _build_nsmid_cubin(major: int, minor: int) -> bytes:
+    # A CUBIN rather than PTX: PTX from an nvrtc newer than the driver fails to
+    # JIT (CUDA_ERROR_UNSUPPORTED_PTX_VERSION).
+    from cuda.bindings import nvrtc
+
+    def check(res):
+        if res[0] == nvrtc.nvrtcResult.NVRTC_ERROR_OUT_OF_MEMORY:
+            raise _TransientProbeError(f"%nsmid probe compilation failed: {res[0]}")
+        return _check_cuda(res)
+
+    prog = check(nvrtc.nvrtcCreateProgram(_NSMID_SRC, b"nsmid_probe.cu", 0, [], []))
+    try:
+        opts = [f"--gpu-architecture=sm_{major}{minor}".encode()]
+        check(nvrtc.nvrtcCompileProgram(prog, len(opts), opts))
+        cubin = b" " * check(nvrtc.nvrtcGetCUBINSize(prog))
+        check(nvrtc.nvrtcGetCUBIN(prog, cubin))
+    finally:
+        nvrtc.nvrtcDestroyProgram(prog)
+    return cubin
+
+
+@functools.cache
+def _compile_nsmid_probe(major: int, minor: int) -> tuple[bytes, Exception | None]:
+    # Deterministic compilation failures (a compile error, an unsupported
+    # architecture, missing cuda.bindings) are cached so a broken toolchain is
+    # not recompiled on every prefill call. A transient one (NVRTC out of
+    # memory) propagates uncached and is retried on the next call.
+    try:
+        return _build_nsmid_cubin(major, minor), None
+    except _TransientProbeError:
+        raise
+    except Exception as e:  # noqa: BLE001 - re-raised by probe_device_nsmid
+        return b"", e
+
+
+# Successful probes only, by device index. Launch-time failures (for example
+# CUDA_ERROR_OUT_OF_MEMORY on the probe's allocation) may be transient and are
+# retried on the next call.
+_nsmid_by_device: dict[int, int] = {}
+
+
+def clear_nsmid_cache() -> None:
+    """Forget probed ``%nsmid`` values and compiled probes (tests only)."""
+    _nsmid_by_device.clear()
+    _compile_nsmid_probe.cache_clear()
+
+
+def get_device_nsmid(device: torch.device) -> int:
+    """Upper bound (exclusive) on ``%smid``, read on the device and cached.
+
+    Under CUDA MPS with a reduced thread share, ``multi_processor_count`` shrinks
+    but ``%smid`` still spans the physical SM ids, which ``%nsmid`` bounds.
+    No host-side value is a safe substitute (``%nsmid`` may exceed the SM count
+    and SM ids need not be contiguous), so a failed probe raises before prefill
+    launches rather than sizing the workspace from a guess.
+    """
+    index = _cuda_device_index(device)
+    nsmid = _nsmid_by_device.get(index)
+    if nsmid is None:
+        try:
+            nsmid = probe_device_nsmid(torch.device("cuda", index))
+        except Exception as e:
+            raise RuntimeError(
+                f"%nsmid probe failed on cuda:{index}; cannot size the GDN prefill "
+                "tensor-map workspace safely"
+            ) from e
+        _nsmid_by_device[index] = nsmid
+    return nsmid
+
+
+def probe_device_nsmid(device: torch.device) -> int:
+    """Read ``%nsmid`` with a one-thread kernel; safe under CUDA graph capture.
+
+    The first prefill call may run inside ``torch.cuda.graph(...)``. The probe
+    switches this thread to relaxed capture mode (as PyTorch's allocator does
+    for ``cudaMalloc`` during capture), launches and copies on its own
+    non-blocking stream, and explicitly synchronizes only that stream.
+    """
+    index = _cuda_device_index(device)
+    cubin, error = _compile_nsmid_probe(*torch.cuda.get_device_capability(index))
+    if error is not None:
+        raise RuntimeError("%nsmid probe compilation failed") from error
+    return _launch_nsmid_probe(index, cubin)
+
+
+def _launch_nsmid_probe(index: int, cubin: bytes) -> int:
+    from cuda.bindings import driver
+
+    check = _check_cuda
+    host = ctypes.c_uint32(0)
+    with contextlib.ExitStack() as cleanup:
+        check(driver.cuInit(0))
+        cu_device = check(driver.cuDeviceGet(index))
+        ctx = check(driver.cuDevicePrimaryCtxRetain(cu_device))
+        cleanup.callback(driver.cuDevicePrimaryCtxRelease, cu_device)
+        check(driver.cuCtxPushCurrent(ctx))
+        cleanup.callback(driver.cuCtxPopCurrent)
+        prev_mode = check(
+            driver.cuThreadExchangeStreamCaptureMode(
+                driver.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED
+            )
+        )
+        cleanup.callback(driver.cuThreadExchangeStreamCaptureMode, prev_mode)
+        stream = check(
+            driver.cuStreamCreate(driver.CUstream_flags.CU_STREAM_NON_BLOCKING.value)
+        )
+        cleanup.callback(driver.cuStreamDestroy, stream)
+        dptr = check(driver.cuMemAlloc(ctypes.sizeof(host)))
+        cleanup.callback(driver.cuMemFree, dptr)
+        module = check(driver.cuModuleLoadData(cubin))
+        cleanup.callback(driver.cuModuleUnload, module)
+        kernel = check(driver.cuModuleGetFunction(module, b"nsmid_probe"))
+        params = ((int(dptr),), (ctypes.c_void_p,))
+        check(driver.cuLaunchKernel(kernel, 1, 1, 1, 1, 1, 1, 0, stream, params, 0))
+        check(
+            driver.cuMemcpyDtoHAsync(
+                ctypes.addressof(host), dptr, ctypes.sizeof(host), stream
+            )
+        )
+        check(driver.cuStreamSynchronize(stream))
+    return int(host.value)

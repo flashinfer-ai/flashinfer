@@ -10,20 +10,33 @@ Usage:
     mpirun -np 4 pytest tests/comm/test_allreduce_fusion_moe_unified_api.py -v
 """
 
-import multiprocessing as mp
-import socket
 from typing import Any
 
 import numpy as np
 import pytest
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 import torch
 import torch.distributed as dist
 
 from flashinfer.comm import (
     AllReduceFusionPattern,
+    MNNVLAllReduceFusionWorkspace,
     TRTLLMAllReduceFusionWorkspace,
     allreduce_fusion,
 )
+from flashinfer.comm.workspace_base import AllReduceFusionWorkspace
 
 MAX_TOKEN_NUM = 2048
 HIDDEN_SIZE = 7168
@@ -42,32 +55,16 @@ def _rms_norm(
     return y
 
 
-def get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
 def multi_process_parallel(
     world_size: int, dtype: torch.dtype, test_target: Any, target_args: tuple = ()
 ) -> None:
-    mp.set_start_method("spawn", force=True)
-    procs = []
-    distributed_init_port = get_open_port()
-    for i in range(world_size):
-        proc_args = (world_size, i, dtype, distributed_init_port) + target_args
-        proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
-        proc.start()
-        procs.append(proc)
-    for i in range(world_size):
-        procs[i].join()
-        assert procs[i].exitcode == 0, (
-            f"Process {i} failed with exit code {procs[i].exitcode}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            test_target,
+            [
+                (world_size, rank, dtype, init_method) + target_args
+                for rank in range(world_size)
+            ],
         )
 
 
@@ -76,23 +73,41 @@ def multi_process_parallel(
 # ============================================================================
 
 
+def test_cake_finalize_rejects_non_trtllm_workspace() -> None:
+    workspace = object.__new__(MNNVLAllReduceFusionWorkspace)
+    AllReduceFusionWorkspace.__init__(workspace, world_size=2, rank=0)
+    workspace._destroyed = True
+
+    with pytest.raises(
+        ValueError,
+        match=("moe_finalize_backend='cake' requires a TRTLLMAllReduceFusionWorkspace"),
+    ):
+        allreduce_fusion(
+            input=torch.empty((1, HIDDEN_SIZE), dtype=torch.float16),
+            workspace=workspace,
+            pattern=AllReduceFusionPattern.kMoEFinalizeARResidualRMSNorm,
+            moe_finalize_backend="cake",
+        )
+
+
 def _run_moe_finalize_unified_worker(
     world_size,
     rank,
     dtype,
-    distributed_init_port,
+    init_method,
     shared_expert_output,
     fc2_output,
     scale,
     expanded_idx_to_permuted_idx,
     residual,
     weight_bias=0.0,
+    moe_finalize_backend="trtllm",
 ):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -142,6 +157,7 @@ def _run_moe_finalize_unified_worker(
                     expert_scale_factor=scale_d,
                     shared_expert_output=shared_d,
                     weight_bias=weight_bias,
+                    moe_finalize_backend=moe_finalize_backend,
                 )
                 torch.cuda.synchronize()
 
@@ -200,6 +216,7 @@ def _run_moe_finalize_unified_worker(
                         expert_scale_factor=scale_d,
                         shared_expert_output=shared_d,
                         weight_bias=weight_bias,
+                        moe_finalize_backend=moe_finalize_backend,
                     )
             torch.cuda.current_stream().wait_stream(s)
 
@@ -220,6 +237,7 @@ def _run_moe_finalize_unified_worker(
                         expert_scale_factor=scale_d,
                         shared_expert_output=shared_d,
                         weight_bias=weight_bias,
+                        moe_finalize_backend=moe_finalize_backend,
                     )
             g.replay()
             torch.cuda.synchronize()
@@ -243,7 +261,8 @@ def _run_moe_finalize_unified_worker(
             shared_str = "with_shared" if has_shared_expert else "no_shared"
             print(
                 f"MOE Finalize unified API: tp{world_size}-{dtype}-"
-                f"seq{seq_len}-topk{top_k}-{shared_str} PASSED"
+                f"seq{seq_len}-topk{top_k}-{shared_str}-"
+                f"{moe_finalize_backend} PASSED"
             )
 
     finally:
@@ -252,7 +271,7 @@ def _run_moe_finalize_unified_worker(
         dist.destroy_process_group(group=group)
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "seq_len,top_k,use_shared_expert",
@@ -304,6 +323,48 @@ def test_moe_finalize_allreduce_unified_api(
     )
 
 
+@pytest.mark.gpu_resources(count=2)
+def test_moe_finalize_allreduce_unified_api_cake() -> None:
+    """Exercise the Cake selector through the real unified GPU API."""
+    world_size = 2
+    dtype = torch.float16
+    if world_size > torch.cuda.device_count():
+        pytest.skip(f"world_size {world_size} > available GPUs")
+    if any(
+        torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3))
+        for rank in range(world_size)
+    ):
+        pytest.skip("Cake MoE finalize requires SM100 or SM103 on every rank")
+
+    np.random.seed(42)
+    torch.manual_seed(42)
+    torch.cuda.manual_seed_all(42)
+    seq_len = 16
+    top_k = 8
+    shared_expert_output = torch.randn((seq_len, HIDDEN_SIZE), dtype=dtype)
+    fc2_output = torch.randn((seq_len * top_k, HIDDEN_SIZE), dtype=dtype)
+    scale = torch.randn((seq_len, top_k), dtype=dtype)
+    expanded_idx_to_permuted_idx = torch.randint(
+        0, seq_len * top_k, (seq_len, top_k), dtype=torch.int32
+    )
+    residual = torch.randn((seq_len, HIDDEN_SIZE), dtype=dtype)
+
+    multi_process_parallel(
+        world_size,
+        dtype,
+        _run_moe_finalize_unified_worker,
+        target_args=(
+            shared_expert_output,
+            fc2_output,
+            scale,
+            expanded_idx_to_permuted_idx,
+            residual,
+            0.0,
+            "cake",
+        ),
+    )
+
+
 # ============================================================================
 # MOE Reduction via unified API
 # ============================================================================
@@ -313,7 +374,7 @@ def _run_moe_reduction_unified_worker(
     world_size,
     rank,
     dtype,
-    distributed_init_port,
+    init_method,
     moe_active_experts_input,
     moe_token_input,
     moe_scale_input,
@@ -325,7 +386,7 @@ def _run_moe_reduction_unified_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -398,7 +459,7 @@ def _run_moe_reduction_unified_worker(
         dist.destroy_process_group(group=group)
 
 
-@pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("world_size", gpu_cases([2]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("weight_bias", [0.0, 1.0])
 def test_moe_reduction_allreduce_unified_api(world_size, dtype, weight_bias):
