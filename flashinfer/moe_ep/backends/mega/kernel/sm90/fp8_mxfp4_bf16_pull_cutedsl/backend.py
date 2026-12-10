@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -40,6 +42,18 @@ _MXFP4_WEIGHT_FORMAT_ID = "mxfp4_e2m1"
 _MXFP4_ACTIVATION_FORMAT_ID = "fp8_e4m3_per_token_full_hidden"
 _HUMMING_LAYOUT_ID = "humming_sm90_m64_k128_gateup8_residual_x64_v1"
 _FUSED_EXECUTION_MODE = "fused"
+
+
+@dataclass(slots=True)
+class _EagerFlatPlan:
+    """Backend half of the layer's flat path for one workspace."""
+
+    frontend: Any
+    config: Any
+    weights: Any
+    inputs: Any  # the launcher's input record of the workspace with ``weights``
+    fold: bool  # the reduce tail takes an output addend
+    launch_cached: Callable[..., bool]
 
 
 def _resolve_gate_up_clamp(
@@ -83,6 +97,7 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         return {
             "compact_pull_buffer": k.compact_pull_buffer,
             "fc2_act_scale_k": k.fc2_act_scale_k,
+            "split_reduce_tail": k.enable_output_addend,
         }
 
     def _knob_resolver_kwargs(self) -> dict[str, Any]:
@@ -92,6 +107,128 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         return {}
 
     supports_output_view = True
+    supports_direct_output = True
+
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> tuple[int, ...] | None:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
+            hopper_mxfp4_default_capacities,
+        )
+
+        k = self._kernel_config
+        return hopper_mxfp4_default_capacities(
+            hidden=fleet_params.token_hidden_size,
+            intermediate=k.intermediate_size,
+            num_experts=fleet_params.num_experts,
+            world_size=self.ep_world_size,
+            num_topk=k.top_k,
+            routing_profile=k.routing_profile,
+        )
+
+    def eager_flat_plan(
+        self, workspace: Any, transformed_weights: TransformedMegaWeights
+    ) -> Any:
+        """State of ``_compute_eager_flat`` for ``workspace``; None where a launch
+        can do more than a launch-cache hit into the caller's output."""
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
+            hopper_mxfp4,
+            mxfp4_launch_cache,
+        )
+
+        k = self._kernel_config
+        frontend = workspace._frontend
+        config = frontend.config
+        build_inputs = self._eager_flat_builder(frontend, transformed_weights)
+        if (
+            build_inputs is None
+            or not k.fast_math
+            or k.activation_clamp is not None
+            or len(transformed_weights) != 2
+            or type(transformed_weights[0]) is not tuple
+            or type(transformed_weights[1]) is not tuple
+        ):
+            return None
+        inputs = build_inputs(workspace, transformed_weights[0], transformed_weights[1])
+        inputs.output_activation = None
+        return _EagerFlatPlan(
+            frontend=frontend,
+            config=config,
+            weights=transformed_weights,
+            inputs=inputs,
+            fold=hopper_mxfp4._has_split_reduce_tail(config),
+            launch_cached=mxfp4_launch_cache.launch_cached,
+        )
+
+    def _eager_flat_builder(self, frontend: Any, transformed_weights: Any) -> Any:
+        """The launcher's input builder for the flat path, or None."""
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_mxfp4
+
+        if type(transformed_weights) is not tuple:
+            return None
+        return hopper_mxfp4._build_mxfp4_inputs
+
+    def _forget_local_workspace_state(self, workspace: Any) -> None:
+        # Kept launches hold this owner's weight tensors.
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import mxfp4_launch_cache
+
+        mxfp4_launch_cache.forget_launches(workspace._frontend)
+
+    def _compute_eager_flat(
+        self,
+        plan: Any,
+        workspace: Any,
+        transformed_weights: TransformedMegaWeights,
+        output: torch.Tensor,
+        output_addend: torch.Tensor | None = None,
+        before_reduce: Callable[[], None] | None = None,
+    ) -> torch.Tensor | None:
+        """``compute(output=output, direct_output=True)`` as a launch-cache hit;
+        None = nothing was launched and ``before_reduce`` was not called.
+
+        The layer has checked ``output`` (2D BF16, staged rows, hidden size,
+        device); the remaining tests of ``compute`` and the launcher are made
+        here or are the identity of an object ``eager_flat_plan`` tested.
+        """
+        k = self._kernel_config
+        frontend = workspace._frontend
+        inputs = plan.inputs
+        clamp = k.gate_up_clamp
+        if (
+            transformed_weights is not plan.weights
+            or workspace._destroyed
+            or frontend is not plan.frontend
+            or workspace.x is not inputs.activation
+            or workspace.x_sf is not inputs.activation_sf
+            or workspace.topk_idx is not inputs.topk_idx
+            or workspace.topk_weights is not inputs.topk_weights
+            or (clamp is not None and frontend._gate_up_clamp != clamp)
+            or frontend.config is not plan.config
+            or output.device.index != torch.cuda.current_device()
+            or not output.is_contiguous()
+            or output.data_ptr() % 16 != 0
+        ):
+            return None
+        if output_addend is not None and (
+            not plan.fold
+            or output_addend.shape != output.shape
+            or output_addend.dtype != torch.bfloat16
+            or output_addend.device != output.device
+            or not output_addend.is_contiguous()
+            or output_addend.data_ptr() % 16 != 0
+            # the two BF16 tensors overlap
+            or abs(output_addend.data_ptr() - output.data_ptr())
+            < 2 * output.shape[0] * output.shape[1]
+        ):
+            return None
+        inputs.output_activation = output
+        try:
+            hit = plan.launch_cached(frontend, inputs, output_addend, before_reduce)
+        finally:
+            inputs.output_activation = None
+        if not hit:
+            return None
+        return output
 
     def __init__(
         self,
@@ -99,6 +236,7 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
     ) -> None:
         super().__init__(config)
         self._kernel_config = config
+        self.supports_output_addend = config.enable_output_addend
         # knobs="auto": the fused workspace starts from its token-bucket
         # heuristic, then the first compute collectively measures only the
         # compact offline candidate union and applies the winner in place.
@@ -295,7 +433,15 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         transformed_weights: TransformedMegaWeights,
         *,
         output: torch.Tensor | None,
+        direct_output: bool = False,
+        output_addend: torch.Tensor | None = None,
+        before_reduce: Callable[[], None] | None = None,
     ) -> torch.Tensor:
+        """Launch the fused kernel; see :meth:`MegaKernelBackend.compute`.
+
+        ``direct_output``, ``output_addend`` and ``before_reduce`` are those of
+        ``MoEEpMegaLayer.forward``.
+        """
         k = self._kernel_config
         if output is None:
             if self._autotune_pending:
@@ -334,6 +480,17 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
             # retry does not silently continue with an unmeasured tactic.
             self._autotune_pending = False
 
+        if direct_output and output is not None:
+            launch = partial(launch, direct_output=True)
+        if output_addend is not None or before_reduce is not None:
+            if not self.supports_output_addend:
+                raise ValueError(
+                    f"output_addend is not supported by this {self._weight_format} "
+                    "backend (MXFP4 with enable_output_addend only)"
+                )
+            launch = partial(
+                launch, output_addend=output_addend, before_reduce=before_reduce
+            )
         view = launch(
             output,
             transformed_weights[0],

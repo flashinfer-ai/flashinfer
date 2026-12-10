@@ -30,11 +30,12 @@ def _tp_moe_finalize_rmsnorm_reference(
     eps,
     gain_center,
     weight_before_norm,
+    topk_ids=None,
     **_unused,
 ):
     """Single-rank reference treating gathered GEMM2 rows as already reduced."""
     num_tokens, num_experts = expanded_idx_to_permuted_idx.shape
-    hidden_size = norm_weight.shape[0]
+    hidden_size = norm_weight.shape[-1]
     indices = expanded_idx_to_permuted_idx.reshape(-1).to(torch.int64)
     valid = (indices >= 0) & (indices < gemm2_permuted.shape[0])
     if gemm2_permuted.shape[0] == 0:
@@ -46,17 +47,34 @@ def _tp_moe_finalize_rmsnorm_reference(
         rows = rows.reshape(num_tokens, num_experts, hidden_size)
         rows = rows.masked_fill(~valid.reshape(num_tokens, num_experts, 1), 0)
     rows = rows.to(torch.float32)
+    valid_expert = None
+    if norm_weight.ndim == 2:
+        if topk_ids is None:
+            raise ValueError("2-D norm_weight requires topk_ids")
+        num_local_experts = norm_weight.shape[0]
+        valid_expert = (topk_ids >= 0) & (topk_ids < num_local_experts)
+        if num_local_experts == 0:
+            scale = torch.zeros(
+                (num_tokens, num_experts, hidden_size),
+                dtype=torch.float32,
+                device=norm_weight.device,
+            )
+        else:
+            safe_ids = topk_ids.clamp(0, num_local_experts - 1).to(torch.int64)
+            scale = norm_weight[safe_ids].to(torch.float32) + float(gain_center)
+            scale = scale.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
+    else:
+        scale = norm_weight.to(torch.float32) + float(gain_center)
     if weight_before_norm:
-        rows = rows * (norm_weight.to(torch.float32) + float(gain_center))
+        rows = rows * scale
     inv_rms = torch.rsqrt(rows.square().mean(dim=-1, keepdim=True) + float(eps))
     normalized = rows * inv_rms
     if not weight_before_norm:
-        normalized = normalized * (norm_weight.to(torch.float32) + float(gain_center))
-    return (
-        normalized.mul(expert_weights.to(torch.float32).unsqueeze(-1))
-        .sum(dim=1)
-        .to(torch.bfloat16)
-    )
+        normalized = normalized * scale
+    weighted = normalized.mul(expert_weights.to(torch.float32).unsqueeze(-1))
+    if valid_expert is not None:
+        weighted = weighted.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
+    return weighted.sum(dim=1).to(torch.bfloat16)
 
 
 tp_moe_finalize_rmsnorm_trace = TraceTemplate(
@@ -95,6 +113,64 @@ tp_moe_finalize_rmsnorm_trace = TraceTemplate(
     },
     tags=["status:verified", "stage:comm", "fused", "tp4"],
     reference=_tp_moe_finalize_rmsnorm_reference,
+)
+
+
+tp_moe_finalize_rmsnorm_per_expert_trace = TraceTemplate(
+    op_type="tp_moe_finalize_rmsnorm",
+    name_prefix="tp_moe_finalize_rmsnorm_per_expert",
+    description=(
+        "Gather raw permuted GEMM2 rows, reduce them across TP ranks, apply "
+        "per-expert RMSNorm with an FP32 per-expert scale table indexed by "
+        "topk_ids, and perform the BF16- or FP32-routing-weighted finalize. "
+        "The trace reference treats the gathered rows as already TP-reduced."
+    ),
+    axes={
+        "num_tokens": Var(),
+        "num_permuted_rows": Var(),
+        "num_experts": Const(abbrev="e"),
+        "num_local_experts": Const(abbrev="le"),
+        "hidden_size": Const(abbrev="h"),
+        "hidden_size_padded": Const(abbrev="hp"),
+    },
+    inputs={
+        "gemm2_permuted": Tensor(["num_permuted_rows", "hidden_size_padded"]),
+        "expert_weights": Tensor(["num_tokens", "num_experts"]),
+        "expanded_idx_to_permuted_idx": Tensor(
+            ["num_tokens", "num_experts"], dtype="int32"
+        ),
+        "norm_weight": Tensor(["num_local_experts", "hidden_size"], dtype="float32"),
+        "topk_ids": Tensor(["num_tokens", "num_experts"], dtype="int32"),
+        "eps": Scalar("float32"),
+        "gain_center": Scalar("float32"),
+        "weight_before_norm": Scalar("int32"),
+    },
+    outputs={
+        "output": Tensor(
+            ["num_tokens", "hidden_size"],
+            dtype_from="gemm2_permuted",
+            param="output",
+        )
+    },
+    tags=["status:verified", "stage:comm", "fused", "tp4"],
+    reference=_tp_moe_finalize_rmsnorm_reference,
+)
+
+
+def tp_moe_finalize_rmsnorm_trace_dispatch(**kwargs):
+    norm_weight = kwargs.get("norm_weight")
+    if norm_weight is not None:
+        per_expert = norm_weight.ndim == 2
+    else:
+        per_expert = kwargs.get("topk_ids") is not None or "num_local_experts" in kwargs
+    if per_expert:
+        return tp_moe_finalize_rmsnorm_per_expert_trace
+    return tp_moe_finalize_rmsnorm_trace
+
+
+tp_moe_finalize_rmsnorm_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    tp_moe_finalize_rmsnorm_trace,
+    tp_moe_finalize_rmsnorm_per_expert_trace,
 )
 
 

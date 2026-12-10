@@ -388,7 +388,7 @@ def _distributed(kind):
         moe_ep.finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", KINDS)
 def test_blackwell_batch_invariant_outer_autoconfig_expert_parallel(
     kind, monkeypatch, tmp_path
@@ -401,7 +401,7 @@ def test_blackwell_batch_invariant_outer_autoconfig_expert_parallel(
         _run(kind, rank, world, monkeypatch, type(tmp_path)(paths[0]))
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 def test_blackwell_batch_invariant_outer_autoconfig_expert_parallel_empty_tuning(
     monkeypatch,
 ):

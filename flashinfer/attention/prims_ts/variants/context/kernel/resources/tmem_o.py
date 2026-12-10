@@ -424,18 +424,18 @@ class TmemOResource(MemoryResource):
         if not skip_o0_invalid:
             tmem_ptr_raw = self.tmem_ptr_raw_cached
 
-            if cutlass.const_expr(self.cfg.v_dtype.width == 8):
+            if cutlass.const_expr(self.cfg.v_mma_dtype.width == 8):
                 mma_kind = prims.Tcgen05MMAKind.F8F6F4
                 # E4M3 operands use the Float16 encoding handle.
                 ab_format = cutlass.Float16
             else:
                 mma_kind = prims.Tcgen05MMAKind.F16
-                if cutlass.const_expr(self.cfg.v_dtype == cutlass.BFloat16):
+                if cutlass.const_expr(self.cfg.v_mma_dtype == cutlass.BFloat16):
                     ab_format = cutlass.BFloat16
                 else:
                     ab_format = cutlass.Float16
 
-            pv_fp8_k64 = self.cfg.v_dtype.width == 8 and self.cfg.umma_fp8_k64
+            pv_fp8_k64 = self.cfg.v_mma_dtype.width == 8 and self.cfg.umma_fp8_k64
             idesc_pv = prims.Tcgen05InstrDesc.build(
                 c_dtype=cutlass.Float32,
                 a_dtype=ab_format,
@@ -446,7 +446,7 @@ class TmemOResource(MemoryResource):
                         self.cfg.pv_mma_tiler[1]
                         - head_dim_stage_idx * self.cfg.head_dim_per_stage_kv,
                     )
-                    if self.cfg.stage_kv_by_head_dim
+                    if self.cfg.stage_kv_by_head_dim and not self.cfg.splits_v_by_tokens
                     else self.cfg.pv_mma_tiler[1]
                 ),
                 m_dim=self.cfg.pv_mma_tiler[0] * self.cfg.cta_group_size,
@@ -477,11 +477,13 @@ class TmemOResource(MemoryResource):
                 head_dim_stage_start = head_dim_stage_idx
 
             k_dim_per_mma = 16
-            if cutlass.const_expr(self.cfg.v_dtype.width != 16):
+            if cutlass.const_expr(self.cfg.v_mma_dtype.width != 16):
                 k_dim_per_mma = 64 if pv_fp8_k64 else 32
             num_kphases_pv = self.cfg.pv_mma_tiler[2] // k_dim_per_mma
             inc_tmem_p = (
-                k_dim_per_mma * self.cfg.v_dtype.width // self.cfg.qk_acc_dtype.width
+                k_dim_per_mma
+                * self.cfg.v_mma_dtype.width
+                // self.cfg.qk_acc_dtype.width
             )
             tma_copy_iters_per_head_dim_stage = (
                 self.cfg.tma_copy_v_iters // num_head_dim_stages
@@ -491,7 +493,7 @@ class TmemOResource(MemoryResource):
             inc_bytes_v = (
                 k_dim_per_mma
                 * (pv_n_dim // tma_copy_iters_per_head_dim_stage)
-                * self.cfg.v_dtype.width
+                * self.cfg.v_mma_dtype.width
                 // 8
             )
             if cutlass.const_expr(self.cfg.two_cta_umma):
@@ -499,7 +501,7 @@ class TmemOResource(MemoryResource):
                 inc_bytes_v = (
                     k_dim_per_mma
                     * self.cfg.tma_copy_v_granu_inner
-                    * self.cfg.v_dtype.width
+                    * self.cfg.v_mma_dtype.width
                     // 8
                 )
             v_chunk_bytes = self.cfg.tma_copy_v_bytes // self.cfg.tma_copy_v_stage_iters
@@ -558,12 +560,40 @@ class TmemOResource(MemoryResource):
             # Prevent LLVM from rematerializing V descriptor inside
             # each elect_sync block (same pattern as QK MMA above).
             desc_v_base_ = freeze_smem_descriptor(desc_v_base)
+            if cutlass.const_expr(self.cfg.p_in_smem):
+                smem_p = self.smem_p0_resource if writes_o0 else self.smem_p1_resource
+                sP = cutlass.Array(
+                    stage_info.context.smem_base.data_ptr() + smem_p.alloc.offset,
+                    dtype=cutlass.Int8,
+                    shape=(self.cfg.smem_p_bytes,),
+                    addrspace=3,
+                )
+                p_lbo, p_sbo = smem_p.descriptor_offsets()
+                desc_p_base_ = freeze_smem_descriptor(
+                    prims.Tcgen05SmemDesc.build(
+                        sP,
+                        leading_byte_offset=p_lbo,
+                        stride_byte_offset=p_sbo,
+                        layout=smem_p.descriptor_layout(),
+                    )
+                )
+                inc_bytes_p = k_dim_per_mma * self.cfg.v_mma_dtype.width // 8
 
             if cutlass.const_expr(self.cfg.stage_kv_by_head_dim):
                 tmem_ptr_o_stage = tmem_ptr_o.subview(head_dim_stage_start * pv_n_dim)
                 scale_d_stage = scale_d
+                if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+                    # Each V slice updates the full O tile with a different half of P.
+                    num_kphases_pv //= 2
+                    tmem_ptr_o_stage = tmem_ptr_o
+                    tmem_p_base += head_dim_stage_idx * num_kphases_pv * inc_tmem_p
+                    if cutlass.const_expr(head_dim_stage_idx != 0):
+                        scale_d_stage = True
                 for k_idx in cutlass.range_constexpr(num_kphases_pv):
-                    dp = tmem_ptr_raw.subview(tmem_p_base + k_idx * inc_tmem_p)
+                    if cutlass.const_expr(self.cfg.p_in_smem):
+                        dp = desc_p_base_ + ((inc_bytes_p * k_idx) >> 4)
+                    else:
+                        dp = tmem_ptr_raw.subview(tmem_p_base + k_idx * inc_tmem_p)
                     increment = (inc_bytes_v * k_idx) >> 4
                     dv = desc_v_base_ + increment
                     if issue_mma:
@@ -579,26 +609,6 @@ class TmemOResource(MemoryResource):
                             )
                     scale_d_stage = True
             else:
-                if cutlass.const_expr(self.cfg.p_in_smem):
-                    smem_p = (
-                        self.smem_p0_resource if writes_o0 else self.smem_p1_resource
-                    )
-                    sP = cutlass.Array(
-                        stage_info.context.smem_base.data_ptr() + smem_p.alloc.offset,
-                        dtype=cutlass.Int8,
-                        shape=(self.cfg.smem_p_bytes,),
-                        addrspace=3,
-                    )
-                    p_lbo, p_sbo = smem_p.descriptor_offsets()
-                    desc_p_base_ = freeze_smem_descriptor(
-                        prims.Tcgen05SmemDesc.build(
-                            sP,
-                            leading_byte_offset=p_lbo,
-                            stride_byte_offset=p_sbo,
-                            layout=smem_p.descriptor_layout(),
-                        )
-                    )
-                    inc_bytes_p = k_dim_per_mma * self.cfg.v_dtype.width // 8
                 for head_dim_stage_idx in cutlass.range_constexpr(
                     num_head_dim_stages_to_issue
                 ):

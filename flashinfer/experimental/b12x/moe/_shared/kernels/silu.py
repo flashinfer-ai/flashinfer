@@ -11,6 +11,7 @@ from b12x.moe._shared.kernels.micro import (
     MoEMicroKernelBackend,
 )
 from b12x.moe._shared.kernels.activations import (
+    GELU_TANH,
     SWIGLUOAI_UNINTERLEAVE,
     normalize_swiglu_alpha_for_activation,
     normalize_swiglu_beta_for_activation,
@@ -19,6 +20,8 @@ from b12x.moe._shared.kernels.activations import (
 
 
 class MoEMicroKernelSilu(MoEMicroKernelBackend):
+    _activation = "silu"
+
     def __init__(
         self,
         sf_vec_size: int,
@@ -37,13 +40,14 @@ class MoEMicroKernelSilu(MoEMicroKernelBackend):
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        weight_layout: str = "modelopt",
     ):
         super().__init__(
             sf_vec_size,
             mma_tiler_mn,
             output_tile_count_n,
             fast_math=fast_math,
-            activation="silu",
+            activation=self._activation,
             share_input_across_experts=share_input_across_experts,
             share_expert_scales=share_expert_scales,
             single_token=single_token,
@@ -55,6 +59,7 @@ class MoEMicroKernelSilu(MoEMicroKernelBackend):
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            weight_layout=weight_layout,
         )
 
     @classmethod
@@ -70,6 +75,8 @@ class MoEMicroKernelSilu(MoEMicroKernelBackend):
 
 
 class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
+    _activation = "silu"
+
     def __init__(
         self,
         sf_vec_size: int,
@@ -99,12 +106,16 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         mxfp6_fmt_a: str | None = None,
         mxfp6_fmt_b: str | None = None,
         w4a8_csf_inline: bool = False,
+        nrv2: bool = False,
+        nrv2_w2_g64: bool = False,
+        nrv2_i_tail: bool = False,
+        nrv_w2s: bool = False,
     ):
         super().__init__(
             sf_vec_size,
             mma_tiler_mn,
             fast_math=fast_math,
-            activation="silu",
+            activation=self._activation,
             dynamic_down_scale=dynamic_down_scale,
             share_input_across_experts=share_input_across_experts,
             deterministic_output=deterministic_output,
@@ -128,6 +139,10 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             mxfp6_fmt_a=mxfp6_fmt_a,
             mxfp6_fmt_b=mxfp6_fmt_b,
             w4a8_csf_inline=w4a8_csf_inline,
+            nrv2=nrv2,
+            nrv2_w2_g64=nrv2_w2_g64,
+            nrv2_i_tail=nrv2_i_tail,
+            nrv_w2s=nrv_w2s,
         )
 
 
@@ -234,7 +249,21 @@ class MoEDynamicKernelSwiGLUOAI(MoEDynamicKernelBackend):
         )
 
 
+class MoEMicroKernelGeluTanh(MoEMicroKernelSilu):
+    """GeGLU (tanh GELU) micro specialization for NVFP4 and NRV2 A4 weights."""
+
+    _activation = GELU_TANH
+
+
+class MoEDynamicKernelGeluTanh(MoEDynamicKernelSilu):
+    """GeGLU (tanh GELU) dynamic specialization for NVFP4 and NRV2 A4 weights."""
+
+    _activation = GELU_TANH
+
+
 __all__ = [
+    "MoEDynamicKernelGeluTanh",
+    "MoEMicroKernelGeluTanh",
     "MoEDynamicKernelSilu",
     "MoEDynamicKernelSwiGLUOAI",
     "MoEMicroKernelSilu",

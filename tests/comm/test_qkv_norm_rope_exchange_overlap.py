@@ -58,6 +58,7 @@ from flashinfer.comm import cake_qkv_exchange_plan as plans
 from flashinfer.comm import cake_qkv_norm_rope_exchange_overlap as backend
 from flashinfer.comm.qkv_norm_rope_exchange_overlap import validate_request
 from flashinfer.jit import cake_qkv_norm_rope_exchange_overlap as loader
+from tests.comm.test_helpers.distributed import gpu_cases
 
 HEAD_DIM = 128
 EPS = 1e-6
@@ -3253,7 +3254,7 @@ def _run_odd_band_worker(rank, world_size, port):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_qkv_norm_rope_exchange_overlap_multi_gpu(world_size):
     if not loader.ROUTES:
         pytest.skip("program tables are filled by the exporter")
@@ -3267,6 +3268,7 @@ def test_qkv_norm_rope_exchange_overlap_multi_gpu(world_size):
     _spawn(world_size)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_qkv_norm_rope_exchange_overlap_multi_gpu_default_odd_band():
     """Two ranks, hidden 768 (6 heads, a three-head destination band, ``block_n=128``): the default session
     constructs and runs on every architecture that delivers the 128-column tile (:func:`_run_odd_band_worker`)."""

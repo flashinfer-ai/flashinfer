@@ -48,6 +48,7 @@ namespace routingCustom {
 #endif
 
 bool launchBlockKernel(Data const& data, void* stream);
+bool launchCoopBlockKernel(Data const& data, void* stream);
 bool launchDynBlockKernel(Data const& data, uint32_t numThreadsHist, void* stream);
 void launchSmallBatchKernel(Data const& data, void* stream);
 bool launchClusterKernelBlockDim256(Data const& data, void* stream);
@@ -288,6 +289,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
         }
         params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
         initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+        initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
       }
     }
   }
@@ -405,6 +407,376 @@ __device__ __forceinline__ void warpExclusiveScan(int32_t val1, int32_t val2, in
   int32_t wp2 = (warpIdx > 0 && warpIdx < NumExpertWarps) ? warpTotals2[warpIdx - 1] : 0;
   prefix1 = inc1 - val1 + wp1;
   prefix2 = inc2 - val2 + wp2;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// 1a. Cooperative block kernel — single-block fused kernel for ≤4 tokens and ≤1024 experts,
+//     raw-scores input, ELEMENTWISE preprocess policies only
+//     (None / Sigmoid / SigmoidBias / LogitBias).
+//
+//     Motivation: routingIndicesBlockKernel runs TopK with one warp per token over
+//     VecSize = MaxNumExperts/32 register-resident candidates. For large-expert tiers
+//     (e.g. 896/1024 experts) that requires ~200 registers per thread while
+//     __launch_bounds__(1024) caps the kernel at 64, causing heavy local-memory spills.
+//
+//     This kernel assigns one thread per expert (ExpertsPerThread for >1024-thread tiers):
+//       Phase A: each thread computes its expert's selection score (elementwise preprocess),
+//                packs it with TopKRedType (identical encoding/tie-break as the classic path),
+//                and each warp extracts its top-`topK` by iterated redux.sync max into a
+//                shared-memory candidate list.
+//       Phase B: one warp per token merges the NumWarps sorted candidate lists with a
+//                lane-per-list cursor loop — the k-th extracted winner is the k-th largest
+//                packed value overall (bit-identical selection) — then runs postprocess and
+//                writes weights + optional routing replay output.
+//       Phase C: histogram / dual warp-scan / CTA configs / permutation, identical math to
+//                routingIndicesBlockKernel.
+//
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelParams::MaxNumExperts
+                                                                      : 1024)
+    routingIndicesCoopBlockKernel(KernelParams params) {
+  using OutputT = typename KernelParams::OutputT;
+  using InputT = typename KernelParams::InputT;
+  using ExpertSelect = typename KernelParams::ExpertSelectPolicy;
+  using PreProc = typename ExpertSelect::PreprocessPolicy;
+  using PostProc = typename ExpertSelect::PostprocessPolicy;
+  using BaseType = typename ExpertSelect::template BaseType<InputT>;
+  using RedType = topk::TopKRedType<BaseType>;
+  using TypeCmp = typename RedType::TypeCmp;
+
+  static constexpr int MaxNumExperts = KernelParams::MaxNumExperts;
+  static constexpr int MaxTopK = KernelParams::MaxNumTopExperts;
+  static constexpr int NumThreadsBlock = MaxNumExperts <= 1024 ? MaxNumExperts : 1024;
+  static constexpr int ExpertsPerThread = MaxNumExperts / NumThreadsBlock;
+  static constexpr int NumWarpsBlock = NumThreadsBlock / WarpSize;
+  static_assert(MaxNumExperts % NumThreadsBlock == 0,
+                "MaxNumExperts must be a multiple of NumThreadsBlock");
+  static_assert(NumWarpsBlock <= WarpSize, "the merge phase holds one candidate list per lane");
+
+  // Host dispatch (run()) only selects this kernel for large-expert tiers within [512, 1024]
+  // and elementwise preprocess policies; other instantiations compile to a no-op stub.
+  static constexpr bool Supported = MaxNumExperts >= DynBlockKernelMaxNumExperts &&
+                                    MaxNumExperts <= CoopBlockKernelMaxNumExperts &&
+                                    PreProc::IsElementwise;
+
+  if constexpr (Supported) {
+    static constexpr int MaxNumTokens = BlockKernelMaxNumTokens;
+
+    int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
+    int32_t const laneIdx = cutlass::arch::LaneId();
+
+    __shared__ int8_t __align__(128) smemKIdx[MaxNumTokens * MaxNumExperts];
+    __shared__ int8_t __align__(128) smemOffset[MaxNumTokens * MaxNumExperts];
+    // Per-warp sorted candidate lists (descending packed values), per token.
+    __shared__ TypeCmp __align__(128) smemCand[MaxNumTokens][NumWarpsBlock * MaxTopK];
+    __shared__ int32_t __align__(128) warpTotals1[NumWarpsBlock];
+    __shared__ int32_t __align__(128) warpTotals2[NumWarpsBlock];
+
+    auto block = cg::this_thread_block();
+    auto warp = cg::tiled_partition<WarpSize>(block);
+
+    int const numSlots = params.mNumTokens * MaxNumExperts;
+    for (int i = threadIdx.x; i < numSlots; i += blockDim.x) {
+      smemKIdx[i] = int8_t{-1};
+    }
+    __syncthreads();
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    if (params.mUsePdl) {
+      cudaGridDependencySynchronize();
+      // Downstream kernels wait on this grid before reading any routing output (the batched
+      // GEMMs guard every routing-dependent load with a grid dependency), so they can launch
+      // and run their prologue while this kernel computes the routing.
+      cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+
+    BaseType const minScore = BaseType{-INFINITY};
+    bool const expertThread = threadIdx.x < NumThreadsBlock;
+
+    // ----- Phase A: per-warp topK extraction, one token at a time (≤4) -----
+    for (int tokenIdx = 0; tokenIdx < params.mNumTokens; ++tokenIdx) {
+      InputT const* scorePtr = params.mPtrScores + tokenIdx * params.mNumExperts;
+
+      BaseType score[ExpertsPerThread];
+      int32_t idx[ExpertsPerThread];
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        int32_t const expertIdx = threadIdx.x * ExpertsPerThread + e;
+        score[e] = expertThread && expertIdx < params.mNumExperts
+                       ? static_cast<BaseType>(scorePtr[expertIdx])
+                       : minScore;
+        idx[e] = expertIdx;
+      }
+      // Elementwise preprocess: identical per-element math to the classic kernels.
+      PreProc::apply(warp, score, idx, params.mNumExperts,
+                     params.mExpertSelectParams.mPreprocessParams);
+
+      RedType cand[ExpertsPerThread];
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        cand[e] = RedType{score[e], idx[e]};
+      }
+
+      // Iteratively extract this warp's top `topK` packed candidates (descending).
+      for (int kk = 0; kk < params.mTopK; ++kk) {
+        RedType localMax = cand[0];
+#pragma unroll
+        for (int e = 1; e < ExpertsPerThread; ++e) {
+          localMax.compVal = max(localMax.compVal, cand[e].compVal);
+        }
+        TypeCmp const warpMax = localMax.reduce(warp);
+#pragma unroll
+        for (int e = 0; e < ExpertsPerThread; ++e) {
+          // Invalidate the winner with sentinel 0 (strictly below any valid RedType value,
+          // since (65535 - idx) > 0 even for -INFINITY).
+          if (warpMax == cand[e].compVal) {
+            cand[e].compVal = TypeCmp{0};
+          }
+        }
+        if (laneIdx == 0 && warpIdx < NumWarpsBlock) {
+          smemCand[tokenIdx][warpIdx * MaxTopK + kk] = warpMax;
+        }
+      }
+    }
+    __syncthreads();
+
+    // ----- Phase B: merge the per-warp lists — warp t handles token t -----
+    if (warpIdx < params.mNumTokens) {
+      int32_t const tokenIdx = warpIdx;
+      // Lane l walks warp-list l. Empty-lane sentinel 0 is strictly below any candidate:
+      // every candidate has (65535 - idx) > 0 in its low bits.
+      int cursor = 0;
+      TypeCmp head = laneIdx < NumWarpsBlock ? smemCand[tokenIdx][laneIdx * MaxTopK] : TypeCmp{0};
+
+      BaseType myScore = BaseType{0};
+      int32_t myIdx = int32_t{-1};
+      for (int kk = 0; kk < params.mTopK; ++kk) {
+        RedType redCand;
+        redCand.compVal = head;
+        TypeCmp const winner = redCand.reduce(warp);
+        if (head == winner && laneIdx < NumWarpsBlock) {
+          ++cursor;
+          head =
+              cursor < params.mTopK ? smemCand[tokenIdx][laneIdx * MaxTopK + cursor] : TypeCmp{0};
+        }
+        if (laneIdx == kk) {
+          RedType::unpack(myScore, myIdx, winner);
+        }
+      }
+
+      InputT const* tokenScores = params.mPtrScores + tokenIdx * params.mNumExperts;
+      if constexpr (PostprocessSupportsLaneOwnedTopK<PostProc>::value) {
+        if constexpr (PostprocessNeedsRawScores<PostProc>::value) {
+          PostProc::template applyForLaneWithScores<BaseType, InputT>(
+              warp, myScore, myIdx, laneIdx, params.mTopK, tokenScores,
+              params.mExpertSelectParams.mPostprocessParams);
+        } else {
+          PostProc::applyForLane(warp, myScore, myIdx, laneIdx, params.mTopK,
+                                 params.mExpertSelectParams.mPostprocessParams);
+        }
+      } else {
+        // Postprocess with the canonical lane layout (lane k holds the k-th top entry).
+        // The policies only access element [laneIdx] of these arrays.
+        BaseType warpTopKScore[MaxTopK];
+        int32_t warpTopKExpertIdx[MaxTopK];
+        if (laneIdx < params.mTopK) {
+          warpTopKScore[laneIdx] = myScore;
+          warpTopKExpertIdx[laneIdx] = myIdx;
+        }
+        if constexpr (PostprocessNeedsRawScores<PostProc>::value) {
+          PostProc::template applyWithScores<BaseType, InputT, MaxTopK>(
+              warp, warpTopKScore, warpTopKExpertIdx, laneIdx, params.mTopK, tokenScores,
+              params.mExpertSelectParams.mPostprocessParams);
+        } else {
+          PostProc::apply(warp, warpTopKScore, warpTopKExpertIdx, laneIdx, params.mTopK,
+                          params.mExpertSelectParams.mPostprocessParams);
+        }
+        if (laneIdx < params.mTopK) {
+          myScore = warpTopKScore[laneIdx];
+        }
+      }
+
+      if (laneIdx < params.mTopK) {
+        smemKIdx[tokenIdx * MaxNumExperts + myIdx] = static_cast<int8_t>(laneIdx);
+        if (params.mPtrTopKWeights != nullptr) {
+          params.mPtrTopKWeights[tokenIdx * params.mTopK + laneIdx] = OutputT{myScore};
+        }
+        if (params.mPtrRoutingReplayOut != nullptr) {
+          params.mPtrRoutingReplayOut[tokenIdx * params.mTopK + laneIdx] =
+              static_cast<int16_t>(myIdx);
+        }
+      }
+    }
+    __syncthreads();
+
+    // ----- Phase C: histogram / scan / CTA configs / permutation -----
+    // Identical math to routingIndicesBlockKernel; fused dual warp-scan like the dyn-block kernel.
+    int accExpertCount[ExpertsPerThread];
+#pragma unroll
+    for (int e = 0; e < ExpertsPerThread; ++e) {
+      accExpertCount[e] = 0;
+    }
+    auto const localExpertExtent = params.mNumLocalExperts << params.mLocalExpertsStrideLog2;
+    if (expertThread) {
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        int const expert = threadIdx.x * ExpertsPerThread + e;
+        auto const localExpIdx = expert - params.mLocalExpertsStartIdx;
+        auto const isLocal = localExpIdx >= 0 && localExpIdx < localExpertExtent &&
+                             (localExpIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
+        if (isLocal) {
+          int offset = expert;
+          for (int j = 0; j < params.mNumTokens; ++j) {
+            if (smemKIdx[offset] >= 0) {
+              smemOffset[offset] = static_cast<int8_t>(accExpertCount[e]);
+              accExpertCount[e]++;
+            }
+            offset += MaxNumExperts;
+          }
+        }
+      }
+    }
+
+    int32_t numCtaPerExpert[ExpertsPerThread];
+    int32_t tmpCountPerExpert[ExpertsPerThread];
+    int32_t ctaOffsetPerExpert[ExpertsPerThread];
+    int32_t expertScanCountsPerExpert[ExpertsPerThread];
+    int32_t numNonExitingCtas;
+    {
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        if (expertThread) {
+          if (params.mIsPow2) {
+            numCtaPerExpert[e] = divUpLog2<int32_t>(accExpertCount[e], params.mPaddingLog2);
+            tmpCountPerExpert[e] = divUpMulLog2<int32_t>(accExpertCount[e], params.mPaddingLog2);
+          } else {
+            numCtaPerExpert[e] = divUpTileN<int32_t>(accExpertCount[e], params.mTileTokensDim);
+            tmpCountPerExpert[e] = divUpMulTileN<int32_t>(accExpertCount[e], params.mTileTokensDim);
+          }
+        } else {
+          numCtaPerExpert[e] = 0;
+          tmpCountPerExpert[e] = 0;
+        }
+      }
+
+      int32_t localPrefix1[ExpertsPerThread], localPrefix2[ExpertsPerThread];
+      int32_t threadTotal1 = 0, threadTotal2 = 0;
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        localPrefix1[e] = threadTotal1;
+        localPrefix2[e] = threadTotal2;
+        threadTotal1 += numCtaPerExpert[e];
+        threadTotal2 += tmpCountPerExpert[e];
+      }
+
+      int32_t threadPrefix1, threadPrefix2;
+      warpExclusiveScan<NumWarpsBlock>(threadTotal1, threadTotal2, laneIdx, warpIdx, warpTotals1,
+                                       warpTotals2, threadPrefix1, threadPrefix2,
+                                       numNonExitingCtas);
+
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        ctaOffsetPerExpert[e] = threadPrefix1 + localPrefix1[e];
+        expertScanCountsPerExpert[e] = threadPrefix2 + localPrefix2[e];
+      }
+    }
+
+    if (expertThread) {
+#pragma unroll
+      for (int e = 0; e < ExpertsPerThread; ++e) {
+        int const expert = threadIdx.x * ExpertsPerThread + e;
+        auto const localExpIdx = expert - params.mLocalExpertsStartIdx;
+        auto const isLocal = localExpIdx >= 0 && localExpIdx < localExpertExtent &&
+                             (localExpIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
+        if (isLocal) {
+          for (int cta = 0; cta < numCtaPerExpert[e]; ++cta) {
+            int32_t const mappedLocalIdx =
+                (expert - params.mLocalExpertsStartIdx) >> params.mLocalExpertsStrideLog2;
+            params.mPtrCtaIdxXyToBatchIdx[ctaOffsetPerExpert[e] + cta] = mappedLocalIdx;
+            int32_t mnLimit1;
+            int32_t mnLimit2;
+            if (params.mIsPow2) {
+              mnLimit1 = mulLog2<int32_t>(ctaOffsetPerExpert[e] + cta + 1, params.mPaddingLog2);
+              mnLimit2 =
+                  mulLog2<int32_t>(ctaOffsetPerExpert[e], params.mPaddingLog2) + accExpertCount[e];
+            } else {
+              mnLimit1 = mulTileN<int32_t>(ctaOffsetPerExpert[e] + cta + 1, params.mTileTokensDim);
+              mnLimit2 = mulTileN<int32_t>(ctaOffsetPerExpert[e], params.mTileTokensDim) +
+                         accExpertCount[e];
+            }
+            params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
+            initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2),
+                                   mnLimit1);
+          }
+        }
+      }
+    }
+
+    if (threadIdx.x == 0) {
+      int32_t permutedIdxSize;
+      if (params.mIsPow2) {
+        permutedIdxSize = mulLog2<int32_t>(numNonExitingCtas, params.mPaddingLog2);
+      } else {
+        permutedIdxSize = mulTileN<int32_t>(numNonExitingCtas, params.mTileTokensDim);
+      }
+      params.mPtrPermutedIdxSize[0] = permutedIdxSize;
+      params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
+    }
+
+    if (expertThread) {
+      for (int tokenIdx = 0; tokenIdx < params.mNumTokens; ++tokenIdx) {
+#pragma unroll
+        for (int e = 0; e < ExpertsPerThread; ++e) {
+          int const expert = threadIdx.x * ExpertsPerThread + e;
+          int const offset = tokenIdx * MaxNumExperts + expert;
+          if (smemKIdx[offset] >= 0) {
+            auto const localExpIdx = expert - params.mLocalExpertsStartIdx;
+            auto const isLocal = localExpIdx >= 0 && localExpIdx < localExpertExtent &&
+                                 (localExpIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
+
+            int const expandedIdx = tokenIdx * params.mTopK + smemKIdx[offset];
+            // Only load smemOffset for local experts; the histogram phase only
+            // writes it for local experts, so remote entries are uninitialized.
+            int const permutedIdx =
+                isLocal ? expertScanCountsPerExpert[e] + static_cast<int>(smemOffset[offset])
+                        : int32_t{-1};
+
+            if (params.mPtrExpandedIdxToPermutedIdx != nullptr) {
+              params.mPtrExpandedIdxToPermutedIdx[expandedIdx] = permutedIdx;
+            }
+            if (params.mPtrPermutedIdxToExpandedIdx != nullptr && isLocal) {
+              params.mPtrPermutedIdxToExpandedIdx[permutedIdx] = expandedIdx;
+            }
+            if (params.mPtrPermutedIdxToTokenIdx != nullptr && isLocal) {
+              params.mPtrPermutedIdxToTokenIdx[permutedIdx] = tokenIdx;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Unsupported instantiation — never launched (see run()).
+    (void)params;
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    if (params.mUsePdl) {
+      cudaGridDependencySynchronize();
+      cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+  }
+}
+
+bool launchCoopBlockKernel(Data const& data, void* stream) {
+  uint32_t const numThreadsBlock =
+      std::min(1024u, static_cast<uint32_t>(queryDispatchedMaxExperts(data)));
+  LAUNCH_ROUTING_CUSTOM(data, false, routingIndicesCoopBlockKernel, 1, numThreadsBlock,
+                        /*smemSize=*/0,  // No dynamic smem
+                        stream);
+  return queryPolicyHasCompiledTier(data);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -618,6 +990,7 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
           params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
           initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2),
                                  mnLimit1);
+          initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
         }
       }
     }
@@ -687,9 +1060,9 @@ bool launchDynBlockKernel(Data const& data, uint32_t numThreadsHist, void* strea
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
 // 1c. Small-batch kernels — 256 experts / top-8, up to 48 tokens, one launch. Input is logits
-//     with SigmoidBias + ScaledSumNormalize routing (DeepSeek-V3 style, no expert groups) or
-//     precomputed top-k. Outputs match the kernels they replace bit for bit; inside an expert,
-//     tokens are placed in ascending order.
+//     with SigmoidBias or LogitBias + ScaledSumNormalize routing (DeepSeek-V3 style without
+//     expert groups, or logit-space bias selection) or precomputed top-k. Outputs match the kernels
+//     they replace bit for bit; inside an expert, tokens are placed in ascending order.
 //
 //     Each expert keeps a bitset of the tokens routed to it:
 //       A. one warp per token: top-k, weights, and the token's bit in each selected expert's set;
@@ -890,11 +1263,12 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
     }
   }
 
-  // Trigger after the last global store of every thread, so the next GEMM does not take SMs
-  // while routing runs and reads complete routing outputs (see triggerDependentLaunchAfterWrites).
+  // Trigger the dependent kernel after writing the permutation indices.
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
 }
 
 template <typename T>
@@ -1036,11 +1410,15 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
     int32_t const pairIdx = tokenIdx * TopK + laneIdx;
     int32_t const localPair = warpIdx * TopK + laneIdx;
     if constexpr (Input == SmallBatchInput::Scores) {
-      // Same keys and result as TopKExpertSelect<SigmoidBias, ScaledSumNormalize>::applyForLane
-      // (sigmoid(logit) + bias, ties to the lower expert), with 8 contiguous experts per lane.
+      // Same keys and result as TopKExpertSelect<PreProc, ScaledSumNormalize>::applyForLane
+      // (sigmoid(logit) + bias for SigmoidBias, logit + bias for LogitBias, ties to the lower
+      // expert), with 8 contiguous experts per lane.
       using RedType = topk::TopKRedType<float>;
       using TypeCmp = typename RedType::TypeCmp;
+      using PreProc = typename ExpertSelect::PreprocessPolicy;
       using PostProc = typename ExpertSelect::PostprocessPolicy;
+      static_assert(std::is_same_v<PreProc, SigmoidBiasPreprocess> ||
+                    std::is_same_v<PreProc, LogitBiasPreprocess>);
       InputT const* row = params.mPtrScores + tokenIdx * NumExperts;
       int32_t const firstExpert = laneIdx * ExpertsPerLane;
       float4 const bias0 = reinterpret_cast<float4 const*>(smemBias + firstExpert)[0];
@@ -1050,7 +1428,8 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
       TypeCmp keys[ExpertsPerLane];
 #pragma unroll
       for (int i = 0; i < ExpertsPerLane; ++i) {
-        float const s = sigmoid_accurate(logit[i]);
+        float const s =
+            std::is_same_v<PreProc, LogitBiasPreprocess> ? logit[i] : sigmoid_accurate(logit[i]);
         keys[i] = RedType::makeCmpVal(s + bias[i], firstExpert + i);
       }
       smallBatchSort8Desc(keys);
@@ -1217,10 +1596,9 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
     }
   }
 
-  // After the last global store of every thread of this CTA (see routingIndicesSmallBatchKernel).
-  // Every thread reaches this point, so the CTA barrier inside the trigger is safe.
+  // Trigger the dependent kernel after writing the permutation indices.
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
   // Do not exit while the other CTA may still read this CTA's token sets.
   __cluster_barrier_wait();
@@ -1287,23 +1665,56 @@ void launchSmallBatchClusterKernelInstance(Data const& data, void* stream) {
       &config, routingIndicesSmallBatchClusterKernel<ParamsT, Input, VecLoad>, params));
 }
 
+// Logits input: one CTA up to SmallBatchKernelSingleCtaMaxNumTokens tokens, else the cluster.
+template <typename ExpertSelect>
+void launchSmallBatchScoresKernel(Data const& data, void* stream) {
+  bool const fp32Logits = data.mDtypeInput == tg::Dtype::Fp32;
+  if (data.mNumTokens <= SmallBatchKernelSingleCtaMaxNumTokens) {
+    if (fp32Logits) {
+      launchSmallBatchKernelInstance<float, SmallBatchInput::Scores, ExpertSelect>(data, stream);
+    } else {
+      launchSmallBatchKernelInstance<__nv_bfloat16, SmallBatchInput::Scores, ExpertSelect>(data,
+                                                                                           stream);
+    }
+    return;
+  }
+  // Rows are 256 logits, so every row is 16-byte aligned when the tensor is.
+  bool const vecLoad = reinterpret_cast<uintptr_t>(data.mPtrScores) % 16 == 0;
+  if (fp32Logits && vecLoad) {
+    launchSmallBatchClusterKernelInstance<float, SmallBatchInput::Scores, ExpertSelect, true>(
+        data, stream);
+  } else if (fp32Logits) {
+    launchSmallBatchClusterKernelInstance<float, SmallBatchInput::Scores, ExpertSelect, false>(
+        data, stream);
+  } else if (vecLoad) {
+    launchSmallBatchClusterKernelInstance<__nv_bfloat16, SmallBatchInput::Scores, ExpertSelect,
+                                          true>(data, stream);
+  } else {
+    launchSmallBatchClusterKernelInstance<__nv_bfloat16, SmallBatchInput::Scores, ExpertSelect,
+                                          false>(data, stream);
+  }
+}
+
 // Precondition: canUseSmallBatchKernel(data) (entry point below).
 void launchSmallBatchKernel(Data const& data, void* stream) {
   using NoOpSelect = TopKExpertSelect<NoOpPreprocess, NoOpPostprocess>;
-  using DeepSeekSelect = TopKExpertSelect<SigmoidBiasPreprocess, ScaledSumNormalizePostprocess>;
-  bool const fp32Logits = data.mDtypeInput == tg::Dtype::Fp32;
+  if (data.mPtrScores != nullptr && data.mPtrTopKIds == nullptr) {
+    if (data.mPreprocessType == RoutingPreprocessType::LogitBias) {
+      launchSmallBatchScoresKernel<
+          TopKExpertSelect<LogitBiasPreprocess, LogitBiasScaledSumPostprocess>>(data, stream);
+    } else {
+      launchSmallBatchScoresKernel<
+          TopKExpertSelect<SigmoidBiasPreprocess, ScaledSumNormalizePostprocess>>(data, stream);
+    }
+    return;
+  }
+  // Precomputed ids and weights, or packed top-k: the routing policy is not applied.
   if (data.mNumTokens <= SmallBatchKernelSingleCtaMaxNumTokens) {
     if (data.mPtrTopKIds != nullptr) {
-      // Precomputed ids and weights: the routing policy is not applied.
       launchSmallBatchKernelInstance<__nv_bfloat16, SmallBatchInput::TopKIds, NoOpSelect>(data,
                                                                                           stream);
-    } else if (data.mPtrScores == nullptr) {
-      launchSmallBatchKernelInstance<__nv_bfloat16, SmallBatchInput::TopKPacked, NoOpSelect>(
-          data, stream);
-    } else if (fp32Logits) {
-      launchSmallBatchKernelInstance<float, SmallBatchInput::Scores, DeepSeekSelect>(data, stream);
     } else {
-      launchSmallBatchKernelInstance<__nv_bfloat16, SmallBatchInput::Scores, DeepSeekSelect>(
+      launchSmallBatchKernelInstance<__nv_bfloat16, SmallBatchInput::TopKPacked, NoOpSelect>(
           data, stream);
     }
     return;
@@ -1311,27 +1722,9 @@ void launchSmallBatchKernel(Data const& data, void* stream) {
   if (data.mPtrTopKIds != nullptr) {
     launchSmallBatchClusterKernelInstance<__nv_bfloat16, SmallBatchInput::TopKIds, NoOpSelect>(
         data, stream);
-    return;
-  }
-  if (data.mPtrScores == nullptr) {
+  } else {
     launchSmallBatchClusterKernelInstance<__nv_bfloat16, SmallBatchInput::TopKPacked, NoOpSelect>(
         data, stream);
-    return;
-  }
-  // Rows are 256 logits, so every row is 16-byte aligned when the tensor is.
-  bool const vecLoad = reinterpret_cast<uintptr_t>(data.mPtrScores) % 16 == 0;
-  if (fp32Logits && vecLoad) {
-    launchSmallBatchClusterKernelInstance<float, SmallBatchInput::Scores, DeepSeekSelect, true>(
-        data, stream);
-  } else if (fp32Logits) {
-    launchSmallBatchClusterKernelInstance<float, SmallBatchInput::Scores, DeepSeekSelect, false>(
-        data, stream);
-  } else if (vecLoad) {
-    launchSmallBatchClusterKernelInstance<__nv_bfloat16, SmallBatchInput::Scores, DeepSeekSelect,
-                                          true>(data, stream);
-  } else {
-    launchSmallBatchClusterKernelInstance<__nv_bfloat16, SmallBatchInput::Scores, DeepSeekSelect,
-                                          false>(data, stream);
   }
 }
 
@@ -1692,8 +2085,12 @@ struct HistogramScoresLaunchConfig : DefaultRoutingLaunchConfig<MaxNumExperts, M
       int const selectedBlocks = tokenBlocks < scaledMaxBlocks ? tokenBlocks : scaledMaxBlocks;
       return selectedBlocks > 0 ? selectedBlocks : 1;
     } else {
-      return DefaultRoutingLaunchConfig<MaxNumExperts, MaxNumTopExperts>::gridDim(data, numBlocks,
-                                                                                  DefaultBlockDim);
+      // One warp per token: CTAs past the last token would only zero the histogram.
+      static constexpr int NumWarpsBlock = BlockDim / WarpSize;
+      int const tokenBlocks =
+          (static_cast<int>(data.mNumTokens) + NumWarpsBlock - 1) / NumWarpsBlock;
+      int const selectedBlocks = tokenBlocks < numBlocks ? tokenBlocks : numBlocks;
+      return selectedBlocks > 0 ? selectedBlocks : 1;
     }
   }
 };
@@ -1734,6 +2131,19 @@ __global__ void __launch_bounds__(
       topk::isInHighExpertLaneOwnedTopKRange(KernelParams::MaxNumExperts,
                                              KernelParams::MaxNumTopExperts) &&
       PostprocessSupportsLaneOwnedTopK<PostProc>::value;
+  // From 256 experts (8 per lane) on, the per-lane-maximum prefilter shrinks the top-K
+  // reduction to the few candidates that can be selected (topk::prefilterTopKCandidates).
+  // With 4 per lane its fixed warp-wide cost exceeds the saving (GB300, 128 experts / top-8:
+  // 6.2 vs 7.1 us at 512 tokens without it). 16-bit scores (no preprocess, BF16 logits) at 256
+  // experts also select faster without it (GB300, Renormalize 256 experts / top-8 at 16384
+  // tokens: 16.8 vs 18.2 us). Postprocess policies with a lane-owned interface take the
+  // lane-owned variant for any topK.
+  static constexpr bool UsePrefilteredTopK = VecSize > 8 || (VecSize == 8 && sizeof(BaseType) > 2);
+  static constexpr bool UseLaneOwnedPrefilteredTopK =
+      UsePrefilteredTopK && PostprocessSupportsLaneOwnedTopK<PostProc>::value;
+  using TopKCmp = typename topk::TopKRedType<BaseType>::TypeCmp;
+  __shared__ TopKCmp smemTopKScratch[UsePrefilteredTopK ? NumThreadsBlock / WarpSize : 1]
+                                    [UsePrefilteredTopK ? topk::PrefilterTopKMaxCandidates : 1];
 
   int32_t const laneIdx = cutlass::arch::LaneId();
   int32_t const warpIdx = threadIdx.x / WarpSize;
@@ -1763,7 +2173,12 @@ __global__ void __launch_bounds__(
 
     BaseType laneTopKScore;
     int32_t laneTopKExpertIdx;
-    if constexpr (UseLaneOwnedTopK) {
+    if constexpr (UseLaneOwnedPrefilteredTopK) {
+      ExpertSelect::template applyForLanePrefiltered<BaseType, InputT, VecSize,
+                                                     KernelParams::MaxNumTopExperts>(
+          warp, laneTopKScore, laneTopKExpertIdx, laneIdx, params.mNumExperts, params.mTopK,
+          params.mPtrScores + scoreOffset, params, smemTopKScratch[warpIdx]);
+    } else if constexpr (UseLaneOwnedTopK) {
       ExpertSelect::template applyForLane<BaseType, InputT, VecSize,
                                           KernelParams::MaxNumTopExperts>(
           warp, laneTopKScore, laneTopKExpertIdx, laneIdx, params.mNumExperts, params.mTopK,
@@ -1771,9 +2186,16 @@ __global__ void __launch_bounds__(
     } else {
       BaseType warpTopKScore[KernelParams::MaxNumTopExperts];
       int32_t warpTopKExpertIdx[KernelParams::MaxNumTopExperts];
-      ExpertSelect::template apply<BaseType, InputT, VecSize, KernelParams::MaxNumTopExperts>(
-          warp, warpTopKScore, warpTopKExpertIdx, laneIdx, params.mNumExperts, params.mTopK,
-          params.mPtrScores + scoreOffset, params);
+      if constexpr (UsePrefilteredTopK) {
+        ExpertSelect::template applyPrefiltered<BaseType, InputT, VecSize,
+                                                KernelParams::MaxNumTopExperts>(
+            warp, warpTopKScore, warpTopKExpertIdx, laneIdx, params.mNumExperts, params.mTopK,
+            params.mPtrScores + scoreOffset, params, smemTopKScratch[warpIdx]);
+      } else {
+        ExpertSelect::template apply<BaseType, InputT, VecSize, KernelParams::MaxNumTopExperts>(
+            warp, warpTopKScore, warpTopKExpertIdx, laneIdx, params.mNumExperts, params.mTopK,
+            params.mPtrScores + scoreOffset, params);
+      }
       laneTopKScore = laneIdx < params.mTopK ? warpTopKScore[laneIdx] : BaseType{-INFINITY};
       laneTopKExpertIdx = laneIdx < params.mTopK ? warpTopKExpertIdx[laneIdx] : -1;
     }
@@ -1860,9 +2282,9 @@ bool launchHistogramScoresKernel(Data const& data, uint32_t maxNumBlocks, uint32
 //
 // The kernel is generic in (PreprocessPolicy, PostprocessPolicy).  The
 // auxiliary smem array is only allocated when the policy pair requires it
-// (today: only ScaledSumNormalizePostprocess — see PolicyPairNeedsAux trait
-// in RoutingCustomPolicy.cuh).  Otherwise, the "aux" pointer aliases the
-// "biased" pointer and no extra smem is reserved.
+// (today: the ScaledSigmoidPostprocessBase policies, ScaledSumNormalizePostprocess and
+// LogitBiasScaledSumPostprocess — see PolicyPairNeedsAux trait in RoutingCustomPolicy.cuh).
+// Otherwise, the "aux" pointer aliases the "biased" pointer and no extra smem is reserved.
 //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -2175,31 +2597,36 @@ void launchCoopKernelTier(Data const& data, int numBlocksCoop, uint32_t numThrea
   }
 }
 
+// Expert tiers below 1024 threads: the CTA has one thread per expert, unless the batch gives
+// those threads more than CoopKernelWideMinExpandedIdxPerThread routes each (see
+// useWideCoopKernel); then the CTA has CoopKernelWideNumThreads threads.
+template <int NumExpertsTier>
+void launchCoopKernelNarrowOrWide(Data const& data, int numBlocksCoop, uint32_t numThreadsHist,
+                                  void* stream) {
+  if (useWideCoopKernel(numBlocksCoop, numThreadsHist, data.mNumTokens, data.mTopK)) {
+    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernelWide,
+                                 numBlocksCoop, CoopKernelWideNumThreads, /*smemSize=*/0, stream,
+                                 NoOpPreprocess, NoOpPostprocess, NumExpertsTier, NumTop8Experts);
+  } else {
+    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
+                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
+                                 NoOpPostprocess, NumExpertsTier, NumTop8Experts);
+  }
+}
+
 void launchCoopKernel(Data const& data, int numBlocksCoop, uint32_t numThreadsHist, void* stream) {
   if (data.mNumExperts <= NumExperts128Experts) {
-    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
-                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
-                                 NoOpPostprocess, NumExperts128Experts, NumTop8Experts);
+    launchCoopKernelNarrowOrWide<NumExperts128Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts160Experts) {
-    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
-                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
-                                 NoOpPostprocess, NumExperts160Experts, NumTop8Experts);
+    launchCoopKernelNarrowOrWide<NumExperts160Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts256Experts) {
-    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
-                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
-                                 NoOpPostprocess, NumExperts256Experts, NumTop8Experts);
+    launchCoopKernelNarrowOrWide<NumExperts256Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts384Experts) {
-    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
-                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
-                                 NoOpPostprocess, NumExperts384Experts, NumTop8Experts);
+    launchCoopKernelNarrowOrWide<NumExperts384Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts512Experts) {
-    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
-                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
-                                 NoOpPostprocess, NumExperts512Experts, NumTop8Experts);
+    launchCoopKernelNarrowOrWide<NumExperts512Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts576Experts) {
-    LAUNCH_ROUTING_WITH_POLICIES(data, /*coopLaunch=*/true, routingIndicesCoopKernel, numBlocksCoop,
-                                 numThreadsHist, /*smemSize=*/0, stream, NoOpPreprocess,
-                                 NoOpPostprocess, NumExperts576Experts, NumTop8Experts);
+    launchCoopKernelNarrowOrWide<NumExperts576Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts896Experts) {
     launchCoopKernelTier<NumExperts896Experts>(data, numBlocksCoop, numThreadsHist, stream);
   } else if (data.mNumExperts <= NumExperts1024Experts) {
@@ -2258,9 +2685,23 @@ inline bool smallBatchKernelEnabled() {
   return !(v == "0" || v == "off" || v == "OFF");
 }
 
+// FLASHINFER_ROUTING_COOP_BLOCK_KERNEL controls routingIndicesCoopBlockKernel:
+//   "0" / "off" -> disable (fall back to classic block / split-static-boundary path)
+//   "1" / "on"  -> force on all eligible <=4 token, <=1024 expert elementwise calls (even T==4)
+//   unset / "auto" -> default heuristic
+enum class CoopBlockMode { kAuto, kOn, kOff };
+inline CoopBlockMode coopBlockKernelMode() {
+  char const* raw = std::getenv("FLASHINFER_ROUTING_COOP_BLOCK_KERNEL");
+  if (raw == nullptr) return CoopBlockMode::kAuto;
+  std::string const v = raw;
+  if (v == "0" || v == "off" || v == "OFF") return CoopBlockMode::kOff;
+  if (v == "1" || v == "on" || v == "ON") return CoopBlockMode::kOn;
+  return CoopBlockMode::kAuto;
+}
+
 // Whether the small-batch kernels (section 1c) serve this call: SM10x only (other architectures
 // keep the existing kernels), 256 experts, top-8, 1-48 tokens, BF16 weights, and either
-// precomputed top-k or logits with DeepSeek-V3-style SigmoidBias + ScaledSumNormalize routing.
+// precomputed top-k or logits with SigmoidBias or LogitBias + ScaledSumNormalize routing.
 inline bool canUseSmallBatchKernel(Data const& data) {
   static int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   bool const fromScores = data.mPtrTopKIds == nullptr && data.mPtrScores != nullptr;
@@ -2273,7 +2714,8 @@ inline bool canUseSmallBatchKernel(Data const& data) {
       data.mPtrCtaIdxXyToMnLimit != nullptr && data.mPtrNumNonExitingCtas != nullptr;
   bool const policyOk =
       !fromScores ||
-      (data.mPreprocessType == RoutingPreprocessType::SigmoidBias &&
+      ((data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
+        data.mPreprocessType == RoutingPreprocessType::LogitBias) &&
        data.mPostprocessType == RoutingPostprocessType::ScaledSumNormalize &&
        data.mPtrRoutingBias != nullptr &&
        (data.mDtypeInput == tg::Dtype::Fp32 || data.mDtypeInput == tg::Dtype::Bfloat16) &&
@@ -2345,14 +2787,67 @@ void run(Data const& data, void* stream) {
   // kernel, so this only splits the score selection from permutation. Keep the generic static
   // kernel for smaller batches, expert counts at or below the dyn-block limit, other K ranges,
   // no-op preprocessing, and policy pairs without block-per-token support.
+  // LogitBias is elementwise (score + bias per expert). Its final weights recompute
+  // sigmoid(raw) through the same lane-owned postprocess as SigmoidBias.
+  bool const preprocessIsElementwise = data.mPreprocessType == RoutingPreprocessType::None ||
+                                       data.mPreprocessType == RoutingPreprocessType::Sigmoid ||
+                                       data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
+                                       data.mPreprocessType == RoutingPreprocessType::LogitBias;
+  CoopBlockMode const coopMode = coopBlockKernelMode();
+  bool const coopEligible = data.mNumTokens <= BlockKernelMaxNumTokens && preprocessIsElementwise &&
+                            dispatchedMaxExperts >= DynBlockKernelMaxNumExperts &&
+                            dispatchedMaxExperts <= CoopBlockKernelMaxNumExperts;
+  // routingIndicesBlockKernel processes tokens 0..T-1 in parallel across T warps (nearly flat
+  // latency in T), while routingIndicesCoopBlockKernel assigns one thread per expert and loops
+  // over tokens sequentially (latency grows linearly with T). Consequently, CoopBlock wins where
+  // BlockKernel's per-warp register pressure is high relative to T (measured on B200 via CUPTI):
+  //   - T == 1: tiers in (512, 1024] for all elementwise policies, plus 512-expert SigmoidBias
+  //   - T == 2: tiers >= 896 with 64-bit float TopK keys (Sigmoid/SigmoidBias/LogitBias,
+  //     or None + fp32)
+  //   - T == 3: SigmoidBias on 1024-expert tiers (any dtype) or >= 896-expert tiers with bf16.
+  //     LogitBias stays on the block kernel here until it is measured.
+  //   - T == 4: SigmoidBias + bf16 on 1024-expert tiers with K <= 24. In auto mode, K 9..16
+  //     runs split routing because useSplitStaticBoundary takes precedence over this rule, and
+  //     K 17..24 uses the cooperative kernel. Other T==4 stay on split/static block.
+  bool const usesFloatTopKKey =
+      data.mPreprocessType != RoutingPreprocessType::None || data.mDtypeInput == tg::Dtype::Fp32;
+  bool const isSigmoidBias = data.mPreprocessType == RoutingPreprocessType::SigmoidBias;
+  bool const coopBeatsBlock =
+      (data.mNumTokens == 1 &&
+       (dispatchedMaxExperts > DynBlockKernelMaxNumExperts ||
+        (dispatchedMaxExperts == DynBlockKernelMaxNumExperts && isSigmoidBias))) ||
+      (data.mNumTokens == 2 && dispatchedMaxExperts >= NumExperts896Experts && usesFloatTopKKey) ||
+      (data.mNumTokens == 3 && isSigmoidBias &&
+       (dispatchedMaxExperts >= CoopBlockKernelMaxNumExperts ||
+        (dispatchedMaxExperts >= NumExperts896Experts &&
+         data.mDtypeInput == tg::Dtype::Bfloat16))) ||
+      (data.mNumTokens == 4 && isSigmoidBias &&
+       dispatchedMaxExperts >= CoopBlockKernelMaxNumExperts &&
+       data.mDtypeInput == tg::Dtype::Bfloat16 && data.mTopK <= 24);
   bool const useSplitStaticBoundary =
-      smMajor >= 9 && data.mNumTokens == BlockKernelMaxNumTokens &&
+      !(coopMode == CoopBlockMode::kOn && coopEligible) && smMajor >= 9 &&
+      data.mNumTokens == BlockKernelMaxNumTokens &&
       data.mNumExperts > DynBlockKernelMaxNumExperts &&
       topk::isInHighExpertLaneOwnedTopKRange(data.mNumExperts, data.mTopK) &&
       policySupportsBlockPerToken && data.mPreprocessType != RoutingPreprocessType::None;
   bool const useStaticBlock = data.mNumTokens <= BlockKernelMaxNumTokens && !useSplitStaticBoundary;
+  bool const useCoopBlock =
+      coopEligible && useStaticBlock &&
+      (coopMode == CoopBlockMode::kOn || (coopMode == CoopBlockMode::kAuto && coopBeatsBlock));
+  // The dyn-block kernel's single CTA walks every token. For the bias policies (SigmoidBias,
+  // LogitBias) above 256 experts, one score block per token plus the post-TopK pipeline (the split
+  // path below) is faster once tokens * experts exceeds 4096: on GB300, 384 experts / top-8 at 16
+  // tokens 6.4 -> 5.7 us, 512 experts / top-22 at 16 tokens 10.8 -> 6.8 us. The cooperative kernel
+  // only covers T <= 4, where tokens * experts is at most 4096, so this split does not overlap it.
+  bool const biasPolicyPrefersSplit = smMajor >= 9 &&
+                                      (data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
+                                       data.mPreprocessType == RoutingPreprocessType::LogitBias) &&
+                                      policySupportsBlockPerToken &&
+                                      data.mNumExperts > NumExperts256Experts &&
+                                      data.mNumTokens * data.mNumExperts > 4096;
   bool const useDynBlock = !useStaticBlock && data.mNumTokens <= DynBlockKernelMaxNumTokens &&
-                           dispatchedMaxExperts <= DynBlockKernelMaxNumExperts;
+                           dispatchedMaxExperts <= DynBlockKernelMaxNumExperts &&
+                           !biasPolicyPrefersSplit;
   bool const useSingleBlock = useStaticBlock || useDynBlock;
   bool const useSingleCluster =
       (smMajor >= 9) && (data.mNumTokens <= MaxNumTokensSingleClusterScores);
@@ -2384,7 +2879,8 @@ void run(Data const& data, void* stream) {
   //
   //   Few experts (E < 160): split when K >= 8 and BS * K >= 1536, where the fused kernel's
   //   per-thread K-sized state dominates (up to 2.4x for E=128, K=22).
-  //   Sigmoid+bias policies (DeepSeekV3 nGroup=1, MiniMax2) with E >= 160: always split.
+  //   Sigmoid+bias policies (DeepSeekV3 nGroup=1, MiniMax2) and logit-space bias policies
+  //   (LogitBiasSigmoid*) with E >= 160: always split.
   //   Other policies with E >= 160: split when BS > 64, or when E >= 512, 10 <= K <= 16 and
   //   BS >= 32. Below that the fused single-cluster kernel is faster than the scores kernel
   //   plus the PDL handoff.
@@ -2423,7 +2919,8 @@ void run(Data const& data, void* stream) {
     if (data.mNumExperts < NumExperts160Experts) {
       return data.mTopK >= 8 && data.mNumTokens * data.mTopK >= 1536;
     }
-    if (data.mPreprocessType == RoutingPreprocessType::SigmoidBias) {
+    if (data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
+        data.mPreprocessType == RoutingPreprocessType::LogitBias) {
       return true;
     }
     return data.mNumTokens > 64 || (data.mNumExperts >= 512 && data.mTopK >= 10 &&
@@ -2491,7 +2988,14 @@ void run(Data const& data, void* stream) {
     return;
   }
 
-  if (useDynBlock) {
+  if (useCoopBlock) {
+    bool const launched = launchCoopBlockKernel(mutableData, stream);
+    FLASHINFER_CHECK(launched,
+                     "routingCustom::run: no compiled tier covers numExperts=", data.mNumExperts,
+                     " topK=", data.mTopK,
+                     " for the active routing policy (coop-block path; see preceding warning). "
+                     "Add a matching Tier<E, K> to PolicyTraits in RoutingCustomPolicy.cuh.");
+  } else if (useDynBlock) {
     bool const launched = launchDynBlockKernel(mutableData, numThreadsHist, stream);
     FLASHINFER_CHECK(launched,
                      "routingCustom::run: no compiled tier covers numExperts=", data.mNumExperts,
@@ -2553,7 +3057,9 @@ void run(Data const& data, void* stream) {
     if (useBlockScoresForTopK) {
       launched = launchBlockScoresKernel(mutableData, stream);
     } else {
-      launched = launchHistogramScoresKernel(mutableData, maxNumBlocks, numThreadsHist, stream);
+      // More CTAs than resident (each covers fewer tokens) measured faster for this kernel on
+      // GB300: 128 experts / top-8 at 65536 tokens 56.4 -> 48.7 us with 4x maxNumBlocks.
+      launched = launchHistogramScoresKernel(mutableData, 4 * maxNumBlocks, numThreadsHist, stream);
     }
     FLASHINFER_CHECK(
         launched,

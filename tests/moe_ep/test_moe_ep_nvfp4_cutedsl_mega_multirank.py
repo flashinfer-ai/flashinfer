@@ -1,7 +1,7 @@
 """Multi-rank smoke + correctness tests for MoEEpMegaLayer (sm100_nvfp4_nvfp4_bf16_cutedsl).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_nvfp4_cutedsl_mega_multirank.py -v -m "gpu_4 and arch_blackwell"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_nvfp4_cutedsl_mega_multirank.py -v -m "gpu_resources and arch_blackwell"
 
 Requires Blackwell (sm_100+), >=4 GPUs, and CuTeDSL runtime deps
 (``nvidia-cutlass-dsl[cu13]``, ``nvshmem4py-cu13``). Kernel sources live under
@@ -677,7 +677,7 @@ def _run_mega_layer(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_nvfp4_cutedsl_mega_layer_matches_reference():
     """MoEEpMegaLayer (sm100_nvfp4_nvfp4_bf16_cutedsl) with on-the-fly bf16→NVFP4 staging.
@@ -695,7 +695,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("num_tokens", [64, 1024])
 @pytest.mark.parametrize(
@@ -734,7 +734,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_per_token_scale_matches_reference(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_nvfp4_cutedsl_mega_layer_prestaged_inputs_matches_reference():
     """MoEEpMegaLayer (sm100_nvfp4_nvfp4_bf16_cutedsl) with pre-staged NVFP4 activations.
@@ -752,7 +752,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_prestaged_inputs_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_nvfp4_cutedsl_mega_layer_large_tokens_matches_reference():
     """Large-token (>=2048) path: exercises the tuner's LARGE profile.
@@ -774,7 +774,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_large_tokens_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("num_tokens", [64, 2048])
 def test_moe_ep_nvfp4_cutedsl_mega_layer_output_view(num_tokens):
@@ -794,7 +794,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_output_view(num_tokens):
     print(f"rank {rank}: output view matches copied output for {num_tokens} tokens")
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("num_tokens", [512, 1024])
 def test_moe_ep_nvfp4_cutedsl_mega_layer_mid_tokens_matches_reference(num_tokens):
@@ -824,7 +824,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_mid_tokens_matches_reference(num_tokens
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_nvfp4_cutedsl_mega_layer_in_kernel_fc2_reduce():
     """In-flight top-k combine (``in_kernel_fc2_reduce=True``).
@@ -1014,7 +1014,7 @@ def _run_mega_layer_zero_token_ikr_regression(
         mega.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_nvfp4_cutedsl_mega_layer_in_kernel_fc2_reduce_zero_token_regression():
     """Zero-token / in_kernel_fc2_reduce livelock regression guard (NVFP4).
@@ -1035,7 +1035,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_in_kernel_fc2_reduce_zero_token_regress
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("combine_dtype", ["nvfp4", "mxfp8"])
 def test_moe_ep_nvfp4_cutedsl_mega_layer_quantized_combine(combine_dtype):
@@ -1368,7 +1368,7 @@ def _run_mega_torch_oracle(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "in_kernel_fc2_reduce,combine_dtype,activation",
@@ -1403,7 +1403,7 @@ def test_moe_ep_nvfp4_cutedsl_mega_multirank_torch_oracle(
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "in_kernel_fc2_reduce,combine_dtype",
@@ -1702,7 +1702,7 @@ def _run_nvfp4_routing_rounds(
         dist.barrier()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "activation_params,with_norm,alpha_source,apply_routing_weights_before_fc2,token_back_mode,input_scale",
@@ -1817,7 +1817,7 @@ def test_nvfp4_w4a16_epilogue_contract(
     )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "mode,token_back_mode,in_kernel_fc2_reduce,alpha_source,tile",
@@ -1903,7 +1903,7 @@ def test_nvfp4_mega_uneven_sources_and_empty_refill(
     )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("token_back_mode", ["epi_warps", "reuse_dispatch_warps"])
 @pytest.mark.parametrize(
@@ -2385,7 +2385,7 @@ def test_bf16_nvfp4_ikr_permission_and_candidates():
             )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("check", ["layer", "torch-oracle"])
 def test_nvfp4_minimax_multirank(check):

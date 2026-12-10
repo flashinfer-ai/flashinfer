@@ -302,8 +302,8 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
             unsigned int beta_cg0_stage = 0;
             unsigned int k_stage_cg0 = 0;
             unsigned int q_stage_cg0 = 0;
-            float acc_kk[32] = {0};
-            float acc_w[64] = {0};
+            alignas(8) float acc_kk[32] = {0};
+            alignas(8) float acc_w[64] = {0};
             uint64_t _wgmma_desc_0 = (((uint64_t)(((smem_ainvc_addr)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
             uint64_t wgmma_a = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_0 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_0);
             uint64_t _wgmma_desc_1 = (((uint64_t)(((smem_ainvc_addr + 8192)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
@@ -465,7 +465,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("" : "+f"(acc_kk[30]) :: "memory");
                     asm volatile("" : "+f"(acc_kk[31]) :: "memory");
                     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
-                    float mask[32];
+                    alignas(8) float mask[32];
                     #pragma unroll
                     for (int j = 0; j < 32; j++) {
                         int row = warp_row_base + lane_row + (j & 3) / 2 * 8;
@@ -484,7 +484,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int row0_bytes = 16 * (2 * q0 * (q0 + 1) + (row0 - 1 - 4 * q0) * (q0 + 1));
                     int row1_bytes = 16 * (2 * q1 * (q1 + 1) + (row1 - 1 - 4 * q1) * (q1 + 1));
                     int lane_quad_kk = lane & 3;
-                    float scaled_1_0[8];
+                    alignas(8) float scaled_1_0[8];
                     scaled_1_0[0] = acc_kk[0] * mask[0];
                     scaled_1_0[1] = acc_kk[1] * mask[1];
                     scaled_1_0[2] = acc_kk[2] * mask[2];
@@ -515,7 +515,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     if (col_b_0 < row1) {
                         asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(l_stage_base + (unsigned int)(row1_bytes + col_b_0 * 4)), "f"(scaled_1_0[6]), "f"(scaled_1_0[7]) : "memory");
                     }
-                    float scaled_1_1[8];
+                    alignas(8) float scaled_1_1[8];
                     scaled_1_1[0] = acc_kk[8] * mask[8];
                     scaled_1_1[1] = acc_kk[9] * mask[9];
                     scaled_1_1[2] = acc_kk[10] * mask[10];
@@ -546,7 +546,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     if (col_b_1 < row1) {
                         asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(l_stage_base + (unsigned int)(row1_bytes + col_b_1 * 4)), "f"(scaled_1_1[6]), "f"(scaled_1_1[7]) : "memory");
                     }
-                    float scaled_1_2[8];
+                    alignas(8) float scaled_1_2[8];
                     scaled_1_2[0] = acc_kk[16] * mask[16];
                     scaled_1_2[1] = acc_kk[17] * mask[17];
                     scaled_1_2[2] = acc_kk[18] * mask[18];
@@ -577,7 +577,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     if (col_b_2 < row1) {
                         asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(l_stage_base + (unsigned int)(row1_bytes + col_b_2 * 4)), "f"(scaled_1_2[6]), "f"(scaled_1_2[7]) : "memory");
                     }
-                    float scaled_1_3[8];
+                    alignas(8) float scaled_1_3[8];
                     scaled_1_3[0] = acc_kk[24] * mask[24];
                     scaled_1_3[1] = acc_kk[25] * mask[25];
                     scaled_1_3[2] = acc_kk[26] * mask[26];
@@ -712,7 +712,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("" : "+f"(acc_kk[30]) :: "memory");
                     asm volatile("" : "+f"(acc_kk[31]) :: "memory");
                     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
-                    float mask_0[32];
+                    alignas(8) float mask_0[32];
                     #pragma unroll
                     for (int j_1 = 0; j_1 < 32; j_1++) {
                         int row_1 = warp_row_base + lane_row + (j_1 & 3) / 2 * 8;
@@ -731,7 +731,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int row0_bytes_0 = 16 * (2 * q0_0 * (q0_0 + 1) + (row0_13 - 1 - 4 * q0_0) * (q0_0 + 1));
                     int row1_bytes_0 = 16 * (2 * q1_0 * (q1_0 + 1) + (row1_0 - 1 - 4 * q1_0) * (q1_0 + 1));
                     int lane_quad_kk_0 = lane & 3;
-                    float scaled_0[8];
+                    alignas(8) float scaled_0[8];
                     scaled_0[0] = acc_kk[0] * mask_0[0];
                     scaled_0[1] = acc_kk[1] * mask_0[1];
                     scaled_0[2] = acc_kk[2] * mask_0[2];
@@ -762,7 +762,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     if (col_b_4 < row1_0) {
                         asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(l_stage_base_0 + (unsigned int)(row1_bytes_0 + col_b_4 * 4)), "f"(scaled_0[6]), "f"(scaled_0[7]) : "memory");
                     }
-                    float scaled_1[8];
+                    alignas(8) float scaled_1[8];
                     scaled_1[0] = acc_kk[8] * mask_0[8];
                     scaled_1[1] = acc_kk[9] * mask_0[9];
                     scaled_1[2] = acc_kk[10] * mask_0[10];
@@ -793,7 +793,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     if (col_b_5 < row1_0) {
                         asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(l_stage_base_0 + (unsigned int)(row1_bytes_0 + col_b_5 * 4)), "f"(scaled_1[6]), "f"(scaled_1[7]) : "memory");
                     }
-                    float scaled_2[8];
+                    alignas(8) float scaled_2[8];
                     scaled_2[0] = acc_kk[16] * mask_0[16];
                     scaled_2[1] = acc_kk[17] * mask_0[17];
                     scaled_2[2] = acc_kk[18] * mask_0[18];
@@ -824,7 +824,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     if (col_b_6 < row1_0) {
                         asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(l_stage_base_0 + (unsigned int)(row1_bytes_0 + col_b_6 * 4)), "f"(scaled_2[6]), "f"(scaled_2[7]) : "memory");
                     }
-                    float scaled_3[8];
+                    alignas(8) float scaled_3[8];
                     scaled_3[0] = acc_kk[24] * mask_0[24];
                     scaled_3[1] = acc_kk[25] * mask_0[25];
                     scaled_3[2] = acc_kk[26] * mask_0[26];
@@ -1015,7 +1015,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unsigned int w_base = smem_w_addr;
                     int stsm_row_0 = warp_row_base + (lane & 7) + (lane & 8);
                     int stsm_col_lane_0 = (lane & 16) / 2;
-                    unsigned int acc_w_bf16[32];
+                    alignas(8) unsigned int acc_w_bf16[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_w[_lp*2 + 0], acc_w[_lp*2+1 + 0]));
@@ -1062,7 +1062,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         :: "r"(_stmatrix_addr_14), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16[28])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16[29])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16[30])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16[31]))
                         : "memory");
                     unsigned int w_lo_base = smem_w_addr + 16384;
-                    float unpack_bf16[8];
+                    alignas(8) float unpack_bf16[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[_pair]) << 16);
@@ -1076,7 +1076,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16[5] = acc_w[5] - unpack_bf16[5];
                     unpack_bf16[6] = acc_w[6] - unpack_bf16[6];
                     unpack_bf16[7] = acc_w[7] - unpack_bf16[7];
-                    unsigned int acc_w_bf16_0[4];
+                    alignas(8) unsigned int acc_w_bf16_0[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16[_lp*2 + 0], unpack_bf16[_lp*2+1 + 0]));
@@ -1087,7 +1087,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_15), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_0[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_0[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_0[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_0[3]))
                         : "memory");
-                    float unpack_bf16_r_r_r_r_0[8];
+                    alignas(8) float unpack_bf16_r_r_r_r_0[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_r_r_r_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[4 + _pair]) << 16);
@@ -1101,7 +1101,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_r_r_0[5] = acc_w[13] - unpack_bf16_r_r_r_r_0[5];
                     unpack_bf16_r_r_r_r_0[6] = acc_w[14] - unpack_bf16_r_r_r_r_0[6];
                     unpack_bf16_r_r_r_r_0[7] = acc_w[15] - unpack_bf16_r_r_r_r_0[7];
-                    unsigned int acc_w_bf16_1[4];
+                    alignas(8) unsigned int acc_w_bf16_1[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_r_r_0[_lp*2 + 0], unpack_bf16_r_r_r_r_0[_lp*2+1 + 0]));
@@ -1112,7 +1112,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_16), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_1[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_1[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_1[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_1[3]))
                         : "memory");
-                    float unpack_bf16_r_r_r_r_1[8];
+                    alignas(8) float unpack_bf16_r_r_r_r_1[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_r_r_r_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[8 + _pair]) << 16);
@@ -1126,7 +1126,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_r_r_1[5] = acc_w[21] - unpack_bf16_r_r_r_r_1[5];
                     unpack_bf16_r_r_r_r_1[6] = acc_w[22] - unpack_bf16_r_r_r_r_1[6];
                     unpack_bf16_r_r_r_r_1[7] = acc_w[23] - unpack_bf16_r_r_r_r_1[7];
-                    unsigned int acc_w_bf16_2[4];
+                    alignas(8) unsigned int acc_w_bf16_2[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_r_r_1[_lp*2 + 0], unpack_bf16_r_r_r_r_1[_lp*2+1 + 0]));
@@ -1137,7 +1137,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_17), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_2[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_2[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_2[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_2[3]))
                         : "memory");
-                    float unpack_bf16_r_r_r_r_2[8];
+                    alignas(8) float unpack_bf16_r_r_r_r_2[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_r_r_r_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[12 + _pair]) << 16);
@@ -1151,7 +1151,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_r_r_2[5] = acc_w[29] - unpack_bf16_r_r_r_r_2[5];
                     unpack_bf16_r_r_r_r_2[6] = acc_w[30] - unpack_bf16_r_r_r_r_2[6];
                     unpack_bf16_r_r_r_r_2[7] = acc_w[31] - unpack_bf16_r_r_r_r_2[7];
-                    unsigned int acc_w_bf16_3[4];
+                    alignas(8) unsigned int acc_w_bf16_3[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_r_r_2[_lp*2 + 0], unpack_bf16_r_r_r_r_2[_lp*2+1 + 0]));
@@ -1162,7 +1162,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_18), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_3[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_3[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_3[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_3[3]))
                         : "memory");
-                    float unpack_bf16_r_0[8];
+                    alignas(8) float unpack_bf16_r_0[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[16 + _pair]) << 16);
@@ -1176,7 +1176,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_0[5] = acc_w[37] - unpack_bf16_r_0[5];
                     unpack_bf16_r_0[6] = acc_w[38] - unpack_bf16_r_0[6];
                     unpack_bf16_r_0[7] = acc_w[39] - unpack_bf16_r_0[7];
-                    unsigned int acc_w_bf16_4[4];
+                    alignas(8) unsigned int acc_w_bf16_4[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_0[_lp*2 + 0], unpack_bf16_r_0[_lp*2+1 + 0]));
@@ -1187,7 +1187,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_19), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_4[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_4[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_4[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_4[3]))
                         : "memory");
-                    float unpack_bf16_r_1[8];
+                    alignas(8) float unpack_bf16_r_1[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[20 + _pair]) << 16);
@@ -1201,7 +1201,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_1[5] = acc_w[45] - unpack_bf16_r_1[5];
                     unpack_bf16_r_1[6] = acc_w[46] - unpack_bf16_r_1[6];
                     unpack_bf16_r_1[7] = acc_w[47] - unpack_bf16_r_1[7];
-                    unsigned int acc_w_bf16_5[4];
+                    alignas(8) unsigned int acc_w_bf16_5[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_1[_lp*2 + 0], unpack_bf16_r_1[_lp*2+1 + 0]));
@@ -1212,7 +1212,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_20), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_5[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_5[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_5[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_5[3]))
                         : "memory");
-                    float unpack_bf16_r_2[8];
+                    alignas(8) float unpack_bf16_r_2[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[24 + _pair]) << 16);
@@ -1226,7 +1226,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_2[5] = acc_w[53] - unpack_bf16_r_2[5];
                     unpack_bf16_r_2[6] = acc_w[54] - unpack_bf16_r_2[6];
                     unpack_bf16_r_2[7] = acc_w[55] - unpack_bf16_r_2[7];
-                    unsigned int acc_w_bf16_6[4];
+                    alignas(8) unsigned int acc_w_bf16_6[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_2[_lp*2 + 0], unpack_bf16_r_2[_lp*2+1 + 0]));
@@ -1237,7 +1237,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_21), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_6[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_6[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_6[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_6[3]))
                         : "memory");
-                    float unpack_bf16_r_3[8];
+                    alignas(8) float unpack_bf16_r_3[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16[28 + _pair]) << 16);
@@ -1251,7 +1251,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_3[5] = acc_w[61] - unpack_bf16_r_3[5];
                     unpack_bf16_r_3[6] = acc_w[62] - unpack_bf16_r_3[6];
                     unpack_bf16_r_3[7] = acc_w[63] - unpack_bf16_r_3[7];
-                    unsigned int acc_w_bf16_7[4];
+                    alignas(8) unsigned int acc_w_bf16_7[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_3[_lp*2 + 0], unpack_bf16_r_3[_lp*2+1 + 0]));
@@ -1421,7 +1421,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unsigned int w_base_0 = smem_w_addr;
                     int stsm_row_1 = warp_row_base + (lane & 7) + (lane & 8);
                     int stsm_col_lane_1 = (lane & 16) / 2;
-                    unsigned int acc_w_bf16_8[32];
+                    alignas(8) unsigned int acc_w_bf16_8[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_w[_lp*2 + 0], acc_w[_lp*2+1 + 0]));
@@ -1468,7 +1468,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         :: "r"(_stmatrix_addr_31), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_8[28])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_8[29])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_8[30])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_8[31]))
                         : "memory");
                     unsigned int w_lo_base_0 = smem_w_addr + 16384;
-                    float unpack_bf16_0[8];
+                    alignas(8) float unpack_bf16_0[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[_pair]) << 16);
@@ -1482,7 +1482,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_0[5] = acc_w[5] - unpack_bf16_0[5];
                     unpack_bf16_0[6] = acc_w[6] - unpack_bf16_0[6];
                     unpack_bf16_0[7] = acc_w[7] - unpack_bf16_0[7];
-                    unsigned int acc_w_bf16_9[4];
+                    alignas(8) unsigned int acc_w_bf16_9[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_0[_lp*2 + 0], unpack_bf16_0[_lp*2+1 + 0]));
@@ -1493,7 +1493,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_32), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_9[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_9[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_9[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_9[3]))
                         : "memory");
-                    float unpack_bf16_r_r_r_r_3[8];
+                    alignas(8) float unpack_bf16_r_r_r_r_3[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_r_r_r_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[4 + _pair]) << 16);
@@ -1507,7 +1507,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_r_r_3[5] = acc_w[13] - unpack_bf16_r_r_r_r_3[5];
                     unpack_bf16_r_r_r_r_3[6] = acc_w[14] - unpack_bf16_r_r_r_r_3[6];
                     unpack_bf16_r_r_r_r_3[7] = acc_w[15] - unpack_bf16_r_r_r_r_3[7];
-                    unsigned int acc_w_bf16_10[4];
+                    alignas(8) unsigned int acc_w_bf16_10[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_r_r_3[_lp*2 + 0], unpack_bf16_r_r_r_r_3[_lp*2+1 + 0]));
@@ -1518,7 +1518,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_33), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_10[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_10[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_10[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_10[3]))
                         : "memory");
-                    float unpack_bf16_r_r_r_r_4[8];
+                    alignas(8) float unpack_bf16_r_r_r_r_4[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_r_r_r_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[8 + _pair]) << 16);
@@ -1532,7 +1532,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_r_r_4[5] = acc_w[21] - unpack_bf16_r_r_r_r_4[5];
                     unpack_bf16_r_r_r_r_4[6] = acc_w[22] - unpack_bf16_r_r_r_r_4[6];
                     unpack_bf16_r_r_r_r_4[7] = acc_w[23] - unpack_bf16_r_r_r_r_4[7];
-                    unsigned int acc_w_bf16_11[4];
+                    alignas(8) unsigned int acc_w_bf16_11[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_r_r_4[_lp*2 + 0], unpack_bf16_r_r_r_r_4[_lp*2+1 + 0]));
@@ -1543,7 +1543,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_34), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_11[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_11[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_11[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_11[3]))
                         : "memory");
-                    float unpack_bf16_r_r_r_r_5[8];
+                    alignas(8) float unpack_bf16_r_r_r_r_5[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_r_r_r_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[12 + _pair]) << 16);
@@ -1557,7 +1557,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_r_r_5[5] = acc_w[29] - unpack_bf16_r_r_r_r_5[5];
                     unpack_bf16_r_r_r_r_5[6] = acc_w[30] - unpack_bf16_r_r_r_r_5[6];
                     unpack_bf16_r_r_r_r_5[7] = acc_w[31] - unpack_bf16_r_r_r_r_5[7];
-                    unsigned int acc_w_bf16_12[4];
+                    alignas(8) unsigned int acc_w_bf16_12[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_r_r_5[_lp*2 + 0], unpack_bf16_r_r_r_r_5[_lp*2+1 + 0]));
@@ -1568,7 +1568,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_35), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_12[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_12[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_12[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_12[3]))
                         : "memory");
-                    float unpack_bf16_r_4[8];
+                    alignas(8) float unpack_bf16_r_4[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[16 + _pair]) << 16);
@@ -1582,7 +1582,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_4[5] = acc_w[37] - unpack_bf16_r_4[5];
                     unpack_bf16_r_4[6] = acc_w[38] - unpack_bf16_r_4[6];
                     unpack_bf16_r_4[7] = acc_w[39] - unpack_bf16_r_4[7];
-                    unsigned int acc_w_bf16_13[4];
+                    alignas(8) unsigned int acc_w_bf16_13[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_4[_lp*2 + 0], unpack_bf16_r_4[_lp*2+1 + 0]));
@@ -1593,7 +1593,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_36), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_13[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_13[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_13[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_13[3]))
                         : "memory");
-                    float unpack_bf16_r_5[8];
+                    alignas(8) float unpack_bf16_r_5[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[20 + _pair]) << 16);
@@ -1607,7 +1607,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_5[5] = acc_w[45] - unpack_bf16_r_5[5];
                     unpack_bf16_r_5[6] = acc_w[46] - unpack_bf16_r_5[6];
                     unpack_bf16_r_5[7] = acc_w[47] - unpack_bf16_r_5[7];
-                    unsigned int acc_w_bf16_14[4];
+                    alignas(8) unsigned int acc_w_bf16_14[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_5[_lp*2 + 0], unpack_bf16_r_5[_lp*2+1 + 0]));
@@ -1618,7 +1618,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_37), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_14[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_14[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_14[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_14[3]))
                         : "memory");
-                    float unpack_bf16_r_6[8];
+                    alignas(8) float unpack_bf16_r_6[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_6[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[24 + _pair]) << 16);
@@ -1632,7 +1632,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_6[5] = acc_w[53] - unpack_bf16_r_6[5];
                     unpack_bf16_r_6[6] = acc_w[54] - unpack_bf16_r_6[6];
                     unpack_bf16_r_6[7] = acc_w[55] - unpack_bf16_r_6[7];
-                    unsigned int acc_w_bf16_15[4];
+                    alignas(8) unsigned int acc_w_bf16_15[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_6[_lp*2 + 0], unpack_bf16_r_6[_lp*2+1 + 0]));
@@ -1643,7 +1643,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_38), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_15[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_15[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_15[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_15[3]))
                         : "memory");
-                    float unpack_bf16_r_7[8];
+                    alignas(8) float unpack_bf16_r_7[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&unpack_bf16_r_7[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_8[28 + _pair]) << 16);
@@ -1657,7 +1657,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_7[5] = acc_w[61] - unpack_bf16_r_7[5];
                     unpack_bf16_r_7[6] = acc_w[62] - unpack_bf16_r_7[6];
                     unpack_bf16_r_7[7] = acc_w[63] - unpack_bf16_r_7[7];
-                    unsigned int acc_w_bf16_16[4];
+                    alignas(8) unsigned int acc_w_bf16_16[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_7[_lp*2 + 0], unpack_bf16_r_7[_lp*2+1 + 0]));
@@ -1785,7 +1785,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int t0 = batch_start + tok_off;
                     int b = num_householder - 1 - rem;
                     int cnt = (63 - b) / num_householder + 1;
-                    float mask_1[32];
+                    alignas(8) float mask_1[32];
                     #pragma unroll
                     for (int j_2 = 0; j_2 < 32; j_2++) {
                         int row_2 = warp_row_base + lane_row + (j_2 & 3) / 2 * 8;
@@ -1799,7 +1799,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int stsm_row_71 = warp_row_base + (lane & 7) + (lane & 8);
                     int stsm_col_lane_72 = (lane & 16) / 2;
                     float neg_scale = -scale_eff;
-                    float scaled_4[8];
+                    alignas(8) float scaled_4[8];
                     scaled_4[0] = acc_kk[0] * mask_1[0] * neg_scale;
                     scaled_4[1] = acc_kk[1] * mask_1[1] * neg_scale;
                     scaled_4[2] = acc_kk[2] * mask_1[2] * neg_scale;
@@ -1808,7 +1808,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_4[5] = acc_kk[5] * mask_1[5] * neg_scale;
                     scaled_4[6] = acc_kk[6] * mask_1[6] * neg_scale;
                     scaled_4[7] = acc_kk[7] * mask_1[7] * neg_scale;
-                    unsigned int acc_w_bf16_17[4];
+                    alignas(8) unsigned int acc_w_bf16_17[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_4[_lp*2 + 0], scaled_4[_lp*2+1 + 0]));
@@ -1819,7 +1819,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_42), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_17[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_17[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_17[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_17[3]))
                         : "memory");
-                    float scaled_5[8];
+                    alignas(8) float scaled_5[8];
                     scaled_5[0] = acc_kk[8] * mask_1[8] * neg_scale;
                     scaled_5[1] = acc_kk[9] * mask_1[9] * neg_scale;
                     scaled_5[2] = acc_kk[10] * mask_1[10] * neg_scale;
@@ -1828,7 +1828,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_5[5] = acc_kk[13] * mask_1[13] * neg_scale;
                     scaled_5[6] = acc_kk[14] * mask_1[14] * neg_scale;
                     scaled_5[7] = acc_kk[15] * mask_1[15] * neg_scale;
-                    unsigned int acc_w_bf16_18[4];
+                    alignas(8) unsigned int acc_w_bf16_18[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_5[_lp*2 + 0], scaled_5[_lp*2+1 + 0]));
@@ -1839,7 +1839,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_43), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_18[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_18[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_18[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_18[3]))
                         : "memory");
-                    float scaled_6[8];
+                    alignas(8) float scaled_6[8];
                     scaled_6[0] = acc_kk[16] * mask_1[16] * neg_scale;
                     scaled_6[1] = acc_kk[17] * mask_1[17] * neg_scale;
                     scaled_6[2] = acc_kk[18] * mask_1[18] * neg_scale;
@@ -1848,7 +1848,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_6[5] = acc_kk[21] * mask_1[21] * neg_scale;
                     scaled_6[6] = acc_kk[22] * mask_1[22] * neg_scale;
                     scaled_6[7] = acc_kk[23] * mask_1[23] * neg_scale;
-                    unsigned int acc_w_bf16_19[4];
+                    alignas(8) unsigned int acc_w_bf16_19[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_6[_lp*2 + 0], scaled_6[_lp*2+1 + 0]));
@@ -1859,7 +1859,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_44), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_19[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_19[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_19[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_19[3]))
                         : "memory");
-                    float scaled_7[8];
+                    alignas(8) float scaled_7[8];
                     scaled_7[0] = acc_kk[24] * mask_1[24] * neg_scale;
                     scaled_7[1] = acc_kk[25] * mask_1[25] * neg_scale;
                     scaled_7[2] = acc_kk[26] * mask_1[26] * neg_scale;
@@ -1868,7 +1868,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_7[5] = acc_kk[29] * mask_1[29] * neg_scale;
                     scaled_7[6] = acc_kk[30] * mask_1[30] * neg_scale;
                     scaled_7[7] = acc_kk[31] * mask_1[31] * neg_scale;
-                    unsigned int acc_w_bf16_20[4];
+                    alignas(8) unsigned int acc_w_bf16_20[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_7[_lp*2 + 0], scaled_7[_lp*2+1 + 0]));
@@ -1996,7 +1996,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int t0_0 = batch_start + tok_off_0;
                     int b_0 = num_householder - 1 - rem_0;
                     int cnt_0 = (63 - b_0) / num_householder + 1;
-                    float mask_2[32];
+                    alignas(8) float mask_2[32];
                     #pragma unroll
                     for (int j_3 = 0; j_3 < 32; j_3++) {
                         int row_3 = warp_row_base + lane_row + (j_3 & 3) / 2 * 8;
@@ -2010,7 +2010,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int stsm_row_71_0 = warp_row_base + (lane & 7) + (lane & 8);
                     int stsm_col_lane_72_0 = (lane & 16) / 2;
                     float neg_scale_0 = -scale_eff;
-                    float scaled_8[8];
+                    alignas(8) float scaled_8[8];
                     scaled_8[0] = acc_kk[0] * mask_2[0] * neg_scale_0;
                     scaled_8[1] = acc_kk[1] * mask_2[1] * neg_scale_0;
                     scaled_8[2] = acc_kk[2] * mask_2[2] * neg_scale_0;
@@ -2019,7 +2019,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_8[5] = acc_kk[5] * mask_2[5] * neg_scale_0;
                     scaled_8[6] = acc_kk[6] * mask_2[6] * neg_scale_0;
                     scaled_8[7] = acc_kk[7] * mask_2[7] * neg_scale_0;
-                    unsigned int acc_w_bf16_21[4];
+                    alignas(8) unsigned int acc_w_bf16_21[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_8[_lp*2 + 0], scaled_8[_lp*2+1 + 0]));
@@ -2030,7 +2030,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_48), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_21[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_21[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_21[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_21[3]))
                         : "memory");
-                    float scaled_9[8];
+                    alignas(8) float scaled_9[8];
                     scaled_9[0] = acc_kk[8] * mask_2[8] * neg_scale_0;
                     scaled_9[1] = acc_kk[9] * mask_2[9] * neg_scale_0;
                     scaled_9[2] = acc_kk[10] * mask_2[10] * neg_scale_0;
@@ -2039,7 +2039,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_9[5] = acc_kk[13] * mask_2[13] * neg_scale_0;
                     scaled_9[6] = acc_kk[14] * mask_2[14] * neg_scale_0;
                     scaled_9[7] = acc_kk[15] * mask_2[15] * neg_scale_0;
-                    unsigned int acc_w_bf16_22[4];
+                    alignas(8) unsigned int acc_w_bf16_22[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_9[_lp*2 + 0], scaled_9[_lp*2+1 + 0]));
@@ -2050,7 +2050,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_49), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_22[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_22[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_22[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_22[3]))
                         : "memory");
-                    float scaled_10[8];
+                    alignas(8) float scaled_10[8];
                     scaled_10[0] = acc_kk[16] * mask_2[16] * neg_scale_0;
                     scaled_10[1] = acc_kk[17] * mask_2[17] * neg_scale_0;
                     scaled_10[2] = acc_kk[18] * mask_2[18] * neg_scale_0;
@@ -2059,7 +2059,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_10[5] = acc_kk[21] * mask_2[21] * neg_scale_0;
                     scaled_10[6] = acc_kk[22] * mask_2[22] * neg_scale_0;
                     scaled_10[7] = acc_kk[23] * mask_2[23] * neg_scale_0;
-                    unsigned int acc_w_bf16_23[4];
+                    alignas(8) unsigned int acc_w_bf16_23[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_10[_lp*2 + 0], scaled_10[_lp*2+1 + 0]));
@@ -2070,7 +2070,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
                         :: "r"(_stmatrix_addr_50), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_23[0])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_23[1])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_23[2])), "r"(*reinterpret_cast<const uint32_t*>(&acc_w_bf16_23[3]))
                         : "memory");
-                    float scaled_11[8];
+                    alignas(8) float scaled_11[8];
                     scaled_11[0] = acc_kk[24] * mask_2[24] * neg_scale_0;
                     scaled_11[1] = acc_kk[25] * mask_2[25] * neg_scale_0;
                     scaled_11[2] = acc_kk[26] * mask_2[26] * neg_scale_0;
@@ -2079,7 +2079,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     scaled_11[5] = acc_kk[29] * mask_2[29] * neg_scale_0;
                     scaled_11[6] = acc_kk[30] * mask_2[30] * neg_scale_0;
                     scaled_11[7] = acc_kk[31] * mask_2[31] * neg_scale_0;
-                    unsigned int acc_w_bf16_24[4];
+                    alignas(8) unsigned int acc_w_bf16_24[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_11[_lp*2 + 0], scaled_11[_lp*2+1 + 0]));
@@ -2105,9 +2105,9 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
             unsigned int v_stage_cg1 = 0;
             unsigned int k_stage_cg1 = 0;
             unsigned int q_stage_cg1 = 0;
-            float state[64] = {0};
-            float q_state[32] = {0};
-            float nv[32] = {0};
+            alignas(8) float state[64] = {0};
+            alignas(8) float q_state[32] = {0};
+            alignas(8) float nv[32] = {0};
             uint64_t _wgmma_desc_0 = (((uint64_t)(((smem_ainv_addr)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
             uint64_t _wgmma_b_2 = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_0 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_0);
             uint64_t _wgmma_desc_1 = (((uint64_t)(((smem_w_addr)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
@@ -2238,14 +2238,14 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int b_1 = num_householder - 1 - rem_1;
                     int cnt_1 = (63 - b_1) / num_householder + 1;
                     int cg1_first = ((warp_id_0 == 0 && lane == 0) ? 1 : 0);
-                    unsigned int acc_w_bf16_25[32];
+                    alignas(8) unsigned int acc_w_bf16_25[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(state[_lp*2 + 0], state[_lp*2+1 + 0]));
                         acc_w_bf16_25[_lp] = *(uint32_t*)&_bf2;
                     }
-                    unsigned int lo_bits[32];
-                    float unpack_bf16_1[16];
+                    alignas(8) unsigned int lo_bits[32];
+                    alignas(8) float unpack_bf16_1[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_25[_pair]) << 16);
@@ -2267,7 +2267,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_1[13] = state[13] - unpack_bf16_1[13];
                     unpack_bf16_1[14] = state[14] - unpack_bf16_1[14];
                     unpack_bf16_1[15] = state[15] - unpack_bf16_1[15];
-                    unsigned int acc_w_bf16_25_1[8];
+                    alignas(8) unsigned int acc_w_bf16_25_1[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_1[_lp*2 + 0], unpack_bf16_1[_lp*2+1 + 0]));
@@ -2281,7 +2281,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     lo_bits[5] = acc_w_bf16_25_1[5];
                     lo_bits[6] = acc_w_bf16_25_1[6];
                     lo_bits[7] = acc_w_bf16_25_1[7];
-                    float unpack_bf16_r_r_0[16];
+                    alignas(8) float unpack_bf16_r_r_0[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_r_r_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_25[8 + _pair]) << 16);
@@ -2303,7 +2303,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_0[13] = state[29] - unpack_bf16_r_r_0[13];
                     unpack_bf16_r_r_0[14] = state[30] - unpack_bf16_r_r_0[14];
                     unpack_bf16_r_r_0[15] = state[31] - unpack_bf16_r_r_0[15];
-                    unsigned int acc_w_bf16_26[8];
+                    alignas(8) unsigned int acc_w_bf16_26[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_0[_lp*2 + 0], unpack_bf16_r_r_0[_lp*2+1 + 0]));
@@ -2317,7 +2317,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     lo_bits[13] = acc_w_bf16_26[5];
                     lo_bits[14] = acc_w_bf16_26[6];
                     lo_bits[15] = acc_w_bf16_26[7];
-                    float unpack_bf16_r_r_1[16];
+                    alignas(8) float unpack_bf16_r_r_1[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_r_r_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_25[16 + _pair]) << 16);
@@ -2339,7 +2339,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_1[13] = state[45] - unpack_bf16_r_r_1[13];
                     unpack_bf16_r_r_1[14] = state[46] - unpack_bf16_r_r_1[14];
                     unpack_bf16_r_r_1[15] = state[47] - unpack_bf16_r_r_1[15];
-                    unsigned int acc_w_bf16_27[8];
+                    alignas(8) unsigned int acc_w_bf16_27[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_1[_lp*2 + 0], unpack_bf16_r_r_1[_lp*2+1 + 0]));
@@ -2353,7 +2353,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     lo_bits[21] = acc_w_bf16_27[5];
                     lo_bits[22] = acc_w_bf16_27[6];
                     lo_bits[23] = acc_w_bf16_27[7];
-                    float unpack_bf16_r_r_2[16];
+                    alignas(8) float unpack_bf16_r_r_2[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_r_r_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_25[24 + _pair]) << 16);
@@ -2375,7 +2375,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_2[13] = state[61] - unpack_bf16_r_r_2[13];
                     unpack_bf16_r_r_2[14] = state[62] - unpack_bf16_r_r_2[14];
                     unpack_bf16_r_r_2[15] = state[63] - unpack_bf16_r_r_2[15];
-                    unsigned int acc_w_bf16_28[8];
+                    alignas(8) unsigned int acc_w_bf16_28[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_2[_lp*2 + 0], unpack_bf16_r_r_2[_lp*2+1 + 0]));
@@ -2821,7 +2821,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     v_stage_cg1 += 1;
                     if (v_stage_cg1 == 3) { v_stage_cg1 = 0; _phase_load_v_full ^= 1; }
                     mbarrier_arrive(beta_cg1_empty_addr + (((gate_cg1_stage + 3 >= 4) ? gate_cg1_stage + 3 - 4 : gate_cg1_stage + 3)) * 8);
-                    unsigned int acc_w_bf16_29[16];
+                    alignas(8) unsigned int acc_w_bf16_29[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -2832,13 +2832,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         int col_4 = j_5 / 4 * 8 + lane_quad_1 * 2 + (j_5 & 3 & 1);
                         nv[j_5] = -nv[j_5];
                     }
-                    unsigned int acc_w_bf16_30[16];
+                    alignas(8) unsigned int acc_w_bf16_30[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
                         acc_w_bf16_30[_lp] = *(uint32_t*)&_bf2;
                     }
-                    float unpack_bf16_1_1[32];
+                    alignas(8) float unpack_bf16_1_1[32];
                     #pragma unroll
                     for (int _pair = 0; _pair < 16; _pair++) {
                         (&unpack_bf16_1_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_30[_pair]) << 16);
@@ -2876,7 +2876,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     nv[29] = nv[29] - unpack_bf16_1_1[29];
                     nv[30] = nv[30] - unpack_bf16_1_1[30];
                     nv[31] = nv[31] - unpack_bf16_1_1[31];
-                    unsigned int acc_w_bf16_31[16];
+                    alignas(8) unsigned int acc_w_bf16_31[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -3226,7 +3226,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     k_stage_cg1 += 1;
                     if (k_stage_cg1 == 3) { k_stage_cg1 = 0; _phase_load_k_full_1 ^= 1; }
                     mbarrier_arrive(qk_empty_addr);
-                    unsigned int acc_w_bf16_32[16];
+                    alignas(8) unsigned int acc_w_bf16_32[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -3252,7 +3252,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     for (int o_round = 0; o_round < 4; o_round++) {
                         int o_row = o_round * 16 + tid_cg1 / 8;
                         if (o_row < cnt_1 && batch_end_1 > t0_1 + o_row) {
-                            unsigned int o_words[4];
+                            alignas(8) unsigned int o_words[4];
                             unsigned int o_src = o_base + (unsigned int)(o_row * 128 + ((o_chunk ^ o_row & 7) << 4));
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&o_words[0])), "=r"(*reinterpret_cast<uint32_t*>(&o_words[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&o_words[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&o_words[(0) + 3]))
@@ -3280,14 +3280,14 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int b_1_1 = num_householder - 1 - rem_1_1;
                     int cnt_1_1 = (63 - b_1_1) / num_householder + 1;
                     int cg1_first_0 = ((warp_id_1_1 == 0 && lane == 0) ? 1 : 0);
-                    unsigned int acc_w_bf16_33[32];
+                    alignas(8) unsigned int acc_w_bf16_33[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(state[_lp*2 + 0], state[_lp*2+1 + 0]));
                         acc_w_bf16_33[_lp] = *(uint32_t*)&_bf2;
                     }
-                    unsigned int lo_bits_0[32];
-                    float unpack_bf16_2[16];
+                    alignas(8) unsigned int lo_bits_0[32];
+                    alignas(8) float unpack_bf16_2[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_33[_pair]) << 16);
@@ -3309,7 +3309,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_2[13] = state[13] - unpack_bf16_2[13];
                     unpack_bf16_2[14] = state[14] - unpack_bf16_2[14];
                     unpack_bf16_2[15] = state[15] - unpack_bf16_2[15];
-                    unsigned int acc_w_bf16_34[8];
+                    alignas(8) unsigned int acc_w_bf16_34[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_2[_lp*2 + 0], unpack_bf16_2[_lp*2+1 + 0]));
@@ -3323,7 +3323,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     lo_bits_0[5] = acc_w_bf16_34[5];
                     lo_bits_0[6] = acc_w_bf16_34[6];
                     lo_bits_0[7] = acc_w_bf16_34[7];
-                    float unpack_bf16_r_r_3[16];
+                    alignas(8) float unpack_bf16_r_r_3[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_r_r_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_33[8 + _pair]) << 16);
@@ -3345,7 +3345,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_3[13] = state[29] - unpack_bf16_r_r_3[13];
                     unpack_bf16_r_r_3[14] = state[30] - unpack_bf16_r_r_3[14];
                     unpack_bf16_r_r_3[15] = state[31] - unpack_bf16_r_r_3[15];
-                    unsigned int acc_w_bf16_35[8];
+                    alignas(8) unsigned int acc_w_bf16_35[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_3[_lp*2 + 0], unpack_bf16_r_r_3[_lp*2+1 + 0]));
@@ -3359,7 +3359,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     lo_bits_0[13] = acc_w_bf16_35[5];
                     lo_bits_0[14] = acc_w_bf16_35[6];
                     lo_bits_0[15] = acc_w_bf16_35[7];
-                    float unpack_bf16_r_r_4[16];
+                    alignas(8) float unpack_bf16_r_r_4[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_r_r_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_33[16 + _pair]) << 16);
@@ -3381,7 +3381,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_4[13] = state[45] - unpack_bf16_r_r_4[13];
                     unpack_bf16_r_r_4[14] = state[46] - unpack_bf16_r_r_4[14];
                     unpack_bf16_r_r_4[15] = state[47] - unpack_bf16_r_r_4[15];
-                    unsigned int acc_w_bf16_36[8];
+                    alignas(8) unsigned int acc_w_bf16_36[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_4[_lp*2 + 0], unpack_bf16_r_r_4[_lp*2+1 + 0]));
@@ -3395,7 +3395,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     lo_bits_0[21] = acc_w_bf16_36[5];
                     lo_bits_0[22] = acc_w_bf16_36[6];
                     lo_bits_0[23] = acc_w_bf16_36[7];
-                    float unpack_bf16_r_r_5[16];
+                    alignas(8) float unpack_bf16_r_r_5[16];
                     #pragma unroll
                     for (int _pair = 0; _pair < 8; _pair++) {
                         (&unpack_bf16_r_r_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_33[24 + _pair]) << 16);
@@ -3417,7 +3417,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unpack_bf16_r_r_5[13] = state[61] - unpack_bf16_r_r_5[13];
                     unpack_bf16_r_r_5[14] = state[62] - unpack_bf16_r_r_5[14];
                     unpack_bf16_r_r_5[15] = state[63] - unpack_bf16_r_r_5[15];
-                    unsigned int acc_w_bf16_37[8];
+                    alignas(8) unsigned int acc_w_bf16_37[8];
                     #pragma unroll
                     for (int _lp = 0; _lp < 8; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_5[_lp*2 + 0], unpack_bf16_r_r_5[_lp*2+1 + 0]));
@@ -3863,7 +3863,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     v_stage_cg1 += 1;
                     if (v_stage_cg1 == 3) { v_stage_cg1 = 0; _phase_load_v_full ^= 1; }
                     mbarrier_arrive(beta_cg1_empty_addr + (((gate_cg1_stage + 3 >= 4) ? gate_cg1_stage + 3 - 4 : gate_cg1_stage + 3)) * 8);
-                    unsigned int acc_w_bf16_38[16];
+                    alignas(8) unsigned int acc_w_bf16_38[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -3874,13 +3874,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         int col_6 = j_8 / 4 * 8 + lane_quad_0 * 2 + (j_8 & 3 & 1);
                         nv[j_8] = -nv[j_8];
                     }
-                    unsigned int acc_w_bf16_39[16];
+                    alignas(8) unsigned int acc_w_bf16_39[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
                         acc_w_bf16_39[_lp] = *(uint32_t*)&_bf2;
                     }
-                    float unpack_bf16_3[32];
+                    alignas(8) float unpack_bf16_3[32];
                     #pragma unroll
                     for (int _pair = 0; _pair < 16; _pair++) {
                         (&unpack_bf16_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_39[_pair]) << 16);
@@ -3918,7 +3918,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     nv[29] = nv[29] - unpack_bf16_3[29];
                     nv[30] = nv[30] - unpack_bf16_3[30];
                     nv[31] = nv[31] - unpack_bf16_3[31];
-                    unsigned int acc_w_bf16_40[16];
+                    alignas(8) unsigned int acc_w_bf16_40[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -4268,7 +4268,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     k_stage_cg1 += 1;
                     if (k_stage_cg1 == 3) { k_stage_cg1 = 0; _phase_load_k_full_1 ^= 1; }
                     mbarrier_arrive(qk_empty_addr + 8);
-                    unsigned int acc_w_bf16_41[16];
+                    alignas(8) unsigned int acc_w_bf16_41[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -4294,7 +4294,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     for (int o_round_1 = 0; o_round_1 < 4; o_round_1++) {
                         int o_row_1 = o_round_1 * 16 + tid_cg1_0 / 8;
                         if (o_row_1 < cnt_1_1 && batch_end_1 > t0_1_1 + o_row_1) {
-                            unsigned int o_words_1[4];
+                            alignas(8) unsigned int o_words_1[4];
                             unsigned int o_src_1 = o_base_0 + (unsigned int)(o_row_1 * 128 + ((o_chunk_0 ^ o_row_1 & 7) << 4));
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&o_words_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_1[(0) + 3]))
@@ -4324,14 +4324,14 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         int b_2 = num_householder - 1 - rem_2;
                         int cnt_2 = (63 - b_2) / num_householder + 1;
                         int cg1_first_1 = ((warp_id_2_1 == 0 && lane == 0) ? 1 : 0);
-                        unsigned int acc_w_bf16_42[32];
+                        alignas(8) unsigned int acc_w_bf16_42[32];
                         #pragma unroll
                         for (int _lp = 0; _lp < 32; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(state[_lp*2 + 0], state[_lp*2+1 + 0]));
                             acc_w_bf16_42[_lp] = *(uint32_t*)&_bf2;
                         }
-                        unsigned int lo_bits_1[32];
-                        float unpack_bf16_4[16];
+                        alignas(8) unsigned int lo_bits_1[32];
+                        alignas(8) float unpack_bf16_4[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_42[_pair]) << 16);
@@ -4353,7 +4353,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_4[13] = state[13] - unpack_bf16_4[13];
                         unpack_bf16_4[14] = state[14] - unpack_bf16_4[14];
                         unpack_bf16_4[15] = state[15] - unpack_bf16_4[15];
-                        unsigned int acc_w_bf16_43[8];
+                        alignas(8) unsigned int acc_w_bf16_43[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_4[_lp*2 + 0], unpack_bf16_4[_lp*2+1 + 0]));
@@ -4367,7 +4367,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         lo_bits_1[5] = acc_w_bf16_43[5];
                         lo_bits_1[6] = acc_w_bf16_43[6];
                         lo_bits_1[7] = acc_w_bf16_43[7];
-                        float unpack_bf16_r_r_6[16];
+                        alignas(8) float unpack_bf16_r_r_6[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_r_r_6[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_42[8 + _pair]) << 16);
@@ -4389,7 +4389,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_r_r_6[13] = state[29] - unpack_bf16_r_r_6[13];
                         unpack_bf16_r_r_6[14] = state[30] - unpack_bf16_r_r_6[14];
                         unpack_bf16_r_r_6[15] = state[31] - unpack_bf16_r_r_6[15];
-                        unsigned int acc_w_bf16_44[8];
+                        alignas(8) unsigned int acc_w_bf16_44[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_6[_lp*2 + 0], unpack_bf16_r_r_6[_lp*2+1 + 0]));
@@ -4403,7 +4403,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         lo_bits_1[13] = acc_w_bf16_44[5];
                         lo_bits_1[14] = acc_w_bf16_44[6];
                         lo_bits_1[15] = acc_w_bf16_44[7];
-                        float unpack_bf16_r_r_7[16];
+                        alignas(8) float unpack_bf16_r_r_7[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_r_r_7[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_42[16 + _pair]) << 16);
@@ -4425,7 +4425,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_r_r_7[13] = state[45] - unpack_bf16_r_r_7[13];
                         unpack_bf16_r_r_7[14] = state[46] - unpack_bf16_r_r_7[14];
                         unpack_bf16_r_r_7[15] = state[47] - unpack_bf16_r_r_7[15];
-                        unsigned int acc_w_bf16_45[8];
+                        alignas(8) unsigned int acc_w_bf16_45[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_7[_lp*2 + 0], unpack_bf16_r_r_7[_lp*2+1 + 0]));
@@ -4439,7 +4439,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         lo_bits_1[21] = acc_w_bf16_45[5];
                         lo_bits_1[22] = acc_w_bf16_45[6];
                         lo_bits_1[23] = acc_w_bf16_45[7];
-                        float unpack_bf16_r_r_8[16];
+                        alignas(8) float unpack_bf16_r_r_8[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_r_r_8[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_42[24 + _pair]) << 16);
@@ -4461,7 +4461,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_r_r_8[13] = state[61] - unpack_bf16_r_r_8[13];
                         unpack_bf16_r_r_8[14] = state[62] - unpack_bf16_r_r_8[14];
                         unpack_bf16_r_r_8[15] = state[63] - unpack_bf16_r_r_8[15];
-                        unsigned int acc_w_bf16_46[8];
+                        alignas(8) unsigned int acc_w_bf16_46[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_8[_lp*2 + 0], unpack_bf16_r_r_8[_lp*2+1 + 0]));
@@ -4907,7 +4907,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         v_stage_cg1 += 1;
                         if (v_stage_cg1 == 3) { v_stage_cg1 = 0; _phase_load_v_full ^= 1; }
                         mbarrier_arrive(beta_cg1_empty_addr + (((gate_cg1_stage + 3 >= 4) ? gate_cg1_stage + 3 - 4 : gate_cg1_stage + 3)) * 8);
-                        unsigned int acc_w_bf16_47[16];
+                        alignas(8) unsigned int acc_w_bf16_47[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -4918,13 +4918,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             int col_8 = j_11 / 4 * 8 + lane_quad_1_1 * 2 + (j_11 & 3 & 1);
                             nv[j_11] = -nv[j_11];
                         }
-                        unsigned int acc_w_bf16_48[16];
+                        alignas(8) unsigned int acc_w_bf16_48[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
                             acc_w_bf16_48[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_5[32];
+                        alignas(8) float unpack_bf16_5[32];
                         #pragma unroll
                         for (int _pair = 0; _pair < 16; _pair++) {
                             (&unpack_bf16_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_48[_pair]) << 16);
@@ -4962,7 +4962,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         nv[29] = nv[29] - unpack_bf16_5[29];
                         nv[30] = nv[30] - unpack_bf16_5[30];
                         nv[31] = nv[31] - unpack_bf16_5[31];
-                        unsigned int acc_w_bf16_49[16];
+                        alignas(8) unsigned int acc_w_bf16_49[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -5312,7 +5312,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         k_stage_cg1 += 1;
                         if (k_stage_cg1 == 3) { k_stage_cg1 = 0; _phase_load_k_full_1 ^= 1; }
                         mbarrier_arrive(qk_empty_addr);
-                        unsigned int acc_w_bf16_50[16];
+                        alignas(8) unsigned int acc_w_bf16_50[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -5338,7 +5338,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         for (int o_round_2 = 0; o_round_2 < 4; o_round_2++) {
                             int o_row_2 = o_round_2 * 16 + tid_cg1_1 / 8;
                             if (o_row_2 < cnt_2 && batch_end_1 > t0_2 + o_row_2) {
-                                unsigned int o_words_2[4];
+                                alignas(8) unsigned int o_words_2[4];
                                 unsigned int o_src_2 = o_base_1 + (unsigned int)(o_row_2 * 128 + ((o_chunk_1 ^ o_row_2 & 7) << 4));
                                 asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                     : "=r"(*reinterpret_cast<uint32_t*>(&o_words_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_2[(0) + 3]))
@@ -5366,14 +5366,14 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         int b_3 = num_householder - 1 - rem_3;
                         int cnt_3 = (63 - b_3) / num_householder + 1;
                         int cg1_first_2 = ((warp_id_3 == 0 && lane == 0) ? 1 : 0);
-                        unsigned int acc_w_bf16_51[32];
+                        alignas(8) unsigned int acc_w_bf16_51[32];
                         #pragma unroll
                         for (int _lp = 0; _lp < 32; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(state[_lp*2 + 0], state[_lp*2+1 + 0]));
                             acc_w_bf16_51[_lp] = *(uint32_t*)&_bf2;
                         }
-                        unsigned int lo_bits_2[32];
-                        float unpack_bf16_6[16];
+                        alignas(8) unsigned int lo_bits_2[32];
+                        alignas(8) float unpack_bf16_6[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_6[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_51[_pair]) << 16);
@@ -5395,7 +5395,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_6[13] = state[13] - unpack_bf16_6[13];
                         unpack_bf16_6[14] = state[14] - unpack_bf16_6[14];
                         unpack_bf16_6[15] = state[15] - unpack_bf16_6[15];
-                        unsigned int acc_w_bf16_52[8];
+                        alignas(8) unsigned int acc_w_bf16_52[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_6[_lp*2 + 0], unpack_bf16_6[_lp*2+1 + 0]));
@@ -5409,7 +5409,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         lo_bits_2[5] = acc_w_bf16_52[5];
                         lo_bits_2[6] = acc_w_bf16_52[6];
                         lo_bits_2[7] = acc_w_bf16_52[7];
-                        float unpack_bf16_r_r_9[16];
+                        alignas(8) float unpack_bf16_r_r_9[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_r_r_9[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_51[8 + _pair]) << 16);
@@ -5431,7 +5431,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_r_r_9[13] = state[29] - unpack_bf16_r_r_9[13];
                         unpack_bf16_r_r_9[14] = state[30] - unpack_bf16_r_r_9[14];
                         unpack_bf16_r_r_9[15] = state[31] - unpack_bf16_r_r_9[15];
-                        unsigned int acc_w_bf16_53[8];
+                        alignas(8) unsigned int acc_w_bf16_53[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_9[_lp*2 + 0], unpack_bf16_r_r_9[_lp*2+1 + 0]));
@@ -5445,7 +5445,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         lo_bits_2[13] = acc_w_bf16_53[5];
                         lo_bits_2[14] = acc_w_bf16_53[6];
                         lo_bits_2[15] = acc_w_bf16_53[7];
-                        float unpack_bf16_r_r_10[16];
+                        alignas(8) float unpack_bf16_r_r_10[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_r_r_10[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_51[16 + _pair]) << 16);
@@ -5467,7 +5467,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_r_r_10[13] = state[45] - unpack_bf16_r_r_10[13];
                         unpack_bf16_r_r_10[14] = state[46] - unpack_bf16_r_r_10[14];
                         unpack_bf16_r_r_10[15] = state[47] - unpack_bf16_r_r_10[15];
-                        unsigned int acc_w_bf16_54[8];
+                        alignas(8) unsigned int acc_w_bf16_54[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_10[_lp*2 + 0], unpack_bf16_r_r_10[_lp*2+1 + 0]));
@@ -5481,7 +5481,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         lo_bits_2[21] = acc_w_bf16_54[5];
                         lo_bits_2[22] = acc_w_bf16_54[6];
                         lo_bits_2[23] = acc_w_bf16_54[7];
-                        float unpack_bf16_r_r_11[16];
+                        alignas(8) float unpack_bf16_r_r_11[16];
                         #pragma unroll
                         for (int _pair = 0; _pair < 8; _pair++) {
                             (&unpack_bf16_r_r_11[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_51[24 + _pair]) << 16);
@@ -5503,7 +5503,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unpack_bf16_r_r_11[13] = state[61] - unpack_bf16_r_r_11[13];
                         unpack_bf16_r_r_11[14] = state[62] - unpack_bf16_r_r_11[14];
                         unpack_bf16_r_r_11[15] = state[63] - unpack_bf16_r_r_11[15];
-                        unsigned int acc_w_bf16_55[8];
+                        alignas(8) unsigned int acc_w_bf16_55[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(unpack_bf16_r_r_11[_lp*2 + 0], unpack_bf16_r_r_11[_lp*2+1 + 0]));
@@ -5949,7 +5949,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         v_stage_cg1 += 1;
                         if (v_stage_cg1 == 3) { v_stage_cg1 = 0; _phase_load_v_full ^= 1; }
                         mbarrier_arrive(beta_cg1_empty_addr + (((gate_cg1_stage + 3 >= 4) ? gate_cg1_stage + 3 - 4 : gate_cg1_stage + 3)) * 8);
-                        unsigned int acc_w_bf16_56[16];
+                        alignas(8) unsigned int acc_w_bf16_56[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -5960,13 +5960,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             int col_10 = j_14 / 4 * 8 + lane_quad_2 * 2 + (j_14 & 3 & 1);
                             nv[j_14] = -nv[j_14];
                         }
-                        unsigned int acc_w_bf16_57[16];
+                        alignas(8) unsigned int acc_w_bf16_57[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
                             acc_w_bf16_57[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_7[32];
+                        alignas(8) float unpack_bf16_7[32];
                         #pragma unroll
                         for (int _pair = 0; _pair < 16; _pair++) {
                             (&unpack_bf16_7[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_57[_pair]) << 16);
@@ -6004,7 +6004,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         nv[29] = nv[29] - unpack_bf16_7[29];
                         nv[30] = nv[30] - unpack_bf16_7[30];
                         nv[31] = nv[31] - unpack_bf16_7[31];
-                        unsigned int acc_w_bf16_58[16];
+                        alignas(8) unsigned int acc_w_bf16_58[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(nv[_lp*2 + 0], nv[_lp*2+1 + 0]));
@@ -6354,7 +6354,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         k_stage_cg1 += 1;
                         if (k_stage_cg1 == 3) { k_stage_cg1 = 0; _phase_load_k_full_1 ^= 1; }
                         mbarrier_arrive(qk_empty_addr + 8);
-                        unsigned int acc_w_bf16_59[16];
+                        alignas(8) unsigned int acc_w_bf16_59[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -6380,7 +6380,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         for (int o_round_3 = 0; o_round_3 < 4; o_round_3++) {
                             int o_row_3 = o_round_3 * 16 + tid_cg1_2 / 8;
                             if (o_row_3 < cnt_3 && batch_end_1 > t0_3 + o_row_3) {
-                                unsigned int o_words_3[4];
+                                alignas(8) unsigned int o_words_3[4];
                                 unsigned int o_src_3 = o_base_2 + (unsigned int)(o_row_3 * 128 + ((o_chunk_2 ^ o_row_3 & 7) << 4));
                                 asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                     : "=r"(*reinterpret_cast<uint32_t*>(&o_words_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&o_words_3[(0) + 3]))
@@ -6553,7 +6553,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             #pragma unroll
                             for (int row_half = 0; row_half < 2; row_half++) {
                                 int row_4 = row_top_1 + row_half * 8;
-                                float vec[4];
+                                alignas(8) float vec[4];
                                 vec[0] = 0.0f;
                                 vec[1] = 0.0f;
                                 vec[2] = 0.0f;
@@ -6812,7 +6812,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int blk_half = warp_id_6 & 1;
                     int blk_lcol = lane;
                     unsigned int blk_l_base = smem_l_addr + (unsigned int)(my_stage * 8448);
-                    float blk_xh[32];
+                    alignas(8) float blk_xh[32];
                     blk_xh[0] = ((blk_lcol == 0) ? 1.0f : 0.0f);
                     blk_xh[1] = ((blk_lcol == 1) ? 1.0f : 0.0f);
                     blk_xh[2] = ((blk_lcol == 2) ? 1.0f : 0.0f);
@@ -6846,31 +6846,31 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     blk_xh[30] = ((blk_lcol == 30) ? 1.0f : 0.0f);
                     blk_xh[31] = ((blk_lcol == 31) ? 1.0f : 0.0f);
                     if (blk_half == 0) {
-                        float blk_ld[4];
+                        alignas(8) float blk_ld[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld[(0) + 3]))
                             : "r"(blk_l_base));
-                        float blk_ld_1[4];
+                        alignas(8) float blk_ld_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1[(0) + 3]))
                             : "r"(blk_l_base + 16));
-                        float blk_ld_2[4];
+                        alignas(8) float blk_ld_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2[(0) + 3]))
                             : "r"(blk_l_base + 32));
-                        float blk_lv[4];
+                        alignas(8) float blk_lv[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv[(0) + 3]))
                             : "r"(blk_l_base + 48));
-                        float blk_lv_1[4];
+                        alignas(8) float blk_lv_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1[(0) + 3]))
                             : "r"(blk_l_base + 64));
-                        float blk_lv_2[4];
+                        alignas(8) float blk_lv_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2[(0) + 3]))
                             : "r"(blk_l_base + 96));
-                        float blk_lv_3[4];
+                        alignas(8) float blk_lv_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3[(0) + 3]))
                             : "r"(blk_l_base + 128));
@@ -6886,19 +6886,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_6 = __fmaf_rn(-blk_ld_2[1], blk_xh[1], blk_acc_6);
                         blk_acc_6 = __fmaf_rn(-blk_ld_2[2], blk_xh[2], blk_acc_6);
                         blk_xh[3] = blk_xh[3] + blk_acc_6;
-                        float blk_ld_0[4];
+                        alignas(8) float blk_ld_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_0[(0) + 3]))
                             : "r"(blk_l_base + 80));
-                        float blk_ld_1_0[4];
+                        alignas(8) float blk_ld_1_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_0[(0) + 3]))
                             : "r"(blk_l_base + 112));
-                        float blk_ld_2_0[4];
+                        alignas(8) float blk_ld_2_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_0[(0) + 3]))
                             : "r"(blk_l_base + 144));
-                        float blk_accs[4] = {0};
+                        alignas(8) float blk_accs[4] = {0};
                         blk_accs[0] = __fmaf_rn(-blk_lv[0], blk_xh[0], blk_accs[0]);
                         blk_accs[1] = __fmaf_rn(-blk_lv_1[0], blk_xh[0], blk_accs[1]);
                         blk_accs[2] = __fmaf_rn(-blk_lv_2[0], blk_xh[0], blk_accs[2]);
@@ -6915,19 +6915,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs[1] = __fmaf_rn(-blk_lv_1[3], blk_xh[3], blk_accs[1]);
                         blk_accs[2] = __fmaf_rn(-blk_lv_2[3], blk_xh[3], blk_accs[2]);
                         blk_accs[3] = __fmaf_rn(-blk_lv_3[3], blk_xh[3], blk_accs[3]);
-                        float blk_lv_0[4];
+                        alignas(8) float blk_lv_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_0[(0) + 3]))
                             : "r"(blk_l_base + 160));
-                        float blk_lv_1_0[4];
+                        alignas(8) float blk_lv_1_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_0[(0) + 3]))
                             : "r"(blk_l_base + 192));
-                        float blk_lv_2_0[4];
+                        alignas(8) float blk_lv_2_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_0[(0) + 3]))
                             : "r"(blk_l_base + 240));
-                        float blk_lv_3_0[4];
+                        alignas(8) float blk_lv_3_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_0[(0) + 3]))
                             : "r"(blk_l_base + 288));
@@ -6944,23 +6944,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2 = __fmaf_rn(-blk_ld_2_0[1], blk_xh[5], blk_acc_2);
                         blk_acc_2 = __fmaf_rn(-blk_ld_2_0[2], blk_xh[6], blk_acc_2);
                         blk_xh[7] = blk_xh[7] + blk_acc_2;
-                        float blk_lv_4[4];
+                        alignas(8) float blk_lv_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_4[(0) + 3]))
                             : "r"(blk_l_base + 176));
-                        float blk_lv_1_1[4];
+                        alignas(8) float blk_lv_1_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_1[(0) + 3]))
                             : "r"(blk_l_base + 208));
-                        float blk_lv_2_1[4];
+                        alignas(8) float blk_lv_2_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_1[(0) + 3]))
                             : "r"(blk_l_base + 256));
-                        float blk_lv_3_1[4];
+                        alignas(8) float blk_lv_3_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_1[(0) + 3]))
                             : "r"(blk_l_base + 304));
-                        float blk_accs_0[4] = {0};
+                        alignas(8) float blk_accs_0[4] = {0};
                         blk_accs_0[0] = __fmaf_rn(-blk_lv_0[0], blk_xh[0], blk_accs_0[0]);
                         blk_accs_0[1] = __fmaf_rn(-blk_lv_1_0[0], blk_xh[0], blk_accs_0[1]);
                         blk_accs_0[2] = __fmaf_rn(-blk_lv_2_0[0], blk_xh[0], blk_accs_0[2]);
@@ -6977,15 +6977,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_0[1] = __fmaf_rn(-blk_lv_1_0[3], blk_xh[3], blk_accs_0[1]);
                         blk_accs_0[2] = __fmaf_rn(-blk_lv_2_0[3], blk_xh[3], blk_accs_0[2]);
                         blk_accs_0[3] = __fmaf_rn(-blk_lv_3_0[3], blk_xh[3], blk_accs_0[3]);
-                        float blk_ld_3[4];
+                        alignas(8) float blk_ld_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_3[(0) + 3]))
                             : "r"(blk_l_base + 224));
-                        float blk_ld_1_1[4];
+                        alignas(8) float blk_ld_1_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_1[(0) + 3]))
                             : "r"(blk_l_base + 272));
-                        float blk_ld_2_1[4];
+                        alignas(8) float blk_ld_2_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_1[(0) + 3]))
                             : "r"(blk_l_base + 320));
@@ -7005,19 +7005,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_0[1] = __fmaf_rn(-blk_lv_1_1[3], blk_xh[7], blk_accs_0[1]);
                         blk_accs_0[2] = __fmaf_rn(-blk_lv_2_1[3], blk_xh[7], blk_accs_0[2]);
                         blk_accs_0[3] = __fmaf_rn(-blk_lv_3_1[3], blk_xh[7], blk_accs_0[3]);
-                        float blk_lv_5[4];
+                        alignas(8) float blk_lv_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_5[(0) + 3]))
                             : "r"(blk_l_base + 336));
-                        float blk_lv_1_2[4];
+                        alignas(8) float blk_lv_1_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_2[(0) + 3]))
                             : "r"(blk_l_base + 384));
-                        float blk_lv_2_2[4];
+                        alignas(8) float blk_lv_2_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_2[(0) + 3]))
                             : "r"(blk_l_base + 448));
-                        float blk_lv_3_2[4];
+                        alignas(8) float blk_lv_3_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_2[(0) + 3]))
                             : "r"(blk_l_base + 512));
@@ -7034,23 +7034,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_0 = __fmaf_rn(-blk_ld_2_1[1], blk_xh[9], blk_acc_2_0);
                         blk_acc_2_0 = __fmaf_rn(-blk_ld_2_1[2], blk_xh[10], blk_acc_2_0);
                         blk_xh[11] = blk_xh[11] + blk_acc_2_0;
-                        float blk_lv_6[4];
+                        alignas(8) float blk_lv_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_6[(0) + 3]))
                             : "r"(blk_l_base + 352));
-                        float blk_lv_1_3[4];
+                        alignas(8) float blk_lv_1_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_3[(0) + 3]))
                             : "r"(blk_l_base + 400));
-                        float blk_lv_2_3[4];
+                        alignas(8) float blk_lv_2_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_3[(0) + 3]))
                             : "r"(blk_l_base + 464));
-                        float blk_lv_3_3[4];
+                        alignas(8) float blk_lv_3_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_3[(0) + 3]))
                             : "r"(blk_l_base + 528));
-                        float blk_accs_1[4] = {0};
+                        alignas(8) float blk_accs_1[4] = {0};
                         blk_accs_1[0] = __fmaf_rn(-blk_lv_5[0], blk_xh[0], blk_accs_1[0]);
                         blk_accs_1[1] = __fmaf_rn(-blk_lv_1_2[0], blk_xh[0], blk_accs_1[1]);
                         blk_accs_1[2] = __fmaf_rn(-blk_lv_2_2[0], blk_xh[0], blk_accs_1[2]);
@@ -7067,19 +7067,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_1[1] = __fmaf_rn(-blk_lv_1_2[3], blk_xh[3], blk_accs_1[1]);
                         blk_accs_1[2] = __fmaf_rn(-blk_lv_2_2[3], blk_xh[3], blk_accs_1[2]);
                         blk_accs_1[3] = __fmaf_rn(-blk_lv_3_2[3], blk_xh[3], blk_accs_1[3]);
-                        float blk_lv_7[4];
+                        alignas(8) float blk_lv_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_7[(0) + 3]))
                             : "r"(blk_l_base + 368));
-                        float blk_lv_1_4[4];
+                        alignas(8) float blk_lv_1_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_4[(0) + 3]))
                             : "r"(blk_l_base + 416));
-                        float blk_lv_2_4[4];
+                        alignas(8) float blk_lv_2_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_4[(0) + 3]))
                             : "r"(blk_l_base + 480));
-                        float blk_lv_3_4[4];
+                        alignas(8) float blk_lv_3_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_4[(0) + 3]))
                             : "r"(blk_l_base + 544));
@@ -7099,15 +7099,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_1[1] = __fmaf_rn(-blk_lv_1_3[3], blk_xh[7], blk_accs_1[1]);
                         blk_accs_1[2] = __fmaf_rn(-blk_lv_2_3[3], blk_xh[7], blk_accs_1[2]);
                         blk_accs_1[3] = __fmaf_rn(-blk_lv_3_3[3], blk_xh[7], blk_accs_1[3]);
-                        float blk_ld_4[4];
+                        alignas(8) float blk_ld_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_4[(0) + 3]))
                             : "r"(blk_l_base + 432));
-                        float blk_ld_1_2[4];
+                        alignas(8) float blk_ld_1_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_2[(0) + 3]))
                             : "r"(blk_l_base + 496));
-                        float blk_ld_2_2[4];
+                        alignas(8) float blk_ld_2_2[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_2[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_2[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_2[(0) + 3]))
                             : "r"(blk_l_base + 560));
@@ -7127,19 +7127,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_1[1] = __fmaf_rn(-blk_lv_1_4[3], blk_xh[11], blk_accs_1[1]);
                         blk_accs_1[2] = __fmaf_rn(-blk_lv_2_4[3], blk_xh[11], blk_accs_1[2]);
                         blk_accs_1[3] = __fmaf_rn(-blk_lv_3_4[3], blk_xh[11], blk_accs_1[3]);
-                        float blk_lv_8[4];
+                        alignas(8) float blk_lv_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_8[(0) + 3]))
                             : "r"(blk_l_base + 576));
-                        float blk_lv_1_5[4];
+                        alignas(8) float blk_lv_1_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_5[(0) + 3]))
                             : "r"(blk_l_base + 640));
-                        float blk_lv_2_5[4];
+                        alignas(8) float blk_lv_2_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_5[(0) + 3]))
                             : "r"(blk_l_base + 720));
-                        float blk_lv_3_5[4];
+                        alignas(8) float blk_lv_3_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_5[(0) + 3]))
                             : "r"(blk_l_base + 800));
@@ -7156,23 +7156,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_1 = __fmaf_rn(-blk_ld_2_2[1], blk_xh[13], blk_acc_2_1);
                         blk_acc_2_1 = __fmaf_rn(-blk_ld_2_2[2], blk_xh[14], blk_acc_2_1);
                         blk_xh[15] = blk_xh[15] + blk_acc_2_1;
-                        float blk_lv_9[4];
+                        alignas(8) float blk_lv_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_9[(0) + 3]))
                             : "r"(blk_l_base + 592));
-                        float blk_lv_1_6[4];
+                        alignas(8) float blk_lv_1_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_6[(0) + 3]))
                             : "r"(blk_l_base + 656));
-                        float blk_lv_2_6[4];
+                        alignas(8) float blk_lv_2_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_6[(0) + 3]))
                             : "r"(blk_l_base + 736));
-                        float blk_lv_3_6[4];
+                        alignas(8) float blk_lv_3_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_6[(0) + 3]))
                             : "r"(blk_l_base + 816));
-                        float blk_accs_2[4] = {0};
+                        alignas(8) float blk_accs_2[4] = {0};
                         blk_accs_2[0] = __fmaf_rn(-blk_lv_8[0], blk_xh[0], blk_accs_2[0]);
                         blk_accs_2[1] = __fmaf_rn(-blk_lv_1_5[0], blk_xh[0], blk_accs_2[1]);
                         blk_accs_2[2] = __fmaf_rn(-blk_lv_2_5[0], blk_xh[0], blk_accs_2[2]);
@@ -7189,19 +7189,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_2[1] = __fmaf_rn(-blk_lv_1_5[3], blk_xh[3], blk_accs_2[1]);
                         blk_accs_2[2] = __fmaf_rn(-blk_lv_2_5[3], blk_xh[3], blk_accs_2[2]);
                         blk_accs_2[3] = __fmaf_rn(-blk_lv_3_5[3], blk_xh[3], blk_accs_2[3]);
-                        float blk_lv_10[4];
+                        alignas(8) float blk_lv_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_10[(0) + 3]))
                             : "r"(blk_l_base + 608));
-                        float blk_lv_1_7[4];
+                        alignas(8) float blk_lv_1_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_7[(0) + 3]))
                             : "r"(blk_l_base + 672));
-                        float blk_lv_2_7[4];
+                        alignas(8) float blk_lv_2_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_7[(0) + 3]))
                             : "r"(blk_l_base + 752));
-                        float blk_lv_3_7[4];
+                        alignas(8) float blk_lv_3_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_7[(0) + 3]))
                             : "r"(blk_l_base + 832));
@@ -7221,19 +7221,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_2[1] = __fmaf_rn(-blk_lv_1_6[3], blk_xh[7], blk_accs_2[1]);
                         blk_accs_2[2] = __fmaf_rn(-blk_lv_2_6[3], blk_xh[7], blk_accs_2[2]);
                         blk_accs_2[3] = __fmaf_rn(-blk_lv_3_6[3], blk_xh[7], blk_accs_2[3]);
-                        float blk_lv_11[4];
+                        alignas(8) float blk_lv_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_11[(0) + 3]))
                             : "r"(blk_l_base + 624));
-                        float blk_lv_1_8[4];
+                        alignas(8) float blk_lv_1_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_8[(0) + 3]))
                             : "r"(blk_l_base + 688));
-                        float blk_lv_2_8[4];
+                        alignas(8) float blk_lv_2_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_8[(0) + 3]))
                             : "r"(blk_l_base + 768));
-                        float blk_lv_3_8[4];
+                        alignas(8) float blk_lv_3_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_8[(0) + 3]))
                             : "r"(blk_l_base + 848));
@@ -7253,15 +7253,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_2[1] = __fmaf_rn(-blk_lv_1_7[3], blk_xh[11], blk_accs_2[1]);
                         blk_accs_2[2] = __fmaf_rn(-blk_lv_2_7[3], blk_xh[11], blk_accs_2[2]);
                         blk_accs_2[3] = __fmaf_rn(-blk_lv_3_7[3], blk_xh[11], blk_accs_2[3]);
-                        float blk_ld_5[4];
+                        alignas(8) float blk_ld_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_5[(0) + 3]))
                             : "r"(blk_l_base + 704));
-                        float blk_ld_1_3[4];
+                        alignas(8) float blk_ld_1_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_3[(0) + 3]))
                             : "r"(blk_l_base + 784));
-                        float blk_ld_2_3[4];
+                        alignas(8) float blk_ld_2_3[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_3[(0) + 3]))
                             : "r"(blk_l_base + 864));
@@ -7281,19 +7281,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_2[1] = __fmaf_rn(-blk_lv_1_8[3], blk_xh[15], blk_accs_2[1]);
                         blk_accs_2[2] = __fmaf_rn(-blk_lv_2_8[3], blk_xh[15], blk_accs_2[2]);
                         blk_accs_2[3] = __fmaf_rn(-blk_lv_3_8[3], blk_xh[15], blk_accs_2[3]);
-                        float blk_lv_12[4];
+                        alignas(8) float blk_lv_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_12[(0) + 3]))
                             : "r"(blk_l_base + 880));
-                        float blk_lv_1_9[4];
+                        alignas(8) float blk_lv_1_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_9[(0) + 3]))
                             : "r"(blk_l_base + 960));
-                        float blk_lv_2_9[4];
+                        alignas(8) float blk_lv_2_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_9[(0) + 3]))
                             : "r"(blk_l_base + 1056));
-                        float blk_lv_3_9[4];
+                        alignas(8) float blk_lv_3_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_9[(0) + 3]))
                             : "r"(blk_l_base + 1152));
@@ -7310,23 +7310,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_2 = __fmaf_rn(-blk_ld_2_3[1], blk_xh[17], blk_acc_2_2);
                         blk_acc_2_2 = __fmaf_rn(-blk_ld_2_3[2], blk_xh[18], blk_acc_2_2);
                         blk_xh[19] = blk_xh[19] + blk_acc_2_2;
-                        float blk_lv_13[4];
+                        alignas(8) float blk_lv_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_13[(0) + 3]))
                             : "r"(blk_l_base + 896));
-                        float blk_lv_1_10[4];
+                        alignas(8) float blk_lv_1_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_10[(0) + 3]))
                             : "r"(blk_l_base + 976));
-                        float blk_lv_2_10[4];
+                        alignas(8) float blk_lv_2_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_10[(0) + 3]))
                             : "r"(blk_l_base + 1072));
-                        float blk_lv_3_10[4];
+                        alignas(8) float blk_lv_3_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_10[(0) + 3]))
                             : "r"(blk_l_base + 1168));
-                        float blk_accs_3[4] = {0};
+                        alignas(8) float blk_accs_3[4] = {0};
                         blk_accs_3[0] = __fmaf_rn(-blk_lv_12[0], blk_xh[0], blk_accs_3[0]);
                         blk_accs_3[1] = __fmaf_rn(-blk_lv_1_9[0], blk_xh[0], blk_accs_3[1]);
                         blk_accs_3[2] = __fmaf_rn(-blk_lv_2_9[0], blk_xh[0], blk_accs_3[2]);
@@ -7343,19 +7343,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_3[1] = __fmaf_rn(-blk_lv_1_9[3], blk_xh[3], blk_accs_3[1]);
                         blk_accs_3[2] = __fmaf_rn(-blk_lv_2_9[3], blk_xh[3], blk_accs_3[2]);
                         blk_accs_3[3] = __fmaf_rn(-blk_lv_3_9[3], blk_xh[3], blk_accs_3[3]);
-                        float blk_lv_14[4];
+                        alignas(8) float blk_lv_14[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_14[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_14[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_14[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_14[(0) + 3]))
                             : "r"(blk_l_base + 912));
-                        float blk_lv_1_11[4];
+                        alignas(8) float blk_lv_1_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_11[(0) + 3]))
                             : "r"(blk_l_base + 992));
-                        float blk_lv_2_11[4];
+                        alignas(8) float blk_lv_2_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_11[(0) + 3]))
                             : "r"(blk_l_base + 1088));
-                        float blk_lv_3_11[4];
+                        alignas(8) float blk_lv_3_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_11[(0) + 3]))
                             : "r"(blk_l_base + 1184));
@@ -7375,19 +7375,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_3[1] = __fmaf_rn(-blk_lv_1_10[3], blk_xh[7], blk_accs_3[1]);
                         blk_accs_3[2] = __fmaf_rn(-blk_lv_2_10[3], blk_xh[7], blk_accs_3[2]);
                         blk_accs_3[3] = __fmaf_rn(-blk_lv_3_10[3], blk_xh[7], blk_accs_3[3]);
-                        float blk_lv_15[4];
+                        alignas(8) float blk_lv_15[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_15[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_15[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_15[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_15[(0) + 3]))
                             : "r"(blk_l_base + 928));
-                        float blk_lv_1_12[4];
+                        alignas(8) float blk_lv_1_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_12[(0) + 3]))
                             : "r"(blk_l_base + 1008));
-                        float blk_lv_2_12[4];
+                        alignas(8) float blk_lv_2_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_12[(0) + 3]))
                             : "r"(blk_l_base + 1104));
-                        float blk_lv_3_12[4];
+                        alignas(8) float blk_lv_3_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_12[(0) + 3]))
                             : "r"(blk_l_base + 1200));
@@ -7407,19 +7407,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_3[1] = __fmaf_rn(-blk_lv_1_11[3], blk_xh[11], blk_accs_3[1]);
                         blk_accs_3[2] = __fmaf_rn(-blk_lv_2_11[3], blk_xh[11], blk_accs_3[2]);
                         blk_accs_3[3] = __fmaf_rn(-blk_lv_3_11[3], blk_xh[11], blk_accs_3[3]);
-                        float blk_lv_16[4];
+                        alignas(8) float blk_lv_16[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_16[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_16[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_16[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_16[(0) + 3]))
                             : "r"(blk_l_base + 944));
-                        float blk_lv_1_13[4];
+                        alignas(8) float blk_lv_1_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_13[(0) + 3]))
                             : "r"(blk_l_base + 1024));
-                        float blk_lv_2_13[4];
+                        alignas(8) float blk_lv_2_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_13[(0) + 3]))
                             : "r"(blk_l_base + 1120));
-                        float blk_lv_3_13[4];
+                        alignas(8) float blk_lv_3_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_13[(0) + 3]))
                             : "r"(blk_l_base + 1216));
@@ -7439,15 +7439,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_3[1] = __fmaf_rn(-blk_lv_1_12[3], blk_xh[15], blk_accs_3[1]);
                         blk_accs_3[2] = __fmaf_rn(-blk_lv_2_12[3], blk_xh[15], blk_accs_3[2]);
                         blk_accs_3[3] = __fmaf_rn(-blk_lv_3_12[3], blk_xh[15], blk_accs_3[3]);
-                        float blk_ld_6[4];
+                        alignas(8) float blk_ld_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_6[(0) + 3]))
                             : "r"(blk_l_base + 1040));
-                        float blk_ld_1_4[4];
+                        alignas(8) float blk_ld_1_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_4[(0) + 3]))
                             : "r"(blk_l_base + 1136));
-                        float blk_ld_2_4[4];
+                        alignas(8) float blk_ld_2_4[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_4[(0) + 3]))
                             : "r"(blk_l_base + 1232));
@@ -7467,19 +7467,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_3[1] = __fmaf_rn(-blk_lv_1_13[3], blk_xh[19], blk_accs_3[1]);
                         blk_accs_3[2] = __fmaf_rn(-blk_lv_2_13[3], blk_xh[19], blk_accs_3[2]);
                         blk_accs_3[3] = __fmaf_rn(-blk_lv_3_13[3], blk_xh[19], blk_accs_3[3]);
-                        float blk_lv_17[4];
+                        alignas(8) float blk_lv_17[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_17[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_17[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_17[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_17[(0) + 3]))
                             : "r"(blk_l_base + 1248));
-                        float blk_lv_1_14[4];
+                        alignas(8) float blk_lv_1_14[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_14[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_14[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_14[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_14[(0) + 3]))
                             : "r"(blk_l_base + 1344));
-                        float blk_lv_2_14[4];
+                        alignas(8) float blk_lv_2_14[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_14[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_14[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_14[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_14[(0) + 3]))
                             : "r"(blk_l_base + 1456));
-                        float blk_lv_3_14[4];
+                        alignas(8) float blk_lv_3_14[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_14[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_14[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_14[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_14[(0) + 3]))
                             : "r"(blk_l_base + 1568));
@@ -7496,23 +7496,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_3 = __fmaf_rn(-blk_ld_2_4[1], blk_xh[21], blk_acc_2_3);
                         blk_acc_2_3 = __fmaf_rn(-blk_ld_2_4[2], blk_xh[22], blk_acc_2_3);
                         blk_xh[23] = blk_xh[23] + blk_acc_2_3;
-                        float blk_lv_18[4];
+                        alignas(8) float blk_lv_18[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_18[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_18[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_18[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_18[(0) + 3]))
                             : "r"(blk_l_base + 1264));
-                        float blk_lv_1_15[4];
+                        alignas(8) float blk_lv_1_15[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_15[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_15[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_15[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_15[(0) + 3]))
                             : "r"(blk_l_base + 1360));
-                        float blk_lv_2_15[4];
+                        alignas(8) float blk_lv_2_15[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_15[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_15[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_15[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_15[(0) + 3]))
                             : "r"(blk_l_base + 1472));
-                        float blk_lv_3_15[4];
+                        alignas(8) float blk_lv_3_15[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_15[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_15[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_15[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_15[(0) + 3]))
                             : "r"(blk_l_base + 1584));
-                        float blk_accs_4[4] = {0};
+                        alignas(8) float blk_accs_4[4] = {0};
                         blk_accs_4[0] = __fmaf_rn(-blk_lv_17[0], blk_xh[0], blk_accs_4[0]);
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_14[0], blk_xh[0], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_14[0], blk_xh[0], blk_accs_4[2]);
@@ -7529,19 +7529,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_14[3], blk_xh[3], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_14[3], blk_xh[3], blk_accs_4[2]);
                         blk_accs_4[3] = __fmaf_rn(-blk_lv_3_14[3], blk_xh[3], blk_accs_4[3]);
-                        float blk_lv_19[4];
+                        alignas(8) float blk_lv_19[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_19[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_19[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_19[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_19[(0) + 3]))
                             : "r"(blk_l_base + 1280));
-                        float blk_lv_1_16[4];
+                        alignas(8) float blk_lv_1_16[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_16[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_16[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_16[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_16[(0) + 3]))
                             : "r"(blk_l_base + 1376));
-                        float blk_lv_2_16[4];
+                        alignas(8) float blk_lv_2_16[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_16[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_16[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_16[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_16[(0) + 3]))
                             : "r"(blk_l_base + 1488));
-                        float blk_lv_3_16[4];
+                        alignas(8) float blk_lv_3_16[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_16[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_16[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_16[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_16[(0) + 3]))
                             : "r"(blk_l_base + 1600));
@@ -7561,19 +7561,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_15[3], blk_xh[7], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_15[3], blk_xh[7], blk_accs_4[2]);
                         blk_accs_4[3] = __fmaf_rn(-blk_lv_3_15[3], blk_xh[7], blk_accs_4[3]);
-                        float blk_lv_20[4];
+                        alignas(8) float blk_lv_20[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_20[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_20[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_20[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_20[(0) + 3]))
                             : "r"(blk_l_base + 1296));
-                        float blk_lv_1_17[4];
+                        alignas(8) float blk_lv_1_17[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_17[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_17[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_17[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_17[(0) + 3]))
                             : "r"(blk_l_base + 1392));
-                        float blk_lv_2_17[4];
+                        alignas(8) float blk_lv_2_17[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_17[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_17[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_17[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_17[(0) + 3]))
                             : "r"(blk_l_base + 1504));
-                        float blk_lv_3_17[4];
+                        alignas(8) float blk_lv_3_17[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_17[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_17[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_17[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_17[(0) + 3]))
                             : "r"(blk_l_base + 1616));
@@ -7593,19 +7593,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_16[3], blk_xh[11], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_16[3], blk_xh[11], blk_accs_4[2]);
                         blk_accs_4[3] = __fmaf_rn(-blk_lv_3_16[3], blk_xh[11], blk_accs_4[3]);
-                        float blk_lv_21[4];
+                        alignas(8) float blk_lv_21[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_21[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_21[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_21[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_21[(0) + 3]))
                             : "r"(blk_l_base + 1312));
-                        float blk_lv_1_18[4];
+                        alignas(8) float blk_lv_1_18[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_18[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_18[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_18[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_18[(0) + 3]))
                             : "r"(blk_l_base + 1408));
-                        float blk_lv_2_18[4];
+                        alignas(8) float blk_lv_2_18[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_18[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_18[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_18[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_18[(0) + 3]))
                             : "r"(blk_l_base + 1520));
-                        float blk_lv_3_18[4];
+                        alignas(8) float blk_lv_3_18[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_18[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_18[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_18[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_18[(0) + 3]))
                             : "r"(blk_l_base + 1632));
@@ -7625,19 +7625,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_17[3], blk_xh[15], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_17[3], blk_xh[15], blk_accs_4[2]);
                         blk_accs_4[3] = __fmaf_rn(-blk_lv_3_17[3], blk_xh[15], blk_accs_4[3]);
-                        float blk_lv_22[4];
+                        alignas(8) float blk_lv_22[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_22[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_22[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_22[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_22[(0) + 3]))
                             : "r"(blk_l_base + 1328));
-                        float blk_lv_1_19[4];
+                        alignas(8) float blk_lv_1_19[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_19[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_19[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_19[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_19[(0) + 3]))
                             : "r"(blk_l_base + 1424));
-                        float blk_lv_2_19[4];
+                        alignas(8) float blk_lv_2_19[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_19[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_19[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_19[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_19[(0) + 3]))
                             : "r"(blk_l_base + 1536));
-                        float blk_lv_3_19[4];
+                        alignas(8) float blk_lv_3_19[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_19[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_19[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_19[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_19[(0) + 3]))
                             : "r"(blk_l_base + 1648));
@@ -7657,15 +7657,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_18[3], blk_xh[19], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_18[3], blk_xh[19], blk_accs_4[2]);
                         blk_accs_4[3] = __fmaf_rn(-blk_lv_3_18[3], blk_xh[19], blk_accs_4[3]);
-                        float blk_ld_7[4];
+                        alignas(8) float blk_ld_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_7[(0) + 3]))
                             : "r"(blk_l_base + 1440));
-                        float blk_ld_1_5[4];
+                        alignas(8) float blk_ld_1_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_5[(0) + 3]))
                             : "r"(blk_l_base + 1552));
-                        float blk_ld_2_5[4];
+                        alignas(8) float blk_ld_2_5[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_5[(0) + 3]))
                             : "r"(blk_l_base + 1664));
@@ -7685,19 +7685,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_4[1] = __fmaf_rn(-blk_lv_1_19[3], blk_xh[23], blk_accs_4[1]);
                         blk_accs_4[2] = __fmaf_rn(-blk_lv_2_19[3], blk_xh[23], blk_accs_4[2]);
                         blk_accs_4[3] = __fmaf_rn(-blk_lv_3_19[3], blk_xh[23], blk_accs_4[3]);
-                        float blk_lv_23[4];
+                        alignas(8) float blk_lv_23[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_23[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_23[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_23[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_23[(0) + 3]))
                             : "r"(blk_l_base + 1680));
-                        float blk_lv_1_20[4];
+                        alignas(8) float blk_lv_1_20[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_20[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_20[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_20[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_20[(0) + 3]))
                             : "r"(blk_l_base + 1792));
-                        float blk_lv_2_20[4];
+                        alignas(8) float blk_lv_2_20[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_20[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_20[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_20[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_20[(0) + 3]))
                             : "r"(blk_l_base + 1920));
-                        float blk_lv_3_20[4];
+                        alignas(8) float blk_lv_3_20[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_20[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_20[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_20[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_20[(0) + 3]))
                             : "r"(blk_l_base + 2048));
@@ -7714,23 +7714,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_4 = __fmaf_rn(-blk_ld_2_5[1], blk_xh[25], blk_acc_2_4);
                         blk_acc_2_4 = __fmaf_rn(-blk_ld_2_5[2], blk_xh[26], blk_acc_2_4);
                         blk_xh[27] = blk_xh[27] + blk_acc_2_4;
-                        float blk_lv_24[4];
+                        alignas(8) float blk_lv_24[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_24[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_24[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_24[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_24[(0) + 3]))
                             : "r"(blk_l_base + 1696));
-                        float blk_lv_1_21[4];
+                        alignas(8) float blk_lv_1_21[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_21[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_21[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_21[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_21[(0) + 3]))
                             : "r"(blk_l_base + 1808));
-                        float blk_lv_2_21[4];
+                        alignas(8) float blk_lv_2_21[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_21[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_21[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_21[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_21[(0) + 3]))
                             : "r"(blk_l_base + 1936));
-                        float blk_lv_3_21[4];
+                        alignas(8) float blk_lv_3_21[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_21[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_21[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_21[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_21[(0) + 3]))
                             : "r"(blk_l_base + 2064));
-                        float blk_accs_5[4] = {0};
+                        alignas(8) float blk_accs_5[4] = {0};
                         blk_accs_5[0] = __fmaf_rn(-blk_lv_23[0], blk_xh[0], blk_accs_5[0]);
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_20[0], blk_xh[0], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_20[0], blk_xh[0], blk_accs_5[2]);
@@ -7747,19 +7747,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_20[3], blk_xh[3], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_20[3], blk_xh[3], blk_accs_5[2]);
                         blk_accs_5[3] = __fmaf_rn(-blk_lv_3_20[3], blk_xh[3], blk_accs_5[3]);
-                        float blk_lv_25[4];
+                        alignas(8) float blk_lv_25[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_25[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_25[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_25[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_25[(0) + 3]))
                             : "r"(blk_l_base + 1712));
-                        float blk_lv_1_22[4];
+                        alignas(8) float blk_lv_1_22[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_22[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_22[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_22[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_22[(0) + 3]))
                             : "r"(blk_l_base + 1824));
-                        float blk_lv_2_22[4];
+                        alignas(8) float blk_lv_2_22[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_22[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_22[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_22[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_22[(0) + 3]))
                             : "r"(blk_l_base + 1952));
-                        float blk_lv_3_22[4];
+                        alignas(8) float blk_lv_3_22[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_22[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_22[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_22[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_22[(0) + 3]))
                             : "r"(blk_l_base + 2080));
@@ -7779,19 +7779,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_21[3], blk_xh[7], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_21[3], blk_xh[7], blk_accs_5[2]);
                         blk_accs_5[3] = __fmaf_rn(-blk_lv_3_21[3], blk_xh[7], blk_accs_5[3]);
-                        float blk_lv_26[4];
+                        alignas(8) float blk_lv_26[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_26[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_26[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_26[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_26[(0) + 3]))
                             : "r"(blk_l_base + 1728));
-                        float blk_lv_1_23[4];
+                        alignas(8) float blk_lv_1_23[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_23[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_23[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_23[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_23[(0) + 3]))
                             : "r"(blk_l_base + 1840));
-                        float blk_lv_2_23[4];
+                        alignas(8) float blk_lv_2_23[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_23[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_23[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_23[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_23[(0) + 3]))
                             : "r"(blk_l_base + 1968));
-                        float blk_lv_3_23[4];
+                        alignas(8) float blk_lv_3_23[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_23[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_23[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_23[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_23[(0) + 3]))
                             : "r"(blk_l_base + 2096));
@@ -7811,19 +7811,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_22[3], blk_xh[11], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_22[3], blk_xh[11], blk_accs_5[2]);
                         blk_accs_5[3] = __fmaf_rn(-blk_lv_3_22[3], blk_xh[11], blk_accs_5[3]);
-                        float blk_lv_27[4];
+                        alignas(8) float blk_lv_27[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_27[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_27[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_27[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_27[(0) + 3]))
                             : "r"(blk_l_base + 1744));
-                        float blk_lv_1_24[4];
+                        alignas(8) float blk_lv_1_24[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_24[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_24[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_24[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_24[(0) + 3]))
                             : "r"(blk_l_base + 1856));
-                        float blk_lv_2_24[4];
+                        alignas(8) float blk_lv_2_24[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_24[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_24[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_24[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_24[(0) + 3]))
                             : "r"(blk_l_base + 1984));
-                        float blk_lv_3_24[4];
+                        alignas(8) float blk_lv_3_24[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_24[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_24[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_24[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_24[(0) + 3]))
                             : "r"(blk_l_base + 2112));
@@ -7843,19 +7843,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_23[3], blk_xh[15], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_23[3], blk_xh[15], blk_accs_5[2]);
                         blk_accs_5[3] = __fmaf_rn(-blk_lv_3_23[3], blk_xh[15], blk_accs_5[3]);
-                        float blk_lv_28[4];
+                        alignas(8) float blk_lv_28[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_28[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_28[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_28[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_28[(0) + 3]))
                             : "r"(blk_l_base + 1760));
-                        float blk_lv_1_25[4];
+                        alignas(8) float blk_lv_1_25[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_25[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_25[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_25[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_25[(0) + 3]))
                             : "r"(blk_l_base + 1872));
-                        float blk_lv_2_25[4];
+                        alignas(8) float blk_lv_2_25[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_25[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_25[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_25[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_25[(0) + 3]))
                             : "r"(blk_l_base + 2000));
-                        float blk_lv_3_25[4];
+                        alignas(8) float blk_lv_3_25[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_25[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_25[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_25[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_25[(0) + 3]))
                             : "r"(blk_l_base + 2128));
@@ -7875,19 +7875,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_24[3], blk_xh[19], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_24[3], blk_xh[19], blk_accs_5[2]);
                         blk_accs_5[3] = __fmaf_rn(-blk_lv_3_24[3], blk_xh[19], blk_accs_5[3]);
-                        float blk_lv_29[4];
+                        alignas(8) float blk_lv_29[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_29[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_29[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_29[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_29[(0) + 3]))
                             : "r"(blk_l_base + 1776));
-                        float blk_lv_1_26[4];
+                        alignas(8) float blk_lv_1_26[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_26[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_26[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_26[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_26[(0) + 3]))
                             : "r"(blk_l_base + 1888));
-                        float blk_lv_2_26[4];
+                        alignas(8) float blk_lv_2_26[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_26[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_26[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_26[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_26[(0) + 3]))
                             : "r"(blk_l_base + 2016));
-                        float blk_lv_3_26[4];
+                        alignas(8) float blk_lv_3_26[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_26[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_26[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_26[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_26[(0) + 3]))
                             : "r"(blk_l_base + 2144));
@@ -7907,15 +7907,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_5[1] = __fmaf_rn(-blk_lv_1_25[3], blk_xh[23], blk_accs_5[1]);
                         blk_accs_5[2] = __fmaf_rn(-blk_lv_2_25[3], blk_xh[23], blk_accs_5[2]);
                         blk_accs_5[3] = __fmaf_rn(-blk_lv_3_25[3], blk_xh[23], blk_accs_5[3]);
-                        float blk_ld_8[4];
+                        alignas(8) float blk_ld_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_8[(0) + 3]))
                             : "r"(blk_l_base + 1904));
-                        float blk_ld_1_6[4];
+                        alignas(8) float blk_ld_1_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_6[(0) + 3]))
                             : "r"(blk_l_base + 2032));
-                        float blk_ld_2_6[4];
+                        alignas(8) float blk_ld_2_6[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_6[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_6[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_6[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_6[(0) + 3]))
                             : "r"(blk_l_base + 2160));
@@ -7949,31 +7949,31 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_5 = __fmaf_rn(-blk_ld_2_6[2], blk_xh[30], blk_acc_2_5);
                         blk_xh[31] = blk_xh[31] + blk_acc_2_5;
                     } else {
-                        float blk_ld_9[4];
+                        alignas(8) float blk_ld_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9[(0) + 3]))
                             : "r"(blk_l_base + 2432));
-                        float blk_ld_1_7[4];
+                        alignas(8) float blk_ld_1_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7[(0) + 3]))
                             : "r"(blk_l_base + 2576));
-                        float blk_ld_2_7[4];
+                        alignas(8) float blk_ld_2_7[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7[(0) + 3]))
                             : "r"(blk_l_base + 2720));
-                        float blk_lv_30[4];
+                        alignas(8) float blk_lv_30[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30[(0) + 3]))
                             : "r"(blk_l_base + 2864));
-                        float blk_lv_1_27[4];
+                        alignas(8) float blk_lv_1_27[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27[(0) + 3]))
                             : "r"(blk_l_base + 3008));
-                        float blk_lv_2_27[4];
+                        alignas(8) float blk_lv_2_27[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27[(0) + 3]))
                             : "r"(blk_l_base + 3168));
-                        float blk_lv_3_27[4];
+                        alignas(8) float blk_lv_3_27[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27[(0) + 3]))
                             : "r"(blk_l_base + 3328));
@@ -7989,19 +7989,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_6_1 = __fmaf_rn(-blk_ld_2_7[1], blk_xh[1], blk_acc_6_1);
                         blk_acc_6_1 = __fmaf_rn(-blk_ld_2_7[2], blk_xh[2], blk_acc_6_1);
                         blk_xh[3] = blk_xh[3] + blk_acc_6_1;
-                        float blk_ld_9_1[4];
+                        alignas(8) float blk_ld_9_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_9_1[(0) + 3]))
                             : "r"(blk_l_base + 3024));
-                        float blk_ld_1_7_1[4];
+                        alignas(8) float blk_ld_1_7_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_7_1[(0) + 3]))
                             : "r"(blk_l_base + 3184));
-                        float blk_ld_2_7_1[4];
+                        alignas(8) float blk_ld_2_7_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_7_1[(0) + 3]))
                             : "r"(blk_l_base + 3344));
-                        float blk_accs_6[4] = {0};
+                        alignas(8) float blk_accs_6[4] = {0};
                         blk_accs_6[0] = __fmaf_rn(-blk_lv_30[0], blk_xh[0], blk_accs_6[0]);
                         blk_accs_6[1] = __fmaf_rn(-blk_lv_1_27[0], blk_xh[0], blk_accs_6[1]);
                         blk_accs_6[2] = __fmaf_rn(-blk_lv_2_27[0], blk_xh[0], blk_accs_6[2]);
@@ -8018,19 +8018,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_6[1] = __fmaf_rn(-blk_lv_1_27[3], blk_xh[3], blk_accs_6[1]);
                         blk_accs_6[2] = __fmaf_rn(-blk_lv_2_27[3], blk_xh[3], blk_accs_6[2]);
                         blk_accs_6[3] = __fmaf_rn(-blk_lv_3_27[3], blk_xh[3], blk_accs_6[3]);
-                        float blk_lv_30_1[4];
+                        alignas(8) float blk_lv_30_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_30_1[(0) + 3]))
                             : "r"(blk_l_base + 3488));
-                        float blk_lv_1_27_1[4];
+                        alignas(8) float blk_lv_1_27_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_27_1[(0) + 3]))
                             : "r"(blk_l_base + 3648));
-                        float blk_lv_2_27_1[4];
+                        alignas(8) float blk_lv_2_27_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_27_1[(0) + 3]))
                             : "r"(blk_l_base + 3824));
-                        float blk_lv_3_27_1[4];
+                        alignas(8) float blk_lv_3_27_1[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_27_1[(0) + 3]))
                             : "r"(blk_l_base + 4000));
@@ -8047,23 +8047,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_6 = __fmaf_rn(-blk_ld_2_7_1[1], blk_xh[5], blk_acc_2_6);
                         blk_acc_2_6 = __fmaf_rn(-blk_ld_2_7_1[2], blk_xh[6], blk_acc_2_6);
                         blk_xh[7] = blk_xh[7] + blk_acc_2_6;
-                        float blk_lv_31[4];
+                        alignas(8) float blk_lv_31[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_31[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_31[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_31[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_31[(0) + 3]))
                             : "r"(blk_l_base + 3504));
-                        float blk_lv_1_28[4];
+                        alignas(8) float blk_lv_1_28[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_28[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_28[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_28[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_28[(0) + 3]))
                             : "r"(blk_l_base + 3664));
-                        float blk_lv_2_28[4];
+                        alignas(8) float blk_lv_2_28[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_28[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_28[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_28[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_28[(0) + 3]))
                             : "r"(blk_l_base + 3840));
-                        float blk_lv_3_28[4];
+                        alignas(8) float blk_lv_3_28[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_28[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_28[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_28[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_28[(0) + 3]))
                             : "r"(blk_l_base + 4016));
-                        float blk_accs_6_1[4] = {0};
+                        alignas(8) float blk_accs_6_1[4] = {0};
                         blk_accs_6_1[0] = __fmaf_rn(-blk_lv_30_1[0], blk_xh[0], blk_accs_6_1[0]);
                         blk_accs_6_1[1] = __fmaf_rn(-blk_lv_1_27_1[0], blk_xh[0], blk_accs_6_1[1]);
                         blk_accs_6_1[2] = __fmaf_rn(-blk_lv_2_27_1[0], blk_xh[0], blk_accs_6_1[2]);
@@ -8080,15 +8080,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_6_1[1] = __fmaf_rn(-blk_lv_1_27_1[3], blk_xh[3], blk_accs_6_1[1]);
                         blk_accs_6_1[2] = __fmaf_rn(-blk_lv_2_27_1[3], blk_xh[3], blk_accs_6_1[2]);
                         blk_accs_6_1[3] = __fmaf_rn(-blk_lv_3_27_1[3], blk_xh[3], blk_accs_6_1[3]);
-                        float blk_ld_10[4];
+                        alignas(8) float blk_ld_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_10[(0) + 3]))
                             : "r"(blk_l_base + 3680));
-                        float blk_ld_1_8[4];
+                        alignas(8) float blk_ld_1_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_8[(0) + 3]))
                             : "r"(blk_l_base + 3856));
-                        float blk_ld_2_8[4];
+                        alignas(8) float blk_ld_2_8[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_8[(0) + 3]))
                             : "r"(blk_l_base + 4032));
@@ -8108,19 +8108,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_6_1[1] = __fmaf_rn(-blk_lv_1_28[3], blk_xh[7], blk_accs_6_1[1]);
                         blk_accs_6_1[2] = __fmaf_rn(-blk_lv_2_28[3], blk_xh[7], blk_accs_6_1[2]);
                         blk_accs_6_1[3] = __fmaf_rn(-blk_lv_3_28[3], blk_xh[7], blk_accs_6_1[3]);
-                        float blk_lv_32[4];
+                        alignas(8) float blk_lv_32[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_32[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_32[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_32[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_32[(0) + 3]))
                             : "r"(blk_l_base + 4176));
-                        float blk_lv_1_29[4];
+                        alignas(8) float blk_lv_1_29[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_29[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_29[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_29[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_29[(0) + 3]))
                             : "r"(blk_l_base + 4352));
-                        float blk_lv_2_29[4];
+                        alignas(8) float blk_lv_2_29[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_29[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_29[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_29[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_29[(0) + 3]))
                             : "r"(blk_l_base + 4544));
-                        float blk_lv_3_29[4];
+                        alignas(8) float blk_lv_3_29[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_29[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_29[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_29[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_29[(0) + 3]))
                             : "r"(blk_l_base + 4736));
@@ -8137,23 +8137,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_6_1 = __fmaf_rn(-blk_ld_2_8[1], blk_xh[9], blk_acc_2_6_1);
                         blk_acc_2_6_1 = __fmaf_rn(-blk_ld_2_8[2], blk_xh[10], blk_acc_2_6_1);
                         blk_xh[11] = blk_xh[11] + blk_acc_2_6_1;
-                        float blk_lv_33[4];
+                        alignas(8) float blk_lv_33[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_33[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_33[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_33[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_33[(0) + 3]))
                             : "r"(blk_l_base + 4192));
-                        float blk_lv_1_30[4];
+                        alignas(8) float blk_lv_1_30[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_30[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_30[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_30[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_30[(0) + 3]))
                             : "r"(blk_l_base + 4368));
-                        float blk_lv_2_30[4];
+                        alignas(8) float blk_lv_2_30[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_30[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_30[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_30[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_30[(0) + 3]))
                             : "r"(blk_l_base + 4560));
-                        float blk_lv_3_30[4];
+                        alignas(8) float blk_lv_3_30[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_30[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_30[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_30[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_30[(0) + 3]))
                             : "r"(blk_l_base + 4752));
-                        float blk_accs_7[4] = {0};
+                        alignas(8) float blk_accs_7[4] = {0};
                         blk_accs_7[0] = __fmaf_rn(-blk_lv_32[0], blk_xh[0], blk_accs_7[0]);
                         blk_accs_7[1] = __fmaf_rn(-blk_lv_1_29[0], blk_xh[0], blk_accs_7[1]);
                         blk_accs_7[2] = __fmaf_rn(-blk_lv_2_29[0], blk_xh[0], blk_accs_7[2]);
@@ -8170,19 +8170,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_7[1] = __fmaf_rn(-blk_lv_1_29[3], blk_xh[3], blk_accs_7[1]);
                         blk_accs_7[2] = __fmaf_rn(-blk_lv_2_29[3], blk_xh[3], blk_accs_7[2]);
                         blk_accs_7[3] = __fmaf_rn(-blk_lv_3_29[3], blk_xh[3], blk_accs_7[3]);
-                        float blk_lv_34[4];
+                        alignas(8) float blk_lv_34[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_34[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_34[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_34[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_34[(0) + 3]))
                             : "r"(blk_l_base + 4208));
-                        float blk_lv_1_31[4];
+                        alignas(8) float blk_lv_1_31[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_31[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_31[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_31[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_31[(0) + 3]))
                             : "r"(blk_l_base + 4384));
-                        float blk_lv_2_31[4];
+                        alignas(8) float blk_lv_2_31[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_31[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_31[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_31[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_31[(0) + 3]))
                             : "r"(blk_l_base + 4576));
-                        float blk_lv_3_31[4];
+                        alignas(8) float blk_lv_3_31[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_31[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_31[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_31[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_31[(0) + 3]))
                             : "r"(blk_l_base + 4768));
@@ -8202,15 +8202,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_7[1] = __fmaf_rn(-blk_lv_1_30[3], blk_xh[7], blk_accs_7[1]);
                         blk_accs_7[2] = __fmaf_rn(-blk_lv_2_30[3], blk_xh[7], blk_accs_7[2]);
                         blk_accs_7[3] = __fmaf_rn(-blk_lv_3_30[3], blk_xh[7], blk_accs_7[3]);
-                        float blk_ld_11[4];
+                        alignas(8) float blk_ld_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_11[(0) + 3]))
                             : "r"(blk_l_base + 4400));
-                        float blk_ld_1_9[4];
+                        alignas(8) float blk_ld_1_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_9[(0) + 3]))
                             : "r"(blk_l_base + 4592));
-                        float blk_ld_2_9[4];
+                        alignas(8) float blk_ld_2_9[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_9[(0) + 3]))
                             : "r"(blk_l_base + 4784));
@@ -8230,19 +8230,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_7[1] = __fmaf_rn(-blk_lv_1_31[3], blk_xh[11], blk_accs_7[1]);
                         blk_accs_7[2] = __fmaf_rn(-blk_lv_2_31[3], blk_xh[11], blk_accs_7[2]);
                         blk_accs_7[3] = __fmaf_rn(-blk_lv_3_31[3], blk_xh[11], blk_accs_7[3]);
-                        float blk_lv_35[4];
+                        alignas(8) float blk_lv_35[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_35[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_35[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_35[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_35[(0) + 3]))
                             : "r"(blk_l_base + 4928));
-                        float blk_lv_1_32[4];
+                        alignas(8) float blk_lv_1_32[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_32[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_32[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_32[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_32[(0) + 3]))
                             : "r"(blk_l_base + 5120));
-                        float blk_lv_2_32[4];
+                        alignas(8) float blk_lv_2_32[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_32[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_32[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_32[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_32[(0) + 3]))
                             : "r"(blk_l_base + 5328));
-                        float blk_lv_3_32[4];
+                        alignas(8) float blk_lv_3_32[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_32[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_32[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_32[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_32[(0) + 3]))
                             : "r"(blk_l_base + 5536));
@@ -8259,23 +8259,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_7 = __fmaf_rn(-blk_ld_2_9[1], blk_xh[13], blk_acc_2_7);
                         blk_acc_2_7 = __fmaf_rn(-blk_ld_2_9[2], blk_xh[14], blk_acc_2_7);
                         blk_xh[15] = blk_xh[15] + blk_acc_2_7;
-                        float blk_lv_36[4];
+                        alignas(8) float blk_lv_36[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_36[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_36[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_36[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_36[(0) + 3]))
                             : "r"(blk_l_base + 4944));
-                        float blk_lv_1_33[4];
+                        alignas(8) float blk_lv_1_33[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_33[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_33[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_33[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_33[(0) + 3]))
                             : "r"(blk_l_base + 5136));
-                        float blk_lv_2_33[4];
+                        alignas(8) float blk_lv_2_33[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_33[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_33[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_33[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_33[(0) + 3]))
                             : "r"(blk_l_base + 5344));
-                        float blk_lv_3_33[4];
+                        alignas(8) float blk_lv_3_33[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_33[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_33[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_33[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_33[(0) + 3]))
                             : "r"(blk_l_base + 5552));
-                        float blk_accs_8[4] = {0};
+                        alignas(8) float blk_accs_8[4] = {0};
                         blk_accs_8[0] = __fmaf_rn(-blk_lv_35[0], blk_xh[0], blk_accs_8[0]);
                         blk_accs_8[1] = __fmaf_rn(-blk_lv_1_32[0], blk_xh[0], blk_accs_8[1]);
                         blk_accs_8[2] = __fmaf_rn(-blk_lv_2_32[0], blk_xh[0], blk_accs_8[2]);
@@ -8292,19 +8292,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_8[1] = __fmaf_rn(-blk_lv_1_32[3], blk_xh[3], blk_accs_8[1]);
                         blk_accs_8[2] = __fmaf_rn(-blk_lv_2_32[3], blk_xh[3], blk_accs_8[2]);
                         blk_accs_8[3] = __fmaf_rn(-blk_lv_3_32[3], blk_xh[3], blk_accs_8[3]);
-                        float blk_lv_37[4];
+                        alignas(8) float blk_lv_37[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_37[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_37[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_37[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_37[(0) + 3]))
                             : "r"(blk_l_base + 4960));
-                        float blk_lv_1_34[4];
+                        alignas(8) float blk_lv_1_34[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_34[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_34[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_34[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_34[(0) + 3]))
                             : "r"(blk_l_base + 5152));
-                        float blk_lv_2_34[4];
+                        alignas(8) float blk_lv_2_34[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_34[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_34[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_34[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_34[(0) + 3]))
                             : "r"(blk_l_base + 5360));
-                        float blk_lv_3_34[4];
+                        alignas(8) float blk_lv_3_34[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_34[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_34[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_34[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_34[(0) + 3]))
                             : "r"(blk_l_base + 5568));
@@ -8324,19 +8324,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_8[1] = __fmaf_rn(-blk_lv_1_33[3], blk_xh[7], blk_accs_8[1]);
                         blk_accs_8[2] = __fmaf_rn(-blk_lv_2_33[3], blk_xh[7], blk_accs_8[2]);
                         blk_accs_8[3] = __fmaf_rn(-blk_lv_3_33[3], blk_xh[7], blk_accs_8[3]);
-                        float blk_lv_38[4];
+                        alignas(8) float blk_lv_38[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_38[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_38[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_38[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_38[(0) + 3]))
                             : "r"(blk_l_base + 4976));
-                        float blk_lv_1_35[4];
+                        alignas(8) float blk_lv_1_35[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_35[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_35[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_35[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_35[(0) + 3]))
                             : "r"(blk_l_base + 5168));
-                        float blk_lv_2_35[4];
+                        alignas(8) float blk_lv_2_35[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_35[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_35[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_35[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_35[(0) + 3]))
                             : "r"(blk_l_base + 5376));
-                        float blk_lv_3_35[4];
+                        alignas(8) float blk_lv_3_35[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_35[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_35[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_35[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_35[(0) + 3]))
                             : "r"(blk_l_base + 5584));
@@ -8356,15 +8356,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_8[1] = __fmaf_rn(-blk_lv_1_34[3], blk_xh[11], blk_accs_8[1]);
                         blk_accs_8[2] = __fmaf_rn(-blk_lv_2_34[3], blk_xh[11], blk_accs_8[2]);
                         blk_accs_8[3] = __fmaf_rn(-blk_lv_3_34[3], blk_xh[11], blk_accs_8[3]);
-                        float blk_ld_12[4];
+                        alignas(8) float blk_ld_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_12[(0) + 3]))
                             : "r"(blk_l_base + 5184));
-                        float blk_ld_1_10[4];
+                        alignas(8) float blk_ld_1_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_10[(0) + 3]))
                             : "r"(blk_l_base + 5392));
-                        float blk_ld_2_10[4];
+                        alignas(8) float blk_ld_2_10[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_10[(0) + 3]))
                             : "r"(blk_l_base + 5600));
@@ -8384,19 +8384,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_8[1] = __fmaf_rn(-blk_lv_1_35[3], blk_xh[15], blk_accs_8[1]);
                         blk_accs_8[2] = __fmaf_rn(-blk_lv_2_35[3], blk_xh[15], blk_accs_8[2]);
                         blk_accs_8[3] = __fmaf_rn(-blk_lv_3_35[3], blk_xh[15], blk_accs_8[3]);
-                        float blk_lv_39[4];
+                        alignas(8) float blk_lv_39[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_39[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_39[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_39[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_39[(0) + 3]))
                             : "r"(blk_l_base + 5744));
-                        float blk_lv_1_36[4];
+                        alignas(8) float blk_lv_1_36[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_36[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_36[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_36[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_36[(0) + 3]))
                             : "r"(blk_l_base + 5952));
-                        float blk_lv_2_36[4];
+                        alignas(8) float blk_lv_2_36[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_36[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_36[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_36[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_36[(0) + 3]))
                             : "r"(blk_l_base + 6176));
-                        float blk_lv_3_36[4];
+                        alignas(8) float blk_lv_3_36[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_36[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_36[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_36[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_36[(0) + 3]))
                             : "r"(blk_l_base + 6400));
@@ -8413,23 +8413,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_8 = __fmaf_rn(-blk_ld_2_10[1], blk_xh[17], blk_acc_2_8);
                         blk_acc_2_8 = __fmaf_rn(-blk_ld_2_10[2], blk_xh[18], blk_acc_2_8);
                         blk_xh[19] = blk_xh[19] + blk_acc_2_8;
-                        float blk_lv_40[4];
+                        alignas(8) float blk_lv_40[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_40[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_40[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_40[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_40[(0) + 3]))
                             : "r"(blk_l_base + 5760));
-                        float blk_lv_1_37[4];
+                        alignas(8) float blk_lv_1_37[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_37[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_37[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_37[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_37[(0) + 3]))
                             : "r"(blk_l_base + 5968));
-                        float blk_lv_2_37[4];
+                        alignas(8) float blk_lv_2_37[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_37[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_37[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_37[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_37[(0) + 3]))
                             : "r"(blk_l_base + 6192));
-                        float blk_lv_3_37[4];
+                        alignas(8) float blk_lv_3_37[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_37[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_37[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_37[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_37[(0) + 3]))
                             : "r"(blk_l_base + 6416));
-                        float blk_accs_9[4] = {0};
+                        alignas(8) float blk_accs_9[4] = {0};
                         blk_accs_9[0] = __fmaf_rn(-blk_lv_39[0], blk_xh[0], blk_accs_9[0]);
                         blk_accs_9[1] = __fmaf_rn(-blk_lv_1_36[0], blk_xh[0], blk_accs_9[1]);
                         blk_accs_9[2] = __fmaf_rn(-blk_lv_2_36[0], blk_xh[0], blk_accs_9[2]);
@@ -8446,19 +8446,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_9[1] = __fmaf_rn(-blk_lv_1_36[3], blk_xh[3], blk_accs_9[1]);
                         blk_accs_9[2] = __fmaf_rn(-blk_lv_2_36[3], blk_xh[3], blk_accs_9[2]);
                         blk_accs_9[3] = __fmaf_rn(-blk_lv_3_36[3], blk_xh[3], blk_accs_9[3]);
-                        float blk_lv_41[4];
+                        alignas(8) float blk_lv_41[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_41[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_41[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_41[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_41[(0) + 3]))
                             : "r"(blk_l_base + 5776));
-                        float blk_lv_1_38[4];
+                        alignas(8) float blk_lv_1_38[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_38[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_38[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_38[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_38[(0) + 3]))
                             : "r"(blk_l_base + 5984));
-                        float blk_lv_2_38[4];
+                        alignas(8) float blk_lv_2_38[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_38[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_38[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_38[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_38[(0) + 3]))
                             : "r"(blk_l_base + 6208));
-                        float blk_lv_3_38[4];
+                        alignas(8) float blk_lv_3_38[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_38[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_38[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_38[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_38[(0) + 3]))
                             : "r"(blk_l_base + 6432));
@@ -8478,19 +8478,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_9[1] = __fmaf_rn(-blk_lv_1_37[3], blk_xh[7], blk_accs_9[1]);
                         blk_accs_9[2] = __fmaf_rn(-blk_lv_2_37[3], blk_xh[7], blk_accs_9[2]);
                         blk_accs_9[3] = __fmaf_rn(-blk_lv_3_37[3], blk_xh[7], blk_accs_9[3]);
-                        float blk_lv_42[4];
+                        alignas(8) float blk_lv_42[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_42[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_42[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_42[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_42[(0) + 3]))
                             : "r"(blk_l_base + 5792));
-                        float blk_lv_1_39[4];
+                        alignas(8) float blk_lv_1_39[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_39[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_39[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_39[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_39[(0) + 3]))
                             : "r"(blk_l_base + 6000));
-                        float blk_lv_2_39[4];
+                        alignas(8) float blk_lv_2_39[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_39[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_39[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_39[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_39[(0) + 3]))
                             : "r"(blk_l_base + 6224));
-                        float blk_lv_3_39[4];
+                        alignas(8) float blk_lv_3_39[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_39[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_39[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_39[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_39[(0) + 3]))
                             : "r"(blk_l_base + 6448));
@@ -8510,19 +8510,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_9[1] = __fmaf_rn(-blk_lv_1_38[3], blk_xh[11], blk_accs_9[1]);
                         blk_accs_9[2] = __fmaf_rn(-blk_lv_2_38[3], blk_xh[11], blk_accs_9[2]);
                         blk_accs_9[3] = __fmaf_rn(-blk_lv_3_38[3], blk_xh[11], blk_accs_9[3]);
-                        float blk_lv_43[4];
+                        alignas(8) float blk_lv_43[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_43[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_43[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_43[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_43[(0) + 3]))
                             : "r"(blk_l_base + 5808));
-                        float blk_lv_1_40[4];
+                        alignas(8) float blk_lv_1_40[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_40[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_40[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_40[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_40[(0) + 3]))
                             : "r"(blk_l_base + 6016));
-                        float blk_lv_2_40[4];
+                        alignas(8) float blk_lv_2_40[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_40[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_40[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_40[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_40[(0) + 3]))
                             : "r"(blk_l_base + 6240));
-                        float blk_lv_3_40[4];
+                        alignas(8) float blk_lv_3_40[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_40[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_40[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_40[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_40[(0) + 3]))
                             : "r"(blk_l_base + 6464));
@@ -8542,15 +8542,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_9[1] = __fmaf_rn(-blk_lv_1_39[3], blk_xh[15], blk_accs_9[1]);
                         blk_accs_9[2] = __fmaf_rn(-blk_lv_2_39[3], blk_xh[15], blk_accs_9[2]);
                         blk_accs_9[3] = __fmaf_rn(-blk_lv_3_39[3], blk_xh[15], blk_accs_9[3]);
-                        float blk_ld_13[4];
+                        alignas(8) float blk_ld_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_13[(0) + 3]))
                             : "r"(blk_l_base + 6032));
-                        float blk_ld_1_11[4];
+                        alignas(8) float blk_ld_1_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_11[(0) + 3]))
                             : "r"(blk_l_base + 6256));
-                        float blk_ld_2_11[4];
+                        alignas(8) float blk_ld_2_11[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_11[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_11[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_11[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_11[(0) + 3]))
                             : "r"(blk_l_base + 6480));
@@ -8570,19 +8570,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_9[1] = __fmaf_rn(-blk_lv_1_40[3], blk_xh[19], blk_accs_9[1]);
                         blk_accs_9[2] = __fmaf_rn(-blk_lv_2_40[3], blk_xh[19], blk_accs_9[2]);
                         blk_accs_9[3] = __fmaf_rn(-blk_lv_3_40[3], blk_xh[19], blk_accs_9[3]);
-                        float blk_lv_44[4];
+                        alignas(8) float blk_lv_44[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_44[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_44[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_44[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_44[(0) + 3]))
                             : "r"(blk_l_base + 6624));
-                        float blk_lv_1_41[4];
+                        alignas(8) float blk_lv_1_41[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_41[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_41[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_41[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_41[(0) + 3]))
                             : "r"(blk_l_base + 6848));
-                        float blk_lv_2_41[4];
+                        alignas(8) float blk_lv_2_41[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_41[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_41[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_41[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_41[(0) + 3]))
                             : "r"(blk_l_base + 7088));
-                        float blk_lv_3_41[4];
+                        alignas(8) float blk_lv_3_41[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_41[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_41[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_41[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_41[(0) + 3]))
                             : "r"(blk_l_base + 7328));
@@ -8599,23 +8599,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_9 = __fmaf_rn(-blk_ld_2_11[1], blk_xh[21], blk_acc_2_9);
                         blk_acc_2_9 = __fmaf_rn(-blk_ld_2_11[2], blk_xh[22], blk_acc_2_9);
                         blk_xh[23] = blk_xh[23] + blk_acc_2_9;
-                        float blk_lv_45[4];
+                        alignas(8) float blk_lv_45[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_45[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_45[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_45[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_45[(0) + 3]))
                             : "r"(blk_l_base + 6640));
-                        float blk_lv_1_42[4];
+                        alignas(8) float blk_lv_1_42[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_42[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_42[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_42[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_42[(0) + 3]))
                             : "r"(blk_l_base + 6864));
-                        float blk_lv_2_42[4];
+                        alignas(8) float blk_lv_2_42[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_42[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_42[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_42[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_42[(0) + 3]))
                             : "r"(blk_l_base + 7104));
-                        float blk_lv_3_42[4];
+                        alignas(8) float blk_lv_3_42[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_42[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_42[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_42[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_42[(0) + 3]))
                             : "r"(blk_l_base + 7344));
-                        float blk_accs_10[4] = {0};
+                        alignas(8) float blk_accs_10[4] = {0};
                         blk_accs_10[0] = __fmaf_rn(-blk_lv_44[0], blk_xh[0], blk_accs_10[0]);
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_41[0], blk_xh[0], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_41[0], blk_xh[0], blk_accs_10[2]);
@@ -8632,19 +8632,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_41[3], blk_xh[3], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_41[3], blk_xh[3], blk_accs_10[2]);
                         blk_accs_10[3] = __fmaf_rn(-blk_lv_3_41[3], blk_xh[3], blk_accs_10[3]);
-                        float blk_lv_46[4];
+                        alignas(8) float blk_lv_46[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_46[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_46[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_46[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_46[(0) + 3]))
                             : "r"(blk_l_base + 6656));
-                        float blk_lv_1_43[4];
+                        alignas(8) float blk_lv_1_43[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_43[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_43[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_43[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_43[(0) + 3]))
                             : "r"(blk_l_base + 6880));
-                        float blk_lv_2_43[4];
+                        alignas(8) float blk_lv_2_43[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_43[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_43[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_43[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_43[(0) + 3]))
                             : "r"(blk_l_base + 7120));
-                        float blk_lv_3_43[4];
+                        alignas(8) float blk_lv_3_43[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_43[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_43[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_43[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_43[(0) + 3]))
                             : "r"(blk_l_base + 7360));
@@ -8664,19 +8664,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_42[3], blk_xh[7], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_42[3], blk_xh[7], blk_accs_10[2]);
                         blk_accs_10[3] = __fmaf_rn(-blk_lv_3_42[3], blk_xh[7], blk_accs_10[3]);
-                        float blk_lv_47[4];
+                        alignas(8) float blk_lv_47[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_47[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_47[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_47[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_47[(0) + 3]))
                             : "r"(blk_l_base + 6672));
-                        float blk_lv_1_44[4];
+                        alignas(8) float blk_lv_1_44[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_44[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_44[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_44[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_44[(0) + 3]))
                             : "r"(blk_l_base + 6896));
-                        float blk_lv_2_44[4];
+                        alignas(8) float blk_lv_2_44[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_44[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_44[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_44[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_44[(0) + 3]))
                             : "r"(blk_l_base + 7136));
-                        float blk_lv_3_44[4];
+                        alignas(8) float blk_lv_3_44[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_44[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_44[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_44[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_44[(0) + 3]))
                             : "r"(blk_l_base + 7376));
@@ -8696,19 +8696,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_43[3], blk_xh[11], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_43[3], blk_xh[11], blk_accs_10[2]);
                         blk_accs_10[3] = __fmaf_rn(-blk_lv_3_43[3], blk_xh[11], blk_accs_10[3]);
-                        float blk_lv_48[4];
+                        alignas(8) float blk_lv_48[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_48[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_48[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_48[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_48[(0) + 3]))
                             : "r"(blk_l_base + 6688));
-                        float blk_lv_1_45[4];
+                        alignas(8) float blk_lv_1_45[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_45[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_45[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_45[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_45[(0) + 3]))
                             : "r"(blk_l_base + 6912));
-                        float blk_lv_2_45[4];
+                        alignas(8) float blk_lv_2_45[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_45[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_45[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_45[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_45[(0) + 3]))
                             : "r"(blk_l_base + 7152));
-                        float blk_lv_3_45[4];
+                        alignas(8) float blk_lv_3_45[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_45[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_45[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_45[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_45[(0) + 3]))
                             : "r"(blk_l_base + 7392));
@@ -8728,19 +8728,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_44[3], blk_xh[15], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_44[3], blk_xh[15], blk_accs_10[2]);
                         blk_accs_10[3] = __fmaf_rn(-blk_lv_3_44[3], blk_xh[15], blk_accs_10[3]);
-                        float blk_lv_49[4];
+                        alignas(8) float blk_lv_49[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_49[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_49[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_49[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_49[(0) + 3]))
                             : "r"(blk_l_base + 6704));
-                        float blk_lv_1_46[4];
+                        alignas(8) float blk_lv_1_46[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_46[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_46[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_46[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_46[(0) + 3]))
                             : "r"(blk_l_base + 6928));
-                        float blk_lv_2_46[4];
+                        alignas(8) float blk_lv_2_46[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_46[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_46[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_46[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_46[(0) + 3]))
                             : "r"(blk_l_base + 7168));
-                        float blk_lv_3_46[4];
+                        alignas(8) float blk_lv_3_46[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_46[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_46[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_46[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_46[(0) + 3]))
                             : "r"(blk_l_base + 7408));
@@ -8760,15 +8760,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_45[3], blk_xh[19], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_45[3], blk_xh[19], blk_accs_10[2]);
                         blk_accs_10[3] = __fmaf_rn(-blk_lv_3_45[3], blk_xh[19], blk_accs_10[3]);
-                        float blk_ld_14[4];
+                        alignas(8) float blk_ld_14[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_14[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_14[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_14[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_14[(0) + 3]))
                             : "r"(blk_l_base + 6944));
-                        float blk_ld_1_12[4];
+                        alignas(8) float blk_ld_1_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_12[(0) + 3]))
                             : "r"(blk_l_base + 7184));
-                        float blk_ld_2_12[4];
+                        alignas(8) float blk_ld_2_12[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_12[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_12[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_12[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_12[(0) + 3]))
                             : "r"(blk_l_base + 7424));
@@ -8788,19 +8788,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_10[1] = __fmaf_rn(-blk_lv_1_46[3], blk_xh[23], blk_accs_10[1]);
                         blk_accs_10[2] = __fmaf_rn(-blk_lv_2_46[3], blk_xh[23], blk_accs_10[2]);
                         blk_accs_10[3] = __fmaf_rn(-blk_lv_3_46[3], blk_xh[23], blk_accs_10[3]);
-                        float blk_lv_50[4];
+                        alignas(8) float blk_lv_50[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_50[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_50[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_50[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_50[(0) + 3]))
                             : "r"(blk_l_base + 7568));
-                        float blk_lv_1_47[4];
+                        alignas(8) float blk_lv_1_47[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_47[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_47[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_47[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_47[(0) + 3]))
                             : "r"(blk_l_base + 7808));
-                        float blk_lv_2_47[4];
+                        alignas(8) float blk_lv_2_47[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_47[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_47[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_47[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_47[(0) + 3]))
                             : "r"(blk_l_base + 8064));
-                        float blk_lv_3_47[4];
+                        alignas(8) float blk_lv_3_47[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_47[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_47[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_47[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_47[(0) + 3]))
                             : "r"(blk_l_base + 8320));
@@ -8817,23 +8817,23 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_10 = __fmaf_rn(-blk_ld_2_12[1], blk_xh[25], blk_acc_2_10);
                         blk_acc_2_10 = __fmaf_rn(-blk_ld_2_12[2], blk_xh[26], blk_acc_2_10);
                         blk_xh[27] = blk_xh[27] + blk_acc_2_10;
-                        float blk_lv_51[4];
+                        alignas(8) float blk_lv_51[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_51[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_51[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_51[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_51[(0) + 3]))
                             : "r"(blk_l_base + 7584));
-                        float blk_lv_1_48[4];
+                        alignas(8) float blk_lv_1_48[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_48[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_48[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_48[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_48[(0) + 3]))
                             : "r"(blk_l_base + 7824));
-                        float blk_lv_2_48[4];
+                        alignas(8) float blk_lv_2_48[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_48[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_48[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_48[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_48[(0) + 3]))
                             : "r"(blk_l_base + 8080));
-                        float blk_lv_3_48[4];
+                        alignas(8) float blk_lv_3_48[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_48[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_48[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_48[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_48[(0) + 3]))
                             : "r"(blk_l_base + 8336));
-                        float blk_accs_11[4] = {0};
+                        alignas(8) float blk_accs_11[4] = {0};
                         blk_accs_11[0] = __fmaf_rn(-blk_lv_50[0], blk_xh[0], blk_accs_11[0]);
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_47[0], blk_xh[0], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_47[0], blk_xh[0], blk_accs_11[2]);
@@ -8850,19 +8850,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_47[3], blk_xh[3], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_47[3], blk_xh[3], blk_accs_11[2]);
                         blk_accs_11[3] = __fmaf_rn(-blk_lv_3_47[3], blk_xh[3], blk_accs_11[3]);
-                        float blk_lv_52[4];
+                        alignas(8) float blk_lv_52[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_52[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_52[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_52[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_52[(0) + 3]))
                             : "r"(blk_l_base + 7600));
-                        float blk_lv_1_49[4];
+                        alignas(8) float blk_lv_1_49[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_49[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_49[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_49[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_49[(0) + 3]))
                             : "r"(blk_l_base + 7840));
-                        float blk_lv_2_49[4];
+                        alignas(8) float blk_lv_2_49[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_49[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_49[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_49[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_49[(0) + 3]))
                             : "r"(blk_l_base + 8096));
-                        float blk_lv_3_49[4];
+                        alignas(8) float blk_lv_3_49[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_49[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_49[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_49[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_49[(0) + 3]))
                             : "r"(blk_l_base + 8352));
@@ -8882,19 +8882,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_48[3], blk_xh[7], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_48[3], blk_xh[7], blk_accs_11[2]);
                         blk_accs_11[3] = __fmaf_rn(-blk_lv_3_48[3], blk_xh[7], blk_accs_11[3]);
-                        float blk_lv_53[4];
+                        alignas(8) float blk_lv_53[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_53[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_53[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_53[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_53[(0) + 3]))
                             : "r"(blk_l_base + 7616));
-                        float blk_lv_1_50[4];
+                        alignas(8) float blk_lv_1_50[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_50[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_50[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_50[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_50[(0) + 3]))
                             : "r"(blk_l_base + 7856));
-                        float blk_lv_2_50[4];
+                        alignas(8) float blk_lv_2_50[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_50[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_50[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_50[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_50[(0) + 3]))
                             : "r"(blk_l_base + 8112));
-                        float blk_lv_3_50[4];
+                        alignas(8) float blk_lv_3_50[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_50[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_50[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_50[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_50[(0) + 3]))
                             : "r"(blk_l_base + 8368));
@@ -8914,19 +8914,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_49[3], blk_xh[11], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_49[3], blk_xh[11], blk_accs_11[2]);
                         blk_accs_11[3] = __fmaf_rn(-blk_lv_3_49[3], blk_xh[11], blk_accs_11[3]);
-                        float blk_lv_54[4];
+                        alignas(8) float blk_lv_54[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_54[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_54[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_54[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_54[(0) + 3]))
                             : "r"(blk_l_base + 7632));
-                        float blk_lv_1_51[4];
+                        alignas(8) float blk_lv_1_51[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_51[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_51[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_51[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_51[(0) + 3]))
                             : "r"(blk_l_base + 7872));
-                        float blk_lv_2_51[4];
+                        alignas(8) float blk_lv_2_51[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_51[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_51[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_51[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_51[(0) + 3]))
                             : "r"(blk_l_base + 8128));
-                        float blk_lv_3_51[4];
+                        alignas(8) float blk_lv_3_51[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_51[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_51[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_51[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_51[(0) + 3]))
                             : "r"(blk_l_base + 8384));
@@ -8946,19 +8946,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_50[3], blk_xh[15], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_50[3], blk_xh[15], blk_accs_11[2]);
                         blk_accs_11[3] = __fmaf_rn(-blk_lv_3_50[3], blk_xh[15], blk_accs_11[3]);
-                        float blk_lv_55[4];
+                        alignas(8) float blk_lv_55[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_55[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_55[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_55[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_55[(0) + 3]))
                             : "r"(blk_l_base + 7648));
-                        float blk_lv_1_52[4];
+                        alignas(8) float blk_lv_1_52[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_52[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_52[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_52[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_52[(0) + 3]))
                             : "r"(blk_l_base + 7888));
-                        float blk_lv_2_52[4];
+                        alignas(8) float blk_lv_2_52[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_52[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_52[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_52[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_52[(0) + 3]))
                             : "r"(blk_l_base + 8144));
-                        float blk_lv_3_52[4];
+                        alignas(8) float blk_lv_3_52[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_52[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_52[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_52[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_52[(0) + 3]))
                             : "r"(blk_l_base + 8400));
@@ -8978,19 +8978,19 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_51[3], blk_xh[19], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_51[3], blk_xh[19], blk_accs_11[2]);
                         blk_accs_11[3] = __fmaf_rn(-blk_lv_3_51[3], blk_xh[19], blk_accs_11[3]);
-                        float blk_lv_56[4];
+                        alignas(8) float blk_lv_56[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_56[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_56[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_56[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_56[(0) + 3]))
                             : "r"(blk_l_base + 7664));
-                        float blk_lv_1_53[4];
+                        alignas(8) float blk_lv_1_53[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_53[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_53[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_53[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_1_53[(0) + 3]))
                             : "r"(blk_l_base + 7904));
-                        float blk_lv_2_53[4];
+                        alignas(8) float blk_lv_2_53[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_53[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_53[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_53[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_2_53[(0) + 3]))
                             : "r"(blk_l_base + 8160));
-                        float blk_lv_3_53[4];
+                        alignas(8) float blk_lv_3_53[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_53[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_53[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_53[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv_3_53[(0) + 3]))
                             : "r"(blk_l_base + 8416));
@@ -9010,15 +9010,15 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_accs_11[1] = __fmaf_rn(-blk_lv_1_52[3], blk_xh[23], blk_accs_11[1]);
                         blk_accs_11[2] = __fmaf_rn(-blk_lv_2_52[3], blk_xh[23], blk_accs_11[2]);
                         blk_accs_11[3] = __fmaf_rn(-blk_lv_3_52[3], blk_xh[23], blk_accs_11[3]);
-                        float blk_ld_15[4];
+                        alignas(8) float blk_ld_15[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_15[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_15[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_15[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_15[(0) + 3]))
                             : "r"(blk_l_base + 7920));
-                        float blk_ld_1_13[4];
+                        alignas(8) float blk_ld_1_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_1_13[(0) + 3]))
                             : "r"(blk_l_base + 8176));
-                        float blk_ld_2_13[4];
+                        alignas(8) float blk_ld_2_13[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_13[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_13[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_13[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_ld_2_13[(0) + 3]))
                             : "r"(blk_l_base + 8432));
@@ -9052,7 +9052,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_acc_2_11 = __fmaf_rn(-blk_ld_2_13[2], blk_xh[30], blk_acc_2_11);
                         blk_xh[31] = blk_xh[31] + blk_acc_2_11;
                     }
-                    unsigned int acc_w_bf16_60[16];
+                    alignas(8) unsigned int acc_w_bf16_60[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_xh[_lp*2 + 0], blk_xh[_lp*2+1 + 0]));
@@ -9084,13 +9084,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unsigned int blk_gb_5 = blk_b1_row + (unsigned int)((blk_lsw ^ 6) << 4);
                         unsigned int blk_gb_6 = blk_b1_row + (unsigned int)((blk_lsw ^ 7) << 4);
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb), "r"(acc_w_bf16_60[0]), "r"(acc_w_bf16_60[1]), "r"(acc_w_bf16_60[2]), "r"(acc_w_bf16_60[3]) : "memory");
-                        float _unpack_bf16_4[8];
+                        alignas(8) float _unpack_bf16_4[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&_unpack_bf16_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[_pair]) << 16);
                             (&_unpack_bf16_4[_pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[_pair]) & 0xffff0000u);
                         }
-                        float blk_lo8[8];
+                        alignas(8) float blk_lo8[8];
                         blk_lo8[0] = blk_xh[0] - _unpack_bf16_4[0];
                         blk_lo8[1] = blk_xh[1] - _unpack_bf16_4[1];
                         blk_lo8[2] = blk_xh[2] - _unpack_bf16_4[2];
@@ -9099,7 +9099,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_lo8[5] = blk_xh[5] - _unpack_bf16_4[5];
                         blk_lo8[6] = blk_xh[6] - _unpack_bf16_4[6];
                         blk_lo8[7] = blk_xh[7] - _unpack_bf16_4[7];
-                        unsigned int acc_w_bf16_60_1[4];
+                        alignas(8) unsigned int acc_w_bf16_60_1[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lo8[_lp*2 + 0], blk_lo8[_lp*2+1 + 0]));
@@ -9107,13 +9107,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         }
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb_3), "r"(acc_w_bf16_60_1[0]), "r"(acc_w_bf16_60_1[1]), "r"(acc_w_bf16_60_1[2]), "r"(acc_w_bf16_60_1[3]) : "memory");
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb_0), "r"(acc_w_bf16_60[4]), "r"(acc_w_bf16_60[5]), "r"(acc_w_bf16_60[6]), "r"(acc_w_bf16_60[7]) : "memory");
-                        float _unpack_bf16_5[8];
+                        alignas(8) float _unpack_bf16_5[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&_unpack_bf16_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[4 + _pair]) << 16);
                             (&_unpack_bf16_5[_pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[4 + _pair]) & 0xffff0000u);
                         }
-                        float blk_lo8_7[8];
+                        alignas(8) float blk_lo8_7[8];
                         blk_lo8_7[0] = blk_xh[8] - _unpack_bf16_5[0];
                         blk_lo8_7[1] = blk_xh[9] - _unpack_bf16_5[1];
                         blk_lo8_7[2] = blk_xh[10] - _unpack_bf16_5[2];
@@ -9122,7 +9122,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_lo8_7[5] = blk_xh[13] - _unpack_bf16_5[5];
                         blk_lo8_7[6] = blk_xh[14] - _unpack_bf16_5[6];
                         blk_lo8_7[7] = blk_xh[15] - _unpack_bf16_5[7];
-                        unsigned int acc_w_bf16_61[4];
+                        alignas(8) unsigned int acc_w_bf16_61[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lo8_7[_lp*2 + 0], blk_lo8_7[_lp*2+1 + 0]));
@@ -9130,13 +9130,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         }
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb_4), "r"(acc_w_bf16_61[0]), "r"(acc_w_bf16_61[1]), "r"(acc_w_bf16_61[2]), "r"(acc_w_bf16_61[3]) : "memory");
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb_1), "r"(acc_w_bf16_60[8]), "r"(acc_w_bf16_60[9]), "r"(acc_w_bf16_60[10]), "r"(acc_w_bf16_60[11]) : "memory");
-                        float _unpack_bf16_6[8];
+                        alignas(8) float _unpack_bf16_6[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&_unpack_bf16_6[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[8 + _pair]) << 16);
                             (&_unpack_bf16_6[_pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[8 + _pair]) & 0xffff0000u);
                         }
-                        float blk_lo8_8[8];
+                        alignas(8) float blk_lo8_8[8];
                         blk_lo8_8[0] = blk_xh[16] - _unpack_bf16_6[0];
                         blk_lo8_8[1] = blk_xh[17] - _unpack_bf16_6[1];
                         blk_lo8_8[2] = blk_xh[18] - _unpack_bf16_6[2];
@@ -9145,7 +9145,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_lo8_8[5] = blk_xh[21] - _unpack_bf16_6[5];
                         blk_lo8_8[6] = blk_xh[22] - _unpack_bf16_6[6];
                         blk_lo8_8[7] = blk_xh[23] - _unpack_bf16_6[7];
-                        unsigned int acc_w_bf16_62[4];
+                        alignas(8) unsigned int acc_w_bf16_62[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lo8_8[_lp*2 + 0], blk_lo8_8[_lp*2+1 + 0]));
@@ -9153,13 +9153,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         }
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb_5), "r"(acc_w_bf16_62[0]), "r"(acc_w_bf16_62[1]), "r"(acc_w_bf16_62[2]), "r"(acc_w_bf16_62[3]) : "memory");
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_gb_2), "r"(acc_w_bf16_60[12]), "r"(acc_w_bf16_60[13]), "r"(acc_w_bf16_60[14]), "r"(acc_w_bf16_60[15]) : "memory");
-                        float _unpack_bf16_7[8];
+                        alignas(8) float _unpack_bf16_7[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&_unpack_bf16_7[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[12 + _pair]) << 16);
                             (&_unpack_bf16_7[_pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[12 + _pair]) & 0xffff0000u);
                         }
-                        float blk_lo8_9[8];
+                        alignas(8) float blk_lo8_9[8];
                         blk_lo8_9[0] = blk_xh[24] - _unpack_bf16_7[0];
                         blk_lo8_9[1] = blk_xh[25] - _unpack_bf16_7[1];
                         blk_lo8_9[2] = blk_xh[26] - _unpack_bf16_7[2];
@@ -9168,7 +9168,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         blk_lo8_9[5] = blk_xh[29] - _unpack_bf16_7[5];
                         blk_lo8_9[6] = blk_xh[30] - _unpack_bf16_7[6];
                         blk_lo8_9[7] = blk_xh[31] - _unpack_bf16_7[7];
-                        unsigned int acc_w_bf16_63[4];
+                        alignas(8) unsigned int acc_w_bf16_63[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lo8_9[_lp*2 + 0], blk_lo8_9[_lp*2+1 + 0]));
@@ -9180,7 +9180,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         unsigned int blk_fa = blk_hb + (unsigned int)((1 - my_stage) * 4096);
                         unsigned int blk_fa_m = blk_fa - 64;
                         unsigned int blk_fa_p = blk_fa + 64;
-                        float _unpack_bf16_8[8];
+                        alignas(8) float _unpack_bf16_8[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&_unpack_bf16_8[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[_pair]) << 16);
@@ -9282,7 +9282,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_21 = static_cast<uint32_t>(blk_fb_6 + blk_fa + 896);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_21), "h"(_bits_21) : "memory");
                         }
-                        float unpack_bf16_r_r_r_r_r_r_0[8];
+                        alignas(8) float unpack_bf16_r_r_r_r_r_r_0[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&unpack_bf16_r_r_r_r_r_r_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[4 + _pair]) << 16);
@@ -9384,7 +9384,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_37 = static_cast<uint32_t>(blk_fb_6 + blk_fa + 1920);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_37), "h"(_bits_37) : "memory");
                         }
-                        float unpack_bf16_r_r_r_r_r_r_1[8];
+                        alignas(8) float unpack_bf16_r_r_r_r_r_r_1[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&unpack_bf16_r_r_r_r_r_r_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[8 + _pair]) << 16);
@@ -9486,7 +9486,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_53 = static_cast<uint32_t>(blk_fb_6 + blk_fa + 2944);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_53), "h"(_bits_53) : "memory");
                         }
-                        float unpack_bf16_r_r_r_r_r_r_2[8];
+                        alignas(8) float unpack_bf16_r_r_r_r_r_r_2[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&unpack_bf16_r_r_r_r_r_r_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_60[12 + _pair]) << 16);
@@ -9602,27 +9602,27 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     int blk_n21 = 31 + blk_i_a;
                     int blk_qa = blk_n21 >> 2;
                     unsigned int blk_rb21 = blk_l_base + (unsigned int)((4 * (2 * blk_qa * (blk_qa + 1) + (blk_n21 & 3) * (blk_qa + 1)) + blk_kh) * 4);
-                    float blk_lv8[8];
+                    alignas(8) float blk_lv8[8];
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[(0) + 3]))
                         : "r"(blk_rb21));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[4])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8[(4) + 3]))
                         : "r"(blk_rb21 + 16));
-                    unsigned int acc_w_bf16_64[4];
+                    alignas(8) unsigned int acc_w_bf16_64[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lv8[_lp*2 + 0], blk_lv8[_lp*2+1 + 0]));
                         acc_w_bf16_64[_lp] = *(uint32_t*)&_bf2;
                     }
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_ga), "r"(acc_w_bf16_64[0]), "r"(acc_w_bf16_64[1]), "r"(acc_w_bf16_64[2]), "r"(acc_w_bf16_64[3]) : "memory");
-                    float _unpack_bf16_12[8];
+                    alignas(8) float _unpack_bf16_12[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&_unpack_bf16_12[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_64[_pair]) << 16);
                         (&_unpack_bf16_12[_pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_64[_pair]) & 0xffff0000u);
                     }
-                    float blk_lo8a[8];
+                    alignas(8) float blk_lo8a[8];
                     blk_lo8a[0] = blk_lv8[0] - _unpack_bf16_12[0];
                     blk_lo8a[1] = blk_lv8[1] - _unpack_bf16_12[1];
                     blk_lo8a[2] = blk_lv8[2] - _unpack_bf16_12[2];
@@ -9631,34 +9631,34 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     blk_lo8a[5] = blk_lv8[5] - _unpack_bf16_12[5];
                     blk_lo8a[6] = blk_lv8[6] - _unpack_bf16_12[6];
                     blk_lo8a[7] = blk_lv8[7] - _unpack_bf16_12[7];
-                    unsigned int acc_w_bf16_65[4];
+                    alignas(8) unsigned int acc_w_bf16_65[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lo8a[_lp*2 + 0], blk_lo8a[_lp*2+1 + 0]));
                         acc_w_bf16_65[_lp] = *(uint32_t*)&_bf2;
                     }
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_ga_8), "r"(acc_w_bf16_65[0]), "r"(acc_w_bf16_65[1]), "r"(acc_w_bf16_65[2]), "r"(acc_w_bf16_65[3]) : "memory");
-                    float blk_lv8_10[8];
+                    alignas(8) float blk_lv8_10[8];
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[(0) + 3]))
                         : "r"(blk_rb21 + 32));
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[4])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&blk_lv8_10[(4) + 3]))
                         : "r"(blk_rb21 + 32 + 16));
-                    unsigned int acc_w_bf16_66[4];
+                    alignas(8) unsigned int acc_w_bf16_66[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lv8_10[_lp*2 + 0], blk_lv8_10[_lp*2+1 + 0]));
                         acc_w_bf16_66[_lp] = *(uint32_t*)&_bf2;
                     }
                     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(blk_ga_7), "r"(acc_w_bf16_66[0]), "r"(acc_w_bf16_66[1]), "r"(acc_w_bf16_66[2]), "r"(acc_w_bf16_66[3]) : "memory");
-                    float _unpack_bf16_13[8];
+                    alignas(8) float _unpack_bf16_13[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&_unpack_bf16_13[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_66[_pair]) << 16);
                         (&_unpack_bf16_13[_pair * 2])[1] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_66[_pair]) & 0xffff0000u);
                     }
-                    float blk_lo8a_11[8];
+                    alignas(8) float blk_lo8a_11[8];
                     blk_lo8a_11[0] = blk_lv8_10[0] - _unpack_bf16_13[0];
                     blk_lo8a_11[1] = blk_lv8_10[1] - _unpack_bf16_13[1];
                     blk_lo8a_11[2] = blk_lv8_10[2] - _unpack_bf16_13[2];
@@ -9667,7 +9667,7 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     blk_lo8a_11[5] = blk_lv8_10[5] - _unpack_bf16_13[5];
                     blk_lo8a_11[6] = blk_lv8_10[6] - _unpack_bf16_13[6];
                     blk_lo8a_11[7] = blk_lv8_10[7] - _unpack_bf16_13[7];
-                    unsigned int acc_w_bf16_67[4];
+                    alignas(8) unsigned int acc_w_bf16_67[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_lo8a_11[_lp*2 + 0], blk_lo8a_11[_lp*2+1 + 0]));
@@ -9677,8 +9677,8 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     asm volatile("barrier.sync 12, 128;" ::: "memory");
                     mbarrier_arrive(l_empty_addr);
-                    float blk_acc_t0[16] = {0};
-                    float blk_acc_t1[16] = {0};
+                    alignas(8) float blk_acc_t0[16] = {0};
+                    alignas(8) float blk_acc_t1[16] = {0};
                     asm volatile("" : "+f"(blk_acc_t0[0]) :: "memory");
                     asm volatile("" : "+f"(blk_acc_t0[1]) :: "memory");
                     asm volatile("" : "+f"(blk_acc_t0[2]) :: "memory");
@@ -9799,13 +9799,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     unsigned int blk_tb = blk_ainv_base + (unsigned int)(20480 + blk_q4 * 256 + blk_r7 * 2 + ((blk_half ^ blk_q4 & 1) << 5) + (blk_q4 >> 1 << 6));
                     unsigned int blk_tb_lo = blk_tb ^ 64;
                     if (my_stage == 0) {
-                        unsigned int acc_w_bf16_68[2];
+                        alignas(8) unsigned int acc_w_bf16_68[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t0[_lp*2 + 0], blk_acc_t0[_lp*2+1 + 0]));
                             acc_w_bf16_68[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_8[4];
+                        alignas(8) float unpack_bf16_8[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_8[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_68[_pair]) << 16);
@@ -9859,13 +9859,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_77 = static_cast<uint32_t>(blk_tb_lo + 128);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_77), "h"(_bits_77) : "memory");
                         }
-                        unsigned int blk_acc_t0_bf16[2];
+                        alignas(8) unsigned int blk_acc_t0_bf16[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t0[_lp*2 + 4], blk_acc_t0[_lp*2+1 + 4]));
                             blk_acc_t0_bf16[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_r_r_r_0[4];
+                        alignas(8) float unpack_bf16_r_r_r_0[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_r_r_r_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(blk_acc_t0_bf16[_pair]) << 16);
@@ -9919,13 +9919,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_85 = static_cast<uint32_t>(blk_tb_lo + 1152);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_85), "h"(_bits_85) : "memory");
                         }
-                        unsigned int blk_acc_t0_bf16_0[2];
+                        alignas(8) unsigned int blk_acc_t0_bf16_0[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t0[_lp*2 + 8], blk_acc_t0[_lp*2+1 + 8]));
                             blk_acc_t0_bf16_0[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_r_r_r_1[4];
+                        alignas(8) float unpack_bf16_r_r_r_1[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_r_r_r_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(blk_acc_t0_bf16_0[_pair]) << 16);
@@ -9979,13 +9979,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_93 = static_cast<uint32_t>(blk_tb_lo + 2176);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_93), "h"(_bits_93) : "memory");
                         }
-                        unsigned int blk_acc_t0_bf16_1[2];
+                        alignas(8) unsigned int blk_acc_t0_bf16_1[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t0[_lp*2 + 12], blk_acc_t0[_lp*2+1 + 12]));
                             blk_acc_t0_bf16_1[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_r_r_r_2[4];
+                        alignas(8) float unpack_bf16_r_r_r_2[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_r_r_r_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(blk_acc_t0_bf16_1[_pair]) << 16);
@@ -10040,13 +10040,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_101), "h"(_bits_101) : "memory");
                         }
                     } else {
-                        unsigned int acc_w_bf16_69[2];
+                        alignas(8) unsigned int acc_w_bf16_69[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t1[_lp*2 + 0], blk_acc_t1[_lp*2+1 + 0]));
                             acc_w_bf16_69[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_9[4];
+                        alignas(8) float unpack_bf16_9[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_9[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(acc_w_bf16_69[_pair]) << 16);
@@ -10100,13 +10100,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_109 = static_cast<uint32_t>(blk_tb_lo + 128);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_109), "h"(_bits_109) : "memory");
                         }
-                        unsigned int blk_acc_t0_bf16_2[2];
+                        alignas(8) unsigned int blk_acc_t0_bf16_2[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t1[_lp*2 + 4], blk_acc_t1[_lp*2+1 + 4]));
                             blk_acc_t0_bf16_2[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_r_r_r_3[4];
+                        alignas(8) float unpack_bf16_r_r_r_3[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_r_r_r_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(blk_acc_t0_bf16_2[_pair]) << 16);
@@ -10160,13 +10160,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_117 = static_cast<uint32_t>(blk_tb_lo + 1152);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_117), "h"(_bits_117) : "memory");
                         }
-                        unsigned int blk_acc_t0_bf16_2_1[2];
+                        alignas(8) unsigned int blk_acc_t0_bf16_2_1[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t1[_lp*2 + 8], blk_acc_t1[_lp*2+1 + 8]));
                             blk_acc_t0_bf16_2_1[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_r_r_r_4[4];
+                        alignas(8) float unpack_bf16_r_r_r_4[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_r_r_r_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(blk_acc_t0_bf16_2_1[_pair]) << 16);
@@ -10220,13 +10220,13 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                             uint32_t _addr_125 = static_cast<uint32_t>(blk_tb_lo + 2176);
                             asm volatile("st.shared.b16 [%0], %1;" :: "r"(_addr_125), "h"(_bits_125) : "memory");
                         }
-                        unsigned int blk_acc_t0_bf16_3[2];
+                        alignas(8) unsigned int blk_acc_t0_bf16_3[2];
                         #pragma unroll
                         for (int _lp = 0; _lp < 2; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_acc_t1[_lp*2 + 12], blk_acc_t1[_lp*2+1 + 12]));
                             blk_acc_t0_bf16_3[_lp] = *(uint32_t*)&_bf2;
                         }
-                        float unpack_bf16_r_r_r_5[4];
+                        alignas(8) float unpack_bf16_r_r_r_5[4];
                         #pragma unroll
                         for (int _pair = 0; _pair < 2; _pair++) {
                             (&unpack_bf16_r_r_r_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(blk_acc_t0_bf16_3[_pair]) << 16);
@@ -10283,8 +10283,8 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                     }
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     asm volatile("barrier.sync 12, 128;" ::: "memory");
-                    float blk_acc_y0[16] = {0};
-                    float blk_acc_y1[16] = {0};
+                    alignas(8) float blk_acc_y0[16] = {0};
+                    alignas(8) float blk_acc_y1[16] = {0};
                     asm volatile("" : "+f"(blk_acc_y0[0]) :: "memory");
                     asm volatile("" : "+f"(blk_acc_y0[1]) :: "memory");
                     asm volatile("" : "+f"(blk_acc_y0[2]) :: "memory");
@@ -11216,40 +11216,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1 = smem_beta[beta_elem_base + blk_n0 + 1];
                         float blk_bcn0 = blk_bn0;
                         float blk_bcn1 = blk_bn1;
-                        float blk_pa_1_0[2];
+                        alignas(8) float blk_pa_1_0[2];
                         blk_pa_1_0[0] = blk_acc_y0[0] * blk_bn0;
                         blk_pa_1_0[1] = blk_acc_y0[1] * blk_bn1;
-                        unsigned int acc_w_bf16_70[1];
+                        alignas(8) unsigned int acc_w_bf16_70[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_0[_lp*2 + 0], blk_pa_1_0[_lp*2+1 + 0]));
                             acc_w_bf16_70[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg), "r"(acc_w_bf16_70[0]) : "memory");
-                        float blk_pc_2_0[2];
+                        alignas(8) float blk_pc_2_0[2];
                         blk_pc_2_0[0] = __fmaf_rn(-blk_acc_y0[0], blk_bcn0, 0.0f);
                         blk_pc_2_0[1] = __fmaf_rn(-blk_acc_y0[1], blk_bcn1, 0.0f);
-                        unsigned int acc_w_bf16_71[1];
+                        alignas(8) unsigned int acc_w_bf16_71[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_0[_lp*2 + 0], blk_pc_2_0[_lp*2+1 + 0]));
                             acc_w_bf16_71[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg + 16384), "r"(acc_w_bf16_71[0]) : "memory");
-                        float blk_pa_1_1[2];
+                        alignas(8) float blk_pa_1_1[2];
                         blk_pa_1_1[0] = blk_acc_y0[2] * blk_bn0;
                         blk_pa_1_1[1] = blk_acc_y0[3] * blk_bn1;
-                        unsigned int acc_w_bf16_72[1];
+                        alignas(8) unsigned int acc_w_bf16_72[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_1[_lp*2 + 0], blk_pa_1_1[_lp*2+1 + 0]));
                             acc_w_bf16_72[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg + 1024), "r"(acc_w_bf16_72[0]) : "memory");
-                        float blk_pc_2_1[2];
+                        alignas(8) float blk_pc_2_1[2];
                         blk_pc_2_1[0] = __fmaf_rn(-blk_acc_y0[2], blk_bcn0, 0.0f);
                         blk_pc_2_1[1] = __fmaf_rn(-blk_acc_y0[3], blk_bcn1, 0.0f);
-                        unsigned int acc_w_bf16_73[1];
+                        alignas(8) unsigned int acc_w_bf16_73[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_1[_lp*2 + 0], blk_pc_2_1[_lp*2+1 + 0]));
@@ -11261,40 +11261,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_r_0 = smem_beta[beta_elem_base + blk_n0_r_0 + 1];
                         float blk_bcn0_r_0 = blk_bn0_r_0;
                         float blk_bcn1_r_0 = blk_bn1_r_0;
-                        float blk_pa_1_2[2];
+                        alignas(8) float blk_pa_1_2[2];
                         blk_pa_1_2[0] = blk_acc_y0[4] * blk_bn0_r_0;
                         blk_pa_1_2[1] = blk_acc_y0[5] * blk_bn1_r_0;
-                        unsigned int acc_w_bf16_74[1];
+                        alignas(8) unsigned int acc_w_bf16_74[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_2[_lp*2 + 0], blk_pa_1_2[_lp*2+1 + 0]));
                             acc_w_bf16_74[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_43), "r"(acc_w_bf16_74[0]) : "memory");
-                        float blk_pc_2_2[2];
+                        alignas(8) float blk_pc_2_2[2];
                         blk_pc_2_2[0] = __fmaf_rn(-blk_acc_y0[4], blk_bcn0_r_0, 0.0f);
                         blk_pc_2_2[1] = __fmaf_rn(-blk_acc_y0[5], blk_bcn1_r_0, 0.0f);
-                        unsigned int acc_w_bf16_75[1];
+                        alignas(8) unsigned int acc_w_bf16_75[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_2[_lp*2 + 0], blk_pc_2_2[_lp*2+1 + 0]));
                             acc_w_bf16_75[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_43 + 16384), "r"(acc_w_bf16_75[0]) : "memory");
-                        float blk_pa_1_3[2];
+                        alignas(8) float blk_pa_1_3[2];
                         blk_pa_1_3[0] = blk_acc_y0[6] * blk_bn0_r_0;
                         blk_pa_1_3[1] = blk_acc_y0[7] * blk_bn1_r_0;
-                        unsigned int acc_w_bf16_76[1];
+                        alignas(8) unsigned int acc_w_bf16_76[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_3[_lp*2 + 0], blk_pa_1_3[_lp*2+1 + 0]));
                             acc_w_bf16_76[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_43 + 1024), "r"(acc_w_bf16_76[0]) : "memory");
-                        float blk_pc_2_3[2];
+                        alignas(8) float blk_pc_2_3[2];
                         blk_pc_2_3[0] = __fmaf_rn(-blk_acc_y0[6], blk_bcn0_r_0, 0.0f);
                         blk_pc_2_3[1] = __fmaf_rn(-blk_acc_y0[7], blk_bcn1_r_0, 0.0f);
-                        unsigned int acc_w_bf16_77[1];
+                        alignas(8) unsigned int acc_w_bf16_77[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_3[_lp*2 + 0], blk_pc_2_3[_lp*2+1 + 0]));
@@ -11306,40 +11306,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_r_1 = smem_beta[beta_elem_base + blk_n0_r_1 + 1];
                         float blk_bcn0_r_1 = blk_bn0_r_1;
                         float blk_bcn1_r_1 = blk_bn1_r_1;
-                        float blk_pa_1_4[2];
+                        alignas(8) float blk_pa_1_4[2];
                         blk_pa_1_4[0] = blk_acc_y0[8] * blk_bn0_r_1;
                         blk_pa_1_4[1] = blk_acc_y0[9] * blk_bn1_r_1;
-                        unsigned int acc_w_bf16_78[1];
+                        alignas(8) unsigned int acc_w_bf16_78[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_4[_lp*2 + 0], blk_pa_1_4[_lp*2+1 + 0]));
                             acc_w_bf16_78[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_44), "r"(acc_w_bf16_78[0]) : "memory");
-                        float blk_pc_2_4[2];
+                        alignas(8) float blk_pc_2_4[2];
                         blk_pc_2_4[0] = __fmaf_rn(-blk_acc_y0[8], blk_bcn0_r_1, 0.0f);
                         blk_pc_2_4[1] = __fmaf_rn(-blk_acc_y0[9], blk_bcn1_r_1, 0.0f);
-                        unsigned int acc_w_bf16_79[1];
+                        alignas(8) unsigned int acc_w_bf16_79[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_4[_lp*2 + 0], blk_pc_2_4[_lp*2+1 + 0]));
                             acc_w_bf16_79[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_44 + 16384), "r"(acc_w_bf16_79[0]) : "memory");
-                        float blk_pa_1_5[2];
+                        alignas(8) float blk_pa_1_5[2];
                         blk_pa_1_5[0] = blk_acc_y0[10] * blk_bn0_r_1;
                         blk_pa_1_5[1] = blk_acc_y0[11] * blk_bn1_r_1;
-                        unsigned int acc_w_bf16_80[1];
+                        alignas(8) unsigned int acc_w_bf16_80[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_5[_lp*2 + 0], blk_pa_1_5[_lp*2+1 + 0]));
                             acc_w_bf16_80[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_44 + 1024), "r"(acc_w_bf16_80[0]) : "memory");
-                        float blk_pc_2_5[2];
+                        alignas(8) float blk_pc_2_5[2];
                         blk_pc_2_5[0] = __fmaf_rn(-blk_acc_y0[10], blk_bcn0_r_1, 0.0f);
                         blk_pc_2_5[1] = __fmaf_rn(-blk_acc_y0[11], blk_bcn1_r_1, 0.0f);
-                        unsigned int acc_w_bf16_81[1];
+                        alignas(8) unsigned int acc_w_bf16_81[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_5[_lp*2 + 0], blk_pc_2_5[_lp*2+1 + 0]));
@@ -11351,40 +11351,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_r_2 = smem_beta[beta_elem_base + blk_n0_r_2 + 1];
                         float blk_bcn0_r_2 = blk_bn0_r_2;
                         float blk_bcn1_r_2 = blk_bn1_r_2;
-                        float blk_pa_1_6[2];
+                        alignas(8) float blk_pa_1_6[2];
                         blk_pa_1_6[0] = blk_acc_y0[12] * blk_bn0_r_2;
                         blk_pa_1_6[1] = blk_acc_y0[13] * blk_bn1_r_2;
-                        unsigned int acc_w_bf16_82[1];
+                        alignas(8) unsigned int acc_w_bf16_82[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_6[_lp*2 + 0], blk_pa_1_6[_lp*2+1 + 0]));
                             acc_w_bf16_82[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_45), "r"(acc_w_bf16_82[0]) : "memory");
-                        float blk_pc_2_6[2];
+                        alignas(8) float blk_pc_2_6[2];
                         blk_pc_2_6[0] = __fmaf_rn(-blk_acc_y0[12], blk_bcn0_r_2, 0.0f);
                         blk_pc_2_6[1] = __fmaf_rn(-blk_acc_y0[13], blk_bcn1_r_2, 0.0f);
-                        unsigned int acc_w_bf16_83[1];
+                        alignas(8) unsigned int acc_w_bf16_83[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_6[_lp*2 + 0], blk_pc_2_6[_lp*2+1 + 0]));
                             acc_w_bf16_83[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_45 + 16384), "r"(acc_w_bf16_83[0]) : "memory");
-                        float blk_pa_1_7[2];
+                        alignas(8) float blk_pa_1_7[2];
                         blk_pa_1_7[0] = blk_acc_y0[14] * blk_bn0_r_2;
                         blk_pa_1_7[1] = blk_acc_y0[15] * blk_bn1_r_2;
-                        unsigned int acc_w_bf16_84[1];
+                        alignas(8) unsigned int acc_w_bf16_84[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_7[_lp*2 + 0], blk_pa_1_7[_lp*2+1 + 0]));
                             acc_w_bf16_84[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_45 + 1024), "r"(acc_w_bf16_84[0]) : "memory");
-                        float blk_pc_2_7[2];
+                        alignas(8) float blk_pc_2_7[2];
                         blk_pc_2_7[0] = __fmaf_rn(-blk_acc_y0[14], blk_bcn0_r_2, 0.0f);
                         blk_pc_2_7[1] = __fmaf_rn(-blk_acc_y0[15], blk_bcn1_r_2, 0.0f);
-                        unsigned int acc_w_bf16_85[1];
+                        alignas(8) unsigned int acc_w_bf16_85[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_7[_lp*2 + 0], blk_pc_2_7[_lp*2+1 + 0]));
@@ -11397,40 +11397,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_1 = smem_beta[beta_elem_base + blk_n0_1 + 1];
                         float blk_bcn0_1 = blk_bn0_1;
                         float blk_bcn1_1 = blk_bn1_1;
-                        float blk_pa_1_8[2];
+                        alignas(8) float blk_pa_1_8[2];
                         blk_pa_1_8[0] = blk_acc_y1[0] * blk_bn0_1;
                         blk_pa_1_8[1] = blk_acc_y1[1] * blk_bn1_1;
-                        unsigned int acc_w_bf16_86[1];
+                        alignas(8) unsigned int acc_w_bf16_86[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_8[_lp*2 + 0], blk_pa_1_8[_lp*2+1 + 0]));
                             acc_w_bf16_86[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg), "r"(acc_w_bf16_86[0]) : "memory");
-                        float blk_pc_2_8[2];
+                        alignas(8) float blk_pc_2_8[2];
                         blk_pc_2_8[0] = __fmaf_rn(-blk_acc_y1[0], blk_bcn0_1, 0.0f);
                         blk_pc_2_8[1] = __fmaf_rn(-blk_acc_y1[1], blk_bcn1_1, 0.0f);
-                        unsigned int acc_w_bf16_87[1];
+                        alignas(8) unsigned int acc_w_bf16_87[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_8[_lp*2 + 0], blk_pc_2_8[_lp*2+1 + 0]));
                             acc_w_bf16_87[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg + 16384), "r"(acc_w_bf16_87[0]) : "memory");
-                        float blk_pa_1_9[2];
+                        alignas(8) float blk_pa_1_9[2];
                         blk_pa_1_9[0] = blk_acc_y1[2] * blk_bn0_1;
                         blk_pa_1_9[1] = blk_acc_y1[3] * blk_bn1_1;
-                        unsigned int acc_w_bf16_88[1];
+                        alignas(8) unsigned int acc_w_bf16_88[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_9[_lp*2 + 0], blk_pa_1_9[_lp*2+1 + 0]));
                             acc_w_bf16_88[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg + 1024), "r"(acc_w_bf16_88[0]) : "memory");
-                        float blk_pc_2_9[2];
+                        alignas(8) float blk_pc_2_9[2];
                         blk_pc_2_9[0] = __fmaf_rn(-blk_acc_y1[2], blk_bcn0_1, 0.0f);
                         blk_pc_2_9[1] = __fmaf_rn(-blk_acc_y1[3], blk_bcn1_1, 0.0f);
-                        unsigned int acc_w_bf16_89[1];
+                        alignas(8) unsigned int acc_w_bf16_89[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_9[_lp*2 + 0], blk_pc_2_9[_lp*2+1 + 0]));
@@ -11442,40 +11442,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_r_3 = smem_beta[beta_elem_base + blk_n0_r_3 + 1];
                         float blk_bcn0_r_3 = blk_bn0_r_3;
                         float blk_bcn1_r_3 = blk_bn1_r_3;
-                        float blk_pa_1_10[2];
+                        alignas(8) float blk_pa_1_10[2];
                         blk_pa_1_10[0] = blk_acc_y1[4] * blk_bn0_r_3;
                         blk_pa_1_10[1] = blk_acc_y1[5] * blk_bn1_r_3;
-                        unsigned int acc_w_bf16_90[1];
+                        alignas(8) unsigned int acc_w_bf16_90[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_10[_lp*2 + 0], blk_pa_1_10[_lp*2+1 + 0]));
                             acc_w_bf16_90[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_43), "r"(acc_w_bf16_90[0]) : "memory");
-                        float blk_pc_2_10[2];
+                        alignas(8) float blk_pc_2_10[2];
                         blk_pc_2_10[0] = __fmaf_rn(-blk_acc_y1[4], blk_bcn0_r_3, 0.0f);
                         blk_pc_2_10[1] = __fmaf_rn(-blk_acc_y1[5], blk_bcn1_r_3, 0.0f);
-                        unsigned int acc_w_bf16_91[1];
+                        alignas(8) unsigned int acc_w_bf16_91[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_10[_lp*2 + 0], blk_pc_2_10[_lp*2+1 + 0]));
                             acc_w_bf16_91[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_43 + 16384), "r"(acc_w_bf16_91[0]) : "memory");
-                        float blk_pa_1_11[2];
+                        alignas(8) float blk_pa_1_11[2];
                         blk_pa_1_11[0] = blk_acc_y1[6] * blk_bn0_r_3;
                         blk_pa_1_11[1] = blk_acc_y1[7] * blk_bn1_r_3;
-                        unsigned int acc_w_bf16_92[1];
+                        alignas(8) unsigned int acc_w_bf16_92[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_11[_lp*2 + 0], blk_pa_1_11[_lp*2+1 + 0]));
                             acc_w_bf16_92[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_43 + 1024), "r"(acc_w_bf16_92[0]) : "memory");
-                        float blk_pc_2_11[2];
+                        alignas(8) float blk_pc_2_11[2];
                         blk_pc_2_11[0] = __fmaf_rn(-blk_acc_y1[6], blk_bcn0_r_3, 0.0f);
                         blk_pc_2_11[1] = __fmaf_rn(-blk_acc_y1[7], blk_bcn1_r_3, 0.0f);
-                        unsigned int acc_w_bf16_93[1];
+                        alignas(8) unsigned int acc_w_bf16_93[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_11[_lp*2 + 0], blk_pc_2_11[_lp*2+1 + 0]));
@@ -11487,40 +11487,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_r_4 = smem_beta[beta_elem_base + blk_n0_r_4 + 1];
                         float blk_bcn0_r_4 = blk_bn0_r_4;
                         float blk_bcn1_r_4 = blk_bn1_r_4;
-                        float blk_pa_1_12[2];
+                        alignas(8) float blk_pa_1_12[2];
                         blk_pa_1_12[0] = blk_acc_y1[8] * blk_bn0_r_4;
                         blk_pa_1_12[1] = blk_acc_y1[9] * blk_bn1_r_4;
-                        unsigned int acc_w_bf16_94[1];
+                        alignas(8) unsigned int acc_w_bf16_94[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_12[_lp*2 + 0], blk_pa_1_12[_lp*2+1 + 0]));
                             acc_w_bf16_94[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_44), "r"(acc_w_bf16_94[0]) : "memory");
-                        float blk_pc_2_12[2];
+                        alignas(8) float blk_pc_2_12[2];
                         blk_pc_2_12[0] = __fmaf_rn(-blk_acc_y1[8], blk_bcn0_r_4, 0.0f);
                         blk_pc_2_12[1] = __fmaf_rn(-blk_acc_y1[9], blk_bcn1_r_4, 0.0f);
-                        unsigned int acc_w_bf16_95[1];
+                        alignas(8) unsigned int acc_w_bf16_95[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_12[_lp*2 + 0], blk_pc_2_12[_lp*2+1 + 0]));
                             acc_w_bf16_95[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_44 + 16384), "r"(acc_w_bf16_95[0]) : "memory");
-                        float blk_pa_1_13[2];
+                        alignas(8) float blk_pa_1_13[2];
                         blk_pa_1_13[0] = blk_acc_y1[10] * blk_bn0_r_4;
                         blk_pa_1_13[1] = blk_acc_y1[11] * blk_bn1_r_4;
-                        unsigned int acc_w_bf16_96[1];
+                        alignas(8) unsigned int acc_w_bf16_96[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_13[_lp*2 + 0], blk_pa_1_13[_lp*2+1 + 0]));
                             acc_w_bf16_96[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_44 + 1024), "r"(acc_w_bf16_96[0]) : "memory");
-                        float blk_pc_2_13[2];
+                        alignas(8) float blk_pc_2_13[2];
                         blk_pc_2_13[0] = __fmaf_rn(-blk_acc_y1[10], blk_bcn0_r_4, 0.0f);
                         blk_pc_2_13[1] = __fmaf_rn(-blk_acc_y1[11], blk_bcn1_r_4, 0.0f);
-                        unsigned int acc_w_bf16_97[1];
+                        alignas(8) unsigned int acc_w_bf16_97[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_13[_lp*2 + 0], blk_pc_2_13[_lp*2+1 + 0]));
@@ -11532,40 +11532,40 @@ kernel_cake_gdp_c8580552e73f2264f8eb(const __grid_constant__ CUtensorMap Q, cons
                         float blk_bn1_r_5 = smem_beta[beta_elem_base + blk_n0_r_5 + 1];
                         float blk_bcn0_r_5 = blk_bn0_r_5;
                         float blk_bcn1_r_5 = blk_bn1_r_5;
-                        float blk_pa_1_14[2];
+                        alignas(8) float blk_pa_1_14[2];
                         blk_pa_1_14[0] = blk_acc_y1[12] * blk_bn0_r_5;
                         blk_pa_1_14[1] = blk_acc_y1[13] * blk_bn1_r_5;
-                        unsigned int acc_w_bf16_98[1];
+                        alignas(8) unsigned int acc_w_bf16_98[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_14[_lp*2 + 0], blk_pa_1_14[_lp*2+1 + 0]));
                             acc_w_bf16_98[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_45), "r"(acc_w_bf16_98[0]) : "memory");
-                        float blk_pc_2_14[2];
+                        alignas(8) float blk_pc_2_14[2];
                         blk_pc_2_14[0] = __fmaf_rn(-blk_acc_y1[12], blk_bcn0_r_5, 0.0f);
                         blk_pc_2_14[1] = __fmaf_rn(-blk_acc_y1[13], blk_bcn1_r_5, 0.0f);
-                        unsigned int acc_w_bf16_99[1];
+                        alignas(8) unsigned int acc_w_bf16_99[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_14[_lp*2 + 0], blk_pc_2_14[_lp*2+1 + 0]));
                             acc_w_bf16_99[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_45 + 16384), "r"(acc_w_bf16_99[0]) : "memory");
-                        float blk_pa_1_15[2];
+                        alignas(8) float blk_pa_1_15[2];
                         blk_pa_1_15[0] = blk_acc_y1[14] * blk_bn0_r_5;
                         blk_pa_1_15[1] = blk_acc_y1[15] * blk_bn1_r_5;
-                        unsigned int acc_w_bf16_100[1];
+                        alignas(8) unsigned int acc_w_bf16_100[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pa_1_15[_lp*2 + 0], blk_pa_1_15[_lp*2+1 + 0]));
                             acc_w_bf16_100[_lp] = *(uint32_t*)&_bf2;
                         }
                         asm volatile("st.shared.b32 [%0], %1;" :: "r"(blk_ybg_45 + 1024), "r"(acc_w_bf16_100[0]) : "memory");
-                        float blk_pc_2_15[2];
+                        alignas(8) float blk_pc_2_15[2];
                         blk_pc_2_15[0] = __fmaf_rn(-blk_acc_y1[14], blk_bcn0_r_5, 0.0f);
                         blk_pc_2_15[1] = __fmaf_rn(-blk_acc_y1[15], blk_bcn1_r_5, 0.0f);
-                        unsigned int acc_w_bf16_101[1];
+                        alignas(8) unsigned int acc_w_bf16_101[1];
                         #pragma unroll
                         for (int _lp = 0; _lp < 1; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(blk_pc_2_15[_lp*2 + 0], blk_pc_2_15[_lp*2+1 + 0]));

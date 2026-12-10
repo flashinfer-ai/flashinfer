@@ -45,6 +45,7 @@ import contextlib
 import functools
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -205,6 +206,32 @@ def _age_s(path: Path) -> float:
 # ---------------------------------------------------------------------------
 
 
+# curl's exit codes for a certificate it cannot verify or CA certificates it
+# cannot use, and for a TLS handshake that failed.
+CERTIFICATE_ERRORS = (60, 77)
+HANDSHAKE_ERRORS = (35,)
+# Why SCANNER_LINK went unanswered, when it was not for being off NVIDIA's
+# network: "untrusted", "handshake" or "no curl".
+_link_failure = ""
+# A browser on NVIDIA's network or VPN trusts the link, and the project page it
+# opens has an address git clones from.
+BROWSER_HINT = (
+    f"open {SCANNER_LINK} in a browser on NVIDIA's network or VPN, and paste the "
+    "address of the page it opens"
+)
+
+
+def _link_failure_reason() -> str:
+    """Why SCANNER_LINK went unanswered on this machine, or "" if for the network."""
+    return {
+        # As in the devcontainers, whose images lack NVIDIA's certificates.
+        "untrusted": f"this machine does not trust the certificate of {SCANNER_LINK} "
+        "(NVIDIA's certificates are missing, as in the devcontainers)",
+        "handshake": f"this machine could not make a secure connection to {SCANNER_LINK}",
+        "no curl": f"curl, which looks up {SCANNER_LINK}, is not installed",
+    }.get(_link_failure, "")
+
+
 @functools.lru_cache(maxsize=None)
 def _scanner_link_target() -> str:
     """Return the clone address SCANNER_LINK redirects to, or "" without one.
@@ -214,7 +241,9 @@ def _scanner_link_target() -> str:
     checks it against the system's trust store, which on macOS holds NVIDIA's
     certificates where Python's often does not.
     """
+    global _link_failure
     if shutil.which("curl") is None:
+        _link_failure = "no curl"
         return ""
     try:
         result = subprocess.run(
@@ -240,6 +269,10 @@ def _scanner_link_target() -> str:
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
+    if result.returncode in CERTIFICATE_ERRORS:
+        _link_failure = "untrusted"
+    elif result.returncode in HANDSHAKE_ERRORS:
+        _link_failure = "handshake"
     target = result.stdout.strip() if result.returncode == 0 else ""
     try:
         url = urlparse(target)
@@ -287,7 +320,7 @@ def detect(root: Path) -> str:
     # Only NVIDIA environments can have the internal scanner, or its location.
     if _is_checkout(_cache_dir()):
         return "guardword scanner checkout on this machine"
-    if os.environ.get("FLASHINFER_SCAN_REPO_URL"):
+    if _clone_address(os.environ.get("FLASHINFER_SCAN_REPO_URL", "")):
         return "FLASHINFER_SCAN_REPO_URL is set"
     checked = _common_dir(root) / DETECTION_MARKER
     if _age_s(checked) < DETECTION_TTL_S:
@@ -303,6 +336,13 @@ def detect(root: Path) -> str:
     else:
         with contextlib.suppress(OSError):
             checked.touch()
+        # An answer that cannot be verified recognizes no one, but NVIDIA's
+        # machines without its certificates give one.
+        if _link_failure == "untrusted":
+            _say(
+                f"{SCANNER_LINK} answered, but this machine does not trust its "
+                f"certificate. NVIDIA contributors: {SETUP_HINT}"
+            )
         return ""
     # Recorded where the opt-out goes, so leaving the network or an expired gh
     # login does not turn the checks off, in this clone or any other.
@@ -366,14 +406,62 @@ def _attended() -> bool:
     return _has_terminal() or any(os.environ.get(name) for name in SESSION_MARKERS)
 
 
+def _clone_address(text: str) -> str:
+    """The repository address in `text`, which may come from an address bar.
+
+    git clones from a project page's address, with or without .git, but not
+    from that of a page within the project, after "/-/".
+    """
+    text = text.strip()
+    return text.split("/-/", 1)[0] if text.lower().startswith("https://") else text
+
+
 def _scanner_url(root: Path) -> str:
-    url = os.environ.get("FLASHINFER_SCAN_REPO_URL")
+    url = _clone_address(os.environ.get("FLASHINFER_SCAN_REPO_URL", ""))
     if url:
         return url
     cache = _cache_dir()
     if not (cache / ".git").exists():
         return ""
     return _git(cache, "remote", "get-url", "origin", env=_clean_env(root))
+
+
+def _unverified_scanner_note(root: Path) -> str:
+    """A note when git skips certificate checks for the scanner, or "".
+
+    Some contributors turn the checks off where NVIDIA's certificates are
+    missing. That also leaves the scanner's clone and updates unverified, and
+    the checks run the scanner's code.
+    """
+    cache = _cache_dir()
+    checkout = (cache / ".git").exists()
+    # A checkout updates from its own origin; the variable only picks the clone.
+    url = (
+        _git(cache, "remote", "get-url", "origin", env=_clean_env(root))
+        if checkout
+        else _clone_address(os.environ.get("FLASHINFER_SCAN_REPO_URL", ""))
+    )
+    if url and not url.lower().startswith("https://"):
+        return ""
+    if "GIT_SSL_NO_VERIFY" in os.environ:
+        setting = "GIT_SSL_NO_VERIFY is set"
+    else:
+        where = cache if checkout else root
+        lookup = (
+            ["--get-urlmatch", "http.sslVerify", url]
+            if url
+            else ["--get", "http.sslVerify"]
+        )
+        verify = _git(where, "config", "--type=bool", *lookup, env=_clean_env(root))
+        if verify != "false":
+            return ""
+        setting = "http.sslVerify is false"
+    return (
+        f"git skips certificate checks for the scanner ({setting}), so its "
+        "updates are not verified: anyone who can intercept your connection to "
+        "the scanner's repository could change the code these checks run. "
+        "Install NVIDIA's certificates and turn the checks back on."
+    )
 
 
 def _can_clone_into(cache: Path) -> bool:
@@ -387,6 +475,15 @@ def _can_clone_into(cache: Path) -> bool:
         return False
 
 
+# git's errors, with any of its TLS libraries, for a certificate it does not
+# trust.
+GIT_CERTIFICATE_REFUSED = re.compile(
+    r"SSL certificate problem|certificate verif|peer certificate", re.IGNORECASE
+)
+# Whether the last clone was refused for the repository's certificate.
+_clone_untrusted = False
+
+
 def _fetch_scanner(
     root: Path, *, url: str = "", prompt: bool = False, quiet: bool = True
 ) -> Path | None:
@@ -395,6 +492,7 @@ def _fetch_scanner(
     Once the runner is there it keeps the checkout up to date itself. With
     `prompt`, ssh may ask for a key's passphrase; `quiet` hides git's messages.
     """
+    global _clone_untrusted
     cache = _cache_dir()
     # Without one, the repository's default branch, which its owners choose.
     branch = os.environ.get("FLASHINFER_SCAN_REPO_BRANCH")
@@ -412,15 +510,27 @@ def _fetch_scanner(
     # timeout would kill git but leave ssh reading from their terminal.
     attended = prompt and _has_terminal()
     try:
-        subprocess.run(
+        # ssh and git prompt on the terminal itself, not on stderr.
+        result = subprocess.run(
             cmd,
             env=_network_env(root, prompt=prompt),
-            capture_output=quiet,
+            stdout=subprocess.PIPE if quiet else None,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
             timeout=None if attended else NETWORK_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
         if cloning:
             shutil.rmtree(cache, ignore_errors=True)
+    else:
+        if not quiet:
+            sys.stderr.write(result.stderr)
+        _clone_untrusted = (
+            cloning
+            and result.returncode != 0
+            and GIT_CERTIFICATE_REFUSED.search(result.stderr) is not None
+        )
     return _runner()
 
 
@@ -434,10 +544,22 @@ def _scanner_problem(root: Path, url: str = "") -> str:
         )
     if not _can_clone_into(cache):
         return f"{cache} is not a scanner checkout; remove it"
+    if _clone_untrusted:
+        return (
+            "the scanner could not be cloned: git does not trust the certificate of "
+            "its repository (this machine's certificates may be missing or out of "
+            "date)"
+        )
     if url or _scanner_url(root):
         return (
             "the scanner is not cloned yet; cloning it needs the right location, "
             "VPN access, and access to the scanner repository"
+        )
+    reason = _link_failure_reason()
+    if reason:
+        return (
+            f"the scanner is not set up; {reason}. To set it up, {BROWSER_HINT} "
+            "into setup, or set FLASHINFER_SCAN_REPO_URL"
         )
     return (
         f"the scanner is not set up; it is found through {SCANNER_LINK} on "
@@ -730,11 +852,15 @@ def _set_up_scanner(root: Path, *, interactive: bool) -> bool:
         url = _scanner_link_target()
         _say(f"Found the scanner through {SCANNER_LINK}.")
     if not url and interactive:
-        url = input(
-            f"{PREFIX} {SCANNER_LINK} only answers on NVIDIA's network or VPN. "
-            "Connect and run setup again, or paste the scanner repository "
-            "location from the internal setup instructions: "
-        ).strip()
+        reason = _link_failure_reason()
+        if reason:
+            ask = f"{reason[0].upper()}{reason[1:]}. {BROWSER_HINT[0].upper()}{BROWSER_HINT[1:]}"
+        else:
+            ask = (
+                f"{SCANNER_LINK} only answers on NVIDIA's network or VPN. Connect "
+                f"and run setup again, or {BROWSER_HINT}"
+            )
+        url = _clone_address(input(f"{PREFIX} {ask}: "))
     if (
         url
         and _fetch_scanner(root, url=url, prompt=interactive, quiet=not interactive)
@@ -812,6 +938,9 @@ def run_status(root: Path) -> int:
         )
     runner = _runner()
     if runner is None:
+        if not _scanner_url(root):
+            # Finds out whether the link's certificate is the problem.
+            _scanner_link_target()
         problems.append(_scanner_problem(root))
     else:
         report = subprocess.run(
@@ -848,6 +977,9 @@ def run_status(root: Path) -> int:
             "commits are neither formatted nor scanned until the pre-commit "
             "framework's hook is installed: pre-commit install"
         )
+    unverified = _unverified_scanner_note(root)
+    if unverified:
+        notes.append(unverified)
 
     if not problems:
         _say(f"Guardword checks are active ({reason}).")
@@ -857,6 +989,8 @@ def run_status(root: Path) -> int:
     _say("Guardword checks are NOT active:")
     for problem in problems:
         _say(f"  {problem}")
+    if unverified:
+        _say(f"  Note: {unverified}")
     if opted_out:
         _say(f"To opt back in: {_opt_back_in_command(root)}")
         return 1

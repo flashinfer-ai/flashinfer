@@ -51,21 +51,6 @@ static constexpr int kDefaultReservedSMsForOverlapping = 8;
 static constexpr char kReservedSMsForOverlappingEnv[] =
     "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS";
 
-// PDL trigger for a routing kernel whose global writes are read by the kernels after it. Every
-// thread of the CTA must call it after its last global write.
-// - The trigger counts for the whole CTA as soon as one thread runs it, so without the barrier
-//   a thread that finishes early lets the next kernel start while other threads still write.
-// - A trigger is not a memory fence. Writes are guaranteed visible at the start of the dependent
-//   grid only if a GPU-scope release fence comes before the trigger in the triggering thread
-//   (PTX ISA, griddepcontrol). The fence after the barrier covers the writes of the whole CTA.
-__device__ __forceinline__ void triggerDependentLaunchAfterWrites() {
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  __syncthreads();
-  __threadfence();
-  cudaTriggerProgrammaticLaunchCompletion();
-#endif
-}
-
 // Parsed reserved-SM value and whether it came from the environment.
 struct ReservedSMsForOverlappingConfig {
   // Number of SMs to reserve for overlapping kernels.
@@ -110,6 +95,25 @@ inline CoopLaunchSMCounts getCoopLaunchSMCounts(int smCount) {
   return CoopLaunchSMCounts{smCount - reservedSms, reservedSms};
 }
 
+// The cooperative permutation kernel has one thread per expert. With many routes per thread, the
+// wide variant runs CoopKernelWideNumThreads threads per CTA instead, so a CTA keeps more routes
+// in flight to hide the packed-TopK load and shared-memory atomic latency; threads at or above
+// the expert count only process routes. Below CoopKernelWideMinExpandedIdxPerThread routes per
+// expert thread, the larger CTA's longer block-wide scan and barriers cost more than they save.
+static constexpr int CoopKernelWideNumThreads = 1024;
+static constexpr int CoopKernelWideMaxExpandedIdxPerThread = 16;
+static constexpr int CoopKernelWideMinExpandedIdxPerThread = 4;
+
+inline bool useWideCoopKernel(int32_t numBlocksCoop, uint32_t numThreadsCoop, int32_t numTokens,
+                              int32_t topK) {
+  int64_t const expandedIdxSize = int64_t{numTokens} * topK;
+  return numThreadsCoop < CoopKernelWideNumThreads &&
+         expandedIdxSize >
+             int64_t{CoopKernelWideMinExpandedIdxPerThread} * numBlocksCoop * numThreadsCoop &&
+         expandedIdxSize <= int64_t{CoopKernelWideMaxExpandedIdxPerThread} * numBlocksCoop *
+                                CoopKernelWideNumThreads;
+}
+
 inline void logCoopLaunchSMCounts(CoopLaunchSMCounts const& counts) {
   static bool logged = false;
   if (!logged) {
@@ -141,6 +145,11 @@ __forceinline__ __device__ float loadScalar(void const* ptr, int idx,
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static __device__ inline float sigmoid_accurate(float x) { return 0.5f * tanhf(0.5f * x) + 0.5f; }
+
+/// The 1 / (1 + exp(-x)) form of torch.sigmoid. Unlike sigmoid_accurate, it keeps its relative
+/// precision for very negative x down to about -87: tanhf rounds to -1 near x = -18, so
+/// sigmoid_accurate returns 0 there, while sigmoid(-20) is still 2.06e-9.
+static __device__ inline float sigmoid_exp(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -197,6 +206,33 @@ __device__ __forceinline__ void initRoutingTilePadding(int32_t* tokenIdx, int32_
   }
   for (; begin < end; ++begin) {
     tokenIdx[begin] = -1;
+  }
+}
+
+// Optional padding for consumers that gather expanded token/top-k indices.
+// Cluster blocks share the aligned stores through rank and stride.
+template <typename Params>
+__device__ __forceinline__ void initRoutingExpandedIdxPadding(Params const& params, int32_t begin,
+                                                              int32_t end, int32_t rank = 0,
+                                                              int32_t stride = 1) {
+  if (!params.mFillExpandedIdxPadding) return;
+  int32_t* indices = params.mPtrPermutedIdxToExpandedIdx;
+  if (indices == nullptr) return;
+  int32_t const value = params.mExpandedIdxPadding;
+  // Keep vector stores aligned even when the caller supplies an offset view.
+  int32_t const head = min(
+      end,
+      begin + static_cast<int32_t>(
+                  (alignof(int4) - reinterpret_cast<uintptr_t>(indices + begin) % alignof(int4)) %
+                  alignof(int4)) /
+                  static_cast<int32_t>(sizeof(int32_t)));
+  int32_t const tail = head + (end - head) / 4 * 4;
+  if (rank == 0) {
+    for (int32_t i = begin; i < head; ++i) indices[i] = value;
+    for (int32_t i = tail; i < end; ++i) indices[i] = value;
+  }
+  for (int32_t i = head + rank * 4; i < tail; i += stride * 4) {
+    *reinterpret_cast<int4*>(indices + i) = make_int4(value, value, value, value);
   }
 }
 
@@ -535,6 +571,12 @@ __device__ void routingPermutation(KernelParams params,
         offset = mulTileN<int32_t>(ctaOffset[e], params.mTileTokensDim);
       }
 
+      // Share expanded-map padding across cluster blocks; a small batch may have
+      // only one tile per expert, leaving all other blocks idle in the CTA loop.
+      initRoutingExpandedIdxPadding(params, offset + count[e],
+                                    offset + numCta[e] * params.mTileTokensDim, clusterBlockRank,
+                                    NumBlocks);
+
       // write expert offsets to shared
       smemExpertOffset[expert] = offset + blockExpertOffset[e];
     }
@@ -598,11 +640,11 @@ __device__ void routingPermutation(KernelParams params,
   // mPtrCtaIdxXyToMnLimit, mPtrNumNonExitingCtas, mPtrPermutedIdxSize, AND
   // mPtrExpandedIdxToPermutedIdx / mPtrPermutedIdxToTokenIdx.
   // Triggering before the permutation writes causes the consumer to read stale data → NaN.
-  // The trigger takes effect for the whole CTA when its first thread reaches it, so trigger only
-  // after every thread of the CTA has written its part (see triggerDependentLaunchAfterWrites).
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -836,6 +878,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
         }
         params.mPtrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
         initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+        initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
       }
     }
   }
@@ -984,11 +1027,12 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     }
   }
 
-  // Trigger the secondary kernel only after every thread of the CTA wrote its permutation
-  // indices (see routingPermutation).
+  // Trigger the secondary kernel after writing the permutation indices.
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1036,14 +1080,17 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 //
 // The kernel handles both mPtrTopKIds and mPtrTopKPacked input formats.
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-template <typename KernelParams>
-__global__ void __launch_bounds__(KernelParams::MaxNumExperts)
-    routingIndicesCoopKernel(KernelParams params) {
+// NumThreads is MaxNumExperts (routingIndicesCoopKernel) or CoopKernelWideNumThreads
+// (routingIndicesCoopKernelWide); GenericExpandedIdxPerThread is the per-thread route capacity.
+template <typename KernelParams, int NumThreads, int GenericExpandedIdxPerThread>
+__device__ __forceinline__ void routingIndicesCoopKernelImpl(KernelParams const& params) {
   // number of experts is bounded by number of threads (coop kernel requires MaxNumExperts <= 1024)
   using OutputT = typename KernelParams::OutputT;
   static constexpr int MaxNumExperts = KernelParams::MaxNumExperts;
-  static constexpr int NumThreads = MaxNumExperts;
-  static_assert(MaxNumExperts <= 1024, "Coop kernel requires MaxNumExperts <= 1024");
+  static_assert(MaxNumExperts <= NumThreads && NumThreads <= 1024,
+                "Coop kernel requires MaxNumExperts <= NumThreads <= 1024");
+  // Threads at or above MaxNumExperts (wide variant only) process routes but own no expert.
+  bool const ownsExpert = NumThreads == MaxNumExperts || threadIdx.x < MaxNumExperts;
 
   __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
   __shared__ int32_t __align__(128) smemExpertOffset[MaxNumExperts];
@@ -1055,8 +1102,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   // range explicit lets the compiler scalarize the expert/offset state instead
   // of spilling the generic 64-entry arrays to local memory.
   static constexpr int MaxExpandedIdxPerThread =
-      topk::isInHighExpertLaneOwnedTopKRange(MaxNumExperts, KernelParams::MaxNumTopExperts) ? 4
-                                                                                            : 64;
+      topk::isInHighExpertLaneOwnedTopKRange(MaxNumExperts, KernelParams::MaxNumTopExperts)
+          ? 4
+          : GenericExpandedIdxPerThread;
 
   // Initialize grid.
   cg::grid_group grid = cg::this_grid();
@@ -1102,8 +1150,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   int32_t const idxEnd =
       contiguousWindows ? min(expandedIdxSize, (gridBlockIdx + 1) * idxPerBlock) : expandedIdxSize;
 
-  // pre-fill the counts with 0 — each thread represents one expert
-  smemExpertCount[threadIdx.x] = 0;
+  // pre-fill the counts with 0 — each expert's thread
+  if (ownsExpert) {
+    smemExpertCount[threadIdx.x] = 0;
+  }
   __syncthreads();
 
   // then wait on primary grid
@@ -1171,7 +1221,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   //
 
   // Add the local bin count to the common bin count and get a per-CTA offset.
-  int32_t const localExpertCount = smemExpertCount[threadIdx.x];
+  int32_t const localExpertCount = ownsExpert ? smemExpertCount[threadIdx.x] : 0;
 
   int32_t blockExpertOffset = 0;
   if (threadIdx.x < params.mNumExperts) {
@@ -1217,6 +1267,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
     }
     params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
     initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+    initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
   }
 
   // get the padded offset associated with this expert (token-space, CGA granularity)
@@ -1240,7 +1291,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   }
 
   // write expert offsets to shared
-  smemExpertOffset[threadIdx.x] = offset + blockExpertOffset;
+  if (ownsExpert) {
+    smemExpertOffset[threadIdx.x] = offset + blockExpertOffset;
+  }
 
   // make expert offsets available to all threads
   __syncthreads();
@@ -1271,16 +1324,35 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
     }
   }
 
-  // Trigger the secondary kernel AFTER all global memory writes (including permutation indices)
-  // of every thread in the CTA (see routingPermutation).
+  // Trigger the secondary kernel after writing the permutation indices.
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if (params.mUsePdl) {
-    triggerDependentLaunchAfterWrites();
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
+}
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(KernelParams::MaxNumExperts)
+    routingIndicesCoopKernel(KernelParams params) {
+  routingIndicesCoopKernelImpl<KernelParams, KernelParams::MaxNumExperts, 64>(params);
+}
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(CoopKernelWideNumThreads)
+    routingIndicesCoopKernelWide(KernelParams params) {
+  routingIndicesCoopKernelImpl<KernelParams, CoopKernelWideNumThreads,
+                               CoopKernelWideMaxExpandedIdxPerThread>(params);
 }
 #else
 template <typename KernelParams>
 __global__ void routingIndicesCoopKernel(KernelParams params) {
   assert(false && "routingIndicesCoopKernel is only supported on SM90+ architectures");
+}
+
+template <typename KernelParams>
+__global__ void routingIndicesCoopKernelWide(KernelParams params) {
+  assert(false && "routingIndicesCoopKernelWide is only supported on SM90+ architectures");
 }
 #endif
 

@@ -432,15 +432,24 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         num_tokens = t.hidden_states.shape[0]
         capacity = workspace.x.shape[0]
         if num_tokens > 0:
+            from ..routing_staging import stage_packed_inputs, stage_routes
+
+            scales = t.scales
+            assert scales is not None
+            sf_cols = scales.shape[1]
+            if stage_packed_inputs(
+                t, workspace, scale_cols=sf_cols, eplb_routing=eplb_routing
+            ):
+                workspace.note_staged_tokens(num_tokens)
+                return
+
             workspace.x[:num_tokens].view(torch.uint8).copy_(
                 t.hidden_states.view(torch.uint8)
             )
-            sf_cols = t.scales.shape[1]
             workspace.x_sf[:num_tokens].view(torch.uint8).zero_()
             workspace.x_sf[:num_tokens, :sf_cols].view(torch.uint8).copy_(
-                t.scales.view(torch.uint8)
+                scales.view(torch.uint8)
             )
-            from ..routing_staging import stage_routes
 
             stage_routes(
                 t.topk_ids,

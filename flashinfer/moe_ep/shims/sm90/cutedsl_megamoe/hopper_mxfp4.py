@@ -30,8 +30,11 @@ epilogue.
 from __future__ import annotations
 
 import dataclasses
+import math
+import os
 import warnings
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import (
     Any,
     Callable,
@@ -70,6 +73,10 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
     MegaMoEHopperFp8Inputs,
     _kind_to_cutlass_dtype,
     _sym_zeros_byte_view_1b,
+)
+from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+    adopt_launch,
+    launch_cached,
 )
 
 _Fp4Buffer = TypeVar("_Fp4Buffer", bound="MegaMoEHopperMxfp4SymmBuffer")
@@ -124,6 +131,21 @@ _MXFP4_TUNING_DTYPE_ID = (
     "humming_v1_fold_m64_k128_gateup8_packedk2_residual64_"
     "swapab_fused_layout_v2_fused_local_v2"
 )
+
+
+# Optional tactic fields that only travel from the config to the kernel.
+_OPTIONAL_FIELDS = (
+    "solo_dispatch_preamble",
+    "early_cta_exit",
+    "warpgroup_reg_budget",
+    "k128_mainloop_prefetch",
+    "skip_empty_epilogue",
+    "dispatch_choose_unroll",
+    "dispatch_count_loop",
+    "tail_width_select",
+    "dispatch_count_exchange",
+)
+_OPTIONAL_VALUES = attrgetter(*_OPTIONAL_FIELDS)
 
 
 def _validate_complete_mxfp4_tactic(
@@ -196,6 +218,21 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
     )
+    # Optional tactic fields (MXFP4_PULL_DEFAULTS).
+    solo_dispatch_preamble: bool = field(default=False, kw_only=True)
+    early_cta_exit: bool = field(default=False, kw_only=True)
+    warpgroup_reg_budget: Optional[Tuple[int, int, int]] = field(
+        default=None, kw_only=True
+    )
+    k128_mainloop_prefetch: bool = field(default=True, kw_only=True)
+    skip_empty_epilogue: bool = field(default=False, kw_only=True)
+    dispatch_choose_unroll: int = field(default=-1, kw_only=True)
+    dispatch_count_loop: bool = field(default=False, kw_only=True)
+    tail_width_select: bool = field(default=False, kw_only=True)
+    dispatch_count_exchange: bool = field(default=False, kw_only=True)
+    # Not a tactic field: megakernel + a separate reduce tail that can add
+    # an ``output_addend``.
+    split_reduce_tail: bool = field(default=False, kw_only=True)
 
     _weight_format: ClassVar[str] = "MXFP4"
 
@@ -335,6 +372,7 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
                 "compact_pull_buffer": self.compact_pull_buffer,
                 "dispatch_pull_batch": self.dispatch_pull_batch,
                 "dispatch_pull_rotate": self.dispatch_pull_rotate,
+                **{name: getattr(self, name) for name in _OPTIONAL_FIELDS},
             },
             {
                 "token_back_mode": self.resolved_token_back_mode,
@@ -428,6 +466,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             "dispatch_pull_rotate": bool(kernel.token_comm.pull_rotate),
         }
 
+    _config: MegaMoEHopperMxfp4Config
     _mega_key: Optional[tuple]
     _mega: Optional[_CompiledMega]
 
@@ -454,6 +493,18 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         self._release_workspace()
         self._config = new_config
 
+    def _mega_key_matches_config(self) -> bool:
+        if self._mega_key is None:
+            return False
+        expected = self._mega_compile_key()
+        return self._mega_key == expected or (
+            len(self._mega_key) == len(expected) + 1
+            and self._mega_key[:-1] == expected
+            and isinstance(self._mega_key[-1], tuple)
+            and len(self._mega_key[-1]) == 2
+            and self._mega_key[-1][0] == "stream_max_active_clusters"
+        )
+
     def effective_tactic(self) -> Dict[str, Any]:
         """Return the complete tactic of the current compiled kernel.
 
@@ -463,11 +514,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         """
 
         mega = self._mega
-        if (
-            mega is None
-            or mega.compiled is None
-            or self._mega_key != self._mega_compile_key()
-        ):
+        if mega is None or mega.compiled is None or not self._mega_key_matches_config():
             raise RuntimeError(
                 f"{self._weight_format} effective tactic requires the current frontend config "
                 "to have an actual compiled kernel"
@@ -500,6 +547,8 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 # the allow-list must not turn into an opt-out when this
                 # tactic is applied again, tuned again or cached.
                 "fc2_row_store": bool(c.fc2_row_store),
+                # As requested, like fc2_row_store.
+                **{name: getattr(c, name) for name in _OPTIONAL_FIELDS},
                 **self._dispatch_tactic(kernel),
                 **self._conversion_tactic(kernel),
             },
@@ -533,6 +582,8 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             ("fc2_act_scale_k", c.fc2_act_scale_k),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
             ("fc2_row_store", c.fc2_row_store),
+            ("optional_fields", _OPTIONAL_VALUES(c)),
+            ("split_reduce_tail", c.split_reduce_tail),
             *super()._mega_compile_key(),
         )
 
@@ -581,7 +632,22 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
 
         return Sm90MegaMoESwapABMxfp4Fp8Kernel
 
+    @staticmethod
+    def _push_kernel_class():
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_megamoe_kernel_fp8 import (
+            Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+        )
+
+        return Sm90MegaMoESwapABMxfp4Fp8PushKernel
+
     def _kernel_extra_kwargs(self) -> Dict[str, Any]:
+        c = self.config
+        return {
+            **{name: getattr(c, name) for name in _OPTIONAL_FIELDS},
+            "split_reduce_tail": c.split_reduce_tail,
+        }
+
+    def _push_kernel_extra_kwargs(self) -> Dict[str, Any]:
         return {}
 
     def _allocate_compiled_workspace(self, kernel) -> _CompiledMega:
@@ -613,6 +679,110 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
     def _after_compile(self, mega: _CompiledMega, key: tuple) -> None:
         self._mega_key = key
 
+    _REDUCE_TAIL_ARGS = (
+        "topk_idx",
+        "topk_weights",
+        "output_activation",
+        "shared_workspace",
+        "stream",
+    )
+
+    def _compile_reduce_tails(self, mega: _CompiledMega, compile_kwargs: dict) -> None:
+        """Compile the reduce tail a split megakernel leaves out, without and
+        with an addend."""
+        import cutlass.cute as cute
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.mxfp4_reduce_tail import (
+            Sm90Mxfp4ReduceTail,
+        )
+
+        tail = Sm90Mxfp4ReduceTail(mega.kernel)
+        args = {name: compile_kwargs[name] for name in self._REDUCE_TAIL_ARGS}
+        mega.reduce_tail = cute.compile(tail, output_addend=None, **args)
+        # The output doubles as the example addend (same dtype and layout).
+        mega.reduce_tail_addend = cute.compile(
+            tail, output_addend=compile_kwargs["output_activation"], **args
+        )
+
+    def run(
+        self,
+        inputs: MegaMoEHopperFp8Inputs,
+        *,
+        num_tokens: Optional[int] = None,
+        sync: bool = True,
+        reset_counters: bool = False,
+    ) -> Optional[torch.Tensor]:
+        if not self._config.split_reduce_tail:
+            # No split tail (first term of _has_split_reduce_tail).
+            # MegaMoEHopperNvfp4Frontend.run repeats this branch.
+            return super().run(
+                inputs, num_tokens=num_tokens, sync=sync, reset_counters=reset_counters
+            )
+        return self.run_with_addend(
+            inputs, num_tokens=num_tokens, sync=sync, reset_counters=reset_counters
+        )
+
+    def run_with_addend(
+        self,
+        inputs: MegaMoEHopperFp8Inputs,
+        *,
+        num_tokens: Optional[int] = None,
+        sync: bool = True,
+        reset_counters: bool = False,
+        output_addend: Optional[torch.Tensor] = None,
+        before_reduce: Optional[Callable[[], None]] = None,
+    ) -> Optional[torch.Tensor]:
+        """``MegaMoEHopperFp8Frontend.run``; a split kernel then launches
+        ``before_reduce()`` and its reduce tail, which adds ``output_addend``."""
+        if not _has_split_reduce_tail(self.config):
+            if output_addend is not None or before_reduce is not None:
+                raise ValueError(
+                    "output_addend / before_reduce need a kernel with the "
+                    "split reduce tail"
+                )
+            return super().run(
+                inputs, num_tokens=num_tokens, sync=sync, reset_counters=reset_counters
+            )
+        out = super().run(
+            inputs, num_tokens=num_tokens, sync=False, reset_counters=reset_counters
+        )
+        if out is None:
+            return None
+        mega = self._mega
+        if before_reduce is not None:
+            before_reduce()
+        args = {name: mega.launch_kwargs[name] for name in self._REDUCE_TAIL_ARGS}
+        if output_addend is None:
+            mega.reduce_tail(output_addend=None, **args)
+        else:
+            mega.reduce_tail_addend(output_addend=self._to_cute(output_addend), **args)
+        if sync and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+        return out
+
+    def make_launch_thunk(
+        self,
+        inputs: MegaMoEHopperFp8Inputs,
+        *,
+        num_tokens: Optional[int] = None,
+    ) -> Callable[[], None]:
+        """The inherited thunk, followed by the plain reduce tail if split."""
+        thunk = super().make_launch_thunk(inputs, num_tokens=num_tokens)
+        if not _has_split_reduce_tail(self.config):
+            return thunk
+        mega = self._mega
+        tail = None if mega is None else mega.reduce_tail
+        launch_inputs = self._prepare_launch_inputs(inputs, num_tokens=num_tokens)
+        if tail is None or launch_inputs is None:
+            return thunk
+        runtime_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
+        args = {name: runtime_kwargs[name] for name in self._REDUCE_TAIL_ARGS}
+
+        def split_thunk() -> None:
+            thunk()
+            tail(output_addend=None, **args)
+
+        return split_thunk
+
     def _ensure_mega_compiled(self, inputs: MegaMoEHopperFp8Inputs) -> _CompiledMega:
         if (
             not isinstance(inputs, self._inputs_type)
@@ -621,7 +791,17 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             raise TypeError(
                 f"{self._weight_format} frontend requires {self._inputs_type.__name__}."
             )
-        key = self._mega_compile_key()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        c = self.config
+        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+        max_active_clusters = get_stream_max_active_clusters(cluster_size)
+        key = (
+            *self._mega_compile_key(),
+            ("stream_max_active_clusters", max_active_clusters),
+        )
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -630,14 +810,12 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             return cached
 
         import cutlass.cute as cute
-        import cutlass.utils as cutlass_utils
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.megamoe_constants import (
             Fp8E8M0SfVecSize,
             SfPaddingBlock,
         )
 
         self._assert_mirrored_constants()
-        c = self.config
         if not c.swap_ab:
             # Redundant with config validation by design: never let a mutated
             # object silently select the ordinary FP8/native class.
@@ -648,71 +826,138 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             c.fc1_out,
             c.hidden,
         )
-        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
-        )
-        group_hint = c.group_hint if c.group_hint is not None else max_active_clusters
         token_padding_block = c.mma_tiler_mnk[1]
 
-        # There is intentionally no conditional class selection or fallback.
-        kernel = self._kernel_class()(
-            mma_tiler_mnk=c.mma_tiler_mnk,
-            cluster_shape_mnk=c.cluster_shape_mnk,
-            use_2cta_instrs=c.use_2cta_instrs,
-            group_hint=group_hint,
-            token_padding_block=token_padding_block,
-            # The activation-SF TMA addresses a token tile as (expert SF base +
-            # tile * N) // N, so every expert's SF base must be a multiple of N.
-            sf_padding_block=-(-SfPaddingBlock // token_padding_block)
-            * token_padding_block,
-            load_balance_mode=c.load_balance_mode,
-            static_expert_shape=static_expert_shape,
-            force_static_sched=c.force_static_sched,
-            clc_bundle_size=c.clc_bundle_size,
-            num_sched_stages=c.num_sched_stages,
-            ab_dtype=_kind_to_cutlass_dtype(c.kind),
-            sf_vec_size=Fp8E8M0SfVecSize,
-            fp8_scale_mode="mxfp4_hybrid",
-            # The kernel derives the h block from mxfp4_fc2_act_scale_k.
-            fp8_accum_mode="1xacc",
-            pingpong=c.pingpong,
-            world_size=c.world_size,
-            local_rank=c.rank,
-            num_topk=c.num_topk,
-            max_tokens_per_rank=c.num_tokens_per_rank,
-            hidden=c.hidden,
-            fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
-            apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
-            token_back_mode=c.resolved_token_back_mode,
-            epi_flag_batch=c.epi_flag_batch,
-            flag_batch=c.flag_batch,
-            gate_up_clamp=self._gate_up_clamp,
-            grouped_token_back=c.grouped_token_back,
-            rank_dedup=c.effective_rank_dedup,
-            combine_format=c.combine_format,
-            active_dispatch_warps=c.active_dispatch_warps,
-            compact_pull_buffer=c.compact_pull_buffer,
-            dispatch_pull_rows=c.dispatch_pull_batch,
-            dispatch_pull_rotate=c.dispatch_pull_rotate,
-            fc1_store_offload=c.fc1_store_offload,
-            fc1_early_done_publish=c.fc1_early_done_publish,
-            fold_producer_warps=c.fold_producer_warps,
-            generate_c=False,
-            mxfp4_fc2_tail_n8=c.fc2_tail_n8,
-            mxfp4_fc1_ready_mode=c.fc1_ready_mode,
-            mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
-            mxfp4_fc2_row_store=c.fc2_row_store,
-            tail_split_pairs=c.tail_split_pairs,
-            **self._kernel_extra_kwargs(),
-        )
+        if c.dispatch_mode == "push":
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                validate_hopper_dispatch_mode,
+                wave_aligned_swapab_group_hint,
+            )
+
+            validate_hopper_dispatch_mode(
+                "push", generate_c=False, deterministic=c.deterministic
+            )
+            eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+            if c.push_sm_reserve in ("all", "resident"):
+                comm_ctas = (
+                    c.world_size + 1 + c.push_sf_pushers + c.push_data_pushers
+                    if c.push_sm_reserve == "all"
+                    else 1 + c.push_sf_pushers + c.push_data_pushers
+                )
+                avail_sms = max(
+                    cluster_size, max_active_clusters * cluster_size - comm_ctas
+                )
+                eff_clusters = min(eff_clusters, avail_sms // cluster_size)
+            group_hint = c.group_hint
+            if group_hint is None:
+                routed_per_rank = c.num_tokens_per_rank * c.num_topk
+                group_hint = wave_aligned_swapab_group_hint(
+                    max_active_clusters=eff_clusters,
+                    intermediate_gateup=c.fc1_out,
+                    tile_m=c.mma_tiler_mnk[0],
+                    token_tile=c.mma_tiler_mnk[1],
+                    cluster_m=c.cluster_shape_mnk[0],
+                    experts_per_rank=c.num_experts_per_rank,
+                    mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                    routed_tokens_per_rank=routed_per_rank,
+                )
+            kernel = self._push_kernel_class()(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                token_padding_block=token_padding_block,
+                sf_padding_block=math.lcm(SfPaddingBlock, token_padding_block),
+                static_expert_shape=static_expert_shape,
+                ab_dtype=_kind_to_cutlass_dtype(c.kind),
+                fp8_scale_mode="mxfp4_hybrid",
+                fp8_accum_mode="1xacc",
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
+                epi_flag_batch=c.epi_flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                sf_pusher_cta_count=c.push_sf_pushers,
+                data_pusher_cta_count=c.push_data_pushers,
+                compact_activation=c.push_compact_activation,
+                use_pdl=c.push_use_pdl,
+                load_balance_mode=c.load_balance_mode,
+                mxfp4_fc2_tail_n8=c.fc2_tail_n8,
+                mxfp4_fc1_ready_mode=c.fc1_ready_mode,
+                mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
+                mxfp4_fc2_row_store=False,
+                **self._push_kernel_extra_kwargs(),
+            )
+            launch_clusters = eff_clusters
+        else:
+            group_hint = (
+                c.group_hint if c.group_hint is not None else max_active_clusters
+            )
+            # There is intentionally no conditional class selection or fallback.
+            kernel = self._kernel_class()(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                token_padding_block=token_padding_block,
+                # The activation-SF TMA addresses a token tile as (expert SF base +
+                # tile * N) // N, so every expert's SF base must be a multiple of N.
+                sf_padding_block=-(-SfPaddingBlock // token_padding_block)
+                * token_padding_block,
+                load_balance_mode=c.load_balance_mode,
+                static_expert_shape=static_expert_shape,
+                force_static_sched=c.force_static_sched,
+                clc_bundle_size=c.clc_bundle_size,
+                num_sched_stages=c.num_sched_stages,
+                ab_dtype=_kind_to_cutlass_dtype(c.kind),
+                sf_vec_size=Fp8E8M0SfVecSize,
+                fp8_scale_mode="mxfp4_hybrid",
+                # The kernel derives the h block from mxfp4_fc2_act_scale_k.
+                fp8_accum_mode="1xacc",
+                pingpong=c.pingpong,
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
+                token_back_mode=c.resolved_token_back_mode,
+                epi_flag_batch=c.epi_flag_batch,
+                flag_batch=c.flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                grouped_token_back=c.grouped_token_back,
+                rank_dedup=c.effective_rank_dedup,
+                combine_format=c.combine_format,
+                active_dispatch_warps=c.active_dispatch_warps,
+                compact_pull_buffer=c.compact_pull_buffer,
+                dispatch_pull_rows=c.dispatch_pull_batch,
+                dispatch_pull_rotate=c.dispatch_pull_rotate,
+                fc1_store_offload=c.fc1_store_offload,
+                fc1_early_done_publish=c.fc1_early_done_publish,
+                fold_producer_warps=c.fold_producer_warps,
+                generate_c=False,
+                mxfp4_fc2_tail_n8=c.fc2_tail_n8,
+                mxfp4_fc1_ready_mode=c.fc1_ready_mode,
+                mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
+                mxfp4_fc2_row_store=c.fc2_row_store,
+                tail_split_pairs=c.tail_split_pairs,
+                **self._kernel_extra_kwargs(),
+            )
+            launch_clusters = max(1, int(max_active_clusters * c.cluster_scale))
 
         mega = self._allocate_compiled_workspace(kernel)
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
-        compile_kwargs["max_active_clusters"] = max_active_clusters
+        compile_kwargs["max_active_clusters"] = launch_clusters
         if c.enable_iket:
             compile_kwargs["options"] = "iket"
         mega.compiled = cute.compile(kernel, **compile_kwargs)
+        if getattr(kernel, "_split_reduce_tail", False):
+            self._compile_reduce_tails(mega, compile_kwargs)
         self._after_compile(mega, key)
         return mega
 
@@ -837,7 +1082,17 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         )
         for name, tensor, token_shape, dtype in token_contracts:
             require_cuda(name, tensor)
-            if tuple(tensor.shape) != token_shape:
+            shape = tuple(tensor.shape)
+            if (
+                name == "output_activation"
+                and not c.in_kernel_fc2_reduce
+                and len(shape) == 2
+                and 0 < shape[0] <= buf_tokens
+            ):
+                # Direct output: the reducer's grid follows the rows of the
+                # caller's tensor.
+                shape = (buf_tokens, shape[1])
+            if shape != token_shape:
                 raise ValueError(
                     f"{name} must have shape {token_shape}, got {tuple(tensor.shape)}."
                 )
@@ -1123,6 +1378,141 @@ def resolve_hopper_mxfp4_knobs(
     )
 
 
+_Fp4Cfg = TypeVar("_Fp4Cfg", bound=MegaMoEHopperMxfp4Config)
+
+
+def _apply_fp4_push_policy(
+    config: _Fp4Cfg,
+    *,
+    dispatch_mode: Literal["auto", "pull", "push"],
+    manual_selector: bool,
+    knobs: Optional[Any],
+    token_back_mode: Optional[str],
+    weight_format: str,
+) -> _Fp4Cfg:
+    """Resolve and apply Hopper FP4 Push dispatch overrides onto a validated config."""
+    env_dispatch_mode = (
+        os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    )
+    requested = (
+        env_dispatch_mode
+        if (dispatch_mode == "auto" and env_dispatch_mode in ("auto", "pull", "push"))
+        else dispatch_mode
+    )
+    if requested not in ("auto", "pull", "push"):
+        raise ValueError(
+            f"dispatch_mode must be 'auto', 'pull', or 'push', got {requested!r}"
+        )
+    if requested == "pull":
+        return config
+
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+        select_hopper_fp4_push_policy,
+        validate_hopper_dispatch_mode,
+        workload_from_forward_context,
+    )
+
+    wl = workload_from_forward_context(
+        config.num_tokens_per_rank,
+        num_topk=config.num_topk,
+        world_size=config.world_size,
+        num_total_experts=config.num_total_experts,
+        hidden=config.hidden,
+        intermediate_gateup=2 * config.intermediate,
+    )
+    dev_name = (
+        torch.cuda.get_device_name(torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else ""
+    )
+    push_policy = select_hopper_fp4_push_policy(
+        wl,
+        weight_format=weight_format,
+        device_name=dev_name,
+        generate_c=False,
+        deterministic=config.deterministic,
+    )
+    push_eligible = (
+        config.world_size > 1
+        and not config.deterministic
+        and not manual_selector
+        and not isinstance(knobs, dict)
+        and knobs != "auto"
+        and not config.in_kernel_fc2_reduce
+        and not config.grouped_token_back
+        and not config.split_reduce_tail
+        and config.combine_format == "bf16"
+        and token_back_mode in (None, "epi_warps")
+    )
+    if requested == "push":
+        validate_hopper_dispatch_mode(
+            "push", generate_c=False, deterministic=config.deterministic
+        )
+        if config.split_reduce_tail:
+            raise ValueError(
+                "dispatch_mode='push' does not support split_reduce_tail=True."
+            )
+        use_push = True
+    else:
+        use_push = push_eligible and push_policy is not None
+
+    if not use_push:
+        return config
+
+    t = config.num_tokens_per_rank
+    data_pushers = (
+        push_policy.data_pushers
+        if push_policy is not None
+        else (1 if t <= 4 else (2 if t <= 16 else 4))
+    )
+    sm_reserve: Literal["all", "resident", "none"] = (
+        push_policy.sm_reserve if push_policy is not None else "resident"
+    )
+    updates: Dict[str, Any] = dict(
+        dispatch_mode="push",
+        push_compact_activation=False,
+        push_data_pushers=data_pushers,
+        push_sf_pushers=1,
+        push_sm_reserve=sm_reserve,
+        push_use_pdl=True,
+        dedup_dispatch=False,
+        rank_dedup="off",
+        active_dispatch_warps=1,
+        fold_producer_warps=True,
+        fc1_store_offload=False,
+        fc1_early_done_publish=True,
+        compact_pull_buffer=False,
+        dispatch_pull_batch=1,
+        dispatch_pull_rotate=False,
+        fc2_row_store=False,
+        fc2_tail_n8=False,
+        fc1_ready_mode="tile",
+        tail_split_pairs=False,
+        token_back_mode="epi_warps",
+        load_balance_mode="static",
+    )
+    if not manual_selector and push_policy is not None:
+        updates.update(
+            swap_ab=True,
+            pingpong=False,
+            mma_tiler_mnk=push_policy.mma_tiler_mnk,
+            cluster_shape_mnk=push_policy.cluster_shape_mnk,
+            group_hint=None,
+        )
+    final_tile = updates.get("mma_tiler_mnk", config.mma_tiler_mnk)
+    if hasattr(config, "nvfp4_fc1_k256_overlap"):
+        nv_conv = getattr(config, "nvfp4_conversion", None)
+        if final_tile[2] != 256:
+            updates["nvfp4_fc1_k256_overlap"] = False
+            if nv_conv is not None and nv_conv.sf_stages != 0:
+                updates["nvfp4_conversion"] = dataclasses.replace(nv_conv, sf_stages=0)
+        elif not manual_selector:
+            updates["nvfp4_fc1_k256_overlap"] = True
+            if nv_conv is not None and nv_conv.sf_stages != 0:
+                updates["nvfp4_conversion"] = dataclasses.replace(nv_conv, sf_stages=0)
+    return dataclasses.replace(config, **updates)
+
+
 @deprecated_aliases(apply_topk_in_fc1="apply_routing_weights_before_fc2")
 def _resolve_hopper_mxfp4_mega_moe_config(
     num_total_experts: int,
@@ -1164,8 +1554,11 @@ def _resolve_hopper_mxfp4_mega_moe_config(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
+    split_reduce_tail: bool = False,
 ) -> MegaMoEHopperMxfp4Config:
     """Resolve the complete MXFP4 constructor request without allocation."""
     if fc2_act_scale_k is None:
@@ -1350,11 +1743,15 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
         routing_profile=routing_profile,
         # Placeholder valid for the M=128 base geometry; the requested h
         # block is applied together with the resolved geometry below.
         fc2_act_scale_k=cast(Literal[64, 128], _MXFP4_FC2_ACTIVATION_SCALE_K),
+        split_reduce_tail=split_reduce_tail,
     )
+    if cluster_scale is not None:
+        resolved.pop("cluster_scale", None)
     if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
         # complete tactic (legacy 17/19-field inputs reset omitted strategies).
@@ -1369,6 +1766,14 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         )
         if not isinstance(config, MegaMoEHopperMxfp4Config):
             raise RuntimeError("MXFP4 knob application changed config type.")
+    config = _apply_fp4_push_policy(
+        config,
+        dispatch_mode=dispatch_mode,
+        manual_selector=manual_selector,
+        knobs=knobs,
+        token_back_mode=token_back_mode,
+        weight_format="mxfp4",
+    )
     return config
 
 
@@ -1413,8 +1818,11 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
+    split_reduce_tail: bool = False,
 ) -> MegaMoEHopperMxfp4SymmBuffer:
     """Allocate symmetric inputs and a fused Humming MXFP4 frontend.
 
@@ -1466,8 +1874,11 @@ def get_symm_buffer_for_hopper_mxfp4_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=cluster_scale,
         routing_profile=routing_profile,
         fc2_act_scale_k=fc2_act_scale_k,
+        dispatch_mode=dispatch_mode,
+        split_reduce_tail=split_reduce_tail,
     )
     return _get_symm_buffer_for_hopper_mxfp4_mega_moe_from_resolved_config(config)
 
@@ -1610,6 +2021,69 @@ def _build_fp4_inputs(
     )
 
 
+def _reducer_can_write(
+    y: Optional[torch.Tensor],
+    n: int,
+    frontend: MegaMoEHopperFp8Frontend,
+) -> bool:
+    """Whether the standalone top-k reducer may store into the caller's ``y``:
+    contiguous, 16-byte aligned, on the launch device, at least one row."""
+    return (
+        y is not None
+        and n > 0
+        and not frontend.config.in_kernel_fc2_reduce
+        and y.is_cuda
+        and y.device.index == torch.cuda.current_device()
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+
+
+def _forget_caller_output_launch(frontend: MegaMoEHopperFp8Frontend) -> None:
+    """Drop the frontend's launch entry: it holds the caller's output, which a
+    pooled frontend must not keep alive."""
+    mega = frontend._mega
+    if mega is not None:
+        mega.launch_key = None
+        mega.launch_kwargs = None
+        mega.launch_output = None
+        mega.launch_exe = None
+
+
+def _tensor_byte_span(t: torch.Tensor) -> Tuple[int, int]:
+    """``[first, last)`` byte addresses a (possibly strided) tensor can touch."""
+    if t.numel() == 0:
+        return (t.data_ptr(), t.data_ptr())
+    last = sum(
+        (size - 1) * stride for size, stride in zip(t.shape, t.stride(), strict=True)
+    )
+    return (t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size())
+
+
+def _has_split_reduce_tail(config: MegaMoEHopperMxfp4Config) -> bool:
+    """The kernel's rule: no split tail with in-kernel reduce or grouped
+    token-back. Its other terms (internode GIN, whole-token return, combine
+    dedup, deferred reductions) are options this frontend refuses or never
+    passes to its kernel."""
+    return (
+        config.split_reduce_tail
+        and not config.in_kernel_fc2_reduce
+        and not config.grouped_token_back
+    )
+
+
+def _reducer_takes_addend(
+    addend: torch.Tensor, frontend: MegaMoEHopperMxfp4Frontend
+) -> bool:
+    """Whether the split reduce tail of a direct launch can read ``addend``
+    (validated against the output by ``_check_output_addend``)."""
+    return (
+        _has_split_reduce_tail(frontend.config)
+        and addend.is_contiguous()
+        and addend.data_ptr() % 16 == 0
+    )
+
+
 def hopper_mxfp4_mega_moe(
     y: Optional[torch.Tensor],
     transformed_l1: TransformedMxfp4Weights,
@@ -1621,8 +2095,18 @@ def hopper_mxfp4_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     sync: bool = False,
+    direct_output: bool = False,
+    output_addend: Optional[torch.Tensor] = None,
+    before_reduce: Optional[Callable[[], None]] = None,
 ) -> Optional[torch.Tensor]:
-    """Launch fused dispatch + MXFP4 FC1/FC2 + combine with no fallback."""
+    """Launch fused dispatch + MXFP4 FC1/FC2 + combine with no fallback.
+
+    ``direct_output``, ``output_addend`` and ``before_reduce`` are those of
+    ``MoEEpMegaLayer.forward``: the reducer writes ``y`` only where
+    ``_reducer_can_write`` holds (a direct launch leaves the workspace output
+    unwritten), and the addend is added by the split reduce tail of a direct
+    launch, else by a separate add.
+    """
     if not fast_math:
         warnings.warn(
             "fast_math=False has no effect in the CuTeDSL SM90 MXFP4 path.",
@@ -1638,6 +2122,9 @@ def hopper_mxfp4_mega_moe(
             f"num_tokens must be in [0, {symm_buffer.num_max_tokens}], got {n}."
         )
     if n == 0 and symm_buffer._frontend.config.in_kernel_fc2_reduce:
+        if output_addend is not None or before_reduce is not None:
+            _check_output_addend(y, output_addend, n, symm_buffer)
+            _add_output_addend(y, output_addend, before_reduce)
         return symm_buffer.output_activation[:0] if y is None else None
     if y is not None:
         if tuple(y.shape) != (n, symm_buffer.hidden):
@@ -1646,6 +2133,8 @@ def hopper_mxfp4_mega_moe(
             )
         if y.dtype != torch.bfloat16:
             raise ValueError(f"y must be bfloat16, got {y.dtype}.")
+    if output_addend is not None or before_reduce is not None:
+        _check_output_addend(y, output_addend, n, symm_buffer)
 
     clamp = resolve_gate_up_clamp(
         gate_up_clamp=gate_up_clamp,
@@ -1655,18 +2144,95 @@ def hopper_mxfp4_mega_moe(
         symm_buffer._frontend.set_gate_up_clamp(clamp)
 
     inputs = _build_mxfp4_inputs(symm_buffer, transformed_l1, transformed_l2)
+    frontend = symm_buffer._frontend
+    direct = direct_output and _reducer_can_write(y, n, frontend)
+    fold = False
     # Launch the full padded workspace.  topk_idx[n:] == -1 masks tail rows;
     # this matches the kernel-team fused driver and keeps compile shape stable.
-    out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+    if not direct:
+        if output_addend is not None and n > 0:
+            # The launch stores into the workspace output before the addend is read.
+            a0, a1 = _tensor_byte_span(output_addend)
+            w0, w1 = _tensor_byte_span(symm_buffer.output_activation)
+            if a0 < w1 and w0 < a1:
+                raise ValueError("output_addend must not overlap the workspace output.")
+        out = frontend.run(inputs, num_tokens=None, sync=False)
+    else:
+        inputs.output_activation = y
+        # The reduce tail adds the addend where it can; else a separate add.
+        fold = output_addend is not None and _reducer_takes_addend(
+            output_addend, frontend
+        )
+        tail_args = (output_addend, before_reduce) if fold else (None, None)
+        if launch_cached(frontend, inputs, *tail_args):
+            out = y
+        else:
+            try:
+                if fold:
+                    out = frontend.run_with_addend(
+                        inputs,
+                        num_tokens=None,
+                        sync=False,
+                        output_addend=output_addend,
+                        before_reduce=before_reduce,
+                    )
+                else:
+                    out = frontend.run(inputs, num_tokens=None, sync=False)
+                fold = fold and out is not None
+                adopt_launch(frontend, inputs)
+            finally:
+                _forget_caller_output_launch(frontend)
     if y is None:
         result = out[:n] if out is not None else symm_buffer.output_activation[:0]
     else:
         result = None
-        if out is not None:
+        if out is not None and not direct:
             y.copy_(out[:n])
+    if output_addend is not None and not fold:
+        _add_output_addend(y, output_addend, before_reduce)
     if sync and not torch.cuda.is_current_stream_capturing():
         torch.cuda.synchronize()
     return result
+
+
+def _check_output_addend(
+    y: Optional[torch.Tensor],
+    output_addend: Optional[torch.Tensor],
+    n: int,
+    symm_buffer: MegaMoEHopperMxfp4SymmBuffer,
+) -> None:
+    """Validate the ``output_addend`` / ``before_reduce`` keywords of a launch."""
+    if output_addend is None:
+        raise ValueError("before_reduce is only used together with output_addend.")
+    if y is None:
+        raise ValueError("output_addend requires a caller output y.")
+    if tuple(output_addend.shape) != (n, symm_buffer.hidden):
+        raise ValueError(
+            f"output_addend must have shape ({n}, {symm_buffer.hidden}), "
+            f"got {tuple(output_addend.shape)}."
+        )
+    if output_addend.dtype != torch.bfloat16:
+        raise ValueError(f"output_addend must be bfloat16, got {output_addend.dtype}.")
+    if output_addend.device != y.device:
+        raise ValueError(
+            f"output_addend must be on the device of y ({y.device}), "
+            f"got {output_addend.device}."
+        )
+    a0, a1 = _tensor_byte_span(output_addend)
+    y0, y1 = _tensor_byte_span(y)
+    if a0 < y1 and y0 < a1:
+        raise ValueError("output_addend must not overlap y.")
+
+
+def _add_output_addend(
+    y: torch.Tensor,
+    output_addend: torch.Tensor,
+    before_reduce: Optional[Callable[[], None]],
+) -> None:
+    """``y += output_addend`` as one BF16 add, after the caller's hook."""
+    if before_reduce is not None:
+        before_reduce()
+    y.add_(output_addend)
 
 
 def hopper_mxfp4_mega_launch_thunk(

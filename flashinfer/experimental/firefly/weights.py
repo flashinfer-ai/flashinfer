@@ -147,9 +147,9 @@ def kernel_weights(
 
 
 class KernelWeights(NamedTuple):
-    """The weight arguments of ``CuteMoE``, in its order. On sm_107a (``localize_weights``): w1 / w1_sf and w2 / w2_sf
-    may be in the split layout (4-D: ``[2, E, N / 2, ...]``, "split"), or come with a copy in that layout in w1d /
-    w1d_sf and w2d / w2d_sf ("copy"; None without)."""
+    """The weight arguments of ``CuteMoE``, in its order. With two locality domains (``localize_weights``): w1 / w1_sf
+    and w2 / w2_sf may be in the split layout (4-D: ``[2, E, N / 2, ...]``, "split"), or come with a copy in that
+    layout in w1d / w1d_sf and w2d / w2d_sf ("copy"; None without)."""
 
     w1: torch.Tensor  # [E, 2I, H / 2] FP4 (uint8), gate/up rows interleaved per 8 (non-gated: [E, I, H / 2])
     w1_sf: torch.Tensor  # swizzled E4M3 block scales of w1
@@ -348,18 +348,22 @@ def check_nvfp4_4over6(setting):
 def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
     """``w`` with its gate/up and down weights (and their block scales) also, or only, in the split layout of
     ``locality.localize_tensor`` (``[2, E, N / 2, ...]``: each expert's first N / 2 rows in die 0's memory, the second
-    half in die 1's; the gate/up's first half holds the gate and up rows of the first I / 2 outputs), on a two-domain
-    sm_107a GPU with an SM table (``locality.sm_table``, probed here: call it outside a CUDA graph capture). Where
-    ``schedule_sm107.die_schedule`` holds, the grouped GEMMs then run each half's tiles on its die's SMs: 0.76-0.90x the
-    time of ordinary weights on the larger test shapes.
+    half in die 1's; the gate/up's first half holds the gate and up rows of the first I / 2 outputs), on a GPU with
+    two locality domains (``locality.supported``: sm_107a, and SM100 / SM103 where the driver reports two) and an SM
+    table (``locality.sm_table``, probed here: call it outside a CUDA graph capture). Where
+    ``schedule_die.DieRules`` says so, the grouped GEMMs then run each half's tiles on its die's SMs: on sm_107a
+    0.76-0.90x the time of ordinary weights on the larger test shapes; on SM100 / SM103 the long batches only
+    (``schedule_die.long_by_die``: experts of at least ``DIE_LARGE_EXPERT``), 0.90-1.00x, most at the power limit,
+    while "split" costs M <= 4 up to 1.025x.
 
     ``localize``:
 
     - "split" (or True): the split layout only (4-D w1 / w1_sf, w2 / w2_sf; the caller drops ``w``): one copy, read
       by every path through remapped tiles. The kernels outside the die schedule then read each tile from one die's
-      memory rather than from both; so the short batches run by die and the unit direct path keeps one wave
-      (``schedule_sm107.die_schedule(split)``, ``split_direct``; not the per-token direct path), and experts smaller than
-      ``schedule_sm107.DIE_LARGE_EXPERT`` keep the ordinary layout (``split_layout``);
+      memory rather than from both; so on sm_107a the short batches run by die and the unit direct path keeps one
+      wave (``schedule_die.die_schedule(split)``, ``split_direct``; not the per-token direct path), while SM100 /
+      SM103 run them off-die (up to 1.025x the time at M <= 4); experts smaller than ``schedule_die.DIE_LARGE_EXPERT``
+      keep the ordinary layout (``split_layout``);
     - "copy": the split layout as a copy (w1d / w1d_sf, w2d / w2d_sf) next to the ordinary weights: twice the weight
       memory; the die schedule reads the copy, every other kernel the ordinary weights;
     - False: ``w`` itself.
@@ -368,7 +372,7 @@ def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
     locality-domain memory, or its placement reads back otherwise), keeps only the ordinary layout; so does everything
     on other GPUs, or where the SM table cannot be probed (``locality.sm_table`` None). The split tensors' memory is
     released by ``locality.release_deferred`` once they are gone."""
-    from . import locality, schedule_sm107
+    from . import locality, schedule_die
 
     if localize is False or localize is None:
         return w
@@ -383,11 +387,11 @@ def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
         localize == "split"
         and w.w1.dim() == 3
         and w.w2.dim() == 3
-        and not schedule_sm107.split_layout(
+        and not schedule_die.split_layout(
             w.w1.shape[1] * w.w1.shape[2], w.w2.shape[1] * w.w2.shape[2]
         )
     ):
-        return w  # small experts: the ordinary layout (schedule_sm107.split_layout)
+        return w  # small experts: the ordinary layout (schedule_die.split_layout)
     ws = list(w)
     for i, di in (
         (0, 6),
@@ -437,9 +441,9 @@ def prepare_view(
     it must equal the layer's ``QuantConfig.nvfp4_4over6``) must resolve to None (``check_nvfp4_4over6``): 4over6 is
     not supported. So the view has no ``fc2_input_scale`` (it would matter only for cute_dsl's per-token GEMM2 input).
 
-    ``localize`` (``localize_weights``, two-domain sm_107a GPUs): the weights in the split layout (each die's half in
-    its own memory, for ``schedule_sm107.die_schedule``): "split" (or True) as the only copy, "copy" next to the
-    ordinary weights (twice the weight memory); False (default) neither.
+    ``localize`` (``localize_weights``, GPUs with two locality domains): the weights in the split layout (each die's
+    half in its own memory, for ``schedule_die.DieRules``): "split" (or True) as the only copy, "copy" next to
+    the ordinary weights (twice the weight memory); False (default) neither.
 
     First the memory of localized weights already dropped on ``device`` is released (``locality.release_deferred``:
     nothing to do unless some were), so that a reload has it before quantizing: call this outside any CUDA graph
