@@ -71,12 +71,8 @@ def require_ep_cuda13():
 
 @pytest.fixture
 def require_split_backend(request, require_ep_cuda13):
-    """Gate split regressions before their first collective.
+    """Skip split tests whose backend (``backend``/``comm_backend`` param, default nccl_ep) is unavailable."""
 
-    The graph tests parametrize ``backend`` and the roundtrip tests
-    ``comm_backend``; unparametrized guard and memo regressions exercise
-    nccl_ep only.
-    """
     from flashinfer.moe_ep import available_backends
 
     callspec = getattr(request.node, "callspec", None)
