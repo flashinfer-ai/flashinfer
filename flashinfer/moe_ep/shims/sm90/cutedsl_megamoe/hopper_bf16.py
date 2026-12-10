@@ -622,7 +622,10 @@ class MegaMoEHopperBf16Frontend:
         c = self.config
         cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
         max_active_clusters = get_stream_max_active_clusters(cluster_size)
-        key = (*self._mega_compile_key(), ("stream_max_active_clusters", max_active_clusters))
+        key = (
+            *self._mega_compile_key(),
+            ("stream_max_active_clusters", max_active_clusters),
+        )
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -782,7 +785,9 @@ class MegaMoEHopperBf16Frontend:
                 rank_source_stripe_rows=c.rank_source_stripe_rows,
             )
             kernel.set_fc1_weight_layout(c.fc1_weight_layout)
-            launch_clusters = max(1, int(max_active_clusters * self.config.cluster_scale))
+            launch_clusters = max(
+                1, int(max_active_clusters * self.config.cluster_scale)
+            )
 
         local_ws_bytes, shared_ws_bytes = kernel.get_workspace_sizes()
         local_workspace = torch.zeros(
@@ -987,9 +992,7 @@ class MegaMoEHopperBf16Frontend:
         _require_cuda("output_activation", inputs.output_activation)
         out_shape = tuple(inputs.output_activation.shape)
         allow_partial_output = (
-            not c.in_kernel_fc2_reduce
-            and c.rank_dedup == "off"
-            and not c.generate_c
+            not c.in_kernel_fc2_reduce and c.rank_dedup == "off" and not c.generate_c
         )
         if (
             allow_partial_output
@@ -1370,7 +1373,9 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
         if cluster_scale is not None:
             knob_overrides.pop("cluster_scale", None)
 
-    env_dispatch_mode = os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    env_dispatch_mode = (
+        os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    )
     requested_dispatch_mode = (
         env_dispatch_mode
         if (dispatch_mode == "auto" and env_dispatch_mode in ("auto", "pull", "push"))

@@ -1370,15 +1370,18 @@ def resolve_hopper_mxfp4_knobs(
     )
 
 
+_Fp4Cfg = TypeVar("_Fp4Cfg", bound=MegaMoEHopperMxfp4Config)
+
+
 def _apply_fp4_push_policy(
-    config: MegaMoEHopperMxfp4Config,
+    config: _Fp4Cfg,
     *,
     dispatch_mode: Literal["auto", "pull", "push"],
     manual_selector: bool,
     knobs: Optional[Any],
     token_back_mode: Optional[str],
     weight_format: str,
-) -> MegaMoEHopperMxfp4Config:
+) -> _Fp4Cfg:
     """Resolve and apply Hopper FP4 Push dispatch overrides onto a validated config."""
     env_dispatch_mode = (
         os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
@@ -1490,18 +1493,15 @@ def _apply_fp4_push_policy(
         )
     final_tile = updates.get("mma_tiler_mnk", config.mma_tiler_mnk)
     if hasattr(config, "nvfp4_fc1_k256_overlap"):
+        nv_conv = getattr(config, "nvfp4_conversion", None)
         if final_tile[2] != 256:
             updates["nvfp4_fc1_k256_overlap"] = False
-            if config.nvfp4_conversion.sf_stages != 0:
-                updates["nvfp4_conversion"] = dataclasses.replace(
-                    config.nvfp4_conversion, sf_stages=0
-                )
+            if nv_conv is not None and nv_conv.sf_stages != 0:
+                updates["nvfp4_conversion"] = dataclasses.replace(nv_conv, sf_stages=0)
         elif not manual_selector:
             updates["nvfp4_fc1_k256_overlap"] = True
-            if config.nvfp4_conversion.sf_stages != 0:
-                updates["nvfp4_conversion"] = dataclasses.replace(
-                    config.nvfp4_conversion, sf_stages=0
-                )
+            if nv_conv is not None and nv_conv.sf_stages != 0:
+                updates["nvfp4_conversion"] = dataclasses.replace(nv_conv, sf_stages=0)
     return dataclasses.replace(config, **updates)
 
 

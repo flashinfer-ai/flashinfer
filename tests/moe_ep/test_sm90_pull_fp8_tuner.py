@@ -1325,7 +1325,11 @@ class TestHopperPushDispatchPolicy:
         )
 
         fp8_args = dict(
-            hidden=6144, intermediate=4096, world_size=8, num_total_experts=512, num_topk=8
+            hidden=6144,
+            intermediate=4096,
+            world_size=8,
+            num_total_experts=512,
+            num_topk=8,
         )
         for clusters, expected_group in ((57, 56), (66, 64), (72, 72)):
             sel = resolve_hopper_fp8_config(
@@ -1333,7 +1337,12 @@ class TestHopperPushDispatchPolicy:
             )
             assert sel.config.group_hint == expected_group
         sel_train = resolve_hopper_fp8_config(
-            "blockwise", 32, generate_c=True, deterministic=True, max_active_clusters=57, **fp8_args
+            "blockwise",
+            32,
+            generate_c=True,
+            deterministic=True,
+            max_active_clusters=57,
+            **fp8_args,
         )
         assert sel_train.config.group_hint == 264
 
@@ -1415,7 +1424,9 @@ class TestHopperPushDispatchPolicy:
         from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import comm
 
         for green_key in ((0xCAFE, 7), (0xCAFE, -1)):
-            monkeypatch.setattr(comm, "_stream_green_ctx_cache_key", lambda _: green_key)
+            monkeypatch.setattr(
+                comm, "_stream_green_ctx_cache_key", lambda _: green_key
+            )
             with pytest.raises(RuntimeError, match="stream-aware"):
                 get_stream_max_active_clusters(2)
 
@@ -1538,9 +1549,10 @@ class TestHopperPushDispatchPolicy:
         assert over_e.experts_per_rank == 512
         assert select_hopper_fp8_push_policy(over_e, scale_mode="blockwise") is None
         assert select_hopper_fp8_push_policy(over_e, scale_mode="per_tensor") is None
-        assert select_hopper_bf16_push_policy(
-            HopperMoeWorkload(1, 8, 2, 1024, 256, 256)
-        ) is None
+        assert (
+            select_hopper_bf16_push_policy(HopperMoeWorkload(1, 8, 2, 1024, 256, 256))
+            is None
+        )
         for fmt in ("mxfp4", "nvfp4", "int4"):
             assert (
                 select_hopper_fp4_push_policy(
@@ -1705,4 +1717,3 @@ class TestHopperPushDispatchPolicy:
                 ),
                 num_tokens=128,
             )
-

@@ -696,9 +696,7 @@ def test_moe_ep_sm90_pull_fp8_internode_kernel_layout(
     two_phases = comm.early_return and (tokens >= 8192 if wide else tokens >= 2048)
     assert comm.ret_phases == (2 if two_phases else 1)
     if two_phases:
-        exp_seg0 = (
-            max(1, round(kernel.num_experts_per_rank * 2 / 3)) if wide else 0
-        )
+        exp_seg0 = max(1, round(kernel.num_experts_per_rank * 2 / 3)) if wide else 0
     elif comm.early_return and tokens >= 2048:
         exp_seg0 = max(1, kernel.num_experts_per_rank // 2)
     else:

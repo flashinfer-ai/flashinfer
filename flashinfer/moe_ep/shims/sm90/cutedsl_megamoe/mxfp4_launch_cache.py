@@ -48,6 +48,8 @@ def _input_tensors(inputs: Any) -> tuple:
     if hasattr(inputs, "activation_sf"):
         return _FP8_INPUTS(inputs)
     return _BF16_INPUTS(inputs)
+
+
 _TAIL_KWARGS = ("topk_idx", "topk_weights", "shared_workspace", "stream")
 
 

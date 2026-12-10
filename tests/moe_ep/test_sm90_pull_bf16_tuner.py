@@ -352,7 +352,9 @@ class TestShimAndBackendWiring:
             )
         assert backend._autotune_pending
 
-    def test_narrow_high_expert_bf16_pull_uses_m256_n8_and_direct_output_supported(self):
+    def test_narrow_high_expert_bf16_pull_uses_m256_n8_and_direct_output_supported(
+        self,
+    ):
         from flashinfer.moe_ep.backends.mega.kernel.sm90.bf16_bf16_bf16_pull_cutedsl.backend import (  # noqa: E501
             Sm90PullBf16MegaKernelBackend,
         )
@@ -368,9 +370,7 @@ class TestShimAndBackendWiring:
         )
 
         # Pure synthetic high-expert-count narrow shape -> (256, 8, 64) on low-density Pull.
-        geo = select_bf16_forward_geometry(
-            HopperMoeWorkload(8, 8, 8, 512, 2304, 512)
-        )
+        geo = select_bf16_forward_geometry(HopperMoeWorkload(8, 8, 8, 512, 2304, 512))
         assert geo.swap_ab is True
         assert geo.mma_tiler_mnk == (256, 8, 64)
 
@@ -386,14 +386,15 @@ class TestShimAndBackendWiring:
         )
 
         tr_args = dict(
-            num_total_experts=512, num_topk=8, world_size=8, hidden=2304, intermediate=1024
+            num_total_experts=512,
+            num_topk=8,
+            world_size=8,
+            hidden=2304,
+            intermediate=1024,
         )
-        assert (
-            resolve_hopper_bf16_config(
-                8, generate_c=True, deterministic=True, **tr_args
-            ).config.mma_tiler_mnk
-            == (256, 8, 64)
-        )
+        assert resolve_hopper_bf16_config(
+            8, generate_c=True, deterministic=True, **tr_args
+        ).config.mma_tiler_mnk == (256, 8, 64)
         for override in (
             dict(deterministic=False),
             dict(world_size=4),

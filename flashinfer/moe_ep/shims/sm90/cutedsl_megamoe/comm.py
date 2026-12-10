@@ -334,9 +334,7 @@ def get_stream_max_active_clusters(cluster_size: int) -> int:
 
     cuda_ready = torch.cuda.is_available() and torch.cuda.is_initialized()
     device_id = torch.cuda.current_device() if cuda_ready else 0
-    stream_ptr = (
-        int(torch._C._cuda_getCurrentRawStream(device_id)) if cuda_ready else 0
-    )
+    stream_ptr = int(torch._C._cuda_getCurrentRawStream(device_id)) if cuda_ready else 0
     gc_key = _stream_green_ctx_cache_key(stream_ptr) if cuda_ready else None
     cache_key = (
         (id(cutlass_utils.HardwareInfo), device_id, int(cluster_size), *gc_key)

@@ -1270,7 +1270,10 @@ class MegaMoEHopperFp8Frontend:
         c = self.config
         cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
         stream_max_clusters = get_stream_max_active_clusters(cluster_size)
-        key = (*self._mega_compile_key(), ("stream_max_active_clusters", stream_max_clusters))
+        key = (
+            *self._mega_compile_key(),
+            ("stream_max_active_clusters", stream_max_clusters),
+        )
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -2140,7 +2143,9 @@ def resolve_hopper_fp8_mega_moe_config(
         compact_pull_buffer = False
         knob_overrides.pop("compact_pull_buffer", None)
 
-    env_dispatch_mode = os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    env_dispatch_mode = (
+        os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    )
     requested_dispatch_mode = (
         env_dispatch_mode
         if (dispatch_mode == "auto" and env_dispatch_mode in ("auto", "pull", "push"))
