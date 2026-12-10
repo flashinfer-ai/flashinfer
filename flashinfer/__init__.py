@@ -220,6 +220,14 @@ with contextlib.suppress(ImportError):
 from .gdn2_prefill import chunk_gated_delta_rule2 as chunk_gated_delta_rule2
 from .gdp_prefill import chunk_gated_delta_product as chunk_gated_delta_product
 
+# GDP speculative-decode replay (CuTe DSL, sm_100a / sm_103a); absent without the CuTe DSL.
+with contextlib.suppress(ImportError):
+    from .gdp_conv_replay_decode import gdp_conv_replay as gdp_conv_replay
+    from .gdp_conv_replay_decode import (
+        gdp_conv_replay_materialize as gdp_conv_replay_materialize,
+    )
+    from .gdp_conv_replay_decode import gated_rmsnorm as gated_rmsnorm
+
 
 # The fused GDN decode step is surfaced here like the other GDN APIs; the
 # code lives under flashinfer/gdn_kernels/experimental/ (see its README),
