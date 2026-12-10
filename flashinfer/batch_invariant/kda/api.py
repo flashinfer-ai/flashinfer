@@ -37,7 +37,7 @@ back): such a slot's next request must be prefilled with more than one token, si
 Every slot index must be unique and in range: a prefill checks it, a decode step (which reads nothing back to the
 host) does not: its kernel returns NaN rows for a sequence whose slot is outside the pool and writes nothing else for
 it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read.
-``cu_seqlens_cpu`` and ``ssm_state_indices_cpu`` are the caller's host copies of the offsets and the slots (a 1-D
+``cu_seqlens_host`` and ``ssm_state_indices_host`` are the caller's host copies of the offsets and the slots (a 1-D
 int32 / int64 CPU tensor, or a list or tuple of Python ints; anything else is refused) for a prefill or decode call on a
 pool: the call checks them on the host and runs from them, so the device tensor of the same name is not read and the
 two cannot disagree; a prefill then reads nothing back, and its host-to-device copies do not wait for the stream while
@@ -554,8 +554,8 @@ def recurrent_kda_batch_invariant(
     state_checkpoints: Optional[torch.Tensor] = None,
     checkpoint_cu_starts: Optional[torch.Tensor] = None,
     checkpoint_every_n_tokens: int = 0,
-    cu_seqlens_cpu: Optional[Union[Sequence[int], torch.Tensor]] = None,
-    ssm_state_indices_cpu: Optional[Union[Sequence[int], torch.Tensor]] = None,
+    cu_seqlens_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
+    ssm_state_indices_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, ...]:
     if backend != "auto":
         raise unsupported(
@@ -601,8 +601,8 @@ def recurrent_kda_batch_invariant(
     if B == 0 or T == 0:
         raise unsupported(CLASS, "an empty call", "at least one token")
     cu_host = None
-    if cu_seqlens_cpu is not None:
-        cu_host = _host_ints(cu_seqlens_cpu, "cu_seqlens_cpu")
+    if cu_seqlens_host is not None:
+        cu_host = _host_ints(cu_seqlens_host, "cu_seqlens_host")
     if cu_seqlens is not None or cu_host is not None:
         if B != 1:
             raise unsupported(
@@ -632,7 +632,7 @@ def recurrent_kda_batch_invariant(
         if len(cu_host) != N + 1 or len(cu_host) < 2:
             raise unsupported(
                 CLASS,
-                "cu_seqlens and cu_seqlens_cpu of different lengths",
+                "cu_seqlens and cu_seqlens_host of different lengths",
                 "the same N + 1 offsets in both",
             )
         if (
@@ -645,18 +645,18 @@ def recurrent_kda_batch_invariant(
                 "cu_seqlens that are not increasing from 0 to the token count",
                 "nonempty sequences tiling the tokens",
             )
-    if cu_host is not None or ssm_state_indices_cpu is not None:
+    if cu_host is not None or ssm_state_indices_host is not None:
         if num_spec_tokens is not None or initial_state is None:
             raise unsupported(
                 CLASS,
-                "cu_seqlens_cpu or ssm_state_indices_cpu with a verify or without initial_state",
+                "cu_seqlens_host or ssm_state_indices_host with a verify or without initial_state",
                 "a prefill or decode call on a state pool",
             )
         with torch.cuda.device(dev):
             if torch.cuda.is_current_stream_capturing():
                 raise unsupported(
                     CLASS,
-                    "cu_seqlens_cpu or ssm_state_indices_cpu inside a CUDA graph capture",
+                    "cu_seqlens_host or ssm_state_indices_host inside a CUDA graph capture",
                     "an eager call (a replay would not see new host values)",
                 )
     if num_spec_tokens is not None:
@@ -739,12 +739,12 @@ def recurrent_kda_batch_invariant(
     S = int(initial_state.shape[0])
     slot_ids = _slot_ids(ssm_state_indices, N, dev, S, cached=not decode)
     slot_list = None
-    if ssm_state_indices_cpu is not None:
-        slot_list = _host_ints(ssm_state_indices_cpu, "ssm_state_indices_cpu")
+    if ssm_state_indices_host is not None:
+        slot_list = _host_ints(ssm_state_indices_host, "ssm_state_indices_host")
         if len(slot_list) != N:
             raise unsupported(
                 CLASS,
-                f"{len(slot_list)} entries in ssm_state_indices_cpu for {N} sequences",
+                f"{len(slot_list)} entries in ssm_state_indices_host for {N} sequences",
                 "one slot per sequence",
             )
         _host_slots(None, S, slot_list)

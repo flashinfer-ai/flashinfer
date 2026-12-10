@@ -209,8 +209,7 @@ def recurrent_kda(
         "cudnn",
     ] = "auto",
     batch_invariant: bool = False,
-    cu_seqlens_cpu: Optional[Union[Sequence[int], torch.Tensor]] = None,
-    ssm_state_indices_cpu: Optional[Union[Sequence[int], torch.Tensor]] = None,
+    ssm_state_indices_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
 ) -> (
     tuple[torch.Tensor, Optional[torch.Tensor]]
     | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]
@@ -544,16 +543,14 @@ def recurrent_kda(
             :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
             instead of falling back. ``fingerprint("recurrent_kda")`` names the
             class; see ``flashinfer/batch_invariant/README.md``.
-        cu_seqlens_cpu (Optional[Sequence[int] | torch.Tensor]):
+        ssm_state_indices_host (Optional[Sequence[int] | torch.Tensor]):
             ``batch_invariant=True`` only, on a state pool: the caller's host
-            copy of the offsets (a 1-D int32 / int64 CPU tensor, or a list
-            or tuple of Python ints). The call runs from it and reads no
-            offsets back from the device; ``cu_seqlens`` may be omitted.
-        ssm_state_indices_cpu (Optional[Sequence[int] | torch.Tensor]):
-            ``batch_invariant=True`` only, on a state pool: the caller's host
-            copy of the slots, one per sequence (same types). The call
-            checks it on the host and runs from it; ``ssm_state_indices``
-            is then not read.
+            copy of the slots, one per sequence (a 1-D int32 / int64 CPU
+            tensor, or a list or tuple of Python ints). The call checks it on
+            the host and runs from it; ``ssm_state_indices`` is then not
+            read. With ``batch_invariant=True`` ``cu_seqlens_host`` is taken
+            the same way (same types, checked, the call runs from it and
+            ``cu_seqlens`` may be omitted) instead of being trusted.
 
     Returns:
         Tuple of ``(output, final_state)`` where ``final_state`` is ``None``
@@ -607,8 +604,8 @@ def recurrent_kda(
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
-            cu_seqlens_cpu=cu_seqlens_cpu,
-            ssm_state_indices_cpu=ssm_state_indices_cpu,
+            cu_seqlens_host=cu_seqlens_host,
+            ssm_state_indices_host=ssm_state_indices_host,
             refused=dict(
                 initial_state_source=initial_state_source,
                 initial_state_indices=initial_state_indices,
@@ -620,10 +617,8 @@ def recurrent_kda(
                 kg_cache=kg_cache,
             ),
         )
-    if cu_seqlens_cpu is not None or ssm_state_indices_cpu is not None:
-        raise ValueError(
-            "cu_seqlens_cpu and ssm_state_indices_cpu require batch_invariant=True"
-        )
+    if ssm_state_indices_host is not None:
+        raise ValueError("ssm_state_indices_host requires batch_invariant=True")
     if backend == "cute-dsl-persistent":
         from .kda_prefill_persistent import _run_persistent_kda
 

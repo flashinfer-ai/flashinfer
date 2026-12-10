@@ -1301,7 +1301,7 @@ def _host_copy_call(seqs, pool, slots, p, lens=None, **kw):
     cu = [0]
     for n in lens:
         cu.append(cu[-1] + n)
-    return bi_prefill(seqs, pool, slots, p, cu_seqlens_cpu=cu, **kw)
+    return bi_prefill(seqs, pool, slots, p, cu_seqlens_host=cu, **kw)
 
 
 @needs_device
@@ -1324,7 +1324,7 @@ def test_host_copies_give_the_same_rows_and_pool(h, lens, form):
     ]
     pool = new_pool(seqs, slots)
     host = slots if form == "list" else torch.tensor(slots, dtype=torch.int64)
-    out = _host_copy_call(pieces, pool, slots, p, ssm_state_indices_cpu=host)
+    out = _host_copy_call(pieces, pool, slots, p, ssm_state_indices_host=host)
     assert same_bits(out, ref)
     for j in range(3):
         ids = [n + j for n in lens]
@@ -1333,8 +1333,8 @@ def test_host_copies_give_the_same_rows_and_pool(h, lens, form):
             pool,
             slots,
             p,
-            cu_seqlens_cpu=list(range(len(lens) + 1)),
-            ssm_state_indices_cpu=host,
+            cu_seqlens_host=list(range(len(lens) + 1)),
+            ssm_state_indices_host=host,
         )
         assert same_bits(dec, ref_dec[j])
     assert same_bits(pool, ref_pool)
@@ -1359,8 +1359,8 @@ def test_host_copies_win_over_the_device_tensors():
         initial_state=pool,
         cu_seqlens=torch.tensor([0, 80, 96], dtype=torch.int64, device="cuda"),
         ssm_state_indices=torch.tensor([0, 2], dtype=torch.int32, device="cuda"),
-        cu_seqlens_cpu=[0, 32, 96],
-        ssm_state_indices_cpu=[3, 1],
+        cu_seqlens_host=[0, 32, 96],
+        ssm_state_indices_host=[3, 1],
         batch_invariant=True,
         **_fused(p),
     )
@@ -1369,8 +1369,8 @@ def test_host_copies_win_over_the_device_tensors():
     out, _ = recurrent_kda(
         *cat,
         initial_state=pool,
-        cu_seqlens_cpu=torch.tensor([0, 32, 96], dtype=torch.int32),
-        ssm_state_indices_cpu=(3, 1),
+        cu_seqlens_host=torch.tensor([0, 32, 96], dtype=torch.int32),
+        ssm_state_indices_host=(3, 1),
         batch_invariant=True,
         **_fused(p),
     )
@@ -1404,33 +1404,33 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
         return recurrent_kda(*cat, **_fused(p), **kw)
 
     bad = [
-        dict(cu_seqlens_cpu=[0, 32]),
-        dict(cu_seqlens_cpu=[0, 32, 63]),
-        dict(cu_seqlens_cpu=[0, 64, 64]),
-        dict(cu_seqlens_cpu=[1, 32, 64]),
-        dict(cu_seqlens_cpu=[0, 32.0, 64]),
-        dict(cu_seqlens_cpu=[False, 32, 64]),
-        dict(cu_seqlens_cpu=cu),
-        dict(cu_seqlens_cpu=torch.tensor([[0, 32, 64]])),
-        dict(cu_seqlens_cpu=torch.tensor([0.0, 32.0, 64.0])),
-        dict(cu_seqlens_cpu="012"),
-        dict(cu_seqlens_cpu={0: 0, 32: 1, 64: 2}),
-        dict(cu_seqlens_cpu=iter([0, 32, 64])),
-        dict(cu_seqlens_cpu=torch.tensor([0, 32, 64], dtype=torch.int16)),
-        dict(cu_seqlens_cpu=[torch.tensor(0), 32, 64]),
-        dict(cu_seqlens_cpu=[0, 32, torch.tensor(64, device="cuda")]),
-        dict(ssm_state_indices_cpu={0, 1}),
-        dict(ssm_state_indices_cpu=[0, torch.tensor(True)]),
-        dict(ssm_state_indices_cpu=bytearray(b"\x00\x01")),
-        dict(cu_seqlens_cpu=[0, 32, 64], cu_seqlens=cu[:2]),
-        dict(ssm_state_indices_cpu=[0]),
-        dict(ssm_state_indices_cpu=[0, 0]),
-        dict(ssm_state_indices_cpu=[0, int(pool.shape[0])]),
-        dict(ssm_state_indices_cpu=[-1, 0]),
-        dict(ssm_state_indices_cpu=ids),
-        dict(ssm_state_indices_cpu=[0, 1], ssm_state_indices=ids[:1]),
-        dict(cu_seqlens_cpu=[0, 32, 64], initial_state=None),
-        dict(ssm_state_indices_cpu=[0, 1], initial_state=None, ssm_state_indices=None),
+        dict(cu_seqlens_host=[0, 32]),
+        dict(cu_seqlens_host=[0, 32, 63]),
+        dict(cu_seqlens_host=[0, 64, 64]),
+        dict(cu_seqlens_host=[1, 32, 64]),
+        dict(cu_seqlens_host=[0, 32.0, 64]),
+        dict(cu_seqlens_host=[False, 32, 64]),
+        dict(cu_seqlens_host=cu),
+        dict(cu_seqlens_host=torch.tensor([[0, 32, 64]])),
+        dict(cu_seqlens_host=torch.tensor([0.0, 32.0, 64.0])),
+        dict(cu_seqlens_host="012"),
+        dict(cu_seqlens_host={0: 0, 32: 1, 64: 2}),
+        dict(cu_seqlens_host=iter([0, 32, 64])),
+        dict(cu_seqlens_host=torch.tensor([0, 32, 64], dtype=torch.int16)),
+        dict(cu_seqlens_host=[torch.tensor(0), 32, 64]),
+        dict(cu_seqlens_host=[0, 32, torch.tensor(64, device="cuda")]),
+        dict(ssm_state_indices_host={0, 1}),
+        dict(ssm_state_indices_host=[0, torch.tensor(True)]),
+        dict(ssm_state_indices_host=bytearray(b"\x00\x01")),
+        dict(cu_seqlens_host=[0, 32, 64], cu_seqlens=cu[:2]),
+        dict(ssm_state_indices_host=[0]),
+        dict(ssm_state_indices_host=[0, 0]),
+        dict(ssm_state_indices_host=[0, int(pool.shape[0])]),
+        dict(ssm_state_indices_host=[-1, 0]),
+        dict(ssm_state_indices_host=ids),
+        dict(ssm_state_indices_host=[0, 1], ssm_state_indices=ids[:1]),
+        dict(cu_seqlens_host=[0, 32, 64], initial_state=None),
+        dict(ssm_state_indices_host=[0, 1], initial_state=None, ssm_state_indices=None),
     ]
     for kw in bad:
         with pytest.raises(BatchInvariantUnsupportedError):
@@ -1439,7 +1439,7 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
         recurrent_kda(
             *(t.reshape(2, 32, *t.shape[2:]) for t in cat),
             initial_state=pool,
-            cu_seqlens_cpu=[0, 32, 64],
+            cu_seqlens_host=[0, 32, 64],
             batch_invariant=True,
             **_fused(p),
         )
@@ -1448,10 +1448,9 @@ def test_host_copies_that_cannot_be_honoured_are_refused():
         pytest.raises(BatchInvariantUnsupportedError, match="capture"),
         torch.cuda.graph(g),
     ):
-        call(cu_seqlens_cpu=[0, 32, 64])
-    for kw in (dict(cu_seqlens_cpu=[0, 32, 64]), dict(ssm_state_indices_cpu=[0, 1])):
-        with pytest.raises(ValueError, match="batch_invariant"):
-            call(batch_invariant=False, **kw)
+        call(cu_seqlens_host=[0, 32, 64])
+    with pytest.raises(ValueError, match="batch_invariant"):
+        call(batch_invariant=False, ssm_state_indices_host=[0, 1])
     torch.cuda.synchronize()
     assert same_bits(pool, before)
 
@@ -1474,17 +1473,17 @@ def test_host_slots_refuse_a_decode_step_and_leave_the_state():
         for j in range(2)
     ]
     pool = new_pool(seqs, slots)
-    _host_copy_call(pieces, pool, slots, p, ssm_state_indices_cpu=slots)
+    _host_copy_call(pieces, pool, slots, p, ssm_state_indices_host=slots)
     for bad in ([3, 3], [3, int(pool.shape[0])], [-1, 1], [3], {3, 1}):
         with pytest.raises(BatchInvariantUnsupportedError):
-            bi_decode(tokens(seqs, lens), pool, slots, p, ssm_state_indices_cpu=bad)
+            bi_decode(tokens(seqs, lens), pool, slots, p, ssm_state_indices_host=bad)
     for j in range(2):
         dec = bi_decode(
             tokens(seqs, [n + j for n in lens]),
             pool,
             slots,
             p,
-            ssm_state_indices_cpu=slots,
+            ssm_state_indices_host=slots,
         )
         assert same_bits(dec, ref[j])
     assert same_bits(pool, ref_pool)
@@ -1511,7 +1510,7 @@ def test_host_slots_on_the_batched_form():
     out, _ = recurrent_kda(
         *cat,
         initial_state=pool,
-        ssm_state_indices_cpu=[3, 1],
+        ssm_state_indices_host=[3, 1],
         batch_invariant=True,
         **_fused(p),
     )

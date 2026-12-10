@@ -196,8 +196,8 @@ def run_point(a):
                 kw = dict(batch_invariant=True) if var == "bi" else dict(backend="auto")
                 if var == "bi" and a.host_copies:
                     kw.update(
-                        cu_seqlens_cpu=cu.tolist(),
-                        ssm_state_indices_cpu=list(range(B)),
+                        cu_seqlens_host=cu.tolist(),
+                        ssm_state_indices_host=list(range(B)),
                     )
                 row[f"{var}_us"], row[f"{var}_kernels_us"], _ = measure(
                     rec, lambda: call(**kw), a.iters, pre=reset
@@ -374,7 +374,7 @@ def main():
     ap.add_argument(
         "--host-copies",
         action="store_true",
-        help="prefill: pass cu_seqlens_cpu and ssm_state_indices_cpu to the batch-invariant call",
+        help="prefill: pass cu_seqlens_host and ssm_state_indices_host to the batch-invariant call",
     )
     ap.add_argument("--order", default="")
     ap.add_argument("--iters", type=int, default=30)
