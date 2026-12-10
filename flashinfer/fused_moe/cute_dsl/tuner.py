@@ -1087,8 +1087,10 @@ class CuteDslFusedMoERunner(TunableRunner):
                  w1_weight, w1_weight_sf, w1_alpha, fc2_input_scale,
                  w2_weight, w2_weight_sf, w2_alpha, per_token_scale (optional),
                  moe_output (optional)]
-            tactic: Tactic tuple (tile_size, gemm1_tactic, gemm2_tactic), with
-                k_steps_pair and use_clc appended for swap-AB, or None for default.
+            tactic: Tactic tuple (tile_size, gemm1_tactic, gemm2_tactic), or for
+                swap-AB the 4-tuple (tile_size, gemm1_tactic, gemm2_tactic,
+                k_steps_pair) with an optional legacy 5th boolean controlling
+                dynamic scheduling for both GEMMs, or None for default.
             do_preparation: If True, perform one-time setup (not used).
             **kwargs: Additional keyword arguments passed to forward_impl.
 
@@ -1110,14 +1112,14 @@ class CuteDslFusedMoERunner(TunableRunner):
 
             if tactic is None or tactic == -1:
                 tactic = DEFAULT_SWAP_AB_MOE_TACTIC
-            tile_size, gemm1, gemm2, k_steps, use_clc = canonicalize_swap_ab_tactic(
+            tile_size, gemm1, gemm2, k_steps, use_dynamic = canonicalize_swap_ab_tactic(
                 tactic
             )
             kwargs.update(
                 gemm1_k_steps=k_steps[0],
                 gemm2_k_steps=k_steps[1],
-                gemm1_use_clc_scheduler=use_clc,
-                gemm2_use_clc_scheduler=use_clc,
+                gemm1_use_dynamic_scheduler=use_dynamic,
+                gemm2_use_dynamic_scheduler=use_dynamic,
             )
             tactic = (tile_size, gemm1, gemm2)
         else:
@@ -1221,8 +1223,8 @@ class CuteDslFusedMoERunner(TunableRunner):
 
 _W4A16_ROUTE_TILES = (8, 16, 32, 64, 128, 192)
 _W4A16_K_TILE = 256
-# W4A16 maps output channels to M and routed rows to N. Preserve the current
-# M-major static scheduler order; CLC scheduling owns its traversal order.
+# W4A16 maps output channels to M and routed rows to N, using M-major
+# traversal order for both static and dynamic schedulers.
 _W4A16_RASTER_ALONG_M = True
 # Grouped expert scheduling requires cluster N=1 when multiple routed rows
 # target the same expert.
@@ -1457,10 +1459,18 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 use_2cta_instrs=mma_tiler_m == 256,
             )
 
+        # Each token selects distinct experts, so no expert can receive more
+        # than num_tokens tokens. Larger routing tiles only add zero-padding;
+        # keep a floor of 16 so 2-CTA (mma_m=256) tactics stay eligible at <= 8.
+        max_route_tile = (
+            max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
+        )
         valid_tactics = []
         for tactic in W4A16_MOE_TACTICS:
             gemm1_tactic, gemm2_tactic = tactic
             route_tile = gemm1_tactic[0][1]
+            if route_tile > max_route_tile:
+                continue
             route_slots = get_max_num_permuted_tokens(
                 num_tokens,
                 self.top_k,
