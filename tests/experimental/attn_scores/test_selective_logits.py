@@ -125,7 +125,7 @@ def test_logits_and_lengths_against_oracle(math_mode, logits_dtype, top_k, keys,
     assert torch.equal(reference.float(), scores), "fixture scores must be exact"
     # The paired FP32 head sum rides along with the ordered FP32 cases.
     paired = ordered and math_mode == "relu_strict"
-    wrapper = _wrapper(top_k, keys, rows, math_mode, logits_dtype, ordered=ordered, paired_head_sum=paired)
+    wrapper = _wrapper(top_k, keys, rows, math_mode, logits_dtype, sort=ordered, paired_head_sum=paired)
     qo = torch.tensor([0, live], dtype=torch.int32, device="cuda")
     kv = torch.tensor([0, kv_len], dtype=torch.int32, device="cuda")
     wrapper.plan(qo, kv)
@@ -191,7 +191,7 @@ def test_ordered_indices_without_logits(heads, encoding, top_k, keys, kv_len, li
     wrapper = FP8MQATopKWrapper(
         backend="cutedsl", num_heads=heads, top_k=top_k, max_context_length=keys,
         max_chunk_size=rows, max_batch_size=1, num_keys=keys, device="cuda",
-        qkv_dtype=encoding, weights_dtype=weights.dtype, ordered=True,
+        qkv_dtype=encoding, weights_dtype=weights.dtype, sort=True,
     )
     qo = torch.tensor([0, live], dtype=torch.int32, device="cuda")
     kv = torch.tensor([0, kv_len], dtype=torch.int32, device="cuda")
@@ -230,7 +230,7 @@ def test_logits_match_dense_scores_on_random_inputs(math_mode, logits_dtype, top
     weights = (torch.randn((rows, HEADS), device="cuda") * 0.2).to(torch.bfloat16)
     k_scale = torch.randint(126, 129, (keys, 4), device="cuda", dtype=torch.uint8)
     q_scale = torch.randint(126, 129, (rows, HEADS, 4), device="cuda", dtype=torch.uint8)
-    wrapper = _wrapper(top_k, keys, rows, math_mode, logits_dtype, ordered=ordered)
+    wrapper = _wrapper(top_k, keys, rows, math_mode, logits_dtype, sort=ordered)
     qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     kv = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
     wrapper.plan(qo, kv)
@@ -293,12 +293,13 @@ def test_return_logits_rejects_other_configurations():
     )
     with pytest.raises(RuntimeError, match="return_logits"):
         plain.logits
-    with pytest.raises(RuntimeError, match="ordered"):
+    with pytest.raises(RuntimeError, match="sort"):
         plain.valid_lengths
-    with pytest.raises(ValueError, match="ordered"):
+    with pytest.raises(ValueError, match="sort"):
         FP8MQATopKWrapper(
             backend="cutedsl", top_k=512, max_context_length=1048576, max_chunk_size=64,
-            max_batch_size=1, device="cuda", num_heads=64, qkv_dtype="fp8", ordered=True,
+            max_batch_size=1, device="cuda", num_heads=64, qkv_dtype="mxfp8", sort=True,
+            return_logits=True,
         )
     with pytest.raises(ValueError, match="paired_head_sum"):
         FP8MQATopKWrapper(num_heads=64, qkv_dtype="fp8", paired_head_sum=True, **{**common, "return_logits": False})
@@ -320,7 +321,7 @@ def test_paired_head_sum_matches_its_reduction_order(paired):
     weights = (torch.randn((rows, HEADS), device="cuda") * 0.2).to(torch.bfloat16)
     k_scale = torch.full((keys, 4), 127, device="cuda", dtype=torch.uint8)
     q_scale = torch.full((rows, HEADS, 4), 127, device="cuda", dtype=torch.uint8)
-    wrapper = _wrapper(top_k, keys, rows, "relu_strict", torch.float32, ordered=True, paired_head_sum=paired)
+    wrapper = _wrapper(top_k, keys, rows, "relu_strict", torch.float32, sort=True, paired_head_sum=paired)
     qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     kv = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
     wrapper.plan(qo, kv)
@@ -363,7 +364,7 @@ def test_ordered_follows_supplied_rows_pools_and_out():
     capacity, top_k, keys, kv_len = 128, 512, 4096, 4096
     q, k, weights, q_scale, k_scale, scores = _exact_inputs(capacity, keys)
     reference = scores.to(torch.bfloat16)
-    wrapper = _wrapper(top_k, keys, capacity, "native_bf16", torch.bfloat16, ordered=True)
+    wrapper = _wrapper(top_k, keys, capacity, "native_bf16", torch.bfloat16, sort=True)
     kv = torch.tensor([0, kv_len], dtype=torch.int32, device="cuda")
 
     def step(rows, key_pool, scale_pool, **options):

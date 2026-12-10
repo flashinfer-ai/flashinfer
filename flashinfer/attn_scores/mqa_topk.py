@@ -91,14 +91,12 @@ class FP8MQATopKWrapper:
     deterministic : bool
         Prefer smaller indices at the cutoff when scores tie.
     sort : bool
-        Return the selected indices in ascending order.
+        Return the selected indices in ascending order, -1 padding last. With
+        ``return_logits`` the scores move with their indices.
     return_logits : bool
         Also publish the score of every returned index and each query's
         valid length (H64 MXFP8, ``backend="cutedsl"``). Read ``logits`` and
         ``valid_lengths`` after ``run``.
-    ordered : bool
-        Return indices in ascending order with the -1 padding last; scores
-        move with them and ``valid_lengths`` is published.
     paired_head_sum : bool
         Reduce the four FP32 head chains as ``(c0+c2)+(c1+c3)`` (H64
         MXFP4/MXFP8, ``relu_strict``), the order of cuDNN DSA's dense MXFP8
@@ -173,7 +171,6 @@ class FP8MQATopKWrapper:
         sort: bool = False,
         declare_specialized_contract: bool = False,
         return_logits: bool = False,
-        ordered: bool = False,
         paired_head_sum: bool = False,
     ) -> None:
         if strategy != "selective":
@@ -208,15 +205,13 @@ class FP8MQATopKWrapper:
             deterministic=deterministic,
             sort=sort,
         )
-        if return_logits or ordered or paired_head_sum:
+        if return_logits or paired_head_sum:
             if backend != "cutedsl":
                 raise ValueError(
-                    "return_logits, ordered and paired_head_sum require backend='cutedsl'"
+                    "return_logits and paired_head_sum require backend='cutedsl'"
                 )
             options.update(
-                return_logits=return_logits,
-                ordered=ordered,
-                paired_head_sum=paired_head_sum,
+                return_logits=return_logits, paired_head_sum=paired_head_sum
             )
         self._capacity_plan: Any
         if backend == "specialized":
@@ -321,6 +316,41 @@ class FP8MQATopKWrapper:
             next_n=next_n,
             host_length_hints=host_length_hints,
         )
+
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
+    def plan_mask(self, mask: torch.Tensor) -> None:
+        """Plan one request from a DiDA interval mask (cuDNN DSA layout).
+
+        Parameters
+        ----------
+        mask : torch.Tensor
+            Contiguous CUDA int32 ``[1, F, Q]`` (or ``[F, Q]``), ``F`` odd. Query
+            ``q`` sees physical keys ``[0, e0) U [e1, e2) U ... U
+            [e_{F-2}, e_{F-1})`` with ``e = mask[0, :, q]``: key ``k`` is visible
+            iff an even number of endpoints are ``<= k``. Endpoints lie in
+            ``[0, num_keys]`` and are nondecreasing per query.
+
+        Notes
+        -----
+        Requires ``backend="cutedsl"``, ``max_batch_size=1``,
+        ``compression_ratio=1`` and no candidate blocks. An eager call reads
+        the mask once for its interval structure: intervals empty for every
+        query are dropped, and intervals whose gap is empty for every query
+        are joined. Each remaining band runs its own selective engine over the
+        same Q (workspace per band), and several bands are merged by score,
+        which requires H64 MXFP8 without ``deterministic``. Every band's end
+        must be nondecreasing over the queries that see it.
+
+        ``run`` returns request-local indices with -1 padding; ``logits`` and
+        ``valid_lengths`` follow the mask plan. Plan eagerly and prepare pools
+        before capture. A captured ``plan_mask`` updates the bounds in place
+        for masks with the structure of the last eager call; a mask outside
+        that structure or its bounds sets error bit 8 and empties every row.
+        ``plan`` or ``plan_ranges`` return the wrapper to causal planning.
+        """
+        if self._backend != "cutedsl":
+            raise ValueError("plan_mask requires backend='cutedsl'")
+        return self._capacity_plan.plan_mask(mask)
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def plan_ranges(
@@ -573,7 +603,7 @@ class FP8MQATopKWrapper:
     def valid_lengths(self) -> torch.Tensor:
         """int32 [Q]: valid indices per query of the last ``run``.
 
-        Requires ``return_logits=True`` or ``ordered=True``.
+        Requires ``return_logits=True`` or ``sort=True``.
         """
         if self._backend != "cutedsl":
             raise RuntimeError("valid_lengths require backend='cutedsl'")

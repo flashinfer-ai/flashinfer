@@ -1,0 +1,239 @@
+# Copyright (c) 2026 by FlashInfer team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+"""DiDA interval masks (cuDNN DSA endpoint layout) through FP8MQATopKWrapper.plan_mask."""
+
+import pytest
+import torch
+
+HEADS = 64
+
+
+def _blackwell():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("selective MQA TopK requires an SM100-family GPU")
+    pytest.importorskip("cutlass")
+
+
+def _wrapper(top_k, keys, rows, math_mode, logits_dtype, qkv_dtype="mxfp8", **options):
+    from flashinfer import FP8MQATopKWrapper
+
+    return FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=HEADS,
+        top_k=top_k,
+        max_context_length=keys,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        device="cuda",
+        qkv_dtype=qkv_dtype,
+        math_mode=math_mode,
+        logits_dtype=logits_dtype,
+        weights_dtype=torch.bfloat16,
+        **options,
+    )
+
+
+def _exact_inputs(rows, keys):
+    """MXFP8 operands whose scores are exact in FP32 and BF16; scores tie heavily."""
+    torch.manual_seed(97)
+    q = torch.zeros((rows, HEADS, 128), device="cuda")
+    q[:, :, (0, 32, 64, 96)] = 1
+    key_values = (torch.arange(keys, device="cuda") % 16 + 1) / 16
+    k = torch.zeros((keys, 128), device="cuda")
+    k[:, (0, 32, 64, 96)] = key_values[:, None]
+    weights = torch.ones((rows, HEADS), device="cuda", dtype=torch.bfloat16)
+    k_scale = torch.full((keys, 4), 127, device="cuda", dtype=torch.uint8)
+    k_scale[::3] = 128
+    q_exponent = torch.randint(126, 129, (rows,), device="cuda", dtype=torch.uint8)
+    q_scale = q_exponent[:, None, None].expand(rows, HEADS, 4).contiguous()
+    row_factor = 4 * HEADS * torch.exp2(q_exponent.float() - 127)
+    scores = row_factor[:, None] * (
+        key_values * torch.exp2(k_scale[:, 0].float() - 127)
+    )[None, :]
+    return q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn), weights, q_scale, k_scale, scores
+
+
+def _visible(mask, keys):
+    """Parity rule: key k is visible iff an even number of endpoints are <= k."""
+    ends = mask.reshape(-1, mask.shape[-1]).T.long()  # [Q, F]
+    cols = torch.arange(keys, device="cuda")
+    return (cols[None, None, :] >= ends[:, :, None]).sum(1) % 2 == 0
+
+
+def _check(wrapper, indices, reference, visible, top_k, sort):
+    lengths = wrapper.valid_lengths
+    assert torch.equal(lengths.long(), visible.sum(1).clamp(max=top_k))
+    valid = torch.arange(top_k, device="cuda")[None, :] < lengths[:, None]
+    assert bool((indices[~valid] == -1).all())
+    idx = indices.clamp_min(0).long()
+    assert bool(visible.gather(1, idx)[valid].all()), "selected a hidden key"
+    by_index = indices.masked_fill(~valid, -1).sort(1, descending=True).values
+    assert not bool(((by_index[:, 1:] == by_index[:, :-1]) & (by_index[:, 1:] >= 0)).any())
+    if sort:
+        assert bool((indices[:, 1:] > indices[:, :-1])[valid[:, 1:]].all())
+    reference = reference.masked_fill(~visible, -torch.inf)
+    picked = reference.gather(1, idx)
+    scores = wrapper.logits
+    assert bool(scores[~valid].isneginf().all())
+    assert torch.equal(scores[valid], picked[valid])
+    got = picked.float().masked_fill(~valid, -torch.inf).sort(1, descending=True).values
+    assert torch.equal(got, reference.float().topk(top_k, dim=1).values)
+    assert wrapper.error.item() == 0 and wrapper.repair_error.item() == 0
+
+
+def _same(rows, *endpoints):
+    e = torch.tensor(endpoints, dtype=torch.int32, device="cuda")
+    return e[None, :, None].expand(1, len(endpoints), rows).contiguous()
+
+
+def _masks(rows, keys):
+    q = torch.arange(rows, device="cuda", dtype=torch.int32)
+    return {
+        # one window in DSA's encoding: empty leading and trailing intervals
+        "one window": _same(rows, 0, 2500, 11000, 11000, 11000),
+        # touching intervals join into one band
+        "touching intervals": _same(rows, 0, 0, 3000, 3000, 7000, 7000, 7000),
+        # key holes shared by every query
+        "shared holes": _same(rows, 2000, 5000, 9000, 12000, keys),
+        # attention sink plus a window sliding with the query
+        "sink and window": torch.stack((256 + 0 * q, 3904 + 32 * q, 8000 + 32 * q))[
+            None
+        ].contiguous(),
+        # per-query intervals; the last one is empty for query 0
+        "per-query intervals": torch.stack(
+            (300 + 16 * q, 4000 + 8 * q, 6000 + 8 * q, 9000 + 0 * q, 9000 + 64 * q)
+        )[None].contiguous(),
+        # bands narrower than top_k go through recovery
+        "narrow bands": _same(rows, 100, 1000, 1400, 8000, 8300),
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "one window",
+        "touching intervals",
+        "shared holes",
+        "sink and window",
+        "per-query intervals",
+        "narrow bands",
+    ],
+)
+@pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.parametrize(
+    "math_mode,logits_dtype", [("relu_strict", torch.float32), ("native_bf16", torch.bfloat16)]
+)
+@pytest.mark.parametrize("sort", [False, True])
+def test_interval_masks_against_oracle(name, top_k, math_mode, logits_dtype, sort):
+    _blackwell()
+    rows, keys = 64, 16384
+    q, k, weights, q_scale, k_scale, scores = _exact_inputs(rows, keys)
+    mask = _masks(rows, keys)[name]
+    wrapper = _wrapper(top_k, keys, rows, math_mode, logits_dtype, return_logits=True, sort=sort)
+    wrapper.plan_mask(mask)
+    wrapper.prepare_pool(k, k_scale=k_scale)
+    indices = wrapper.run(q, weights, k, k_scale=k_scale, q_scale=q_scale)
+    torch.cuda.synchronize()
+    _check(wrapper, indices, scores.to(logits_dtype), _visible(mask, keys), top_k, sort)
+
+
+def _fp8_inputs(rows, keys):
+    torch.manual_seed(5)
+    q = torch.randn((rows, HEADS, 128), device="cuda").to(torch.float8_e4m3fn)
+    k = torch.randn((keys, 128), device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.randn((rows, HEADS), device="cuda").to(torch.bfloat16)
+    dots = torch.einsum("rhd,kd->rhk", q.float(), k.float()).relu_()
+    return q, k, weights, (dots * weights.float()[:, :, None]).sum(1)
+
+
+def _check_fp8(wrapper, result, reference, mask, top_k):
+    """Unordered rows: compare the selected scores with the visible TopK."""
+    visible = _visible(mask, reference.shape[1])
+    valid = result >= 0
+    assert torch.equal(valid.sum(1), visible.sum(1).clamp(max=top_k))
+    idx = result.clamp_min(0).long()
+    assert bool(visible.gather(1, idx)[valid].all()), "selected a hidden key"
+    masked = reference.masked_fill(~visible, -torch.inf)
+    got = masked.gather(1, idx).masked_fill(~valid, -torch.inf).sort(1, descending=True).values
+    torch.testing.assert_close(got, masked.topk(top_k, dim=1).values, rtol=1e-4, atol=1e-4)
+    assert wrapper.error.item() == 0
+
+
+@pytest.mark.parametrize("options", [{}, {"sort": True, "deterministic": True}])
+def test_one_band_any_configuration_with_captured_plan(options):
+    """One band needs no scores: FP8, with plan_mask and run captured together."""
+    _blackwell()
+    rows, keys, top_k = 64, 8192, 512
+    q, k, weights, reference = _fp8_inputs(rows, keys)
+    k_scale = torch.ones(keys, device="cuda")
+    wrapper = _wrapper(top_k, keys, rows, "relu_strict", torch.float32, qkv_dtype="fp8", **options)
+    tail = 4000 + 16 * torch.arange(rows, device="cuda", dtype=torch.int32)
+
+    def endpoints(shift):
+        # F=5 with one non-empty interval [1000 + shift, tail + shift)
+        start = torch.full_like(tail, 1000 + shift)
+        return torch.stack((0 * tail, start, tail + shift, tail + shift, tail + shift))[None]
+
+    mask = endpoints(0).contiguous()
+    wrapper.plan_mask(mask)
+    wrapper.prepare_pool(k, k_scale=k_scale)
+    wrapper.run(q, weights, k, k_scale=k_scale)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan_mask(mask)
+        result = wrapper.run(q, weights, k, k_scale=k_scale)
+    for shift in (0, 1500, 0):
+        mask.copy_(endpoints(shift))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check_fp8(wrapper, result, reference, mask, top_k)
+        if options.get("sort"):
+            valid = result >= 0
+            assert bool((result[:, 1:] > result[:, :-1])[valid[:, 1:]].all())
+            assert torch.equal(wrapper.valid_lengths, valid.sum(1, dtype=torch.int32))
+    # Replays outside the eager structure or bounds empty every row and set bit 8.
+    leading = endpoints(0)
+    leading[0, 0] = 10  # the dropped interval [0, e0) becomes non-empty
+    gap = endpoints(0)
+    gap[0, 3:] += 10  # the joined gap [e2, e3) becomes non-empty
+    falling = endpoints(0)
+    falling[0, 2:] = falling[0, 2:].flip(-1)  # the band end decreases over the queries
+    for broken in (leading, gap, falling):
+        mask.copy_(broken)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert wrapper.error.item() == 8
+        assert bool((result == -1).all())
+    mask.copy_(endpoints(0))
+    graph.replay()
+    torch.cuda.synchronize()
+    _check_fp8(wrapper, result, reference, mask, top_k)
+
+
+def test_interval_mask_rejections():
+    _blackwell()
+    rows, keys = 64, 8192
+    wrapper = _wrapper(512, keys, rows, "relu_strict", torch.float32, qkv_dtype="fp8")
+    with pytest.raises(ValueError, match="merge by score"):
+        wrapper.plan_mask(_same(rows, 1000, 2000, 5000))
+    with pytest.raises(ValueError, match="odd F"):
+        wrapper.plan_mask(torch.zeros((1, 2, rows), dtype=torch.int32, device="cuda"))
+    with pytest.raises(ValueError, match="nondecreasing per query"):
+        wrapper.plan_mask(_same(rows, 3000, 2000, 5000))
+    with pytest.raises(ValueError, match="lie in"):
+        wrapper.plan_mask(_same(rows, keys + 1))
+    falling = (8000 - torch.arange(rows, device="cuda")).to(torch.int32)
+    with pytest.raises(ValueError, match="nondecreasing over the queries"):
+        wrapper.plan_mask(falling[None, None, :].contiguous())
+    # A rejected mask plan leaves no plan behind.
+    q = torch.zeros((rows, HEADS, 128), device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.ones((rows, HEADS), device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros((keys, 128), device="cuda").to(torch.float8_e4m3fn)
+    with pytest.raises(RuntimeError, match="plan must be called"):
+        wrapper.run(q, weights, k, k_scale=torch.ones(keys, device="cuda"))
+    with pytest.raises(RuntimeError, match="return_logits=True or sort=True"):
+        wrapper.valid_lengths

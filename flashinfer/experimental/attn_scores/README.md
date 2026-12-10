@@ -32,16 +32,17 @@ scored twice. Queries that see at most TopK keys are the exception: no stage
 scores their keys, so in this mode the selector sends them through recovery,
 which emits them from its dense scores.
 
-`ordered=True` adds a stage that writes each query's indices in ascending order
-(scores move with them, the -1 padding goes last) and publishes
-`valid_lengths`. It ranks the selected indices with a bitmap over the keys, so
-it works for every configuration with at most 524,288 stored keys.
+`sort=True` together with `return_logits=True` writes each query's indices in
+ascending order with their scores moving along (the -1 / -inf padding goes
+last). A bitmap stage ranks the selected indices over the keys, so this
+combination accepts at most 524,288 stored keys. `valid_lengths` is also
+available with `sort=True` alone, counted from the sorted rows on read.
 `paired_head_sum=True` (H64 MXFP4/MXFP8, `relu_strict`) reduces the four FP32 head
 chains as `(c0+c2)+(c1+c3)`, the order of cuDNN DSA's dense MXFP8 indexer
-scores. With `return_logits`, `ordered` and `paired_head_sum` the output is the
+scores. With `return_logits`, `sort` and `paired_head_sum` the output is the
 (indices, lengths, logits) triple of that reference, up to which of several
-keys tied at the cutoff score is kept. These three options require
-`backend="cutedsl"`.
+keys tied at the cutoff score is kept. `return_logits` and `paired_head_sum`
+require `backend="cutedsl"`.
 
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
@@ -141,6 +142,23 @@ fetch `input_buffers()` again and write to `starts[:Q]` and `ends[:Q]`
 to skip the two range copies on later steps.
 For candidate consumers, also pass
 `candidate_blocks` to `run_scaled`.
+
+`plan_mask(mask)` plans a single request (`max_batch_size=1`,
+`compression_ratio=1`) from a DiDA interval mask in cuDNN DSA's layout: CUDA
+int32 `[1, F, Q]` with odd `F`, where query `q` sees physical keys
+`[0, e0) U [e1, e2) U ... U [e_{F-2}, e_{F-1})` (key `k` is visible iff an
+even number of endpoints are `<= k`). An eager call reads the mask once for
+its interval structure: intervals empty for every query are dropped and
+intervals whose gap is empty for every query are joined, so the usual
+`(0, start, end, end, end)` encoding of one window costs one band. Each band
+runs one selective engine with per-row bounds and its own workspace. Several
+bands are merged by score and need the score output (H64 MXFP8, not
+deterministic). Endpoints must be nondecreasing per query, and every band's
+end nondecreasing over the queries that see it. A captured `plan_mask` keeps
+the structure of the last eager call; a mask outside it or its bounds sets
+error bit 8 and empties every row. `plan` or `plan_ranges` return the wrapper
+to causal planning. Bands narrower than `top_k` select every key through the
+recovery stage, which is slow at large `top_k`.
 
 ## DS-V4.1 candidate workflow
 

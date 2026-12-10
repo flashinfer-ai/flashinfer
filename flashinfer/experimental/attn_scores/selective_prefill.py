@@ -102,7 +102,6 @@ class _CapacitySelectiveTopKPlan:
         deterministic=False,
         sort=False,
         return_logits=False,
-        ordered=False,
         paired_head_sum=False,
     ):
         if type(sort) is not bool:
@@ -308,21 +307,22 @@ class _CapacitySelectiveTopKPlan:
             raise ValueError(
                 "paired_head_sum requires H64 MXFP4 or MXFP8 inputs with relu_strict"
             )
-        # Ascending indices: the engine orders its staging rows into the
-        # tensors above and reports each row's valid length.
-        self._ordered = bool(ordered)
+        # sort with scores: the engine orders its staging rows, scores moving
+        # with their indices, into the tensors above (bitmap stage K5). Without
+        # scores, sort keeps the in-place output sort.
+        self._ordered = self._return_logits and sort
         if self._ordered:
             from .kernels.selective_topk.prefill.order_topk import MAX_KEYS
 
-            if sort or deterministic:
-                raise ValueError("ordered excludes sort and deterministic")
             if num_keys > MAX_KEYS:
-                raise ValueError(f"ordered supports at most {MAX_KEYS} keys")
-            if self._lengths is None:
-                self._lengths = torch.zeros(
-                    max_chunk_size, device=device, dtype=torch.int32
+                raise ValueError(
+                    f"sort with return_logits supports at most {MAX_KEYS} keys"
                 )
         self._repair_error = self._state.repair_error
+        # Interval-mask plans by structure (plan_mask); plan and plan_ranges
+        # return to causal planning.
+        self._masks = {}
+        self._mask = None
         self._starts = torch.zeros(max_chunk_size, device=device, dtype=torch.int32)
         self._ends = torch.zeros_like(self._starts)
         self._score_ends = torch.zeros_like(self._starts)
@@ -451,6 +451,11 @@ class _CapacitySelectiveTopKPlan:
         _drain_deferred_metadata_modules()
         scale = self._k_scale if k_scale is None else k_scale
         key = self._pool_key(keys, scale)
+        if self._mask is not None:
+            with torch.cuda.device(self._state.device):
+                self._k_scale = scale
+                self._mask.prepare(key, keys, scale)
+            return
         with torch.cuda.device(self._state.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("prepare_pool must run outside CUDA graph capture")
@@ -487,7 +492,7 @@ class _CapacitySelectiveTopKPlan:
                         top_k=self.top_k,
                         logits_dtype=self._logits_dtype,
                         deterministic=self._deterministic,
-                        sort=self._sort,
+                        sort=self._sort and not self._ordered,
                         model_config=self._model_config,
                         candidate_k_block_ids=self._candidate_input
                         if self._sparse_candidates
@@ -646,6 +651,9 @@ class _CapacitySelectiveTopKPlan:
                 raise RuntimeError("clear_pools must run outside CUDA graph capture")
             torch.cuda.synchronize(self._state.device)
             self._pool_bindings.clear()
+            for selection in self._masks.values():
+                selection.engines.clear()
+                selection.engine = None
             self._scale_owners.clear()
             self._k_scale = None
             self._engines.clear()
@@ -844,11 +852,16 @@ class _CapacitySelectiveTopKPlan:
 
             if _overlap(_byte_range(out), _byte_range(k_scale)):
                 raise ValueError("out must not overlap k_scale")
-        if key not in self._engines and torch.cuda.is_current_stream_capturing():
+        masked = self._mask is not None
+        if (
+            not masked
+            and key not in self._engines
+            and torch.cuda.is_current_stream_capturing()
+        ):
             raise RuntimeError("prepare each K/k_scale binding before capture")
         if key in self._engines:
             self._engine = self._engines[key]
-        if not self._step_prepared:
+        if not (masked or self._step_prepared):
             raise RuntimeError("plan must be called before run")
         if q.shape[0] != self._supplied_rows:
             raise ValueError("Q rows must match plan num_query_rows")
@@ -911,6 +924,8 @@ class _CapacitySelectiveTopKPlan:
                 copies += ((self._candidate_input[: q.shape[0]], candidate_blocks),)
         elif candidate_blocks is not None:
             raise ValueError("candidate_blocks requires candidate_capacity=2048")
+        if masked:
+            return self._run_masked(q, weights, kv_fused, key, copies, k_scale, out)
         return self._run_layer(
             q,
             weights,
@@ -921,6 +936,81 @@ class _CapacitySelectiveTopKPlan:
             out=out,
             candidate_blocks=direct_candidates,
         )
+
+    def plan_mask(self, mask):
+        """Plan one request whose queries see the intervals of a DiDA mask.
+
+        ``mask`` is CUDA int32 ``[1, F, Q]`` (or ``[F, Q]``) with odd ``F``:
+        query ``q`` sees ``[0, e0) U [e1, e2) U ... U [e_{F-2}, e_{F-1})`` of
+        the physical keys. An eager call reads the mask for its interval
+        structure (see ``masked_prefill``); a captured call keeps the structure
+        of the last eager call and flags masks outside it with error bit 8.
+        """
+        if (
+            self._supports_packed
+            or self._candidate_capacity
+            or self._publish_candidate_blocks
+            or self._capacity.compression_ratio != 1
+        ):
+            raise ValueError(
+                "interval masks require a single-request plan with compression_ratio=1 "
+                "and no candidate blocks"
+            )
+        if (
+            not isinstance(mask, torch.Tensor)
+            or mask.dtype != torch.int32
+            or mask.device != self._state.device
+            or not mask.is_contiguous()
+            or mask.ndim not in (2, 3)
+            or (mask.ndim == 3 and mask.shape[0] != 1)
+            or mask.shape[-2] % 2 != 1
+            or not 0 < mask.shape[-1] <= self._capacity.max_chunk_size
+        ):
+            raise ValueError(
+                "mask must be contiguous CUDA int32 [1, F, Q] with odd F and Q within max_chunk_size"
+            )
+        from .masked_prefill import _MaskedSelection, mask_bands
+
+        ends = mask.view(mask.shape[-2:])
+        with torch.cuda.device(self._state.device):
+            if torch.cuda.is_current_stream_capturing():
+                if self._mask is None or self._mask.endpoints != ends.shape[0]:
+                    raise RuntimeError(
+                        "plan_mask eagerly with the same endpoint count before capture"
+                    )
+                self._mask.stage(ends)
+                self._supplied_rows = ends.shape[1]
+                return
+            # The mask plan replaces the causal step, also when it is rejected.
+            self._mask, self._step_prepared = None, False
+            bands = mask_bands(ends, self._num_keys)
+            if len(bands) > 1 and (
+                self._qkv_dtype != "mxfp8"
+                or self._capacity.num_heads != 64
+                or self._deterministic
+            ):
+                raise ValueError(
+                    "masks with several disjoint intervals per query merge by score "
+                    "and require H64 MXFP8 without deterministic"
+                )
+            structure = (ends.shape[0], bands)
+            if structure not in self._masks:
+                self._masks[structure] = _MaskedSelection(self, *structure)
+            if bool(self._masks[structure].stage(ends)):
+                raise ValueError(
+                    "every band's end must be nondecreasing over the queries that see it"
+                )
+            self._mask = self._masks[structure]
+            self._supplied_rows = ends.shape[1]
+
+    def _run_masked(self, q, weights, kv_fused, key, copies, k_scale, out):
+        """Score a layer under the interval-mask plan."""
+        self._check_output(q, weights, kv_fused, out)
+        with torch.cuda.device(self._state.device):
+            self._k_scale = k_scale
+            self._mask.prepare(key, kv_fused, k_scale)
+            self._state.stage_payload(q, weights, copies)
+            return self._mask.run(out)
 
     @staticmethod
     def _limit_order_stage(engine, rows):
@@ -948,15 +1038,22 @@ class _CapacitySelectiveTopKPlan:
     def logits(self) -> torch.Tensor:
         if not self._return_logits:
             raise RuntimeError("construct the wrapper with return_logits=True")
+        if self._mask is not None:
+            return self._mask.logits[: self._mask.rows]
         return self._logits[: self._output_rows()]
 
     @property
     def valid_lengths(self) -> torch.Tensor:
-        if self._lengths is None:
+        if not (self._return_logits or self._sort):
             raise RuntimeError(
-                "construct the wrapper with return_logits=True or ordered=True"
+                "construct the wrapper with return_logits=True or sort=True"
             )
-        return self._lengths[: self._output_rows()]
+        if self._mask is not None:
+            return self._mask.valid_lengths()
+        if self._lengths is not None:
+            return self._lengths[: self._output_rows()]
+        # Sorted rows hold their valid indices first and -1 padding after.
+        return (self._selected[: self._output_rows()] >= 0).sum(1, dtype=torch.int32)
 
     @property
     def top_k(self) -> int:
@@ -1027,6 +1124,10 @@ class _CapacitySelectiveTopKPlan:
         may be shorter than this storage extent.
         """
         _drain_deferred_metadata_modules()
+        if self._mask is not None:
+            # The mask status bit does not carry over to the causal step.
+            self._state.error.zero_()
+            self._mask = None
         if num_query_rows is None:
             num_query_rows = self._capacity.max_chunk_size
         if _ranges is not None and qo_indptr is None:
