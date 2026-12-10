@@ -7,7 +7,7 @@ above a threshold, set the thresholds from a key sample, write the Top-K keys of
 the selection, and quantize its keys and queries to NVFP4."""
 
 import functools
-from typing import Optional
+from typing import Optional, cast
 
 import torch
 
@@ -675,7 +675,9 @@ def top_k_from_candidates(
             "and tile_requests contiguous int32 [ceil(rows / 128)]"
         )
     if block_table is not None:
-        _, _, alignment, _ = argument_kind(block_table)
+        _, _, alignment, _ = cast(
+            tuple[torch.dtype, int, int, bool], argument_kind(block_table)
+        )
         row_bytes = block_table.stride(0) * block_table.element_size()
         if block_table.data_ptr() % alignment or row_bytes % alignment:
             raise ValueError(f"block_table rows must be {alignment}-byte aligned")
