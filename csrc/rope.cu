@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <algorithm>
 #include <cstdint>
 #include <flashinfer/pos_enc.cuh>
 
@@ -30,9 +29,9 @@ void check_rows_16b_aligned(const TensorView& t, const char* name, const char* o
   if (t.numel() == 0) {
     return;
   }
-  const int64_t elem_size = get_element_size(t);
   TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, ValueError)
       << op_name << ": " << name << " must start on a 16-byte boundary";
+  const int64_t elem_size = get_element_size(t);
   for (int i = 0; i + 1 < t.ndim(); ++i) {
     if (t.size(i) <= 1) {
       continue;
@@ -115,16 +114,16 @@ void check_rope_qk_tensors(const TensorView& q, const TensorView& k, const Tenso
   }
 }
 
-void check_vec_rotary_dim(int64_t rotary_dim, int64_t head_dim, size_t elem_size, bool interleave,
+template <typename DType>
+void check_vec_rotary_dim(int64_t rotary_dim, uint32_t head_dim, bool interleave,
                           const char* op_name) {
-  TVM_FFI_CHECK(rotary_dim >= 0 && rotary_dim <= head_dim, ValueError)
+  TVM_FFI_CHECK(rotary_dim >= 0 && rotary_dim <= static_cast<int64_t>(head_dim), ValueError)
       << op_name << ": rotary_dim (" << rotary_dim << ") must be in [0, head_dim=" << head_dim
       << "]";
   TVM_FFI_CHECK(rotary_dim % 2 == 0, ValueError)
       << op_name << ": rotary_dim (" << rotary_dim << ") must be even";
-  if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
-    const uint32_t vec_size = std::max<uint32_t>(16 / static_cast<uint32_t>(elem_size),
-                                                 static_cast<uint32_t>(head_dim) / 32);
+  const uint32_t vec_size = RopeVecSize<DType>(head_dim);
+  if (vec_size != 0) {
     TVM_FFI_CHECK(!RopeVectorPathIsWrong(interleave, static_cast<uint32_t>(rotary_dim), vec_size),
                   ValueError)
         << op_name << ": rotary_dim (" << rotary_dim << ") is incompatible with "
@@ -169,7 +168,7 @@ void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
-    check_vec_rotary_dim(rotary_dim, head_dim, sizeof(c_type), interleave, "apply_rope");
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_rope");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(indptr.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyRotary(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -207,7 +206,7 @@ void apply_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, TensorVie
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
-    check_vec_rotary_dim(rotary_dim, head_dim, sizeof(c_type), interleave, "apply_rope_pos_ids");
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_rope_pos_ids");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(pos_ids.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyRotaryPosIds(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -298,7 +297,7 @@ void apply_llama31_rope(TensorView q, TensorView k, TensorView q_rope, TensorVie
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
-    check_vec_rotary_dim(rotary_dim, head_dim, sizeof(c_type), interleave, "apply_llama31_rope");
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_llama31_rope");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(indptr.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyLlama31Rotary(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -339,8 +338,7 @@ void apply_llama31_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, T
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
-    check_vec_rotary_dim(rotary_dim, head_dim, sizeof(c_type), interleave,
-                         "apply_llama31_rope_pos_ids");
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_llama31_rope_pos_ids");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(pos_ids.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyLlama31RotaryPosIds(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
