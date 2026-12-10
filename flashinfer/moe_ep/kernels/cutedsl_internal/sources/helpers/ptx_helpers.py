@@ -659,6 +659,34 @@ def red_add_release_sys_s32(address: Int64, value: Int32, *, loc=None, ip=None) 
 
 
 @dsl_user_op
+def red_add_relaxed_sys_u64(address: Int64, value: Int64, *, loc=None, ip=None) -> None:
+    """64-bit relaxed add to a (possibly peer-mapped) global address. Preceded by ``fence_acq_rel_sys`` it is the PTX
+    release pattern, and several of them after ONE fence pipeline (a ``red.release`` would carry its own fence)."""
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), value.ir_value()],
+        "red.relaxed.sys.global.add.u64 [$0], $1;",
+        "l,l",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def fence_acq_rel_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [], "fence.acq_rel.sys;", "", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def mbarrier_inval(mbarrier_pointer, *, loc=None, ip=None) -> None:
+    """Invalidate an mbarrier before its SMEM is reused for anything else."""
+    llvm.inline_asm(None, [mbarrier_pointer.toint(loc=loc, ip=ip).ir_value()], "mbarrier.inval.shared::cta.b64 [$0];",
+                    "r", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+
+
+@dsl_user_op
 def red_add_release_gpu_s32(
     counter_pointer, value: Int32, *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None
 ) -> None:
@@ -1111,9 +1139,11 @@ __all__ = [
     "cvt_f32x4_to_f8x4_scaled4_pack_i32",
     "cvt_f32x4_to_f8x4_scaled_pack_i32",
     "exit",
+    "fence_acq_rel_sys",
     "ldg_v4_b32",
     "lds128_v4_b32",
     "mbarrier_arrive_expect_tx_on_peer",
+    "mbarrier_inval",
     "movmatrix_b16",
     "nanosleep",
     "read_clock64",
@@ -1122,6 +1152,7 @@ __all__ = [
     "red_add_relaxed_gpu_s32",
     "red_add_relaxed_sys_f32",
     "red_add_relaxed_sys_s32",
+    "red_add_relaxed_sys_u64",
     "red_add_relaxed_sys_v2_bf16x2",
     "red_async_add_release_gpu_s32",
     "red_async_add_release_sys_u32",

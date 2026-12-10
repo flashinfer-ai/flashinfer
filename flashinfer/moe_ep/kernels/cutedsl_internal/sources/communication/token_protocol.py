@@ -44,6 +44,30 @@ class TokenSrcMetadata:
     MAX_TOKENS: ClassVar[int] = 1 << 16
     TOPK_FIELD_BITS: ClassVar[int] = 16   # with wide_topk (internode relay records); 8 otherwise
 
+    @classmethod
+    def validate_routing_capacity(cls, *, world_size: int, topk: int, max_tokens_per_rank: int) -> None:
+        """Raise unless every source rank, top-k slot and token index fits the 8-bit record (not wide_topk).
+
+        A value past its field is masked into the neighbouring one when the record is packed, so the
+        combine would send the contribution to a wrong rank, slot or token instead of failing; every
+        NVLink-domain producer checks this once at construction.
+        """
+        if world_size > cls.MAX_RANKS:
+            raise ValueError(
+                f"TokenSrcMetadata keeps the source rank in {cls.FIELD_BITS} bits; "
+                f"world_size must be <= {cls.MAX_RANKS}, got {world_size}."
+            )
+        if topk > cls.MAX_TOPK:
+            raise ValueError(
+                f"TokenSrcMetadata keeps the top-k slot in {cls.FIELD_BITS} bits; topk must be <= {cls.MAX_TOPK}, "
+                f"got {topk}."
+            )
+        if max_tokens_per_rank > cls.MAX_TOKENS:
+            raise ValueError(
+                f"TokenSrcMetadata keeps the token index in {cls.TOKEN_BITS} bits; "
+                f"max_tokens_per_rank must be <= {cls.MAX_TOKENS}, got {max_tokens_per_rank}."
+            )
+
     def pack(self, *, wide_topk: bool = False) -> Int64:
         """``wide_topk`` carries the 16-bit top-k field of the internode relay records (high byte at
         bits 48..55); the default is main's 8-bit record, which NVLink-domain components keep."""
