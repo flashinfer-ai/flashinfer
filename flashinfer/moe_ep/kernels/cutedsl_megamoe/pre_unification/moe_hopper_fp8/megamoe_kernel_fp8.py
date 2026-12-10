@@ -406,7 +406,9 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         # static_expert_shape = (num_experts_per_rank, intermediate_gateup, hidden).
         self.num_experts_per_rank = static_expert_shape[0]
         self.intermediate_gateup = static_expert_shape[1]
-        self.intermediate_downproj = self.intermediate_gateup // 2
+        self.intermediate_downproj = (
+            self.intermediate_gateup // self.fc1_rows_per_output
+        )
         logical_fc2_activation_sf_cols = (
             self.intermediate_downproj // self.fc2_activation_scale_k
         )
