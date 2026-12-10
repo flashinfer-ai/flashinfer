@@ -27,6 +27,15 @@ def test_valid_pairwise_covers_every_valid_pair_with_valid_rows():
     assert valid_pairs <= set().union(*map(_pairs, rows))
 
 
+def test_valid_pairwise_accepts_unhashable_values():
+    axes = [({"a": 1}, {"a": 2}), ([1], [2]), (False, True)]
+    rows = valid_pairwise_product_cases(lambda row: True)(axes)
+
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        for left, right in product(axes[i], axes[j]):
+            assert any(row[i] == left and row[j] == right for row in rows)
+
+
 def test_valid_pairwise_rejects_invalid_required_case():
     select = valid_pairwise_product_cases(lambda row: row[0] <= row[1], [(2, 1)])
     with pytest.raises(ValueError, match="not valid"):

@@ -129,9 +129,18 @@ def valid_pairwise_product_cases(
 
         num_axes = len(axis_values)
 
+        # Track coverage by value index so unhashable values (dicts, lists) work.
+        def index_of(axis, value):
+            values = axis_values[axis]
+            for index, candidate in enumerate(values):
+                if candidate is value:
+                    return index
+            return values.index(value)
+
         def pairs(row):
+            indices = [index_of(axis, value) for axis, value in enumerate(row)]
             return {
-                (i, row[i], j, row[j])
+                (i, indices[i], j, indices[j])
                 for i in range(num_axes)
                 for j in range(i + 1, num_axes)
             }
@@ -139,11 +148,13 @@ def valid_pairwise_product_cases(
         covered = set().union(*map(pairs, rows))
         for i in range(num_axes):
             for j in range(i + 1, num_axes):
-                for left, right in product(axis_values[i], axis_values[j]):
+                for left, right in product(
+                    range(len(axis_values[i])), range(len(axis_values[j]))
+                ):
                     if (i, left, j, right) in covered:
                         continue
                     others = [
-                        (left,) if k == i else (right,) if k == j else axis
+                        (axis[left],) if k == i else (axis[right],) if k == j else axis
                         for k, axis in enumerate(axis_values)
                     ]
                     row = next((row for row in product(*others) if is_valid(row)), None)
