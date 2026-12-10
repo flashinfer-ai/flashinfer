@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -136,55 +136,60 @@ struct AbsMaxOp<__nv_bfloat16> {
   __device__ static float to_float(Accum value) { return __bfloat162float(value); }
 };
 
+// Named template helpers instead of nested generic lambdas (the Windows port): the MSVC host
+// compiler fails on the original form; behaviour is identical.
+template <int E4M3_MAX, NVFP44Over6ErrMode ERR_MODE, bool ERR_USE_FAST_MATH, typename Fn>
+decltype(auto) dispatchNVFP44Over6DisableFastMath(bool disableFP4QuantFastMath, Fn& fn) {
+  if (disableFP4QuantFastMath) {
+    return fn(std::true_type{}, NVFP44Over6Config<E4M3_MAX, ERR_MODE, ERR_USE_FAST_MATH>{});
+  }
+  return fn(std::false_type{}, NVFP44Over6Config<E4M3_MAX, ERR_MODE, ERR_USE_FAST_MATH>{});
+}
+
+template <int E4M3_MAX, NVFP44Over6ErrMode ERR_MODE, typename Fn>
+decltype(auto) dispatchNVFP44Over6ErrFastMath(bool errUseFastMath, bool disableFP4QuantFastMath,
+                                              Fn& fn) {
+  if (errUseFastMath) {
+    return dispatchNVFP44Over6DisableFastMath<E4M3_MAX, ERR_MODE, true>(disableFP4QuantFastMath,
+                                                                        fn);
+  }
+  return dispatchNVFP44Over6DisableFastMath<E4M3_MAX, ERR_MODE, false>(disableFP4QuantFastMath, fn);
+}
+
+template <int E4M3_MAX, typename Fn>
+decltype(auto) dispatchNVFP44Over6ErrMode(NVFP44Over6ErrMode errMode, bool errUseFastMath,
+                                          bool disableFP4QuantFastMath, Fn& fn) {
+  switch (errMode) {
+    case NVFP44Over6ErrMode::MAE:
+      return dispatchNVFP44Over6ErrFastMath<E4M3_MAX, NVFP44Over6ErrMode::MAE>(
+          errUseFastMath, disableFP4QuantFastMath, fn);
+    case NVFP44Over6ErrMode::MSE:
+      return dispatchNVFP44Over6ErrFastMath<E4M3_MAX, NVFP44Over6ErrMode::MSE>(
+          errUseFastMath, disableFP4QuantFastMath, fn);
+    default:
+      TLLM_CHECK_WITH_INFO(false, "Unsupported NVFP4 4over6 error mode.");
+      return dispatchNVFP44Over6ErrFastMath<E4M3_MAX, NVFP44Over6ErrMode::MAE>(
+          errUseFastMath, disableFP4QuantFastMath, fn);
+  }
+}
+
 // Selects the compile-time NVFP4 quantizer variant from the recipe code
 // (resolveNVFP4Recipe(); the default code reads FLASHINFER_NVFP4_4OVER6*).
 // FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH stays a separate environment knob.
 template <typename Fn>
-auto dispatchNVFP44Over6Config(int64_t nvfp4_4over6_code, Fn&& fn) {
+decltype(auto) dispatchNVFP44Over6Config(int64_t nvfp4_4over6_code, Fn&& fn) {
   auto const recipe = tensorrt_llm::kernels::resolveNVFP4Recipe(nvfp4_4over6_code);
   bool const disableFP4QuantFastMath = tensorrt_llm::common::getEnvDisableFP4QuantFastMath();
-
-  auto dispatchDisableFastMath = [&](auto e4m3MaxTag, auto errModeTag, auto errUseFastMathTag) {
-    if (disableFP4QuantFastMath) {
-      return fn(std::true_type{},
-                NVFP44Over6Config<decltype(e4m3MaxTag)::value, decltype(errModeTag)::value,
-                                  decltype(errUseFastMathTag)::value>{});
-    }
-    return fn(std::false_type{},
-              NVFP44Over6Config<decltype(e4m3MaxTag)::value, decltype(errModeTag)::value,
-                                decltype(errUseFastMathTag)::value>{});
-  };
 
   if (recipe.use4Over6) {
     NVFP44Over6ErrMode const errMode = recipe.errMode;
     bool const errUseFastMath = recipe.errUseFastMath;
     int const e4m3Max = recipe.e4m3Max;
-
-    auto dispatchErrUseFastMath = [&](auto e4m3MaxTag, auto errModeTag) {
-      if (errUseFastMath) {
-        return dispatchDisableFastMath(e4m3MaxTag, errModeTag, std::true_type{});
-      }
-      return dispatchDisableFastMath(e4m3MaxTag, errModeTag, std::false_type{});
-    };
-    auto dispatchErrMode = [&](auto e4m3MaxTag) {
-      switch (errMode) {
-        case NVFP44Over6ErrMode::MAE:
-          return dispatchErrUseFastMath(
-              e4m3MaxTag, std::integral_constant<NVFP44Over6ErrMode, NVFP44Over6ErrMode::MAE>{});
-        case NVFP44Over6ErrMode::MSE:
-          return dispatchErrUseFastMath(
-              e4m3MaxTag, std::integral_constant<NVFP44Over6ErrMode, NVFP44Over6ErrMode::MSE>{});
-        default:
-          TLLM_CHECK_WITH_INFO(false, "Unsupported NVFP4 4over6 error mode.");
-          return dispatchErrUseFastMath(
-              e4m3MaxTag, std::integral_constant<NVFP44Over6ErrMode, NVFP44Over6ErrMode::MAE>{});
-      }
-    };
     if (e4m3Max == 256) {
-      return dispatchErrMode(std::integral_constant<int, 256>{});
+      return dispatchNVFP44Over6ErrMode<256>(errMode, errUseFastMath, disableFP4QuantFastMath, fn);
     }
     TLLM_CHECK_WITH_INFO(e4m3Max == 448, "Unsupported NVFP4 4over6 E4M3 max.");
-    return dispatchErrMode(std::integral_constant<int, 448>{});
+    return dispatchNVFP44Over6ErrMode<448>(errMode, errUseFastMath, disableFP4QuantFastMath, fn);
   }
 
   if (disableFP4QuantFastMath) {
@@ -1136,7 +1141,7 @@ __device__ void writeSF(int64_t num_tokens_before_expert, int64_t expert_id,
                         int64_t num_cols,
                         TmaWarpSpecializedGroupedGemmInput::ElementSF* act_sf_flat,
                         TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf,
-                        bool const swizzled_input_sf = true) {
+                        bool const swizzled_input_sf = true, int64_t const input_num_cols = 0) {
   static constexpr int NumThreadsPerSF = VecSize / ElementsPerThread;
 
   // We need to offset into the scaling factors for just this expert
@@ -1170,7 +1175,8 @@ __device__ void writeSF(int64_t num_tokens_before_expert, int64_t expert_id,
             cvt_quant_get_sf_out_offset<TmaWarpSpecializedGroupedGemmInput::ElementSF,
                                         NumThreadsPerSF>(
                 std::nullopt /* batchIdx */, source_token_id, elem_idx, std::nullopt /* numRows */,
-                num_cols / VecSize,
+                // A LINEAR row has no K padding: its stride is the input's own column count.
+                (input_num_cols ? input_num_cols : num_cols) / VecSize,
                 const_cast<TmaWarpSpecializedGroupedGemmInput::ElementSF*>(input_sf),
                 QuantizationSFLayout::LINEAR);
         *sf_out = *sf_in;
@@ -1562,6 +1568,12 @@ __host__ __device__ constexpr static U arrayConvert(T const& input) {
 
 constexpr static int EXPAND_THREADS_PER_BLOCK = 256;
 
+// Pre-quantized NVFP4 row expansion: FP4 values in one 16-byte vector, and the scale factors (SFs)
+// of one K group of the 128x4 swizzled SF atom (these 4 SFs are contiguous, so one 4-byte access
+// moves a group).
+constexpr static int kFp4ElemsPerVec = 32;
+constexpr static int kSfsPerGroup = 4;
+
 template <class InputActivationsType, class ExpandedActivationsType,
           TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType BlockScalingType,
           bool PRE_QUANT_AWQ, bool DISABLE_FP4_QUANT_FAST_MATH = false,
@@ -1597,11 +1609,11 @@ __global__ void expandInputRowsKernel(
       std::is_same_v<ExpandedActivationsType, Fp4Type> &&
       BlockScalingType == TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4 &&
       !PRE_QUANT_AWQ;
-  constexpr bool is_nvfp4_input = is_nvfp4 && std::is_same_v<InputActivationsType, Fp4Type>;
-  constexpr bool need_nvfp4_quant = is_nvfp4 && !is_nvfp4_input;
+  static_assert(!std::is_same_v<InputActivationsType, Fp4Type>,
+                "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernel");
+  constexpr bool need_nvfp4_quant = is_nvfp4;
 #else
   constexpr bool is_nvfp4 = false;
-  constexpr bool is_nvfp4_input = false;
   constexpr bool need_nvfp4_quant = false;
 #endif
 
@@ -1648,11 +1660,8 @@ __global__ void expandInputRowsKernel(
 
     // Load 128-bits per thread
 
-    constexpr int64_t ELEM_PER_BYTE = is_nvfp4_input ? 2 : 1;
-    using DataElem = std::conditional_t<
-        is_nvfp4_input, uint32_t,
-        std::conditional_t<is_mxfp8_input, uint64_t,
-                           cutlass::Array<InputActivationsType, ELEM_PER_THREAD>>>;
+    using DataElem = std::conditional_t<is_mxfp8_input, uint64_t,
+                                        cutlass::Array<InputActivationsType, ELEM_PER_THREAD>>;
     using OutputElem = std::conditional_t<
         is_nvfp4, uint32_t,
         std::conditional_t<is_mxfp8, uint64_t,
@@ -1662,8 +1671,8 @@ __global__ void expandInputRowsKernel(
     int64_t const source_k_rank = unpermuted_row / num_tokens;
     int64_t const source_row = unpermuted_row % num_tokens;
 
-    auto const* source_row_ptr = reinterpret_cast<DataElem const*>(
-        unpermuted_input + source_row * hidden_size / ELEM_PER_BYTE);
+    auto const* source_row_ptr =
+        reinterpret_cast<DataElem const*>(unpermuted_input + source_row * hidden_size);
     // Cast first to handle when this is FP4
     auto* dest_row_ptr = reinterpret_cast<OutputElem*>(permuted_output) +
                          permuted_row * hidden_size / ELEM_PER_THREAD;
@@ -1707,9 +1716,9 @@ __global__ void expandInputRowsKernel(
         } else {
           assert(act_scale_idx == 0 &&
                  "Cannot use per-expert act scale for pre-quantized activations");
-          writeSF<VecSize, ELEM_PER_THREAD>(num_tokens_before_expert, expert, source_row,
-                                            permuted_row, elem_index, padded_hidden_size,
-                                            fc1_act_sf_flat, input_sf, swizzled_input_sf);
+          writeSF<VecSize, ELEM_PER_THREAD>(
+              num_tokens_before_expert, expert, source_row, permuted_row, elem_index,
+              padded_hidden_size, fc1_act_sf_flat, input_sf, swizzled_input_sf, hidden_size);
           auto out_vec = cutlass::platform::bit_cast<OutputElem>(in_vec);
           cutlass::arch::global_store<OutputElem, sizeof(OutputElem)>(
               out_vec, dest_row_ptr + elem_index, true);
@@ -1812,6 +1821,210 @@ __global__ void expandInputRowsKernel(
   // straddle the inter_size boundary within valid rows.
 }
 
+#ifdef ENABLE_FP4
+static_assert(kFp4ElemsPerVec * sizeof_bits<Fp4Type>::value == 8 * static_cast<int>(sizeof(uint4)));
+static_assert(kSfsPerGroup * sizeof(TmaWarpSpecializedGroupedGemmInput::ElementSF) ==
+              sizeof(uint32_t));
+static_assert(TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4 /
+                      TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize %
+                      kSfsPerGroup ==
+                  0,
+              "The K padding of the SF rows must hold whole groups");
+
+// Row expansion for NVFP4 input that is already quantized. The expansion is a pure gather of the
+// FP4 rows and their scale factors (SFs), so it copies with few and wide accesses:
+// - Each CTA copies a contiguous run of permuted rows. All threads share the run's 16-byte vectors.
+// - Each row's source row, expert, and SF offsets are looked up once and shared via shared memory.
+// - SFs are copied a K group (4 SFs) at a time, since the SFs of one K group of the 128x4 swizzled
+//   atom are contiguous.
+// expandPrequantizedFp4RowsKernelLauncher checks the alignment this needs.
+__global__ void expandPrequantizedFp4RowsKernel(
+    Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
+    float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_tokens,
+    int64_t const hidden_size, int64_t const k, int64_t const* expert_first_token_offset,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
+    int64_t const num_experts_per_node) {
+  using ElementSF = TmaWarpSpecializedGroupedGemmInput::ElementSF;
+  constexpr int VecSize = TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize;
+  constexpr int rows_per_step = EXPAND_THREADS_PER_BLOCK;
+
+  __shared__ int64_t step_source_row[rows_per_step];
+  __shared__ int64_t step_sf_expert_offset[rows_per_step];
+  __shared__ int step_row_in_expert[rows_per_step];
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
+  int64_t const padded_hidden_size = TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
+      hidden_size, TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4);
+  int const num_sf_cols = static_cast<int>(hidden_size / VecSize);
+  int const num_padded_sf_cols = static_cast<int>(padded_hidden_size / VecSize);
+  int const sf_groups_per_row = num_padded_sf_cols / kSfsPerGroup;
+  int const vecs_per_row = static_cast<int>(hidden_size / kFp4ElemsPerVec);
+  auto const* input_vecs = reinterpret_cast<uint4 const*>(unpermuted_input);
+  auto* output_vecs = reinterpret_cast<uint4*>(permuted_output);
+  auto const input_sf_layout =
+      swizzled_input_sf ? QuantizationSFLayout::SWIZZLED_128x4 : QuantizationSFLayout::LINEAR;
+  // A LINEAR input SF row holds num_sf_cols SFs, so its groups are 4-byte aligned only if
+  // num_sf_cols is a multiple of the group size. SWIZZLED_128x4 groups always are.
+  bool const input_sf_groups_aligned = swizzled_input_sf || num_sf_cols % kSfsPerGroup == 0;
+  auto const sf_scaling_type = TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4;
+
+  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
+  int64_t const rows_per_block =
+      tensorrt_llm::common::ceilDiv(num_valid_tokens, static_cast<int64_t>(gridDim.x));
+  int64_t const row_begin = std::min(blockIdx.x * rows_per_block, num_valid_tokens);
+  int64_t const row_end = std::min(row_begin + rows_per_block, num_valid_tokens);
+
+  for (int64_t step_begin = row_begin; step_begin < row_end; step_begin += rows_per_step) {
+    int const step_rows =
+        static_cast<int>(std::min(static_cast<int64_t>(rows_per_step), row_end - step_begin));
+    __syncthreads();  // The previous step is done with the shared row tables
+    if (threadIdx.x < step_rows) {
+      int64_t const permuted_row = step_begin + threadIdx.x;
+      int64_t const unpermuted_row = permuted_row_to_unpermuted_row[permuted_row];
+      int64_t const source_row = unpermuted_row % num_tokens;
+      int64_t const expert = findTotalEltsLessThanTarget(expert_first_token_offset,
+                                                         num_experts_per_node, permuted_row + 1) -
+                             1;
+      int64_t const num_tokens_before_expert = expert_first_token_offset[expert];
+      step_source_row[threadIdx.x] = source_row;
+      step_sf_expert_offset[threadIdx.x] = getOffsetActivationSF(
+          expert, num_tokens_before_expert, padded_hidden_size, sf_scaling_type);
+      step_row_in_expert[threadIdx.x] = static_cast<int>(permuted_row - num_tokens_before_expert);
+      if (permuted_scales) {
+        int64_t const source_k_idx = source_row * k + unpermuted_row / num_tokens;
+        permuted_scales[permuted_row] = unpermuted_scales ? unpermuted_scales[source_k_idx] : 1.0f;
+      }
+    }
+    __syncthreads();
+
+    // Consecutive threads copy consecutive 16-byte vectors of the run
+    int const step_vecs = step_rows * vecs_per_row;
+    for (int index = threadIdx.x; index < step_vecs; index += EXPAND_THREADS_PER_BLOCK) {
+      int const row = index / vecs_per_row;
+      int const vec = index - row * vecs_per_row;
+      output_vecs[(step_begin + row) * vecs_per_row + vec] =
+          input_vecs[step_source_row[row] * vecs_per_row + vec];
+    }
+
+    // Consecutive threads copy the same SF group of consecutive rows, which are adjacent in the
+    // swizzled atom. SFs past hidden_size are the zero padding along K.
+    int const step_sf_groups = step_rows * sf_groups_per_row;
+    for (int index = threadIdx.x; index < step_sf_groups; index += EXPAND_THREADS_PER_BLOCK) {
+      int const sf_col = index / step_rows * kSfsPerGroup;
+      int const row = index % step_rows;
+      auto* sf_out = cvt_quant_get_sf_out_offset<ElementSF, 1>(
+          std::nullopt /* batchIdx */, step_row_in_expert[row], sf_col, std::nullopt /* numRows */,
+          num_padded_sf_cols, fc1_act_sf_flat + step_sf_expert_offset[row],
+          QuantizationSFLayout::SWIZZLED_128x4);
+      if (!sf_out) {
+        continue;
+      }
+      uint32_t sf_group = 0;
+      if (input_sf && sf_col < num_sf_cols) {
+        // num_sf_cols is the row stride of a LINEAR input SF (no K padding); SWIZZLED_128x4 rounds
+        // it up itself.
+        auto const* sf_in = cvt_quant_get_sf_out_offset<ElementSF, 1>(
+            std::nullopt /* batchIdx */, step_source_row[row], sf_col, std::nullopt /* numRows */,
+            num_sf_cols, const_cast<ElementSF*>(input_sf), input_sf_layout);
+        int const num_sfs = std::min(static_cast<int>(kSfsPerGroup), num_sf_cols - sf_col);
+        if (num_sfs == kSfsPerGroup && input_sf_groups_aligned) {
+          sf_group = *reinterpret_cast<uint32_t const*>(sf_in);
+        } else {
+          for (int i = 0; i < num_sfs; i++) {
+            sf_group |= static_cast<uint32_t>(sf_in[i]) << (8 * i);
+          }
+        }
+      }
+      *reinterpret_cast<uint32_t*>(sf_out) = sf_group;
+    }
+  }
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
+  // N-dim SF padding is intentionally omitted here as well; see expandInputRowsKernel above.
+}
+
+inline void expandPrequantizedFp4RowsKernelLauncher(
+    Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
+    float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_rows,
+    int64_t const hidden_size, int const k, int const num_experts_per_node,
+    QuantParams const& quant_params, bool const use_per_expert_act_scale,
+    int64_t* expert_first_token_offset,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
+    bool enable_pdl, cudaStream_t stream) {
+  using ElementSF = TmaWarpSpecializedGroupedGemmInput::ElementSF;
+  auto const is_aligned = [](void const* ptr, size_t alignment) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+  };
+  size_t const sf_group_bytes = kSfsPerGroup * sizeof(ElementSF);
+  TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
+                       "NVFP4 block scaling is expected for FP4xFP4");
+  // The rows were quantized before routing, so they cannot follow a per-expert scale. With one
+  // local expert, the per-expert scale is the same as a scalar one.
+  TLLM_CHECK_WITH_INFO(
+      !use_per_expert_act_scale || num_experts_per_node == 1,
+      "Pre-quantized NVFP4 MoE input cannot use a per-expert FC1 activation scale");
+  TLLM_CHECK_WITH_INFO(
+      hidden_size % kFp4ElemsPerVec == 0,
+      "Pre-quantized NVFP4 MoE input needs hidden_size to be a multiple of %d, got %lld",
+      kFp4ElemsPerVec, static_cast<long long>(hidden_size));
+  TLLM_CHECK_WITH_INFO(
+      is_aligned(unpermuted_input, sizeof(uint4)) && is_aligned(permuted_output, sizeof(uint4)),
+      "Pre-quantized NVFP4 MoE input and permuted rows must be %zu-byte aligned", sizeof(uint4));
+  TLLM_CHECK_WITH_INFO(
+      fc1_act_sf_flat && is_aligned(fc1_act_sf_flat, sf_group_bytes) &&
+          is_aligned(input_sf, sf_group_bytes),
+      "Pre-quantized NVFP4 MoE input and FC1 scale factors must be %zu-byte aligned",
+      sf_group_bytes);
+
+  auto* func = &expandPrequantizedFp4RowsKernel;
+  static int64_t const smCount = tensorrt_llm::common::getMultiProcessorCount();
+  static int32_t const maxBlocksPerSM = [&]() {
+    int numBlocks = 0;
+    check_cuda_error(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&numBlocks, func,
+                                                                   EXPAND_THREADS_PER_BLOCK, 0));
+    return numBlocks;
+  }();
+  int64_t const blocks =
+      std::min<int64_t>(smCount * maxBlocksPerSM, std::max<int64_t>(num_rows * k, 1));
+  int32_t const threads = EXPAND_THREADS_PER_BLOCK;
+
+  cudaLaunchConfig_t config;
+  config.gridDim = static_cast<unsigned int>(blocks);
+  config.blockDim = threads;
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
+  config.numAttrs = 1;
+  config.attrs = attrs;
+  cudaLaunchKernelEx(&config, func, unpermuted_input, permuted_output, unpermuted_scales,
+                     permuted_scales, permuted_row_to_unpermuted_row, num_rows, hidden_size,
+                     static_cast<int64_t>(k), expert_first_token_offset, fc1_act_sf_flat, input_sf,
+                     swizzled_input_sf, static_cast<int64_t>(num_experts_per_node));
+}
+#endif
+
+// Named functors instead of generic lambdas: the MSVC host compiler of the Windows port
+// fails on the nested generic lambdas of the original dispatch (Windows ARM64 port).
+template <class InputActivationsType, class ExpandedActivationsType>
+struct NVFP4ExpandInputRowsKernelSelector {
+  template <class DisableFP4QuantFastMathTag, class NVFP4ConfigTag>
+  auto operator()(DisableFP4QuantFastMathTag, NVFP4ConfigTag) const {
+    return &expandInputRowsKernel<InputActivationsType, ExpandedActivationsType,
+                                  TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4,
+                                  false, DisableFP4QuantFastMathTag::value, NVFP4ConfigTag>;
+  }
+};
+
 template <class InputActivationsType, class ExpandedActivationsType>
 void expandInputRowsKernelLauncher(
     InputActivationsType const* unpermuted_input, ExpandedActivationsType* permuted_output,
@@ -1890,14 +2103,12 @@ void expandInputRowsKernelLauncher(
       TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
                            "NVFP4 block scaling is expected for FP4xFP4");
       TLLM_CHECK_WITH_INFO(!prequant_scales, "NVFP4 is not supported for AWQ");
+      static_assert(
+          !std::is_same_v<InputActivationsType, Fp4Type>,
+          "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernelLauncher");
       return dispatchNVFP44Over6Config(
           quant_params.fp4.nvfp4_4over6_code,
-          [&](auto disableFP4QuantFastMathTag, auto nvfp4_4over6_config_tag) {
-            return &expandInputRowsKernel<
-                InputActivationsType, ExpandedActivationsType,
-                TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4, false,
-                decltype(disableFP4QuantFastMathTag)::value, decltype(nvfp4_4over6_config_tag)>;
-          });
+          NVFP4ExpandInputRowsKernelSelector<InputActivationsType, ExpandedActivationsType>{});
     } else
 #endif
     {
@@ -1926,6 +2137,43 @@ void expandInputRowsKernelLauncher(
       fc1_act_sf_flat, input_sf, swizzled_input_sf, num_experts_per_node,
       reinterpret_cast<InputActivationsType const*>(prequant_scales), fp8_token_dequant_scale,
       fp8_expert_residual_scale, fp8_token_scale_ptr_array);
+}
+
+template <class T>
+__global__ void padEmptyFp8BlockScaleMoeInputKernel(T* permuted_input,
+                                                    int64_t const* expert_first_token_offset,
+                                                    int64_t* gemm_expert_first_token_offset,
+                                                    int num_experts_per_node, int64_t hidden_size) {
+  for (int index = threadIdx.x; index <= num_experts_per_node; index += blockDim.x) {
+    gemm_expert_first_token_offset[index] = expert_first_token_offset[index];
+  }
+
+  if (expert_first_token_offset[num_experts_per_node] != 0) {
+    return;
+  }
+
+  for (int64_t index = threadIdx.x; index < hidden_size; index += blockDim.x) {
+    permuted_input[index] = T(0);
+  }
+  __syncthreads();
+
+  // Assign the zero row to the final local expert. The all-gather/reduce-scatter
+  // finalizer ignores it because no real token selected that expert.
+  if (threadIdx.x == 0) {
+    gemm_expert_first_token_offset[num_experts_per_node] = 1;
+  }
+}
+
+template <class T>
+void padEmptyFp8BlockScaleMoeInput(T* permuted_input, int64_t const* expert_first_token_offset,
+                                   int64_t* gemm_expert_first_token_offset,
+                                   int num_experts_per_node, int64_t hidden_size,
+                                   cudaStream_t stream) {
+  constexpr int threads = 256;
+  // Normal stream ordering waits for input expansion even when it uses PDL.
+  padEmptyFp8BlockScaleMoeInputKernel<<<1, threads, 0, stream>>>(
+      permuted_input, expert_first_token_offset, gemm_expert_first_token_offset,
+      num_experts_per_node, hidden_size);
 }
 
 #define INSTANTIATE_EXPAND_INPUT_ROWS(InputActivationsType, ExpandedActivationsType)               \
@@ -2666,6 +2914,76 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
 }
 
 template <class T, class GemmOutputType, class ScaleBiasType>
+using ActivationKernelPtr =
+    decltype(&doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                                 IdentityAdaptor<cutlass::epilogue::thread::Identity>,
+                                 TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE,
+                                 false, std::false_type>);
+
+template <class T, class GemmOutputType, class ScaleBiasType,
+          TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType BlockScalingType,
+          bool DisableFP4QuantFastMath, class NVFP4Config>
+ActivationKernelPtr<T, GemmOutputType, ScaleBiasType> selectActivationKernel(
+    ActivationType activation_type) {
+  using KernelPtr = ActivationKernelPtr<T, GemmOutputType, ScaleBiasType>;
+  static constexpr std::array<KernelPtr, 11> kernels = {
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          IdentityAdaptor<cutlass::epilogue::thread::GELU>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Gelu
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          IdentityAdaptor<cutlass::epilogue::thread::ReLu>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Relu
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          IdentityAdaptor<cutlass::epilogue::thread::SiLu>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Silu
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          GLUAdaptor<cutlass::epilogue::thread::SiLu>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Swiglu
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          GLUAdaptor<cutlass::epilogue::thread::GELU>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Geglu
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType, SwigluBiasAdaptor, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // SwigluBias
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          IdentityAdaptor<cutlass::epilogue::thread::Relu2>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Relu2
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType, SwigluStepAdaptor, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // SwigluStep
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          GLUAdaptor<cutlass::epilogue::thread::GELU_taylor>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // GegluTanh
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType,
+                          IdentityAdaptor<cutlass::epilogue::thread::Identity>, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>,  // Identity
+      &doActivationKernel<T, GemmOutputType, ScaleBiasType, SituAdaptor, BlockScalingType,
+                          DisableFP4QuantFastMath, NVFP4Config>  // Situ
+  };
+  // PowLU is CUTLASS-only and numbered after InvalidType (like ClampedRelu2), so it is
+  // outside the dense enum-indexed range of kernels and dispatched here instead.
+  if (activation_type == ActivationType::PowLU) {
+    return &doActivationKernel<T, GemmOutputType, ScaleBiasType, PowLUAdaptor, BlockScalingType,
+                               DisableFP4QuantFastMath, NVFP4Config>;
+  }
+  auto const activation_index = static_cast<size_t>(activation_type);
+  TLLM_CHECK_WITH_INFO(activation_index < kernels.size(),
+                       "Unsupported activation type in doActivation");
+  return kernels[activation_index];
+}
+
+template <class T, class GemmOutputType, class ScaleBiasType>
+struct NVFP4ActivationKernelSelector {
+  ActivationType activation_type;
+
+  template <class DisableFP4QuantFastMathTag, class NVFP4ConfigTag>
+  auto operator()(DisableFP4QuantFastMathTag, NVFP4ConfigTag) const {
+    return selectActivationKernel<T, GemmOutputType, ScaleBiasType,
+                                  TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4,
+                                  DisableFP4QuantFastMathTag::value, NVFP4ConfigTag>(
+        activation_type);
+  }
+};
+
+template <class T, class GemmOutputType, class ScaleBiasType>
 void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8_quant,
                   ScaleBiasType const* bias, bool bias_is_broadcast,
                   int64_t const* expert_first_token_offset,
@@ -2721,97 +3039,30 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
   int64_t const blocks =
       std::min(smCount * blocks_per_sm, std::max(expanded_num_tokens, int64_t{1}));
 
-  auto fn = [&]() {
-    auto fn = [&](auto block_scaling_type, auto disableFP4QuantFastMathTag,
-                  auto nvfp4_4over6_config_tag) {
-      auto fn_list = std::array{
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, IdentityAdaptor<cutlass::epilogue::thread::GELU>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // Gelu
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, IdentityAdaptor<cutlass::epilogue::thread::ReLu>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // Relu
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, IdentityAdaptor<cutlass::epilogue::thread::SiLu>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // Silu
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, GLUAdaptor<cutlass::epilogue::thread::SiLu>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // Swiglu
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, GLUAdaptor<cutlass::epilogue::thread::GELU>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // Geglu
-          &doActivationKernel<T, GemmOutputType, ScaleBiasType, SwigluBiasAdaptor,
-                              decltype(block_scaling_type)::value,
-                              decltype(disableFP4QuantFastMathTag)::value,
-                              decltype(nvfp4_4over6_config_tag)>,  // SwigluBias
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, IdentityAdaptor<cutlass::epilogue::thread::Relu2>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // Relu2
-          &doActivationKernel<T, GemmOutputType, ScaleBiasType, SwigluStepAdaptor,
-                              decltype(block_scaling_type)::value,
-                              decltype(disableFP4QuantFastMathTag)::value,
-                              decltype(nvfp4_4over6_config_tag)>,  // SwigluStep
-          &doActivationKernel<
-              T, GemmOutputType, ScaleBiasType, GLUAdaptor<cutlass::epilogue::thread::GELU_taylor>,
-              decltype(block_scaling_type)::value, decltype(disableFP4QuantFastMathTag)::value,
-              decltype(nvfp4_4over6_config_tag)>,  // GegluTanh
-          &doActivationKernel<T, GemmOutputType, ScaleBiasType,
-                              IdentityAdaptor<cutlass::epilogue::thread::Identity>,
-                              decltype(block_scaling_type)::value,
-                              decltype(disableFP4QuantFastMathTag)::value,
-                              decltype(nvfp4_4over6_config_tag)>,  // Identity
-          &doActivationKernel<T, GemmOutputType, ScaleBiasType, SituAdaptor,
-                              decltype(block_scaling_type)::value,
-                              decltype(disableFP4QuantFastMathTag)::value,
-                              decltype(nvfp4_4over6_config_tag)>  // Situ
-      };
-      // PowLU is CUTLASS-only and numbered after InvalidType (like ClampedRelu2), so it is
-      // outside the dense enum-indexed range of fn_list and dispatched here instead.
-      if (activation_type.activation_type == ActivationType::PowLU) {
-        return &doActivationKernel<
-            T, GemmOutputType, ScaleBiasType, PowLUAdaptor, decltype(block_scaling_type)::value,
-            decltype(disableFP4QuantFastMathTag)::value, decltype(nvfp4_4over6_config_tag)>;
-      }
-      auto const activation_index = static_cast<size_t>(activation_type.activation_type);
-      TLLM_CHECK_WITH_INFO(activation_index < fn_list.size(),
-                           "Unsupported activation type in doActivation");
-      return fn_list[activation_index];
-    };
+  ActivationKernelPtr<T, GemmOutputType, ScaleBiasType> fn = nullptr;
 #ifdef ENABLE_FP4
-    auto NVFP4 = tensorrt_llm::common::ConstExprWrapper<
-        TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType,
-        TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4>{};
-    auto MXFPX = tensorrt_llm::common::ConstExprWrapper<
-        TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType,
-        TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX>{};
+  if constexpr (std::is_same_v<T, Fp4Type>) {
+    TLLM_CHECK_WITH_INFO(quant_params.fp4.fc2.weight_block_scale,
+                         "NVFP4 block scaling is expected for FP4xFP4");
+    fn = dispatchNVFP44Over6Config(quant_params.fp4.nvfp4_4over6_code,
+                                   NVFP4ActivationKernelSelector<T, GemmOutputType, ScaleBiasType>{
+                                       activation_type.activation_type});
+  } else if constexpr (std::is_same_v<T, __nv_fp8_e4m3>) {
+    fn =
+        use_mxfp8_block_scaling
+            ? selectActivationKernel<T, GemmOutputType, ScaleBiasType,
+                                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX,
+                                     false, std::false_type>(activation_type.activation_type)
+            : selectActivationKernel<T, GemmOutputType, ScaleBiasType,
+                                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE,
+                                     false, std::false_type>(activation_type.activation_type);
+  } else
 #endif
-    auto NONE = tensorrt_llm::common::ConstExprWrapper<
-        TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType,
-        TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE>{};
-#ifdef ENABLE_FP4
-    if constexpr (std::is_same_v<T, Fp4Type>) {
-      TLLM_CHECK_WITH_INFO(quant_params.fp4.fc2.weight_block_scale,
-                           "NVFP4 block scaling is expected for FP4xFP4");
-      return dispatchNVFP44Over6Config(
-          quant_params.fp4.nvfp4_4over6_code,
-          [&](auto disableFP4QuantFastMathTag, auto nvfp4_4over6_config_tag) {
-            return fn(NVFP4, disableFP4QuantFastMathTag, nvfp4_4over6_config_tag);
-          });
-    } else if constexpr (std::is_same_v<T, __nv_fp8_e4m3>) {
-      return use_mxfp8_block_scaling ? fn(MXFPX, std::false_type{}, std::false_type{})
-                                     : fn(NONE, std::false_type{}, std::false_type{});
-    } else
-#endif
-    {
-      return fn(NONE, std::false_type{}, std::false_type{});
-    }
-  }();
+  {
+    fn = selectActivationKernel<T, GemmOutputType, ScaleBiasType,
+                                TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE,
+                                false, std::false_type>(activation_type.activation_type);
+  }
 
   cudaLaunchConfig_t config;
   config.gridDim = blocks;
@@ -3074,6 +3325,8 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, 
 
   size_t const permuted_data_size = permuted_elems * dtype_size;
   size_t const expert_first_token_offset_size = (num_experts_per_node + 1) * sizeof(int64_t);
+  size_t const gemm_expert_first_token_offset_size =
+      use_deepseek_fp8_block_scale ? expert_first_token_offset_size : 0;
   size_t const permuted_token_final_scales_size =
       mayHaveFinalizeFused() ? num_moe_inputs * sizeof(float) : 0;
   size_t const glu_inter_size =
@@ -3194,6 +3447,7 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, 
   ADD(blocked_expert_counts_cumsum);
   ADD(blocked_row_to_unpermuted_row);
   ADD(expert_first_token_offset);
+  ADD(gemm_expert_first_token_offset);
   ADD(permuted_token_final_scales);
   ADD(overlapped_gemm1_gemm2_inputs);
   ADD(overlapped_gemm1_gemm2_outputs);
@@ -3278,6 +3532,7 @@ void CutlassMoeFCRunner<
   blocked_row_to_unpermuted_row_ = getWsPtr(int{}, "blocked_row_to_unpermuted_row");
 
   expert_first_token_offset_ = getWsPtr(int64_t{}, "expert_first_token_offset");
+  gemm_expert_first_token_offset_ = getWsPtr(int64_t{}, "gemm_expert_first_token_offset");
 
   // We check if the provided config uses fused finalize and disable it if it does not
   bool gemm2_using_finalize_fusion =
@@ -4422,15 +4677,43 @@ void CutlassMoeFCRunner<
       humming_permuted_token_selected_experts = permuted_token_selected_experts_;
       act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
     }
-    expandInputRowsKernelLauncher(
-        input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
-        permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
-        humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
-        num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
-        fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
-        (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
-        fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
-        enable_pdl, stream);
+#ifdef ENABLE_FP4
+    if constexpr (std::is_same_v<InputType, Fp4Type>) {
+      static_assert(std::is_same_v<T, Fp4Type>, "Pre-quantized NVFP4 input expands to NVFP4");
+      // Already quantized NVFP4 input: the expansion only gathers the FP4 rows and their SFs
+      expandPrequantizedFp4RowsKernelLauncher(
+          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+          permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows, hidden_size,
+          experts_per_token, num_experts_per_node, quant_params, use_per_expert_act_scale,
+          expert_first_token_offset_, fc1_fp4_act_scale_, input_sf, swizzled_input_sf, enable_pdl,
+          stream);
+    } else
+#endif
+    {
+      expandInputRowsKernelLauncher(
+          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+          permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
+          humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
+          num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
+          fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
+          (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
+          fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
+          enable_pdl, stream);
+    }
+
+    int64_t* gemm_expert_first_token_offset = expert_first_token_offset_;
+    // Grouped FP8 block-scale GEMMs need at least one local row. For an empty EP
+    // rank, pad a zero row using separate GEMM offsets. Preserve routing metadata
+    // so the all-gather/reduce-scatter finalizer discards the dummy row. A call
+    // with no tokens has no permuted buffer to pad.
+    if (use_deepseek_fp8_block_scale && parallelism_config.ep_size > 1 && !enable_alltoall &&
+        num_rows > 0) {
+      TLLM_CHECK(gemm_expert_first_token_offset_ != nullptr);
+      padEmptyFp8BlockScaleMoeInput(gemm1_input_expand, expert_first_token_offset_,
+                                    gemm_expert_first_token_offset_, num_experts_per_node,
+                                    hidden_size, stream);
+      gemm_expert_first_token_offset = gemm_expert_first_token_offset_;
+    }
     auto const* gemm1_input = gemm1_input_expand;
 
     sync_check_cuda_error(stream);
@@ -4478,7 +4761,7 @@ void CutlassMoeFCRunner<
     }
     sync_check_cuda_error(stream);
     Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, gemm1_result,
-                glu_inter_result_, expert_first_token_offset_,
+                glu_inter_result_, gemm_expert_first_token_offset,
                 humming_permuted_token_selected_experts, gemm1_tma_ws_input, fc1_expert_weights,
                 fc1_expert_biases, num_valid_tokens_ptr, fc1_int_scales, fc1_fp8_dequant,
                 use_wfp4afp8 ? fc2_wfp4afp8_quant_scale : fc2_fp8_quant, act_fp8_token_scale_,
@@ -4500,7 +4783,7 @@ void CutlassMoeFCRunner<
     sync_check_cuda_error(stream);
     Self::gemm2(
         moe_gemm_runner_, blockscale_gemm_runner, gemm2_input, gemm2_result, final_output,
-        expert_first_token_offset_, gemm2_tma_ws_input, fc2_expert_weights, fc2_expert_biases,
+        gemm_expert_first_token_offset, gemm2_tma_ws_input, fc2_expert_weights, fc2_expert_biases,
         fc2_int_scales, fc2_fp8_dequant, fc2_fp4_act_scale_, quant_params,
         token_topk_unpermuted_scales, permuted_token_final_scales_, unpermuted_row_to_permuted_row,
         permuted_row_to_unpermuted_row_, token_selected_experts, num_valid_tokens_ptr, num_rows,

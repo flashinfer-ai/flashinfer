@@ -1,6 +1,7 @@
 """K3 public API checks with a sparse, independent FP64 numerical oracle.
 
-Run on one GPU or with torchrun on 8/16 GPUs. Sparse weights test expert,
+Run on one GPU or with torchrun at an EP size dividing the expert count.
+Sparse weights test expert,
 gate/up and scale layouts; they do not cover dense MMA accumulation error.
 """
 
@@ -19,15 +20,29 @@ EXPERTS, HIDDEN, INTERMEDIATE, TOPK = 896, 3584, 3072, 16
 FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _runtime():
+@pytest.fixture(
+    params=[
+        1,
+        pytest.param(
+            2, marks=pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+        ),
+    ]
+)
+def ep_size(request):
+    return request.param
+
+
+def _runtime(*, experts=EXPERTS, expected_world=1):
     if not torch.cuda.is_available():
         pytest.skip("requires SM100/SM103")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires SM100/SM103")
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    if world not in (1, 8, 16):
-        pytest.skip("requires EP1, EP8 or EP16")
+    if world != expected_world:
+        pytest.skip(f"requires {expected_world} ranks, got {world}")
+    if experts % world:
+        pytest.skip("EP size must divide the expert count")
     if world > 1 and not dist.is_initialized():
         dist.init_process_group("cpu:gloo,cuda:nccl")
     return dist.get_rank() if dist.is_initialized() else 0, world
@@ -54,10 +69,12 @@ def _sparse_weight(rows, columns, experts, first_expert, kind):
     return packed, scales
 
 
-def _weights(rank, world, kind):
-    count = EXPERTS // world
-    w13, s13 = _sparse_weight(2 * INTERMEDIATE, HIDDEN, count, rank * count, kind)
-    w2, s2 = _sparse_weight(HIDDEN, INTERMEDIATE, count, rank * count, kind)
+def _weights(
+    rank, world, kind, *, experts=EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE
+):
+    count = experts // world
+    w13, s13 = _sparse_weight(2 * intermediate, hidden, count, rank * count, kind)
+    w2, s2 = _sparse_weight(hidden, intermediate, count, rank * count, kind)
     return moe_ep.MoEWeightPack(w13, w2, s13, s2)
 
 
@@ -108,19 +125,20 @@ def _row_weight(row, expert, columns, kind):
     return col, value * 2.0**exponent
 
 
-def _reference(tensors, kind, wire):
+def _reference(tensors, kind, wire, *, experts=EXPERTS, intermediate=INTERMEDIATE):
     tokens = tensors.num_tokens
+    hidden = tensors.hidden_states.shape[1]
     if tokens == 0:
-        return torch.empty(0, HIDDEN, dtype=torch.bfloat16, device="cuda")
+        return torch.empty(0, hidden, dtype=torch.bfloat16, device="cuda")
     x = _round_blocks(tensors.hidden_states, kind)
-    result = torch.zeros(tokens, HIDDEN, dtype=torch.float64, device=x.device)
-    rows = torch.arange(2 * INTERMEDIATE, device=x.device)
-    output_rows = torch.arange(HIDDEN, device=x.device)
-    for slot in range(TOPK):
+    result = torch.zeros(tokens, hidden, dtype=torch.float64, device=x.device)
+    rows = torch.arange(2 * intermediate, device=x.device)
+    output_rows = torch.arange(hidden, device=x.device)
+    for slot in range(tensors.topk_ids.shape[1]):
         ids = tensors.topk_ids[:, slot].long()
-        valid = (ids >= 0) & (ids < EXPERTS)
+        valid = (ids >= 0) & (ids < experts)
         expert = ids.masked_fill(~valid, 0)
-        columns, weight = _row_weight(rows, expert, HIDDEN, kind)
+        columns, weight = _row_weight(rows, expert, hidden, kind)
         fc1 = x.gather(1, columns) * weight
         alpha1, alpha2, norm = _alpha(expert)
         if kind == "nvfp4":
@@ -129,7 +147,7 @@ def _reference(tensors, kind, wire):
         activation = 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)
         activation *= 25.0 * torch.tanh(up / 25.0)
         activation = _round_blocks(activation, kind, norm if kind == "nvfp4" else 1.0)
-        columns, weight = _row_weight(output_rows, expert, INTERMEDIATE, kind)
+        columns, weight = _row_weight(output_rows, expert, intermediate, kind)
         partial = activation.gather(1, columns) * weight
         if kind == "nvfp4":
             partial *= alpha2[:, None]
@@ -141,12 +159,23 @@ def _reference(tensors, kind, wire):
     return result.to(torch.bfloat16)
 
 
-def _inputs(tokens, rank, world, step, *, masked=False, mask_routes=True):
+def _inputs(
+    tokens,
+    rank,
+    world,
+    step,
+    *,
+    masked=False,
+    mask_routes=True,
+    experts=EXPERTS,
+    hidden=HIDDEN,
+    top_k=TOPK,
+):
     row = torch.arange(tokens, device="cuda")[:, None]
-    col = torch.arange(HIDDEN, device="cuda")[None, :]
+    col = torch.arange(hidden, device="cuda")[None, :]
     x = (((row * 5 + col * 17 + rank * 3 + step * 13) % 31 - 15) / 8).bfloat16()
-    slot = torch.arange(TOPK, device="cuda")[None, :]
-    local_experts = EXPERTS // world
+    slot = torch.arange(top_k, device="cuda")[None, :]
+    local_experts = experts // world
     ids = (
         (slot % world) * local_experts
         + (row + slot // world + step * 11) % local_experts
@@ -177,11 +206,86 @@ def _check(actual, expected):
     assert (error.norm() / ref.norm().clamp(min=1e-20)).item() <= 0.01
 
 
+@pytest.mark.parametrize(
+    "kind,experts,hidden,intermediate,top_k",
+    [
+        ("mxfp4_mxfp8", 24, 512, 384, 3),
+        ("mxfp4_mxfp8", 128, 1024, 1536, 8),
+        ("nvfp4", 24, 768, 192, 3),
+    ],
+)
+@pytest.mark.parametrize("wire", ["bf16", "mxfp8"])
+def test_variable_geometry_eager_and_graph(
+    kind, experts, hidden, intermediate, top_k, wire, ep_size
+):
+    rank, world = _runtime(experts=experts, expected_world=ep_size)
+    calibration = {}
+    if kind == "nvfp4":
+        expert = torch.arange(experts // world, device="cuda") + rank * (
+            experts // world
+        )
+        alpha1, alpha2, norm = _alpha(expert)
+        calibration = dict(
+            fc1_alpha=alpha1.float(),
+            fc2_alpha=alpha2.float(),
+            fc1_norm_const=norm.float(),
+        )
+    config = moe_ep.Sm100_KimiK3_MegaMoeConfig(
+        intermediate_size=intermediate,
+        top_k=top_k,
+        quant_kind=kind,
+        combine_dtype=wire,
+        situ_beta=4.0,
+        situ_linear_beta=25.0,
+        **calibration,
+    )
+    layer = moe_ep.MoEEpMegaLayer(
+        bootstrap=moe_ep.BootstrapConfig(
+            world_size=world,
+            rank=rank,
+            auto_bootstrap=False,
+            process_group=dist.group.WORLD if world > 1 else None,
+            device=torch.cuda.current_device(),
+        ),
+        fleet_params=moe_ep.FleetParams(
+            num_experts=experts, token_hidden_size=hidden, max_tokens_per_rank=128
+        ),
+        weights=_weights(
+            rank, world, kind, experts=experts, hidden=hidden, intermediate=intermediate
+        ),
+        backend=moe_ep.MegaConfig(megakernel=config, quantize_input=True),
+    )
+    graph = None
+    try:
+        workspace = layer.create_workspace(128)
+        tokens = 0 if world > 1 and rank == world - 1 else 17
+        shapes = dict(experts=experts, hidden=hidden, top_k=top_k)
+        tensors = _inputs(tokens, rank, world, 0, **shapes)
+        layer.warmup(tensors, workspace=workspace)
+        eager = layer(tensors, workspace=workspace).clone()
+        reference = dict(experts=experts, intermediate=intermediate)
+        _check(eager, _reference(tensors, kind, wire, **reference))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = layer(tensors, workspace=workspace)
+        changed = _inputs(tokens, rank, world, 1, **shapes)
+        for name in ("hidden_states", "topk_ids", "topk_weights"):
+            getattr(tensors, name).copy_(getattr(changed, name))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(captured, _reference(tensors, kind, wire, **reference))
+    finally:
+        graph = None
+        torch.cuda.synchronize()
+        layer.destroy()
+
+
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8"])
 @pytest.mark.parametrize("wire", ["bf16", "mxfp8"])
-def test_kimi_k3_public_eager_graph_and_masks(kind, wire):
-    rank, world = _runtime()
-    from flashinfer.moe_ep.kernel_src.sm100 import _kimi_k3_megamoe as native
+def test_kimi_k3_public_eager_graph_and_masks(kind, wire, ep_size):
+    rank, world = _runtime(expected_world=ep_size)
+    from flashinfer.moe_ep.shims.sm100 import kimi_k3 as native
 
     calibration = {}
     if kind == "nvfp4":
@@ -215,13 +319,13 @@ def test_kimi_k3_public_eager_graph_and_masks(kind, wire):
         _weights(rank, world, kind), config, fleet, world_size=world
     )
 
-    def make_layer(*, quantize_input=True, fast_situ=False):
+    def make_layer(*, quantize_input=True, fast_situ=False, knobs=None):
         return moe_ep.MoEEpMegaLayer(
             bootstrap=bootstrap,
             fleet_params=fleet,
             weights=moe_ep.MoEWeightPack(torch.empty(0), torch.empty(0)),
             backend=moe_ep.MegaConfig(
-                megakernel=replace(config, fast_situ=fast_situ),
+                megakernel=replace(config, fast_situ=fast_situ, knobs=knobs),
                 quantize_input=quantize_input,
                 preprocess_weights=False,
                 transformed_weights=transformed,
@@ -252,7 +356,48 @@ def test_kimi_k3_public_eager_graph_and_masks(kind, wire):
             output = torch.empty_like(tensors.hidden_states)
             result = layer(replace(tensors, output=output), workspace=workspace)
             assert result.data_ptr() == output.data_ptr()
-            _check(result, _reference(tensors, kind, wire))
+            expected = _reference(tensors, kind, wire)
+            _check(result, expected)
+            layer.stage_inputs(tensors, workspace=workspace)
+            if step == 0:
+                for invalid_output in (
+                    torch.empty(tokens, 8, dtype=torch.bfloat16, device="cuda"),
+                    torch.empty(
+                        tokens - 1, HIDDEN, dtype=torch.bfloat16, device="cuda"
+                    ),
+                    torch.empty((), dtype=torch.bfloat16, device="cuda"),
+                    torch.empty(tokens, HIDDEN, dtype=torch.float32, device="cuda"),
+                    torch.empty(tokens, HIDDEN, dtype=torch.bfloat16),
+                    torch.empty(
+                        tokens, 2 * HIDDEN, dtype=torch.bfloat16, device="cuda"
+                    )[:, ::2],
+                    torch.empty(
+                        tokens * HIDDEN + 1, dtype=torch.bfloat16, device="cuda"
+                    )[1:].reshape(tokens, HIDDEN),
+                ):
+                    with pytest.raises(ValueError, match="Kimi output"):
+                        layer.compute_staged(output=invalid_output)
+                    with pytest.raises(ValueError):
+                        layer(
+                            replace(tensors, output=invalid_output), workspace=workspace
+                        )
+            staged_output = torch.full(
+                (tokens + 2, HIDDEN), -123.0, dtype=torch.bfloat16, device="cuda"
+            )
+            result = layer.compute_staged(output=staged_output)
+            if tokens:
+                assert result.data_ptr() == staged_output.data_ptr()
+            _check(result, expected)
+            assert (staged_output[tokens:] == -123).all()
+            if step == 0:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = layer.compute_staged(output=staged_output)
+                graph.replay()
+                torch.cuda.synchronize()
+                _check(captured, expected)
+                assert (staged_output[tokens:] == -123).all()
+                graph = None
             if step == 0:
                 for name in ("hidden_states", "topk_ids", "topk_weights", "output"):
                     original = output if name == "output" else getattr(tensors, name)
@@ -309,11 +454,23 @@ def test_kimi_k3_public_eager_graph_and_masks(kind, wire):
                 (17, HIDDEN // 32), 119, dtype=torch.uint8, device="cuda"
             )
         prequantized = replace(tensors, hidden_states=data, scales=scales)
-        variants = [(False, False, prequantized)]
+        batch_limit = 32 if kind == "nvfp4" else 4
+        variants = [
+            (False, False, prequantized, None),
+            (
+                True,
+                False,
+                tensors,
+                {
+                    "epi_flag_batches": (batch_limit, batch_limit),
+                    "schedule_policy": ("grouped", 32),
+                },
+            ),
+        ]
         if (kind, wire) == ("nvfp4", "bf16"):
-            variants.append((True, True, tensors))
-        for quantize, fast, inputs in variants:
-            variant = make_layer(quantize_input=quantize, fast_situ=fast)
+            variants.append((True, True, tensors, None))
+        for quantize, fast, inputs, knobs in variants:
+            variant = make_layer(quantize_input=quantize, fast_situ=fast, knobs=knobs)
             try:
                 handle = variant.create_workspace(256)
                 variant.warmup(inputs, workspace=handle)
@@ -341,13 +498,38 @@ def test_kimi_k3_public_eager_graph_and_masks(kind, wire):
 
 
 @pytest.mark.parametrize("wire", ["bf16", "mxfp8"])
+def test_kimi_rejects_unsafe_async_batches(wire):
+    rank, world = _runtime()
+    from flashinfer.moe_ep.shims.sm100 import kimi_k3 as native
+
+    fleet = moe_ep.FleetParams(EXPERTS, 8192, HIDDEN)
+    for batches in ((5, 1), (1, 5), (32, 1)):
+        config = moe_ep.Sm100_KimiK3_MegaMoeConfig(
+            quant_kind="mxfp4_mxfp8",
+            combine_dtype=wire,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+            knobs={"epi_flag_batches": batches, "schedule_policy": ("grouped", 32)},
+        )
+        with pytest.raises(ValueError, match="async epilogue flag batches.*at most 4"):
+            native.create_workspace(
+                config,
+                fleet,
+                rank=rank,
+                world_size=world,
+                process_group=dist.group.WORLD if world > 1 else None,
+            )
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("wire", ["bf16", "mxfp8"])
 def test_kimi_reducer_skips_poisoned_masked_slots(wire):
     _runtime()
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
     from cutlass.cute.runtime import from_dlpack
 
-    from flashinfer.moe_ep.kernel_src.sm100 import _kimi_k3_megamoe as native
+    from flashinfer.moe_ep.shims.sm100 import kimi_k3 as native
 
     dtype = torch.bfloat16 if wire == "bf16" else torch.float8_e4m3fn
     codes = torch.full((3, TOPK, HIDDEN), float("nan"), device="cuda").to(dtype)

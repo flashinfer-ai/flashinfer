@@ -126,7 +126,7 @@ def _build(
     hidden: int = HIDDEN,
     intermediate: int = INTERMEDIATE,
 ):
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         Sm90PushCombine,
         Sm90PushConfig,
         Sm90PushMoERunner,
@@ -276,7 +276,7 @@ def _assert_device_trap(result: subprocess.CompletedProcess[str], marker: str) -
 
 @requires_sm90
 def test_constructor_validation() -> None:
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         Sm90PushCombine,
         Sm90PushConfig,
         Sm90PushPipe,
@@ -313,7 +313,7 @@ def test_constructor_validation() -> None:
 
 
 def test_weight_transform_validation() -> None:
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         transform_weights_for_sm90_push,
     )
 
@@ -336,7 +336,7 @@ def test_weight_transform_validation() -> None:
 
 
 def test_weight_transform_interleave() -> None:
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         transform_weights_for_sm90_push,
     )
 
@@ -745,7 +745,7 @@ def test_ep1_soak() -> None:
 def test_ep1_pool_overflow_traps() -> None:
     code = r"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
     Sm90PushConfig, Sm90PushMoERunner, Sm90PushPipe, make_sm90_push_weights,
 )
 H, I, E, K, T = 512, 768, 4, 2, 64
@@ -783,7 +783,7 @@ print("UNEXPECTED-SURVIVAL")
 def test_ep1_wait_prefix_capacity_corruption_traps() -> None:
     code = r"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import Sm90PushConfig, Sm90PushPipe
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe import Sm90PushConfig, Sm90PushPipe
 
 H, E, K, T = 512, 4, 2, 4
 pipe = Sm90PushPipe(
@@ -845,7 +845,7 @@ ids[:, 0] = torch.arange(T, dtype=torch.int32, device=\"cuda\") % E
 
     code = f"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
     Sm90PushConfig, Sm90PushMoERunner, Sm90PushPipe, make_sm90_push_weights,
 )
 H, I, E, K, T = 512, 768, 4, {top_k}, 32
@@ -888,20 +888,19 @@ def _dist_setup():
 
 
 def _full_transformed_weights(total_experts: int, device: torch.device):
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
-        make_sm90_push_weights,
-    )
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import make_sm90_push_weights
 
     w13, w2 = _make_weights(total_experts, 7, device)
     return make_sm90_push_weights(w13, w2)
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("field", ["grouped_combine", "dedup_dispatch"])
 def test_ep2_layout_fingerprint_mismatch_fails_fast(field: str) -> None:
     import torch.distributed as dist
 
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe import (
         Sm90PushConfig,
         Sm90PushPipe,
     )
@@ -923,6 +922,7 @@ def test_ep2_layout_fingerprint_mismatch_fails_fast(field: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_protocol_optimizations_are_bitwise_transparent() -> None:
     import torch.distributed as dist
@@ -967,6 +967,7 @@ def test_ep2_protocol_optimizations_are_bitwise_transparent() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_deterministic_round_skew() -> None:
     import torch.distributed as dist
@@ -1002,6 +1003,7 @@ def test_ep2_deterministic_round_skew() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "all_remote", "uneven"])
 def test_ep2_forward_edge_routes(mode: str) -> None:
@@ -1057,6 +1059,7 @@ def test_ep2_forward_edge_routes(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_graph_replay() -> None:
     import torch.distributed as dist
@@ -1136,6 +1139,7 @@ def test_ep2_graph_replay() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep2_soak() -> None:
     import torch.distributed as dist
@@ -1203,3 +1207,72 @@ def test_ep2_soak() -> None:
             pending.clear()
             dist.barrier()
     dist.barrier()
+
+
+def test_ready_publication_across_warp_boundary():
+    """Exercise the real publisher using independent peer workspaces on one GPU."""
+    import pytest
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires Hopper")
+    import cutlass
+    import cutlass.cute as cute
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.typing import AddressSpace
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.sym_buffer import (
+        SymBufferHost,
+    )
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_token_comm import (
+        HopperFp8PushTokenComm,
+    )
+
+    class PublishReady:
+        @cute.jit
+        def __call__(self, local, shared, peers, stream):
+            self.kernel(local, shared, peers.make_device_obj()).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(self, local, shared, peers):
+            self.comm._publish_shared_ready_once(
+                local, shared, peers, cute.arch.lane_idx(), "token_data_ready"
+            )
+
+    for world in (32, 33, 64):
+        publisher = PublishReady()
+        publisher.comm = HopperFp8PushTokenComm(
+            world_size=world,
+            num_experts_per_rank=1,
+            num_topk=1,
+            max_tokens_per_rank=1,
+            hidden=128,
+            token_padding_block=32,
+            sf_padding_block=128,
+        )
+        local_bytes, shared_bytes = publisher.comm.get_workspace_sizes()
+        stride = (shared_bytes + 127) // 128 * 128
+        local = torch.zeros(local_bytes, device="cuda", dtype=torch.uint8)
+        shared = torch.zeros((world, stride), device="cuda", dtype=torch.uint8)
+        peers = SymBufferHost(
+            base_addr=shared.data_ptr(),
+            offsets=tuple(i * stride for i in range(world)),
+            rank_idx=0,
+            num_max_ranks=world,
+        )
+        args = (
+            cute.runtime.make_ptr(
+                cutlass.Uint8, local.data_ptr(), AddressSpace.gmem, assumed_align=128
+            ),
+            cute.runtime.make_ptr(
+                cutlass.Uint8, shared.data_ptr(), AddressSpace.gmem, assumed_align=128
+            ),
+            peers,
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+        cute.compile(publisher, *args)(*args)
+        offset = publisher.comm.region_view("token_data_ready", shared=True)[0]
+        counters = shared[:, offset : offset + 4].contiguous().view(torch.int32)
+        assert torch.all(counters == 1).item(), (
+            f"missing or duplicate publication at EP{world}"
+        )

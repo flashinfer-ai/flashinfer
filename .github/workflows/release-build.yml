@@ -1,6 +1,8 @@
 name: Release Build
 
-# Shared build pipeline of release.yml and nightly-release.yml: the
+# Keep this workflow pinned to main in the runner-group workflow allowlist.
+
+# Shared build pipeline of release.yml and nightly-release-dispatch.yml: the
 # flashinfer-python sdist/wheel, the flashinfer-cubin wheel, the JIT-cache
 # provider and shim wheels, and the provider-set validation. It uploads
 # artifacts to the calling run (flashinfer-python-dist, flashinfer-cubin-wheel,
@@ -11,11 +13,11 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: 'Ref to check out (empty: the calling workflow commit)'
+        description: 'Source ref to verify (empty: the approved triggering source)'
         type: string
         default: ''
       repository:
-        description: 'Repository to check out (empty: the calling repository)'
+        description: 'Source repository to verify (empty: the approved repository)'
         type: string
         default: ''
       dev_suffix:
@@ -43,6 +45,8 @@ on:
         required: false
       SCCACHE_AWS_SECRET_ACCESS_KEY:
         required: false
+      DOCKERHUB_TOKEN:
+        required: false
     outputs:
       runtime_cuda_matrix:
         description: 'Runtime CUDA matrix from ci/cuda-versions.json'
@@ -52,9 +56,19 @@ permissions:
   contents: read
 
 jobs:
+  authorize:
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-authorize.yml@main
+    with:
+      kind: wheel
+      ref: ${{ inputs.ref }}
+      repository: ${{ inputs.repository }}
+
   setup:
+    needs: authorize
     runs-on: ubuntu-latest
     outputs:
+      ref: ${{ needs.authorize.outputs.ref }}
+      repository: ${{ needs.authorize.outputs.repository }}
       jit_cache_provider_matrix: ${{ steps.cuda-versions.outputs.providers }}
       jit_cache_shim_matrix: ${{ steps.cuda-versions.outputs.shims }}
       runtime_cuda_matrix: ${{ steps.cuda-versions.outputs.runtime }}
@@ -62,8 +76,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.authorize.outputs.ref }}
+          repository: ${{ needs.authorize.outputs.repository }}
 
       - name: Validate CUDA configuration
         run: python3 ci/validate_cuda_versions.py
@@ -82,8 +96,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
           submodules: true
 
       - name: Set up Python
@@ -115,15 +129,14 @@ jobs:
 
   build-flashinfer-cubin:
     needs: setup
-    # Ubuntu 26.04 mounts /tmp as a quota-limited tmpfs. The isolated PEP 517
-    # environment for torch and its CUDA dependencies exceeds that quota.
+    # Pinned to 24.04: the 26.04 image mounts /tmp as a quota-limited tmpfs.
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
           submodules: true
 
       - name: Set up Python
@@ -143,28 +156,41 @@ jobs:
             flashinfer-cubins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flashinfer/artifacts.py') }}-partial-
             flashinfer-cubins-v1-${{ runner.os }}-${{ runner.arch }}-
 
+      # The cubin backend imports flashinfer.artifacts, whose import chain
+      # (jit.core, compilation_context, cpp_ext) needs torch only for its CPU
+      # side; no CUDA is used. An isolated PEP 517 environment would install the
+      # default CUDA torch wheel and its nvidia-* dependencies (several GB),
+      # which filled the ~8 GB free on the hosted runner's root disk. Install
+      # the CPU wheel into the job environment and build with --no-isolation.
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install build twine wheel
+          pip install build twine wheel tomli
+          # Everything in flashinfer-cubin's [build-system].requires except
+          # torch, so the list cannot drift from pyproject.toml.
+          python - <<'PY' > "${RUNNER_TEMP}/cubin-build-requires.txt"
+          import tomli
+          with open("flashinfer-cubin/pyproject.toml", "rb") as f:
+              requires = tomli.load(f)["build-system"]["requires"]
+          print("\n".join(r for r in requires if not r.startswith("torch")))
+          PY
+          pip install -r "${RUNNER_TEMP}/cubin-build-requires.txt"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Build flashinfer-cubin wheel
         id: build-cubin-wheel
         env:
           FLASHINFER_DEV_RELEASE_SUFFIX: ${{ inputs.dev_suffix }}
           FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS: ${{ inputs.cubin_retry_window_seconds }}
-          # Keep PEP 517's large isolated build environment off /tmp, which is
-          # a quota-limited tmpfs on Ubuntu 26.04 GitHub-hosted runners.
-          TMPDIR: ${{ runner.temp }}/flashinfer-cubin-build
         run: |
-          mkdir -p "${TMPDIR}"
-          df -hT "${TMPDIR}" /tmp
-          findmnt /tmp || true
+          df -h /
           echo "Building flashinfer-cubin (dev suffix: '${FLASHINFER_DEV_RELEASE_SUFFIX}')..."
           echo "Git commit: $(git rev-parse HEAD)"
           cd flashinfer-cubin
           rm -rf dist build *.egg-info
-          python -m build --wheel
+          # The backend also lists provider-build requirements (CUTLASS DSL)
+          # that the cubin build never imports; skip the pre-check for them.
+          python -m build --no-isolation --skip-dependency-check --wheel
           ls -lh dist/
           mkdir -p ../dist
           cp dist/*.whl ../dist/
@@ -202,6 +228,10 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.setup.outputs.jit_cache_provider_matrix) }}
     runs-on: [self-hosted, linux, "${{ matrix.cpu_architecture == 'aarch64' && 'arm64' || 'x64' }}", cpu, on-demand]
+    env:
+      # Step conditions cannot read secrets directly; mirror it here so the
+      # login is skipped when the caller passes none (e.g. fork PRs).
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Cleanup
         if: inputs.clean_self_hosted_runners
@@ -215,9 +245,21 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
           submodules: true
+
+      # Anonymous Docker Hub pulls are limited per public IP, and a runner whose
+      # IP is blocked fails every builder-image pull with 403 Forbidden.
+      # Authenticated pulls count against the account instead. A failed login
+      # falls back to the anonymous pull rather than failing the job.
+      - name: Login to Docker Hub
+        if: env.DOCKERHUB_TOKEN != ''
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          username: flashinfer
+          password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: Build and validate provider wheel
         env:
@@ -234,7 +276,10 @@ jobs:
           PYTORCH_INDEX: ${{ matrix.pytorch_index }}
           SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET || 'flashinfer-build-cache' }}
           SCCACHE_REGION: ${{ vars.SCCACHE_REGION || 'us-west-2' }}
-        run: bash scripts/build_flashinfer_jit_cache_artifact.sh
+        run: |
+          # Release tags cut before the infra relocation keep these under scripts/.
+          INFRA_DIR=scripts/infra; [ -d "${INFRA_DIR}" ] || INFRA_DIR=scripts
+          bash "${INFRA_DIR}/build_flashinfer_jit_cache_artifact.sh"
         timeout-minutes: 360
 
       - name: Upload provider build diagnostics
@@ -274,23 +319,27 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
-          submodules: true
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
+
+      # The shim is a metadata-only wheel: it needs no torch, CUDA toolkit or
+      # builder image, so it builds on the runner's own Python.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: '.python-version'
 
       - name: Build shim wheel
         env:
           ARCH: ${{ matrix.cpu_architecture }}
-          CUDA_VERSION: ${{ matrix.cuda_version }}
-          DOCKER_IMAGE: ${{ matrix.cpu_architecture == 'aarch64' && format('pytorch/manylinuxaarch64-builder:cuda{0}', matrix.cuda_version) || format('pytorch/manylinux2_28-builder:cuda{0}', matrix.cuda_version) }}
-          FLASHINFER_CI_CACHE: ${{ github.workspace }}/ci-cache
           FLASHINFER_DEV_RELEASE_SUFFIX: ${{ inputs.dev_suffix }}
-          FLASHINFER_JIT_CACHE_BUILD_TARGET: shim
           FLASHINFER_JIT_CACHE_PROVIDER_ARCHS: ${{ matrix.provider_architectures }}
           FLASHINFER_LOCAL_VERSION: ${{ matrix.cuda_label }}
-          PYTORCH_INDEX: ${{ matrix.pytorch_index }}
-        run: bash scripts/build_flashinfer_jit_cache_artifact.sh
-        timeout-minutes: 60
+        run: |
+          # Release tags cut before the infra relocation keep these under scripts/.
+          INFRA_DIR=scripts/infra; [ -d "${INFRA_DIR}" ] || INFRA_DIR=scripts
+          bash "${INFRA_DIR}/build_jit_cache_shim_wheel.sh"
+        timeout-minutes: 15
 
       - name: Upload shim artifact
         uses: actions/upload-artifact@v4
@@ -311,8 +360,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-          repository: ${{ inputs.repository }}
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -339,7 +388,8 @@ jobs:
           PLATFORM_TAG: manylinux_2_28_${{ matrix.cpu_architecture }}
         run: |
           read -ra PROVIDERS <<< "${EXPECTED_PROVIDERS}"
-          python3 scripts/verify_jit_cache_provider_release.py \
+          INFRA_DIR=scripts/infra; [ -d "${INFRA_DIR}" ] || INFRA_DIR=scripts
+          python3 "${INFRA_DIR}"/verify_jit_cache_provider_release.py \
             --wheelhouse wheelhouse \
             --version "${EXPECTED_VERSION}" \
             --providers "${PROVIDERS[@]}" \

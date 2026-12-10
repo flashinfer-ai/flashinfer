@@ -209,7 +209,8 @@ class TestFp4Fc1Validation:
             **FP4_FC1_LL,
         )
 
-    def test_implicit_routed_sfb_warp_layout_matches_generated_k512(self):
+    @pytest.mark.parametrize("sm_arch", [100, 103, 107])
+    def test_implicit_routed_sfb_warp_layout_matches_generated_k512(self, sm_arch):
         from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
             ActKind,
             BatchMode,
@@ -220,6 +221,7 @@ class TestFp4Fc1Validation:
         )
 
         common = dict(
+            sm_arch=sm_arch,
             batch_mode=int(BatchMode.BATCH_N),
             transpose_mma_output=1,
             route_act=int(RouteImpl.TMA),
@@ -247,7 +249,9 @@ class TestFp4Fc1Validation:
         compute_warp_layout(tile16)
         assert tile16.warp_layout.num_load_b_warps == 2
         assert tile16.warp_layout.num_load_sfb_warps == 4
-        assert tile16.warp_layout.num_padding_warps == 1
+        # Rubin's two-CTA SF relay occupies Blackwell's padding slot.
+        assert tile16.warp_layout.num_sync_warps == int(sm_arch == 107)
+        assert tile16.warp_layout.num_padding_warps == int(sm_arch != 107)
         assert tile16.warp_layout.threads_per_cta == 20 * 32
 
     def test_batch_m_shuffled_matrix_requires_complete_shuffle_fragment(self):
@@ -450,6 +454,17 @@ class TestFp4Fc1GPU:
         diff = (out_fp4.float() - out_bf16.float()).abs()
         tolerance = max(0.75, out_bf16.float().abs().max().item() * 0.35)
         assert diff.max().item() < tolerance
+
+    def test_tile8_swiglu_swap_epilogue_quant_all_zero_inputs(self):
+        """A zero E4M3 output scale must select zero after rcp(0)."""
+        _run_fp4_fc1(
+            tile_n=8,
+            swap_ab=True,
+            act_kind=int(ActKind.SWIGLU),
+            pipeline_stages=9,
+            dtype_c=int(DType.E2M1),
+            data_distribution="allZeros",
+        )
 
     @requires_dsl_4_8_for_c_partition_offset
     @pytest.mark.parametrize(
@@ -950,14 +965,10 @@ class TestFp4Fc1HT:
             bias_type=int(BiasType.NONE),
             has_gemm1_clamp_limit=1,
             epilogue_regs=96,
-            mma_regs=80,
-            load_regs=80,
-            load_sf_regs=80,
+            # Keep the default control budgets to match Rubin's SF relay
+            # and leave room for all 28 CTA warps.
             load_a_regs=64,
             load_sfa_regs=80,
-            copy_sf_regs=80,
-            workid_regs=80,
-            padding_regs=80,
         )
         assert result, f"batch-M tileN-256 {dtype_c.name} FC1 TMA output failed"
 
@@ -1011,14 +1022,17 @@ class TestFp4Fc1HT:
             bias_type=int(BiasType.NONE),
             has_gemm1_clamp_limit=1,
             epilogue_regs=96,
-            mma_regs=80,
-            load_regs=80,
-            load_sf_regs=80,
-            load_a_regs=64,
-            load_sfa_regs=80,
-            copy_sf_regs=80,
-            workid_regs=80,
-            padding_regs=80,
+            # Eight epilogue warps plus the SF relay need 28 CTA warps;
+            # release registers from loaders/control to fund the epilogue.
+            mma_regs=48,
+            load_regs=48,
+            load_sf_regs=48,
+            load_a_regs=48,
+            load_sfa_regs=48,
+            copy_sf_regs=48,
+            workid_regs=48,
+            padding_regs=48,
+            sync_regs=48,
         )
         assert result, "batch-M tileN-256 E2M1 FC1 output quantization failed"
 
@@ -1200,14 +1214,17 @@ class TestFp4Fc1HT:
             bias_type=int(BiasType.NONE),
             has_gemm1_clamp_limit=1,
             epilogue_regs=96,
-            mma_regs=80,
-            load_regs=80,
-            load_sf_regs=80,
-            load_b_regs=64,
-            load_sfb_regs=80,
-            copy_sf_regs=80,
-            workid_regs=80,
-            padding_regs=80,
+            # Eight epilogue warps plus the SF relay need 28 CTA warps;
+            # release registers from loaders/control to fund the epilogue.
+            mma_regs=48,
+            load_regs=48,
+            load_sf_regs=48,
+            load_b_regs=48,
+            load_sfb_regs=48,
+            copy_sf_regs=48,
+            workid_regs=48,
+            padding_regs=48,
+            sync_regs=48,
         )
         assert result, "tileN-256 E2M1 FC1 output quantization failed"
 

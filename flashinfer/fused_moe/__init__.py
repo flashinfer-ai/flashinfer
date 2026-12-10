@@ -18,7 +18,12 @@ import importlib
 import warnings
 
 # Unified MoE API
-from .api import (  # noqa: F401
+from .backends.colonels.tactics import get_colonels_tactics as get_colonels_tactics
+from .api import (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
+    ColonelsTactic,
+    ClampedReLU2,  # noqa: F401
     # Typed activation values
     ActivationConfig,
     GELU,
@@ -35,6 +40,7 @@ from .api import (  # noqa: F401
     # Unified configs and packs
     B12xNvfp4Config,
     B12xW4A16Config,
+    SpecializedW4A16Config,
     BackendOptions,
     CakeStepFunConfig,
     CudnnFrostBf16Config,
@@ -47,10 +53,16 @@ from .api import (  # noqa: F401
     CudnnGroupedGemmMxfp8Config,
     CudnnGroupedGemmNvfp4Config,
     CuteDslConfig,
+    FireflyNvfp4Config,
+    BatchInvariantBf16Config,
+    BatchInvariantFp8BlockConfig,
+    BatchInvariantFp4Config,
+    BatchInvariantFp8PerTensorConfig,
     FrostLowLatencyConfig,
     PrimsTsConfig,
     CutlassBf16Config,
     CutlassFp8BlockConfig,
+    SpecializedFp8BlockSmallTConfig,
     CutlassFp8PerTensorConfig,
     CutlassHummingConfig,
     CutlassMxfp8Config,
@@ -80,14 +92,17 @@ from .api import (  # noqa: F401
     QuantFormat,
     RoutingConfig,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
+    SpecializedMoEConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
     TrtllmFp8PerTensorConfig,
     TrtllmMxInt4Config,
+    W4A16MxFp4LatentConfig,
 )
 from .layer import MoELayer  # noqa: F401
 from .da_runtime import (  # noqa: F401
@@ -98,6 +113,7 @@ from .da_runtime import (  # noqa: F401
 from .runners import (  # noqa: F401
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    SpecializedW4A16Runner,
     CakeStepFunRunner,
     CakeWarpDecodeRunner,
     CudnnGroupedGemmBf16Runner,
@@ -107,6 +123,7 @@ from .runners import (  # noqa: F401
     CutlassBf16Runner,
     PrimsTsRunner,
     CutlassFp8BlockRunner,
+    SpecializedFp8BlockSmallTRunner,
     CutlassFp8PerTensorRunner,
     CutlassHummingRunner,
     CutlassMxfp8Mxfp4Runner,
@@ -125,7 +142,9 @@ from .runners import (  # noqa: F401
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
@@ -134,6 +153,7 @@ from .runners import (  # noqa: F401
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+    W4A16MxFp4LatentRunner,
 )
 
 # Legacy flat-argument Prims-TS APIs are imported on first use. Keeping them
@@ -151,11 +171,27 @@ _PRIMS_TS_LAZY_EXPORTS = {
     "prims_ts_fp4_block_scale_moe": ".backends.prims_ts.fp4_op",
     "prims_ts_fp4_block_scale_moe_partitioned": ".backends.prims_ts.fp4_op",
     "prims_ts_fp4_block_scale_routed_moe": ".backends.prims_ts.fp4_op",
+    "prims_ts_fp4_block_scale_moe_routing_tile_n": ".backends.prims_ts.fp4_op",
+}
+
+# Specialized flat ops are likewise imported on first use. Their modules run
+# the api-logging decorator and load a trace template at import time, so a
+# plain ``import flashinfer`` must not execute them: the MoELayer backend
+# registration (W4A16MxFp4LatentConfig in api.py, its runner mapping in
+# layer.py) stays eager because it is pure Python with no kernel-side
+# imports, while the flat entry point resolves lazily through
+# ``__getattr__`` below.
+_SPECIALIZED_FLAT_OP_LAZY_EXPORTS = {
+    "w4a16_mxfp4_latent_routed_moe": ".w4a16_mxfp4_moe",
 }
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _PRIMS_TS_LAZY_EXPORTS.keys())
+    return sorted(
+        set(globals())
+        | _PRIMS_TS_LAZY_EXPORTS.keys()
+        | _SPECIALIZED_FLAT_OP_LAZY_EXPORTS.keys()
+    )
 
 
 # Other legacy flat-argument APIs (unchanged, not deprecated)
@@ -178,6 +214,7 @@ from .core import (
     reorder_rows_for_gated_act_gemm,
     trtllm_fp4_block_scale_moe,
     trtllm_fp4_block_scale_routed_moe,
+    split_fp4_moe_weights_by_locality_domain,
     trtllm_fp8_block_scale_moe,
     trtllm_fp8_block_scale_routed_moe,
     trtllm_fp8_per_channel_scale_moe,
@@ -187,6 +224,7 @@ from .core import (
     trtllm_fused_moe_workspace_size,
     trtllm_moe_allocate_routing_metadata,
     trtllm_moe_allocate_routing_metadata_multi_tile,
+    trtllm_fp4_block_scale_moe_routing_tile_n,
     populate_trtllm_moe_routing_metadata_,
     trtllm_bf16_moe,
     trtllm_bf16_routed_moe,
@@ -301,6 +339,11 @@ try:
         cute_dsl_sm12x_fc2_finalize_fp8,
         cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
     )
+    from .multi_head_latent_moe import (
+        MultiHeadLatentMoEWeights,
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
 
     _cute_dsl_available = True
 except ImportError:
@@ -308,7 +351,9 @@ except ImportError:
 
 
 def __getattr__(name: str):
-    module_name = _PRIMS_TS_LAZY_EXPORTS.get(name)
+    module_name = _PRIMS_TS_LAZY_EXPORTS.get(
+        name
+    ) or _SPECIALIZED_FLAT_OP_LAZY_EXPORTS.get(name)
     if module_name is not None:
         value = getattr(importlib.import_module(module_name, __name__), name)
         globals()[name] = value
@@ -320,10 +365,22 @@ def __getattr__(name: str):
             stacklevel=2,
         )
         return CuteDslRunner
+    if name == "BGMVMoEBlackwellPlan":
+        warnings.warn(
+            "BGMVMoEBlackwellPlan is deprecated; use BGMVMoECakePlan instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return BGMVMoECakePlan
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
+    "ColonelsBf16Config",
+    "ColonelsFp8BlockConfig",
+    "ColonelsTactic",
+    "ClampedReLU2",
+    "get_colonels_tactics",
     "alphamoe_fp8_block_scale_aligned_moe",
     "alphamoe_interleave_gated_weights",
     # Typed activation values
@@ -344,6 +401,8 @@ __all__ = [
     "B12xNvfp4Runner",
     "B12xW4A16Config",
     "B12xW4A16Runner",
+    "SpecializedW4A16Config",
+    "SpecializedW4A16Runner",
     "BackendOptions",
     "CakeStepFunConfig",
     "CudnnFrostBf16Config",
@@ -364,6 +423,11 @@ __all__ = [
     "CudnnGroupedGemmNvfp4Config",
     "CudnnGroupedGemmNvfp4Runner",
     "CuteDslConfig",
+    "FireflyNvfp4Config",
+    "BatchInvariantBf16Config",
+    "BatchInvariantFp8BlockConfig",
+    "BatchInvariantFp4Config",
+    "BatchInvariantFp8PerTensorConfig",
     "FrostLowLatencyConfig",
     "CutlassBf16Config",
     "CutlassBf16Runner",
@@ -381,6 +445,8 @@ __all__ = [
     "CutlassNvfp4Runner",
     "CutlassW4A16Config",
     "CutlassW4A16Runner",
+    "W4A16MxFp4LatentConfig",
+    "W4A16MxFp4LatentRunner",
     "CutlassW4A8Config",
     "CutlassW4A8Runner",
     "CuTileBf16Config",
@@ -406,6 +472,7 @@ __all__ = [
     "ExecutionConfig",
     "ExpertConfig",
     "CuteDslRunner",
+    "FireflyNvfp4Runner",
     "CuteDslNvfp4Runner",
     "MoEActivationPack",
     "RoutingInputMode",
@@ -413,6 +480,7 @@ __all__ = [
     "TrtllmMoERoutingMetadataSlot",
     "trtllm_moe_allocate_routing_metadata",
     "trtllm_moe_allocate_routing_metadata_multi_tile",
+    "trtllm_fp4_block_scale_moe_routing_tile_n",
     "populate_trtllm_moe_routing_metadata_",
     "trtllm_moe_acquire_da_graph_leases",
     "trtllm_moe_da_diagnostics",
@@ -432,13 +500,18 @@ __all__ = [
     "QuantFormat",
     "RoutingConfig",
     "SM12xFp8Config",
+    "SpecializedFp8BlockConfig",
     "SM12xFp8Runner",
+    "SpecializedFp8BlockRunner",
     "SM12xMxfp8Mxfp4Config",
     "SM12xNvfp4Bf16Config",
     "SM12xNvfp4Config",
     "SM12xMxfp8Mxfp4Runner",
     "SM12xNvfp4Bf16Runner",
     "SM12xNvfp4Runner",
+    "SpecializedFp8BlockSmallTConfig",
+    "SpecializedFp8BlockSmallTRunner",
+    "SpecializedMoEConfig",
     "TrtllmBf16Config",
     "TrtllmFp4Config",
     "TrtllmFp8BlockConfig",
@@ -472,6 +545,7 @@ __all__ = [
     "prims_ts_fp4_block_scale_moe",
     "prims_ts_fp4_block_scale_moe_partitioned",
     "prims_ts_fp4_block_scale_routed_moe",
+    "prims_ts_fp4_block_scale_moe_routing_tile_n",
     "prims_ts_fp8_block_scale_moe",
     "prims_ts_fp8_block_scale_moe_partitioned",
     "prims_ts_fp8_block_scale_routed_moe",
@@ -480,6 +554,7 @@ __all__ = [
     "trtllm_bf16_routed_moe",
     "trtllm_fp4_block_scale_moe",
     "trtllm_fp4_block_scale_routed_moe",
+    "split_fp4_moe_weights_by_locality_domain",
     "trtllm_fp8_block_scale_moe",
     "trtllm_fp8_block_scale_routed_moe",
     "trtllm_fp8_per_channel_scale_moe",
@@ -515,6 +590,7 @@ __all__ = [
     "cudnn_frost_grouped_gemm1_swiglu",
     "cudnn_frost_grouped_gemm1_swiglu_workspace_size",
     "bgmv_moe",
+    "BGMVMoEBlackwellPlan",
     "BGMVMoECakePlan",
     "BGMVMoEPortablePlan",
     "bgmv_moe_shrink",
@@ -551,4 +627,7 @@ if _cute_dsl_available:
         "cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4",
         "cute_dsl_sm12x_fc2_finalize_fp8",
         "cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4",
+        "MultiHeadLatentMoEWeights",
+        "multi_head_latent_moe",
+        "prepare_multi_head_latent_moe_weights",
     ]

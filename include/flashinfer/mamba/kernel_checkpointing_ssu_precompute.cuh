@@ -159,12 +159,19 @@ __device__ __forceinline__ void load_dt(SmemT& smem, CheckpointingSsuParams cons
   }
 }
 
-template <int NPREDICTED, typename SmemT>
-__device__ __forceinline__ void compute_cumAdt_pw(SmemT& smem, int h, int lane, float A_val) {
+// TREE_MASK: scan along each row's root path (see tree_path_scan) instead of the
+// chain, with the head-invariant `tree_plan` built once before the head loop.
+template <int NPREDICTED, bool TREE_MASK = false, typename SmemT>
+__device__ __forceinline__ void compute_cumAdt_pw(SmemT& smem, int h, int lane, float A_val,
+                                                  TreeScanPlan<NPREDICTED> const& tree_plan) {
   float val = (lane < NPREDICTED) ? A_val * smem.dt[h][lane] : 0.f;
-  for (int offset = 1; offset < NPREDICTED; offset *= 2) {
-    float other = __shfl_up_sync(constants::MASK_ALL_LANES, val, offset);
-    if (lane >= offset) val += other;
+  if constexpr (TREE_MASK) {
+    val = tree_path_scan<NPREDICTED>(val, tree_plan, lane);
+  } else {
+    for (int offset = 1; offset < NPREDICTED; offset *= 2) {
+      float other = __shfl_up_sync(constants::MASK_ALL_LANES, val, offset);
+      if (lane >= offset) val += other;
+    }
   }
   if (lane < NPREDICTED) {
     smem.cumAdt[h][lane] = val;
@@ -293,10 +300,14 @@ __device__ __forceinline__ void compute_cb_old_2warp(SmemT& smem, int warp_in_pa
   }
 }
 
-template <bool IS_OLD, int REGS, typename input_t, typename SmemT>
+// TREE_MASK (C5 only): row t keeps column c iff c is t or an ancestor of t (bit c
+// of row t's mask) instead of iff c <= t.  `tree_row_lo` / `tree_row_hi` are the
+// masks of this lane's two rows, t = lane/4 and lane/4 + 8.
+template <bool IS_OLD, int REGS, typename input_t, bool TREE_MASK = false, typename SmemT>
 __device__ __forceinline__ void scale_store_cb(SmemT& smem, int h, int lane, int seq_len,
                                                int prev_k, float const (&raw)[REGS],
-                                               input_t* __restrict__ gmem_head) {
+                                               input_t* __restrict__ gmem_head,
+                                               uint32_t tree_row_lo = 0, uint32_t tree_row_hi = 0) {
   constexpr int NUM_OUT_NTILES = SmemT::NPREDICTED_PAD_MMA_N / MMA_prop::N;
   constexpr int REGS_B_PER = REGS / 2;  // fragB regs per output N-tile (= K/4)
   constexpr int REGS_B = NUM_OUT_NTILES * REGS_B_PER;
@@ -322,7 +333,9 @@ __device__ __forceinline__ void scale_store_cb(SmemT& smem, int h, int lane, int
               smem.old_dt[h][c];
     } else {
       // C5: causal CB_scaled[t,c]; per-head coeffs (this head's PHASE-1/scan data).
-      if (c <= t && t < seq_len && c < seq_len)
+      bool on_path = c <= t;
+      if constexpr (TREE_MASK) on_path = ((on ? tree_row_hi : tree_row_lo) >> c) & 1u;
+      if (on_path && t < seq_len && c < seq_len)
         val = raw[src] * __expf(smem.cumAdt[h][t] - smem.cumAdt[h][c]) * smem.dt[h][c];
     }
     packed.val[g] = static_cast<input_t>(val);
@@ -388,6 +401,14 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
   // Ring: appends land at (ring_start + prev_k + i) % RING_BUFFER_LEN on BOTH
   // branches; a flush only advances ring_start (host-side, after the call).
   int const write_offset = prev_k;
+
+  // Draft tree (TREE_MASK, JIT-stamped): each lane holds the ancestor mask of new
+  // row `lane`; the cumAdt scan (C2) and the CB_scaled mask (C5) follow it.
+  // Loaded early to hide its latency; used before PHASE 2.
+  [[maybe_unused]] uint32_t tree_mask_row = 0;
+  if constexpr (TREE_MASK) {
+    tree_mask_row = load_tree_mask_row<NPREDICTED>(params, seq, lane, seq_len);
+  }
 
   if (!must_checkpoint && warp >= 2 && warp < 4) {
     load_old_B<input_t, MAX_WINDOW, DSTATE>(smem, params, lane, cache_slot, ring_start, group_idx,
@@ -485,6 +506,19 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
     for (int e = 0; e < CB_OLD_REGS; ++e) raw_cb_old[e] = smem.CB_old[e * warpSize + lane];
   }
 
+  // Draft tree: the scan plan and the C5 row masks depend on the tree only, so
+  // build them once here; each head then costs the chain's shuffles (C2) and no
+  // mask shuffle (C5).
+  TreeScanPlan<NPREDICTED> tree_plan{};
+  [[maybe_unused]] uint32_t tree_row_lo = 0, tree_row_hi = 0;
+  if constexpr (TREE_MASK) {
+    tree_plan = make_tree_scan_plan<NPREDICTED>(tree_mask_row, lane);
+    tree_row_lo = __shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, lane / 4);
+    if constexpr (NUM_OUT_NTILES > 1) {
+      tree_row_hi = __shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, lane / 4 + 8);
+    }
+  }
+
   constexpr int NUM_ITER = (HEADS_PER_CTA + NUM_WARPS - 1) / NUM_WARPS;  // ceil, uniform
   int const h_base = warp * NUM_ITER;  // first head for this warp (contiguous block)
 #pragma unroll
@@ -501,15 +535,15 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
         smem.dt[h][lane] = dv;
       }
       // C2: cumsum scan (own-lane read + register shfl) → smem.cumAdt[h].
-      compute_cumAdt_pw<NPREDICTED>(smem, h, lane, smem.A[h]);
+      compute_cumAdt_pw<NPREDICTED, TREE_MASK>(smem, h, lane, smem.A[h], tree_plan);
       // Publish dt[h] (softplus) + cumAdt[h] cross-lane for scale_store_cb below.
       __syncwarp();
 
       // C5: scale the register-resident raw C·B by this head + STG → cb_scaled (fragB).
       auto* cb_gmem_head =
           cb_gmem + (int64_t)((seq * params.nheads + head) * warpSize * CB_NEW_REGS_B);
-      scale_store_cb</*IS_OLD=*/false, CB_NEW_REGS, input_t>(smem, h, lane, seq_len, prev_k, raw_cb,
-                                                             cb_gmem_head);
+      scale_store_cb</*IS_OLD=*/false, CB_NEW_REGS, input_t, TREE_MASK>(
+          smem, h, lane, seq_len, prev_k, raw_cb, cb_gmem_head, tree_row_lo, tree_row_hi);
       // C6 (NO-WRITE): scale the register-resident raw C·old_B + STG → cb_old.
       if (!must_checkpoint) {
         auto* cb_old_head =

@@ -36,6 +36,10 @@ def get_activation_matrix_rows() -> tuple[ActivationMatrixRow, ...]:
     """Collect and validate backend × quantization × activation rows."""
     rows = []
     for config_type, runner_type in _BACKEND_RUNNERS.items():
+        if getattr(runner_type, "capabilities_from_kernel_registry", False):
+            # The specialized backend's capabilities are the union of its
+            # registered kernels'; the design doc describes it separately.
+            continue
         pairs = runner_type.supported_quant_variants
         by_quant = runner_type.supported_activation_classes_by_quant
         if by_quant and set(by_quant) != set(pairs):
@@ -94,20 +98,29 @@ def _replace_documented_matrix(text: str, rendered: str) -> str:
 
 def check_activation_matrix(doc_path: Path = DEFAULT_DOC_PATH) -> None:
     """Raise when the documented matrix differs from runner declarations."""
-    text = doc_path.read_text()
+    # The design doc is UTF-8. Path.read_text() otherwise uses the locale
+    # encoding, which is cp1252 on native Windows (NVBug 7058649).
+    text = doc_path.read_text(encoding="utf-8")
     if text != _replace_documented_matrix(text, render_activation_matrix()):
-        raise AssertionError(
-            f"{doc_path.relative_to(REPO_ROOT)} is stale; run: {REGENERATE_COMMAND}"
+        # doc_path may lie outside the repo, even on another Windows drive.
+        shown = (
+            doc_path.relative_to(REPO_ROOT)
+            if doc_path.is_relative_to(REPO_ROOT)
+            else doc_path
         )
+        raise AssertionError(f"{shown} is stale; run: {REGENERATE_COMMAND}")
 
 
 def write_activation_matrix(doc_path: Path = DEFAULT_DOC_PATH) -> bool:
     """Update the documented matrix and return whether the file changed."""
-    text = doc_path.read_text()
+    text = doc_path.read_text(encoding="utf-8")
     updated = _replace_documented_matrix(text, render_activation_matrix())
     if updated == text:
         return False
-    doc_path.write_text(updated)
+    # Keep the checked-in doc LF-only: on Windows, write_text() would otherwise
+    # emit CRLF and dirty the worktree. read_text() accepts CRLF, so the check
+    # itself would still pass.
+    doc_path.write_text(updated, encoding="utf-8", newline="\n")
     return True
 
 

@@ -38,3 +38,8 @@ constexpr int PHILOX_ROUNDS = {{ philox_rounds }};
 // and load order.  Stamped as a JIT URI key so each (enable_pdl) value
 // compiles its own .so; no runtime branch in the kernel binary.
 constexpr bool ENABLE_PDL = {{ enable_pdl }};
+// Draft-tree verification.  When true, the new rows of a step form a tree given
+// by `tree_mask` (one ancestor bitmask per row) instead of a chain: the cumAdt
+// scan and the new-row C·B mask follow each row's root path.  JIT-stamped like
+// ENABLE_PDL, so modules without a tree mask compile exactly as before.
+constexpr bool TREE_MASK = {{ tree_mask }};

@@ -23,7 +23,7 @@ def stage_mega_moe_inputs(
 ) -> None:
     """bf16 ``hidden_states`` → per-32 ue8m0 fp8 for the deep_gemm mega kernel.
 
-    Default path is the fused single-launch ``DataPreprocess`` staging kernel:
+    The default path quantizes activations and stages routes in one launch.
     deep_gemm's ``per_token_cast_to_fp8(use_ue8m0=True, gran_k=32,
     use_packed_ue8m0=True)`` is byte-identical to the cutedsl ``mxfp8_e4m3``
     recipe (verified data + scales; the "packed" int32 scales are the same
@@ -38,8 +38,7 @@ def stage_mega_moe_inputs(
     if topk_weights.shape != topk_ids.shape:
         raise ValueError("topk_weights and topk_ids must have the same shape.")
 
-    # Backend talks only to the cutedsl_megamoe shim (never src/ directly).
-    from ......kernel_src.sm100.cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         fused_quant_stage,
         fused_quant_stage_supported,
     )

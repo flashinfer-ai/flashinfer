@@ -32,6 +32,7 @@ def _quantize(
     K: tl.constexpr,
     FP4: tl.constexpr,
     RECIPROCAL: tl.constexpr,
+    W2S: tl.constexpr,
     GROUP: tl.constexpr,
     CHUNKS: tl.constexpr,
 ):
@@ -68,6 +69,14 @@ def _quantize(
             if RECIPROCAL:
                 weight_scale = tl.div_rn(1.0, weight_scale)
             tl.store(ALPHA, tl.div_rn(weight_scale, g))
+            if W2S:
+                # NRV W2-s: ALPHA[1:36] = [G, 0, 0, T_G] (WG = [G, G, 0, 0, T_G], a bit copy).
+                words = tl.arange(0, 64)
+                src = (
+                    WG.to(tl.pointer_type(tl.int32)) + 1 + words
+                )  # bits, not values (T_G bytes)
+                dst = ALPHA.to(tl.pointer_type(tl.int32)) + 1 + words
+                tl.store(dst, tl.load(src, words < 35), words < 35)
     else:
         ratio = tl.where(amax > 0, amax / 448.0, 1.0)
         exponent = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)

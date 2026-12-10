@@ -1,15 +1,17 @@
 """Offline tuning for CuTe DSL MegaMoE backends.
 
 ``--arch auto`` selects SM107 on Rubin and SM100 otherwise. The
-``sm90_fp8_*`` / ``sm90_mxfp4`` / ``sm90_bf16`` dtypes select the Hopper tuners. BF16 and
-mixed BF16/MXFP8 are supported by the SM100 tuner only. MXFP4/MXFP8 is
-wired for SM107.
+``sm90_fp8_*`` / ``sm90_mxfp4`` / ``sm90_int4`` / ``sm90_bf16`` select
+Hopper tuners. BF16 and mixed BF16/MXFP8 use the SM100 tuner. MXFP4/MXFP8 is
+supported on SM100 and SM107.
 
 Match the deployment's GPU, EP world size, geometry, and token capacity::
 
     torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-        --dtype nvfp4 --hidden 7168 --intermediate 2048 \
+        --arch sm100 --dtype nvfp4 --hidden 7168 --intermediate 2048 \
         --num-experts 256 --topk 8 --max-tokens 8 512 2048
+
+Use ``--implementation legacy`` to tune the retained SM100 NVFP4 inference kernel.
 
 Hopper Humming MXFP4 fused (the scale ABI is selected automatically)::
 
@@ -65,6 +67,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "sm90_fp8_e5m2",
             "sm90_bf16",
             "sm90_mxfp4",
+            "sm90_int4",
             "bf16",
             "bf16_mxfp8_e4m3",
             "bf16_mxfp8_e5m2",
@@ -78,7 +81,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             SM90_ROUTING_PROFILE_PUBLISHED_EXACT_BALANCED,
         ),
         default=None,
-        help="canonical routing workload identity (sm90_mxfp4 only; default: "
+        help="canonical routing workload identity (sm90_mxfp4/sm90_int4; default: "
         "the PR4688 block-permutation workload)",
     )
     parser.add_argument(
@@ -86,20 +89,21 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         choices=("per_tensor", "blockwise", "mxfp4_hybrid"),
         default=None,
         help="scale ABI: per_tensor by default for existing dtypes; fixed to "
-        "mxfp4_hybrid for sm90_mxfp4",
+        "mxfp4_hybrid for sm90_mxfp4/sm90_int4",
     )
     parser.add_argument(
         "--arch",
         choices=("auto", "sm90", "sm100", "sm107"),
         default="auto",
         help="backend family; auto selects sm107 on Rubin, sm100 otherwise; "
-        "sm90_fp8_* / sm90_mxfp4 / sm90_bf16 dtypes select sm90",
+        "sm90_fp8_* / sm90_mxfp4 / sm90_int4 / sm90_bf16 dtypes select sm90",
     )
     parser.add_argument(
         "--implementation",
-        choices=("default", "next"),
+        choices=("default", "legacy", "next"),
         default="default",
-        help="SM100 standard kernel implementation; next uses managed autotune v2",
+        help="legacy selects the retained SM100 NVFP4 inference kernel. "
+        "next is a deprecated alias for default on SM100 block-scaled kernels.",
     )
     parser.add_argument(
         "--shared-expert",
@@ -134,21 +138,22 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--kernel-variant",
         choices=("inference", "genphase", "auto"),
         default="inference",
-        help="kernel composition; auto compares eligible SM107 variants; "
+        help="kernel composition; auto compares eligible SM100 and SM107 variants; "
         "GenPhase capacity <= 1024",
     )
     parser.add_argument(
         "--gate-up-clamp",
         type=float,
         default=None,
-        help="numeric gate/up clamp (default: 10 for sm90_mxfp4; disabled "
-        "for existing dtypes)",
+        help="numeric gate/up clamp (default: 10 for sm90_mxfp4/sm90_int4; disabled "
+        "for other dtypes)",
     )
     parser.add_argument(
         "--activation",
         choices=("swiglu", "situ"),
         default="swiglu",
-        help="SM107 activation; SiTU requires both beta arguments",
+        help="SM100 Standard or SM107 activation. SiTU requires --situ-beta "
+        "and also --situ-linear-beta on SM107.",
     )
     parser.add_argument("--situ-beta", type=float)
     parser.add_argument("--situ-linear-beta", type=float)
@@ -209,8 +214,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "Use a decode-like count (e.g. 256) to tune for decode steps while "
         "keeping the engine's buffer bucket. The measured count is recorded as "
         "live_tokens in JSON; entries are keyed by capacity and live tokens, so "
-        "multiple workloads can share one cache file. For sm90_mxfp4, an explicit "
-        "value must equal every --max-tokens bucket.",
+        "multiple workloads can share one cache file. For sm90_mxfp4/sm90_int4, "
+        "an explicit value must equal every --max-tokens bucket.",
     )
     parser.add_argument(
         "--skew",
@@ -247,9 +252,11 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         args.routing_profile = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION
     if args.fp8_scale_mode is None:
         args.fp8_scale_mode = (
-            "mxfp4_hybrid" if args.dtype == "sm90_mxfp4" else "per_tensor"
+            "mxfp4_hybrid"
+            if args.dtype in ("sm90_mxfp4", "sm90_int4")
+            else "per_tensor"
         )
-    if args.gate_up_clamp is None and args.dtype == "sm90_mxfp4":
+    if args.gate_up_clamp is None and args.dtype in ("sm90_mxfp4", "sm90_int4"):
         args.gate_up_clamp = 10.0
     return args
 
@@ -257,61 +264,61 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def _argument_error(args: argparse.Namespace) -> Optional[str]:
     """Return an error for unsupported dtype-specific tuning options."""
     if args.kernel_variant == "auto":
-        if args.arch not in ("auto", "sm107") or args.dtype not in (
+        if args.arch not in ("auto", "sm100", "sm107") or args.dtype not in (
             "nvfp4",
             "mxfp8_e4m3",
             "mxfp8_e5m2",
             "mxfp4_mxfp8",
             "mxfp4",
         ):
-            return "--kernel-variant auto requires SM107 block-scaled quantization"
+            return "--kernel-variant auto requires SM100 or SM107 block-scaled quantization"
         if args.warmup_iters < 1 or args.timed_iters < 1:
             return "--warmup-iters and --timed-iters must be positive"
         if args.max_candidates is not None and args.max_candidates < 1:
             return "--max-candidates must be positive"
-    is_mxfp4 = args.dtype == "sm90_mxfp4"
+    is_packed_sm90 = args.dtype in ("sm90_mxfp4", "sm90_int4")
 
-    if not is_mxfp4:
+    if not is_packed_sm90:
         if args._routing_profile_specified:
-            return "--routing-profile is only wired for --dtype sm90_mxfp4"
+            return "--routing-profile is only wired for --dtype sm90_mxfp4/sm90_int4"
         if args.fp8_scale_mode == "mxfp4_hybrid":
-            return "--fp8-scale-mode mxfp4_hybrid requires --dtype sm90_mxfp4"
+            return "--fp8-scale-mode mxfp4_hybrid requires --dtype sm90_mxfp4/sm90_int4"
         return None
 
     if args.fp8_scale_mode != "mxfp4_hybrid":
-        return "--dtype sm90_mxfp4 fixes --fp8-scale-mode mxfp4_hybrid"
+        return f"--dtype {args.dtype} fixes --fp8-scale-mode mxfp4_hybrid"
     if args.combine_dtype != "bf16":
-        return "--dtype sm90_mxfp4 fixes --combine-dtype bf16"
+        return f"--dtype {args.dtype} fixes --combine-dtype bf16"
     try:
         normalize_sm90_routing_profile(args.routing_profile)
     except ValueError as exc:
         return str(exc)
     if args.seed != 0:
         return (
-            "--dtype sm90_mxfp4 requires --seed 0 to match the tuning "
+            f"--dtype {args.dtype} requires --seed 0 to match the tuning "
             "workload used by the cache"
         )
     if args.live_tokens is not None and any(
         args.live_tokens != max_tokens for max_tokens in args.max_tokens
     ):
         return (
-            "--dtype sm90_mxfp4 requires --live-tokens to equal every "
+            f"--dtype {args.dtype} requires --live-tokens to equal every "
             "--max-tokens value because live tokens are not part of the "
             "persistent cache key; omit --live-tokens for per-bucket tuning"
         )
     if args.allow_nondeterministic:
         return (
-            "--allow-nondeterministic is not applicable to sm90_mxfp4; "
-            "MXFP4 candidates disable in-kernel FC2 reduction"
+            f"--allow-nondeterministic is not applicable to {args.dtype}; "
+            "candidates disable in-kernel FC2 reduction"
         )
     if args.sweep != "default" or args.base_knobs is not None:
         return (
-            "sm90_mxfp4 accepts only --sweep default with no --base-knobs; "
-            "candidates come from hopper_mxfp4_candidates()"
+            f"{args.dtype} accepts only --sweep default with no --base-knobs; "
+            "candidates come from the format's Hopper candidate set"
         )
     if args.skew is not None:
         return (
-            "--skew is not applicable to sm90_mxfp4 offline tuning; its "
+            f"--skew is not applicable to {args.dtype} offline tuning; its "
             "canonical input recipe fixes deterministic balanced routing"
         )
     if args.max_candidates is not None and args.max_candidates <= 0:
@@ -343,7 +350,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.dtype == "sm120_mxfp4_mxfp8":
         if args.implementation != "default":
-            print("--implementation next requires SM100", file=sys.stderr)
+            print(
+                f"--implementation {args.implementation} requires SM100",
+                file=sys.stderr,
+            )
             return 2
         if args.arch != "auto":
             print("sm120_mxfp4_mxfp8 requires --arch auto", file=sys.stderr)
@@ -355,12 +365,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.shared_expert:
         print("--shared-expert requires --dtype sm120_mxfp4_mxfp8", file=sys.stderr)
         return 2
-    if args.dtype == "sm90_mxfp4":
+    if args.dtype in ("sm90_mxfp4", "sm90_int4"):
         if args.arch not in ("auto", "sm90"):
-            print("sm90_mxfp4 requires --arch auto or sm90", file=sys.stderr)
+            print(f"{args.dtype} requires --arch auto or sm90", file=sys.stderr)
             return 2
         family = "sm90"
-        backend = "fp8_mxfp4_bf16_pull_cutedsl"
+        backend = f"fp8_{args.dtype.removeprefix('sm90_')}_bf16_pull_cutedsl"
     elif args.dtype.startswith("sm90_"):
         if args.arch not in ("auto", "sm90"):
             print("sm90_* dtypes require --arch auto or sm90", file=sys.stderr)
@@ -382,15 +392,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             backend = "mxfp4_mxfp4_bf16_cutedsl"
         elif args.dtype == "mxfp4_mxfp8":
-            if (
-                family == "sm100"
-                and args.kernel_variant != "genphase"
-                and args.implementation != "next"
-            ):
-                print(
-                    "SM100 MXFP4/MXFP8 requires --implementation next", file=sys.stderr
-                )
-                return 2
             backend = (
                 "mxfp8_mxfp4_bf16_cutedsl"
                 if family == "sm107"
@@ -405,20 +406,40 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             backend = "mxfp8_mxfp8_bf16_cutedsl"
 
-    if args.kernel_variant == "auto" and family != "sm107":
-        print("--kernel-variant auto requires SM107", file=sys.stderr)
-        return 2
-
-    next_standard = args.implementation == "next"
-    if next_standard and (
-        family != "sm100"
-        or args.dtype not in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8")
-    ):
+    sm100_block_scaled = family == "sm100" and args.dtype in (
+        "nvfp4",
+        "mxfp8_e4m3",
+        "mxfp8_e5m2",
+        "mxfp4_mxfp8",
+    )
+    if args.implementation == "next" and not sm100_block_scaled:
         print(
-            "--implementation next requires SM100 block-scaled inference",
+            "--implementation next requires SM100 block-scaled quantization",
             file=sys.stderr,
         )
         return 2
+    if args.implementation == "legacy" and not (
+        family == "sm100"
+        and args.dtype == "nvfp4"
+        and args.kernel_variant == "inference"
+    ):
+        print(
+            "--implementation legacy requires SM100 NVFP4 with --kernel-variant inference",
+            file=sys.stderr,
+        )
+        return 2
+    use_sm100_native = sm100_block_scaled and args.implementation != "legacy"
+
+    if family == "sm100" and args.kernel_variant == "auto":
+        if not args.do_finalize:
+            print("Blackwell variant auto requires --do-finalize", file=sys.stderr)
+            return 2
+        if args.base_knobs is not None:
+            print(
+                "Blackwell --base-knobs requires an explicit --kernel-variant",
+                file=sys.stderr,
+            )
+            return 2
 
     if not args.do_finalize or (
         not args.apply_routing_weights_before_fc2
@@ -427,11 +448,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         if family != "sm100" or not (
             args.dtype == "nvfp4"
-            or (next_standard and args.kernel_variant == "inference")
+            or (use_sm100_native and args.kernel_variant in ("inference", "auto"))
         ):
             print(
                 "caller finalization and routing-weight placement require SM100 "
-                "NVFP4 or the next standard implementation",
+                "NVFP4 or the standard block-scaled implementation",
                 file=sys.stderr,
             )
             return 2
@@ -445,8 +466,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("--no-do-finalize requires --combine-dtype bf16", file=sys.stderr)
             return 2
 
-    if family != "sm107" and args.combine_dtype != "bf16" and args.dtype != "nvfp4":
-        print("--combine-dtype requires SM100 NVFP4 or SM107", file=sys.stderr)
+    if (
+        family != "sm107"
+        and args.combine_dtype != "bf16"
+        and args.dtype != "nvfp4"
+        and not use_sm100_native
+    ):
+        print("--combine-dtype requires block-scaled SM100 or SM107", file=sys.stderr)
         return 2
     if args.kernel_variant == "genphase" and args.combine_dtype != "bf16":
         print("GenPhase requires --combine-dtype bf16", file=sys.stderr)
@@ -458,11 +484,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if (
         args.kernel_variant == "genphase"
         and family != "sm107"
-        and not (
-            family == "sm100"
-            and args.dtype in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8")
-            and not args.allow_nondeterministic
-        )
+        and not (sm100_block_scaled and not args.allow_nondeterministic)
     ):
         print(
             "GenPhase requires SM107 or SM100 block-scaled quantization with deterministic reduction",
@@ -481,7 +503,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if (
         family != "sm107"
-        and not (next_standard and args.kernel_variant == "inference")
+        and not (use_sm100_native and args.kernel_variant in ("inference", "auto"))
         and not (
             family == "sm100"
             and args.kernel_variant == "genphase"
@@ -491,7 +513,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         and (activation_requested or scaling_requested)
     ):
         print(
-            "activation and normalization options require SM107 or the next "
+            "activation and normalization options require SM107 or the "
             "standard SM100 implementation",
             file=sys.stderr,
         )
@@ -503,8 +525,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     tuner = importlib.import_module(
         (
             ".backends.mega.kernel.sm100.next_tuning"
-            if next_standard
-            or (family == "sm100" and args.kernel_variant == "genphase")
+            if use_sm100_native
             else f".backends.mega.kernel.{family}.{backend}.tuner"
         ),
         __package__,

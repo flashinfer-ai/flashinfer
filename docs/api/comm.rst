@@ -197,6 +197,69 @@ memory do not support this lifecycle.
 
     .. automethod:: __init__
 
+``create_allreduce_fusion_workspace(backend="specialized", ...)`` builds a
+:class:`SpecializedAllReduceFusionWorkspace`: the state of FlashInfer's
+specialized all-reduce fusion kernels plus a fallback workspace of the stock
+backend that ``backend="auto"`` would otherwise pick.  :func:`allreduce_fusion`
+runs a specialized kernel for a call inside its envelope and the fallback
+backend, with the same arguments, for every other call;
+``workspace.fallback_backend`` names the fallback, and per-call options that
+depend on the backend (such as ``use_oneshot``) follow it.  ``backend="auto"``
+builds this workspace first whenever the ranks agree that a specialized kernel
+covers the workspace, and the stock pick otherwise; ``"trtllm"`` and
+``"mnnvl"`` never run a specialized kernel.  Today it holds one kernel:
+``kARResidualRMSNorm`` with ``fp32_acc=True`` on two ranks of one node, hidden
+size 6144, bfloat16, compute capability 10.3, for the allowlisted
+``weight_bias`` values and token counts.  The checkpoint lifecycle above covers
+both the workspace's own buffers and its fallback's.
+
+Creation is collective.  A workspace configuration outside the kernels' envelope
+(world size, hidden size, dtype, ``max_token_num``) runs none of the
+specialized backend's collectives: ``backend="auto"`` builds the stock pick as
+before, with that backend's own collectives, and an explicit
+``backend="specialized"`` raises ``ValueError`` before building
+anything.  Inside it, the ranks vote (compute capability, one node, free memory,
+the JIT build, the kill switch) and, after allocating, vote again on their
+local setup; one rank's veto or failure is the outcome on every rank.  When the
+vote rejects the kernel, ``backend="auto"`` returns the stock workspace it
+built, while an explicit ``backend="specialized"`` destroys it and raises
+``ValueError`` on every rank.
+
+A call the kernel serves is collective like any all-reduce: a failure local to
+one rank after the call is dispatched, such as running out of memory while
+allocating an omitted ``residual_out`` or ``norm_out`` or an aligned copy of a
+misaligned view, raises on that rank and leaves its peer waiting in the
+kernel.  Pass ``residual_out`` and ``norm_out``, and keep every tensor 16-byte
+aligned, so that the call allocates nothing.
+
+Eager calls of the kernel on one device run one at a time, in the order the
+host issues them, also across streams; calls issued concurrently from several
+host threads must be issued in the same order on every rank.  Calls captured in
+a CUDA graph are not reordered: a replay follows the stream it is replayed on.
+Like any collective whose kernels spin on peer ranks, the MNNVL CuTe DSL
+kernels and NCCL included, two graphs that contain these collectives, or a
+graph and an eager call, must not run concurrently on different streams unless
+the caller orders them, for example with an event.  Otherwise the ranks can
+start them in different orders, and since the kernel occupies every SM and
+waits on its peer, they can deadlock.
+
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is read in two places; set it
+identically on every rank.  At creation it is read in the ranks' vote, so only
+inside the envelope above: ``backend="auto"`` then returns the stock workspace,
+and an explicit ``backend="specialized"`` returns a fallback-only
+:class:`SpecializedAllReduceFusionWorkspace` (no kernel state, no extra memory)
+instead of raising.  Outside the envelope an explicit ``backend="specialized"``
+raises ``ValueError`` whether or not the variable is set.  At call time it sends
+every eager call, and every call captured into a CUDA graph from then on, to
+the fallback.  A graph captured before the variable was set still replays the
+launches it captured: recapture such graphs after setting it.
+
+.. autoclass:: SpecializedAllReduceFusionWorkspace
+    :members:
+    :show-inheritance:
+
+    .. automethod:: __init__
+
 MNNVL CuTe DSL backend
 ~~~~~~~~~~~~~~~~~~~~~~
 
@@ -378,8 +441,19 @@ it, since the crossovers depend on the fabric.
 ``(world_size, numel, elem_size)`` triple, and returns ``None`` only for shapes
 the kernels cannot run.
 
-The kernels spin on peer flags with no timeout, so ranks that disagree on
-shape, dtype or call order hang rather than raise. One workspace serves one
+By default the kernels spin on peer flags with no timeout, so ranks that
+disagree on shape, dtype or call order usually hang rather than raise; two
+swapped calls with the same shape and configuration can instead complete and
+combine unrelated inputs, which no timeout detects. Setting
+``FLASHINFER_PCIE_IPC_TIMEOUT_S`` before the first workspace is built bounds
+the kernels' wait for a peer: a rank that waits longer than that many seconds
+reports where it was waiting and traps, so the call fails with a CUDA error
+instead of hanging. The CUDA context is unusable afterwards, so the process
+must restart. The bound covers the kernels only: the first call for a shape
+without an explicit launch configuration runs a process-group collective,
+which the process group's own timeout governs. Unset or ``0`` keeps the
+unbounded wait and builds the same kernels as before.
+One workspace serves one
 CUDA stream; use :meth:`~PcieIpcAllReduceWorkspace.rebind_stream` after
 ordering the two if a move is genuinely needed.
 
@@ -579,8 +653,12 @@ e.g. ``cuda:rank``). With ``world_size > 1`` the NCCL and NVLink backends
 (NVLink's ``exchange_chunks`` runs ``all_to_all_single`` too) require
 ``group`` to support CUDA all-to-all (an NCCL process group), checked at
 construction before any resource is armed. Operands must be contiguous 4-D
-CUDA tensors of the construction ``dtype`` (float16 / bfloat16 / float32
-only) on the construction device, every dim positive, and ``nbytes`` at most
+CUDA tensors on the construction device, using the construction ``dtype``
+(float16 / bfloat16 / float32 plus the PCIe types listed below) for
+``scatter_heads`` and ``gather_heads`` unless the PCIe backend receives a
+per-call ``dtype`` override. ``exchange_chunks`` also accepts a per-call
+``dtype`` override, including packed uint8. Every dim must be positive,
+and ``nbytes`` at most
 ``max_bytes``; the element count of any one operand must additionally stay
 within the int32 kernel index range. ``scatter_heads`` requires
 ``H % world_size == 0``
@@ -880,10 +958,12 @@ producer build with the folded cross-rank rendezvous (a rendezvous warp of
 CTA 0 runs the NVLink barrier of the call's phase and releases the stores
 through a rank-local arrive flag: one extra warp per CTA on SM100 / SM103, the
 idle TMA warp on SM90) on the caller's stream and the wait kernel on the
-consumer stream: two launches.  ``fold_barrier=False`` (or the environment
-variable ``FLASHINFER_QKV_EXCHANGE_FOLD_BARRIER=0``) selects the three-launch
-path instead: the barrier kernel, the plain producer and the wait kernel; both
-paths are delivered on every architecture.  Both paths store identical bits;
+consumer stream: two launches when there is one producer launch.
+``fold_barrier=False`` (or the environment variable ``FLASHINFER_QKV_EXCHANGE_FOLD_BARRIER=0``) selects the three-launch
+path instead: the barrier kernel, the plain producer and the wait kernel.
+The per-destination producer path described below adds producer launches to
+these totals. Both paths are delivered on every architecture. Both paths
+store identical bits;
 ``describe()`` reports the resolved path (``fold_barrier``) and its launch
 count (``launches_per_call``).
 
@@ -896,7 +976,13 @@ the fused multiply-add epilogue (``ow256_fma``) and a group of 2 ranks the
 baseline build with the fused multiply-add epilogue (``fma``); on SM103 groups
 of 8 and 4 ranks run ``ow256_fma`` and groups of 2 ranks ``fma``; on SM107 a
 group of 4 ranks runs the build with bulk row stores (``bulk``); the other
-groups of 2 ranks and SM90 run the baseline build.  The ``fma`` builds contract
+groups of 2 ranks run the baseline build; SM90 runs the build whose epilogue
+stages each head in shared memory for three storer warps (``sw3``) on every
+group size, except that under this default a group of 8 ranks on SM90 runs the
+baseline build on rows with a hidden size of at least 6144 and at least 8192
+rows per rank (``cake_qkv_exchange_plan.PRODUCER_SHIPPED_ROWS_BY_ARCH_WORLD``);
+a build named by ``FLASHINFER_QKV_EXCHANGE_PRODUCER_VARIANT`` runs on every
+row.  The ``fma`` builds contract
 the norm and RoPE multiply-adds into single-rounding fused multiply-adds, so
 their stored bits can differ from those of the builds without it; both agree
 within the kernel's accuracy tolerance, and the builds without the fused
@@ -928,7 +1014,7 @@ size (``cake_qkv_exchange_plan.SHAPE_GATE_K_TABLE``: 8192, 16384 or 32768 rows,
 ``per_dest_k_table=0`` restores the single threshold of 16384 and an explicit
 ``per_dest_large_m`` replaces the table).  On SM103 and SM100 a group of 8 ranks
 runs a call whose destination band is not a multiple of 256 columns while every
-Q / K / V group is (for example hidden 3072) with at least 4096 rows per rank
+Q / K / V group is (for example hidden 3072) with at least 2048 rows per rank
 on the 256-column pair tile across band edges, each tile storing its two heads
 to their own destinations, as one persistent launch
 (``cake_qkv_exchange_plan.XBAND_MIN_M_DEFAULT_BY_ARCH_WORLD``;
@@ -1089,7 +1175,8 @@ TP MoE Finalize + RMSNorm
 -------------------------
 
 Tensor-parallel MoE finalize fused with the all-reduce and per-expert RMSNorm,
-over an NVLink multicast workspace (hidden size 4096, top-k 8). Initialize the
+over an NVLink multicast workspace (top-k 8, configurable hidden size such as
+4096 or 8192, shared BF16 or per-expert FP32 RMSNorm scale). Initialize the
 process-wide workspace collectively with ``init_tp_moe_finalize_rmsnorm`` before
 the first call.
 
@@ -1123,6 +1210,8 @@ MNNVL CuTe DSL Fused Collectives
     supports_all_gather_gated_residual_next_rmsnorm
     all_gather_gated_residual_next_rmsnorm
     MNNVLCuteDSLAllGatherNormQuantWorkspace
+    PushPlane
+    supports_push_plane
     supports_all_gather_rmsnorm_fp4_quantize
     all_gather_rmsnorm_fp4_quantize
 
@@ -1138,3 +1227,32 @@ Mixed Communication
     MixedCommMode
     MixedCommHandler
     run_mixed_comm
+
+RDMA MoE AlltoAll
+----------------
+
+Expert-major dispatch and weighted combine on SM120 with RDMA-capable NICs.
+Supports independent BF16, FP8 and NVFP4 dispatch/combine codecs, optional
+BF16 receive conversion, and opaque byte-preserving dispatch.
+The implementation uses JIT compilation against the validated NCCL/GDAKI SDK.
+See the :doc:`usage and numerical contracts <rdma_moe_alltoall>` and
+:doc:`dependency requirements <../development/rdma_moe_alltoall_dependencies>`.
+
+.. currentmodule:: flashinfer.comm
+
+.. autoclass:: RdmaDispatchLayout
+    :members:
+
+.. autoclass:: RdmaMoeAlltoAllConfig
+    :members:
+
+.. autoclass:: RdmaMoeAlltoAll
+    :members: dispatch, combine, backend_info, close
+
+.. currentmodule:: flashinfer.comm.rdma_moe_alltoall
+
+.. autoclass:: DispatchResult
+    :members:
+
+.. autoclass:: CombineResult
+    :members:

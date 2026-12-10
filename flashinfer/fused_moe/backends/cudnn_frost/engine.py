@@ -316,10 +316,12 @@ class FrostEngine:
     def _bucket_bounds(self, bucket: int) -> tuple[int, int]:
         """Find actual members of a standard bucket, including a partial ceiling.
 
-        The mapper is monotone below the ceiling. Its final capped value can
-        drop below a power-of-two bucket (T=5/6 -> 8, T=7 -> 7), so search that
-        prefix and handle the ceiling separately. This runs only on a cold
-        bucket catalog, without enumerating its token counts.
+        The mapper is monotone and never returns a bucket above the ceiling, so
+        every bucket's members are one contiguous range. A ceiling that is not a
+        power of two takes every count above the previous bucket (with a ceiling
+        of 7, T=5..7 -> 7), so the ceiling bucket's range ends at the ceiling.
+        This runs only on a cold bucket catalog, without enumerating its token
+        counts.
         """
         ceiling = self._token_ceiling
         if ceiling is None:
@@ -372,8 +374,8 @@ class FrostEngine:
         metadata = self._metadata.get(bucket_shape)
         if metadata is None:
             minimum, maximum = self._bucket_bounds(bucket)
-            # A partial ceiling may leave the mapper's bucket ID above every
-            # actual member. Select and allocate at the largest legal member.
+            # Select and allocate at the bucket's largest member; the mapper
+            # is clamped to the ceiling, so this is the bucket ID itself.
             selection_shape = (maximum, *shape[1:])
             with use_compiler_snapshot(self.compiler_snapshot):
                 first, second = self._select_kernels(selection_shape)

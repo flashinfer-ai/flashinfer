@@ -20,7 +20,7 @@ def _kind(args) -> Literal["fp8_e4m3", "fp8_e5m2"]:
 
 
 def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
-    from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         autotune_hopper_fp8_mega_moe,
         create_dummy_hopper_fp8_inputs,
         hopper_fp8_candidates,
@@ -49,6 +49,9 @@ def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
         candidates = hopper_fp8_candidates(
             fp8_scale_mode=args.fp8_scale_mode,
             max_tokens=max_tokens,
+            world_size=world_size,
+            num_experts=args.num_experts,
+            num_topk=args.topk,
         )
 
         if args.sweep == "schedule":
@@ -94,6 +97,6 @@ def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
 
 
 def run_tuning(args) -> int:
-    from ......kernel_src.sm90 import pull_style_cutedsl_megakernel as pkg
+    from flashinfer.moe_ep.shims.sm90 import cutedsl_megamoe as pkg
 
     return _run_tuning(args, tune_one, pkg=pkg)

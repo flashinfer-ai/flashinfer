@@ -395,6 +395,7 @@ def test_prepared_instances_run_on_independent_streams() -> None:
     assert torch.count_nonzero(second_sf).item() > 0
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_prepared_api_runs_on_the_tensors_device_stream() -> None:
     """Tensors on a device that is not the current one launch on that device's
     current torch stream: the stages wait for the input written there and a
@@ -1241,7 +1242,7 @@ def test_prepared_operation_launches_the_routed_programs(
         pytest.skip("requires SM103a")
     pytest.importorskip("flashinfer.jit.cake_minimax_h3_nvfp4_pre_attention")
     from flashinfer.jit import cake_minimax_h3_nvfp4_pre_attention as programs
-    from tests.test_helpers.cake_profiler import cuda_kernel_names
+    from tests.cake.test_helpers.cake_profiler import cuda_kernel_names
 
     operation, values = _prepare_zero_smoke(-1, M=M, P=P, out_format=out_format)
     operation.run(**values)

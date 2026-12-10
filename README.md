@@ -79,6 +79,7 @@ High-Performance GPU Kernels for Inference
 Latest: [![GitHub Release](https://img.shields.io/github/v/release/flashinfer-ai/flashinfer)](https://github.com/flashinfer-ai/flashinfer/releases/latest)
 
 Notable updates:
+- [2026-11-24] FlashInfer reached [10,000 issues and PRs](https://github.com/flashinfer-ai/flashinfer/pull/10000) 🎉
 - [2025-10-08] Blackwell support added in [v0.4.0](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.4.0)
 - [2025-03-10] [Blog Post](https://flashinfer.ai/2025/03/10/sampling.html) Sorting-Free GPU Kernels for LLM Sampling, which explains the design of sampling kernels in FlashInfer.
 
@@ -102,9 +103,12 @@ pip install flashinfer-python
 
 ```bash
 pip install flashinfer-python
-flashinfer install-cubin-wheel
-flashinfer install-jit-cache-wheel
+flashinfer download-kernels
 ```
+
+`flashinfer download-kernels` installs the `flashinfer-cubin` and `flashinfer-jit-cache` wheels that match the installed `flashinfer-python` and CUDA versions. By default it installs pre-built kernels for every supported GPU architecture (several GB); pass `--mode minimal` to install the jit-cache provider only for the visible GPUs, or `--sm` (e.g. `--sm sm90a`, repeatable) to choose architectures explicitly.
+
+> **Upgrading:** the kernel wheels must match `flashinfer-python` exactly and are not upgraded with it. Run `flashinfer download-kernels` again after every `pip install -U flashinfer-python`; until then FlashInfer warns at import and ignores the old wheels (falling back to on-demand downloads and JIT compilation). Also note that `flashinfer-cubin` is no longer published to PyPI (0.6.13 was the last release there): a plain `pip install -U flashinfer-cubin` installs that stale wheel, so install it through `flashinfer download-kernels` or from `--index-url https://flashinfer.ai/whl`. See [Upgrading](https://docs.flashinfer.ai/installation.html#upgrading).
 
 **For Blackwell (SM100+) CuTe DSL kernels**, install with the CUDA 13 extra to enable Blackwell-optimized kernels:
 
@@ -184,8 +188,7 @@ For more details, see the [Install from Source documentation](https://docs.flash
 ```bash
 pip install -U --pre flashinfer-python --index-url https://flashinfer.ai/whl/nightly/ --no-deps
 pip install flashinfer-python  # Install dependencies from PyPI
-flashinfer install-cubin-wheel --nightly
-flashinfer install-jit-cache-wheel --nightly
+flashinfer download-kernels --nightly
 ```
 
 ### CLI Tools
@@ -201,10 +204,10 @@ flashinfer list-modules
 flashinfer module-status
 
 # Manage artifacts and cache
-flashinfer download-cubin
+flashinfer download-kernels      # flashinfer-cubin + flashinfer-jit-cache wheels
 flashinfer install-cubin-wheel
 flashinfer install-jit-cache-wheel
-flashinfer download-kernels
+flashinfer download-cubin
 flashinfer clear-cache
 
 # For developers: generate compile_commands.json for IDE integration
@@ -233,10 +236,10 @@ Users can customize their own attention variants with additional parameters. For
 
 ## CUDA Support
 
-**Supported CUDA Versions:** 12.9, 13.0, and 13.4 (PyTorch nightly)
+**Supported CUDA Versions:** 12.9, 13.0, 13.4, and 13.5 (PyTorch nightly)
 
 > **Note:** FlashInfer strives to follow PyTorch's supported CUDA versions plus the latest CUDA release.
-> CUDA 13.4 wheels are built with the preview toolkit and PyTorch nightly; runtime CI currently covers CUDA 12.9 and 13.0.
+> CUDA 13.4 and 13.5 wheels are built with the preview toolkit and PyTorch nightly; runtime CI currently covers CUDA 12.9 and 13.0.
 
 ## Adoption
 
@@ -255,7 +258,7 @@ FlashInfer powers inference in:
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, pull request guidelines
 (PR template, performance numbers for optimizations), and how CI is triggered. Coding
-agents pick up the same guidance from [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md);
+agents pick up the same guidance from [AGENTS.md](AGENTS.md);
 the review guidance is in [docs/code_review_guidance_human.md](docs/code_review_guidance_human.md).
 
 ## Acknowledgement

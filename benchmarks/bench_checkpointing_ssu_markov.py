@@ -117,6 +117,7 @@ def module_record(spec, checkout):
         "Ninja does not use reference headers",
     )
     library = spec.get_library_path()
+    binding = checkout / "csrc/checkpointing_ssu_jit_binding.cu"
     return dict(
         library=str(library),
         sha256=sha(library),
@@ -127,6 +128,8 @@ def module_record(spec, checkout):
         + [str(Path(p).resolve()) for p in (spec.extra_include_dirs or [])],
         ninja_sha256=sha(spec.ninja_path),
         ninja=str(spec.ninja_path),
+        # Checkouts with draft-tree support take tree_mask as a last native argument.
+        tree_mask_arg="tree_mask" in binding.read_text(),
     )
 
 
@@ -156,6 +159,8 @@ class Fixture:
         self.stream = torch.cuda.Stream()
         self.stream.wait_stream(torch.cuda.current_stream())
         self.baseline = tvm_ffi.load_module(baseline["library"])
+        # tree_mask (None: chain), for reference builds whose binding takes it.
+        self.baseline_tail = (None,) if baseline.get("tree_mask_arg") else ()
         self.seed = torch.empty(1, dtype=torch.int64, device=inputs.x.device)
         self.public_call = public_call
         self.output = inputs.out_incr
@@ -227,6 +232,7 @@ class Fixture:
                     0,
                     0,
                     0,
+                    *self.baseline_tail,
                 )
 
     def capture(self, name, rows, seed):

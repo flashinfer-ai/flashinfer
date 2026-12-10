@@ -2,9 +2,15 @@ Kimi K3-family MegaMoE
 =====================
 
 ``Sm100_KimiK3_MegaMoeConfig`` selects an isolated Kimi K3-family provider through
-:class:`flashinfer.moe_ep.MoEEpMegaLayer`. It supports SM100/SM103, 896 experts,
-routed hidden size 3584, intermediate size 3072, top-16 routing, and EP sizes 1, 8,
-or 16. Each rank owns a contiguous range of experts.
+:class:`flashinfer.moe_ep.MoEEpMegaLayer` on SM100/SM103. Expert count, routed
+hidden size, intermediate size and top-k are configurable. Any positive EP size
+that divides the expert count is supported; each rank owns a contiguous range
+of experts. Top-k must not exceed the expert count. Hidden sizes must be
+multiples of 512 for MXFP4/MXFP8, or 256 for NVFP4, so compact activation-scale
+rows stay 16-byte aligned for bulk transfers. Intermediate sizes must be
+multiples of 128 for MXFP4/MXFP8, or 64 for NVFP4. The router
+supports at most 16384 experts, and the combine buffer requires
+``max_tokens_per_rank * top_k * token_hidden_size < 2**31``.
 
 All EP ranks must share one NVLink domain. Across GB300 nodes, the container
 must expose the assigned IMEX channel so PyTorch can map peer memory through
@@ -213,6 +219,8 @@ order. Capacity must be positive and satisfy
 ``capacity * 16 * 3584 < 2**31``. ``knobs=None`` uses the native
 heuristic; a dictionary pins native settings. Online tuning,
 workspace pooling, and live-token tuning profiles are not supported.
+MXFP4/MXFP8 uses asynchronous epilogue flags; both ``epi_flag_batches``
+values must be in ``[1, 4]``.
 
 Warm each input shape before capture on every rank. CUDA graphs keep the
 token shape fixed; update values in the captured input tensors before
@@ -237,7 +245,7 @@ persistent finalization, and unfinalized output are rejected.
 Validation and timing
 ---------------------
 
-The checks used B300 at EP1/EP8 and GB300 at EP16 (four nodes with four
+The original checks used B300 at EP1/EP8 and GB300 at EP16 (four nodes with four
 GPUs each in one NVLink domain), with PyTorch
 ``2.14.0a0+b2c75dd062.nv26.09`` and CuTe DSL ``4.8.0``.
 All four quantization/combine pairs passed the sparse FP64 layout oracle,
@@ -246,11 +254,15 @@ CUDA graph replay. The NVFP4/BF16 case also checks fast SiTU. Separate
 tests compare exact quantizer bytes at zero, tiny values and midpoint ties,
 and check masked reducer slots filled with NaNs. The sparse oracle checks
 routing, gate/up order and scale layouts; it does not measure dense MMA
-accumulation error. SM100 hardware remains untested.
-All seven distributed tests passed on every EP8 and EP16 rank, including
+accumulation error.
+The original seven distributed tests passed on every EP8 and EP16 rank, including
 alternating eager calls and graph replays with the current standard provider
 and separate caller buffers. The EP16 preflight also verified 16 distinct
 GPU UUIDs, one fabric cluster/clique, and direct reads and writes to every peer.
+
+The expanded eight-case suite in ``test_sm100_kimi_k3.py`` passed on B300
+at EP1 and B200 at EP8. The added staged-output and flag-batch checks
+have not been rerun at EP16.
 
 Run the tests from the repository root:
 
