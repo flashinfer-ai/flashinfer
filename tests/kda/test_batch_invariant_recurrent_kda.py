@@ -1397,6 +1397,13 @@ def test_host_copy_values_are_the_ones_that_were_checked():
     got = _host_ints(_TwoFaced([0, 32, 64], [0.0, 32.5, 64.0]), "cu_seqlens_host")
     assert got == [0, 32, 64] and all(type(x) is int for x in got)
 
+    class Lying(torch.Tensor):
+        def tolist(self):
+            return [0.0, 32.5, 64.0]
+
+    with pytest.raises(BatchInvariantUnsupportedError):
+        _host_ints(torch.tensor([0, 32, 64]).as_subclass(Lying), "cu_seqlens_host")
+
 
 @needs_device
 def test_host_copies_that_cannot_be_honoured_are_refused():
