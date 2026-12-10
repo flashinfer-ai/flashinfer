@@ -69,38 +69,26 @@ def _geometric_wave_ranges(nt: int, top_k: int, schedule: str = "fast"):
             else:
                 cuts = [64, 256, 1024]
     else:
-        if top_k <= 512:
-            if nt <= 320:
-                cuts = [16, 64]
-            elif nt <= 768:
-                # w0=16 fits 100% in K=512 4,096-entry SMEM cache (no GMEM spill)
-                cuts = [16, 96]
-            elif nt <= 1536:
-                cuts = [16, 64, 256]
-            elif nt <= 2560:
-                # 1M compressed (e.g. DS-V4.1-Flash L2/L8/L14): w0=16 fits 100% in K3 SMEM cache
-                cuts = [16, 80, 384]
-            else:
-                # 1M uncompressed (e.g. DS-V4.1-Flash L20): 5 waves, w0=16 keeps single-buffer
-                cuts = [16, 80, 384, 1408]
-        elif top_k <= 1024:
-            if nt <= 640:
-                cuts = [32, 128]
-            elif nt <= 1536:
-                cuts = [32, 128, 448]
-            else:
-                cuts = [24, 112, 448, 1536]
+        # Closed-form geometric schedule derived from the fixed 9.0*K candidate capacity:
+        #   w0 fits 100% inside Dense W0 SMEM (16 tiles for K<=512, 32 tiles for K>=1024),
+        #   W = ceil(log_{R_max}(nt / w0)) + 1 waves with 8-tile aligned cuts when nt % 8 == 0.
+        # R_max = 5.1 keeps 1M K>=1024 at 4 waves (128^(1/3) = 5.04 <= 5.1) while guaranteeing
+        # bounded expansion ratios across arbitrary N in [16K, 1M] with zero piecewise cliffs.
+        w0 = 16 if top_k <= 512 else 32
+        r_max = float(os.environ.get("FLASHINFER_RATCHET_R_MAX", "5.1") or "5.1")
+        if nt <= w0:
+            cuts = []
         else:
-            # w0=32 (8,192 keys) fits 100% in K>=1024 8,192-entry SMEM cache across all lengths.
-            # Keep every wave's expansion ratio <= ~5.3x (avoid 6.6x-8x cliff at 256K-384K).
-            if nt <= 768:
-                cuts = [32, 160]
-            elif nt <= 1536:
-                cuts = [32, 112, 352]
-            elif nt <= 2400:
-                cuts = [32, 144, 608]
-            else:
-                cuts = [32, 160, 768]
+            ratio_total = nt / float(w0)
+            intervals = max(1, int(math.ceil(math.log(ratio_total) / math.log(r_max))))
+            align = 8 if (nt % 8 == 0 and nt >= 64) else 1
+            cuts = [w0]
+            for step in range(1, intervals):
+                raw = w0 * (ratio_total ** (step / float(intervals)))
+                c = int(round(raw / align)) * align
+                c = max(cuts[-1] + align, min(nt - align, c))
+                if c < nt and c > cuts[-1]:
+                    cuts.append(c)
     bounds = [0] + [min(nt, c) for c in cuts if c < nt] + [nt]
     if len(bounds) < 3 and nt >= 2:
         bounds = [0, max(1, nt // 2), nt]
