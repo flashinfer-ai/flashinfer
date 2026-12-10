@@ -30,6 +30,8 @@ from tests.attention.test_trtllm_gen_attention_decode import (
     DTYPE_MAP,
     GPU_DEVICE,
     TRTLLM_GEN_WORKSPACE_CHECK_BYTES,
+    _check_fp8_out_holds_v_scaled_result,
+    _fp8_paged_wrapper_inputs,
     _noncontiguous_copy,
     _skip_if_not_blackwell,
     create_kv_cache,
@@ -776,7 +778,7 @@ def _test_trtllm_batch_prefill(
             sinks=(sink if enable_sink else None),
             skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
         )
-        # v_scale, o_scale in wrapper is emulated by multiplying output by v_scale instead of fused into kernel.
+        # v_scale is fused into the kernel; bmm1 scale is formed in a different order.
         if v_scale == o_scale == 1.0:
             assert (output_wrapper == output).all()
         else:
@@ -1136,6 +1138,26 @@ def test_trtllm_batch_prefill_rejects_host_scale_tensor(name):
     inputs[name] = torch.tensor([inputs[name]], dtype=torch.float32)
     with pytest.raises(ValueError, match=f"{name} must be on the same device as query"):
         flashinfer.prefill.trtllm_batch_context_with_kv_cache(**inputs)
+
+
+# A float or a float32 tensor on the device is the kernel's bmm2 scale; run() applies
+# the other forms to the output after the kernel.
+@pytest.mark.parametrize(
+    "v_scale_form", ["float", "cuda_float32", "cpu_float32", "cuda_float64"]
+)
+def test_trtllm_batch_prefill_wrapper_fp8_out_holds_v_scaled_result(v_scale_form):
+    _skip_if_not_blackwell()
+    _check_fp8_out_holds_v_scaled_result(True, v_scale_form)
+
+
+@pytest.mark.parametrize("name", ["q_scale", "k_scale"])
+def test_trtllm_batch_prefill_wrapper_rejects_host_scale_tensor(name):
+    # run() folds q_scale and k_scale into the bmm1 scale, which the kernels read
+    # through its data pointer on the device.
+    _skip_if_not_blackwell()
+    wrapper, q, kv_cache = _fp8_paged_wrapper_inputs(prefill=True)
+    with pytest.raises(ValueError, match=f"{name} must be on the same device as query"):
+        wrapper.run(q, kv_cache, **{name: torch.tensor(0.05)})
 
 
 def test_trtllm_batch_prefill_wrapper_rejects_noncausal_sliding_window():
@@ -2357,9 +2379,6 @@ def _tiny_kv_context_reference(data):
             scores = torch.cat([scores, sink], dim=-1)
         probabilities = scores.softmax(-1)[..., :kv_length]
         output = torch.einsum("hqk,kd->qhd", probabilities, v)
-        if data["api"] == "wrapper":
-            # Wrapper V scaling happens after the kernel has stored BF16.
-            output = output.to(torch.bfloat16).double()
         outputs.append((output * scale_v).to(torch.bfloat16).double())
         # Native TRTLLM-Gen exposes the online-softmax statistic in base 2.
         logsumexp.append(scores.logsumexp(-1).transpose(0, 1) * math.log2(math.e))
@@ -2451,11 +2470,9 @@ def _tiny_kv_assert_result(data, result, *, known_fp8_graph_context_output=None)
     for b, kv_length in enumerate(data["kv_lengths"]):
         q0, q1 = data["qptr"][b : b + 2]
         if kv_length == 0:
-            # Context skips empty requests. The wrapper still applies V scale
-            # to the caller's finite sentinel in its separate output operation.
+            # Context skips empty requests and leaves the caller's finite sentinel;
+            # the wrapper applies V scale in the kernel too.
             untouched = torch.full_like(actual[q0:q1], 1.25).to(torch.bfloat16)
-            if data["api"] == "wrapper":
-                untouched *= float(kwargs["bmm2_scale"])
             torch.testing.assert_close(actual[q0:q1], untouched.float(), atol=0, rtol=0)
         else:
             masked = ~valid_rows[q0:q1]

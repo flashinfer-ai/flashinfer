@@ -3495,6 +3495,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             The calibration scale of query for fp8 input, if not provided, will be set to ``1.0``.
         k_scale : Optional[Union[float, torch.Tensor]]
             The calibration scale of key for fp8 or nvfp4 input, if not provided, will be set to ``1.0``.
+            With the ``trtllm-gen`` backend, a tensor must be on the device of ``q``.
         v_scale : Optional[Union[float, torch.Tensor]]
             The calibration scale of value for fp8 or nvfp4 input, if not provided, will be set to ``1.0``.
         out : Optional[torch.Tensor]
@@ -3732,6 +3733,11 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if sm_scale is None:
             head_dim = q.shape[-1]
             sm_scale = 1.0 / math.sqrt(head_dim)
+        if self._backend == "trtllm-gen":
+            # The kernels read the folded bmm1 scale through its data pointer.
+            _check_trtllm_gen_fmha_io(
+                q.device, (), (("q_scale", q_scale), ("k_scale", k_scale))
+            )
         if q_scale is not None:
             sm_scale *= q_scale
         if k_scale is not None:
@@ -4203,7 +4209,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if v_scale is not None and not is_float_one and trtllm_gen_bmm2_scale is None:
             # TODO(Zihao): fused into kernel
             if is_float8(out):
-                out = (out.to(torch.float32) * v_scale).to(out.dtype)
+                # Write into out: it may be the caller's buffer.
+                out.copy_(out.to(torch.float32) * v_scale)
             else:
                 out *= v_scale
 
