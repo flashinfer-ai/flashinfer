@@ -31,13 +31,20 @@ if TYPE_CHECKING:
     from .....config import BootstrapConfig
 
 
+# One FIFO entry holds 128 packets of 1920 payload bytes (240 KiB), so each
+# transferred row must fit in one entry, be positive, and align to 16 bytes.
+_MAX_ROW_BYTES = 240 * 1024
+
+
 @register_communication("nvlink_two_sided")
 class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
     """Rank-major dispatch/combine with NVLink two-sided all-to-all-v kernels.
 
-    Requires ``num_experts`` divisible by 4 and token rows (activations,
-    scale factors, extra payloads) of a multiple of 16 bytes. EPLB statistics,
-    when passed to :meth:`dispatch`, must cover all ``num_experts`` experts.
+    Requires ``num_experts`` divisible by 4 and contiguous 2-D token rows
+    (activations, scale factors, extra payloads) starting 16-byte aligned, with
+    element size dividing 8 bytes and positive row width a multiple of 16 bytes
+    up to 240 KiB. EPLB statistics, when passed to :meth:`dispatch`, must cover
+    all ``num_experts`` experts.
     """
 
     # FIFO and prepare workspaces keyed by (ep_rank, ep_size). The FIFO
@@ -158,6 +165,25 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
         extras = validate_extra_payloads(
             extra_payloads, hidden_states, topk_ids.shape[0]
         )
+        for index, payload in enumerate(extras):
+            elt_size = payload.element_size()
+            if elt_size > 8 or 8 % elt_size != 0:
+                raise ValueError(
+                    f"extra_payloads[{index}] element size ({elt_size} bytes) "
+                    "must divide 8 bytes for NVLinkTwoSidedAlltoAll"
+                )
+            row_bytes = payload.shape[1] * elt_size
+            if row_bytes <= 0 or row_bytes % 16 != 0 or row_bytes > _MAX_ROW_BYTES:
+                raise ValueError(
+                    f"extra_payloads[{index}] row width ({row_bytes} bytes) "
+                    f"must be a positive multiple of 16 bytes and at most "
+                    f"{_MAX_ROW_BYTES} bytes for NVLinkTwoSidedAlltoAll"
+                )
+            if payload.data_ptr() % 16 != 0:
+                raise ValueError(
+                    f"extra_payloads[{index}] data pointer must be 16-byte "
+                    "aligned for NVLinkTwoSidedAlltoAll"
+                )
         if topk_ids.dtype != torch.int32:
             topk_ids = topk_ids.to(torch.int32)
         if topk_weights is not None and topk_weights.dtype != torch.float32:
