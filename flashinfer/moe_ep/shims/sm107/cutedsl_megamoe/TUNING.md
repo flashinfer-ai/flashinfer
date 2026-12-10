@@ -567,7 +567,12 @@ device. Outputs are bit-identical to the die-blind decode schedule's.
 `"on"` needs a resident cluster on each die, because a die never takes the
 other's FC1 work: it refuses a launching stream that cannot use every SM (a
 green context, an MPS share), and work running concurrently on one die delays
-its launch until that work ends. `"expert_half"` has no such requirement.
+its launch until that work ends. The ranks agree on each launching stream at
+their first eager launch on it (a collective check, so they must take up their
+launch streams in the same order): if any rank's stream falls short, every rank
+raises before any launches. A first launch under CUDA graph capture checks the
+rank's own stream (nothing executes during capture). `"expert_half"` has no such
+requirement.
 
 The placed weights are driver memory (`flashinfer.locality_domain`), outside
 PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the

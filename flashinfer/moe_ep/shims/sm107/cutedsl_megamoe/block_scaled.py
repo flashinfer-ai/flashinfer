@@ -753,6 +753,28 @@ class Sm107BlockScaledSymmBuffer:
                 "die_aware='expert_half' or 'off' there."
             )
 
+    def _check_launch_stream(self, stream) -> None:
+        """die_aware "on": the launching stream must reach every SM, checked once
+        per stream. Outside a capture the ranks agree (each rank's first launch
+        on a stream is a collective check, so ranks must take up their launch
+        streams in the same order), so that a rank that cannot launch stops
+        every rank before any of them launches: a peer already in the kernel
+        would wait for it (with in-kernel top-k reduction, in the cross-rank
+        barrier). Under capture nothing executes, so the check is the rank's."""
+        key = stream.cuda_stream
+        if key in self._whole_device_streams:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            self._require_whole_device(stream)
+        else:
+            comm.prepare_local(
+                lambda: self._require_whole_device(stream),
+                self.config.world_size,
+                self._process_group,
+                phase="die_aware launch stream check",
+            )
+        self._whole_device_streams.add(key)
+
     @staticmethod
     def _require_die_ids(device) -> None:
         from .die_id import ensure_locality_domain_id
@@ -1382,11 +1404,7 @@ class Sm107BlockScaledSymmBuffer:
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2, output=output)
         if self.config.die_aware == "on":
-            stream = torch.cuda.current_stream()
-            if stream.cuda_stream not in self._whole_device_streams:
-                # rank-local: refusing beats launching into a stall
-                self._require_whole_device(stream)
-                self._whole_device_streams.add(stream.cuda_stream)
+            self._check_launch_stream(torch.cuda.current_stream())
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()

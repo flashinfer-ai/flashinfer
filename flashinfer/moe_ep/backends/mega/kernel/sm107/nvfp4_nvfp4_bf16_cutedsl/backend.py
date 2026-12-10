@@ -62,6 +62,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         super().__init__(config)
         self._kernel_config = config
         self._arithmetic_arch = "sm_107"
+        # die_aware: the devices of the placed weights, whose release queues
+        # hold their memory once freed (the device numbers, not the tensors)
+        self._placed_devices: set[int] = set()
 
     def ep_weight_pack(self, weights):
         from ..automatic import ep_weight_pack
@@ -181,17 +184,27 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 self.validate_transformed_weights(
                     transformed_weights, bootstrap, fleet_params, die_major=mode == "on"
                 )
+                self._note_placed(transformed_weights)
                 return transformed_weights
         self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
         return self._place_by_die(transformed_weights)
 
     def release_weights(self) -> None:
-        """Weights placed by die are driver memory: release the mappings on this
-        device whose tensors are gone (``flashinfer.locality_domain``)."""
-        if self._kernel_config.die_aware != "off" and torch.cuda.is_available():
-            from flashinfer.locality_domain import release_deferred
+        """Weights placed by die are driver memory: release the mappings whose
+        tensors are gone on the devices the weights were placed on
+        (``flashinfer.locality_domain``), whatever the current device."""
+        devices = getattr(self, "_placed_devices", None)
+        if not devices:
+            return
+        from flashinfer.locality_domain import release_deferred
 
-            release_deferred(torch.cuda.current_device())
+        for index in sorted(devices):
+            release_deferred(index)
+
+    def _note_placed(self, transformed: TransformedMegaWeights) -> None:
+        self.__dict__.setdefault("_placed_devices", set()).update(
+            t.device.index for pair in transformed for t in pair if t.is_cuda
+        )
 
     def _place_by_die(
         self, transformed: TransformedMegaWeights
@@ -200,7 +213,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             return transformed
         from .weights import place_weights_by_die
 
-        return place_weights_by_die(transformed, self._kernel_config.die_aware)
+        placed = place_weights_by_die(transformed, self._kernel_config.die_aware)
+        self._note_placed(placed)
+        return placed
 
     def validate_transformed_weights(
         self,

@@ -1192,3 +1192,27 @@ def test_die_aware_placement_layouts():
         assert _DieMajorExperts(pw, weight=True).shape == w.permute(0, 2, 1).shape
     with pytest.raises(MoEEpConfigError, match="even number of local experts"):
         place_weights_by_die(standard, "expert_half")
+
+
+def test_die_aware_release_drains_the_placement_devices(monkeypatch):
+    """destroy()'s release_weights() drains the queues of the devices the
+    weights were placed on, whatever device is current."""
+    from flashinfer import locality_domain
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.backend import (
+        Sm107Nvfp4BlockScaledMegaKernelBackend,
+    )
+
+    drained = []
+    monkeypatch.setattr(locality_domain, "release_deferred", drained.append)
+    backend = Sm107Nvfp4BlockScaledMegaKernelBackend.__new__(
+        Sm107Nvfp4BlockScaledMegaKernelBackend
+    )
+    backend.release_weights()  # nothing placed: nothing drained
+    assert drained == []
+    weights = tuple(
+        (SimpleNamespace(is_cuda=True, device=torch.device("cuda", 3)),) * 2
+        for _ in range(2)
+    )
+    backend._note_placed(weights)
+    backend.release_weights()
+    assert drained == [3]
