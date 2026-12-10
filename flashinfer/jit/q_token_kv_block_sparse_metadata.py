@@ -14,7 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import functools
 from pathlib import Path
 
 from . import env as jit_env
@@ -22,8 +21,15 @@ from .core import JitSpec, gen_jit_spec
 
 
 def _q_token_kv_block_sparse_source_paths() -> tuple[list[Path], list[str | Path]]:
-    """Resolve checkout-local QToken-KvBlock-Sparse-Attention sources, with installed-package fallback."""
+    """Resolve QToken-KvBlock-Sparse-Attention sources from FLASHINFER_CSRC_DIR, with checkout fallback."""
 
+    csrc_sources = [
+        jit_env.FLASHINFER_CSRC_DIR / "prims_ts_q_token_kv_block_sparse_metadata.cu",
+        jit_env.FLASHINFER_CSRC_DIR
+        / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu",
+    ]
+    if all(path.is_file() for path in csrc_sources):
+        return csrc_sources, []
     checkout = Path(__file__).resolve().parents[2]
     checkout_sources = [
         checkout / "csrc" / "prims_ts_q_token_kv_block_sparse_metadata.cu",
@@ -32,14 +38,9 @@ def _q_token_kv_block_sparse_source_paths() -> tuple[list[Path], list[str | Path
     checkout_include = checkout / "include"
     if all(path.is_file() for path in checkout_sources) and checkout_include.is_dir():
         return checkout_sources, [checkout_include]
-    return [
-        jit_env.FLASHINFER_CSRC_DIR / "prims_ts_q_token_kv_block_sparse_metadata.cu",
-        jit_env.FLASHINFER_CSRC_DIR
-        / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu",
-    ], []
+    return csrc_sources, []
 
 
-@functools.cache
 def gen_prims_ts_q_token_kv_block_sparse_metadata_module() -> JitSpec:
     """Build the JIT spec for direct Q1 and grouped sort-union metadata."""
 
@@ -48,5 +49,4 @@ def gen_prims_ts_q_token_kv_block_sparse_metadata_module() -> JitSpec:
         "prims_ts_q_token_kv_block_sparse_metadata_head_aware",
         sources,
         extra_include_paths=include_paths,
-        extra_cuda_cflags=["-lineinfo"],
     )

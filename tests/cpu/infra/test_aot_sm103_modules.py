@@ -41,6 +41,7 @@ SM103_SHARED_MODULES = {
     "gen_dcp_alltoall_module",
     "gen_rmsnorm_silu_module",
     "gen_trtllm_utils_module",
+    "gen_prims_ts_q_token_kv_block_sparse_metadata_module",
 }
 
 # SM103 loads its own variants of these instead.
@@ -556,3 +557,132 @@ def test_tinygemm2_sm100_aot_miss_with_cuda_12_8_does_not_compile(
     assert not any(flag.startswith("-gencode=") for flag in spec.extra_cuda_cflags)
     with pytest.raises(RuntimeError, match="cannot build it"):
         spec.build_and_load()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "arch", ["sm80", "sm89", "sm90", "sm100", "sm103", "sm107", "sm110", "sm120"]
+)
+def test_q_token_kv_block_sparse_metadata_is_prebuilt_only_for_sm10x(monkeypatch, arch):
+    from flashinfer import aot
+
+    registered = _registered_generators(monkeypatch, {arch: True}, add_moe=False)
+    assert ("gen_prims_ts_q_token_kv_block_sparse_metadata_module" in registered) == (
+        arch in ("sm100", "sm103", "sm107")
+    )
+
+    # Registration is part of the attention set and must not depend on add_misc.
+    if arch in ("sm100", "sm103", "sm107"):
+        specs_no_misc = aot.gen_all_modules(
+            [],
+            [],
+            [],
+            [],
+            [False],
+            [],
+            {arch: True},
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        )
+        assert any(
+            spec.name == "gen_prims_ts_q_token_kv_block_sparse_metadata_module"
+            for spec in specs_no_misc
+        )
+
+
+@pytest.mark.cpu_only
+def test_q_token_kv_block_sparse_metadata_spec_root_switch_and_aot_load(
+    monkeypatch, tmp_path
+):
+    from flashinfer.jit import core, q_token_kv_block_sparse_metadata as qt_jit
+
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    for root in (root_a, root_b):
+        root.mkdir()
+        (root / "prims_ts_q_token_kv_block_sparse_metadata.cu").write_text("")
+        (root / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu").write_text(
+            ""
+        )
+
+    monkeypatch.setattr(core, "check_cuda_arch", lambda: None)
+    monkeypatch.setattr(core, "jit_spec_registry", core.JitSpecRegistry())
+    monkeypatch.delenv("FLASHINFER_JIT_LINEINFO", raising=False)
+    monkeypatch.delenv("FLASHINFER_JIT_DEBUG", raising=False)
+    monkeypatch.delenv("FLASHINFER_JIT_VERBOSE", raising=False)
+
+    monkeypatch.setattr(qt_jit.jit_env, "FLASHINFER_CSRC_DIR", root_a)
+    spec_a = qt_jit.gen_prims_ts_q_token_kv_block_sparse_metadata_module()
+    assert spec_a.name == "prims_ts_q_token_kv_block_sparse_metadata_head_aware"
+    assert [p.parent for p in spec_a.sources] == [root_a, root_a]
+    assert "-lineinfo" not in (spec_a.extra_cuda_cflags or [])
+    assert not any(
+        flag.startswith("-gencode=") for flag in (spec_a.extra_cuda_cflags or [])
+    )
+
+    # Switching FLASHINFER_CSRC_DIR (as aot.generate_jit_specs does) must not return
+    # stale cached source paths.
+    monkeypatch.setattr(qt_jit.jit_env, "FLASHINFER_CSRC_DIR", root_b)
+    spec_b = qt_jit.gen_prims_ts_q_token_kv_block_sparse_metadata_module()
+    assert [p.parent for p in spec_b.sources] == [root_b, root_b]
+
+    # Loading with FLASHINFER_DISABLE_JIT=1 must succeed via the AOT artifact
+    # without invoking ninja.
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    artifact = core.jit_env.AOTArtifact(
+        "sm103a", tmp_path / f"{spec_b.name}.so", ("sm103a",)
+    )
+    monkeypatch.setattr(core.jit_env, "get_aot_artifacts", lambda name: (artifact,))
+    monkeypatch.setattr(core.jit_env, "_target_cuda_architectures", lambda: ("sm103a",))
+    loaded = object()
+    monkeypatch.setattr(core.JitSpecNvcc, "load", lambda self, so_path=None: loaded)
+    monkeypatch.setattr(
+        core.JitSpecNvcc,
+        "write_ninja",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not compile")),
+    )
+    assert spec_b.build_and_load() is loaded
+
+
+@pytest.mark.cpu_only
+def test_q_token_wide_metadata_smem_enters_target_device_for_scalar_aot_dispatch(
+    monkeypatch,
+):
+    import contextlib
+    import torch
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as qt_meta,
+    )
+
+    active_devices = []
+    seen_during_call = []
+
+    @contextlib.contextmanager
+    def record_device(idx):
+        active_devices.append(idx)
+        try:
+            yield
+        finally:
+            active_devices.pop()
+
+    monkeypatch.setattr(torch.cuda, "device", record_device)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(shared_memory_per_block_optin=227 * 1024),
+    )
+
+    def fake_wide_smem(group_size, max_seq_len_kv, sparse_block_size):
+        assert active_devices == [3]
+        seen_during_call.append(active_devices[-1])
+        return 64 * 1024
+
+    monkeypatch.setattr(qt_meta, "wide_metadata_smem_bytes", fake_wide_smem)
+    qt_meta.validate_wide_metadata_fits(16, 4096, 4, 3)
+    assert seen_during_call == [3]
+    assert active_devices == []

@@ -826,9 +826,10 @@ def get_max_workspace_size(
                     max_smem = torch.cuda.get_device_properties(
                         device_index
                     ).shared_memory_per_block_optin
-                needed = wide_metadata_smem_bytes(
-                    group, max_seq_len_kv, sparse_block_size
-                )
+                with torch.cuda.device(device_index):
+                    needed = wide_metadata_smem_bytes(
+                        group, max_seq_len_kv, sparse_block_size
+                    )
                 if needed < 0 or needed > max_smem:
                     continue
             candidate_groups.append(group)
@@ -1930,7 +1931,8 @@ def validate_wide_metadata_fits(
     """
     if group_size <= 8:
         return
-    needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
+    with torch.cuda.device(device_index):
+        needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
     available = torch.cuda.get_device_properties(
         device_index
     ).shared_memory_per_block_optin
