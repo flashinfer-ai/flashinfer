@@ -631,6 +631,19 @@ def test_q_token_kv_block_sparse_metadata_spec_root_switch_and_aot_load(
     spec_b = qt_jit.gen_prims_ts_q_token_kv_block_sparse_metadata_module()
     assert [p.parent for p in spec_b.sources] == [root_b, root_b]
 
+    # An explicit non-default FLASHINFER_CSRC_DIR missing a source must surface
+    # that missing source rather than silently falling back to checkout files.
+    incomplete_root = tmp_path / "incomplete_root"
+    incomplete_root.mkdir()
+    (incomplete_root / "prims_ts_q_token_kv_block_sparse_metadata.cu").write_text("")
+    monkeypatch.setattr(qt_jit.jit_env, "FLASHINFER_CSRC_DIR", incomplete_root)
+    spec_incomplete = qt_jit.gen_prims_ts_q_token_kv_block_sparse_metadata_module()
+    assert [p.parent for p in spec_incomplete.sources] == [
+        incomplete_root,
+        incomplete_root,
+    ]
+    assert not spec_incomplete.extra_include_dirs
+
     # Loading with FLASHINFER_DISABLE_JIT=1 must succeed via the AOT artifact
     # without invoking ninja.
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
