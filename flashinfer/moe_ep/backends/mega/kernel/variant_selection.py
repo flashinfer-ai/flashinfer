@@ -156,6 +156,9 @@ class VariantBackend(MegaKernelBackend):
         # Both variants consume the same format-specific weight layout.
         return self._fallback.preprocess_weights(weights, fleet_params)
 
+    def release_weights(self):
+        self._fallback.release_weights()
+
     def prepare_transformed_weights(self, weights, bootstrap, fleet_params):
         return self._fallback.prepare_transformed_weights(
             weights, bootstrap, fleet_params

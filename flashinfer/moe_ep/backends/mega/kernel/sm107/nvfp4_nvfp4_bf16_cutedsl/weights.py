@@ -39,6 +39,7 @@ __all__ = [
     "MoEWeightPack",
     "TransformedMegaWeights",
     "place_weights_by_die",
+    "placed_by_die",
     "preprocess_mega_weights",
     "validate_transformed_mega_weights",
 ]
@@ -104,8 +105,12 @@ def validate_transformed_mega_weights(
     hidden_size: int,
     world_size: int,
     num_experts: int,
+    die_major: bool = False,
 ) -> None:
-    """Structure/shape/dtype checks for user-supplied transformed weights."""
+    """Structure/shape/dtype checks for user-supplied transformed weights.
+
+    ``die_major``: the layout of ``die_aware="on"`` (:func:`place_weights_by_die`),
+    ``2E`` entries of half the weight rows and half the scale blocks."""
     import torch
 
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
@@ -114,30 +119,31 @@ def validate_transformed_mega_weights(
     )
 
     check_transformed_mega_weights_structure(transformed)
-    num_local_experts = num_experts // world_size
-    fc1_out = 2 * intermediate_size
+    entries = num_experts // world_size * (2 if die_major else 1)
+    fc1_rows = 2 * intermediate_size // (2 if die_major else 1)
+    fc2_rows = hidden_size // (2 if die_major else 1)
     check_transformed_weight_pair(
         transformed[0],
         label="fc1",
-        num_local_experts=num_local_experts,
+        num_local_experts=entries,
         weight_dtype=_fp4_storage_dtype(),
-        expected_weight_shape=(num_local_experts, hidden_size // 2, fc1_out),
+        expected_weight_shape=(entries, hidden_size // 2, fc1_rows),
         scale_dtype=torch.float8_e4m3fn,
         expected_scale_shape=(
-            num_local_experts,
-            swizzled_flat_sf_size(fc1_out, hidden_size // Nvfp4BlockSize),
+            entries,
+            swizzled_flat_sf_size(fc1_rows, hidden_size // Nvfp4BlockSize),
         ),
     )
     check_transformed_weight_pair(
         transformed[1],
         label="fc2",
-        num_local_experts=num_local_experts,
+        num_local_experts=entries,
         weight_dtype=_fp4_storage_dtype(),
-        expected_weight_shape=(num_local_experts, intermediate_size // 2, hidden_size),
+        expected_weight_shape=(entries, intermediate_size // 2, fc2_rows),
         scale_dtype=torch.float8_e4m3fn,
         expected_scale_shape=(
-            num_local_experts,
-            swizzled_flat_sf_size(hidden_size, intermediate_size // Nvfp4BlockSize),
+            entries,
+            swizzled_flat_sf_size(fc2_rows, intermediate_size // Nvfp4BlockSize),
         ),
     )
     for weight, scale in transformed:
@@ -155,6 +161,8 @@ def place_weights_by_die(
     and scales ``(2E, S/2)``, entry ``half * E + e`` holding expert ``e``'s half
     (its first or second ``N / 2`` rows; the scales' 128-row blocks are outermost,
     so that half is a contiguous half of its scale bytes), half 0 in die 0's memory.
+    Every tensor is one allocation whose first half of bytes is in locality
+    domain 0's memory and second half in domain 1's (:func:`placed_by_die`).
     The inputs stay valid. Raises where the device's memory has no two locality
     domains.
     """
@@ -164,10 +172,16 @@ def place_weights_by_die(
 
     def place(t: "torch.Tensor") -> "torch.Tensor":
         n = t.numel() * t.element_size()
-        if t.shape[0] % 2 or t.stride(0) * t.shape[0] != t.numel():
+        if t.stride(0) * t.shape[0] != t.numel():
             raise MoEEpConfigError(
                 f"die_aware needs dense expert-major weights, got {tuple(t.shape)} "
                 f"with strides {tuple(t.stride())}"
+            )
+        if die_aware == "expert_half" and t.shape[0] % 2:
+            # "on" halves every expert instead: any expert count
+            raise MoEEpConfigError(
+                "die_aware='expert_half' needs an even number of local experts, "
+                f"got {t.shape[0]}"
             )
         buf = split_empty(n // 2, n - n // 2, t.device)
         if buf is None:
@@ -192,8 +206,41 @@ def place_weights_by_die(
                 (2 * e, k2, rows // 2), (rows // 2 * k2, 1, k2)
             )
         e, size = t.shape  # scales (E, S)
+        if size % 2:
+            raise MoEEpConfigError("die_aware='on' needs an even scale size")
         buf.view(2, e, size // 2).copy_(raw.view(e, 2, size // 2).transpose(0, 1))
         return buf.view(t.dtype).view(2 * e, size // 2)
 
     (w1, s1), (w2, s2) = transformed
     return (place(w1), place(s1)), (place(w2), place(s2))
+
+
+def placed_by_die(transformed: TransformedMegaWeights) -> bool:
+    """Whether every tensor of ``transformed`` is placed as
+    :func:`place_weights_by_die` places it: one dense block of memory whose first
+    half of bytes is in locality domain 0's memory and second half in domain
+    1's, read back with :func:`flashinfer.locality_domain.pointer_domain` on both
+    sides of the cut (ordinary allocations read back -1). Such weights, e.g.
+    another layer's ``get_transformed_weights()``, are used as they are."""
+    import torch
+
+    from flashinfer.locality_domain import pointer_domain
+
+    def placed(t) -> bool:
+        if not isinstance(t, torch.Tensor) or not t.is_cuda or t.numel() < 2:
+            return False
+        if (
+            sum((d - 1) * st for d, st in zip(t.shape, t.stride(), strict=True)) + 1
+            != t.numel()
+        ):
+            return False  # not one dense block
+        n = t.numel() * t.element_size()
+        p, h = t.data_ptr(), n // 2
+        ends = (p, p + h - 1, p + h, p + n - 1)
+        return tuple(pointer_domain(a) for a in ends) == (0, 0, 1, 1)
+
+    try:
+        (w1, s1), (w2, s2) = transformed
+    except (TypeError, ValueError):
+        return False
+    return all(placed(t) for t in (w1, s1, w2, s2))

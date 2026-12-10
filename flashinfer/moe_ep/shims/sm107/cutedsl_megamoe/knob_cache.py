@@ -68,7 +68,11 @@ _KEY_FIELDS = (
     "epilogue_warpgroups",
     "shared_expert",
     "combine_dedup",
+    "die_aware",
 )
+# The value of a key field that a record does not have (written before the
+# field existed): records keep matching the configurations they were made for.
+_KEY_DEFAULTS = {"batch_invariant": False, "combine_dedup": False, "die_aware": "off"}
 
 
 def _bi_key(
@@ -329,6 +333,7 @@ def _matching_entries(
     shared_expert=None,
     combine_dedup: bool = False,
     provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> List[Dict[str, Any]]:
     """Return records with a compatible numerical and execution contract."""
     if entries is None:
@@ -369,6 +374,7 @@ def _matching_entries(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        die_aware=die_aware,
         device=_device_key(device),
         dtype=dtype,
         world_size=world_size,
@@ -381,11 +387,7 @@ def _matching_entries(
     matches = [
         e
         for e in entries
-        if all(
-            e.get(f, False if f in ("batch_invariant", "combine_dedup") else None)
-            == key[f]
-            for f in _KEY_FIELDS
-        )
+        if all(e.get(f, _KEY_DEFAULTS.get(f)) == key[f] for f in _KEY_FIELDS)
         and isinstance(e.get("knobs"), dict)
         and (
             not batch_invariant
@@ -444,6 +446,7 @@ def lookup_record(
     shared_expert=None,
     combine_dedup: bool = False,
     provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> Optional[Dict[str, Any]]:
     from flashinfer.moe_ep.core.tuning import select_token_entries
 
@@ -478,6 +481,7 @@ def lookup_record(
         else shared_expert,
         combine_dedup=combine_dedup,
         provider=provider,
+        die_aware=die_aware,
     )
     matches = select_token_entries(matches, max_tokens, live_tokens)
     if not matches:
@@ -530,6 +534,7 @@ def make_record(
     shared_expert=None,
     combine_dedup: bool = False,
     provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> Dict[str, Any]:
     """Build a tuning record shared by FlashInfer and the MegaMoE file."""
     if batch_invariant and not _bi_plan_valid(
@@ -584,6 +589,7 @@ def make_record(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        die_aware=die_aware,
         device=_device_key(device),
         dtype=dtype,
         world_size=world_size,
@@ -616,10 +622,7 @@ def write_record(entry: Dict[str, Any]) -> Optional[str]:
             for e in entries
             if not (
                 all(
-                    e.get(
-                        f, False if f in ("batch_invariant", "combine_dedup") else None
-                    )
-                    == entry[f]
+                    e.get(f, _KEY_DEFAULTS.get(f)) == entry.get(f, _KEY_DEFAULTS.get(f))
                     for f in _KEY_FIELDS
                 )
                 and e.get("max_tokens") == max_tokens
@@ -749,6 +752,7 @@ def resolve_knobs(
     shared_expert=None,
     combine_dedup: bool = False,
     provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else the built-in heuristic.
 
@@ -784,6 +788,7 @@ def resolve_knobs(
         else shared_expert,
         combine_dedup=combine_dedup,
         provider=provider,
+        die_aware=die_aware,
     )
     if cached is not None:
         return cached, "cache"

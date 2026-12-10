@@ -22,34 +22,28 @@ def _launch_scalar(symm_buffer, name):
     return getattr(symm_buffer, name, None)
 
 
-def _standard_from_die_major(leg):
-    """A (weight, scale) pair of ``die_aware="on"`` (entry ``half * E + e``: expert
-    ``e``'s half of the weight rows and of its 128-row scale blocks) as a copy in
-    the standard layout, for the reference."""
-    weight, scale = leg
-    entries, k2, half_rows = weight.shape
-    experts = entries // 2
-    die_major = weight.view(torch.uint8).as_strided(
-        (2, experts, half_rows, k2),
-        (experts * half_rows * k2, half_rows * k2, k2, 1),
-    )
-    standard = torch.empty(
-        (experts, 2 * half_rows, k2), dtype=torch.uint8, device=weight.device
-    )
-    standard.view(experts, 2, half_rows, k2).copy_(die_major.transpose(0, 1))
-    half_size = scale.shape[1]
-    standard_scale = torch.empty(
-        (experts, 2 * half_size), dtype=torch.uint8, device=scale.device
-    )
-    standard_scale.view(experts, 2, half_size).copy_(
-        scale.view(torch.uint8).view(2, experts, half_size).transpose(0, 1)
-    )
-    return (
-        standard.view(weight.dtype).as_strided(
-            (experts, k2, 2 * half_rows), (2 * half_rows * k2, 1, k2)
-        ),
-        standard_scale.view(scale.dtype),
-    )
+class _DieMajorExperts:
+    """The tensor of ``die_aware="on"`` (entry ``half * E + e``: expert ``e``'s
+    half of the weight rows, or of its 128-row scale blocks) as the reference
+    reads it: ``shape``, and one expert at a time in the standard layout (a
+    weight as ``(N, K/2)``, its scales as ``(S,)``), built from its two halves
+    when read. The reference reads only the experts its sampled rows route to,
+    so this never copies every expert."""
+
+    def __init__(self, t: torch.Tensor, *, weight: bool) -> None:
+        self.t, self.weight, self.experts = t, weight, t.shape[0] // 2
+        self.shape: tuple[int, ...]
+        if weight:  # (2E, K/2, N/2) -> (E, N, K/2), as a standard weight permuted
+            self.shape = (self.experts, 2 * t.shape[2], t.shape[1])
+        else:  # (2E, S/2) -> (E, S)
+            self.shape = (self.experts, 2 * t.shape[1])
+
+    def __getitem__(self, e: int) -> torch.Tensor:
+        halves = (self.t[e], self.t[self.experts + e])
+        if self.weight:
+            halves = tuple(h.permute(1, 0) for h in halves)
+        joined = torch.cat([h.contiguous().view(torch.uint8) for h in halves])
+        return joined.view(self.t.dtype)
 
 
 def sampled_reference(
@@ -63,7 +57,10 @@ def sampled_reference(
     """
     cfg = symm_buffer.config
     if getattr(cfg, "die_aware", "off") == "on":
-        l1, l2 = _standard_from_die_major(l1), _standard_from_die_major(l2)
+        w1, w2 = (_DieMajorExperts(leg[0], weight=True) for leg in (l1, l2))
+        s1, s2 = (_DieMajorExperts(leg[1], weight=False) for leg in (l1, l2))
+    else:
+        w1, s1, w2, s2 = l1[0].permute(0, 2, 1), l1[1], l2[0].permute(0, 2, 1), l2[1]
     count = min(sample_size, num_tokens)
     indices = torch.linspace(
         0, max(num_tokens - 1, 0), count, device="cuda", dtype=torch.float32
@@ -114,10 +111,10 @@ def sampled_reference(
             payload[1],
             payload[2],
             payload[3],
-            l1[0].permute(0, 2, 1),
-            l1[1],
-            l2[0].permute(0, 2, 1),
-            l2[1],
+            w1,
+            s1,
+            w2,
+            s2,
             quant_kind=cfg.quant_kind,
             combine_dtype=cfg.combine_dtype,
             local_expert_offset=cfg.rank * cfg.experts_per_rank,

@@ -45,6 +45,27 @@ def _asm(mask) -> str:
     return "\n\t".join(lines)
 
 
+def usable_sm_count(stream: int) -> Optional[int]:
+    """The SMs the work of ``stream`` (a ``CUstream`` handle) can run on: those
+    of the stream's green context, else its context's execution affinity (e.g.
+    an MPS client's share). None where the driver cannot tell."""
+    try:
+        from cuda.bindings import driver as cu
+
+        err, green = cu.cuStreamGetGreenCtx(stream)
+        if int(err) == 0 and int(green) != 0:
+            err, res = cu.cuGreenCtxGetDevResource(
+                green, cu.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM
+            )
+            return int(res.sm.smCount) if int(err) == 0 else None
+        err, affinity = cu.cuCtxGetExecAffinity(
+            cu.CUexecAffinityType.CU_EXEC_AFFINITY_TYPE_SM_COUNT
+        )
+        return int(affinity.param.smCount.val) if int(err) == 0 else None
+    except Exception:  # noqa: BLE001 - no cuda-bindings or no such query
+        return None
+
+
 def ensure_locality_domain_id(device=None) -> bool:
     """Whether ``cute.arch.locality_domain_id`` is available: the DSL's own, or
     the stand-in installed here for ``device``'s SM-to-die table. False where
