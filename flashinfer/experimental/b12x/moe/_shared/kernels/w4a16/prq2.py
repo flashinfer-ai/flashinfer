@@ -29,7 +29,7 @@ def pack_prq2_matrix(
     e, n, k8 = seeds.shape
     k = k8 * 8
     seeds = seeds.contiguous()
-    if seeds.storage_offset() % 2:  # an int32 view needs 4-byte-aligned storage
+    if seeds.data_ptr() % 4:  # an int32 view needs a 4-byte-aligned address
         seeds = seeds.clone()
     words = seeds.view(torch.int32).permute(0, 2, 1)
     words = words.reshape(e, k // 16, n // 16, 2, 8).transpose(-2, -1).contiguous()
@@ -169,14 +169,14 @@ def prepare_prq2_moe_weights(
         raise ValueError(
             "PRQ2 fused MoE requires positive geometry and H/I divisible by 128"
         )
-    if not w13_seeds.is_cuda or any(
-        t.device != w13_seeds.device for t in (w13_scales, w2_seeds, w2_scales)
-    ):
-        raise ValueError("PRQ2 preparation requires tensors on one CUDA device")
     for seeds in (w13_seeds, w2_seeds):
         error = seed_bytes_error(f"PRQ {codec}", "[E,N,bytes]", seeds)
         if error:
             raise ValueError(error)
+    if not w13_seeds.is_cuda or any(
+        t.device != w13_seeds.device for t in (w13_scales, w2_seeds, w2_scales)
+    ):
+        raise ValueError("PRQ2 preparation requires tensors on one CUDA device")
     # Seed bytes per row: P2 K/4, P1 K/8, P3 3K/8 (whole uint16 or int32 words).
     seed_item = 4 if codec == "p3" else 2
     if intermediate_size * nc.seed_bits % (8 * seed_item * nc.values_per_seed):
@@ -192,12 +192,12 @@ def prepare_prq2_moe_weights(
     ):
         raise ValueError("PRQ2 expert projection dimensions do not match")
     word = torch.int32 if codec == "p3" else torch.uint16
-    # A byte view at an offset that is not word aligned gets one aligned copy.
+    # A non-contiguous or unaligned byte tensor gets one dense, aligned copy.
     w13_seeds, w2_seeds = (
         (
             s
-            if s.is_contiguous() and s.storage_offset() % seed_item == 0
-            else s.clone()
+            if s.is_contiguous() and s.data_ptr() % seed_item == 0
+            else s.clone(memory_format=torch.contiguous_format)
         ).view(word)
         for s in (w13_seeds, w2_seeds)
     )

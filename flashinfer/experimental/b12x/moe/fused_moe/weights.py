@@ -226,13 +226,15 @@ class PRQ2Weights:
             tensor = getattr(self, name)
             if name.endswith("seeds"):
                 error = seed_bytes_error(f"PRQ2Weights.{name}", "[E,N,bytes]", tensor)
-                if error:
-                    raise TypeError(error)
-            dtypes = (
-                (torch.uint8,) if name.endswith("seeds") else (torch.float8_e4m3fn,)
-            )
-            if not isinstance(tensor, torch.Tensor) or tensor.dtype not in dtypes:
-                raise TypeError(f"PRQ2Weights.{name} must be a {dtypes} tensor")
+            elif (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.dtype != torch.float8_e4m3fn
+            ):
+                error = f"PRQ2Weights.{name} must be a torch.float8_e4m3fn tensor"
+            else:
+                error = None
+            if error:
+                raise TypeError(error)
             if tensor.ndim != 3:
                 raise ValueError(f"PRQ2Weights.{name} must have three dimensions")
         counts = (1, self.w13_seeds.shape[0])

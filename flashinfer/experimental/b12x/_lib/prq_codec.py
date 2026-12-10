@@ -183,14 +183,21 @@ def pack_p3_seeds(seeds: torch.Tensor) -> torch.Tensor:
         raise ValueError("P3 seeds must be in [0, 4096)")
     c = s[..., 0::2] | (s[..., 1::2] << 12)
     stream = torch.stack(((c & 255), (c >> 8) & 255, (c >> 16) & 255), -1)
-    stream = stream.to(torch.uint8).reshape(*seeds.shape[:-1], -1).contiguous()
+    width = seeds.shape[-1] * 3 // 2  # bytes per row
+    stream = stream.to(torch.uint8).reshape(*seeds.shape[:-1], width).contiguous()
     return stream.view(torch.int32)
 
 
 def unpack_p3_seeds(packed: torch.Tensor) -> torch.Tensor:
-    """Inverse of ``pack_p3_seeds``: int32 [..., 3K/32] -> int64 seeds [..., K/4]."""
+    """Inverse of ``pack_p3_seeds``: int32 [..., 3K/32] or uint8 [..., 3K/8]
+    -> int64 seeds [..., K/4]."""
+    if packed.dtype not in (torch.int32, torch.uint8):
+        raise ValueError(f"P3 packed seeds must be int32 or uint8, got {packed.dtype}")
+    width = packed.shape[-1] * packed.element_size()  # bytes per row
+    if width % 3:
+        raise ValueError("P3 packed seeds need a multiple of 3 bytes per row")
     b = packed.contiguous().view(torch.uint8).to(torch.int64)
-    b = b.reshape(*packed.shape[:-1], -1, 3)
+    b = b.reshape(*packed.shape[:-1], width // 3, 3)
     c = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
     return torch.stack((c & 4095, c >> 12), -1).flatten(-2)
 
@@ -199,7 +206,9 @@ def _seed_values(codec: PrqCodec, seeds: torch.Tensor) -> torch.Tensor:
     if codec is P3 and seeds.dtype in (torch.int32, torch.uint8):
         return unpack_p3_seeds(seeds)
     if seeds.dtype == torch.uint8:  # seed bytes: little-endian uint16 seeds
-        seeds = seeds.clone().view(torch.uint16)
+        if not seeds.is_contiguous() or seeds.data_ptr() % 2:
+            seeds = seeds.clone(memory_format=torch.contiguous_format)
+        seeds = seeds.view(torch.uint16)
     return seeds.to(torch.int32).to(torch.int64) & ((1 << codec.seed_bits) - 1)
 
 

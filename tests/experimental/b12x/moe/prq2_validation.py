@@ -332,6 +332,7 @@ def expand_prq2_projection(
     Seeds may also be the uint8 seed bytes of the B12X entry points.
     """
     if seeds.dtype == torch.uint8:
+        seeds = seeds.clone(memory_format=torch.contiguous_format)  # aligned, dense
         seeds = seeds.view(torch.int32 if codec == "p3" else torch.uint16)
     if codec == "p3":
         if seeds.dtype != torch.int32 or seeds.ndim != 3:

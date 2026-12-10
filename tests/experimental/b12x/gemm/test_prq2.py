@@ -316,6 +316,19 @@ def test_prq2_rejects_nonfinite_scale_and_unsupported_geometry():
         blockscaled.pack_weight(
             seeds[:, :12].contiguous().view(torch.uint8), scales, recipe="prq2"
         )
+    # Seeds are contiguous, 16-byte-aligned uint8 bytes; words name the fix.
+    for words in (seeds, seeds.view(torch.int32)):
+        with pytest.raises(ValueError, match=r"uint8 seed bytes.*view\(torch.uint8\)"):
+            blockscaled.pack_weight(words, scales, recipe="prq2")
+    raw = seeds.view(torch.uint8)
+    backing = torch.empty(raw.numel() + 1, dtype=torch.uint8, device=device)
+    backing[1:].copy_(raw.flatten())
+    for view, match in (
+        (raw.t().contiguous().t(), "contiguous"),
+        (backing[1:].view(raw.shape), "16-byte aligned"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            blockscaled.pack_weight(view, scales, recipe="prq2")
     one = torch.ones(1, device=device)
 
     def pack(**kw):
@@ -926,6 +939,7 @@ def test_prq2_w2a4_every_seed_and_signed_scale_matches_exact_oracle():
         ("prq2", 128, 64, 256, 1024, "quantized", "mm"),
         ("prq3", 32, 1, 128, 512, "quantized", "mm"),
         ("prq2", 128, 33, 136, 768, "a16", "split_k"),
+        ("prq2", 128, 64, 256, 512, "quantized", "activation_scale"),  # A_x = 2
         ("prq2", 128, 64, 256, 512, "quantized", "hybrid"),  # A16 child at 8 rows
         ("prq2", 128, 64, 256, 512, "quantized", "nvfp4_input"),
     ],
@@ -970,7 +984,8 @@ def test_prq_weight_scale_2_matches_folded_block_scales(
     options = dict(activation_mode=mode)
     call = {}
     if mode == "quantized":
-        options["activation_global_scale"] = call["activation_global_scale"] = unit
+        scale = unit * 2 if path == "activation_scale" else unit
+        options["activation_global_scale"] = call["activation_global_scale"] = scale
     if path == "split_k":
         options["override"] = blockscaled.BlockscaledConfig(
             mode="a16", tile_m=16, tile_n=128, tile_k=128, split_k=4
@@ -1013,3 +1028,7 @@ def test_prq_weight_scale_2_matches_folded_block_scales(
     assert torch.equal(out["ones"], out["none"])
     assert torch.equal(out["scaled"], out["folded"])
     assert not torch.equal(out["scaled"], out["none"])
+    if path == "mm" and recipe == "prq2":  # a plan of the other global scale kind
+        with prepared(source, weights["none"], **options) as plan:
+            with pytest.raises(ValueError, match="weight scale semantics differ"):
+                blockscaled.mm(source, weights["scaled"], plan=plan, **call)

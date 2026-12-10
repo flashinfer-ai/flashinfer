@@ -682,7 +682,7 @@ class _PackedExecutionState:
         if m == 0:
             return out
         reads = (values, scales, weight_values, scale_bytes) + (
-            () if weight_global is None else (weight_global,)  # W2-s alpha and LUT
+            () if weight_global is None else (weight_global,)  # W2-s alpha or scale_2
         )
         if any(_overlap(out, tensor) for tensor in reads):
             raise ValueError("output must not overlap packed inputs")

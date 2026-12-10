@@ -31,14 +31,15 @@ from b12x.gemm.bf16_gemv._kernel import _dot_bf16x8, _fadd, _flat
 
 
 class PRQGemv:
-    def __init__(self, n, k, tile_m, codec):
+    def __init__(self, n, k, tile_m, codec, p1_codebook):
+        if codec not in PRQ_DENSE_CODECS:
+            raise ValueError(f"the PRQ GEMV needs a PRQ dense codec, got {codec!r}")
         self.codec = codec
-        prq = codec in PRQ_DENSE_CODECS
-        self.prq2 = prq and prq_family(codec) == "prq2"
-        self.prq1 = prq and prq_family(codec) == "prq1"
-        self.prq3 = prq and prq_family(codec) == "prq3"
-        self.prq_group = prq_group_size(codec) if prq else 128
-        self.p1_codebook = prq_p1_codebook(codec) if prq else "dual32"
+        self.prq2 = prq_family(codec) == "prq2"
+        self.prq1 = prq_family(codec) == "prq1"
+        self.prq3 = prq_family(codec) == "prq3"
+        self.prq_group = prq_group_size(codec)
+        self.p1_codebook = p1_codebook
         self.n, self.k, self.tile_m = n, k, tile_m
         self.descriptor_tile_n = 128 if n % 128 == 0 else 8
 
@@ -48,7 +49,6 @@ class PRQGemv:
         source: cute.Pointer,
         descriptors: cute.Pointer,
         metadata: cute.Pointer,
-        lut: cute.Pointer,
         output: cute.Pointer,
         alpha: cute.Pointer,
         rows: Int32,
@@ -58,7 +58,6 @@ class PRQGemv:
             _flat(source),
             _flat(descriptors),
             _flat(metadata),
-            _flat(lut),
             _flat(output),
             _flat(alpha),
             rows,
@@ -74,7 +73,7 @@ class PRQGemv:
         scale = Uint32(0)
         if cutlass.const_expr(self.k % 256):
             # K tail: whole metadata units, then one partial unit [N, tail
-            # scales] (b12x._lib.quant.block_codec.prq_metadata_bytes).
+            # scales] (b12x._lib.quant.block_codec.prq_metadata_shape).
             unit_k, unit_bytes = prq_scale_unit(self.codec)
             full = self.k // unit_k
             inner = Int64(group * 8 % unit_k // self.prq_group)
@@ -131,7 +130,6 @@ class PRQGemv:
         source: cute.Tensor,
         descriptors: cute.Tensor,
         metadata: cute.Tensor,
-        lut: cute.Tensor,
         output: cute.Tensor,
         alpha: cute.Tensor,
         rows: Int32,
@@ -214,32 +212,38 @@ class PRQGemv:
                         output[row * self.n + column] = (total * alpha[0]).to(BFloat16)
 
 
-@program_cache
 def compile_gemv(ordinal, n, k, tile_m, codec):
-    types = (BFloat16, Uint16, Uint8, Uint16, BFloat16, Float32)
+    """The SIMT GEMV of a PRQ dense codec. A P1 name without a codebook suffix
+    follows B12X_PRQ1_PRNG, so the program cache key names the codebook."""
+    if codec not in PRQ_DENSE_CODECS:
+        raise ValueError(f"the PRQ GEMV needs a PRQ dense codec, got {codec!r}")
+    p1 = prq_p1_codebook(codec) if prq_family(codec) == "prq1" else None
+    return _compile_gemv(ordinal, n, k, tile_m, codec, p1)
+
+
+@program_cache
+def _compile_gemv(ordinal, n, k, tile_m, codec, p1_codebook):
+    types = (BFloat16, Uint16, Uint8, BFloat16, Float32)
     fake = tuple(
         make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16) for dtype in types
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
-            PRQGemv(n, k, tile_m, codec),
+            PRQGemv(n, k, tile_m, codec, p1_codebook or "dual32"),
             *fake,
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.prq.simt",
-                1,
+                2,
                 (ordinal, n, k, tile_m, codec)
-                + (
-                    (("prq1_prng", prq_p1_codebook(codec)),)
-                    if codec in PRQ_DENSE_CODECS and prq_family(codec) == "prq1"
-                    else ()
-                ),
+                + ((("prq1_prng", p1_codebook),) if p1_codebook else ()),
             ),
         )
 
     def run(source, values, lut, metadata, output, alpha, stream):
-        tensors = (source, values, metadata, lut, output, alpha)
+        del lut  # the shared GEMV call signature; PRQ seeds need no table
+        tensors = (source, values, metadata, output, alpha)
         pointers = tuple(
             make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
             for dtype, tensor in zip(types, tensors)

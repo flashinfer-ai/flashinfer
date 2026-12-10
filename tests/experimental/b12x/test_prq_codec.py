@@ -475,6 +475,35 @@ def test_p2_row_planes_stage_limit_drops_one_stage_at_odd_k64():
     assert prq_codec.p2_row_planes_max_stages(64, 704) == 8
 
 
+def test_codec_helpers_take_uint8_seed_bytes():
+    """uint8 seed bytes (also at an odd address or transposed) decode as the words."""
+    words = torch.randint(0, 65536, (4, 16), dtype=torch.int32).to(torch.uint16)
+    raw = words.view(torch.uint8)
+    buffer = torch.zeros(raw.numel() + 1, dtype=torch.uint8)
+    buffer[1:] = raw.flatten()
+    odd = buffer[1:].view(raw.shape)  # storage offset 1: an odd address
+    transposed = raw.t().contiguous().t()  # the same bytes, not contiguous
+    for codec in (P1, P2):
+        groups = 16 * codec.values_per_seed // 128
+        scales = torch.full((4, groups), 0.5).to(torch.float8_e4m3fn)
+        expected = expand_words(codec, words)
+        for seeds in (raw, odd, transposed):
+            assert torch.equal(expand_words(codec, seeds), expected)
+        assert torch.equal(
+            decode(codec, odd, scales, 128), decode(codec, words, scales, 128)
+        )
+    p3 = pack_p3_seeds(torch.randint(0, 4096, (4, 32)))
+    assert torch.equal(unpack_p3_seeds(p3.view(torch.uint8)), unpack_p3_seeds(p3))
+    assert torch.equal(expand_words(P3, p3.view(torch.uint8)), expand_words(P3, p3))
+    assert unpack_p3_seeds(
+        pack_p3_seeds(torch.zeros(0, 8, dtype=torch.int64))
+    ).shape == (0, 8)
+    with pytest.raises(ValueError, match="multiple of 3 bytes"):
+        unpack_p3_seeds(torch.zeros(1, 4, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="int32 or uint8"):
+        unpack_p3_seeds(torch.zeros(1, 3, dtype=torch.int16))
+
+
 def test_prq2_weights_reject_invalid_scale_inputs():
     """Error paths of the optional A4 scale inputs and of the scale planes."""
     from b12x.moe.fused_moe.weights import PRQ2Weights

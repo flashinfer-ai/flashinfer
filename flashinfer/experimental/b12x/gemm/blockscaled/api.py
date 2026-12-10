@@ -17,6 +17,7 @@ from ._linear import (
 from . import META
 from ._a16 import NVFP4LinearWeight, w4a16, w8a16
 from ._iq2_xs import IQ2XSLinearWeight, BlockQuantLinearWeight
+from ._prq import PRQLinearWeight
 
 
 def workspace_size(plan: Plan) -> int:
@@ -148,7 +149,7 @@ def mm_nvfp4_input(
         out=out,
         workspace=workspace,
         stream=stream,
-        weight_global=weight_global,  # W2-s alpha [G, G, T_G], or None
+        weight_global=weight_global,  # W2-s [G, G, T_G], scale_2 [1] or None
     )
 
 
@@ -163,6 +164,7 @@ __all__ = [
     "NVFP4LinearWeight",
     "IQ2XSLinearWeight",
     "BlockQuantLinearWeight",
+    "PRQLinearWeight",
     "is_supported",
     "mm",
     "mm_block_fp8",

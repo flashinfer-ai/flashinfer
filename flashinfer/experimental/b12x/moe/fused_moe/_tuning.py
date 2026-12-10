@@ -1434,8 +1434,9 @@ FC2_TUNING = replace(FC2_TUNING, validate_query=_validate_fc2_query)
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    # 22: PRQ queries (prq_w2s, prq_static_input) and the PRQ2 candidate rules.
-    query_schema_version=22,
+    # 22: PRQ queries and the PRQ2 candidate rules; 23: the PRQ format names
+    # (prq_w2s, prq_static_input) and the gated staged default above 1024 tokens.
+    query_schema_version=23,
     config_schema_version=9,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
@@ -1445,7 +1446,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=24,
+    candidate_contract_version=25,
     knobs=(
         # Enumeration order prefers A16 at equal measured latency on every rank.
         Knob(

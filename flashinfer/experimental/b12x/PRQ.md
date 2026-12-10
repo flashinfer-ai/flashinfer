@@ -25,7 +25,7 @@ A uint16 or int32 seed tensor is refused; `seeds.view(torch.uint8)` gives the ex
 The routed source is `PackedSource(format="prq2", prq2_group_size=128)` with `PRQ2Weights`.
 The routed path supports scale groups 16, 32, 64, and 128.
 Routed P1 (`prq1_r32`, `prq1_r16`) and P3 (`prq3_r32`, `prq3_r16`) rows take G32 and G16 on the A4 planes, like P2; their A16 decode runs on the same planes.
-Hidden and intermediate sizes must be divisible by 128. A4 row planes also take I % 128 == 64:
+Hidden and intermediate sizes must be divisible by 128. Gated A4 row planes also take I % 128 == 64:
 FC2 G64/G32/G16 everywhere, G128 FC2 rows (scales `[E,H,ceil(I/128)]`, a partial last group) only in the
 fused W4A16 loop, up to 1024 tokens (larger capacities fail at plan time). H % 128 == 64 is not supported
 (H is also the FC2 N of the 128-wide A4 tiles). The A16 paired planes keep H/I % 128.
@@ -175,9 +175,11 @@ Routed W2-s A4 runs in the staged phases, the fused A4 loop (session plans only;
 dynamic kernels) and the unstaged dynamic tile (P2 with FC1 G128 only); the micro kernel is refused.
 W2-s and static-scale preparations store each projection's A4 globals as one `[4, E]` block
 (alpha, G, input multiplier, next multiplier); kernels read G and the fused loop's multipliers past the alpha.
-Optional FP32 weight scale_2 (as ModelOpt NVFP4 `weight_scale_2`) multiplies the block scales in the epilogue alpha:
-`pack_weight(..., weight_scale_2=s)` (one value, not with W2-s) and the `PRQ2Weights` fields
-`w13_weight_scale_2` / `w2_weight_scale_2` (`[E]` or one value). Without it the alpha stays 1.
+Optional FP32 weight scale_2 (as ModelOpt NVFP4 `weight_scale_2`) multiplies the block scales in the epilogue alpha,
+in the A16 decode and in A4: `pack_weight(..., weight_scale_2=s)` (one float32 value, not with W2-s) and the
+`PRQ2Weights` fields `w13_weight_scale_2` / `w2_weight_scale_2` (float32 `[E]` or one value). With W2-s or
+static input scales it multiplies only the alpha (`G * scale_2 / multiplier`), never G. Without it the alpha
+has no scale_2 factor (1 for the A16 decode).
 Each activation quantizer computes dynamic E4M3 scales for groups of 16 values.
 E2M1 payload values have a maximum magnitude of 6. E4M3 block scales have a maximum magnitude of 448.
 Unit globals can lose very small values through scale underflow. Values beyond the scale range saturate.

@@ -27,7 +27,7 @@ from b12x.gemm._shared.wo_mxfp8 import (
 )
 from ._a16 import NVFP4LinearWeight, pack_nvfp4_weight
 from ._iq2_xs import IQ2XSLinearWeight, pack_iq2_xs_weight
-from ._prq import pack_prq2_weight
+from ._prq import PRQLinearWeight, pack_prq2_weight
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,11 @@ class TensorFP8LinearWeight:
 
 
 Weight: TypeAlias = (
-    MXFP8LinearWeight | TensorFP8LinearWeight | NVFP4LinearWeight | IQ2XSLinearWeight
+    MXFP8LinearWeight
+    | TensorFP8LinearWeight
+    | NVFP4LinearWeight
+    | IQ2XSLinearWeight
+    | PRQLinearWeight
 )
 
 

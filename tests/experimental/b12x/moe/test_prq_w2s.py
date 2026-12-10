@@ -71,6 +71,7 @@ def _run(
     config,
     deterministic=True,
     mode="a4",
+    a16_max_tokens=0,
 ):
     from b12x.preparation import FrozenMapping, PreparedCall, require_prepared
 
@@ -78,7 +79,10 @@ def _run(
     plan = moe.plan_weights(
         source=source,
         activation=moe.ActivationSpec(
-            mode=mode, nonlinearity=act, io_dtype=torch.bfloat16
+            mode=mode,
+            nonlinearity=act,
+            io_dtype=torch.bfloat16,
+            a16_max_tokens=a16_max_tokens,
         ),
         geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=i),
     )
@@ -1027,7 +1031,7 @@ def test_w2s_backend_rules():
     "codec,group,case,tokens,mode,path",
     [
         ("p2", 128, RELU2, 1, "a16", None),
-        ("p2", 128, RELU2, 1, "a4", "nondet"),  # M1 FP32 atomic route sum
+        ("p2", 128, RELU2, 1, "a4", "nondet"),  # dynamic M1 FP32 atomic route sum
         ("p2", 32, SILU, 128, "a4", "fused"),
         ("p3", 32, RELU2, 512, "a4", "staged"),
         ("p1", 128, SILU, 512, "a4", "staged"),
@@ -1035,10 +1039,11 @@ def test_w2s_backend_rules():
         ("p2", 128, SILU, 256, "a4", "dynamic"),  # unstaged dynamic kernel
         ("p2", 128, RELU2, 128, "a4", "static"),  # prq_static_input
         ("p2", 128, RELU2, 128, "a4", "w2s"),
+        ("p2", 128, RELU2, 4, "a4", "hybrid"),  # the A16 route at a16_max_tokens 8
     ],
 )
 def test_moe_weight_scale_2_matches_folded_block_scales(
-    codec, group, case, tokens, mode, path
+    codec, group, case, tokens, mode, path, monkeypatch
 ):
     """Per-expert scale_2 (2 or 4) gives the output of the same experts with scale_2
     folded into their E4M3 block scales; scale_2 = 1 gives the output of none.
@@ -1101,7 +1106,16 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
         "dynamic": dataclasses.replace(
             staged, nvfp4_share_input=False, nvfp4_materialize_intermediate=False
         ),
+        "nondet": dataclasses.replace(staged, nvfp4_materialize_intermediate=False),
     }.get(path)
+    from b12x.moe.fused_moe import _impl
+
+    fp32_atomic, eligible = [], _impl._m1_fp32_atomic_eligible
+    monkeypatch.setattr(
+        _impl,
+        "_m1_fp32_atomic_eligible",
+        lambda *a, **k: fp32_atomic.append(eligible(*a, **k)) or fp32_atomic[-1],
+    )
     source = moe.PackedSource(
         format="prq2",
         prq2_group_size=group,
@@ -1112,9 +1126,13 @@ def test_moe_weight_scale_2_matches_folded_block_scales(
     deterministic = path not in ("nondet", "micro")
     args = ((e, h, i), topk, act, x, ids, probs, config, deterministic, mode)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as s:
-        out = {k: _run(moe, s, source, w, *args).float() for k, w in cases.items()}
+        cutoff = 8 if path == "hybrid" else 0
+        out = {
+            k: _run(moe, s, source, w, *args, cutoff).float() for k, w in cases.items()
+        }
     if path == "w2s":
         out["folded"] = out["none"] * 2
+    assert any(fp32_atomic) == (path == "nondet")  # the dynamic M1 FP32 atomic sum
 
     def rel(a, b):
         return ((out[a] - out[b]).norm() / out[b].norm()).item()

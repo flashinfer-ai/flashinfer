@@ -30,6 +30,7 @@ class PRQLinearWeight(BlockQuantLinearWeight):
     and a partial metadata unit (see pack_prq2_weight).
     """
 
+    codec: str = "prq2"
     # PRQ W2-s A4 prefill (b12x._lib.prq_codec.w2s_scale_table): FP32 [36] = [G, G, 0, 0, T_G]:
     # the A4 alpha with activation global 1, the table global and the 128-byte LUT; None: W1.
     w2s_alpha: torch.Tensor | None = None
@@ -153,38 +154,33 @@ def pack_prq2_weight(
     if k % unit_k:
         metadata = torch.cat((metadata.reshape(-1), scale_bytes[:, full:].reshape(-1)))
     metadata = _own_storage(metadata.contiguous())
-    w2s_alpha = None
-    if w2s_global is not None:
+    if w2s_global is not None and w2s_global.dtype != torch.float32:
         # W2-s: one FP32 global G = A_w / 2688 (b12x._lib.prq_codec.w2s_global).
-        if w2s_global.dtype != torch.float32:
-            raise ValueError(
-                f"{name} W2-s global must be float32, got {w2s_global.dtype}"
-            )
-        g = w2s_global.to(seeds.device, torch.float32).reshape(-1)
-        if (
-            g.numel() != 1
-            or not bool(torch.isfinite(g).all())
-            or not bool((g > 0).all())
-        ):
-            raise ValueError(
-                f"{name} W2-s global must be one finite positive FP32 value"
-            )
-        # [G, G, 0, 0, T_G]: A4 alpha (activation global 1), table global, padding (T_G at
-        # byte 16 for cp.async) and the 128-byte per-weight LUT T_G[|g|]
-        # (b12x._lib.prq_codec.w2s_scale_table) as 32 FP32 words.
-        from b12x._lib.prq_codec import w2s_scale_table
-
-        table = w2s_scale_table(g.cpu()).reshape(128).view(torch.float32).to(g.device)
-        w2s_alpha = torch.cat((g.repeat(2), g.new_zeros(2), table)).contiguous()
+        raise ValueError(f"{name} W2-s global must be float32, got {w2s_global.dtype}")
     if weight_scale_2 is not None:
         error = weight_scale_2_error(name, weight_scale_2, (1,))
         if error:
             raise TypeError(error)
         if w2s_global is not None:
             raise ValueError(f"{name} weight_scale_2 is not supported with W2-s")
-        # A normal tensor, also when the caller runs under inference_mode.
-        with torch.inference_mode(False), torch.no_grad():
+    w2s_alpha = None
+    # Normal tensors without autograd history, also under inference_mode.
+    with torch.inference_mode(False), torch.no_grad():
+        if w2s_global is not None:
+            g = w2s_global.to(seeds.device).reshape(-1)
+            if g.numel() != 1 or not bool((torch.isfinite(g) & (g > 0)).all()):
+                raise ValueError(
+                    f"{name} W2-s global must be one finite positive FP32 value"
+                )
+            # [G, G, 0, 0, T_G]: A4 alpha (activation global 1), table global,
+            # padding (T_G at byte 16 for cp.async) and the 128-byte per-weight
+            # LUT T_G[|g|] (b12x._lib.prq_codec.w2s_scale_table) as 32 FP32 words.
+            from b12x._lib.prq_codec import w2s_scale_table
+
+            table = w2s_scale_table(g.cpu()).reshape(128).view(torch.float32)
+            w2s_alpha = torch.cat((g.repeat(2), g.new_zeros(2), table.to(g.device)))
+        if weight_scale_2 is not None:
             weight_scale_2 = weight_scale_2.to(seeds.device).reshape(1).clone()
-        if not bool((torch.isfinite(weight_scale_2) & (weight_scale_2 > 0)).all()):
-            raise ValueError(f"{name} weight_scale_2 must be finite and positive")
+            if not bool((torch.isfinite(weight_scale_2) & (weight_scale_2 > 0)).all()):
+                raise ValueError(f"{name} weight_scale_2 must be finite and positive")
     return PRQLinearWeight(values, metadata, k, n, codec, w2s_alpha, weight_scale_2)

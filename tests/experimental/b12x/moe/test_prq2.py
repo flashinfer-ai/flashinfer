@@ -147,6 +147,50 @@ def test_gated_a16_rejects_wrong_fc1_dtypes_before_reordering():
     prepare_prq2_moe_weights(up_seed, up_scale, down_seed, down_scale, **kwargs)
 
 
+@pytest.mark.parametrize("mode,activation", [("a16", "silu"), ("a4", "relu2")])
+def test_uint8_seeds_at_any_address_or_stride_prepare_like_aligned_ones(
+    mode, activation
+):
+    """Seed bytes at an odd address or with a transposed stride get one dense,
+    aligned copy and give the planes of aligned contiguous seeds."""
+    from b12x.testing.reference.helpers import require_b12x
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
+
+    device = require_b12x()
+    e, h, i = 2, 256, 128
+    rows = 2 * i if activation == "silu" else i
+    up_seed, up_scale = [x.to(device) for x in raw_weights(e, rows, h, 128)]
+    down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, 128)]
+    up_seed, down_seed = up_seed.view(torch.uint8), down_seed.view(torch.uint8)
+
+    def prepare(up, down):
+        prepared = prepare_prq2_moe_weights(
+            up,
+            up_scale,
+            down,
+            down_scale,
+            hidden_size=h,
+            intermediate_size=i,
+            num_experts=e,
+            activation=activation,
+            activation_mode=mode,
+        )
+        return prepared.w13, prepared.w13_scale, prepared.w2, prepared.w2_scale
+
+    def odd(seeds):
+        backing = torch.empty(seeds.numel() + 1, dtype=torch.uint8, device=device)
+        backing[1:].copy_(seeds.flatten())
+        return backing[1:].view(seeds.shape)
+
+    def transposed(seeds):
+        return seeds.transpose(1, 2).contiguous().transpose(1, 2)
+
+    expected = prepare(up_seed, down_seed)
+    for view in (odd, transposed):
+        actual = prepare(view(up_seed), view(down_seed))
+        assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+
+
 @pytest.mark.parametrize("group", [16, 32, 64, 128])
 @pytest.mark.parametrize("tokens", [1, 4, 17])
 @pytest.mark.usefixtures("ieee_fp32_matmul")
