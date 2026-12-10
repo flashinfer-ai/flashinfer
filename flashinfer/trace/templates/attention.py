@@ -555,13 +555,15 @@ class _PrimsTSScaleTraceTemplate(TraceTemplate):
         self._base = base
         self._scale_names = names
         self._bound = bound
-        self._scale_suffix = "_scales_" + "".join(
-            "t" if device else "f" for device in scale_types
-        )
         axes, inputs = dict(base.axes), dict(base.inputs)
-        axes["global_scale_size"] = Const(
-            abbrev="", value=1, description="One global FP32 attention scale."
-        )
+        self._scale_suffix = ""
+        if any(scale_types):
+            self._scale_suffix = "_scales_" + "".join(
+                "t" if device else "f" for device in scale_types
+            )
+            axes["global_scale_size"] = Const(
+                abbrev="", value=1, description="One global FP32 attention scale."
+            )
         for name, device in zip(names, scale_types, strict=True):
             if device:
                 inputs[name] = Tensor(
@@ -594,36 +596,24 @@ class _PrimsTSScaleTraceTemplate(TraceTemplate):
         # Preserve storage-specific names such as packed NVFP4 decode.
         return self._base.definition_name(axis_values) + self._scale_suffix
 
-    def _build_axis_extractors(self):
-        extractors = super()._build_axis_extractors()
-
-        def global_scale_size(namespace):
-            # TraceApply skips build_fi_trace_fn and forwards this namespace to
-            # the solution: inherit plan operands and normalize scalar tensors.
-            namespace.update(
-                _prims_ts_trace_scale_values(
-                    namespace, self._scale_names, bound=self._bound
-                )
-            )
-            return 1
-
-        return {**extractors, "global_scale_size": global_scale_size}
+    def canonical_inputs(self, namespace):
+        values = _prims_ts_trace_scale_values(
+            namespace, self._scale_names, bound=self._bound
+        )
+        return {**namespace, **values}
 
     def build_fi_trace_fn(self, fi_api):
         build = super().build_fi_trace_fn(fi_api)
 
         def fi_trace(save_dir=None, name=None, **kwargs):
-            values = _prims_ts_trace_scale_values(
-                kwargs, self._scale_names, bound=self._bound
-            )
-            return build(save_dir=save_dir, name=name, **{**kwargs, **values})
+            return build(save_dir=save_dir, name=name, **self.canonical_inputs(kwargs))
 
         return fi_trace
 
 
 @lru_cache(maxsize=None)
 def _prims_ts_scale_trace_variant(base, names, scale_types, *, bound):
-    if not any(scale_types):
+    if not bound and not any(scale_types):
         return base
     return _PrimsTSScaleTraceTemplate(base, names, scale_types, bound=bound)
 
@@ -1796,6 +1786,177 @@ def _require_bound_trace_tensors(
             f"Tracing {wrapper_name}.run requires per-run tensor argument(s): "
             f"{', '.join(missing)}"
         )
+
+
+@lru_cache(maxsize=None)
+def _mixed_context_trace(storage, recipe, out_dtype, mask, window_left, sinks, lse):
+    paged = storage in ("HND", "NHD")
+    packed = storage != "fixed"
+    q_rows = ["total_q"] if packed else ["batch_size", "seq_len_q"]
+    q_shape = [*q_rows, "num_qo_heads", "head_dim"]
+    axes = {
+        "num_qo_heads": Const(abbrev="h"),
+        "num_kv_heads": Const(abbrev="kv"),
+        "head_dim": Const(abbrev="d"),
+        "window_left": Const(abbrev="wl", value=window_left),
+        **{axis: Var() for axis in q_rows},
+    }
+    inputs = {"q": Tensor(q_shape)}
+    constraints = ["num_qo_heads % num_kv_heads == 0", "head_dim in (128, 256)"]
+    if packed:
+        axes["len_indptr"] = Var()
+        inputs["qo_indptr"] = Tensor(["len_indptr"], dtype="int32")
+    if paged:
+        axes.update(
+            num_pages=Var(),
+            page_size=Const(abbrev="ps"),
+            batch_size=Var(),
+            max_pages_per_seq=Var(),
+        )
+        page_axes = ["num_kv_heads", "page_size"]
+        if storage == "NHD":
+            page_axes.reverse()
+        kv_rows = ["num_pages", *page_axes]
+        inputs["block_tables"] = Tensor(
+            ["batch_size", "max_pages_per_seq"], dtype="int32"
+        )
+        inputs["seq_lens_kv"] = Tensor(["batch_size"], dtype="int32")
+        constraints.append("len_indptr == batch_size + 1")
+    elif packed:
+        axes["total_kv"] = Var()
+        kv_rows = ["total_kv", "num_kv_heads"]
+        inputs["kv_indptr"] = Tensor(["len_indptr"], dtype="int32")
+    else:
+        axes["seq_len_kv"] = Var()
+        kv_rows = ["batch_size", "seq_len_kv", "num_kv_heads"]
+
+    kv_width = "head_dim"
+    if recipe == "fp8_q_nvfp4_kv":
+        kv_width = "packed_head_dim"
+        axes[kv_width] = Const(abbrev="")
+        axes["scale_groups"] = Const(abbrev="")
+        constraints.extend(
+            ["packed_head_dim * 2 == head_dim", "scale_groups * 16 == head_dim"]
+        )
+        for idx, (key, order) in enumerate(
+            (("k_sf_cache", "linear"), ("v_sf_cache", "four-token interleaved"))
+        ):
+            inputs[key] = Tensor(
+                [*kv_rows, "scale_groups"],
+                param="kv_scale_factors",
+                tuple_idx=idx,
+                dtype="float8_e4m3fn",
+                description=f"E4M3 block scales in {order} order.",
+            )
+    for key in ("k_cache", "v_cache") if paged else ("k", "v"):
+        inputs[key] = Tensor([*kv_rows, kv_width])
+    if sinks:
+        inputs["attention_sinks"] = Tensor(["num_qo_heads"], dtype="float32")
+    for key in ("softmax_scale", "output_scale"):
+        inputs[key] = Scalar("float32", optional=True)
+    outputs = {"output": Tensor(q_shape, param="out", dtype=out_dtype)}
+    if lse:
+        inputs["return_lse"] = Scalar("bool", optional=True)
+        outputs["lse"] = Tensor(
+            q_shape[:-1],
+            param="lse",
+            dtype="float32",
+            description="Base-2 log-sum-exp.",
+        )
+    return TraceTemplate(
+        op_type="gqa_paged" if paged else "gqa_ragged" if packed else "gqa",
+        name_prefix=f"prims_ts_context_{storage.lower()}_{recipe}_{out_dtype}_{mask}"
+        + ("_sinks" if sinks else "")
+        + ("_lse" if lse else ""),
+        description=f"PrimTS mixed-precision {mask} context attention with {storage} KV storage.",
+        axes=axes,
+        inputs=inputs,
+        outputs=outputs,
+        constraints=constraints,
+        tags=[
+            "stage:prefill",
+            "backend:prims-ts",
+            "status:experimental",
+            f"mask:{mask}",
+        ],
+    )
+
+
+def _mixed_context_dispatch(kwargs, *, paged):
+    wrapper = kwargs.get("self")
+    if wrapper is None:
+        raise ValueError(
+            "Tracing context requires the bound method: use fi_trace(wrapper.run, ...)"
+        )
+    state = wrapper.plan_state
+    if state is None:
+        raise RuntimeError("plan() must be called before run()")
+    geometry = state.geometry
+    if geometry.is_fp8_q_nvfp4_kv:
+        recipe = "fp8_q_nvfp4_kv"
+        scales = kwargs.get("kv_scale_factors")
+        if not (
+            isinstance(scales, tuple)
+            and len(scales) == 2
+            and all(isinstance(sf, torch.Tensor) and sf.ndim == 4 for sf in scales)
+        ):
+            raise ValueError("NVFP4 requires two rank-four scale tensors")
+    elif geometry.is_bf16_q_fp8_kv:
+        recipe = "bf16_q_fp8_kv"
+    else:
+        return None
+    storage = (
+        wrapper.kv_layout if paged else "packed" if geometry.packed_query else "fixed"
+    )
+    base = _mixed_context_trace(
+        storage,
+        recipe,
+        str(geometry.out_dtype).removeprefix("torch."),
+        geometry.mask_type,
+        geometry.window_left,
+        state.use_attention_sinks,
+        state.lse_mode == "base2",
+    )
+    _require_bound_trace_tensors(
+        kwargs,
+        wrapper_name=type(wrapper).__name__,
+        names=tuple(
+            name
+            for name, desc in base.inputs.items()
+            if isinstance(desc, Tensor) and desc.tuple_idx is None
+        ),
+    )
+    return _prims_ts_scale_trace(base, kwargs, bound=True)
+
+
+def prims_ts_context_wrapper_trace_dispatch(**kwargs):
+    return _mixed_context_dispatch(kwargs, paged=False)
+
+
+def prims_ts_paged_context_wrapper_trace_dispatch(**kwargs):
+    return _mixed_context_dispatch(kwargs, paged=True)
+
+
+# Representative schemas for discovery. Live dispatch also specializes the mask,
+# window, output dtype, sinks and LSE from the bound plan.
+for _dispatcher, _storages, _recipes in (
+    (prims_ts_context_wrapper_trace_dispatch, ("fixed", "packed"), ("bf16_q_fp8_kv",)),
+    (
+        prims_ts_paged_context_wrapper_trace_dispatch,
+        ("HND", "NHD"),
+        ("bf16_q_fp8_kv", "fp8_q_nvfp4_kv"),
+    ),
+):
+    _dispatcher.templates = _prims_ts_scale_trace_templates(  # type: ignore[attr-defined]
+        [
+            _mixed_context_trace(
+                storage, recipe, "bfloat16", "causal", -1, False, False
+            )
+            for storage in _storages
+            for recipe in _recipes
+        ],
+        bound=True,
+    )
 
 
 def prims_ts_decode_wrapper_trace_dispatch(**kwargs):

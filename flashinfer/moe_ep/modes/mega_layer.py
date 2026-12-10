@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 import weakref
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -32,12 +33,18 @@ if TYPE_CHECKING:
     from ..tensors import EplbRouting, MoEEpTensors
 
 
+@dataclasses.dataclass(frozen=True)
+class _WorkspaceScratchGroup:
+    workspaces: tuple[Any, ...]
+    kernels: tuple[MegaKernelBackend, ...]
+
+
 class MoEEpMegaWorkspace:
     """Capacity-profile handle owned by one MegaMoE layer.
 
-    Create handles with :meth:`MoEEpMegaLayer.create_workspace`; do not
-    construct them directly. Fixed workspaces keep stable addresses until
-    destruction. Automatic selection can replace output and scratch storage
+    Create handles with :meth:`MoEEpMegaLayer.create_workspace` or
+    :meth:`MoEEpMegaLayer.create_workspace_group`. Fixed workspaces keep
+    stable addresses until destruction. Automatic selection can replace output and scratch storage
     before capture; reacquire output views after selection. Once captured, an
     explicit handle keeps its configuration and addresses until destruction.
     A stable returned-output address additionally requires
@@ -54,11 +61,13 @@ class MoEEpMegaWorkspace:
         backend_workspace: Any,
         *,
         kernel: MegaKernelBackend | None = None,
+        scratch_group: _WorkspaceScratchGroup | None = None,
     ) -> None:
         self._layer_ref = weakref.ref(layer)
         self._fleet_params = fleet_params
         self._backend_workspace = backend_workspace
         self._kernel = kernel if kernel is not None else layer._kernel
+        self._scratch_group = scratch_group
         self._destroyed = False
 
     @property
@@ -238,13 +247,14 @@ class MoEEpMegaLayer(nn.Module):
         *,
         live_tokens: int | None = None,
         knobs: dict[str, Any] | None = None,
+        kernel_variant: str | None = None,
     ) -> MoEEpMegaWorkspace:
         """Allocate one reusable capacity profile for this layer.
 
-        The handle reuses this layer's transformed weights. ``knobs=None``
-        inherits the layer's configuration. A dictionary selects fixed knobs
-        for this handle and is copied before allocation. The default workspace
-        must not already be allocated when overriding its profile.
+        The handle reuses this layer's transformed weights. Omit
+        ``kernel_variant`` and ``knobs`` to inherit the layer's configuration.
+        A dictionary selects fixed knobs and is copied before allocation.
+        The default workspace must be unallocated when overriding its profile.
 
         Fixed configurations allow one handle per capacity/profile. Backends
         supporting automatic handles allocate independent storage on every
@@ -259,7 +269,92 @@ class MoEEpMegaLayer(nn.Module):
         Call collectively with matching arguments on all EP ranks before
         capture.
         """
+        fleet_params, kernel, is_default, automatic = self._workspace_request(
+            max_tokens_per_rank,
+            live_tokens=live_tokens,
+            knobs=knobs,
+            kernel_variant=kernel_variant,
+        )
+        kernel.validate_init(self._bootstrap, fleet_params)
+        if is_default and self._workspace is not None and not automatic:
+            # Transfer the lazy default's pooled reference to the explicit handle.
+            backend_workspace = self._workspace
+            self._workspace = None
+        else:
+            backend_workspace = kernel.prepare_workspace(self._bootstrap, fleet_params)
+        return self._register_workspace(
+            fleet_params, kernel, backend_workspace, is_default
+        )
 
+    def create_workspace_group(
+        self, profiles: Sequence[dict[str, Any]]
+    ) -> tuple[MoEEpMegaWorkspace, ...]:
+        """Allocate fixed MegaMoE workspaces with one rank-local scratch allocation.
+
+        Each profile is a dictionary of :meth:`create_workspace` arguments.
+        Call on all EP ranks with the same profile order before capture.
+        Run forwards and graph replays using the group in order on one stream.
+        Retire graphs before destroying their handles.
+        """
+        if self._destroyed:
+            raise MoEEpConfigError("MegaMoE layer has been destroyed")
+        requests = []
+
+        def prepare_plans():
+            if len(profiles) < 2:
+                raise MoEEpConfigError("scratch sharing requires at least two profiles")
+            seen = set()
+            for profile in profiles:
+                request = self._workspace_request(**profile)
+                fleet, kernel, is_default, automatic = request
+                if automatic:
+                    raise MoEEpConfigError("select fixed knobs before sharing scratch")
+                if is_default and self._workspace is not None:
+                    raise MoEEpConfigError("the default workspace is already allocated")
+                key = (fleet.max_tokens_per_rank, fleet.tuning_live_tokens)
+                if key in seen:
+                    raise MoEEpConfigError("duplicate MegaMoE workspace profile")
+                seen.add(key)
+                requests.append(request)
+            return tuple((kernel, fleet) for fleet, kernel, _, _ in requests)
+
+        workspaces: tuple[Any, ...]
+        if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+            from ..backends.mega.kernel.sm100.shared_scratch import (
+                acquire_shared_scratch_group,
+            )
+
+            workspaces = acquire_shared_scratch_group(
+                self._kernel, self._bootstrap, prepare_plans
+            )
+        else:
+            from ..backends.mega.kernel.sm107.shared_scratch import (
+                acquire_shared_scratch_group as acquire_rubin_group,
+            )
+
+            workspaces = acquire_rubin_group(
+                self._kernel, self._bootstrap, prepare_plans
+            )
+        scratch_group = _WorkspaceScratchGroup(
+            workspaces, tuple(kernel for _, kernel, _, _ in requests)
+        )
+        return tuple(
+            self._register_workspace(
+                fleet, kernel, workspace, is_default, scratch_group=scratch_group
+            )
+            for (fleet, kernel, is_default, _), workspace in zip(
+                requests, workspaces, strict=True
+            )
+        )
+
+    def _workspace_request(
+        self,
+        max_tokens_per_rank: int,
+        *,
+        live_tokens: int | None = None,
+        knobs: dict[str, Any] | None = None,
+        kernel_variant: str | None = None,
+    ) -> tuple[FleetParams, MegaKernelBackend, bool, bool]:
         if isinstance(max_tokens_per_rank, bool) or not isinstance(
             max_tokens_per_rank, int
         ):
@@ -306,21 +401,34 @@ class MoEEpMegaLayer(nn.Module):
             and live_tokens == self._fleet_params.tuning_live_tokens
         )
         kernel = self._kernel
-        if knobs is not None:
-            if not isinstance(knobs, dict):
-                raise TypeError("workspace knobs must be a dictionary or None")
-            if (
-                not dataclasses.is_dataclass(self._megakernel_config)
-                or isinstance(self._megakernel_config, type)
-                or not hasattr(self._megakernel_config, "knobs")
+        if knobs is not None and not isinstance(knobs, dict):
+            raise TypeError("workspace knobs must be a dictionary or None")
+        if knobs is not None or kernel_variant is not None:
+            if not dataclasses.is_dataclass(self._megakernel_config) or isinstance(
+                self._megakernel_config, type
             ):
-                raise MoEEpConfigError("this MegaMoE backend does not support knobs")
+                raise MoEEpConfigError(
+                    "this MegaMoE backend does not support workspace overrides"
+                )
+            overrides: dict[str, Any] = {}
+            if knobs is not None:
+                if not hasattr(self._megakernel_config, "knobs"):
+                    raise MoEEpConfigError(
+                        "this MegaMoE backend does not support knobs"
+                    )
+                overrides["knobs"] = deepcopy(knobs)
+            if kernel_variant is not None:
+                if not hasattr(self._megakernel_config, "kernel_variant"):
+                    raise MoEEpConfigError(
+                        "this MegaMoE backend does not support kernel_variant"
+                    )
+                overrides["kernel_variant"] = kernel_variant
             if is_default_profile and self._workspace is not None:
                 raise MoEEpConfigError(
-                    "cannot override knobs for an already allocated default workspace"
+                    "cannot override an already allocated default workspace"
                 )
             kernel = create_mega_kernel(
-                dataclasses.replace(self._megakernel_config, knobs=deepcopy(knobs))
+                dataclasses.replace(self._megakernel_config, **overrides)
             )
             kernel.bind_ep_bootstrap(self._bootstrap)
         fleet_params = dataclasses.replace(
@@ -328,23 +436,27 @@ class MoEEpMegaLayer(nn.Module):
             max_tokens_per_rank=max_tokens_per_rank,
             tuning_live_tokens=live_tokens,
         )
-        kernel.validate_init(self._bootstrap, fleet_params)
-        if is_default_profile and self._workspace is not None and not automatic:
-            # Transfer the already-lazy-allocated default profile into the
-            # explicit handle without acquiring a second pooled reference.
-            backend_workspace = self._workspace
-            self._workspace = None
-        else:
-            backend_workspace = kernel.prepare_workspace(
-                self._bootstrap,
-                fleet_params,
-            )
+        return fleet_params, kernel, is_default_profile, automatic
+
+    def _register_workspace(
+        self,
+        fleet_params: FleetParams,
+        kernel: MegaKernelBackend,
+        backend_workspace: Any,
+        is_default: bool,
+        *,
+        scratch_group: _WorkspaceScratchGroup | None = None,
+    ) -> MoEEpMegaWorkspace:
         handle = MoEEpMegaWorkspace(
-            self, fleet_params, backend_workspace, kernel=kernel
+            self,
+            fleet_params,
+            backend_workspace,
+            kernel=kernel,
+            scratch_group=scratch_group,
         )
         self._workspaces[id(handle)] = handle
         if (
-            is_default_profile
+            is_default
             and self._workspace is None
             and self._default_workspace_handle is None
         ):
@@ -388,7 +500,21 @@ class MoEEpMegaLayer(nn.Module):
             )
         backend_workspace = workspace._backend_workspace
         if backend_workspace is not None:
-            workspace._kernel.destroy(backend_workspace)
+            scratch_group = workspace._scratch_group
+            if scratch_group is None:
+                workspace._kernel.destroy(backend_workspace)
+            else:
+                from ..core.kernel.workspace_pool import release_workspace
+
+                workspace._kernel._forget_local_workspace_state(backend_workspace)
+                if release_workspace(scratch_group.workspaces):
+                    members = zip(
+                        scratch_group.kernels, scratch_group.workspaces, strict=True
+                    )
+                    for kernel, member in reversed(tuple(members)):
+                        kernel._forget_workspace_state(member)
+                        member.destroy()
+                workspace._scratch_group = None
             self._forward_signatures.pop(id(backend_workspace), None)
             if self._staged_workspace is backend_workspace:
                 self._staged_kernel = None

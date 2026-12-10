@@ -32,6 +32,39 @@ void CheckNccl(ncclResult_t result, const char* operation) {
   TORCH_CHECK(result == ncclSuccess, operation, ": ", ncclGetErrorString(result));
 }
 
+template <typename Memory>
+size_t WindowOffset(Memory* memory) {
+  if constexpr (requires { memory->get_window_offset(); }) {
+    return memory->get_window_offset();
+  } else {
+    // Older PyTorch windows start at the data buffer, without a signal-pad prefix.
+    return memory->get_offset();
+  }
+}
+
+#if defined(NCCL_HAS_SYMMEM_DEVICE_SUPPORT) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
+template <typename Manager>
+ncclDevComm& DeviceCommunicator(Manager& manager, const std::string& group_name) {
+  static constexpr char kDevcommKey[] = "flashinfer_decode_cp_a2a_lse_reduce";
+  if constexpr (requires(ncclDevComm value) {
+                  manager.get_devcomm(group_name, kDevcommKey);
+                  manager.register_devcomm(group_name, value, kDevcommKey);
+                }) {
+    auto devcomm = manager.get_devcomm(group_name, kDevcommKey);
+    if (!devcomm) {
+      ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+      ncclDevComm value;
+      CheckNccl(ncclDevCommCreate(manager.get_comm(group_name), &reqs, &value),
+                "ncclDevCommCreate failed in decode_cp_a2a_lse_reduce");
+      devcomm = manager.register_devcomm(group_name, value, kDevcommKey);
+    }
+    return devcomm->get();
+  } else {
+    TORCH_CHECK(false, "decode_cp_a2a_lse_reduce requires PyTorch's named NCCL communicator API");
+  }
+}
+#endif
+
 template <typename T, bool BaseE, bool RowDistributed>
 void launch_fused_impl(const T* partial_o, const float* partial_lse, unsigned char* workspace,
                        ncclWindow_t window, size_t signal_window_offset,
@@ -111,7 +144,8 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
                           const at::Tensor& workspace, int64_t cp_rank, int64_t cp_size,
                           bool is_lse_base_on_e, const std::string& group_name,
                           const std::optional<at::Tensor>& mask) {
-#ifdef NCCL_HAS_DEVCOMM
+// PyTorch 2.13 exposes device support without defining NCCL_HAS_DEVCOMM.
+#if defined(NCCL_HAS_SYMMEM_DEVICE_SUPPORT) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   TORCH_CHECK(partial_o.is_cuda(), "partial_o must be a CUDA tensor");
   TORCH_CHECK(partial_lse.is_cuda(), "partial_lse must be a CUDA tensor");
   TORCH_CHECK(workspace.is_cuda(), "workspace must be a CUDA tensor");
@@ -179,18 +213,7 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
   TORCH_CHECK(nccl_hdl->get_group_name() == group_name,
               "workspace was rendezvoused with a different process group");
   auto& manager = NCCLDevCommManager::get(partial_o.device());
-  ncclComm_t comm = manager.get_comm(group_name);
-
-  static constexpr char kDevcommKey[] = "flashinfer_decode_cp_a2a_lse_reduce";
-  auto devcomm_opt = manager.get_devcomm(group_name, kDevcommKey);
-  if (!devcomm_opt) {
-    ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-    ncclDevComm devcomm;
-    CheckNccl(ncclDevCommCreate(comm, &reqs, &devcomm),
-              "ncclDevCommCreate failed in decode_cp_a2a_lse_reduce");
-    devcomm_opt = manager.register_devcomm(group_name, devcomm, kDevcommKey);
-  }
-  ncclDevComm& devcomm = devcomm_opt->get();
+  ncclDevComm& devcomm = DeviceCommunicator(manager, group_name);
   TORCH_CHECK(devcomm.nRanks == cp_size, "cp_size does not match the workspace group");
   TORCH_CHECK(devcomm.rank == cp_rank, "cp_rank does not match the workspace group");
   TORCH_CHECK(devcomm.lsaSize == cp_size,
@@ -203,7 +226,8 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
   TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % 16 == 0,
               "workspace must be 16-byte aligned");
   const size_t payload_offset = PayloadOffset(cp_size);
-  TORCH_CHECK((nccl_hdl->get_window_offset() + payload_offset) % 16 == 0,
+  const size_t window_base_offset = WindowOffset(nccl_hdl);
+  TORCH_CHECK((window_base_offset + payload_offset) % 16 == 0,
               "payload offset within the NCCL symmetric window must be 16-byte aligned");
 
   const size_t workspace_bytes = static_cast<size_t>(workspace.numel());
@@ -228,7 +252,6 @@ at::Tensor dcp_lse_reduce(const at::Tensor& partial_o, const at::Tensor& partial
   const size_t rows_per_slot = static_cast<size_t>(cp_size) * max_tokens * local_heads;
   const size_t slot_out_bytes = rows_per_slot * head_dim * partial_o.element_size();
   const size_t slot_lse_bytes = rows_per_slot * sizeof(float);
-  const size_t window_base_offset = nccl_hdl->get_window_offset();
   const size_t signal_window_offset = window_base_offset + kMetadataBytes;
   const size_t out_region_window_offset = window_base_offset + payload_offset;
   const size_t lse_region_window_offset = out_region_window_offset + kNumSlots * slot_out_bytes;

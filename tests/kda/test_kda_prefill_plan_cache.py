@@ -391,11 +391,12 @@ def test_bf16_checkpoint_rows_keep_the_bf16_carrier_on_fp32_state():
 def test_dense_h12_beta_matches_the_strided_carrier_on_the_unbounded_gate(
     lengths, checkpoints
 ):
-    # Serving hands beta over as a strided slice of a wider allocation; a dense
-    # [tokens, 12] beta (token stride == heads) selects the pair-packed beta
-    # TensorMap instead of the padded carrier.  Both layouts must be exported
-    # for the unbounded gate (Kimi-Linear) and produce the same bits, on the
-    # sequential body and on the affine split alike.
+    # Serving hands beta over as a strided slice of a wider allocation; on the
+    # sequential body a dense [tokens, 12] beta (token stride == heads) selects
+    # the pair-packed beta TensorMap instead of the padded carrier, which the
+    # affine split's parts read for both layouts.  Both layouts must be
+    # exported for the unbounded gate (Kimi-Linear) and produce the same bits,
+    # on the sequential body and on the affine split alike.
     d = _inputs(lengths, 12, seed=31)
     if kda_prefill_supports_fp32_checkpoints(lower_bound=None):
         d["state_checkpoints"] = torch.zeros_like(
@@ -409,6 +410,67 @@ def test_dense_h12_beta_matches_the_strided_carrier_on_the_unbounded_gate(
     d["beta"] = d["beta"].contiguous()
     assert d["beta"].stride(1) == 12
     _run(d, checkpoints=checkpoints)
+    _assert_same(_snapshot(d), want)
+
+
+@pytest.mark.parametrize(
+    "lengths,heads,checkpoints",
+    [
+        ([8192], 4, False),
+        ([8192], 8, False),
+        ([8192], 12, True),
+        ([2048, 8192], 16, True),
+    ],
+)
+def test_dense_beta_takes_the_serving_windows_bitwise(lengths, heads, checkpoints):
+    # Every BF16 part of the affine split runs on the serving ABI whatever the
+    # beta pitch, so a dense beta (token stride == heads) takes the window
+    # programs of the strided slice serving hands over: the map-fold main and,
+    # on the bounded gate, the merging correction.  Both produce the same bits.
+    import flashinfer.cake_kda_tf32_runtime as runtime
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    d = _inputs(lengths, heads, seed=37)
+    pool = d["pool"].clone()
+    assert d["beta"].stride(1) != heads
+    strided = _run(d, checkpoints=checkpoints, lower_bound=-5.0)
+    want = _snapshot(d)
+    d["pool"].copy_(pool)
+    d["out"].zero_()
+    d["state_checkpoints"].zero_()
+    d["beta"] = d["beta"].contiguous()
+    assert d["beta"].stride(1) == heads
+    dense = _run(d, checkpoints=checkpoints, lower_bound=-5.0)
+    schedule = str(dense.schedule)
+    assert "affine" in schedule and schedule == str(strided.schedule)
+    assert ("_mapfold" in schedule) == (
+        runtime._chain_map_fold_enabled() and runtime._chain_map_fold_routed(device)
+    )
+    assert ("_correction_merge" in schedule) == (
+        runtime._fused_affine_epilogue_enabled()
+        and runtime._correction_merge_routed(device)
+    )
+    _assert_same(_snapshot(d), want)
+
+
+@pytest.mark.parametrize("lengths,heads", [([8192], 4), ([4096], 16), ([4096] * 4, 4)])
+def test_unbounded_dense_beta_takes_the_composite_of_the_strided_slice_bitwise(
+    lengths, heads
+):
+    # Without checkpoint rows, an unbounded call on the FP32 pool takes the
+    # composite where it beats the owner/helper split, whatever the beta pitch:
+    # a dense beta runs the windows of the strided slice, with the same bits.
+    d = _inputs(lengths, heads, seed=41)
+    pool = d["pool"].clone()
+    strided = _run(d, checkpoints=False)
+    want = _snapshot(d)
+    d["pool"].copy_(pool)
+    d["out"].zero_()
+    d["beta"] = d["beta"].contiguous()
+    assert d["beta"].stride(1) == heads
+    dense = _run(d, checkpoints=False)
+    schedule = str(dense.schedule)
+    assert "affine" in schedule and schedule == str(strided.schedule)
     _assert_same(_snapshot(d), want)
 
 
@@ -876,24 +938,25 @@ def test_affine_fp32_rows_in_place_match_the_window_merge_bitwise(monkeypatch, l
 
 
 @pytest.mark.parametrize(
-    "lengths,checkpoints",
+    "lengths,heads,checkpoints",
     [
-        ([8192], True),
-        ([3000, 13384], True),
-        ([1000, 12000, 3384], True),
-        ([4096], False),
-        ([8192, 4096], False),
+        ([8192], 16, True),
+        ([3000, 13384], 16, True),
+        ([1000, 12000, 3384], 16, True),
+        ([4096], 16, False),
+        # without rows, two sequences take the composite at up to 16 tasks
+        ([8192, 4096], 8, False),
     ],
 )
 def test_affine_apply_route_matches_the_correction_chain(
-    monkeypatch, lengths, checkpoints
+    monkeypatch, lengths, heads, checkpoints
 ):
     # The apply route replaces the composite's correction and map chains with
     # the exported chunk operators (pair-map producer, prefix-product chain and
     # the fused apply kernel).  Same math, different BF16 operator order: the
     # output agrees with the chain to one BF16 ulp, the FP32 pool and rows to
     # a few 1e-3 on window-boundary rows, never bitwise by construction.
-    d = _inputs(lengths, 16, seed=13)
+    d = _inputs(lengths, heads, seed=13)
     d["state_checkpoints"] = torch.zeros_like(
         d["state_checkpoints"], dtype=torch.float32
     )

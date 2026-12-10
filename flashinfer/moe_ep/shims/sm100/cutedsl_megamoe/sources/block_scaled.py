@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 
 import torch
@@ -502,6 +503,23 @@ class BlockScaledSymmBuffer:
     """
 
     _architecture: str
+    device: torch.device
+    kernel: Any
+    sf_cols: int
+    local_workspace: torch.Tensor
+    tmp_workspace: torch.Tensor | None
+    shared_workspace: torch.Tensor | None
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    topk_idx: torch.Tensor
+    topk_weights: torch.Tensor
+    _pre_reduced_activation: torch.Tensor | None
+    _pre_reduced_activation_sf: torch.Tensor | None
+    output_activation: torch.Tensor
+    fc1_alpha: torch.Tensor | None
+    fc2_alpha: torch.Tensor | None
+    fc1_norm_const: torch.Tensor | None
+    fc1_activation_per_token_scale: torch.Tensor | None
 
     @staticmethod
     def _require_device() -> None:
@@ -513,53 +531,23 @@ class BlockScaledSymmBuffer:
             "An architecture adapter must select the compiler target."
         )
 
-    def __init__(self, config: BlockScaledMoeConfig, *, process_group=None) -> None:
+    def __init__(
+        self, config: BlockScaledMoeConfig, *, process_group=None, _prepared=None
+    ) -> None:
         """Allocate staging, output and kernel storage collectively before capture."""
-        self.config: BlockScaledMoeConfig = config
+        self.config = config
         self._process_group = process_group
-        prepared = comm.prepare_local(
-            self._prepare_session_local,
-            config.world_size,
-            process_group,
-            phase="session local allocation",
-        )
-        self.device = prepared.pop("device")
-        self.kernel = prepared.pop("kernel")
-        self.sf_cols = prepared.pop("sf_cols")
-        self.topk_idx = prepared.pop("topk_idx")
-        self.__dict__.update(prepared)
-        self._tuning_state = AutoTuningState()
-        cfg = config
-        kernel = self.kernel
-        tokens = cfg.padded_tokens_per_rank
-
-        # Staging tensors. Activation / SF / scores are pulled by peer dispatch
-        # warps, so they live on the symmetric heap; the routing indices are a
-        # local (16B-aligned) int32 tensor read by this rank's router only.
-        if cfg.quant_kind == "nvfp4":
-            self.x = comm.sym_zeros((tokens, cfg.hidden // 2), cfg.torch_act_data_dtype)
-        else:
-            self.x = comm.sym_zeros((tokens, cfg.hidden), cfg.torch_act_data_dtype)
-        self.x_sf = comm.sym_zeros((tokens, self.sf_cols), cfg.torch_act_sf_dtype)
-        self.topk_weights = comm.sym_zeros((tokens, cfg.num_topk), torch.float32)
-
-        # In-kernel reduce: the combine peer-writes (red.add) each topk term
-        # straight into the output, so it must live on the SYMMETRIC heap and
-        # start zeroed; the separate-reduce path only sees local stores.
-        if cfg.reduce_topk_in_kernel:
-            self.output_activation = comm.sym_zeros(
-                (tokens, cfg.hidden), torch.bfloat16
+        self._shared_scratch = _prepared is not None
+        if _prepared is None:
+            _prepared = comm.prepare_local(
+                lambda: self._prepare_session_local(config),
+                config.world_size,
+                process_group,
+                phase="session local allocation",
             )
-
-        self.fc1_activation_per_token_scale = (
-            comm.sym_zeros((tokens,), torch.float32)
-            if getattr(cfg, "enable_fc1_activation_per_token_scale", False)
-            else None
-        )
-        if self.fc1_activation_per_token_scale is not None:
-            self.fc1_activation_per_token_scale.fill_(1)
-
-        self._allocate_kernel_workspace(kernel, local_workspace=self.local_workspace)
+        self.__dict__.update(_prepared)
+        self._tuning_state = AutoTuningState()
+        self._allocate_session_symmetric(grouped=self._shared_scratch)
 
         self._compiled: Optional[Any] = None
         self._launch_key: Optional[tuple] = None
@@ -571,18 +559,24 @@ class BlockScaledSymmBuffer:
         self._tuning_inputs: tuple[MoEEpTensors, bool] | None = None
         self._destroyed = False
 
-        self._validate_batch_invariant_scalars()
-
-    def _prepare_session_local(self) -> dict:
-        """Finish every local allocation before entering the symmetric heap."""
+    @classmethod
+    def _prepare_device(cls) -> torch.device:
         comm.ensure_not_capturing("block-scaled mega workspace allocation")
-        self._require_device()
-        self._configure_dsl()
-        cfg = self.config
+        cls._require_device()
+        cls._configure_dsl()
         device = torch.device("cuda", torch.cuda.current_device())
         # The driver occupancy query needs a current primary context.
         torch.cuda.current_stream(device)
-        kernel = self._build_kernel(cfg)
+        return device
+
+    @classmethod
+    def _prepare_session_local(
+        cls, cfg, *, device=None, kernel=None, scratch=None
+    ) -> dict:
+        """Finish every local allocation before entering the symmetric heap."""
+        if kernel is None:
+            device = cls._prepare_device()
+            kernel = cls._build_kernel(cfg)
         prepared = dict(
             device=device,
             kernel=kernel,
@@ -606,8 +600,12 @@ class BlockScaledSymmBuffer:
                     device=device,
                 )
             ),
-            local_workspace=self._prepare_kernel_workspace_local(kernel),
-            tmp_workspace=self._prepare_kernel_tmp_local(kernel),
+            local_workspace=cls._prepare_kernel_workspace_local(kernel),
+            tmp_workspace=(
+                cls._prepare_kernel_tmp_local(cfg, kernel)
+                if scratch is None
+                else scratch
+            ),
         )
         for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
             prepared[name] = (
@@ -624,6 +622,109 @@ class BlockScaledSymmBuffer:
         if prepared["topk_idx"].data_ptr() % 16:
             raise RuntimeError("routing index tensor must be 16-byte aligned.")
         return prepared
+
+    @classmethod
+    def _prepare_shared_scratch_group(cls, configs, process_group) -> tuple[dict, ...]:
+        def prepare():
+            device = cls._prepare_device()
+            kernels = tuple(
+                cls._build_kernel(config, separate_tmp=True) for config in configs
+            )
+            if any(
+                not getattr(kernel, "separate_tmp_buffer", False) for kernel in kernels
+            ):
+                raise ValueError(
+                    "shared scratch requires separate NVLink temporary storage"
+                )
+            sizes = tuple(
+                max(int(kernel.get_tmp_buffer_bytes()), 1) for kernel in kernels
+            )
+            scratch = torch.empty((max(sizes),), dtype=torch.uint8, device=device)
+            return tuple(
+                cls._prepare_session_local(
+                    cfg, device=device, kernel=kernel, scratch=scratch[:nbytes]
+                )
+                for cfg, kernel, nbytes in zip(configs, kernels, sizes, strict=True)
+            )
+
+        return comm.prepare_local(
+            prepare,
+            configs[0].world_size,
+            process_group,
+            phase="shared scratch allocation",
+        )
+
+    def _allocate_session_symmetric(self, *, grouped: bool) -> None:
+        cfg = self.config
+        tokens = cfg.padded_tokens_per_rank
+        columns = cfg.hidden // 2 if cfg.quant_kind == "nvfp4" else cfg.hidden
+        sizes: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+            "x": ((tokens, columns), cfg.torch_act_data_dtype),
+            "x_sf": ((tokens, self.sf_cols), cfg.torch_act_sf_dtype),
+            "topk_weights": ((tokens, cfg.num_topk), torch.float32),
+        }
+        if cfg.reduce_topk_in_kernel:
+            sizes["output_activation"] = ((tokens, cfg.hidden), torch.bfloat16)
+        self.fc1_activation_per_token_scale = None
+        if getattr(cfg, "enable_fc1_activation_per_token_scale", False):
+            sizes["fc1_activation_per_token_scale"] = ((tokens,), torch.float32)
+        shared_bytes = int(self.kernel._device_workspace.total_bytes("shared"))
+        sizes["shared_workspace"] = ((max(shared_bytes, 1),), torch.uint8)
+
+        def bind():
+            if self.fc1_activation_per_token_scale is not None:
+                self.fc1_activation_per_token_scale.fill_(1)
+            self._bind_kernel_workspace(self.kernel)
+            self._validate_batch_invariant_scalars()
+
+        if not grouped:
+            for name, (shape, dtype) in sizes.items():
+                setattr(self, name, comm.sym_zeros(shape, dtype))
+            comm.prepare_local(
+                bind,
+                cfg.world_size,
+                self._process_group,
+                phase="symmetric workspace binding",
+            )
+            return
+
+        byte_sizes = {
+            name: math.prod(shape) * dtype.itemsize
+            for name, (shape, dtype) in sizes.items()
+        }
+        roots: dict[str, Any] = {}
+
+        def bind_group():
+            for name, (shape, dtype) in sizes.items():
+                setattr(
+                    self,
+                    name,
+                    comm.zero_sym_view(roots[name], shape, dtype, byte_sizes[name]),
+                )
+            bind()
+
+        try:
+            # Keep each raw root before rank-local conversion and pointer binding.
+            for name, nbytes in byte_sizes.items():
+                roots[name] = comm.prepare_local(
+                    partial(comm.sym_empty_bytes, nbytes),
+                    cfg.world_size,
+                    self._process_group,
+                    phase=f"symmetric workspace allocation ({name})",
+                )
+            comm.prepare_local(
+                bind_group,
+                cfg.world_size,
+                self._process_group,
+                phase="symmetric workspace binding",
+            )
+        except Exception:
+            torch.cuda.synchronize()
+            self._pre_reduced_activation = self._pre_reduced_activation_sf = None
+            for name, root in reversed(tuple(roots.items())):
+                setattr(self, name, None)
+                comm.free_sym_root(root)
+            raise
 
     def _validate_batch_invariant_scalars(self) -> None:
         if not self.config.batch_invariant:
@@ -647,7 +748,8 @@ class BlockScaledSymmBuffer:
         self._validate_batch_invariant_scalars()
         return block_scaled_batch_invariant_fingerprint(self.config)
 
-    def _prepare_kernel_workspace_local(self, kernel) -> torch.Tensor:
+    @staticmethod
+    def _prepare_kernel_workspace_local(kernel) -> torch.Tensor:
         workspace = kernel._device_workspace
         local_bytes = int(workspace.total_bytes("local"))
         local = torch.zeros((max(local_bytes, 1),), dtype=torch.uint8, device="cuda")
@@ -655,8 +757,9 @@ class BlockScaledSymmBuffer:
             raise RuntimeError("block-scaled mega workspaces must be 128-byte aligned.")
         return local
 
-    def _prepare_kernel_tmp_local(self, kernel) -> torch.Tensor | None:
-        if self.config.kernel_variant != "inference":
+    @staticmethod
+    def _prepare_kernel_tmp_local(cfg, kernel) -> torch.Tensor | None:
+        if cfg.kernel_variant != "inference":
             return None
         return torch.empty(
             (max(int(kernel.get_tmp_buffer_bytes()), 1),),
@@ -674,16 +777,14 @@ class BlockScaledSymmBuffer:
             local_workspace, self.tmp_workspace = comm.prepare_local(
                 lambda: (
                     self._prepare_kernel_workspace_local(kernel),
-                    self._prepare_kernel_tmp_local(kernel),
+                    self._prepare_kernel_tmp_local(cfg, kernel),
                 ),
                 cfg.world_size,
                 getattr(self, "_process_group", None),
                 phase="kernel local allocation",
             )
         self.local_workspace = local_workspace
-        self.shared_workspace: torch.Tensor | None = comm.sym_zeros(
-            (max(shared_bytes, 1),), torch.uint8
-        )
+        self.shared_workspace = comm.sym_zeros((max(shared_bytes, 1),), torch.uint8)
         comm.prepare_local(
             lambda: self._bind_kernel_workspace(kernel),
             cfg.world_size,
@@ -734,7 +835,7 @@ class BlockScaledSymmBuffer:
         self._peer_offsets = peer_offsets
 
     @classmethod
-    def _build_kernel(cls, cfg: BlockScaledMoeConfig):
+    def _build_kernel(cls, cfg: BlockScaledMoeConfig, *, separate_tmp: bool = False):
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
 
@@ -887,12 +988,16 @@ class BlockScaledSymmBuffer:
             impl_fields["topk_reduce_persistent"] = getattr(
                 cfg, "use_persistent_finalize_kernel", False
             )
-        kernel_cls = (
-            BlackwellInferenceGenphaseMegaMoE
-            if cfg.kernel_variant == "genphase"
-            else BlackwellInferenceMegaMoE
-        )
-        return kernel_cls(problem_desc, ImplDesc(impl_fields))
+        impl_desc = ImplDesc(impl_fields)
+        if cfg.kernel_variant == "genphase":
+            return (
+                BlackwellInferenceGenphaseMegaMoE(
+                    problem_desc, impl_desc, separate_tmp_buffer=True
+                )
+                if separate_tmp
+                else BlackwellInferenceGenphaseMegaMoE(problem_desc, impl_desc)
+            )
+        return BlackwellInferenceMegaMoE(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -934,7 +1039,7 @@ class BlockScaledSymmBuffer:
             "stream": _cu_stream(stream),
             **(
                 {"tmp_buffer": _to_cute_ptr(self.tmp_workspace)}
-                if self.config.kernel_variant == "inference"
+                if self.tmp_workspace is not None
                 else {}
             ),
             **{
@@ -991,6 +1096,7 @@ class BlockScaledSymmBuffer:
         if self.config.batch_invariant and getattr(
             self.config, "use_custom_finalize", False
         ):
+            assert self._pre_reduced_activation is not None
             self._pre_reduced_activation.zero_()
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
@@ -1001,10 +1107,12 @@ class BlockScaledSymmBuffer:
             invalid = (self.topk_idx < 0) | (
                 self.topk_idx >= self.config.num_total_experts
             )
+            assert self._pre_reduced_activation is not None
             self._pre_reduced_activation.masked_fill_(invalid.unsqueeze(-1), 0)
             if self.config.combine_dtype != "bf16":
                 # Clear BF16 amax for NVFP4; E8M0 byte 127 is unit scale for MXFP8.
                 sf_byte = 0 if self.config.combine_dtype == "nvfp4" else 127
+                assert self._pre_reduced_activation_sf is not None
                 self._pre_reduced_activation_sf.masked_fill_(
                     invalid.unsqueeze(-1), sf_byte
                 )
@@ -1018,6 +1126,10 @@ class BlockScaledSymmBuffer:
 
         def prepare_replacement():
             comm.ensure_not_capturing("Blackwell tuning winner installation")
+            if self._shared_scratch:
+                raise RuntimeError(
+                    "cannot retune a Blackwell workspace with shared scratch"
+                )
             if self._destroyed or self._tuning_state.graph_captured:
                 raise RuntimeError(
                     "cannot tune a destroyed or captured Blackwell workspace"
@@ -1036,7 +1148,7 @@ class BlockScaledSymmBuffer:
             if sf_cols != self.sf_cols:
                 raise ValueError("tuning cannot change the staged scale layout")
             local = self._prepare_kernel_workspace_local(kernel)
-            tmp = self._prepare_kernel_tmp_local(kernel)
+            tmp = self._prepare_kernel_tmp_local(config, kernel)
             output = self.output_activation
             if config.reduce_topk_in_kernel != self.config.reduce_topk_in_kernel:
                 output = (

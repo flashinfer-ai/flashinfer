@@ -52,6 +52,13 @@ from .cascade import (
 from .cascade import merge_state as merge_state
 from .cascade import merge_state_in_place as merge_state_in_place
 from .cascade import merge_states as merge_states
+from .cake_deco_fp8_attention import (
+    DecoFP8AttentionRunner as DecoFP8AttentionRunner,
+)
+from .cake_deco_fp8_attention import (
+    deco_fp8_attention_workspace_bytes as deco_fp8_attention_workspace_bytes,
+)
+from .prefill import deco_fp8_attention as deco_fp8_attention
 from .cake_fmha import (
     cake_batch_context_with_kv_cache as cake_batch_context_with_kv_cache,
 )

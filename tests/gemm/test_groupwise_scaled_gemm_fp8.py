@@ -35,8 +35,10 @@ from flashinfer.utils import get_compute_capability, is_sm12x_supported
 
 # Peak host RSS 124-200 GiB in 9 of 35 flashinfer-ci nightly runs (2026-10),
 # from JIT-building the blockscale GEMM module when no earlier file in the job
-# built it; 2-4 GiB otherwise.
-pytestmark = pytest.mark.node_exclusive
+# built it; 2-4 GiB otherwise. The host-heavy slot keeps that compile away from
+# other host-heavy files without idling the other GPUs; peak GPU memory is
+# about 145 GiB, so the file also keeps its GPU to itself.
+pytestmark = [pytest.mark.host_memory_heavy, pytest.mark.gpu_exclusive]
 
 # Representative cuTile subset: every shape is a fresh tileiras JIT.
 _CUTILE_GEMM_SHAPES = {
@@ -1247,6 +1249,7 @@ def test_grouped_cute_dsl_launch_stream(monkeypatch, k):
     torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_grouped_cute_dsl_noncurrent_device(monkeypatch):
     """Compile and launch on the input device, preserving the caller's context."""
     if torch.cuda.device_count() < 2:
