@@ -62,6 +62,16 @@ def test_profile_inputs_leave_cuda_stream_alone():
     assert torch.equal(torch.rand(8, device="cuda"), expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_profile_inputs_under_cuda_default_device():
+    # The permutations come from a CPU generator, so they must be drawn on the
+    # CPU even when the caller's default device is CUDA.
+    expected = _profile_tse(_helper())
+    with torch.device("cuda"):
+        actual = _profile_tse(_helper())
+    assert torch.equal(actual.cpu(), expected)
+
+
 def test_profile_inputs_do_not_depend_on_global_seed():
     torch.manual_seed(0)
     first = _profile_tse(_helper())

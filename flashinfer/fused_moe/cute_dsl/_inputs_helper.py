@@ -134,9 +134,11 @@ class CuteDslMoEInputsHelper:
         # reseed every CUDA device's default generator, which ``fork_rng``
         # with ``devices=[]`` does not restore, so autotuning would leave the
         # caller's CUDA random stream at this seed on every rank.
+        # ``device="cpu"`` keeps the draw on the generator's device when the
+        # caller runs under a CUDA default device (``with torch.device(...)``).
         generator = torch.Generator(device="cpu").manual_seed(self.seed)
         selection_orders = [
-            torch.randperm(num_tokens, generator=generator)
+            torch.randperm(num_tokens, generator=generator, device="cpu")
             for _ in range(self.num_local_experts)
         ]
 
