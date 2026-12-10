@@ -272,7 +272,7 @@ def test_aot_detects_flash_kda_packed_t1_targets(
             },
             ["sm100a", "sm100f"],
         ),
-        ({"sm103": True}, []),
+        ({"sm100f": True, "flash_kda_decode_sm100f": True}, []),
     ],
 )
 def test_aot_registers_flash_kda_packed_t1_portfolio(
@@ -308,3 +308,42 @@ def test_aot_registers_flash_kda_packed_t1_portfolio(
 
     specs = aot._gen_kda_packed_t1_aot_specs(capabilities)
     assert [spec.name for spec in specs] == expected_names
+
+
+def test_aot_includes_packed_t1_helper_specs(monkeypatch):
+    from flashinfer import aot
+
+    sentinel = SimpleNamespace(name="packed_t1_sentinel")
+    capabilities = {"flash_kda_packed_t1_sm100f": True}
+    calls = []
+
+    def fake_packed_t1_specs(caps):
+        calls.append(caps)
+        return iter([sentinel])
+
+    monkeypatch.setattr(aot, "_gen_kda_packed_t1_aot_specs", fake_packed_t1_specs)
+    monkeypatch.setattr(
+        aot, "gen_spdlog_module", lambda: SimpleNamespace(name="spdlog")
+    )
+    monkeypatch.setattr(aot, "gen_attention", lambda *args: ())
+    monkeypatch.setattr(
+        aot, "gen_cudnn_fmha_module", lambda: SimpleNamespace(name="cudnn")
+    )
+    specs = aot.gen_all_modules(
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        capabilities,
+        add_comm=False,
+        add_gemma=False,
+        add_oai_oss=False,
+        add_moe=False,
+        add_act=False,
+        add_misc=False,
+        add_xqa=False,
+    )
+    assert calls == [capabilities]
+    assert any(spec is sentinel for spec in specs)
