@@ -936,6 +936,71 @@ def test_mm_mxfp8_invalid_ndim():
         )
 
 
+def _at_byte_offset(x, offset):
+    """x's bytes placed `offset` bytes past a 256-byte boundary inside a larger
+    buffer: contiguous, with x's shape, dtype and values."""
+    raw = x.contiguous().view(torch.uint8).reshape(-1)
+    buf = torch.zeros(raw.numel() + 512, dtype=torch.uint8, device=x.device)
+    start = -buf.data_ptr() % 256 + offset
+    placed = buf[start : start + raw.numel()]
+    placed.copy_(raw)
+    return placed.view(x.dtype).view(x.shape)
+
+
+def _mxfp8_operands(m, n, k):
+    torch.manual_seed(0)
+    a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+    a_mx, a_s = mxfp8_quantize(a, is_sf_swizzled_layout=True)
+    b_mx, b_s = mxfp8_quantize(b, is_sf_swizzled_layout=True)
+
+    def run(a_scale, b_scale):
+        return mm_mxfp8(
+            a_mx, b_mx.T, a_scale, b_scale, out_dtype=torch.bfloat16, backend="cute-dsl"
+        )
+
+    def placed(scale, off):
+        if scale == "a_descale":
+            return _at_byte_offset(a_s, off), b_s
+        return a_s, _at_byte_offset(b_s, off)
+
+    return run, placed, a_s, b_s
+
+
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+def test_mm_mxfp8_cute_dsl_rejects_misaligned_block_scales(scale):
+    """A block-scale tensor that does not start on a 16-byte boundary is refused
+    under backend="cute-dsl" when only the block-scaled kernels serve the shape:
+    they read the scales from the address rounded down to 16 bytes and returned
+    a wrong output. The same bytes at a 16-byte aligned offset give the same
+    output as the quantizer's tensor."""
+    _skip_if_unsupported("cute-dsl")
+    run, placed, a_s, b_s = _mxfp8_operands(64, 256, 512)
+    with pytest.raises(ValueError, match="No mm_mxfp8 runner accepts these inputs"):
+        run(*placed(scale, 8))
+    torch.testing.assert_close(run(*placed(scale, 16)), run(a_s, b_s), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+def test_mm_mxfp8_cute_dsl_misaligned_block_scales_run_on_warp_splitk(scale):
+    """At M <= 16 the warp split-K kernel, which reads the scales with 4-byte
+    alignment, serves a block-scale tensor off a 16-byte boundary. At this N the
+    untuned default is the cluster split-K kernel, which misread it."""
+    _skip_if_unsupported("cute-dsl")
+    from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
+
+    if not is_cute_dsl_experimental_available():
+        pytest.skip("warp split-K MXFP8 GEMM needs cutlass.experimental")
+    run, placed, a_s, b_s = _mxfp8_operands(8, 4096, 4096)
+    expected = run(a_s, b_s).float()
+    torch.testing.assert_close(
+        run(*placed(scale, 8)).float(),
+        expected,
+        rtol=1e-2,
+        atol=1e-2 * expected.abs().max().item(),
+    )
+
+
 def test_mm_mxfp8_find_minimum_cosine_similarity():
     """Sweep value scales and enforce a minimum cosine similarity."""
     _skip_if_unsupported()

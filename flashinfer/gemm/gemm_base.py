@@ -8196,6 +8196,14 @@ def _cute_dsl_gemm_mxfp8_runner(
             extras = (str(out.dtype), enable_pdl)
             return (*extras, "low_m_only") if low_m_only else extras
 
+        def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
+            # The kernels take the block scales as raw pointers compiled with a
+            # 16-byte alignment and read a misaligned one from the address
+            # rounded down to 16 bytes. mm_mxfp8 then runs another runner that
+            # accepts the inputs (warp split-K takes 4-byte aligned scales).
+            _, _, a_descale, b_descale, _, _, _ = inputs
+            return a_descale.data_ptr() % 16 == 0 and b_descale.data_ptr() % 16 == 0
+
         def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
             # The tactic budget trims get_valid_tactics() but is not part of the
             # runner's identity. Without this, a winner tuned under a budget is
@@ -8552,6 +8560,12 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
             return (str(out.dtype),)
+
+        def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
+            # Raw block-scale pointers with a 16-byte alignment, as in
+            # CuteDSLMxfp8GemmRunner.
+            _, _, a_descale, b_descale, _, _, _ = inputs
+            return a_descale.data_ptr() % 16 == 0 and b_descale.data_ptr() % 16 == 0
 
         def get_valid_tactics(
             self,
@@ -9426,7 +9440,10 @@ def mm_mxfp8(
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
         - The ``"cute-dsl"`` backend currently requires swizzled 1D scales
-          (``mxfp8_quantize(..., is_sf_swizzled_layout=True)``).
+          (``mxfp8_quantize(..., is_sf_swizzled_layout=True)``) that start at a
+          16-byte aligned address. Scales that are only 4-byte aligned run on
+          its warp split-K kernel where that kernel serves the shape (M <= 16,
+          K <= 5120), and raise otherwise.
         - The ``"cutedsl_low_latency"`` backend requires SM100/SM103, ``M <= 8``,
           ``K % 128 == 0``, and swizzled 1D scales in the 128x4 layout.
         - The ``"trtllm"`` requires b to be quantized with 128x4 swizzle layout and shuffled.
@@ -10157,8 +10174,8 @@ def _cutlass_gemm_fp4_requirement(
 def _cute_dsl_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,  # unused
@@ -10208,6 +10225,17 @@ def _cute_dsl_gemm_fp4_requirement(
                 "CuTe-DSL FP4 GEMM per-token alpha is implemented on SM100/SM103 "
                 f"only, got SM{major}{minor}."
             )
+    # The kernels take the block scales as raw pointers compiled with a 16-byte
+    # alignment (_make_blockscaled_gemm_compile_fn), and read a misaligned one
+    # from the address rounded down to 16 bytes.
+    if a_descale.data_ptr() % 16 or b_descale.data_ptr() % 16:
+        if backend != "cute-dsl":
+            return False
+        raise ValueError(
+            "CuTe-DSL FP4 GEMM requires 16-byte aligned a_descale and b_descale, "
+            f"got data_ptr() % 16 = {a_descale.data_ptr() % 16} and "
+            f"{b_descale.data_ptr() % 16}."
+        )
     _check_cute_dsl_availability()
     _check_cute_dsl_arch(a.device)
     return True
@@ -11938,6 +11966,9 @@ def mm_fp4(
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
+    The cute_dsl backend also requires a_descale and b_descale to start at a 16-byte aligned
+    address, as the quantizers return them; it refuses a scale tensor at a misaligned offset
+    into a larger buffer.
     The cutedsl_low_latency backend uses the same 128x4 scale factor layouts.
 
     Returns
