@@ -694,7 +694,7 @@ def _validate_call(
         )
     else:
         tile_bytes = _mxfp4_weight_tile_bytes(w1, w2)
-        weight_hidden = b.hpc_logical_hidden or b.hidden
+        weight_hidden = getattr(b, "hpc_logical_hidden", 0) or b.hidden
         shapes = (
             (
                 epr,
@@ -703,7 +703,7 @@ def _validate_call(
             ),
             (epr, weight_hidden // 128 * (b.intermediate_hidden // 128), tile_bytes),
         )
-    if b.hpc_tp_partials and not hpc_tp_partials:
+    if getattr(b, "hpc_tp_partials", False) and not hpc_tp_partials:
         raise ValueError("TP-partial workspace requires the TP-partial kernel")
     if hpc_tp_partials:
         if y.shape != (8, m, b.hidden) or y.dtype != torch.bfloat16:
@@ -880,9 +880,9 @@ def mxfp4_mega_moe(
     b = symm_buffer
     m = int(num_tokens if num_tokens is not None else y.shape[-2])
     weight_tile_bytes = _mxfp4_weight_tile_bytes(l1_weights, l2_weights)
-    if b.hpc_logical_hidden and not hpc_blockwise:
+    if not hpc_blockwise and getattr(b, "hpc_logical_hidden", 0):
         raise ValueError("logical-H weights require HPC block-FP8 mode")
-    if b.hpc_canonical_arithmetic and not hpc_blockwise:
+    if not hpc_blockwise and getattr(b, "hpc_canonical_arithmetic", False):
         raise ValueError("HPC canonical arithmetic requires HPC block-FP8 mode")
     situ_beta, situ_linear_beta = float(situ_beta), float(situ_linear_beta)
     if hpc_blockwise and (weight_tile_bytes != FP8_BLOCK_TILE_BYTES or not situ_beta):
@@ -955,9 +955,9 @@ def mxfp4_mega_moe(
             expert_slots is not None,
             b.num_nodes,
             weight_tile_bytes,
-            situ_beta,
-            situ_linear_beta,
         )
+        if situ_beta or situ_linear_beta:
+            extra_jit_args += (situ_beta, situ_linear_beta)
     entry = "megamoe_sm90_mxfp4_fused"
     # Region pointers and mirror links precede the in-kernel copy operands.
     extra_kernel_args: Tuple[Any, ...] = b._remote_args
