@@ -3425,7 +3425,7 @@ def test_trtllm_mla_blackwell_device_row_bindings() -> None:
         assert splitkv["binding"] == _SPLITKV_BINDING
         assert splitkv["arch"] == arch and splitkv["domain"] == "mla_bf16_splitkv"
         assert splitkv["dependencies"] == [
-            "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9",
+            "cake_trtllm_mla_blackwell_e4dd118274f4ce587592",
             "cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed",
             "cake_trtllm_mla_blackwell_26168a31cc8a607d8a15",
             "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b",
