@@ -717,19 +717,19 @@ def _cute_dsl_mm_bf16_requirement(
     tactic: Optional[int] = None,
 ):
     if out_dtype != torch.bfloat16:
-        raise ValueError("The CuTeDSL low-M backend requires bfloat16 output.")
+        raise ValueError("The CuTeDSL backend requires bfloat16 output.")
     if out is not None and out.dtype != torch.bfloat16:
-        raise ValueError("The CuTeDSL low-M backend requires a bfloat16 out tensor.")
+        raise ValueError("The CuTeDSL backend requires a bfloat16 out tensor.")
     if not is_sm100a_supported(a.device):
         raise ValueError(
-            "The CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+."
+            "The CuTeDSL backend requires SM100/SM103/SM107 with CUDA 12.8+."
         )
     if a.ndim != 2 or b.ndim != 2:
-        raise ValueError("The CuTeDSL low-M backend requires 2D inputs.")
+        raise ValueError("The CuTeDSL backend requires 2D inputs.")
     if not a.is_contiguous():
-        raise ValueError("The CuTeDSL low-M backend requires row-major A.")
+        raise ValueError("The CuTeDSL backend requires row-major A.")
     if not b.T.is_contiguous():
-        raise ValueError("The CuTeDSL low-M backend requires column-major B.")
+        raise ValueError("The CuTeDSL backend requires column-major B.")
     if b.shape[0] != a.shape[1]:
         raise ValueError(
             f"Incompatible shapes: A is {tuple(a.shape)}, B is {tuple(b.shape)}."
@@ -737,7 +737,7 @@ def _cute_dsl_mm_bf16_requirement(
     if b.device != a.device:
         raise ValueError("A and B must be on the same CUDA device.")
     if out is not None and not out.is_contiguous():
-        raise ValueError("The CuTeDSL low-M backend requires row-major output.")
+        raise ValueError("The CuTeDSL backend requires row-major output.")
     if bias is not None and (
         bias.device != a.device
         or bias.shape != (b.shape[1],)
@@ -749,14 +749,18 @@ def _cute_dsl_mm_bf16_requirement(
     from flashinfer.cute_dsl.availability import is_cute_dsl_available
 
     if not is_cute_dsl_available():
-        raise LibraryError("The CuTeDSL low-M backend requires nvidia-cutlass-dsl.")
+        raise LibraryError("The CuTeDSL backend requires nvidia-cutlass-dsl.")
 
     if a.shape[0] > _CUTE_DSL_BF16_MAX_M:
         if backend == "cute-dsl":
-            raise ValueError(
-                f"The CuTeDSL low-M backend supports M <= {_CUTE_DSL_BF16_MAX_M}, "
-                f"got M={a.shape[0]}; use backend='auto' or 'cublaslt'."
-            )
+            from .kernels.dense_bf16_gemm_sm100 import unsupported_reason
+
+            reason = unsupported_reason(a, b, bias, out)
+            if reason is not None:
+                raise ValueError(
+                    f"The CuTeDSL backend at M > {_CUTE_DSL_BF16_MAX_M} "
+                    f"(M={a.shape[0]}): {reason}; use backend='auto' or 'cublaslt'."
+                )
         # backend="auto": keep the low-M runners, so that one large-M autotune
         # call still tunes the M <= 32 buckets; they offer no tactics above.
         return True
@@ -1042,14 +1046,15 @@ def mm_bf16(
             persistent-scheduled GEMM with per-shape exhaustive autotune; rejects
             ``bias`` and ``pdl=True``. Requires SM >= 90.
         ``"cute-dsl"`` uses standalone Blackwell low-M kernels (direct,
-        cluster Split-K and warp Split-K) and supports M <= 32 only; use
-        ``"auto"`` or ``"cublaslt"`` for larger M. Without autotuning, the
-        direct kernel runs where its shape heuristic applies, otherwise the
-        warp Split-K kernel whenever it is eligible (N % 16 == 0, K % 128 == 0
-        with at most 64 K tiles; requires CuTe DSL >= 4.7), and
-        cluster Split-K otherwise. With autotuning, one call profiles the
-        available low-M kernels on every M <= 32 bucket; under ``"auto"`` a
-        single large-M warm-up also tunes these buckets. The direct kernel is
+        cluster Split-K and warp Split-K) for M <= 32 and a persistent kernel
+        above (bias-free, with positive N and K multiples of 8, and
+        16-byte-aligned inputs and output). At M <= 32 without autotuning, the
+        direct kernel runs where its shape heuristic applies. Otherwise, it
+        uses warp Split-K when eligible (N % 16 == 0, K % 128 == 0 with at
+        most 64 K tiles; requires CuTe DSL >= 4.7), or cluster Split-K. With autotuning, one call profiles the
+        available low-M kernels on every M <= 32 bucket and the persistent
+        kernel above; ``"auto"`` includes only the low-M kernels, and a
+        single large-M warm-up also tunes their buckets. The direct kernel is
         profiled only for M <= 3 or M * N <= 4096, and never with bias.
         Direct and warp Split-K reuse compiled kernels across M for matching
         tactics, while each M bucket still tunes independently.
@@ -1243,7 +1248,16 @@ def mm_bf16(
     else:
         backends = [backend]
 
-    bf16_gemm_sm100(a, b, bias, pdl, out, workspace_buffer, backends)
+    bf16_gemm_sm100(
+        a,
+        b,
+        bias,
+        pdl,
+        out,
+        workspace_buffer,
+        backends,
+        cute_dsl_persistent=backend == "cute-dsl",
+    )
     return out
 
 
@@ -3304,7 +3318,7 @@ def get_mm_bf16_cublaslt_module():
     )
 
 
-# M bound of the CuTe-DSL low-M kernels, and so of backend="cute-dsl".
+# M bound of the CuTe-DSL low-M kernels.
 _CUTE_DSL_BF16_MAX_M = 32
 
 
@@ -3876,14 +3890,64 @@ def _cute_dsl_direct_bf16_gemm_runner(
     return CuteDSLDirectBf16Runner(compute_capability)
 
 
-def _cute_dsl_bf16_runners(inputs: List[torch.Tensor]) -> List[_CuteDSLBf16Runner]:
+@functools.cache
+def _cute_dsl_persistent_bf16_gemm_runner(compute_capability: int):
+    from .kernels.dense_bf16_gemm_sm100 import (
+        TACTICS,
+        default_tactic,
+        prepare_persistent_dense,
+        run_persistent_dense,
+        unsupported_reason,
+    )
+
+    class CuteDSLPersistentBf16Runner(_CuteDSLBf16Runner):
+        def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
+            a, b, bias, _, out, *_ = inputs
+            return (
+                a.shape[0] > _CUTE_DSL_BF16_MAX_M
+                and unsupported_reason(a, b, bias, out) is None
+            )
+
+        def is_tactic_compatible(
+            self, inputs: List[torch.Tensor], tactic: object
+        ) -> bool:
+            return tactic == -1 or (
+                isinstance(tactic, (tuple, list)) and tuple(tactic) in TACTICS
+            )
+
+        def get_valid_tactics(
+            self, inputs: List[torch.Tensor], profile: OptimizationProfile
+        ) -> List[tuple]:
+            return list(TACTICS) if self.supports_inputs(inputs) else []
+
+        def forward(
+            self,
+            inputs: List[torch.Tensor],
+            tactic=-1,
+            do_preparation: bool = False,
+            **kwargs,
+        ) -> torch.Tensor:
+            a, b, _, pdl, out, *_ = inputs
+            if tactic == -1:
+                tactic = default_tactic(a.shape[0], b.shape[1])
+            if do_preparation:
+                prepare_persistent_dense(a, bool(pdl), tactic)
+                return out
+            return run_persistent_dense(a, b, out, bool(pdl), tactic)
+
+    return CuteDSLPersistentBf16Runner(compute_capability)
+
+
+def _cute_dsl_bf16_runners(
+    inputs: List[torch.Tensor], *, persistent: bool = False
+) -> List[_CuteDSLBf16Runner]:
     """Return the runners of ``backend="cute-dsl"`` for ``inputs``, best first.
 
     Keep every available runner for synthesized buckets: the low-M kernels
     serve M <= 32 and offer no tactics above it. Runtime-supported runners
-    come first, so for M <= 32 ``[0]`` is a valid no-autotune default. Within
-    that group, prefer direct where its shape heuristic applies, then warp,
-    then cluster Split-K.
+    come first, so ``[0]`` is a valid no-autotune default. Within that group,
+    prefer direct where its shape heuristic applies, then warp, then cluster
+    Split-K. Explicit ``"cute-dsl"`` can also select the M > 32 persistent runner.
     """
     from ..cute_dsl.availability import is_cute_dsl_experimental_available
     from .kernels.dense_bf16_gemm_direct import prefer_direct_bf16_gemm_sm100
@@ -3906,10 +3970,12 @@ def _cute_dsl_bf16_runners(inputs: List[torch.Tensor]) -> List[_CuteDSLBf16Runne
         m, n, k
     )
     kernels = (
-        (direct, warp_splitk, cluster_splitk)
+        [direct, warp_splitk, cluster_splitk]
         if prefer_direct
-        else (warp_splitk, cluster_splitk, direct)
+        else [warp_splitk, cluster_splitk, direct]
     )
+    if persistent:
+        kernels.append(_cute_dsl_persistent_bf16_gemm_runner(compute_capability))
     return sorted(
         (runner for runner in kernels if runner is not None),
         key=lambda runner: not runner.supports_inputs(inputs),
@@ -3924,6 +3990,8 @@ def bf16_gemm_sm100(
     out: torch.Tensor,
     workspace_buffer: torch.Tensor,
     runner_names: List[str],
+    *,
+    cute_dsl_persistent: bool = False,
 ) -> None:
     use_sm_100f = is_sm100f_supported(a.device)
 
@@ -3954,7 +4022,7 @@ def bf16_gemm_sm100(
     if "tinygemm" in runner_names:
         runners.append(_tinygemm_bf16_gemm_runner())
     if "cute-dsl" in runner_names:
-        runners.extend(_cute_dsl_bf16_runners(inputs))
+        runners.extend(_cute_dsl_bf16_runners(inputs, persistent=cute_dsl_persistent))
     # bmm_bf16(backend="auto") lists "cake" after other backends, and only
     # while the tuner may select it (_cake_auto_candidate_open, evaluated once
     # per call by _heuristic_func_bmm_bf16). It is

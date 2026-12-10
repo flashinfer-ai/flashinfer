@@ -299,5 +299,42 @@ def test_bmm_fp8_bias_tuning_key() -> None:
     )
 
 
+def test_persistent_blackwell_bmm_fp8_without_pdl():
+    """Exercise the shared Blackwell kernel with non-unit FP8 input scales."""
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("Requires SM100 or SM103.")
+
+    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    import cutlass
+
+    from flashinfer.gemm.kernels.bmm_fp8_blackwell import PersistentDenseGemmKernel
+    from flashinfer.gemm.kernels.bmm_fp8_wrapper import (
+        _compile_and_create_tensor_api,
+        _create_fake_tensors,
+    )
+
+    cluster = (1, 1)
+    kernel = PersistentDenseGemmKernel(
+        cutlass.Float32, False, (128, 128), cluster, use_tma_store=True, use_pdl=False
+    )
+    fake_tensors = _create_fake_tensors(
+        cutlass.Float8E4M3FN, cutlass.BFloat16, "k", "k", "n"
+    )
+    run = _compile_and_create_tensor_api(kernel, *fake_tensors, cluster)
+    a = torch.randint(-2, 3, (2, 64, 128), device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randint(-2, 3, (2, 128, 128), device="cuda").to(torch.float8_e4m3fn)
+    b = b.transpose(-2, -1)
+    a_scale = torch.tensor([0.25], device="cuda", dtype=torch.float32)
+    b_scale = torch.tensor([2.0], device="cuda", dtype=torch.float32)
+    out = torch.empty((2, 64, 128), device="cuda", dtype=torch.bfloat16)
+    run(a, b, out, a_scale, b_scale)
+    expected = ((a.float() @ b.float()) * (a_scale * b_scale)).to(out.dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
