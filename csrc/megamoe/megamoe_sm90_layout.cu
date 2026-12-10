@@ -158,6 +158,14 @@ tvm::ffi::Array<int64_t> megamoe_sm90_symm_buffer_layout(int64_t ranks, int64_t 
                                                          intermediate, pool, sf_pool, remote_nodes);
 }
 
+tvm::ffi::Array<int64_t> megamoe_sm90_ep16_tp_buffer_layout(int64_t experts, int64_t capacity,
+                                                            int64_t topk, int64_t hidden,
+                                                            int64_t intermediate, int64_t pool,
+                                                            int64_t sf_pool) {
+  return flashinfer::megamoe::detail::symm_buffer_layout(16, experts, capacity, topk, hidden,
+                                                         intermediate, pool, sf_pool, 1, 8);
+}
+
 // Word offsets of the replica-plan workspace (`eplb::Workspace`), then the
 // planner's shared-memory size in bytes:
 // [num_words, slot_expert, copies, expert_base, local_counter, copy_list,
@@ -185,6 +193,8 @@ tvm::ffi::Array<int64_t> megamoe_sm90_eplb_workspace_layout(int64_t num_ranks, i
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_symm_buffer_layout, megamoe_sm90_symm_buffer_layout);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_ep16_tp_buffer_layout,
+                              megamoe_sm90_ep16_tp_buffer_layout);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_eplb_workspace_layout,
                               megamoe_sm90_eplb_workspace_layout);
 

@@ -226,7 +226,9 @@ def _transform_fp8_block_one(
     """Pack FP8 E4M3 weights [E, N, K] and 128x128 FP32 scales [E, N//128, K//128]
     into 16512-byte chunk-major SM90 128B-swizzled tiles with a 128B scale trailer."""
     if weight.dtype != torch.float8_e4m3fn or scale_inv.dtype != torch.float32:
-        raise ValueError("FP8 block weights require float8_e4m3fn weights and float32 scales")
+        raise ValueError(
+            "FP8 block weights require float8_e4m3fn weights and float32 scales"
+        )
     if weight.ndim != 3 or scale_inv.ndim != 3:
         raise ValueError("FP8 block weights and scales must be 3-D")
     e, n, k = weight.shape
@@ -236,14 +238,18 @@ def _transform_fp8_block_one(
         or k % 128
         or tuple(scale_inv.shape) != (e, n // 128, k // 128)
     ):
-        raise ValueError("FP8 block weights must contain complete N128/K128 tiles and scales")
+        raise ValueError(
+            "FP8 block weights must contain complete N128/K128 tiles and scales"
+        )
     if weight.device != scale_inv.device:
         raise ValueError("weights and scales must be on the same device")
 
     w_u8 = weight.contiguous().view(torch.uint8)
     if interleave:
         if (n // 2) % 128 != 0:
-            raise ValueError("L1 gate/up half-width must be a multiple of 128 for FP8 block scales")
+            raise ValueError(
+                "L1 gate/up half-width must be a multiple of 128 for FP8 block scales"
+            )
         w_u8 = _interleave_gate_up(w_u8)
 
     nt, kb = n // 128, k // 128
@@ -254,7 +260,9 @@ def _transform_fp8_block_one(
     dst_chunk = torch.arange(8, device=weight.device)[None, :]
     src_chunk = dst_chunk ^ row_mod
     row_idx = row_mod.expand(8, 8)
-    swizzled = tiles_chunks[:, :, :, :, row_idx, src_chunk, :].reshape(e, nt * kb, 16384)
+    swizzled = tiles_chunks[:, :, :, :, row_idx, src_chunk, :].reshape(
+        e, nt * kb, 16384
+    )
 
     # 128-byte aligned scale trailer: [sfb_gate, sfb_up] as float32 at bytes [0..7]
     if interleave:
@@ -265,7 +273,9 @@ def _transform_fp8_block_one(
     else:
         s_pair = torch.stack((scale_inv, scale_inv), dim=-1).contiguous()
 
-    out = torch.zeros((e, nt * kb, FP8_BLOCK_TILE_BYTES), dtype=torch.uint8, device=weight.device)
+    out = torch.zeros(
+        (e, nt * kb, FP8_BLOCK_TILE_BYTES), dtype=torch.uint8, device=weight.device
+    )
     out[:, :, :16384].copy_(swizzled)
     out[:, :, 16384:16392].copy_(s_pair.reshape(e, nt * kb, 2).view(torch.uint8))
     return out
@@ -298,10 +308,103 @@ def transform_fp8_block_weights_for_mega_moe(
     if w1.ndim != 3 or w2.ndim != 3 or w1.shape[0] != w2.shape[0]:
         raise ValueError("L1 and L2 must contain the same expert count")
     if w1.shape[1] != w2.shape[2] * 2 or w1.shape[2] != w2.shape[1]:
-        raise ValueError("expected L1 [E, 2*intermediate, hidden] and L2 [E, hidden, intermediate]")
+        raise ValueError(
+            "expected L1 [E, 2*intermediate, hidden] and L2 [E, hidden, intermediate]"
+        )
     if w1.device != w2.device:
         raise ValueError("L1 and L2 weights must be on the same device")
     return (
         _transform_fp8_block_one(w1, s1, True),
         _transform_fp8_block_one(w2, s2, False),
     )
+
+
+def transform_fp8_block_weights_for_mega_moe_native(
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    *,
+    padded_hidden: int,
+    out: Tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pack CUDA FP8 weights directly into final records with logical-H zero padding.
+
+    Inputs must be contiguous CUDA tensors. Input scales may use either the
+    logical K blocks or HPC's physical pad-to-four K scale width. The output
+    matches the canonical PyTorch packer's record layout byte for byte when the
+    canonical inputs are zero padded and the added weight scales are one.
+    Optional preallocated record buffers must not share input or output storage.
+    Use for weight preparation outside CUDA Graph recording.
+    """
+    from ..jit.megamoe import gen_megamoe_sm90_fp8_block_pack_module
+    from ._jit import _get_jit_module
+
+    w1, s1 = l1_weights
+    w2, s2 = l2_weights
+    if w1.ndim != 3 or w2.ndim != 3 or w1.shape[0] != w2.shape[0]:
+        raise ValueError("L1 and L2 weights need matching expert counts")
+    experts, hidden, intermediate = w2.shape
+    if w1.shape[1:] != (2 * intermediate, hidden):
+        raise ValueError(
+            "expected L1 [E, 2*intermediate, hidden] and L2 [E, hidden, intermediate]"
+        )
+    if (
+        min(experts, hidden, intermediate) <= 0
+        or any(dim % 128 for dim in (hidden, intermediate, padded_hidden))
+        or padded_hidden < hidden
+    ):
+        raise ValueError(
+            "positive hidden/intermediate must align to 128 and fit padded_hidden"
+        )
+    if not w2.is_cuda or any(
+        t.device != w2.device or not t.is_contiguous() for t in (w1, s1, w2, s2)
+    ):
+        raise ValueError(
+            "weight and scale tensors must be contiguous on the same CUDA device"
+        )
+    for w, s in (l1_weights, l2_weights):
+        scale_k = w.shape[2] // 128
+        allowed_shape = (experts, w.shape[1] // 128)
+        if w.dtype != torch.float8_e4m3fn or s.dtype != torch.float32:
+            raise ValueError("weights must be E4M3 and scales FP32")
+        if (
+            s.ndim != 3
+            or s.shape[:2] != allowed_shape
+            or s.shape[2]
+            not in (
+                scale_k,
+                (scale_k + 3) // 4 * 4,
+            )
+        ):
+            raise ValueError("scale layout must be logical blockwise or HPC padded K")
+
+    tiles = (intermediate // 128) * (padded_hidden // 128)
+    output_shapes = (
+        (experts, 2 * tiles, FP8_BLOCK_TILE_BYTES),
+        (experts, tiles, FP8_BLOCK_TILE_BYTES),
+    )
+    with torch.cuda.device(w2.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("pack FP8 weights outside CUDA Graph recording")
+        if out is None:
+            out = tuple(
+                torch.empty(shape, dtype=torch.uint8, device=w2.device)
+                for shape in output_shapes
+            )
+        elif len(out) != 2 or any(
+            t.shape != shape
+            or t.dtype != torch.uint8
+            or t.device != w2.device
+            or not t.is_contiguous()
+            for t, shape in zip(out, output_shapes, strict=True)
+        ):
+            raise ValueError("out must be two contiguous UINT8 packed record buffers")
+        input_storage = {t.untyped_storage().data_ptr() for t in (w1, s1, w2, s2)}
+        output_storage = {t.untyped_storage().data_ptr() for t in out}
+        if output_storage & input_storage or len(output_storage) != 2:
+            raise ValueError("packed record buffers must have independent storage")
+        pack = _get_jit_module(
+            gen_megamoe_sm90_fp8_block_pack_module
+        ).megamoe_sm90_pack_fp8_block
+        pack(w1.view(torch.uint8), s1, out[0], padded_hidden, True)
+        pack(w2.view(torch.uint8), s2, out[1], padded_hidden, False)
+    return out

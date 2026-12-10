@@ -65,9 +65,10 @@ inline CUtensorMap make_tma_sf_desc(void* ptr, DLDataType dtype, int mn, int k, 
 //  remote inbox bytes, remote return bytes, remote slot-map bytes]
 inline tvm::ffi::Array<int64_t> symm_buffer_layout(int ranks, int experts, int capacity, int topk,
                                                    int hidden, int intermediate, int pool,
-                                                   int sf_pool, int remote_nodes = 0) {
+                                                   int sf_pool, int remote_nodes = 0,
+                                                   int return_partitions = 1) {
   const layout::MegaMoEBuffers b(nullptr, ranks, experts, capacity, topk, hidden, intermediate,
-                                 pool, sf_pool, remote_nodes);
+                                 pool, sf_pool, remote_nodes, return_partitions);
   auto off = [](const void* p) { return reinterpret_cast<int64_t>(p); };
   return tvm::ffi::Array<int64_t>(
       {off(b.remote.get_end_ptr()), off(b.input_token_buffer.base), off(b.input_sf_buffer.base),

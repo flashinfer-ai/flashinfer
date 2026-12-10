@@ -62,6 +62,7 @@ from .weights import (
     FP8_BLOCK_TILE_BYTES,
     MXFP4_TILE_BYTES,
     transform_fp8_block_weights_for_mega_moe,
+    transform_fp8_block_weights_for_mega_moe_native,
     transform_mxfp4_weights_for_mega_moe,
     transform_nvfp4_weights_for_mega_moe,
 )
@@ -72,9 +73,11 @@ __all__ = [
     "MegaMoEExpertSlots",
     "nvfp4_mega_moe",
     "mxfp4_mega_moe",
+    "prewarm_fp8_hpc",
     "transform_nvfp4_weights_for_mega_moe",
     "transform_mxfp4_weights_for_mega_moe",
     "transform_fp8_block_weights_for_mega_moe",
+    "transform_fp8_block_weights_for_mega_moe_native",
     "FP8_BLOCK_TILE_BYTES",
     "select_fused_plan",
     "select_mxfp4_fused_plan",
@@ -171,6 +174,10 @@ class MegaMoESymmBuffer:
     num_nodes : int
         Nodes the ranks are spread over, node-major (rank ``r`` and
         ``r + ranks / num_nodes`` are mirror ranks). Defaults to 1.
+    hpc_canonical_arithmetic : bool
+        Match the HPC block-FP8 SiTU, quantization and optional RMSClip
+        arithmetic on two-node EP16. Pair with ``hpc_tp_partials=True``
+        when reproducing HPC's BF16 reduction order. Defaults to False.
 
     Attributes
     ----------
@@ -194,6 +201,10 @@ class MegaMoESymmBuffer:
         fast_math: bool = True,
         transport: Optional["MegaMoENcclTransport"] = None,
         num_nodes: int = 1,
+        hpc_rms_clip_workspace: bool = False,
+        hpc_logical_hidden: int = 0,
+        hpc_tp_partials: bool = False,
+        hpc_canonical_arithmetic: bool = False,
     ) -> None:
         """Validate the geometry, allocate the symmetric buffer and expose this rank's staging views."""
         if num_nodes < 1 or group.size() % num_nodes:
@@ -225,6 +236,23 @@ class MegaMoESymmBuffer:
         self.intermediate_hidden = intermediate_hidden
         self.activation_clamp = activation_clamp
         self.fast_math = fast_math
+        self.hpc_rms_clip_workspace = hpc_rms_clip_workspace
+        if hpc_logical_hidden and (
+            num_nodes != 2
+            or group.size() != 16
+            or not 0 < hpc_logical_hidden < hidden
+            or hpc_logical_hidden % 256
+        ):
+            raise ValueError(
+                "logical-H weights require EP16 and 256-aligned logical H below physical H"
+            )
+        self.hpc_logical_hidden = hpc_logical_hidden
+        if hpc_tp_partials and (num_nodes != 2 or group.size() != 16):
+            raise ValueError("HPC TP partials require node-major EP16/TP8")
+        self.hpc_tp_partials = hpc_tp_partials
+        if hpc_canonical_arithmetic and (num_nodes != 2 or group.size() != 16):
+            raise ValueError("HPC canonical arithmetic requires node-major EP16")
+        self.hpc_canonical_arithmetic = hpc_canonical_arithmetic
         self.num_sms = torch.cuda.get_device_properties(
             torch.cuda.current_device()
         ).multi_processor_count
@@ -235,23 +263,40 @@ class MegaMoESymmBuffer:
         sf_pool = max(
             get_num_padded_sf_pool_tokens(pool, bm) for bm in CANDIDATE_BLOCK_M
         )
-        layout = list(
-            _get_jit_module(
-                gen_megamoe_sm90_layout_module
-            ).megamoe_sm90_symm_buffer_layout(
-                group.size(),
-                num_experts,
-                num_max_tokens_per_rank,
-                num_topk,
-                hidden,
-                intermediate_hidden,
-                pool,
-                sf_pool,
-                num_nodes - 1,
-            )
+        geometry = (
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            pool,
+            sf_pool,
         )
+        if hpc_tp_partials:
+            layout_module = _get_jit_module(gen_megamoe_sm90_layout_module, True)
+            layout = list(layout_module.megamoe_sm90_ep16_tp_buffer_layout(*geometry))
+        else:
+            layout_module = _get_jit_module(gen_megamoe_sm90_layout_module)
+            layout = list(
+                layout_module.megamoe_sm90_symm_buffer_layout(
+                    group.size(),
+                    *geometry,
+                    num_nodes - 1,
+                )
+            )
         self._offsets = layout
         num_bytes = layout[0]
+        if hpc_rms_clip_workspace:
+            if not 128 <= intermediate_hidden <= 1024:
+                raise ValueError(
+                    "HPC RMSClip requires an intermediate width from 128 to 1024"
+                )
+            num_bytes = ((num_bytes + 127) & ~127) + pool * intermediate_hidden * 2
+        if hpc_logical_hidden:
+            # Tail after optional RMSClip scratch, accessed by the local B loader.
+            num_bytes = (num_bytes + 127) & ~127
+            self._offsets.append(num_bytes)
+            num_bytes += FP8_BLOCK_TILE_BYTES
         self.num_max_pool_tokens = layout[9]
         self.num_padded_sf_pool_tokens = layout[10]
         self._remote_args: Tuple[Any, ...] = ()
@@ -272,6 +317,13 @@ class MegaMoESymmBuffer:
             self.buffer = transport.window_tensor(self.window, torch.int8)
             self.handle = transport.peer_handle(self.window)
         self._remote_args = self._compute_remote_args(layout)
+        # One record in this device's existing symmetric allocation. Its FP8
+        # payload and trailer tail are zero; the two FP32 scales are one.
+        if hpc_logical_hidden:
+            zero_scale_offset = self._offsets[-1] + 16384
+            self.buffer[zero_scale_offset : zero_scale_offset + 8].view(
+                torch.float32
+            ).fill_(1.0)
         group.barrier()
         torch.cuda.synchronize()
 
@@ -626,7 +678,9 @@ def _mxfp4_weight_tile_bytes(w1, w2):
     return w1.shape[-1]
 
 
-def _validate_call(y, w1, w2, b, m, weight_format, stats, gs1, gs2):
+def _validate_call(
+    y, w1, w2, b, m, weight_format, stats, gs1, gs2, *, hpc_tp_partials=False
+):
     """Check ``y``, the expert weights and the optional per-expert tensors against the buffer geometry; raise ``ValueError`` on a mismatch."""
     if b.buffer is None:
         raise ValueError("symmetric buffer has been destroyed")
@@ -640,15 +694,21 @@ def _validate_call(y, w1, w2, b, m, weight_format, stats, gs1, gs2):
         )
     else:
         tile_bytes = _mxfp4_weight_tile_bytes(w1, w2)
+        weight_hidden = b.hpc_logical_hidden or b.hidden
         shapes = (
             (
                 epr,
-                b.intermediate_hidden * 2 // 128 * (b.hidden // 128),
+                b.intermediate_hidden * 2 // 128 * (weight_hidden // 128),
                 tile_bytes,
             ),
-            (epr, b.hidden // 128 * (b.intermediate_hidden // 128), tile_bytes),
+            (epr, weight_hidden // 128 * (b.intermediate_hidden // 128), tile_bytes),
         )
-    if (
+    if b.hpc_tp_partials and not hpc_tp_partials:
+        raise ValueError("TP-partial workspace requires the TP-partial kernel")
+    if hpc_tp_partials:
+        if y.shape != (8, m, b.hidden) or y.dtype != torch.bfloat16:
+            raise ValueError("TP-partial y must be BF16 [8, num_tokens, hidden]")
+    elif (
         y.ndim != 2
         or y.shape[0] < m
         or y.shape[1] != b.hidden
@@ -681,6 +741,58 @@ def _validate_call(y, w1, w2, b, m, weight_format, stats, gs1, gs2):
             )
 
 
+def _fp8_hpc_plan(b: MegaMoESymmBuffer, n: int) -> FusedPlan:
+    if b.group.size() != 16 or b.num_nodes != 2:
+        raise ValueError("HPC block-FP8 MegaMoE requires two nodes and EP16")
+    return select_mxfp4_fused_plan(
+        b.num_sms,
+        b.group.size(),
+        b.num_experts,
+        b.num_topk,
+        b.hidden,
+        b.intermediate_hidden,
+        b.num_max_tokens_per_rank,
+        n,
+        weight_tile_bytes=FP8_BLOCK_TILE_BYTES,
+        num_nodes=b.num_nodes,
+        force_no_swap_ab=True,
+    )
+
+
+def _fp8_hpc_jit_tail(
+    b: MegaMoESymmBuffer,
+    situ_beta: float,
+    situ_linear_beta: float,
+    hpc_rms_clip: float,
+) -> tuple:
+    return (
+        False,
+        b.num_nodes,
+        FP8_BLOCK_TILE_BYTES,
+        float(situ_beta),
+        float(situ_linear_beta),
+        True,
+        float(hpc_rms_clip),
+        b.hpc_logical_hidden,
+        b.hpc_tp_partials,
+        b.hpc_canonical_arithmetic,
+    )
+
+
+def prewarm_fp8_hpc(
+    b: MegaMoESymmBuffer,
+    *,
+    situ_beta: float,
+    situ_linear_beta: float,
+    hpc_rms_clip: float = 0.0,
+) -> None:
+    """Load the EP16 BM64 specialization before recording CUDA Graphs."""
+    factory = gen_megamoe_sm90_mxfp4_module
+    plan = _fp8_hpc_plan(b, 1)
+    args = _fp8_hpc_jit_tail(b, situ_beta, situ_linear_beta, hpc_rms_clip)
+    _get_jit_module(factory, *_jit_args(factory, plan, b), *args)
+
+
 def mxfp4_mega_moe(
     y: torch.Tensor,
     l1_weights: torch.Tensor,
@@ -693,6 +805,11 @@ def mxfp4_mega_moe(
     expert_slots: Optional[MegaMoEExpertSlots] = None,
     force_push_dispatch: Optional[bool] = None,
     force_no_clean_barrier: Optional[bool] = None,
+    *,
+    situ_beta: float = 0.0,
+    situ_linear_beta: float = 0.0,
+    hpc_blockwise: bool = False,
+    hpc_rms_clip: float = 0.0,
 ) -> torch.Tensor:
     """Run fused MXFP4 MegaMoE with chunk-major weights and FP8 activations.
 
@@ -700,7 +817,10 @@ def mxfp4_mega_moe(
     ----------
     y : torch.Tensor
         Contiguous BF16 output with shape ``[at least num_tokens, hidden]``.
-        The kernel writes the first ``num_tokens`` rows in place.
+        The kernel writes the first ``num_tokens`` rows in place. A symmetric
+        buffer created with ``hpc_tp_partials=True`` instead requires exact shape
+        ``[8, num_tokens, hidden]``. Column p contains the merged DP contribution
+        of expert ranks p and p+8 for this source rank's input rows.
     l1_weights, l2_weights : torch.Tensor
         Weights from :func:`transform_mxfp4_weights_for_mega_moe`. Both tensors
         must use the same canonical MXFP4, compact MXFP4 or predecoded FP8 storage.
@@ -731,6 +851,20 @@ def mxfp4_mega_moe(
         scales must be the slots' arena views. The routing staged in the buffer
         must already be physical (:meth:`MegaMoEExpertSlots.remap`).
         Only single-node canonical MXFP4 storage supports expert slots.
+    situ_beta, situ_linear_beta : float, optional
+        Experimental SiTU for native block-FP8 with BF16 FC1 and activation
+        rounding. Zero beta selects the original SwiGLU; zero linear beta
+        leaves the up branch untransformed. In SiTU mode the SwiGLU clamp
+        does not apply, and the native kernel retains pre-FC2 route weighting
+        and its existing activation quantizer.
+    hpc_blockwise : bool, optional
+        Use the HPC block-FP8 epilogue contract. FC2 activation quantization
+        uses continuous FP32 scales and reduction weights the BF16 FC2 outputs.
+        With a buffer constructed using ``hpc_logical_hidden``, pack weights at
+        that logical width. Inputs and outputs still use the physical width.
+    hpc_rms_clip : float, optional
+        Positive threshold clips the entire BF16 SiTU intermediate row before
+        FC2 activation quantization. Require RMSClip workspace on the buffer.
 
     Returns
     -------
@@ -744,8 +878,31 @@ def mxfp4_mega_moe(
     in matching order; MXFP4 always uses the fused family.
     """
     b = symm_buffer
-    m = int(num_tokens if num_tokens is not None else y.shape[0])
+    m = int(num_tokens if num_tokens is not None else y.shape[-2])
     weight_tile_bytes = _mxfp4_weight_tile_bytes(l1_weights, l2_weights)
+    if b.hpc_logical_hidden and not hpc_blockwise:
+        raise ValueError("logical-H weights require HPC block-FP8 mode")
+    if b.hpc_canonical_arithmetic and not hpc_blockwise:
+        raise ValueError("HPC canonical arithmetic requires HPC block-FP8 mode")
+    situ_beta, situ_linear_beta = float(situ_beta), float(situ_linear_beta)
+    if hpc_blockwise and (weight_tile_bytes != FP8_BLOCK_TILE_BYTES or not situ_beta):
+        raise ValueError("HPC blockwise mode requires native FP8 weights and SiTU")
+    hpc_rms_clip = float(hpc_rms_clip)
+    if not 0.0 <= hpc_rms_clip <= 1e6:
+        raise ValueError("HPC RMSClip must be within [0, 1e6]")
+    if hpc_rms_clip and (not hpc_blockwise or not b.hpc_rms_clip_workspace):
+        raise ValueError(
+            "positive HPC RMSClip requires HPC blockwise mode and RMSClip workspace"
+        )
+    if situ_beta != 0.0 or situ_linear_beta != 0.0:
+        if weight_tile_bytes != FP8_BLOCK_TILE_BYTES:
+            raise ValueError(
+                "experimental SiTU requires native FP8 block-scale weights"
+            )
+        if not 1e-6 <= situ_beta <= 1e6 or not 0.0 <= situ_linear_beta <= 1e6:
+            raise ValueError(
+                "SiTU requires 1e-6 <= beta <= 1e6 and 0 <= linear beta <= 1e6"
+            )
     if expert_slots is not None:
         if weight_tile_bytes not in (MXFP4_TILE_BYTES, FP8_BLOCK_TILE_BYTES):
             raise ValueError(
@@ -767,30 +924,41 @@ def mxfp4_mega_moe(
         cumulative_local_expert_recv_stats,
         l1_global_scales,
         l2_global_scales,
+        hpc_tp_partials=hpc_blockwise and b.hpc_tp_partials,
     )
-    plan = select_mxfp4_fused_plan(
-        b.num_sms,
-        b.group.size(),
-        b.num_experts,
-        b.num_topk,
-        b.hidden,
-        b.intermediate_hidden,
-        b.num_max_tokens_per_rank,
-        m,
-        num_logical_experts=None if expert_slots is None else expert_slots.num_experts,
-        weight_tile_bytes=weight_tile_bytes,
-        num_nodes=b.num_nodes,
-        force_push_dispatch=force_push_dispatch,
-        force_no_clean_barrier=force_no_clean_barrier,
-    )
+    if hpc_blockwise:
+        if expert_slots is not None or force_push_dispatch or force_no_clean_barrier:
+            raise ValueError(
+                "HPC block-FP8 requires static expert placement and pull dispatch"
+            )
+        plan = _fp8_hpc_plan(b, m)
+        extra_jit_args = _fp8_hpc_jit_tail(b, situ_beta, situ_linear_beta, hpc_rms_clip)
+    else:
+        plan = select_mxfp4_fused_plan(
+            b.num_sms,
+            b.group.size(),
+            b.num_experts,
+            b.num_topk,
+            b.hidden,
+            b.intermediate_hidden,
+            b.num_max_tokens_per_rank,
+            m,
+            num_logical_experts=None
+            if expert_slots is None
+            else expert_slots.num_experts,
+            weight_tile_bytes=weight_tile_bytes,
+            num_nodes=b.num_nodes,
+            force_push_dispatch=force_push_dispatch,
+            force_no_clean_barrier=force_no_clean_barrier,
+        )
+        extra_jit_args = (
+            expert_slots is not None,
+            b.num_nodes,
+            weight_tile_bytes,
+            situ_beta,
+            situ_linear_beta,
+        )
     entry = "megamoe_sm90_mxfp4_fused"
-    # Positional tail of gen_megamoe_sm90_mxfp4_module: in-kernel weight copy,
-    # nodes, weight-record bytes.
-    extra_jit_args: Tuple[Any, ...] = (
-        expert_slots is not None,
-        b.num_nodes,
-        weight_tile_bytes,
-    )
     # Region pointers and mirror links precede the in-kernel copy operands.
     extra_kernel_args: Tuple[Any, ...] = b._remote_args
     if expert_slots is not None:

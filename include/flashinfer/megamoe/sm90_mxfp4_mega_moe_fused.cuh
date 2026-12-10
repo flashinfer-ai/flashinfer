@@ -22,6 +22,9 @@
 #include <flashinfer/megamoe/layout.cuh>
 #include <flashinfer/megamoe/mega_moe_eplb.cuh>
 #include <flashinfer/megamoe/mxfp4_dequant.cuh>
+#if defined(FI_MEGAMOE_HPC_TP_PARTIALS)
+#include <flashinfer/megamoe/detail/hpc_tp_partials.cuh>
+#endif
 #include <flashinfer/megamoe/remote.cuh>
 #include <flashinfer/megamoe/scheduler.cuh>
 #include <flashinfer/megamoe/sym_buffer.cuh>
@@ -219,7 +222,12 @@ CUTLASS_GLOBAL __launch_bounds__(
                                            const float* __restrict__ l2_global_scales,
                                            // Only read when kInKernelWeightCopy.
                                            const __grid_constant__ eplb::InKernelCopy<kNumRanks>
-                                               in_kernel_copy) {
+                                               in_kernel_copy
+#if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
+                                           ,
+                                           const uint8_t* __restrict__ zero_weight_record
+#endif
+) {
   constexpr uint32_t BLOCK_K = 128;
   constexpr uint32_t kNumDispatchThreads = 64;
   constexpr uint32_t kNumNonEpilogueThreads = 64;

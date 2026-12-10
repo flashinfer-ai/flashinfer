@@ -225,6 +225,7 @@ def select_mxfp4_fused_plan(
     num_nodes: int = 1,
     force_push_dispatch: Optional[bool] = None,
     force_no_clean_barrier: Optional[bool] = None,
+    force_no_swap_ab: bool = False,
 ) -> FusedPlan:
     """Select MXFP4 tile geometry, pipeline depth and decode-warp partition.
 
@@ -286,6 +287,9 @@ def select_mxfp4_fused_plan(
 
     def max_tokens(bm):
         return bm * num_logical_experts // (num_ranks * num_topk)
+
+    if force_no_swap_ab and weight_tile_bytes != 16512:
+        raise ValueError("Forced non-swap plans are enabled for native FP8-block only")
 
     if weight_tile_bytes in (8448, 16384):
         supported_tokens: tuple[int, ...]
@@ -349,7 +353,10 @@ def select_mxfp4_fused_plan(
             epw, stages = 24, 8
         else:
             epw, stages = 48, 8
-        swap = num_tokens <= max(16, limit)
+        # Block-FP8 HPC-parity elects one known non-swap plan at all M.
+        if force_no_swap_ab:
+            epw = 48
+        swap = not force_no_swap_ab and num_tokens <= max(16, limit)
         rs = swap and (weight_tile_bytes == 8704)
         if num_sms > H20_NUM_SMS and bm < 16 and num_tokens <= 16:
             rs = False
@@ -366,7 +373,12 @@ def select_mxfp4_fused_plan(
                 stages = 2
                 for cand in (4, 3, 2):
                     barriers = (2 + 2 * cand + 16) * 8
-                    if max(fixed + cand * per_stage, combine) + barriers + INTERLEAVED_SCHEDULER_SMEM_BYTES <= SMEM_CAPACITY:
+                    if (
+                        max(fixed + cand * per_stage, combine)
+                        + barriers
+                        + INTERLEAVED_SCHEDULER_SMEM_BYTES
+                        <= SMEM_CAPACITY
+                    ):
                         stages = cand
                         break
             else:
@@ -375,7 +387,10 @@ def select_mxfp4_fused_plan(
             # Direct FP8-block swap-AB: fit max stages (up to 5).
             stages = 2
             for cand in (5, 4, 3, 2):
-                if _mxfp4_prepared_smem_bytes(bm, cand, num_experts, hidden, 16512) <= SMEM_CAPACITY:
+                if (
+                    _mxfp4_prepared_smem_bytes(bm, cand, num_experts, hidden, 16512)
+                    <= SMEM_CAPACITY
+                ):
                     stages = cand
                     break
         elif not rs:
@@ -385,7 +400,9 @@ def select_mxfp4_fused_plan(
         epw -= 1
     pool = get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, epr)
     push = bool(force_push_dispatch) if force_push_dispatch is not None else True
-    no_clean = bool(force_no_clean_barrier) if force_no_clean_barrier is not None else True
+    no_clean = (
+        bool(force_no_clean_barrier) if force_no_clean_barrier is not None else True
+    )
     push = (
         push
         and num_nodes == 1

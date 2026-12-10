@@ -44,6 +44,9 @@ for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
 
     uint32_t mask = total_mask;
     const uint8_t* stage_src_ptr[2] = {nullptr, nullptr};
+#if defined(FI_MEGAMOE_HPC_BLOCKWISE)
+    float stage_weight[2] = {};
+#endif
     const auto move_mask_and_load = [&](const uint32_t& i) {
       if (mask) {
         const uint32_t slot_idx = __ffs(mask) - 1;
@@ -54,6 +57,10 @@ for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
                                            .get_base_ptr(),
                                        chunk_byte_offset);
         stage_src_ptr[i] = src_ptr;
+#if defined(FI_MEGAMOE_HPC_BLOCKWISE)
+        stage_weight[i] =
+            input_topk_weights_buffer.get_base_ptr<float>()[token_idx * kNumTopk + slot_idx];
+#endif
         if (cute::elect_one_sync()) {
           ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i],
                            kNumChunkBytes);
@@ -84,8 +91,17 @@ for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
         const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
         const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
 #pragma unroll
-        for (uint32_t l = 0; l < kNumElemsPerUint4; ++l)
+        for (uint32_t l = 0; l < kNumElemsPerUint4; ++l) {
+#if defined(FI_MEGAMOE_HPC_BLOCKWISE)
+          const float2 v = __bfloat1622float2(bf16_values[l]);
+          auto& acc = reduced[j * kNumElemsPerUint4 + l];
+          const float weight = stage_weight[load_stage_idx];
+          acc.x = fmaf(v.x, weight, acc.x);
+          acc.y = fmaf(v.y, weight, acc.y);
+#else
           ptx::accumulate(reduced[j * kNumElemsPerUint4 + l], bf16_values[l]);
+#endif
+        }
       }
       combine_phase ^= load_stage_idx;
       load_stage_idx ^= 1;

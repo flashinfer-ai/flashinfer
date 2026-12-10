@@ -393,7 +393,7 @@ struct Buffer {
 // With no remote node every size is zero and the single-node ABI is unchanged.
 struct RemoteRegions {
   uint32_t num_remote_nodes, num_experts_per_node, capacity, topk;
-  uint64_t input_block_bytes, combine_block_bytes, row_bf16_bytes;
+  uint64_t input_block_bytes, combine_block_bytes, return_row_bytes;
   void* base;
 
   // Header of an inbox / outbound block: the number of packed tokens, then per
@@ -405,14 +405,14 @@ struct RemoteRegions {
   CUTLASS_HOST_DEVICE
   RemoteRegions(void* base, uint32_t num_remote_nodes, uint32_t num_experts_per_node,
                 uint32_t capacity, uint32_t topk, uint32_t hidden, uint64_t input_block_bytes,
-                uint64_t combine_block_bytes)
+                uint64_t combine_block_bytes, uint32_t return_partitions = 1)
       : num_remote_nodes(num_remote_nodes),
         num_experts_per_node(num_experts_per_node),
         capacity(capacity),
         topk(topk),
         input_block_bytes(input_block_bytes),
         combine_block_bytes(combine_block_bytes),
-        row_bf16_bytes(static_cast<uint64_t>(hidden) * sizeof(uint16_t)),
+        return_row_bytes(static_cast<uint64_t>(hidden) * sizeof(uint16_t) * return_partitions),
         base(base) {}
 
   CUTLASS_HOST_DEVICE uint64_t header_bytes() const {
@@ -423,7 +423,7 @@ struct RemoteRegions {
   }
   CUTLASS_HOST_DEVICE uint64_t inbox_bytes() const { return header_bytes() + input_block_bytes; }
   CUTLASS_HOST_DEVICE uint64_t return_bytes() const {
-    return math::align<uint64_t>(capacity * row_bf16_bytes, 128);
+    return math::align<uint64_t>(capacity * return_row_bytes, 128);
   }
   CUTLASS_HOST_DEVICE uint64_t slot_map_bytes() const {
     return math::align<uint64_t>(capacity * sizeof(int32_t) + 128, 128);
@@ -519,7 +519,8 @@ struct MegaMoEBuffers {
   CUTLASS_HOST_DEVICE
   MegaMoEBuffers(void* base, uint32_t ranks, uint32_t experts, uint32_t capacity, uint32_t topk,
                  uint32_t hidden, uint32_t intermediate, uint32_t pool_tokens,
-                 uint32_t sf_pool_tokens, uint32_t num_remote_nodes = 0)
+                 uint32_t sf_pool_tokens, uint32_t num_remote_nodes = 0,
+                 uint32_t return_partitions = 1)
       : workspace(base, ranks, experts, capacity, topk),
         input_token_buffer(Data(hidden), 1, capacity, workspace.get_end_ptr()),
         input_sf_buffer(Data(hidden / 32, false), 1, capacity, input_token_buffer.get_end_ptr()),
@@ -537,15 +538,14 @@ struct MegaMoEBuffers {
         l2_token_buffer(Data(intermediate), 1, pool_tokens, l1_topk_weights_buffer.get_end_ptr()),
         l2_sf_buffer(Data(intermediate / 16, false), 1, sf_pool_tokens,
                      l2_token_buffer.get_end_ptr()),
-        combine_token_buffer(
-            Data(hidden * sizeof(uint16_t)), topk, capacity,
-            reinterpret_cast<void*>(math::align<uint64_t>(
-                reinterpret_cast<uint64_t>(l2_sf_buffer.get_end_ptr()), 128))),
+        combine_token_buffer(Data(hidden * sizeof(uint16_t)), topk, capacity,
+                             reinterpret_cast<void*>(math::align<uint64_t>(
+                                 reinterpret_cast<uint64_t>(l2_sf_buffer.get_end_ptr()), 128))),
         remote(combine_token_buffer.get_end_ptr(), num_remote_nodes,
                ranks / (num_remote_nodes + 1) * (experts / ranks), capacity, topk, hidden,
                reinterpret_cast<uint64_t>(l1_token_buffer.get_base_ptr()) -
                    reinterpret_cast<uint64_t>(input_token_buffer.get_base_ptr()),
-               combine_token_buffer.get_num_bytes()) {}
+               combine_token_buffer.get_num_bytes(), return_partitions) {}
 };
 
 }  // namespace flashinfer::megamoe::layout

@@ -7,6 +7,7 @@ plan is chosen in ``flashinfer.megamoe.heuristics`` and rendered into
 ``megamoe_sm90_nvfp4_config.inc`` here.
 """
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -325,12 +326,24 @@ def gen_megamoe_sm90_nvfp4_split_module(
     )
 
 
-def gen_megamoe_sm90_layout_module() -> JitSpec:
+def gen_megamoe_sm90_layout_module(tp_partials: bool = False) -> JitSpec:
     """JIT spec of the helper that computes the symmetric buffer layout and byte offsets."""
     csrc = _csrc_dir()
     return gen_jit_spec(
-        "megamoe_sm90_layout",
+        "megamoe_sm90_layout_tp_partials" if tp_partials else "megamoe_sm90_layout",
         [csrc / "megamoe_sm90_layout.cu"],
+        extra_include_paths=[csrc, jit_env.FLASHINFER_CSRC_DIR],
+        extra_cuda_cflags=["-std=c++20", "--expt-relaxed-constexpr"],
+        extra_cflags=["-std=c++20"],
+    )
+
+
+def gen_megamoe_sm90_fp8_block_pack_module() -> JitSpec:
+    """Build the native block-FP8 weight packer without a GEMM specialization."""
+    csrc = _csrc_dir()
+    return gen_jit_spec(
+        "megamoe_sm90_fp8_block_pack",
+        [csrc / "megamoe_sm90_fp8_block_pack.cu"],
         extra_include_paths=[csrc, jit_env.FLASHINFER_CSRC_DIR],
         extra_cuda_cflags=["-std=c++20", "--expt-relaxed-constexpr"],
         extra_cflags=["-std=c++20"],
@@ -400,6 +413,13 @@ def get_megamoe_sm90_mxfp4_uri(
     in_kernel_weight_copy: bool = False,
     num_nodes: int = 1,
     weight_tile_bytes: int = 8704,
+    situ_beta: float = 0.0,
+    situ_linear_beta: float = 0.0,
+    hpc_blockwise: bool = False,
+    hpc_rms_clip: float = 0.0,
+    hpc_logical_hidden: int = 0,
+    hpc_tp_partials: bool = False,
+    hpc_canonical_arithmetic: bool = False,
 ) -> str:
     """Module key of the MXFP4 fused kernel: every compile-time policy, the rank
     width, weight-record format, replica-copy mode and node count."""
@@ -426,6 +446,72 @@ def get_megamoe_sm90_mxfp4_uri(
     uri += f"_wt{weight_tile_bytes}"
     uri += "_eplbcopy" if in_kernel_weight_copy else ""
     uri += f"_nodes{num_nodes}" if num_nodes > 1 else ""
+    if situ_beta:
+        # Exact, filesystem-safe keys for both configured finite floats.
+        combined = "_".join(
+            v.hex().replace(".", "_").replace("+", "_").replace("-", "m")
+            for v in (situ_beta, situ_linear_beta)
+        )
+        uri += f"_situ_{combined}"
+    if hpc_blockwise:
+        uri += "_hpc_blockwise"
+    if hpc_rms_clip:
+        clip_key = (
+            hpc_rms_clip.hex().replace(".", "_").replace("+", "_").replace("-", "m")
+        )
+        uri += f"_rms_{clip_key}"
+    if hpc_logical_hidden:
+        if (
+            not hpc_blockwise
+            or weight_tile_bytes != 16512
+            or num_ranks != 16
+            or num_nodes != 2
+            or in_kernel_weight_copy
+            or plan.block_m != 64
+            or plan.block_n != 256
+            or plan.swap_ab
+            or not 0 < hpc_logical_hidden < hidden
+            or hpc_logical_hidden % 256
+        ):
+            raise ValueError("logical-H weights require EP16 HPC block-FP8 BM64")
+        uri += f"_logicalh{hpc_logical_hidden}"
+    if hpc_tp_partials:
+        if not (
+            hpc_blockwise
+            and weight_tile_bytes == 16512
+            and num_ranks == 16
+            and num_nodes == 2
+            and not in_kernel_weight_copy
+        ):
+            raise ValueError("TP partials require EP16 HPC block-FP8")
+        uri += "_hpc_tp_partials"
+    if hpc_canonical_arithmetic:
+        if (
+            not hpc_blockwise
+            or weight_tile_bytes != 16512
+            or not situ_beta
+            or num_ranks != 16
+            or num_nodes != 2
+            or in_kernel_weight_copy
+            or plan.block_m != 64
+            or plan.block_n != 256
+            or plan.swap_ab
+            or plan.rs_swap_ab
+            or plan.push_dispatch
+        ):
+            raise ValueError(
+                "HPC canonical arithmetic requires EP16 HPC block-FP8 BM64"
+            )
+        # Hash the complete specialization before compacting a long URI.
+        digest = hashlib.sha256(f"{uri}_canonical_v1".encode()).hexdigest()[:32]
+        return f"megamoe_sm90_hpc_canonical_{digest}"
+    if hpc_logical_hidden and hpc_tp_partials and len(uri) > 220:
+        # Ninja prefixes its CUDA object basename with the generated source
+        # directory. Leave room for the fused source stem and object suffix.
+        digest = hashlib.sha256(uri.encode()).hexdigest()[:32]
+        uri = (
+            f"megamoe_sm90_mxfp4_logicalh{hpc_logical_hidden}_hpc_tp_partials_{digest}"
+        )
     return uri
 
 
@@ -443,6 +529,13 @@ def gen_megamoe_sm90_mxfp4_module(
     in_kernel_weight_copy: bool = False,
     num_nodes: int = 1,
     weight_tile_bytes: int = 8704,
+    situ_beta: float = 0.0,
+    situ_linear_beta: float = 0.0,
+    hpc_blockwise: bool = False,
+    hpc_rms_clip: float = 0.0,
+    hpc_logical_hidden: int = 0,
+    hpc_tp_partials: bool = False,
+    hpc_canonical_arithmetic: bool = False,
 ) -> JitSpec:
     """JIT spec of the MXFP4 fused kernel, with or without the in-kernel weight copy,
     for ranks on one node or spread over ``num_nodes`` nodes."""
@@ -460,6 +553,13 @@ def gen_megamoe_sm90_mxfp4_module(
         in_kernel_weight_copy,
         num_nodes,
         weight_tile_bytes,
+        situ_beta,
+        situ_linear_beta,
+        hpc_blockwise,
+        hpc_rms_clip,
+        hpc_logical_hidden,
+        hpc_tp_partials,
+        hpc_canonical_arithmetic,
     )
     return _gen_fp4_module(
         uri,
@@ -479,8 +579,15 @@ def gen_megamoe_sm90_mxfp4_module(
             in_kernel_weight_copy=in_kernel_weight_copy,
             num_nodes=num_nodes,
             weight_tile_bytes=weight_tile_bytes,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            hpc_blockwise=hpc_blockwise,
+            hpc_rms_clip=hpc_rms_clip,
+            hpc_logical_hidden=hpc_logical_hidden,
+            hpc_tp_partials=hpc_tp_partials,
+            hpc_rms_tree=hpc_canonical_arithmetic and hpc_rms_clip > 0.0,
         ),
-        fast_math,
+        fast_math and not hpc_canonical_arithmetic,
         extra_include_paths=[_nccl_paths()[0]] if num_nodes > 1 else (),
         extra_cuda_cflags=_GIN_PROXY_CFLAGS if num_nodes > 1 else (),
     )

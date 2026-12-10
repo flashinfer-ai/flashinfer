@@ -28,6 +28,21 @@ void launch(tvm::ffi::TensorView y, tvm::ffi::TensorView symm_buffer,
   TVM_FFI_ICHECK_LT(rank_idx, cfg::kNumRanks);
   TVM_FFI_ICHECK_GE(num_tokens, 1);
   TVM_FFI_ICHECK_LE(num_tokens, cfg::kNumMaxTokensPerRank);
+  if constexpr (cfg::kHpcTpPartials) {
+    TVM_FFI_ICHECK_EQ(y.ndim(), 3);
+    TVM_FFI_ICHECK_EQ(y.size(0), cfg::kNumRanks / cfg::kNumNodes);
+    TVM_FFI_ICHECK_EQ(y.size(1), num_tokens);
+    TVM_FFI_ICHECK_EQ(y.size(2), cfg::kHidden);
+    TVM_FFI_ICHECK_EQ(offsets[16], static_cast<int64_t>(cfg::kNumMaxTokensPerRank) * cfg::kHidden *
+                                       sizeof(nv_bfloat16) * (cfg::kNumRanks / cfg::kNumNodes));
+  }
+  if constexpr (cfg::kHpcRmsClip) {
+    const int64_t scratch_base = (offsets[0] + 127) & ~int64_t{127};
+    const int64_t scratch_bytes = static_cast<int64_t>(cfg::kNumMaxPoolTokens) *
+                                  cfg::kIntermediateHidden * sizeof(nv_bfloat16);
+    TVM_FFI_ICHECK_GE(symm_buffer.numel(), scratch_base + scratch_bytes)
+        << "HPC RMSClip needs a BF16 activation scratch buffer";
+  }
   TVM_FFI_ICHECK_EQ(l1_weights.ndim(), 3);
   TVM_FFI_ICHECK_EQ(l2_weights.ndim(), 3);
   TVM_FFI_ICHECK_EQ(l1_weights.size(2), cfg::kWeightTileBytes);
@@ -43,9 +58,10 @@ void launch(tvm::ffi::TensorView y, tvm::ffi::TensorView symm_buffer,
   TVM_FFI_ICHECK_EQ(l2_weights.device().device_id, y.device().device_id);
   TVM_FFI_ICHECK_EQ(l1_weights.size(0), cfg::kNumExperts / cfg::kNumRanks);
   TVM_FFI_ICHECK_EQ(l2_weights.size(0), cfg::kNumExperts / cfg::kNumRanks);
+  constexpr uint32_t kWeightHidden = cfg::kHpcLogicalHidden ? cfg::kHpcLogicalHidden : cfg::kHidden;
   TVM_FFI_ICHECK_EQ(l1_weights.size(1),
-                    (cfg::kIntermediateHidden * 2 / 128) * (cfg::kHidden / 128));
-  TVM_FFI_ICHECK_EQ(l2_weights.size(1), (cfg::kHidden / 128) * (cfg::kIntermediateHidden / 128));
+                    (cfg::kIntermediateHidden * 2 / 128) * (kWeightHidden / 128));
+  TVM_FFI_ICHECK_EQ(l2_weights.size(1), (kWeightHidden / 128) * (cfg::kIntermediateHidden / 128));
   if constexpr (cfg::kWeightTileBytes == 8448 || cfg::kWeightTileBytes == 16384) {
     TVM_FFI_ICHECK(num_tokens == 1 || num_tokens == 4 || num_tokens == 8 || num_tokens == 16 ||
                    num_tokens == 32 || num_tokens == 64 ||
@@ -106,14 +122,41 @@ void launch(tvm::ffi::TensorView y, tvm::ffi::TensorView symm_buffer,
   const float* gs1 = detail::optional_tensor_ptr<const float>(l1_global_scales);
   const float* gs2 = detail::optional_tensor_ptr<const float>(l2_global_scales);
   uint32_t tokens = static_cast<uint32_t>(num_tokens);
-  void* args[] = {&output,      &stats,
-                  &tokens,      &sym_buffer,
-                  &sym_regions, &remote_links,
-                  &tm_l1,       &tm_l1_sf,
-                  &tm_out,      &tm_l2,
-                  &tm_l2_sf,    &w1,
-                  &w2,          &gs1,
-                  &gs2,         const_cast<eplb::InKernelCopy<cfg::kNumRanks>*>(&in_kernel_copy)};
+  const uint8_t* zero_weight_record = nullptr;
+  if constexpr (cfg::kHpcLogicalHidden != 0) {
+    TVM_FFI_ICHECK_EQ(offsets.size(), 19);
+    int64_t tail_begin = offsets[0];
+    if constexpr (cfg::kHpcRmsClip) {
+      tail_begin =
+          ((tail_begin + 127) & ~int64_t{127}) + static_cast<int64_t>(cfg::kNumMaxPoolTokens) *
+                                                     cfg::kIntermediateHidden * sizeof(nv_bfloat16);
+    }
+    TVM_FFI_ICHECK_GE(offsets[18], tail_begin);
+    TVM_FFI_ICHECK_EQ(offsets[18] % 128, 0);
+    TVM_FFI_ICHECK_LE(offsets[18], symm_buffer.numel() - cfg::kWeightTileBytes);
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(w1) % 16, 0);
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(w2) % 16, 0);
+    zero_weight_record = static_cast<const uint8_t*>(offset_ptr(symm_buffer, offsets[18]));
+  }
+  // CUDA copies only argument slots described by the selected entry point.
+  // Ordinary specializations do not have the trailing zero-record pointer.
+  void* args[] = {&output,
+                  &stats,
+                  &tokens,
+                  &sym_buffer,
+                  &sym_regions,
+                  &remote_links,
+                  &tm_l1,
+                  &tm_l1_sf,
+                  &tm_out,
+                  &tm_l2,
+                  &tm_l2_sf,
+                  &w1,
+                  &w2,
+                  &gs1,
+                  &gs2,
+                  const_cast<eplb::InKernelCopy<cfg::kNumRanks>*>(&in_kernel_copy),
+                  &zero_weight_record};
   auto* kernel = reinterpret_cast<void*>(cfg::kKernel);
   TVM_FFI_ICHECK_EQ(
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, cfg::kSmemSize),

@@ -86,6 +86,15 @@ using interleaved_scheduler_t =
                                        kNumRanks, kNumLocalRanks>;
 constexpr uint32_t kNumRoutedL1BlockNs = L1_SHAPE_N / BLOCK_N;
 constexpr uint32_t kNumRoutedL2BlockNs = L2_SHAPE_N / BLOCK_N;
+#if defined(FI_MEGAMOE_HPC_RMS_CLIP)
+FI_MEGAMOE_STATIC_ASSERT(kBlockScaledFP8Weights && BLOCK_N == 256 &&
+                             kIntermediateHidden <= 1024 && kNumRoutedL1BlockNs < 63,
+                         "HPC RMSClip needs block FP8 and a complete intermediate row");
+constexpr uint64_t kL1TilesWrittenMask = (1ull << kNumRoutedL1BlockNs) - 1ull;
+constexpr uint64_t kRmsClipReadyBit = 1ull << 63;
+auto* hpc_clip_intermediate = reinterpret_cast<nv_bfloat16*>(math::align<uint64_t>(
+    reinterpret_cast<uint64_t>(buffers.remote.get_end_ptr()), 128));
+#endif
 constexpr bool kSplitMDecodedWeightReuse =
     BLOCK_M == 128 && BLOCK_N == 128 && kNumEpilogueWarpgroups == 2;
 constexpr uint32_t WG_BLOCK_M = kSplitMDecodedWeightReuse ? BLOCK_M / 2 : BLOCK_M;
@@ -167,6 +176,26 @@ FI_MEGAMOE_STATIC_ASSERT(LOAD_BLOCK_N % kBTileRows == 0,
                          "BLOCK_N must be a whole number of weight tiles");
 FI_MEGAMOE_STATIC_ASSERT(L1_SHAPE_N % kBTileRows == 0 && L2_SHAPE_N % kBTileRows == 0,
                          "Weight N must be a whole number of weight tiles");
+#if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
+constexpr uint32_t kLogicalWeightHidden = FI_MEGAMOE_HPC_LOGICAL_HIDDEN;
+FI_MEGAMOE_STATIC_ASSERT(kBlockScaledFP8Weights && !kInKernelWeightCopy && kNumNodes == 2 &&
+                             kNumRanks == 16 && BLOCK_M == 64 && BLOCK_N == 256 && !kSwapABRequested,
+                         "logical-H weights require block-FP8 EP16 BM64");
+FI_MEGAMOE_STATIC_ASSERT(kLogicalWeightHidden > 0 && kLogicalWeightHidden < kHidden &&
+                             kLogicalWeightHidden % BLOCK_N == 0,
+                         "logical-H weights require whole output blocks");
+// TMA and the independent scale load must resolve the same physical record.
+const auto fp8_weight_record = [&]<bool IsL2>(uint32_t expert, uint32_t n_tile,
+                                             uint32_t k_tile) -> const uint8_t* {
+  constexpr uint32_t kStoredN =
+      (IsL2 ? kLogicalWeightHidden : L1_SHAPE_N) / kBTileRows;
+  constexpr uint32_t kStoredK =
+      (IsL2 ? L2_SHAPE_K : kLogicalWeightHidden) / BLOCK_K;
+  if (IsL2 ? n_tile >= kStoredN : k_tile >= kStoredK) return zero_weight_record;
+  const uint64_t tile = (static_cast<uint64_t>(expert) * kStoredN + n_tile) * kStoredK + k_tile;
+  return (IsL2 ? l2_weights : l1_weights) + tile * kBTileBytes;
+};
+#endif
 // L1 and L2 each consume one per-128 activation scale per row and K tile.
 constexpr uint32_t kL2SFAHalfStride =
     math::constexpr_align<uint32_t>(BLOCK_M * sizeof(float), 128u) / sizeof(float);
@@ -1032,15 +1061,23 @@ if (warp_idx < kFirstDecodeWarp) {
           }
         } else {
           const auto ptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
-          const uint64_t expected =
+#if defined(FI_MEGAMOE_HPC_RMS_CLIP)
+          constexpr uint64_t expected = kL1TilesWrittenMask | kRmsClipReadyBit;
+#else
+          constexpr uint64_t expected =
               (kNumRoutedL1BlockNs >= 64) ? ~0ull : ((1ull << kNumRoutedL1BlockNs) - 1ull);
+#endif
           while (ptx::ld_acq_gpu(ptr) != expected) {
           }
         }
       }
+#if defined(FI_MEGAMOE_HPC_RMS_CLIP)
+      if (has_valid_m) asm volatile("fence.proxy.async.global;" ::: "memory");
+#else
       if constexpr (kNumRemoteNodes > 0) {
         if (has_valid_m) asm volatile("fence.proxy.async.global;" ::: "memory");
       }
+#endif
       for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
         empty_barriers[stage_idx]->wait(phase ^ 1);
 
@@ -1104,12 +1141,14 @@ if (warp_idx < kFirstDecodeWarp) {
                                  const uint32_t& valid_m, const bool& remote_dependent) {
       using BlockPhaseTag = std::remove_cv_t<std::remove_reference_t<decltype(block_phase)>>;
       constexpr bool kBlockIsL2 = BlockPhaseTag::value == sched::BlockPhase::Linear2;
+#if !defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
       const uint8_t* b_base = kBlockIsL2 ? l2_weights : l1_weights;
       constexpr uint32_t shape_n = kBlockIsL2 ? L2_SHAPE_N : L1_SHAPE_N;
+      constexpr uint32_t kNumNTiles = shape_n / kBTileRows;
+#endif
       // One tile is `kBTileRows` fused rows laid out contiguously, so a
       // stage is `BLOCK_N / kBTileRows` bulk copies of adjacent tiles.
       constexpr uint32_t kNumTileLoads = LOAD_BLOCK_N / kBTileRows;
-      constexpr uint32_t kNumNTiles = shape_n / kBTileRows;
 
       if constexpr (kInKernelWeightCopy) {
         constexpr uint32_t group = kBlockIsL2 ? 1u : 0u;
@@ -1138,12 +1177,9 @@ if (warp_idx < kFirstDecodeWarp) {
       for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
         empty_barriers[stage_idx]->wait(phase ^ 1);
 
-        const uint32_t n_tile_idx = local_expert_idx * kNumNTiles + n_block_idx * kNumTileLoads;
         if (cute::elect_one_sync()) {
 #pragma unroll
           for (uint32_t i = 0; i < kNumTileLoads; ++i) {
-            const uint64_t tile_idx =
-                static_cast<uint64_t>(n_tile_idx + i) * num_k_blocks + k_block_idx;
             constexpr auto cache_hint =
                 (kWeightTileBytes == 8704 || (kBlockScaledFP8Weights && !kSwapABRequested))
                     ? cute::TMA::CacheHintSm90::EVICT_NORMAL
@@ -1151,8 +1187,17 @@ if (warp_idx < kFirstDecodeWarp) {
                         kNumMaxTokensPerRank == 2 && kBlockIsL2)
                            ? cute::TMA::CacheHintSm90::EVICT_LAST
                            : cute::TMA::CacheHintSm90::EVICT_FIRST);
+#if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
+            const auto* record = fp8_weight_record.template operator()<kBlockIsL2>(
+                local_expert_idx, n_block_idx * kNumTileLoads + i, k_block_idx);
+#else
+            const uint64_t n_tile_idx =
+                static_cast<uint64_t>(local_expert_idx) * kNumNTiles + n_block_idx * kNumTileLoads + i;
+            const uint64_t tile_idx = n_tile_idx * num_k_blocks + k_block_idx;
+            const auto* record = b_base + tile_idx * kBTileBytes;
+#endif
             ptx::tma_load_1d(smem_packed_b[stage_idx] + i * kSmemBTileBytes,
-                             b_base + tile_idx * kBTileBytes, full_barriers[stage_idx],
+                             record, full_barriers[stage_idx],
                              kSmemBTileBytes, cache_hint);
           }
           full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_PACKED_B_SIZE_PER_STAGE);
@@ -1499,16 +1544,21 @@ if (warp_idx < kFirstDecodeWarp) {
       // Read SF (must precede warpgroup_arrive)
       float sfb_gate = 1.0f, sfb_up = 1.0f;
       if constexpr (kBlockScaledFP8Weights) {
+        constexpr uint32_t kNumTileLoads = LOAD_BLOCK_N / kBTileRows;
+#if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
+        const auto* record = fp8_weight_record.template operator()<kBlockIsL2>(
+            local_expert_idx, n_block_idx * kNumTileLoads + wg_n_idx / kBTileRows, k_block_idx);
+#else
         constexpr uint32_t kShapeN = kBlockIsL2 ? L2_SHAPE_N : L1_SHAPE_N;
         constexpr uint32_t kNumNTiles = kShapeN / kBTileRows;
-        constexpr uint32_t kNumTileLoads = LOAD_BLOCK_N / kBTileRows;
         const uint64_t b_tile_idx =
             (static_cast<uint64_t>(local_expert_idx) * kNumNTiles +
-             static_cast<uint64_t>(n_block_idx) * kNumTileLoads + (wg_n_idx / kBTileRows)) *
+             static_cast<uint64_t>(n_block_idx) * kNumTileLoads + wg_n_idx / kBTileRows) *
                 num_k_blocks +
             k_block_idx;
-        const auto* sfb_ptr = reinterpret_cast<const float*>(
-            (kBlockIsL2 ? l2_weights : l1_weights) + b_tile_idx * kBTileBytes + 16384u);
+        const auto* record = (kBlockIsL2 ? l2_weights : l1_weights) + b_tile_idx * kBTileBytes;
+#endif
+        const auto* sfb_ptr = reinterpret_cast<const float*>(record + 16384u);
         if (scale_after_loop) {
           sfb_gate = kNumNodes > 1 ? __ldcv(sfb_ptr) : __ldcg(sfb_ptr);
           sfb_up = kNumNodes > 1 ? __ldcv(sfb_ptr + 1u) : __ldcg(sfb_ptr + 1u);
@@ -1942,6 +1992,11 @@ if (warp_idx < kFirstDecodeWarp) {
   constexpr bool kCtaPerTokenCombine =
       kLocalCombineStripe8 || (kNumRemoteNodes > 0 && kNumMaxTokensPerRank <= kNumSMs);
 
+#if defined(FI_MEGAMOE_HPC_TP_PARTIALS)
+  FI_MEGAMOE_STATIC_ASSERT(kNumRanks == 16 && kNumNodes == 2 && kNumLocalRanks == 8,
+                           "TP partials need two DP nodes of eight TP ranks");
+#include <flashinfer/megamoe/detail/hpc_tp_combine.inl>
+#else
 #include <flashinfer/megamoe/detail/remote_combine.inl>
   // This node's slots first, then the rows that came back (the mirror duty ran
   // on the dispatch warps during the GEMM).
@@ -1957,6 +2012,7 @@ if (warp_idx < kFirstDecodeWarp) {
   // clang-format on
   remote_wait_return();
   remote_add_returns();
+#endif
 }
 #else
 if (blockIdx.x == 0 and threadIdx.x == 0)
