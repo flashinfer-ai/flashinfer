@@ -348,8 +348,8 @@ def resolve_sparse_mla_plan(
 ):
     """Resolve sparse geometry and scratch sizing without allocation/compilation.
 
-    Scale operands affect only whether the row-persistent schedule (and its
-    workspace counter) is selected: it takes host-float scales.
+    Scale operands affect only whether the row-persistent schedule is selected (it
+    takes host-float scales); they do not affect geometry or workspace sizing.
     """
     # Imported here: the public MLAAttentionTuning type is defined in __init__.
     from . import tuning_rescale_threshold
@@ -615,7 +615,6 @@ def resolve_sparse_mla_plan(
     ]
     row_persistent = select_sparse_mla_row_persistent(
         rows=max_rows,
-        query_length=max_q_len,
         heads=num_qo_heads,
         rope_dim=qk_rope_head_dim,
         dtype="bf16" if q_dtype == torch.bfloat16 else "fp8",
@@ -634,9 +633,6 @@ def resolve_sparse_mla_plan(
         native_sm107_target=native_sm107_target,
         sm_count=sm_count,
     )
-    if row_persistent is not None:
-        # Row counter of the row-persistent schedule's dynamic scheduler.
-        buffers.append(("row_persistent_counter", (1,), torch.int32))
     for name, shape, dtype in buffers:
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
     return (

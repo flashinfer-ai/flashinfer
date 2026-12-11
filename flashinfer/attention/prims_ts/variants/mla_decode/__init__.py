@@ -428,9 +428,8 @@ class BatchSparseMLADecodePagedTSWrapper:
         launches of at least its row threshold
         (``kernel/sparse_selection.py``) with compact, 16-byte aligned Q, no
         caller ``lse`` and an output scale of at least ``2**-126 * 512 * max_topk``;
-        other launches keep the split-KV schedules. That launch is the exception
-        to ``enable_pdl``: it zeroes its workspace row counter and launches without
-        PDL. ``tuning=None`` plans are unaffected.
+        other launches keep the split-KV schedules. ``tuning=None`` plans are
+        unaffected.
         """
         (device, profile, spec, sections, byte_end, _, output_quant, row_profile) = (
             resolve_sparse_mla_plan(
@@ -485,11 +484,6 @@ class BatchSparseMLADecodePagedTSWrapper:
         workspace = self.workspace_buffer
         if workspace is not None:
             validate_workspace_buffer(workspace, device=device, required_bytes=byte_end)
-        row_spec = (
-            make_row_persistent_compile_spec(device, row_profile)
-            if row_profile is not None
-            else None
-        )
         # Finalize the joint distribution in the main kernel or its existing
         # split-KV reducer. No per-source outputs or finishing launch are needed.
         if not reload_d576:
@@ -509,6 +503,11 @@ class BatchSparseMLADecodePagedTSWrapper:
                 kernel_signature=mla_kernel_compile_signature(kernel),
             )
         enable_pdl = _resolve_enable_pdl(enable_pdl, device)
+        row_spec = (
+            make_row_persistent_compile_spec(device, row_profile, enable_pdl)
+            if row_profile is not None
+            else None
+        )
         if kernel.enable_pdl != enable_pdl:
             kernel = copy.copy(kernel)
             kernel.enable_pdl = enable_pdl
@@ -544,7 +543,6 @@ class BatchSparseMLADecodePagedTSWrapper:
                 if row_spec is not None
                 else None
             ),
-            sm_count=torch.cuda.get_device_properties(device).multi_processor_count,
             reload_d576=reload_d576,
             device=device,
             batch_size=batch_size,
@@ -971,9 +969,7 @@ class BatchSparseMLADecodePagedTSWrapper:
                     out,
                     softmax_scale=softmax_scale,
                     output_scale=output_scale,
-                    counter=state["buffers"]["row_persistent_counter"],
                     rows=rows,
-                    grid=state["sm_count"],
                 )
             return out
         plan_lse = lse is None and not state["return_lse"] and views is not None

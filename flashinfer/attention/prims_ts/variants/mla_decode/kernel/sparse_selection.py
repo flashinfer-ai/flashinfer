@@ -1241,29 +1241,22 @@ class RowPersistentProfile:
     headroom: float
 
 
-def resolve_row_persistent_min_rows(
-    sm_count: int, max_topk: int, query_length: int
-) -> int:
+def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:
     """Smallest launch, in query rows, that uses the row-persistent schedule.
 
     Without a KV split, small launches leave the split-KV schedules ahead. These
-    are measured R100 crossovers against PDL-enabled split-KV launches, not
-    supported-shape limits: up to top-k 1024, two rows per SM; above it, four rows
-    per SM when the rows of a request share its selected KV (``query_length`` > 1)
-    and sixteen for one-row (decode) requests, whose rows read disjoint
-    HBM-resident KV.
+    are measured R100 crossovers against PDL-enabled split-KV launches (decode rows
+    over disjoint HBM-resident KV, MTP and prefill rows sharing a request's KV),
+    not supported-shape limits: half a wave up to top-k 1024, three waves above.
     """
     if max_topk <= 1024:
-        return 2 * sm_count
-    if query_length > 1:
-        return 4 * sm_count
-    return 16 * sm_count
+        return max(1, sm_count // 2)
+    return 3 * sm_count
 
 
 def select_sparse_mla_row_persistent(
     *,
     rows,
-    query_length,
     heads,
     rope_dim,
     dtype,
@@ -1286,7 +1279,7 @@ def select_sparse_mla_row_persistent(
     ``host_scales`` means host-float softmax/output scales and a unit KV scale.
     ``native_sm107_target`` means an SM107 device with an ``sm_107a`` compile target.
     """
-    min_rows = resolve_row_persistent_min_rows(sm_count, max_topk, query_length)
+    min_rows = resolve_row_persistent_min_rows(sm_count, max_topk)
     if not (
         native_sm107_target
         and heads == ROW_PERSISTENT_HEADS

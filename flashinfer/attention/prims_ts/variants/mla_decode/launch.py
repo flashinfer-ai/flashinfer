@@ -121,12 +121,13 @@ class MLAWorkspaceViews:
 
 @dataclass(frozen=True)
 class RowPersistentCompileSpec:
-    """Compile identity of the row-persistent sparse kernel: the index capacity and
-    the softmax headroom; rows, pool rows, the index stride and scales are runtime."""
+    """Compile identity of the row-persistent sparse kernel: the index capacity, the
+    softmax headroom and PDL; rows, pool rows, the index stride and scales are runtime."""
 
     device_index: int
     max_topk: int
     headroom: float
+    enable_pdl: bool
 
 
 def bind_mla_workspace(
@@ -355,7 +356,10 @@ def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
     from .kernel.row_persistent.kernel import compile_row_persistent
 
     return compile_row_persistent(
-        compile_spec.max_topk, compile_spec.headroom, ROW_PERSISTENT_COMPILE_OPTIONS
+        compile_spec.max_topk,
+        compile_spec.headroom,
+        compile_spec.enable_pdl,
+        ROW_PERSISTENT_COMPILE_OPTIONS,
     )
 
 
@@ -560,27 +564,20 @@ def launch_mla_row_persistent(
     *,
     softmax_scale: float,
     output_scale: float,
-    counter: torch.Tensor,
     rows: int,
-    grid: int,
 ):
-    """Enqueue the row-persistent kernel on ``rows`` query rows.
+    """Enqueue the row-persistent kernel on ``rows`` query rows (one CTA per row).
 
-    ``pool`` is the normalized ``[rows, 1, 576]`` storage-row view. ``counter`` is the
-    plan's workspace word; it is zeroed first because a shared workspace may hold
-    any value there.
+    ``pool`` is the normalized ``[rows, 1, 576]`` storage-row view.
     """
-    counter.zero_()
     compiled(
         query.view(rows, query.shape[-2], query.shape[-1]),
         pool.view(pool.shape[0], pool.shape[-1]),
         indices,
         lengths,
         out.view(rows, out.shape[-2], out.shape[-1]),
-        counter,
         softmax_scale,
         output_scale,
-        grid,
     )
 
 
@@ -668,9 +665,13 @@ def make_mla_workspace_layout(
     )
 
 
-def make_row_persistent_compile_spec(device, profile) -> RowPersistentCompileSpec:
+def make_row_persistent_compile_spec(
+    device, profile, enable_pdl: bool
+) -> RowPersistentCompileSpec:
     index = device.index if device.index is not None else torch.cuda.current_device()
-    return RowPersistentCompileSpec(index, profile.max_topk, profile.headroom)
+    return RowPersistentCompileSpec(
+        index, profile.max_topk, profile.headroom, enable_pdl
+    )
 
 
 def mla_cp_local_length(

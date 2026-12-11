@@ -22,8 +22,7 @@ from flashinfer.attention.prims_ts.variants.mla_decode.kernel import (
 
 SMS = 208
 ELIGIBLE = dict(
-    rows=4 * SMS,
-    query_length=4,
+    rows=3 * SMS,
     heads=96,
     rope_dim=64,
     dtype="fp8",
@@ -43,17 +42,17 @@ ELIGIBLE = dict(
 @pytest.mark.cpu_only
 def test_eligible_plan_selects_row_persistent():
     profile = policy.select_sparse_mla_row_persistent(**ELIGIBLE)
-    assert profile == policy.RowPersistentProfile(4 * SMS, 2048, 4.0)
+    assert profile == policy.RowPersistentProfile(3 * SMS, 2048, 4.0)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "topk,query_length,min_rows",
-    [(256, 1, 2 * SMS), (1024, 64, 2 * SMS), (2048, 2, 4 * SMS), (2048, 1, 16 * SMS)],
+    "topk,min_rows",
+    [(256, SMS // 2), (1024, SMS // 2), (1025, 3 * SMS), (2048, 3 * SMS)],
 )
-def test_row_threshold(topk, query_length, min_rows):
-    assert policy.resolve_row_persistent_min_rows(SMS, topk, query_length) == min_rows
-    selected = dict(ELIGIBLE, max_topk=topk, query_length=query_length)
+def test_row_threshold(topk, min_rows):
+    assert policy.resolve_row_persistent_min_rows(SMS, topk) == min_rows
+    selected = dict(ELIGIBLE, max_topk=topk)
     assert policy.select_sparse_mla_row_persistent(**dict(selected, rows=min_rows))
     assert not policy.select_sparse_mla_row_persistent(
         **dict(selected, rows=min_rows - 1)
@@ -77,7 +76,7 @@ def test_row_threshold(topk, query_length, min_rows):
         dict(rescale_threshold=None),
         dict(rescale_threshold=0.0),
         dict(host_scales=False),
-        dict(rows=4 * SMS - 1),
+        dict(rows=3 * SMS - 1),
     ],
 )
 def test_ineligible_plan_keeps_split_kv(change):

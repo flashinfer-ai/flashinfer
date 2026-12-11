@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Row scheduling: per-row lengths and the row-id ring of the dynamic scheduler."""
+"""Row scheduling: per-row lengths and the row-id ring fed by cluster launch control."""
 
 import cutlass
 import cutlass.cute as cute
@@ -35,12 +35,40 @@ def active_length(length, top_k):
 
 
 @cute.jit
-def next_row_id(k, cta, grid, tok_ring, tok_full):
-    """Token id of this CTA's k-th token (k >= 1). Tokens 0 and 1 are static (cta, cta + grid);
-    later ones come from the dynamic scheduler: ring entry e holds the id of token e + 2."""
-    t = cta + grid
-    if k >= 2:
-        e = k - 2
+def next_row_id(k, cta, tok_ring, tok_full):
+    """Row id of this CTA's k-th row: row 0 is its own block index; ring entry e holds the
+    id of row e + 1 (``num_rows`` once cluster launch control has no CTA left to cancel)."""
+    t = cta
+    if k >= 1:
+        e = k - 1
         cute.arch.mbarrier_wait(tok_full + e % TOK_RING, (e // TOK_RING) % 2)
         t = tok_ring[e % TOK_RING]
     return t
+
+
+@cute.jit
+def publish_next_row(k, live, clc_bar, clc_resp, num_rows, tok_ring, tok_full):
+    """Scheduler warp, during row k: publish the id of row k + 1 from the CLC query issued a
+    row earlier and, if it cancelled a CTA, query for row k + 2. Returns whether queries remain
+    live. After a failed query none is issued, so none is pending when the CTA exits.
+
+    The whole warp waits and reads the response (a one-lane spin would demote the gather
+    loop's uniform registers); one lane issues the query and publishes the row."""
+    row = cutlass.Int32(num_rows)
+    if live != 0:
+        cute.arch.mbarrier_wait(clc_bar, k % 2)
+        first_cta, _, _, cancelled = cute.arch.clc_response(clc_resp)
+        # The generic-proxy read of the response precedes the next query's async write.
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
+        if cancelled != 0:
+            row = first_cta
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(clc_bar, 16)
+                cute.arch.issue_clc_query(clc_bar, clc_resp)
+        else:
+            live = cutlass.Int32(0)
+    with cute.arch.elect_one():
+        tok_ring[k % TOK_RING] = row
+        cute.arch.mbarrier_arrive(tok_full + k % TOK_RING)
+    return live

@@ -19,8 +19,9 @@ of its ``indices`` row (storage rows of a [rows, 576] pool; -1 and out-of-range 
 masked). Output is BF16 ``softmax(q . k * softmax_scale) @ v * output_scale`` with
 v = k[:512].
 
-One persistent CTA per SM, 64-key tiles. Each CTA takes rows ``cta`` and ``cta + grid``,
-then claims further rows from ``sched[0]`` (zero before every launch) with atomics:
+One CTA per query row is launched, and SMEM limits residency to one CTA per SM. Each CTA
+serves its own row, then takes over not-yet-launched CTAs' rows through cluster launch
+control (CLC); 64-key tiles:
 
   QK  S[head, key] = Q[head, :] . K[key, :]      M=128 (96 heads; rows 96..127 unused),
       N=64 keys. Q's 512 latent channels live in TMEM (A from TMEM: only K is fetched from
@@ -76,7 +77,7 @@ from .config import (
     TOK_RING,
 )
 from .gather import gather8_rows, tma_load_rows
-from .scheduler import active_length, next_row_id, row_length
+from .scheduler import active_length, next_row_id, publish_next_row, row_length
 
 
 @cute.jit
@@ -176,11 +177,11 @@ def row_persistent_sparse_mla_kernel(
     indices,
     lengths,
     out,
-    sched,
     qk_log2_scale,
     norm_scale,
     top_k_static: cutlass.Constexpr,
     headroom: cutlass.Constexpr,
+    enable_pdl: cutlass.Constexpr,
     qk_tmem,
     qk_smem,
     pv_fill,
@@ -206,7 +207,6 @@ def row_persistent_sparse_mla_kernel(
     out_coords,
 ):
     cta, _, _ = cute.arch.block_idx()
-    grid, _, _ = cute.arch.grid_dim()
     tid, _, _ = cute.arch.thread_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = tid % 32
@@ -264,6 +264,8 @@ def row_persistent_sparse_mla_kernel(
     bars = smem.allocate_array(cutlass.Int64, 32)
     tok_full = smem.allocate_array(cutlass.Int64, TOK_RING)
     tok_ring = smem.allocate_tensor(cutlass.Int32, cute.make_layout(TOK_RING))
+    clc_bar = smem.allocate_array(cutlass.Int64, 1)
+    clc_resp = smem.allocate_array(cutlass.Int32, 4, byte_alignment=16)
     kv_ready = bars + 0  # 4
     kv_free = bars + 4  # 4 (PV commit)
     s_ready = bars + 8
@@ -307,6 +309,7 @@ def row_persistent_sparse_mla_kernel(
         cute.arch.mbarrier_init(corr_done, 4)
         for s in cutlass.range_constexpr(TOK_RING):
             cute.arch.mbarrier_init(tok_full + s, 1)
+        cute.arch.mbarrier_init(clc_bar, 1)
     cute.arch.mbarrier_init_fence()
     tmem = cutlass.memory.TmemAllocator(
         barrier_for_retrieve=pipeline.NamedBarrier(barrier_id=1, num_threads=THREADS),
@@ -316,6 +319,15 @@ def row_persistent_sparse_mla_kernel(
     tmem.wait_for_alloc()
     tmem.relinquish_alloc_permit()
     cute.arch.sync_threads()
+    if tid == 32 * GATHER_WARPS[0]:
+        # The scheduler's first CLC query (row 1 of this CTA) reads no global memory,
+        # so it overlaps the preceding grid.
+        cute.arch.mbarrier_arrive_and_expect_tx(clc_bar, 16)
+        cute.arch.issue_clc_query(clc_bar, clc_resp)
+    if cutlass.const_expr(enable_pdl):
+        # Everything above touches only SMEM, TMEM and grid-constant TMA descriptors;
+        # every role reads the inputs (Q, pool, indices, lengths) after this wait.
+        prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
     tptr = tmem.retrieve_ptr(cutlass.Float32)
     sub_layout = sub_mma.make_fragment_C(sub_mma.partition_shape_C((128, 32))).layout
 
@@ -348,8 +360,6 @@ def row_persistent_sparse_mla_kernel(
         kt = cutlass.Int32(0)
         while tok < num_tokens:
             sl = sl_n
-            tok_n = next_row_id(kt + 1, cta, grid, tok_ring, tok_full)
-            sl_n = row_length(lengths, tok_n, num_tokens)
             active = active_length(sl, top_k)
             tiles = max(1, cute.ceil_div(active, KT))
             # Running anchor in dot-product units: exponents are (s - anchor) * scale, so large
@@ -462,6 +472,8 @@ def row_persistent_sparse_mla_kernel(
                     cute.arch.mbarrier_arrive(norm_ready)
                 else:
                     cute.arch.mbarrier_arrive(norm_ready_odd)
+            tok_n = next_row_id(kt + 1, cta, tok_ring, tok_full)
+            sl_n = row_length(lengths, tok_n, num_tokens)
             kt = kt + 1
             tok = tok_n
 
@@ -537,7 +549,6 @@ def row_persistent_sparse_mla_kernel(
         tok = cta
         kt = cutlass.Int32(0)
         while tok < num_tokens:
-            tok_n = next_row_id(kt + 1, cta, grid, tok_ring, tok_full)
             # ---- phase A: wait for the token's last QK, serving corrections meanwhile.
             ncorr = serve_corrections_until(
                 q_tmem_free,
@@ -556,6 +567,7 @@ def row_persistent_sparse_mla_kernel(
                 st_thr,
                 ov,
             )
+            tok_n = next_row_id(kt + 1, cta, tok_ring, tok_full)
             if tok_n < num_tokens:
                 cute.arch.mbarrier_wait(q_stage_ready, (t_iter + 1) % 2)
                 # The last QK of this row (q_tmem_free, observed above) precedes the overwrite.
@@ -654,8 +666,6 @@ def row_persistent_sparse_mla_kernel(
         kt = cutlass.Int32(0)
         while tok < num_tokens:
             sl = sl_n
-            tok_n = next_row_id(kt + 1, cta, grid, tok_ring, tok_full)
-            sl_n = row_length(lengths, tok_n, num_tokens)
             active = active_length(sl, top_k)
             tiles = max(1, cute.ceil_div(active, KT))
             qb = t_iter % 2
@@ -745,6 +755,8 @@ def row_persistent_sparse_mla_kernel(
                             tcgen05.commit(o_ready)
                 if i < tiles:
                     g = g + 1
+            tok_n = next_row_id(kt + 1, cta, tok_ring, tok_full)
+            sl_n = row_length(lengths, tok_n, num_tokens)
             t_iter = t_iter + 1
             kt = kt + 1
             tok = tok_n
@@ -778,7 +790,7 @@ def row_persistent_sparse_mla_kernel(
                 qmain_atom, qmain_coords, sqs, tok * HEADS, HEADS, D_V, q_stage_ready
             )
             t_iter = t_iter + 1
-            tok = next_row_id(t_iter, cta, grid, tok_ring, tok_full)
+            tok = next_row_id(t_iter, cta, tok_ring, tok_full)
 
     else:
         # ---------------------------------------------------------------- KV gathers (warps 3, 7, 14, 15)
@@ -815,30 +827,13 @@ def row_persistent_sparse_mla_kernel(
         sl_c = row_length(lengths, cta, num_tokens)
         tok = cta
         kt = cutlass.Int32(0)
-        r_id = cutlass.Int32(0)  # warp 3 lane 0: scheduler result for token kt + 2
+        clc_live = cutlass.Int32(1)  # warp 3: every CLC query so far cancelled a CTA
         while tok < num_tokens:
             active = active_length(sl_c, top_k)
             tiles = max(1, cute.ceil_div(active, KT))
             for k in cutlass.range_constexpr(MAXH):
                 cur[k] = nxt[k]
-            # Dynamic scheduler: the id of token kt + 2 is fetched now and published at the end of
-            # this token, so the atomic's latency is never waited on.
-            if (gw == 0) & (lane == 0):
-                r_id = 2 * grid + cute.arch.atomic_add(
-                    sched.iterator, cutlass.Int32(1), scope="gpu"
-                )
-            ntok = next_row_id(kt + 1, cta, grid, tok_ring, tok_full)
-            sl_c = row_length(lengths, ntok, num_tokens)
-            if ntok < num_tokens:
-                # Raw values: validating here would make the prefetch wait for the load.
-                for k in cutlass.range_constexpr(MAXH):
-                    pos = (2 * k + hs) * KT + row
-                    if cutlass.const_expr(GUARD):
-                        nxt[k] = cutlass.Int32(-1)
-                        if pos < top_k:
-                            nxt[k] = indices[ntok, pos]
-                    else:
-                        nxt[k] = indices[ntok, pos]
+            ntok = cutlass.Int32(num_tokens)
             for t in cutlass.range_constexpr(MAXT):
                 if t < tiles:
                     ks = g % KV_STAGES
@@ -888,14 +883,41 @@ def row_persistent_sparse_mla_kernel(
                             D_ROPE,
                         )
                     g = g + 1
-            if (gw == 0) & (lane == 0):
-                tok_ring[kt % TOK_RING] = r_id
-                cute.arch.mbarrier_arrive(tok_full + kt % TOK_RING)
+                if cutlass.const_expr(t == 0):
+                    # After the first tile is issued: publish the next row (its CLC query was
+                    # issued a row ago) and prefetch its indices.
+                    if gw == 0:
+                        clc_live = publish_next_row(
+                            kt,
+                            clc_live,
+                            clc_bar,
+                            clc_resp,
+                            num_tokens,
+                            tok_ring,
+                            tok_full,
+                        )
+                    ntok = next_row_id(kt + 1, cta, tok_ring, tok_full)
+                    sl_c = row_length(lengths, ntok, num_tokens)
+                    if ntok < num_tokens:
+                        # Raw values: validating here would make the prefetch wait for the load.
+                        for k in cutlass.range_constexpr(MAXH):
+                            pos = (2 * k + hs) * KT + row
+                            if cutlass.const_expr(GUARD):
+                                nxt[k] = cutlass.Int32(-1)
+                                if pos < top_k:
+                                    nxt[k] = indices[ntok, pos]
+                            else:
+                                nxt[k] = indices[ntok, pos]
             kt = kt + 1
             tok = ntok
 
     cute.arch.sync_threads()
     tmem.free(tmem.retrieve_ptr(cutlass.Float32))
+    if cutlass.const_expr(enable_pdl):
+        # A dependent's griddepcontrol.wait returns only after this whole grid has
+        # completed and its stores are visible.
+        if tid == 0:
+            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
 @cute.jit
@@ -922,12 +944,11 @@ def launch_row_persistent(
     indices,
     lengths,
     out,
-    sched,
     qk_scale: cutlass.Float32,
     v_scale: cutlass.Float32,
-    grid_size: cutlass.Int32,
     stream: cuda.CUstream,
     headroom: cutlass.Constexpr = 4.0,
+    enable_pdl: cutlass.Constexpr = False,
 ):
     import cutlass.utils.blackwell_helpers as sm100
 
@@ -1009,11 +1030,11 @@ def launch_row_persistent(
         indices,
         lengths,
         out,
-        sched,
         qk_scale * math.log2(math.e),
         v_scale,
         indices.shape[1],
         headroom,
+        enable_pdl,
         qk_tmem,
         qk_smem,
         pv_fill,
@@ -1038,16 +1059,19 @@ def launch_row_persistent(
         out_atom,
         out_coords,
     ).launch(
-        grid=(grid_size, 1, 1),
+        grid=(q.shape[0], 1, 1),
         block=(THREADS, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
+        use_pdl=enable_pdl,
     )
 
 
-def compile_row_persistent(max_topk: int, headroom: float, options: str):
-    """Compile for one index capacity and softmax headroom (binades); query rows, pool rows,
-    the index row stride and both scales are runtime arguments."""
+def compile_row_persistent(
+    max_topk: int, headroom: float, enable_pdl: bool, options: str
+):
+    """Compile for one index capacity, softmax headroom (binades) and PDL mode; query rows,
+    pool rows, the index row stride and both scales are runtime arguments."""
 
     def compact(dtype, shape, align=16):
         return cute.runtime.make_fake_compact_tensor(
@@ -1069,15 +1093,14 @@ def compile_row_persistent(max_topk: int, headroom: float, options: str):
         ),
         compact(cutlass.Int32, (rows,), 4),
         compact(cutlass.BFloat16, (rows, HEADS, D_V)),
-        compact(cutlass.Int32, (1,), 4),
     )
     return cute.compile(
         launch_row_persistent,
         *tensors,
         cutlass.Float32(1.0),
         cutlass.Float32(1.0),
-        cutlass.Int32(1),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         float(headroom),
+        bool(enable_pdl),
         options=options,
     )

@@ -133,13 +133,13 @@ SM107 sparse plans (compile target `sm_107a`) with H96, D576 E4M3 Q, a native E4
 `max_topk <= 2048`, host-float scales, no extra pool, sinks, LSE or output quantization, and an
 explicit `MLAAttentionTuning(softmax_rescale_threshold_log2=T)` with `T > 0`. It keeps the numerics
 that T requests from the schedules above (T binades of anchor headroom, E4M3 P at `448 * 2**-T`);
-`tuning=None` plans are unaffected. Such plans also compile it, reserve one workspace word for its
-row counter, and `run()` uses it for launches of at least `resolve_row_persistent_min_rows` rows
-with compact Q, no caller `lse` and an output scale of at least `2**-126 * 512 * max_topk`; other
-launches keep the split-KV schedules. One persistent CTA per SM serves whole rows: it keeps Q's
-latent channels in TMEM (QK A operand), computes PV as O^T (swap-AB, P^T shared by four d-blocks
-through the B collector) and claims rows from the counter, which `run()` zeroes before each launch.
-That launch does not use PDL.
+`tuning=None` plans are unaffected. Such plans also compile it, and `run()` uses it for launches
+of at least `resolve_row_persistent_min_rows` rows with compact Q, no caller `lse` and an output
+scale of at least `2**-126 * 512 * max_topk`; other launches keep the split-KV schedules. It
+launches one CTA per row; one resident CTA per SM serves whole rows and takes over the rows of
+CTAs that have not started through cluster launch control. It keeps Q's latent channels in TMEM
+(QK A operand) and computes PV as O^T (swap-AB, P^T shared by four d-blocks through the B
+collector).
 
 Static persistent 2CTA launches use up to the physical cluster limit. The
 compilation key retains that limit, so different row buckets that choose
@@ -215,7 +215,7 @@ flowchart LR
 | [`sparse_plan.py`](sparse_plan.py) | Sparse plan resolution, D576 reload plan, output-quantization arguments |
 | [`kernel/selection.py`](kernel/selection.py), [`kernel/sparse_selection.py`](kernel/sparse_selection.py) | Dense 1CTA/2CTA choice; sparse profile choice and grid fill |
 | [`kernel/latency_1cta/`](kernel/latency_1cta) | `config.py` profiles, `kernel.py` task graphs, `tasks/` (`common`, `load`, `page_offsets`, `mma`, `softmax`, `correction`, `scheduler`), `resources/` SMEM Q/KV/P/page offsets and TMEM S/P/O/stats/correction, `reduction.py`, `parallel_reduction.py` |
-| [`kernel/row_persistent/`](kernel/row_persistent) | SM107 sparse H96 kernel without a task graph: `config.py` (tile, stage, TMEM and warp layout), `kernel.py` (warp roles and launch), `gather.py` (KV Gather4), `scheduler.py` (row lengths and the row-id ring) |
+| [`kernel/row_persistent/`](kernel/row_persistent) | SM107 sparse H96 kernel without a task graph: `config.py` (tile, stage, TMEM and warp layout), `kernel.py` (warp roles and launch), `gather.py` (KV Gather4), `scheduler.py` (row lengths, the CLC row-id ring) |
 | [`kernel/throughput_2cta/`](kernel/throughput_2cta) | `config.py`, `kernel.py`, `tasks/` (`common`, `load`, `mma`, `softmax`, `correction`, `epilogue`, `scheduler`), `resources/` (page window, SMEM Q/K/V/P, TMEM S/O/correction, GmemO), `work_queue.py`, `nvfp4_kv_load.py`, `work_partition.py`, reducers |
 | [`kernel/device/`](kernel/device) | Cache formats, NVFP4 records, gather, masks, context-parallel prefixes, output quantization, sparse indices, schedule helpers |
 
