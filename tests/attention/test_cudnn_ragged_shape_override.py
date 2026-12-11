@@ -479,6 +479,61 @@ def test_long_kv_one_wave_uses_per_request_lengths(
 
 
 @requires_override
+def test_long_kv_one_wave_replan_with_fresh_device_indptr():
+    # Same totals, different split: a capture retained across the replan must
+    # read the second plan's origins together with its lengths.
+    hq, hkv, d = 32, 8, 128
+    plans = (([100, 37], [40000, 50000]), ([37, 100], [50000, 40000]))
+    T, Tk = 137, 90000
+    q = torch.randn(T, hq, d, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(Tk, hkv, d, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(Tk, hkv, d, dtype=torch.bfloat16, device="cuda")
+    ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend="cudnn")
+    out = torch.empty(T, hq, d, dtype=torch.bfloat16, device="cuda")
+
+    def plan(wrapper, q_lens, k_lens):
+        wrapper.plan(
+            _indptr(q_lens).cuda(),
+            _indptr(k_lens).cuda(),
+            hq,
+            hkv,
+            d,
+            causal=True,
+            q_data_type=torch.bfloat16,
+        )
+
+    def reference(q_lens, k_lens):
+        ref = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"),
+            "NHD",
+            backend="fa2",
+        )
+        plan(ref, q_lens, k_lens)
+        return ref.run(q, k, v)
+
+    plan(w, *plans[0])
+    assert w._cudnn_plan.override is None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        w.run(q, k, v, out=out)
+    torch.cuda.current_stream().wait_stream(stream)
+    capture = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(capture):
+            w.run(q, k, v, out=out)
+        plan(w, *plans[1])
+        expected = reference(*plans[1])
+        torch.testing.assert_close(w.run(q, k, v), expected, atol=2e-2, rtol=2e-2)
+        out.fill_(float("nan"))
+        capture.replay()
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    finally:
+        capture.reset()
+
+
+@requires_override
 def test_override_handles_strided_views():
     hq, d = 32, 128
     lens = [777, 1, 1500, 96]

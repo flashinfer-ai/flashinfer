@@ -8024,7 +8024,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
         self._cudnn_cpu_indptr_buffers: list[Optional[torch.Tensor]] = [None, None]
-        self._cudnn_seq_lens_buffers: list[Optional[torch.Tensor]] = [None, None]
+        self._cudnn_one_wave_buffers: list[Optional[torch.Tensor]] = [None] * 6
         self._cudnn_mask_buffers: Optional[tuple[torch.Tensor, ...]] = None
         self._cudnn_mask_buffers_flat: tuple[torch.Tensor, ...] = ()
 
@@ -8042,17 +8042,40 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         buffer.copy_(source, non_blocking=non_blocking)
         return buffer
 
-    def _stage_cudnn_seq_lens(self, indptr, index):
-        # Owned like the indptr mirrors: a capture taken before a replan keeps
-        # reading these buffers.
-        buffer = self._cudnn_seq_lens_buffers[index]
-        if buffer is None or buffer.shape[0] != indptr.shape[0] - 1:
-            buffer = torch.empty(
-                (indptr.shape[0] - 1, 1, 1, 1), device=self.device, dtype=torch.int32
-            )
-            self._cudnn_seq_lens_buffers[index] = buffer
-        torch.sub(indptr[1:], indptr[:-1], out=buffer.view(-1))
-        return buffer
+    def _stage_cudnn_one_wave(self):
+        """Owned origins and per-request lengths, rewritten together by every
+        plan(), so a capture retained across a replan never pairs one plan's
+        origins with another plan's lengths."""
+        buffers = self._cudnn_one_wave_buffers
+
+        def owned(slot, source, shape):
+            buffer = buffers[slot]
+            if buffer is None or buffer.shape != shape:
+                buffer = torch.empty(shape, device=self.device, dtype=torch.int32)
+                buffers[slot] = buffer
+            if shape == source.shape:
+                buffer.copy_(source)
+            else:
+                torch.sub(source[1:], source[:-1], out=buffer.view(-1))
+            return buffer
+
+        qo = owned(0, self._qo_indptr_buf, self._qo_indptr_buf.shape)
+        kv = owned(1, self._kv_indptr_buf, self._kv_indptr_buf.shape)
+        o = (
+            qo
+            if self._o_indptr_buf is self._qo_indptr_buf
+            else owned(2, self._o_indptr_buf, self._o_indptr_buf.shape)
+        )
+        v = (
+            kv
+            if self._v_indptr_buf is self._kv_indptr_buf
+            else owned(3, self._v_indptr_buf, self._v_indptr_buf.shape)
+        )
+        self._qo_indptr_buf, self._kv_indptr_buf = qo, kv
+        self._o_indptr_buf, self._v_indptr_buf = o, v
+        self._cudnn_stats_offsets = qo
+        batch = qo.shape[0] - 1
+        return owned(4, qo, (batch, 1, 1, 1)), owned(5, kv, (batch, 1, 1, 1))
 
     @property
     def is_cuda_graph_enabled(self) -> bool:
@@ -9204,9 +9227,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     envelope = metadata.override_shape_from_plan(q_data_type, True)
                     if envelope is None or envelope[0] >= _OVERRIDE_CACHE_BATCH:
                         metadata = cudnn_metadata(
-                            self._stage_cudnn_seq_lens(self._qo_indptr_buf, 0),
-                            self._stage_cudnn_seq_lens(self._kv_indptr_buf, 1),
-                            *one_wave,
+                            *self._stage_cudnn_one_wave(), *one_wave
                         )
                 self._cudnn_lse_unservable = not (
                     metadata.bind_single_token_stats_unragged(
