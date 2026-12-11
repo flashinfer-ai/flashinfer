@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import functools
+import inspect
 import math
 from typing import Any, Literal, Optional, Tuple, Union, overload
 
@@ -722,6 +723,8 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
             Left sliding-window size, ``-1`` for none.
         """
         self._rel_bias_window = window_left >= 0
+        self._rel_bias_dtype = canonicalize_torch_dtype(q_data_type)
+        self._rel_bias_head_dim = head_dim
         jit_args, jit_kwargs = self._jit_args(
             q_data_type, head_dim, self._rel_bias_window
         )
@@ -780,10 +783,62 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
         }
         return jit_args, jit_kwargs
 
+    _PARENT_PLAN_SIGNATURE = inspect.signature(BatchPrefillWithPagedKVCacheWrapper.plan)
+
     def plan(self, *args: Any, **kwargs: Any) -> None:
-        if (kwargs.get("window_left", -1) >= 0) != self._rel_bias_window:
+        r"""Plan as :meth:`BatchPrefillWithPagedKVCacheWrapper.plan`.
+
+        Omitted dtypes default to the constructor's ``q_data_type``. Options the JIT
+        module was not compiled for (another dtype or head dimension, a different
+        sliding-window mode, ``pos_encoding_mode``, ``logits_soft_cap``) are rejected
+        rather than ignored.
+        """
+        bound = self._PARENT_PLAN_SIGNATURE.bind(self, *args, **kwargs)
+        a = bound.arguments
+        if (a.get("window_left", -1) >= 0) != self._rel_bias_window:
             raise ValueError("window_left must match the one given to the constructor")
-        super().plan(*args, **kwargs)
+        if a.get("pos_encoding_mode", "NONE") != "NONE":
+            raise ValueError("pos_encoding_mode is not supported")
+        if a.get("logits_soft_cap"):
+            raise ValueError("logits_soft_cap is not supported")
+        for name in ("head_dim_qk", "head_dim_vo"):
+            if a.get(name) not in (None, self._rel_bias_head_dim):
+                raise ValueError(f"{name} must be {self._rel_bias_head_dim}")
+        for name in ("q_data_type", "kv_data_type", "o_data_type"):
+            if canonicalize_torch_dtype(a.setdefault(name, self._rel_bias_dtype)) != (
+                self._rel_bias_dtype
+            ):
+                raise ValueError(f"{name} must be {self._rel_bias_dtype}")
+        super().plan(*bound.args[1:], **bound.kwargs)
+
+    # Narrower than the parent on purpose: only the options this kernel honours.
+    @overload  # type: ignore[override]
+    def run(
+        self,
+        q: torch.Tensor,
+        paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        rel_bias: torch.Tensor,
+        rel_extent: int,
+        sm_scale: Optional[float] = None,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
+        return_lse: Literal[False] = False,
+        enable_pdl: Optional[bool] = None,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def run(
+        self,
+        q: torch.Tensor,
+        paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        rel_bias: torch.Tensor,
+        rel_extent: int,
+        sm_scale: Optional[float] = None,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
+        return_lse: Literal[True] = True,
+        enable_pdl: Optional[bool] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]: ...
 
     def run(
         self,
@@ -792,12 +847,15 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
         rel_bias: torch.Tensor,
         rel_extent: int,
         sm_scale: Optional[float] = None,
-        **kwargs: Any,
-    ) -> Any:
-        r"""Run attention with ``rel_bias`` (see the class docstring) over keys at distance
-        ``[0, rel_extent)``. ``sm_scale`` defaults to ``1 / sqrt(head_dim)``; other keyword
-        arguments (``out``, ``lse``, ``return_lse``, ``enable_pdl``) are those of
-        :meth:`BatchPrefillWithPagedKVCacheWrapper.run`.
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
+        return_lse: bool = False,
+        enable_pdl: Optional[bool] = None,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        r"""Run attention with ``rel_bias`` (see the class docstring) over keys at
+        distance ``[0, rel_extent)``. ``sm_scale`` must be positive and defaults to
+        ``1 / sqrt(head_dim)``; ``out``, ``lse``, ``return_lse`` and ``enable_pdl``
+        are those of :meth:`BatchPrefillWithPagedKVCacheWrapper.run`.
         """
         width = rel_bias.shape[-1]
         if (
@@ -824,7 +882,9 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
             raise ValueError("rel_bias rows must be contiguous and 16-byte aligned")
         if sm_scale is None:
             sm_scale = 1.0 / math.sqrt(q.shape[-1])
-        return super().run(
+        elif not sm_scale > 0:
+            raise ValueError(f"sm_scale must be positive, got {sm_scale}")
+        args = (
             q,
             paged_kv_cache,
             rel_bias,
@@ -833,8 +893,18 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
             rel_bias.stride(0),
             rel_bias.stride(1),
             width,
-            **kwargs,
         )
+        # The undecorated parent, so that the plain-prefill trace is neither dumped
+        # nor replaced for this call (see _PARENT_RUN_IMPL).
+        if return_lse:
+            return _PARENT_RUN_IMPL(
+                self, *args, out=out, lse=lse, return_lse=True, enable_pdl=enable_pdl
+            )
+        return _PARENT_RUN_IMPL(
+            self, *args, out=out, lse=lse, return_lse=False, enable_pdl=enable_pdl
+        )
+
+    run_return_lse = functools.partialmethod(run, return_lse=True)
 
 
 class BatchPrefillWithCausalBidirectionalRangesWrapper(

@@ -144,12 +144,45 @@ def test_relative_bias_paged_prefill(
     torch.testing.assert_close(lse, lse_ref, rtol=1e-3, atol=1e-3)
 
 
-def test_relative_bias_rejects_unaligned_rows():
+def test_relative_bias_rejects_unsupported_options():
     if not is_sm90a_supported(torch.device("cuda")):
         pytest.skip("SM90A is not supported")
-    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    dev = "cuda"
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=dev)
     wrapper = flashinfer.BatchPrefillWithRelativeBiasWrapper(workspace)
-    q = torch.randn(4, 8, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    bias = torch.zeros(4, 8, 1281, device="cuda", dtype=torch.bfloat16)
+    i32 = dict(device=dev, dtype=torch.int32)
+    plan_args = (
+        torch.tensor([0, 4], **i32),
+        torch.tensor([0, 1], **i32),
+        torch.tensor([0], **i32),
+        torch.tensor([4], **i32),
+        8,
+        8,
+        HEAD_DIM,
+        PAGE_SIZE,
+    )
+    for bad in (
+        {"window_left": 1023},
+        {"logits_soft_cap": 30.0},
+        {"pos_encoding_mode": "ROPE_LLAMA"},
+        {"q_data_type": torch.float16},
+        {"head_dim_vo": 64},
+    ):
+        with pytest.raises(ValueError):
+            wrapper.plan(*plan_args, causal=True, **bad)
+    # window_left is the parent plan's 16th parameter.
     with pytest.raises(ValueError):
-        wrapper.run(q, None, bias, 1024)
+        wrapper.plan(*plan_args, None, None, None, True, "NONE", False, None, 1023)
+
+    # Omitted dtypes take the constructor's (bf16).
+    wrapper.plan(*plan_args, causal=True)
+    q = torch.randn(4, 8, HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    cache = torch.randn(1, 2, PAGE_SIZE, 8, HEAD_DIM, device=dev, dtype=torch.bfloat16)
+    bias = torch.zeros(4, 8, 1280, device=dev, dtype=torch.bfloat16)
+    assert torch.isfinite(wrapper.run(q, cache, bias, 1024)).all()
+    with pytest.raises(ValueError):
+        wrapper.run(q, cache, bias, 1024, sm_scale=0.0)
+    with pytest.raises(ValueError):  # rows not 16-byte aligned
+        wrapper.run(
+            q, cache, torch.zeros(4, 8, 1281, device=dev, dtype=torch.bfloat16), 1024
+        )
