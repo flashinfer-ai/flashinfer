@@ -467,11 +467,9 @@ def test_cute_dsl_fallback_gemv_matches_reference():
 def test_cute_dsl_fallback_k_splits_selector():
     """Pin the no-autotune fallback's static split-K rule.
 
-    The single-row picks mirror the autotuner's choices on 48/84/188-SM parts.
-    The multi-row long-K pins are the measured fallback rule rather than
-    autotuner picks: the fallback stays at occupancy 1, while the autotuner
-    can pair a split with occupancy 2 and so splits some of these grids
-    deeper or beyond the half-wave limit.
+    The single-row (M=1) picks mirror the autotuner's choices on 48/84/188-SM parts.
+    The multi-row (M>1) long-K pins are the measured fallback rule rather than
+    autotuner picks.
     """
     from flashinfer.gemm.gemm_bf16_fp4_cute_dsl import (
         _select_bf16_fp4_k_splits,
