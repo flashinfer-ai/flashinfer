@@ -140,6 +140,50 @@ with the same cache path:
         # Configs are loaded on entry.  No profiling occurs.
         model(inputs)
 
+Custom Buckets and Round-Up
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``tuning_buckets`` and ``round_up`` change how runtime sizes map to tuned
+buckets, and they apply only inside the ``autotune()`` context that sets them.
+After the context exits, each operation maps runtime sizes with its own bucket
+mapper again.
+
+A cache entry is keyed by the bucket a runtime size maps to.  If you tune at
+sizes that are not on an operation's own grid, for example 24 for an operation
+that buckets by powers of two, the result is stored under 24.  Outside the
+context, a batch of 20 maps to another bucket, so the tactic tuned for 24 is
+not used: the lookup takes the entry of the other bucket if one exists,
+otherwise the fallback tactic.  Run inference inside
+``autotune(False, ...)`` with the same ``tuning_buckets`` and ``round_up``:
+
+.. code-block:: python
+
+    import flashinfer
+
+    buckets = (8, 16, 24)
+
+    # Tune at 8, 16 and 24 and save the results.
+    with flashinfer.autotune(True, cache="my_configs.json",
+                             tuning_buckets=buckets, round_up=True):
+        model(inputs)
+
+    # Use them: a batch of 20 rounds up to 24.
+    with flashinfer.autotune(False, tuning_buckets=buckets, round_up=True):
+        model(inputs)
+
+The cache file does not record ``tuning_buckets`` or ``round_up``, and
+loading it does not restore them.  When loading a cache that was tuned with
+custom buckets, pass the same settings again:
+
+.. code-block:: python
+
+    with flashinfer.autotune(False, cache="my_configs.json",
+                             tuning_buckets=(8, 16, 24), round_up=True):
+        model(inputs)
+
+Different bucket lists can contain the same size.  Such lists share the cache
+entry for that size; they do not get separate entries.
+
 Incremental Tuning
 ^^^^^^^^^^^^^^^^^^
 
@@ -393,7 +437,9 @@ API Reference
 
 .. code-block:: python
 
-    flashinfer.autotune(tune_mode: bool = True, cache: str | None = None)
+    flashinfer.autotune(tune_mode: bool = True, cache: str | None = None,
+                        tuning_buckets: tuple[int, ...] | None = None,
+                        round_up: bool | None = None, ...)
 
 Context manager for autotuning with optional file-based caching.
 
@@ -419,6 +465,15 @@ Context manager for autotuning with optional file-based caching.
        different runner classes are distinct keys, so between them the
        caller's runner order decides, as with ``load_configs()``).
        On exit, configs are saved back to this file when ``tune_mode=True``.
+   * - ``tuning_buckets``
+     - ``tuple[int, ...] | None``
+     - Sizes to tune at and to map runtime sizes to, for every operation,
+       while this context is active.  Not stored in the cache file.  See
+       `Custom Buckets and Round-Up`_.
+   * - ``round_up``
+     - ``bool | None``
+     - Map a runtime size to the next bucket up instead of down, while this
+       context is active.  Not stored in the cache file.
 
 **Behavior matrix:**
 
