@@ -46,7 +46,6 @@ from .cudnn import cudnn_batch_prefill_with_kv_cache
 from .cudnn.prefill import (
     CUDNN_AVAILABLE as _CUDNN_GRAPH_AVAILABLE,
     _CUDNN_NATIVE_HN_SUPPORTED,
-    _cudnn_ragged_auto_wide_head_dims,
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
@@ -3899,8 +3898,10 @@ _RAGGED_AUTO_ORDER_ENV = "FLASHINFER_RAGGED_AUTO_BACKEND_ORDER"
 
 # (head_dim_qk, head_dim_vo) pairs validated against FA2 on the cuDNN path.
 _CUDNN_RAGGED_AUTO_HEAD_DIMS = frozenset({(128, 128), (192, 128), (256, 256)})
-# Pairs that also need cuDNN >= 9.29. SM100 / SM103 / SM107, bf16 causal: cuDNN
-# ran D64 at 0.50-0.60x FA2 and 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2.
+# SM100 / SM103 / SM107, bf16 causal: cuDNN ran D64 at 0.50-0.60x FA2 and
+# 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2. Frontend kernels serve D64, and
+# D512 on SM107 / SM120; SM100 / SM103 D512 uses a backend engine that leads FA2
+# from cuDNN 9.24 (#10755 follow-up).
 _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS = frozenset({(64, 64), (512, 512)})
 # SM120 takes only D512 (0.48x FA2); D64-D256 measure at parity with FA2.
 _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS = frozenset({(512, 512)})
@@ -4039,14 +4040,10 @@ def _blackwell_ragged_auto_upgrade(
                     is_sm100a_supported(device)
                     and (
                         dims in _CUDNN_RAGGED_AUTO_HEAD_DIMS
-                        or (
-                            dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
-                            and _cudnn_ragged_auto_wide_head_dims()
-                        )
+                        or dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
                     )
                     or get_compute_capability(device) == (12, 0)
                     and dims in _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS
-                    and _cudnn_ragged_auto_wide_head_dims()
                 )
                 # fp16 / bf16 only. cuDNN itself does fp8 (`sdpa_fp8`), and the
                 # wrapper's cuDNN branch now normalises scalar scales so an fp8
