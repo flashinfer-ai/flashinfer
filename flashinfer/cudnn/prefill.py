@@ -1,6 +1,9 @@
 import contextlib
 import functools
+import logging
 import os
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Optional, Union
@@ -2024,6 +2027,134 @@ def _reuse_cudnn_prefill_preparation(
     return prepared
 
 
+def _preparation_inputs(q, k_cache, metadata, lse_base):
+    override_cache = metadata.override_shape(q, k_cache)
+    stats_use_log2 = (
+        metadata.return_lse
+        and lse_base == "log2"
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and supports_native_cudnn_log2(cudnn, q.device)
+    )
+    return override_cache, stats_use_log2
+
+
+# Background preparation: a wrapper whose plan another backend also serves runs
+# that backend while the graph for a new signature builds on one worker thread.
+# Keys are the graph cache's first lookup key in prepare_cudnn_batch_prefill.
+_logger = logging.getLogger(__name__)
+_background_lock = threading.Lock()
+_ready_preparations: set = set()
+_failed_preparations: set = set()
+_pending_preparations: dict = {}
+_background_executor: Optional[ThreadPoolExecutor] = None
+
+
+def background_builds_enabled() -> bool:
+    return os.environ.get("FLASHINFER_CUDNN_BACKGROUND_BUILD", "1") != "0"
+
+
+def _prepare_in_background(
+    key,
+    q,
+    k_cache,
+    v_cache,
+    scale,
+    workspace_buffer,
+    metadata,
+    stats_head_stride,
+    lse_base,
+):
+    try:
+        with torch.cuda.device(q.device):
+            # FROST engines call the driver API, which needs a context current on
+            # this thread; a runtime call binds the device's primary context.
+            torch.cuda.current_stream(q.device).query()
+            prepare_cudnn_batch_prefill(
+                q,
+                k_cache,
+                v_cache,
+                scale,
+                workspace_buffer,
+                metadata=metadata,
+                stats_head_stride=stats_head_stride,
+                lse_base=lse_base,
+            )
+    except Exception:
+        _logger.warning(
+            "cuDNN prefill graph build failed; plans with this signature keep "
+            "running on the fallback backend",
+            exc_info=True,
+        )
+        with _background_lock:
+            _failed_preparations.add(key)
+    finally:
+        with _background_lock:
+            _pending_preparations.pop(key, None)
+
+
+def _request_cudnn_prefill_preparation(
+    q,
+    k_cache,
+    v_cache,
+    scale,
+    workspace_buffer,
+    *,
+    plan,
+    stats_head_stride=0,
+    lse_base="log2",
+):
+    """Return this signature's graph key; a key never seen starts building on the worker."""
+    global _background_executor
+    metadata = plan.build_metadata(False)
+    override_cache, stats_use_log2 = _preparation_inputs(q, k_cache, metadata, lse_base)
+    key = _sdpa_prefill_key_fn(
+        q,
+        k_cache,
+        v_cache,
+        scale,
+        stats_head_stride=stats_head_stride,
+        stats_use_log2=stats_use_log2,
+        **metadata.graph_kwargs(override_cache),
+    )
+    with _background_lock:
+        if (
+            key in _ready_preparations
+            or key in _failed_preparations
+            or key in _pending_preparations
+        ):
+            return key
+        if _background_executor is None:
+            _background_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="flashinfer-cudnn-build"
+            )
+        _pending_preparations[key] = _background_executor.submit(
+            _prepare_in_background,
+            key,
+            q,
+            k_cache,
+            v_cache,
+            scale,
+            workspace_buffer,
+            metadata,
+            stats_head_stride,
+            lse_base,
+        )
+    return key
+
+
+def _cudnn_prefill_preparation_ready(key) -> bool:
+    with _background_lock:
+        return key in _ready_preparations
+
+
+def wait_for_cudnn_prefill_builds(timeout: Optional[float] = None) -> bool:
+    """Wait for background cuDNN prefill graph builds; True when none is left."""
+    with _background_lock:
+        futures: list[Future] = list(_pending_preparations.values())
+    _, not_done = wait(futures, timeout=timeout)
+    return not not_done
+
+
 def prepare_cudnn_batch_prefill(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -2048,14 +2179,16 @@ def prepare_cudnn_batch_prefill(
     with metadata resolved for that call.
     """
     _validate_prefill_sinks(q, metadata.sinks)
-    override_cache = metadata.override_shape(q, k_cache)
+    override_cache, stats_use_log2 = _preparation_inputs(q, k_cache, metadata, lse_base)
     workspace_bytes = workspace_buffer.numel() * workspace_buffer.element_size()
-
-    stats_use_log2 = (
-        metadata.return_lse
-        and lse_base == "log2"
-        and q.dtype in (torch.float16, torch.bfloat16)
-        and supports_native_cudnn_log2(cudnn, q.device)
+    ready_key = _sdpa_prefill_key_fn(
+        q,
+        k_cache,
+        v_cache,
+        scale,
+        stats_head_stride=stats_head_stride,
+        stats_use_log2=stats_use_log2,
+        **metadata.graph_kwargs(override_cache),
     )
     requested_stats_head_stride = stats_head_stride
     try:
@@ -2154,7 +2287,7 @@ def prepare_cudnn_batch_prefill(
             stats_use_log2=stats_use_log2,
             **constrained,
         )
-    return CudnnPrefillGraph(
+    prepared = CudnnPrefillGraph(
         key,
         graph,
         override_cache=override_cache,
@@ -2163,6 +2296,9 @@ def prepare_cudnn_batch_prefill(
         requested_stats_head_stride=requested_stats_head_stride,
         lse_base=lse_base,
     )
+    with _background_lock:
+        _ready_preparations.add(ready_key)
+    return prepared
 
 
 @flashinfer_api(trace=cudnn_batch_prefill_trace)
