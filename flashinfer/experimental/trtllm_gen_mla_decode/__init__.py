@@ -29,7 +29,10 @@ from flashinfer.mla._batch_mla._backends.trtllm_gen_backend import (
     _trtllm_gen_mla_incompatibility_reason,
     get_trtllm_gen_fmha_module,
 )
-from flashinfer.mla._utils import _normalize_mla_kv_cache
+from flashinfer.mla._utils import (
+    _check_mla_dense_page_table_shape,
+    _normalize_mla_kv_cache,
+)
 from flashinfer.utils import (
     _resolve_trtllm_gen_multi_ctas_kv_counter_buffer,
     device_support_pdl,
@@ -134,10 +137,29 @@ class TrtllmGenMLADecodeRunner:
             )
         if block_tables.dtype != torch.int32 or seq_lens.dtype != torch.int32:
             raise ValueError("block_tables and seq_lens must be int32")
+        for tensor in (query, kv_cache, block_tables, seq_lens):
+            if tensor.device != self._device:
+                raise ValueError(
+                    f"inputs must be on {self._device}, got {tensor.device}"
+                )
+        # Also keeps the flatten below a view.
+        if not query.is_contiguous():
+            raise ValueError("query must be contiguous")
         batch_size, q_len = query.shape[:2]
         if batch_size > self._max_batch_size:
             raise ValueError(
                 f"batch size {batch_size} exceeds max_batch_size {self._max_batch_size}"
+            )
+        _check_mla_dense_page_table_shape(
+            block_tables,
+            batch_size,
+            self._page_tail[0],
+            uses_shared_paged_kv_idx=True,
+            require_aligned_block_table=False,
+        )
+        if seq_lens.shape != (batch_size,):
+            raise ValueError(
+                f"seq_lens must have shape ({batch_size},), got {tuple(seq_lens.shape)}"
             )
         out_shape = query.shape[:-1] + (self._kv_lora_rank,)
         if out is None:
@@ -145,11 +167,12 @@ class TrtllmGenMLADecodeRunner:
         elif (
             out.shape != out_shape
             or out.dtype != torch.bfloat16
+            or out.device != self._device
             or not out.is_contiguous()
         ):
             raise ValueError(
-                f"out must be contiguous bfloat16 {tuple(out_shape)}, "
-                f"got {out.dtype} {tuple(out.shape)}"
+                f"out must be contiguous bfloat16 {tuple(out_shape)} on "
+                f"{self._device}, got {out.dtype} {tuple(out.shape)} on {out.device}"
             )
         backend = self._backend
         backend._execute(

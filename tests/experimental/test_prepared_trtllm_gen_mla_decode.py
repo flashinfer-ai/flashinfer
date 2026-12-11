@@ -191,3 +191,23 @@ def test_prepared_rejects_mismatched_inputs():
         runner(query[:4], kv_cache[:, :32], block_tables, seq_lens, max_seq_len)
     with pytest.raises(ValueError, match="int32"):
         runner(query[:4], kv_cache, block_tables.long(), seq_lens, max_seq_len)
+    query, block_tables, seq_lens = query[:4], block_tables[:4], seq_lens[:4]
+    with pytest.raises(ValueError, match="batch size"):
+        runner(query, kv_cache, block_tables[:3], seq_lens, max_seq_len)
+    with pytest.raises(ValueError, match="block_tables"):
+        runner(query, kv_cache, block_tables[:, 0], seq_lens, max_seq_len)
+    with pytest.raises(ValueError, match="seq_lens"):
+        runner(query, kv_cache, block_tables, seq_lens[:3], max_seq_len)
+    with pytest.raises(ValueError, match="contiguous"):
+        runner(
+            query.view(2, 2, 128, 576).transpose(0, 1),
+            kv_cache,
+            block_tables[:2],
+            seq_lens[:2],
+            max_seq_len,
+        )
+    with pytest.raises(ValueError, match="inputs must be on"):
+        runner(query, kv_cache, block_tables, seq_lens.cpu(), max_seq_len)
+    out = torch.empty(4, 1, 128, 512, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="out must be"):
+        runner(query, kv_cache, block_tables, seq_lens, max_seq_len, out)

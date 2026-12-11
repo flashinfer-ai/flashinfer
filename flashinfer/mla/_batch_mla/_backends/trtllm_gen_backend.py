@@ -786,6 +786,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         Adapters lower device scales at their execution boundary: once per
         functional invocation or wrapper run. Profiling reuses the functional
         conversion; graph replay retains the device conversion operation.
+
+        Also called by ``flashinfer.experimental.trtllm_gen_mla_decode``, whose
+        use of this signature is covered by
+        ``tests/cpu/mla/test_prepared_trtllm_gen_mla_launch.py``.
         """
         self._native_run(
             out,

@@ -7286,14 +7286,16 @@ def prepare_trtllm_batch_decode_with_kv_cache_mla(
     ``runner(query, kv_cache, block_tables, seq_lens, max_seq_len, out=None)``
     and launches the same kernel as
     :func:`trtllm_batch_decode_with_kv_cache_mla` with ``backend="trtllm-gen"``
-    and these arguments, skipping its per-call dispatch: ``query`` is
-    ``[batch, q_len, num_heads, kv_lora_rank + qk_rope_head_dim]`` of ``dtype``
-    with ``batch <= max_batch_size``; ``kv_cache`` is a ``dtype`` paged cache
-    ``[num_pages, page_size, head_dim]`` or ``[num_pages, 1, page_size,
-    head_dim]``; ``block_tables`` and ``seq_lens`` are int32; ``out`` is an
-    optional contiguous BF16 ``[batch, q_len, num_heads, kv_lora_rank]``.
+    and these arguments, skipping its per-call dispatch: ``query`` is a
+    contiguous ``[batch, q_len, num_heads, kv_lora_rank + qk_rope_head_dim]`` of
+    ``dtype`` with ``batch <= max_batch_size``; ``kv_cache`` is a ``dtype`` paged
+    cache ``[num_pages, page_size, head_dim]`` or ``[num_pages, 1, page_size,
+    head_dim]``; ``block_tables`` ``[batch, max_pages_per_seq]`` and ``seq_lens``
+    ``[batch]`` are int32; ``out`` is an optional contiguous BF16
+    ``[batch, q_len, num_heads, kv_lora_rank]``. All must be on the device of
+    ``workspace_buffer``.
 
-    A launch performs only shape and dtype checks, allocates nothing but
+    A launch performs only tensor metadata checks, allocates nothing but
     ``out`` when it is not supplied, and does not synchronize with the device,
     so it may be captured in a CUDA graph. LSE, sinks, skip-softmax, sparse
     top-k, ragged queries and DCP are not supported; use
