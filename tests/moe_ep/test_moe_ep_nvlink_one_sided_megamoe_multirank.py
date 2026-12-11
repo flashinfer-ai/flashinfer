@@ -866,7 +866,8 @@ def _same(path: str) -> tuple[str, str, str]:
 
 
 # Up to 256 tokens per rank one schedule group holds every FC1 tile.
-SENTINEL_PATH = _same("sentinel/sentinel N64 grouped4096")
+# Sentinel at capacity >= 128 runs N128 with an N64 dynamic alternate.
+SENTINEL_PATH = _same("sentinel/sentinel N128|N64 grouped4096")
 LAZY_PATH = _same("sentinel/sentinel N64 grouped4096 lazy")
 # The pull dispatch on N64 token tiles gates FC1 per expert (up to 256 tokens
 # per rank, one schedule group).
@@ -878,9 +879,9 @@ N240_PATH = _same("sentinel/sentinel N240|N128 grouped4096")
 # The Sentinel protocols forced above 256 tokens per rank: pipelined groups of
 # 256 FC1 tiles, without lazy claims.
 SENTINEL_512_PATH = (
-    "sentinel/sentinel N64 grouped+pipelined",
-    "sentinel/sentinel N64 grouped+pipelined",
-    "sentinel/sentinel N128 grouped+pipelined",
+    "sentinel/sentinel N128|N64 grouped+pipelined",
+    "sentinel/sentinel N128|N64 grouped+pipelined",
+    "sentinel/sentinel N128|N64 grouped+pipelined",
 )
 # 1024 tokens per rank: the pull dispatch with pipelined groups of 128 FC1 tiles
 # and lazy claims, on a token tile that grows with the EP size (N240 and
@@ -892,8 +893,8 @@ PULL_PATH = (
 )
 GROUPED_PATH = PULL_PATH
 SENTINEL_1024_PATH = (
-    "sentinel/sentinel N64 grouped+pipelined",
-    "sentinel/sentinel N128 grouped+pipelined",
+    "sentinel/sentinel N128|N64 grouped+pipelined",
+    "sentinel/sentinel N128|N64 grouped+pipelined",
     "sentinel/sentinel N240|N128 grouped+pipelined",
 )
 # Main-kernel pull warps, and walking CTAs pinned to the per-expert gate, gate

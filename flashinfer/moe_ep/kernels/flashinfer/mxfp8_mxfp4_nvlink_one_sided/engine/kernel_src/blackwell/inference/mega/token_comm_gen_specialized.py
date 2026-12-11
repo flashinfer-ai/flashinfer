@@ -820,15 +820,18 @@ class GenphaseTokenComm(KernelComponent):
     # Rows of `refine_route_table`, one column per local expert bucket. Per
     # position of the processing order: the routes of the positions up to and
     # including it, and the expert there. Per expert: its data-row and SF-row
-    # bases, and under strided token slots its routes per token tile
-    # (``balanced_tile_rows``) and their ``tile_rows_reciprocal``.
+    # bases, under strided token slots its routes per token tile
+    # (``balanced_tile_rows``) and their ``tile_rows_reciprocal``, and with
+    # ``sentinel_tile_ready`` its first token tile among all experts' tiles in
+    # processing order.
     refine_route_end: ClassVar[int] = 0
     refine_route_expert: ClassVar[int] = 1
     refine_route_data_base: ClassVar[int] = 2
     refine_route_sf_base: ClassVar[int] = 3
     refine_route_tile_rows: ClassVar[int] = 4
     refine_route_tile_reciprocal: ClassVar[int] = 5
-    refine_route_rows: ClassVar[int] = 6
+    refine_route_tile_base: ClassVar[int] = 6
+    refine_route_rows: ClassVar[int] = 7
 
     # Rows of `refine_expert_table` (pull dispatch), staged once per CTA before
     # the walk.
@@ -868,6 +871,7 @@ class GenphaseTokenComm(KernelComponent):
             "pull_warps": OptionalRequirement(int),
             "pull_walk_dedup": OptionalRequirement(bool),
             "pull_tile_ready": OptionalRequirement(bool),
+            "sentinel_tile_ready": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_capacity": OptionalRequirement(int),
             "fc1_token_pool_fallback": OptionalRequirement(str),
@@ -1090,6 +1094,18 @@ class GenphaseTokenComm(KernelComponent):
             and self.main_pull_warps == 0
             and self.token_tile_n >= 128
         )
+        # Under the Sentinel dispatch: count verified routes per token tile into
+        # ``fc1_tile_ready`` and gate each FC1 tile on its own tile rather than
+        # on its whole expert. Even at N64, where two tiles share a 128-row
+        # canonical SFB atom, each row owns disjoint 4-byte words inside every
+        # 512-byte atom (columns 0..1 for the even tile, columns 2..3 for the
+        # odd tile) and the MMA reads only its own tile's columns, so tiles can
+        # open independently without waiting for the sibling tile.
+        self.sentinel_tile_ready = (
+            bool(impl_desc.get("sentinel_tile_ready", True))
+            and self.dispatch_protocol == "sentinel"
+        )
+        self.uses_tile_ready = self.pull_tile_ready or self.sentinel_tile_ready
 
         # Data and scale-factor pool rows of the main kernel's shared expert past
         # the routed worst case: its routing records and top-k scores (which the
@@ -1667,6 +1683,8 @@ class GenphaseTokenComm(KernelComponent):
                     )
         elif self.dispatch_protocol == "pull":
             parts.append(f"pull{self.pull_chunk_rows}w{self.main_pull_warps}")
+        elif self.sentinel_tile_ready:
+            parts.append("sentineltileready")
         if self.exchange_cta_count != self.default_exchange_cta_count:
             parts.append(f"exchange{self.exchange_cta_count}")
         if self.stamps:
@@ -1968,7 +1986,7 @@ class GenphaseTokenComm(KernelComponent):
             buffer_space="local",
             reset="tail_reset",
         )
-        if self.pull_tile_ready:
+        if self.uses_tile_ready:
             # One slot per token tile of the processing order, the space the main
             # kernel's `cumulative_token_block_count + tile_n_idx` indexes.
             workspace.register(
@@ -2279,10 +2297,15 @@ class GenphaseTokenComm(KernelComponent):
         # the expert table, its claim bases and its rings.
         refine = overlay.add_lifetime("refine")
         if self.dispatch_protocol == "sentinel":
+            route_table_rows = (
+                self.refine_route_rows
+                if self.sentinel_tile_ready
+                else self.refine_route_tile_base
+            )
             refine.register_tensor(
                 self.refine_route_table_region,
                 cutlass.Int32,
-                (self.refine_route_rows, self.local_expert_bucket_count),
+                (route_table_rows, self.local_expert_bucket_count),
                 stride=(self.local_expert_bucket_count, 1),
                 byte_alignment=16,
             )
@@ -5727,6 +5750,8 @@ class GenphaseTokenComm(KernelComponent):
             carried_routes = Int32(0)
             carried_data_rows = Int32(0)
             carried_sf_rows = Int32(0)
+            if cutlass.const_expr(self.sentinel_tile_ready):
+                carried_tiles = Int32(0)
             for position_round in cutlass.range_constexpr(ceil_div(buckets, 32)):
                 position = Int32(position_round * 32) + lane_idx
                 load = Int32(0)
@@ -5747,6 +5772,11 @@ class GenphaseTokenComm(KernelComponent):
                 route_end = carried_routes + _warp_inclusive_sum(load, lane_idx)
                 data_end = carried_data_rows + _warp_inclusive_sum(data_rows, lane_idx)
                 sf_end = carried_sf_rows + _warp_inclusive_sum(sf_rows, lane_idx)
+                if cutlass.const_expr(self.sentinel_tile_ready):
+                    tiles = (load + Int32(self.token_tile_n - 1)) // Int32(
+                        self.token_tile_n
+                    )
+                    tile_end = carried_tiles + _warp_inclusive_sum(tiles, lane_idx)
                 if position < Int32(buckets):
                     route_table[self.refine_route_end, position] = route_end
                     route_table[self.refine_route_expert, position] = expert
@@ -5754,6 +5784,10 @@ class GenphaseTokenComm(KernelComponent):
                         data_end - data_rows
                     )
                     route_table[self.refine_route_sf_base, expert] = sf_end - sf_rows
+                    if cutlass.const_expr(self.sentinel_tile_ready):
+                        route_table[self.refine_route_tile_base, expert] = (
+                            tile_end - tiles
+                        )
                     if cutlass.const_expr(self.token_tile_strided):
                         tile_rows = balanced_tile_rows(load, self.token_tile_n)
                         route_table[self.refine_route_tile_rows, expert] = tile_rows
@@ -5763,6 +5797,8 @@ class GenphaseTokenComm(KernelComponent):
                 carried_routes = Int32(cute.arch.shuffle_sync(route_end, Int32(31)))
                 carried_data_rows = Int32(cute.arch.shuffle_sync(data_end, Int32(31)))
                 carried_sf_rows = Int32(cute.arch.shuffle_sync(sf_end, Int32(31)))
+                if cutlass.const_expr(self.sentinel_tile_ready):
+                    carried_tiles = Int32(cute.arch.shuffle_sync(tile_end, Int32(31)))
         cute.arch.sync_threads()
         return route_table
 
@@ -5858,7 +5894,9 @@ class GenphaseTokenComm(KernelComponent):
             ),
             cute.make_layout((self.worst_case_sf_rows * atoms,)),
         )
-        fc1_sf_ready = device_workspace.ptr(self.fc1_sf_ready_region)
+        fc1_ready = device_workspace.ptr(self.fc1_sf_ready_region)
+        if cutlass.const_expr(self.sentinel_tile_ready):
+            fc1_ready = device_workspace.ptr(self.fc1_tile_ready_region)
 
         total_routes = route_table[
             self.refine_route_end, self.local_expert_bucket_count - 1
@@ -5901,18 +5939,38 @@ class GenphaseTokenComm(KernelComponent):
                         self.refine_route_end, position - Int32(1)
                     ]
                 pool_row = route - route_begin
-                if cutlass.const_expr(self.token_tile_strided):
-                    pool_row = slot_physical_row(
-                        pool_row,
-                        route_table[self.refine_route_tile_rows, expert],
-                        route_table[self.refine_route_tile_reciprocal, expert],
-                        self.token_slot_rows,
+                if cutlass.const_expr(self.sentinel_tile_ready):
+                    if cutlass.const_expr(self.token_tile_strided):
+                        tile_rows = route_table[self.refine_route_tile_rows, expert]
+                        tile_idx = (
+                            Int64(pool_row)
+                            * Int64(
+                                route_table[self.refine_route_tile_reciprocal, expert]
+                            )
+                        ) >> Int64(32)
+                        tile_idx = Int32(tile_idx)
+                        if (tile_idx + Int32(1)) * tile_rows <= pool_row:
+                            tile_idx = tile_idx + Int32(1)
+                        in_tile = pool_row - tile_idx * tile_rows
+                        pool_row = tile_idx * Int32(self.token_slot_rows) + in_tile
+                    else:
+                        tile_idx = pool_row // Int32(self.token_tile_n)
+                    lane_expert = (
+                        route_table[self.refine_route_tile_base, expert] + tile_idx
                     )
+                else:
+                    if cutlass.const_expr(self.token_tile_strided):
+                        pool_row = slot_physical_row(
+                            pool_row,
+                            route_table[self.refine_route_tile_rows, expert],
+                            route_table[self.refine_route_tile_reciprocal, expert],
+                            self.token_slot_rows,
+                        )
+                    lane_expert = expert
                 lane_landing = gather_index[
                     route_table[self.refine_route_data_base, expert] + pool_row
                 ]
                 lane_sf_row = route_table[self.refine_route_sf_base, expert] + pool_row
-                lane_expert = expert
             rounds = cutlass.min(
                 warp_rounds - batch * Int32(rounds_per_batch), Int32(rounds_per_batch)
             )
@@ -6032,9 +6090,11 @@ class GenphaseTokenComm(KernelComponent):
                                     joined, Int32(1), Int32(0)
                                 )
                             red_async_add_release_gpu_s32(
-                                fc1_sf_ready + row_expert[row_slot], run_rows
+                                fc1_ready + row_expert[row_slot], run_rows
                             )
-                            if cutlass.const_expr(self.stamps):
+                            if cutlass.const_expr(
+                                self.stamps and not self.sentinel_tile_ready
+                            ):
                                 self.stamp_latest(
                                     device_workspace,
                                     self.stamp_expert_ready,

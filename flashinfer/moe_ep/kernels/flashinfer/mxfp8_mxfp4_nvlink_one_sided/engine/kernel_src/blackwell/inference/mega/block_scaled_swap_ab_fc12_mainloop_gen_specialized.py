@@ -198,6 +198,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "gather_index_after_gate": OptionalRequirement(bool),
             "shared_expert_marker": OptionalRequirement(Optional[int]),
             "shared_expert_token_tiles": OptionalRequirement(int),
+            "fc2_b_live_rows_n128": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -399,14 +400,15 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         # A tile N past one 128-row scale-factor atom (192, 240) copies its second
         # atom into TMEM only for tiles whose instruction N reaches it.
         self.runtime_sfb_window = self.runtime_instruction_n and self.cta_tile_n > 128
-        # FC2's tiled TMA-B box is a CTA's whole half of the tile N. Past N128 a
-        # tile's instruction N often leaves part of it unread (a 128-row tile of
-        # an N192 plan reads 64 of each CTA's 96 rows), so TMA-B instead loads
-        # just the CTA's live rows, in 16-row boxes at explicit coordinates, and
-        # registers only their bytes.
+        # FC2's tiled TMA-B box is a CTA's whole half of the tile N. Past N128
+        # (and at N128 when ``fc2_b_live_rows_n128`` is enabled for Sentinel),
+        # a partly filled tile's instruction N often leaves part of that box
+        # unread, so TMA-B instead loads just the CTA's live rows in 16-row
+        # boxes at explicit coordinates and registers only their bytes.
+        fc2_live_min_n = 128 if impl_desc.get("fc2_b_live_rows_n128", False) else 129
         self.fc2_b_live_rows = (
             self.runtime_instruction_n
-            and self.cta_tile_n > 128
+            and self.cta_tile_n >= fc2_live_min_n
             and not self.is_b_mcast
             and (self.cta_tile_n // self.mma_cta_count) % self.fc2_b_row_box == 0
         )
@@ -527,9 +529,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
     def _validate_plan_tile_n(self) -> None:
         """Check that this tile can run the tiles of a wider plan.
 
-        A plan tile N other than the mainloop's own needs strided slots, whose
-        slot is a whole number of this tile's scale-factor atoms, and the runtime
-        instruction N, which keeps every MMA inside the tile's live rows.
+        A plan tile N other than the mainloop's own must either be a strided
+        plan (N192, N240) whose 256-row slots hold two N128 scale-factor atoms,
+        or a dense N128 plan run by N64 (where every active expert fits one
+        64-row tile inside its 128-row slot, so tile_n_idx == 0 and every tile
+        starts on a 128-row scale-factor atom boundary). Both require two-CTA
+        mxf8f6f4 runtime-N MMAs.
         """
         plan_n = self.plan_tile_n
         if isinstance(plan_n, bool) or not isinstance(plan_n, int) or plan_n <= 0:
@@ -539,26 +544,32 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         if plan_n == self.cta_tile_n:
             return
         plan_slot_rows = token_slot_rows(plan_n)
-        if (
-            plan_n < self.cta_tile_n
-            or plan_slot_rows == plan_n
-            or self.cta_tile_n != 128
-            or plan_slot_rows % self.cta_tile_n
-            or not (self.use_2cta_instrs and self.quant_kind.umma_kind == "mxf8f6f4")
+        valid_strided_n128 = (
+            plan_n > self.cta_tile_n
+            and plan_slot_rows != plan_n
+            and self.cta_tile_n == 128
+            and plan_slot_rows % self.cta_tile_n == 0
+        )
+        valid_dense_n64 = self.cta_tile_n == 64 and plan_n == 128
+        if not (
+            (valid_strided_n128 or valid_dense_n64)
+            and self.use_2cta_instrs
+            and self.quant_kind.umma_kind == "mxf8f6f4"
         ):
             raise ValueError(
                 f"A token tile N {self.cta_tile_n} cannot run the plan of token tile N {plan_n}: only N128 runs "
-                "the plan of a wider strided tile (192, 240), with two-CTA mxf8f6f4 MMAs."
+                "a wider strided tile (192, 240) and N64 runs dense N128, with two-CTA mxf8f6f4 MMAs."
             )
 
     @cute.jit
     def _sfb_tile_index(self, tile_n_idx: Int32) -> Int32:
         """Index of a token tile's first scale-factor tile in the SFB tiling of ``mma_tiler_sfb``.
 
-        N64 tiles share one 128-row atom; a tile running a strided plan whose
-        slot spans several of its scale-factor tiles starts at its slot.
+        Dense N64 tiles share one 128-row atom (two per atom); N64 running a
+        dense N128 plan has one 128-row atom per slot; a tile running a strided
+        plan whose slot spans several of its scale-factor tiles starts at its slot.
         """
-        if cutlass.const_expr(self.cta_tile_n == 64):
+        if cutlass.const_expr(self.token_slot_rows == 64):
             return tile_n_idx // Int32(2)
         if cutlass.const_expr(self.token_slot_rows != self.mma_tiler_sfb[1]):
             return tile_n_idx * Int32(self.token_slot_rows // self.mma_tiler_sfb[1])
@@ -716,7 +727,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         )
         sfa_tmem = accumulator_base + Int32(self.num_accumulator_tmem_cols)
         sfb_tmem = sfa_tmem + Int32(self.num_sfa_tmem_cols)
-        if cutlass.const_expr(self.cta_tile_n == 64):
+        if cutlass.const_expr(self.token_slot_rows == 64):
             # Two N64 tiles share one 128-row scale-factor atom; column c of the
             # atom holds rows [32c, 32c + 32).
             sfb_tmem = sfb_tmem + (work_tile.tile_n_idx % Int32(2)) * Int32(2)
@@ -4077,7 +4088,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 accumulator = accumulator_base[(None, None, accumulator_stage_index)]
                 accumulator = cute.tiled_divide(accumulator, accumulator.shape)
                 mma_tmem_sfb = tmem_sfb
-                if cutlass.const_expr(self.cta_tile_n == 64):
+                if cutlass.const_expr(self.token_slot_rows == 64):
                     sfb_shift = (work_tile.tile_n_idx % Int32(2)) * Int32(2)
                     shifted_sfb_pointer = cute.recast_ptr(
                         accumulator_pointer
@@ -4413,7 +4424,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 accumulator = accumulator_base[(None, None, accumulator_stage_index)]
                 accumulator = cute.tiled_divide(accumulator, accumulator.shape)
                 mma_tmem_sfb = tmem_sfb
-                if cutlass.const_expr(self.cta_tile_n == 64):
+                if cutlass.const_expr(self.token_slot_rows == 64):
                     sfb_shift = (work_tile.tile_n_idx % Int32(2)) * Int32(2)
                     shifted_sfb_pointer = cute.recast_ptr(
                         accumulator_pointer

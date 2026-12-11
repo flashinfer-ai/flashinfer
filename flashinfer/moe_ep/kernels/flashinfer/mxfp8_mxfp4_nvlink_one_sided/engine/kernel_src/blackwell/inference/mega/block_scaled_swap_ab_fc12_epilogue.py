@@ -1280,6 +1280,19 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.combine_warp_stores = impl_desc.get("combine_warp_stores", False)
         if self.combine_warp_stores and self.combine_protocol != "counter":
             raise ValueError("combine_warp_stores requires the counter combine.")
+        # True when the FC2 UBLK path emits warp-wide LSU stores directly instead
+        # of TMA bulk copies (Sentinel BF16 combine or counter warp-store combine).
+        self.fc2_ublk_uses_lsu_store = (
+            self.fc2_use_ublk
+            and not self.combine_format.is_quantized
+            and (
+                (
+                    not self.reduce_topk_in_epilogue
+                    and self.combine_protocol == "sentinel"
+                )
+                or self.combine_warp_stores
+            )
+        )
         if (
             not 1 <= self.fc1_epi_flag_batch <= self._EpilogueWarpCnt
             or not 1 <= self.fc2_epi_flag_batch <= self._EpilogueWarpCnt
@@ -1766,7 +1779,8 @@ class SwapABGatedActEpilogue(KernelComponent):
                         work_tile_info = sched_consumer.consume_work()
                     else:
                         work_tile_info = sched_consumer.consume_work()
-                        cute.arch.cp_async_bulk_wait_group(0)
+                        if cutlass.const_expr(not self.fc2_ublk_uses_lsu_store):
+                            cute.arch.cp_async_bulk_wait_group(0)
                         wait_only_named_barrier.arrive_and_wait()
                         flag_tracker = fc2_epi.signal_fc2_done(
                             prev_work_tile_info, work_tile_info, flag_tracker
@@ -1775,7 +1789,12 @@ class SwapABGatedActEpilogue(KernelComponent):
                     work_tile_info = sched_consumer.consume_work()
 
                     # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-                    cute.arch.cp_async_bulk_wait_group(0)
+                    # FC2 LSU store paths (Sentinel / warp_push) issue no TMA bulk copies.
+                    if cutlass.const_expr(self.fc2_ublk_uses_lsu_store):
+                        if cur_was_linear1:
+                            cute.arch.cp_async_bulk_wait_group(0)
+                    else:
+                        cute.arch.cp_async_bulk_wait_group(0)
                     # _fence_rel_gpu()
                     wait_only_named_barrier.arrive_and_wait()
 
@@ -1836,7 +1855,8 @@ class SwapABGatedActEpilogue(KernelComponent):
                         work_tile_info = sched_consumer.consume_work()
                     else:
                         work_tile_info = sched_consumer.consume_work()
-                        cute.arch.cp_async_bulk_wait_group(0)
+                        if cutlass.const_expr(not self.fc2_ublk_uses_lsu_store):
+                            cute.arch.cp_async_bulk_wait_group(0)
                         wait_only_named_barrier.arrive_and_wait()
                         flag_tracker = fc2_epi.signal_fc2_done(
                             prev_work_tile_info, work_tile_info, flag_tracker
@@ -1845,7 +1865,12 @@ class SwapABGatedActEpilogue(KernelComponent):
                     work_tile_info = sched_consumer.consume_work()
 
                     # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-                    cute.arch.cp_async_bulk_wait_group(0)
+                    # FC2 LSU store paths (Sentinel / warp_push) issue no TMA bulk copies.
+                    if cutlass.const_expr(self.fc2_ublk_uses_lsu_store):
+                        if cur_was_linear1:
+                            cute.arch.cp_async_bulk_wait_group(0)
+                    else:
+                        cute.arch.cp_async_bulk_wait_group(0)
                     # _fence_rel_gpu()
                     wait_only_named_barrier.arrive_and_wait()
 
@@ -3653,7 +3678,8 @@ def fc2_ublk_store_function_impl(
         for token_idx in cutlass.range_constexpr(epi._EpilogueTokenTileSize):
             smem_stage[token_idx, warp_hidden_base + lane_idx] = data_subtile[token_idx]
 
-    cute.arch.fence_proxy("async.shared", space="cta")
+    if cutlass.const_expr(not (sentinel_push or warp_push)):
+        cute.arch.fence_proxy("async.shared", space="cta")
     smem_read_write_bar.arrive_and_wait()
 
     copy_elems = cutlass.Int32(epi._EpilogueFc2HiddenTileSize)
@@ -3700,8 +3726,9 @@ def fc2_ublk_store_function_impl(
                     else:
                         cp_async_bulk_s2g(dst_ptr, src_row.iterator, copy_bytes)
 
-    cute.arch.cp_async_bulk_commit_group()
-    cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
+    if cutlass.const_expr(not (sentinel_push or warp_push)):
+        cute.arch.cp_async_bulk_commit_group()
+        cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
     smem_read_write_bar.arrive_and_wait()
 
 

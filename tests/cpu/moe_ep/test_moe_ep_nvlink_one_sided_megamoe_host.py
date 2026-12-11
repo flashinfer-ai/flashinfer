@@ -349,9 +349,17 @@ def test_sync_protocol(dist_not_initialized, capacity, world):
     assert (fence.dispatch_protocol, fence.combine_protocol) == ("pull", "counter")
     rule = dispatch_protocol(capacity, TOPK, HIDDEN)
     assert configs["auto"] == (sentinel if rule == "sentinel" else fence)
-    # The token tile and cluster follow the load alone.
-    for name in ("mma_tiler_mnk", "cluster_shape_mn", "fc2_tma_stages"):
-        assert getattr(sentinel, name) == getattr(fence, name)
+    # Cluster shape follows the load; Sentinel promotes N64 to N128 (with N64
+    # alternate) from 128 tokens per rank upward so skewed routing keeps one
+    # tile per expert while balanced routing switches dynamically to N64.
+    assert sentinel.cluster_shape_mn == fence.cluster_shape_mn
+    if capacity >= 128 and fence.resolved_mma_tiler_mnk[1] == 64:
+        assert sentinel.resolved_mma_tiler_mnk == (256, 128, 128)
+        assert sentinel.resolved_alternate_token_tile_n == 64
+        assert sentinel.fc2_tma_stages == 1
+    else:
+        for name in ("mma_tiler_mnk", "fc2_tma_stages"):
+            assert getattr(sentinel, name) == getattr(fence, name)
     # Up to SINGLE_GROUP_MAX_TOKENS one schedule group holds every FC1 tile;
     # above it the kernel sizes the groups in rounds of its clusters (no hint)
     # and pipelines them. Lazy claims: the pull dispatch's from
@@ -535,9 +543,13 @@ def test_sm107_backend(dist_not_initialized, monkeypatch):
                 assert type(rubin_engine) is Sm107GenphaseMoeConfig
                 assert rubin_engine.instruction_k == 64
                 assert blackwell_engine.instruction_k == 32
-                assert dataclasses.asdict(rubin_engine) == dataclasses.asdict(
-                    blackwell_engine
-                )
+                rubin_dict = dataclasses.asdict(rubin_engine)
+                blackwell_dict = dataclasses.asdict(blackwell_engine)
+                # SM107's 327 KiB SMEM keeps fc2_tma_stages=2 at N128 (vs 1 on SM100/SM103).
+                if rubin_engine.resolved_mma_tiler_mnk[1] == 128:
+                    assert rubin_dict.pop("fc2_tma_stages") == 2
+                    assert blackwell_dict.pop("fc2_tma_stages") == 1
+                assert rubin_dict == blackwell_dict
                 assert (
                     genphase_symm_buffer_type(rubin_engine) is Sm107GenphaseSymmBuffer
                 )
@@ -1449,3 +1461,66 @@ def test_staging_kernel_precompiles_all_shared_tactic_tiles(monkeypatch):
         for st in ((64, 64), (128, 128), (192, 256), (240, 256))
     }
     assert set(recorded_keys) == expected
+
+
+def test_sentinel_optimizations_defaults_and_alt64(dist_not_initialized, monkeypatch):
+    """Sentinel defaults: tile-ready gating, N128+alt64@C>=128, SM107 s2/shared ring, 32 MiB prefetch."""
+    pytest.importorskip("cutlass")
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseSymmBuffer,
+        Sm107GenphaseSymmBuffer,
+        block_scaled,
+        chosen_token_tile_n,
+    )
+
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 148 // cluster_size
+    )
+
+    # C<=64 stays on N64 with 32 MiB entry prefetch; C=128 promotes to N128+alt64.
+    cfg64 = _engine_config(64, 8)
+    assert cfg64.dispatch_protocol == "sentinel"
+    assert cfg64.resolved_mma_tiler_mnk == (256, 64, 128)
+    assert cfg64.resolved_alternate_token_tile_n == 0
+    assert cfg64.resolved_entry_prefetch_bytes == 32 * 1024 * 1024
+
+    cfg128 = _engine_config(128, 8)
+    assert cfg128.dispatch_protocol == "sentinel"
+    assert cfg128.resolved_mma_tiler_mnk == (256, 128, 128)
+    assert cfg128.resolved_alternate_token_tile_n == 64
+    assert cfg128.resolved_entry_prefetch_bytes == 32 * 1024 * 1024
+    k128 = Sm100GenphaseSymmBuffer._build_kernel(cfg128)
+    assert k128.token_comm.sentinel_tile_ready is True
+    assert k128.token_comm.uses_tile_ready is True
+    assert k128._mainloop.fc2_b_live_rows is True
+    assert k128._alternate is not None and k128._alternate.tile_n == 64
+    assert k128.epilogue.fc2_ublk_uses_lsu_store is True
+
+    # Pull N128 keeps fc2_b_live_rows disabled so pull PTX is unchanged.
+    cfg_pull_n128 = _engine_config(512, 8, sync_protocol="fence")
+    assert cfg_pull_n128.resolved_mma_tiler_mnk == (256, 128, 128)
+    assert cfg_pull_n128.resolved_alternate_token_tile_n == 0
+    k_pull = Sm100GenphaseSymmBuffer._build_kernel(cfg_pull_n128)
+    assert k_pull._mainloop.fc2_b_live_rows is False
+
+    # SM107 N128 keeps fc2_tma_stages=2 and shared single-barrier ring (token_ab_stages=0).
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 212 // cluster_size
+    )
+    sm107 = create_mega_kernel(
+        RubinConfig(intermediate_size=INTERMEDIATE, top_k=TOPK, activation_clamp=CLAMP)
+    )
+    sm107.bind_ep_bootstrap(BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False))
+    cfg128_r = sm107._engine_config(_fleet(128))
+    assert cfg128_r.fc2_tma_stages == 2
+    assert cfg128_r.resolved_token_ab_stages == 0
+    k128_r = Sm107GenphaseSymmBuffer._build_kernel(cfg128_r)
+    assert k128_r.epilogue.fc2_tma_stages == 2
+    assert k128_r._mainloop.uses_asymmetric_ab_stages is False
+    assert k128_r._alternate is not None and k128_r._alternate.tile_n == 64
+    assert k128_r._alternate.epilogue.fc2_tma_stages == 1
+
+    # Host mirror of dense N128 -> alt64 choice rule.
+    assert chosen_token_tile_n([32] * 32, 128, 64) == 64
+    assert chosen_token_tile_n([64] * 32, 128, 64) == 64
+    assert chosen_token_tile_n([64] * 31 + [65], 128, 64) == 128

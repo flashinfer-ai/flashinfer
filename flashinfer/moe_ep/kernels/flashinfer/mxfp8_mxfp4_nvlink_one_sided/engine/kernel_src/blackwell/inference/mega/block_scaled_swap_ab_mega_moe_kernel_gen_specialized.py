@@ -390,6 +390,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "fc1_token_pool_fallback": OptionalRequirement(str),
             "pull_walk_dedup": OptionalRequirement(bool),
             "pull_tile_ready": OptionalRequirement(bool),
+            "sentinel_tile_ready": OptionalRequirement(bool),
             "stamps": OptionalRequirement(bool),
             "lazy_claims": OptionalRequirement(bool),
             "claim_lead_k_tiles": OptionalRequirement(int),
@@ -801,6 +802,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "token_back_push_data": False,
                 "fc1_epi_flag_batch": self.epi_flag_batches[0],
                 "fc2_epi_flag_batch": self.epi_flag_batches[1],
+                "fc2_b_live_rows_n128": self.dispatch_protocol == "sentinel",
             }
         )
         scheduler_type = (
@@ -1221,10 +1223,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         self.token_tile_choice = impl_desc.get("token_tile_choice", "rule")
         if isinstance(self.alternate_tile_n, bool) or self.alternate_tile_n not in (
             0,
+            64,
             128,
         ):
             raise ValueError(
-                f"alternate_tile_n must be 0 or 128, got {self.alternate_tile_n!r}."
+                f"alternate_tile_n must be 0, 64, or 128, got {self.alternate_tile_n!r}."
             )
         if self.token_tile_choice not in ("rule", "primary"):
             raise ValueError(
@@ -1239,12 +1242,15 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                     "token_tile_choice and alternate_token_ab_stages need an alternate_tile_n."
                 )
             return
-        if token_slot_rows(
-            self.cta_tile_n
-        ) == self.cta_tile_n or self.cluster_shape_mn != (2, 1):
+        valid_pair = (
+            self.alternate_tile_n == 128
+            and token_slot_rows(self.cta_tile_n) != self.cta_tile_n
+        ) or (self.alternate_tile_n == 64 and self.cta_tile_n == 128)
+        if not valid_pair or self.cluster_shape_mn != (2, 1):
             raise ValueError(
-                f"An alternate token tile runs a strided plan (N192, N240) at cluster (2, 1), not tile N "
-                f"{self.cta_tile_n} at cluster {self.cluster_shape_mn}."
+                f"An alternate token tile must be N128 under a strided plan (N192, N240) or N64 under N128 "
+                f"at cluster (2, 1), not alternate N {self.alternate_tile_n} under tile N {self.cta_tile_n} "
+                f"at cluster {self.cluster_shape_mn}."
             )
         if (
             self.shared_expert_entry
@@ -1276,19 +1282,26 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             sfb_type=self.sf_dtype,
             sf_vec_size=self.sf_vec_size,
         )
-        impl_desc = ImplDesc(
-            {
-                **resolved_impl_desc,
-                "mma_instruction_mnk": instruction_mnk,
-                "mma_tiler_mnk": tiler_mnk,
-                "tmem_plan": make_tcgen05_tmem_plan(
-                    mma_instruction, self.architecture, tiler_mnk
-                ),
-                "token_tile_plan_n": self.cta_tile_n,
-                "token_ab_stages": self.alternate_token_ab_stages,
-                "weight_evict": self.alternate_weight_evict,
-            }
-        )
+        alt_impl_fields = {
+            **resolved_impl_desc,
+            "mma_instruction_mnk": instruction_mnk,
+            "mma_tiler_mnk": tiler_mnk,
+            "tmem_plan": make_tcgen05_tmem_plan(
+                mma_instruction, self.architecture, tiler_mnk
+            ),
+            "token_tile_plan_n": self.cta_tile_n,
+            "token_ab_stages": self.alternate_token_ab_stages,
+            "weight_evict": self.alternate_weight_evict,
+        }
+        if (
+            "fc2_tma_stages" in alt_impl_fields
+            and alt_impl_fields["fc2_tma_stages"] is not None
+        ):
+            alt_subtile_cnt = ceil_div(tile_n, 64)
+            alt_impl_fields["fc2_tma_stages"] = min(
+                alt_impl_fields["fc2_tma_stages"], alt_subtile_cnt
+            )
+        impl_desc = ImplDesc(alt_impl_fields)
         epilogue = SwapABGatedActEpilogue(problem_desc, impl_desc)
         mainloop, smem_workspace = self._build_mainloop_and_smem(
             problem_desc, impl_desc, epilogue
@@ -3221,12 +3234,19 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 ):
                     expert = Int32(batch * 32) + lane
                     if expert < Int32(self.local_expert_count):
-                        largest_tile = cutlass.max(
-                            largest_tile,
-                            balanced_tile_rows(
+                        if cutlass.const_expr(
+                            token_slot_rows(self.cta_tile_n) != self.cta_tile_n
+                        ):
+                            tile_rows = balanced_tile_rows(
                                 expert_num_tokens[expert], self.cta_tile_n
-                            ),
-                        )
+                            )
+                        else:
+                            # Dense slots fill every tile but the last, so the largest
+                            # tile of an expert has min(load, cta_tile_n) routes.
+                            tile_rows = cutlass.min(
+                                expert_num_tokens[expert], Int32(self.cta_tile_n)
+                            )
+                        largest_tile = cutlass.max(largest_tile, tile_rows)
                 for step in cutlass.range_constexpr(5):
                     largest_tile = cutlass.max(
                         largest_tile,
@@ -3658,7 +3678,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 ),
                 fc1_tile_ready_pointer=(
                     self._device_workspace.ptr(self.token_comm.fc1_tile_ready_region)
-                    if self.token_comm.pull_tile_ready
+                    if self.token_comm.uses_tile_ready
                     else None
                 ),
                 first_fc1_stamp=self._first_fc1_stamp_pointer(linear_cta_idx),

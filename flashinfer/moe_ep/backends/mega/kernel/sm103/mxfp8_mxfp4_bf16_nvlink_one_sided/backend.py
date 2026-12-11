@@ -174,6 +174,8 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                 f"{self.kernel_name()} supports top_k up to {_MAX_TOP_K}, got {k.top_k}"
             )
         frontend = _frontend()
+        engine_cls = self._engine_config_type()
+        arch = "sm_107" if engine_cls is frontend.Sm107GenphaseMoeConfig else "sm_100"
         fields = frontend.nvlink_one_sided_tiling(
             fleet_params.max_tokens_per_rank,
             self.ep_world_size,
@@ -181,6 +183,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             k.top_k,
             fleet_params.token_hidden_size,
             sync_protocol=k.sync_protocol,
+            architecture=arch,
         )
         fields.update(self._knob_overrides())
         try:

@@ -85,15 +85,23 @@ class Sm100GenphaseMoeConfig(BlockScaledMoeConfig):
 
 @dataclasses.dataclass(frozen=True)
 class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
-    """The same GenPhase configuration on Rubin (SM107): K64 block-scaled MMAs.
+    """The same GenPhase configuration on SM107: K64 block-scaled MMAs and 327 KiB SMEM.
 
-    Every field, default, activation, shared-expert option and tiling rule is
-    Blackwell's.
+    Overrides ``resolved_token_ab_stages`` so N128 on SM107 uses the shared
+    single-barrier ring (17x17) instead of the SM100/SM103 227 KiB split ring.
     """
 
     @property
     def instruction_k(self) -> int:
         return 64
+
+    @property
+    def resolved_token_ab_stages(self) -> int:
+        if self.token_ab_stages is not None:
+            return self.token_ab_stages
+        if self.resolved_mma_tiler_mnk[1] == 128:
+            return 0
+        return super().resolved_token_ab_stages
 
 
 # The dispatch rule's bound on a tactic of C tokens per rank (``dispatch_protocol``):
@@ -291,6 +299,8 @@ def nvlink_one_sided_tiling(
     num_topk: int,
     hidden: int,
     sync_protocol: str = "auto",
+    *,
+    architecture: str = "sm_100",
 ) -> dict:
     """Engine geometry, schedule and protocols for a capacity, as config keyword arguments.
 
@@ -348,11 +358,25 @@ def nvlink_one_sided_tiling(
     dispatch = SYNC_PROTOCOL_DISPATCH.get(sync_protocol) or dispatch_protocol(
         max_tokens_per_rank, num_topk, hidden
     )
+    # At C=128 under Sentinel dispatch, run N128 with an N64 runtime alternate:
+    # skewed routing uses N128 (with fc2_b_live_rows@N128 for cold experts)
+    # while balanced routing dynamically picks N64 at zero overhead. Keep C<=64
+    # on N64 where no expert needs >64 rows.
+    if dispatch == "sentinel" and tile_n == 64 and max_tokens_per_rank >= 128:
+        tile_n = 128
     single_group = max_tokens_per_rank <= SINGLE_GROUP_MAX_TOKENS
+    # SM107 has 327 KiB SMEM, so N128 keeps fc2_tma_stages=2 without giving up
+    # AB pipeline stages; SM100/SM103 (227 KiB SMEM) use 1 stage from N128 up.
+    if tile_n == 64:
+        fc2_tma_stages = None
+    elif architecture == "sm_107" and tile_n == 128:
+        fc2_tma_stages = 2
+    else:
+        fc2_tma_stages = 1
     return dict(
         mma_tiler_mnk=(256, tile_n, 128),
         cluster_shape_mn=(2, 1),
-        fc2_tma_stages=None if tile_n == 64 else 1,
+        fc2_tma_stages=fc2_tma_stages,
         schedule_policy=("grouped", 4096 if single_group else None),
         pipelined_groups=not single_group,
         lazy_claims=(
@@ -397,6 +421,7 @@ TUNING_FIELDS = frozenset(
         "gather_b_warps",
         "pull_walk_dedup",
         "pull_tile_ready",
+        "sentinel_tile_ready",
         "fc1_token_pool",
         "fc1_token_pool_fallback",
         "gather_padding_spread",

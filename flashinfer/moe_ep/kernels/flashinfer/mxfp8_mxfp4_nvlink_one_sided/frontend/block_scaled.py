@@ -137,6 +137,8 @@ DISCARD_COMBINE_SLOTS_MIN_BYTES = 80 * 1024 * 1024
 # per rank, where it was measured; Sentinel tactics above that take
 # ENTRY_PREFETCH_BYTES.
 ENTRY_PREFETCH_BYTES = 64 * 1024 * 1024
+SENTINEL_SMALL_ENTRY_PREFETCH_BYTES = 32 * 1024 * 1024
+SENTINEL_SMALL_ENTRY_PREFETCH_MAX_TOKENS = 128
 SENTINEL_DISPATCH_ENTRY_PREFETCH_BYTES = 128 * 1024 * 1024
 SENTINEL_DISPATCH_ENTRY_PREFETCH_MIN_TOKENS = 129
 SENTINEL_DISPATCH_ENTRY_PREFETCH_MAX_TOKENS = 256
@@ -235,10 +237,13 @@ def chosen_token_tile_n(expert_loads, tile_n: int, alternate_tile_n: int) -> int
     """
     if not alternate_tile_n:
         return tile_n
-    largest = max(
-        (balanced_token_tile_rows(int(load), tile_n) for load in expert_loads),
-        default=0,
-    )
+    if _strided_token_tile(tile_n):
+        largest = max(
+            (balanced_token_tile_rows(int(load), tile_n) for load in expert_loads),
+            default=0,
+        )
+    else:
+        largest = max((min(int(load), tile_n) for load in expert_loads), default=0)
     return alternate_tile_n if largest <= alternate_tile_n else tile_n
 
 
@@ -344,6 +349,12 @@ class BlockScaledMoeConfig:
     # kernel default). Ignored at token tile N64, whose scale-factor atoms span
     # two tiles, and by other dispatches.
     pull_tile_ready: Optional[bool] = None
+    # Sentinel dispatch: count verified routes per token tile into
+    # ``fc1_tile_ready`` and gate each FC1 tile on its own tile rather than on
+    # its whole expert (None: enabled by default on Sentinel dispatch). Works at
+    # every token tile width including N64, since even/odd N64 tiles write
+    # disjoint 4-byte words of each shared 128-row canonical SFB atom.
+    sentinel_tile_ready: Optional[bool] = None
     # Pull dispatch with walking CTAs: the walk stores each route's row at its
     # expert-major pool row instead of its landing slot, and the main kernel loads
     # FC1's tokens from there with tiled TMA loads, as it loads FC2's, instead of
@@ -626,16 +637,24 @@ class BlockScaledMoeConfig:
                 "token_ab_stages must be None, 0 or an int of at least 2 (GenPhase), got "
                 f"{self.token_ab_stages!r}."
             )
-        if self.alternate_token_tile_n is not None and (
-            type(self.alternate_token_tile_n) is not int
-            or self.alternate_token_tile_n not in (0, ALTERNATE_TOKEN_TILE_N)
-            or (self.alternate_token_tile_n and not self._admits_alternate_token_tile)
-        ):
-            raise ValueError(
-                f"alternate_token_tile_n must be None, 0 or {ALTERNATE_TOKEN_TILE_N}, the latter under a strided "
-                "GenPhase token tile (192, 240) at cluster (2, 1), got "
-                f"{self.alternate_token_tile_n!r}."
+        if self.alternate_token_tile_n is not None:
+            valid_alternate = type(self.alternate_token_tile_n) is int and (
+                self.alternate_token_tile_n == 0
+                or (
+                    self.alternate_token_tile_n == ALTERNATE_TOKEN_TILE_N
+                    and self._admits_alternate_token_tile
+                )
+                or (
+                    self.alternate_token_tile_n == 64
+                    and self._admits_alternate_n64_token_tile
+                )
             )
+            if not valid_alternate:
+                raise ValueError(
+                    f"alternate_token_tile_n must be None, 0, {ALTERNATE_TOKEN_TILE_N} (under strided GenPhase "
+                    "token tiles 192/240 at cluster (2, 1)), or 64 (under N128 at cluster (2, 1)), got "
+                    f"{self.alternate_token_tile_n!r}."
+                )
         if self.alternate_token_ab_stages is not None and (
             type(self.alternate_token_ab_stages) is not int
             or self.alternate_token_ab_stages == 1
@@ -738,6 +757,7 @@ class BlockScaledMoeConfig:
         for name in (
             "pull_walk_dedup",
             "pull_tile_ready",
+            "sentinel_tile_ready",
             "fc1_token_pool",
         ):
             value = getattr(self, name)
@@ -1135,6 +1155,12 @@ class BlockScaledMoeConfig:
         if (
             self.kernel_variant == "genphase"
             and self.dispatch_protocol == "sentinel"
+            and self.max_tokens_per_rank <= SENTINEL_SMALL_ENTRY_PREFETCH_MAX_TOKENS
+        ):
+            prefetch = SENTINEL_SMALL_ENTRY_PREFETCH_BYTES
+        elif (
+            self.kernel_variant == "genphase"
+            and self.dispatch_protocol == "sentinel"
             and SENTINEL_DISPATCH_ENTRY_PREFETCH_MIN_TOKENS
             <= self.max_tokens_per_rank
             <= SENTINEL_DISPATCH_ENTRY_PREFETCH_MAX_TOKENS
@@ -1300,11 +1326,30 @@ class BlockScaledMoeConfig:
         )
 
     @property
+    def _admits_alternate_n64_token_tile(self) -> bool:
+        """Dense N128 GenPhase token tile with two-CTA mxf8f6f4 MMAs at cluster (2, 1), whose plan N64 can run."""
+        tiler = self.resolved_mma_tiler_mnk
+        return (
+            self.kernel_variant == "genphase"
+            and tiler[1] == 128
+            and tiler[0] == 256
+            and tuple(self.cluster_shape_mn) == (2, 1)
+            and self.quant_kind in ("mxfp8_e4m3", "mxfp4_mxfp8")
+        )
+
+    @property
     def resolved_alternate_token_tile_n(self) -> int:
         """Token tile N of the main kernel's alternate configuration, or 0 for none."""
         if self.alternate_token_tile_n is not None:
             return self.alternate_token_tile_n
-        return ALTERNATE_TOKEN_TILE_N if self._admits_alternate_token_tile else 0
+        if self._admits_alternate_token_tile:
+            return ALTERNATE_TOKEN_TILE_N
+        if (
+            self._admits_alternate_n64_token_tile
+            and self.dispatch_protocol == "sentinel"
+        ):
+            return 64
+        return 0
 
     @property
     def resolved_alternate_token_ab_stages(self) -> int:
@@ -1314,6 +1359,8 @@ class BlockScaledMoeConfig:
             return 0
         if self.alternate_token_ab_stages is not None:
             return self.alternate_token_ab_stages
+        if alternate_tile_n not in SPLIT_RING_TOKEN_STAGES:
+            return 0
         expected_load = (
             self.max_tokens_per_rank
             * self.world_size
@@ -2062,6 +2109,8 @@ class BlockScaledSymmBuffer:
             impl_fields["pull_walk_dedup"] = True
         if cfg.pull_tile_ready is not None:
             impl_fields["pull_tile_ready"] = cfg.pull_tile_ready
+        if cfg.sentinel_tile_ready is not None:
+            impl_fields["sentinel_tile_ready"] = cfg.sentinel_tile_ready
         if cfg.resolved_fc1_token_pool:
             impl_fields["fc1_token_pool"] = True
             if cfg.resolved_fc1_token_pool_capacity:
