@@ -1644,12 +1644,18 @@ _TRTLLM_GEN_MOE_STRIDED_INPUTS = [
     ("mxint4", "gemm1_clamp_limit"),
 ]
 
+# Strided inputs the entry copies into the compact layout instead of refusing: the
+# documented [hidden_size // 128, num_tokens] DeepSeek scales are what the transpose
+# of per-token-group scales has as a view.
+_TRTLLM_GEN_MOE_STRIDED_INPUTS_COPIED = {("fp8_deepseek", "hidden_states_scale")}
+
 
 @pytest.mark.parametrize("entry,name", _TRTLLM_GEN_MOE_STRIDED_INPUTS)
 def test_trtllm_gen_moe_never_misreads_strided_inputs(entry, name):
     """A strided view of an input (the same values at a wider pitch) was read through
     its raw pointer as if it were compact: silently wrong output, no exception. Each
-    such input is refused, or read as the compact copy of its values is."""
+    such input is refused with an error naming it, or read as the compact copy of its
+    values is; an input the entry copies into the compact layout must be read so."""
     tensors, run = _trtllm_gen_moe_case(entry, name)
 
     def output(tensors):
@@ -1664,6 +1670,10 @@ def test_trtllm_gen_moe_never_misreads_strided_inputs(entry, name):
     assert not strided[name].is_contiguous()
     # The routed launchers name the routing tensors expert_indices / expert_weights.
     launcher_name = {"topk_ids": "expert_indices", "topk_weights": "expert_weights"}
+    if (entry, name) in _TRTLLM_GEN_MOE_STRIDED_INPUTS_COPIED:
+        # A refusal here is a regression, not an accepted outcome.
+        torch.testing.assert_close(output(strided), expected, rtol=0, atol=0)
+        return
     try:
         got = output(strided)
     except ValueError as err:
