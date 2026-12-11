@@ -243,7 +243,11 @@ def _query(
                 **controls.to_dict(),
                 "w4a8_n64_repacked": bool(
                     getattr(
-                        getattr(experts._impl.representation, "value", None),
+                        getattr(
+                            getattr(experts._impl, "representation", None),
+                            "value",
+                            None,
+                        ),
                         "n64_repack",
                         False,
                     )
