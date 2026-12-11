@@ -51,6 +51,7 @@ import cuda.bindings.driver as cuda
 import torch
 
 from flashinfer.utils import get_compute_capability
+from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
@@ -59,8 +60,14 @@ from flashinfer.cute_dsl.utils import (
     is_rubin_cute_dsl_available,
     make_ptr,
 )
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 # Import the Blackwell (SM100) kernel implementation
+from ._cache_utils import canonical_cache_digest
+from .blackwell import (
+    blockscaled_contiguous_grouped_gemm_finalize_fusion as _blackwell_finalize_module,
+    utils as _blackwell_utils_module,
+)
 from .blackwell.blockscaled_contiguous_grouped_gemm_finalize_fusion import (
     Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel,
 )
@@ -178,7 +185,142 @@ def create_finalize_fusion_tensors(
 
 
 # Kernel cache for compiled kernels (class-level to persist across calls)
+_BLACKWELL_DISK_MODULE_NAME = "blackwell_moe_finalize_gemm"
+_RUBIN_DISK_MODULE_NAME = "rubin_moe_finalize_gemm"
 _finalize_kernel_cache: Dict[Tuple, Any] = {}
+
+
+def _blackwell_finalize_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted Blackwell finalize-GEMM kernels."""
+    from flashinfer.fused_moe.cute_dsl.common import kernel_utils
+
+    return (
+        __file__,
+        _blackwell_finalize_module.__file__,
+        _blackwell_utils_module.__file__,
+        kernel_utils.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
+def _rubin_finalize_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted Rubin finalize-GEMM kernels."""
+    from pathlib import Path
+
+    rubin_dir = Path(__file__).resolve().parent / "rubin"
+    return (
+        __file__,
+        str(rubin_dir / "blockscaled_contiguous_grouped_gemm_finalize_fusion.py"),
+        cute_dsl_utils.__file__,
+    )
+
+
+def _blackwell_finalize_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    sf_vec_size: int,
+    tile_size: int,
+    topk: int,
+    mma_tiler_mn: Optional[Tuple[int, int]],
+    cluster_shape_mn: Tuple[int, int],
+    raster_along_m: bool,
+    a_dtype: type,
+    b_dtype: type,
+    sf_dtype: type,
+    out_dtype: type,
+    final_scale_dtype: type,
+    max_active_clusters: int,
+    enable_pdl: bool,
+    use_a_per_token_scale: bool,
+    use_fused_finalize: bool,
+    num_c_stage: int,
+    num_store_warps: int,
+    swizzle_size: int,
+    use_l2_hints: bool,
+    unit_token_scales: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every Blackwell finalize-GEMM codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "sf_vec_size": sf_vec_size,
+            "tile_size": tile_size,
+            "topk": topk,
+            "mma_tiler_mn": mma_tiler_mn,
+            "cluster_shape_mn": cluster_shape_mn,
+            "raster_along_m": raster_along_m,
+            "a_dtype": a_dtype,
+            "b_dtype": b_dtype,
+            "sf_dtype": sf_dtype,
+            "out_dtype": out_dtype,
+            "final_scale_dtype": final_scale_dtype,
+            "max_active_clusters": max_active_clusters,
+            "enable_pdl": enable_pdl,
+            "use_a_per_token_scale": use_a_per_token_scale,
+            "use_fused_finalize": use_fused_finalize,
+            "num_c_stage": num_c_stage,
+            "num_store_warps": num_store_warps,
+            "swizzle_size": swizzle_size,
+            "use_l2_hints": use_l2_hints,
+            "unit_token_scales": bool(unit_token_scales),
+        }
+    )
+    tiler = (
+        f"t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}" if mma_tiler_mn is not None else "tnone"
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}_{tiler}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
+
+
+def _rubin_finalize_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    sf_vec_size: int,
+    tile_size: int,
+    topk: int,
+    mma_tiler: Optional[Tuple[int, int, int]],
+    mma_inst_shape: Optional[Tuple[int, int, int]],
+    cluster_shape_mn: Tuple[int, int],
+    raster_along_m: bool,
+    a_dtype: type,
+    b_dtype: type,
+    sf_dtype: type,
+    out_dtype: type,
+    final_scale_dtype: type,
+    max_active_clusters: int,
+    enable_pdl: bool,
+    use_fused_finalize: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every Rubin finalize-GEMM codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "sf_vec_size": sf_vec_size,
+            "tile_size": tile_size,
+            "topk": topk,
+            "mma_tiler": mma_tiler,
+            "mma_inst_shape": mma_inst_shape,
+            "cluster_shape_mn": cluster_shape_mn,
+            "raster_along_m": raster_along_m,
+            "a_dtype": a_dtype,
+            "b_dtype": b_dtype,
+            "sf_dtype": sf_dtype,
+            "out_dtype": out_dtype,
+            "final_scale_dtype": final_scale_dtype,
+            "max_active_clusters": max_active_clusters,
+            "enable_pdl": enable_pdl,
+            "use_fused_finalize": use_fused_finalize,
+        }
+    )
+    tiler = (
+        f"t{mma_tiler[0]}x{mma_tiler[1]}x{mma_tiler[2]}"
+        if mma_tiler is not None
+        else "tnone"
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}_{tiler}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
 
 
 def _get_compiled_finalize_kernel(
@@ -245,9 +387,11 @@ def _get_compiled_finalize_kernel(
     global _finalize_kernel_cache
 
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    device_index = torch.cuda.current_device()
 
     # Cache key includes tactic and pointer dtype parameters, NOT problem dimensions.
     cache_key = (
+        device_index,
         "sm107" if is_rubin else "sm100",
         sf_vec_size,
         tile_size,
@@ -339,33 +483,93 @@ def _get_compiled_finalize_kernel(
         #  token_final_scales_ptr, [a_per_token_scale_ptr],
         #  m, n, k, l, num_tokens, top_k,
         #  tile_size, scaling_vector_size, max_active_clusters, stream)
-        compiled_gemm = cute.compile(
-            wrapper_fn,
-            a_ptr,
-            b_ptr,
-            a_sf_ptr,
-            b_sf_ptr,
-            c_ptr,
-            alpha_ptr,
-            tile_idx_ptr,
-            mn_limit_ptr,
-            permuted_idx_ptr,
-            num_tiles_ptr,
-            token_scales_ptr,
-            *([] if is_rubin else [a_per_token_scale_ptr]),
-            permuted_m,
-            n,
-            k,
-            num_experts,
-            seq_len,
-            topk,
-            tile_size=tile_size,
-            scaling_vector_size=sf_vec_size,
-            max_active_clusters=max_active_clusters,
-            stream=stream,
-            # Rubin strides must be runtime Int64s, not Python constexprs.
-            **({"c_stride_row": cutlass.Int64(0)} if is_rubin else {}),
-        )
+        def _compile_fn():
+            return cute.compile(
+                wrapper_fn,
+                a_ptr,
+                b_ptr,
+                a_sf_ptr,
+                b_sf_ptr,
+                c_ptr,
+                alpha_ptr,
+                tile_idx_ptr,
+                mn_limit_ptr,
+                permuted_idx_ptr,
+                num_tiles_ptr,
+                token_scales_ptr,
+                *([] if is_rubin else [a_per_token_scale_ptr]),
+                permuted_m,
+                n,
+                k,
+                num_experts,
+                seq_len,
+                topk,
+                tile_size=tile_size,
+                scaling_vector_size=sf_vec_size,
+                max_active_clusters=max_active_clusters,
+                stream=stream,
+                # Rubin strides must be runtime Int64s, not Python constexprs.
+                **({"c_stride_row": cutlass.Int64(0)} if is_rubin else {}),
+            )
+
+        arch_cap = get_compute_capability(torch.device("cuda", device_index))
+        if is_rubin:
+            disk_name = _rubin_finalize_disk_kernel_name(
+                arch_cap=arch_cap,
+                sf_vec_size=sf_vec_size,
+                tile_size=tile_size,
+                topk=topk,
+                mma_tiler=mma_tiler,
+                mma_inst_shape=mma_inst_shape,
+                cluster_shape_mn=cluster_shape_mn,
+                raster_along_m=raster_along_m,
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                sf_dtype=sf_dtype,
+                out_dtype=out_dtype,
+                final_scale_dtype=final_scale_dtype,
+                max_active_clusters=max_active_clusters,
+                enable_pdl=enable_pdl,
+                use_fused_finalize=use_fused_finalize,
+            )
+            compiled_gemm = build_and_load_cute_dsl_kernel(
+                _RUBIN_DISK_MODULE_NAME,
+                disk_name,
+                _compile_fn,
+                extra_key_files=_rubin_finalize_cache_key_files(),
+                enable_tvm_ffi=False,
+            )
+        else:
+            disk_name = _blackwell_finalize_disk_kernel_name(
+                arch_cap=arch_cap,
+                sf_vec_size=sf_vec_size,
+                tile_size=tile_size,
+                topk=topk,
+                mma_tiler_mn=mma_tiler_mn,
+                cluster_shape_mn=cluster_shape_mn,
+                raster_along_m=raster_along_m,
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                sf_dtype=sf_dtype,
+                out_dtype=out_dtype,
+                final_scale_dtype=final_scale_dtype,
+                max_active_clusters=max_active_clusters,
+                enable_pdl=enable_pdl,
+                use_a_per_token_scale=use_a_per_token_scale,
+                use_fused_finalize=use_fused_finalize,
+                num_c_stage=num_c_stage,
+                num_store_warps=num_store_warps,
+                swizzle_size=swizzle_size,
+                use_l2_hints=use_l2_hints,
+                unit_token_scales=bool(unit_token_scales),
+            )
+            compiled_gemm = build_and_load_cute_dsl_kernel(
+                _BLACKWELL_DISK_MODULE_NAME,
+                disk_name,
+                _compile_fn,
+                extra_key_files=_blackwell_finalize_cache_key_files(),
+                enable_tvm_ffi=False,
+            )
 
         _finalize_kernel_cache[cache_key] = compiled_gemm
 
@@ -665,7 +869,7 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
 
     # Compute max active clusters (cached to avoid expensive HardwareInfo queries)
     max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+        cluster_shape_mn[0] * cluster_shape_mn[1], a.device
     )
     # Scale full-device occupancy to the green context's SM allocation.
     if sm_count < total_sm:
@@ -730,83 +934,84 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     else:
         a_per_token_scale_ptr = None
 
-    # Get CUDA stream
-    torch_stream = torch.cuda.current_stream()
-    stream = cuda.CUstream(torch_stream.cuda_stream)
+    with torch.cuda.device(a.device):
+        # Get CUDA stream
+        torch_stream = torch.cuda.current_stream()
+        stream = cuda.CUstream(torch_stream.cuda_stream)
 
-    compiled_gemm = _get_compiled_finalize_kernel(
-        seq_len=seq_len,
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_experts,
-        topk=topk,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        a_sf_ptr=a_sf_ptr,
-        b_sf_ptr=b_sf_ptr,
-        c_ptr=c_ptr,
-        alpha_ptr=alpha_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        permuted_idx_ptr=permuted_idx_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        token_scales_ptr=token_scales_ptr,
-        a_per_token_scale_ptr=a_per_token_scale_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        sf_vec_size=sf_vec_size,
-        tile_size=tile_size,
-        cluster_shape_mn=cluster_shape_mn,
-        raster_along_m=raster_along_m,
-        a_dtype=a_dtype_cutlass,
-        b_dtype=b_dtype_cutlass,
-        sf_dtype=sf_dtype_cutlass,
-        out_dtype=out_dtype_cutlass,
-        final_scale_dtype=token_scales_dtype,
-        mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
-        mma_tiler=mma_tiler if is_rubin else None,
-        mma_inst_shape=mma_inst_shape if is_rubin else None,
-        enable_pdl=enable_pdl,
-        use_fused_finalize=use_fused_finalize,
-        use_a_per_token_scale=use_a_per_token_scale,
-        num_c_stage=num_c_stage,
-        num_store_warps=num_store_warps,
-        swizzle_size=swizzle_size,
-        use_l2_hints=use_l2_hints,
-        unit_token_scales=unit_token_scales,
-    )
+        compiled_gemm = _get_compiled_finalize_kernel(
+            seq_len=seq_len,
+            permuted_m=permuted_m,
+            n=n,
+            k=k,
+            num_experts=num_experts,
+            topk=topk,
+            a_ptr=a_ptr,
+            b_ptr=b_ptr,
+            a_sf_ptr=a_sf_ptr,
+            b_sf_ptr=b_sf_ptr,
+            c_ptr=c_ptr,
+            alpha_ptr=alpha_ptr,
+            tile_idx_ptr=tile_idx_ptr,
+            mn_limit_ptr=mn_limit_ptr,
+            permuted_idx_ptr=permuted_idx_ptr,
+            num_tiles_ptr=num_tiles_ptr,
+            token_scales_ptr=token_scales_ptr,
+            a_per_token_scale_ptr=a_per_token_scale_ptr,
+            max_active_clusters=max_active_clusters,
+            stream=stream,
+            sf_vec_size=sf_vec_size,
+            tile_size=tile_size,
+            cluster_shape_mn=cluster_shape_mn,
+            raster_along_m=raster_along_m,
+            a_dtype=a_dtype_cutlass,
+            b_dtype=b_dtype_cutlass,
+            sf_dtype=sf_dtype_cutlass,
+            out_dtype=out_dtype_cutlass,
+            final_scale_dtype=token_scales_dtype,
+            mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
+            mma_tiler=mma_tiler if is_rubin else None,
+            mma_inst_shape=mma_inst_shape if is_rubin else None,
+            enable_pdl=enable_pdl,
+            use_fused_finalize=use_fused_finalize,
+            use_a_per_token_scale=use_a_per_token_scale,
+            num_c_stage=num_c_stage,
+            num_store_warps=num_store_warps,
+            swizzle_size=swizzle_size,
+            use_l2_hints=use_l2_hints,
+            unit_token_scales=unit_token_scales,
+        )
 
-    # Execute kernel with runtime parameters.
-    # Order must match the wrapper signature; the Rubin SM107 wrapper has no
-    # a_per_token_scale_ptr parameter (see the arity note at the compile site),
-    # so on Rubin the extra pointer must be omitted here too.
-    # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, alpha_ptr, tile_idx_ptr,
-    #  mn_limit_ptr, permuted_idx_ptr, num_tiles_ptr, token_scales_ptr,
-    #  [a_per_token_scale_ptr], m, n, k, l, num_tokens, top_k, stream)
-    compiled_gemm(
-        a_ptr,
-        b_ptr,
-        a_sf_ptr,
-        b_sf_ptr,
-        c_ptr,
-        alpha_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        permuted_idx_ptr,
-        num_tiles_ptr,
-        token_scales_ptr,
-        *([] if is_rubin else [a_per_token_scale_ptr]),
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        seq_len,
-        topk,
-        stream=stream,
-        # Match the runtime stride traced by the Rubin wrapper.
-        **({"c_stride_row": c_stride_row_val} if is_rubin else {}),
-    )
+        # Execute kernel with runtime parameters.
+        # Order must match the wrapper signature; the Rubin SM107 wrapper has no
+        # a_per_token_scale_ptr parameter (see the arity note at the compile site),
+        # so on Rubin the extra pointer must be omitted here too.
+        # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, alpha_ptr, tile_idx_ptr,
+        #  mn_limit_ptr, permuted_idx_ptr, num_tiles_ptr, token_scales_ptr,
+        #  [a_per_token_scale_ptr], m, n, k, l, num_tokens, top_k, stream)
+        compiled_gemm(
+            a_ptr,
+            b_ptr,
+            a_sf_ptr,
+            b_sf_ptr,
+            c_ptr,
+            alpha_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            permuted_idx_ptr,
+            num_tiles_ptr,
+            token_scales_ptr,
+            *([] if is_rubin else [a_per_token_scale_ptr]),
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            seq_len,
+            topk,
+            stream=stream,
+            # Match the runtime stride traced by the Rubin wrapper.
+            **({"c_stride_row": c_stride_row_val} if is_rubin else {}),
+        )
 
     return out
 

@@ -10,11 +10,13 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
+from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     get_max_active_clusters,
     make_ptr,
 )
+from flashinfer.fused_moe.cute_dsl import moe_utils as _moe_utils_module
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
     allocate_moe_sort_buffers,
     get_max_num_permuted_tokens,
@@ -24,13 +26,23 @@ from flashinfer.fused_moe.cute_dsl.moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_situ_config,
 )
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from flashinfer import tllm_enums
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
 )
+from flashinfer.utils import get_compute_capability
 
+from .._cache_utils import canonical_cache_digest
+from . import (
+    moe_scheduler as _moe_scheduler_module,
+    moe_w4a16_kernel as _moe_w4a16_kernel_module,
+    moe_w4a16_utils as _moe_w4a16_utils_module,
+    utils as _blackwell_utils_module,
+)
 from .moe_finalize import moe_unpermute
 from .moe_scheduler import (
     _retired_sched_counters as _retired_sched_counters,
@@ -58,7 +70,100 @@ class _W4A16Workspace:
     intermediate: torch.Tensor
 
 
+_DISK_MODULE_NAME = "blackwell_moe_w4a16"
 _kernel_cache: Dict[Tuple, object] = {}
+
+
+def _w4a16_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted W4A16 MoE kernels."""
+    from flashinfer.fused_moe.cute_dsl.common import kernel_utils
+
+    return (
+        __file__,
+        _moe_w4a16_kernel_module.__file__,
+        _moe_w4a16_utils_module.__file__,
+        _moe_scheduler_module.__file__,
+        _blackwell_utils_module.__file__,
+        kernel_utils.__file__,
+        tllm_enums.__file__,
+        _moe_utils_module.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
+def _w4a16_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    num_local_experts: int,
+    m: int,
+    k: int,
+    max_active_clusters: int,
+    activation_type: Optional[ActivationType],
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    use_fused_finalize: bool,
+    top_k: int,
+    enable_pdl: bool,
+    use_dynamic_scheduler: bool,
+    mma_tiler_m: int,
+    mma_tiler_k: int,
+    route_tile: int,
+    cluster_shape_mn: Tuple[int, int],
+    raster_along_m: bool,
+    transform_fragment_size: int,
+    m_cluster_aligned: bool,
+    gated_weight_group_size: int,
+    gather_input: bool,
+    has_permuted_idx: bool,
+    has_token_final_scales: bool,
+    has_sched_counter: bool,
+    effective_pdl_wait_sched_counter: bool,
+    compile_options: str,
+    has_direct_fp4_to_bf16_cvt: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every W4A16 MoE codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "num_local_experts": num_local_experts,
+            "m": m,
+            "k": k,
+            "max_active_clusters": max_active_clusters,
+            "activation_type": (
+                int(activation_type) if activation_type is not None else None
+            ),
+            "swiglu_alpha": swiglu_alpha,
+            "swiglu_beta": swiglu_beta,
+            "swiglu_limit": swiglu_limit,
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+            "use_fused_finalize": use_fused_finalize,
+            "top_k": top_k,
+            "enable_pdl": enable_pdl,
+            "use_dynamic_scheduler": use_dynamic_scheduler,
+            "mma_tiler_m": mma_tiler_m,
+            "mma_tiler_k": mma_tiler_k,
+            "route_tile": route_tile,
+            "cluster_shape_mn": cluster_shape_mn,
+            "raster_along_m": raster_along_m,
+            "transform_fragment_size": transform_fragment_size,
+            "m_cluster_aligned": m_cluster_aligned,
+            "gated_weight_group_size": gated_weight_group_size,
+            "gather_input": gather_input,
+            "has_permuted_idx": has_permuted_idx,
+            "has_token_final_scales": has_token_final_scales,
+            "has_sched_counter": has_sched_counter,
+            "effective_pdl_wait_sched_counter": effective_pdl_wait_sched_counter,
+            "compile_options": compile_options,
+            "has_direct_fp4_to_bf16_cvt": has_direct_fp4_to_bf16_cvt,
+        }
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}"
+        f"_t{mma_tiler_m}x{route_tile}x{mma_tiler_k}_{digest}"
+    )
 
 
 def _uses_dynamic_scheduler(
@@ -162,7 +267,9 @@ def _get_compiled_kernel(
         and not gather_input
         and route_tile < 64
     )
+    device_index = torch.cuda.current_device()
     cache_key = (
+        device_index,
         num_local_experts,
         m,
         k,
@@ -193,6 +300,7 @@ def _get_compiled_kernel(
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
+        arch_cap = get_compute_capability(torch.device("cuda", device_index))
         kernel = Sm100W4A16GroupedGemmKernel(
             acc_dtype=cutlass.Float32,
             use_2cta_instrs=use_2cta_instrs,
@@ -218,31 +326,68 @@ def _get_compiled_kernel(
             gather_top_k=top_k if gather_input else 1,
             pdl_wait_sched_counter=effective_pdl_wait_sched_counter,
         )
-        compiled = cute.compile(
-            kernel.wrapper,
-            weight_ptr,
-            weight_sf_ptr,
-            activation_ptr,
-            tile_idx_to_expert_idx_ptr,
-            tile_idx_to_mn_limit_ptr,
-            num_non_exiting_tiles_ptr,
-            alpha_ptr,
-            output_ptr,
-            permuted_idx_to_expanded_idx_ptr,
-            token_final_scales_ptr,
-            sched_counter_ptr,
-            m,
-            n,
-            k,
-            num_tokens,
-            top_k,
+        compile_options = (
+            "--ptxas-options='-maxrregcount=96'" if kernel.threads_per_cta > 512 else ""
+        )
+        disk_name = _w4a16_disk_kernel_name(
+            arch_cap=arch_cap,
+            num_local_experts=num_local_experts,
+            m=m,
+            k=k,
             max_active_clusters=max_active_clusters,
-            stream=stream,
-            options=(
-                "--ptxas-options='-maxrregcount=96'"
-                if kernel.threads_per_cta > 512
-                else ""
+            activation_type=activation_type,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            use_fused_finalize=use_fused_finalize,
+            top_k=top_k,
+            enable_pdl=enable_pdl,
+            use_dynamic_scheduler=use_dynamic_scheduler,
+            mma_tiler_m=mma_tiler_m,
+            mma_tiler_k=mma_tiler_k,
+            route_tile=route_tile,
+            cluster_shape_mn=cluster_shape_mn,
+            raster_along_m=raster_along_m,
+            transform_fragment_size=transform_fragment_size,
+            m_cluster_aligned=m_cluster_aligned,
+            gated_weight_group_size=gated_weight_group_size,
+            gather_input=gather_input,
+            has_permuted_idx=permuted_idx_to_expanded_idx_ptr is not None,
+            has_token_final_scales=token_final_scales_ptr is not None,
+            has_sched_counter=sched_counter_ptr is not None,
+            effective_pdl_wait_sched_counter=effective_pdl_wait_sched_counter,
+            compile_options=compile_options,
+            has_direct_fp4_to_bf16_cvt=_moe_w4a16_utils_module._HAS_DIRECT_FP4_TO_BF16_CVT,
+        )
+        compiled = build_and_load_cute_dsl_kernel(
+            _DISK_MODULE_NAME,
+            disk_name,
+            lambda: cute.compile(
+                kernel.wrapper,
+                weight_ptr,
+                weight_sf_ptr,
+                activation_ptr,
+                tile_idx_to_expert_idx_ptr,
+                tile_idx_to_mn_limit_ptr,
+                num_non_exiting_tiles_ptr,
+                alpha_ptr,
+                output_ptr,
+                permuted_idx_to_expanded_idx_ptr,
+                token_final_scales_ptr,
+                sched_counter_ptr,
+                m,
+                n,
+                k,
+                num_tokens,
+                top_k,
+                max_active_clusters=max_active_clusters,
+                stream=stream,
+                options=compile_options,
             ),
+            extra_key_files=_w4a16_cache_key_files(),
+            enable_tvm_ffi=False,
         )
         _kernel_cache[cache_key] = compiled
     return compiled

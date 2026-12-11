@@ -25,14 +25,69 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
+from ...cute_dsl import utils as cute_dsl_utils
 from ...cute_dsl.utils import get_max_active_clusters, make_ptr
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ...utils import get_compute_capability
+from ._cache_utils import canonical_cache_digest
+from .hopper import (
+    contiguous_grouped_gemm_finalize_fusion as _hopper_finalize_module,
+    utils as _hopper_utils_module,
+)
 from .hopper.contiguous_grouped_gemm_finalize_fusion import (
     Sm90ContiguousGroupedGemmFinalizeFusionKernel,
 )
 from .hopper.utils import TORCH_TO_CUTLASS_DTYPE
 
+_DISK_MODULE_NAME = "sm90_moe_finalize_gemm"
 _finalize_kernel_cache: Dict[Tuple, Any] = {}
+
+
+def _sm90_finalize_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted SM90 finalize-GEMM kernels."""
+    from .common import kernel_utils
+
+    return (
+        __file__,
+        _hopper_finalize_module.__file__,
+        _hopper_utils_module.__file__,
+        kernel_utils.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
+def _sm90_finalize_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    ab_dtype: type,
+    c_dtype: type,
+    tile_shape_mn: Tuple[int, int],
+    cluster_shape_mn: Tuple[int, int],
+    topk: int,
+    use_fused_finalize: bool,
+    raster_along_m: bool,
+    max_active_clusters: int,
+    enable_pdl: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every SM90 finalize-GEMM codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "ab_dtype": ab_dtype,
+            "c_dtype": c_dtype,
+            "tile_shape_mn": tile_shape_mn,
+            "cluster_shape_mn": cluster_shape_mn,
+            "topk": topk,
+            "use_fused_finalize": use_fused_finalize,
+            "raster_along_m": raster_along_m,
+            "max_active_clusters": max_active_clusters,
+            "enable_pdl": enable_pdl,
+        }
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}"
+        f"_t{tile_shape_mn[0]}x{tile_shape_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
 
 
 def _get_compiled_finalize_kernel(
@@ -74,7 +129,9 @@ def _get_compiled_finalize_kernel(
     few microseconds of host time); pointer objects are built only here, as
     compile-time examples of the pointer types.
     """
+    device_index = torch.cuda.current_device()
     cache_key = (
+        device_index,
         ab_dtype,
         c_dtype,
         tile_shape_mn,
@@ -89,6 +146,7 @@ def _get_compiled_finalize_kernel(
     if compiled is not None:
         return compiled
 
+    arch_cap = get_compute_capability(torch.device("cuda", device_index))
     gemm = Sm90ContiguousGroupedGemmFinalizeFusionKernel(
         acc_dtype=cutlass.Float32,
         tile_shape_mn=tile_shape_mn,
@@ -102,25 +160,42 @@ def _get_compiled_finalize_kernel(
     def ptr(dtype: type, address: int, align: int):
         return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
-    compiled = cute.compile(
-        gemm.wrapper,
-        ptr(ab_dtype, a_ptr, 16),
-        ptr(ab_dtype, b_ptr, 16),
-        ptr(c_dtype, out_ptr, 16),
-        ptr(cutlass.Int32, tile_idx_ptr, 4),
-        ptr(cutlass.Int32, mn_limit_ptr, 4),
-        ptr(cutlass.Int32, token_id_ptr, 4),
-        ptr(cutlass.Int32, num_tiles_ptr, 4),
-        ptr(cutlass.Float32, token_scales_ptr, 4),
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        num_tokens,
-        out_rows,
+    disk_name = _sm90_finalize_disk_kernel_name(
+        arch_cap=arch_cap,
+        ab_dtype=ab_dtype,
+        c_dtype=c_dtype,
+        tile_shape_mn=tile_shape_mn,
+        cluster_shape_mn=cluster_shape_mn,
+        topk=topk,
+        use_fused_finalize=use_fused_finalize,
+        raster_along_m=raster_along_m,
         max_active_clusters=max_active_clusters,
-        stream=cuda.CUstream(stream),
-        options="--enable-tvm-ffi",
+        enable_pdl=enable_pdl,
+    )
+    compiled = build_and_load_cute_dsl_kernel(
+        _DISK_MODULE_NAME,
+        disk_name,
+        lambda: cute.compile(
+            gemm.wrapper,
+            ptr(ab_dtype, a_ptr, 16),
+            ptr(ab_dtype, b_ptr, 16),
+            ptr(c_dtype, out_ptr, 16),
+            ptr(cutlass.Int32, tile_idx_ptr, 4),
+            ptr(cutlass.Int32, mn_limit_ptr, 4),
+            ptr(cutlass.Int32, token_id_ptr, 4),
+            ptr(cutlass.Int32, num_tiles_ptr, 4),
+            ptr(cutlass.Float32, token_scales_ptr, 4),
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            num_tokens,
+            out_rows,
+            max_active_clusters=max_active_clusters,
+            stream=cuda.CUstream(stream),
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=_sm90_finalize_cache_key_files(),
     )
     _finalize_kernel_cache[cache_key] = compiled
     return compiled
@@ -195,7 +270,7 @@ def sm90_contiguous_grouped_gemm_finalize_fusion(
             f"k={k} (I), {a.dtype} -> {out.dtype}"
         )
     max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+        cluster_shape_mn[0] * cluster_shape_mn[1], a.device
     )
     a_ptr = a.data_ptr()
     b_ptr = w2_weight.data_ptr()
@@ -207,49 +282,50 @@ def sm90_contiguous_grouped_gemm_finalize_fusion(
     token_scales_ptr = token_final_scales.data_ptr()
     if (a_ptr | b_ptr | out_ptr) % 16:
         raise ValueError("a, w2_weight and out must be 16-byte aligned")
-    stream = torch.cuda.current_stream(a.device).cuda_stream
+    with torch.cuda.device(a.device):
+        stream = torch.cuda.current_stream(a.device).cuda_stream
 
-    compiled = _get_compiled_finalize_kernel(
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_local_experts,
-        num_tokens=num_tokens,
-        out_rows=out_rows,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        out_ptr=out_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        token_id_ptr=token_id_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        token_scales_ptr=token_scales_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        ab_dtype=ab_dtype,
-        c_dtype=c_dtype,
-        tile_shape_mn=tile_shape_mn,
-        cluster_shape_mn=cluster_shape_mn,
-        topk=topk,
-        use_fused_finalize=use_fused_finalize,
-        raster_along_m=raster_along_m,
-        enable_pdl=enable_pdl,
-    )
-    compiled(
-        a_ptr,
-        b_ptr,
-        out_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        token_id_ptr,
-        num_tiles_ptr,
-        token_scales_ptr,
-        permuted_m,
-        n,
-        k,
-        num_local_experts,
-        num_tokens,
-        out_rows,
-        stream,
-    )
+        compiled = _get_compiled_finalize_kernel(
+            permuted_m=permuted_m,
+            n=n,
+            k=k,
+            num_experts=num_local_experts,
+            num_tokens=num_tokens,
+            out_rows=out_rows,
+            a_ptr=a_ptr,
+            b_ptr=b_ptr,
+            out_ptr=out_ptr,
+            tile_idx_ptr=tile_idx_ptr,
+            mn_limit_ptr=mn_limit_ptr,
+            token_id_ptr=token_id_ptr,
+            num_tiles_ptr=num_tiles_ptr,
+            token_scales_ptr=token_scales_ptr,
+            max_active_clusters=max_active_clusters,
+            stream=stream,
+            ab_dtype=ab_dtype,
+            c_dtype=c_dtype,
+            tile_shape_mn=tile_shape_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            topk=topk,
+            use_fused_finalize=use_fused_finalize,
+            raster_along_m=raster_along_m,
+            enable_pdl=enable_pdl,
+        )
+        compiled(
+            a_ptr,
+            b_ptr,
+            out_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            token_id_ptr,
+            num_tiles_ptr,
+            token_scales_ptr,
+            permuted_m,
+            n,
+            k,
+            num_local_experts,
+            num_tokens,
+            out_rows,
+            stream,
+        )
     return out

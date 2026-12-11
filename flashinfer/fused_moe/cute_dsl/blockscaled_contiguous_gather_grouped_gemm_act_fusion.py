@@ -54,6 +54,7 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 import torch
 
+from flashinfer import tllm_enums
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -61,6 +62,7 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
 )
 from flashinfer.utils import get_compute_capability
+from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
@@ -69,6 +71,8 @@ from flashinfer.cute_dsl.utils import (
     is_rubin_cute_dsl_available,
     make_ptr,
 )
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from . import moe_utils as _moe_utils_module
 from .moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_clamped_relu2_config,
@@ -76,6 +80,12 @@ from .moe_utils import (
 )
 
 # Import the Blackwell (SM100) kernel implementation
+from ._cache_utils import canonical_cache_digest
+from .blackwell import (
+    blockscaled_contiguous_gather_grouped_gemm_act_fusion as _blackwell_gather_module,
+    custom_pipeline as _blackwell_custom_pipeline_module,
+    utils as _blackwell_utils_module,
+)
 from .blackwell.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
     BlockScaledContiguousGatherGroupedGemmKernel,
 )
@@ -217,7 +227,185 @@ def create_gather_gemm_tensors(
 
 
 # Kernel cache for compiled kernels (class-level to persist across calls)
+_BLACKWELL_DISK_MODULE_NAME = "blackwell_moe_gather_act"
+_RUBIN_DISK_MODULE_NAME = "rubin_moe_gather_act"
 _gather_kernel_cache: Dict[Tuple, Any] = {}
+
+
+def _rubin_gather_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted Rubin gather-act kernels."""
+    from pathlib import Path
+
+    rubin_dir = Path(__file__).resolve().parent / "rubin"
+    return (
+        __file__,
+        str(rubin_dir / "blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py"),
+        str(rubin_dir / "custom_pipeline.py"),
+        str(rubin_dir / "inline_ptx.py"),
+        str(rubin_dir / "utils.py"),
+        tllm_enums.__file__,
+        _moe_utils_module.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
+def _rubin_gather_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    a_dtype: str,
+    b_dtype: str,
+    sf_dtype: str,
+    c_dtype: str,
+    quantize_output: bool,
+    has_norm_const: bool,
+    sf_vec_size: int,
+    tile_size: int,
+    topk: int,
+    mma_tiler: Optional[Tuple[int, int, int]],
+    mma_inst_shape: Optional[Tuple[int, int, int]],
+    cluster_shape_mn: Tuple[int, int],
+    vectorized_f32: bool,
+    raster_along_m: bool,
+    localized_half_gemm: bool,
+    max_active_clusters: int,
+    enable_pdl: bool,
+    trtllm_enable_pdl: bool,
+    activation_type: int,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    gated: bool,
+    has_zero_out: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every Rubin gather-act codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "a_dtype": a_dtype,
+            "b_dtype": b_dtype,
+            "sf_dtype": sf_dtype,
+            "c_dtype": c_dtype,
+            "quantize_output": quantize_output,
+            "has_norm_const": has_norm_const,
+            "sf_vec_size": sf_vec_size,
+            "tile_size": tile_size,
+            "topk": topk,
+            "mma_tiler": mma_tiler,
+            "mma_inst_shape": mma_inst_shape,
+            "cluster_shape_mn": cluster_shape_mn,
+            "vectorized_f32": vectorized_f32,
+            "raster_along_m": raster_along_m,
+            "localized_half_gemm": localized_half_gemm,
+            "max_active_clusters": max_active_clusters,
+            "enable_pdl": enable_pdl,
+            "trtllm_enable_pdl": trtllm_enable_pdl,
+            "activation_type": activation_type,
+            "swiglu_alpha": swiglu_alpha,
+            "swiglu_beta": swiglu_beta,
+            "swiglu_limit": swiglu_limit,
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+            "gated": gated,
+            "has_zero_out": has_zero_out,
+        }
+    )
+    tiler = (
+        f"t{mma_tiler[0]}x{mma_tiler[1]}x{mma_tiler[2]}"
+        if mma_tiler is not None
+        else "tnone"
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}_{tiler}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
+
+
+def _blackwell_gather_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted Blackwell gather-act kernels."""
+    from flashinfer.fused_moe.cute_dsl.common import kernel_utils
+    from flashinfer.quantization import quantization_cute_dsl_utils
+
+    return (
+        __file__,
+        _blackwell_gather_module.__file__,
+        _blackwell_custom_pipeline_module.__file__,
+        _blackwell_utils_module.__file__,
+        kernel_utils.__file__,
+        quantization_cute_dsl_utils.__file__,
+        tllm_enums.__file__,
+        _moe_utils_module.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
+def _blackwell_gather_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    a_dtype: str,
+    b_dtype: str,
+    sf_dtype: str,
+    c_dtype: str,
+    quantize_output: bool,
+    has_norm_const: bool,
+    sf_vec_size: int,
+    tile_size: int,
+    topk: int,
+    mma_tiler_mn: Optional[Tuple[int, int]],
+    cluster_shape_mn: Tuple[int, int],
+    vectorized_f32: bool,
+    raster_along_m: bool,
+    max_active_clusters: int,
+    enable_pdl: bool,
+    activation_type: int,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    gated: bool,
+    use_a_per_token_scale: bool,
+    pre_fc2_routing: bool,
+    has_zero_out: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every Blackwell gather-act codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "a_dtype": a_dtype,
+            "b_dtype": b_dtype,
+            "sf_dtype": sf_dtype,
+            "c_dtype": c_dtype,
+            "quantize_output": quantize_output,
+            "has_norm_const": has_norm_const,
+            "sf_vec_size": sf_vec_size,
+            "tile_size": tile_size,
+            "topk": topk,
+            "mma_tiler_mn": mma_tiler_mn,
+            "cluster_shape_mn": cluster_shape_mn,
+            "vectorized_f32": vectorized_f32,
+            "raster_along_m": raster_along_m,
+            "max_active_clusters": max_active_clusters,
+            "enable_pdl": enable_pdl,
+            "activation_type": activation_type,
+            "swiglu_alpha": swiglu_alpha,
+            "swiglu_beta": swiglu_beta,
+            "swiglu_limit": swiglu_limit,
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+            "gated": gated,
+            "use_a_per_token_scale": use_a_per_token_scale,
+            "pre_fc2_routing": pre_fc2_routing,
+            "has_zero_out": has_zero_out,
+        }
+    )
+    tiler = (
+        f"t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}" if mma_tiler_mn is not None else "tnone"
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}_{tiler}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
+
 
 # Largest zero_output accepted: the kernel's zeroing loop indexes 16-byte chunks
 # with 32-bit integers, so 2**30 chunks (16 GiB) keep the index and its grid
@@ -306,14 +494,19 @@ def _get_compiled_gather_kernel(
     )
 
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    device_index = torch.cuda.current_device()
+    has_norm_const = norm_const_ptr is not None
+    has_zero_out = zero_out_ptr is not None
 
     cache_key = (
+        device_index,
         "sm107" if is_rubin else "sm100",
         a_dtype,
         b_dtype,
         sf_dtype,
         c_dtype,
         quantize_output,
+        has_norm_const,
         sf_vec_size,
         tile_size,
         topk,
@@ -337,7 +530,7 @@ def _get_compiled_gather_kernel(
         use_a_per_token_scale,
         pre_fc2_routing,
         # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
-        zero_out_ptr is not None,
+        has_zero_out,
     )
 
     if cache_key not in _gather_kernel_cache:
@@ -441,49 +634,127 @@ def _get_compiled_gather_kernel(
         #  clamped_relu2_limit_ptr, routing_weights_ptr], orig_m, m, n, k, l,
         #  tile_size, scaling_vector_size,
         #  max_active_clusters, stream)
-        compiled_gemm = cute.compile(
-            wrapper_fn,
-            a_ptr,
-            b_ptr,
-            a_sf_ptr,
-            b_sf_ptr,
-            c_ptr,
-            c_sf_ptr,
-            alpha_ptr,
-            tile_idx_ptr,
-            mn_limit_ptr,
-            token_id_ptr,
-            num_tiles_ptr,
-            norm_const_ptr,
-            *(
-                []
-                if is_rubin
-                else [
-                    a_per_token_scale_ptr,
-                    clamped_relu2_limit_ptr,
-                    routing_weights_ptr,
-                ]
-            ),
-            orig_m,
-            permuted_m,
-            n,
-            k,
-            num_experts,
-            tile_size=tile_size,
-            scaling_vector_size=sf_vec_size,
-            max_active_clusters=max_active_clusters,
-            stream=stream,
-            # Rubin strides must be runtime Int64s, not Python constexprs.
-            **(
-                {
-                    "c_stride_m": cutlass.Int64(0),
-                    "c_sf_n_tile_offset": cutlass.Int64(0),
-                }
-                if is_rubin
-                else {}
-            ),
-            **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
-        )
+        def _compile_fn():
+            return cute.compile(
+                wrapper_fn,
+                a_ptr,
+                b_ptr,
+                a_sf_ptr,
+                b_sf_ptr,
+                c_ptr,
+                c_sf_ptr,
+                alpha_ptr,
+                tile_idx_ptr,
+                mn_limit_ptr,
+                token_id_ptr,
+                num_tiles_ptr,
+                norm_const_ptr,
+                *(
+                    []
+                    if is_rubin
+                    else [
+                        a_per_token_scale_ptr,
+                        clamped_relu2_limit_ptr,
+                        routing_weights_ptr,
+                    ]
+                ),
+                orig_m,
+                permuted_m,
+                n,
+                k,
+                num_experts,
+                tile_size=tile_size,
+                scaling_vector_size=sf_vec_size,
+                max_active_clusters=max_active_clusters,
+                stream=stream,
+                # Rubin strides must be runtime Int64s, not Python constexprs.
+                **(
+                    {
+                        "c_stride_m": cutlass.Int64(0),
+                        "c_sf_n_tile_offset": cutlass.Int64(0),
+                    }
+                    if is_rubin
+                    else {}
+                ),
+                **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
+            )
+
+        arch_cap = get_compute_capability(torch.device("cuda", device_index))
+        if is_rubin:
+            from .rubin import utils as rubin_utils
+
+            disk_name = _rubin_gather_disk_kernel_name(
+                arch_cap=arch_cap,
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                sf_dtype=sf_dtype,
+                c_dtype=c_dtype,
+                quantize_output=quantize_output,
+                has_norm_const=has_norm_const,
+                sf_vec_size=sf_vec_size,
+                tile_size=tile_size,
+                topk=topk,
+                mma_tiler=mma_tiler,
+                mma_inst_shape=mma_inst_shape,
+                cluster_shape_mn=cluster_shape_mn,
+                vectorized_f32=vectorized_f32,
+                raster_along_m=raster_along_m,
+                localized_half_gemm=localized_half_gemm,
+                max_active_clusters=max_active_clusters,
+                enable_pdl=enable_pdl,
+                trtllm_enable_pdl=bool(rubin_utils.TRTLLM_ENABLE_PDL),
+                activation_type=normalized_activation_type.value,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=sm107_swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                gated=gated,
+                has_zero_out=has_zero_out,
+            )
+            compiled_gemm = build_and_load_cute_dsl_kernel(
+                _RUBIN_DISK_MODULE_NAME,
+                disk_name,
+                _compile_fn,
+                extra_key_files=_rubin_gather_cache_key_files(),
+                enable_tvm_ffi=False,
+            )
+        else:
+            disk_name = _blackwell_gather_disk_kernel_name(
+                arch_cap=arch_cap,
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                sf_dtype=sf_dtype,
+                c_dtype=c_dtype,
+                quantize_output=quantize_output,
+                has_norm_const=has_norm_const,
+                sf_vec_size=sf_vec_size,
+                tile_size=tile_size,
+                topk=topk,
+                mma_tiler_mn=mma_tiler_mn,
+                cluster_shape_mn=cluster_shape_mn,
+                vectorized_f32=vectorized_f32,
+                raster_along_m=raster_along_m,
+                max_active_clusters=max_active_clusters,
+                enable_pdl=enable_pdl,
+                activation_type=normalized_activation_type.value,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                gated=gated,
+                use_a_per_token_scale=use_a_per_token_scale,
+                pre_fc2_routing=pre_fc2_routing,
+                has_zero_out=has_zero_out,
+            )
+            compiled_gemm = build_and_load_cute_dsl_kernel(
+                _BLACKWELL_DISK_MODULE_NAME,
+                disk_name,
+                _compile_fn,
+                extra_key_files=_blackwell_gather_cache_key_files(),
+                enable_tvm_ffi=False,
+            )
 
         _gather_kernel_cache[cache_key] = compiled_gemm
 
@@ -953,7 +1224,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
 
     # Compute max active clusters (cached to avoid expensive HardwareInfo queries)
     max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+        cluster_shape_mn[0] * cluster_shape_mn[1], a.device
     )
     # Scale full-device occupancy to the green context's SM allocation.
     if sm_count < total_sm:
@@ -1067,107 +1338,112 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         cutlass.Int32, num_non_exiting_tiles.data_ptr(), cute.AddressSpace.gmem
     )
 
-    # Get CUDA stream
-    torch_stream = torch.cuda.current_stream()
-    stream = cuda.CUstream(torch_stream.cuda_stream)
+    with torch.cuda.device(a.device):
+        # Get CUDA stream
+        torch_stream = torch.cuda.current_stream()
+        stream = cuda.CUstream(torch_stream.cuda_stream)
 
-    compiled_gemm = _get_compiled_gather_kernel(
-        orig_m=seq_len,
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_experts,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        a_sf_ptr=a_sf_ptr,
-        b_sf_ptr=b_sf_ptr,
-        c_ptr=c_ptr,
-        c_sf_ptr=c_sf_ptr,
-        alpha_ptr=alpha_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        token_id_ptr=token_id_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        norm_const_ptr=norm_const_ptr,
-        a_per_token_scale_ptr=a_per_token_scale_ptr,
-        clamped_relu2_limit_ptr=clamped_relu2_limit_ptr,
-        routing_weights_ptr=routing_weights_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        # Dtype parameters (compile-time, in cache key)
-        a_dtype=a_dtype,
-        b_dtype=b_dtype,
-        sf_dtype=sf_dtype,
-        c_dtype=c_dtype,
-        quantize_output=quantize_output,
-        # Tactic parameters (compile-time, cached)
-        sf_vec_size=sf_vec_size,
-        tile_size=tile_size,
-        topk=topk,
-        cluster_shape_mn=cluster_shape_mn,
-        vectorized_f32=vectorized_f32,
-        raster_along_m=raster_along_m,
-        mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
-        mma_tiler=mma_tiler if is_rubin else None,
-        mma_inst_shape=mma_inst_shape if is_rubin else None,
-        enable_pdl=enable_pdl,
-        activation_type=normalized_activation_type.value,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        swiglu_limit=swiglu_limit,
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
-        gated=gated,
-        use_a_per_token_scale=use_a_per_token_scale,
-        localized_half_gemm=localized_half_gemm,
-        pre_fc2_routing=pre_fc2_routing,
-        zero_out_ptr=zero_out_ptr,
-    )
+        compiled_gemm = _get_compiled_gather_kernel(
+            orig_m=seq_len,
+            permuted_m=permuted_m,
+            n=n,
+            k=k,
+            num_experts=num_experts,
+            a_ptr=a_ptr,
+            b_ptr=b_ptr,
+            a_sf_ptr=a_sf_ptr,
+            b_sf_ptr=b_sf_ptr,
+            c_ptr=c_ptr,
+            c_sf_ptr=c_sf_ptr,
+            alpha_ptr=alpha_ptr,
+            tile_idx_ptr=tile_idx_ptr,
+            mn_limit_ptr=mn_limit_ptr,
+            token_id_ptr=token_id_ptr,
+            num_tiles_ptr=num_tiles_ptr,
+            norm_const_ptr=norm_const_ptr,
+            a_per_token_scale_ptr=a_per_token_scale_ptr,
+            clamped_relu2_limit_ptr=clamped_relu2_limit_ptr,
+            routing_weights_ptr=routing_weights_ptr,
+            max_active_clusters=max_active_clusters,
+            stream=stream,
+            # Dtype parameters (compile-time, in cache key)
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            sf_dtype=sf_dtype,
+            c_dtype=c_dtype,
+            quantize_output=quantize_output,
+            # Tactic parameters (compile-time, cached)
+            sf_vec_size=sf_vec_size,
+            tile_size=tile_size,
+            topk=topk,
+            cluster_shape_mn=cluster_shape_mn,
+            vectorized_f32=vectorized_f32,
+            raster_along_m=raster_along_m,
+            mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
+            mma_tiler=mma_tiler if is_rubin else None,
+            mma_inst_shape=mma_inst_shape if is_rubin else None,
+            enable_pdl=enable_pdl,
+            activation_type=normalized_activation_type.value,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            gated=gated,
+            use_a_per_token_scale=use_a_per_token_scale,
+            localized_half_gemm=localized_half_gemm,
+            pre_fc2_routing=pre_fc2_routing,
+            zero_out_ptr=zero_out_ptr,
+        )
 
-    # Execute kernel with runtime parameters.
-    # Order must match the wrapper signature; the Rubin SM107 wrapper has none
-    # of the three optional Blackwell pointers (see the arity note at the
-    # compile site), so on Rubin they must be omitted here too or every
-    # argument shifts ("multiple values for argument 'stream'").
-    # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, c_sf_ptr, alpha_ptr,
-    #  tile_idx_ptr, mn_limit_ptr, token_id_ptr, num_tiles_ptr, global_sf_ptr,
-    #  [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr],
-    #  orig_m, m, n, k, l, stream)
-    compiled_gemm(
-        a_ptr,
-        b_ptr,
-        a_sf_ptr,
-        b_sf_ptr,
-        c_ptr,
-        c_sf_ptr,
-        alpha_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        token_id_ptr,
-        num_tiles_ptr,
-        norm_const_ptr,
-        *(
-            []
-            if is_rubin
-            else [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr]
-        ),
-        seq_len,  # orig_m
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        stream=stream,
-        # Match the runtime stride arguments traced by the Rubin wrapper.
-        **(
-            {
-                "c_stride_m": c_stride_m_val,
-                "c_sf_n_tile_offset": c_sf_n_tile_offset_val,
-            }
-            if is_rubin
-            else {}
-        ),
-        **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
-    )
+        # Execute kernel with runtime parameters.
+        # Order must match the wrapper signature; the Rubin SM107 wrapper has none
+        # of the three optional Blackwell pointers (see the arity note at the
+        # compile site), so on Rubin they must be omitted here too or every
+        # argument shifts ("multiple values for argument 'stream'").
+        # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, c_sf_ptr, alpha_ptr,
+        #  tile_idx_ptr, mn_limit_ptr, token_id_ptr, num_tiles_ptr, global_sf_ptr,
+        #  [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr],
+        #  orig_m, m, n, k, l, stream)
+        compiled_gemm(
+            a_ptr,
+            b_ptr,
+            a_sf_ptr,
+            b_sf_ptr,
+            c_ptr,
+            c_sf_ptr,
+            alpha_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            token_id_ptr,
+            num_tiles_ptr,
+            norm_const_ptr,
+            *(
+                []
+                if is_rubin
+                else [
+                    a_per_token_scale_ptr,
+                    clamped_relu2_limit_ptr,
+                    routing_weights_ptr,
+                ]
+            ),
+            seq_len,  # orig_m
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            stream=stream,
+            # Match the runtime stride arguments traced by the Rubin wrapper.
+            **(
+                {
+                    "c_stride_m": c_stride_m_val,
+                    "c_sf_n_tile_offset": c_sf_n_tile_offset_val,
+                }
+                if is_rubin
+                else {}
+            ),
+            **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
+        )
 
     return out, out_scale if generate_sfc else None
 

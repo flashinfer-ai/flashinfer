@@ -75,7 +75,35 @@ from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fak
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from flashinfer.utils import get_compute_capability
+
 import math
+
+_AUX_DISK_MODULE_NAME = "blackwell_fp8_prefill_aux"
+_GEMM_DISK_MODULE_NAME = "blackwell_fp8_prefill_gemm"
+
+
+def _prefill_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted FP8 prefill kernels."""
+    return (__file__,)
+
+
+def _prefill_gemm_disk_kernel_name(
+    build_name: str,
+    fuse_quant: bool,
+    row_blk: int,
+    skip_pad_store: bool,
+    max_active_clusters: int,
+    use_newer_backend_codegen: bool,
+    arch_cap: Tuple[int, int],
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every FP8 prefill GEMM codegen parameter."""
+    return (
+        f"{build_name}_sm{arch_cap[0]}{arch_cap[1]}"
+        f"_fq{int(fuse_quant)}_rb{row_blk}_sp{int(skip_pad_store)}"
+        f"_mac{max_active_clusters}_cg{int(use_newer_backend_codegen)}"
+    )
 
 
 C_ROW_BLK = 16
@@ -2652,39 +2680,63 @@ def _combine_host(
 
 
 def _compile_aux():
-    m = cute.sym_int64()
-    c1 = make_fake_compact_tensor(
-        cutlass.Float8E4M3FN, (m, 2048), stride_order=(1, 0), assumed_align=16
+    def _compile_act():
+        m = cute.sym_int64()
+        c1 = make_fake_compact_tensor(
+            cutlass.Float8E4M3FN, (m, 2048), stride_order=(1, 0), assumed_align=16
+        )
+        sc1 = make_fake_compact_tensor(
+            cutlass.Float32, (16, m), stride_order=(1, 0), assumed_align=16
+        )
+        a2 = make_fake_compact_tensor(
+            cutlass.Float8E4M3FN, (m, 1024), stride_order=(1, 0), assumed_align=16
+        )
+        s2 = make_fake_compact_tensor(
+            cutlass.Float32, (8, m), stride_order=(1, 0), assumed_align=16
+        )
+        gi = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        return cute.compile(
+            _act_host,
+            c1,
+            sc1,
+            a2,
+            s2,
+            gi,
+            make_fake_stream(),
+            options="--enable-tvm-ffi",
+        )
+
+    def _compile_comb():
+        m2 = cute.sym_int64()
+        t = cute.sym_int64()
+        c2 = make_fake_compact_tensor(
+            cutlass.BFloat16, (m2, 4096), stride_order=(1, 0), assumed_align=16
+        )
+        rows = make_fake_compact_tensor(
+            cutlass.Int32, (t, 10), stride_order=(1, 0), assumed_align=16
+        )
+        w = make_fake_compact_tensor(
+            cutlass.Float32, (t, 10), stride_order=(1, 0), assumed_align=16
+        )
+        out = make_fake_compact_tensor(
+            cutlass.BFloat16, (t, 4096), stride_order=(1, 0), assumed_align=16
+        )
+        return cute.compile(
+            _combine_host,
+            c2,
+            rows,
+            w,
+            out,
+            make_fake_stream(),
+            options="--enable-tvm-ffi",
+        )
+
+    key_files = _prefill_cache_key_files()
+    act = build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME, "act", _compile_act, extra_key_files=key_files
     )
-    sc1 = make_fake_compact_tensor(
-        cutlass.Float32, (16, m), stride_order=(1, 0), assumed_align=16
-    )
-    a2 = make_fake_compact_tensor(
-        cutlass.Float8E4M3FN, (m, 1024), stride_order=(1, 0), assumed_align=16
-    )
-    s2 = make_fake_compact_tensor(
-        cutlass.Float32, (8, m), stride_order=(1, 0), assumed_align=16
-    )
-    gi = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    act = cute.compile(
-        _act_host, c1, sc1, a2, s2, gi, make_fake_stream(), options="--enable-tvm-ffi"
-    )
-    m2 = cute.sym_int64()
-    t = cute.sym_int64()
-    c2 = make_fake_compact_tensor(
-        cutlass.BFloat16, (m2, 4096), stride_order=(1, 0), assumed_align=16
-    )
-    rows = make_fake_compact_tensor(
-        cutlass.Int32, (t, 10), stride_order=(1, 0), assumed_align=16
-    )
-    w = make_fake_compact_tensor(
-        cutlass.Float32, (t, 10), stride_order=(1, 0), assumed_align=16
-    )
-    out = make_fake_compact_tensor(
-        cutlass.BFloat16, (t, 4096), stride_order=(1, 0), assumed_align=16
-    )
-    comb = cute.compile(
-        _combine_host, c2, rows, w, out, make_fake_stream(), options="--enable-tvm-ffi"
+    comb = build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME, "comb", _compile_comb, extra_key_files=key_files
     )
     return act, comb
 
@@ -2750,18 +2802,26 @@ def _route_host(
 
 
 def _compile_route():
-    t = cute.sym_int64()
-    lg = make_fake_compact_tensor(
-        cutlass.BFloat16, (t, 512), stride_order=(1, 0), assumed_align=16
-    )
-    io = make_fake_compact_tensor(
-        cutlass.Int32, (t, 10), stride_order=(1, 0), assumed_align=16
-    )
-    wo = make_fake_compact_tensor(
-        cutlass.Float32, (t, 10), stride_order=(1, 0), assumed_align=16
-    )
-    return cute.compile(
-        _route_host, lg, io, wo, make_fake_stream(), options="--enable-tvm-ffi"
+    def _compile_fn():
+        t = cute.sym_int64()
+        lg = make_fake_compact_tensor(
+            cutlass.BFloat16, (t, 512), stride_order=(1, 0), assumed_align=16
+        )
+        io = make_fake_compact_tensor(
+            cutlass.Int32, (t, 10), stride_order=(1, 0), assumed_align=16
+        )
+        wo = make_fake_compact_tensor(
+            cutlass.Float32, (t, 10), stride_order=(1, 0), assumed_align=16
+        )
+        return cute.compile(
+            _route_host, lg, io, wo, make_fake_stream(), options="--enable-tvm-ffi"
+        )
+
+    return build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME,
+        "route",
+        _compile_fn,
+        extra_key_files=_prefill_cache_key_files(),
     )
 
 
@@ -2977,39 +3037,74 @@ def _perm_place_host(
 
 
 def _compile_perm():
-    tk = cute.sym_int64()
-    m = cute.sym_int64()
-    idx = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
-    rank = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
-    po = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
-    pe = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
-    gi = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    ro = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
     opts = "--enable-tvm-ffi"
-    cn = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
-    rs = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    k1 = cute.compile(_perm_rank_host, idx, rank, cn, make_fake_stream(), options=opts)
-    se = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
-    ge = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    k1b = cute.compile(
-        _perm_scan_host, cn, po, pe, se, make_fake_stream(), options=opts
+    key_files = _prefill_cache_key_files()
+
+    def _compile_rank():
+        tk = cute.sym_int64()
+        idx = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
+        rank = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
+        cn = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        return cute.compile(
+            _perm_rank_host, idx, rank, cn, make_fake_stream(), options=opts
+        )
+
+    def _compile_scan():
+        cn = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        po = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        pe = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        se = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        return cute.compile(
+            _perm_scan_host, cn, po, pe, se, make_fake_stream(), options=opts
+        )
+
+    def _compile_rows():
+        m = cute.sym_int64()
+        pe = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        po = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        cn = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        gi = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        rs = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        se = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        ge = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        return cute.compile(
+            _perm_rows_host,
+            pe,
+            po,
+            cn,
+            gi,
+            st,
+            rs,
+            se,
+            ge,
+            make_fake_stream(),
+            options=opts,
+        )
+
+    def _compile_place():
+        tk = cute.sym_int64()
+        m = cute.sym_int64()
+        idx = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
+        rank = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
+        po = make_fake_compact_tensor(cutlass.Int32, (512,), assumed_align=16)
+        ro = make_fake_compact_tensor(cutlass.Int32, (tk,), assumed_align=16)
+        st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        return cute.compile(
+            _perm_place_host, idx, rank, po, ro, st, make_fake_stream(), options=opts
+        )
+
+    k1 = build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME, "perm_rank", _compile_rank, extra_key_files=key_files
     )
-    k2 = cute.compile(
-        _perm_rows_host,
-        pe,
-        po,
-        cn,
-        gi,
-        st,
-        rs,
-        se,
-        ge,
-        make_fake_stream(),
-        options=opts,
+    k1b = build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME, "perm_scan", _compile_scan, extra_key_files=key_files
     )
-    k3 = cute.compile(
-        _perm_place_host, idx, rank, po, ro, st, make_fake_stream(), options=opts
+    k2 = build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME, "perm_rows", _compile_rows, extra_key_files=key_files
+    )
+    k3 = build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME, "perm_place", _compile_place, extra_key_files=key_files
     )
     return k1, k1b, k2, k3
 
@@ -3076,34 +3171,42 @@ def _gather_host(
 
 
 def _compile_gather():
-    t = cute.sym_int64()
-    m = cute.sym_int64()
-    hs = make_fake_compact_tensor(
-        cutlass.Uint8, (t, 4096), stride_order=(1, 0), assumed_align=16
-    )
-    hss = make_fake_compact_tensor(
-        cutlass.Float32, (32, t), stride_order=(1, 0), assumed_align=16
-    )
-    st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    rs = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    a1 = make_fake_compact_tensor(
-        cutlass.Uint8, (m, 4096), stride_order=(1, 0), assumed_align=16
-    )
-    sf = make_fake_compact_tensor(
-        cutlass.Float32, (32, m), stride_order=(1, 0), assumed_align=16
-    )
-    ge = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    return cute.compile(
-        _gather_host,
-        hs,
-        hss,
-        st,
-        rs,
-        ge,
-        a1,
-        sf,
-        make_fake_stream(),
-        options="--enable-tvm-ffi",
+    def _compile_fn():
+        t = cute.sym_int64()
+        m = cute.sym_int64()
+        hs = make_fake_compact_tensor(
+            cutlass.Uint8, (t, 4096), stride_order=(1, 0), assumed_align=16
+        )
+        hss = make_fake_compact_tensor(
+            cutlass.Float32, (32, t), stride_order=(1, 0), assumed_align=16
+        )
+        st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        rs = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        a1 = make_fake_compact_tensor(
+            cutlass.Uint8, (m, 4096), stride_order=(1, 0), assumed_align=16
+        )
+        sf = make_fake_compact_tensor(
+            cutlass.Float32, (32, m), stride_order=(1, 0), assumed_align=16
+        )
+        ge = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        return cute.compile(
+            _gather_host,
+            hs,
+            hss,
+            st,
+            rs,
+            ge,
+            a1,
+            sf,
+            make_fake_stream(),
+            options="--enable-tvm-ffi",
+        )
+
+    return build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME,
+        "gather",
+        _compile_fn,
+        extra_key_files=_prefill_cache_key_files(),
     )
 
 
@@ -3163,32 +3266,40 @@ def _gather_pad_host(
 
 
 def _compile_gather_pad():
-    t = cute.sym_int64()
-    m = cute.sym_int64()
-    hs = make_fake_compact_tensor(
-        cutlass.Uint8, (t, 4096), stride_order=(1, 0), assumed_align=16
-    )
-    hss = make_fake_compact_tensor(
-        cutlass.Float32, (32, t), stride_order=(1, 0), assumed_align=16
-    )
-    st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    rs = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
-    a1 = make_fake_compact_tensor(
-        cutlass.Uint8, (m, 4096), stride_order=(1, 0), assumed_align=16
-    )
-    sf = make_fake_compact_tensor(
-        cutlass.Float32, (32, m), stride_order=(1, 0), assumed_align=16
-    )
-    return cute.compile(
-        _gather_pad_host,
-        hs,
-        hss,
-        st,
-        rs,
-        a1,
-        sf,
-        make_fake_stream(),
-        options="--enable-tvm-ffi",
+    def _compile_fn():
+        t = cute.sym_int64()
+        m = cute.sym_int64()
+        hs = make_fake_compact_tensor(
+            cutlass.Uint8, (t, 4096), stride_order=(1, 0), assumed_align=16
+        )
+        hss = make_fake_compact_tensor(
+            cutlass.Float32, (32, t), stride_order=(1, 0), assumed_align=16
+        )
+        st = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        rs = make_fake_compact_tensor(cutlass.Int32, (m,), assumed_align=16)
+        a1 = make_fake_compact_tensor(
+            cutlass.Uint8, (m, 4096), stride_order=(1, 0), assumed_align=16
+        )
+        sf = make_fake_compact_tensor(
+            cutlass.Float32, (32, m), stride_order=(1, 0), assumed_align=16
+        )
+        return cute.compile(
+            _gather_pad_host,
+            hs,
+            hss,
+            st,
+            rs,
+            a1,
+            sf,
+            make_fake_stream(),
+            options="--enable-tvm-ffi",
+        )
+
+    return build_and_load_cute_dsl_kernel(
+        _AUX_DISK_MODULE_NAME,
+        "gather_pad",
+        _compile_fn,
+        extra_key_files=_prefill_cache_key_files(),
     )
 
 
@@ -3289,39 +3400,70 @@ def _gemm_operands(a, b, c, sfa, sfb, gidx, sco):
 
 
 def _compile_grouped_gemm(
-    device: torch.device, fuse_quant: bool, row_blk: int, skip_pad_store: bool
+    device: torch.device,
+    build_name: str,
+    fuse_quant: bool,
+    row_blk: int,
+    skip_pad_store: bool,
 ):
     """Compile a GEMM1 build (``fuse_quant``: FP8 output + per-(row, 128) scales)
     or a GEMM2 build (bf16 output) against small dummy operands of the real dtypes
     and layouts."""
-    m = _COMPILE_ROWS
-    if fuse_quant:
-        n, k, c_dtype = 2 * INTER, HIDDEN, torch.float8_e4m3fn
-    else:
-        n, k, c_dtype = HIDDEN, INTER, torch.bfloat16
-    a = torch.zeros(m, k, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
-    b = torch.zeros(2, n, k, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
-    c = torch.zeros(m, n, dtype=torch.uint8 if fuse_quant else c_dtype, device=device)
-    if fuse_quant:
-        c = c.view(torch.float8_e4m3fn)
-    sfa = torch.zeros(k // BLK, m, dtype=torch.float32, device=device)
-    sfb = torch.zeros(2, n // BLK, k // BLK, dtype=torch.float32, device=device)
-    gidx = torch.zeros(m, dtype=torch.int32, device=device)
-    sco = torch.zeros(2 * INTER // BLK, m, dtype=torch.float32, device=device)
-    operands = _gemm_operands(a, b, c, sfa, sfb, gidx, sco)
-    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-    gemm = BlockwiseContiguousGroupedGemmKernel(
-        cutlass.Float32,
-        False,
-        (128, 128),
-        (1, CLUSTER_N),
+    mac = utils.HardwareInfo(device_id=device.index).get_max_active_clusters(CLUSTER_N)
+    use_newer_backend_codegen = bool(cutlass.target_version(min_version="13.1"))
+    arch_cap = get_compute_capability(device)
+    disk_name = _prefill_gemm_disk_kernel_name(
+        build_name=build_name,
         fuse_quant=fuse_quant,
         row_blk=row_blk,
         skip_pad_store=skip_pad_store,
+        max_active_clusters=mac,
+        use_newer_backend_codegen=use_newer_backend_codegen,
+        arch_cap=arch_cap,
     )
-    mac = utils.HardwareInfo(device_id=device.index).get_max_active_clusters(CLUSTER_N)
-    opt = "--opt-level 2" if gemm.use_newer_backend_codegen else "--opt-level 3"
-    return cute.compile(gemm, *operands, mac, stream, options=opt)
+
+    def _compile_fn():
+        m = _COMPILE_ROWS
+        if fuse_quant:
+            n, k, c_dtype = 2 * INTER, HIDDEN, torch.float8_e4m3fn
+        else:
+            n, k, c_dtype = HIDDEN, INTER, torch.bfloat16
+        a = torch.zeros(m, k, dtype=torch.uint8, device=device).view(
+            torch.float8_e4m3fn
+        )
+        b = torch.zeros(2, n, k, dtype=torch.uint8, device=device).view(
+            torch.float8_e4m3fn
+        )
+        c = torch.zeros(
+            m, n, dtype=torch.uint8 if fuse_quant else c_dtype, device=device
+        )
+        if fuse_quant:
+            c = c.view(torch.float8_e4m3fn)
+        sfa = torch.zeros(k // BLK, m, dtype=torch.float32, device=device)
+        sfb = torch.zeros(2, n // BLK, k // BLK, dtype=torch.float32, device=device)
+        gidx = torch.zeros(m, dtype=torch.int32, device=device)
+        sco = torch.zeros(2 * INTER // BLK, m, dtype=torch.float32, device=device)
+        operands = _gemm_operands(a, b, c, sfa, sfb, gidx, sco)
+        stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+        gemm = BlockwiseContiguousGroupedGemmKernel(
+            cutlass.Float32,
+            False,
+            (128, 128),
+            (1, CLUSTER_N),
+            fuse_quant=fuse_quant,
+            row_blk=row_blk,
+            skip_pad_store=skip_pad_store,
+        )
+        opt = "--opt-level 2" if gemm.use_newer_backend_codegen else "--opt-level 3"
+        return cute.compile(gemm, *operands, mac, stream, options=opt)
+
+    return build_and_load_cute_dsl_kernel(
+        _GEMM_DISK_MODULE_NAME,
+        disk_name,
+        _compile_fn,
+        extra_key_files=_prefill_cache_key_files(),
+        enable_tvm_ffi=False,
+    )
 
 
 def compile_kernels(device: torch.device) -> None:
@@ -3344,7 +3486,7 @@ def compile_kernels(device: torch.device) -> None:
             rank, scan, rows, place = _compile_perm()
             gather_pad = _compile_gather_pad()
             gemms = {
-                name: _compile_grouped_gemm(dev, *build)
+                name: _compile_grouped_gemm(dev, name, *build)
                 for name, build in _GEMM_BUILDS.items()
             }
         _PROGRAMS[index] = _Programs(
