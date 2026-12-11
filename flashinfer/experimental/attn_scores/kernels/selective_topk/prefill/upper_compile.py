@@ -50,6 +50,7 @@ def compile_sampler(
     async_gather=False,
     prepare_filter_weights=False,
     open_clamped_rank=False,
+    flex_reduction=False,
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -232,6 +233,10 @@ def compile_sampler(
         if qkv != "fp8" or heads != 64 or dsv4 or exhaustive:
             raise ValueError("open_clamped_rank requires the sampled H64 FP8 path")
         attrs.update(open_clamped_rank=True)
+    if flex_reduction and not exhaustive:
+        if not GEMM.__module__.endswith(".sampler_upper_fp4"):
+            raise ValueError("flex_reduction requires the block-scaled sampler")
+        attrs.update(flex_reduction=True)
     weight_dtype = DTYPES[signature[4 if qkv == "mxfp4" else 3][0]]
     if weight_dtype == cutlass.BFloat16:
         if qkv == "mxfp4":

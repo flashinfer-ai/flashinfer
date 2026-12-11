@@ -312,7 +312,7 @@ class ThrowawayTopK:
             or deterministic
         ):
             raise ValueError(
-                "score output supports unordered H64 MXFP8 without a DS-V4 policy"
+                "score output supports non-deterministic H64 MXFP8 without a DS-V4 policy"
             )
         if self.ordered and (
             sort
@@ -390,6 +390,7 @@ class ThrowawayTopK:
                 or out_values.data_ptr() != out.data_ptr() + 4 * words
                 or out_lengths.shape != (m,)
                 or out_lengths.dtype != torch.int32
+                or not out_lengths.is_contiguous()
                 or out_lengths.data_ptr() != out.data_ptr() + 8 * words
             ):
                 raise ValueError(
@@ -541,6 +542,8 @@ class ThrowawayTopK:
             self.qkv_dtype == "mxfp8"
             and not deterministic
             and not sort
+            and not self.values
+            and not flex_reduction
             and n % 128 == 0
             and m >= 4 * sms
             and not policy.get("publish_blocks")
@@ -1117,6 +1120,7 @@ class ThrowawayTopK:
             native_bf16=native_bf16,
             native_fp16=native_fp16,
             open_clamped_rank=open_clamped_rank,
+            flex_reduction=flex_reduction,
             cache_native_weights=short_publisher,
             separate_span_loops=separate_span_loops,
             pair_native_queries=(

@@ -370,6 +370,8 @@ class _CapacitySelectiveTopKPlan:
             owners.extend(self._engine.__dict__.values())
         owners.extend(binding[0] for binding in self._pool_bindings.values())
         owners.extend(self._scale_owners.values())
+        for selection in self._masks.values():
+            owners.extend(selection.protected_tensors())
         ranges = sorted(
             _byte_range(t) for t in owners if isinstance(t, torch.Tensor) and t.numel()
         )
@@ -451,14 +453,14 @@ class _CapacitySelectiveTopKPlan:
         _drain_deferred_metadata_modules()
         scale = self._k_scale if k_scale is None else k_scale
         key = self._pool_key(keys, scale)
-        if self._mask is not None:
-            with torch.cuda.device(self._state.device):
-                self._k_scale = scale
-                self._mask.prepare(key, keys, scale)
-            return
         with torch.cuda.device(self._state.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("prepare_pool must run outside CUDA graph capture")
+            if self._mask is not None:
+                self._k_scale = scale
+                self._mask.prepare(key, keys, scale)
+                self._cache_protected_ranges()
+                return
             self._k_scale = scale
             # A replay may have published a different step than the last eager plan.
             if not self._state.is_prepared:
@@ -622,9 +624,17 @@ class _CapacitySelectiveTopKPlan:
         engine = copy.copy(self._template_engine)
         engine.output = rebind(engine.output)
         # Rebind from the full-capacity stages even when the template uses fewer rows.
+        order_full = engine.__dict__.pop("_order_full", None)
+        engine.__dict__.pop("_order_rows", None)
         capacity_stages = engine.__dict__.pop("_row_stages", {}).get(
             self._capacity.max_chunk_size, engine.stages
         )
+        if order_full is not None and capacity_stages and capacity_stages[-1][0] == "K5":
+            name, stage = capacity_stages[-1]
+            capacity_stages = [
+                *capacity_stages[:-1],
+                (name, replace(stage, arguments=testing.JitArguments(*order_full))),
+            ]
         engine.__dict__.pop("_bound_rows", None)
         engine.stages = [(name, bind_stage(stage)) for name, stage in capacity_stages]
         if self._sparse_candidates:
@@ -652,8 +662,7 @@ class _CapacitySelectiveTopKPlan:
             torch.cuda.synchronize(self._state.device)
             self._pool_bindings.clear()
             for selection in self._masks.values():
-                selection.engines.clear()
-                selection.engine = None
+                selection.clear_pools()
             self._scale_owners.clear()
             self._k_scale = None
             self._engines.clear()
@@ -996,7 +1005,9 @@ class _CapacitySelectiveTopKPlan:
             structure = (ends.shape[0], bands)
             if structure not in self._masks:
                 self._masks[structure] = _MaskedSelection(self, *structure)
+                self._cache_protected_ranges()
             if bool(self._masks[structure].stage(ends)):
+                self._state.error.zero_()
                 raise ValueError(
                     "every band's end must be nondecreasing over the queries that see it"
                 )
@@ -1007,10 +1018,22 @@ class _CapacitySelectiveTopKPlan:
         """Score a layer under the interval-mask plan."""
         self._check_output(q, weights, kv_fused, out)
         with torch.cuda.device(self._state.device):
+            capturing = torch.cuda.is_current_stream_capturing()
             self._k_scale = k_scale
+            prepared = key in self._mask.engines
             self._mask.prepare(key, kv_fused, k_scale)
+            if not prepared:
+                self._cache_protected_ranges()
             self._state.stage_payload(q, weights, copies)
-            return self._mask.run(out)
+            self._check_caller_capture(capturing, "layer payload copies")
+            result = self._mask.run(
+                out,
+                weights=weights,
+                q_scale=self._state.q_scale_input,
+                k_scale=k_scale,
+            )
+            self._check_caller_capture(capturing, "layer execution")
+            return result
 
     @staticmethod
     def _limit_order_stage(engine, rows):
@@ -1126,7 +1149,8 @@ class _CapacitySelectiveTopKPlan:
         _drain_deferred_metadata_modules()
         if self._mask is not None:
             # The mask status bit does not carry over to the causal step.
-            self._state.error.zero_()
+            with torch.cuda.device(self._state.device):
+                self._state.error.zero_()
             self._mask = None
         if num_query_rows is None:
             num_query_rows = self._capacity.max_chunk_size
@@ -1269,7 +1293,11 @@ class _CapacitySelectiveTopKPlan:
     def _check_output(self, q, weights, kv_fused, out):
         from ._topk_runtime import _byte_range, _overlap
 
-        selected = self._selected[: q.shape[0]]
+        selected = (
+            self._mask.ids[: q.shape[0]]
+            if self._mask is not None
+            else self._selected[: q.shape[0]]
+        )
         if out is not None:
             if out.data_ptr() != selected.data_ptr():
                 bounds = _byte_range(out)

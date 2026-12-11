@@ -132,7 +132,7 @@ class FP4PrefillMQALogitsKernel:
         # (which K3 queues in this mode) from the dense scores. The score block
         # lives behind the index block of ``output``; see the K3 selector.
         assert not emit_values or (num_heads == 64 and not deterministic), (
-            "score output supports unordered H64 recovery only"
+            "score output supports non-deterministic H64 recovery only"
         )
         self.emit_values = bool(emit_values)
         # FP32 head reduction (c0+c2)+(c1+c3) instead of a left-to-right sum.

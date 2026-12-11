@@ -130,7 +130,7 @@ def _compile_gemm(
         from .single_row_recovery import FP4PrefillMQALogitsKernel as GEMM
     if emit_values:
         if not block_fp8 or heads != 64 or deterministic:
-            raise ValueError("score output supports unordered H64 MXFP8 recovery only")
+            raise ValueError("score output supports non-deterministic H64 MXFP8 recovery only")
         attrs.update(emit_values=True)
     if flex_reduction:
         if not GEMM.__module__.endswith(".fp4_queue_recovery"):

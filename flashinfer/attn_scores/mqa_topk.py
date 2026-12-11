@@ -603,7 +603,10 @@ class FP8MQATopKWrapper:
     def valid_lengths(self) -> torch.Tensor:
         """int32 [Q]: valid indices per query of the last ``run``.
 
-        Requires ``return_logits=True`` or ``sort=True``.
+        Requires ``return_logits=True`` or ``sort=True``. With
+        ``return_logits=True``, returns a view of shared storage updated in
+        place across layers and graph replays; with ``sort=True`` alone,
+        counts valid indices from the sorted output on read.
         """
         if self._backend != "cutedsl":
             raise RuntimeError("valid_lengths require backend='cutedsl'")

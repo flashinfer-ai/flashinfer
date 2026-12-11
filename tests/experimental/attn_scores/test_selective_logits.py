@@ -161,7 +161,7 @@ def test_logits_and_lengths_against_oracle(math_mode, logits_dtype, top_k, keys,
         # dense route
         (64, "fp8", 4096, 8192, 8192, 64),
         (64, "fp8", 2048, 262144, 262144, 64),
-        # the largest bitmap (16384 words), and the largest top_k
+        # large key count and largest top_k through OutputSort
         (64, "fp8", 2048, 524288, 524288, 64),
         (64, "fp8", 16384, 65536, 65536, 64),
         (32, "fp8", 2048, 16384, 16384, 64),
@@ -203,7 +203,6 @@ def test_ordered_indices_without_logits(heads, encoding, top_k, keys, kv_len, li
     with torch.cuda.graph(graph):
         replayed = wrapper.run(q, weights, k, k_scale=k_scale, **options)
     replayed.fill_(-9)
-    wrapper.valid_lengths.fill_(-7)
     graph.replay()
     torch.cuda.synchronize()
     _check(wrapper, replayed, scores, _ends(kv_len, live, rows), top_k, ordered=True, logits=False)
@@ -390,3 +389,110 @@ def test_ordered_follows_supplied_rows_pools_and_out():
     # A zero-row step still launches.
     assert step(0, k, k_scale).numel() == 0
     step(64, k, k_scale)
+
+
+@pytest.mark.parametrize("top_k,keys", [(2048, 524288), (16384, 65536)])
+def test_order_topk_max_bitmap_and_large_k(top_k, keys):
+    """K5 OrderTopK handles the maximum 16384-word bitmap (524288 keys) and top_k=16384."""
+    _blackwell()
+    rows = 16
+    q, k, weights, q_scale, k_scale, scores = _exact_inputs(rows, keys)
+    wrapper = _wrapper(top_k, keys, rows, "relu_strict", torch.float32, sort=True)
+    qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
+    wrapper.plan(qo, kv)
+    indices = wrapper.run(q, weights, k, k_scale=k_scale, q_scale=q_scale)
+    torch.cuda.synchronize()
+    _check(wrapper, indices, scores, _ends(keys, rows, rows), top_k, ordered=True)
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_large_query_wave_return_logits_avoids_shared_block_fp8(sort):
+    """m >= 4 * sms with FP32 weights must not route return_logits to the unsupported selector."""
+    _blackwell()
+    from flashinfer import FP8MQATopKWrapper
+
+    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    rows = ((4 * sms + 63) // 64) * 64
+    keys, top_k = 65536, 2048
+    q, k, weights_bf16, q_scale, k_scale, scores = _exact_inputs(rows, keys)
+    weights = weights_bf16.float()
+    wrapper = FP8MQATopKWrapper(
+        backend="cutedsl", num_heads=HEADS, top_k=top_k, max_context_length=keys,
+        max_chunk_size=rows, max_batch_size=1, num_keys=keys, device="cuda",
+        qkv_dtype="mxfp8", math_mode="native_bf16", logits_dtype=torch.bfloat16,
+        weights_dtype=torch.float32, return_logits=True, sort=sort,
+    )
+    qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
+    wrapper.plan(qo, kv)
+    indices = wrapper.run(q, weights, k, k_scale=k_scale, q_scale=q_scale)
+    torch.cuda.synchronize()
+    _check(wrapper, indices, scores.to(torch.bfloat16), _ends(keys, rows, rows), top_k, ordered=sort)
+
+
+def test_large_query_wave_dsv4_paired_head_sum():
+    """m >= 4 * sms on DS-V4-Flash MXFP8 with paired_head_sum must stay on fp4_safe_filter."""
+    _blackwell()
+    from flashinfer import FP8MQATopKWrapper
+
+    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    rows = ((4 * sms + 63) // 64) * 64
+    phys_keys, top_k, ratio = 16384, 512, 4
+    q, k, weights, q_scale, k_scale, scores = _exact_inputs(rows, phys_keys)
+    wrapper = FP8MQATopKWrapper(
+        backend="cutedsl", num_heads=HEADS, top_k=top_k,
+        max_context_length=phys_keys * ratio, max_chunk_size=rows,
+        max_batch_size=1, num_keys=phys_keys, device="cuda",
+        compression_ratio=ratio, qkv_dtype="mxfp8", math_mode="relu_strict",
+        logits_dtype=torch.float32, weights_dtype=torch.bfloat16,
+        model_config="DS-V4-Flash", paired_head_sum=True,
+    )
+    qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, phys_keys * ratio], dtype=torch.int32, device="cuda")
+    wrapper.plan(qo, kv)
+    indices = wrapper.run(q, weights, k, k_scale=k_scale, q_scale=q_scale)
+    torch.cuda.synchronize()
+    assert wrapper.error.item() == 0 and wrapper.repair_error.item() == 0
+    assert indices.shape == (rows, top_k) and bool((indices >= 0).all())
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_packed_requests_return_logits(sort):
+    """Packed multi-request plans localize indices while keeping logits and lengths aligned."""
+    _blackwell()
+    from flashinfer import FP8MQATopKWrapper
+
+    rows_per = (32, 32)
+    lens_per = (4096, 4096)
+    total_q, total_k, top_k = sum(rows_per), sum(lens_per), 512
+    q, k, weights, q_scale, k_scale, scores = _exact_inputs(total_q, total_k)
+    wrapper = FP8MQATopKWrapper(
+        backend="cutedsl", num_heads=HEADS, top_k=top_k, max_context_length=max(lens_per),
+        max_chunk_size=total_q, max_batch_size=2, num_keys=total_k, device="cuda",
+        qkv_dtype="mxfp8", math_mode="relu_strict", logits_dtype=torch.float32,
+        weights_dtype=torch.bfloat16, return_logits=True, sort=sort,
+    )
+    qo = torch.tensor([0, rows_per[0], total_q], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, lens_per[0], total_k], dtype=torch.int32, device="cuda")
+    wrapper.plan(qo, kv)
+    indices = wrapper.run(q, weights, k, k_scale=k_scale, q_scale=q_scale)
+    torch.cuda.synchronize()
+    assert wrapper.error.item() == 0 and wrapper.repair_error.item() == 0
+    for req in range(2):
+        r0, r1 = int(qo[req]), int(qo[req + 1])
+        k0, k1 = int(kv[req]), int(kv[req + 1])
+        sub_ends = _ends(k1 - k0, r1 - r0, r1 - r0)
+        sub_idx = indices[r0:r1]
+        sub_ref = scores[r0:r1, k0:k1]
+        sub_log = wrapper.logits[r0:r1]
+        sub_len = wrapper.valid_lengths[r0:r1]
+        assert torch.equal(sub_len.long(), sub_ends.clamp(max=top_k))
+        assert bool(((sub_idx >= 0) & (sub_idx < sub_ends[:, None])).all())
+        if sort:
+            assert bool((sub_idx[:, 1:] > sub_idx[:, :-1]).all())
+        assert torch.equal(sub_log, sub_ref.gather(1, sub_idx.long()))
+        got = sub_log.sort(1, descending=True).values
+        hidden = torch.arange(k1 - k0, device="cuda")[None, :] >= sub_ends[:, None]
+        ref_top = sub_ref.masked_fill(hidden, -torch.inf).topk(top_k, dim=1).values
+        assert torch.equal(got, ref_top)

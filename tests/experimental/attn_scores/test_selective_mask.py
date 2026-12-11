@@ -237,3 +237,145 @@ def test_interval_mask_rejections():
         wrapper.run(q, weights, k, k_scale=torch.ones(keys, device="cuda"))
     with pytest.raises(RuntimeError, match="return_logits=True or sort=True"):
         wrapper.valid_lengths
+
+
+def test_multi_band_cuda_graph_workspace_sharing_and_causal_switch():
+    """Multi-band masks share workspace across bands/layers, replay under capture, protect outputs and switch back to causal plan."""
+    _blackwell()
+    cap, rows, keys, top_k = 64, 32, 16384, 512
+    q, k, weights, q_scale, k_scale, scores = _exact_inputs(cap, keys)
+    k2 = k.flip(0).contiguous()
+    k_scale2 = k_scale.flip(0).contiguous()
+    scores2 = scores.flip(1).contiguous()
+    wrapper = _wrapper(top_k, keys, cap, "relu_strict", torch.float32, return_logits=True, sort=True)
+    mask = _same(rows, 2000, 5000, 9000, 12000, keys)
+    wrapper.plan_mask(mask)
+    wrapper.prepare_pool(k, k_scale=k_scale)
+    wrapper.prepare_pool(k2, k_scale=k_scale2)
+    sel = wrapper._capacity_plan._mask
+    eng1, eng2 = sel.engines[wrapper._capacity_plan._pool_key(k, k_scale)], sel.engines[wrapper._capacity_plan._pool_key(k2, k_scale2)]
+    # All bands and all layer bindings share one candidate arena.
+    arena_ptr = eng1[0]._candidate_arena.data_ptr()
+    assert all(e._candidate_arena.data_ptr() == arena_ptr for e in (*eng1, *eng2))
+    # Out overlapping mask logits must be rejected.
+    with pytest.raises(ValueError, match="overlap"):
+        wrapper.run(q[:rows], weights[:rows], k, k_scale=k_scale, q_scale=q_scale[:rows], out=wrapper.logits.view(torch.int32))
+    # Caller-supplied out works on both pools.
+    out_buf = torch.full((rows, top_k), -7, dtype=torch.int32, device="cuda")
+    got2 = wrapper.run(q[:rows], weights[:rows], k2, k_scale=k_scale2, q_scale=q_scale[:rows], out=out_buf)
+    torch.cuda.synchronize()
+    assert got2 is out_buf
+    _check(wrapper, out_buf, scores2[:rows], _visible(mask, keys), top_k, sort=True)
+    # Multi-band CUDA graph capture + replay (valid -> shifted -> broken error bit 8 -> valid).
+    wrapper.run(q[:rows], weights[:rows], k, k_scale=k_scale, q_scale=q_scale[:rows])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan_mask(mask)
+        replayed = wrapper.run(q[:rows], weights[:rows], k, k_scale=k_scale, q_scale=q_scale[:rows])
+    for endpoints in ((2000, 5000, 9000, 12000, keys), (1500, 4500, 8500, 11500, keys)):
+        mask.copy_(_same(rows, *endpoints))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(wrapper, replayed, scores[:rows], _visible(mask, keys), top_k, sort=True)
+    mask.copy_(_same(rows, 5000, 2000, 9000, 12000, keys))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert wrapper.error.item() == 8
+    assert bool((replayed == -1).all()) and bool(wrapper.logits.isneginf().all()) and bool((wrapper.valid_lengths == 0).all())
+    # Switching back to causal plan clears error bit 8 and produces exact causal results.
+    qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, keys], dtype=torch.int32, device="cuda")
+    wrapper.plan(qo, kv, num_query_rows=rows)
+    causal = wrapper.run(q[:rows], weights[:rows], k, k_scale=k_scale, q_scale=q_scale[:rows])
+    torch.cuda.synchronize()
+    assert wrapper.error.item() == 0 and wrapper.repair_error.item() == 0
+    ends = keys - rows + torch.arange(1, rows + 1, device="cuda")
+    vis_causal = torch.arange(keys, device="cuda")[None, :] < ends[:, None]
+    _check(wrapper, causal, scores[:rows], vis_causal, top_k, sort=True)
+
+
+def test_multi_band_merge_preserves_posinf_and_finite_min_over_neginf():
+    """Multi-band FP32 merge must rank +inf above FLT_MAX and -FLT_MAX above real -inf/NaN above padding."""
+    _blackwell()
+    from flashinfer.experimental.attn_scores.masked_prefill import _MaskedSelection
+
+    rows, keys, top_k = 4, 4096, 512
+    wrapper = _wrapper(top_k, keys, rows, "relu_strict", torch.float32, return_logits=True, sort=True)
+    sel = _MaskedSelection(wrapper._capacity_plan, 3, ((0, 0), (1, 1)))
+    sel.rows = rows
+    flt_max = torch.finfo(torch.float32).max
+    flt_min = torch.finfo(torch.float32).min
+
+    class _Stub:
+        def __init__(self, out, vals, lens):
+            self.output, self.output_values, self.output_lengths = out, vals, lens
+        def run(self):
+            pass
+
+    # Band 0: 511 keys at FLT_MAX + 1 key at +inf (index 511).
+    # Band 1: 511 keys at FLT_MAX + 1 key at -inf (real key 2511).
+    # Top 512 must include index 511 (+inf); verify +inf is not clamped to FLT_MAX and dropped.
+    ids0 = torch.arange(top_k, dtype=torch.int32, device="cuda")[None].expand(rows, -1).contiguous()
+    vals0 = torch.full((rows, top_k), flt_max, dtype=torch.float32, device="cuda")
+    vals0[:, -1] = float("inf")
+    ids1 = (2000 + torch.arange(top_k, dtype=torch.int32, device="cuda"))[None].expand(rows, -1).contiguous()
+    vals1 = torch.full((rows, top_k), flt_max, dtype=torch.float32, device="cuda")
+    vals1[:, -1] = float("-inf")
+    lens = torch.full((rows,), top_k, dtype=torch.int32, device="cuda")
+    sel.engine = [_Stub(ids0, vals0, lens), _Stub(ids1, vals1, lens)]
+    res = sel.run(None)
+    torch.cuda.synchronize()
+    assert bool((res == 511).any(1).all()), "+inf key must strictly beat FLT_MAX"
+    # Second check: 511 keys at -FLT_MAX + 1 key at -FLT_MAX (idx 2511) vs 512 real -inf keys.
+    vals0.fill_(float("-inf"))
+    vals1.fill_(flt_min)
+    res2 = sel.run(None)
+    torch.cuda.synchronize()
+    assert torch.equal(res2, ids1), "finite -FLT_MAX keys must strictly beat real -inf keys"
+
+
+def test_single_band_mask_replay_numerics_and_rejected_error_reset():
+    """relu_fast mask runs validate live weights on replay and rejected eager plan_mask leaves error clean."""
+    _blackwell()
+    rows, keys, top_k = 64, 8192, 512
+    q, k, weights, reference = _fp8_inputs(rows, keys)
+    weights = weights.float()
+    k_scale = torch.ones(keys, device="cuda")
+    from flashinfer import FP8MQATopKWrapper
+
+    wrapper = FP8MQATopKWrapper(
+        backend="cutedsl", num_heads=HEADS, top_k=top_k, max_context_length=keys,
+        max_chunk_size=rows, max_batch_size=1, num_keys=keys, device="cuda",
+        qkv_dtype="fp8", math_mode="relu_fast", logits_dtype=torch.float32,
+        weights_dtype=torch.float32,
+    )
+    # Rejected eager plan_mask (falling band end) must not leak error bit 8 to a subsequent plan().
+    falling = (8000 - torch.arange(rows, device="cuda")).to(torch.int32)
+    with pytest.raises(ValueError, match="nondecreasing over the queries"):
+        wrapper.plan_mask(falling[None, None, :].contiguous())
+    assert wrapper.error.item() == 0
+
+    mask = _same(rows, 0, 1000, 6000, 6000, 6000)
+    wrapper.plan_mask(mask)
+    wrapper.prepare_pool(k, k_scale=k_scale)
+    good = wrapper.run(q, weights, k, k_scale=k_scale).clone()
+    torch.cuda.synchronize()
+    assert wrapper.repair_error.item() == 0
+    _check_fp8(wrapper, good, reference, mask, top_k)
+
+    bad_weights = weights.clone()
+    bad_weights[0, 0] = 2.0**-126  # violates relu_fast lower bound
+    failed = wrapper.run(q, bad_weights, k, k_scale=k_scale).clone()
+    torch.cuda.synchronize()
+    assert wrapper.repair_error.item() & 16
+    assert bool((failed == -1).all())
+    # A subsequent valid layer in the same step still sees the original mask bounds.
+    recovered = wrapper.run(q, weights, k, k_scale=k_scale).clone()
+    torch.cuda.synchronize()
+    _check_fp8(wrapper, recovered, reference, mask, top_k)
+
+    # prepare_pool must raise inside capture even for an already-prepared pool.
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="outside CUDA graph capture"):
+        with torch.cuda.graph(graph):
+            wrapper.prepare_pool(k, k_scale=k_scale)

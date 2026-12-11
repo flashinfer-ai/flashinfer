@@ -59,23 +59,22 @@ class OrderTopK:
         warp = tid // 32
         share = self.words // self.threads
         mem = indexer_memory.SmemAllocator()
-        bits = mem.allocate_tensor(cutlass.Int32, cute.make_layout(self.words), byte_alignment=128)
+        bits = mem.allocate_tensor(cutlass.Uint32, cute.make_layout(self.words), byte_alignment=128)
         rank = mem.allocate_tensor(cutlass.Int32, cute.make_layout(self.words), byte_alignment=128)
         sums = mem.allocate_tensor(cutlass.Int32, cute.make_layout(self.threads // 32), byte_alignment=16)
         first = tid * share
         for j in cutlass.range_constexpr(share):
-            bits[first + j] = cutlass.Int32(0)
+            bits[first + j] = cutlass.Uint32(0)
         cute.arch.barrier(barrier_id=0, number_of_threads=self.threads)
-        # Indices are distinct within a row, so adding a bit sets it.
         for slot in cutlass.range(tid, self.k, self.threads):
             key = ids[row, slot]
             if key >= 0:
-                cute.arch.atomic_add((bits.iterator + (key >> 5)).llvm_ptr, cutlass.Int32(1) << (key & 31), sem='relaxed', scope='cta')
+                cute.arch.atomic_or((bits.iterator + (key >> 5)).llvm_ptr, cutlass.Uint32(1) << cutlass.Uint32(key & 31), sem='relaxed', scope='cta')
         cute.arch.barrier(barrier_id=0, number_of_threads=self.threads)
         # Marks before each bitmap word: one count per thread share, then a block prefix sum.
         count = cutlass.Int32(0)
         for j in cutlass.range_constexpr(share):
-            count += cutlass.Int32(cute.arch.popc(cutlass.Uint32(bits[first + j])))
+            count += cutlass.Int32(cute.arch.popc(bits[first + j]))
         inclusive = count
         for step in cutlass.range_constexpr(5):
             delta = 1 << step
@@ -96,7 +95,7 @@ class OrderTopK:
         before = earlier + inclusive - count
         for j in cutlass.range_constexpr(share):
             rank[first + j] = before
-            before += cutlass.Int32(cute.arch.popc(cutlass.Uint32(bits[first + j])))
+            before += cutlass.Int32(cute.arch.popc(bits[first + j]))
         cute.arch.barrier(barrier_id=0, number_of_threads=self.threads)
         if tid == 0:
             lengths[row] = total
@@ -104,7 +103,7 @@ class OrderTopK:
             key = ids[row, slot]
             if key >= 0:
                 word = key >> 5
-                below = cutlass.Uint32(bits[word]) & ((cutlass.Uint32(1) << cutlass.Uint32(key & 31)) - cutlass.Uint32(1))
+                below = bits[word] & ((cutlass.Uint32(1) << cutlass.Uint32(key & 31)) - cutlass.Uint32(1))
                 place = rank[word] + cutlass.Int32(cute.arch.popc(below))
                 out[row, place] = key
                 if cutlass.const_expr(self.values):
