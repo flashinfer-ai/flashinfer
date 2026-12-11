@@ -16,7 +16,7 @@ since a fallback would mix two classes in one model.
 
 Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
 left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
-cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103 (prefill from cuDNN-FE 1.35); SM107, SM120 and SM121 serve
+cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103; SM107, SM120 and SM121 serve
 64 and 128 without custom masks, over fp16 / bf16 KV caches (SM107 also the per-tensor fp8 cache below). On SM90 / SM100 / SM103 at head dims 64 and 128, also low-bit KV
 caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
 (``kv_data_type=torch.uint8``, paged wrappers) with the per-tensor scales and the ``kv_cache_sf`` e4m3 block scales, V scales
@@ -28,7 +28,6 @@ captured into a CUDA graph once the same batch geometry has run eagerly (the fir
 from __future__ import annotations
 
 import functools
-import importlib.util
 import math
 from collections import OrderedDict
 from typing import Optional
@@ -105,70 +104,9 @@ def available(device: torch.device) -> bool:
     return cudnn_frontend_frost_runtime_available()
 
 
-@functools.lru_cache(maxsize=1)
-def sm100_d256_prefill() -> bool:
-    """Whether the installed cuDNN-FE serves D256 prefill on SM100 / SM103 under the note: release 1.35 or later, or a
-    development build that carries the class's D256 lookahead kernel (cuDNN-FE #3034)."""
-    cudnn = _cudnn()
-    if cudnn is None:
-        return False
-    from packaging.version import InvalidVersion, Version
-
-    try:
-        if Version(cudnn.__version__) >= Version(
-            "1.35.0"
-        ):  # a 1.35 dev build may predate #3034
-            return True
-    except InvalidVersion:
-        pass
-    try:
-        return (
-            importlib.util.find_spec(
-                "cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.batch_invariant"
-            )
-            is not None
-        )
-    except ImportError:
-        return False
-
-
-@functools.lru_cache(maxsize=1)
-def sm100_d256_decode() -> bool:
-    """Whether the installed cuDNN-FE serves D256 decode on SM100 / SM103 under the note (its swap-AB batch-invariant row
-    takes D256; nvidia-cudnn-frontend 1.34 does not)."""
-    if _cudnn() is None:
-        return False
-    try:
-        from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
-    except Exception:  # noqa: BLE001 -- an FE without the module has no such row
-        return False
-    return any(
-        e.name == "sdpa_fwd_sm100_bi_swap" and (256, 256) in e.capabilities.d_shapes
-        for e in ENGINE_SPECS
-    )
-
-
-# The first cuDNN-FE release whose dense split-KV launch runs a batch below the declared one (cuDNN-FE #3206)
-_SPLIT_RUNTIME_BATCH_FE: Optional[tuple] = (1, 35)
-
-
-# graph signatures whose split launch cuDNN-FE refused below the declared batch (a development build at the floor
-# without #3206, or a plan that runs exactly its declared batch); they stage the padded batch instead
+# graph signatures whose split launch cuDNN-FE refused below the declared batch (a plan that runs exactly its declared
+# batch); they stage the padded batch instead
 _SPLIT_REFUSED: set = set()
-
-
-@functools.lru_cache(maxsize=1)
-def split_runtime_batch() -> bool:
-    """Whether the installed cuDNN-FE runs a dense split-KV plan at a batch below the declared one (with shape overrides),
-    so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206)."""
-    cudnn = _cudnn()
-    if cudnn is None or _SPLIT_RUNTIME_BATCH_FE is None:
-        return False
-    try:
-        version = tuple(int(x) for x in cudnn.__version__.split(".")[:2])
-    except ValueError:
-        return False
-    return version >= _SPLIT_RUNTIME_BATCH_FE
 
 
 def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
@@ -720,28 +658,6 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS, f"head_dim 256 on {sm}", f"head dims 64 or 128 on {sm}"
             )
-        if (
-            D == 256
-            and self.kind == "decode"
-            and self.cc in _SM100_SM103
-            and not sm100_d256_decode()
-        ):
-            raise unsupported(
-                CLASS,
-                "D256 decode on SM100 / SM103 with this cuDNN-FE",
-                "nvidia-cudnn-frontend >= 1.35",
-            )
-        if (
-            D == 256
-            and self.kind != "decode"
-            and compute_capability(self.device)[0] == 10
-            and not sm100_d256_prefill()
-        ):
-            raise unsupported(
-                CLASS,
-                "D256 prefill on SM100 / SM103 with this cuDNN-FE",
-                "nvidia-cudnn-frontend >= 1.35",
-            )
         Hq, Hkv = int(num_qo_heads), int(num_kv_heads)
         if Hkv <= 0 or Hq <= 0 or Hq % Hkv:
             raise unsupported(
@@ -1047,7 +963,6 @@ class CudnnBatchInvariantAttention:
             and self.kind == "decode"
             and _PAD_DENSE_BATCH
             and compute_capability(self.device)[0] == 10
-            and split_runtime_batch()
             and kv_fmt
             not in _SCALED_FMTS  # cuDNN-FE binds scale tensors at the declared geometry only
         )

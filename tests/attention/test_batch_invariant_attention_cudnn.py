@@ -1098,9 +1098,7 @@ def test_decode_batch_sizes_share_a_graph_per_power_of_two():
     assert len(w._batch_invariant._graphs) == 1
     # where cuDNN-FE binds a smaller batch, the caller's buffers are bound directly
     binds = (
-        cudnn_class.split_runtime_batch()
-        and torch.cuda.get_device_capability()[0] == 10
-        and not cudnn_class._SPLIT_REFUSED
+        torch.cuda.get_device_capability()[0] == 10 and not cudnn_class._SPLIT_REFUSED
     )
     assert (not w._batch_invariant._staging) == binds
 
@@ -1111,7 +1109,6 @@ def test_decode_bucket_binds_the_callers_buffers(monkeypatch):
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM90's and SM12x's members keep a fixed graph geometry")
     monkeypatch.setattr(cudnn_class, "_SPLIT_REFUSED", set())
-    monkeypatch.setattr(cudnn_class, "split_runtime_batch", lambda: True)
     d, dtype = 128, torch.bfloat16
     cache, perm, q = _graph_pool(d, dtype, 8)
     lens = [700, 33, 4096, 129, 2048, 5, 300, 1500]
@@ -1753,22 +1750,10 @@ def test_head_dim_256(phase):
         pytest.skip("SM107's and SM12x's rows serve head dims 64 and 128")
     reqs = _problem(d, dtype, lengths=(1100, 64))
     if phase == "decode":
-        if (
-            torch.cuda.get_device_capability() in _SM100_SM103
-            and not cudnn_class.sm100_d256_decode()
-        ):
-            with pytest.raises(BatchInvariantUnsupportedError, match="D256 decode"):
-                _run("decode", reqs, [(1, 63, 64)], d, dtype)
-            pytest.skip("SM100 D256 decode needs nvidia-cudnn-frontend >= 1.35")
         rows = _run("decode", reqs, [(0, 1099, 1100), (1, 63, 64)], d, dtype)
         alone = _run("decode", reqs, [(1, 63, 64)], d, dtype)
         _assert_same(rows, alone, "d256 decode isolated")
     else:
-        if (
-            torch.cuda.get_device_capability() in _SM100_SM103
-            and not cudnn_class.sm100_d256_prefill()
-        ):
-            pytest.skip("SM100 D256 prefill needs nvidia-cudnn-frontend >= 1.35")
         rows = _run("prefill", reqs, _full((1100, 64)), d, dtype)
         last = _run("decode", reqs, [(0, 1099, 1100), (1, 63, 64)], d, dtype)
         _assert_same(last, rows, "d256 prefill vs decode")
