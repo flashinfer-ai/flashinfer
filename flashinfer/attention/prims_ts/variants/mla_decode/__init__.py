@@ -2163,7 +2163,7 @@ def precompile_prims_ts_sparse_mla_decode(
     rank before planning.
 
     ``workers`` defaults to one per missing kernel, capped by CPUs and host
-    memory. Returns the number of kernels the workers compiled (0 when
+    memory. Returns the number of kernels the workers published (0 when
     everything was cached, one kernel was missing, the cache is disabled or
     no worker could start: ``plan()`` then compiles in process as before).
     """
@@ -2206,13 +2206,15 @@ def precompile_prims_ts_sparse_mla_decode(
         return list(payloads.values())
 
     missing = len(make_payloads())
+    # One MLA compile peaks at ~1.3 GB RSS.
+    workers = cap_cute_dsl_compile_workers(
+        missing if workers is None else workers, worker_gib=2
+    )
+    # Nothing to run in parallel: skip the shared lock, plan() loads or compiles.
+    if missing < 2 or workers <= 1:
+        return 0
     return precompile_cute_dsl_payloads(
-        make_payloads,
-        device.index,
-        # One MLA compile peaks at ~1.3 GB RSS.
-        cap_cute_dsl_compile_workers(
-            missing if workers is None else workers, worker_gib=2
-        ),
+        make_payloads, device.index, workers, lock_name="prims_ts_mla_decode"
     )
 
 

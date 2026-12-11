@@ -381,12 +381,12 @@ def _worker_env(device_index: int) -> dict:
     return env
 
 
-def _precompile_lock() -> FileLock:
-    """Held while a process compiles for this cache; other processes wait on it
-    and then reuse what it published."""
+def _precompile_lock(name: str = "bf16_cute_dsl") -> FileLock:
+    """Held while a process compiles ``name`` kernels for this cache; other
+    processes wait on it and then reuse what it published."""
     from ..jit.core import get_tmpdir
 
-    return FileLock(get_tmpdir() / "bf16_cute_dsl.precompile.lock", thread_local=False)
+    return FileLock(get_tmpdir() / f"{name}.precompile.lock", thread_local=False)
 
 
 class _WorkerSlot:
@@ -559,15 +559,18 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
             future.result()
 
 
-def precompile_cute_dsl_payloads(make_payloads, device_index: int, workers: int) -> int:
+def precompile_cute_dsl_payloads(
+    make_payloads, device_index: int, workers: int, *, lock_name: str = "bf16_cute_dsl"
+) -> int:
     """Compile ``make_payloads()`` in workers started for this call only.
 
-    Processes on one cache compile one at a time: ``make_payloads`` runs again
-    after the lock, so a process that waited reuses what another published.
-    Returns the number of kernels sent to the workers (0 when fewer than two
+    Processes filling one cache for ``lock_name`` compile one at a time:
+    ``make_payloads`` runs again after the lock, so a process that waited
+    reuses what another published. All callers share the cache's worker slot.
+    Returns the number of kernels the workers published (0 when fewer than two
     were missing, or no worker could start: the caller then compiles them).
     """
-    with _precompile_lock():
+    with _precompile_lock(lock_name):
         payloads = make_payloads()
         # One new kernel is cheaper to compile in the caller.
         if len(payloads) < 2 or workers <= 1:
@@ -576,9 +579,13 @@ def precompile_cute_dsl_payloads(make_payloads, device_index: int, workers: int)
             pool = own.pool()
             if pool is None:
                 return 0
-            for future in pool.submit(payloads):
-                future.result()
-        return len(payloads)
+            results = [future.result() for future in pool.submit(payloads)]
+        # A worker can return normally without publishing (best-effort export).
+        missing = {(p["module_name"], p["kernel_name"]) for p in make_payloads()}
+        return sum(
+            error is None and (p["module_name"], p["kernel_name"]) not in missing
+            for p, (_, error) in zip(payloads, results, strict=True)
+        )
 
 
 def bf16_cute_dsl_scheduled(device):

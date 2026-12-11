@@ -49,8 +49,10 @@ _SCRIPT = textwrap.dedent(
     precompiled = precompile_prims_ts_sparse_mla_decode(dev, {heads}, {sizes}, **kwargs)
     precompile_builds = list(builds)
     builds.clear()
-    sys.path.insert(0, {tests!r})
-    from test_attention_ts_sparse_mla import _check_d576, _d576_inputs, _D576_SCALE
+    if {check}:
+        # The oracle module needs Triton; the parent test skips without it.
+        sys.path.insert(0, {tests!r})
+        from test_attention_ts_sparse_mla import _check_d576, _d576_inputs, _D576_SCALE
     for rows in {sizes}:
         w = BatchSparseMLADecodePagedTSWrapper()
         w.plan(dev, rows, {heads}, **kwargs)
@@ -110,6 +112,7 @@ def _require_two_workers():
 def test_precompile_then_plan_loads_from_disk(tmp_path):
     """Workers build every distinct kernel; planning then compiles nothing and
     the disk-loaded kernels match the FP64 oracle. A second process does no work."""
+    pytest.importorskip("triton")  # the oracle module imports it
     _require_two_workers()
     env = _env(tmp_path)
     first = _run(_script(), env)
