@@ -212,8 +212,9 @@ def parse_gemm_args(line, parser):
         default=False,
         help=(
             "Enable autotuner warmup for supported backends of mm_fp4, bmm_fp8, mm_fp8, "
-            "bmm_mxfp8, mm_mxfp8, mm_bf16, mm_tf32, and bmm_bf16. "
-            "The batch_invariant backend uses cuDNN plan selection and remains in the comparison."
+            "bmm_mxfp8, mm_mxfp8, mm_bf16, mm_tf32, and bmm_bf16, and for the batch_invariant backend of "
+            "gemm_fp8_nt_groupwise, which profiles the class's top configurations. The other batch_invariant "
+            "GEMMs use cuDNN plan selection."
         ),
     )
     parser.add_argument(
@@ -569,6 +570,31 @@ def testGemmFp8NtGroupwise(args):
         reference_output = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
         has_reference_output = True
 
+    # Autotune: only the batch_invariant backend goes through FlashInfer's autotuner here (the other
+    # backends of this routine have no autotune path; they are timed as they are).
+    autotune_supported_backends = ["batch_invariant"]
+    cache_path = getattr(args, "autotune_cache", None)
+    if getattr(args, "autotune", False):
+        warmup_iters = (
+            args.dry_run_iters if args.dry_run_iters and args.dry_run_iters > 0 else 10
+        )
+        for cur_backend in backends:
+            if cur_backend in autotune_supported_backends:
+                if args.verbose >= 1:
+                    print(
+                        f"[INFO] Autotune warmup for gemm_fp8_nt_groupwise: {warmup_iters} iters"
+                    )
+                with autotune(True, cache=cache_path):
+                    for _ in range(warmup_iters):
+                        run_backend(
+                            cur_backend, a_fp8, b_fp8, a_scale, b_scale_for(cur_backend)
+                        )
+            else:
+                print(f"[INFO] {cur_backend} backend does not support autotune")
+    elif cache_path:
+        with autotune(False, cache=cache_path):
+            pass
+
     # Storage for timing results and outputs
     backend_times = {backend: [] for backend in backends}
     outputs = {}
@@ -629,6 +655,14 @@ def testGemmFp8NtGroupwise(args):
         )
 
     for backend in backends:
+        backend_name = backend + (
+            "_autotune"
+            if (
+                getattr(args, "autotune", False)
+                and backend in autotune_supported_backends
+            )
+            else ""
+        )
         if len(backend_times[backend]) > 0:
             median_time = np.median(backend_times[backend])
             std_time = np.std(backend_times[backend])
@@ -639,7 +673,7 @@ def testGemmFp8NtGroupwise(args):
             ) * out_dtype.itemsize
             tflops = problem_flops / (10**9 * median_time)  # in TFLOPs/sec
             tb_per_sec = problem_bytes / (10**9 * median_time)  # in TB/sec
-            print_perf_metrics(backend, median_time, std_time, tflops, tb_per_sec)
+            print_perf_metrics(backend_name, median_time, std_time, tflops, tb_per_sec)
 
         if args.output_path is not None:
             cur_res = defaultdict(str)
@@ -658,7 +692,7 @@ def testGemmFp8NtGroupwise(args):
             cur_res["scale_granularity_m"] = scale_granularity_m
             cur_res["out_dtype"] = out_dtype
             cur_res["mma_sm"] = mma_sm
-            cur_res["backend"] = backend
+            cur_res["backend"] = backend_name
             cur_res["case_tag"] = args.case_tag
             res.append(cur_res)
     return res

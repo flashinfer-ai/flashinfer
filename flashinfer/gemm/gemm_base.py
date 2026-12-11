@@ -12960,7 +12960,8 @@ def gemm_fp8_nt_groupwise(
         output; both scale layouts are accepted): a row of the output is
         bit-identical whatever the number of rows, the row's position in the
         batch or the configuration chosen, and the result is deterministic.
-        cuDNN selects the batch-invariant plan directly. The specification is
+        Under autotuning the class's top configurations for the shape are
+        profiled; all of them compute the same bits. The specification is
         ``flashinfer.batch_invariant.fingerprint("gemm_fp8_nt_groupwise", K=,
         out_dtype=)``. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`

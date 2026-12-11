@@ -19,7 +19,7 @@ With `batch_invariant=True` an output's bits depend on the input values and the 
 
 Each class has one fixed dataflow, named and hashed into a **fingerprint**; `flashinfer.batch_invariant.fingerprint(op,
 **dims)` returns it. The reproducibility scope includes the fingerprint, FlashInfer version and GPU architecture.
-For standalone GEMM it also includes the cuDNN Frontend build and its CuTe DSL compiler version.
+For the cuDNN-backed standalone GEMMs it also includes the cuDNN Frontend build and its CuTe DSL compiler version.
 Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
 `tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant.py`,
 `tests/attention/test_batch_invariant_attention.py`, `tests/attention/test_batch_invariant_attention_lowbit_kv.py`,
@@ -131,13 +131,18 @@ per-tensor scales needs another wrapper (`tests/attention/test_batch_invariant_a
 
 ## The dispatcher and the launch grid
 
-For `mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4`, `mm_mxfp8_mxfp4` and
-`gemm_fp8_nt_groupwise`, FlashInfer requests the `BATCH_INVARIANT` numerical note from
-cuDNN Frontend 1.35.0 or newer when `batch_invariant=True`.
+For `mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, FlashInfer requests the `BATCH_INVARIANT`
+numerical note from cuDNN Frontend 1.35.0 or newer when `batch_invariant=True`.
 cuDNN owns plan selection for both rollout and training forward. The required
 Frontend build must support the requested operand and scale formats on the input device.
 Its CuTe DSL implementation requires `nvidia-cutlass-dsl>=4.8.0`.
-For matching training forward, request the same numerical note, operand and output types, scaling convention and epilogue in the cuDNN graph. The plan can change with the number of rows while preserving each row's reduction order. FlashInfer's autotuner does not select GEMM configurations for this mode.
+For matching training forward, request the same numerical note, operand and output types, scaling convention and epilogue in the cuDNN graph. The plan can change with the number of rows while preserving each row's reduction order. FlashInfer's autotuner does not select GEMM configurations for these classes.
+
+`gemm_fp8_nt_groupwise` (`gemm.e4m3.kblock128`) keeps FlashInfer's CuTe-DSL kernel
+(`gemm/batch_invariant/blocks/blockscale_fp8.py`) until cuDNN's batch-invariant plan
+matches its speed at the same configuration. Its dispatcher ranks the class's
+configuration space with `heuristic.rank`; under autotuning the top configurations for
+the shape are profiled, and every one of them computes the same bits.
 
 The FlashInfer configuration model in `gemm/batch_invariant/` also describes the shared reductions used by the grouped MoE kernels and the nominal configurations used by the Lean proofs.
 

@@ -8,22 +8,30 @@ import functools
 import logging
 import threading
 from collections import OrderedDict
-from typing import Dict, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
 from ...batch_invariant.support import (
     _check_device_arch as check_device,
     byte_range,
+    check_device as check_cute_device,
     compute_capability,
     register_self_served,
     unsupported,
 )
 from ...utils import device_support_pdl
 from .generator import Knobs
-from .heuristic import family_of
-from .schedule import chunks_for, fp4_class_for, mx_class_for
-from .spec import BLOCK_K, NVFP4_FMTS, SCALE_BLOCK_N, k_granule, sf_bytes
+from .heuristic import family_of, on_rank_cache_clear
+from .schedule import chunks_for, default_config, fp4_class_for, mx_class_for
+from .spec import (
+    BLOCK_K,
+    FP8_BLOCKSCALE_FMTS,
+    NVFP4_FMTS,
+    SCALE_BLOCK_N,
+    k_granule,
+    sf_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +78,9 @@ MM_MXW48_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
 CLASS_FP8BS = "gemm.e4m3.kblock128"
 GEMM_FP8BS_ARCHS = MM_BF16_ARCHS
 GEMM_FP8BS_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
-GEMM_FP8BS_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
+#: The block-scale class also takes an fp32 output, which exposes the fold to the tests.
+GEMM_FP8BS_OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_FP8BS_OUT_FMT = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 
 
 def _layout_of_b(b: torch.Tensor, K: int, N: int, cls: str = CLASS) -> str:
@@ -1238,6 +1248,78 @@ def mm_mxfp8_mxfp4_batch_invariant(
     )
 
 
+class LaunchHandle(NamedTuple):
+    """What a launch needs besides its tensors: the compiled kernel (shared by the records of one tile / cluster bucket) and
+    the record's placements, the kernel's trailing Int32 arguments (persistent grid in clusters, swizzle size, raster-along-m
+    flag; ``blocks/compile.launch_args``). The kernel takes them after the tensors, so they cannot be bound into it; they are
+    kept next to it instead of being formed on every call."""
+
+    kernel: Any
+    placements: Tuple[int, int, int]
+
+
+# the launch handles by (device index, record, the launch's other compile parameters)
+_KERNELS: Dict[tuple, LaunchHandle] = {}
+
+
+def clear_kernel_cache() -> None:
+    """Forget every cached launch handle: the one supported way to drop them (tests; a device re-registration, which also
+    forgets the rankings)."""
+    _KERNELS.clear()
+
+
+on_rank_cache_clear(clear_kernel_cache)
+
+
+def _handle(
+    device: torch.device, config: Knobs, key: tuple, build: Callable[[str], Any]
+) -> LaunchHandle:
+    """The launch handle of ``config`` on ``device`` for ``key`` (what else selects the compile): the kernel from
+    ``build(family)`` with the record's placements; kept per (device index, record, key) once the grid is final (a device
+    whose occupancy query is still being retried is asked again on the next call, as `persistent_clusters` does)."""
+    from .blocks.compile_fp8bs import launch_args
+
+    index = _device_key(device)
+    k = (index, config, *key)
+    handle = _KERNELS.get(k)
+    if handle is None:
+        _sm, fam = part_of(device)
+        handle = LaunchHandle(
+            build(fam), launch_args(config, persistent_clusters(device, config))
+        )
+        if (
+            config.grid_clusters
+            or (index, config.cluster_m * config.cluster_n) in _CO_RESIDENT
+        ):
+            _KERNELS[k] = handle
+    return handle
+
+
+@functools.lru_cache(maxsize=8192)
+def _accepts(
+    config: Knobs, M: int, N: int, K: int, b_major: str, C: int, in_fmt: str
+) -> bool:
+    """The body's acceptance of a record at a shape (`blocks.operands.can_implement`), memoised: a pure function of its
+    arguments."""
+    from .blocks.operands import can_implement
+
+    return can_implement(config, M, N, K, b_major, C, in_fmt)
+
+
+#: The K-native scale staging: at most half the CTA tile's rows live (an empirical crossover).
+NATIVE_K_MAX_ROWS = 64
+
+
+def native_k_staging(M: int) -> bool:
+    """Whether the block-scale class stages ``K``-layout scales natively -- four blocks per ring stage, a row's four
+    consecutive scales one 16-byte ``cp.async`` from the caller's tensor as it is -- or through the MN-major copy and the
+    per-block ring. The gather costs one 32-byte sector per live row of the CTA tile and stage (the rows clamped to the
+    last one collapse onto its sector), the MN-major rows one sector per eight rows: with at most half the tile's rows
+    live the gather hides under the stage's operand TMA and the staging saves the copy's launch; with every row live it
+    stands on the chain's critical path. A placement: the bits never depend on it (``blocks/blockscale_fp8.py``)."""
+    return M <= NATIVE_K_MAX_ROWS
+
+
 def _blockscale_scale_view(
     s: torch.Tensor,
     name: str,
@@ -1290,7 +1372,7 @@ def prepare_fp8_blockscale_operands(
     the output's dtype / shape / layout (allocated when absent). Returns
     ``(a, b, sfa, sfb, out, M, N, K)`` with ``sfa`` (M, K / 128) and ``sfb`` (ceil(N / 128), K / 128) views."""
     cls = CLASS_FP8BS
-    check_device(a.device, cls, GEMM_FP8BS_ARCHS)
+    check_cute_device(a.device, cls, GEMM_FP8BS_ARCHS)
     if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
         raise unsupported(
             cls, f"dtypes ({a.dtype}, {b.dtype})", "A and B both float8_e4m3fn"
@@ -1354,34 +1436,98 @@ def gemm_fp8_nt_groupwise_batch_invariant(
     config: Optional[Knobs] = None,
     native_k: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Run the (1, 128, 128) groupwise FP8 product with caller-provided FP32 scale layouts."""
+    """The block-scale class ``gemm.e4m3.kblock128`` of :func:`flashinfer.gemm_fp8_nt_groupwise` (``scale_granularity_mnk =
+    (1, 128, 128)``): per element ``out = cvt(fold_kb fma.rn(mul.rn(s_a[m, kb], s_b[n // 128, kb]), P_kb, acc))`` with
+    ``P_kb`` the 32-wide fp8 fold of K block ``kb`` from +0 and the block fold from +0 in block order. ``a`` (M, K) and
+    ``b`` (N, K) e4m3 row-major; ``a_scale`` (M, K / 128) and ``b_scale`` (ceil(N / 128), K / 128) fp32 in the ``K``
+    layout, or their transposes in the ``MN`` layout; ``out_dtype`` bf16 / fp16 (fp32 exposes the fold for tests);
+    ``config`` forces a record of the class's space (the dispatcher's pick by default: every record computes the same
+    bits), ``native_k`` the ``K`` layout's scale staging (:func:`native_k_staging` by default; a placement). One launch,
+    no split, no workspace."""
     out_fresh = out is None
-    caller_a = a
     a, b, sfa, sfb, out, M, N, K = prepare_fp8_blockscale_operands(
         a, b, a_scale, b_scale, scale_major_mode, out, out_dtype
     )
     if M == 0:
         return out  # no rows: nothing to launch
-    if config is not None:
-        raise unsupported(
-            CLASS_FP8BS,
-            "a FlashInfer kernel config",
-            "cuDNN batch-invariant plan selection",
+    if config is None:
+        config = default_config(
+            M, N, K, 1, "k", *part_of(a.device), FP8_BLOCKSCALE_FMTS[0]
         )
-    if native_k is not None:
-        raise unsupported(
-            CLASS_FP8BS, f"native_k={native_k}", "cuDNN selection of the scale staging"
-        )
-    from flashinfer.gemm.batch_invariant.cudnn_gemm import quantized_gemm
-
-    return quantized_gemm(
-        CLASS_FP8BS,
-        a,
-        b.T,
-        sfa,
-        sfb.T,
-        out,
-        out_fresh,
-        caller_a=caller_a,
-        block_size=128,
+    # the K layout's staging (a placement: the fold never changes): the K-native ring at a few rows, the tensors read as they
+    # are from 16-byte-aligned bases (the four-block copies); the MN-major copy and the per-block ring otherwise
+    if native_k is None:
+        native_k = native_k_staging(M)
+    native_k = (
+        scale_major_mode == "K"
+        and native_k
+        and sfa.data_ptr() % 16 == 0
+        and sfb.data_ptr() % 16 == 0
     )
+    if scale_major_mode == "K" and not native_k:
+        sfa = sfa.t().contiguous().t()
+    return _launch_fp8bs(
+        a,
+        b,
+        sfa,
+        sfb,
+        out,
+        M,
+        N,
+        K,
+        config,
+        native_k,
+        _FP8BS_OUT_FMT[out_dtype],
+        out_fresh=out_fresh,
+    )
+
+
+def _launch_fp8bs(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sfa: torch.Tensor,
+    sfb: torch.Tensor,
+    out: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    config: Knobs,
+    native_k: bool,
+    out_fmt: str,
+    *,
+    out_fresh: bool = False,
+) -> torch.Tensor:
+    """The block-scale class's launch on prepared operands: ``sfa`` (M, K / 128) and ``sfb`` (ceil(N / 128), K / 128) views
+    in the layout the staging reads (``native_k``: the caller's K-layout tensors as they are; else M-major views of the
+    MN-layout copies); ``out_fresh`` as in :func:`_run`."""
+    from .blocks.compile_fp8bs import get_compiled_fp8bs
+
+    cls = CLASS_FP8BS
+    if not _accepts(config, M, N, K, "k", 1, FP8_BLOCKSCALE_FMTS[0]):
+        raise unsupported(
+            cls,
+            f"the configuration {config.describe()} at (M, N, K) = ({M}, {N}, {K})",
+            "a configuration of the enumerated space for the shape (the dispatcher's, or the tuner's candidates)",
+        )
+    if not out_fresh:
+        _require_disjoint(
+            cls,
+            [(out, "the output")],
+            [(a, "A"), (b, "B"), (sfa, "a_scale"), (sfb, "b_scale")],
+        )
+    # the kernel sees (m, k, l) / (n, k, l) / (m, n, l) operands with l = 1 and the scale views with their own strides
+    a3 = a.as_strided((M, K, 1), (a.stride(0), 1, K))
+    b3 = b.as_strided((N, K, 1), (b.stride(0), 1, K))
+    c3 = out.as_strided((M, N, 1), (out.stride(0), 1, N))
+    # the compile's architecture query and the launch follow A's device, not the current one
+    with torch.cuda.device(a.device):
+        h = _handle(
+            a.device,
+            config,
+            ("fp8bs", out_fmt, native_k),
+            lambda fam: get_compiled_fp8bs(
+                config, out_fmt, family=fam, native_k=native_k
+            ),
+        )
+        h.kernel(a3, b3, sfa, sfb, c3, *h.placements)
+    return out

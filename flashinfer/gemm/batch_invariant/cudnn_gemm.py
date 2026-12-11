@@ -192,15 +192,13 @@ def build_quantized_graph(
     a, b = operand(UIDs.A_UID, a_layout), operand(UIDs.B_UID, b_layout)
     sa, sb = scale(UIDs.A_SCALE_UID, sa_layout), scale(UIDs.B_SCALE_UID, sb_layout)
     if block_size:
-        # Groupwise B has one FP32 scale per 128 x 128 block. MX and NV
-        # weights each have one swizzled scale per K block and output column.
-        n_block = 128 if block_size == 128 else 1
+        # MX and NV weights have one swizzled scale per K block and output column.
         a = g.block_scale_dequantize(a, sa, block_size=[1, block_size]).set_data_type(
             fp32
         )
-        b = g.block_scale_dequantize(
-            b, sb, block_size=[block_size, n_block]
-        ).set_data_type(fp32)
+        b = g.block_scale_dequantize(b, sb, block_size=[block_size, 1]).set_data_type(
+            fp32
+        )
     y = g.matmul(A=a, B=b, enable_pdl=enable_pdl).set_data_type(fp32)
     if not block_size:
         # The FP8 per-tensor class forms the FP32 scale product before
@@ -303,8 +301,6 @@ def quantized_gemm(
                 writes.append((workspace, "the workspace"))
             if not block_size:
                 sa_name, sb_name = "a scale", "a scale"
-            elif block_size == 128:
-                sa_name, sb_name = "a_scale", "b_scale"
             else:
                 sa_name, sb_name = "A's scales", "B's scales"
             reads = [(a, "A"), (b, "B"), (sa, sa_name), (sb, sb_name)]
