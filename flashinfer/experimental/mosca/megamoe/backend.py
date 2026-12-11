@@ -203,6 +203,11 @@ def _view(
     return buffer[offset : offset + nbytes].view(dtype).view(shape)
 
 
+def _allocate_own_rows(rows: int, hidden: int, device: torch.device) -> torch.Tensor:
+    """Rank-local ``y`` of a gathering launch (this rank's rows, before the copy out)."""
+    return torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+
+
 @register_mega_kernel(KERNEL_NAME)
 class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
     supports_output_view = False
@@ -291,13 +296,13 @@ class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
         )
 
     def _precompile(self, ws: "MoscaWorkspace") -> None:
-        """Build every launch configuration now, then load it; all EP ranks
-        agree on each step. The builds are sharded by rank (each module under
-        its own lock), so they run in parallel and no rank relinks a module
-        another rank is loading."""
+        """Plan every launch configuration, build it now, then load it; all EP
+        ranks agree on each step. The builds are sharded by rank (each module
+        under its own lock), so they run in parallel and no rank relinks a
+        module another rank is loading."""
         from . import jit
 
-        configs = self.launch_configs(ws)
+        configs = self._agree(ws, "planning", lambda: self.launch_configs(ws))
         self._agree(
             ws,
             "building",
@@ -335,11 +340,13 @@ class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
         return result
 
     @staticmethod
-    def _agree(ws: "MoscaWorkspace", what: str, step: Any) -> None:
-        """Run ``step`` on every rank; raise on every rank if it failed on any."""
+    def _agree(ws: "MoscaWorkspace", what: str, step: Any) -> Any:
+        """Run ``step`` on every rank and return its result; raise on every rank
+        if it failed on any."""
         error: Exception | None = None
+        result = None
         try:
-            step()
+            result = step()
         except Exception as exc:  # noqa: BLE001 - re-raised on every rank below
             error = exc
         failed_elsewhere = False
@@ -357,6 +364,7 @@ class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
             raise MoEEpConfigError(
                 f"{KERNEL_NAME}: {what} the kernel modules failed on another EP rank"
             )
+        return result
 
     # ------------------------------------------------------------------ init
 
@@ -467,7 +475,7 @@ class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
         world, rank = self.ep_world_size, self.ep_rank
         group = self.ep_comm_group if world > 1 else None
 
-        def prepare() -> tuple[int, int, int, tuple[int, ...]]:
+        def prepare() -> tuple[int, int, int, tuple[int, ...], torch.Tensor | None]:
             jit.require_supported_device(device)
             host = jit.host_module()
             alignment = int(host.token_alignment())
@@ -500,12 +508,18 @@ class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
                     k.gathers_output,
                 )
             )
-            return capacity, aligned, num_sms, layout
+            own_rows = (
+                _allocate_own_rows(aligned, fleet_params.token_hidden_size, device)
+                if k.gathers_output
+                else None
+            )
+            return capacity, aligned, num_sms, layout, own_rows
 
         # Every rank finishes its local preparation (planner build, buffer
-        # layout) before any rank enters the symmetric-memory rendezvous below:
-        # a rank that failed here would leave its peers waiting there.
-        capacity, aligned, num_sms, layout = self._on_every_rank(
+        # layout, the gathering launch's own rows) before any rank enters the
+        # symmetric-memory rendezvous below: a rank that failed here would
+        # leave its peers waiting there.
+        capacity, aligned, num_sms, layout, own_rows = self._on_every_rank(
             world, device, group, prepare
         )
         total_bytes = layout[0]
@@ -531,13 +545,9 @@ class Sm100MoscaMegaKernelBackend(MegaKernelBackend):
         top_k = k.top_k
         (_, _, gathered_offset, _, _, off_x, off_x_sf, off_idx, off_w, *_rest) = layout
         gathered = None
-        own_rows = None
         if k.gathers_output:
             gathered = _view(
                 buffer, gathered_offset, (world * aligned, hidden), torch.bfloat16
-            )
-            own_rows = torch.empty(
-                (aligned, hidden), dtype=torch.bfloat16, device=device
             )
         return MoscaWorkspace(
             device=device,

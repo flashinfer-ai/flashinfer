@@ -38,7 +38,9 @@ limitations under the License.
 # * CUDA-graph replays against eager forwards, bitwise, including a token count
 #   that was never run before capture (precompile builds every configuration);
 # * precompile=False: refused with more than one rank; with one rank, capturing
-#   a configuration that was never built raises.
+#   a configuration that was never built raises;
+# * a step of workspace preparation that fails on one rank only (planner build,
+#   the replicated layout's own rows, launch planning) raises on every rank.
 
 from __future__ import annotations
 
@@ -498,31 +500,75 @@ def test_precompile_off_is_refused_with_more_than_one_rank(ctx) -> None:
         ctx["mosca"](small_t=True, precompile=False)
 
 
+class _PlanFails:
+    """The host module, except that ``plan`` raises."""
+
+    def __init__(self, host) -> None:
+        self._host = host
+
+    def __getattr__(self, name):
+        return getattr(self._host, name)
+
+    def plan(self, *args):
+        raise RuntimeError("injected launch planning failure")
+
+
 @pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
+@pytest.mark.parametrize("step", ("planner_build", "own_rows", "launch_planning"))
 def test_a_preparation_failure_on_one_rank_raises_on_every_rank(
-    ctx, monkeypatch
+    ctx, monkeypatch, step
 ) -> None:
-    # A rank whose planner build fails must not leave its peers waiting in the
-    # symmetric-memory rendezvous: every rank raises before allocating.
-    from flashinfer.experimental.mosca.megamoe import jit
+    # A rank-local step of workspace preparation that fails on one rank must not
+    # leave its peers waiting in the next collective: the planner build and the
+    # replicated layout's own-rows buffer before the symmetric-memory
+    # rendezvous, the launch planning before the precompile builds.
+    from flashinfer.experimental.mosca.megamoe import backend, jit
     from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
 
     if ctx["world"] == 1:
         pytest.skip("needs more than one rank")
-    # A num_sms no other layer uses, so the workspace pool has nothing to reuse.
-    layer = ctx["mosca"](small_t=True, num_sms=96)
+    # A num_sms no other layer uses, so the workspace pool has nothing to reuse
+    # and the planner memo is empty.
+    num_sms = {"planner_build": 96, "own_rows": 94, "launch_planning": 92}[step]
+    if step == "own_rows":
+        layer = ctx["mosca"](
+            fleet_cap=ctx["cap"] * ctx["world"],
+            small_t=True,
+            token_layout="replicated",
+            num_sms=num_sms,
+        )
+    else:
+        layer = ctx["mosca"](small_t=True, num_sms=num_sms)
     if ctx["rank"] == 1:
+        if step == "planner_build":
 
-        def failing_build():
-            raise RuntimeError("injected planner build failure")
+            def failing_build():
+                raise RuntimeError("injected planner build failure")
 
-        monkeypatch.setattr(jit, "host_module", failing_build)
-    expected, match = (
-        (RuntimeError, "injected")
-        if ctx["rank"] == 1
-        else (MoEEpConfigError, "failed on another EP rank")
-    )
+            monkeypatch.setattr(jit, "host_module", failing_build)
+        elif step == "own_rows":
+
+            def failing_allocation(*args):
+                raise torch.cuda.OutOfMemoryError(
+                    "injected own-rows allocation failure"
+                )
+
+            monkeypatch.setattr(backend, "_allocate_own_rows", failing_allocation)
+        else:
+            host_module = jit.host_module
+            monkeypatch.setattr(jit, "host_module", lambda: _PlanFails(host_module()))
+    if ctx["rank"] != 1:
+        expected, match = MoEEpConfigError, "failed on another EP rank"
+    elif step == "planner_build":
+        expected, match = RuntimeError, "injected"
+    elif step == "own_rows":
+        expected, match = torch.cuda.OutOfMemoryError, "injected"
+    else:
+        expected, match = (
+            MoEEpConfigError,
+            "planning the kernel modules failed: .*injected",
+        )
     try:
         with pytest.raises(expected, match=match):
             _fwd(layer, *_inputs(ctx, 1, 51))
