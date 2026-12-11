@@ -77,6 +77,26 @@ def _next_count(c0, p):
     return ((((_sel(c0 < 0, 0, c0 >> 4)) + 1) & 0x7FFFFFF) << 4) | p
 
 
+def _bf16_words(x, y):
+    """Eight binary32 values (two loads of four) as four words of bf16 pairs."""
+    return (
+        F.bf16x2(x[0], x[1]),
+        F.bf16x2(x[2], x[3]),
+        F.bf16x2(y[0], y[1]),
+        F.bf16x2(y[2], y[3]),
+    )
+
+
+def _stamp_diff(a, b):
+    """Nonzero where the first ``STAMP`` words at ``a`` and at ``b`` differ: the test for a state the caller replaced."""
+    cur = ptx.ldg(a, 4) + ptx.ldg(a + 16, 4)
+    old = ptx.ldg(b, 4) + ptx.ldg(b + 16, 4)
+    diff = cur[0] ^ old[0]
+    for i in range(1, STAMP):
+        diff = diff | (cur[i] ^ old[i])
+    return diff
+
+
 def _mma_bf16(d, a, b):
     return ptx.mma("bf16", d, a, b)
 
@@ -187,12 +207,7 @@ def _refresh_bf16(c):
             for e in e8
         ]
         for e, (x, y) in zip(e8, xy, strict=True):
-            w = (
-                F.bf16x2(x[0], x[1]),
-                F.bf16x2(x[2], x[3]),
-                F.bf16x2(y[0], y[1]),
-                F.bf16x2(y[2], y[3]),
-            )
+            w = _bf16_words(x, y)
             ptx.sts(c.sm + S_SM + ((e >> 7) * SD + (e & 127)) * 2, w)
             ptx.stg(c.S16 + Int32(e) * 2, w)
     lt = _p(tid < STAMP)
@@ -418,11 +433,7 @@ def _open_chunk(c):
     lraw = ptx.ldg_u16(c.Lpool + Int32(tid) * 2)
     # stamp mismatch: the caller replaced the state, so a new chunk starts (count < 0: never begun)
     c0 = ptx.ldg(c.cnt)
-    cur = ptx.ldg(c.S32, 4) + ptx.ldg(c.S32 + 16, 4)
-    old = ptx.ldg(c.stamp, 4) + ptx.ldg(c.stamp + 16, 4)
-    diff = cur[0] ^ old[0]
-    for i in range(1, 8):
-        diff = diff | (cur[i] ^ old[i])
+    diff = _stamp_diff(c.S32, c.stamp)
     moved = (c0 < 0) | (diff != 0)
     p = _sel(moved, 0, c0 & (CH - 1))
     rows_warp = _p(c.warp == NTHR // 32 - 1)
@@ -1054,15 +1065,7 @@ def _begin_kernel(
                 for e in e8
             ]
             for e, (x, y) in zip(e8, xy, strict=True):
-                ptx.stg(
-                    s16 + Int32(e) * 2,
-                    [
-                        F.bf16x2(x[0], x[1]),
-                        F.bf16x2(x[2], x[3]),
-                        F.bf16x2(y[0], y[1]),
-                        F.bf16x2(y[2], y[3]),
-                    ],
-                )
+                ptx.stg(s16 + Int32(e) * 2, _bf16_words(x, y))
         lt = _p(tid < STAMP)
         ptx.stg_f(st + Int32(tid) * 4, [ptx.ldg_f(s32 + Int32(tid) * 4, 1, lt)], lt)
         first = _p(tid == 0)

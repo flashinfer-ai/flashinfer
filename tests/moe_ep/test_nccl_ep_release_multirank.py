@@ -22,7 +22,10 @@ from flashinfer.moe_ep import (
     dummy_moe_weights,
 )
 
-pytestmark = [pytest.mark.nvep, pytest.mark.gpu_4]
+pytestmark = [
+    pytest.mark.nvep,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+]
 
 
 def _assert_collective(condition, message):

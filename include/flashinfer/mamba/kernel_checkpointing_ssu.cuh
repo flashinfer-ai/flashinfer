@@ -1374,6 +1374,13 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   int64_t const z_seq_base = outer * params.z_stride_seq;
   int64_t const out_seq_base = outer * params.out_stride_seq;
 
+  // ── Draft tree (TREE_MASK, JIT-stamped): each lane holds the ancestor mask of
+  // new row `lane`; the cumAdt scan and the CB_scaled mask follow it. ──
+  uint32_t tree_mask_row = 0;
+  if constexpr (TREE_MASK) {
+    tree_mask_row = load_tree_mask_row<NPREDICTED>(params, seq, lane, seq_len);
+  }
+
   // ── Per-CTA implicit checkpoint criterion (ring semantics) ──
   // When the new tokens would overflow the logical window we must checkpoint:
   // replay [0, prev_k) into state and write state to HBM.  Cache appends are
@@ -1417,16 +1424,16 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   // pressure leak from the unused path.
   if constexpr (ENABLE_PDL) {
     load_pre_pdl_wait_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE,
-                           NUM_WARPS>(smem, params, lane, warp, d_tile, head, group_idx, cache_slot,
-                                      ring_start, A_val, dt_bias_val, dt_seq_base, z_seq_base,
-                                      seq_len);
+                           NUM_WARPS, TREE_MASK>(smem, params, lane, warp, d_tile, head, group_idx,
+                                                 cache_slot, ring_start, A_val, dt_bias_val,
+                                                 dt_seq_base, z_seq_base, seq_len, tree_mask_row);
     cudaGridDependencySynchronize();
     load_post_pdl_wait_data<input_t, NPREDICTED, DIM, D_PER_CTA, DSTATE>(
         smem, params, lane, warp, d_tile, head, group_idx, outer, seq_len);
   } else {
-    load_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE, NUM_WARPS>(
-        smem, params, lane, warp, d_tile, head, group_idx, cache_slot, ring_start, A_val,
-        dt_bias_val, outer, seq_len);
+    load_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE, NUM_WARPS,
+              TREE_MASK>(smem, params, lane, warp, d_tile, head, group_idx, cache_slot, ring_start,
+                         A_val, dt_bias_val, outer, seq_len, tree_mask_row);
   }
 
   // old_B writeback hoisted ahead of Phase 1.  Source (smem.B) is consumed
@@ -1447,7 +1454,8 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   // buffer.  In the checkpoint path, warps 2,3 stay idle here and pick up
   // work below in `ssu_checkpoint`'s replay matmul.
   if (warp < 2) {
-    compute_CB_scaled_2warp<input_t, NPREDICTED, DSTATE>(smem, warp, lane, seq_len);
+    compute_CB_scaled_2warp<input_t, NPREDICTED, DSTATE, TREE_MASK>(smem, warp, lane, seq_len,
+                                                                    tree_mask_row);
   } else if (!must_checkpoint) {
     compute_CB_old_2warp<input_t, NPREDICTED, MAX_WINDOW, DSTATE>(smem, warp, lane, prev_k,
                                                                   seq_len);

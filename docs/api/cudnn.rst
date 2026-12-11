@@ -166,7 +166,11 @@ per-engine reason is logged by the frontend; the raised
 ``cudnnGraphNotSupportedError`` itself is generic). Arguments
 FlashInfer has that cuDNN's entry points do not -- state checkpointing, indexed
 state pools, the context-parallel delta rule, speculative decode -- are
-rejected by the routing layer before the call.
+rejected by the routing layer before the call. The KDA wrapper checks one
+requirement itself: :func:`cudnn_recurrent_kda` refuses ``use_gate_in_kernel=True`` with
+``lower_bound=None``. The KDA engine's in-kernel gate is the bounded
+``lower_bound * sigmoid(...)`` form, and the engine runs that form instead of
+declining a request for the unbounded softplus gate.
 
 The recurrent state crosses this boundary untransposed. FlashInfer holds it
 V-major as ``[N, H, V, K]`` and so does cuDNN, so ``initial_state`` and

@@ -296,7 +296,10 @@ class DirectGemm:
     ):
         # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
         # [2, E, N / 2, ...]: the CTA's 128-row weight tile (expert x, N tile nb) is tile locality.split_tile(x NT + nb)
-        # of the split rows
+        # of the split rows. The CTAs take the N tiles of the two halves in turn (blockIdx.y 2 j: tile j of the first
+        # half, 2 j + 1: of the second), so that each wave reads both dies' memory: in blockIdx order the first half's
+        # tiles all came first, all in die 0's memory (on B300 at M = 1 1.08-1.40x the time of the ordinary weights,
+        # interleaved 0.99-1.00x)
         self.wsplit = wsplit
         # num_experts = E: a route whose id is outside [0, E) is computed with expert 0; the down GEMM stores a zero
         # row for it (ReduceRoutes then adds 0 times its zeroed weight) or, with fused_out, adds nothing
@@ -487,6 +490,8 @@ class DirectGemm:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         route, nb, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.wsplit):
+            nb = (nb % 2) * (self.n // 256) + nb // 2
         smem = cutlass.memory.SmemAllocator()
         st = smem.allocate(self.storage)
         ready = st.ready.data_ptr()

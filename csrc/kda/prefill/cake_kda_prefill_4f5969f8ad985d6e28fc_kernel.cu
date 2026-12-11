@@ -167,10 +167,10 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
     int row_band = bid % 32;
     int row = row_band * 4 + warp;
     int col = lane * 4;
-    float hi_reg[4];
-    float lo_reg[4];
+    alignas(8) float hi_reg[4];
+    alignas(8) float lo_reg[4];
     if (part_begin > 0) {
-        float zero[4];
+        alignas(8) float zero[4];
         zero[0] = 0.0f;
         zero[1] = 0.0f;
         zero[2] = 0.0f;
@@ -191,8 +191,8 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
                 }
             }
         }
-        float carry_reg[4];
-        float next_state[4];
+        alignas(8) float carry_reg[4];
+        alignas(8) float next_state[4];
         {
             float4 _v4 = *reinterpret_cast<const float4*>(split_state + (part_begin * num_heads + task) * 16384 + row * 128 + col);
             carry_reg[0 + 0] = _v4.x;
@@ -218,13 +218,13 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
             }
             if (write_rows != 0) {
                 long long row_start = row_starts[part];
-                long long row_offset = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)(row * 128 + col);
+                long long row_offset = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)(row * 128 + col);
                 {
                     float4 _v4 = make_float4(carry_reg[0 + 0], carry_reg[0 + 1], carry_reg[0 + 2], carry_reg[0 + 3]);
                     *reinterpret_cast<float4*>(rows + row_offset) = _v4;
                 }
             }
-            float accum[4];
+            alignas(8) float accum[4];
             for (int out_col = 0; out_col < 4; out_col++) {
                 accum[out_col] = next_state[out_col];
             }
@@ -247,11 +247,10 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
             }
             mbarrier_wait(map_full_addr + (map_slot) * 8, _phase_map_full);
             unsigned int panel_base = smem_m_addr + map_slot * 32768;
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             #pragma unroll
             for (int inner = 0; inner < 128; inner++) {
                 float a = __shfl_sync(0xFFFFFFFF, carry_reg[inner % 4], inner / 4);
-                unsigned int packed_m[2];
+                alignas(8) unsigned int packed_m[2];
                 int m_addr = panel_base + (unsigned int)((inner * 128 + col) * 2);
                 asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&packed_m[0])) : "r"(m_addr));
                 asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&packed_m[1])) : "r"(m_addr + 4));
@@ -278,6 +277,7 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
                 accum[2] = __fmaf_rn(a, _bf16x2_add_f32_1[0], accum[2]);
                 accum[3] = __fmaf_rn(a, _bf16x2_add_f32_1[1], accum[3]);
             }
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             __syncthreads();
             map_slot += 1;
             if (map_slot == 2) { map_slot = 0; _phase_map_full ^= 1; }
@@ -287,19 +287,19 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
         }
         if (write_final_state != 0) {
             int slot = final_indices[sequence];
-            long long final_offset = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)(row * 128 + col);
+            long long final_offset = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)(row * 128 + col);
             if (write_final_state == 1) {
                 {
                     float4 _v4 = make_float4(carry_reg[0 + 0], carry_reg[0 + 1], carry_reg[0 + 2], carry_reg[0 + 3]);
                     *reinterpret_cast<float4*>(final_state + final_offset) = _v4;
                 }
             } else {
-                float rounded[4];
+                alignas(8) float rounded[4];
                 for (int value_col = 0; value_col < 4; value_col++) {
                     rounded[value_col] = (float)(__nv_bfloat16)carry_reg[value_col];
                 }
                 for (int half = 0; half < 2; half++) {
-                    unsigned int packed[1];
+                    alignas(8) unsigned int packed[1];
                     #pragma unroll
                     for (int _lp = 0; _lp < 1; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((rounded + half * 2)[_lp*2 + 0], (rounded + half * 2)[_lp*2+1 + 0]));
@@ -310,7 +310,7 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
             }
         }
     } else if (write_final_state != 0) {
-        float single_state[4];
+        alignas(8) float single_state[4];
         {
             float4 _v4 = *reinterpret_cast<const float4*>(split_state + (part_begin * num_heads + task) * 16384 + row * 128 + col);
             single_state[0 + 0] = _v4.x;
@@ -319,19 +319,19 @@ kernel_cake_kda_prefill_4f5969f8ad985d6e28fc(float* __restrict__ split_state, __
             single_state[0 + 3] = _v4.w;
         }
         int slot_1 = final_indices[sequence];
-        long long final_offset_1 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)(row * 128 + col);
+        long long final_offset_1 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)(row * 128 + col);
         if (write_final_state == 1) {
             {
                 float4 _v4 = make_float4(single_state[0 + 0], single_state[0 + 1], single_state[0 + 2], single_state[0 + 3]);
                 *reinterpret_cast<float4*>(final_state + final_offset_1) = _v4;
             }
         } else {
-            float rounded_1[4];
+            alignas(8) float rounded_1[4];
             for (int value_col_1 = 0; value_col_1 < 4; value_col_1++) {
                 rounded_1[value_col_1] = (float)(__nv_bfloat16)single_state[value_col_1];
             }
             for (int half_1 = 0; half_1 < 2; half_1++) {
-                unsigned int packed_1[1];
+                alignas(8) unsigned int packed_1[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((rounded_1 + half_1 * 2)[_lp*2 + 0], (rounded_1 + half_1 * 2)[_lp*2+1 + 0]));

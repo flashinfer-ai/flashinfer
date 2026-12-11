@@ -199,6 +199,7 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         dispatch_pull_rotate: bool = False,
         # Load-aware grouping; group_hint is the fallback (grouping_policy).
         adaptive_grouping: bool = False,
+        warpgroup_reg_budget: Optional[Tuple[int, int, int]] = None,
         **base_kwargs,
     ) -> None:
         token_back_by_dispatch = token_back_mode != "epi_warps"
@@ -303,8 +304,36 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         ):
             self.epi_reg_cnt = 256
         self.token_back_reg_cnt = 32
+        # The fitted plan may give up the store server; a budget keeps it.
+        requested_offload = (
+            getattr(self, "fc1_store_offload", False),
+            getattr(self, "fc1_early_done_publish", False),
+        )
         self.fit_epi_registers()
-        self.fit_fc1_offload_registers()
+        # warpgroup_reg_budget = (math, producers, dispatch) registers per
+        # thread of the unfolded swap-AB layout, in place of the fitted
+        # warpgroup plan.
+        self.reallocate_unfolded_registers = (
+            warpgroup_reg_budget is not None
+            and not self.fold_producer_warps
+            and getattr(self, "is_swap_ab", False)
+            and not self.pingpong
+            and not self.token_back_standalone
+            and self.threads_per_cta == 512
+            and len(self.epilogue_warp_id) == 8
+        )
+        if self.reallocate_unfolded_registers:
+            self.epi_reg_cnt = warpgroup_reg_budget[0]
+            self.tma_a_reg_cnt = warpgroup_reg_budget[1]
+            self.tma_b_reg_cnt = warpgroup_reg_budget[1]
+            self.sched_reg_cnt = warpgroup_reg_budget[1]
+            self.dispatch_reg_cnt = warpgroup_reg_budget[2]
+            # The aux warp sits in the producer warpgroup.
+            self.epi_aux_reg_cnt = warpgroup_reg_budget[1]
+            self.unfolded_producer_regs = warpgroup_reg_budget[1]
+            self.fc1_store_offload, self.fc1_early_done_publish = requested_offload
+        else:
+            self.fit_fc1_offload_registers()
         self.validate_register_policy()
 
         # Independent MegaMoE-specific constants.
@@ -377,7 +406,9 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         # static_expert_shape = (num_experts_per_rank, intermediate_gateup, hidden).
         self.num_experts_per_rank = static_expert_shape[0]
         self.intermediate_gateup = static_expert_shape[1]
-        self.intermediate_downproj = self.intermediate_gateup // 2
+        self.intermediate_downproj = (
+            self.intermediate_gateup // self.fc1_rows_per_output
+        )
         logical_fc2_activation_sf_cols = (
             self.intermediate_downproj // self.fc2_activation_scale_k
         )
@@ -476,23 +507,34 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
 
         # Internode early return: the node-local blocks' FC2 runs last and the
         # dispatch warps reduce and return the node partials meanwhile
-        # (non-swap epi_warps layouts).  Below 1024 tokens per rank the return
-        # is too short to repay the deferred FC2's lost L2 reuse.
+        # (non-swap epi_warps layouts).  Gate on >= 8 MiB of BF16 return payload
+        # (T>=1024 for wide hidden=7168, T>=2048 for narrow hidden=2560; below
+        # that the short RDMA return does not repay deferred-FC2 L2 loss).
         early_return = (
             self.enable_nccl_gin
             and not token_back_by_dispatch
             and not is_swap_ab
             and self.max_tokens_per_rank >= 1024
+            and self.max_tokens_per_rank * self.hidden * 2 >= 8 * 1024 * 1024
             and TokenInPullTokenBackPush.early_return_eligible(
                 hidden=self.hidden, active_dispatch_warps=active_dispatch_warps
             )
         )
-        # From 2048 tokens per rank the early return runs in two phases: the
-        # remote origins' even tokens are computed, reduced and returned
-        # while their odd tokens are still computed.  Splitting the remote
-        # blocks costs weight reuse in the remote GEMM, which the earlier
-        # return only repays from 2048 tokens (1024: +2.7%).
-        ret_phases = 2 if early_return and self.max_tokens_per_rank >= 2048 else 1
+        # Two-phase early return splits remote blocks into even/odd halves.
+        # Wide models (hidden > 4096) pay a heavy extra weight read from that
+        # split, so T=2048..4096 keep one return phase with half the experts in
+        # seg0, switching to two phases from T>=8192.  Narrow models keep two
+        # phases from T>=2048 with a smaller seg0 prefix.
+        ret_phases = (
+            2
+            if early_return
+            and (
+                self.max_tokens_per_rank >= 8192
+                if self.hidden > 4096
+                else self.max_tokens_per_rank >= 2048
+            )
+            else 1
+        )
         self.token_comm = TokenInPullTokenBackPush(
             world_size=self.world_size,
             combine_format=self.combine_format,
@@ -557,12 +599,22 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             self.sched_ret_phases = self.token_comm.ret_phases
             self.sched_num_sources = self.world_size
             if self.token_comm.ret_phases == 2:
-                # Only the first two thirds of the experts run their local FC1
-                # ahead of the remote blocks (enough to cover the remote rows'
-                # arrival); the rest joins the deferred local segment, so the
-                # remote blocks, and with them both returns, start earlier.
+                # Only the leading experts run their local FC1 ahead of the
+                # remote blocks (enough to cover the remote rows' arrival);
+                # narrow models (hidden <= 4096) have tiny payloads and benefit
+                # from seg0=0 so remote blocks/returns start immediately and
+                # every local expert keeps its FC1->FC2 in L2 in last_segment.
+                self.sched_seg0_fc1_experts = (
+                    max(1, round(self.num_experts_per_rank * 2 / 3))
+                    if self.hidden > 4096
+                    else 0
+                )
+            elif self.token_comm.early_return and self.max_tokens_per_rank >= 2048:
+                # Wide T=2048..4096 single-phase early return: half the
+                # experts cover RDMA payload arrival while the rest stays in
+                # the deferred segment to overlap with the return put.
                 self.sched_seg0_fc1_experts = max(
-                    1, round(self.num_experts_per_rank * 2 / 3)
+                    1, self.num_experts_per_rank // 2
                 )
 
         if rank_dedup not in ("off", "dispatch", "bf16", "both", "local_partials"):
@@ -668,6 +720,26 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         self.local_zero_i32_count = local_leading // 4
         self.shared_zero_i32_count = shared_leading // 4
 
+        # Single-node FP8 inference pull protocol (verified bit-exact across
+        # Swap-AB & Native Pull): single-barrier tail, skip empty experts,
+        # live count push, and single-group schedule shortcut.
+        if (
+            self.fp8_scale_mode in ("blockwise", "per_tensor")
+            and self.world_size > 1
+            and not self.enable_nccl_gin
+            and not self.rank_dedup
+            and not self.generate_c
+            and not self.deterministic
+            and not self.grouped_token_back
+            and not self.fc2_in_kernel_topk_reduce
+        ):
+            tc = self.token_comm
+            tc.single_barrier_tail = True
+            tc.pull_skip_empty_experts = True
+            tc.push_live_counts = True
+            self._sched_group_shortcut = True
+            self._skip_empty_epilogue = True
+
     def sched_ext_fc1_peek_threshold(self) -> int:
         # Peek threshold must match the spin threshold (physical token-N tile)
         # so an early peek hit does not skip the spin and expose stale pool rows.
@@ -696,11 +768,10 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             + _round_up(pull_buffer_bytes, 128)
         )
         if self.token_comm.early_return:
-            # ret_mbar[Int64, stages] + ret_buffer of the early return's reduce
-            # (plus up to 128 B of padding before the 128-byte-aligned buffer).
+            # ret_mbar[Int64, stages] (ret_buffer aliases pull_buffer;
+            # pull_buffer_bytes() already covers max(pull, ret_buffer)).
             total += (
                 _round_up(self.token_comm.gin_reduce_stages * 8, 16)
-                + _round_up(self.token_comm.ret_buffer_bytes(), 128)
                 + 128
             )
         if self.token_back_standalone:
@@ -1793,7 +1864,11 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
                     self._rank_fold(rank_output, combine_target, topk_idx, topk_weights, output_activation).launch(
                         grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
                         block=(128, 1, 1), stream=stream)
-            elif cutlass.const_expr(not self.fc2_in_kernel_topk_reduce):
+            # A split kernel leaves the reducer to mxfp4_reduce_tail.py.
+            elif cutlass.const_expr(
+                not self.fc2_in_kernel_topk_reduce
+                and not getattr(self, "_split_reduce_tail", False)
+            ):
                 score = (
                     topk_weights if cutlass.const_expr(not self.apply_topk_in_fc1)
                     else None
@@ -2028,10 +2103,24 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
 ):
     """MegaMoE with the packed MXFP4 RS FC12 specialization."""
 
+    # (load balance, cluster) pairs the dispatch-overlap forms take.
+    _OVERLAP_SCHEDULES = (("static", (2, 1)), ("atomic_counter", (1, 1)))
+    # Largest counter prefix (local + shared, Int32) one CTA clears alone.
+    _MAX_SOLO_RESET_I32 = 8192
+    # Dispatch-only rank dedup takes the striped rows, the split scatter and
+    # the parallel scale store; the INT4 subclass keeps the serial form.
+    _SPLIT_RANK_DEDUP = True
+
     def __init__(
         self, *args, mxfp4_fc2_tail_n8=False,
         mxfp4_fc1_ready_mode="tile", mxfp4_fc2_act_scale_k=64,
-        mxfp4_fc2_row_store=False, **kwargs,
+        mxfp4_fc2_row_store=False,
+        solo_dispatch_preamble=False, early_cta_exit=False,
+        k128_mainloop_prefetch=True, skip_empty_epilogue=False,
+        dispatch_choose_unroll=-1, dispatch_count_loop=False,
+        tail_width_select=False, split_reduce_tail=False,
+        dispatch_count_exchange=False,
+        **kwargs,
     ):
         from .mxfp4_policy import validate_mxfp4_optional_optimizations
 
@@ -2067,3 +2156,132 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         self.fc1_ready_mask = mxfp4_fc1_ready_mode == "k256"
         super().__init__(*args, **kwargs)
         self.mxfp4_optimizations = self._resolve_mxfp4_optimizations()
+        # With a register budget the prefetch is verified up to 1024 tokens
+        # per rank.
+        self._k128_mainloop_prefetch = bool(k128_mainloop_prefetch) and not (
+            self.reallocate_unfolded_registers and self.max_tokens_per_rank > 1024
+        )
+        self._skip_empty_epilogue = bool(skip_empty_epilogue)
+        self._tail_width_select = bool(tail_width_select)
+        # The reduce tail is split out only where it is the plain standalone
+        # reducer over a BF16 combine plane.
+        self._split_reduce_tail = (
+            bool(split_reduce_tail)
+            and not self.fc2_in_kernel_topk_reduce
+            and not self.grouped_token_back
+            and not self.enable_nccl_gin
+            and not self.whole_token_return
+            and not self.dedup_combine
+            and not getattr(self, "defer_reductions", False)
+        )
+        # One protocol for the hybrid FP4 kernels: single-barrier tail,
+        # lane-parallel schedule reads, live count push.
+        tc = self.token_comm
+        tc.rank_dedup = bool(self.rank_dedup)
+        # Dispatch-only rank dedup: interleave an expert's rows across the
+        # source ranks (stripe width 1; the base class keeps width 0 without
+        # combine dedup), split the route-table scatter over the dispatch
+        # warps and store the scale words lane-parallel. Same output bytes.
+        if (
+            self._SPLIT_RANK_DEDUP
+            and self.rank_dedup
+            and not self.dedup_combine
+            and not self.deterministic
+        ):
+            tc.ragged_stripe_rows = 1
+            tc.parallel_route_scatter = True
+            # The parallel store takes four linear scale words per token.
+            tc.parallel_scale_store = (
+                tc.sf_uint32_per_token == 4 and not tc.sf_atom_swizzled
+            )
+        tc.single_barrier_tail = True
+        tc.pull_skip_empty_experts = True
+        tc.push_live_counts = True
+        self._sched_group_shortcut = True
+        tc.dispatch_choose_unroll = int(dispatch_choose_unroll)
+        tc.dispatch_count_loop = bool(dispatch_count_loop)
+        overlap = self._overlap_layout_ok()
+        # The solo preparation keeps one expert id per pass in registers of
+        # the dispatch warps: not with a reduced dispatch budget.
+        tc.solo_dispatch_preamble = (
+            bool(solo_dispatch_preamble)
+            and overlap
+            and not self.reallocate_unfolded_registers
+        )
+        # The early exit needs a counter prefix one CTA can clear.
+        tc.early_cta_exit = (
+            bool(early_cta_exit)
+            and overlap
+            and self.local_zero_i32_count + self.shared_zero_i32_count
+            <= self._MAX_SOLO_RESET_I32
+        )
+        tc.dispatch_count_exchange = (
+            bool(dispatch_count_exchange)
+            and overlap
+            and int(self.mma_tiler_mnk[1]) in (8, 16, 32)
+        )
+
+    def _overlap_layout_ok(self) -> bool:
+        """Layouts the solo preamble, early exit and count exchange take."""
+        tc = self.token_comm
+        return (
+            not self.fold_producer_warps
+            and not self.pingpong
+            and not self.tail_split_pairs
+            and not self.fc2_in_kernel_topk_reduce
+            and tc._pull_batch == 1
+            and tc.dispatch_pull_depth == 1
+            and not tc._pull_rotate
+            and not tc.compact_pull_buffer
+            and self.num_sched_stages == 1
+            and self.fc1_store_offload
+            and not self.fc1_early_done_publish
+            and (self.load_balance_mode, tuple(self.cluster_shape_mn))
+            in self._OVERLAP_SCHEDULES
+        )
+
+    def _tail_widths(self) -> tuple:
+        """Narrower WGMMA token widths of this kernel; () = none."""
+        tc = self.token_comm
+        if (
+            not self._tail_width_select
+            or type(self).__name__ != "Sm90MegaMoESwapABMxfp4Fp8Kernel"
+            or self.fp8_scale_mode != "mxfp4_hybrid"
+            or tuple(int(v) for v in self.mma_tiler_mnk[1:]) != (32, 128)
+            or self._mxfp4_fc1_ready_mode != "tile"
+            or self.pingpong
+            or self.tail_split_pairs
+            or self.fold_producer_warps
+            or self.fc2_in_kernel_topk_reduce
+            or self.rank_dedup
+            or tc.grouped_token_back
+            or tc.token_back_standalone
+            or tc.enable_token_back
+        ):
+            return ()
+        return (8, 16)
+
+    @cute.jit
+    def _set_unfolded_warpgroup_registers(self, warp_idx):
+        # With a register budget, test the dispatch warps first and the
+        # producers second: the two setmaxnreg of the shared plan, in the
+        # other order. Compiled in this order, the FC1 / FC2 K loops of the
+        # 8-rank default kernels with a budget are up to 31 instructions
+        # shorter per K step (disassembly; the difference holds no
+        # floating-point, memory or WGMMA instruction). A budget excludes
+        # standalone token-back warps. The rank-dedup dispatch keeps the
+        # shared order: its K loops are not shorter in this one.
+        if cutlass.const_expr(
+            self.reallocate_unfolded_registers and not self.rank_dedup
+        ):
+            if warp_idx >= cutlass.Int32(self.dispatch_warp_id[0]):
+                cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
+            elif warp_idx >= cutlass.Int32(len(self.epilogue_warp_id)):
+                if cutlass.const_expr(
+                    self.unfolded_producer_regs > self.unfolded_entry_regs
+                ):
+                    cute.arch.setmaxregister_increase(self.unfolded_producer_regs)
+                else:
+                    cute.arch.setmaxregister_decrease(self.unfolded_producer_regs)
+        else:
+            Sm90SwigluFp8Fc12Kernel._set_unfolded_warpgroup_registers(self, warp_idx)

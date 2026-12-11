@@ -63,8 +63,11 @@ def test_blackwell_genphase_backend_selects_own_workspace(
     )
     assert kernel.live_token_buckets(fleet) == []
     allocator = mock.Mock(return_value=mock.sentinel.workspace)
+    prepare_outputs = mock.Mock()
     monkeypatch.setattr(pkg, "Sm100GenphaseSymmBuffer", allocator)
+    monkeypatch.setattr(kernel, "_prepare_workspace_outputs", prepare_outputs)
     assert kernel._allocate_workspace(fleet) is mock.sentinel.workspace
+    prepare_outputs.assert_called_once_with(mock.sentinel.workspace, None)
     config = allocator.call_args.args[0]
     assert config.resolved_mma_tiler_mnk == (tile or (256, 64, 128))
     assert config.cluster_shape_mn == (cluster or (4, 1))

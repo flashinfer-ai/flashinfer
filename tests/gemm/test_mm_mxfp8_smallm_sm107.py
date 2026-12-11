@@ -558,6 +558,7 @@ def test_bf16_max_operand_times_zero_is_zero(monkeypatch):
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 @requires_sm107
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,

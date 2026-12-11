@@ -241,6 +241,7 @@ def _launch_subgroup_test(tp_size: int, hidden_dim: int, use_unified_api: bool):
         pytest.skip("; ".join(skips))
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("tp_size", [2])
 @pytest.mark.parametrize("hidden_dim", [1024, 6144, 7168])
 @pytest.mark.parametrize("use_unified_api", [False, True])

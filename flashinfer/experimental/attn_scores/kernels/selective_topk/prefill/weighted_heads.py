@@ -17,6 +17,7 @@ import cutlass
 import cutlass.cute as cute
 from .native_heads import head_zero, head_sum, native_head_fma4, native_weight_pair
 from .native_lowp_math import native_pack_relu, native_fp8_pack_relu, native_fma
+from .native_lowp_math import half2_relu, native_add, native_sum_fp32_halves
 from .integer_relu_fast import integer_relu4, finite_integer_relu4, mixed_integer_relu4
 
 
@@ -351,3 +352,78 @@ def weighted_pair_partial_cached(
                 acc0 = indexer_fma_packed_f32x2(positive0, w0.load(), acc0, rnd="rn")
                 acc1 = indexer_fma_packed_f32x2(positive1, w1.load(), acc1, rnd="rn")
     return acc0, acc1
+
+
+@cute.jit
+def weighted_partial_fp16_dots(
+    fragment,
+    cache,
+    local_q,
+    offset: cutlass.Constexpr,
+    width: cutlass.Constexpr,
+    cached: cutlass.Constexpr,
+    acc,
+):
+    # The fragment holds FP16 MMA accumulators: read them as packed pairs (ReLU + FP16 FMA into two packed chains).
+    packed = cute.make_tensor(
+        cute.recast_ptr(fragment.iterator, dtype=cutlass.Uint32),
+        cute.make_layout(width // 2),
+    )
+    for group in cutlass.range_constexpr(width // 4):
+        for pair in cutlass.range_constexpr(2):
+            acc[pair] = native_fma(
+                cutlass.Float16,
+                half2_relu(packed[group * 2 + pair]),
+                cache[local_q * (cached // 2) + (offset + group * 4) // 2 + pair],
+                acc[pair],
+            )
+    return acc
+
+
+@cute.jit
+def weighted_h64_fp16_dots(
+    packed,
+    weights,
+    offset: cutlass.Constexpr,
+    width: cutlass.Constexpr,
+    acc,
+):
+    # H64 row: `width` FP16 MMA accumulators read as packed pairs, ReLU + FP16 FMA into two packed chains.
+    for h in cutlass.range_constexpr(0, width, 4):
+        woff = (offset + h) // 2
+        for pair in cutlass.range_constexpr(2):
+            acc[pair] = native_fma(
+                cutlass.Float16,
+                half2_relu(packed[h // 2 + pair]),
+                weights[woff + pair],
+                acc[pair],
+            )
+    return acc
+
+
+def fp16_dots_sum(acc):
+    # FP32 sum of the two packed FP16 chains: the chains pairwise, then the two halves (the value of head_sum).
+    return native_sum_fp32_halves(native_add(cutlass.Float16, acc[0], acc[1]))
+
+
+@cute.jit
+def weighted_h4_fp16_dots(
+    fragment,
+    w0,
+    w1,
+    pair_offset: cutlass.Constexpr,
+    width_pairs: cutlass.Constexpr,
+):
+    # H4 row: 4 FP16 MMA accumulators read as two packed pairs; ReLU + FP16 FMA into the same four-chain order as native_fp16.
+    packed = cute.make_tensor(
+        cute.recast_ptr(fragment.iterator, dtype=cutlass.Uint32),
+        cute.make_layout(width_pairs),
+    )
+    acc = head_zero(cutlass.Float16)
+    acc[0] = native_fma(
+        cutlass.Float16, half2_relu(packed[pair_offset]), w0, acc[0]
+    )
+    acc[1] = native_fma(
+        cutlass.Float16, half2_relu(packed[pair_offset + 1]), w1, acc[1]
+    )
+    return fp16_dots_sum(acc)

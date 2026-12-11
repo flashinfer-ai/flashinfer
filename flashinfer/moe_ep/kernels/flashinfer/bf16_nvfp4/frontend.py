@@ -822,10 +822,32 @@ class MegaMoEBf16Nvfp4SymmBuffer:
     _staging_inputs: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = field(
         default=None, repr=False
     )
+    _live_fc1_alpha: Optional[torch.Tensor] = field(default=None, repr=False)
+    _live_fc2_alpha: Optional[torch.Tensor] = field(default=None, repr=False)
+    _live_fc1_norm_const: Optional[torch.Tensor] = field(default=None, repr=False)
     fc1_norm_const: Optional[torch.Tensor] = None
     _use_fc1_norm_const: bool = False
     _unfinalized_route_map: torch.Tensor | None = None
     _unfinalized_weights: torch.Tensor | None = None
+
+    def _resolved_epilogue_tensors(
+        self,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        fc1_alpha = (
+            self._live_fc1_alpha if self._live_fc1_alpha is not None else self.fc1_alpha
+        )
+        fc2_alpha = (
+            self._live_fc2_alpha if self._live_fc2_alpha is not None else self.fc2_alpha
+        )
+        if self._use_fc1_norm_const:
+            fc1_norm_const = (
+                self._live_fc1_norm_const
+                if self._live_fc1_norm_const is not None
+                else self.fc1_norm_const
+            )
+        else:
+            fc1_norm_const = None
+        return fc1_alpha, fc2_alpha, fc1_norm_const
 
     @property
     def kernel_combine_output(self) -> torch.Tensor:
@@ -838,6 +860,9 @@ class MegaMoEBf16Nvfp4SymmBuffer:
     def destroy(self) -> None:
         if not self._destroyed:
             self._staging_inputs = None
+            self._live_fc1_alpha = None
+            self._live_fc2_alpha = None
+            self._live_fc1_norm_const = None
             self._unfinalized_route_map = None
             self._unfinalized_weights = None
             self._frontend.release()
@@ -1051,6 +1076,7 @@ def bf16_nvfp4_mega_moe(
         symm_buffer._frontend.set_gate_up_clamp(clamp)
     if swiglu_alpha is not None or swiglu_beta is not None:
         symm_buffer._frontend.set_swiglu_params(swiglu_alpha, swiglu_beta)
+    fc1_alpha, fc2_alpha, fc1_norm_const = symm_buffer._resolved_epilogue_tensors()
     result = symm_buffer._frontend.run(
         MegaMoEBf16Nvfp4Inputs(
             symm_buffer.x,
@@ -1058,14 +1084,14 @@ def bf16_nvfp4_mega_moe(
             symm_buffer.topk_weights,
             transformed_l1[0],
             transformed_l1[1],
-            symm_buffer.fc1_alpha,
+            fc1_alpha,
             transformed_l2[0],
             transformed_l2[1],
-            symm_buffer.fc2_alpha,
+            fc2_alpha,
             symm_buffer.kernel_combine_output,
             None if symm_buffer._frontend.config.in_kernel_fc2_reduce else y,
             symm_buffer._staging_inputs,
-            symm_buffer.fc1_norm_const if symm_buffer._use_fc1_norm_const else None,
+            fc1_norm_const,
         ),
         num_tokens=n,
     )
@@ -1094,6 +1120,7 @@ def bf16_nvfp4_mega_launch_thunk(
             dtype=torch.bfloat16,
             device=symm_buffer.x.device,
         )
+    fc1_alpha, fc2_alpha, fc1_norm_const = symm_buffer._resolved_epilogue_tensors()
     return symm_buffer._frontend.make_launch_thunk(
         MegaMoEBf16Nvfp4Inputs(
             symm_buffer.x,
@@ -1101,15 +1128,13 @@ def bf16_nvfp4_mega_launch_thunk(
             symm_buffer.topk_weights,
             transformed_l1[0],
             transformed_l1[1],
-            symm_buffer.fc1_alpha,
+            fc1_alpha,
             transformed_l2[0],
             transformed_l2[1],
-            symm_buffer.fc2_alpha,
+            fc2_alpha,
             symm_buffer.kernel_combine_output,
             reduced_output,
-            fc1_norm_const=(
-                symm_buffer.fc1_norm_const if symm_buffer._use_fc1_norm_const else None
-            ),
+            fc1_norm_const=fc1_norm_const,
         )
     )
 
