@@ -1062,6 +1062,9 @@ def autotune(
             automatically.  Must contain **at least one** value when provided;
             pass ``None`` (or omit) to inherit the current buckets.
 
+            The override applies only while this context is active, at
+            tuning time and at lookup time alike; see *Bucket scope* below.
+
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
             buckets make tuning faster but coarser.  When the set of possible
@@ -1085,6 +1088,8 @@ def autotune(
             selects 256.  Rounding up can improve performance when the best
             kernel for a larger bucket also performs well at nearby smaller
             sizes (see the PR discussion for benchmark data on cuDNN plans).
+            Like ``tuning_buckets``, the setting applies only while this
+            context is active.
 
         skip_ops: Optional set of ``custom_op`` names to exclude from
             autotuning.  Operations whose ``custom_op`` string matches an
@@ -1141,13 +1146,30 @@ def autotune(
 
     **Nested / sequential contexts** -- Overrides are managed on a per-thread
     stack.  A nested ``autotune()`` pushes its overrides; on exit the outer
-    context's values are restored.  Sequential contexts are fully independent.
-    Different buckets produce different cache keys, so entries never collide.
+    context's values are restored.  Sequential contexts do not inherit each
+    other's ``tuning_buckets`` or ``round_up``, but they share one cache.
+    A cache entry is keyed by the bucket that the runtime size maps to, not
+    by the bucket list, so two lists containing the same size (for example
+    ``(8, 16)`` and ``(16, 32)``) use the same entry for that size.
 
     **Using both parameters together** is fully supported:
     ``autotune(tuning_buckets=(100, 300, 600), round_up=True)`` profiles
-    at 100, 300, and 600 and rounds runtime sizes *up* to the nearest of
-    those buckets at inference time.
+    at 100, 300, and 600 and, while the context is active, rounds runtime
+    sizes *up* to the nearest of those buckets.
+
+    **Bucket scope** -- ``tuning_buckets`` and ``round_up`` apply only
+    inside the ``autotune()`` context that sets them.  After it exits, each
+    operation maps runtime sizes with its own bucket mapper again.  A tactic
+    tuned for a bucket that is not on the operation's own grid (for example
+    24 when the operation uses powers of two) is stored under that bucket,
+    and outside the context a runtime size maps to a different bucket, so
+    that tactic is not found: the lookup uses the entry of the other bucket
+    if there is one, otherwise the fallback tactic.  To use such results,
+    run inference inside
+    ``autotune(False, tuning_buckets=..., round_up=...)`` with the same
+    values that were used for tuning.  A cache file does not store these
+    settings, and loading it with ``cache=`` does not restore them: pass
+    them again together with ``cache=``.
 
     Examples::
 
@@ -1166,6 +1188,21 @@ def autotune(
         # Combine custom buckets with round-up
         with autotune(True, tuning_buckets=(100, 300, 600), round_up=True):
             model(inputs)  # profiles at 100, 300, 600
+
+        # Off-grid buckets: use the same settings at tuning and at inference
+        buckets = (8, 16, 24)
+        with autotune(True, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)  # profiles at 8, 16, 24
+        with autotune(False, tuning_buckets=buckets, round_up=True):
+            model(inputs)  # a batch of 20 uses the tactic tuned for 24
+        model(inputs)  # outside: the op's own mapper; 20 may not reach 24
+
+        # Later process: the cache file does not carry the settings,
+        # pass them again when loading it
+        with autotune(False, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)
 
         # Nested contexts: inner overrides, outer restored on exit
         with autotune(True, tuning_buckets=(128, 256)):
