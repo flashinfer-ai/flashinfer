@@ -119,9 +119,10 @@ def validate_transformed_mega_weights(
     )
 
     check_transformed_mega_weights_structure(transformed)
-    entries = num_experts // world_size * (2 if die_major else 1)
-    fc1_rows = 2 * intermediate_size // (2 if die_major else 1)
-    fc2_rows = hidden_size // (2 if die_major else 1)
+    halves = 2 if die_major else 1  # entries per expert
+    entries = num_experts // world_size * halves
+    fc1_rows = 2 * intermediate_size // halves
+    fc2_rows = hidden_size // halves
     check_transformed_weight_pair(
         transformed[0],
         label="fc1",

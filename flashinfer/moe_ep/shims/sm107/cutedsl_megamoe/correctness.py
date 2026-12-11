@@ -56,7 +56,7 @@ def sampled_reference(
     one expert, independent of the session's token capacity and expert count.
     """
     cfg = symm_buffer.config
-    if getattr(cfg, "die_aware", "off") == "on":
+    if cfg.die_aware == "on":
         w1, w2 = (_DieMajorExperts(leg[0], weight=True) for leg in (l1, l2))
         s1, s2 = (_DieMajorExperts(leg[1], weight=False) for leg in (l1, l2))
     else:
