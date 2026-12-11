@@ -2116,6 +2116,45 @@ def test_prims_ts_q_token_kv_block_sparse_trace_and_root_exports():
             max_seq_len_kv=max_kv,
             qo_indptr=qo_indptr.to(torch.int64),
         )
+    # Unsupported query dtype must be rejected instead of falling back to BF16.
+    with pytest.raises(ValueError, match="Unsupported QToken query dtype"):
+        flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache.fi_trace(
+            q=q.to(torch.float32),
+            paged_kv_cache=(k_cache, v_cache),
+            block_table=block_table,
+            indexer_block_ids=indexer_block_ids,
+            token_to_request=token_to_request,
+            query_positions=query_positions,
+            workspace_buffer=workspace,
+            max_seq_len_kv=max_kv,
+            qo_indptr=qo_indptr,
+        )
+    # Live dispatch must return the exact cached template objects published in
+    # .templates for both int32 and int64 routing (Trace Apply identity match).
+    from flashinfer.trace.templates.attention import (
+        prims_ts_q_token_kv_block_sparse_trace_dispatch,
+    )
+
+    published_ids = {
+        id(t) for t in prims_ts_q_token_kv_block_sparse_trace_dispatch.templates
+    }
+    for pos_dtype in (torch.int32, torch.int64):
+        dispatched = prims_ts_q_token_kv_block_sparse_trace_dispatch(
+            q=q,
+            paged_kv_cache=(k_cache, v_cache),
+            block_table=block_table,
+            indexer_block_ids=indexer_block_ids,
+            token_to_request=token_to_request,
+            query_positions=query_positions.to(pos_dtype),
+            workspace_buffer=workspace,
+            max_seq_len_kv=max_kv,
+            group_size=4,
+            kv_block_size=4,
+            qo_indptr=qo_indptr,
+        )
+        assert id(dispatched) in published_ids, (
+            f"Live dispatched template for {pos_dtype} not identical to published template"
+        )
 
 
 @pytest.mark.parametrize("layout", ["sage2_sm90", "sage2_sm89_sm120"])

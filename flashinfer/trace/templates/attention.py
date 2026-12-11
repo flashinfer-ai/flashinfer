@@ -2072,7 +2072,12 @@ def _q_token_kv_block_sparse_dtypes(
 
     query = kwargs.get("q")
     q_dtype = getattr(query, "dtype", None) or getattr(plan_config, "q_dtype", None)
-    q_tag, _ = _Q_TOKEN_DTYPE_TAGS.get(q_dtype, ("bf16", "bfloat16"))
+    if q_dtype not in _Q_TOKEN_DTYPE_TAGS:
+        raise ValueError(
+            f"Unsupported QToken query dtype for tracing: {q_dtype!r} "
+            "(expected bfloat16, float16, or float8_e4m3fn)"
+        )
+    q_tag, _ = _Q_TOKEN_DTYPE_TAGS[q_dtype]
 
     cache = kwargs.get("paged_kv_cache")
     k_cache = cache[0] if isinstance(cache, (tuple, list)) and cache else None
@@ -2091,7 +2096,12 @@ def _q_token_kv_block_sparse_dtypes(
         else:
             kv_abi = "nvfp4_interleaved"
     else:
-        kv_abi, _ = _Q_TOKEN_DTYPE_TAGS.get(kv_dtype, ("bf16", "bfloat16"))
+        if kv_dtype not in _Q_TOKEN_DTYPE_TAGS:
+            raise ValueError(
+                f"Unsupported QToken KV dtype for tracing: {kv_dtype!r} "
+                "(expected bfloat16, float16, float8_e4m3fn, or uint8 NVFP4)"
+            )
+        kv_abi, _ = _Q_TOKEN_DTYPE_TAGS[kv_dtype]
 
     out = kwargs.get("out")
     requested_out_dtype = kwargs.get("out_dtype")
@@ -2354,9 +2364,11 @@ _PRIMS_TS_Q_TOKEN_ONE_SHOT_TRACE_EXAMPLES = [
         kv_abi=kv_abi,
         out_dtype=out_dtype,
         use_seq_lens=use_seq_lens,
+        routing_dtype=routing_dtype,
     )
     for packed, use_seq_lens in ((True, False), (False, False), (False, True))
     for shared_pattern in (True, False)
+    for routing_dtype in ("int32", "int64")
     for q_tag, kv_abi, out_dtype in _PRIMS_TS_Q_TOKEN_EXAMPLE_ABIS
 ]
 
@@ -2527,9 +2539,11 @@ _PRIMS_TS_Q_TOKEN_WRAPPER_TRACE_EXAMPLES = [
         kv_abi=kv_abi,
         out_dtype=out_dtype,
         use_seq_lens=use_seq_lens,
+        routing_dtype=routing_dtype,
     )
     for packed, use_seq_lens in ((True, False), (False, False), (False, True))
     for shared_pattern in (True, False)
+    for routing_dtype in ("int32", "int64")
     for q_tag, kv_abi, out_dtype in _PRIMS_TS_Q_TOKEN_EXAMPLE_ABIS
 ]
 
