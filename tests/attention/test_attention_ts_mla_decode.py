@@ -1603,7 +1603,7 @@ def test_attention_ts_sparse_mla_plan_enable_pdl_reaches_the_compiled_kernel(
         # The resolver takes no enable_pdl: PDL does not change the scratch.
         assert "enable_pdl" not in plan_kwargs
         profile = SimpleNamespace(family=family, split_kv=1)
-        return torch.device("cpu"), profile, resolved_spec, {}, 256, 1, None
+        return torch.device("cpu"), profile, resolved_spec, {}, 256, 1, None, None
 
     monkeypatch.setattr(
         mla_decode_module, "resolve_sparse_mla_plan", resolve_sparse_plan
