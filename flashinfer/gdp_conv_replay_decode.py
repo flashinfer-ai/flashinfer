@@ -1,0 +1,634 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Gated DeltaProduct (GDP) speculative-decode replay: the conv + recurrence step after in_proj.
+
+``gdp_conv_replay`` runs one decode step of a GDP layer after its in_proj GEMM: the causal conv of the step's draft
+tokens (gates computed from the raw in_proj logits), then the replay recurrence on each request's checkpoint and
+history buffers. It picks a fused conv + GDP kernel or a conv -> GDP pair (PDL) by T, B * H and the GPU. Its docstring
+is the full contract. ``hist_slots``, ``conv_state_rows`` and ``ring_start_modulus`` size the caller's history buffers
+and conv state; ``workspace_bytes`` sizes the optional ``workspace`` of the conv -> GDP pair. With
+``gated_norm=(z, weight, eps)`` the op also applies the layer's gated RMSNorm to its output; ``gated_rmsnorm`` applies
+the same norm (same kernel and bytes) to rows outside the op, e.g. after prefill.
+
+``gdp_conv_replay_materialize`` is the prefix-caching counterpart (like ``flashinfer.mamba.replayssm_materialize`` for
+Mamba-2): it replays a request's checkpoint through its first m history entries into another pool slot and copies the
+corresponding conv window there, for all layers in one call. Its pointer / stride tables come from
+``gdp_conv_replay_materialize_tables``.
+
+The functions here are thin wrappers; the kernels (CuTe DSL, sm_100a / sm_103a) live in
+``flashinfer/gdp_conv_replay_kernels/`` (see its ``README.md`` and ``KERNELS.md``).
+"""
+
+from typing import List, Optional
+
+import torch
+
+from .api_logging import flashinfer_api
+from .gdp_conv_replay_kernels import materialize as _materialize
+from .gdp_conv_replay_kernels import op as _op
+from .gdp_conv_replay_kernels.materialize import MaterializeTables
+from .gdp_conv_replay_kernels.op import DEFAULT_HIST_LAYOUT, HIST_LAYOUTS
+
+_DEFAULT_FLUSH_MIN = _op.DEFAULT_FLUSH_MIN
+
+
+@flashinfer_api
+def gdp_conv_replay(
+    x: torch.Tensor,
+    ab: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_state_indices: torch.Tensor,
+    gate_params: torch.Tensor,
+    state: torch.Tensor,
+    k_hist: torch.Tensor,
+    u_hist: torch.Tensor,
+    g_hist: torch.Tensor,
+    state_indices: torch.Tensor,
+    ring_start: torch.Tensor,
+    hist_len: torch.Tensor,
+    valid_len: torch.Tensor,
+    seed: torch.Tensor,
+    *,
+    scale: float,
+    flush_min: int = _DEFAULT_FLUSH_MIN,
+    stochastic_rounding: Optional[str] = "shared_value",
+    out: Optional[torch.Tensor] = None,
+    zero_inactive_out: bool = False,
+    fused: Optional[bool] = None,
+    silu: str = "tanh",
+    pdl: bool = False,
+    hist_layout: str = DEFAULT_HIST_LAYOUT,
+    hist_bank: Optional[torch.Tensor] = None,
+    null_block_id: int = -1,
+    workspace: Optional[torch.Tensor] = None,
+    gated_norm: Optional[tuple] = None,
+    gated_norm_placement: Optional[str] = None,
+    launch_dependents: bool = False,
+    g_clamp: Optional[float] = None,
+) -> torch.Tensor:
+    """One speculative-decode step of a gated delta product (GDP) layer after in_proj: the causal conv of the step's
+    draft tokens, then the GDP replay recurrence on each request's checkpoint and history buffers.
+
+    B requests, H heads, T tokens per request (1 <= T <= 8, read from the shapes; each T compiles its own kernels).
+    For request r and head h, with P = hist_len[r] and n = valid_len[r]:
+
+    1. Conv (width 4, no bias, SiLU) of the n new tokens against the 3 previous conv inputs in conv_state. K (3 x 128
+       per token) and Q (128) are L2-normalized in FP32 and Q is multiplied by `scale`; V (3 x 64) is not normalized.
+    2. Gates from the raw logits: beta = sigmoid(b), log_alpha = -exp(A_log) softplus(a + dt_bias), then
+       log_alpha = max(log_alpha, -g_clamp) if g_clamp is given.
+    3. Replay: the state at token P - 1 is rebuilt from the checkpoint state[slot] and the P history entries, then the
+       n tokens run. out[r, t, h] is the query readout of token t.
+    4. The n tokens' conv inputs go into conv_state and their K, U and g into the history buffers. If P >= flush_min
+       (a flush), the history is first folded into the checkpoint and the new entries start a new history.
+
+    The kernels leave ring_start, hist_len and hist_bank unchanged. After all GDP layers and their kernels for the step
+    have finished, the caller updates these trackers once, using the accepted counts c (c >= 1 on every active
+    request) and M = ring_start_modulus(R, R_c, hist_layout):
+
+        flush = hist_len >= flush_min
+        ring_start = where(flush, (ring_start + hist_len) % M, ring_start)
+        hist_bank = hist_bank ^ flush                       # banked only
+        hist_len = where(flush, 0, hist_len) + c
+
+    The op picks a fused conv + GDP kernel or a conv -> GDP kernel pair, and their compile-time options, by T, B * H,
+    H and the GPU; every choice takes the same arguments and leaves the same memory contents. The package README
+    ("Contract") describes the history slot math, the first step after prefill, the state dtypes, the dispatch and the
+    numerics.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        BF16 [B*T, >= 704*H] view of the in_proj output at the conv channels: unit column stride, 16-B aligned base
+        and row stride; row r*T + t is token t of request r. Channels in householder-major order V [3, H, 64] |
+        K [3, H, 128] | Q [H, 128]: V channel (u H + h) 64 + d and K channel 192 H + (u H + h) 128 + d for update u.
+    ab : torch.Tensor
+        BF16 [B*T, 4*H] view of the same in_proj rows (same allocation and row stride, after x's 704*H channels): the
+        gate logits b [3, H] (update u, head h at column u*H + h), then a [H].
+    conv_weight : torch.Tensor
+        BF16 [704*H, 4], channels as in x; column 0 multiplies the oldest tap.
+    conv_state : torch.Tensor
+        BF16 [lines, R_c, 704*H] token-major conv-input ring, a pool tensor, updated in place. R_c >= T + 2
+        (`conv_state_rows(T)`). Row q mod R_c holds the conv input of token position q; the step's token t is
+        position ring_start + hist_len + 3 + t, its taps are positions ring_start + hist_len + 0..2.
+    conv_state_indices : torch.Tensor
+        int32 [B], the conv_state line of each request. Not read for padding rows.
+    gate_params : torch.Tensor
+        FP32 [2, H], contiguous: row 0 A_log, row 1 dt_bias.
+    state : torch.Tensor
+        FP16, BF16 or FP32 [pool, H, 64, 128] (V x K) checkpoint, a pool tensor, folded in place on flush steps. FP32
+        runs the conv -> GDP pair only.
+    k_hist, u_hist, g_hist : torch.Tensor
+        The history buffers, pool tensors appended in place, R = k_hist.shape[2] >= `hist_slots(T, hist_layout)`
+        slots per (pool slot, head): FP16 [pool, H, R, 3, 128] normalized K, FP16 [pool, H, R, 3, 64] U and FP32
+        [pool, H, R] cumulative log decay. They need no initialization.
+    state_indices : torch.Tensor
+        int32 [B], the pool slot of each request. A value <= null_block_id marks a padding row: nothing is read or
+        written for it.
+    ring_start, hist_len, valid_len : torch.Tensor
+        int32 [B] per-request trackers. ring_start marks history entry 0: the conv ring uses it modulo R_c, and the
+        canonical history buffer modulo R. The caller wraps it at `ring_start_modulus` (R_c banked, lcm(R, R_c)
+        canonical), so advancing it across a flush preserves both ring positions. Ranges: ring_start in [0, M),
+        hist_len P (0 <= P <= min(16, R - T); banked P <= R / 2) and the step's live tokens n (1 <= n <= T on active
+        rows). All zero (with hist_bank 0) for a new request.
+    seed : torch.Tensor
+        int64 [1] device tensor holding a fresh random value every step (e.g. torch.randint on the device, before graph
+        replay) for stochastic rounding; only the low 32 bits are read. Ignored without stochastic rounding and with
+        an FP32 state.
+    scale : float
+        The Q scale, usually 128 ** -0.5.
+    flush_min : int, default 9
+        History length at which a step flushes: 1 <= flush_min <= 9 and flush_min + T - 1 <= 16.
+    stochastic_rounding : {"shared_value", None, "none"}, default "shared_value"
+        Rounding of the checkpoint fold from FP32 to FP16 / BF16. "shared_value": stochastic, with the step's 32-bit
+        seed value shared by every element (the even key of a pair takes its low half-word, the odd key the high one).
+        None / "none": round to nearest. An FP32 state is never rounded.
+    out : torch.Tensor, optional
+        Contiguous, 16-B aligned BF16 [B, T, H, 64] output on x's device; allocated per call if None.
+    zero_inactive_out : bool, default False
+        True: the out rows of tokens t >= valid_len and of padding rows are stored as +0. False: they are unspecified.
+    fused : bool, optional
+        None: the dispatch's choice. True: the fused kernel. False: the conv -> GDP pair.
+    silu : {"tanh", "ex2rcp"}, default "tanh"
+        The SiLU form, a numerics choice the dispatch never changes. "tanh": z (0.5 + 0.5 tanh(z / 2)) with one
+        tanh.approx.f32, within about 1 FP16 ulp of exact SiLU for typical activations and exactly 0 for z <= -16.
+        "ex2rcp": z / (1 + 2^(-z log2 e)) with ex2.approx and rcp.approx.
+    pdl : bool, default False
+        Opt-in: launch the op's first kernel with programmatic dependent launch, as a PDL dependent of the caller's
+        kernel launched just before it (normally in_proj). The op then waits (griddepcontrol.wait) only before it reads
+        the in_proj outputs (x, ab, z); every other input must be complete before the op's PDL predecessor starts
+        (Notes, PDL contract). Launch in_proj and the op back to back on one stream, with nothing blocking between
+        them, so the op's prologue overlaps the GEMM's tail. False: the first kernel starts after its predecessor
+        completes, with no ordering requirement beyond stream order. Either way the op's own kernels are chained
+        with PDL (conv -> GDP, and -> the standalone gated norm): each waits before it reads the previous one's
+        output.
+    hist_layout : {"banked", "canonical"}, default "banked"
+        The history-buffer slot layout; one layout per process. Both store the same values, in different slots.
+    hist_bank : torch.Tensor, optional
+        banked: int32 [B], contiguous, each request's bank (0 or 1), flipped by the caller on flush steps.
+        canonical: None.
+    null_block_id : int, default -1
+        Rows whose state_indices value is <= null_block_id are padding (-1: the negative values; 0: also slot 0).
+        Compiled in.
+    workspace : torch.Tensor, optional
+        Contiguous, 16-B aligned uint8 [>= `workspace_bytes(T, B, H)`] scratch for the conv -> GDP pair's
+        intermediates; allocated per call if None. Contents are scratch (on multi-wave launches the GDP drops the Q / V
+        lines from L2 without write-back). In use until the step's kernels finish on the stream: calls that may run
+        concurrently need their own.
+    gated_norm : tuple, optional
+        (z, weight, eps): out holds the gated RMSNorm of the GDP output instead, per (token, head) over its 64 values
+        o: y = silu(z) o, out = RN_bf16(y / sqrt(mean(y^2) + eps) weight) (gate before the norm, one group per
+        head). z: BF16 [B*T, 64*H], unit column stride, 16-B aligned base and row stride; weight: contiguous BF16
+        [64*H]; eps: float >= 0, compiled in.
+    gated_norm_placement : {"epilogue_lanes", "epilogue_smem_rows", "standalone"}, optional
+        Testing and tuning only: force where the norm runs (same bytes). None: the dispatch's placement.
+    launch_dependents : bool, default False
+        With pdl=True: the op's last kernel triggers its PDL dependents early, so a next kernel launched with PDL (e.g.
+        out_proj) runs its prologue under the op's tail. The dependent's griddepcontrol.wait still waits for the op to
+        finish. Compiled in.
+    g_clamp : float, optional
+        The model's decay clamp c > 0: log_alpha = max(log_alpha, -c) in FP32 after every gate computation (as
+        g.clamp_min(-c)). Compiled in; None emits no clamp.
+
+    Returns
+    -------
+    torch.Tensor
+        out, BF16 [B, T, H, 64]. Rows t < valid_len of active requests hold the query readouts (or their gated norm);
+        the other rows are +0 with zero_inactive_out, else unspecified.
+
+    Raises
+    ------
+    ValueError
+        A failed host check: shapes, dtypes, strides, alignment, device, history-buffer and conv-state sizes, history
+        layout or an option value. Nothing is launched and nothing changes.
+    TypeError
+        stochastic_rounding not a str or None, or g_clamp not None or a number.
+    NotImplementedError
+        fused=True with an FP32 state.
+
+    Notes
+    -----
+    - sm_100a / sm_103a only. Fixed sizes: K / Q 128, V 64, 3 Householder updates per token, conv width 4, T <= 8.
+    - H must be even: the in_proj row of 772*H BF16 values needs a 16-B row stride. For an odd H, pad the in_proj
+      output row to 772*H + 4 values.
+    - Pool tensors (conv_state, state, k_hist, u_hist, g_hist) may be strided views: each slot's block dense in the
+      shape above, any slot stride that is a multiple of 16 B and at least the block, 16-B aligned base. The slot count
+      is a run-time extent; strides and inner sizes are compiled in.
+    - Device-resident metadata is not checked (that would need a host sync): out-of-range indices, ring_start, hist_len,
+      hist_bank or valid_len values are undefined behaviour.
+    - out and workspace must not overlap any other argument.
+    - PDL contract (pdl=True, opt-in): the op may start, and read its other inputs, while its PDL predecessor (the
+      kernel launched just before it on the stream, normally in_proj) still runs. Complete before that predecessor
+      starts: all metadata (state_indices, conv_state_indices, ring_start, hist_len, valid_len, hist_bank, seed), the
+      pools (state, k_hist, u_hist, g_hist, conv_state) and the weights (conv_weight, gate_params, the gated norm's
+      weight). The op waits (griddepcontrol.wait) only for the in_proj outputs: x, ab, and z with gated_norm. A
+      predecessor that writes any of the former is outside this contract unless pdl=False (the default) or those writes
+      are synchronized before the op; the op does not detect a violation and may read stale values.
+    - Kernels compile on first use per shape and option set: warm up before CUDA graph capture. The calls are
+      graph-capturable and do not synchronize.
+    """
+    return _op.gdp_conv_replay(
+        x,
+        ab,
+        conv_weight,
+        conv_state,
+        conv_state_indices,
+        gate_params,
+        state,
+        k_hist,
+        u_hist,
+        g_hist,
+        state_indices,
+        ring_start,
+        hist_len,
+        valid_len,
+        seed,
+        scale=scale,
+        flush_min=flush_min,
+        stochastic_rounding=stochastic_rounding,
+        out=out,
+        zero_inactive_out=zero_inactive_out,
+        fused=fused,
+        silu=silu,
+        pdl=pdl,
+        hist_layout=hist_layout,
+        hist_bank=hist_bank,
+        null_block_id=null_block_id,
+        workspace=workspace,
+        gated_norm=gated_norm,
+        gated_norm_placement=gated_norm_placement,
+        launch_dependents=launch_dependents,
+        g_clamp=g_clamp,
+    )
+
+
+@flashinfer_api
+def gated_rmsnorm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: Optional[torch.Tensor] = None,
+    enable_pdl: bool = False,
+) -> torch.Tensor:
+    r"""The gated RMSNorm per 64-wide head, as ``gdp_conv_replay``'s ``gated_norm`` computes it, for rows outside the
+    op (e.g. after prefill). It runs the op's standalone-placement kernel and arithmetic, so it gives the same bytes:
+
+        y = silu(z) x,   out = RN_bf16(y / sqrt(mean(y^2) + eps) weight)   per (row, head) over 64 values
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        BF16 [rows, heads, 64] (or [rows, 64 * heads]) on the current CUDA device: unit stride over the 64 * heads
+        values, 16-B aligned base and row stride. rows * heads < 2^28.
+    z : torch.Tensor
+        The gate, shaped and aligned like x (it may be the gate columns of the in_proj output).
+    weight : torch.Tensor
+        BF16 [64 * heads], contiguous, 16-B aligned.
+    eps : float
+        >= 0, compiled in.
+    out : torch.Tensor, optional
+        Like x; allocated contiguous if None. It may be x itself, but must not otherwise overlap x or z.
+    enable_pdl : bool, default False
+        Opt-in: launch with programmatic dependent launch (the kernel reads nothing before it waits for its
+        predecessor).
+
+    Returns
+    -------
+    torch.Tensor
+        out.
+
+    Raises
+    ------
+    ValueError
+        A shape, dtype, stride, alignment, device or eps check failed.
+
+    Notes
+    -----
+    Compiles on first use per head count, row strides, eps and enable_pdl (rows is a run-time extent; two lane layouts
+    by size).
+    """
+    return _op.gated_rmsnorm(x, z, weight, eps, out=out, enable_pdl=enable_pdl)
+
+
+@flashinfer_api
+def hist_slots(tokens: int, hist_layout: str = DEFAULT_HIST_LAYOUT) -> int:
+    """K / U / g history-buffer slots R to allocate per (pool slot, head) for steps of up to ``tokens`` (T) tokens.
+
+    Parameters
+    ----------
+    tokens : int
+        T, 1..8.
+    hist_layout : {"banked", "canonical"}, default "banked"
+        The history-buffer slot layout.
+
+    Returns
+    -------
+    int
+        The minimum R (any larger R works). A step flushes iff hist_len >= flush_min (<= 9), so hist_len <= 8 + T at
+        step start. canonical: 8 + 2T (T8 24, T4 16, T1 10), the P history slots and the T appended ones distinct.
+        banked: two banks of 8 + T, R = 2 (8 + T) (T8 32, T4 24, T1 18). History buffers shared by steps of
+        different T: allocate for the largest T (the layout does not depend on T).
+
+    Raises
+    ------
+    ValueError
+        tokens outside 1..8 or an unknown layout.
+    """
+    return _op.hist_slots(tokens, hist_layout)
+
+
+@flashinfer_api
+def conv_state_rows(tokens: int) -> int:
+    """Conv-state ring rows R_c to allocate for drafts of ``tokens`` (T) tokens.
+
+    Parameters
+    ----------
+    tokens : int
+        T, 1..8.
+
+    Returns
+    -------
+    int
+        4 at T1-2, 8 at T3-6, 12 at T7-8, the sizes the dispatch tables were tuned with. Any R_c >= T + 2 works: the
+        conv position is reduced mod R_c in-kernel, and ring_start wraps at ``ring_start_modulus(R, R_c)``, a
+        multiple of R_c. A conv-state pool shared by steps of different T needs R_c >= T + 2 for the largest T (12
+        covers every T).
+
+    Raises
+    ------
+    ValueError
+        tokens outside 1..8.
+    """
+    return _op.conv_state_rows(tokens)
+
+
+@flashinfer_api
+def ring_start_modulus(
+    hist_slots: int, conv_rows: int, hist_layout: str = DEFAULT_HIST_LAYOUT
+) -> int:
+    """The modulus M the caller wraps ``ring_start`` at.
+
+    Parameters
+    ----------
+    hist_slots : int
+        The allocated history slots R (``k_hist.shape[2]``).
+    conv_rows : int
+        The allocated conv-state rows R_c (``conv_state.shape[1]``).
+    hist_layout : {"banked", "canonical"}, default "banked"
+        The history-buffer slot layout.
+
+    Returns
+    -------
+    int
+        canonical: lcm(R, R_c) (ring_start serves both: history slot ring_start mod R, conv row ring_start mod
+        R_c). banked: R_c (ring_start positions the conv state only). Wrapping at a multiple of every ring size the
+        layout reduces it by keeps it continuous. It depends on the allocations, not on T.
+
+    Raises
+    ------
+    ValueError
+        An unknown layout.
+    """
+    return _op.ring_start_modulus(hist_slots, conv_rows, hist_layout)
+
+
+@flashinfer_api
+def workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
+    """Bytes of the optional ``workspace`` of ``gdp_conv_replay``.
+
+    Parameters
+    ----------
+    tokens : int
+        T, 1..8.
+    batch_size : int
+        B, the requests of the step.
+    heads : int
+        H, the GDP heads.
+
+    Returns
+    -------
+    int
+        The size of the conv -> GDP pair's intermediates (q, v, gate values). A larger workspace also works; the fused
+        kernel uses none.
+
+    Raises
+    ------
+    ValueError
+        tokens outside 1..8.
+    """
+    return _op.workspace_bytes(tokens, batch_size, heads)
+
+
+@flashinfer_api
+def gdp_conv_replay_materialize_tables(
+    states: List[torch.Tensor],
+    k_hists: List[torch.Tensor],
+    u_hists: List[torch.Tensor],
+    g_hists: List[torch.Tensor],
+    conv_states: List[torch.Tensor],
+) -> MaterializeTables:
+    """The per-layer pointer / stride tables of ``gdp_conv_replay_materialize``.
+
+    Every list holds one tensor per layer (L layers), the pool tensors ``gdp_conv_replay`` takes. Every layer must have
+    the same H, R, R_c and state dtype, and slot-dense pools. Build the tables once at load time: they hold the
+    tensors' addresses, so the tensors must stay allocated (and not move) while the tables are used.
+
+    Parameters
+    ----------
+    states : list of torch.Tensor
+        [pool, H, 64, 128] FP16 / BF16 / FP32 checkpoints.
+    k_hists : list of torch.Tensor
+        [pool, H, R, 3, 128] FP16 K history buffers.
+    u_hists : list of torch.Tensor
+        [pool, H, R, 3, 64] FP16 U history buffers.
+    g_hists : list of torch.Tensor
+        [pool, H, R] FP32 g history buffers.
+    conv_states : list of torch.Tensor
+        [lines, R_c, 704 H] BF16.
+
+    Returns
+    -------
+    MaterializeTables
+        int64 [L] base addresses and slot strides (elements) of each pool, in ``gdp_conv_replay_materialize``'s
+        argument order.
+
+    Raises
+    ------
+    ValueError
+        A layer count, shape, dtype, device or layout mismatch.
+    """
+    return _materialize.gdp_conv_replay_materialize_tables(
+        states, k_hists, u_hists, g_hists, conv_states
+    )
+
+
+@flashinfer_api
+def gdp_conv_replay_materialize(
+    state_ptrs: torch.Tensor,
+    state_slot_strides: torch.Tensor,
+    k_hist_ptrs: torch.Tensor,
+    k_hist_slot_strides: torch.Tensor,
+    u_hist_ptrs: torch.Tensor,
+    u_hist_slot_strides: torch.Tensor,
+    g_hist_ptrs: torch.Tensor,
+    g_hist_slot_strides: torch.Tensor,
+    conv_state_ptrs: torch.Tensor,
+    conv_state_slot_strides: torch.Tensor,
+    src_slots: torch.Tensor,
+    dst_slots: torch.Tensor,
+    ring_start: torch.Tensor,
+    replay_prefix_len: torch.Tensor,
+    active_request_indices: torch.Tensor,
+    num_active: Optional[torch.Tensor] = None,
+    *,
+    num_heads: int,
+    hist_slots: int,
+    conv_rows: int,
+    state_dtype: torch.dtype = torch.float16,
+    hist_layout: str = "banked",
+    hist_bank: Optional[torch.Tensor] = None,
+    null_block_id: int = -1,
+    seed: Optional[torch.Tensor] = None,
+    stochastic_rounding: Optional[str] = "shared_value",
+    max_ctas: Optional[int] = None,
+) -> None:
+    """Materialize GDP replay states for prefix caching.
+
+    The ``gdp_conv_replay`` counterpart of ``flashinfer.mamba.replayssm_materialize`` (Mamba-2) and
+    ``gdn_prefix_materialize`` (GDN). For every request b selected by ``active_request_indices``, every layer l and head
+    h, it publishes into pool slot ``dst_slots[l, b]`` of the layer's pools:
+
+    - the state after the first m = ``replay_prefix_len[b]`` history entries of source slot ``src_slots[l, b]``: its
+      checkpoint replayed through those entries, S_m = exp(g[m-1]) S_0 + sum_{s<m} exp(g[m-1] - g[s]) K_s^T U_s (the
+      decode flush's fold with m entries);
+    - the conv window: the conv inputs of the 3 positions before that point, copied from the source's conv ring into
+      rows 0..2 of the destination conv line (``gdp_conv_replay``'s "fresh after prefill" form).
+
+    A request that then starts from the destination with all-zero trackers (ring_start = hist_len = hist_bank = 0)
+    continues exactly there. Sources are only read; trackers are not touched.
+
+    Parameters
+    ----------
+    state_ptrs, state_slot_strides : torch.Tensor
+        int64 [L]: base address and slot (dim-0) stride in elements of each layer's checkpoint [pool, H, 64, 128]
+        (FP16 / BF16 / FP32). ``gdp_conv_replay_materialize_tables`` builds every table.
+    k_hist_ptrs, k_hist_slot_strides : torch.Tensor
+        int64 [L], the K history buffers [pool, H, R, 3, 128] FP16.
+    u_hist_ptrs, u_hist_slot_strides : torch.Tensor
+        int64 [L], the U history buffers [pool, H, R, 3, 64] FP16.
+    g_hist_ptrs, g_hist_slot_strides : torch.Tensor
+        int64 [L], the g history buffers [pool, H, R] FP32.
+    conv_state_ptrs, conv_state_slot_strides : torch.Tensor
+        int64 [L], the conv states [lines, R_c, 704 H] BF16. All layers share H, R, R_c and the state dtype; 16-B
+        aligned bases and strides.
+    src_slots, dst_slots : torch.Tensor
+        CUDA int32 [L, B], contiguous: source and destination pool slot per layer and request (conv lines use the same
+        ids).
+    ring_start : torch.Tensor
+        CUDA int32 [B]: the request's ``ring_start`` tracker after the step's tracker commit (Mamba-2's ring_start);
+        it marks history entry 0. canonical: history entry j at slot
+        (ring_start + j) mod R, and the same cursor positions the conv ring (rows mod R_c), so it is the unreduced
+        tracker in [0, M), M = ``ring_start_modulus(R, R_c)``. banked: it positions the conv ring only; history entry
+        j is at slot S hist_bank + j, S = R / 2.
+    replay_prefix_len : torch.Tensor
+        CUDA int32 [B]: m, 0 <= m <= the source's hist_len (<= 16). 0 copies the checkpoint exactly.
+    active_request_indices : torch.Tensor
+        CUDA int32 [B]: the selected request indices (each < B, each once, any order), then -1 entries.
+    num_active : torch.Tensor, optional
+        CUDA int32 [1]: the number of selected entries (at least the live ones; clamped to B). Given: the walk covers the
+        first num_active entries and skips -1 entries. None: the walk ends at the first -1.
+    num_heads : int
+        H, compiled in.
+    hist_slots : int
+        R, compiled in.
+    conv_rows : int
+        R_c, compiled in.
+    state_dtype : torch.dtype, default torch.float16
+        The checkpoint dtype: float16, bfloat16 or float32.
+    hist_layout : {"banked", "canonical"}, default "banked"
+        The history buffers' slot layout.
+    hist_bank : torch.Tensor, optional
+        banked only: CUDA int32 [B], the request's post-commit bank word.
+    null_block_id : int, default -1
+        A (request, layer) with src or dst <= null_block_id is skipped (>= -1; e.g. 0 for a framework that pads with
+        block id 0).
+    seed : torch.Tensor, optional
+        CUDA int64 [1] with a fresh value per call (e.g. the step's ``gdp_conv_replay`` seed); required with
+        ``stochastic_rounding="shared_value"`` and an FP16 / BF16 state. Only the low 32 bits are read.
+    stochastic_rounding : {"shared_value", None, "none"}, default "shared_value"
+        Rounding of the published FP16 / BF16 state, with ``gdp_conv_replay``'s names and modes: "shared_value"
+        rounds stochastically with one 32-bit value shared by every element; None / "none" rounds to nearest. An FP32
+        state is never rounded.
+    max_ctas : int, optional
+        The grid; default one CTA per SM. Any grid computes every selected item; a larger grid (up to 4 per SM) raises
+        the throughput of calls that publish many requests.
+
+    Raises
+    ------
+    ValueError
+        A failed host check or an unknown option value.
+    TypeError
+        stochastic_rounding not a str or None.
+
+    Notes
+    -----
+    - Skipped rows (nothing written, no error): src or dst <= null_block_id, and a request with m < 0 or m > min(16, R)
+      (canonical) / min(16, R / 2) (banked). m <= the source's hist_len cannot be checked on the device and is the
+      caller's contract (a larger m within those bounds publishes an unspecified state).
+    - Use trackers that match the source's history buffers and checkpoint: after ``gdp_conv_replay``'s tracker commit
+      (its ring_start / hist_len / hist_bank update), or before the step; never between a flush step's kernels and
+      its commit. The conv window (positions ring_start + m + i, i = 0..2) must still be in the source's conv ring
+      (its last R_c positions).
+    - Destinations must differ from every source slot of the call and from each other, except an in-place publish
+      (dst == src), valid only with m == the source's post-commit hist_len; the caller then zeroes the slot's trackers.
+    - The fold runs tcgen05 MMAs of FP16 operands with FP32 accumulation and one final rounding. The published state is
+      within the checkpoint-fold tolerance of the FP64 replay, but not bit-identical to the checkpoint a decode flush
+      at the same position stores (another accumulation order).
+    - Options are compile-time (one build per combination, including whether num_active is given); the grid does not
+      depend on B, L or H. Graph capture: no host sync, no allocation; warm up (compile) before capture. Device-side
+      values are not checked (out-of-range slots or bank words are undefined behaviour).
+    """
+    return _materialize.gdp_conv_replay_materialize(
+        state_ptrs,
+        state_slot_strides,
+        k_hist_ptrs,
+        k_hist_slot_strides,
+        u_hist_ptrs,
+        u_hist_slot_strides,
+        g_hist_ptrs,
+        g_hist_slot_strides,
+        conv_state_ptrs,
+        conv_state_slot_strides,
+        src_slots,
+        dst_slots,
+        ring_start,
+        replay_prefix_len,
+        active_request_indices,
+        num_active,
+        num_heads=num_heads,
+        hist_slots=hist_slots,
+        conv_rows=conv_rows,
+        state_dtype=state_dtype,
+        hist_layout=hist_layout,
+        hist_bank=hist_bank,
+        null_block_id=null_block_id,
+        seed=seed,
+        stochastic_rounding=stochastic_rounding,
+        max_ctas=max_ctas,
+    )
+
+
+__all__ = [
+    "gdp_conv_replay",
+    "gated_rmsnorm",
+    "hist_slots",
+    "conv_state_rows",
+    "ring_start_modulus",
+    "workspace_bytes",
+    "HIST_LAYOUTS",
+    "DEFAULT_HIST_LAYOUT",
+    "gdp_conv_replay_materialize",
+    "gdp_conv_replay_materialize_tables",
+    "MaterializeTables",
+]
