@@ -412,6 +412,9 @@ from .rope import (
 )
 from .fused_qk_norm_rope import fused_qk_norm_rope as fused_qk_norm_rope
 from .sampling import chain_speculative_sampling as chain_speculative_sampling
+from .sampling import (
+    cluster_top_p_sampling_from_logits as cluster_top_p_sampling_from_logits,
+)
 from .sampling import min_p_sampling_from_probs as min_p_sampling_from_probs
 from .sampling import log_probs as log_probs
 from .sampling import log_softmax as log_softmax
