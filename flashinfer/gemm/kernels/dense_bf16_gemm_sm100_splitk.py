@@ -49,14 +49,19 @@ _CTA_K = 128
 #: Kernel-M tiles; 64 increases CTA count for low-M decode shapes.
 _SUPPORTED_MMA_M = (64, 128)
 
-#: Kernel-N carries public M; one token tile of up to 128.
+#: Kernel-N carries public M; a larger M runs more token tiles.
 _SUPPORTED_MMA_N = tuple(range(8, 129, 8))
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
 _SUPPORTED_SPLIT_K = (1, 2, 3, 4, 8)
 
-#: Largest public M this low-M policy serves.
-_MAX_M = 32
+#: Largest public M this split-K kernel serves.
+_MAX_M = 256
+
+#: Largest public M profiled by the M <= 32 multi-stage sweep; larger M uses a
+#: tighter pruning rule in ``_keep_autotune_tactic`` (<= 4 token tiles, deepest
+#: SMEM stage per config).
+_LOW_M_SWEEP_MAX_M = 32
 
 #: Bytes per FP32 partial exchanged through DSMEM.
 _FP32_BYTES = 4
@@ -202,7 +207,7 @@ def validate_tactic(
             f"got {tactic.ab_stages}"
         )
     if not 1 <= m <= _MAX_M:
-        raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
+        raise ValueError(f"requires 1 <= M <= {_MAX_M}, got {m}")
     if n <= 0:
         raise ValueError(f"N must be positive, got {n}")
     if k <= 0 or k % _CTA_K:
@@ -228,10 +233,12 @@ def autotune_tactics(
     *,
     smem_capacity: int | None = None,
 ) -> list[SplitKTactic]:
-    """Return valid tactics in the shape-specific stage window.
+    """Return valid tactics in the shape-specific stage window (M <= 256).
 
     ``smem_capacity`` defaults to the current device's per-CTA capacity.
     """
+    if not 1 <= m <= _MAX_M:
+        return []
     device = _torch.cuda.current_device()
     if smem_capacity is None:
         smem_capacity = _smem_capacity_bytes(device)
@@ -319,9 +326,14 @@ def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> boo
             w < x.mma_n and (m + w - 1) // w == tiles(x) for w in _SUPPORTED_MMA_N
         )
 
-    if not unpadded(t):
+    def keep_mma_n(x):
+        # Above M=32, cap token_tiles at 4 to avoid excessive weight reloads and
+        # keep the autotune candidate set small (<= 8 tactics per shape).
+        return unpadded(x) and (m <= _LOW_M_SWEEP_MAX_M or tiles(x) <= 4)
+
+    if not keep_mma_n(t):
         return False
-    cands = [x for x in tactics if unpadded(x)]
+    cands = [x for x in tactics if keep_mma_n(x)]
     # mma_m=128 halves the CTAs; it only won on long, wide shapes where the
     # 64-row tile at the same (mma_n, split_k) cannot fit one wave.
     if t.mma_m == 128 and (
@@ -357,13 +369,16 @@ def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> boo
             grid(t) >= alpha * best or (t.split_k == 1 and 2 * grid(t) >= best)
         ):
             return False
-    # ab_stages: the shallowest window stage reaching the in-flight target and
-    # every deeper one, else the deepest stage the window allows.
+    # ab_stages: for M <= 32, keep the shallowest window stage reaching the
+    # in-flight target and every deeper one; for M > 32, keep only the deepest
+    # SMEM-fitting stage per (mma_m, mma_n, split_k) to bound autotune cost.
     window = sorted(
         x.ab_stages
         for x in tactics
         if x.mma_m == t.mma_m and (x.mma_n, x.split_k) == (t.mma_n, t.split_k)
     )
+    if m > _LOW_M_SWEEP_MAX_M:
+        return t.ab_stages == window[-1]
     deep = [s for s in window if t.mma_m * _CTA_K * 2 * s >= _WEIGHT_BYTES_IN_FLIGHT]
     return t.ab_stages >= (deep[0] if deep else window[-1])
 
