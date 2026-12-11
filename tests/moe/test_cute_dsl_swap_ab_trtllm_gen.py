@@ -19,8 +19,8 @@ limitations under the License.
 With ``trtllm_gen_weights=True`` the swap-AB MXFP4 x MXFP8 MoE reads the
 weights and scales prepared for ``trtllm_fp4_block_scale_moe`` in place; with
 ``situ_tanh_approx=True`` it computes SiTU with TRT-LLM-gen's instruction
-sequence. The layout options must not change a bit relative to the default
-swap-AB layout, and with both options the output must equal TRT-LLM-gen's.
+sequence. The layout options must preserve the default swap-AB output bit
+for bit. Comparisons with TRT-LLM-gen also depend on the finalize order.
 """
 
 import pytest
@@ -354,6 +354,62 @@ def test_matches_trtllm_gen(weights, num_tokens, routing, tactic):
     actual = _candidate(weights, x_q, x_sf, ids, scales, tactic)
     torch.cuda.synchronize()
     _assert_same_bits(actual, expected)
+
+
+@requires_sm100
+def test_trtllm_gen_small_batch_finalize_order():
+    """Cancellation distinguishes grouped and ordered reduction at 84/85 tokens."""
+    from flashinfer import mxfp8_quantize
+
+    device = "cuda"
+    num_tokens = 85
+    x = torch.ones(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+    x_q, x_sf = mxfp8_quantize(x, is_sf_swizzled_layout=False)
+    x_sf = x_sf.view(torch.uint8).reshape(num_tokens, HIDDEN // 32)
+    logits = torch.zeros(num_tokens, NUM_EXPERTS, device=device)
+    bias = torch.linspace(0, 1, NUM_EXPERTS, device=device)
+    ids, _ = _routing(logits, bias)
+
+    w = {
+        "w1": torch.full(
+            (NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2),
+            0x22,
+            dtype=torch.uint8,
+            device=device,
+        ),
+        "w1_sf": torch.full(
+            (NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 32),
+            118,
+            dtype=torch.uint8,
+            device=device,
+        ),
+        "w2": torch.zeros(
+            NUM_EXPERTS, HIDDEN, INTERMEDIATE // 2, dtype=torch.uint8, device=device
+        ),
+        "w2_sf": torch.full(
+            (NUM_EXPERTS, HIDDEN, INTERMEDIATE // 32),
+            127,
+            dtype=torch.uint8,
+            device=device,
+        ),
+    }
+    # Slots 0 and 1 cancel. With grouped partial sums, slot 4's contribution
+    # rounds away before the partial sums are combined.
+    for slot, weight_byte, scale_byte in (
+        (0, 0x22, 153),
+        (1, 0xAA, 153),
+        (4, 0x22, 127),
+    ):
+        expert = ids[0, slot].item()
+        w["w2"][expert].fill_(weight_byte)
+        w["w2_sf"][expert].fill_(scale_byte)
+
+    for size, trtllm_expected in ((84, 0), (85, 624)):
+        reference = _reference(w, x_q[:size], x_sf[:size], logits[:size], bias)
+        ids, scales = _routing(logits[:size], bias)
+        candidate = _candidate(w, x_q[:size], x_sf[:size], ids, scales, None)
+        _assert_same_bits(reference, torch.full_like(reference, trtllm_expected))
+        _assert_same_bits(candidate, torch.full_like(candidate, 624))
 
 
 @requires_sm100

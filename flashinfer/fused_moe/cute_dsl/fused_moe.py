@@ -2573,10 +2573,10 @@ def cute_dsl_fused_moe(
         Compute SiTU with TRT-LLM-gen's instruction sequence
         (``tanh.approx.f32``) instead of ``2 * sigmoid(2x) - 1``. Requires
         ``swap_ab=True``, a block-scaled ``quant_mode``, ``situ_beta`` and
-        ``situ_linear_beta``. With ``trtllm_gen_weights=True`` and
-        ``w1_alpha``/``w2_alpha`` of ones, the output is bitwise equal to
-        :func:`trtllm_fp4_block_scale_moe` given the same routing (tested on
-        SM100).
+        ``situ_linear_beta``. Swap-AB's deterministic finalize accumulates in
+        top-k slot order. :func:`trtllm_fp4_block_scale_moe` can use grouped
+        partial sums for small batches, so matching the SiTU instruction
+        sequence and routing does not guarantee bitwise equality.
 
     Returns
     -------
