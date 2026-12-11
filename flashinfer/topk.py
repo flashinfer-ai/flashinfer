@@ -769,15 +769,16 @@ def is_cub_topk_beneficial(
         return True
 
     # On SM90, CUB also wins at 128 rows through d = 16K (fp32) and, for 16-bit
-    # dtypes, through 32K at 128 rows and 16K at 256+ rows; the radix backend
-    # wins beyond that unless k >= 4096 (rules below).
+    # dtypes, through 32K at 128 rows and 16K at 256+ rows; beyond that the radix
+    # backend wins for k <= 2048. Larger k keeps the rules below, which also send
+    # the tie-break calls the native path rejects (k > 2048) to CUB.
     if sm90:
         if dtype == torch.float32:
             if d <= 16384 and num_rows <= 128:
                 return True
         elif d <= (32768 if num_rows <= 128 else 16384):
             return True
-        if k < 4096:
+        if k <= 2048:
             return False
 
     # CUB wins for 16 bit dtypes and larger values of `d` only under certain

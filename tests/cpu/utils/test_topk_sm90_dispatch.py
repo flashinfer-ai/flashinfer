@@ -178,13 +178,23 @@ def test_non_sm90_unchanged():
 
 
 def test_sm90_keeps_cub_for_tie_break_with_large_k():
-    # The native tie-break path cannot serve k > 2048: wherever the existing eager
-    # rules route such a call to CUB, the SM90 rules must too.
-    for num_rows, d, k, dtype in itertools.product(
-        (128, 256, 512, 4096),
-        (16384, 65536, 131072, 262144, 524288),
-        (4096, 8192),
+    # The native tie-break path cannot serve k > 2048: wherever the existing rules
+    # route such a call to CUB, the SM90 rules must too. The transform helpers do
+    # not see k, so any tie-break shape they sent to CUB must stay there.
+    for num_rows, d, dtype in itertools.product(
+        (1, 16, 64, 128, 256, 512, 4096),
+        (2048, 8192, 16384, 32768, 65536, 131072, 262144, 524288),
         (torch.float32, torch.bfloat16, torch.float16),
     ):
-        if topk(num_rows, d, k, dtype, SMALL, False):
-            assert topk(num_rows, d, k, dtype, SMALL, True)
+        for k in (2049, 3072, 4096, 8192):
+            if topk(num_rows, d, k, dtype, SMALL, False):
+                assert topk(num_rows, d, k, dtype, SMALL, True)
+        for fn, graph in itertools.product(
+            (
+                is_cub_page_table_transform_beneficial,
+                is_cub_ragged_transform_beneficial,
+            ),
+            (False, True),
+        ):
+            if transform(fn, num_rows, d, dtype, SMALL, graph, False):
+                assert transform(fn, num_rows, d, dtype, SMALL, graph, True)
