@@ -29,10 +29,16 @@ _CUTE_DSL_AVAILABLE = (
 )
 
 
-def _validate_topk_device(device: torch.device) -> None:
-    """Reject devices outside the supported architectures."""
-    if get_compute_capability(device) not in ((10, 0), (10, 3)):
+def _validate_topk_device(
+    device: torch.device, *, allow_sm107: bool = False
+) -> tuple[int, int]:
+    """Reject devices outside the selected backend's supported architectures."""
+    capability = get_compute_capability(device)
+    if capability not in ((10, 0), (10, 3)) and not (
+        allow_sm107 and capability == (10, 7)
+    ):
         raise ValueError("TopK requires SM100 or SM103")
+    return capability
 
 
 if _CUTE_DSL_AVAILABLE:

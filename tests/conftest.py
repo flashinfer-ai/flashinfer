@@ -284,12 +284,13 @@ def pytest_collection_modifyitems(config, items):
             ]
 
     nvep_built = False
-    try:
-        from importlib import import_module
+    if any("nvep" in item.keywords for item in items):
+        try:
+            from importlib import import_module
 
-        nvep_built = bool(import_module("flashinfer.moe_ep").available_backends())
-    except ImportError:
-        pass
+            nvep_built = bool(import_module("flashinfer.moe_ep").available_backends())
+        except ImportError:
+            pass
 
     ngpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
     cc = (

@@ -10,15 +10,14 @@
 # limitations under the License.
 
 import functools
+import inspect
 import cutlass
 import cutlass.cute as cute
-from ..api import DTYPES
 from ...._compile_cache import disk_cached_compile
+from ..api import DTYPES
 
 
-@functools.lru_cache(maxsize=128)
-@disk_cached_compile("sampler")
-def compile_sampler(
+def _sampler_options(
     qkv,
     k,
     cap,
@@ -51,6 +50,7 @@ def compile_sampler(
     inline_extrema=False,
     async_gather=False,
     prepare_filter_weights=False,
+    sampler_tactic=(),
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -235,21 +235,7 @@ def compile_sampler(
         else:
             from .sampler_upper_fp8 import FP8PrefillMQALogitsKernel as GEMM
         attrs["weight_dtype"] = weight_dtype
-    tensors = []
-    for i, (d, shape) in enumerate(signature):
-        dims = tuple(cute.sym_int() if x < 0 else x for x in shape)
-        order = tuple(reversed(range(len(shape))))
-        if qkv == "mxfp4" and i in (2, 3, 4):
-            order = (1, 0, 2) if i == 2 else (0, 1)
-        if i == len(signature) - 8:
-            t = cute.runtime.make_fake_tensor(
-                DTYPES[d], dims, stride=(cute.sym_int64(), 1), assumed_align=16
-            )
-        else:
-            t = cute.runtime.make_fake_compact_tensor(
-                DTYPES[d], dims, stride_order=order, assumed_align=16
-            )
-        tensors.append(t)
+    attrs["num_epi_subtiles"] = min(attrs["num_epi_subtiles"], heads // 4)
     if exhaustive:
         from .short_domain import ShortDomainFP8, ShortDomainFP4
 
@@ -262,11 +248,34 @@ def compile_sampler(
             scales_after_weights=glm_prepare_sf and heads in (4, 32),
             pdl=pdl,
         )
-    return cute.compile(
-        GEMM(**attrs),
-        *tensors,
-        cutlass.Int32(1),
-        cutlass.Int32(1),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
-    )
+    if sampler_tactic and not exhaustive:
+        raise ValueError("PrimsTS sampler compilation requires prepared launch arguments")
+    return GEMM, attrs, qkv
+
+
+@functools.lru_cache(maxsize=128)
+def _sampler_owner(*args,**kwargs):
+ GEMM,attrs,qkv=_sampler_options(*args,**kwargs)
+ owner=GEMM(**attrs)
+ state={key:value if value is None or type(value) in (str,int,float,bool,tuple) else str(value) for key,value in vars(owner).items()}
+ return owner,qkv,state
+
+def sampler_config(*args,**kwargs):
+ """Constructor state captured before compilation, without constructing twice."""
+ return dict(_sampler_owner(*args,**kwargs)[2])
+
+@functools.lru_cache(maxsize=128)
+@disk_cached_compile("sampler", omit_defaults=("sampler_tactic",))
+@functools.wraps(_sampler_options)
+def compile_sampler(*args,**kwargs):
+ owner,qkv,_=_sampler_owner(*args,**kwargs)
+ bound=inspect.signature(_sampler_options).bind(*args,**kwargs);bound.apply_defaults()
+ signature=bound.arguments["signature"]
+ tensors=[]
+ for i,(d,shape) in enumerate(signature):
+  dims=tuple(cute.sym_int() if x<0 else x for x in shape);order=tuple(reversed(range(len(shape))))
+  if qkv=='mxfp4' and i in (2,3,4):order=(1,0,2) if i==2 else (0,1)
+  if i == len(signature)-8:t=cute.runtime.make_fake_tensor(DTYPES[d],dims,stride=(cute.sym_int64(),1),assumed_align=16)
+  else:t=cute.runtime.make_fake_compact_tensor(DTYPES[d],dims,stride_order=order,assumed_align=16)
+  tensors.append(t)
+ return cute.compile(owner,*tensors,cutlass.Int32(1),cutlass.Int32(1),cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),options='--enable-tvm-ffi')

@@ -21,6 +21,20 @@ import os
 from pathlib import Path
 
 
+def prims_ts_debug_checks_enabled() -> bool:
+    """Enable schedule checks unless the flag is 0, false, no or off.
+
+    Matching is case-insensitive; unset leaves production checks disabled.
+    Any other value, including empty, enables the checks.
+    """
+    return os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0").lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
 def configure_cute_dsl_cache_dir() -> str:
     """Set a stable CuTe DSL file-cache directory if the user did not choose one."""
     cache_dir = os.environ.get("CUTE_DSL_CACHE_DIR")
@@ -50,7 +64,7 @@ def is_prims_ts_available() -> bool:
 
 def is_prims_ts_arch_available(major: int, minor: int) -> bool:
     """Whether the installed CuTe DSL can natively target ``sm_{major}{minor}``."""
-    from flashinfer.cute_dsl.utils import is_cute_dsl_arch_supported
+    from flashinfer.cute_dsl.availability import is_cute_dsl_arch_supported
 
     return is_cute_dsl_arch_supported(major, minor, native_only=True)
 

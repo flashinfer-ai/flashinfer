@@ -186,7 +186,13 @@ class JitSpecCuteDsl(JitSpec):
     def lock_path(self) -> Path:
         # Keep locks outside module_dir: it can be replaced on invalidation,
         # and creating it before meta.json would make it appear stale.
-        return get_tmpdir() / f"{self.module_dir_name}.{self.kernel_name}.lock"
+        name = f"{self.module_dir_name}.{self.kernel_name}.lock"
+        if len(name.encode()) > 255:
+            # File names are capped at 255 bytes; the kernel name's digest
+            # keeps a long specialization's lock unique within its module.
+            digest = hashlib.sha256(self.kernel_name.encode()).hexdigest()
+            name = f"{self.module_dir_name}.{digest}.lock"
+        return get_tmpdir() / name
 
     @property
     def module_lock_path(self) -> Path:

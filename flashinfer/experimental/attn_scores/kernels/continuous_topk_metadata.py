@@ -20,6 +20,7 @@ from cutlass.utils.smem_allocator import SmemAllocator
 
 from .topk_metadata import (
     TopKCapacityRefreshKernel,
+    _REFRESH_ROWS_PER_CTA,
     _REFRESH_THREADS,
 )
 
@@ -27,7 +28,7 @@ from .topk_metadata import (
 class SelectiveContinuousCapacityRefreshKernel(TopKCapacityRefreshKernel):
     """Validate ragged continuous prefixes and publish bounds in one launch.
 
-    The key capacity bounds the sum of pooled request lengths.
+    Each layer bounds the sum of pooled request lengths by its K storage extent.
     """
 
     @cute.jit
@@ -35,16 +36,16 @@ class SelectiveContinuousCapacityRefreshKernel(TopKCapacityRefreshKernel):
         self,
         bound,
         next_n: cutlass.Int32,
-        num_keys: cutlass.Int32,
         stream,
         ranges=None,
+        num_keys=None,
     ):
         self.publish_kernel(
             *bound[:10],
             next_n,
-            num_keys,
             ranges,
             bound[10:],
+            num_keys=num_keys,
         ).launch(
             grid=(self.publish_ctas, 1, 1),
             block=(_REFRESH_THREADS, 1, 1),
@@ -52,22 +53,53 @@ class SelectiveContinuousCapacityRefreshKernel(TopKCapacityRefreshKernel):
         )
 
     @cute.jit
-    def _total_capacity_code(self, kv, batches, tidx, num_keys):
-        code = cutlass.Int32(0)
-        if tidx == 0:
-            total = cutlass.Int64(0)
-            if cutlass.const_expr(self.ratio == 1 or self.max_batch == 1):
-                total = (
-                    cutlass.Int64(kv[batches]) - cutlass.Int64(kv[0])
-                ) // self.ratio
-            else:
-                for request in cutlass.range(batches):
-                    total += (
-                        cutlass.Int64(kv[request + 1]) - cutlass.Int64(kv[request])
-                    ) // self.ratio
-            if total > num_keys:
-                code = cutlass.Int32(4)
-        return code
+    def runtime(self, operands, next_n: cutlass.Int32, limits, stream):
+        self.publish_kernel(*operands[:10], next_n, None, operands[10:], limits).launch(
+            grid=(cute.ceil_div(operands[6].shape[0], _REFRESH_ROWS_PER_CTA), 1, 1),
+            block=(_REFRESH_THREADS, 1, 1),
+            stream=stream,
+        )
+
+
+class KeyCapacityGuard:
+    """Empty the step when its live keys exceed a layer's bound K rows.
+
+    The result matches a refresh that fails with capacity bit 4. One CTA reads
+    the total before clearing the prefix it was read from.
+    """
+
+    @cute.jit
+    def __call__(self, step, windows, key_extent: cutlass.Int32, stream):
+        self.kernel(step, windows, key_extent).launch(
+            grid=(1, 1, 1), block=(_REFRESH_THREADS, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, step, windows, key_extent: cutlass.Int32):
+        safe_qo, physical_kv, active, row_ends, row_requests, error = step
+        starts, ends, score_ends = windows
+        tidx, _, _ = cute.arch.thread_idx()
+        over = physical_kv[active[1]] > key_extent
+        cute.arch.sync_threads()
+        if over:
+            for i in cutlass.range(tidx, physical_kv.shape[0], _REFRESH_THREADS):
+                safe_qo[i] = cutlass.Int32(0)
+                physical_kv[i] = cutlass.Int32(0)
+            for row in cutlass.range(tidx, row_ends.shape[0], _REFRESH_THREADS):
+                row_ends[row] = cutlass.Int32(0)
+                row_requests[row] = cutlass.Int32(-1)
+                starts[row] = cutlass.Int32(0)
+                ends[row] = cutlass.Int32(0)
+                score_ends[row] = cutlass.Int32(0)
+            if tidx == 0:
+                active[0] = cutlass.Int32(0)
+                active[1] = cutlass.Int32(0)
+                cute.arch.atomic_or(
+                    error.iterator.llvm_ptr,
+                    cutlass.Int32(4),
+                    sem="relaxed",
+                    scope="gpu",
+                )
 
 
 class StagePrefixes:
@@ -132,8 +164,8 @@ class RefreshRangeInputs:
         ends: cutlass.Int64,
         rows: cutlass.Int32,
         batches: cutlass.Int32,
-        num_keys: cutlass.Int32,
         stream,
+        num_keys=None,
     ):
         qbuf, kbuf, shape = bound[:3]
         sbuf, ebuf, flags = bound[-3:]
@@ -152,9 +184,9 @@ class RefreshRangeInputs:
         self.refresh(
             bound[:-3],
             cutlass.Int32(0),
-            num_keys,
             stream,
             (ebuf, flags),
+            num_keys,
         )
 
     @cute.jit
@@ -174,12 +206,11 @@ class RefreshRangeInputs:
         code = cutlass.Int32(0)
         if (qb < 0) | (qe < qb) | (kb < 0) | (ke < kb):
             code = code | 2
-        if (
-            (qe > rows)
-            | (ke > num_keys)
-            | (cutlass.Int64(qe) - qb > self.refresh.max_query_rows)
-        ):
+        if (qe > rows) | (cutlass.Int64(qe) - qb > self.refresh.max_query_rows):
             code = code | 4
+        if cutlass.const_expr(num_keys is not None):
+            if ke > num_keys:
+                code = code | 4
         if code == 0:
             count = qe - qb
             # The trailing rows at the final physical end determine the compression phase.
@@ -221,7 +252,7 @@ class RefreshRangeInputs:
         ends: cutlass.Int64,
         rows: cutlass.Int32,
         batches: cutlass.Int32,
-        num_keys: cutlass.Int32,
+        num_keys,
     ):
         block, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()

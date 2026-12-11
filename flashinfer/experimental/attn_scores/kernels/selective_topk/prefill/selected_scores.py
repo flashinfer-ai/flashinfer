@@ -293,11 +293,12 @@ def attach_candidate_scores(engine, starts, ends, scores, ready):
 
 
 class SelectedScores:
-    def __init__(self, heads, encoding, mode, pdl):
+    def __init__(self, heads, encoding, mode, pdl, page_size=0, next_n=1):
         self.pdl = pdl
         self.heads = heads
         self.mx = encoding != "fp8"
         self.fp4 = encoding == "mxfp4"
+        self.page_size, self.next_n = page_size, next_n
         self.native = {
             "native_fp16": cutlass.Float16,
             "native_bf16": cutlass.BFloat16,
@@ -349,19 +350,30 @@ class SelectedScores:
         tid = cute.arch.thread_idx()[0]
         group, lane = (tid % 32) // 4, tid % 4
         slot = tile * 64 + (tid // 32) * 16 + group
-        request = min(prefix.shape[0] - 2, max(0, req[row]))
-        base = cutlass.Int64(prefix[request])
         idx0, idx1 = ids[row, slot], ids[row, slot + 8]
-        key0 = min(k.shape[0] - 1, base + max(0, idx0))
-        key1 = min(k.shape[0] - 1, base + max(0, idx1))
+        offset0, offset1 = cutlass.Int32(0), cutlass.Int32(0)
+        if cutlass.const_expr(self.page_size):
+            request = row // self.next_n
+            key0, key1 = cutlass.Int32(0), cutlass.Int32(0)
+            if idx0 >= 0:
+                key0 = req[request, idx0 // self.page_size]
+                offset0 = idx0 % self.page_size
+            if idx1 >= 0:
+                key1 = req[request, idx1 // self.page_size]
+                offset1 = idx1 % self.page_size
+        else:
+            request = min(prefix.shape[0] - 2, max(0, req[row]))
+            base = cutlass.Int64(prefix[request])
+            key0 = min(k.shape[0] - 1, base + max(0, idx0))
+            key1 = min(k.shape[0] - 1, base + max(0, idx1))
         # Each warp scores sixteen selected keys against eight query heads per MMA tile.
         keys = cute.make_rmem_tensor(16, cutlass.Int32)
         for block in cutlass.range_constexpr(4):
             d = block * 32 + lane * 4
-            keys[4 * block] = _word(k, key0, d, self.fp4)
-            keys[4 * block + 1] = _word(k, key1, d, self.fp4)
-            keys[4 * block + 2] = _word(k, key0, d + 16, self.fp4)
-            keys[4 * block + 3] = _word(k, key1, d + 16, self.fp4)
+            keys[4 * block] = _word(k, key0, offset0 * 128 + d, self.fp4)
+            keys[4 * block + 1] = _word(k, key1, offset1 * 128 + d, self.fp4)
+            keys[4 * block + 2] = _word(k, key0, offset0 * 128 + d + 16, self.fp4)
+            keys[4 * block + 3] = _word(k, key1, offset1 * 128 + d + 16, self.fp4)
         sums = cute.make_rmem_tensor(4, cutlass.Float32)
         sums.fill(0)
         native = cute.make_rmem_tensor(2, cutlass.Uint32)
@@ -443,13 +455,46 @@ class SelectedScores:
                     + cute.arch.shuffle_sync_bfly(a, 1)
                     + cute.arch.shuffle_sync_bfly(b, 1)
                 )
-            if cutlass.const_expr(not self.mx):
+            if cutlass.const_expr(self.page_size):
+                key = key0 if cutlass.const_expr(pair == 0) else key1
+                offset = offset0 if cutlass.const_expr(pair == 0) else offset1
+                value *= ks[key, self.page_size * 32 + offset]
+            elif cutlass.const_expr(not self.mx):
                 value *= ks[key0 if cutlass.const_expr(pair == 0) else key1]
             if lane == 0:
                 idx = idx0 if cutlass.const_expr(pair == 0) else idx1
                 if idx < 0 or value != value:
                     value = cutlass.Float32(-float("inf"))
                 out[row, slot + pair * 8] = out.element_type(value)
+
+
+def bind_paged_scores(q, weights, pages, block_table, ready, ids, scores, sms, math_mode):
+    """Bind FP8 score recomputation to the decode page table and output."""
+    page_size = pages.shape[1]
+    pool = pages.reshape(pages.shape[0], -1)
+    args = (
+        q.view(torch.int32).reshape(-1, 32),
+        pool.view(torch.int32),
+        ids,
+        pool.view(torch.float32),
+        weights.reshape(-1, q.shape[-2]),
+        block_table,
+        ids,
+        ready,
+        ids,
+        scores,
+    )
+    return compile_call(
+        SelectedScores,
+        args,
+        q.shape[-2],
+        "fp8",
+        math_mode,
+        False,
+        sms=sms,
+        page_size=page_size,
+        next_n=q.shape[1],
+    ), args
 
 
 def bind_scores(
