@@ -1,0 +1,190 @@
+"""CPU tests for the SM90 CUB-vs-native top-k dispatch thresholds. No GPU needed:
+the helpers only look at the call shape."""
+
+import itertools
+
+import pytest
+import torch
+
+from flashinfer.topk import (
+    TopKTieBreak,
+    is_cub_page_table_transform_beneficial,
+    is_cub_ragged_transform_beneficial,
+    is_cub_topk_beneficial,
+)
+
+NONE, SMALL = TopKTieBreak.NONE, TopKTieBreak.SMALL
+
+
+@pytest.fixture(autouse=True)
+def not_capturing(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+
+def topk(num_rows, d, k, dtype, tie_break, sm90):
+    return is_cub_topk_beneficial(
+        None, num_rows, d, k, dtype, tie_break, False, False, sm90=sm90
+    )
+
+
+def transform(fn, num_rows, d, dtype, tie_break, graph, sm90):
+    return fn(None, num_rows, d, dtype, tie_break, graph, False, sm90=sm90)
+
+
+@pytest.mark.parametrize(
+    "fn, num_rows, d, dtype, tie_break, graph, expected_sm90",
+    [
+        # graphed ragged: 128+ rows win at small d with tie-break, and long rows
+        # keep winning past 256 rows (prefill-sized batches)
+        (
+            is_cub_ragged_transform_beneficial,
+            256,
+            2048,
+            torch.bfloat16,
+            SMALL,
+            True,
+            True,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            4096,
+            65536,
+            torch.bfloat16,
+            NONE,
+            True,
+            True,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            4096,
+            65536,
+            torch.float32,
+            SMALL,
+            True,
+            True,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            4096,
+            16384,
+            torch.float32,
+            SMALL,
+            True,
+            False,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            16,
+            16384,
+            torch.bfloat16,
+            NONE,
+            True,
+            True,
+        ),
+        # graphed page table: 128+ fp32 rows stay native at long d without
+        # tie-break, 256 fp32 rows take CUB at small d with tie-break
+        (
+            is_cub_page_table_transform_beneficial,
+            128,
+            262144,
+            torch.float32,
+            NONE,
+            True,
+            False,
+        ),
+        (
+            is_cub_page_table_transform_beneficial,
+            256,
+            2048,
+            torch.float32,
+            SMALL,
+            True,
+            True,
+        ),
+        (
+            is_cub_page_table_transform_beneficial,
+            64,
+            16384,
+            torch.bfloat16,
+            SMALL,
+            True,
+            True,
+        ),
+        # eager transforms keep the existing thresholds
+        (
+            is_cub_ragged_transform_beneficial,
+            64,
+            65536,
+            torch.float32,
+            NONE,
+            False,
+            True,
+        ),
+        (
+            is_cub_page_table_transform_beneficial,
+            1,
+            32768,
+            torch.float32,
+            NONE,
+            False,
+            True,
+        ),
+    ],
+)
+def test_sm90_transform_thresholds(
+    fn, num_rows, d, dtype, tie_break, graph, expected_sm90
+):
+    assert transform(fn, num_rows, d, dtype, tie_break, graph, True) == expected_sm90
+
+
+@pytest.mark.parametrize(
+    "num_rows, d, k, dtype, tie_break, expected_sm90",
+    [
+        (128, 32768, 2048, torch.bfloat16, NONE, True),
+        (128, 16384, 2048, torch.float32, NONE, True),
+        (256, 16384, 2048, torch.float32, NONE, False),
+        (256, 262144, 2048, torch.bfloat16, SMALL, False),
+        (128, 524288, 2048, torch.float16, NONE, False),
+        # k >= 4096 keeps the existing rules
+        (128, 65536, 4096, torch.float32, NONE, True),
+    ],
+)
+def test_sm90_topk_eager_thresholds(num_rows, d, k, dtype, tie_break, expected_sm90):
+    assert topk(num_rows, d, k, dtype, tie_break, True) == expected_sm90
+
+
+def test_non_sm90_unchanged():
+    # sm90=False is the default and must keep every existing decision
+    for num_rows, d, k, dtype, tie_break in itertools.product(
+        (1, 16, 64, 128, 256, 4096),
+        (256, 2048, 16384, 65536, 262144),
+        (256, 2048, 4096),
+        (torch.float32, torch.bfloat16, torch.float16),
+        (NONE, SMALL),
+    ):
+        assert topk(num_rows, d, k, dtype, tie_break, False) == is_cub_topk_beneficial(
+            None, num_rows, d, k, dtype, tie_break, False, False
+        )
+        for fn, graph in itertools.product(
+            (
+                is_cub_page_table_transform_beneficial,
+                is_cub_ragged_transform_beneficial,
+            ),
+            (False, True),
+        ):
+            assert transform(fn, num_rows, d, dtype, tie_break, graph, False) == fn(
+                None, num_rows, d, dtype, tie_break, graph, False
+            )
+
+
+def test_sm90_keeps_cub_for_tie_break_with_large_k():
+    # The native tie-break path cannot serve k > 2048: wherever the existing eager
+    # rules route such a call to CUB, the SM90 rules must too.
+    for num_rows, d, k, dtype in itertools.product(
+        (128, 256, 512, 4096),
+        (16384, 65536, 131072, 262144, 524288),
+        (4096, 8192),
+        (torch.float32, torch.bfloat16, torch.float16),
+    ):
+        if topk(num_rows, d, k, dtype, SMALL, False):
+            assert topk(num_rows, d, k, dtype, SMALL, True)
