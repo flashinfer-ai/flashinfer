@@ -28,9 +28,7 @@ class TopKCapacityRefreshKernel:
     supplied extents, prefixes and capacity, respectively.
     """
 
-    def __init__(
-        self, max_context, max_rows, max_batch, ratio, num_keys, *, max_query_rows=None
-    ):
+    def __init__(self, max_context, max_rows, max_batch, ratio, *, max_query_rows=None):
         self.max_context = max_context
         self.max_rows = max_rows
         self.max_query_rows = max_rows if max_query_rows is None else max_query_rows
@@ -40,7 +38,6 @@ class TopKCapacityRefreshKernel:
         )
         self.max_batch = max_batch
         self.ratio = ratio
-        self.num_keys = num_keys
         self.score_top_k = 0
         self.publish_ctas = max(
             1, (max_rows + _REFRESH_ROWS_PER_CTA - 1) // _REFRESH_ROWS_PER_CTA
@@ -59,11 +56,11 @@ class TopKCapacityRefreshKernel:
         return shared[0]
 
     @cute.jit
-    def _total_capacity_code(self, kv, batches, tidx):
+    def _total_capacity_code(self, kv, batches, tidx, num_keys):
         return cutlass.Int32(0)
 
     @cute.jit
-    def _prefix_code(self, qo, kv, step, shared, tidx, next_n):
+    def _prefix_code(self, qo, kv, step, shared, tidx, next_n, num_keys):
         """Extent bit 1, or the OR of prefix bit 2 and capacity bit 4."""
         supplied_rows = step[0]
         batches = step[1]
@@ -94,7 +91,7 @@ class TopKCapacityRefreshKernel:
                 if (qe > supplied_rows) | (ke - kb > self.max_context):
                     local = local | 4
                 request = request + _REFRESH_THREADS
-            local = local | self._total_capacity_code(kv, batches, tidx)
+            local = local | self._total_capacity_code(kv, batches, tidx, num_keys)
         if cutlass.const_expr(self.max_batch <= 32):
             if tidx < 32:
                 value = cute.arch.warp_redux_sync(local, "or")
@@ -142,6 +139,7 @@ class TopKCapacityRefreshKernel:
         error: cute.Tensor,
         repair_error: cute.Tensor,
         next_n: cutlass.Int32,
+        num_keys: cutlass.Int32,
         ranges,
         score_windows,
     ):
@@ -159,7 +157,7 @@ class TopKCapacityRefreshKernel:
             byte_alignment=16,
         )
         if cutlass.const_expr(ranges is None):
-            code = self._prefix_code(qo, kv, step, shared, tidx, next_n)
+            code = self._prefix_code(qo, kv, step, shared, tidx, next_n, num_keys)
         else:
             local = cutlass.Int32(0)
             if (qo[0] != 0) | (kv[0] != 0):

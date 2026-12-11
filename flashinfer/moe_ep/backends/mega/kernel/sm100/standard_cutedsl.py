@@ -52,6 +52,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
     )
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
     supports_live_token_tuning = True
     _workspace_mismatch = "Standard configuration differs across EP ranks"
     quant_kind: str | None = None
@@ -63,6 +64,21 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
             return BlackwellVariantBackend(config, cls)
         return cls(config)
+
+    def workspace_tuning_backend(self, config, kernel_variant):
+        if config.kernel_variant == "genphase":
+            constraints = self._genphase_constraints()
+            if constraints:
+                config = dataclasses.replace(config, **constraints)
+        if kernel_variant != "genphase":
+            return super().workspace_tuning_backend(config, kernel_variant)
+
+        from .variant_selection import BlackwellVariantBackend
+
+        return BlackwellVariantBackend(
+            dataclasses.replace(config, kernel_variant="genphase", knobs="auto"),
+            type(self),
+        )
 
     def __init__(self, config):
         """Validate selector constraints and initialize output capabilities."""

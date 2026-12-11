@@ -16,6 +16,7 @@ in the record spaces, the device check.
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import pytest
 import torch
@@ -5542,10 +5543,20 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
     assert torch.equal(bits(warm_layer(act, W)), ref)
 
 
+def _finalize_cupti_between_sessions() -> None:
+    """With a CUDA 12 toolkit, a CUDA graph launch crashes in the driver once a process has opened several profiler
+    sessions that leave CUPTI attached between them (a plain torch graph does it too); a session that finalizes CUPTI when
+    it stops does not. The sessions of this file are short and many, so they ask the profiler for the teardown."""
+    cuda = torch.version.cuda
+    if cuda and int(cuda.split(".")[0]) == 12:
+        os.environ.setdefault("TEARDOWN_CUPTI", "1")
+
+
 def _fills(fn) -> int:
     """The fill launches among the CUDA kernels of ``fn()`` (the profiler's view): a zero-fill or a host copy a form takes."""
     from torch.profiler import ProfilerActivity, profile
 
+    _finalize_cupti_between_sessions()
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         fn()
         torch.cuda.synchronize()
@@ -5619,12 +5630,20 @@ def test_layer_forward_captured_in_every_dispatcher_form(pair):
             eager_fills = _fills(lambda: layer(act, W))
             g, out = _capture(layer, act, W)
             nan = float("nan")
-            for _ in range(2):
-                out.fill_(nan)
-                g.replay()
-                torch.cuda.synchronize()
-                assert torch.equal(bits(out), ref), (pair.name, name, mode, form)
-            assert _fills(g.replay) == eager_fills, (pair.name, name, mode, form)
+            try:
+                for _ in range(2):
+                    out.fill_(nan)
+                    g.replay()
+                    torch.cuda.synchronize()
+                    assert torch.equal(bits(out), ref), (pair.name, name, mode, form)
+                assert _fills(g.replay) == eager_fills, (pair.name, name, mode, form)
+            finally:
+                # End this case's captured-resource lifetime before another
+                # eager profile/capture cycle starts. Keep the replay assertions.
+                try:
+                    torch.cuda.synchronize()
+                finally:
+                    g.reset()
             assert torch.equal(bits(layer(act, W)), ref)
     # the forms the dispatcher picks at these shapes where the sm_107 ranking places them: the decode records swapped,
     # the mid records grouped (another part's ranking is recorded, not asserted)

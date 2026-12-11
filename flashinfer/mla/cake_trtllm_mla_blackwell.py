@@ -177,8 +177,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
-    "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9": {
-        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9_kernel.cu",
+    "cake_trtllm_mla_blackwell_e4dd118274f4ce587592": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_e4dd118274f4ce587592_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
@@ -197,8 +197,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
-    "cake_trtllm_mla_blackwell_fc05888047d534767968": {
-        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_fc05888047d534767968_kernel.cu",
+    "cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
@@ -356,7 +356,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "arch": "sm_100a",
         "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_737d83afed0e56250f2a_binding.cu",
         "dependencies": [
-            "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9",
+            "cake_trtllm_mla_blackwell_e4dd118274f4ce587592",
             "cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed",
             "cake_trtllm_mla_blackwell_26168a31cc8a607d8a15",
             "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b",
@@ -382,9 +382,9 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "binding_flags": [
             "-DCAKE_FAMILY_NAME=cake_trtllm_mla_blackwell_family_9257b2d1dd527699d8a4",
             "-DCAKE_PROGRAM_SHIM=cake_host_shim_6e2c12106416ab6e",
-            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_fc05888047d534767968_sm_103a_32a1975e851a",
+            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6_sm_103a_32a1975e851a",
         ],
-        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
+        "dependencies": ["cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_splitkv_direct",
     },
@@ -450,7 +450,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
     "cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1": {
         "arch": "sm_100a",
         "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1_binding.cu",
-        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
+        "dependencies": ["cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_splitkv_direct",
     },
@@ -480,14 +480,14 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "binding_flags": [
             "-DCAKE_FAMILY_NAME=cake_trtllm_mla_blackwell_family_d5290af7ebbae835455a",
             "-DCAKE_PROGRAM_SHIM=cake_host_shim_01a8ed8aa21db44c",
-            "-DCAKE_VARIANT_NS_0=variant_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9_sm_103a_32a1975e851a",
+            "-DCAKE_VARIANT_NS_0=variant_cake_trtllm_mla_blackwell_e4dd118274f4ce587592_sm_103a_32a1975e851a",
             "-DCAKE_VARIANT_NS_1=variant_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed_sm_103a_b314ebedc258",
             "-DCAKE_VARIANT_NS_2=variant_cake_trtllm_mla_blackwell_26168a31cc8a607d8a15_sm_103a_b314ebedc258",
             "-DCAKE_VARIANT_NS_3=variant_cake_trtllm_mla_blackwell_a310b2fcce209bd2556b_sm_103a_b314ebedc258",
             "-DCAKE_SPLITKV_PREFETCH_ALL_MAX_ROWS=7",
         ],
         "dependencies": [
-            "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9",
+            "cake_trtllm_mla_blackwell_e4dd118274f4ce587592",
             "cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed",
             "cake_trtllm_mla_blackwell_26168a31cc8a607d8a15",
             "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b",

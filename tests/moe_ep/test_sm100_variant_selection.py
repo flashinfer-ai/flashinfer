@@ -171,7 +171,7 @@ def test_installed_selection_survives_publication_failure(
     monkeypatch.setattr(selection, "validate_context", lambda _: None)
     monkeypatch.setattr(knob_cache, "_key", lambda _: {})
     backend._config = SimpleNamespace(enable_in_kernel_fc2_reduce=False)
-    backend._eligible = lambda _: {"genphase": None}
+    backend._eligible = lambda _, kernel_variant: {"genphase": None}
     backend._cache_identity = lambda _: ("cache",)
     backend._identity = lambda _: ("tuned",)
     selection_protocol._execution = lambda _: SimpleNamespace(contract=lambda: {})

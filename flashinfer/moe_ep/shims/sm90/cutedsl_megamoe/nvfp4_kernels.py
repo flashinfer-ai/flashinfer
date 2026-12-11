@@ -678,3 +678,47 @@ class Sm90MegaMoESwapABNvfp4Fp8Kernel(
         if self.fp8_scale_mode != "mxfp4_hybrid":
             raise NotImplementedError("NVFP4 requires fp8_scale_mode='mxfp4_hybrid'")
         self.nvfp4_conversion = nvfp4_conversion
+
+
+from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_megamoe_kernel_fp8 import (  # noqa: E402
+    Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+)
+
+
+class Sm90MegaMoESwapABNvfp4Fp8PushKernel(
+    Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+    Sm90SwapABSwigluNvfp4Fp8Fc12Kernel,
+):
+    """Hopper SM90 packed NVFP4-weight x FP8-activation Swap-AB Push MegaMoE."""
+
+    def __init__(
+        self,
+        *args,
+        mxfp4_fc2_tail_n8: bool = False,
+        mxfp4_fc1_ready_mode: str = "tile",
+        mxfp4_fc2_row_store: bool = False,
+        nvfp4_fc1_k256_overlap: bool = False,
+        nvfp4_conversion: Nvfp4ConversionLayout = NVFP4_DEFAULT_CONVERSION,
+        **kwargs,
+    ) -> None:
+        if not isinstance(nvfp4_conversion, Nvfp4ConversionLayout):
+            raise ValueError("nvfp4_conversion must be an Nvfp4ConversionLayout")
+        super().__init__(
+            *args,
+            mxfp4_fc2_tail_n8=mxfp4_fc2_tail_n8,
+            mxfp4_fc1_ready_mode=mxfp4_fc1_ready_mode,
+            mxfp4_fc2_row_store=mxfp4_fc2_row_store,
+            **kwargs,
+        )
+        if not isinstance(nvfp4_fc1_k256_overlap, bool):
+            raise ValueError("nvfp4_fc1_k256_overlap must be a bool")
+        if nvfp4_fc1_k256_overlap and (
+            self.fp8_scale_mode != "mxfp4_hybrid"
+            or self.mma_tiler[2] != 256
+            or self.pingpong
+        ):
+            raise ValueError("NVFP4 FC1 overlap requires hybrid K256 without pingpong")
+        self.nvfp4_fc1_k256_overlap = nvfp4_fc1_k256_overlap
+        if self.fp8_scale_mode != "mxfp4_hybrid":
+            raise NotImplementedError("NVFP4 requires fp8_scale_mode='mxfp4_hybrid'")
+        self.nvfp4_conversion = nvfp4_conversion

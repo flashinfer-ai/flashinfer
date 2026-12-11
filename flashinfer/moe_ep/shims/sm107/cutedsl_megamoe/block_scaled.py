@@ -186,6 +186,9 @@ class Sm107BlockScaledMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    genphase_pusher_ctas: tuple[int, int] | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
@@ -217,6 +220,19 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(f"unsupported kernel_variant {self.kernel_variant!r}.")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported combine_dtype {self.combine_dtype!r}.")
+        if self.genphase_pusher_ctas is not None:
+            counts = self.genphase_pusher_ctas
+            if (
+                self.kernel_variant != "genphase"
+                or type(counts) is not tuple
+                or len(counts) != 2
+                or any(type(count) is not int for count in counts)
+                or not 0 < counts[1] < counts[0]
+            ):
+                raise ValueError(
+                    "genphase_pusher_ctas requires GenPhase and a (total, scale) pair "
+                    "with 0 < scale < total."
+                )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
         if self.combine_dtype != "bf16" and self.reduce_topk_in_kernel:
@@ -401,8 +417,16 @@ class Sm107BlockScaledMoeConfig:
         mode, hint = self.schedule_policy
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
-        if hint is not None and (type(hint) is not int or hint <= 0):
-            raise ValueError("schedule hint must be a positive Python integer or None.")
+        if hint is not None:
+            if mode == "decode":
+                if type(hint) is not int or not 0 <= hint < 65536:
+                    raise ValueError(
+                        "Decode FC1 lead must be an int in [0, 65535] or None."
+                    )
+            elif type(hint) is not int or hint <= 0:
+                raise ValueError(
+                    "schedule hint must be a positive Python integer or None."
+                )
         if self.work_id_mode not in ("grid_stride", "atomic_counter"):
             raise ValueError(f"unknown work_id_mode {self.work_id_mode!r}.")
         if self.token_back_mode not in (
@@ -419,13 +443,10 @@ class Sm107BlockScaledMoeConfig:
                 f"schedule_policy {mode!r} requires work_id_mode='atomic_counter'."
             )
         if mode == "decode" and (
-            self.kernel_variant != "genphase"
-            or self.shared_expert is not None
-            or self.batch_invariant
+            self.kernel_variant != "genphase" or self.batch_invariant
         ):
             raise ValueError(
-                "schedule_policy 'decode' requires GenPhase, no shared expert, "
-                "and batch_invariant=False."
+                "schedule_policy 'decode' requires GenPhase and batch_invariant=False."
             )
         if len(self.epi_flag_batches) != 2:
             raise ValueError("epi_flag_batches requires (FC1, FC2) values.")
@@ -478,11 +499,17 @@ class Sm107BlockScaledMoeConfig:
                     )
                 )
             )
-            if (
-                self.cluster_shape_mn != (4, 1) and not n64_decode
-            ) or self.fallback_cluster_shape_mn is not None:
+            wide_decode = (
+                mode == "decode"
+                and self.cluster_shape_mn == (2, 1)
+                and tiler[1] in (128, 256)
+            )
+            if self.fallback_cluster_shape_mn is not None or (
+                self.cluster_shape_mn != (4, 1) and not (n64_decode or wide_decode)
+            ):
                 raise ValueError(
-                    "GenPhase requires uniform cluster (4, 1), or an admitted N64 decode geometry at (2, 1) or (4, 1)."
+                    "GenPhase requires a uniform cluster. Cluster (2, 1) is supported "
+                    "for Decode at N128/N256 and MXFP8 E4M3 at N64."
                 )
             if not self.fc2_use_bulk:
                 raise ValueError("GenPhase requires fc2_use_bulk=True.")
@@ -1052,6 +1079,10 @@ class Sm107BlockScaledSymmBuffer:
         if cfg.kernel_variant == "inference":
             impl_fields["epilogue_warpgroups"] = cfg.epilogue_warpgroups
             impl_fields["combine_dedup"] = cfg.combine_dedup
+        elif cfg.genphase_pusher_ctas is not None:
+            (impl_fields["pusher_cta_count"], impl_fields["sf_pusher_cta_count"]) = (
+                cfg.genphase_pusher_ctas
+            )
         if cfg.shared_expert is not None:
             for name, value in (
                 ("shared_l2_position", cfg.shared_expert.l2_position),
@@ -1456,6 +1487,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
     epilogue_warpgroups: int = 1,
     shared_expert: Sm107SharedExpertConfig | None = None,
     combine_dedup: bool = False,
+    genphase_pusher_ctas: tuple[int, int] | None = None,
 ) -> Sm107BlockScaledSymmBuffer:
     """Allocate the SM107 block-scaled mega session workspace.
 
@@ -1504,6 +1536,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
         epilogue_warpgroups=epilogue_warpgroups,
         shared_expert=shared_expert,
         combine_dedup=combine_dedup,
+        genphase_pusher_ctas=genphase_pusher_ctas,
     )
     return Sm107BlockScaledSymmBuffer(config, process_group=process_group)
 

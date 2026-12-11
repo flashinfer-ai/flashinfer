@@ -1104,6 +1104,9 @@ def build_nvfp4_launch_io(
         ("route_map", route_map),
         ("num_non_exiting_ctas", num_non_exiting_ctas),
         ("total_num_padded_tokens", total_num_padded_tokens),
+        ("output1_scale_scalar", output1_scale_scalar),
+        ("output1_scale_gate_scalar", output1_scale_gate_scalar),
+        ("output2_scale_scalar", output2_scale_scalar),
     ):
         if c_row_stride and (
             tensor is output_buf
@@ -2678,6 +2681,9 @@ def build_fp8_per_tensor_launch_io(
         ("route_map", route_map),
         ("num_non_exiting_ctas", num_non_exiting_ctas),
         ("total_num_padded_tokens", total_num_padded_tokens),
+        ("output1_scale_scalar", output1_scale_scalar),
+        ("output1_scale_gate_scalar", output1_scale_gate_scalar),
+        ("output2_scale_scalar", output2_scale_scalar),
     ):
         # A strided output is a column slice, non-contiguous by construction;
         # its layout is checked against the declared stride below instead.

@@ -84,16 +84,18 @@ def _to_bf16_pair(accum, loc=None, ip=None):
     )
 
 
-def _bf16_vector(pointer):
-    # Every row and per-thread offset is a multiple of eight BF16 elements.
+def _bf16_vector(pointer, vector_bits: int = 128):
+    # Every row and per-thread offset is aligned to 8 (128b) or 16 (256b) BF16 elements.
+    words = vector_bits // 32
+    align = vector_bits // 8
     return cute.make_tensor(
         cute.make_ptr(
             cutlass.Uint32,
             pointer.toint(),
             pointer.memspace,
-            assumed_align=16,
+            assumed_align=align,
         ),
-        cute.make_layout((4,)),
+        cute.make_layout((words,)),
     )
 
 
@@ -107,13 +109,24 @@ class _MoeFinalizeKernel:
         input_is_expanded: bool,
         vectors_per_thread: int = 1,
         slot_batch: int = 1,
+        vector_bits: int = 128,
     ):
+        if vector_bits not in (128, 256):
+            raise ValueError(f"Unsupported finalize vector_bits: {vector_bits}")
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.threads = threads
         self.vectors_per_thread = vectors_per_thread
         self.slot_batch = slot_batch
-        tile_width = threads * 8 * vectors_per_thread
+        self.vector_bits = vector_bits
+        self.words_per_vector = vector_bits // 32
+        self.elems_per_vector = vector_bits // 16
+        if hidden_size % self.elems_per_vector != 0:
+            raise ValueError(
+                f"hidden_size ({hidden_size}) must be divisible by "
+                f"{self.elems_per_vector} for {vector_bits}-bit finalize"
+            )
+        tile_width = threads * self.elems_per_vector * vectors_per_thread
         self.hidden_tiles = (hidden_size + tile_width - 1) // tile_width
         self.check_column_bounds = (hidden_size % tile_width) != 0
         self.enable_pdl = enable_pdl
@@ -145,22 +158,28 @@ class _MoeFinalizeKernel:
     def kernel(self, input_ptr, output_ptr, mapping, scales):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        elems_per_vec: cutlass.Constexpr[int] = self.elems_per_vector
+        words_per_vec: cutlass.Constexpr[int] = self.words_per_vector
         if cutlass.const_expr(self.hidden_tiles == 1):
             token_idx = bidx
-            column = tidx * 8
+            column = tidx * elems_per_vec
         else:
             token_idx = bidx // self.hidden_tiles
             column = (
                 bidx % self.hidden_tiles * self.threads * self.vectors_per_thread + tidx
-            ) * 8
+            ) * elems_per_vec
         route_base = cutlass.Int64(token_idx) * self.top_k
 
         rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
         weights = cute.make_rmem_tensor((self.top_k,), cutlass.Float32)
-        accum = cute.make_rmem_tensor((4, self.vectors_per_thread), cutlass.Uint64)
+        accum = cute.make_rmem_tensor(
+            (words_per_vec, self.vectors_per_thread), cutlass.Uint64
+        )
         accum.fill(0)
         copy_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128
+            cute.nvgpu.CopyUniversalOp(),
+            cutlass.Uint32,
+            num_bits_per_copy=self.vector_bits,
         )
 
         # The caller guarantees routing is ready before FC2 signals us.
@@ -182,7 +201,7 @@ class _MoeFinalizeKernel:
                     self.slot_batch, self.top_k - slot_base
                 )
                 batch_vals = cute.make_rmem_tensor(
-                    (4, self.vectors_per_thread, batch_len), cutlass.Uint32
+                    (words_per_vec, self.vectors_per_thread, batch_len), cutlass.Uint32
                 )
                 for b in cutlass.range_constexpr(batch_len):
                     slot: cutlass.Constexpr[int] = slot_base + b
@@ -192,7 +211,9 @@ class _MoeFinalizeKernel:
                         else:
                             row = cutlass.Int64(rows[slot])
                         for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                            vector_column = column + vector * self.threads * 8
+                            vector_column = (
+                                column + vector * self.threads * elems_per_vec
+                            )
                             if (
                                 cutlass.const_expr(not self.check_column_bounds)
                                 or vector_column < self.hidden_size
@@ -200,7 +221,7 @@ class _MoeFinalizeKernel:
                                 offset = row * self.hidden_size + vector_column
                                 cute.copy(
                                     copy_atom,
-                                    _bf16_vector(input_ptr + offset),
+                                    _bf16_vector(input_ptr + offset, self.vector_bits),
                                     batch_vals[(None, vector, b)],
                                 )
                 for b in cutlass.range_constexpr(batch_len):
@@ -208,12 +229,14 @@ class _MoeFinalizeKernel:
                     if rows[slot] >= 0:
                         w = weights[slot]
                         for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                            vector_column = column + vector * self.threads * 8
+                            vector_column = (
+                                column + vector * self.threads * elems_per_vec
+                            )
                             if (
                                 cutlass.const_expr(not self.check_column_bounds)
                                 or vector_column < self.hidden_size
                             ):
-                                for element in cutlass.range_constexpr(4):
+                                for element in cutlass.range_constexpr(words_per_vec):
                                     if cutlass.const_expr(slot == 0):
                                         accum[element, vector] = _mul_bf16_pair(
                                             batch_vals[element, vector, b], w
@@ -225,7 +248,7 @@ class _MoeFinalizeKernel:
                                             accum[element, vector],
                                         )
         else:
-            values = cute.make_rmem_tensor((4,), cutlass.Uint32)
+            values = cute.make_rmem_tensor((words_per_vec,), cutlass.Uint32)
             for slot in cutlass.range_constexpr(self.top_k):
                 if cutlass.const_expr(self.input_is_expanded):
                     row = route_base + slot
@@ -234,16 +257,18 @@ class _MoeFinalizeKernel:
                 if rows[slot] >= 0:
                     w = weights[slot]
                     for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                        vector_column = column + vector * self.threads * 8
+                        vector_column = column + vector * self.threads * elems_per_vec
                         if (
                             cutlass.const_expr(not self.check_column_bounds)
                             or vector_column < self.hidden_size
                         ):
                             offset = row * self.hidden_size + vector_column
                             cute.copy(
-                                copy_atom, _bf16_vector(input_ptr + offset), values
+                                copy_atom,
+                                _bf16_vector(input_ptr + offset, self.vector_bits),
+                                values,
                             )
-                            for element in cutlass.range_constexpr(4):
+                            for element in cutlass.range_constexpr(words_per_vec):
                                 if cutlass.const_expr(slot == 0):
                                     accum[element, vector] = _mul_bf16_pair(
                                         values[element], w
@@ -253,17 +278,21 @@ class _MoeFinalizeKernel:
                                         values[element], w, accum[element, vector]
                                     )
 
-        out_values = cute.make_rmem_tensor((4,), cutlass.Uint32)
+        out_values = cute.make_rmem_tensor((words_per_vec,), cutlass.Uint32)
         for vector in cutlass.range_constexpr(self.vectors_per_thread):
-            vector_column = column + vector * self.threads * 8
+            vector_column = column + vector * self.threads * elems_per_vec
             if (
                 cutlass.const_expr(not self.check_column_bounds)
                 or vector_column < self.hidden_size
             ):
-                for element in cutlass.range_constexpr(4):
+                for element in cutlass.range_constexpr(words_per_vec):
                     out_values[element] = _to_bf16_pair(accum[element, vector])
                 offset = cutlass.Int64(token_idx) * self.hidden_size + vector_column
-                cute.copy(copy_atom, out_values, _bf16_vector(output_ptr + offset))
+                cute.copy(
+                    copy_atom,
+                    out_values,
+                    _bf16_vector(output_ptr + offset, self.vector_bits),
+                )
 
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
@@ -274,8 +303,9 @@ def _select_finalize_config(
     hidden_size: int,
     top_k: int,
     expected_active_slots: int | None = None,
-) -> tuple[int, int, int]:
-    """Choose (threads, vectors_per_thread, slot_batch)."""
+    align_32: bool = False,
+) -> tuple[int, int, int, int]:
+    """Choose (threads, vectors_per_thread, slot_batch, vector_bits)."""
     # Decode (<= 512 tokens): spread across SMs with exact 256/512-element CTAs
     # and issue up to 8 top-k expert-row loads in flight per batch to hide DRAM
     # latency on high-top-k models.
@@ -285,21 +315,24 @@ def _select_finalize_config(
         elif num_tokens < 128:
             threads = 64
         else:
-            # Widen the CTA tile at 128..512 tokens to halve grid size and
-            # avoid PDL metadata contention with the still-running FC2 grid.
+            # Widen the CTA tile at 128..512 tokens to halve grid size (and
+            # reduce PDL metadata contention with FC2 while PDL is active at
+            # < 512 tokens).
             threads = 128 if hidden_size % 1024 == 0 else 64
         slot_batch = min(top_k, 8) if top_k <= 32 else 1
-        return threads, 1, slot_batch
+        return threads, 1, slot_batch, 128
 
     if num_tokens <= 1024:
         threads = 64 if hidden_size % 512 == 0 else 128
         slot_batch = min(top_k, 4) if top_k <= 32 else 1
-        return threads, 1, slot_batch
+        return threads, 1, slot_batch, 128
 
-    # Prefill (> 1024 tokens): derive (threads, vectors_per_thread, slot_batch)
-    # from the per-thread register budget (~2*top_k + (8 + 4*slot_batch)*v)
-    # and exact hidden-dimension divisibility.
+    # Prefill (> 1024 tokens): prefer 256-bit (16 BF16/vec) loads/stores when
+    # storage is 32-byte aligned and the hidden dimension tiles cleanly, then
+    # fall back to 128-bit tiles derived from the per-thread register budget.
     if expected_active_slots is not None and expected_active_slots >= 4 and top_k <= 32:
+        if align_32 and hidden_size % 1024 == 0:
+            return 64, 1, min(top_k, 4), 256
         # Dense local routing (TP / small EP): batch independent expert-row
         # loads to hide HBM latency. Prefer a single CTA per token first,
         # then exact multi-CTA tiles.
@@ -316,7 +349,7 @@ def _select_finalize_config(
                     1 <= full_v <= 8
                     and 2 * top_k + (8 + 4 * slot_batch) * full_v <= reg_budget
                 ):
-                    return threads, full_v, slot_batch
+                    return threads, full_v, slot_batch, 128
         for threads in (128, 64):
             unit = threads * 8
             if hidden_size % unit != 0:
@@ -327,19 +360,29 @@ def _select_finalize_config(
                 max_v = (reg_budget - 2 * top_k) // (8 + 4 * slot_batch)
                 for v in range(min(max_v, 4), 0, -1):
                     if hidden_size % (unit * v) == 0:
-                        return threads, v, slot_batch
+                        return threads, v, slot_batch, 128
 
-    # Sparse EP or unknown density: slot_batch=1 preserves full occupancy.
-    # Keep register pressure under the spill threshold while covering
-    # hidden_size in one CTA when an exact vector tile fits.
+    # Sparse EP or unknown density: prefer a single 256-bit CTA per token when
+    # hidden_size divides cleanly within the register budget (halving redundant
+    # routing-metadata reads per CTA and doubling HBM transaction width).
+    if align_32:
+        for threads in (64, 128):
+            unit = threads * 16
+            if hidden_size % unit == 0:
+                v = hidden_size // unit
+                if 1 <= v <= 2 and 2 * top_k + 16 * v <= 80:
+                    return threads, v, 1, 256
+
+    # Otherwise keep register pressure under the spill threshold with 128-bit
+    # vectors while covering hidden_size in one CTA when an exact tile fits.
     max_v_sparse = max(1, (80 - 2 * top_k) // 12)
     for threads in (128, 64):
         unit = threads * 8
         if hidden_size % unit == 0:
             v = hidden_size // unit
             if 2 <= v <= min(max_v_sparse, 6):
-                return threads, v, 1
-    return 128, 4, 1
+                return threads, v, 1, 128
+    return 128, 4, 1, 128
 
 
 def moe_unpermute(
@@ -404,9 +447,15 @@ def moe_unpermute(
     if num_tokens == 0:
         return
 
-    threads, vectors_per_thread, slot_batch = _select_finalize_config(
-        num_tokens, hidden_size, top_k, expected_active_slots
+    align_32 = permuted_input.data_ptr() % 32 == 0 and output.data_ptr() % 32 == 0
+    threads, vectors_per_thread, slot_batch, vector_bits = _select_finalize_config(
+        num_tokens, hidden_size, top_k, expected_active_slots, align_32=align_32
     )
+    # On large multi-wave grids (>= 512 tokens), launching tens of thousands
+    # of finalize CTAs as a PDL secondary grid incurs heavy griddepcontrol_wait
+    # serialization that far outweighs the ~1-2us metadata prefetch overlap.
+    effective_pdl = enable_pdl and num_tokens < 512
+    ptr_align = vector_bits // 8
     cache_key = (
         output.device.index,
         hidden_size,
@@ -415,7 +464,8 @@ def moe_unpermute(
         threads,
         vectors_per_thread,
         slot_batch,
-        enable_pdl,
+        vector_bits,
+        effective_pdl,
         input_is_expanded,
     )
     with torch.cuda.device(output.device):
@@ -425,13 +475,13 @@ def moe_unpermute(
                 cutlass.BFloat16,
                 permuted_input.data_ptr(),
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                assumed_align=ptr_align,
             ),
             make_ptr(
                 cutlass.BFloat16,
                 output.data_ptr(),
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                assumed_align=ptr_align,
             ),
             make_ptr(
                 cutlass.Int32,
@@ -450,10 +500,11 @@ def moe_unpermute(
                 hidden_size,
                 top_k,
                 threads,
-                enable_pdl,
+                effective_pdl,
                 input_is_expanded,
                 vectors_per_thread,
                 slot_batch,
+                vector_bits,
             )
             compiled = cute.compile(kernel, *pointers, num_tokens, stream)
             _kernel_cache[cache_key] = compiled

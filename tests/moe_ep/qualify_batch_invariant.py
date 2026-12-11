@@ -22,6 +22,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 LEAN_DIR = ROOT / "flashinfer/batch_invariant/lean"
 FAMILIES = ("bf16", "nvfp4", "mxfp4", "mxfp8", "a16")
+SUPPORTED_CAPABILITIES = {(10, 0), (10, 3), (10, 7)}
 
 
 def suite_files(suite, families):
@@ -68,17 +69,20 @@ def require_lean():
     return lake
 
 
-def preflight_gpu(world_size, expected_arch=None):
+def preflight_gpu(world_size, expected_arch=None, *, allow_unsupported=False):
     import torch
 
     if torch.cuda.device_count() < world_size:
         raise RuntimeError(f"BI qualification needs {world_size} physical visible GPUs")
     capabilities = [torch.cuda.get_device_capability(i) for i in range(world_size)]
-    if len(set(capabilities)) != 1 or capabilities[0] not in (
-        (10, 0),
-        (10, 3),
-        (10, 7),
+    homogeneous = len(set(capabilities)) == 1
+    if (
+        homogeneous
+        and capabilities[0] not in SUPPORTED_CAPABILITIES
+        and allow_unsupported
     ):
+        return None
+    if not homogeneous or capabilities[0] not in SUPPORTED_CAPABILITIES:
         raise RuntimeError(
             f"BI qualification needs one homogeneous supported architecture: {capabilities}"
         )
@@ -137,14 +141,103 @@ def supported_case(nodeid, params, arch):
     return True
 
 
+def _native_case_supported(item, arch):
+    params = getattr(getattr(item, "callspec", None), "params", {})
+    if str(params.get("kind", "")).startswith("w8a16"):
+        from flashinfer.moe_ep.core.validation.common import (
+            is_bf16_mxfp8_cutedsl_supported,
+        )
+
+        if not is_bf16_mxfp8_cutedsl_supported():
+            return False
+    return supported_case(item.nodeid, params, arch)
+
+
+def configure_native_qualification(config, items, capability, collecting):
+    """Preserve BI qualification while the native runner owns rank launching."""
+    import pytest
+
+    from scripts.infra.test_sharding.gpu_resources import (
+        matches_gpu_mode,
+        resources_for_item,
+    )
+
+    arch = f"sm_{capability[0]}{capability[1]}"
+    retained, excluded, qualified = [], [], []
+    for item in items:
+        if item.get_closest_marker("megamoe_bi") is None or not matches_gpu_mode(
+            item, "multi"
+        ):
+            retained.append(item)
+            continue
+        if capability not in SUPPORTED_CAPABILITIES or _native_case_supported(
+            item, arch
+        ):
+            retained.append(item)
+            qualified.append(item)
+        else:
+            excluded.append(item)
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
+        items[:] = retained
+    if collecting or config.option.collectonly or not qualified:
+        return
+    if os.environ.get("MEGA_NO_DIST") == "1":
+        raise pytest.UsageError("BI qualification requires MEGA_NO_DIST unset")
+    requirements = [resources_for_item(item) for item in qualified]
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world < 2 or any(
+        resources is None
+        or resources.launcher != "torchrun"
+        or resources.count != world
+        or resources.ranks != world
+        for resources in requirements
+    ):
+        raise pytest.UsageError(
+            "BI qualification needs the declared physical torchrun group"
+        )
+    if preflight_gpu(world, allow_unsupported=True) is None:
+        # Keep planned IDs so every rank can report unavailable coverage.
+        mark = pytest.mark.skip(reason="MegaMoE BI requires SM100, SM103 or SM107")
+        for item in qualified:
+            item.add_marker(mark)
+        return
+    gate = QualificationGate(
+        arch, {item.nodeid.split("::", 1)[0] for item in qualified}
+    )
+    gate.selected_nodeids = {item.nodeid for item in qualified}
+    config.pluginmanager.register(gate, "megamoe-bi-qualification")
+
+
 class QualificationGate:
     def __init__(self, arch=None, expected_sources=()):
+        # Planning can run before the test environment is installed.
+        import pytest
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(item, call):
+            report = yield
+            if report.skipped and (
+                self.selected_nodeids is None or item.nodeid in self.selected_nodeids
+            ):
+                # The native runner consumes case artifacts as well as exit status.
+                self.skipped.append(report.nodeid)
+                report.outcome = "failed"
+                report.longrepr = (
+                    f"BI qualification forbids skipped cases: {report.longrepr}"
+                )
+                if hasattr(report, "wasxfail"):
+                    del report.wasxfail
+            return report
+
+        self.pytest_runtest_makereport = pytest_runtest_makereport
         self.arch = arch
         self.passed = 0
         self.skipped = []
         self.deselected = []
         self.expected_sources = set(expected_sources)
         self.passed_sources = set()
+        self.selected_nodeids = None
 
     def pytest_collection_modifyitems(self, config, items):
         if self.arch is None:
@@ -165,6 +258,11 @@ class QualificationGate:
             self.skipped.append(report.nodeid)
 
     def pytest_runtest_logreport(self, report):
+        if (
+            self.selected_nodeids is not None
+            and report.nodeid not in self.selected_nodeids
+        ):
+            return
         if report.skipped:
             self.skipped.append(report.nodeid)
         elif report.when == "call" and report.passed:
