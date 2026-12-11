@@ -3696,7 +3696,11 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 / H200 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3 or FA2.
+
+    Batches whose requests are all <= 64 tokens (planned on FA2) need a group of
+    4 or more: at group 2 cuDNN's short-row plan loses to FA2.
+    """
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3705,12 +3709,13 @@ def _hopper_paged_auto_cudnn(
         and q_dtype in (torch.float16, torch.bfloat16)
         and head_dim_qk == head_dim_vo == 256
         and 1 <= batch <= 32
-        and 16 <= hq <= 48
+        and 8 <= hq <= 48
         and hk > 0
         and hq % hk == 0
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
-        and 65 <= max_q <= 16384
+        and 1 <= max_q <= 16384
+        and (max_q > 64 or (causal and hq // hk >= 4))
         # Keys beyond 32768 and the H200 were qualified only for causal attention.
         and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
@@ -3738,7 +3743,7 @@ def _hopper_paged_auto_cudnn(
         q * (2 * kv - q + 1) // 2 if causal else q * kv
         for q, kv in zip(queries, lengths, strict=True)
     )
-    if paired_work < 1 << 24:
+    if paired_work < 1 << 22:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
     # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
@@ -3750,6 +3755,13 @@ def _hopper_paged_auto_cudnn(
             or (causal and get_device_name(device) == "NVIDIA H200")
         )
         and _cudnn_supports_paged_auto()
+    )
+
+
+def _fa2_planned_paged_auto_cudnn(*args, causal=True):
+    """FA2-planned plans: Blackwell's rule, or Hopper's for its short batches (<= 64 tokens)."""
+    return _blackwell_paged_auto_cudnn(*args) or _hopper_paged_auto_cudnn(
+        *args, causal=causal
     )
 
 
@@ -3776,12 +3788,13 @@ def _blackwell_paged_auto_cudnn(
     kv_lens,
     seq_lens_q=None,
 ):
-    """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
+    """Causal paged prefill on B200 / B300 / Rubin: cuDNN once the attended work amortizes its launch.
 
-    Short-query batches (every request <= 128 tokens) reach cuDNN only with an
-    HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
-    (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
-    and lose to FA2.
+    Short-query batches (every request <= 128 tokens) reach cuDNN on B200 / B300
+    only with a power-of-two group, at most 64 requests and a cache of 4K or
+    more (2K with a group of 8 or more at D >= 128; 32K at most with an NHD
+    cache, which has no short-row plan). Rubin's short-row plans do not pack
+    or split yet, so Rubin keeps them on FA2.
     """
     if not (
         layout in ("HND", "NHD")
@@ -3827,19 +3840,20 @@ def _blackwell_paged_auto_cudnn(
         # Never read device lengths back to the host; bound the work instead.
         work = hq * total_q * max_kv
         longest = max_kv
+    cc = get_compute_capability(device)
     short = max(queries) <= 128
     group = hq // hk
     if short and not (
-        layout == "HND"
+        cc != (10, 7)
         and group & (group - 1) == 0
         and batch <= 64
-        and longest >= 2048
-        and (head_dim_qk == 128 or longest <= 32768)
+        and (longest >= 4096 or (longest >= 2048 and group >= 8 and head_dim_qk >= 128))
+        and (layout == "HND" or longest <= 32768)
     ):
         return False
     return (
-        work >= 4 * 1024 * 1024
-        and get_compute_capability(device) in ((10, 0), (10, 3))
+        work >= 2 * 1024 * 1024
+        and cc in ((10, 0), (10, 3), (10, 7))
         and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
     )
 
@@ -5671,7 +5685,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if auto_backend is not None:
             planned_backend = auto_backend
             cudnn_admission = (
-                _blackwell_paged_auto_cudnn
+                functools.partial(_fa2_planned_paged_auto_cudnn, causal=causal)
                 if planned_backend == "fa2"
                 else functools.partial(_hopper_paged_auto_cudnn, causal=causal)
             )
@@ -5878,9 +5892,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # Rounding whole powers of two can hide an underfilled grid.
             q_tile = 128 // (num_qo_heads // num_kv_heads)
             bounds = (
-                # Preserve the short-query occupancy class instead of declaring
-                # Q64 as Q128. Larger classes retain the existing tile buckets.
-                64
+                # Short-Q classes 16 / 32 / 64: cuDNN sizes the packed GQA grid
+                # from the declared Q, so Q64 for a 16-token chunk runs up to
+                # 3.4x slower, and a declared Q below 16 selects a far slower plan.
+                max(16, 1 << (int(self._max_q_len) - 1).bit_length())
                 if self._max_q_len <= 64
                 else max(128, ((int(self._max_q_len) + q_tile - 1) // q_tile) * q_tile),
                 1 << (int(self._max_kv_len) - 1).bit_length(),
