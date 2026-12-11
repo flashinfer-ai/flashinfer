@@ -829,6 +829,11 @@ class CudnnBatchInvariantAttention:
                 "one KV range per request, rows from 0",
             )
         spans = kv_host[1:] - kv_host[:-1]
+        q_lens = qo_host[1:] - qo_host[:-1]
+        if bool((q_lens < 0).any()) or bool((spans < 0).any()):
+            raise unsupported(
+                CLASS, "a decreasing qo_indptr / kv_indptr", "non-decreasing offsets"
+            )
         page = 1
         if self.kind == "ragged":
             if block_tables is not None:
@@ -842,6 +847,14 @@ class CudnnBatchInvariantAttention:
                     CLASS,
                     "a paged plan without kv_indices / kv_last_page_len",
                     "the paged KV CSR triple",
+                )
+            if not sizing and (
+                int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1])
+            ):  # host metadata only: every plan, trusted or not
+                raise unsupported(
+                    CLASS,
+                    f"kv_indptr up to {int(kv_host[-1])} over {kv_indices.numel()} page indices",
+                    "kv_indptr within kv_indices",
                 )
             if (
                 block_tables is not None and not sizing
@@ -863,14 +876,6 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
-            if not sizing and (
-                int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1])
-            ):  # host metadata only: every plan, trusted or not
-                raise unsupported(
-                    CLASS,
-                    f"kv_indptr up to {int(kv_host[-1])} over {kv_indices.numel()} page indices",
-                    "kv_indptr within kv_indices",
-                )
             # a captured wrapper's later plans trust the page ids (prefill, and the fast decode replan); a full decode
             # replan reads them back, since a replay reads them without a run() in between
             if not sizing and not (
@@ -886,11 +891,6 @@ class CudnnBatchInvariantAttention:
                         "page indices >= 0",
                     )
                 max_page = int(used.max()) if used.numel() else -1
-        q_lens = qo_host[1:] - qo_host[:-1]
-        if bool((q_lens < 0).any()) or bool((spans < 0).any()):
-            raise unsupported(
-                CLASS, "a decreasing qo_indptr / kv_indptr", "non-decreasing offsets"
-            )
         null = (kv_lens == 0) & (q_lens > 0)
         if self.kind != "decode":
             if causal and bool((q_lens > kv_lens).any()):
@@ -1448,6 +1448,11 @@ class CudnnBatchInvariantAttention:
             if return_lse
             else None
         )
+        if self.graph and self._fixed is not None and self.kind != "ragged":
+            # after every check: the smallest pool of the wrapper's accepted runs bounds a full decode replan
+            self._fixed["pool"] = min(
+                self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
+            )
         if thd_graph and stats is not None:
             stats.zero_()  # rows past the plan's stay zero in the transposed (HN) copy
         if T:
@@ -1537,11 +1542,6 @@ class CudnnBatchInvariantAttention:
                 raise unsupported(
                     CLASS, f"a K / V cache {tuple(x.shape)} on {x.device}", want
                 )
-        if self.graph and self._fixed is not None and self.kind != "ragged":
-            # the smallest pool of the wrapper's runs: a later run never relaxes a capture's bound on full decode replans
-            self._fixed["pool"] = min(
-                self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
-            )
 
     # ------------------------------------------------------------------ the cuDNN graph
     def _kv_view(self, x: torch.Tensor, fp4: bool = False, unit: bool = False):

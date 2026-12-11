@@ -954,6 +954,45 @@ def test_cuda_graph_decode_full_replan_checks_page_indices():
     bad[1] = _GRAPH_POOL
     with pytest.raises(BatchInvariantUnsupportedError, match="page"):
         w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    # a run refused after its cache check (a wrong out) does not tighten the bound either
+    top = int(indices.max())
+    if top + 1 < _GRAPH_POOL:
+        with pytest.raises(BatchInvariantUnsupportedError):
+            w.run(q, cache[: top + 1], out=torch.empty(1, device="cuda"))
+        ok = indices.clone()
+        ok[1] = top + 1
+        w.plan(indptr, ok, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+
+
+def test_malformed_csr_with_block_tables_is_refused():
+    """With block_tables restating the CSR triple, a malformed kv_indptr is refused with the mode's error before the two
+    are compared."""
+    d, dtype = 128, torch.bfloat16
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    qo = torch.tensor([0, 4, 8], **i32)
+    last = torch.tensor([16, 16], **i32)
+    table = torch.tensor([[0, 1], [2, 3]], **i32)
+    for indptr, indices in (
+        (torch.tensor([0, 2, 4], **i32), torch.arange(3, **i32)),  # past kv_indices
+        (torch.tensor([0, 3, 2], **i32), torch.arange(4, **i32)),  # decreasing
+    ):
+        with pytest.raises(BatchInvariantUnsupportedError, match="kv_indptr"):
+            w.plan(
+                qo,
+                indptr,
+                indices,
+                last,
+                H_Q,
+                H_KV,
+                d,
+                16,
+                causal=True,
+                q_data_type=dtype,
+                block_tables=table,
+            )
 
 
 def test_cuda_graph_prefill_later_plans_trust_the_table():
