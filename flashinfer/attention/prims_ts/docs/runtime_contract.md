@@ -369,6 +369,18 @@ uses FlashInfer's persistent CuTe DSL object cache
   in process without disk persistence.
 - **In-process caches.** Occupancy probes run once per device and cluster
   size in each process. Sage scale preparation compiles in process only.
+- **C++ QToken metadata kernel (`flashinfer-jit-cache` AOT).** Unlike the
+  CuTe DSL attention kernels above, the C++ QToken-KV-block-sparse metadata
+  module (`prims_ts_q_token_kv_block_sparse_metadata_head_aware`,
+  [`flashinfer/jit/q_token_kv_block_sparse_metadata.py`](../../../jit/q_token_kv_block_sparse_metadata.py))
+  uses `JitSpecNvcc` and is registered in [`flashinfer/aot.py`](../../../aot.py)
+  for `sm100`, `sm103`, and `sm107` (`sm100a`/`sm103a` provider wheels on
+  CUDA 12.9/13.0, plus `sm107a` on CUDA 13.4+). With a matching
+  `flashinfer-jit-cache` wheel installed, it loads the precompiled `.so`
+  directly (including under `FLASHINFER_DISABLE_JIT=1`), unwrapping
+  heterogeneous AOT proxies once at plan time for the target device. Without a
+  matching AOT wheel, `JitSpecNvcc` builds and caches it under
+  `FLASHINFER_JIT_DIR` (opt into DWARF lineinfo via `FLASHINFER_JIT_LINEINFO=1`).
 
 Print the resolved `cached_ops` directory with:
 

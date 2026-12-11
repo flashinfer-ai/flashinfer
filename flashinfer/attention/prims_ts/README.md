@@ -7,11 +7,19 @@ sparse MLA decode. Scheduling, tile selection, and split-KV reduction are
 private; the public interfaces describe attention and cache semantics and
 expose no tuning knobs.
 
-- **Experimental API.** Public entry points are decorated with
-  `@flashinfer_experimental_api`. Each one emits an `ExperimentalWarning` once,
-  on first use, and carries no compatibility guarantee. Calling the API is the
-  opt-in; no environment variable is needed. API logging and `fi_trace`
-  bindings work as for stable APIs.
+- **API stability.** QToken-KV-block sparse attention entry points
+  (`QTokenKvBlockSparsePagedTSWrapper`,
+  `q_token_kv_block_sparse_attention_with_paged_kv_cache`,
+  `get_q_token_kv_block_sparse_workspace_size`,
+  `get_q_token_kv_block_sparse_max_workspace_size`,
+  `suggest_q_token_kv_block_sparse_group_size`,
+  `validate_q_token_kv_block_sparse_group_size`,
+  `make_q_token_kv_block_sparse_qo_indptr`) are stable (`@flashinfer_api`), and
+  the C++ metadata kernel ships precompiled in `flashinfer-jit-cache` for
+  SM100/SM103/SM107. All other PrimTS public entry points remain decorated with
+  `@flashinfer_experimental_api` (emit an `ExperimentalWarning` once on first
+  use, carry no compatibility guarantee, and require no environment variable to
+  opt in). API logging and `fi_trace` bindings work across both.
 - **Import cost.** `import flashinfer.attention.prims_ts` does not need the
   CuTe DSL. The family `__init__.py` modules are host-only; the `kernel/`
   subpackages load the CuTe DSL when a plan first compiles or loads a kernel.
