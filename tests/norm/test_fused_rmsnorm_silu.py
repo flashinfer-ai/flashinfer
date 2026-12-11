@@ -71,42 +71,34 @@ def _unpack_fp4_nibbles(packed_bytes, num_tokens, C):
     return nibbles
 
 
-def _quantize_to_fp4_reference(values_f32, C):
-    """Quantize float32 values to FP4 E2M1 nibbles matching the kernel's algorithm.
+def _quantize_to_fp4_reference(values_f32, block_scale):
+    """Quantize float32 values to the FP4 E2M1 nibbles nearest after decoding.
 
-    Matches the kernel's block-scale quantization:
-      1. amax = max(|block of 16 elements|)
-      2. scale = max(amax / 6.0, FLT_MIN)
-      3. quantized = nv_fp4x2_e2m1(value / scale)
+    Decoding multiplies each nibble by its stored E4M3 block scale, so the nearest
+    nibble is round-to-nearest-even(value / stored_scale), with the sign bit kept.
     """
-    BLOCK_SIZE = 16
-    FP4_MAX = 6.0
-    FLT_MIN = 1.17549435082228750796873653722224568e-38
-    num_tokens = values_f32.shape[0]
-    num_blocks = C // BLOCK_SIZE
+    midpoints = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=values_f32.device
+    )
+    odd_below = torch.tensor(
+        [False, True, False, True, False, True, False], device=values_f32.device
+    )
+    scale = block_scale.float().repeat_interleave(16, dim=1)
+    scaled = values_f32 / scale
+    magnitude = scaled.abs().clamp(max=6.0).unsqueeze(-1)
+    above = (magnitude > midpoints) | ((magnitude == midpoints) & odd_below)
+    return above.sum(-1).int() + 8 * torch.signbit(scaled).int()
 
-    fp4_positive = torch.tensor(_FP4_E2M1_TABLE[:8], dtype=torch.float32)
-    nibbles = torch.zeros(num_tokens, C, dtype=torch.int32, device=values_f32.device)
 
-    for b in range(num_blocks):
-        col_start = b * BLOCK_SIZE
-        col_end = col_start + BLOCK_SIZE
-        block_vals = values_f32[:, col_start:col_end].cpu().float()
-
-        amax = block_vals.abs().max(dim=1, keepdim=True).values
-        scale = torch.clamp(amax / FP4_MAX, min=FLT_MIN)
-
-        scaled = block_vals / scale
-        magnitudes = scaled.abs()
-        signs = (scaled < 0).int()
-
-        diffs = (magnitudes.unsqueeze(2) - fp4_positive.unsqueeze(0).unsqueeze(0)).abs()
-        mag_nibbles = diffs.argmin(dim=2)
-
-        block_nibbles = mag_nibbles + signs * 8
-        nibbles[:, col_start:col_end] = block_nibbles.to(values_f32.device)
-
-    return nibbles
+def _assert_nibbles_match(kernel_nibbles, ref_nibbles, label):
+    """The kernel and the reference compute values in a different order, so a value on an
+    E2M1 rounding boundary may land one nibble apart; anything more is a quantization bug."""
+    nibble_diff = (kernel_nibbles - ref_nibbles).abs()
+    assert (nibble_diff > 1).sum().item() == 0, (
+        f"{label}: nibbles differ by >1 ULP (max_nibble_diff={nibble_diff.max().item()})"
+    )
+    exact = (nibble_diff == 0).float().mean().item()
+    assert exact >= 0.9999, f"{label}: only {exact:.4%} of nibbles match the reference"
 
 
 def dequantize_nvfp4(packed_bytes, scale_row_fp8, num_tokens, C):
@@ -216,8 +208,7 @@ def test_lut_fp8(num_tokens, hidden_size):
 
 
 # ============================================================
-# NVFP4 output — nibble-level comparison, <=1 ULP allowed
-# Nibble-level comparison, <=1 ULP allowed
+# NVFP4 output — nibble-level comparison against the stored block scale
 # ============================================================
 
 has_fp4_dtype = hasattr(torch, "float4_e2m1fn_x2")
@@ -252,19 +243,38 @@ def test_lut_nvfp4(num_tokens, hidden_size):
     z_packed = result.view(torch.uint8).reshape(num_tokens, C // 2)
     kernel_nibbles = _unpack_fp4_nibbles(z_packed, num_tokens, C)
 
-    # Quantize reference using the same FP4 algorithm
-    ref_nibbles = _quantize_to_fp4_reference(ref_f32, C)
-
-    # Allow <=1 nibble index difference (1 FP4 ULP)
-    nibble_diff = (kernel_nibbles - ref_nibbles).abs()
-    mismatches = nibble_diff > 1
-    num_mismatches = mismatches.sum().item()
-    max_nibble_diff = nibble_diff.max().item()
-    assert num_mismatches == 0, (
-        f"NVFP4 C={C}, tokens={num_tokens}: "
-        f"{num_mismatches}/{num_tokens * C} nibbles differ by >{1} ULP "
-        f"(max_nibble_diff={max_nibble_diff})"
+    ref_nibbles = _quantize_to_fp4_reference(ref_f32, block_scale)
+    _assert_nibbles_match(
+        kernel_nibbles, ref_nibbles, f"NVFP4 C={C}, tokens={num_tokens}"
     )
+
+
+@pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
+@pytest.mark.parametrize("weight_scale", [0.01, 0.003, 0.001])
+def test_nvfp4_small_blocks_keep_a_nonzero_scale(weight_scale):
+    """Blocks whose amax / 6 is below the smallest E4M3 value must not store a zero scale,
+    which would decode the whole block to zero."""
+    import flashinfer
+
+    num_tokens, C = 1560, 512
+    torch.manual_seed(42)
+    x = torch.randn(num_tokens, C, dtype=torch.bfloat16, device="cuda") * 5.0 + 5.0
+    weight = ((torch.rand(C, device="cuda") * 1.5 + 0.5) * weight_scale).bfloat16()
+    out = torch.empty(num_tokens, C // 2, dtype=torch.float4_e2m1fn_x2, device="cuda")
+
+    result, block_scale = flashinfer.fused_rmsnorm_silu(x, weight, eps=1e-6, out=out)
+
+    ref_f32 = rmsnorm_silu_reference(x, weight, eps=1e-6, output_dtype=torch.float32)
+    nonzero_block = ref_f32.reshape(num_tokens, C // 16, 16).abs().amax(-1) > 0
+    zero_scale = (block_scale.float() == 0) & nonzero_block
+    assert zero_scale.sum().item() == 0, (
+        f"{zero_scale.sum().item()} nonzero blocks stored a zero scale"
+    )
+
+    z_packed = result.view(torch.uint8).reshape(num_tokens, C // 2)
+    kernel_nibbles = _unpack_fp4_nibbles(z_packed, num_tokens, C)
+    ref_nibbles = _quantize_to_fp4_reference(ref_f32, block_scale)
+    _assert_nibbles_match(kernel_nibbles, ref_nibbles, f"NVFP4 weight x{weight_scale}")
 
 
 # ============================================================
@@ -409,14 +419,9 @@ def test_fallback_knobs_nvfp4(num_tokens, hidden_size):
 
     z_packed = result.view(torch.uint8).reshape(num_tokens, C // 2)
     kernel_nibbles = _unpack_fp4_nibbles(z_packed, num_tokens, C)
-    ref_nibbles = _quantize_to_fp4_reference(ref_f32, C)
-
-    nibble_diff = (kernel_nibbles - ref_nibbles).abs()
-    mismatches = nibble_diff > 1
-    num_mismatches = mismatches.sum().item()
-    assert num_mismatches == 0, (
-        f"NVFP4 C={C}, tokens={num_tokens}: "
-        f"{num_mismatches}/{num_tokens * C} nibbles differ by >1 ULP"
+    ref_nibbles = _quantize_to_fp4_reference(ref_f32, block_scale)
+    _assert_nibbles_match(
+        kernel_nibbles, ref_nibbles, f"NVFP4 C={C}, tokens={num_tokens}"
     )
 
 
@@ -494,9 +499,8 @@ def test_preallocated_output_nvfp4():
     ref_f32 = rmsnorm_silu_reference(x, weight, eps=1e-6, output_dtype=torch.float32)
     z_packed = y_fp4.view(torch.uint8).reshape(num_tokens, C // 2)
     kernel_nibbles = _unpack_fp4_nibbles(z_packed, num_tokens, C)
-    ref_nibbles = _quantize_to_fp4_reference(ref_f32, C)
-    nibble_diff = (kernel_nibbles - ref_nibbles).abs()
-    assert (nibble_diff > 1).sum().item() == 0
+    ref_nibbles = _quantize_to_fp4_reference(ref_f32, bs)
+    _assert_nibbles_match(kernel_nibbles, ref_nibbles, "NVFP4 pre-allocated")
 
 
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
