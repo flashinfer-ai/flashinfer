@@ -33,6 +33,17 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
 
 # Bump when kernel or knob semantics invalidate previous tuning results.
 BACKEND_REVISION = "sm107-block-scaled-70a6878d-runtime-v2"
+_INTERNAL_BACKEND_REVISION = "sm107-cutedsl-internal-v1"
+
+
+def backend_revision(provider: str) -> str:
+    return (
+        _INTERNAL_BACKEND_REVISION
+        if provider == "cutedsl_internal"
+        else BACKEND_REVISION
+    )
+
+
 _KEY_FIELDS = (
     "backend_revision",
     "kernel_variant",
@@ -317,6 +328,7 @@ def _matching_entries(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
 ) -> List[Dict[str, Any]]:
     """Return records with a compatible numerical and execution contract."""
     if entries is None:
@@ -343,7 +355,7 @@ def _matching_entries(
             per_token_scale=per_token_scale,
             combine_dtype=combine_dtype,
         ),
-        backend_revision=BACKEND_REVISION,
+        backend_revision=backend_revision(provider),
         kernel_variant=kernel_variant,
         allow_nondeterministic=allow_nondeterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
@@ -431,6 +443,7 @@ def lookup_record(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
 ) -> Optional[Dict[str, Any]]:
     from flashinfer.moe_ep.core.tuning import select_token_entries
 
@@ -464,6 +477,7 @@ def lookup_record(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        provider=provider,
     )
     matches = select_token_entries(matches, max_tokens, live_tokens)
     if not matches:
@@ -515,6 +529,7 @@ def make_record(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
 ) -> Dict[str, Any]:
     """Build a tuning record shared by FlashInfer and the MegaMoE file."""
     if batch_invariant and not _bi_plan_valid(
@@ -555,7 +570,7 @@ def make_record(
             per_token_scale=per_token_scale,
             combine_dtype=combine_dtype,
         ),
-        backend_revision=BACKEND_REVISION,
+        backend_revision=backend_revision(provider),
         kernel_variant=kernel_variant,
         allow_nondeterministic=allow_nondeterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
@@ -649,6 +664,7 @@ def default_knobs(
     quant_kind: str = "nvfp4",
     kernel_variant: str = "inference",
     combine_dtype: str = "bf16",
+    provider: str = "cutedsl_megamoe",
 ) -> Dict[str, Any]:
     """Built-in SM107 configurations for cache misses.
 
@@ -665,11 +681,16 @@ def default_knobs(
     if kernel_variant == "genphase":
         if combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
-        return {
+        knobs = {
             "cluster_shape_mn": (4, 1),
             "fc2_use_bulk": True,
             "reduce_topk_in_kernel": False,
         }
+        if provider == "cutedsl_internal":
+            knobs.update(
+                schedule_policy=("decode", None), work_id_mode="atomic_counter"
+            )
+        return knobs
     if kernel_variant != "inference":
         raise ValueError(f"unsupported kernel_variant {kernel_variant!r}")
     tile_k = 256 if quant_kind in ("nvfp4", "mxfp4") else 128
@@ -724,6 +745,7 @@ def resolve_knobs(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else the built-in heuristic.
 
@@ -758,6 +780,7 @@ def resolve_knobs(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        provider=provider,
     )
     if cached is not None:
         return cached, "cache"
@@ -777,6 +800,7 @@ def resolve_knobs(
         quant_kind=dtype,
         kernel_variant=kernel_variant,
         combine_dtype=combine_dtype,
+        provider=provider,
     )
     if combine_dedup:
         selected.update(

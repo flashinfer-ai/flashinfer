@@ -8,6 +8,7 @@ import os
 import torch
 
 from .....core.validation.common import MoEEpConfigError
+from .....shims.cutedsl_provider import provider_from_kernel_name
 
 
 def make_workspace_config(
@@ -21,6 +22,24 @@ def make_workspace_config(
     tuning = {name: getattr(k, name) for name in KNOB_KEYS if hasattr(k, name)}
     tuning["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
     tuning.update(overrides)
+    provider = provider_from_kernel_name(k.kernel_name)
+    if provider == "cutedsl_internal":
+        tuning = {name: value for name, value in tuning.items() if value is not None}
+        if k.kernel_variant == "genphase":
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.knob_cache import (
+                default_knobs,
+            )
+
+            tuning = (
+                default_knobs(
+                    fleet_params.max_tokens_per_rank,
+                    quant_kind=quant_kind,
+                    kernel_variant=k.kernel_variant,
+                    combine_dtype=k.combine_dtype,
+                    provider=provider,
+                )
+                | tuning
+            )
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
         # side stream) needs a uniform cluster launch: the mixed-CGA fallback
@@ -49,6 +68,7 @@ def make_workspace_config(
             rank=rank,
             world_size=world_size,
             quant_kind=quant_kind,
+            provider=provider,
             kernel_variant=k.kernel_variant,
             combine_dtype=k.combine_dtype,
             gate_up_clamp=gate_up_clamp,

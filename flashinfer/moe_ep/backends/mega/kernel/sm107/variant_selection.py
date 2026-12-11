@@ -92,6 +92,7 @@ class RubinVariantBackend(VariantBackend):
                 valid = False
                 for knobs in sm107_candidates(
                     cfg.quant_kind,
+                    provider=cfg.provider,
                     kernel_variant=variant,
                     allow_in_kernel_fc2_reduce=self._config.in_kernel_fc2_reduce
                     and cfg.combine_dtype == "bf16",
@@ -364,6 +365,7 @@ class _VariantProtocol:
                     if self.candidates is not None
                     else sm107_candidates(
                         workspace.config.quant_kind,
+                        provider=workspace.config.provider,
                         kernel_variant=variant,
                         allow_in_kernel_fc2_reduce=backend._config.in_kernel_fc2_reduce
                         and workspace.config.combine_dtype == "bf16",

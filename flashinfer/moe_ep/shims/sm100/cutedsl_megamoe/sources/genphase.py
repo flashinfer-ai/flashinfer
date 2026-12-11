@@ -65,6 +65,8 @@ class Sm100GenphaseMoeConfig(BlockScaledMoeConfig):
     def admitted_geometries(self):
         """Enumerate the dtype's supported Gather4 tile and cluster pairs."""
         geometries = (((256, 128, self.gather_tile_k), (4, 1)),)
+        if self.provider == "cutedsl_internal":
+            return geometries
         if self.quant_kind != "nvfp4":
             geometries += (((256, 64, 128), (4, 1)),)
         if self.quant_kind in ("mxfp8_e4m3", "mxfp8_e5m2"):

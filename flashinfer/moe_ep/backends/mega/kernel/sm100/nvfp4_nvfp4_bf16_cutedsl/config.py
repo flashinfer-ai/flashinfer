@@ -109,6 +109,8 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
         if self.batch_invariant:
             from ..common.nvfp4_batch_invariant import validate_nvfp4_batch_invariant
 
+            if self.kernel_name == "sm100_nvfp4_nvfp4_bf16_cutedsl_internal":
+                raise ValueError("cutedsl_internal does not support batch invariance.")
             if self.kernel_name not in (
                 "sm100_nvfp4_nvfp4_bf16_cutedsl",
                 "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
@@ -128,7 +130,8 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
                 )
             if (
                 self.knobs == "auto"
-                and self.kernel_name != "sm100_nvfp4_nvfp4_bf16_cutedsl"
+                and self.kernel_name.removesuffix("_internal")
+                != "sm100_nvfp4_nvfp4_bf16_cutedsl"
             ):
                 raise ValueError(
                     "finalize_mode=NONE requires fixed/offline-tuned knobs."

@@ -1038,6 +1038,31 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Comparing CuTe DSL MegaMoE providers
+
+The block-scaled Blackwell and Rubin CuTe DSL selectors ending in
+`_cutedsl_internal` run the alternate provider. Existing selectors keep
+their current dispatch. Both providers use the FlashInfer layer API and
+weight preparation, with separate compiled kernels, workspace pools, and
+tuning records.
+
+On Blackwell, pass the suffixed `kernel_name` to the existing configuration.
+For example, pass `kernel_name="sm100_mxfp8_mxfp4_bf16_cutedsl_internal"`
+to `Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig`. On Rubin, use the
+corresponding `CutedslInternal_MegaMoeConfig` class.
+
+Use `--implementation internal` with `python -m flashinfer.moe_ep.tune`
+and the SM107 block-scaled benchmark. Use matching quantization, expert
+routing, live rows, capacity, and reduction for both implementations.
+Tune each provider within the configurations it supports. An explicit
+`AutoConfig` can use both as separate MegaMoE candidates alongside other
+eligible complete-EP implementations.
+
+For Blackwell GenPhase the alternate provider uses N128 and 4×1 clusters.
+Rubin GenPhase uses the Decode schedule. Allocate independent workspaces
+when comparing GenPhase plans across providers. Select Rubin GenPhase
+explicitly when applying routing weights after FC2.
+
 ## Sharing scratch between MegaMoE workspaces
 
 Create a group to share scratch between fixed CuTe DSL plans on one layer.

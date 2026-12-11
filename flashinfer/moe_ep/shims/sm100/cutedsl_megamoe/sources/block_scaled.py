@@ -3,7 +3,7 @@
 """Workspace, descriptor construction, compilation and launch for Blackwell inference.
 
 The Blackwell frontend supplies native device checks and compiler targets.
-The private source package is imported only inside this shim; DSL imports stay lazy.
+Provider imports stay lazy and use the descriptor types from the selected package.
 """
 
 from __future__ import annotations
@@ -19,6 +19,10 @@ from flashinfer.moe_ep._compat import deprecated_aliases
 
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
 
+from flashinfer.moe_ep.shims.cutedsl_provider import (
+    CuTeDslProviderName,
+    load_cutedsl_provider,
+)
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import comm
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
     Mxfp8BlockSize,
@@ -144,9 +148,16 @@ class BlockScaledMoeConfig:
     has_fc1_alpha: bool = dataclasses.field(default=True, kw_only=True)
     has_fc2_alpha: bool = dataclasses.field(default=True, kw_only=True)
     has_fc1_norm_const: bool = dataclasses.field(default=True, kw_only=True)
+    provider: CuTeDslProviderName = dataclasses.field(
+        default="cutedsl_megamoe", kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Validate dtype, geometry, epilogue and architecture-specific constraints."""
+        if self.provider not in ("cutedsl_megamoe", "cutedsl_internal"):
+            raise ValueError(f"unsupported CuTe DSL provider {self.provider!r}.")
+        if self.provider == "cutedsl_internal" and self.batch_invariant:
+            raise ValueError("cutedsl_internal does not support batch invariance.")
         if self.quant_kind not in _KIND_TABLE:
             raise ValueError(f"unsupported quant_kind {self.quant_kind!r}.")
         if self.kernel_variant not in ("inference", "genphase"):
@@ -839,21 +850,22 @@ class BlockScaledSymmBuffer:
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
 
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe import (
-            BlackwellInferenceGenphaseMegaMoE,
-            BlackwellInferenceMegaMoE,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
-            ImplDesc,
-            ProblemDesc,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
-            CombineFormat,
-        )
-
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             validate_block_scaled_batch_invariant,
         )
+
+        if (
+            cfg.provider == "cutedsl_internal"
+            and cfg.kernel_variant == "genphase"
+            and separate_tmp
+        ):
+            raise ValueError(
+                "cutedsl_internal Blackwell GenPhase does not support shared scratch."
+            )
+        provider = load_cutedsl_provider(cfg.provider)
+        ProblemDesc = provider.api.ProblemDesc
+        ImplDesc = provider.api.ImplDesc
+        CombineFormat = provider.quant_def.CombineFormat
 
         validate_block_scaled_batch_invariant(cfg)
         tiler = cfg.resolved_mma_tiler_mnk
@@ -990,14 +1002,10 @@ class BlockScaledSymmBuffer:
             )
         impl_desc = ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            return (
-                BlackwellInferenceGenphaseMegaMoE(
-                    problem_desc, impl_desc, separate_tmp_buffer=True
-                )
-                if separate_tmp
-                else BlackwellInferenceGenphaseMegaMoE(problem_desc, impl_desc)
-            )
-        return BlackwellInferenceMegaMoE(problem_desc, impl_desc)
+            kernel = provider.kernels.BlackwellInferenceGenphaseMegaMoE
+            options = {"separate_tmp_buffer": True} if separate_tmp else {}
+            return kernel(problem_desc, impl_desc, **options)
+        return provider.kernels.BlackwellInferenceMegaMoE(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1006,11 +1014,8 @@ class BlockScaledSymmBuffer:
         return self._staged_tokens
 
     def _peer_mapper(self):
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.symmetric_buffer import (
-            SymmetricBufferHost,
-        )
-
-        return SymmetricBufferHost(
+        provider = load_cutedsl_provider(self.config.provider)
+        return provider.symmetric_buffer.SymmetricBufferHost(
             base_address=self._symmetric_base,
             offsets=tuple(self._peer_offsets),
             rank=self.config.rank,
@@ -1023,6 +1028,12 @@ class BlockScaledSymmBuffer:
         transformed_l2: TransformedBlockScaledWeights,
     ) -> dict:
         stream = torch.cuda.current_stream()
+        output_alignment = (
+            32
+            if self.config.provider == "cutedsl_internal"
+            and self.config.kernel_variant == "genphase"
+            else 16
+        )
         return {
             "activation": _to_cute(self.x),
             "activation_sf": _to_cute(self.x_sf),
@@ -1032,7 +1043,9 @@ class BlockScaledSymmBuffer:
             "fc1_weight_sf": _to_cute(transformed_l1[1]),
             "fc2_weight": _to_cute(transformed_l2[0]),
             "fc2_weight_sf": _to_cute(transformed_l2[1]),
-            "output_activation": _to_cute(self.output_activation),
+            "output_activation": _to_cute(
+                self.output_activation, assumed_align=output_alignment
+            ),
             "local_workspace": _to_cute_ptr(self.local_workspace),
             "shared_workspace": _to_cute_ptr(self.shared_workspace),
             "peer_rank_ptr_mapper_host": self._peer_mapper(),
@@ -1101,7 +1114,13 @@ class BlockScaledSymmBuffer:
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
-        elif not getattr(self.kernel, "masks_invalid_combine_slots", False):
+        elif not (
+            getattr(self.kernel, "masks_invalid_combine_slots", False)
+            or (
+                self.config.provider == "cutedsl_internal"
+                and self.config.kernel_variant == "genphase"
+            )
+        ):
             # Invalid routes do not write a combine slot. Clear those slots on
             # every launch so a masked route cannot reuse an earlier result.
             invalid = (self.topk_idx < 0) | (

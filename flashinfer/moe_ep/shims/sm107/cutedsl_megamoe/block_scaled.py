@@ -33,6 +33,10 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Tuple
 import torch
 
 from flashinfer.moe_ep._compat import deprecated_aliases
+from flashinfer.moe_ep.shims.cutedsl_provider import (
+    CuTeDslProviderName,
+    load_cutedsl_provider,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.activation import (
     fc1_rows_per_intermediate,
@@ -148,6 +152,9 @@ class Sm107BlockScaledMoeConfig:
     rank: int
     world_size: int
     quant_kind: Sm107QuantKind = "mxfp8_e4m3"
+    provider: CuTeDslProviderName = dataclasses.field(
+        default="cutedsl_megamoe", kw_only=True
+    )
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None  # None -> (256, 128, 2*ik)
     cluster_shape_mn: Tuple[int, int] = (2, 1)
     # Mixed-CGA launch: alongside the preferred clusters, fill leftover SMs with
@@ -192,6 +199,19 @@ class Sm107BlockScaledMoeConfig:
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
+        if self.provider == "cutedsl_internal":
+            if self.batch_invariant or self.activation == "clamped_relu2":
+                raise ValueError(
+                    "The internal Rubin provider does not support batch invariance or clamped_relu2."
+                )
+            if (
+                self.kernel_variant == "inference"
+                and not self.apply_routing_weights_before_fc2
+            ):
+                raise ValueError(
+                    "Internal Rubin Inference requires early routing weights. "
+                    "Select kernel_variant='genphase' for late routing weights."
+                )
         if self.shared_expert is not None:
             if self.hidden % 128:
                 raise ValueError("shared fusion requires hidden size divisible by 128")
@@ -415,6 +435,14 @@ class Sm107BlockScaledMoeConfig:
         if len(self.schedule_policy) != 2:
             raise ValueError("schedule_policy requires (mode, hint).")
         mode, hint = self.schedule_policy
+        if (
+            self.provider == "cutedsl_internal"
+            and self.kernel_variant == "genphase"
+            and mode != "decode"
+        ):
+            raise ValueError(
+                "The internal Rubin GenPhase kernel requires Decode scheduling."
+            )
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
         if hint is not None:
@@ -768,7 +796,7 @@ class Sm107BlockScaledSymmBuffer:
         if local.data_ptr() % 128:
             raise RuntimeError("SM107 mega workspaces must be 128-byte aligned.")
         tmp = scratch
-        if tmp is None and kernel.separate_tmp_buffer:
+        if tmp is None and getattr(kernel, "separate_tmp_buffer", False):
             tmp = torch.empty(
                 (max(int(kernel.get_tmp_buffer_bytes()), 1),),
                 dtype=torch.uint8,
@@ -961,17 +989,12 @@ class Sm107BlockScaledSymmBuffer:
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             validate_block_scaled_batch_invariant,
         )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe import (
-            RubinInferenceGenphaseMegaMoE,
-            RubinInferenceMegaMoE,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
-            ImplDesc,
-            ProblemDesc,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
-            CombineFormat,
-        )
+
+        provider = load_cutedsl_provider(cfg.provider)
+        if separate_tmp and cfg.provider == "cutedsl_internal":
+            raise ValueError(
+                "The internal Rubin provider requires independent workspaces."
+            )
 
         validate_block_scaled_batch_invariant(cfg, arch="sm_107")
         tiler = cfg.resolved_mma_tiler_mnk
@@ -1023,7 +1046,7 @@ class Sm107BlockScaledSymmBuffer:
             if cfg.batch_invariant
             else None
         )
-        problem_desc = ProblemDesc(
+        problem_desc = provider.api.ProblemDesc(
             {
                 "expert_count": cfg.num_total_experts,
                 "batch_invariant": cfg.batch_invariant,
@@ -1039,7 +1062,7 @@ class Sm107BlockScaledSymmBuffer:
                 "quant_kind": cfg.quant_kind,
                 "a_major_mode": OperandMajorMode.K,
                 "b_major_mode": OperandMajorMode.K,
-                "combine_format": CombineFormat.parse(
+                "combine_format": provider.quant_def.CombineFormat.parse(
                     {
                         "bf16": "bf16",
                         "nvfp4": "16e2m1xbf16",
@@ -1119,12 +1142,15 @@ class Sm107BlockScaledSymmBuffer:
             )
             impl_fields["preferred_cluster_count"] = preferred_count
             impl_fields["fallback_cluster_count"] = fallback_count
-        impl_desc = ImplDesc(impl_fields)
+        impl_desc = provider.api.ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            return RubinInferenceGenphaseMegaMoE(
+            kernel_type = provider.kernels.RubinInferenceGenphaseMegaMoE
+            if cfg.provider == "cutedsl_internal":
+                return kernel_type(problem_desc, impl_desc)
+            return kernel_type(
                 problem_desc, impl_desc, separate_tmp_buffer=separate_tmp
             )
-        return RubinInferenceMegaMoE(problem_desc, impl_desc)
+        return provider.kernels.RubinInferenceMegaMoE(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1151,11 +1177,8 @@ class Sm107BlockScaledSymmBuffer:
         return value if value is not None else getattr(self, name)
 
     def _peer_mapper(self):
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.symmetric_buffer import (
-            SymmetricBufferHost,
-        )
-
-        return SymmetricBufferHost(
+        provider = load_cutedsl_provider(self.config.provider)
+        return provider.symmetric_buffer.SymmetricBufferHost(
             base_address=self._symmetric_base,
             offsets=tuple(self._peer_offsets),
             rank=self.config.rank,
@@ -1217,6 +1240,10 @@ class Sm107BlockScaledSymmBuffer:
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
 
+    @property
+    def output_alignment(self) -> int:
+        return 32 if self.config.provider == "cutedsl_internal" else 16
+
     def _runtime_kwargs(
         self,
         transformed_l1: TransformedBlockScaledWeights,
@@ -1234,7 +1261,11 @@ class Sm107BlockScaledSymmBuffer:
         # Separate reduction can write only the live rows, directly into the
         # caller's output. Keep the row extent dynamic so warmed kernels also
         # accept another batch size during CUDA graph capture.
-        output_cute = _to_cute(output, dynamic_leading=False)
+        output_cute = _to_cute(
+            output,
+            assumed_align=self.output_alignment,
+            dynamic_leading=False,
+        )
         output_cute.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
         return {
             **self._shared_runtime_kwargs(),
@@ -1283,7 +1314,7 @@ class Sm107BlockScaledSymmBuffer:
             or output.dtype != torch.bfloat16
             or output.device != self.device
             or not output.is_contiguous()
-            or output.data_ptr() % 16
+            or output.data_ptr() % self.output_alignment
         ):
             raise ValueError(
                 "Direct output requires separate reduction and an aligned, "
@@ -1351,21 +1382,33 @@ class Sm107BlockScaledSymmBuffer:
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
-        elif not self.config.combine_dedup and not getattr(
-            self.kernel, "masks_invalid_combine_slots", False
+        elif not self.config.combine_dedup and not (
+            getattr(self.kernel, "masks_invalid_combine_slots", False)
+            or (
+                self.config.provider == "cutedsl_internal"
+                and self.config.kernel_variant == "genphase"
+            )
         ):
             # Invalid routes do not write a combine slot. Clear those slots on
             # every launch so a masked route cannot reuse an earlier result.
-            invalid = (self.topk_idx < 0) | (
-                self.topk_idx >= self.config.num_total_experts
-            )
-            self._pre_reduced_activation.masked_fill_(invalid.unsqueeze(-1), 0)
+            indices = self.topk_idx
+            slots = self._pre_reduced_activation
+            scales = self._pre_reduced_activation_sf
+            if output is not None and self.config.provider == "cutedsl_internal":
+                # The reducer only reads rows covered by its bound output.
+                rows = output.shape[0]
+                indices = indices[:rows]
+                slots = slots[:rows]
+                if scales is not None:
+                    scales = scales[:rows]
+            invalid = (
+                (indices < 0) | (indices >= self.config.num_total_experts)
+            ).unsqueeze(-1)
+            slots.masked_fill_(invalid, 0)
             if self.config.combine_dtype != "bf16":
                 # Clear BF16 amax for NVFP4; E8M0 byte 127 is unit scale for MXFP8.
                 sf_byte = 0 if self.config.combine_dtype == "nvfp4" else 127
-                self._pre_reduced_activation_sf.masked_fill_(
-                    invalid.unsqueeze(-1), sf_byte
-                )
+                scales.masked_fill_(invalid, sf_byte)
         self._compiled(**self._launch_kwargs)
 
     def _release_execution_state(self) -> None:
@@ -1687,7 +1730,7 @@ def sm107_block_scaled_mega_moe(
         and num_tokens > 0
         and not cfg.reduce_topk_in_kernel
         and y.is_contiguous()
-        and y.data_ptr() % 16 == 0
+        and y.data_ptr() % symm_buffer.output_alignment == 0
     ):
         # TopkReduce runs locally and needs no symmetric output allocation.
         # REDG still uses the workspace's registered symmetric destination.
