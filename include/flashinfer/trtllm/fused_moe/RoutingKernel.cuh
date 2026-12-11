@@ -374,7 +374,10 @@ __device__ void routingPermutation(KernelParams params,
   __shared__ typename Scan::TempStorage tempStorage;
 
   uint32_t const clusterThreadIdx = NumThreads * clusterBlockRank + threadIdx.x;
-  auto expandedIdxSize = params.mNumTokens * params.mTopK;
+  // Every caller waits on the primary grid before calling; the device token count is read once
+  // here, after that wait.
+  int32_t const numActiveTokens = routingActiveTokenCount(params);
+  auto expandedIdxSize = numActiveTokens * params.mTopK;
 
   // number of experts may exceed number of threads — size by MaxNumExperts
   __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
@@ -495,7 +498,7 @@ __device__ void routingPermutation(KernelParams params,
 #pragma unroll
         for (int rank = 0; rank < NumBlocks; rank++) {
           int32_t const* remoteSmem = cg::cluster_group::map_shared_rank(smemExpertCount, rank);
-          expertCounts[rank] = rank * NumWarps < params.mNumTokens ? remoteSmem[expert] : 0;
+          expertCounts[rank] = rank * NumWarps < numActiveTokens ? remoteSmem[expert] : 0;
         }
 
         // Compute an exclusive prefix sum of the block-local count.
@@ -692,7 +695,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
   }
 #endif  // if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
 
-  uint32_t const expandedIdxSize = params.mNumTokens * params.mTopK;
+  uint32_t const expandedIdxSize = routingActiveTokenCount(params) * params.mTopK;
   uint32_t const localExpertExtent = params.mNumLocalExperts << params.mLocalExpertsStrideLog2;
 
   // Use NumThreadsBlock (actual thread count) for grid-stride addressing
@@ -783,16 +786,17 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
 
-  uint32_t const expandedIdxSize = params.mNumTokens * params.mTopK;
-  uint32_t const numTiles =
-      (expandedIdxSize + MaxExpandedIdxPerBlock - 1) / (MaxExpandedIdxPerBlock);
-
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   // Wait on primary grid.
   if (params.mUsePdl) {
     cudaGridDependencySynchronize();
   }
 #endif  // if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+
+  // The device token count is an input like the histogram: read once, after the wait.
+  uint32_t const expandedIdxSize = routingActiveTokenCount(params) * params.mTopK;
+  uint32_t const numTiles =
+      (expandedIdxSize + MaxExpandedIdxPerBlock - 1) / (MaxExpandedIdxPerBlock);
 
   // The expert offsets are common to all tiles of all blocks.
   // Load the histogram, scan it and write offsets to shared memory.
@@ -1115,7 +1119,18 @@ __device__ __forceinline__ void routingIndicesCoopKernelImpl(KernelParams const&
 
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
 
-  auto expandedIdxSize = params.mNumTokens * params.mTopK;
+  // pre-fill the counts with 0 — each expert's thread
+  if (ownsExpert) {
+    smemExpertCount[threadIdx.x] = 0;
+  }
+  __syncthreads();
+
+  // then wait on primary grid; the device token count below is an input like the top-k ids
+  if (params.mUsePdl) {
+    cudaGridDependencySynchronize();
+  }
+
+  auto expandedIdxSize = routingActiveTokenCount(params) * params.mTopK;
 
   // Expanded-index assignment. The default grid stride spreads one CTA's
   // indices over the whole batch; since an expert's rows are laid out in CTA
@@ -1149,17 +1164,6 @@ __device__ __forceinline__ void routingIndicesCoopKernelImpl(KernelParams const&
   // route in the overlap would be counted and permuted more than once.
   int32_t const idxEnd =
       contiguousWindows ? min(expandedIdxSize, (gridBlockIdx + 1) * idxPerBlock) : expandedIdxSize;
-
-  // pre-fill the counts with 0 — each expert's thread
-  if (ownsExpert) {
-    smemExpertCount[threadIdx.x] = 0;
-  }
-  __syncthreads();
-
-  // then wait on primary grid
-  if (params.mUsePdl) {
-    cudaGridDependencySynchronize();
-  }
 
   // each thread keeps has some number of "expanded indexes" assigned to it
   // for each of these, we keep the associated expert and offset within expert in registers
