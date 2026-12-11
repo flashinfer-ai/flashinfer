@@ -13,7 +13,7 @@ import pytest
 import torch
 
 import flashinfer
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, is_sm90a_supported
 
 PAGE_BYTES = 2 * 1024 * 1024  # 2 MiB per page
 NUM_PAGES = 2100  # 2100 * 2 MiB = 4.10 GiB (> 2^31 BF16 elements)
@@ -95,9 +95,10 @@ def _make_combined_5d_view(
 
 
 def _require_sm90():
-    cc = get_compute_capability(torch.device("cuda"))
-    if cc[0] < 9:
-        pytest.skip(f"SM90+ required, got SM{cc[0]}{cc[1]}")
+    device = torch.device("cuda")
+    if not is_sm90a_supported(device):
+        cc = get_compute_capability(device)
+        pytest.skip(f"FA3 requires SM90a support, got SM{cc[0]}{cc[1]}")
 
 
 def _require_exact_sm90():
@@ -649,6 +650,8 @@ def test_batch_attention_page_local(page_local_pool):
         q_data_type=torch.bfloat16,
         kv_data_type=torch.bfloat16,
     )
+    if get_compute_capability(q.device)[0] == 12:
+        pytest.xfail("SM120/121 persistent BatchAttention resource limit")
     out, _ = w_strided.run(q, (k_view, v_view))
 
     w_ref = flashinfer.BatchAttention(kv_layout="NHD")
