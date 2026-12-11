@@ -479,3 +479,52 @@ def test_group_gemm_fp8_nt_groupwise_validates_ceil_scale_shapes(
     )
     fn(a, b, a_scale, good_b_scale, m_indptr, scale_major_mode=scale_major_mode)
     assert len(called) == 1
+
+
+def test_group_gemm_fp8_nt_groupwise_mn_major_m128_granularity_cpu(monkeypatch):
+    """Validate M=256, N=128, K=256 MN-major (128, 128, 128) quantization and dispatch."""
+    import inspect
+
+    from flashinfer.gemm import gemm_base
+
+    torch.manual_seed(0)
+    m, n, k, group_size = 256, 128, 256, 1
+    tile = 128
+    a_val = torch.randn((m, k), dtype=torch.float32)
+    a_val[:, :tile] *= 0.5
+    a_val[:, tile:] *= 4.0
+    a_fp8, a_scale = quantize_fp8(a_val, (k // tile, m // tile), (tile, tile), "MN")
+    assert a_scale.shape == (2, 2)
+    assert not torch.allclose(a_scale[0], a_scale[1])
+    dq = dequantize_fp8(a_fp8, a_scale, "MN", (tile, tile))
+    assert dq.shape == (m, k)
+
+    fn = inspect.unwrap(gemm_base.group_gemm_fp8_nt_groupwise)
+    called = []
+
+    class _DummyMod:
+        def group_gemm_fp8_nt_groupwise(self, *args):
+            called.append(args)
+
+    monkeypatch.setattr(
+        gemm_base, "_get_stream_cache_buf", lambda name, size, dev: torch.empty(0)
+    )
+    monkeypatch.setattr(gemm_base, "is_sm12x_supported", lambda _dev: False)
+    monkeypatch.setattr(gemm_base, "is_sm100a_supported", lambda _dev: True)
+    monkeypatch.setattr(gemm_base, "get_gemm_sm100_module", lambda: _DummyMod())
+
+    b_fp8 = torch.zeros((group_size, n, k), dtype=torch.float8_e4m3fn)
+    b_scale = torch.ones((group_size, k // tile, n // tile), dtype=torch.float32)
+    m_indptr = torch.tensor([0, m], dtype=torch.int32)
+    fn(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        m_indptr,
+        scale_granularity_mnk=(tile, tile, tile),
+        scale_major_mode="MN",
+        backend="trtllm",
+    )
+    assert len(called) == 1
+    assert tuple(called[0][4].shape) == (2, 2)
