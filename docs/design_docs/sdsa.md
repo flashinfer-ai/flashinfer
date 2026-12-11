@@ -45,6 +45,8 @@ A key has 128 values. The keys are in pages of 64 keys.
 ```text
 BF16 query:        [rows, 128]
 BF16 key_cache:    [pages, 64, 128]
+FP8 query:         [rows, 128] E4M3      no scales
+FP8 key_cache:     [pages, 64, 128] E4M3
 NVFP4 query:       [rows, 64] uint8    E2M1 values, two in a byte
 NVFP4 query_scales:[rows, 8] E4M3      a scale for each 16 values
 NVFP4 key_cache:   [pages, 64, 64] uint8
@@ -135,8 +137,11 @@ runs without host synchronization. CTAs after the length of their group exit
 at once. The groups share two CTAs for each SM. A group gets more CTAs when it
 needs them, so that the pages of each CTA run fit in its shared memory.
 
-On other GPUs, such as Hopper, a Triton kernel scores BF16 keys. NVFP4 keys need
-SM10x.
+FP8 keys and queries have no scales: a score is the dot product of the stored
+values, so keys compared within a query row must share one key scale.
+
+On other GPUs, such as Hopper, a Triton kernel scores BF16 keys. FP8 and NVFP4
+keys need SM10x.
 
 #### Selection
 
@@ -219,13 +224,13 @@ Each API records a trace template, with the op type `sdsa_<api>`.
 
 `tests/sdsa/test_indexer.py` covers:
 
-- decode scores: BF16, BF16 through the Triton kernel, NVFP4, and NVFP4 keys and
-  scales in one cache; 1, 3 and 8 rows for each request; lengths that end on a
+- decode scores: BF16, BF16 through the Triton kernel, FP8, NVFP4, and NVFP4
+  keys and scales in one cache; 1, 3 and 8 rows for each request; lengths that end on a
   page, in a key tile, at 0, and in runs of several CTAs. The values are exact in
   FP32, so the scores must equal an FP64 reference bit for bit. The pages are
   shuffled, block-table entries past a length are invalid, and the scores past a
   length must stay as they are. A CUDA graph replay then uses new lengths.
-- selection: BF16 and NVFP4; `top_k` 64, 512 and 2048; with and without the
+- selection: BF16, FP8 and NVFP4; `top_k` 64, 512 and 2048; with and without the
   repair; query and key lengths that end on a page or in a key tile, and tiles
   with runs of several CTAs, some short and some empty; a CUDA graph replay.
   After the repair, `top_k_from_candidates` must give the Top-K keys of each
@@ -235,7 +240,7 @@ Each API records a trace template, with the op type `sdsa_<api>`.
   few values, all equal, and zeros of both signs, infinities and NaNs; a CUDA
   graph replay with new ranges. The selected scores must be the largest of the
   row.
-- `gather_key_sample`: BF16 and NVFP4, with pages in the first 2**31 bytes of
+- `gather_key_sample`: BF16, FP8 and NVFP4, with pages in the first 2**31 bytes of
   the cache and after them. Slots after the sample end stay as they are.
 - `thresholds_from_sample`: -1 positions and NaN scores.
 - `quantize_write_index_qk_nvfp4`: 0 to 300 keys and 0 to 300 queries, at

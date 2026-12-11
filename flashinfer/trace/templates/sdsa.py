@@ -9,7 +9,7 @@ indexer_scores_trace = TraceTemplate(
     op_type="sdsa_indexer_scores",
     description=(
         "Single-head paged MQA logits: FP32 dot products of query rows with their "
-        "request's paged BF16 or NVFP4 keys (no head weights or ReLU). SM100/SM103."
+        "request's paged BF16, FP8 or NVFP4 keys (no head weights or ReLU). SM100/SM103."
     ),
     axes={
         "rows": Var(description="Query rows, 1 to 8 per request group."),
@@ -19,7 +19,9 @@ indexer_scores_trace = TraceTemplate(
         "blocks": Var(description="64-key blocks per request."),
         "max_context": Var(description="Score columns: the context capacity."),
         "page_size": Const(description="Keys per page."),
-        "dim": Const(description="Elements per key: 128 BF16, or 64 NVFP4 bytes."),
+        "dim": Const(
+            description="Elements per key: 128 BF16 or FP8, or 64 NVFP4 bytes."
+        ),
         "scales": Var(description="NVFP4's E4M3 scales per key, one per 16 values."),
     },
     inputs={
@@ -43,7 +45,7 @@ indexer_threshold_select_trace = TraceTemplate(
     op_type="sdsa_indexer_threshold_select",
     description=(
         "Keys of each query row's request scoring above the row's threshold, with "
-        "one query head over paged BF16 or NVFP4 keys, written as (key, score) "
+        "one query head over paged BF16, FP8 or NVFP4 keys, written as (key, score) "
         "candidate and tie slots. SM100/SM103."
     ),
     axes={
@@ -53,7 +55,9 @@ indexer_threshold_select_trace = TraceTemplate(
         "pages": Var(description="Key cache pages."),
         "blocks": Var(description="64-key blocks per request."),
         "page_size": Const(description="Keys per page."),
-        "dim": Const(description="Elements per key: 128 BF16, or 64 NVFP4 bytes."),
+        "dim": Const(
+            description="Elements per key: 128 BF16 or FP8, or 64 NVFP4 bytes."
+        ),
         "scales": Var(description="NVFP4's E4M3 scales per key, one per 16 values."),
         "slots": Var(description="Tie slots, then candidate slots."),
         "counters": Const(description="Candidate and tie counts."),
@@ -146,13 +150,15 @@ quantize_write_index_qk_nvfp4_trace = TraceTemplate(
 gather_key_sample_trace = TraceTemplate(
     op_type="sdsa_gather_key_sample",
     description=(
-        "A strided random sample of each request's paged BF16 or NVFP4 keys, "
+        "A strided random sample of each request's paged BF16, FP8 or NVFP4 keys, "
         "copied into dense sample rows."
     ),
     axes={
         "pages": Var(description="Key cache pages."),
         "page_size": Const(description="Keys per page."),
-        "dim": Const(description="Elements per key: 128 BF16, or 64 NVFP4 bytes."),
+        "dim": Const(
+            description="Elements per key: 128 BF16 or FP8, or 64 NVFP4 bytes."
+        ),
         "scales": Var(description="NVFP4's E4M3 scales per key, one per 16 values."),
         "requests": Var(description="Block-table rows, one sample row each."),
         "blocks": Var(description="64-key blocks per request."),
@@ -297,4 +303,132 @@ group_union_masks_trace = TraceTemplate(
         "mask": Tensor(["masks", "words"], dtype="int32", param="mask"),
     },
     description="Each token group's union of keys as cache slots, and each token's bitmask over it.",
+)
+
+
+_NVFP4_KV_AXES: dict[str, Var | Const] = {
+    "pages": Var(description="KV cache pages."),
+    "heads": Const(value=1, description="KV heads; the cache is MQA."),
+    "page_size": Const(abbrev="ps", description="Tokens per page."),
+    "packed_dim": Const(abbrev="pd", description="Packed NVFP4 bytes per token."),
+    "scale_dim": Const(abbrev="sd", description="E4M3 block scales per token."),
+}
+_NVFP4_KV_INPUTS = {
+    "k": Tensor(
+        ["pages", "heads", "page_size", "packed_dim"],
+        param="paged_kv_cache",
+        tuple_idx=0,
+    ),
+    "v": Tensor(
+        ["pages", "heads", "page_size", "packed_dim"],
+        param="paged_kv_cache",
+        tuple_idx=1,
+    ),
+    "k_sf": Tensor(
+        ["pages", "heads", "page_size", "scale_dim"],
+        param="kv_cache_sf",
+        tuple_idx=0,
+    ),
+    "v_sf": Tensor(
+        ["pages", "heads", "page_size", "scale_dim"],
+        param="kv_cache_sf",
+        tuple_idx=1,
+    ),
+}
+_NVFP4_KV_OUTPUTS = {
+    "out": Tensor(
+        ["out_rows", "one", "one", "content_dim"], param="out", dtype_from="out"
+    ),
+    "block_tables": Tensor(
+        ["attention_rows", "sides", "top_k"], param="block_tables", dtype="int32"
+    ),
+    "seq_lens": Tensor(["attention_rows"], param="seq_lens", dtype="int32"),
+}
+_NVFP4_KV_CONSTRAINTS = [
+    "content_dim == packed_dim * 4",
+    "scale_dim * 8 == packed_dim",
+]
+
+gather_nvfp4_kv_cache_by_position_trace = TraceTemplate(
+    op_type="sdsa_gather_nvfp4_kv_cache_by_position",
+    axes={
+        **_NVFP4_KV_AXES,
+        "rows": Var(description="Query rows, each with top_k key positions."),
+        "top_k": Const(abbrev="k", description="Key positions per row."),
+        "requests": Var(description="Block-table rows."),
+        "blocks": Var(description="Pages per request in the block table."),
+        "out_rows": Var(description="FP8 workspace rows: rows * top_k or more."),
+        "one": Const(value=1, description="Unit axis of the attention workspace."),
+        "content_dim": Const(abbrev="cd", description="FP8 K then V values per token."),
+        "attention_rows": Var(
+            description="Attention requests: rows * requests_per_row or more."
+        ),
+        "sides": Const(value=2, description="K and V lists."),
+    },
+    inputs={
+        **_NVFP4_KV_INPUTS,
+        "positions": Tensor(["rows", "top_k"]),
+        "requests": Tensor(["rows"]),
+        "block_table": Tensor(["requests", "blocks"]),
+        "out": Tensor(["out_rows", "one", "one", "content_dim"]),
+        "block_tables": Tensor(["attention_rows", "sides", "top_k"]),
+        "seq_lens": Tensor(["attention_rows"]),
+        "lengths": Tensor(["rows"], optional=True),
+        "requests_per_row": Scalar("int32"),
+        "v_sf_swizzled": Scalar("bool"),
+    },
+    outputs=dict(_NVFP4_KV_OUTPUTS),
+    constraints=list(_NVFP4_KV_CONSTRAINTS),
+    description="Selected HND NVFP4 MQA tokens, from key positions, converted to normalized FP8 K/V with their K/V index lists.",
+    tags=["arch:sm100", "arch:sm103"],
+)
+
+compact_nvfp4_kv_cache_trace = TraceTemplate(
+    op_type="sdsa_compact_nvfp4_kv_cache",
+    axes={
+        **_NVFP4_KV_AXES,
+        "rows": Var(description="Query rows, each with top_k key positions."),
+        "top_k": Const(abbrev="k", description="Key positions per row."),
+        "groups": Var(
+            description="Row groups, each converting its selected keys once."
+        ),
+        "requests": Var(description="Block-table rows."),
+        "blocks": Var(description="Pages per request in the block table."),
+        "out_rows": Var(
+            description="FP8 workspace rows: the groups' regions and the zero row."
+        ),
+        "one": Const(value=1, description="Unit axis of the attention workspace."),
+        "content_dim": Const(abbrev="cd", description="FP8 K then V values per token."),
+        "attention_rows": Var(
+            description="Attention requests: rows * requests_per_row or more."
+        ),
+        "sides": Const(value=2, description="K and V lists."),
+        "scratch_words": Var(description="int32 scratch elements."),
+        "bitmap_words": Var(description="int32 key-bitmap elements."),
+    },
+    inputs={
+        **_NVFP4_KV_INPUTS,
+        "positions": Tensor(["rows", "top_k"]),
+        "row_groups": Tensor(["rows"]),
+        "group_requests": Tensor(["groups"]),
+        "block_table": Tensor(["requests", "blocks"]),
+        "group_offsets": Tensor(["groups"]),
+        "out": Tensor(["out_rows", "one", "one", "content_dim"]),
+        "block_tables": Tensor(["attention_rows", "sides", "top_k"]),
+        "seq_lens": Tensor(["attention_rows"]),
+        "scratch": Tensor(["scratch_words"]),
+        "bitmap": Tensor(["bitmap_words"]),
+        "group_dense": Tensor(["groups"], optional=True),
+        "lengths": Tensor(["rows"], optional=True),
+        "max_keys": Scalar("int32"),
+        "max_capacity": Scalar("int32"),
+        "zero_row": Scalar("int32"),
+        "group_base": Scalar("int32"),
+        "requests_per_row": Scalar("int32"),
+        "v_sf_swizzled": Scalar("bool"),
+    },
+    outputs=dict(_NVFP4_KV_OUTPUTS),
+    constraints=list(_NVFP4_KV_CONSTRAINTS),
+    description="Each row group's selected HND NVFP4 MQA tokens converted once to normalized FP8 K/V, and every row's K/V index lists into its group's region.",
+    tags=["arch:sm100", "arch:sm103"],
 )

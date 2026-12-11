@@ -2218,10 +2218,20 @@ _TRACE_FI_API_ALIASES = {
 }
 
 
+# PrimTS attention features live under ``prims_ts/variants/`` but keep their
+# public module paths, so their trace tags keep the paths without ``variants``.
+_TRACE_FI_API_PREFIX_ALIASES = (
+    ("flashinfer.attention.prims_ts.variants.", "flashinfer.attention.prims_ts."),
+)
+
+
 def _trace_fi_api_for(original: Callable) -> str:
     module = getattr(original, "__module__", "") or ""
     qualname = getattr(original, "__qualname__", "") or ""
     fi_api = f"{module}.{qualname}" if module else qualname
+    for prefix, public_prefix in _TRACE_FI_API_PREFIX_ALIASES:
+        if fi_api.startswith(prefix):
+            fi_api = public_prefix + fi_api[len(prefix) :]
     return _TRACE_FI_API_ALIASES.get(fi_api, fi_api)
 
 
@@ -2510,6 +2520,9 @@ def flashinfer_api(func: Callable = None, *, trace=None) -> Callable:
                         "BatchMLAPagedAttentionWrapper",
                         "MoELayer",
                         "NVFP4KVMaterializer",
+                        "MNNVLCuteDSLAllGatherDualNormWorkspace",
+                        "MNNVLCuteDSLAllGatherNormQuantWorkspace",
+                        "MNNVLCuteDSLMoEFinalizeAllReduceWorkspace",
                     ]:
                         func_name = f"{class_name}.{func_name}"
                         self_id = id(args[0])
@@ -2625,6 +2638,29 @@ def experimental_auto_backends_allowed() -> bool:
     and is not a hot-path concern.
     """
     return os.environ.get(_EXPERIMENTAL_AUTO_ENV_VAR, "0") == "1"
+
+
+_CAKE_AUTO_CANDIDATES_ENV_VAR = "FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES"
+
+
+def cake_auto_candidates_enabled() -> bool:
+    """Return whether automatic selection may add Cake backends as candidates.
+
+    Several APIs append their Cake backend as the last candidate of a measured
+    selection (``flashinfer.autotune()`` or ``MoELayer``'s per-bucket timing).
+    The appended candidate never changes the untuned default, which stays the
+    first candidate, and wins only when it measures faster. One exception:
+    untuned ``backend="auto"`` of ``mm_mxfp8``, ``mm_fp8`` and ``mm_bf16`` runs
+    the Cake program directly on the few measured ``sm_107a`` decode shapes
+    their docstrings list.
+    ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` removes those candidates and
+    those direct routes.
+    Explicit ``backend="cake"`` is not affected. Experimental Cake backends
+    additionally need ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``.
+
+    The environment variable is read on every call.
+    """
+    return os.environ.get(_CAKE_AUTO_CANDIDATES_ENV_VAR, "0") != "1"
 
 
 def _experimental_auto_backends_message(feature: str) -> str:

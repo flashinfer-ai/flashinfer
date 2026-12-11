@@ -1804,6 +1804,7 @@ def test_uniform_fp8_capture_without_a_workspace_still_raises():
     assert backend._lean_completion_counters == cached, "capture reached no cache"
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_uniform_fp8_two_split_on_a_second_device_uses_its_own_counter():
     first = _require_supported_gpu()
     if torch.cuda.device_count() < 2:

@@ -83,7 +83,7 @@ def _skip_sm107_unimplemented_moe_features(request):
     ``fused_moe/cute_dsl/rubin/`` holds a narrower specialisation of the
     Blackwell kernels rather than a port of them: the gather kernel implements
     SwiGLU (including its SiTU variant and a clamp limit) and Relu2 but not
-    GeGLU-tanh or custom SwiGLU alpha/beta constants, and its wrapper has no
+    GeGLU-tanh, and its wrapper has no
     ``a_per_token_scale_ptr``. The wrappers raise ``NotImplementedError`` for
     these cases, which is correct behaviour -- but on Rubin it reports as a
     test failure on every CI sweep, for features the kernels were never built
@@ -673,6 +673,52 @@ def test_tuner_checks_gemm2_output_dtype(monkeypatch, output_dtype, arch):
     assert checked_dtypes == [torch_to_cutlass_dtype(output_dtype)]
 
 
+@cute_dsl_available
+@pytest.mark.parametrize(
+    "output_dtype,use_fused_finalize,expected",
+    [
+        (torch.bfloat16, True, ["plain", "swizzle", "store_warps", "l2_hints"]),
+        (torch.bfloat16, False, ["plain", "swizzle", "store_warps"]),
+        (torch.float16, True, ["plain", "swizzle", "store_warps"]),
+        (torch.float32, True, ["plain", "swizzle"]),
+    ],
+)
+def test_tuner_filters_gemm2_epilogue_tactics(
+    monkeypatch, output_dtype, use_fused_finalize, expected
+):
+    """Store-warp tactics need two 16-bit C stages in shared memory, and the
+    L2 hints apply only to the fused BF16 reduce."""
+    from flashinfer.fused_moe.cute_dsl import tuner
+
+    gemm1 = ((256, 256), (2, 1), False)
+    tactics = {
+        "plain": (256, gemm1, ((256, 256), (2, 1), False)),
+        "swizzle": (256, gemm1, ((256, 256), (2, 1), True, (1, 0, 4))),
+        "store_warps": (256, gemm1, ((256, 256), (2, 1), True, (2, 2, 4))),
+        "l2_hints": (256, gemm1, ((256, 256), (2, 1), True, (2, 2, 4, True))),
+    }
+    for tactic in tactics.values():
+        assert tactic in tuner.ALL_BLACKWELL_MOE_TACTICS
+    monkeypatch.setattr(tuner, "_get_arch_tactics", lambda: list(tactics.values()))
+
+    inputs = [None] * 11
+    inputs[0] = torch.empty((128, 128), dtype=torch.uint8)
+    inputs[3] = torch.ones((128, 1), dtype=torch.float32)
+    inputs[4] = torch.empty((1, 512, 128), dtype=torch.uint8)
+    inputs[8] = torch.empty((1, 256, 128), dtype=torch.uint8)
+    runner = tuner.CuteDslFusedMoERunner(
+        forward_impl=lambda **kwargs: None,
+        num_experts=1,
+        top_k=1,
+        num_local_experts=1,
+        output_dtype=output_dtype,
+        use_fused_finalize=use_fused_finalize,
+    )
+    assert runner.get_valid_tactics(inputs, profile=None) == [
+        tactics[name] for name in expected
+    ]
+
+
 def test_localized_runner_uses_shard_shapes_and_separate_cache_key():
     from flashinfer.fused_moe.cute_dsl.tuner import (
         CuteDslFusedMoERunner,
@@ -714,6 +760,127 @@ def test_localized_runner_uses_shard_shapes_and_separate_cache_key():
     assert full_runner.get_cache_key_extras(inputs) != (
         localized_runner.get_cache_key_extras(inputs)
     )
+
+
+@pytest.mark.parametrize(
+    "runner_name",
+    ["CuteDslFusedMoERunner", "CuteDslFusedMoEW4A16Runner"],
+)
+def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning(runner_name: str):
+    from flashinfer.fused_moe.cute_dsl.tuner import (
+        CuteDslFusedMoERunner,
+        CuteDslFusedMoEW4A16Runner,
+    )
+
+    kwargs = dict(
+        num_experts=8,
+        top_k=2,
+        num_local_experts=8,
+    )
+    if runner_name == "CuteDslFusedMoERunner":
+        runner_cls = CuteDslFusedMoERunner
+        kwargs["forward_impl"] = lambda **kwargs: None
+    else:
+        runner_cls = CuteDslFusedMoEW4A16Runner
+
+    default_runner = runner_cls(**kwargs)
+    swap_ab_runner = runner_cls(**kwargs, swap_ab=True)
+    swap_ab_eager = runner_cls(**kwargs, swap_ab=True, use_cuda_graph=False)
+    explicit_cg = runner_cls(**kwargs, swap_ab=False, use_cuda_graph=True)
+
+    assert not default_runner.use_cuda_graph
+    assert not default_runner.tuning_config.use_cuda_graph
+    assert default_runner.tuning_config.use_cold_l2_cache
+
+    assert swap_ab_runner.use_cuda_graph
+    assert swap_ab_runner.tuning_config.use_cuda_graph
+    assert swap_ab_runner.tuning_config.use_cold_l2_cache
+
+    assert not swap_ab_eager.use_cuda_graph
+    assert not swap_ab_eager.tuning_config.use_cuda_graph
+    assert swap_ab_runner.get_cache_key_extras(
+        []
+    ) != swap_ab_eager.get_cache_key_extras([])
+    assert hash(swap_ab_runner) != hash(swap_ab_eager)
+
+    assert explicit_cg.use_cuda_graph
+    assert explicit_cg.tuning_config.use_cuda_graph
+    assert explicit_cg.get_cache_key_extras([]) != default_runner.get_cache_key_extras(
+        []
+    )
+    assert hash(explicit_cg) != hash(default_runner)
+
+
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("autotune_use_cuda_graph", [False, True])
+def test_w4a16_cuda_graph_autotune_forwarding(
+    monkeypatch, swap_ab: bool, autotune_use_cuda_graph: bool
+):
+    from flashinfer.fused_moe.cute_dsl import fused_moe as fused_moe_module
+    from flashinfer.fused_moe import prepare as prepare_module
+
+    monkeypatch.setattr(
+        fused_moe_module, "_require_cute_dsl_arch_for", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        prepare_module, "_cute_dsl_gated_weight_group_size", lambda *a, **k: 16
+    )
+
+    created = []
+
+    class RecordingW4A16Runner:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            self.tuning_config = object()
+
+        def __call__(self, inputs, **kwargs):
+            return inputs[-1]
+
+    class StubTuner:
+        is_tuning_mode = False
+
+        def choose_one(self, op_name, runners, tuning_config, inputs, **kwargs):
+            return runners[0], ("selected",)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fused_moe_module, "CuteDslFusedMoEW4A16Runner", RecordingW4A16Runner)
+        mp.setattr(fused_moe_module.AutoTuner, "get", staticmethod(lambda: StubTuner()))
+
+        fused_moe_module.cute_dsl_fused_moe(
+            x=torch.empty((2, 16), dtype=torch.bfloat16),
+            x_sf=None,
+            token_selected_experts=torch.zeros((2, 1), dtype=torch.int32),
+            token_final_scales=torch.ones((2, 1), dtype=torch.float32),
+            w1_weight=torch.empty((1, 32, 8), dtype=torch.uint8),
+            w1_weight_sf=torch.empty((1, 32, 1), dtype=torch.uint8),
+            w1_alpha=torch.ones(1, dtype=torch.float32),
+            fc2_input_scale=None,
+            w2_weight=torch.empty((1, 16, 8), dtype=torch.uint8),
+            w2_weight_sf=torch.empty((1, 16, 1), dtype=torch.uint8),
+            w2_alpha=torch.ones(1, dtype=torch.float32),
+            num_experts=1,
+            top_k=1,
+            quant_mode="w4a16",
+            swap_ab=swap_ab,
+            autotune_use_cuda_graph=autotune_use_cuda_graph,
+        )
+
+    assert len(created) == 1
+    assert created[0]["use_cuda_graph"] is (autotune_use_cuda_graph or swap_ab)
+
+    wrapper = fused_moe_module.CuteDslMoEWrapper(
+        num_experts=8,
+        top_k=2,
+        hidden_size=16,
+        intermediate_size=16,
+        use_cuda_graph=False,
+        quant_mode="w4a16",
+        swap_ab=swap_ab,
+        device="cpu",
+    )
+    assert wrapper._w4a16_runner is not None
+    assert wrapper._w4a16_runner.use_cuda_graph is swap_ab
+    assert wrapper._w4a16_runner.tuning_config.use_cuda_graph is swap_ab
 
 
 def test_localized_runner_injects_localized_execution_resources():
@@ -1178,7 +1345,7 @@ class TestTacticEnumeration:
         tactics = get_blackwell_gemm2_valid_tactics(tile_size)
         assert len(tactics) > 0, f"no gemm2 tactics returned at tile_size={tile_size}"
         expected_cluster_m = tile_size // 128
-        for mma_tiler_mn, cluster_shape_mn, _ in tactics:
+        for mma_tiler_mn, cluster_shape_mn, *_ in tactics:
             assert mma_tiler_mn[0] == tile_size, (
                 f"gemm2 mma_tiler[0]={mma_tiler_mn[0]} does not match "
                 f"tile_size={tile_size}; tactic={(mma_tiler_mn, cluster_shape_mn)}"
@@ -2306,6 +2473,486 @@ class TestCuteDslMoeW4A16:
         perm = torch.randperm(pool, device="cuda", generator=gen)
         assert torch.equal(run(perm), full[perm])
 
+    @pytest.mark.parametrize("enable_pdl", [False, True])
+    def test_dynamic_counter_concurrent_streams_and_graphs(self, enable_pdl: bool):
+        """Multi-wave dynamic counter scheduling stays bit-exact across
+        concurrent streams and independent CUDA Graph replays with mutated
+        routing inputs, both with PDL off and on."""
+        if is_sm107():
+            pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
+        from flashinfer.cute_dsl.utils import get_max_active_clusters
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import (
+            _uses_dynamic_scheduler,
+            launch_w4a16_moe,
+        )
+        from flashinfer.fused_moe.cute_dsl.moe_utils import (
+            get_max_num_permuted_tokens,
+        )
+
+        num_tokens, hidden_size, intermediate_size = 256, 2048, 5120
+        num_experts, num_local_experts, local_expert_offset, top_k = 512, 64, 64, 22
+        gemm_tactic = ((256, 32, 256), (2, 1), True)
+        tactic = (gemm_tactic, gemm_tactic)
+
+        base = create_moe_tensors(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            gated=False,
+            swap_ab=True,
+        )
+        max_active_clusters = get_max_active_clusters(2)
+        route_slots = get_max_num_permuted_tokens(
+            num_tokens, top_k, num_local_experts, 32
+        )
+        assert _uses_dynamic_scheduler(
+            m=intermediate_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+        )
+        assert _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+        )
+        # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
+        # which must fit in a single wave so graph replay tests both branches.
+        gemm1_m_clusters = intermediate_size // gemm_tactic[0][0]
+        gemm2_m_clusters = hidden_size // gemm_tactic[0][0]
+        assert gemm1_m_clusters <= max_active_clusters
+
+        def make_batch(seed: int, *, sparse: bool = False):
+            gen = torch.Generator(device="cuda").manual_seed(seed)
+            x = torch.randn(
+                (num_tokens, hidden_size),
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=gen,
+            )
+            if sparse:
+                # Route all 16 local rows to a single local expert (1 route tile)
+                # so GEMM1 work stays within max_active_clusters (single-wave).
+                ids = torch.randint(
+                    0,
+                    local_expert_offset,
+                    (num_tokens, top_k),
+                    dtype=torch.int32,
+                    device="cuda",
+                    generator=gen,
+                )
+                ids[:16, 0] = local_expert_offset
+            else:
+                # Guarantee multi-wave local work (> max_active_clusters) while
+                # mixing local and non-local experts.
+                scores = torch.randn(
+                    (num_tokens, num_experts),
+                    dtype=torch.float32,
+                    device="cuda",
+                    generator=gen,
+                )
+                scores[
+                    :, local_expert_offset : local_expert_offset + num_local_experts
+                ] += 1.5
+                ids = torch.topk(scores, top_k, dim=-1).indices.to(torch.int32)
+                local_mask = (ids >= local_expert_offset) & (
+                    ids < local_expert_offset + num_local_experts
+                )
+                local_counts = torch.bincount(
+                    ids[local_mask] - local_expert_offset, minlength=num_local_experts
+                )
+                active_route_tiles = int(((local_counts + 31) // 32).sum().item())
+                # Both GEMM1 (k_tiles=8) and GEMM2 (k_tiles=20) use 2 tile-info
+                # stages on this low-latency tile (route_tile=32), so the kernel
+                # enters dynamic atomic claiming strictly above
+                # (num_tile_info_stage + 1) == 3 waves.
+                min_dynamic_waves = 3
+                assert (
+                    gemm1_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
+                assert (
+                    gemm2_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
+            scales = torch.rand(
+                (num_tokens, top_k),
+                dtype=torch.float32,
+                device="cuda",
+                generator=gen,
+            )
+            batch_tensors = {
+                **base,
+                "x_bf16": x,
+                "token_selected_experts": ids,
+                "token_final_scales": scales,
+            }
+            ref = split_w4a16_reference_from_tensors(
+                batch_tensors,
+                swap_ab=True,
+                activation_type=ActivationType.Relu2,
+                local_expert_offset=local_expert_offset,
+            )
+            return x, ids, scales, ref
+
+        def run_moe(x, ids, scales, out):
+            return launch_w4a16_moe(
+                x=x,
+                token_selected_experts=ids,
+                token_final_scales=scales,
+                w1_weight=base["w1_weight"],
+                w1_weight_sf=base["w1_weight_sf"],
+                w1_alpha=base["w1_alpha"],
+                w2_weight=base["w2_weight"],
+                w2_weight_sf=base["w2_weight_sf"],
+                w2_alpha=base["w2_alpha"],
+                num_experts=num_experts,
+                num_local_experts=num_local_experts,
+                local_expert_offset=local_expert_offset,
+                moe_output=out,
+                use_fused_finalize=False,
+                enable_pdl=enable_pdl,
+                activation_type=ActivationType.Relu2,
+                tactic=tactic,
+                swap_ab=True,
+            )
+
+        batches = [
+            make_batch(101),
+            make_batch(202),
+            make_batch(303),
+            make_batch(404),
+            make_batch(505, sparse=True),
+        ]
+        # Warm up compilation and pre-zeroed capture pool outside streams/graphs.
+        warm_out = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda"
+        )
+        run_moe(*batches[0][:3], warm_out)
+        torch.cuda.synchronize()
+        assert_w4a16_bits(warm_out, batches[0][3])
+
+        # 1) Concurrent eager streams running back-to-back multi-wave launches.
+        streams = [torch.cuda.Stream() for _ in range(3)]
+        eager_outs = [
+            torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+            for _ in range(3)
+        ]
+        for _ in range(3):
+            for idx, stream in enumerate(streams):
+                with torch.cuda.stream(stream):
+                    run_moe(*batches[idx][:3], eager_outs[idx])
+        torch.cuda.synchronize()
+        for idx in range(3):
+            assert_w4a16_bits(eager_outs[idx], batches[idx][3])
+
+        # 2) Independent CUDA Graph captures + concurrent replays + concurrent eager,
+        # then replay again after mutating static routing/activation inputs.
+        static_inputs = [
+            (b[0].clone(), b[1].clone(), b[2].clone()) for b in batches[:2]
+        ]
+        graph_outs = [
+            torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+            for _ in range(2)
+        ]
+        graphs = []
+        try:
+            for idx in range(2):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=streams[idx]):
+                    run_moe(*static_inputs[idx], graph_outs[idx])
+                graphs.append(g)
+
+            for _ in range(3):
+                for idx in range(2):
+                    with torch.cuda.stream(streams[idx]):
+                        graphs[idx].replay()
+                with torch.cuda.stream(streams[2]):
+                    run_moe(*batches[2][:3], eager_outs[2])
+            torch.cuda.synchronize()
+            assert_w4a16_bits(graph_outs[0], batches[0][3])
+            assert_w4a16_bits(graph_outs[1], batches[1][3])
+            assert_w4a16_bits(eager_outs[2], batches[2][3])
+
+            # Mutate routing inputs in place (multi-wave -> different multi-wave
+            # and multi-wave -> sparse single-wave) and replay concurrently.
+            updated = (batches[3], batches[4])
+            for idx, new_b in enumerate(updated):
+                static_inputs[idx][0].copy_(new_b[0])
+                static_inputs[idx][1].copy_(new_b[1])
+                static_inputs[idx][2].copy_(new_b[2])
+            torch.cuda.synchronize()
+
+            for _ in range(3):
+                for idx in range(2):
+                    with torch.cuda.stream(streams[idx]):
+                        graphs[idx].replay()
+                with torch.cuda.stream(streams[2]):
+                    run_moe(*batches[0][:3], eager_outs[2])
+            torch.cuda.synchronize()
+            assert_w4a16_bits(graph_outs[0], updated[0][3])
+            assert_w4a16_bits(graph_outs[1], updated[1][3])
+            assert_w4a16_bits(eager_outs[2], batches[0][3])
+            assert not torch.equal(graph_outs[0], batches[0][3])
+            assert not torch.equal(graph_outs[1], batches[1][3])
+        finally:
+            for g in graphs:
+                g.reset()
+
+    def test_dynamic_counter_per_thread_stream_thread_exit(self):
+        """CU_STREAM_PER_THREAD (0x2) counters are owned by thread lifetime and
+        stay alive after thread exit until queued GPU work completes."""
+        import gc
+        import os
+        import threading
+        import weakref
+
+        import cuda.bindings.driver as cuda
+
+        if is_sm107():
+            pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
+        if os.environ.get("CUDA_LAUNCH_BLOCKING", "0") not in ("", "0"):
+            pytest.skip("CUDA_LAUNCH_BLOCKING blocks gated async stream work")
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
+
+        device = torch.device("cuda")
+        # Warm up device context, gate buffer, release stream, and capture pool
+        # before opening any gated per-thread work.
+        gate = torch.zeros((1,), dtype=torch.int32, device=device)
+        release_stream = torch.cuda.Stream(device=device)
+        moe_w4a16._acquire_sched_counter(device)
+        torch.cuda.synchronize()
+
+        worker1_state: dict[str, object] = {}
+        worker2_state: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def worker1() -> None:
+            try:
+                per_thread_stream = torch.cuda.ExternalStream(2)
+                with torch.cuda.stream(per_thread_stream):
+                    counter, event = moe_w4a16._acquire_sched_counter(device)
+                    assert event is not None
+                    (err,) = cuda.cuStreamWaitValue32(
+                        cuda.CUstream(per_thread_stream.cuda_stream),
+                        gate.data_ptr(),
+                        1,
+                        cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ.value,
+                    )
+                    if err != cuda.CUresult.CUDA_SUCCESS:
+                        raise RuntimeError(f"cuStreamWaitValue32 failed: {err}")
+                    counter.zero_()
+                    event.record(per_thread_stream)
+                    worker1_state["counter_ref"] = weakref.ref(counter)
+                    worker1_state["counter_ptr"] = counter.data_ptr()
+                    worker1_state["event"] = event
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def worker2() -> None:
+            try:
+                per_thread_stream = torch.cuda.ExternalStream(2)
+                with torch.cuda.stream(per_thread_stream):
+                    counter, event = moe_w4a16._acquire_sched_counter(device)
+                    assert event is not None
+                    worker2_state["counter_ptr"] = counter.data_ptr()
+                    worker2_state["same_as_worker1"] = (
+                        counter is worker1_state["counter_ref"]()
+                    )
+                    worker2_state["event"] = event
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def release_gate() -> None:
+            with torch.cuda.stream(release_stream):
+                gate.fill_(1)
+            release_stream.synchronize()
+
+        def join_or_unblock(worker: threading.Thread, name: str) -> None:
+            worker.join(timeout=10.0)
+            if worker.is_alive():
+                release_gate()
+                worker.join(timeout=10.0)
+                pytest.fail(f"{name} timed out before gate release")
+
+        try:
+            t1 = threading.Thread(target=worker1)
+            t1.start()
+            join_or_unblock(t1, "worker1")
+            assert not errors, f"Worker1 errors: {errors}"
+
+            event1 = worker1_state["event"]
+            counter1_ref = worker1_state["counter_ref"]
+            counter1_ptr = worker1_state["counter_ptr"]
+            assert isinstance(event1, torch.cuda.Event)
+            assert isinstance(counter1_ref, weakref.ReferenceType)
+
+            # While worker1's gated work is still pending, GC and reaping must
+            # keep its retired counter alive and prevent reuse by new workers.
+            gc.collect()
+            assert not event1.query()
+            assert counter1_ref() is not None
+            moe_w4a16._acquire_sched_counter(device)
+            gc.collect()
+            assert not event1.query()
+            assert counter1_ref() is not None
+            with moe_w4a16._sched_counter_lock:
+                assert any(
+                    c.data_ptr() == counter1_ptr
+                    for c, _ in moe_w4a16._retired_sched_counters
+                )
+
+            t2 = threading.Thread(target=worker2)
+            t2.start()
+            join_or_unblock(t2, "worker2")
+            assert not errors, f"Worker2 errors: {errors}"
+            assert not worker2_state["same_as_worker1"]
+            assert worker2_state["counter_ptr"] != counter1_ptr
+
+            # Releasing the gate lets worker1's queued work finish; subsequent
+            # reaping must drop the retired counter so GC can collect it.
+            release_gate()
+            event1.synchronize()
+            event2 = worker2_state["event"]
+            assert isinstance(event2, torch.cuda.Event)
+            event2.synchronize()
+            assert event1.query()
+
+            gc.collect()
+            moe_w4a16._acquire_sched_counter(device)
+            gc.collect()
+            assert counter1_ref() is None
+            with moe_w4a16._sched_counter_lock:
+                assert len(moe_w4a16._retired_sched_counters) == 0
+        finally:
+            release_gate()
+            torch.cuda.synchronize()
+            gc.collect()
+            moe_w4a16._acquire_sched_counter(device)
+
+    def test_dynamic_counter_capture_pool_ready_and_fallback(self):
+        """First eager acquisition populates ready slots for immediate capture,
+        in-flight pending refills never query CUDA events during capture, and
+        fallback allocations stay distinct within one graph and release afterward."""
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_scheduler
+
+        device = torch.device("cuda")
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        # Ensure pool exists and reset to verify cold initial fill makes slots
+        # immediately ready on the very first eager call without user sync.
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            pool = moe_scheduler._sched_capture_pools[dev_idx]
+            saved_state = (
+                pool.active_chunk,
+                pool.next_idx,
+                list(pool.ready_chunks),
+                list(pool.pending_chunks),
+                pool.remaining,
+                pool.pending_slots,
+            )
+            pool.active_chunk = None
+            pool.next_idx = 0
+            pool.ready_chunks.clear()
+            pool.pending_chunks.clear()
+            pool.remaining = 0
+            pool.pending_slots = 0
+
+        capture_stream = torch.cuda.Stream(device=device)
+        try:
+            # 1) Single eager call synchronously readies the first chunk.
+            moe_scheduler.acquire_sched_counter(device)
+            with moe_scheduler._sched_counter_lock:
+                assert pool.remaining >= moe_scheduler._SCHED_CAPTURE_POOL_CHUNK
+
+            g = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g, stream=capture_stream):
+                    c0, e0 = moe_scheduler.acquire_sched_counter(device)
+                assert e0 is None
+                with moe_scheduler._sched_counter_lock:
+                    assert len(pool.capture_fallbacks) == 0
+                    assert pool.active_chunk is not None
+                    base = pool.active_chunk.data_ptr()
+                    end = (
+                        base
+                        + pool.active_chunk.numel() * pool.active_chunk.element_size()
+                    )
+                    assert base <= c0.data_ptr() < end
+            finally:
+                g.reset()
+
+            # 2) Empty ready pool with a pending refill event must NOT call
+            # event.query() during capture (which would invalidate the stream)
+            # and must keep fallback addresses distinct within one graph.
+            pending_chunk = torch.zeros((4, 2), dtype=torch.int32, device=device)
+            pending_ev = torch.cuda.Event()
+            pending_ev.record(torch.cuda.current_stream(device))
+            with moe_scheduler._sched_counter_lock:
+                pool.active_chunk = None
+                pool.next_idx = 0
+                pool.ready_chunks.clear()
+                pool.pending_chunks = [(pending_chunk, pending_ev)]
+                pool.remaining = 0
+                pool.pending_slots = pending_chunk.size(0)
+
+            g_fb1 = torch.cuda.CUDAGraph()
+            g_fb2 = torch.cuda.CUDAGraph()
+            ptrs1 = []
+            ptrs2 = []
+            try:
+                with torch.cuda.graph(g_fb1, stream=capture_stream):
+                    for _ in range(4):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs1.append(c.data_ptr())
+                assert len(set(ptrs1)) == 4
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 4
+
+                # Capturing a second graph without any eager call must replace
+                # the previous capture's fallback entries rather than growing
+                # unboundedly, while leaving both captured graphs replayable.
+                with torch.cuda.graph(g_fb2, stream=capture_stream):
+                    for _ in range(2):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs2.append(c.data_ptr())
+                assert len(set(ptrs2)) == 2
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 2
+
+                g_fb1.replay()
+                g_fb2.replay()
+                torch.cuda.synchronize()
+            finally:
+                g_fb1.reset()
+                g_fb2.reset()
+        finally:
+            with moe_scheduler._sched_counter_lock:
+                (
+                    pool.active_chunk,
+                    pool.next_idx,
+                    pool.ready_chunks,
+                    pool.pending_chunks,
+                    pool.remaining,
+                    pool.pending_slots,
+                ) = saved_state
+
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            assert len(pool.capture_fallbacks) == 0
+
 
 # =============================================================================
 # Test Class: Functional API (cute_dsl_fused_moe)
@@ -2352,6 +2999,36 @@ class TestCuteDslFusedMoeFunctional:
             num_experts,
             quant_mode,
             use_per_token_activation,
+            use_fused_finalize=_use_fused_finalize_for_quant_mode(quant_mode),
+        )
+
+    @pytest.mark.parametrize(
+        "quant_mode,intermediate_size",
+        [
+            # intermediate_size % (128 * sf_vec_size) != 0: the act-fusion epilogue's last N
+            # subtile row is partial, so its scale-factor store must stop at the N boundary.
+            # (The mxfp8 scalar-byte path is covered by the mxfp8 cases below at
+            # intermediate_size 128, already short of its 128 * 32 tile.)
+            pytest.param("w4a4", 768, id="w4a4-interm768"),
+            pytest.param("w4a4", 1152, id="w4a4-interm1152"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "activation_type", [ActivationType.Swiglu, ActivationType.Relu2]
+    )
+    def test_numerical_accuracy_ragged_sf_n(
+        self, activation_type: ActivationType, quant_mode: str, intermediate_size: int
+    ):
+        """Accuracy with an intermediate size that is not a multiple of the scale-factor tile."""
+        self._run_numerical_accuracy(
+            activation_type,
+            128,
+            2,
+            256,
+            intermediate_size,
+            256,
+            quant_mode,
+            False,
             use_fused_finalize=_use_fused_finalize_for_quant_mode(quant_mode),
         )
 
@@ -3084,11 +3761,6 @@ class TestCuteDslFusedMoeFunctional:
         """Test functional API with autotune context."""
         if swap_ab and is_sm107():
             pytest.skip("swap_ab requires Blackwell SM100 or SM103")
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import autotune
         from flashinfer import cute_dsl_fused_moe
         from flashinfer.autotuner import AutoTuner
@@ -3146,13 +3818,18 @@ class TestCuteDslFusedMoeFunctional:
             assert_w4a16_bits(result, reference)
 
     @pytest.mark.parametrize("quant_mode", _MOE_QUANT_MODES)
-    def test_swiglu_oai_accuracy(self, quant_mode: str):
+    @pytest.mark.parametrize(
+        "swiglu_alpha,swiglu_beta,swiglu_limit",
+        [(1.702, 1.0, 7.0), (1.702, 0.0, 0.1), (1.0, 1.0, 0.1)],
+    )
+    def test_swiglu_oai_accuracy(
+        self,
+        quant_mode: str,
+        swiglu_alpha: float,
+        swiglu_beta: float,
+        swiglu_limit: float,
+    ):
         """Accuracy test for the OAI SwiGLU epilogue variant."""
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import cute_dsl_fused_moe
 
         num_tokens, hidden_size, intermediate_size = 128, 256, 512
@@ -3182,9 +3859,9 @@ class TestCuteDslFusedMoeFunctional:
             num_experts=num_experts,
             top_k=top_k,
             activation_type=ActivationType.Swiglu,
-            swiglu_alpha=1.702,
-            swiglu_beta=1.0,
-            swiglu_limit=7.0,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
             use_fused_finalize=_use_fused_finalize_for_quant_mode(quant_mode),
             quant_mode=quant_mode,
             **api_inputs,
@@ -3201,9 +3878,9 @@ class TestCuteDslFusedMoeFunctional:
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             activation_type=ActivationType.Swiglu,
-            swiglu_alpha=1.702,
-            swiglu_beta=1.0,
-            swiglu_limit=7.0,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
             **reference_inputs,
         )
 
@@ -3379,11 +4056,6 @@ class TestCuteDslMoEWrapper:
     @pytest.mark.parametrize("quant_mode", _MOE_QUANT_MODES)
     def test_wrapper_swiglu_oai_accuracy(self, quant_mode: str):
         """Accuracy test for wrapper API with OAI SwiGLU."""
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import CuteDslMoEWrapper
 
         num_tokens, hidden_size, intermediate_size = 128, 256, 512
@@ -3462,11 +4134,6 @@ class TestCuteDslMoEWrapper:
         swap_ab: bool,
     ):
         """Test wrapper API with CUDA graph capture and replay."""
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import CuteDslMoEWrapper
 
         hidden_size, intermediate_size = 256, 512
@@ -3674,6 +4341,88 @@ class TestCuteDslMoEWrapper:
 
         _assert_moe_quant_mode_reference(result, ref_output, quant_mode)
 
+    @pytest.mark.parametrize("quant_mode", ["w4a4", "w4a16"])
+    def test_wrapper_swap_ab_with_autotune(self, quant_mode: str):
+        """Test SwapAB wrapper API with autotune (CUDA-graph cold-L2 replay)."""
+        if is_sm107():
+            pytest.skip("swap_ab requires Blackwell SM100 or SM103")
+        from flashinfer import CuteDslMoEWrapper, autotune
+        from flashinfer.autotuner import AutoTuner
+
+        num_tokens, hidden_size, intermediate_size = 256, 256, 512
+        num_experts, top_k = 256, 2
+
+        tensors = create_moe_tensors(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_local_experts=num_experts,
+            top_k=top_k,
+            swap_ab=True,
+        )
+        api_inputs, reference_inputs = _prepare_moe_quant_mode_inputs(
+            tensors, quant_mode
+        )
+
+        moe = CuteDslMoEWrapper(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            use_cuda_graph=False,
+            activation_type=ActivationType.Swiglu,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            use_fused_finalize=_use_fused_finalize_for_quant_mode(
+                quant_mode, swap_ab=True
+            ),
+            quant_mode=quant_mode,
+            swap_ab=True,
+        )
+        runner = moe._w4a16_runner if quant_mode == "w4a16" else moe._runner
+        assert runner is not None
+        assert runner.use_cuda_graph
+        assert runner.tuning_config.use_cuda_graph
+
+        AutoTuner.get().clear_cache()
+        with autotune(True):
+            result = moe.run(
+                token_selected_experts=tensors["token_selected_experts"],
+                token_final_scales=tensors["token_final_scales"],
+                w1_weight=tensors["w1_weight"],
+                w1_weight_sf=tensors["w1_weight_sf"],
+                w1_alpha=tensors["w1_alpha"],
+                w2_weight=tensors["w2_weight"],
+                w2_weight_sf=tensors["w2_weight_sf"],
+                w2_alpha=tensors["w2_alpha"],
+                **api_inputs,
+            )
+
+        assert result.shape == (num_tokens, hidden_size)
+        assert not torch.isnan(result).any()
+
+        ref_output = _compute_moe_quant_mode_reference(
+            tensors,
+            quant_mode,
+            swap_ab=True,
+            token_selected_experts=tensors["token_selected_experts"],
+            token_final_scales=tensors["token_final_scales"],
+            num_tokens=num_tokens,
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation_type=ActivationType.Swiglu,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            **reference_inputs,
+        )
+
+        _assert_moe_quant_mode_reference(result, ref_output, quant_mode, swap_ab=True)
+
     def test_cuda_graph_wrapper_lifetime_before_autotune(self):
         """Dropped CUDA graph wrappers should not wait for cyclic GC."""
         from flashinfer import autotune
@@ -3760,11 +4509,6 @@ class TestCuteDslMoEWrapper:
     def test_cuda_graph_wrapper_lifetime_after_autotune(self):
         """Dropped CUDA graph wrappers should not wait for cyclic GC,
         even after autotune profiling has populated the autotuner cache."""
-        if is_sm107():
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import autotune
         from flashinfer import CuteDslMoEWrapper
         from flashinfer.autotuner import AutoTuner
@@ -5992,3 +6736,489 @@ def test_cute_dsl_pinned_recipe_matches_env(
         assert not torch.equal(env_on[leg], env_off[leg])
         assert torch.equal(pinned_under_env_off[leg], env_on[leg])
         assert torch.equal(none_under_env_on[leg], env_off[leg])
+
+
+def _make_swiglu_parameter_sensitivity_case(scale=1.0):
+    # Exact representable NVFP4 operands isolate parameter plumbing from weight
+    # quantization noise. x=6, gate weight=6, up weight=12; expert scale gives
+    # gate 0.5 or 1.0, where sigmoid alpha changes the result substantially.
+    from flashinfer.fp4_quantization import fp4_quantize
+    from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
+    from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
+    from tests.moe.utils import interleave_linear_and_gate, _fp4_quantize_per_expert
+
+    experts, hidden, intermediate, tokens = 256, 256, 512, 128
+    x = torch.zeros((tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = 6.0
+    w1 = torch.zeros(
+        (experts, 2 * intermediate, hidden), device="cuda", dtype=torch.bfloat16
+    )
+    w1[:, :intermediate, 0] = 12.0
+    w1[:, intermediate:, 0] = 6.0
+    w2 = torch.zeros(
+        (experts, hidden, intermediate), device="cuda", dtype=torch.bfloat16
+    )
+    w2[:, 0, 0] = 6.0
+    one = torch.ones(1, device="cuda")
+    xq, xsf = fp4_quantize(
+        x, global_scale=one, sf_vec_size=16, is_sf_swizzled_layout=False
+    )
+    interleaved = interleave_linear_and_gate(
+        w1,
+        group_size=_cute_dsl_gated_weight_group_size(w1.device, swap_ab=False),
+        dim=1,
+    )
+    w1q, sf1 = _fp4_quantize_per_expert(interleaved, one, 16)
+    sf1 = convert_sf_to_mma_layout(
+        sf1, m=2 * intermediate, k=hidden, num_groups=experts, sf_vec_size=16
+    )
+    w2q, sf2 = fp4_quantize(
+        w2.view(experts * hidden, intermediate),
+        global_scale=one,
+        sf_vec_size=16,
+        is_sf_swizzled_layout=True,
+    )
+    sf2 = convert_sf_to_mma_layout(
+        sf2, m=hidden, k=intermediate, num_groups=experts, sf_vec_size=16
+    )
+    tensors = dict(
+        x=xq,
+        x_sf=xsf.unsqueeze(-1),
+        x_bf16=x,
+        x_ref=x.float(),
+        x_per_token_scale=None,
+        token_selected_experts=torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+        .expand(tokens, 2)
+        .contiguous(),
+        token_final_scales=torch.full((tokens, 2), 0.5, device="cuda"),
+        w1_weight=w1q,
+        w1_weight_sf=sf1,
+        w1_weight_bf16=w1,
+        w1_alpha=torch.full((experts,), float(scale) / 72.0, device="cuda"),
+        w2_weight=w2q.view(experts, hidden, intermediate // 2),
+        w2_weight_sf=sf2,
+        w2_weight_bf16=w2,
+        w2_alpha=torch.ones(experts, device="cuda"),
+        fc2_input_scale=one,
+    )
+    api, ref = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+    common = dict(
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        num_experts=experts,
+        top_k=2,
+        activation_type=ActivationType.Swiglu,
+    )
+    inputs = dict(
+        common,
+        **api,
+        **{
+            k: tensors[k]
+            for k in [
+                "w1_weight",
+                "w1_weight_sf",
+                "w1_alpha",
+                "w2_weight",
+                "w2_weight_sf",
+                "w2_alpha",
+            ]
+        },
+        quant_mode="w4a4",
+        use_fused_finalize=True,
+    )
+    reference = dict(
+        common,
+        **ref,
+        num_tokens=tokens,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+    )
+    return tensors, inputs, reference
+
+
+@cute_dsl_available
+@sm10x_required
+@_requires_dsl_arch
+@pytest.mark.parametrize("scale", [1.0, 2.0])
+@pytest.mark.parametrize(
+    "alpha,beta,limit,omit",
+    [
+        (1.702, 0.0, 7.0, "alpha"),
+        (1.0, 1.0, 0.1, "beta"),
+        (1.702, 1.0, 7.0, "alpha"),
+        (1.702, 1.0, 7.0, "beta"),
+    ],
+)
+def test_swiglu_parameter_sensitivity(scale, alpha, beta, limit, omit):
+    from flashinfer import cute_dsl_fused_moe
+
+    tensors, inputs, ref_kwargs = _make_swiglu_parameter_sensitivity_case(scale)
+    correct = dict(swiglu_alpha=alpha, swiglu_beta=beta, swiglu_limit=limit)
+    wrong = dict(correct)
+    wrong["swiglu_" + omit] = 1.0 if omit == "alpha" else 0.0
+    expected = _compute_moe_quant_mode_reference(
+        tensors, "w4a4", **ref_kwargs, **correct
+    )
+    good = cute_dsl_fused_moe(**inputs, **correct).float()
+    bad = cute_dsl_fused_moe(**inputs, **wrong).float()
+    torch.cuda.synchronize()
+    assert expected.float().norm().item() > 0, (
+        "Negative-control reference must have nonzero signal"
+    )
+    denom = expected.float().norm()
+    good_error = ((good - expected.float()).norm() / denom).item()
+    bad_error = ((bad - expected.float()).norm() / denom).item()
+    assert good_error < 0.5 * bad_error, (
+        f"Correct NVFP4 error {good_error} must be less than half the "
+        f"error {bad_error} when {omit} is omitted"
+    )
+
+
+def _place_in_domain(domains, domain: int, tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a (possibly strided) tensor into one locality domain's memory, same layout."""
+    numel = tensor.untyped_storage().nbytes() // tensor.element_size()
+    base = domains.empty(domain, (numel,), tensor.dtype)
+    placed = base.as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+    placed.copy_(tensor)
+    return placed
+
+
+def _mxfp8_intermediate_split_problem(
+    domains, num_tokens, hidden_size, intermediate_size, num_experts, top_k
+):
+    """Full-width MXFP8 weights and the two intermediate-half shards, each in its domain."""
+    from flashinfer import mxfp8_quantize
+    from flashinfer.fused_moe import CuteDslConfig, QuantConfig, QuantFormat, ReLU2
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    w1 = (
+        torch.randn(
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        / 4
+    )
+    w2 = (
+        torch.randn(
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        / 4
+    )
+
+    def prepare(fc1, fc2, inter):
+        return CuteDslConfig.prepare_weights(
+            fc1,
+            fc2,
+            quant=QuantConfig(QuantFormat.MXFP8, QuantFormat.MXFP8),
+            activation=ReLU2(),
+            swap_ab=False,
+            num_local_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=inter,
+        )
+
+    full = prepare(w1, w2, intermediate_size)
+    half = intermediate_size // 2
+    shards = []
+    for d in range(2):
+        # MXFP8 scales cover 32 elements along K, so FC1 rows and FC2 K columns split at a
+        # multiple of 128 quantize exactly as the matching part of the full-width weights.
+        shard = prepare(
+            w1[:, d * half : (d + 1) * half].contiguous(),
+            w2[:, :, d * half : (d + 1) * half].contiguous(),
+            half,
+        )
+        shards.append(
+            {
+                key: _place_in_domain(domains, d, shard[key])
+                for key in ("w1_weight", "w1_weight_sf", "w2_weight", "w2_weight_sf")
+            }
+        )
+
+    def routed_inputs(seed):
+        torch.manual_seed(seed)
+        x_bf16 = (
+            torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+            / 2
+        )
+        x, x_sf = mxfp8_quantize(
+            x_bf16, is_sf_swizzled_layout=False, alignment=128, backend="cuda"
+        )
+        experts = (
+            torch.rand(num_tokens, num_experts, device=device)
+            .topk(top_k, dim=1)
+            .indices.to(torch.int32)
+        )
+        scales = torch.softmax(torch.randn(num_tokens, top_k, device=device), dim=1)
+        return dict(
+            x=x,
+            x_sf=x_sf.view(torch.uint8).reshape(num_tokens, hidden_size // 32),
+            token_selected_experts=experts.contiguous(),
+            token_final_scales=scales.contiguous(),
+        )
+
+    return full, shards, routed_inputs, (w1, w2)
+
+
+def _private_fc1_buffers(domains, num_tokens, top_k, num_experts, width):
+    """Per-domain persistent FC1 output buffers sized for any routing tile size."""
+    from flashinfer.fused_moe.cute_dsl.moe_utils import get_max_num_permuted_tokens
+    from flashinfer.fused_moe.cute_dsl.tuner import VALID_TILE_SIZES
+
+    rows = max(
+        get_max_num_permuted_tokens(num_tokens, top_k, num_experts, tile)
+        for tile in VALID_TILE_SIZES
+    )
+    rows = -(-rows // 128) * 128
+    outs, scales = [], []
+    for d in range(2):
+        outs.append(domains.empty(d, (rows, width), torch.float8_e4m3fn))
+        scale = domains.empty(d, (32, 4, rows // 128, 4, width // 128, 1), torch.uint8)
+        scale.zero_()
+        scales.append(scale)
+    return {"gemm1_out": outs, "gemm1_out_scale": scales}
+
+
+def _mxfp8_round_trip(t: torch.Tensor) -> torch.Tensor:
+    """BF16 tensor rounded through MXFP8 (E4M3, one E8M0 scale per 32 along K)."""
+    from flashinfer import mxfp8_quantize
+
+    k = t.shape[-1]
+    q, sf = mxfp8_quantize(
+        t.reshape(-1, k).contiguous(), is_sf_swizzled_layout=False, backend="cuda"
+    )
+    scale = torch.exp2(sf.view(torch.uint8).reshape(-1, k // 32).float() - 127)
+    return (q.float().reshape(-1, k // 32, 32) * scale[..., None]).reshape(t.shape)
+
+
+def _mxfp8_relu2_moe_reference(inputs, w1, w2, alphas, activation):
+    """FP32 non-gated MoE on the dequantized MXFP8 operands.
+
+    ``activation`` maps the FC1 output; the kernel's MXFP8 requantization of the
+    intermediate is not modeled.
+    """
+    num_tokens, hidden_size = inputs["x"].shape
+    x_scale = torch.exp2(inputs["x_sf"].float() - 127)
+    x = (
+        inputs["x"].float().reshape(num_tokens, hidden_size // 32, 32)
+        * x_scale[..., None]
+    ).reshape(num_tokens, hidden_size)
+    experts = inputs["token_selected_experts"]
+    out = torch.zeros(num_tokens, hidden_size, dtype=torch.float32, device=x.device)
+    for e in experts.unique().tolist():
+        tokens, slots = (experts == e).nonzero(as_tuple=True)
+        h = (x[tokens] @ w1[e].T) * alphas[0][e]
+        y = (activation(h) @ w2[e].T) * alphas[1][e]
+        out.index_add_(0, tokens, y * inputs["token_final_scales"][tokens, slots, None])
+    return out
+
+
+def _assert_close_to_full_width(localized, full, fc2_accumulator, top_k):
+    """Both dies' K halves sum to the full-width FC2 up to rounding and atomic order."""
+    assert localized.shape == full.shape and localized.dtype == full.dtype
+    assert torch.isfinite(localized).all()
+    diff = (localized.float() - full.float()).abs()
+    scale = full.float().abs().amax().clamp_min(1e-6)
+    # The full-width reference adds top_k BF16-rounded contributions per output with
+    # atomics; "float32" rounds the localized sum once, "output" also rounds each
+    # die's partial sum.
+    if fc2_accumulator == "float32":
+        bound = 2**-7 if top_k == 1 else 2**-6
+    else:
+        bound = 2**-5
+    assert (diff.amax() / scale).item() <= bound, (diff.amax() / scale).item()
+    assert (diff.mean() / scale).item() <= bound / 16, (diff.mean() / scale).item()
+
+
+@cute_dsl_available
+@pytest.mark.skipif(not is_sm107(), reason="locality domains are Rubin (SM107) only")
+@pytest.mark.parametrize("activation", ["relu2", "clamped-relu2"])
+@pytest.mark.parametrize("fc2_accumulator", ["float32", "output"])
+@pytest.mark.parametrize("output_memset", ["overlap_fc1", "before_fork"])
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size,intermediate_size,num_experts,top_k",
+    [(128, 256, 512, 8, 1), (515, 1024, 2048, 32, 8)],
+)
+def test_localized_mxfp8_intermediate_split_matches_full_width(
+    activation,
+    fc2_accumulator,
+    output_memset,
+    num_tokens,
+    hidden_size,
+    intermediate_size,
+    num_experts,
+    top_k,
+):
+    """MXFP8 intermediate split + add (fc2_split="k") against the full-width kernel.
+
+    Each locality domain holds half of every expert's FC1 rows and the matching FC2
+    reduction columns in its own memory, and both add their partial sums into the
+    output. The full-width weights handed to the localized call have released storage,
+    so the localized path may not read them. With caller-provided FC1 buffers the call
+    is captured in a CUDA graph and replayed on new inputs and routing.
+    """
+    from flashinfer import cute_dsl_fused_moe
+    from flashinfer.locality_domain import (
+        get_localized_domains,
+        locality_domain_unsupported_reason,
+    )
+
+    if not hasattr(torch.cuda, "execute_on_streams"):
+        pytest.skip("Localized execution requires torch.cuda.execute_on_streams")
+    reason = locality_domain_unsupported_reason("cuda:0")
+    if reason is not None:
+        pytest.skip(f"CUDA locality domains are unavailable: {reason}")
+    domains = get_localized_domains("cuda:0")
+    full, shards, routed_inputs, (w1, w2) = _mxfp8_intermediate_split_problem(
+        domains, num_tokens, hidden_size, intermediate_size, num_experts, top_k
+    )
+    if activation == "clamped-relu2":
+        activation_kwargs = dict(
+            activation_type=ActivationType.ClampedRelu2,
+            clamped_relu2_limit=torch.tensor(
+                [0.25], dtype=torch.float32, device="cuda"
+            ),
+        )
+    else:
+        activation_kwargs = dict(activation_type=ActivationType.Relu2)
+    common = dict(
+        w1_alpha=full["w1_alpha"],
+        w2_alpha=full["w2_alpha"],
+        fc2_input_scale=None,
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_experts,
+        output_dtype=torch.bfloat16,
+        quant_mode="mxfp8",
+        **activation_kwargs,
+    )
+    full_weights = {
+        key: full[key]
+        for key in ("w1_weight", "w1_weight_sf", "w2_weight", "w2_weight_sf")
+    }
+    placeholders = {}
+    for key, tensor in full_weights.items():
+        placeholder = tensor.clone()
+        placeholder.untyped_storage().resize_(0)
+        placeholders[key] = placeholder
+    options = {
+        "fc2_split": "k",
+        "fc2_accumulator": fc2_accumulator,
+        "output_memset": output_memset,
+    }
+    localized_kwargs = dict(
+        localized_weights=shards,
+        localized_streams=list(domains.streams),
+        localized_sm_count=int(domains.sm_counts[0]),
+    )
+
+    inputs = routed_inputs(1)
+    reference = cute_dsl_fused_moe(**inputs, **full_weights, **common)
+    localized = cute_dsl_fused_moe(
+        **inputs,
+        **placeholders,
+        **common,
+        **localized_kwargs,
+        localized_options=options,
+    )
+    torch.cuda.synchronize()
+    _assert_close_to_full_width(localized, reference, fc2_accumulator, top_k)
+
+    # The full-width kernel shares the FC1 epilogue, so also check both outputs
+    # against an independent FP32 reference: relu(h)^2, or relu(L * tanh(h / L))^2
+    # for ClampedRelu2, which must be clearly closer than a hard clamp
+    # min(relu(h), L)^2.
+    limit = 0.25
+
+    def relu2(h):
+        return torch.relu(h).square()
+
+    def tanh_clamp(h):
+        return torch.relu(limit * torch.tanh(h / limit)).square()
+
+    def hard_clamp(h):
+        return torch.relu(h).clamp(max=limit).square()
+
+    expected_act, other_act = (
+        (tanh_clamp, hard_clamp)
+        if activation == "clamped-relu2"
+        else (relu2, tanh_clamp)
+    )
+    w1_ref, w2_ref = _mxfp8_round_trip(w1), _mxfp8_round_trip(w2)
+    alphas = (full["w1_alpha"].float().view(-1), full["w2_alpha"].float().view(-1))
+    expected = _mxfp8_relu2_moe_reference(inputs, w1_ref, w2_ref, alphas, expected_act)
+    other = _mxfp8_relu2_moe_reference(inputs, w1_ref, w2_ref, alphas, other_act)
+    norm = expected.abs().mean()
+    for out in (reference, localized):
+        error = ((out.float() - expected).abs().mean() / norm).item()
+        other_error = ((out.float() - other).abs().mean() / norm).item()
+        assert error <= 0.05, error
+        assert error < 0.25 * other_error, (error, other_error)
+
+    # A caller-provided output buffer must match the output shape and dtype.
+    for bad_output, exception in (
+        (
+            torch.empty(
+                num_tokens, 2 * hidden_size, dtype=torch.bfloat16, device="cuda"
+            ),
+            ValueError,
+        ),
+        (
+            torch.empty(num_tokens, hidden_size, dtype=torch.float16, device="cuda"),
+            TypeError,
+        ),
+    ):
+        with pytest.raises(exception, match="moe_output must"):
+            cute_dsl_fused_moe(
+                **inputs,
+                **placeholders,
+                **common,
+                **localized_kwargs,
+                localized_options=options,
+                moe_output=bad_output,
+            )
+
+    # Persistent per-domain FC1 buffers make the call capturable; replay on new data.
+    buffers = _private_fc1_buffers(
+        domains, num_tokens, top_k, num_experts, intermediate_size // 2
+    )
+    static = routed_inputs(1)
+    moe_output = torch.empty(
+        num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    graph_kwargs = dict(
+        **static,
+        **placeholders,
+        **common,
+        **localized_kwargs,
+        localized_options={**options, **buffers},
+        moe_output=moe_output,
+    )
+    cute_dsl_fused_moe(**graph_kwargs)  # warm up compilation outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cute_dsl_fused_moe(**graph_kwargs)
+    for seed in (2, 3):
+        fresh = routed_inputs(seed)
+        for key, tensor in fresh.items():
+            static[key].copy_(tensor)
+        moe_output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_close_to_full_width(
+            moe_output,
+            cute_dsl_fused_moe(**fresh, **full_weights, **common),
+            fc2_accumulator,
+            top_k,
+        )
+    for d, out in enumerate(buffers["gemm1_out"]):
+        assert domains.pointer_domain(out) == d

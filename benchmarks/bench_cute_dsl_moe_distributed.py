@@ -248,7 +248,7 @@ def _profile_worker_arguments(args, num_tokens):
             (
                 "--megamoe-knobs",
                 args.megamoe_knobs
-                if args.megamoe_knobs == "auto"
+                if args.megamoe_knobs in ("cache", "auto")
                 else json.dumps(args.megamoe_knobs, sort_keys=True),
             )
         )
@@ -1370,19 +1370,18 @@ def _benchmark_distributed_megamoe(
         )
 
     try:
-        route()
-        layer.warmup(tensors)
-        if args.megamoe_knobs == "auto":
-            if variant.use_nvfp4_activations:
-                from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.autotune import (
-                    nvfp4_candidates,
-                )
+        from contextlib import nullcontext
+        from flashinfer import autotune_v2
 
-                # W4A4 applies its winner directly to the frontend config.
-                config = layer._workspace._frontend.config
-                knobs = {name: getattr(config, name) for name in nvfp4_candidates()[0]}
-            else:
-                knobs = layer._kernel._autotune_winner
+        route()
+        with (
+            autotune_v2(persistent_cache=False)
+            if args.megamoe_knobs == "auto"
+            else nullcontext()
+        ):
+            layer.warmup(tensors)
+        if args.megamoe_knobs == "auto":
+            knobs = layer.get_tuned_knobs()
             _print_json(
                 "MEGAMOE_TACTIC_JSON",
                 {
@@ -1990,17 +1989,17 @@ def _run_distributed_benchmark(args, token_counts):
 
 
 def _parse_megamoe_knobs(value):
-    if value == "auto":
+    if value in ("cache", "auto"):
         return value
     try:
         knobs = json.loads(value)
     except json.JSONDecodeError as error:
         raise argparse.ArgumentTypeError(
-            "--megamoe-knobs must be a JSON object or 'auto'"
+            "--megamoe-knobs must be a JSON object, 'cache', or 'auto'"
         ) from error
     if not isinstance(knobs, dict):
         raise argparse.ArgumentTypeError(
-            "--megamoe-knobs must be a JSON object or 'auto'"
+            "--megamoe-knobs must be a JSON object, 'cache', or 'auto'"
         )
     # Native AUTO uses tuples; JSON arrays must recover that representation
     # before CuTe consumes shapes or uses tactics as compilation-cache keys.
@@ -2062,7 +2061,9 @@ def main():
         default=None,
         help=(
             "JSON object of kernel knobs for the selected MegaMoE variants, or "
+            "cache to load offline results, or "
             "auto to tune each backend's native candidates during warmup. "
+            "Omitting this uses built-in defaults without cache lookup. "
             "Recorded in benchmark output."
         ),
     )

@@ -8,10 +8,12 @@ on:
         required: true
         type: string
   pull_request:
+    types: [labeled]
     paths:
       - '.python-version'
       - '.github/workflows/release.yml'
       - '.github/workflows/release-build.yml'
+      - '.github/workflows/release-authorize.yml'
       - 'build_utils.py'
       - 'ci/cuda-versions.json'
       - 'ci/validate_cuda_versions.py'
@@ -19,22 +21,27 @@ on:
       - 'flashinfer-cubin/**'
       - 'flashinfer-jit-cache-provider/**'
       - 'flashinfer-jit-cache/**'
-      - 'scripts/build_flashinfer_jit_cache_artifact.sh'
-      - 'scripts/build_flashinfer_jit_cache_whl.sh'
-      - 'scripts/build_jit_cache_wheel.py'
-      - 'scripts/build_jit_cache_shim_wheel.sh'
-      - 'scripts/collect_ninja_diagnostics.py'
-      - 'scripts/jit_cache_build_common.sh'
-      - 'scripts/run_with_output_watchdog.py'
-      - 'scripts/update_whl_index.py'
-      - 'scripts/verify_jit_cache_provider_release.py'
-      - 'scripts/jit_cache_provider_validation.py'
-      - 'scripts/verify_jit_cache_provider_artifact.py'
+      - 'scripts/infra/build_flashinfer_jit_cache_artifact.sh'
+      - 'scripts/infra/build_flashinfer_jit_cache_whl.sh'
+      - 'scripts/infra/build_jit_cache_wheel.py'
+      - 'scripts/infra/build_jit_cache_shim_wheel.sh'
+      - 'scripts/infra/collect_ninja_diagnostics.py'
+      - 'scripts/infra/jit_cache_build_common.sh'
+      - 'scripts/infra/run_with_output_watchdog.py'
+      - 'scripts/infra/update_whl_index.py'
+      - 'scripts/infra/verify_jit_cache_provider_release.py'
+      - 'scripts/infra/jit_cache_provider_validation.py'
+      - 'scripts/infra/verify_jit_cache_provider_artifact.py'
 
 concurrency:
   # Superseded PR dry-runs only waste runner time; real release dispatches use
   # unique groups so they remain independent and are never auto-cancelled.
-  group: release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  # Unrelated labels must not cancel an approved build.
+  group: >-
+    release-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || github.run_id }}${{
+    (github.event.action == 'labeled' && github.event.label.name != 'run-ci' &&
+    github.event.label.name != 'run-ci-focused') && '-noop' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -42,6 +49,7 @@ permissions:
 
 jobs:
   setup:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci' || github.event.label.name == 'run-ci-focused'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.set-version.outputs.version }}
@@ -136,7 +144,8 @@ jobs:
 
   build:
     needs: setup
-    uses: ./.github/workflows/release-build.yml
+    # Keep runner job definitions on the allowlisted main ref.
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main
     with:
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.tag }}
       repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
@@ -357,7 +366,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
         run: |
-          python3 scripts/update_whl_index.py \
+          INFRA_DIR=scripts/infra; [ -d "${INFRA_DIR}" ] || INFRA_DIR=scripts
+          python3 "${INFRA_DIR}"/update_whl_index.py \
             --dist-dir dist \
             --output-dir flashinfer-whl \
             --release-tag "${RELEASE_TAG}"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+import os
 
 import torch
 
@@ -60,6 +60,25 @@ def _pack_per_token_scale_for_dispatch(scale: torch.Tensor) -> torch.Tensor:
             f"MXFP4 activation scales must be torch.float32, got {scale.dtype}"
         )
     return scale.expand(scale.shape[0], _MXFP4_SCALE_WIRE_COLS).contiguous()
+
+
+def _copy_kperm_payload(
+    target: torch.Tensor, payload: torch.Tensor, kperm: int
+) -> None:
+    """Copy natural-order ``[T, H]`` payload bytes into the NVFP4 K order.
+
+    The 4-byte word ``w`` of each ``kperm``-column chunk holds source word
+    ``(w % 4) * (kperm // 16) + w // 4``.
+    """
+    # Aligned views move whole 4-byte words (faster than a strided byte
+    # copy); other views keep the byte form.
+    unit: tuple[int, ...] = (4,)
+    if target.storage_offset() % 4 == 0 and payload.storage_offset() % 4 == 0:
+        target, payload, unit = target.view(torch.int32), payload.view(torch.int32), ()
+    rows = payload.shape[0]
+    target.view(rows, -1, kperm // 16, 4, *unit).copy_(
+        payload.view(rows, -1, 4, kperm // 16, *unit).transpose(2, 3)
+    )
 
 
 def _validate_stage_targets(
@@ -144,7 +163,7 @@ def stage_mega_moe_inputs(
     quantize_input: bool,
     scales: torch.Tensor | None = None,
     safe_quantization: bool = False,
-    write_payload: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    payload_kperm: int = 0,
 ) -> None:
     """Stage E4M3 tokens and one-per-token scales into symmetric buffers.
 
@@ -155,10 +174,34 @@ def stage_mega_moe_inputs(
 
     Safe tiny-value quantization is enabled only by the fused Mega backend.
     The default retains the legacy quantization arithmetic and input contract.
-    ``write_payload(dst, src)`` replaces the plain uint8 payload copy for
-    kernel layouts that reorder the hidden dimension (``dst`` is the
-    contiguous ``[T, H]`` workspace slice, ``src`` the natural-order payload).
+    ``payload_kperm`` (32 or 64) stores the payload in the NVFP4 K order of
+    that chunk width; 0 keeps the natural order.
+
+    Safe quantization of CUDA input runs as one fused kernel when the layout
+    is eligible (``fused_stage.py``); every other call, and
+    ``FLASHINFER_MEGA_FUSED_STAGE=0``, takes the Torch path below. Both write
+    the same bytes.
     """
+    if (
+        quantize_input
+        and safe_quantization
+        and hidden_states.is_cuda
+        and os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+    ):
+        from .fused_stage import fused_stage
+
+        if fused_stage(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            x_fp8,
+            x_sf,
+            topk_idx_out,
+            topk_weights_out,
+            payload_kperm=payload_kperm,
+        ):
+            _note_staged_tokens(topk_idx_out, hidden_states.shape[0])
+            return
     _validate_stage_targets(
         hidden_states,
         topk_weights,
@@ -168,8 +211,17 @@ def stage_mega_moe_inputs(
         topk_idx_out,
         topk_weights_out,
     )
-    num_tokens = hidden_states.shape[0]
+    num_tokens, hidden = hidden_states.shape
     capacity = x_fp8.shape[0]
+    if (
+        type(payload_kperm) is not int
+        or payload_kperm not in (0, 32, 64)
+        or hidden % (payload_kperm or 1)
+    ):
+        raise ValueError(
+            "payload_kperm must be 0, 32 or 64 and divide the hidden size; got "
+            f"{payload_kperm!r} for hidden {hidden}"
+        )
     if num_tokens == 0:
         topk_idx_out.fill_(-1)
         _note_staged_tokens(topk_idx_out, 0)
@@ -195,10 +247,12 @@ def stage_mega_moe_inputs(
         logical_scale = scales.contiguous()
 
     payload = quantized.contiguous().view(torch.uint8)
-    if write_payload is None:
-        x_fp8[:num_tokens].view(torch.uint8).copy_(payload)
+    if payload_kperm:
+        _copy_kperm_payload(
+            x_fp8[:num_tokens].view(torch.uint8), payload, payload_kperm
+        )
     else:
-        write_payload(x_fp8[:num_tokens].view(torch.uint8), payload)
+        x_fp8[:num_tokens].view(torch.uint8).copy_(payload)
     x_sf[:num_tokens].copy_(_pack_per_token_scale_for_dispatch(logical_scale))
     topk_idx_out[:num_tokens].copy_(topk_ids)
     topk_weights_out[:num_tokens].copy_(topk_weights)

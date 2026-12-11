@@ -10,10 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, ClassVar
 
+from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
 from flashinfer.moe_ep.sm90_routing import (
     SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     normalize_sm90_routing_profile,
 )
+
+from .weights import MXFP4_FC1_ACTIVATIONS, RELU2_FC2_ACT_SCALE_K
 
 
 @dataclass
@@ -56,6 +59,9 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
     activation_clamp: float | None = None
     fast_math: bool = True
     enable_in_kernel_fc2_reduce: Literal[False] = False
+    # Build megakernel + a separate reduce tail that can add the caller's
+    # ``forward(output_addend=...)`` tensor (MXFP4).
+    enable_output_addend: bool = field(default=False, kw_only=True)
     token_back_mode: (
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] | None
     ) = None
@@ -78,9 +84,24 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
     )
+    # FC1-output channels per FC2-activation scale: 128 forms one scale per
+    # M256 task tile and promotes FC2 once per K128, so only M256 cooperative
+    # tactics apply (knobs="auto" tunes those, under their own cache
+    # identity); 64 admits every tactic.  None picks 128 for 384 experts /
+    # top-6 and 64 otherwise (default_fp4_fc2_act_scale_k).  Not a tactic
+    # field.
+    fc2_act_scale_k: int | None = field(default=None, kw_only=True)
+    # "relu2": non-gated relu(x)^2 with intermediate_size FC1 rows.
+    activation: Literal["swiglu", "relu2"] = field(default="swiglu", kw_only=True)
+    # False: the top-k reduction (or the caller) applies the routing weights.
+    apply_routing_weights_before_fc2: bool = field(default=True, kw_only=True)
+    # NONE: forward_unfinalized returns per-route FC2 rows, unreduced.
+    finalize_mode: FinalizeMode = field(default=FinalizeMode.AUTO, kw_only=True)
 
     _weight_format: ClassVar[str] = "MXFP4"
     _kind_contract: ClassVar[str] = "MXFP4 x FP8 Humming"
+    # Only the MXFP4 kernel implements ReLU^2 and the unreduced output.
+    _supports_relu2_and_unfinalized: ClassVar[bool] = True
 
     def _validate_weight_format(self) -> None:
         if self.humming_max_range != 11:
@@ -134,6 +155,10 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             )
         if not isinstance(self.enable_in_kernel_fc2_reduce, bool):
             raise ValueError("enable_in_kernel_fc2_reduce must be a bool")
+        if not isinstance(self.enable_output_addend, bool):
+            raise ValueError("enable_output_addend must be a bool")
+        if self.enable_output_addend and self._weight_format != "MXFP4":
+            raise ValueError("enable_output_addend is supported for MXFP4 only")
         if self.enable_in_kernel_fc2_reduce:
             raise ValueError(
                 f"SM90 {self._weight_format} x FP8 currently requires standalone top-k reduce"
@@ -204,6 +229,57 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             raise ValueError(
                 "knobs= is mutually exclusive with explicit fused geometry or "
                 "execution axes"
+            )
+        if self.fc2_act_scale_k is not None and (
+            type(self.fc2_act_scale_k) is not int
+            or self.fc2_act_scale_k not in (64, 128)
+        ):
+            raise ValueError(
+                f"fc2_act_scale_k must be 64 or 128; got {self.fc2_act_scale_k!r}"
+            )
+        if self.activation not in MXFP4_FC1_ACTIVATIONS:
+            raise ValueError(
+                f"activation must be one of {MXFP4_FC1_ACTIVATIONS}, "
+                f"got {self.activation!r}"
+            )
+        if not isinstance(self.apply_routing_weights_before_fc2, bool):
+            raise ValueError("apply_routing_weights_before_fc2 must be a bool")
+        validate_finalize_mode(
+            self.finalize_mode,
+            (FinalizeMode.AUTO, FinalizeMode.DEFAULT, FinalizeMode.NONE),
+        )
+        if not self._supports_relu2_and_unfinalized and (
+            self.activation != "swiglu"
+            or self.finalize_mode is FinalizeMode.NONE
+            or not self.apply_routing_weights_before_fc2
+        ):
+            raise ValueError(
+                f"SM90 {self._weight_format} x FP8 supports only "
+                "activation='swiglu', apply_routing_weights_before_fc2=True "
+                "and a finalized output"
+            )
+        if self.activation == "relu2":
+            if self.fc2_act_scale_k not in (None, RELU2_FC2_ACT_SCALE_K):
+                raise ValueError(
+                    "activation='relu2' needs fc2_act_scale_k="
+                    f"{RELU2_FC2_ACT_SCALE_K}; got {self.fc2_act_scale_k!r}"
+                )
+            # gate_up_clamp defaults to the SwiGLU contract value; ReLU^2
+            # ignores that default but rejects any other clamp.
+            default_clamp = type(self).__dataclass_fields__["gate_up_clamp"].default
+            if self.activation_clamp is not None or self.gate_up_clamp not in (
+                None,
+                default_clamp,
+            ):
+                raise ValueError(
+                    "activation='relu2' has no gate/up clamp; leave "
+                    "gate_up_clamp and activation_clamp unset"
+                )
+        if self.finalize_mode is FinalizeMode.NONE and self.knobs == "auto":
+            raise ValueError("finalize_mode=NONE requires fixed/offline-tuned knobs.")
+        if self.finalize_mode is FinalizeMode.NONE and self.enable_output_addend:
+            raise ValueError(
+                "finalize_mode=NONE has no top-k reduction to add an output_addend to."
             )
 
 

@@ -229,6 +229,39 @@ The old ``flashinfer.experimental.cudnn_frost_selected_kernels_moe_grouped_gemm`
 imports are compatibility aliases for one release after graduation. The separate
 ``cudnn_frost_grouped_gemm1_swiglu`` API remains experimental.
 
+Specialized backend
+~~~~~~~~~~~~~~~~~~~
+
+``SpecializedMoEConfig`` is the backend of MoE kernels generated for one served
+configuration each: a model's expert geometry, routing, quantization and token
+counts on one GPU architecture. Each kernel registers automatically as a
+subpackage of ``flashinfer/fused_moe/backends/specialized/kernels/`` and reads
+the weight view of the backend whose data path it computes, so the default
+backend list includes it, first, at no preparation cost. ``MoELayer`` binds the
+kernels that serve its configuration and runs every other call on its other
+candidates. A kernel admits only the calls where it was measured faster than the
+other backends, so outside :func:`flashinfer.autotune` ``MoELayer`` runs a call
+a kernel admits on it without timing the other candidates; under
+``autotune(True)`` it times the backend against them like any candidate. A
+kernel is built for a device by the first eager call it admits. Under CUDA Graph
+capture it runs a call only when the layer already selected it eagerly for that
+token count; any other captured call, including the first call of a token count
+under capture, is captured on another candidate, untimed. That fallback needs
+another configured backend that accepts the call and whose weight view is
+prepared (in the default list, the backend whose view the kernel reads); with
+``SpecializedMoEConfig`` alone the call raises ``NotImplementedError``. Make an
+eager call of every token count before capturing it.
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` keeps every call on the other
+candidates, including a selection stored before it was set.
+``flashinfer.fused_moe.backends.specialized.registered_kernels()`` lists the
+kernels and ``flashinfer.fused_moe.backends.specialized.stats()`` returns their
+diagnostics.
+
+.. autosummary::
+    :toctree: ../generated
+
+    SpecializedMoEConfig
+
 Utility Functions
 -----------------
 
@@ -238,6 +271,7 @@ Utility Functions
     convert_to_block_layout
     reorder_rows_for_gated_act_gemm
     interleave_cute_dsl_moe_weights
+    prims_ts_fp4_block_scale_moe_routing_tile_n
     interleave_moe_weights_for_sm90_mixed_gemm
     interleave_moe_scales_for_sm90_mixed_gemm
     preprocess_moe_weights_for_sm90_mixed_gemm_humming
@@ -264,6 +298,30 @@ steady-state allocation.
     allocate_alphamoe_route_plan
     alphamoe_fused_router
 
+Multi-Head Latent MoE (SM90, SM100, SM120)
+------------------------------------------
+
+Routed experts of a multi-head latent MoE layer (MAGI-2): every token's latent
+is split into ``H`` heads of dimension ``D`` and every head has its own fp32
+sigmoid router (bias steers the selection only, top-k, L1-normalised weights
+times ``route_scale``) and its own pool of clamped-SwiGLU experts. One head is a
+plain latent MoE. :func:`prepare_multi_head_latent_moe_weights` converts the
+checkpoint layout once at load time; :func:`multi_head_latent_moe` runs route,
+plan, the fused expert MLP and a fixed-order fp32 combine. The output is
+bitwise deterministic and batch invariant. On SM90, ``D`` is one of 64, 128, 256
+and 512, and ``I`` is a positive multiple of 128. The expert MLP is fused for
+``D`` of 128 or 256. On SM100, ``D`` is a power of two of at least 128 and
+``I`` is a positive multiple of 128. The fused expert MLP handles ``D = 256``.
+SM120 / SM121 uses ``D = 256`` and a positive multiple of 16 for ``I``.
+The router supports up to 256 experts per head and ``top_k <= min(E, 32)``.
+
+.. autosummary::
+    :toctree: ../generated
+
+    MultiHeadLatentMoEWeights
+    prepare_multi_head_latent_moe_weights
+    multi_head_latent_moe
+
 Multi-LoRA MoE (BGMV)
 ---------------------
 
@@ -283,7 +341,10 @@ publish and the expand kernels read in O(1) per CTA; the generic shrink splits t
 dimension over extra CTAs at small pair counts and reduces the partials in a fixed order.
 Other inputs fall back to the portable
 ``bgmv_moe_shrink`` / ``bgmv_moe_expand`` kernels (``plan.backend_used ==
-"portable"``) unless ``fallback=False`` is passed.
+"portable"``) unless ``fallback=False`` is passed. ``backend="blackwell"`` and
+``BGMVMoEBlackwellPlan`` are deprecated aliases of ``backend="cake"`` and
+:class:`BGMVMoECakePlan`; with ``backend="blackwell"`` unsupported inputs raise
+``ValueError`` unless ``fallback=True`` is passed.
 
 .. autosummary::
     :toctree: ../generated
@@ -342,6 +403,7 @@ TensorRT-LLM Fused MoE
     trtllm_bf16_routed_moe
     trtllm_fp4_block_scale_moe
     trtllm_fp4_block_scale_routed_moe
+    split_fp4_moe_weights_by_locality_domain
     trtllm_fp8_block_scale_moe
     trtllm_fp8_block_scale_routed_moe
     trtllm_fp8_per_channel_scale_moe
@@ -535,10 +597,14 @@ single-kernel or entirely on-chip intermediate implementation.
 Cake NVFP4 Warp Decode (SM100/SM103)
 ------------------------------------
 
-The Cake warp-decode runner is an explicit unified-MoE backend for exact
-SM100 and exact SM103. Select it with
-``CakeWarpDecodeConfig(backend="cake")``; it is not in the default backend
-list. Each device loads only its exact generated target. The current generated
+The Cake warp-decode runner is a unified-MoE backend for exact SM100 and
+exact SM103. Select it explicitly with
+``CakeWarpDecodeConfig(backend="cake")``. The default backend list also ends
+with a Cake entry: a ``MoELayer`` built without ``backend=`` selects it only
+for a weight pack with a ``"cake"`` view and only when it measures faster
+than every earlier eligible backend;
+``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` removes it. Each device loads
+only its exact generated target. The current generated
 portfolio fails closed outside these contracts:
 
 * ``(activation, hidden_size, intermediate_size, num_experts, top_k)`` is
@@ -557,7 +623,8 @@ portfolio fails closed outside these contracts:
   ``(SwiGLU(), 4096, 256, 512, 10)``, ``(SwiGLU(), 3072, 768, 256, 8)``,
   and ``(SwiGLU(), 3072, 384, 256, 8)``;
 * the token count is 1--32, routing is ``UnpackedPrecomputed`` with contiguous
-  int32 expert IDs and BF16 routing weights;
+  int32 expert IDs and BF16 routing weights; an ID outside
+  ``[0, num_experts)`` drops its routing slot (see below);
 * quantization is NVFP4, finalization and PDL are enabled, and expert
   parallelism, fused shared experts, bias, and LoRA are disabled.
 
@@ -633,17 +700,18 @@ its dictionary directly::
     )
     output = MoELayer(config)(activations, weights)
 
+The kernels drop every routing slot whose expert ID lies outside
+``[0, num_experts)``, for example a ``-1`` padding slot. A dropped slot adds
+nothing to the output, and its routing weight is ignored even when it is NaN or
+Inf. Any number of a token's slots may be dropped, and a token without a valid
+slot outputs zeros. The check runs on the device in every launch and CUDA Graph replay; no
+host code reads ``topk_ids``, so the routing tensor may change between calls
+and replays without any revalidation.
+
 The runner prepares its route-map workspace before a timed launch or CUDA
 Graph capture and reuses it for the same token count and geometry. Warm up each
-shape and routing tensor before capturing it; an unseen workspace shape or an
-unvalidated routing-tensor generation during capture is rejected instead of
-initializing implicitly. Repeated calls reuse the routing validation receipt
-until a normal tensor is modified in place. Inference tensors lack a version
-counter, so their receipt is identity/storage based. Every later inference-mode
-mutation and graph replay must keep expert IDs in the configured range because
-neither path can be revalidated automatically. At most 64 live routing tensors
-are retained; validating another distinct tensor fails explicitly, so construct
-a new runner for another bounded lifetime.
+shape before capturing it; an unseen workspace shape during capture is
+rejected instead of initializing implicitly.
 
 The runner retains a bounded prepared-workspace cache keyed by execution stream
 and geometry. Preparation issues a generation receipt, and the binding records
@@ -872,3 +940,14 @@ cuDNN Grouped-GEMM MoE
     CudnnGroupedGemmMxfp8Runner
     CudnnGroupedGemmNvfp4Config
     CudnnGroupedGemmNvfp4Runner
+
+
+SM90 W4A16 latent-MoE routed-expert block
+-----------------------------------------
+
+Served through the ``"specialized"`` backend (``backend="auto"`` routes to
+it on its dispatch allowlist; the composable ``"reference"`` torch path
+serves everything else, including under
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``).
+
+.. autofunction:: w4a16_mxfp4_latent_routed_moe

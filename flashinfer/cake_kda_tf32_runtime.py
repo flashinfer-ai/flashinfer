@@ -415,7 +415,7 @@ def _affine_window_waves() -> int | None:
 
 
 AFFINE_BF16_COST_MODEL_US: dict[tuple[str, str], tuple[float, float, float, float]] = {
-    # (gpu_arch, gate_kind): (composite_fixed, composite_per_window_chunk,
+    # (gpu_arch, model kind): (composite_fixed, composite_per_window_chunk,
     #                          sequential_fixed, sequential_per_chunk)
     ("sm_100a", "unbounded_softplus"): (75.0, 14.2, 20.0, 4.0),
     ("sm_100a", "lower_bound"): (84.0, 8.8, 16.0, 1.75),
@@ -424,6 +424,58 @@ AFFINE_BF16_COST_MODEL_US: dict[tuple[str, str], tuple[float, float, float, floa
     ("sm_103a", "unbounded_softplus"): (95.0, 11.7, 18.0, 3.6),
     # bounded gate: composite 83 + 7.8 (H12 77 + 8.1, H16 89 + 7.5), sequential 14 + 1.66.
     ("sm_103a", "lower_bound"): (83.0, 7.8, 14.0, 1.66),
+    # Bounded gate on an FP32 state pool without checkpoint rows
+    # (``_affine_bf16_model_kind``): the sequential body is the M64
+    # owner/helper schedule, and the composite's parts take the serving ABI.
+    # The composite's passes other than its scan, which the kind adds from
+    # ``AFFINE_SCAN_MODEL_US``. Fitted by least squares on CUDA-graph replays,
+    # 2026-12-07, of 159 shapes per architecture (1 to 16 sequences of 1024 to
+    # 16384 tokens at 1 to 32 heads): the sequential terms on forced-sequential
+    # calls, the composite terms on forced-composite calls on each scan body,
+    # less their scan and the beta padding copy. With the scan model, the fit
+    # takes the fastest schedule and scan body on 157 of the B200 shapes and
+    # 155 of the GB300 ones, missing by at most 1.5% and 3.7% (GB300: one
+    # 8192-token sequence at 32 heads stays sequential, 275 us against 265 on
+    # the banded body).
+    ("sm_100a", "lower_bound_fp32_pool"): (23.0, 4.02, 10.3, 1.01),
+    ("sm_103a", "lower_bound_fp32_pool"): (22.1, 3.70, 8.9, 0.98),
+}
+# The model kinds whose composite estimate adds the scan of ``AFFINE_SCAN_MODEL_US``;
+# the composite fixed part of the other kinds covers their scan.
+AFFINE_SCANNED_MODEL_KINDS = frozenset({"lower_bound_fp32_pool"})
+# The composite's scan walks each sequence's windows in order: per architecture,
+# (fixed us, {scan body: (us per window with one scan CTA per SM, us per window
+# for each further CTA per SM)}). Bodies are keyed by name: ``rpw`` is the
+# row-per-warp body (32 CTAs of 4 state rows per sequence-head), ``bandN`` the
+# banded body of the head-count route N (``_RENDERED_HEAD_ROUTES``, ceil(128 / N)
+# CTAs of N rows: 11 CTAs of 12 rows or 8 CTAs of 16 rows, with packed FMAs and
+# the carry broadcast from shared memory), and a scan-body route
+# (``_RENDERED_SCAN_BODY_ROUTES``) keys its own terms by its name: ``split_k``
+# keeps 32 CTAs of 4 rows but splits each window's 128-step reduction over the
+# CTA's four warps (another summation order, so other output bits). A window
+# costs about a fixed part plus a part per state row on the busiest SM: banded
+# rows cost far less, but one banded CTA has more of them. Fitted by least
+# squares on the scan kernels of the forced-composite calls above (159 shapes
+# per architecture on each body), 2026-12-07 (rms 0.85 us on both).
+AFFINE_SCAN_MODEL_US: dict[str, tuple[float, dict[str, tuple[float, float]]]] = {
+    "sm_100a": (
+        1.10,
+        {
+            "rpw": (1.19, 0.85),
+            "band12": (1.50, 0.72),
+            "band16": (1.70, 0.81),
+            "split_k": (0.65, 0.37),
+        },
+    ),
+    "sm_103a": (
+        1.24,
+        {
+            "rpw": (1.10, 0.76),
+            "band12": (1.39, 0.65),
+            "band16": (1.58, 0.72),
+            "split_k": (0.59, 0.34),
+        },
+    ),
 }
 SMALL_BH_GROUP_SIZE = 8
 SMALL_BH_MAX_TASKS = 8
@@ -449,7 +501,10 @@ def _affine_split_policy() -> str:
     ``model`` decides the BF16-family split from the measured cost model
     (``AFFINE_BF16_COST_MODEL_US``): the composite is taken when its estimated
     time on the planned windows beats the sequential fused body's longest
-    chain.  ``legacy`` keeps the pre-2026-09-23 gate (aggregate sequence x head
+    chain.  Unbounded calls on an FP32 state without checkpoint rows whose
+    sequential body is the owner/helper split (other than a plain-pitch H12
+    beta) take the composite in ``AFFINE_OWNER_HELPER_REGIONS`` instead.
+    ``legacy`` keeps the pre-2026-09-23 gate (aggregate sequence x head
     tasks, 32-task cap, fixed chunk thresholds) for A/B measurement.
     ``packed`` is accepted as the old name of the default.
     """
@@ -582,6 +637,62 @@ def _affine_unsplittable(targets: list[int]) -> int:
     return sum(1 for target in targets if target <= 1)
 
 
+def _affine_bf16_model_kind(
+    *, unbounded_softplus: bool, fp32_indexed_state: bool, checkpoints: bool
+) -> str:
+    """The ``AFFINE_BF16_COST_MODEL_US`` kind of a BF16-family call.
+
+    A bounded call on an FP32 state pool without checkpoint rows has its own
+    fit: its sequential body is the M64 owner/helper schedule.
+    """
+    if unbounded_softplus:
+        return "unbounded_softplus"
+    if fp32_indexed_state and not checkpoints:
+        return "lower_bound_fp32_pool"
+    return "lower_bound"
+
+
+def _affine_scan_body(
+    gpu_arch: str | None, *, num_sequences: int, num_heads: int, sm_count: int
+) -> tuple[int | None, str | None, float | None]:
+    """``(route_heads, scan_body, window_us)``: the composite scan body with the cheapest modelled window.
+
+    The bodies, in order: the row-per-warp body (``rpw``, no route), the banded
+    body of each head-count route (``bandN``, taken through ``route_heads`` N
+    and ``_RENDERED_HEAD_ROUTES``) and each body of the scan-body routes (keyed
+    by its name, taken through ``scan_body`` and ``_RENDERED_SCAN_BODY_ROUTES``);
+    the route a body does not take is ``None``. A body without terms in
+    ``AFFINE_SCAN_MODEL_US`` is never taken, and a tie keeps the first body.
+    The banded bodies read the head count at run time and write the same bits
+    as the row-per-warp body, so a call at any head count may take any of
+    them; a scan-body route may write other bits. A window costs more the more
+    scan CTAs share an SM. Without a scan model for the architecture the routes
+    keep the call's head count (no scan body, window cost ``None``).
+    """
+    model = AFFINE_SCAN_MODEL_US.get(gpu_arch) if gpu_arch is not None else None
+    if model is None:
+        return num_heads, None, None
+    _, windows = model
+    # body name -> (route_heads, scan_body, scan CTAs per sequence-head)
+    bodies: dict[str, tuple[int | None, str | None, int]] = {"rpw": (None, None, 32)}
+    for by_heads in _kda_registry._RENDERED_HEAD_ROUTES.get(gpu_arch, {}).values():
+        for heads, (_, ctas) in by_heads.items():
+            bodies.setdefault(f"band{heads}", (heads, None, int(ctas)))
+    for by_body in _kda_registry._RENDERED_SCAN_BODY_ROUTES.get(gpu_arch, {}).values():
+        for body, (_, ctas) in by_body.items():
+            bodies.setdefault(body, (None, body, int(ctas)))
+    best: tuple[int | None, str | None, float] | None = None
+    for name, (route_heads, scan_body, ctas) in bodies.items():
+        if name not in windows:
+            continue
+        first, further = windows[name]
+        per_sm = -(-num_sequences * num_heads * ctas // sm_count)
+        window_us = first + further * (per_sm - 1)
+        if best is None or window_us < best[2]:
+            best = (route_heads, scan_body, window_us)
+    return best if best is not None else (num_heads, None, None)
+
+
 def _affine_bf16_composite_estimate_us(
     chunk_counts: list[int],
     *,
@@ -590,6 +701,8 @@ def _affine_bf16_composite_estimate_us(
     checkpoints: bool,
     model: tuple,
     waves: int,
+    scan: bool = False,
+    gpu_arch: str | None = None,
 ):
     """Modelled composite microseconds on the windows ``waves`` waves would plan; ``None`` if nothing splits.
 
@@ -598,7 +711,10 @@ def _affine_bf16_composite_estimate_us(
     wave count while the fixed part (launch chain, scan, epilogue) is paid
     once.  Checked on the B200 two-wave lanes (round v6): H16 2x8192 927 vs
     933 us measured, H12 2x(8128+64) 757 vs 777, H16 2x(8128+64) 984 vs 985,
-    H16 4x4096 984 vs 914, H16 8192 501 vs 581.
+    H16 4x4096 984 vs 914, H16 8192 501 vs 581.  With ``scan`` the model's
+    fixed part leaves out the scan, which this adds: its fixed part and one
+    window of the body ``_affine_scan_body`` takes per window of the sequence
+    with the most windows.
     """
     targets = _affine_bf16_window_targets(
         chunk_counts, num_heads=num_heads, sm_count=sm_count, waves=waves
@@ -621,7 +737,17 @@ def _affine_bf16_composite_estimate_us(
         for chunks, parts in zip(chunk_counts, counts, strict=True)
     )
     composite_fixed, composite_chunk, _, _ = model
-    return composite_fixed + waves * composite_chunk * window_chunks
+    estimate = composite_fixed + waves * composite_chunk * window_chunks
+    scan_model = AFFINE_SCAN_MODEL_US.get(gpu_arch) if scan and gpu_arch else None
+    if scan_model is not None:
+        _, _, window_us = _affine_scan_body(
+            gpu_arch,
+            num_sequences=len(chunk_counts),
+            num_heads=num_heads,
+            sm_count=sm_count,
+        )
+        estimate += scan_model[0] + max(counts) * window_us
+    return estimate
 
 
 def _affine_bf16_waves(
@@ -660,6 +786,8 @@ def _affine_bf16_waves(
             checkpoints=checkpoints,
             model=model,
             waves=waves,
+            scan=gate_kind in AFFINE_SCANNED_MODEL_KINDS,
+            gpu_arch=gpu_arch,
         )
         if estimate is None:
             continue
@@ -738,9 +866,10 @@ def _affine_split_windows(
         (length + BF16_M128_CHUNK - 1) // BF16_M128_CHUNK for length in sequence_lengths
     ]
     if not shared_tf32_factors and _affine_split_policy() == "model":
-        # The cost model already decided the split and its wave count; give
-        # every sequence the most windows that budget allows so the longest
-        # window is shortest.
+        # The gate already decided the split (the cost model, or
+        # ``AFFINE_OWNER_HELPER_REGIONS``) and the cost model picks its wave
+        # count; give every sequence the most windows that budget allows so
+        # the longest window is shortest.
         if gpu_arch is None:
             # Planner-only callers (CPU tests) get the one-wave plan.
             try:
@@ -752,7 +881,11 @@ def _affine_split_windows(
             num_heads=num_heads,
             sm_count=sm_count,
             checkpoints=checkpoints,
-            gate_kind="unbounded_softplus" if unbounded_softplus else "lower_bound",
+            gate_kind=_affine_bf16_model_kind(
+                unbounded_softplus=unbounded_softplus,
+                fp32_indexed_state=fp32_indexed_state,
+                checkpoints=checkpoints,
+            ),
             gpu_arch=gpu_arch,
         )
         targets = _affine_bf16_window_targets(
@@ -873,8 +1006,9 @@ def _should_use_n32_tensor_state_decay(
 def _pad_beta_tma_source(beta_flat, *, total_tokens: int, num_heads: int):
     """Allocate an encodable beta carrier for the fixed 8x32 TMA box.
 
-    The descriptor row pitch must be a multiple of 16 bytes, so the BF16 head
-    extent is rounded up to eight rather than merely clamped to eight.  The
+    The descriptor base address and row pitch must be multiples of 16 bytes,
+    so the BF16 head extent is rounded up to eight rather than merely clamped
+    to eight, and a beta at another address takes the carrier too.  The
     valid rectangle is refreshed by ``launch()``; keeping that copy in the
     launch stream makes in-place updates visible to CUDA Graph replay.
     """
@@ -886,6 +1020,7 @@ def _pad_beta_tma_source(beta_flat, *, total_tokens: int, num_heads: int):
         total_tokens >= BF16_M128_CHUNK
         and num_heads >= BF16_BETA_TMA_MIN_HEADS
         and (beta_flat.stride(0) * beta_flat.element_size() % 16 == 0)
+        and beta_flat.data_ptr() % 16 == 0
     ):
         return beta_flat
     padded_tokens = max(total_tokens, BF16_M128_CHUNK)
@@ -1003,6 +1138,29 @@ def _ffi_raw_pointer_carrier(tensor):
     if carrier.data_ptr() != tensor.data_ptr():
         raise RuntimeError("raw-pointer carrier must preserve the tensor data pointer")
     return carrier
+
+
+def _typed_state_pointer_args(
+    state_indices, state_checkpoints, checkpoint_cu_starts
+) -> dict:
+    """The state-index and checkpoint tensors of the generated fused M128 programs.
+
+    Those programs take the state indices (int32 in ``state_indices``, int64 in
+    ``state_indices64``), the checkpoint rows and the checkpoint row table as
+    tensors; the shipped modules take the integer ``*_addr`` arguments beside
+    them.  A tensor the call does not pass binds a null pointer.
+    """
+    import torch
+
+    def of_dtype(tensor, dtype):
+        return tensor if tensor is not None and tensor.dtype == dtype else None
+
+    return {
+        "state_indices": of_dtype(state_indices, torch.int32),
+        "state_indices64": of_dtype(state_indices, torch.int64),
+        "state_checkpoints": state_checkpoints,
+        "checkpoint_cu_starts": checkpoint_cu_starts,
+    }
 
 
 def _ffi_arguments(arguments) -> tuple:
@@ -1185,6 +1343,7 @@ def _correction_merge_factory(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -1198,7 +1357,7 @@ def _correction_merge_factory(
     keywords are not part of the row's key, and a merging build has no
     work bins and no owner/helper build.
     """
-    del route_heads, route_work_bins, owner_helper, owner_helper_pool
+    del route_heads, scan_body, route_work_bins, owner_helper, owner_helper_pool
     arch = detect_gpu_arch()
     rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
     module = rows.get(_kda_registry._key(args, kwargs))
@@ -1550,6 +1709,7 @@ def _work_bin_turnover_program(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -1558,11 +1718,12 @@ def _work_bin_turnover_program(
     """The turnover build of the factory row's work-binned module, or ``None``.
 
     ``None`` for a call without work bins or with owner/helper CTAs (pooled or
-    not), when the row has no module on this device, when the head-count routes
-    take the module elsewhere at ``route_heads``, when the loader names no
-    work-binned build of the module (``_factory`` would not take work bins), or
-    when it names no turnover build of it (``_RENDERED_WORK_BIN_TURN_ROUTES``).
-    The routing keywords are not part of the row's key (as in ``_factory``).
+    not), when the row has no module on this device, when the scan-body routes
+    take the module elsewhere at ``scan_body`` or the head-count routes at
+    ``route_heads``, when the loader names no work-binned build of the module
+    (``_factory`` would not take work bins), or when it names no turnover build
+    of it (``_RENDERED_WORK_BIN_TURN_ROUTES``). The routing keywords are not
+    part of the row's key (as in ``_factory``).
     """
     if not route_work_bins or owner_helper or owner_helper_pool:
         return None
@@ -1570,6 +1731,9 @@ def _work_bin_turnover_program(
     rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
     module = rows.get(_kda_registry._key(args, kwargs))
     if module is None:
+        return None
+    bodies = getattr(_kda_registry, "_RENDERED_SCAN_BODY_ROUTES", {})
+    if scan_body in bodies.get(arch, {}).get(module, {}):
         return None
     heads = getattr(_kda_registry, "_RENDERED_HEAD_ROUTES", {})
     if route_heads in heads.get(arch, {}).get(module, {}):
@@ -2093,10 +2257,11 @@ def _should_use_bf16_one_wave_dvsplit(
         and (0 < INDEPENDENT_DVSPLIT_CTAS * total_tasks <= sm_count)
         and (not force_direct_m128)
         and (not force_direct_m128_n32)
-        # BF16 logit beta whose token pitch is not TMA-encodable is refreshed
-        # into a padded carrier on every launch.  Only the short H12 direct
-        # tiles avoid that carrier (scalar beta loads), so only those grids
-        # keep their direct tile; every other direct tile pays the same copy.
+        # BF16 logit beta whose token pitch or base address is not
+        # TMA-encodable is refreshed into a padded carrier on every launch.
+        # Only the short H12 direct tiles avoid that carrier (scalar beta
+        # loads), so only those grids keep their direct tile; every other
+        # direct tile pays the same copy.
         and not (
             beta_tma_refresh
             and num_heads == 12
@@ -2181,6 +2346,27 @@ def _owner_helper_count(
         return 0
     helpers = min(OWNER_HELPER_MAX_HELPERS, sm_count // max(total_tasks, 1) - 1)
     return helpers if helpers >= 1 else 0
+
+
+# Where the affine composite beats the owner/helper split of an unbounded call
+# on an FP32 state without checkpoint rows: (at most this many sequence x head
+# tasks, a longest sequence of at least this many 32-token chunks). The split
+# takes about 25 us plus 1.1 us per chunk of the longest sequence at up to 48
+# tasks on GB300 and B200, and the composite's windows lengthen as the tasks
+# grow. On GB300 the composite takes 120 us for one 8192-token sequence at 4
+# heads and 138 us for one 4096-token sequence at 16, where the split takes 310
+# and 164 us; at 32 heads it takes 413 us, where the split takes 306 us.
+AFFINE_OWNER_HELPER_REGIONS = ((8, 64), (16, 128))
+
+
+def _affine_beats_owner_helper(sequence_lengths, num_heads: int) -> bool:
+    """The composite is faster than the owner/helper split (``AFFINE_OWNER_HELPER_REGIONS``)."""
+    tasks = len(sequence_lengths) * num_heads
+    chunks = (max(sequence_lengths) + BF16_M128_CHUNK - 1) // BF16_M128_CHUNK
+    return any(
+        tasks <= max_tasks and chunks >= min_chunks
+        for max_tasks, min_chunks in AFFINE_OWNER_HELPER_REGIONS
+    )
 
 
 # The pooled owner/helper split: the helper CTAs of a head form one pool of
@@ -3147,6 +3333,9 @@ class FlashKDABlackwellBF16FusedLaunch:
     _checkpoint_accumulate = False
     _affine_main_indexed_initial = False
     _active_beta_f32 = False
+    # An affine window part on the serving ABI whatever the beta pitch
+    # (FlashKDABlackwellAffineSplitLaunch builds every BF16 part so).
+    _affine_serving_abi = False
     #: Helper CTAs per task of the M64 owner/helper build the plan launches
     #: (0: another program).
     m64_owner_helpers = 0
@@ -3226,9 +3415,12 @@ class FlashKDABlackwellBF16FusedLaunch:
         _affine_cache_part_offset: int = 0,
         _affine_active_beta_f32: bool = False,
         _affine_checkpoint_rows_resolved_on_device: bool = False,
+        _affine_serving_abi: bool = False,
     ) -> None:
         import torch
 
+        if _affine_serving_abi:
+            self._affine_serving_abi = True
         # The affine composite resolves each window's destination row start on
         # the device at every launch (caller cu_starts gathered per window), so
         # the host cannot value-check the offsets; shape checks still apply.
@@ -3397,8 +3589,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         # CHECKPOINT_DTYPE_IS_FP32 specialization also types the checkpoint
         # rows, so the FP32 carrier is only legal without rows or with FP32 rows.
         # Affine split parts (_n32_ft_slab) carry workspace slabs, not the
-        # caller's state pool, and run outside the serving-native ABI: they
-        # keep the BF16 carrier the composite was measured with.
+        # caller's state pool: they keep the BF16 carrier the composite was
+        # measured with.
         fp32_carrier_request = fp32_checkpoint_request or (
             unbounded_softplus
             and self._state_dtype_is_fp32
@@ -3582,6 +3774,12 @@ class FlashKDABlackwellBF16FusedLaunch:
                     "forced N32 requires checkpoint_every_n_tokens to be a multiple of 32"
                 )
             route = BF16_ROUTE_DIRECT_M128_N16
+        # Only beta rows read in place (B == 1, or a batch that collapses into
+        # tokens: _flatten_token_storage) keep the caller's base address.
+        beta_in_place = batch == 1 or (
+            beta.shape[1] == tokens_per_batch
+            and beta.stride(0) == tokens_per_batch * beta.stride(1)
+        )
         # The M64 module is threaded only through the cuda_cpp backend; the
         # direct PTX backend keeps its direct tile.
         if (
@@ -3600,15 +3798,17 @@ class FlashKDABlackwellBF16FusedLaunch:
                 compute_dtype=compute_dtype,
                 force_direct_m128=self._force_direct_m128,
                 force_direct_m128_n32=force_direct_m128_n32,
-                # Logit beta whose token pitch the 8x32 TMA box cannot encode is
-                # refreshed into a padded carrier each launch (see
-                # _pad_beta_tma_source); active FP32 beta never uses that box.
+                # Logit beta whose token pitch or base address the 8x32 TMA
+                # box cannot encode is refreshed into a padded carrier each
+                # launch (see _pad_beta_tma_source); active FP32 beta never
+                # uses that box.
                 beta_tma_refresh=(
                     not self._active_beta_f32
                     and not (
                         total_tokens >= BF16_M128_CHUNK
                         and num_heads >= BF16_BETA_TMA_MIN_HEADS
                         and beta.stride(1) * beta.element_size() % 16 == 0
+                        and (beta.data_ptr() % 16 == 0 or not beta_in_place)
                     )
                 ),
                 num_heads=num_heads,
@@ -4002,6 +4202,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         pair_packed_beta_tma = (
             _pair_packed_beta_tma_source(beta_flat.unsqueeze(0))
             if not self._active_beta_f32
+            # The serving-ABI window programs have no pair-packed beta build.
+            and not self._affine_serving_abi
             and route == BF16_ROUTE_DIRECT_M128
             and (num_heads == 12)
             and (max_seq_len > H12_DIRECT_N32_EARLY_STATE_PACK_MAX_SEQ_LEN)
@@ -4165,7 +4367,8 @@ class FlashKDABlackwellBF16FusedLaunch:
         bt16_chunk_to_seq = uploaded.get("bt16_chunk_to_seq", empty_i32)
         self._metadata_host = uploaded.get("_host_pinned")
         serving_native_abi = (
-            self._active_beta_f32
+            self._affine_serving_abi
+            or self._active_beta_f32
             or state_indices is not None
             or checkpoint_every_n_tokens != 0
             or (beta_flat.stride(0) != num_heads)
@@ -4223,13 +4426,14 @@ class FlashKDABlackwellBF16FusedLaunch:
             and uses_default_fused_m128
             and state_checkpoints is None
         )
-        # Affine split parts (_n32_ft_slab) run outside the serving-native ABI
-        # and cannot take the checkpoint-typed carrier unless they carry FP32
-        # rows.  Their map pass (BF16 state I/O, no rows) and row-less main /
-        # correction passes otherwise keep the BF16 carrier, whose per-part
-        # error compounds across the composed parts (0.002 -> 0.03 rel L2 over
-        # twelve parts on real 8K unbounded activations).  The standalone FP32
-        # state carrier keeps every part at sequential-body precision.
+        # BF16 affine split parts (_n32_ft_slab) take the serving ABI
+        # (_affine_serving_abi) but cannot take the checkpoint-typed carrier
+        # unless they carry FP32 rows.  Their map pass (BF16 state I/O, no
+        # rows) and row-less main / correction passes otherwise keep the BF16
+        # carrier, whose per-part error compounds across the composed parts
+        # (0.002 -> 0.03 rel L2 over twelve parts on real 8K unbounded
+        # activations).  The standalone FP32 state carrier keeps every part at
+        # sequential-body precision.
         fp32_state_carrier = (
             unbounded_softplus
             and self._n32_ft_slab
@@ -4954,6 +5158,11 @@ class FlashKDABlackwellBF16FusedLaunch:
                 use_state_indices=int(state_indices is not None),
                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             )
+            self.args.update(
+                _typed_state_pointer_args(
+                    state_indices, state_checkpoints, checkpoint_cu_starts
+                )
+            )
         if uses_default_fused_m128:
             op_export = (
                 _allocate_operator_export(offsets, num_heads, q.device)
@@ -5615,12 +5824,13 @@ class _PairMapFoldUnavailable(Exception):
 def _pair_map_fold_program(name, *args, **kwargs):
     """The pair-map fold build of the factory row's main module, or ``None``.
 
-    ``None`` when the row has no module on this device, when the head-count
-    routes take the module elsewhere at ``route_heads``, when the call asks
-    for a work-binned or owner/helper build the loader names for the module
-    (a fold build has neither), or when the loader names no fold build of the
-    module (``_RENDERED_FOLD_ROUTES``).  The routing keywords are not part of
-    the row's key (a pooled owner/helper build is an owner/helper build).
+    ``None`` when the row has no module on this device, when the scan-body
+    routes take the module elsewhere at ``scan_body`` or the head-count routes
+    at ``route_heads``, when the call asks for a work-binned or owner/helper
+    build the loader names for the module (a fold build has neither), or when
+    the loader names no fold build of the module (``_RENDERED_FOLD_ROUTES``).
+    The routing keywords are not part of the row's key (a pooled owner/helper
+    build is an owner/helper build).
     """
     return _main_fold_program("_RENDERED_FOLD_ROUTES", name, *args, **kwargs)
 
@@ -5630,6 +5840,7 @@ def _main_fold_program(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -5646,6 +5857,9 @@ def _main_fold_program(
     rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
     module = rows.get(_kda_registry._key(args, kwargs))
     if module is None:
+        return None
+    bodies = getattr(_kda_registry, "_RENDERED_SCAN_BODY_ROUTES", {})
+    if scan_body in bodies.get(arch, {}).get(module, {}):
         return None
     heads = getattr(_kda_registry, "_RENDERED_HEAD_ROUTES", {})
     if route_heads in heads.get(arch, {}).get(module, {}):
@@ -5883,14 +6097,22 @@ def _affine_window_table(
 
 # Arguments a launch binds itself for the generated programs whose plans name
 # them (no shipped module plan does): the tensor map of the caller's FP32
-# final state that a program built with final_state_warp_tma stores through.
-RUNTIME_BOUND_ARGS = (("tma_buffer", "final_state_f32_tma"),)
+# final state that a program built with final_state_warp_tma stores through,
+# and the state indices, checkpoint rows and checkpoint row table that the
+# fused M128 programs take as typed pointers (``_typed_state_pointer_args``).
+RUNTIME_BOUND_ARGS = (
+    ("tma_buffer", "final_state_f32_tma"),
+    ("buffer", "state_indices"),
+    ("buffer", "state_indices64"),
+    ("buffer", "state_checkpoints"),
+    ("buffer", "checkpoint_cu_starts"),
+)
 
 
 def _takes_final_state_tma(module) -> bool:
     """``module`` stores the FP32 final state through ``final_state_f32_tma``."""
     plan = getattr(module, "_arg_plan", ())
-    return any(name == RUNTIME_BOUND_ARGS[0][1] for _kind, name in plan)
+    return any(name == "final_state_f32_tma" for _kind, name in plan)
 
 
 def _gathers_window_indices(launch) -> bool:
@@ -6365,10 +6587,20 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             self._main_final,
             split_cu_seqlens,
         )
+        # Every BF16 part takes the serving ABI, whatever the beta pitch: its
+        # runtime parameters (beta and state slot strides, state indices)
+        # express the plain call.  The loader renders the map-fold main and
+        # the merging correction for the bounded gate's serving-ABI modules
+        # only, so a bounded chain composite takes them with any beta pitch
+        # where they are enabled and routed (no map pass, no epilogue).
+        # Unbounded composites take the apply route's programs, or with BF16
+        # rows the plain chain programs (map pass and epilogue).
+        serving_abi = compute_dtype == "bf16"
         main_kwargs = dict(
             backend=backend,
             compute_dtype=compute_dtype,
             _affine_active_beta_f32=active_beta_f32,
+            _affine_serving_abi=serving_abi,
             **main_checkpoint_kwargs,
             **main_factor_kwargs,
             sequence_lengths=tuple(
@@ -6416,6 +6648,8 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             )
         self._main.args.update(
             state_indices_addr=self._part_state_indices.data_ptr(),
+            state_indices=self._part_state_indices,
+            state_indices64=None,
             state_slot_stride=initial_state.stride(0),
             use_state_indices=1,
         )
@@ -6434,6 +6668,12 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             published = torch.empty((num_parts,), dtype=torch.int64, device=q.device)
             self._main.args.update(
                 state_indices_addr=state_indices.data_ptr(),
+                state_indices=state_indices
+                if state_indices.dtype == torch.int32
+                else None,
+                state_indices64=state_indices
+                if state_indices.dtype == torch.int64
+                else None,
                 state_indices_i64=int(state_indices.dtype == torch.int64),
                 window_table=uploaded_i64["window_table"],
                 gathered_row_starts=self._part_row_starts
@@ -6448,6 +6688,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 self._main.args["checkpoint_cu_starts_addr"] = (
                     self._checkpoint_start.data_ptr()
                 )
+                self._main.args["checkpoint_cu_starts"] = self._checkpoint_start
             self._main.__dict__.pop("_launch_records", None)
             self.schedule += "_gathered_indices"
         self._main.args["initial_state_f32"] = self._initial_pool_pointer
@@ -6492,6 +6733,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 backend=backend,
                 compute_dtype=compute_dtype,
                 _affine_active_beta_f32=active_beta_f32,
+                _affine_serving_abi=serving_abi,
                 **correction_checkpoint_kwargs,
                 **tail_factor_kwargs,
                 sequence_lengths=tuple(
@@ -6514,6 +6756,8 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 # ``norm_inv_out`` and stores into the pool (``final_state_f32``).
                 self._correction.args.update(
                     state_indices_addr=self._merge_final_offsets.data_ptr(),
+                    state_indices=None,
+                    state_indices64=self._merge_final_offsets,
                     use_state_indices=0,
                     norm_inv_out=self._main_final,
                     final_state_f32=_ffi_raw_pointer_carrier(self._final_pool),
@@ -6566,6 +6810,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             backend=backend,
             compute_dtype=compute_dtype,
             _affine_active_beta_f32=active_beta_f32,
+            _affine_serving_abi=serving_abi,
             _affine_map_only=compute_dtype == "tf32",
             _affine_map_output=self._use_output_projection,
             **map_snapshot_kwargs,
@@ -6702,12 +6947,27 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
         # The hi/lo carry variant is keyed only on the apply route so the
         # published plain scan programs (bf16 and tf32) keep their build key.
         scan_kwargs = dict(carry_hilo=True) if self._apply_route else {}
-        # A generated scan routed by head count (one body per band height)
-        # covers ``ctas_per_head`` row bands of each sequence-head; the other
-        # scan programs run 32 row-band CTAs per sequence-head.
+        # A generated scan routed by head count (one body per band height) or
+        # by scan body covers ``ctas_per_head`` row bands of each
+        # sequence-head; the other scan programs run 32 row-band CTAs per
+        # sequence-head. The plain scan takes the body with the cheapest
+        # modelled window at the call's load, through that body's head-count
+        # or scan-body route (``_affine_scan_body``); the apply route's hi/lo
+        # carry scan keeps the call's head count.
+        scan_route_heads, scan_body = heads, None
+        if not self._apply_route:
+            scan_route_heads, scan_body, _ = _affine_scan_body(
+                detect_gpu_arch(q.device),
+                num_sequences=num_sequences,
+                num_heads=heads,
+                sm_count=_device_sm_count(q.device),
+            )
         self._scan_module = _build_kda_module(
             partial(
-                _factory, "compiled_flashkda_split_scan_bf16_m128", route_heads=heads
+                _factory,
+                "compiled_flashkda_split_scan_bf16_m128",
+                route_heads=scan_route_heads,
+                scan_body=scan_body,
             ),
             use_pdl=True,
             compute_dtype=compute_dtype,
@@ -6717,6 +6977,11 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
         self._scan_ctas_per_head = (
             getattr(self._scan_module, "ctas_per_head", None) or 32
         )
+        taken_scan_body = getattr(self._scan_module, "scan_body", None)
+        if taken_scan_body is not None:
+            # The schedule names a scan body: it writes other bits than the
+            # row-per-warp and banded bodies.
+            self.schedule += "_" + taken_scan_body
         if not self._apply_route:
             # Unused by the plain schedule; the kernel ABI still carries the pointers.
             self._carry_hi = self._carry.view(torch.bfloat16)
@@ -6812,6 +7077,53 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             and self._map.prepare_module is None
             and getattr(self._map.module, "name", None) in _MAP_FIRST_MODULES
         )
+        if compute_dtype == "bf16":
+            self._share_main_beta_carrier(first_part_tokens)
+
+    def _share_main_beta_carrier(self, first_part_tokens: int) -> None:
+        """Let the map and correction parts read the main part's padded beta carrier.
+
+        When beta has fewer than eight heads, a token pitch that is not a
+        multiple of eight elements, or a base address off the 16-byte grid,
+        every part pads beta into a carrier of its own (_pad_beta_tma_source)
+        and refreshes it before its kernel.  The map and correction tails are
+        rows ``[first_part_tokens, T)`` of the main carrier, so they take
+        views of it instead, and the main part's copy moves to the head of the
+        launch, ahead of every part that reads it (the map-first schedule
+        included).  A part whose own carrier differs in shape (a tail under
+        one chunk pads to one chunk) keeps it.
+        """
+        main = self._main
+        carrier = main.args.get("beta_tma")
+        if getattr(main, "_beta_tma_valid", None) is None or carrier is None:
+            return
+        shared = False
+        for part in (self._map, self._correction):
+            if part is None or getattr(part, "_beta_tma_valid", None) is None:
+                continue
+            own = part.args.get("beta_tma")
+            if own is None:
+                continue
+            view = carrier[first_part_tokens : first_part_tokens + own.shape[0]]
+            if (
+                view.shape != own.shape
+                or view.stride() != own.stride()
+                or view.dtype != own.dtype
+                or view.data_ptr() % 16
+            ):
+                continue
+            part.args["beta_tma"] = view
+            part._beta_tma_valid = part._beta_tma_source = None
+            part.__dict__.pop("_launch_records", None)
+            shared = True
+        if shared:
+            self._affine_input_refreshes = (
+                *self._affine_input_refreshes,
+                (main._beta_tma_valid, main._beta_tma_source),
+            )
+            main._beta_tma_valid = main._beta_tma_source = None
+            main.__dict__.pop("_launch_records", None)
+            self.schedule += "_shared_beta"
 
     def _launch_uncaptured(self) -> None:
         with _ffi_stream_context(self._launch_device):
@@ -7481,8 +7793,11 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
     # radix cache).  Its split parts carry the standalone FP32 state carrier,
     # which removed the composed per-part drift (real 8K activations: per-chunk
     # rel L2 flat at 0.002-0.0034 across nine parts, Triton 0.0026-0.0031),
-    # and the composite is covered by the plan cache, so it takes the split at
-    # the same part-count crossover as every other caller.
+    # and the composite is covered by the plan cache, so it is not excluded
+    # from the split.  A BF16 call follows the unbounded rules below
+    # (``AFFINE_OWNER_HELPER_REGIONS`` where the sequential body is the
+    # owner/helper split, else the cost model, or the part-count crossover
+    # under the legacy policy); a TF32 call takes the part-count crossover.
     lengths = _launch_sequence_lengths(q, cu_seqlens, argument(19, "sequence_lengths"))
     if not lengths or min(lengths) <= 0:
         return False
@@ -7491,13 +7806,19 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
         return False
     heads = int(q.shape[2])
     if compute_dtype == "bf16" and argument(9, "lower_bound") is None:
-        # The unbounded composite's window bodies are exported for a beta whose
-        # token pitch differs from the head count (the parts then take the
-        # serving ABI, as serving allocators hand beta over), for FP32
-        # checkpoint rows (merged in place) with either pitch and, with the
-        # plain pitch, for the pair-packed H12 beta of an even token count
-        # without rows.  Other unbounded calls keep the sequential body, which
-        # carries the same FP32 chunk state.
+        # Every BF16 part takes the serving ABI, so the composite reads any
+        # beta pitch. An unbounded call takes it:
+        # * on an FP32 state without checkpoint rows, where the sequential body
+        #   is the owner/helper split, in ``AFFINE_OWNER_HELPER_REGIONS`` under
+        #   the ``model`` policy;
+        # * otherwise with FP32 checkpoint rows (merged in place), with a beta
+        #   whose token pitch differs from the head count (as serving
+        #   allocators hand beta over), and with a dense H12 beta, which has no
+        #   owner/helper build, of an even token count on a 16-byte-aligned
+        #   base, where the cost model below finds it faster than the plain
+        #   sequential body.
+        # Other unbounded calls keep the sequential body, which carries the
+        # same FP32 chunk state.
         if beta.ndim != 3:
             return False
         tokens_per_batch = int(q.shape[1])
@@ -7511,6 +7832,19 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
             # Padded or batch-strided storage with B > 1: the parts read one
             # dense refresh copy (plain pitch, aligned base).
             plain_pitch = paired_beta = True
+        if (
+            _affine_split_policy() == "model"
+            and state_checkpoints is None
+            and initial_state.dtype == torch.float32
+            and not (plain_pitch and heads == 12)
+            and _owner_helper_count(
+                gpu_arch=gpu_arch,
+                sm_count=_device_sm_count(q.device),
+                total_tasks=len(lengths) * heads,
+                max_seq_len=max(lengths),
+            )
+        ):
+            return _affine_beats_owner_helper(lengths, heads)
         if plain_pitch:
             if state_checkpoints is None:
                 if heads != 12 or sum(lengths) % 2 or not paired_beta:
@@ -7536,10 +7870,10 @@ def _supports_affine_split_launch(args, kwargs) -> bool:
             num_heads=heads,
             sm_count=crossover["sm_count"],
             checkpoints=checkpoint_request,
-            gate_kind=(
-                "unbounded_softplus"
-                if crossover["unbounded_softplus"]
-                else "lower_bound"
+            gate_kind=_affine_bf16_model_kind(
+                unbounded_softplus=crossover["unbounded_softplus"],
+                fp32_indexed_state=crossover["fp32_indexed_state"],
+                checkpoints=checkpoint_request,
             ),
             gpu_arch=gpu_arch,
         )
@@ -7633,19 +7967,26 @@ def rebind_signature_and_facts(inputs: dict) -> tuple[tuple, tuple]:
 
     The signature is the key two calls share when every caller tensor has the
     same shape, strides, dtype, device and 256-byte alignment, and the same
-    tensors alias each other (``initial_state is final_state`` for an
-    in-place pool, packed ``q``/``k``/``v`` slices of one projection buffer,
-    ...).  The facts add the full address per tensor: equal facts mean a
-    launch bound to the previous call already points at these tensors.
+    tensors alias each other at the same byte distances (``initial_state is
+    final_state`` for an in-place pool, packed ``q``/``k``/``v`` slices of one
+    projection buffer, ...).  :func:`capture_rebind_plan` records each view
+    of a shared storage at its offset from the first input in that storage,
+    so slices that trade places in it must not share a key.  The facts add
+    the full address per tensor: equal facts mean a launch bound to the
+    previous call already points at these tensors.
 
     This runs on every plan-cache hit before the first chain kernel, so it
     touches each tensor through the cheapest accessors only: ``torch.Size``
     is kept as the shape (it hashes and compares as a tuple), the element
     size comes from the dtype and the device index from ``get_device()``.
+    The cache hashes the signature several times per hit, so an input that
+    opens a storage keeps a plain index as its alias entry; only the later
+    inputs of a shared storage add a (first input, distance) pair.
     """
+    # Storage base -> position of the first input in it, which names the group.
     storage_groups: dict[int, int] = {}
     facts: list[Optional[tuple]] = []
-    aliases: list[Optional[int]] = []
+    aliases: list[Any] = []
     addresses: list[Optional[tuple]] = []
     for name in REBIND_INPUT_NAMES:
         tensor = inputs.get(name)
@@ -7660,7 +8001,11 @@ def rebind_signature_and_facts(inputs: dict) -> tuple[tuple, tuple]:
         dtype = tensor.dtype
         facts.append((shape, stride, dtype, pointer & 0xFF, tensor.get_device()))
         base = pointer - tensor.storage_offset() * dtype.itemsize
-        aliases.append(storage_groups.setdefault(base, len(storage_groups)))
+        index = len(addresses)
+        first = storage_groups.setdefault(base, index)
+        aliases.append(
+            first if first == index else (first, pointer - addresses[first][0])
+        )
         addresses.append((pointer, shape, stride, dtype))
     return (tuple(facts), tuple(aliases)), tuple(addresses)
 
@@ -8028,6 +8373,87 @@ def flush_deferred_rebind(impl) -> None:
             sub._keepalive = keepalive
 
 
+# One empty tensor per (dtype, device) stands in for every released argument.
+_RELEASED_ARGUMENTS: dict[tuple, Any] = {}
+
+
+def _drop_ffi_exports(launch) -> None:
+    """Drop the tvm-ffi exports that a launch and its parts keep for reuse.
+
+    :func:`_ffi_arguments_reusing` keeps each exported tensor, with its export,
+    on the owner of its record site: a prepared kernel of the launch, or a
+    composite for its own sites.  A stored launch sequence fills them on the
+    second launch of a binding, a mixed-length split on the first.
+    """
+    state = vars(launch)
+    state.pop("_ffi_export_memo", None)
+    for value in state.values():
+        if isinstance(value, _kda_registry.PreparedKernel):
+            value.__dict__.pop("_ffi_export_memo", None)
+    for sub_name in AFFINE_SUB_LAUNCHES:
+        sub = state.get(sub_name)
+        if sub is not None:
+            _drop_ffi_exports(sub)
+
+
+def release_prepared_launch(impl, plan: RebindPlan) -> None:
+    """Drop a prepared launch's references to the caller tensors it is bound to.
+
+    Every argument that aliases a caller tensor becomes an empty tensor of its
+    dtype, the tvm-ffi exports of the caller tensors are dropped, and the
+    keepalives hold only launch-owned buffers, so the caller's tensors are
+    freed with the caller's own references.  A launch already enqueued keeps
+    working: the caching allocator orders a freed block's next use after it on
+    the stream.  The next :func:`rebind_prepared_launch` must re-point every
+    input (``changed=None``); each described source then counts as moved, so
+    its descriptors are re-encoded.
+    """
+    import torch
+
+    impl.__dict__.pop("_deferred_rebind", None)
+    _invalidate_launch_records(impl)
+    _drop_ffi_exports(impl)
+    containers = _rebind_containers(impl)
+    touched: set[str] = set()
+    for spec in plan.views:
+        container = containers[spec.container]
+        device = container[spec.key].device
+        empty = _RELEASED_ARGUMENTS.get((spec.dtype, device))
+        if empty is None:
+            empty = torch.empty(0, dtype=spec.dtype, device=device)
+            _RELEASED_ARGUMENTS[(spec.dtype, device)] = empty
+        container[spec.key] = empty
+        for alias in spec.aliases:
+            container[alias] = empty
+        touched.add(spec.container)
+    _publish_rebind_containers(impl, containers, touched)
+    impl._keepalive = plan.owned_keepalive
+    for sub_name, owned in plan.sub_owned_keepalive.items():
+        sub = getattr(impl, sub_name, None)
+        if sub is not None:
+            sub._keepalive = owned
+
+
+def _publish_rebind_containers(impl, containers: dict, touched: set) -> None:
+    """Copy re-pointed container entries to the owners' derived records."""
+    for container_name in touched:
+        container = containers[container_name]
+        owner, base = _rebind_owner(impl, container_name)
+        if base == "refresh_sources":
+            owner._token_storage_refreshes = tuple(
+                (destination, container[index])
+                for index, (destination, _) in enumerate(owner._token_storage_refreshes)
+            )
+        elif base == "affine_refresh_sources":
+            owner._affine_input_refreshes = tuple(
+                (destination, container[index])
+                for index, (destination, _) in enumerate(owner._affine_input_refreshes)
+            )
+        elif base == "attributes":
+            for name, value in container.items():
+                setattr(owner, name, value)
+
+
 def _apply_rebind_specs(
     impl, view_specs, address_specs, inputs: dict, address_by_input: dict, changed
 ) -> bool:
@@ -8124,22 +8550,7 @@ def _apply_rebind_specs(
         containers[address.container][address.key] = (
             address_by_input[address.input_name][0] + address.byte_offset
         )
-    for container_name in touched:
-        container = containers[container_name]
-        owner, base = _rebind_owner(impl, container_name)
-        if base == "refresh_sources":
-            owner._token_storage_refreshes = tuple(
-                (destination, container[index])
-                for index, (destination, _) in enumerate(owner._token_storage_refreshes)
-            )
-        elif base == "affine_refresh_sources":
-            owner._affine_input_refreshes = tuple(
-                (destination, container[index])
-                for index, (destination, _) in enumerate(owner._affine_input_refreshes)
-            )
-        elif base == "attributes":
-            for name, value in container.items():
-                setattr(owner, name, value)
+    _publish_rebind_containers(impl, containers, touched)
     for owner in stale_owners:
         # Only the launches whose descriptor sources moved re-encode, inside
         # their launch stream context (see _launch_uncaptured); a composite
@@ -8469,9 +8880,13 @@ def _mixlen_split(stock, args, kwargs):
 
 
 class FlashKDABlackwellLaunch:
-    """Dispatch shared BF16/FP32 schedules and retain FP32 compatibility."""
+    """Dispatch shared BF16/FP32 schedules and retain FP32 compatibility.
 
-    def __init__(self, *args, **kwargs) -> None:
+    With ``affine_split=False`` a call that the affine split composite would
+    serve keeps the sequential body, which takes less host time to build.
+    """
+
+    def __init__(self, *args, affine_split: bool = True, **kwargs) -> None:
         import torch
 
         def argument(position, name, default=None):
@@ -8493,7 +8908,7 @@ class FlashKDABlackwellLaunch:
             )
         )
         impl: type[FlashKDABlackwellBF16FusedLaunch]
-        if _supports_affine_split_launch(args, kwargs):
+        if affine_split and _supports_affine_split_launch(args, kwargs):
             impl = FlashKDABlackwellAffineSplitLaunch
         elif state_is_fp32:
             # The BF16 BT16 and small-BH bodies are not exported; the fused

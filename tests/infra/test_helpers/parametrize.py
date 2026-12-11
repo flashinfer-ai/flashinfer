@@ -87,16 +87,20 @@ def pairwise_product_cases(
             for right_axis in range(left_axis + 1, len(axis_values))
         }
 
-    candidates = sorted(candidate_indices)
+    # Build each candidate's pair set once; the greedy loop below rescans every
+    # candidate per pick, and rebuilding these sets dominated collection time.
+    candidates = [
+        (candidate, covered_pairs(candidate)) for candidate in sorted(candidate_indices)
+    ]
     selected = []
     while required_pairs:
-        best = max(
-            candidates,
-            key=lambda candidate: len(covered_pairs(candidate) & required_pairs),
+        best_index = max(
+            range(len(candidates)),
+            key=lambda index: len(candidates[index][1] & required_pairs),
         )
+        best, best_pairs = candidates.pop(best_index)
         selected.append(best)
-        required_pairs.difference_update(covered_pairs(best))
-        candidates.remove(best)
+        required_pairs.difference_update(best_pairs)
 
     return tuple(
         tuple(axis_values[axis][value] for axis, value in enumerate(candidate))
@@ -171,19 +175,9 @@ def parametrize_product(
 
 
 def pytest_addoption(parser):
-    import argparse
-    import contextlib
+    from scripts.infra.test_sharding.pytest_options import register_full_option
 
-    with contextlib.suppress(argparse.ArgumentError):
-        parser.getgroup("flashinfer").addoption(
-            "--full",
-            # The sharding plugin also registers --full; pytest>=9.2 rejects a
-            # second option mapping to the same dest unless it is explicit.
-            dest="full",
-            action="store_true",
-            default=False,
-            help="run full parameter matrices instead of regular subsets",
-        )
+    register_full_option(parser)
 
 
 def pytest_generate_tests(metafunc):

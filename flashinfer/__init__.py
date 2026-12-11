@@ -52,6 +52,13 @@ from .cascade import (
 from .cascade import merge_state as merge_state
 from .cascade import merge_state_in_place as merge_state_in_place
 from .cascade import merge_states as merge_states
+from .cake_deco_fp8_attention import (
+    DecoFP8AttentionRunner as DecoFP8AttentionRunner,
+)
+from .cake_deco_fp8_attention import (
+    deco_fp8_attention_workspace_bytes as deco_fp8_attention_workspace_bytes,
+)
+from .prefill import deco_fp8_attention as deco_fp8_attention
 from .cake_fmha import (
     cake_batch_context_with_kv_cache as cake_batch_context_with_kv_cache,
 )
@@ -168,131 +175,38 @@ _PRIMS_TS_LAZY_EXPORTS = frozenset(
 # ``name -> (module, attribute)``.  ``module`` is resolved relative to this
 # package when it starts with ``.``; an ``attribute`` of ``None`` binds the
 # module itself.  Packages whose backend sits under ``flashinfer.experimental``
-# add their top-level names here, so that importing ``flashinfer`` does not
-# import the experimental tree.
+# or optional/heavier subpackages (such as graduated PrimTS attention) add
+# their top-level names here so ``import flashinfer`` stays lightweight.
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     **{name: (".fused_moe", name) for name in sorted(_PRIMS_TS_LAZY_EXPORTS)},
-    # RMSNorm training: det names from the det facade, and both facades as modules.
-    "cake_rmsnorm_det": (".cake_rmsnorm_det_train", "cake_rmsnorm_det"),
-    "CakeRMSNormDetFunction": (".cake_rmsnorm_det_train", "CakeRMSNormDetFunction"),
-    "cake_rmsnorm_det_train_forward": (
-        ".cake_rmsnorm_det_train",
-        "cake_rmsnorm_det_train_forward",
+    "QTokenKvBlockSparsePagedTSWrapper": (
+        ".attention.prims_ts",
+        "QTokenKvBlockSparsePagedTSWrapper",
     ),
-    "cake_rmsnorm_det_train_backward": (
-        ".cake_rmsnorm_det_train",
-        "cake_rmsnorm_det_train_backward",
+    "get_q_token_kv_block_sparse_max_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_max_workspace_size",
     ),
-    "cake_rmsnorm_det_train_backward_workspace_bytes": (
-        ".cake_rmsnorm_det_train",
-        "cake_rmsnorm_det_train_backward_workspace_bytes",
+    "get_q_token_kv_block_sparse_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_workspace_size",
     ),
-    "cake_rmsnorm_det_train": (".cake_rmsnorm_det_train", None),
-    "cake_rmsnorm_nondet_train": (".cake_rmsnorm_nondet_train", None),
-    "CakeCausalConv1dDetFunction": (
-        ".cake_causal_conv1d_det_train",
-        "CakeCausalConv1dDetFunction",
+    "make_q_token_kv_block_sparse_qo_indptr": (
+        ".attention.prims_ts",
+        "make_q_token_kv_block_sparse_qo_indptr",
     ),
-    "cake_causal_conv1d_det_train_backward_workspace_bytes": (
-        ".cake_causal_conv1d_det_train",
-        "cake_causal_conv1d_det_train_backward_workspace_bytes",
+    "q_token_kv_block_sparse_attention_with_paged_kv_cache": (
+        ".attention.prims_ts",
+        "q_token_kv_block_sparse_attention_with_paged_kv_cache",
     ),
-    "cake_causal_conv1d_det_train_forward_workspace_bytes": (
-        ".cake_causal_conv1d_det_train",
-        "cake_causal_conv1d_det_train_forward_workspace_bytes",
+    "suggest_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "suggest_q_token_kv_block_sparse_group_size",
     ),
-    "cake_gdn_det_train": (".cake_gdn_det_train", None),
-    "cake_gdn_det_train_kcp": (".cake_gdn_det_train_kcp", None),
-    "cake_gdn_nondet_train": (".cake_gdn_nondet_train", None),
-    "cake_gdn_nondet_train_kcp": (".cake_gdn_nondet_train_kcp", None),
-    "CakeMHCDetFinishFunction": (".cake_mhc_det_train", "CakeMHCDetFinishFunction"),
-    "CakeMHCDetPrepareFunction": (".cake_mhc_det_train", "CakeMHCDetPrepareFunction"),
-    "CakeMHCHeadDetFunction": (".cake_mhc_head_det_train", "CakeMHCHeadDetFunction"),
-    # The deterministic Cake fused SwiGLU + MXFP8 quantization: its module and
-    # the names of its module (the backend package loads on first use).
-    "cake_gated_act_mxfp8_det_train": (".cake_gated_act_mxfp8_det_train", None),
-    **{
-        name: (".cake_gated_act_mxfp8_det_train", name)
-        for name in (
-            "cake_gated_act_mxfp8_det_train_backward",
-            "cake_gated_act_mxfp8_det_train_forward",
-            "is_cake_gated_act_mxfp8_det_train_supported",
-        )
-    },
-    "cake_lm_head_det_train": (".cake_lm_head_det_train", None),
-    "cake_lm_head_nondet_train": (".cake_lm_head_nondet_train", None),
-    # The deterministic Cake MoE grouped GEMM: the names of its module.
-    **{
-        name: (".cake_moe_grouped_gemm_det_train", name)
-        for name in (
-            "CakeMoEGroupedGemmDetFunction",
-            "CakeMoEGroupedGemmDetLaunch",
-            "cake_moe_grouped_gemm_det",
-            "cake_moe_grouped_gemm_det_train_dgrad",
-            "cake_moe_grouped_gemm_det_train_forward",
-            "cake_moe_grouped_gemm_det_train_prepare_dgrad",
-            "cake_moe_grouped_gemm_det_train_prepare_forward",
-            "cake_moe_grouped_gemm_det_train_prepare_wgrad",
-            "cake_moe_grouped_gemm_det_train_wgrad",
-            "is_cake_moe_grouped_gemm_det_train_supported",
-        )
-    },
-    # Its non-deterministic counterpart is reached through its module only.
-    "cake_moe_grouped_gemm_nondet_train": (".cake_moe_grouped_gemm_nondet_train", None),
-    # SiLU-gated RMSNorm training (Cake), both modes: each facade imports its
-    # backend package (under flashinfer.experimental.cake) on first use.
-    "cake_rmsnorm_silu_gate_det_train": (".cake_rmsnorm_silu_gate_det_train", None),
-    "cake_rmsnorm_silu_gate_det": (
-        ".cake_rmsnorm_silu_gate_det_train",
-        "cake_rmsnorm_silu_gate_det",
+    "validate_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "validate_q_token_kv_block_sparse_group_size",
     ),
-    "cake_rmsnorm_silu_gate_det_train_forward": (
-        ".cake_rmsnorm_silu_gate_det_train",
-        "cake_rmsnorm_silu_gate_det_train_forward",
-    ),
-    "cake_rmsnorm_silu_gate_det_train_backward": (
-        ".cake_rmsnorm_silu_gate_det_train",
-        "cake_rmsnorm_silu_gate_det_train_backward",
-    ),
-    "cake_rmsnorm_silu_gate_det_train_backward_workspace_bytes": (
-        ".cake_rmsnorm_silu_gate_det_train",
-        "cake_rmsnorm_silu_gate_det_train_backward_workspace_bytes",
-    ),
-    "CakeRMSNormSiLUGateDetFunction": (
-        ".cake_rmsnorm_silu_gate_det_train",
-        "CakeRMSNormSiLUGateDetFunction",
-    ),
-    "cake_rmsnorm_silu_gate_nondet_train": (
-        ".cake_rmsnorm_silu_gate_nondet_train",
-        None,
-    ),
-    "cake_rmsnorm_silu_gate_nondet": (
-        ".cake_rmsnorm_silu_gate_nondet_train",
-        "cake_rmsnorm_silu_gate_nondet",
-    ),
-    "cake_rmsnorm_silu_gate_nondet_train_forward": (
-        ".cake_rmsnorm_silu_gate_nondet_train",
-        "cake_rmsnorm_silu_gate_nondet_train_forward",
-    ),
-    "cake_rmsnorm_silu_gate_nondet_train_backward": (
-        ".cake_rmsnorm_silu_gate_nondet_train",
-        "cake_rmsnorm_silu_gate_nondet_train_backward",
-    ),
-    "cake_rmsnorm_silu_gate_nondet_train_backward_workspace_bytes": (
-        ".cake_rmsnorm_silu_gate_nondet_train",
-        "cake_rmsnorm_silu_gate_nondet_train_backward_workspace_bytes",
-    ),
-    "CakeRMSNormSiLUGateNondetFunction": (
-        ".cake_rmsnorm_silu_gate_nondet_train",
-        "CakeRMSNormSiLUGateNondetFunction",
-    ),
-    # KDA chunked training (Cake), both modes, single rank and KCP: the facade
-    # modules; each imports its backend package (under
-    # flashinfer.experimental.cake) on first use.
-    "cake_kda_det_train": (".cake_kda_det_train", None),
-    "cake_kda_det_train_kcp": (".cake_kda_det_train_kcp", None),
-    "cake_kda_nondet_train": (".cake_kda_nondet_train", None),
-    "cake_kda_nondet_train_kcp": (".cake_kda_nondet_train_kcp", None),
 }
 
 
@@ -303,7 +217,8 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
     module = importlib.import_module(module_name, __name__)
     value = module if attribute is None else getattr(module, attribute)
-    globals()[name] = value
+    if not getattr(value, "_trace_apply", False):
+        globals()[name] = value
     return value
 
 
@@ -353,12 +268,16 @@ from .gemm import bmm_fp8 as bmm_fp8
 from .gemm import bmm_mxfp8 as bmm_mxfp8
 from .gemm import mm_bf16 as mm_bf16
 from .gemm import mm_bf16_fp4 as mm_bf16_fp4
+from .gemm import gemv_bf16_fp4_gather as gemv_bf16_fp4_gather
+from .gemm import mm_fp4_gelu_quantize as mm_fp4_gelu_quantize
 from .gemm import mm_fp4 as mm_fp4
 from .gemm import mm_fp8 as mm_fp8
 from .gemm import mm_fp8_lora as mm_fp8_lora
 from .gemm import mm_mxfp8 as mm_mxfp8
+from .gemm import mm_mxfp8_mxfp4 as mm_mxfp8_mxfp4
 from .gemm import mm_nvfp4_lora as mm_nvfp4_lora
 from .gemm import mm_nvfp4_svdquant as mm_nvfp4_svdquant
+from .gemm import mm_tf32 as mm_tf32
 from .gemm import nvfp4_quantize_smooth as nvfp4_quantize_smooth
 from .gemm import prepare_bf16_fp4_weights as prepare_bf16_fp4_weights
 from .gemm import prepare_nvfp4_lora_adapter as prepare_nvfp4_lora_adapter
@@ -403,48 +322,6 @@ from .norm import rmsnorm_quant as rmsnorm_quant
 from .norm import fused_rmsnorm_silu as fused_rmsnorm_silu
 from .norm import fused_qk_rmsnorm_rope as fused_qk_rmsnorm_rope
 
-# CakeCausalConv1dDetFunction and the workspace-bytes helpers are served by
-# ``_LAZY_EXPORTS`` above: they live in the backend package under flashinfer/experimental/cake/.
-from .cake_causal_conv1d_det_train import (
-    cake_causal_conv1d_det as cake_causal_conv1d_det,
-)
-from .cake_causal_conv1d_det_train import (
-    cake_causal_conv1d_det_train_backward as cake_causal_conv1d_det_train_backward,
-)
-from .cake_causal_conv1d_det_train import (
-    cake_causal_conv1d_det_train_forward as cake_causal_conv1d_det_train_forward,
-)
-
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_backward_finish as cake_mhc_det_train_backward_finish,
-)
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_backward_prepare as cake_mhc_det_train_backward_prepare,
-)
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_backward_workspace_bytes as cake_mhc_det_train_backward_workspace_bytes,
-)
-from .cake_mhc_det_train import cake_mhc_det_train_finish as cake_mhc_det_train_finish
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_forward_finish as cake_mhc_det_train_forward_finish,
-)
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_forward_prepare as cake_mhc_det_train_forward_prepare,
-)
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_forward_stats as cake_mhc_det_train_forward_stats,
-)
-from .cake_mhc_det_train import (
-    cake_mhc_det_train_forward_workspace_bytes as cake_mhc_det_train_forward_workspace_bytes,
-)
-from .cake_mhc_det_train import cake_mhc_det_train_prepare as cake_mhc_det_train_prepare
-from .cake_mhc_head_det_train import cake_mhc_head_det as cake_mhc_head_det
-from .cake_mhc_head_det_train import (
-    cake_mhc_head_det_train_backward as cake_mhc_head_det_train_backward,
-)
-from .cake_mhc_head_det_train import (
-    cake_mhc_head_det_train_forward as cake_mhc_head_det_train_forward,
-)
 from .cake_gdp import (
     cake_gated_delta_product_mtp as cake_gated_delta_product_mtp,
 )
@@ -493,6 +370,9 @@ from .page import (
     nvfp4_quantize_append_paged_kv_cache_with_slot_mapping as nvfp4_quantize_append_paged_kv_cache_with_slot_mapping,
 )
 from .page import (
+    fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping as fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping,
+)
+from .page import (
     nvfp4_quantize_append_paged_mla_kv_cache as nvfp4_quantize_append_paged_mla_kv_cache,
 )
 from .pod import PODWithPagedKVCacheWrapper as PODWithPagedKVCacheWrapper
@@ -515,6 +395,7 @@ from .quantization import packbits as packbits
 from .quantization import segment_packbits as segment_packbits
 from .qsa import qsa_forward as qsa_forward
 from .qsa import qsa_indexed_forward as qsa_indexed_forward
+from .qsa import qsa_topk_indexer as qsa_topk_indexer
 from .rope import apply_llama31_rope as apply_llama31_rope
 from .rope import apply_llama31_rope_inplace as apply_llama31_rope_inplace
 from .rope import apply_llama31_rope_pos_ids as apply_llama31_rope_pos_ids
@@ -529,12 +410,14 @@ from .rope import apply_rope_with_cos_sin_cache as apply_rope_with_cos_sin_cache
 from .rope import (
     apply_rope_with_cos_sin_cache_inplace as apply_rope_with_cos_sin_cache_inplace,
 )
+from .fused_qk_norm_rope import fused_qk_norm_rope as fused_qk_norm_rope
 from .sampling import chain_speculative_sampling as chain_speculative_sampling
 from .sampling import min_p_sampling_from_probs as min_p_sampling_from_probs
 from .sampling import log_probs as log_probs
 from .sampling import log_softmax as log_softmax
 from .sampling import sampling_from_logits as sampling_from_logits
 from .sampling import sampling_from_probs as sampling_from_probs
+from .sampling import softcap_sampling_from_logits as softcap_sampling_from_logits
 from .sampling import softmax as softmax
 from .sampling import top_k_mask_logits as top_k_mask_logits
 from .sampling import top_k_renorm_probs as top_k_renorm_probs
@@ -557,10 +440,16 @@ from .topk import top_k_page_table_transform as top_k_page_table_transform
 from .topk import top_k_ragged_transform as top_k_ragged_transform
 from .topk import TopKTieBreak as TopKTieBreak
 from .topk_varlen.topk_varlen import top_k_varlen as top_k_varlen
+from .deco import DecoAttentionOperands as DecoAttentionOperands
+from .deco import deco_attention as deco_attention
+from .deco import deco_attention_prepare as deco_attention_prepare
+from .deco import deco_attention_run as deco_attention_run
+from .deco import deco_attention_workspace_size as deco_attention_workspace_size
 from .sparse import BlockSparseAttentionWrapper as BlockSparseAttentionWrapper
 from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,
 )
+from .sparse import qsa_sparse_paged_attention as qsa_sparse_paged_attention
 from .trtllm_low_latency_gemm import (
     prepare_low_latency_gemm_weights as prepare_low_latency_gemm_weights,
 )

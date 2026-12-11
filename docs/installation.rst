@@ -13,14 +13,14 @@ Prerequisites
 
 - OS: Linux only
 
-- Python: 3.10, 3.11, 3.12, 3.13, 3.14
+- Python: 3.11, 3.12, 3.13, 3.14
 
-- CUDA: 12.9, 13.0, 13.4 (PyTorch nightly)
+- CUDA: 12.9, 13.0, 13.4, 13.5
 
 .. note::
    FlashInfer strives to follow PyTorch's supported CUDA versions plus the latest CUDA release.
-   CUDA 13.4 wheels are built with the preview toolkit and PyTorch nightly;
-   runtime CI currently covers CUDA 12.9 and 13.0.
+   CUDA 13.5 wheels are built against PyTorch nightly; the other CUDA versions use
+   stable PyTorch.
 
 Quick Start
 ^^^^^^^^^^^
@@ -50,7 +50,7 @@ FlashInfer provides three packages:
     pip install flashinfer-python
     flashinfer download-kernels
 
-This eliminates compilation and downloading overhead at runtime.
+This reduces compilation and downloading overhead at runtime.
 ``flashinfer download-kernels`` installs the ``flashinfer-cubin`` and
 ``flashinfer-jit-cache`` wheels that match the installed ``flashinfer-python``
 version and the CUDA version of the installed PyTorch. By default it installs

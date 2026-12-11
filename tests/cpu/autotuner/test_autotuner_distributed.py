@@ -497,14 +497,20 @@ import torch
 import torch.distributed as dist
 from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, autotune, set_autotune_process_group
 from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload, ManagedAutotuneCache
-from flashinfer.autotuner.autotuner import _all_ranks_hit_cache
+from flashinfer.autotuner.autotuner import _ProfilingCandidates, _all_ranks_hit_cache
 
 rank = int(os.environ["RANK"])
 case = os.environ["CACHE_CASE"]
 world_size = int(os.environ["WORLD_SIZE"])
 root = Path(os.environ["CASE_ROOT"])
+tactic_revision = 0
+ranked_signature = None
 
 class RunnerA(TunableRunner):
+    def get_tactic_cache_key(self, inputs):
+        if case == "ranked_partial_signature":
+            return ranked_signature
+        return (tactic_revision,) if case == "partial_tactic_coverage" else None
     def get_cache_key_extras(self, inputs):
         return (0 if case in ("concurrent_publish", "all_hit_stale_memory") else rank,)
     def get_valid_tactics(self, inputs, profile):
@@ -544,26 +550,35 @@ try:
         key = tuner._get_cache_key(op, runners[0], (inputs[0].shape,), config,
                                    runners[0].get_cache_key_extras(inputs))
         policy = tuner._profiling_policy(config)
+        candidates = _ProfilingCandidates.from_runners(
+            runners, inputs, race_default=tuner._in_v2_context
+        )
         store = tuner._active_managed_store
-        all_hit = case in ("all_hit", "all_hit_different_tactics", "all_hit_different_runners", "all_hit_stale_memory")
+        all_hit = case in ("all_hit", "all_hit_different_tactics", "all_hit_different_runners", "all_hit_stale_memory", "partial_tactic_coverage")
         if all_hit or (rank == 0 and case not in ("all_miss", "concurrent_publish")):
             if case == "partial_memory":
                 tuner._winner_cache()[key] = (0, None)
+                tuner._profiling_cache_candidates[(tuner._winner_cache_identity(), key)] = candidates
             elif case == "partial_file":
                 tuner._file_configs[key.file_key] = ("RunnerA", 0)
+                tuner._file_config_selections[key.file_key] = {"candidate_keys": candidates.file_keys}
             else:
                 if case == "all_hit_different_runners" and rank == 1:
                     key = tuner._get_cache_key(op, runners[1], (inputs[0].shape,), config,
                                               runners[1].get_cache_key_extras(inputs))
                 cached_tactic = rank if case == "all_hit_different_tactics" else 0
                 store.publish(key.file_key, key.runner_class_name, cached_tactic, key_fields=key.key_fields,
-                              profiling_policy=policy)
+                              profiling_policy=policy, candidate_keys=candidates.file_keys)
+        if case == "partial_tactic_coverage" and rank == 0:
+            # Only one rank rejects its cached comparison's tactic signature.
+            tactic_revision = 1
         dist.barrier()
         if case == "all_hit_stale_memory":
             # The shared artifact is identical, but process-local memoized
             # winners may still differ before the final managed-cache reload.
             tuner._winner_cache()[key] = (rank % 2, None)
             tuner._profiling_cache_policies[(tuner._winner_cache_identity(), key)] = policy
+            tuner._profiling_cache_candidates[(tuner._winner_cache_identity(), key)] = candidates
         search = tuner.search_cache
         first = True
         def ordered_search(*args, **kwargs):
@@ -574,6 +589,8 @@ try:
             if case != "concurrent_publish":
                 result = search(*args, **kwargs)
                 expected_hit = all_hit or (rank == 0 and case != "all_miss")
+                if case == "partial_tactic_coverage":
+                    expected_hit = rank != 0
                 assert result[0] == expected_hit, (rank, case, result)
                 return result
             if rank == 0:
@@ -585,7 +602,7 @@ try:
             # Model another deployment publishing between the two lookups.
             writer = ManagedAutotuneCache(store.manifest, root=store.root)
             writer.publish(key.file_key, "RunnerA", 0, key_fields=key.key_fields,
-                           profiling_policy=policy)
+                           profiling_policy=policy, candidate_keys=candidates.file_keys)
             result = search(*args, **kwargs)
             assert result[0]
             return result
@@ -603,12 +620,18 @@ try:
         # A nested rank_tactics shortlist has its own process-local cache.
         ranked_key = tuner._get_cache_key("test::ranked", runners[0],
             (inputs[0].shape,), config, runners[0].get_cache_key_extras(inputs))
+        # Shortlists are stored with the policy and the pool signature.
+        ranked_identity = (policy, runners[0].get_tactic_cache_key(inputs))
         if rank == 0:
-            tuner._ranked_cache()[ranked_key] = (policy, (1, 0))
-        elif case in ("ranked_different_order", "ranked_all_hit"):
+            tuner._ranked_cache()[ranked_key] = (ranked_identity, (1, 0))
+        elif case in ("ranked_different_order", "ranked_all_hit", "ranked_partial_signature"):
             tuner._ranked_cache()[ranked_key] = (
-                policy, (0, 1) if case == "ranked_different_order" else (1, 0))
+                ranked_identity, (0, 1) if case == "ranked_different_order" else (1, 0))
+        if case == "ranked_partial_signature" and rank == 0:
+            # Only one rank's pool changed since its identical shortlist was stored.
+            ranked_signature = ("rev", 1)
         ranked = tuner.rank_tactics("test::ranked", [runners[0]], config, inputs, k=2)
+        ranked_signature = None
         expected_ranked = ([-1] if case == "failed_profile" else
                            [1, 0] if case == "ranked_all_hit" else [0, 1])
         assert ranked == expected_ranked
@@ -704,7 +727,8 @@ try:
             winner = rank % 2
             tuner._winner_cache()[key] = (winner, None)
             tuner._profiling_cache_policies[(tuner._winner_cache_identity(), key)] = policy
-            tuner._ranked_cache()[key] = (policy, (winner, 1 - winner))
+            tuner._ranked_cache()[key] = (
+                (policy, runner.get_tactic_cache_key(inputs)), (winner, 1 - winner))
         dist.barrier()
         set_autotune_process_group(dist.group.WORLD)
         if legacy:
@@ -732,6 +756,255 @@ finally:
 """
 
 
+_FINAL_SELECTION_WORKER_SRC = r"""
+import datetime, os
+from pathlib import Path
+import torch
+import torch.distributed as dist
+from flashinfer.autotuner import AutoTuner, DynamicTensorSpec, TunableRunner, TuningConfig, autotune, set_autotune_process_group
+from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload
+from flashinfer.utils import last_positive_power_of_2
+
+rank = int(os.environ["RANK"])
+case = os.environ["CACHE_CASE"]
+single_runner = case.startswith("final_single_runner_")
+different_valid_tactics = case == "final_single_runner_different_valid_tactics"
+retire_and_retune = case == "final_rejected_no_borrow_and_retune"
+failed_unlink = case == "final_cached_disagreement_managed_failed_unlink"
+cached_disagreement = case.startswith("final_cached_disagreement")
+managed = case.startswith("final_cached_disagreement_managed") or retire_and_retune
+complete = single_runner or cached_disagreement or retire_and_retune
+agreed = case in ("final_incomplete_agreement", "final_single_runner_agreement")
+allow_rejected_bucket = False
+root = Path(os.environ["CASE_ROOT"])
+
+class RunnerA(TunableRunner):
+    def get_valid_tactics(self, inputs, profile):
+        return [0]
+    def forward(self, inputs, tactic=-1):
+        return inputs[0]
+
+class RunnerB(RunnerA):
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1] if different_valid_tactics else super().get_valid_tactics(inputs, profile)
+    def validate_tactic_for_profile(self, inputs, tactic, profile):
+        return True
+    def validate_tactic(self, inputs, tactic):
+        if retire_and_retune:
+            return allow_rejected_bucket or inputs[0].shape[0] == 4 or rank == 0
+        return agreed or different_valid_tactics or rank == 0
+
+profiled = []
+
+def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+    profiled.append(runner)
+    if isinstance(runner, RunnerB):
+        best_tactic = 1 if different_valid_tactics and inputs[0].shape[0] == 8 else 0
+        elapsed = torch.tensor(1.0 if tactic == best_tactic else 2.0)
+    else:
+        elapsed = torch.tensor(2.0 if complete else float("inf"))
+    dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+    return elapsed.item()
+
+AutoTuner._profile_single_kernel = profile
+torch.cuda.is_current_stream_capturing = lambda: False
+dist.init_process_group("gloo", init_method="file://" + str(root / "rendezvous"),
+                        rank=rank, world_size=int(os.environ["WORLD_SIZE"]),
+                        timeout=datetime.timedelta(seconds=30))
+try:
+    set_autotune_process_group(dist.group.WORLD)
+    tuner = AutoTuner.get()
+    winner = RunnerB()
+    runners = [winner] if single_runner else [RunnerA(), winner]
+    inputs = [torch.zeros(8, 8)]
+    config = TuningConfig()
+    expected_profiled = [runners[0], *runners] if managed else runners
+    if different_valid_tactics:
+        # Agree on each bucket's winner before selecting with rank-local inputs.
+        inputs = [torch.zeros(4 if rank == 0 else 8, 8)]
+        config = TuningConfig(
+            dynamic_tensor_specs=(
+                DynamicTensorSpec(
+                    input_idx=(0,),
+                    dim_idx=(0,),
+                    gen_tuning_buckets=(4, 8),
+                    map_to_tuning_buckets=last_positive_power_of_2,
+                ),
+            ),
+        )
+        expected_profiled = [winner] * 4
+    if retire_and_retune:
+        config = TuningConfig(
+            dynamic_tensor_specs=(
+                DynamicTensorSpec(
+                    input_idx=(0,),
+                    dim_idx=(0,),
+                    gen_tuning_buckets=(4, 8),
+                    map_to_tuning_buckets=last_positive_power_of_2,
+                ),
+            ),
+        )
+        expected_profiled = [runners[0], *runners] * 2
+    expected = (winner, 0) if agreed else (runners[0], -1)
+    selections = []
+    def context():
+        return autotune_v2(cache_root=root / "cache") if managed else autotune(True)
+    with context():
+        if failed_unlink:
+            key = tuner._get_cache_key("test::final_selection", winner, ((8, 8),), config)
+            stale_entry = tuner._active_managed_store._entry_path(key.file_key)
+            unlink = Path.unlink
+            def fail_for_stale_entry(path, *args, **kwargs):
+                if path == stale_entry:
+                    raise PermissionError("injected cache unlink failure")
+                return unlink(path, *args, **kwargs)
+            Path.unlink = fail_for_stale_entry
+        repeats = (False,) if failed_unlink else (False, True)
+        for repeat in repeats:
+            profiled.clear()
+            selections.append(tuner.choose_one("test::final_selection", runners, config, inputs))
+            if retire_and_retune:
+                # Bucket 4 hits after the first pass; only bucket 8 is retried.
+                expected_calls = expected_profiled if not repeat else [runners[0], *runners]
+            else:
+                expected_calls = [] if repeat and complete and agreed else expected_profiled
+            assert profiled == expected_calls
+    assert selections == [expected] * len(repeats), (
+        rank, case, [(type(runner).__name__, tactic) for runner, tactic in selections]
+    )
+    if complete:
+        set_autotune_process_group(None)
+        if managed:
+            dist.barrier()
+            if failed_unlink:
+                assert stale_entry.is_file()
+                assert tuner.choose_one("test::final_selection", runners, config, inputs) == expected
+            autotune_v2_reload()
+        serving = tuner.choose_one("test::final_selection", runners, config, inputs)
+        assert serving == expected, (rank, case, type(serving[0]).__name__, serving[1])
+        if retire_and_retune:
+            small_serving = tuner.choose_one(
+                "test::final_selection", runners, config, [torch.zeros(4, 8)]
+            )
+            assert small_serving == (winner, 0)
+            allow_rejected_bucket = True
+            set_autotune_process_group(dist.group.WORLD)
+            with context():
+                profiled.clear()
+                assert tuner.choose_one(
+                    "test::final_selection", runners, config, inputs
+                ) == (winner, 0)
+                assert profiled == [runners[0], *runners]
+            set_autotune_process_group(None)
+            dist.barrier()
+            autotune_v2_reload()
+            assert tuner.choose_one(
+                "test::final_selection", runners, config, inputs
+            ) == (winner, 0)
+    print("cache agreement OK", rank, case, flush=True)
+finally:
+    set_autotune_process_group(None)
+    dist.destroy_process_group()
+"""
+
+
+_BLOCKLISTED_RECORD_WORKER_SRC = r"""
+import datetime, json, os
+from pathlib import Path
+import torch
+import torch.distributed as dist
+from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, set_autotune_process_group
+from flashinfer.autotune_cache import ManagedAutotuneCache, autotune_v2
+
+rank = int(os.environ["RANK"])
+world = int(os.environ["WORLD_SIZE"])
+case = os.environ["CACHE_CASE"]
+root = Path(os.environ["CASE_ROOT"])
+op = "test::blocklisted_record"
+oom = case.startswith("blocklisted_record_oom")
+prewarmed = case.endswith("_prewarmed_miss")
+
+class Runner(TunableRunner):
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1, 2]
+    def forward(self, inputs, tactic=-1):
+        return inputs[0]
+
+entry = None
+on_disk_while_profiling = []
+
+def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+    # The group retired the key before profiling; the record must still be there.
+    on_disk_while_profiling.append(
+        json.loads(entry.read_text())["tactic"] if entry.exists() else None)
+    # Tactic 1 would win; the blocklist removes it, so tactic 2 does.
+    elapsed = torch.tensor([{0: 5.0, 1: 1.0, 2: 3.0}.get(tactic, 10.0)])
+    dist.all_reduce(elapsed)
+    return elapsed.item() / world
+
+prepare_inputs = AutoTuner._prepare_input_tensors
+
+def prepare(self, *args, **kwargs):
+    if oom and rank == 0:
+        raise MemoryError("simulated input allocation failure")
+    return prepare_inputs(self, *args, **kwargs)
+
+AutoTuner._profile_single_kernel = profile
+AutoTuner._prepare_input_tensors = prepare
+torch.cuda.is_current_stream_capturing = lambda: False
+torch.cuda.empty_cache = lambda: None
+dist.init_process_group("gloo", init_method="file://" + str(root / "rendezvous"),
+                        rank=rank, world_size=world, timeout=datetime.timedelta(seconds=30))
+try:
+    config = TuningConfig()
+    inputs = [torch.zeros(8, 8)]
+    runner = Runner()
+    blocklist = root / "blocklist.json"
+    if rank == 0:
+        # No metadata section: the list applies in any environment.
+        blocklist.write_text(json.dumps({"invalid_tactics": {op + "::Runner": [1]}}))
+    dist.barrier()
+    os.environ["FLASHINFER_TACTICS_BLOCKLIST"] = str(blocklist)
+    tuner = AutoTuner.get()
+    assert tuner._blocklist.is_blocked(op, "Runner", 1)
+    with autotune_v2(cache_root=root / "cache"):
+        store = tuner._active_managed_store
+        key = tuner._get_cache_key(op, runner, (inputs[0].shape,), config,
+                                   runner.get_cache_key_extras(inputs))
+        entry = store._entry_path(key.file_key)
+        if prewarmed:
+            # Every rank remembers a miss before the record appears.
+            assert store.lookup(key.file_key) is None
+            dist.barrier()
+        if rank == 0:
+            # A complete record from a deployment without the blocklist (one
+            # runner, so no candidate coverage is recorded). After a
+            # remembered miss it comes from another store instance, as from
+            # another process.
+            writer = (ManagedAutotuneCache(store.manifest, root / "cache")
+                      if prewarmed else store)
+            writer.publish(key.file_key, "Runner", 1, key_fields=key.key_fields,
+                           profiling_policy=tuner._profiling_policy(config))
+        dist.barrier()
+        set_autotune_process_group(dist.group.WORLD)
+        _, tactic = tuner.choose_one(op, [runner], config, inputs)
+        set_autotune_process_group(None)
+        dist.barrier()
+    # Every rank rejects the listed record or remembers a miss, so the group
+    # retires the key before profiling. The record must survive that
+    # retirement: only a successful retune replaces it.
+    expected = -1 if oom else 2
+    assert tactic == expected, (rank, case, tactic)
+    if not oom:
+        assert set(on_disk_while_profiling) == {1}, (rank, case, on_disk_while_profiling)
+    assert json.loads(entry.read_text())["tactic"] == (1 if expected == -1 else 2)
+    print("cache agreement OK", rank, case, flush=True)
+finally:
+    set_autotune_process_group(None)
+    dist.destroy_process_group()
+"""
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "case",
@@ -742,24 +1015,49 @@ finally:
         "all_hit_stale_memory",
         "ranked_different_order",
         "ranked_all_hit",
+        "ranked_partial_signature",
         "all_miss",
         "partial_memory",
         "partial_file",
         "partial_managed",
+        "partial_tactic_coverage",
         "concurrent_publish",
         "failed_profile",
+        "final_incomplete_disagreement",
+        "final_incomplete_agreement",
+        "final_cached_disagreement",
+        "final_cached_disagreement_managed",
+        "final_cached_disagreement_managed_failed_unlink",
+        "final_rejected_no_borrow_and_retune",
+        "final_single_runner_disagreement",
+        "final_single_runner_agreement",
+        "final_single_runner_different_valid_tactics",
         "rejected_legacy",
         "rejected_shortlist_v1",
         "rejected_shortlist_managed",
+        "blocklisted_record_oom",
+        "blocklisted_record_retune",
+        "blocklisted_record_oom_prewarmed_miss",
+        "blocklisted_record_retune_prewarmed_miss",
     ],
 )
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
     """Group lookups converge despite partial, racing, or divergent caches."""
+    if case.startswith("final_"):
+        worker_src = _FINAL_SELECTION_WORKER_SRC
+    elif case.startswith("rejected_"):
+        worker_src = _REJECTED_CACHE_WORKER_SRC
+    elif case.startswith("blocklisted_"):
+        worker_src = _BLOCKLISTED_RECORD_WORKER_SRC
+    else:
+        worker_src = _CACHE_HIT_WORKER_SRC
     processes = []
+    paths = [tmp_path / f"rank-{rank}.log" for rank in range(world_size)]
     deadline = time.monotonic() + 120
+    timed_out = False
     try:
-        for rank in range(world_size):
+        for rank, path in enumerate(paths):
             env = dict(
                 os.environ,
                 RANK=str(rank),
@@ -767,29 +1065,36 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
                 WORLD_SIZE=str(world_size),
                 CASE_ROOT=str(tmp_path),
                 TORCH_DISTRIBUTED_DEBUG="DETAIL",
+                PYTHONUNBUFFERED="1",
             )
-            processes.append(
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-c",
-                        _REJECTED_CACHE_WORKER_SRC
-                        if case.startswith("rejected_")
-                        else _CACHE_HIT_WORKER_SRC,
-                    ],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+            # Every rank must be able to log while its peers enter collectives.
+            # Reading one PIPE at a time can block a peer before its barrier.
+            with path.open("wb") as output:
+                processes.append(
+                    subprocess.Popen(
+                        [sys.executable, "-c", worker_src],
+                        env=env,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                    )
                 )
-            )
         for process in processes:
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-            assert process.returncode == 0, output
-            assert "cache agreement OK" in output
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
     finally:
         for process in processes:
             if process.poll() is None:
                 process.kill()
         for process in processes:
-            process.communicate()
+            process.wait()
+    outputs = [path.read_text(errors="replace") for path in paths]
+    diagnostic = "\n".join(
+        f"rank {rank} (exit {process.returncode}):\n{output}"
+        for rank, (process, output) in enumerate(zip(processes, outputs, strict=True))
+    )
+    assert not timed_out, (
+        f"workers exceeded the shared 120-second deadline\n{diagnostic}"
+    )
+    assert all(process.returncode == 0 for process in processes), diagnostic
+    assert all("cache agreement OK" in output for output in outputs), diagnostic

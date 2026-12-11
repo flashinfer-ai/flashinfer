@@ -1,0 +1,138 @@
+name: AOT Cache Seed Build
+
+# Keep runner job definitions on the allowlisted main ref.
+on:
+  workflow_call:
+    secrets:
+      SCCACHE_AWS_ACCESS_KEY_ID:
+        required: true
+      SCCACHE_AWS_SECRET_ACCESS_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-authorize.yml@main
+    with:
+      kind: seed
+
+  setup:
+    name: Setup
+    needs: authorize
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ needs.authorize.outputs.ref }}
+      repository: ${{ needs.authorize.outputs.repository }}
+      docker_tag: ${{ steps.get-tag.outputs.tag }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.authorize.outputs.ref }}
+          repository: ${{ needs.authorize.outputs.repository }}
+          persist-credentials: false
+
+      - name: Get Docker Tag
+        id: get-tag
+        run: |
+          TAG=$(grep 'flashinfer/flashinfer-ci-cu129:' ci/docker-tags.yml | cut -d':' -f2 | tr -d ' ')
+          if [ -z "$TAG" ]; then
+            echo "::error::Failed to extract Docker tag from ci/docker-tags.yml"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # Same lanes as the PR AOT matrix in pr-test-dispatch.yml, so the seed writes the
+      # key prefixes those lanes read.
+      - name: Build seed matrix
+        id: matrix
+        run: |
+          MATRIX=$(
+            for arch in x64 arm64; do
+              for cuda in $(jq -r '.runtime[].label' ci/cuda-versions.json); do
+                if ! grep -q "^flashinfer/flashinfer-ci-${cuda}:" ci/docker-tags.yml; then
+                  echo "::notice title=AOT image not published::Skipping ${cuda}" >&2
+                  continue
+                fi
+                jq -nc --arg arch "$arch" --arg cuda "$cuda" \
+                  '{name: "AOT Cache Seed (\($arch), \($cuda))", arch: $arch, cuda: $cuda}'
+              done
+            done | jq -sc '{include: .}'
+          )
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "${MATRIX}" | jq .
+
+  seed:
+    name: ${{ matrix.name }}
+    needs: setup
+    runs-on: [self-hosted, linux, "${{ matrix.arch }}", cpu, on-demand]
+    timeout-minutes: 360
+    strategy:
+      # Lanes seed independent key prefixes; one failing must not stop the rest.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    env:
+      DOCKER_IMAGE: flashinfer/flashinfer-ci-${{ matrix.cuda }}:${{ needs.setup.outputs.docker_tag }}
+    steps:
+      - name: Cleanup
+        run: |
+          docker stop $(docker ps -q) 2>/dev/null || true
+          docker rm $(docker ps -aq) 2>/dev/null || true
+          sudo rm -rf ${{ github.workspace }}/* || true
+          sudo rm -rf ${{ github.workspace }}/.[!.]* || true
+          rm -rf ~/.cache/flashinfer_jit || true
+          docker image prune -f || true
+          docker builder prune -f --filter "until=24h" || true
+
+      - uses: actions/checkout@v5
+        with:
+          # Self-hosted runners keep the workspace between jobs, so the token
+          # must not be left behind in .git/config.
+          ref: ${{ needs.setup.outputs.ref }}
+          repository: ${{ needs.setup.outputs.repository }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Seed AOT sccache
+        env:
+          SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
+          SCCACHE_REGION: ${{ vars.SCCACHE_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+          AOT_PROVIDER_CONCURRENCY: ${{ vars.AOT_PROVIDER_CONCURRENCY || '2' }}
+        run: |
+          if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${AWS_SECRET_ACCESS_KEY}" ]; then
+            echo "::error::sccache credentials are missing; a read-only build would seed nothing"
+            exit 1
+          fi
+          mkdir -p "${GITHUB_WORKSPACE}/sccache-stats"
+          bash ci/bash.sh "${DOCKER_IMAGE}" \
+            -e SCCACHE_BUCKET "${SCCACHE_BUCKET}" \
+            -e SCCACHE_REGION "${SCCACHE_REGION}" \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e SCCACHE_STATS_DIR /workspace/sccache-stats \
+            -e AOT_PROVIDER_CONCURRENCY "${AOT_PROVIDER_CONCURRENCY}" \
+            -e AOT_SKIP_SPEC_LINT 1 \
+            --no-gpu ./scripts/infra/task_test_jit_cache_package_build_import.sh
+
+      - name: Display sccache stats
+        if: always()
+        run: |
+          STATS_FILE="${GITHUB_WORKSPACE}/sccache-stats/sccache-stats.txt"
+          if [ -s "${STATS_FILE}" ]; then
+            cat "${STATS_FILE}"
+          else
+            echo "::warning::sccache stats were not produced"
+          fi
+
+      - name: Upload sccache stats
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sccache-stats-seed-${{ matrix.cuda }}-${{ matrix.arch }}
+          path: sccache-stats/
+          if-no-files-found: warn
+          retention-days: 14

@@ -176,6 +176,7 @@ def _run_checkpoint_worker(rank: int, world_size: int, port: int) -> None:
     dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
     reason="checkpointable MixedComm requires two CUDA devices",

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import os
 from typing import Optional
 
 import cutlass
@@ -25,6 +26,7 @@ from cutlass.cute.core import _pack_shape
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cutlass_dsl import dsl_user_op
 from flashinfer.cute_dsl.utils import get_max_active_clusters
+from flashinfer.gdn_kernels.cute_dsl_cache_naming import persist_cute_dsl_compile
 
 
 RCP_LN2 = 1.4426950408889634
@@ -2507,7 +2509,7 @@ class ChunkKdaFwdK2:
             else:
                 tSrS.fill(0.0)
 
-            for _ in cutlass.range(num_tiles, unroll=0):
+            for t_tile in cutlass.range(num_tiles, unroll=0):
                 tma_full = tma_consumer.wait_and_advance()
                 tma_O_empty = None
 
@@ -2668,8 +2670,22 @@ class ChunkKdaFwdK2:
 
                         if cutlass.const_expr(k == total_k // 2):
                             tPrV_tile = tPrV[None, None, None, ti]
-                            for i in cutlass.range_constexpr(cute.size(tPrV_tile)):
-                                tPrV_tile[i] -= tVrV[i].to(tPrV_tile.element_type)
+                            if cutlass.const_expr(mCuSeqlens is not None):
+                                tail_tokens = seq_len - t_tile * self.TT - ti * self.BT
+                                tVcV = thr_mma.partition_C(
+                                    cute.make_identity_tensor((self.BV, self.BT))
+                                )
+                                for i in cutlass.range_constexpr(cute.size(tPrV_tile)):
+                                    _, tok = tVcV[i]
+                                    if tok < tail_tokens:
+                                        tPrV_tile[i] -= tVrV[i].to(
+                                            tPrV_tile.element_type
+                                        )
+                                    else:
+                                        tPrV_tile[i] = tPrV_tile.element_type(0.0)
+                            else:
+                                for i in cutlass.range_constexpr(cute.size(tPrV_tile)):
+                                    tPrV_tile[i] -= tVrV[i].to(tPrV_tile.element_type)
                             cute.gemm(
                                 tiled_mma,
                                 tPrP,
@@ -2845,7 +2861,12 @@ def _fake_stride(dtype, shape):
     )
 
 
+_CUTE_DSL_MODULE = "kda_chunked_bt16_small_bh"
+_SOURCE_FILES = (os.path.realpath(__file__),)
+
+
 @functools.cache
+@persist_cute_dsl_compile(_CUTE_DSL_MODULE, _SOURCE_FILES)
 def _compile_k1(
     dtype: torch.dtype,
     seqlen_dtype: torch.dtype,
@@ -2911,6 +2932,7 @@ def _compile_k1(
 
 
 @functools.cache
+@persist_cute_dsl_compile(_CUTE_DSL_MODULE, _SOURCE_FILES)
 def _compile_k2(
     dtype: torch.dtype,
     seqlen_dtype: torch.dtype,
