@@ -101,13 +101,33 @@ def test_short_queries_need_a_cache_and_a_bounded_batch(monkeypatch):
     assert route(monkeypatch, [128] * 32, [4096] * 32)
     # Caches from 2K need a group of 8 and D >= 128.
     g8 = dict(hq=32, hk=4)
-    assert route(monkeypatch, [32] * 32, [2048] * 32, **g8)
-    assert not route(monkeypatch, [32] * 32, [2047] * 32, **g8)
+    assert route(monkeypatch, [32] * 16, [2048] * 16, **g8)
+    assert not route(monkeypatch, [32] * 16, [2047] * 16, **g8)
     assert not route(
-        monkeypatch, [32] * 32, [2048] * 32, head_dim_qk=64, head_dim_vo=64, **g8
+        monkeypatch, [32] * 16, [2048] * 16, head_dim_qk=64, head_dim_vo=64, **g8
     )
     # Longer requests are not bounded by either.
     assert route(monkeypatch, [129] * 128, [129] * 128)
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_short_queries_need_sixteen_tokens(monkeypatch, dim):
+    dims = dict(head_dim_qk=dim, head_dim_vo=dim)
+    assert not route(monkeypatch, [15] * 4, [8192] * 4, **dims)
+    assert route(monkeypatch, [32] * 4, [8192] * 4, **dims)
+    # A single longer request lifts it.
+    assert route(monkeypatch, [1, 1, 129], [8192] * 3, **dims)
+
+
+def test_wide_short_batches_need_longer_queries(monkeypatch):
+    d64 = dict(head_dim_qk=64, head_dim_vo=64)
+    d256 = dict(head_dim_qk=256, head_dim_vo=256)
+    assert not route(monkeypatch, [16] * 4, [8192] * 4, **d256)
+    assert route(monkeypatch, [16] * 16, [8192] * 16, **d64)
+    assert not route(monkeypatch, [16] * 17, [8192] * 17, **d64)
+    assert route(monkeypatch, [64] * 16, [8192] * 16)
+    assert not route(monkeypatch, [64] * 17, [8192] * 17)
+    assert route(monkeypatch, [65] * 17, [8192] * 17)
 
 
 @pytest.mark.parametrize("dim", [64, 128, 256])

@@ -101,12 +101,12 @@ def test_noncausal_keeps_its_qualified_storage_domain(
 @pytest.mark.parametrize("batch", [1, 4, 32])
 @pytest.mark.parametrize("group", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("hq", [16, 32, 48])
-@pytest.mark.parametrize("q", [63, 64, 65, 129])
+@pytest.mark.parametrize("q", [16, 31, 32, 64, 65, 129])
 def test_short_batches_need_a_group_of_four(dtype, monkeypatch, batch, group, hq, q):
     qs = [q] + [1] * (batch - 1)
     assert route(
         monkeypatch, qs, [16384] * batch, hq=hq, hk=hq // group, dtype=dtype
-    ) is (q > 64 or group >= 4)
+    ) is (q > 64 or (group >= 4 and q >= 32))
 
 
 @pytest.mark.parametrize(

@@ -10,19 +10,31 @@ import flashinfer
 # name, dim, paired Q/KV lengths, Hq/Hkv, layout, page, metadata location, causal admission.
 # Both sides of each guard of the Blackwell paged-auto rule: the 2 Mi causal-work
 # floor; short-query batches (every request <= 128 tokens) with a group that is
-# not a power of two, with more than 64 requests, over caches shorter than 4K
+# not a power of two, with more than 64 requests, below 16 tokens (D256: 32; D128
+# past 16 requests: more than 64), over caches shorter than 4K
 # (2K at a group of 8 and D >= 128), or on NHD over caches longer than 32K; and
 # device-only lengths (declared bound).
 _CASES = [
-    ("d128_short_batch64", 128, [32] * 64, [4128] * 64, 32, 8, "HND", 16, "cpu", True),
-    ("d128_short_batch65", 128, [32] * 65, [4128] * 65, 32, 8, "HND", 16, "cpu", False),
+    ("d128_short_batch64", 128, [128] * 64, [4224] * 64, 32, 8, "HND", 16, "cpu", True),
+    (
+        "d128_short_batch65",
+        128,
+        [128] * 65,
+        [4224] * 65,
+        32,
+        8,
+        "HND",
+        16,
+        "cpu",
+        False,
+    ),
     ("d128_short_fresh", 128, [128] * 32, [128] * 32, 32, 8, "HND", 16, "cpu", False),
-    ("d128_g8_short_cache", 128, [32] * 32, [2080] * 32, 32, 4, "HND", 16, "cpu", True),
+    ("d128_g8_short_cache", 128, [32] * 16, [2080] * 16, 32, 4, "HND", 16, "cpu", True),
     (
         "d128_g4_short_cache",
         128,
-        [32] * 32,
-        [2080] * 32,
+        [32] * 16,
+        [2080] * 16,
         32,
         8,
         "HND",
@@ -48,6 +60,20 @@ _CASES = [
     ),
     ("d128_long_nhd", 128, [256] * 2, [8192] * 2, 32, 8, "NHD", 64, "cpu", True),
     ("d128_short_group5", 128, [64] * 4, [8192] * 4, 40, 8, "HND", 16, "cpu", False),
+    ("d128_short_decode", 128, [8] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", False),
+    (
+        "d128_short_wide_batch",
+        128,
+        [64] * 32,
+        [8192] * 32,
+        32,
+        8,
+        "HND",
+        16,
+        "cpu",
+        False,
+    ),
+    ("d256_short_q16", 256, [16] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", False),
     ("d128_long_group5", 128, [512], [8192], 40, 8, "HND", 32, "cpu", True),
     (
         "d128_mixed",

@@ -3699,7 +3699,8 @@ def _hopper_paged_auto_cudnn(
     """H100 / H200 D256 admission after the native planner has selected FA3 or FA2.
 
     Batches whose requests are all <= 64 tokens (planned on FA2) need a group of
-    4 or more: at group 2 cuDNN's short-row plan loses to FA2.
+    4 or more and a longest request of 32 tokens: below either, cuDNN's
+    short-row plan loses to FA2.
     """
     if not (
         layout in ("HND", "NHD")
@@ -3715,7 +3716,7 @@ def _hopper_paged_auto_cudnn(
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
         and 1 <= max_q <= 16384
-        and (max_q > 64 or (causal and hq // hk >= 4))
+        and (max_q > 64 or (causal and hq // hk >= 4 and max_q >= 32))
         # Keys beyond 32768 and the H200 were qualified only for causal attention.
         and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
@@ -3769,6 +3770,17 @@ def _fa2_planned_paged_auto_cudnn(*args, causal=True):
 _CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
 
 
+def _short_queries_fit_cudnn(head_dim, batch, max_q):
+    """B200 / B300 short-query classes where cuDNN measured ahead of FA2 (see ``_blackwell_paged_auto_cudnn``)."""
+    if max_q < 16:
+        return False
+    if head_dim == 256:
+        return max_q >= 32
+    if head_dim == 64:
+        return batch <= 16 or max_q >= 32
+    return batch <= 16 or max_q > 64
+
+
 def _blackwell_paged_auto_cudnn(
     device,
     layout,
@@ -3793,8 +3805,10 @@ def _blackwell_paged_auto_cudnn(
     Short-query batches (every request <= 128 tokens) reach cuDNN on B200 / B300
     only with a power-of-two group, at most 64 requests and a cache of 4K or
     more (2K with a group of 8 or more at D >= 128; 32K at most with an NHD
-    cache, which has no short-row plan). Rubin's short-row plans do not pack
-    or split yet, so Rubin keeps them on FA2.
+    cache, which has no short-row plan). Their longest request needs 16 tokens
+    (32 at D256, and at D64 past 16 requests); past 16 requests D128 needs more
+    than 64, where cuDNN's unsplit short-row plan loses to FA2. Rubin's
+    short-row plans do not pack or split yet, so Rubin keeps them on FA2.
     """
     if not (
         layout in ("HND", "NHD")
@@ -3849,6 +3863,7 @@ def _blackwell_paged_auto_cudnn(
         and batch <= 64
         and (longest >= 4096 or (longest >= 2048 and group >= 8 and head_dim_qk >= 128))
         and (layout == "HND" or longest <= 32768)
+        and _short_queries_fit_cudnn(head_dim_qk, batch, max(queries))
     ):
         return False
     return (
