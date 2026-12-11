@@ -2054,7 +2054,7 @@ def swapped_epilogue_loop(
     paired_cvt = chain.paired_cvt
     static_q = chain.static_quant
     # the split-lane form is the plain gated chain's (one bf16 value per output, no scale operand)
-    assert not (split_pairs and (paired_cvt or static_q or chain.operands)), chain
+    assert not (split_pairs and (paired_cvt or static_q or bool(chain.operands))), chain
     per_row = chain.per_row_scale
     n_blocks = pcols = Int32(0)
     if cutlass.const_expr(static_q):
