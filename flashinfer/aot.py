@@ -151,6 +151,7 @@ from .jit.gemm import (
     gen_gemm_sm100_module_cutlass_mxfp8,
     gen_gemm_sm103_module_cutlass_fp4,
     gen_gemm_sm120_module,
+    gen_fp4_gemm_gelu_quantize_sm120_module,
     gen_gemm_sm120_module_cutlass_fp4,
     gen_gemm_sm100_module_cutlass_bf16,
     gen_mm_bf16_cublaslt_module,
@@ -234,6 +235,9 @@ from .jit.rmsnorm_silu import (
 )
 from .jit.page import gen_page_module
 from .jit.quantization import gen_quantization_module
+from .jit.q_token_kv_block_sparse_metadata import (
+    gen_prims_ts_q_token_kv_block_sparse_metadata_module,
+)
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
@@ -825,6 +829,9 @@ def gen_all_modules(
     # targets.
     if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
+    # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
+    if has_sm100 or has_sm103 or has_sm107:
+        jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())
     # Cake SM120 block-64 block-sparse attention (backend="vsa_sm120_blk64" of
     # BlockSparseAttentionWrapper): the bfloat16 and float16 programs, one
     # library each per exact target.
@@ -1181,6 +1188,7 @@ def gen_all_modules(
             jit_specs.append(gen_cutlass_fused_moe_sm120_module())
             jit_specs.append(gen_gemm_sm120_module())
             jit_specs.append(gen_gemm_sm120_module_cute())
+            jit_specs.append(gen_fp4_gemm_gelu_quantize_sm120_module())
             jit_specs.append(gen_gemm_sm120_module_cutlass_fp4())
             jit_specs.append(gen_gemm_sm120_module_cutlass_mxfp8())
             jit_specs.append(gen_trtllm_fmha_v2_sm120_module())

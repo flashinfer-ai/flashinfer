@@ -56,6 +56,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(self, config: Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig) -> None:
         super().__init__(config)

@@ -441,7 +441,15 @@ def decode_scratch_shapes(
         else partial_o_shape[:-1] + (2,)
     )
     if uses_split_kv_counter(cfg, head_dim):
-        counter_shape = (batch_size, num_kv_heads, num_q_groups)
+        if isinstance(batch_size, int):
+            counter_batch = batch_size
+        else:
+            import cutlass.cute as cute
+
+            # Keep split_kv_counter.shape[0] independent from partial_o.shape[0],
+            # which may be inflated at runtime to satisfy wf_slot_floor.
+            counter_batch = cute.sym_int()
+        counter_shape = (counter_batch, num_kv_heads, num_q_groups)
     else:
         counter_shape = (1, 1, 1)
     return partial_o_shape, partial_stats_shape, counter_shape

@@ -192,6 +192,19 @@ def get_cached_strided_offsets(
     with CONSTANT_TENSOR_LOCK:
         backing = STRIDED_OFFSET_CACHE.get(key)
         if backing is None:
+            for (
+                cached_dev,
+                cached_stride,
+                cached_cap,
+            ), cached in STRIDED_OFFSET_CACHE.items():
+                if (
+                    cached_dev == device_index
+                    and cached_stride == stride
+                    and cached_cap >= count
+                ):
+                    backing = cached
+                    break
+        if backing is None:
             if device.type == "cuda":
                 with torch.cuda.device(device_index):
                     if torch.cuda.is_current_stream_capturing():

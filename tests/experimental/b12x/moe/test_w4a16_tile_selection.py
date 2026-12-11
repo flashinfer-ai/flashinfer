@@ -195,7 +195,7 @@ def test_small_m_occupancy_rejects_other_values(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("tile_k,tile_n,blocks", [(128, 128, 1), (64, 256, 4)])
-def test_nrv2_g128_accepts_matched_iq2_tiles(tile_k, tile_n, blocks):
+def test_prq2_g128_accepts_matched_iq2_tiles(tile_k, tile_n, blocks):
     from b12x.moe.fused_moe._tuning import MoeDecodeConfig, _validate_block_moe_launch
 
     common = dict(
@@ -206,20 +206,20 @@ def test_nrv2_g128_accepts_matched_iq2_tiles(tile_k, tile_n, blocks):
         tile_k=tile_k,
         cta_threads=256,
         max_shared_mem=1 << 30,
-        weight_layout="nrv2",
+        weight_layout="prq2",
         uses_m_block_8=blocks == 1,
     )
-    assert _candidate_tile_fits(**common, scale_format="nrv2_g128")
-    # Other NRV2 scale groups retain their previously qualified tile set.
+    assert _candidate_tile_fits(**common, scale_format="prq2_g128")
+    # Other PRQ2 scale groups retain their previously qualified tile set.
     for group in (16, 32, 64):
-        assert not _candidate_tile_fits(**common, scale_format=f"nrv2_g{group}")
+        assert not _candidate_tile_fits(**common, scale_format=f"prq2_g{group}")
     # Public override validation must retain the query's scale format.
     query = SimpleNamespace(
-        source_format="nrv2",
+        source_format="prq2",
         activation="relu2",
         hidden_size=1024,
         intermediate_size=2048,
-        w4a16_scale_format="nrv2_g128",
+        w4a16_scale_format="prq2_g128",
         w4a16_block_size_m=None,
     )
     config = MoeDecodeConfig(
@@ -234,31 +234,31 @@ def test_nrv2_g128_accepts_matched_iq2_tiles(tile_k, tile_n, blocks):
     _validate_block_moe_launch(query, config)
 
 
-def test_nrv2_half_group_tile_reserves_one_scale_group():
+def test_prq2_half_group_tile_reserves_one_scale_group():
     from b12x.moe._shared.kernels.w4a16.kernel import _shared_memory_footprint
 
     common = dict(
         cta_m_blocks=4,
         tile_n=256,
         tile_k=64,
-        weight_layout="nrv2",
+        weight_layout="prq2",
         pipeline_stages=4,
     )
     # K64 consumes one staged scale group for both G64 and G128.
-    assert _shared_memory_footprint(**common, scale_format="nrv2_g128") == (
-        _shared_memory_footprint(**common, scale_format="nrv2_g64")
+    assert _shared_memory_footprint(**common, scale_format="prq2_g128") == (
+        _shared_memory_footprint(**common, scale_format="prq2_g64")
     )
 
 
 @pytest.mark.parametrize("tokens", [1, 8])
 @pytest.mark.parametrize("intermediate", [2048, 2304])
-def test_nrv2_default_decode_selects_two_ctas(tokens, intermediate):
+def test_prq2_default_decode_selects_two_ctas(tokens, intermediate):
     from b12x.moe._shared.kernels.w4a16.kernel import _select_tile_config
 
     assert (
         _w4a16_pipeline_stages(
-            weight_layout="nrv2",
-            scale_format="nrv2_g128",
+            weight_layout="prq2",
+            scale_format="prq2_g128",
             tile_n=128,
             tile_k=128,
             uses_m_block_8=True,
@@ -278,20 +278,20 @@ def test_nrv2_default_decode_selects_two_ctas(tokens, intermediate):
             moe_block_size=8,
             sms=48,
             max_shared_mem=101_376,
-            scale_format="nrv2_g128",
-            weight_layout="nrv2",
+            scale_format="prq2_g128",
+            weight_layout="prq2",
         ) == (128, 128, 256, 2)
 
 
-def test_nrv2_register_budget_keeps_unmeasured_cases_conservative():
+def test_prq2_register_budget_keeps_unmeasured_cases_conservative():
     measured = dict(
         cta_threads=256,
         cta_m_blocks=1,
         cta_n_blocks=8,
         cta_k_blocks=8,
         uses_m_block_8=True,
-        weight_layout="nrv2",
-        scale_format="nrv2_g128",
+        weight_layout="prq2",
+        scale_format="prq2_g128",
     )
     for stages in (None, 2):
         assert _w4a16_num_regs(**measured, pipeline_stages=stages) == 128
@@ -299,7 +299,7 @@ def test_nrv2_register_budget_keeps_unmeasured_cases_conservative():
         {"pipeline_stages": 3},
         {"pipeline_stages": 4},
         {"pipeline_stages": 5},
-        {"scale_format": "nrv2_g64"},
+        {"scale_format": "prq2_g64"},
         {"cta_threads": 128, "cta_n_blocks": 4},
         {"uses_m_block_8": False},
         {"cta_m_blocks": 4, "cta_n_blocks": 16, "cta_k_blocks": 4},

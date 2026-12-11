@@ -207,13 +207,18 @@ class AOTArtifact:
 
 
 def _check_jit_cache_version(distribution: str, package_version: str) -> None:
+    if os.getenv("FLASHINFER_DISABLE_VERSION_CHECK"):
+        return
+    if flashinfer_version == "0.0.0+unknown":
+        raise RuntimeError(
+            f"Cannot verify {distribution} compatibility without FlashInfer version "
+            "metadata. Set FLASHINFER_DISABLE_VERSION_CHECK=1 to use the installed "
+            "version anyway."
+        )
     # NOTE(Zihao): jit-cache versions contain a CUDA local-version suffix,
     # for example 0.3.1+cu129, so allow only that suffix after an exact version.
-    if (
-        not os.getenv("FLASHINFER_DISABLE_VERSION_CHECK")
-        and flashinfer_version != "0.0.0+unknown"
-        and package_version != flashinfer_version
-        and not package_version.startswith(f"{flashinfer_version}+")
+    if package_version != flashinfer_version and not package_version.startswith(
+        f"{flashinfer_version}+"
     ):
         raise RuntimeError(
             f"{distribution} version ({package_version}) does not match "

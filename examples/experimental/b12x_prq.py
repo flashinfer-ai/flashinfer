@@ -1,7 +1,8 @@
 """PRQ seed-compressed weights in B12X: a dense GEMM and a fused MoE (SM12x).
 
-PRQ2 (API name ``nrv2``) stores one uint16 seed per 8 weights and one signed
-E4M3 scale per 128 weights; the kernels expand the seeds in registers. This
+PRQ2 (``recipe="prq2"``) stores one 16-bit seed per 8 weights (passed as uint8
+bytes) and one signed E4M3 scale per 128 weights; the kernels expand the seeds
+in registers. This
 script builds random PRQ2 weights, runs them with BF16 activations (A16) and
 with NVFP4 activations (A4), and checks each result against an FP32 reference
 built from the decoded weights. The A4 reference quantizes its activations to
@@ -16,7 +17,7 @@ Run on an SM12x GPU (for example DGX Spark) with B12X importable:
 
 import torch
 
-import b12x._lib.nrv_codec as nrv_codec
+import b12x._lib.prq_codec as prq_codec
 from b12x.gemm import blockscaled
 from b12x.moe import fused_moe as moe
 from b12x.preparation import PreparationSession, PreparedCall
@@ -25,15 +26,16 @@ E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -
 
 
 def random_prq2(*shape_nk, generator):
-    """uint16 seeds [..., N, K/8] and signed E4M3 scales [..., N, K/128]."""
+    """uint8 seed bytes [..., N, K/4] and signed E4M3 scales [..., N, K/128]."""
     *lead, n, k = shape_nk
-    seeds = torch.randint(0, 65536, (*lead, n, k // 8), generator=generator)
+    seeds = torch.randint(0, 256, (*lead, n, k // 4), generator=generator)
     scales = torch.randn(*lead, n, k // 128, generator=generator) * 0.02
-    return seeds.to(torch.uint16), scales.to(torch.float8_e4m3fn)
+    return seeds.to(torch.uint8), scales.to(torch.float8_e4m3fn)
 
 
 def decode_prq2(seeds, scales):
     """FP32 weights [..., N, K]: LCG word of each seed -> 8 E2M1 nibbles x scale."""
+    seeds = seeds.view(torch.uint16)  # two little-endian bytes per seed
     words = (seeds.to(torch.int64) * 1664525 + 1013904223) & 0xFFFFFFFF
     nibbles = (words[..., None] >> (4 * torch.arange(8))) & 15
     values = E2M1[nibbles].flatten(-2)
@@ -72,8 +74,8 @@ def dense(device, generator):
     seeds, scales = random_prq2(n, k, generator=generator)
     w_ref = decode_prq2(seeds, scales)
     # The example decoder matches the library's CPU reference decode.
-    assert torch.equal(w_ref, nrv_codec.decode(nrv_codec.P2, seeds, scales, 128))
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="nrv2")
+    assert torch.equal(w_ref, prq_codec.decode(prq_codec.P2, seeds, scales, 128))
+    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe="prq2")
     x = (torch.randn(m, k, generator=generator) * 0.5).bfloat16().to(device)
     w_ref = w_ref.to(device)
     bf16_ref = x.float() @ w_ref.T
@@ -105,7 +107,7 @@ def fused_moe(device, generator):
     w2_seeds, w2_scales = random_prq2(e, h, i, generator=generator)
     w13_ref = decode_prq2(w13_seeds, w13_scales).to(device)
     w2_ref = decode_prq2(w2_seeds, w2_scales).to(device)
-    weights = moe.NRV2Weights(
+    weights = moe.PRQ2Weights(
         w13_seeds.to(device),
         w13_scales.to(device),
         w2_seeds.to(device),
@@ -113,7 +115,7 @@ def fused_moe(device, generator):
     )
     # One weight set: calls with <= 16 tokens decode in A16, larger calls run A4.
     plan = moe.plan_weights(
-        source=moe.PackedSource(format="nrv2", nrv2_group_size=128),
+        source=moe.PackedSource(format="prq2", prq2_group_size=128),
         activation=moe.ActivationSpec(
             mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16, a16_max_tokens=16
         ),

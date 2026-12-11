@@ -57,10 +57,11 @@ requantization. Hidden and intermediate sizes must be multiples of 128.
 BF16 inputs use fused quantization and route staging; `quantize_input=False`
 accepts packed FP4 input and E8M0 scales in `MoEEpTensors.scales`.
 
-W4A4 defaults to tile K256 with standard inference or GenPhase. GenPhase retains
-its N128/N256, uniform CGA4, BF16-combine and capacity constraints; the N64
-FP8 decode path is not admitted. Native tuning and caches distinguish W4A4
-from NVFP4 and mixed MXFP4/MXFP8. The benchmark accepts `--quant-kind mxfp4`.
+W4A4 defaults to tile K256 with standard inference or GenPhase. W4A4 GenPhase
+uses N128 or N256, BF16 combine, and a capacity of at most 1,024 tokens per
+rank. Cluster options are listed under [Decode scheduling](#explicit-decode-scheduling).
+Native tuning and caches distinguish W4A4 from NVFP4 and mixed MXFP4/MXFP8.
+The benchmark accepts `--quant-kind mxfp4`.
 
 Routing value checks are disabled by default. With
 `FLASHINFER_SM107_MEGA_CHECK_ROUTES=1`, contiguous BF16 inputs and top-k up to 32
@@ -210,6 +211,12 @@ explicit fields, `knobs="cache"` performs lookup with heuristic fallback,
 and a dictionary overrides fields. `knobs="auto"` also permits collective
 tuning during a FlashInfer `autotune_v2()` warmup. It uses the same candidates
 and sampled numerical checks as the offline tuner.
+
+Distributed MXFP8 × MXFP4 SwiGLU inference with BF16 combine uses the
+cache-miss schedule when launch controls are omitted. It uses 4×1 preferred
+clusters with a 2×1 fallback and runs without a cache lookup. An explicit
+schedule, work assignment, bulk FC2 setting, epilogue flags, or fixed knob
+dictionary keeps the manual defaults for the remaining controls.
 
 Automatic selection checks FlashInfer records first, then the MegaMoE cache
 file, using the same capacity/live-token buckets and numerical compatibility
@@ -492,10 +499,9 @@ Gather4 issuance follows the live rows in each tile, including partially
 filled tiles, while retaining matching barrier transaction counts.
 
 For N64 with `world_size > 1`, use `schedule_policy=("grouped", None)`.
-Multirank phase-interleave is rejected before allocation or compilation after
-an EP2 liveness failure. `is_valid_sm107` applies this same restriction when
-filtering the candidate menu for a concrete configuration. EP1 phase-interleave
-remains admitted; the N128/N256 schedule rules are unchanged.
+The adapter rejects multirank phase-interleave and Decode before allocation or
+compilation. `is_valid_sm107` applies the same restriction to tuner candidates.
+EP1 phase-interleave remains available.
 
 Retune to compare the additional candidates for your workload. The default
 kernel family remains `inference`; these candidates do not automatically
@@ -512,16 +518,25 @@ rebuilding execution state. GenPhase keeps its existing workspace interface.
 
 ### Explicit decode scheduling
 
-GenPhase accepts `schedule_policy=('decode', None)` with
-`work_id_mode='atomic_counter'`. The second value is an optional positive FC1
-lead; `None` schedules all FC1 tiles of a stream before its FC2 tiles. Shared
-experts and batch-invariant execution are not supported with this schedule.
-Multirank N64 retains grouped scheduling.
+GenPhase Decode uses the atomic work allocator. It supports uniform `(4, 1)`
+and `(2, 1)` clusters at N128 and N256. In `schedule_policy=("decode", lead)`,
+set the FC1 lead to an integer from 0 to 65535 or use `None` to issue all
+FC1 tiles in a stream before its FC2 tiles. Shared experts can use Decode
+with separate BF16 reduction. Batch-invariant GenPhase and multirank N64
+use grouped scheduling.
 
 Select this schedule explicitly when comparing a provider integration that used
 it. Match `epi_flag_batches` too: `(1, 4)` and the default `(4, 2)` have different
-completion schedules. Defaults and the automatic tuning menu are unchanged;
-validate the chosen settings on the application's routing and full decode graph.
+completion schedules. The automatic search tries `("decode", None)` on N128 and
+N256 in addition to grouped and phase-interleave.
+
+Set `knobs={"genphase_pusher_ctas": (43, 24)}` to use 43 communication
+pushers, including 24 for scales. Callers of
+`get_symm_buffer_for_sm107_block_scaled_mega_moe` pass
+`genphase_pusher_ctas=(43, 24)` directly. The default is 27 pushers,
+including 8 for scales. The default search does not vary these counts.
+An override must fit the entire communication grid on the device in one
+resident wave, including one CTA per rank, the helper CTA, and cluster padding.
 
 ## Quantized combine selection
 

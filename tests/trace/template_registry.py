@@ -36,6 +36,7 @@ TraceRegistryEntry = tuple[Callable[..., Any], Any, str]
 _TRACE_REGISTRATION_MODULES = (
     "flashinfer.activation",
     "flashinfer.attention._core",
+    "flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata",
     "flashinfer.attn_scores.attn_scores",
     "flashinfer.cake_vsa",
     "flashinfer.cascade",
@@ -85,6 +86,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.gdn_kernels.experimental.gdn_fused_decode",
     "flashinfer.gdn_paged",
     "flashinfer.gdn_prefill",
+    "flashinfer.gemm.fp4_gelu",
     "flashinfer.gemm.gemm_base",
     "flashinfer.gemm.gemm_bf16_fp4",
     "flashinfer.gemm.gemm_bf16_fp4_gather",

@@ -159,9 +159,15 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         static_shape = kwargs.get("static_expert_shape")
         if static_shape is not None:
             _, intermediate_gateup, hidden = static_shape
+            fc1_rows_per_output = (
+                1 if kwargs.get("fc1_activation", "swiglu") == "relu2" else 2
+            )
             logical_ks = (
                 ("hidden", hidden),
-                ("intermediate_downproj", intermediate_gateup // 2),
+                (
+                    "intermediate_downproj",
+                    intermediate_gateup // fc1_rows_per_output,
+                ),
             )
             for name, logical_k in logical_ks:
                 if logical_k % mma_tiler_mnk[2] != 0:
@@ -1192,6 +1198,8 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             return "fp8_scale_mode other than mxfp4_hybrid"
         if not self.has_in_kernel_dispatch_warps:
             return "push dispatch"
+        if getattr(self, "fc1_activation", "swiglu") != "swiglu":
+            return "non-gated FC1 (wider FC1 store stage, not verified)"
         if (
             self.token_back_by_dispatch
             or self.fc2_in_kernel_topk_reduce

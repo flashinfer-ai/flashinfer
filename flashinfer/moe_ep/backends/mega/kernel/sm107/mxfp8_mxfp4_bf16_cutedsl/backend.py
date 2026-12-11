@@ -15,7 +15,10 @@ from ..shared_expert import (
     prepare_shared_weights,
     validate_shared_weights,
 )
-from .config import Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+from .config import (
+    _MANUAL_LAUNCH_DEFAULTS,
+    Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+)
 from .weights import preprocess_mega_weights, validate_transformed_mega_weights
 
 
@@ -33,6 +36,46 @@ class Sm107Mxfp8Mxfp4MegaKernelBackend(Sm107Mxfp8BlockScaledMegaKernelBackend):
     @classmethod
     def kernel_name(cls) -> str:
         return "sm107_mxfp8_mxfp4_bf16_cutedsl"
+
+    def _knob_overrides(self, fleet_params):
+        config = self._kernel_config
+        overrides = super()._knob_overrides(fleet_params)
+        if not isinstance(config, Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig):
+            return overrides
+
+        manual_defaults = {
+            name: value
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
+            if getattr(config, name) is None
+        }
+        if (
+            config.knobs is None
+            and config.kernel_variant == "inference"
+            and self.ep_world_size > 1
+            and config.activation == "swiglu"
+            and config.combine_dtype == "bf16"
+            and not config.batch_invariant
+            and not config.combine_dedup
+            and not config.in_kernel_fc2_reduce
+            and config.epilogue_warpgroups == 1
+            and config.token_back_mode == "epi_warps"
+            and config.token_in_flag_batch == 1
+            and config.max_sm_count is None
+            and config.mma_tiler_mnk is None
+            and config.cluster_shape_mn is None
+            and config.fallback_cluster_shape_mn is None
+            and config.fc2_tma_stages is None
+            and manual_defaults == _MANUAL_LAUNCH_DEFAULTS
+        ):
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
+
+            return default_knobs(
+                fleet_params.max_tokens_per_rank,
+                quant_kind=config.kind,
+                kernel_variant=config.kernel_variant,
+                combine_dtype=config.combine_dtype,
+            )
+        return manual_defaults | overrides
 
     def preprocess_weights(self, weights, fleet_params):
         routed = preprocess_mega_weights(
