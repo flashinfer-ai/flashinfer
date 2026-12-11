@@ -12,9 +12,19 @@ SWIGLUOAI_UNINTERLEAVE = "swigluoai_uninterleave"
 SWIGLUOAI_DEFAULT_LIMIT = 7.0
 SWIGLUOAI_DEFAULT_ALPHA = 1.702
 SWIGLUOAI_DEFAULT_BETA = 1.0
+# GeGLU with the tanh GELU approximation (HF "gelu_pytorch_tanh"):
+# gelu(g) = g * sigmoid(GELU_TANH_SIGMOID_SCALE * (g + GELU_TANH_CUBIC * g**3)).
+GELU_TANH = "gelu_tanh"
+GELU_TANH_SIGMOID_SCALE = 2.0 * math.sqrt(2.0 / math.pi)
+GELU_TANH_CUBIC = 0.044715
 
-SUPPORTED_MOE_ACTIVATIONS = frozenset({"silu", SITU, "relu2", SWIGLUOAI_UNINTERLEAVE})
-GATED_MOE_ACTIVATIONS = frozenset({"silu", SITU, SWIGLUOAI_UNINTERLEAVE})
+SUPPORTED_MOE_ACTIVATIONS = frozenset(
+    {"silu", SITU, "relu2", SWIGLUOAI_UNINTERLEAVE, GELU_TANH}
+)
+GATED_MOE_ACTIVATIONS = frozenset({"silu", SITU, SWIGLUOAI_UNINTERLEAVE, GELU_TANH})
+# Activations of the NVFP4 A4 kernels (micro, dynamic, staged phases) that also
+# read NRV2 weights. GELU_TANH runs only in these A4 kernels.
+NRV2_A4_ACTIVATIONS = frozenset({"relu2", "silu", GELU_TANH})
 
 
 def normalize_moe_activation(activation: str) -> str:

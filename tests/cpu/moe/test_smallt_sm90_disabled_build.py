@@ -319,6 +319,7 @@ def test_every_candidate_is_timed_under_a_cuda_graph(sm90_env, monkeypatch):
     monkeypatch.setattr(testing_utils, "bench_gpu_time", fake_bench)
     act = SimpleNamespace(
         num_tokens=4,
+        hidden_states_q=torch.empty((4, H), dtype=torch.float8_e4m3fn),
         routing_input_mode=layer.runners[0].supported_routing_modes[0],
         zero_rows_without_local_expert=False,
     )

@@ -125,6 +125,33 @@ def test_sm103_only_build_registers_shared_sm100_modules(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sm_capabilities, expected",
+    [
+        ({"sm103": True, "sm103a_exact": True}, True),
+        (
+            {
+                "sm100": True,
+                "sm100a_exact": True,
+                "sm100f": True,
+                "sm103": True,
+                "sm103a_exact": True,
+            },
+            True,
+        ),
+        ({"sm100": True, "sm100a_exact": True, "sm100f": True}, False),
+    ],
+    ids=["sm103a", "sm100a+sm103a", "sm100a"],
+)
+def test_allreduce_fusion_ws2_specialized_is_prebuilt_only_for_sm103a(
+    monkeypatch, sm_capabilities, expected
+):
+    registered = _registered_generators(monkeypatch, sm_capabilities)
+
+    assert ("gen_allreduce_fusion_ws2_specialized_module" in registered) is expected
+
+
+@pytest.mark.cpu_only
 def test_sm100_only_build_registers_shared_and_sm100_modules(monkeypatch):
     registered = _registered_generators(
         monkeypatch, {"sm100": True, "sm100a_exact": True, "sm100f": True}

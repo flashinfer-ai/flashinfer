@@ -15,11 +15,13 @@
 """``chunk_gated_delta_product(..., backend="cake")`` on SM100 / SM103 for the batches of a ZX ROUTE class (one long
 sequence beside 1-token sequences), with the route switched on: each call's own gates pick the program.
 
-* Fast and medium gates run the plan's program (the probe's mode 0): bit for bit the call without the route when the
-  route's plan is the plan of that call.
+* Fast gates run the plan's program (the probe's mode 0): bit for bit the call without the route when the route's plan
+  is the plan of that call. Medium gates run the program the class's probe bound picks for them (the ZX program on the
+  shortest classes, where it is the faster one there).
 * Slow gates run the ZX program (mode 1); every gate set matches cuDNN within FlashInfer's tolerance, per sequence too.
 * Gates fast in any part of the long sequence (a fast prefix, suffix or middle beside slow gates) run the plan's
-  program: the ZX program, about twice as slow on fast gates, runs only when every probed part is slow.
+  program when every head has such a part: the ZX program, about twice as slow on fast gates, runs as soon as one
+  head is slow in every probed part (half the heads slow, one head slow, the slow heads first or last).
 * A CUDA graph captured as the batch's first call follows the gates of each replay (rewritten in place): each replay
   bit for bit the eager call of the same gates; two routed calls of one capture share its buffers.
 """
@@ -113,6 +115,29 @@ def _mode(launch, stream=None):
     return int(bufs.route[(bufs.mode - bufs.route.data_ptr()) // 4])
 
 
+def _probe_mode(g, lengths, H, launch):
+    """The mode the probe's rule gives gates ``g`` [T, H] of a routed call of ``launch``, from the host (each head's
+    fastest window of the long sequence, the call slow when the slowest of them stays above the class's bound), or
+    None when that statistic lies within 64 of the bound (log2 rounding may differ there)."""
+    n = bw.N_HH
+    rs, length = sum(lengths[:-1]), lengths[-1]
+    win = min((loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n, length)
+    nw = loader.ZX_PROBE_WINDOWS
+    terms = torch.clamp(torch.round(torch.log2(g.float() + 1e-10) * 65536.0), max=0).to(
+        torch.int64
+    )
+    sums = torch.stack(
+        [
+            terms[rs + (length - win) * k // max(nw - 1, 1) :][:win].sum(0)
+            for k in range(nw)
+        ]
+    )
+    stat = int(sums.min(0).values.max())
+    if abs(stat - launch.zx.bound) <= 64:
+        return None
+    return 1 if stat > launch.zx.bound else 0
+
+
 def _check_all(out, state, ref_out, ref_state, lengths, what):
     bw._check_close(f"output ({what})", out, ref_out, lengths)
     bw._check_close(f"final state ({what})", state, ref_state, lengths)
@@ -147,10 +172,13 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
         route(True)
         out, state = bw._call(inputs, "cake")
         mode = _mode(launch)
-        assert mode == (1 if shift == 6.0 else 0), (shift, mode)
+        want = _probe_mode(inputs["g"], lengths, H, launch)
+        if shift != 4.0:
+            assert want == (1 if shift == 6.0 else 0), (shift, want)
+        assert want is None or mode == want, (shift, mode, want)
         route(False)
         plain_out, plain_state = bw._call(inputs, "cake")
-        if shift < 6.0 and same_plan:
+        if mode == 0 and same_plan:
             assert torch.equal(out, plain_out) and torch.equal(state, plain_state), (
                 shift
             )
@@ -162,20 +190,23 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
 
 def _mixed(lengths, H, with_state, parts):
     """Inputs whose long sequence's gates are slow (shift 6) or fast (shift 2) per part: ``parts`` [(start, end,
-    fast)] as fractions of the long sequence."""
+    fast[, heads])] as fractions of the long sequence and, optionally, of the heads (a ``(first, end)`` fraction
+    pair; every head without it)."""
     slow = bw._inputs(lengths, H, with_state, seed=41, gate_shift=6.0)
     fast = bw._inputs(lengths, H, with_state, seed=41, gate_shift=2.0)
     g = slow["g"].clone()
     s0 = len(lengths) - 1
     L = lengths[-1]
-    for a, b, is_fast in parts:
+    for a, b, is_fast, *heads in parts:
         lo, hi = s0 + int(a * L), s0 + int(b * L)
-        g[lo:hi] = (fast if is_fast else slow)["g"][lo:hi]
+        h0, h1 = (0, H) if not heads else (int(heads[0][0] * H), int(heads[0][1] * H))
+        h1 = max(h1, h0 + 1)  # at least one head (0.01 of 10 heads is head 0)
+        g[lo:hi, h0:h1] = (fast if is_fast else slow)["g"][lo:hi, h0:h1]
     slow["g"] = g
     return slow
 
 
-# (case, parts, mode): the ZX program only when every part is slow
+# (case, parts, mode): the ZX program only when some head is slow in every part
 PROBE_CASES = (
     ("slow", ((0.0, 1.0, False),), 1),
     ("fast", ((0.0, 1.0, True),), 0),
@@ -184,6 +215,14 @@ PROBE_CASES = (
     ("fast-tail", ((0.0, 1.0, False), (0.95, 1.0, True)), 0),
     ("fast-middle", ((0.0, 1.0, False), (0.4, 0.6, True)), 0),
     ("fast-head", ((0.0, 1.0, False), (0.0, 0.05, True)), 0),
+    ("slow-first-heads", ((0.0, 1.0, True), (0.0, 1.0, False, (0.0, 0.5))), 1),
+    ("slow-last-heads", ((0.0, 1.0, True), (0.0, 1.0, False, (0.5, 1.0))), 1),
+    ("one-slow-head", ((0.0, 1.0, True), (0.0, 1.0, False, (0.0, 0.01))), 1),
+    (
+        "each-head-fast-somewhere",
+        ((0.0, 1.0, False), (0.0, 0.5, True, (0.0, 0.5)), (0.5, 1.0, True, (0.5, 1.0))),
+        0,
+    ),
 )
 
 

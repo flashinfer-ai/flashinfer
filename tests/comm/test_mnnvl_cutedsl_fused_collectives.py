@@ -40,6 +40,7 @@ from flashinfer.norm import (
     gated_residual_next_rmsnorm,
     supports_gated_residual_next_rmsnorm,
 )
+from tests.comm.test_helpers.distributed import gpu_cases
 
 MAX_TOKENS = 64
 # Shrink, grow and repeat so every call sees rows left by a different M and
@@ -252,7 +253,7 @@ def _dual_norm_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("with_post_weight", [False, True])
 def test_all_gather_gated_residual_next_rmsnorm_accuracy(
     world_size: int, with_post_weight: bool
@@ -357,7 +358,7 @@ def _norm_quant_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("hidden", [4096, 8192])
 @pytest.mark.parametrize("gain_center", [0.0, 1.0])
 def test_all_gather_rmsnorm_fp4_quantize_accuracy(
@@ -534,7 +535,7 @@ def _push_plane_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("hidden", [4096, 8192])
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("atom_bytes", [2, 4])
@@ -695,7 +696,7 @@ def _gemm_push_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("graph", [False, True])
 def test_all_gather_rmsnorm_fp4_quantize_gemm_push(
     world_size: int, graph: bool
@@ -942,7 +943,7 @@ def _finalize_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("routing_fp32", [False, True])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
 def test_moe_finalize_rmsnorm_allreduce_accuracy(

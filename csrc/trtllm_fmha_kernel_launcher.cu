@@ -189,6 +189,12 @@ class TllmGenFmhaRunnerCache {
   };
 };
 
+struct SparseKvPoolRows {
+  int64_t k = 0;
+  int64_t v = 0;
+  int64_t sliding_window = 0;
+};
+
 void trtllm_paged_attention_launcher(
     void* out, void* out_scale_factor, void* query, void* key_cache, void* value_cache,
     void* workspace_buffer, void* multi_ctas_kv_counter_buffer, int64_t multi_ctas_kv_counter_size,
@@ -204,13 +210,14 @@ void trtllm_paged_attention_launcher(
     int64_t o_sf_vec_size, int64_t o_sf_start_index, int64_t window_left, int64_t window_right,
     int64_t sum_seq_q, int* variable_window_token_starts, int* variable_window_token_ends,
     int64_t sparse_mla_top_k, void* sliding_window_kv_pool, int* sparse_mla_top_k_lens,
-    bool has_sliding_window_kv_pool, float skip_softmax_threshold_scale_factor, bool skips_softmax,
-    bool uses_shared_paged_kv_idx, bool enable_block_sparse_attention, int64_t sm_count,
-    bool enable_pdl, int64_t workspace_size, int64_t k_sf_stride_heads, int64_t k_sf_stride_batch,
-    int64_t v_sf_stride_heads, int64_t v_sf_stride_batch, bool is_causal, int64_t lse_stride_tokens,
-    int64_t lse_stride_heads, double lse_scale, int64_t bf16q_fp8kv_transform_mode,
-    bool use_fp16_softmax, bool uses_spcompress, float const* dsv4_inv_rope_cos_sin_cache,
-    float* dsv4_output_scale, int64_t dsv4_scale_buf_m, cudaStream_t stream) {
+    bool has_sliding_window_kv_pool, SparseKvPoolRows sparse_kv_pool_rows,
+    float skip_softmax_threshold_scale_factor, bool skips_softmax, bool uses_shared_paged_kv_idx,
+    bool enable_block_sparse_attention, int64_t sm_count, bool enable_pdl, int64_t workspace_size,
+    int64_t k_sf_stride_heads, int64_t k_sf_stride_batch, int64_t v_sf_stride_heads,
+    int64_t v_sf_stride_batch, bool is_causal, int64_t lse_stride_tokens, int64_t lse_stride_heads,
+    double lse_scale, int64_t bf16q_fp8kv_transform_mode, bool use_fp16_softmax,
+    bool uses_spcompress, float const* dsv4_inv_rope_cos_sin_cache, float* dsv4_output_scale,
+    int64_t dsv4_scale_buf_m, cudaStream_t stream) {
   TVM_FFI_CHECK(
       (variable_window_token_starts == nullptr) == (variable_window_token_ends == nullptr),
       "variable window starts and ends must be provided together");
@@ -279,6 +286,9 @@ void trtllm_paged_attention_launcher(
   runner_params.vSfStrideHeads = v_sf_stride_heads;
   runner_params.vSfStrideBatch = v_sf_stride_batch;
   runner_params.mNumPagesInMemPool = num_pages_in_mem_pool;
+  runner_params.mSparseKvNumRowsK = sparse_kv_pool_rows.k;
+  runner_params.mSparseKvNumRowsV = sparse_kv_pool_rows.v;
+  runner_params.mSlidingWindowKvPoolNumRows = sparse_kv_pool_rows.sliding_window;
   runner_params.stream = stream;
   // the scaleSoftmaxLog2Ptr and outputScalePtr have higher priority than the scaleSoftmaxLog2 and
   // outputScale. if they are not nullptr, then scaleSoftmaxLog2 and outputScale will be ignored
@@ -688,7 +698,66 @@ void trtllm_paged_attention_decode(
   bool const skips_softmax = skip_softmax_threshold_scale_factor_value != 0.0f;
   bool const is_single_pool_dynamic_sparse_mla = sparse_mla_top_k_lens_ptr != nullptr &&
                                                  sparse_mla_top_k > 0 && head_dim_q == 512 &&
-                                                 head_dim_o == 512 && is_shared_kv;
+                                                 head_dim_o == 512;
+  if (is_single_pool_dynamic_sparse_mla) {
+    TVM_FFI_ICHECK(is_shared_kv) << "Single-pool dynamic sparse MLA requires key_cache and "
+                                    "value_cache to have the same data pointer";
+  }
+  SparseKvPoolRows sparse_kv_pool_rows{};
+  if (sparse_mla_top_k > 0) {
+    TVM_FFI_ICHECK_EQ(value_cache.stride(0), key_cache.stride(0))
+        << "Token-sparse attention requires key_cache and value_cache to have the same page stride";
+    int64_t const num_pages_k = key_cache.size(0);
+    int64_t const raw_page_size = key_cache.size(-2);
+    TVM_FFI_ICHECK(num_pages_k > 0 && raw_page_size > 0)
+        << "Token-sparse attention requires non-empty key_cache and positive page size";
+    constexpr int64_t kMaxTmaRows = int64_t{1} << 32;
+    bool const is_mla_sparse = (head_dim_q == 576 && head_dim_o == 512) ||
+                               (head_dim_q == 320 && head_dim_o == 256) ||
+                               (head_dim_q == 512 && head_dim_o == 512);
+    int64_t num_rows = 0;
+    if (is_mla_sparse) {
+      int64_t const row_stride_elts = head_dim_q;
+      int64_t page_span = 0;
+      if (num_pages_k > 1) {
+        TVM_FFI_ICHECK(key_cache.stride(0) > 0 &&
+                       key_cache.stride(0) <=
+                           std::numeric_limits<int64_t>::max() / stride_idx_factor)
+            << "Sparse MLA key_cache page stride must be positive and within int64 range";
+        int64_t const page_stride_elts = key_cache.stride(0) * stride_idx_factor;
+        TVM_FFI_ICHECK((page_stride_elts % row_stride_elts) == 0)
+            << "Sparse MLA key_cache page stride must be divisible by the head dimension";
+        int64_t const page_coord_stride = page_stride_elts / row_stride_elts;
+        TVM_FFI_ICHECK(page_coord_stride <= (kMaxTmaRows - 1) / (num_pages_k - 1))
+            << "Sparse MLA KV pool row count exceeds TMA limit 2^32";
+        page_span = (num_pages_k - 1) * page_coord_stride;
+      }
+      int64_t token_span = 0;
+      if (raw_page_size > 1) {
+        TVM_FFI_ICHECK(key_cache.stride(-2) > 0 &&
+                       key_cache.stride(-2) <=
+                           std::numeric_limits<int64_t>::max() / stride_idx_factor)
+            << "Sparse MLA key_cache token stride must be positive and within int64 range";
+        int64_t const token_stride_elts = key_cache.stride(-2) * stride_idx_factor;
+        TVM_FFI_ICHECK((token_stride_elts % row_stride_elts) == 0)
+            << "Sparse MLA key_cache token stride must be divisible by the head dimension";
+        int64_t const token_coord_stride = token_stride_elts / row_stride_elts;
+        TVM_FFI_ICHECK(token_coord_stride <= (kMaxTmaRows - 1 - page_span) / (raw_page_size - 1))
+            << "Sparse MLA KV pool row count exceeds TMA limit 2^32";
+        token_span = (raw_page_size - 1) * token_coord_stride;
+      }
+      num_rows = page_span + token_span + 1;
+    } else {
+      TVM_FFI_ICHECK(num_pages_k <= kMaxTmaRows)
+          << "Token-sparse attention KV pool row count exceeds TMA limit 2^32";
+      num_rows = num_pages_k;
+    }
+    sparse_kv_pool_rows.k = num_rows;
+    sparse_kv_pool_rows.v = num_rows;
+    if (is_single_pool_dynamic_sparse_mla) {
+      sparse_kv_pool_rows.sliding_window = num_rows;
+    }
+  }
   bool const use_fp16_softmax_value = use_fp16_softmax.value_or(false);
   // Spcompress is a context-phase cubin variant; decode never selects it.
   bool const uses_spcompress_value = false;
@@ -730,7 +799,7 @@ void trtllm_paged_attention_decode(
       sparse_mla_top_k,
       /*sliding_window_kv_pool=*/
       is_single_pool_dynamic_sparse_mla ? key_cache.data_ptr() : nullptr, sparse_mla_top_k_lens_ptr,
-      /*has_sliding_window_kv_pool=*/is_single_pool_dynamic_sparse_mla,
+      /*has_sliding_window_kv_pool=*/is_single_pool_dynamic_sparse_mla, sparse_kv_pool_rows,
       skip_softmax_threshold_scale_factor_value, skips_softmax, uses_shared_paged_kv_idx_value,
       enable_block_sparse_attention, sm_count, enable_pdl, workspace_size, k_sf_stride_heads,
       k_sf_stride_batch, v_sf_stride_heads, v_sf_stride_batch, /*is_causal=*/true,
@@ -902,7 +971,7 @@ void trtllm_paged_attention_context(
       bmm1_scale_log2_ptr, bmm2_scale_ptr, o_sf_scale, o_sf_vec_size, o_sf_start_index, window_left,
       window_right, sum_seq_q, variable_window_token_starts_ptr, variable_window_token_ends_ptr,
       /*sparse_mla_top_k=*/0, /*sliding_window_kv_pool=*/nullptr,
-      /*sparse_mla_top_k_lens=*/nullptr, /*has_sliding_window_kv_pool=*/false,
+      /*sparse_mla_top_k_lens=*/nullptr, /*has_sliding_window_kv_pool=*/false, SparseKvPoolRows{},
       skip_softmax_threshold_scale_factor_value, skips_softmax, uses_shared_paged_kv_idx_value,
       /*enable_block_sparse_attention=*/false, sm_count, enable_pdl, workspace_size,
       k_sf_stride_heads, k_sf_stride_batch, v_sf_stride_heads, v_sf_stride_batch, is_causal,
@@ -1328,7 +1397,13 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
   int const sparse_kv_stride_batch = kv_stride_keys_values;
   int const q_stride_tokens = query.stride(0);
   int const q_stride_heads = query.stride(1);
-  int const sparse_num_pages_in_mem_pool = primary_kv_cache.size(0) * primary_kv_cache.size(-2);
+  int64_t const primary_num_rows =
+      (primary_kv_cache.size(0) - 1) * primary_layout.page_coordinate_stride +
+      primary_layout.page_size;
+  int64_t const sliding_num_rows =
+      (sliding_window_kv_cache.size(0) - 1) * sliding_layout.page_coordinate_stride +
+      sliding_layout.page_size;
+  int const sparse_num_pages_in_mem_pool = static_cast<int>(primary_num_rows);
 
   int* sparse_indices_ptr = static_cast<int*>(sparse_indices.data_ptr());
   bool const needs_index_remap =
@@ -1396,6 +1471,7 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       /*variable_window_token_starts=*/nullptr, /*variable_window_token_ends=*/nullptr,
       sparse_mla_top_k, sliding_window_kv_cache.data_ptr(),
       static_cast<int*>(sparse_mla_top_k_lens.data_ptr()), /*has_sliding_window_kv_pool=*/true,
+      SparseKvPoolRows{/*k=*/primary_num_rows, /*v=*/0, /*sliding_window=*/sliding_num_rows},
       /*skip_softmax_threshold_scale_factor=*/0.0f, /*skips_softmax=*/false,
       /*uses_shared_paged_kv_idx=*/true, /*enable_block_sparse_attention=*/false, sm_count,
       enable_pdl, workspace_size,

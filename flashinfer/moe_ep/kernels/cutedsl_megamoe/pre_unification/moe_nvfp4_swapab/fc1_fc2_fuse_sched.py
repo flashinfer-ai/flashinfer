@@ -380,6 +380,7 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         # Load-aware grouping (grouping_policy): balanced, moderately loaded
         # ranks take every expert in one group; others keep group_hint.
         adaptive_grouping: bool = False,
+        single_group_shortcut: bool = False,
     ):
         """Create fused fc12 scheduler params.
 
@@ -388,6 +389,11 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         that token tile and take adjacent weight tiles.  Needs internal
         ``cluster_shape_mn == (2, 1)``; the kernel must load the weight operand
         without multicast on those tasks (``WorkTileInfo.is_tail_split``).
+
+        ``single_group_shortcut``: ``_advance_group`` closes a group that
+        holds all remaining experts from one lane-parallel read of the counts
+        (sizes mode without token segments, source segments or adaptive
+        grouping; codegen-time expert count).
         """
         if scenario != "2Dx3D":
             raise ValueError(f"fused fc1+fc2 only supports 2Dx3D, got {scenario!r}")
@@ -517,6 +523,15 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
             raise ValueError("ret_phases=2 needs defer_local_fc2 and num_sources")
         self.ret_phases = int(ret_phases)
         self.num_sources = int(num_sources)
+        # Codegen-time Python bool (not MLIR-serialized).
+        self.single_group_shortcut = (
+            bool(single_group_shortcut)
+            and expert_token_sizes is not None
+            and intra_token_sizes is None
+            and expert_source_counts is None
+            and not adaptive_grouping
+            and isinstance(self.expert_cnt, int)
+        )
 
     @property
     def segmented(self) -> bool:
@@ -613,6 +628,7 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         result.num_sources = self.num_sources
         result.fc1_token_fast = self.fc1_token_fast
         result.fc2_token_fast = self.fc2_token_fast
+        result.single_group_shortcut = self.single_group_shortcut
 
         # Type-discriminated rebind: Python int fields copy from
         # prototype (``self``), Int32 fields consume from ``values``.
@@ -1730,6 +1746,17 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
         group_intra_blocks = Int32(0)
         group_relay_blocks = Int32(0)
 
+        if cutlass.const_expr(params.single_group_shortcut):
+            # Tile counts are >= 0: the loop below would run through the last
+            # expert exactly when the total stays under the threshold.
+            rest_fc1, rest_fc2 = self._remaining_phase_tiles(
+                expert_cursor, loc=loc, ip=ip
+            )
+            if rest_fc1 < Int32(params.group_hint):
+                cumulative_fc1 = base_fc1 + rest_fc1
+                cumulative_fc2 = base_fc2 + rest_fc2
+                expert_cursor = Int32(self.expert_cnt)
+
         while expert_cursor < self.expert_cnt and cumulative_fc1 < threshold:
             # Only the per-expert token count drives the group greedy walk
             # (the offset is not consumed here), so the sizes-mode branch
@@ -1874,6 +1901,51 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
         state.current_this_expert_token_cnt = Int32(0)
         state.current_token_block_count = Int32(0)
         self._advance_expert_within_phase(loc=loc, ip=ip)
+
+    @dsl_user_op
+    @cute.jit
+    def _remaining_phase_tiles(
+        self,
+        first_expert: Int32,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ):
+        """FC1 and FC2 cluster tiles of the experts ``first_expert .. E-1``, read
+        lane-parallel by the scheduler warp (``single_group_shortcut``)."""
+        params = self.params
+        cluster_tile_m = params.cluster_tile_m
+        tidx, _, _ = cute.arch.thread_idx(loc=loc, ip=ip)
+        lane_idx = tidx % Int32(32)
+        lane_fc1 = Int32(0)
+        lane_fc2 = Int32(0)
+        for chunk in cutlass.range_constexpr(0, self.expert_cnt, 32):
+            lane_expert = Int32(chunk) + lane_idx
+            lane_count = Int32(0)
+            if lane_expert >= first_expert and lane_expert < Int32(self.expert_cnt):
+                lane_count = compute_expert_token_count_from_sizes(
+                    params.expert_token_sizes,
+                    lane_expert,
+                    loc=loc,
+                    ip=ip,
+                )
+            lane_fc1 = lane_fc1 + fc12_expert_phase_tiles(
+                lane_count,
+                self._num_fc1_intermediate_blocks,
+                cluster_tile_m,
+                params.cta_tile_shape_mnk[0],
+                params.tail_split_pairs,
+            )
+            lane_fc2 = lane_fc2 + fc12_expert_phase_tiles(
+                lane_count,
+                self._num_fc2_hidden_blocks,
+                cluster_tile_m,
+                params.cta_tile_shape_mnk[0],
+                params.tail_split_pairs,
+            )
+        rest_fc1 = Int32(cute.arch.warp_redux_sync(lane_fc1, "add"))
+        rest_fc2 = Int32(cute.arch.warp_redux_sync(lane_fc2, "add"))
+        return rest_fc1, rest_fc2
 
     # -------------------------------------------------------------------------
     # Fast-path decode

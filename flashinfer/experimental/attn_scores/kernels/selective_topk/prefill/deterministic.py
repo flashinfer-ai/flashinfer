@@ -17,10 +17,11 @@ import cutlass
 import cutlass.cute as cute
 
 from ..pdl import pdl_prologue
-from .bank_local_index import bank_index
+from .bank_local_index import bank_index, store_row_vectors
 from .candidate_readiness import exchange_count, load_count
 from .selection import candidate_score, histogram_add, key_score, score_key
 from .subset_barrier import subset_barrier
+from ...._compile_cache import disk_cached_compile
 
 
 CROSSING_PENDING = 1 << 29
@@ -838,12 +839,28 @@ def finish_blocks(
 
 @cute.jit
 def bitonic_output(
-    staged, row, tid, threads: cutlass.Constexpr, k: cutlass.Constexpr, out, padding_last: cutlass.Constexpr = False
+    staged,
+    row,
+    tid,
+    threads: cutlass.Constexpr,
+    k: cutlass.Constexpr,
+    out,
+    padding_last: cutlass.Constexpr = False,
+    scores=None,
+    scratch=None,
 ):
     items = cutlass.const_expr(k // threads)
     vals = cute.make_rmem_tensor((items,), cutlass.Int32)
+    if cutlass.const_expr(scores is not None):
+        payload = cute.make_rmem_tensor((items,), cutlass.Float32)
     for j in cutlass.range_constexpr(items):
         vals[j] = staged[tid + j * threads]
+        if cutlass.const_expr(scores is not None):
+            payload[j] = (
+                cutlass.Float32(scores[row, tid + j * threads])
+                if vals[j] != 0x7FFFFFFF
+                else cutlass.Float32(-float("inf"))
+            )
     for level in cutlass.range_constexpr(1, k.bit_length()):
         for step in cutlass.range_constexpr(level):
             bit = cutlass.const_expr(level - step - 1)
@@ -854,6 +871,16 @@ def bitonic_output(
                         other = cutlass.const_expr(j ^ (mask // threads))
                         v = vals[j]
                         u = vals[other]
+                        if cutlass.const_expr(scores is not None):
+                            swap = (
+                                v > u
+                                if cutlass.const_expr((j * threads) & (1 << level) == 0)
+                                else v < u
+                            )
+                            if swap:
+                                tmp = payload[j]
+                                payload[j] = payload[other]
+                                payload[other] = tmp
                         if cutlass.const_expr((j * threads) & (1 << level) == 0):
                             vals[j] = min(v, u)
                             vals[other] = max(v, u)
@@ -865,6 +892,8 @@ def bitonic_output(
                     cute.arch.barrier()
                     for j in cutlass.range_constexpr(items):
                         staged[j * threads + tid] = vals[j]
+                        if cutlass.const_expr(scores is not None):
+                            scratch[j * threads + tid] = scores.element_type(payload[j])
                     cute.arch.barrier()
                 for j in cutlass.range_constexpr(items):
                     v = vals[j]
@@ -873,6 +902,14 @@ def bitonic_output(
                     else:
                         u = staged[j * threads + (tid ^ mask)]
                     idx = j * threads + tid
+                    if cutlass.const_expr(scores is not None):
+                        if cutlass.const_expr(mask < 32):
+                            partner = cute.arch.shuffle_sync_bfly(payload[j], mask)
+                        else:
+                            partner = cutlass.Float32(scratch[j * threads + (tid ^ mask)])
+                        lower = (((idx >> bit) ^ (idx >> level)) & 1) == 0
+                        if (lower and v > u) or (not lower and v < u):
+                            payload[j] = partner
                     vals[j] = (
                         min(v, u)
                         if (((idx >> bit) ^ (idx >> level)) & 1) == 0
@@ -881,8 +918,10 @@ def bitonic_output(
     for j in cutlass.range_constexpr(items):
         value = vals[j]
         if cutlass.const_expr(padding_last):
-            value = -1 if value == 0x7fffffff else value
+            value = -1 if value == 0x7FFFFFFF else value
         out[row, tid + j * threads] = value
+        if cutlass.const_expr(scores is not None):
+            scores[row, tid + j * threads] = scores.element_type(payload[j])
 
 
 class OutputSort:
@@ -892,18 +931,24 @@ class OutputSort:
 
     @cute.jit
     def __call__(self, indices, stream: cuda.CUstream):
-        self.kernel(indices).launch(
+        self.kernel(indices, None).launch(
             grid=(indices.shape[0], 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, indices):
+    def kernel(self, indices, scores):
         row = cutlass.Int64(cute.arch.block_idx()[0])
         tid = cute.arch.thread_idx()[0]
         mem = cutlass.utils.SmemAllocator()
         staged = mem.allocate_tensor(
             cutlass.Int32, cute.make_layout(self.k), byte_alignment=16
         )
+        if cutlass.const_expr(scores is not None):
+            staged_scores = mem.allocate_tensor(
+                scores.element_type, cute.make_layout(self.k), byte_alignment=16
+            )
+        else:
+            staged_scores = None
         if cutlass.const_expr(self.words_per_thread):
             size = cutlass.const_expr(256 * self.words_per_thread)
             bits = mem.allocate_tensor(cutlass.Uint32, cute.make_layout(size))
@@ -918,6 +963,8 @@ class OutputSort:
                 idx = indices[row, col]
                 ids[j] = idx
                 staged[col] = -1
+                if cutlass.const_expr(scores is not None):
+                    staged_scores[col] = scores.element_type(-float("inf"))
                 if idx >= 0:
                     set_index(bits, idx)
             cute.arch.barrier()
@@ -940,25 +987,62 @@ class OutputSort:
                         cute.arch.popc(bits[word] & lower)
                     )
                     staged[pos] = idx
+                    if cutlass.const_expr(scores is not None):
+                        staged_scores[pos] = scores[row, tid + j * 256]
             cute.arch.barrier()
             copy_sorted_ids(staged, row, tid, 256, self.k, indices)
+            if cutlass.const_expr(scores is not None):
+                store_row_vectors(staged_scores, scores, row, tid, self.k, 256)
         else:
             for i in cutlass.range_constexpr(self.k // 256):
                 col = tid + i * 256
                 value = indices[row, col]
-                staged[col] = value if value >= 0 else cutlass.Int32(0x7fffffff)
+                staged[col] = value if value >= 0 else cutlass.Int32(0x7FFFFFFF)
             cute.arch.barrier()
-            bitonic_output(staged, row, tid, 256, self.k, indices, padding_last=True)
+            bitonic_output(
+                staged,
+                row,
+                tid,
+                256,
+                self.k,
+                indices,
+                padding_last=True,
+                scores=scores,
+                scratch=staged_scores,
+            )
+
+
+class ScoredOutputSort(OutputSort):
+    @cute.jit
+    def __call__(self, indices, scores, stream: cuda.CUstream):
+        self.kernel(indices, scores).launch(
+            grid=(indices.shape[0], 1, 1), block=(256, 1, 1), stream=stream
+        )
 
 
 @functools.lru_cache(maxsize=128)
-def compile_output_sort(k, words_per_thread=0):
+@disk_cached_compile("output_sort")
+def compile_output_sort(k, words_per_thread=0, score_dtype=None):
     indices = cute.runtime.make_fake_tensor(
-        cutlass.Int32, (cute.sym_int(), k), stride=(cute.sym_int64(), 1), assumed_align=16
+        cutlass.Int32,
+        (cute.sym_int(), k),
+        stride=(cute.sym_int64(), 1),
+        assumed_align=16,
+    )
+    scores = (
+        None
+        if score_dtype is None
+        else cute.runtime.make_fake_tensor(
+            score_dtype,
+            (cute.sym_int(), k),
+            stride=(cute.sym_int64(), 1),
+            assumed_align=16,
+        )
     )
     return cute.compile(
-        OutputSort(k, words_per_thread),
+        (OutputSort if scores is None else ScoredOutputSort)(k, words_per_thread),
         indices,
+        *((scores,) if scores is not None else ()),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )

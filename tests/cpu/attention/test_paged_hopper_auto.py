@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H100 admission follows the native provider boundary without readback."""
+"""H100 / H200 admission follows the native provider boundary without readback."""
 
 from itertools import accumulate
 from types import SimpleNamespace
@@ -121,6 +121,8 @@ def test_provider_boundary_and_group_transfer(
         ([513] * 4, [513] * 4, True),
         ([16384], [16384], True),
         ([129, 1], [32768, 1], True),
+        ([2048, 129], [65536, 4096], True),
+        ([129, 1], [131072, 1], True),
     ],
 )
 def test_full_prefill_and_mixed_lengths_are_included(
@@ -169,7 +171,7 @@ def test_unqualified_inputs_do_not_change_provider(dtype, monkeypatch, change):
 
 @pytest.mark.parametrize(
     "qs,ks",
-    [([0, 65], [4096, 4096]), ([65], [64]), ([16385], [32768]), ([65], [32769])],
+    [([0, 65], [4096, 4096]), ([65], [64]), ([16385], [32768]), ([65], [131073])],
 )
 def test_actual_lengths_must_stay_within_the_domain(dtype, monkeypatch, qs, ks):
     assert not route(monkeypatch, qs, ks, dtype=dtype)
@@ -197,12 +199,26 @@ def test_no_admission_readback(dtype, monkeypatch, field):
         dict(sms=114),
         dict(sms=78),
         dict(name="NVIDIA H20"),
-        dict(name="NVIDIA H200"),
+        dict(name="NVIDIA H200 NVL"),
+        dict(name="NVIDIA H100 PCIe"),
         dict(available=False),
     ],
 )
 def test_h100_evidence_does_not_enable_other_devices(dtype, monkeypatch, hardware):
     assert not route(monkeypatch, [65], [16384], **hardware, dtype=dtype)
+
+
+@pytest.mark.parametrize("ks", [[16384], [131072]])
+def test_h200_admits_the_causal_domain_only(dtype, monkeypatch, ks):
+    assert route(monkeypatch, [65], ks, name="NVIDIA H200", dtype=dtype)
+    assert not route(
+        monkeypatch, [65], ks, name="NVIDIA H200", causal=False, dtype=dtype
+    )
+
+
+def test_noncausal_keeps_the_32k_key_bound(dtype, monkeypatch):
+    assert route(monkeypatch, [65], [32768], causal=False, dtype=dtype)
+    assert not route(monkeypatch, [65], [32769], causal=False, dtype=dtype)
 
 
 class AdmissionObserved(Exception):

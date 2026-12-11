@@ -304,6 +304,7 @@ def test_paged_api_validation():
         )
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_paged_on_non_current_device():
     """logits, lengths and page table on a device that is not the current one:

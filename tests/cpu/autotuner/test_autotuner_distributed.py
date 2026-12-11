@@ -908,6 +908,103 @@ finally:
 """
 
 
+_BLOCKLISTED_RECORD_WORKER_SRC = r"""
+import datetime, json, os
+from pathlib import Path
+import torch
+import torch.distributed as dist
+from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, set_autotune_process_group
+from flashinfer.autotune_cache import ManagedAutotuneCache, autotune_v2
+
+rank = int(os.environ["RANK"])
+world = int(os.environ["WORLD_SIZE"])
+case = os.environ["CACHE_CASE"]
+root = Path(os.environ["CASE_ROOT"])
+op = "test::blocklisted_record"
+oom = case.startswith("blocklisted_record_oom")
+prewarmed = case.endswith("_prewarmed_miss")
+
+class Runner(TunableRunner):
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1, 2]
+    def forward(self, inputs, tactic=-1):
+        return inputs[0]
+
+entry = None
+on_disk_while_profiling = []
+
+def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+    # The group retired the key before profiling; the record must still be there.
+    on_disk_while_profiling.append(
+        json.loads(entry.read_text())["tactic"] if entry.exists() else None)
+    # Tactic 1 would win; the blocklist removes it, so tactic 2 does.
+    elapsed = torch.tensor([{0: 5.0, 1: 1.0, 2: 3.0}.get(tactic, 10.0)])
+    dist.all_reduce(elapsed)
+    return elapsed.item() / world
+
+prepare_inputs = AutoTuner._prepare_input_tensors
+
+def prepare(self, *args, **kwargs):
+    if oom and rank == 0:
+        raise MemoryError("simulated input allocation failure")
+    return prepare_inputs(self, *args, **kwargs)
+
+AutoTuner._profile_single_kernel = profile
+AutoTuner._prepare_input_tensors = prepare
+torch.cuda.is_current_stream_capturing = lambda: False
+torch.cuda.empty_cache = lambda: None
+dist.init_process_group("gloo", init_method="file://" + str(root / "rendezvous"),
+                        rank=rank, world_size=world, timeout=datetime.timedelta(seconds=30))
+try:
+    config = TuningConfig()
+    inputs = [torch.zeros(8, 8)]
+    runner = Runner()
+    blocklist = root / "blocklist.json"
+    if rank == 0:
+        # No metadata section: the list applies in any environment.
+        blocklist.write_text(json.dumps({"invalid_tactics": {op + "::Runner": [1]}}))
+    dist.barrier()
+    os.environ["FLASHINFER_TACTICS_BLOCKLIST"] = str(blocklist)
+    tuner = AutoTuner.get()
+    assert tuner._blocklist.is_blocked(op, "Runner", 1)
+    with autotune_v2(cache_root=root / "cache"):
+        store = tuner._active_managed_store
+        key = tuner._get_cache_key(op, runner, (inputs[0].shape,), config,
+                                   runner.get_cache_key_extras(inputs))
+        entry = store._entry_path(key.file_key)
+        if prewarmed:
+            # Every rank remembers a miss before the record appears.
+            assert store.lookup(key.file_key) is None
+            dist.barrier()
+        if rank == 0:
+            # A complete record from a deployment without the blocklist (one
+            # runner, so no candidate coverage is recorded). After a
+            # remembered miss it comes from another store instance, as from
+            # another process.
+            writer = (ManagedAutotuneCache(store.manifest, root / "cache")
+                      if prewarmed else store)
+            writer.publish(key.file_key, "Runner", 1, key_fields=key.key_fields,
+                           profiling_policy=tuner._profiling_policy(config))
+        dist.barrier()
+        set_autotune_process_group(dist.group.WORLD)
+        _, tactic = tuner.choose_one(op, [runner], config, inputs)
+        set_autotune_process_group(None)
+        dist.barrier()
+    # Every rank rejects the listed record or remembers a miss, so the group
+    # retires the key before profiling. The record must survive that
+    # retirement: only a successful retune replaces it.
+    expected = -1 if oom else 2
+    assert tactic == expected, (rank, case, tactic)
+    if not oom:
+        assert set(on_disk_while_profiling) == {1}, (rank, case, on_disk_while_profiling)
+    assert json.loads(entry.read_text())["tactic"] == (1 if expected == -1 else 2)
+    print("cache agreement OK", rank, case, flush=True)
+finally:
+    set_autotune_process_group(None)
+    dist.destroy_process_group()
+"""
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "case",
@@ -938,6 +1035,10 @@ finally:
         "rejected_legacy",
         "rejected_shortlist_v1",
         "rejected_shortlist_managed",
+        "blocklisted_record_oom",
+        "blocklisted_record_retune",
+        "blocklisted_record_oom_prewarmed_miss",
+        "blocklisted_record_retune_prewarmed_miss",
     ],
 )
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -947,12 +1048,16 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
         worker_src = _FINAL_SELECTION_WORKER_SRC
     elif case.startswith("rejected_"):
         worker_src = _REJECTED_CACHE_WORKER_SRC
+    elif case.startswith("blocklisted_"):
+        worker_src = _BLOCKLISTED_RECORD_WORKER_SRC
     else:
         worker_src = _CACHE_HIT_WORKER_SRC
     processes = []
+    paths = [tmp_path / f"rank-{rank}.log" for rank in range(world_size)]
     deadline = time.monotonic() + 120
+    timed_out = False
     try:
-        for rank in range(world_size):
+        for rank, path in enumerate(paths):
             env = dict(
                 os.environ,
                 RANK=str(rank),
@@ -960,23 +1065,36 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
                 WORLD_SIZE=str(world_size),
                 CASE_ROOT=str(tmp_path),
                 TORCH_DISTRIBUTED_DEBUG="DETAIL",
+                PYTHONUNBUFFERED="1",
             )
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", worker_src],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+            # Every rank must be able to log while its peers enter collectives.
+            # Reading one PIPE at a time can block a peer before its barrier.
+            with path.open("wb") as output:
+                processes.append(
+                    subprocess.Popen(
+                        [sys.executable, "-c", worker_src],
+                        env=env,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                    )
                 )
-            )
         for process in processes:
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-            assert process.returncode == 0, output
-            assert "cache agreement OK" in output
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
     finally:
         for process in processes:
             if process.poll() is None:
                 process.kill()
         for process in processes:
-            process.communicate()
+            process.wait()
+    outputs = [path.read_text(errors="replace") for path in paths]
+    diagnostic = "\n".join(
+        f"rank {rank} (exit {process.returncode}):\n{output}"
+        for rank, (process, output) in enumerate(zip(processes, outputs, strict=True))
+    )
+    assert not timed_out, (
+        f"workers exceeded the shared 120-second deadline\n{diagnostic}"
+    )
+    assert all(process.returncode == 0 for process in processes), diagnostic
+    assert all("cache agreement OK" in output for output in outputs), diagnostic

@@ -5680,6 +5680,12 @@ def trtllm_bf16_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5928,6 +5934,12 @@ def trtllm_bf16_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -6172,6 +6184,12 @@ def trtllm_fp8_per_tensor_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7133,6 +7151,12 @@ def trtllm_fp8_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``False``).
     weight_layout : int
@@ -7616,6 +7640,12 @@ def trtllm_fp4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8022,6 +8052,12 @@ def trtllm_fp4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8352,6 +8388,12 @@ def trtllm_mxint4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8536,6 +8578,12 @@ def trtllm_mxint4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to run the finalize stage (default ``True``).
     enable_pdl : Optional[bool]

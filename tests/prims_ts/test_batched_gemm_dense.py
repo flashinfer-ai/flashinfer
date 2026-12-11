@@ -108,12 +108,14 @@ def test_dense_cli_architecture_and_shared_pipeline():
 
 
 @pytest.mark.parametrize("tile_m", [256, 512])
-def test_dense_pair_schedule_printer_preserves_member_commits(tile_m):
+def test_dense_pair_schedule_printer_preserves_member_commits(tile_m, monkeypatch):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
     from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
         _BatchedGemmTaskManager,
         _build_schedule_validate,
+        _schedule_sections,
     )
+    from cutlass.experimental.task_scheduling import exhaustive_checker
     from cutlass.experimental.task_scheduling.enums import ScheduleStage
     from tests.prims_ts.routing_matrix_utils import matrix_options
 
@@ -123,23 +125,85 @@ def test_dense_pair_schedule_printer_preserves_member_commits(tile_m):
     manager.tasks = tasks
     manager.resources = resources
     manager._verbose = False
-    before = [list(task.loop_schedule_list) for task in tasks]
+    expand_task = getattr(exhaustive_checker, "expand_task", None)
+    before = [_schedule_sections(task) for task in tasks]
     manager._print_task_schedules()
     assert manager.tasks is tasks
-    assert [task.loop_schedule_list for task in tasks] == before
+    assert [_schedule_sections(task) for task in tasks] == before
+    assert getattr(exhaustive_checker, "expand_task", None) is expand_task
 
     producer = next(task for task in tasks if task.name == "DenseActivationLoad")
-    commit = next(
-        entry
-        for entry in producer.loop_schedule_list
-        if entry[1] == ScheduleStage.ProducerCommit
-    )
-    producer.loop_schedule_list.insert(
-        producer.loop_schedule_list.index(commit), commit
-    )
+    if hasattr(producer, "loop_schedule_list"):  # CUTLASS DSL 4.7/4.8
+        commit = next(
+            entry
+            for entry in producer.loop_schedule_list
+            if entry[1] == ScheduleStage.ProducerCommit
+        )
+        producer.loop_schedule_list.insert(
+            producer.loop_schedule_list.index(commit), commit
+        )
+    else:
+
+        def expand_with_duplicate_commit(task, **kwargs):
+            ops = list(expand_task(task, **kwargs))
+            if task is producer:
+                index = next(
+                    i
+                    for i, op in enumerate(ops)
+                    if op.schedule_stage == ScheduleStage.ProducerCommit
+                    and getattr(op.resource, "pipeline_group", None) is not None
+                )
+                ops.insert(index, ops[index])
+            return ops
+
+        monkeypatch.setattr(
+            exhaustive_checker, "expand_task", expand_with_duplicate_commit
+        )
     with pytest.raises(ValueError, match="Duplicate fused member commit"):
         manager._print_task_schedules()
     assert manager.tasks is tasks
+
+
+def test_display_expand_task_normalizes_only_owner_thread():
+    import threading
+
+    from cutlass.experimental.task_scheduling import exhaustive_checker
+    from cutlass.experimental.task_scheduling.enums import ScheduleStage
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+        _HAS_SCHEDULE_TREE,
+        _build_schedule_validate,
+        _display_expand_task,
+    )
+    from tests.prims_ts.routing_matrix_utils import matrix_options
+
+    if not _HAS_SCHEDULE_TREE:
+        pytest.skip("CUTLASS DSL 4.7/4.8 uses flat schedule lists")
+
+    cfg = make_config(**matrix_options(256, (4, 4), routed=False))
+    tasks, _, _, _ = _build_schedule_validate(cfg, num_k_tiles=9)
+    producer = next(task for task in tasks if task.name == "DenseActivationLoad")
+    raw_ops = list(exhaustive_checker.expand_task(producer))
+
+    def fake_expand(task, **kwargs):
+        assert task is producer
+        return list(raw_ops)
+
+    wrapped = _display_expand_task(fake_expand, threading.get_ident())
+    owner_ops = wrapped(producer)
+    other_thread_ops = []
+    thread = threading.Thread(target=lambda: other_thread_ops.extend(wrapped(producer)))
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    raw_stages = [op.schedule_stage for op in raw_ops]
+    owner_stages = [op.schedule_stage for op in owner_ops]
+    assert owner_stages != raw_stages
+    assert owner_stages.count(ScheduleStage.ProducerAuxWork) > raw_stages.count(
+        ScheduleStage.ProducerAuxWork
+    )
+    assert [op.schedule_stage for op in other_thread_ops] == raw_stages
 
 
 @pytest.mark.parametrize("cluster_y", [1, 4])
@@ -1011,20 +1075,22 @@ def test_grouped_n_raster_early_exit_preserves_valid_tiles(monkeypatch, group_m)
     should_skip = python_body(BatchedGemmWorkQueue.should_skip_work_tile)
     maybe_drain = python_body(BatchedGemmWorkQueue._maybe_fast_drain_skipped_tile)
     monkeypatch.setattr(cutlass, "Int32", int)
-    skipped = False
     drained = []
-    monkeypatch.setattr(queue, "_get_consumer_var_from_ts", lambda _: skipped)
+    monkeypatch.setattr(
+        queue, "should_skip_work_tile", lambda work_tile: should_skip(queue, work_tile)
+    )
     monkeypatch.setattr(queue, "_clc_fast_drain_all", lambda: drained.append(True))
 
     visited = []
     visit_order = []
     for z in range(count_m * count_n):
         tile_idx = rasterize(scheduler, 0, 0, z)
-        skipped = should_skip(queue, SimpleNamespace(tile_idx=tile_idx))
+        work_tile = SimpleNamespace(tile_idx=tile_idx)
+        skipped = should_skip(queue, work_tile)
         visit_order.append((tile_idx, skipped))
         if not skipped:
             visited.append(tile_idx)
-        maybe_drain(queue)
+        maybe_drain(queue, work_tile)
         if drained:
             break
 
@@ -1715,6 +1781,26 @@ def test_a_promotion_cli_and_validation():
         )
 
 
+def _domain_unroll(task):
+    # CUTLASS DSL 4.7/4.8 Tasks lower the DomainLoop unroll to an attribute;
+    # 4.9+ Tasks keep it on the schedule tree.
+    if hasattr(task, "unroll"):
+        return task.unroll
+    from cutlass.experimental.task_scheduling.schedule_builder import (
+        DomainLoop,
+        _child_nodes,
+    )
+
+    def loops(nodes):
+        for node in nodes:
+            if isinstance(node, DomainLoop):
+                yield node
+            yield from loops(_child_nodes(node))
+
+    (loop,) = loops(task.schedule.body)
+    return loop.unroll
+
+
 @pytest.mark.parametrize("stages_b,unroll", [(5, 5), (6, 6)])
 def test_cooperative_split_mma_schedule_and_six_stage_storage(stages_b, unroll):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import validate_config
@@ -1735,9 +1821,9 @@ def test_cooperative_split_mma_schedule_and_six_stage_storage(stages_b, unroll):
     validate_config(cfg)
     tasks, _, _, _ = _build_schedule_validate(cfg, num_k_tiles=31)
     tasks = {task.name: task for task in tasks}
-    assert tasks["MmaTask0"].unroll == unroll
-    assert tasks["DenseActivationLoad"].unroll == 1
-    assert tasks["DenseWeightLoad"].unroll == 1
+    assert _domain_unroll(tasks["MmaTask0"]) == unroll
+    assert _domain_unroll(tasks["DenseActivationLoad"]) == 1
+    assert _domain_unroll(tasks["DenseWeightLoad"]) == 1
     a, sa = tasks["DenseActivationLoad"].dst_resources
     b, sb = tasks["DenseWeightLoad"].dst_resources
     assert a.pipeline_group.pipeline_config.num_stages == 5

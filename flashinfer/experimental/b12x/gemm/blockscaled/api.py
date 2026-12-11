@@ -108,6 +108,50 @@ def mm_block_fp8(
     )
 
 
+def mm_nvfp4_input(
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    rhs: BlockQuantLinearWeight,
+    *,
+    plan: Plan,
+    out: torch.Tensor | None = None,
+    workspace: torch.Tensor | None = None,
+    stream: object = None,
+) -> torch.Tensor:
+    """BF16 ``[M, N]`` = NVFP4 activation x packed NRV weight (A4 plan).
+
+    ``values`` is the packed E2M1 activation ``[M, K/2]`` and ``scales`` its E4M3
+    per-16 block scales in the F8_128x4 swizzled layout padded to 128 rows, made
+    with activation global scale 1 (the format of ``mm``'s own A4 quantizer).
+    Use it when the producer (norm or activation) already quantized the input.
+    ``out`` (contiguous, 16-byte-aligned BF16 ``[M, N]``) receives the result in place and is
+    returned; as for ``mm``, the plan must then be prepared with ``out``.
+    """
+    from ._ops import linear_nvfp4_input
+    from ._a16 import _weight_parts
+
+    from ._tuning import NRV_RECIPES
+
+    # IQ2_XXS and G128 NRV2 share the storage geometry: check the codec itself.
+    if not isinstance(rhs, IQ2XSLinearWeight) or rhs.codec not in NRV_RECIPES:
+        raise TypeError("mm_nvfp4_input requires a packed NRV weight")
+    from ._linear import check_plan_codec
+
+    check_plan_codec(plan, rhs.codec)
+    weight_values, weight_scales, weight_global, _ = _weight_parts(rhs)
+    return linear_nvfp4_input(
+        values,
+        scales,
+        weight_values,
+        weight_scales,
+        plan=plan,
+        out=out,
+        workspace=workspace,
+        stream=stream,
+        weight_global=weight_global,  # W2-s alpha [G, G, T_G], or None
+    )
+
+
 __all__ = [
     "BlockscaledQuery",
     "BlockscaledConfig",
@@ -124,6 +168,7 @@ __all__ = [
     "mm_block_fp8",
     "mm_mxfp4",
     "mm_nvfp4",
+    "mm_nvfp4_input",
     "pack_weight",
     "w4a16",
     "w8a16",

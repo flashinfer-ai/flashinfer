@@ -642,6 +642,13 @@ class MoERunner(TunableRunner):
     # Set to True only by runners that thread QuantConfig.nvfp4_4over6 into
     # their activation quantizer instead of letting it read the environment.
     supports_nvfp4_4over6: ClassVar[bool] = False
+    # Set to True only by a backend whose ``accepts`` admits exactly the calls
+    # where it was measured faster than every other backend, such as a backend
+    # of kernels specialized for one served configuration. Outside
+    # ``flashinfer.autotune(True)``, ``MoELayer`` then takes it, when it
+    # accepts a call, without timing it against the other eligible backends;
+    # under autotune it is timed like any candidate.
+    prefer_when_accepted: ClassVar[bool] = False
 
     config: MoEConfig
 
@@ -8224,7 +8231,10 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         self._inner: Any = None
 
     def _cache_key_extras(self) -> tuple:
-        extras = super()._cache_key_extras()
+        # PDL changes the compiled GEMMs (use_pdl, skip_early_exit_pdl) and the
+        # launch overlap the tactics are timed under, so PDL-on and PDL-off
+        # layers are tuned separately.
+        extras = super()._cache_key_extras() + (bool(self._enable_pdl),)
         if self._is_rubin_nvfp4():
             extras += (self.config.finalize.use_fused_finalize,)
         return (*extras, get_compute_capability(self.device))

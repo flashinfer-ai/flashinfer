@@ -24,6 +24,14 @@ The N=64 class is 128-unaligned: the stock SM120 cutlass groupwise kernel
 accepts it and returns silently wrong output, so there the backend is also
 a correctness fix.
 
+``backend="auto"`` additionally declines a shape whose kernel is a fixed
+grid sized for one wave on the 188-SM card when the device has too few SMs
+to run that grid in one wave (``_SINGLE_WAVE_CTAS``): (M, N, K) = (32, 2048,
+4096) needs 128 SMs and otherwise resolves to cutlass. This applies only to
+calls with ``scale_major_mode="K"``: cutlass requires an explicit layout, so
+a call that omits it stays on specialized. An explicit
+``backend="specialized"`` still runs the kernel.
+
 CUDA-graph rules: the host entry takes the ambient stream per call
 (tvm-ffi); under stream capture only (M, N, K) shapes already launched on
 that device (all of them after :func:`warmup`) dispatch, so no lazy
@@ -101,6 +109,25 @@ def get_specialized_gemm_fp8_blockwise_sm120_module():
         if _module_failure is not None:
             raise _ModuleUnavailable(*_module_failure)
         return _module
+
+
+# Exact (M, N, K) shapes whose specialized launch is a fixed grid, mapped to
+# the number of SMs that grid needs to run in a single wave. combo_entry.cu
+# sends (32, 2048, 4096) to peer_kernel.cu's hard-coded launch: grid (64, 2)
+# = 128 CTAs of 512 threads, with __launch_bounds__(512, 1) and 128 registers
+# per thread (cuobjdump -res-usage, CUDA 13.3), i.e. the whole 64K-register
+# file of an SM120 SM: one CTA per SM, so 128 SMs for one wave. On a 36-SM
+# RTX 5060 Ti the grid takes 4 waves and the call is 1.38-1.40x slower than
+# the stock cutlass swap-AB kernel, while M <= 24 of the same class is not
+# affected. The 188-SM card the allowlist was measured on fits the grid in
+# one wave; auto keeps the route there. Entries must be shapes the stock
+# kernel can take over (SM120 cutlass needs N % 128 == 0).
+_SINGLE_WAVE_CTAS = {(32, 2048, 4096): 128}
+
+
+@functools.cache
+def _sm_count(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 @functools.cache
@@ -329,6 +356,15 @@ def check_specialized_requirement(
         out,
         out_dtype,
     ):
+        return False
+    # A fixed-grid launch on a device that cannot run it in one wave loses to
+    # the stock kernel: leave auto to cutlass (explicit requests are not
+    # affected; they return above). Only a call with an explicit "K" layout
+    # is handed over: cutlass rejects an omitted scale_major_mode, so such a
+    # call keeps specialized as its auto backend.
+    ctas = _SINGLE_WAVE_CTAS.get((a.shape[0], b.shape[0], a.shape[1]))
+    if ctas is not None and scale_major_mode == "K" and _sm_count(a.device) < ctas:
+        fallback_reasons.append(("specialized", f"device:sm_count_below_{ctas}"))
         return False
     # Auto admission additionally requires the module to actually build and
     # load: a missing toolkit, a jit-cache install without this module, or a
