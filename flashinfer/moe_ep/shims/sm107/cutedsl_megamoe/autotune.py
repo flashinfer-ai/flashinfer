@@ -511,6 +511,8 @@ def _sweep_sm107_block_scaled_mega_moe(
                     getattr(trial, name).view(torch.uint8).copy_(
                         getattr(symm_buffer, name).view(torch.uint8)
                     )
+                trial._shared_staged_rows = symm_buffer._shared_staged_rows
+                trial._extend_shared_staging(num_tokens)
                 trial.bind_shared_weights(symm_buffer._shared_weights)
             trial.note_staged_tokens(num_tokens)
             trial.prepare(transformed_l1, transformed_l2)
@@ -530,7 +532,9 @@ def _sweep_sm107_block_scaled_mega_moe(
             else:
                 measured_trial.launch(transformed_l1, transformed_l2)
         torch.cuda.synchronize()
-        actual = y if y is not None else trial.output_activation[:num_tokens]
+        actual = (
+            y[:num_tokens] if y is not None else trial.output_activation[:num_tokens]
+        )
         error = torch.tensor(
             output_error(actual, indices, expected), dtype=torch.float64, device="cuda"
         )
@@ -569,7 +573,7 @@ def _sweep_sm107_block_scaled_mega_moe(
             # Reduce each matched sample before taking its median.
             dist.all_reduce(times, op=dist.ReduceOp.MAX, group=process_group)
         actual = (
-            y
+            y[:num_tokens]
             if make_trial is not None and y is not None
             else trial.output_activation[:num_tokens]
         )

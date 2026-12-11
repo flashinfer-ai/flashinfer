@@ -78,6 +78,36 @@ def _stage_for_auto(workspace, num_tokens=4):
     return tensors
 
 
+def test_tuned_shared_staging_extends_without_overwriting_live_rows():
+    workspace = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
+    workspace.shared_x = torch.full((512, 4), 7, dtype=torch.uint8)
+    workspace.shared_x_sf_linear = torch.full((512, 4), 7, dtype=torch.uint8)
+    workspace.shared_x_sf = torch.full((512 * 4,), 7, dtype=torch.uint8)
+    workspace._shared_staged_rows = 64
+    workspace.kernel = SimpleNamespace(
+        supports_shared_execution_rows=True, cta_tile_n=256
+    )
+
+    workspace._extend_shared_staging(47)
+    assert workspace._shared_staged_rows == 256
+    for data in (workspace.shared_x, workspace.shared_x_sf_linear):
+        assert data[:64].eq(7).all() and data[64:256].eq(0).all()
+        assert data[256:].eq(7).all()
+    blocked = workspace.shared_x_sf
+    assert blocked[: 128 * 4].eq(7).all()
+    assert blocked[128 * 4 : 256 * 4].eq(0).all()
+    assert blocked[256 * 4 :].eq(7).all()
+
+    workspace.kernel.supports_shared_execution_rows = False
+    workspace._extend_shared_staging(47)
+    assert workspace._shared_staged_rows == 512
+    assert all(
+        data[64:].eq(0).all()
+        for data in (workspace.shared_x, workspace.shared_x_sf_linear)
+    )
+    assert blocked[128 * 4 :].eq(0).all()
+
+
 @pytest.mark.parametrize("config_cls,backend_cls,name", _BACKENDS)
 def test_auto_initial_config_does_not_depend_on_rank_local_cache(
     config_cls, backend_cls, name, monkeypatch, tmp_path

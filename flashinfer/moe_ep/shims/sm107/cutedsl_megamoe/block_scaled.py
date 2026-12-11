@@ -41,6 +41,7 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.dependencies import require_s
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.kernel_helpers import (
     Mxfp8BlockSize,
     Nvfp4BlockSize,
+    ceil_div,
     swizzled_flat_sf_size,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
@@ -659,6 +660,7 @@ class Sm107BlockScaledSymmBuffer:
         self.topk_idx = prepared.pop("topk_idx")
         self.__dict__.update(prepared)
         self._staged_tokens: Optional[int] = None
+        self._shared_staged_rows: Optional[int] = None
         self._destroyed = False
         self._tuning_state = AutoTuningState()
         self._tuning_inputs: tuple[MoEEpTensors, bool] | None = None
@@ -1132,6 +1134,34 @@ class Sm107BlockScaledSymmBuffer:
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
 
+    @property
+    def _bounds_shared_rows(self) -> bool:
+        return getattr(self.kernel, "supports_shared_execution_rows", False)
+
+    def shared_staging_rows(self, num_tokens: int) -> int:
+        capacity = self.shared_x.shape[0]
+        if not self._bounds_shared_rows:
+            return capacity
+        tile_rows = self.kernel.cta_tile_n
+        return min(capacity, ceil_div(num_tokens, tile_rows) * tile_rows)
+
+    def _extend_shared_staging(self, num_tokens: int) -> None:
+        # A tuned tactic may consume a wider final tile, or the whole workspace.
+        previous = self._shared_staged_rows
+        if previous is None:
+            return
+        rows = self.shared_staging_rows(num_tokens)
+        if rows <= previous:
+            return
+        self.shared_x[previous:rows].view(torch.uint8).zero_()
+        self.shared_x_sf_linear[previous:rows].view(torch.uint8).zero_()
+        sf_cols = self.shared_x_sf_linear.shape[1]
+        start = swizzled_flat_sf_size(previous, sf_cols)
+        end = swizzled_flat_sf_size(rows, sf_cols)
+        if start < end:
+            self.shared_x_sf[start:end].view(torch.uint8).zero_()
+        self._shared_staged_rows = rows
+
     def bind_scalars(self, values: dict) -> None:
         """Bind per-call NVFP4 scalar tensors (``fc1_alpha`` / ``fc2_alpha`` /
         ``fc1_norm_const``: contiguous fp32 ``[experts_per_rank]`` CUDA tensors) as
@@ -1207,7 +1237,7 @@ class Sm107BlockScaledSymmBuffer:
         if self._shared_weights is None:
             raise ValueError("bind shared weights before preparing shared fusion")
         fc1, fc2 = self._shared_weights
-        return dict(
+        operands = dict(
             shared_activation=_to_cute(self.shared_x),
             shared_activation_sf=_to_cute(self.shared_x_sf),
             shared_fc1_weight=_to_cute(fc1[0]),
@@ -1216,6 +1246,11 @@ class Sm107BlockScaledSymmBuffer:
             shared_fc2_weight_sf=_to_cute(fc2[1]),
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
+        if self._bounds_shared_rows:
+            from cutlass import Int32
+
+            operands["shared_execution_rows"] = Int32(self.config.max_tokens_per_rank)
+        return operands
 
     def _runtime_kwargs(
         self,
@@ -1343,11 +1378,23 @@ class Sm107BlockScaledSymmBuffer:
         transformed_l2: TransformedBlockScaledWeights,
         *,
         output: Optional[torch.Tensor] = None,
+        num_tokens: Optional[int] = None,
     ) -> None:
         """Compile on first use, then launch the fused mega kernel."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2, output=output)
+        if "shared_execution_rows" in self._launch_kwargs:
+            from cutlass import Int32
+
+            rows = self._staged_tokens if num_tokens is None else num_tokens
+            if rows is None:
+                rows = (
+                    self.config.max_tokens_per_rank
+                    if output is None
+                    else output.shape[0]
+                )
+            self._launch_kwargs["shared_execution_rows"] = Int32(rows)
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
@@ -1427,8 +1474,14 @@ class Sm107BlockScaledSymmBuffer:
             self._release_execution_state()
             self.config, self.kernel = config, kernel
             self._allocate_execution_state(prepared=local)
+
+        def prepare_winner():
+            if self._staged_tokens is not None:
+                self._extend_shared_staging(self._staged_tokens)
+            self.prepare(transformed_l1, transformed_l2)
+
         comm.prepare_local(
-            lambda: self.prepare(transformed_l1, transformed_l2),
+            prepare_winner,
             self.config.world_size,
             self._process_group,
             phase="winner compilation",
@@ -1446,6 +1499,7 @@ class Sm107BlockScaledSymmBuffer:
         self._tuning_inputs = None
         self._bound_scalars = {}
         self._shared_weights = None
+        self._shared_staged_rows = None
         for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear"):
             setattr(self, name, None)
         for name in ("x", "x_sf", "topk_weights"):
@@ -1691,12 +1745,14 @@ def sm107_block_scaled_mega_moe(
     ):
         # TopkReduce runs locally and needs no symmetric output allocation.
         # REDG still uses the workspace's registered symmetric destination.
-        symm_buffer.launch(transformed_l1, transformed_l2, output=y[:num_tokens])
+        symm_buffer.launch(
+            transformed_l1, transformed_l2, output=y[:num_tokens], num_tokens=num_tokens
+        )
         if sync:
             torch.cuda.synchronize()
         return None
 
-    symm_buffer.launch(transformed_l1, transformed_l2)
+    symm_buffer.launch(transformed_l1, transformed_l2, num_tokens=num_tokens)
     out = symm_buffer.output_activation[:num_tokens]
     if y is None:
         if sync:
