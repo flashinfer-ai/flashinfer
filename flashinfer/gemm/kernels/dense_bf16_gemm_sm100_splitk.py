@@ -544,10 +544,6 @@ def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
     )
 
 
-#: Rank that gathers partials and stores the output.
-OWNER_RANK = 0
-
-
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
@@ -585,10 +581,6 @@ class SplitKDenseGemmKernel:
                 f"{values_per_thread} "
                 "values per epilogue thread; remote stores require a multiple of 4"
             )
-        self.mailbox_elements = (
-            (tactic.split_k - 1) * self.epilog_threads * values_per_thread
-        )
-        self.expected_transaction_bytes = self.mailbox_elements * _FP32_BYTES
         # Per owner rank: the (first, count) chunks it reduces and stores.
         self.owner_chunks = _owner_chunks(tactic)
         self.reduce_owners = len(self.owner_chunks)
@@ -1050,8 +1042,9 @@ class SplitKDenseGemmKernel:
         # (8 at mma_m 64, 4 at mma_m 128). The peer store needs it as tokens.
         tokens_per_chunk = self.cta_n // (cute.size(rmem_layout) // _CHUNK_VALUES)
         if cutlass.const_expr(self.split_k > 1):
-            assert cute.size(rmem_layout) == self.mailbox_elements // (
-                (self.split_k - 1) * self.epilog_threads
+            assert (
+                cute.size(rmem_layout)
+                == (self.cta_m * self.cta_n) // self.epilog_threads
             )
 
             # Send to remote DSMEM: this rank's partials of every other owner's chunks.

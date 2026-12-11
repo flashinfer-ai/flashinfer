@@ -78,7 +78,6 @@ from ...gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     _MBARRIER_BYTES,
     _SMEM_CAPACITY_BYTES,
     _TMEM_POINTER_BYTES,
-    OWNER_RANK,
     SplitKDenseGemmKernel,
     SplitKTactic,
     _align_up,
@@ -99,6 +98,9 @@ __all__ = [
 
 #: HC branch count; the kernels are specialized for exactly four branches.
 _HC_COUNT = 4
+
+#: Rank that gathers partials and stores the output.
+OWNER_RANK = 0
 
 #: Largest token count served by the low-M route.
 _MAX_ROWS = 24
@@ -170,6 +172,11 @@ class _HCSumStateGemmKernel(SplitKDenseGemmKernel):
         rms_inv_h: float,
     ) -> None:
         super().__init__(tactic=tactic, use_pdl=use_pdl, has_bias=False)
+        values_per_thread = (tactic.mma_m * tactic.mma_n) // self.epilog_threads
+        self.mailbox_elements = (
+            (tactic.split_k - 1) * self.epilog_threads * values_per_thread
+        )
+        self.expected_transaction_bytes = self.mailbox_elements * _FP32_BYTES
         self.gate = gate
         self.epilogue_scale = epilogue_scale
         self.epilogue_aux_start = epilogue_aux_start
