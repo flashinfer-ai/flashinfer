@@ -237,12 +237,12 @@ def row_persistent_sparse_mla_kernel(
     sqs = smem.allocate_tensor(
         fp8, qstage_layout.outer, 1024, qstage_layout.inner
     )  # (96, 512)
-    # Two 96-row RoPE-Q A tiles; the M128 MMA reads 32 rows past each tile (S rows of the
-    # padding heads, never used), into the next buffer / the P^T stages.
-    qr_storage = smem.allocate_array(fp8, 2 * HEADS * D_ROPE, byte_alignment=1024)
+    # Two RoPE-Q A tiles of 128 rows each: TMA fills rows 0-95 and the M128 MMA also
+    # reads rows 96-127 (S rows of the padding heads, never used), which nothing writes.
+    qr_storage = smem.allocate_array(fp8, 2 * 128 * D_ROPE, byte_alignment=1024)
     sqr = cute.make_tensor(
         cute.recast_ptr(qr_storage, qrope_layout.inner, fp8),
-        cute.append(qrope_layout.outer, cute.make_layout(2, stride=HEADS * D_ROPE)),
+        cute.append(qrope_layout.outer, cute.make_layout(2, stride=128 * D_ROPE)),
     )
     sp = smem.allocate_tensor(
         fp8,
