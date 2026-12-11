@@ -43,6 +43,7 @@ def test_geometry_form_checks_and_derived_widths():
         (dict(QWEN38_27B, num_v_heads=40), "multiple of"),
         (dict(QWEN38_27B, conv_kernel=1), "at least 2"),
         (dict(QWEN38_27B, norm_eps=0.0), "norm_eps"),
+        (dict(QWEN38_27B, output_gate="relu"), "output_gate"),
     ):
         with pytest.raises(ValueError, match=match):
             Qwen35GdnGeometry(**bad)
@@ -64,6 +65,11 @@ def test_geometry_form_checks_and_derived_widths():
             (CPU, Qwen35GdnGeometry(**dict(QWEN38_27B, num_v_heads=32)), "verify"),
             "geometry",
             "num_v_heads",
+        ),
+        (
+            (CPU, Qwen35GdnGeometry(**QWEN38_27B, output_gate="sigmoid"), "decode"),
+            "geometry",
+            "SiLU(z)",
         ),
         ((CPU, FROST, "decode"), "device", "no CUDA device"),
         (("not a device", FROST, "verify"), "device", "no CUDA device"),
@@ -184,9 +190,10 @@ class _Recorder:
         self.prepared += 1
 
     def run(self, inputs):
-        inputs.out.view(torch.uint8).fill_(1)
-        if inputs.out_bf16 is not None:
-            inputs.out_bf16.fill_(2.0)
+        if inputs.out.dtype == torch.bfloat16:
+            inputs.out.fill_(2.0)
+        else:
+            inputs.out.view(torch.uint8).fill_(1)
         self.ran.append(inputs)
 
 
@@ -271,15 +278,18 @@ def test_registry_and_plan_cache_with_a_fake_backend(fake_backend):
         **_tensors(SMALL, 4, 1, "decode"), geometry=SMALL, backend="fake"
     )
     tv = _tensors(SMALL, 2, 4, "verify")
-    out = torch.empty(8, 4, 16, dtype=torch.float8_e4m3fn)
-    out_bf16 = torch.empty(8, 4, 16, dtype=torch.bfloat16)
+    out = torch.empty(8, 4, 16, dtype=torch.bfloat16)
+    # a BF16 output: no scale (a given one is not passed on)
     ret = qwen_3_5_gdn_block_verify(
-        **tv, geometry=SMALL, backend="fake", out=out, out_bf16=out_bf16
+        **dict(tv, out_scale=None), geometry=SMALL, backend="fake", out=out
     )
-    assert ret is out and bool((out_bf16 == 2.0).all())
+    assert ret is out and bool((out == 2.0).all())
     assert len(fake_backend) == 4
     inputs = fake_backend[-1].ran[-1]
     assert inputs.num_accepted_tokens is tv["num_accepted_tokens"]
+    assert inputs.out_scale is None
+    qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, backend="fake", out=out)
+    assert fake_backend[-1].ran[-1].out_scale is None
 
     # an explicit plan; a plan of another form is refused
     plan = prepare_qwen_3_5_gdn_block(
@@ -317,6 +327,8 @@ def test_registry_and_plan_cache_with_a_fake_backend(fake_backend):
         ),
         ("state_indices", torch.zeros(3, dtype=torch.int64), "state_indices must be"),
         ("out_scale", torch.ones(2), "one-element"),
+        ("out_scale", None, "an FP8 out needs out_scale"),
+        ("out", torch.empty(3, 4, 16, dtype=torch.float16), "out must be"),
     ],
 )
 def test_bind_inputs_names_the_operand(fake_backend, name, value, match):

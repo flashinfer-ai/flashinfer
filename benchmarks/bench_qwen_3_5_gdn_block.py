@@ -15,9 +15,12 @@ serving chain the block replaces lives in the serving framework.
     python benchmarks/bench_qwen_3_5_gdn_block.py --backends cutedsl --ba-input --verify-requests
 
 ``--ba-input``: the calls pass b and a precomputed (``ba``, ``[rows, 2 Hv]``) instead of ``hidden`` and ``ba_weight``.
+``--output bf16``: the calls write the BF16 normed value instead of its FP8 quantization. ``--output-gate sigmoid``:
+Qwen4's output gate.
 """
 
 import argparse
+import dataclasses
 import importlib
 import itertools
 import statistics
@@ -51,7 +54,7 @@ GEOMETRIES = {
 }
 
 
-def make_inputs(g, form, requests, tokens, device, ba_input=False):
+def make_inputs(g, form, requests, tokens, device, ba_input=False, output="fp8"):
     hv, hk, dk, dv, k = (
         g.num_v_heads,
         g.num_k_heads,
@@ -76,10 +79,16 @@ def make_inputs(g, form, requests, tokens, device, ba_input=False):
         ssm_state=torch.randn(slots, hv, dv, dk, device=device) * 0.1,
         state_indices=idx.view(requests, tokens) if form == "verify" else idx,
         norm_weight=(1 + 0.2 * torch.randn(dv, device=device)).bfloat16(),
-        out_scale=torch.tensor([0.05], device=device),
+        out_scale=torch.tensor([0.05], device=device) if output == "fp8" else None,
         conv_state=conv,
         conv_weight=(torch.randn(c, k, device=device) * 0.3).bfloat16(),
-        out=torch.empty(rows, hv, dv, dtype=torch.float8_e4m3fn, device=device),
+        out=torch.empty(
+            rows,
+            hv,
+            dv,
+            dtype=torch.float8_e4m3fn if output == "fp8" else torch.bfloat16,
+            device=device,
+        ),
     )
     if ba_input:
         del x["hidden"], x["ba_weight"]
@@ -105,7 +114,9 @@ def touched_bytes(g, rows, ba_input=False):
     return state + weights + activations + rows * c * g.conv_kernel * 2
 
 
-def time_plan(plan, g, form, requests, tokens, device, props, ba_input=False):
+def time_plan(
+    plan, g, form, requests, tokens, device, props, ba_input=False, output="fp8"
+):
     # Cold L2 by rotating whole input sets inside the graph: the utility's
     # clone-based rotation would make the strided qkv / z views contiguous, a
     # different binding than serving passes.
@@ -121,7 +132,8 @@ def time_plan(plan, g, form, requests, tokens, device, props, ba_input=False):
         ),
     )
     sets = [
-        make_inputs(g, form, requests, tokens, device, ba_input) for _ in range(n_sets)
+        make_inputs(g, form, requests, tokens, device, ba_input, output)
+        for _ in range(n_sets)
     ]
     for x in sets:
         plan.run(**x)
@@ -144,10 +156,14 @@ def main():
     p.add_argument("--verify-requests", nargs="*", type=int, default=[1, 2, 4])
     p.add_argument("--verify-tokens", type=int, default=6)
     p.add_argument("--ba-input", action="store_true")
+    p.add_argument("--output", choices=["fp8", "bf16"], default="fp8")
+    p.add_argument("--output-gate", choices=["silu", "sigmoid"], default="silu")
     args = p.parse_args()
     for m in args.register:
         importlib.import_module(m)
-    geometry = GEOMETRIES[args.geometry]
+    geometry = dataclasses.replace(
+        GEOMETRIES[args.geometry], output_gate=args.output_gate
+    )
 
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
@@ -197,6 +213,7 @@ def main():
                     device,
                     props,
                     args.ba_input,
+                    args.output,
                 )
         cells = [
             f"{statistics.median(times[b]) * 1e3:>9.2f} us"

@@ -82,9 +82,10 @@ class Qwen35GdnPlanSpec:
 class Qwen35GdnInputs:
     """One call's tensors after :func:`bind_inputs` checked them against the plan's spec: what a runner reads.
 
-    ``out`` is always a tensor (the caller's or the plan's); ``out_bf16`` is ``None`` unless the caller asked for the
-    BF16 normed value. ``cu_seqlens`` / ``num_accepted_tokens`` are set on ``verify`` only. A ``ba_input`` plan's
-    inputs carry ``ba`` and ``hidden`` / ``ba_weight`` are ``None``; any other plan's the reverse.
+    ``out`` is always a tensor (the caller's or the plan's FP8 buffer): BF16 (the normed value y) or FP8 E4M3 (y /
+    ``out_scale``); ``out_scale`` is ``None`` for a BF16 ``out``. ``cu_seqlens`` / ``num_accepted_tokens`` are set on
+    ``verify`` only. A ``ba_input`` plan's inputs carry ``ba`` and ``hidden`` / ``ba_weight`` are ``None``; any other
+    plan's the reverse.
     """
 
     qkv: torch.Tensor
@@ -96,11 +97,10 @@ class Qwen35GdnInputs:
     ssm_state: torch.Tensor
     state_indices: torch.Tensor
     norm_weight: torch.Tensor
-    out_scale: torch.Tensor
+    out_scale: Optional[torch.Tensor]
     conv_state: torch.Tensor
     conv_weight: torch.Tensor
     out: torch.Tensor
-    out_bf16: Optional[torch.Tensor] = None
     cu_seqlens: Optional[torch.Tensor] = None
     num_accepted_tokens: Optional[torch.Tensor] = None
     ba: Optional[torch.Tensor] = None
@@ -111,8 +111,8 @@ class Qwen35GdnRunner(Protocol):
 
     ``prepare(inputs)`` runs before every eager ``run`` and never under CUDA-graph capture: compile or specialize for
     this binding (strides, pointers' alignment); cheap when already done. It raises ``NotImplementedError`` for a
-    binding the backend does not serve. ``run(inputs)`` launches on the current stream, writes ``inputs.out`` (and
-    ``inputs.out_bf16`` when set) and updates ``conv_state`` / ``ssm_state`` in place; it must be capturable once
+    binding the backend does not serve. ``run(inputs)`` launches on the current stream, writes ``inputs.out`` (BF16 or
+    FP8, the only output a caller sees) and updates ``conv_state`` / ``ssm_state`` in place; it must be capturable once
     ``prepare`` saw an equivalent binding, and raise ``RuntimeError`` under capture otherwise.
     """
 
@@ -250,7 +250,6 @@ def bind_inputs(
     out,
     cu_seqlens=None,
     num_accepted_tokens=None,
-    out_bf16=None,
     ba=None,
 ) -> Qwen35GdnInputs:
     """Check one call's tensors against ``spec`` (typed ``ValueError`` naming the operand); see the README for the
@@ -292,11 +291,17 @@ def bind_inputs(
     A_log = _tensor(A_log, "A_log", (hv,), (a_dt,), dev)
     dt_bias = _tensor(dt_bias, "dt_bias", (hv,), (dt_dt,), dev)
     norm_weight = _tensor(norm_weight, "norm_weight", (dv,), (w_dt,), dev)
-    if not isinstance(out_scale, torch.Tensor) or out_scale.numel() != 1:
-        _fail(
-            "out_scale must be a one-element float32 tensor (the static FP8 output scale)"
-        )
-    out_scale = _tensor(out_scale, "out_scale", tuple(out_scale.shape), f32, dev)
+    out = _tensor(
+        out, "out", (rows, hv, dv), (torch.float8_e4m3fn, torch.bfloat16), dev
+    )
+    if out.dtype == torch.bfloat16:
+        out_scale = None  # y itself: no scale
+    else:
+        if not isinstance(out_scale, torch.Tensor) or out_scale.numel() != 1:
+            _fail(
+                "an FP8 out needs out_scale, a one-element float32 tensor (the static FP8 output scale)"
+            )
+        out_scale = _tensor(out_scale, "out_scale", tuple(out_scale.shape), f32, dev)
     conv_weight = _tensor(
         conv_weight, "conv_weight", (g.conv_dim, g.conv_kernel), bf16, dev
     )
@@ -342,9 +347,6 @@ def bind_inputs(
         num_accepted_tokens = _tensor(
             num_accepted_tokens, "num_accepted_tokens", (spec.requests,), i32, dev
         )
-    out = _tensor(out, "out", (rows, hv, dv), (torch.float8_e4m3fn,), dev)
-    if out_bf16 is not None:
-        out_bf16 = _tensor(out_bf16, "out_bf16", (rows, hv, dv), bf16, dev)
     return Qwen35GdnInputs(
         qkv=qkv,
         z=z,
@@ -359,7 +361,6 @@ def bind_inputs(
         conv_state=conv_state,
         conv_weight=conv_weight,
         out=out,
-        out_bf16=out_bf16,
         cu_seqlens=cu_seqlens,
         num_accepted_tokens=num_accepted_tokens,
         ba=ba,
@@ -409,18 +410,18 @@ class Qwen35GdnPlan:
         ssm_state: torch.Tensor,
         state_indices: torch.Tensor,
         norm_weight: torch.Tensor,
-        out_scale: torch.Tensor,
+        out_scale: Optional[torch.Tensor] = None,
         conv_state: torch.Tensor,
         conv_weight: torch.Tensor,
         cu_seqlens: Optional[torch.Tensor] = None,
         num_accepted_tokens: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
-        out_bf16: Optional[torch.Tensor] = None,
         ba: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Run one step on the current stream; returns the FP8 output (``out``, or the plan's own buffer, overwritten
-        by the next run). The plan's device must be the current CUDA device. A ``ba_input`` plan takes ``ba`` in place
-        of ``hidden`` and ``ba_weight``."""
+        """Run one step on the current stream; returns the output: ``out`` (BF16 y, or FP8 E4M3 y / ``out_scale``), or
+        the plan's own FP8 buffer when ``out`` is None (overwritten by the next run). ``out_scale`` is required for an
+        FP8 output and unused for a BF16 one. The plan's device must be the current CUDA device. A ``ba_input`` plan
+        takes ``ba`` in place of ``hidden`` and ``ba_weight``."""
         dev = self.spec.device
         if dev.type == "cuda" and torch.cuda.current_device() != dev.index:
             _fail(
@@ -444,7 +445,6 @@ class Qwen35GdnPlan:
             cu_seqlens=cu_seqlens,
             num_accepted_tokens=num_accepted_tokens,
             out=self._out if out is None else out,
-            out_bf16=out_bf16,
             ba=ba,
         )
         if _capturing():
@@ -666,7 +666,6 @@ def decode(
     geometry,
     backend=None,
     out=None,
-    out_bf16=None,
     plan=None,
     ba=None,
 ):
@@ -706,7 +705,6 @@ def decode(
         conv_state=conv_state,
         conv_weight=conv_weight,
         out=out,
-        out_bf16=out_bf16,
         ba=ba,
     )
 
@@ -730,7 +728,6 @@ def verify(
     geometry,
     backend=None,
     out=None,
-    out_bf16=None,
     plan=None,
 ):
     """See :func:`flashinfer.qwen_3_5_gdn_block.qwen_3_5_gdn_block_verify`."""
@@ -768,7 +765,6 @@ def verify(
         conv_state=conv_state,
         conv_weight=conv_weight,
         out=out,
-        out_bf16=out_bf16,
     )
 
 

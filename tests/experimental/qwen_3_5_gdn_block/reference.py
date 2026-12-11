@@ -8,8 +8,8 @@ Rounding points follow the fused chain: each conv tap product rounded to BF16 an
 {-1, 0, 1} and ``ba_weight`` in k/256 make every FP32 partial sum exact); beta = sigmoid(b), g = -exp(A_log) *
 softplus(a + dt_bias) (threshold 20); q and k L2-normalized with eps 1e-6 on the sum of squares, q scaled by
 1/sqrt(Dk); the gated delta rule in FP64; the core output rounded to BF16; the gated RMSNorm (over Dv, of the BF16
-core output, times the weight and SiLU(z)) rounded to BF16; then FP8 E4M3 of ``normed * (1 / out_scale)`` with
-saturation.
+core output, times the weight and the output gate SiLU(z) or sigmoid(z)) rounded to BF16; then FP8 E4M3 of
+``normed * (1 / out_scale)`` with saturation.
 
 The kernels evaluate the conv SiLU with ``ex2.approx`` (a few FP32 ulps from exact), so a conv output whose exact SiLU
 lies within 2^-16 relative of a BF16 rounding midpoint could round either way. :func:`condition_conv_inputs` moves the
@@ -221,8 +221,10 @@ def ba_projection(case: Case) -> torch.Tensor:
     return (case.hidden.double() @ case.ba_weight.double().T).float().bfloat16()
 
 
-def reference(case: Case, form: str):
-    """The fused chain on ``case``: ``(out_bf16, out_fp8, ssm_state, conv_state, live_rows)`` after one step."""
+def reference(case: Case, form: str, output_gate: str = "silu"):
+    """The fused chain on ``case`` with the norm's output gate ``output_gate`` (``"silu"`` or ``"sigmoid"``):
+    ``(normed_bf16, out_fp8, ssm_state, conv_state, live_rows)`` after one step."""
+    assert output_gate in ("silu", "sigmoid"), output_gate
     hv, dv, dk = case.ssm_state.shape[1:]
     hk_dk = (case.qkv.shape[1] - hv * dv) // 2
     hk = hk_dk // dk
@@ -266,7 +268,9 @@ def reference(case: Case, form: str):
                 ssm[dst[t]] = h.float()
             core = o.float().bfloat16().double()  # [Hv, Dv]
             inv = torch.rsqrt(core.square().mean(-1, keepdim=True) + case.eps)
-            gate = z[r]
-            out[r] = (core * inv * w * gate * torch.sigmoid(gate)).float().bfloat16()
+            gate = torch.sigmoid(z[r])
+            if output_gate == "silu":
+                gate = z[r] * gate
+            out[r] = (core * inv * w * gate).float().bfloat16()
             live[r] = True
     return out, quant_fp8(out, case.out_scale), ssm, conv, live

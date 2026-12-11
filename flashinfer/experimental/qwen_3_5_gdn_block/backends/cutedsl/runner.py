@@ -3,9 +3,9 @@
 """The cutedsl runner: a plan's checked inputs bound to ``gdn.CuteDslGdn`` (the BA-projection kernel) or, for a
 ``ba_input`` plan, ``gdn.CuteDslGdnBaInput`` (b and a precomputed).
 
-Both compile per binding (conv / SSM pool strides, parameter dtypes, whether a BF16 output is written) and launch with
-the row count as a runtime value; plans of one device, epsilon, geometry and input form share one instance and its
-compiled kernels.
+Both compile per binding (conv / SSM pool strides, parameter dtypes, the output dtype: BF16 or FP8) and launch with the
+row count as a runtime value; plans of one device, epsilon, output gate, geometry and input form share one instance
+and its compiled kernels.
 """
 
 from __future__ import annotations
@@ -33,19 +33,24 @@ _KERNELS_LOCK = threading.Lock()
 
 def _kernel(spec: Qwen35GdnPlanSpec) -> CuteDslGdn:
     g = spec.geometry
+    sigmoid_gate = g.output_gate == "sigmoid"
     if spec.ba_input:
-        key: tuple = (spec.device, g.norm_eps, g.num_v_heads, "ba_input")
+        key: tuple = (spec.device, g.norm_eps, sigmoid_gate, g.num_v_heads, "ba_input")
     else:
-        key = (spec.device, g.norm_eps, g.num_v_heads, g.d_model)
+        key = (spec.device, g.norm_eps, sigmoid_gate, g.num_v_heads, g.d_model)
     with _KERNELS_LOCK:
         if key not in _KERNELS:
             if spec.ba_input:
                 _KERNELS[key] = CuteDslGdnBaInput(
-                    spec.device, g.norm_eps, g.num_v_heads
+                    spec.device, g.norm_eps, g.num_v_heads, sigmoid_gate=sigmoid_gate
                 )
             else:
                 _KERNELS[key] = CuteDslGdn(
-                    spec.device, g.norm_eps, g.num_v_heads, g.d_model
+                    spec.device,
+                    g.norm_eps,
+                    g.num_v_heads,
+                    g.d_model,
+                    sigmoid_gate=sigmoid_gate,
                 )
         return _KERNELS[key]
 
@@ -70,7 +75,6 @@ class CuteDslDecodeRunner:
             x.norm_weight,
             x.out_scale,
             x.out,
-            x.out_bf16,
         )
 
     def prepare(self, inputs: Qwen35GdnInputs) -> None:

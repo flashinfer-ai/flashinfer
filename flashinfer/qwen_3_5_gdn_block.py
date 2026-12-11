@@ -3,8 +3,9 @@
 """Experimental: the Qwen 3.5 GDN (gated delta net) block.
 
 The linear-attention sub-layer of a Qwen3.5-style model between its QKVZ projection and its out projection, in one
-launch per step: BA projection, causal conv + SiLU, gated delta rule over the SSM state pool, gated RMSNorm and static
-FP8 quantization of the output. Two forms:
+launch per step: BA projection, causal conv + SiLU, gated delta rule over the SSM state pool, gated RMSNorm (output
+gate SiLU(z) or sigmoid(z), ``Qwen35GdnGeometry.output_gate``), and one output: the BF16 normed value or its static FP8
+quantization. Two forms:
 
 * ``qwen_3_5_gdn_block_decode``: one token per request;
 * ``qwen_3_5_gdn_block_verify``: an MTP verify step, T tokens per request (the per-token state layout).
@@ -182,14 +183,13 @@ def qwen_3_5_gdn_block_decode(
     ssm_state: torch.Tensor,
     state_indices: torch.Tensor,
     norm_weight: torch.Tensor,
-    out_scale: torch.Tensor,
+    out_scale: Optional[torch.Tensor],
     conv_state: torch.Tensor,
     conv_weight: torch.Tensor,
     *,
     geometry: "Qwen35GdnGeometry",
     backend: Optional[str] = None,
     out: Optional[torch.Tensor] = None,
-    out_bf16: Optional[torch.Tensor] = None,
     plan: Optional["Qwen35GdnPlan"] = None,
     ba: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -219,8 +219,9 @@ def qwen_3_5_gdn_block_decode(
         ``[rows]`` int32.
     norm_weight : torch.Tensor
         ``[Dv]`` gated-RMSNorm weight, float32 or bfloat16.
-    out_scale : torch.Tensor
-        One-element float32 static FP8 scale: ``out = fp8(normed / out_scale)``.
+    out_scale : Optional[torch.Tensor]
+        One-element float32 static FP8 scale, ``out = fp8(normed / out_scale)``: required for an FP8 ``out``, unused
+        (may be ``None``) for a BF16 ``out``.
     conv_state : torch.Tensor
         ``[num_slots, C, K - 1]`` bf16 view of the conv-state pool, oldest column first (any strides).
     conv_weight : torch.Tensor
@@ -229,9 +230,8 @@ def qwen_3_5_gdn_block_decode(
     backend : Optional[str]
         ``None``: the plan's backend, else ``"frost"``.
     out : Optional[torch.Tensor]
-        ``[rows, Hv, Dv]`` float8_e4m3fn contiguous; default: the plan's buffer (overwritten by its next run).
-    out_bf16 : Optional[torch.Tensor]
-        ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value before quantization.
+        ``[rows, Hv, Dv]`` contiguous, the one output: bfloat16 receives the normed value, float8_e4m3fn its static
+        quantization; default: the plan's FP8 buffer (overwritten by its next run).
     plan : Optional[Qwen35GdnPlan]
         A prepared plan; default: the cached plan of this shape.
     ba : Optional[torch.Tensor]
@@ -242,7 +242,7 @@ def qwen_3_5_gdn_block_decode(
     Returns
     -------
     torch.Tensor
-        The FP8 output ``[rows, Hv, Dv]``.
+        The output ``[rows, Hv, Dv]`` (``out``, or the plan's FP8 buffer).
     """
     from .experimental.qwen_3_5_gdn_block import api as _impl
 
@@ -262,7 +262,6 @@ def qwen_3_5_gdn_block_decode(
         geometry=geometry,
         backend=backend,
         out=out,
-        out_bf16=out_bf16,
         plan=plan,
         ba=ba,
     )
@@ -281,14 +280,13 @@ def qwen_3_5_gdn_block_verify(
     cu_seqlens: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
     norm_weight: torch.Tensor,
-    out_scale: torch.Tensor,
+    out_scale: Optional[torch.Tensor],
     conv_state: torch.Tensor,
     conv_weight: torch.Tensor,
     *,
     geometry: "Qwen35GdnGeometry",
     backend: Optional[str] = None,
     out: Optional[torch.Tensor] = None,
-    out_bf16: Optional[torch.Tensor] = None,
     plan: Optional["Qwen35GdnPlan"] = None,
 ) -> torch.Tensor:
     """One MTP verify step (``T`` tokens per request, ``rows = requests * T``) of the GDN block, with the per-token
@@ -315,7 +313,7 @@ def qwen_3_5_gdn_block_verify(
     Returns
     -------
     torch.Tensor
-        The FP8 output ``[rows, Hv, Dv]``.
+        The output ``[rows, Hv, Dv]`` (``out``, or the plan's FP8 buffer).
     """
     from .experimental.qwen_3_5_gdn_block import api as _impl
 
@@ -337,6 +335,5 @@ def qwen_3_5_gdn_block_verify(
         geometry=geometry,
         backend=backend,
         out=out,
-        out_bf16=out_bf16,
         plan=plan,
     )

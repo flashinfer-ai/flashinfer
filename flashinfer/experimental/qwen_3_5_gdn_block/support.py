@@ -32,14 +32,19 @@ DECLINE_KINDS: Tuple[str, ...] = (
 )
 
 
+#: the activations of the gated RMSNorm's output gate z
+OUTPUT_GATES = ("silu", "sigmoid")
+
+
 @dataclass(frozen=True)
 class Qwen35GdnGeometry:
     """The GDN sub-layer's shape at this tensor-parallel rank.
 
     Qwen3.8-27B at TP 1: ``Qwen35GdnGeometry(d_model=5120, num_v_heads=48, num_k_heads=16, head_k_dim=128,
-    head_v_dim=128, conv_kernel=4)``. ``norm_eps`` is the gated RMSNorm epsilon (compiled into a plan). The constructor
-    checks the form of the fields; which geometries a backend serves is that backend's admission
-    (:func:`qwen_3_5_gdn_block_support`).
+    head_v_dim=128, conv_kernel=4)``. ``norm_eps`` is the gated RMSNorm epsilon and ``output_gate`` the activation of
+    its output gate z, ``"silu"`` (Qwen3.5) or ``"sigmoid"`` (Qwen4: the checkpoint config's ``output_gate_type``); both
+    are compiled into a plan. The constructor checks the form of the fields; which geometries a backend serves is that
+    backend's admission (:func:`qwen_3_5_gdn_block_support`).
     """
 
     d_model: int
@@ -49,6 +54,7 @@ class Qwen35GdnGeometry:
     head_v_dim: int
     conv_kernel: int
     norm_eps: float = 1e-6
+    output_gate: str = "silu"
 
     def __post_init__(self):
         for name in (
@@ -76,6 +82,10 @@ class Qwen35GdnGeometry:
         if isinstance(self.norm_eps, bool) or not float(self.norm_eps) > 0.0:
             raise ValueError(
                 f"Qwen35GdnGeometry: norm_eps must be > 0, got {self.norm_eps!r}"
+            )
+        if self.output_gate not in OUTPUT_GATES:
+            raise ValueError(
+                f"Qwen35GdnGeometry: output_gate must be one of {OUTPUT_GATES}, got {self.output_gate!r}"
             )
 
     @property

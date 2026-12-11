@@ -55,6 +55,24 @@ def _outputs(rows, device):
     )
 
 
+def _two_calls(call, case, rows, device):
+    """``call(tensors, out)`` once per output type (FP8, then BF16 without a scale) on the same inputs: ``(q, y, ssm,
+    conv)`` with the FP8 call's pools, which the BF16 call's equal."""
+    pools = []
+    q, y = _outputs(rows, device)
+    for out in (q, y):
+        ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
+        tensors = _tensors(case, ssm, conv)
+        if out is y:
+            tensors["out_scale"] = None
+        assert call(tensors, out) is out
+        pools.append((ssm, conv))
+    torch.cuda.synchronize()
+    (ssm, conv), (ssm_b, conv_b) = pools
+    assert torch.equal(ssm, ssm_b) and torch.equal(conv, conv_b)
+    return q, y, ssm, conv
+
+
 def _check(case, q, out, ssm, conv):
     ref_out, ref_q, ref_ssm, ref_conv, live = reference(case, "verify")
     diff = (out.float() - ref_out.float()).abs()
@@ -94,14 +112,17 @@ def test_verify_matches_reference(frost_device, requests, T, sm_policy):
         plan._runner.kernel.sms = (
             B200_SMS  # the wrapper's launch policy input, before the first compile
         )
-    ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
-    q, out = _outputs(rows, frost_device)
-    ret = qwen_3_5_gdn_block_verify(
-        **_tensors(case, ssm, conv), geometry=GEOMETRY, out=q, out_bf16=out, plan=plan
+    _check(
+        case,
+        *_two_calls(
+            lambda t, out: qwen_3_5_gdn_block_verify(
+                **t, geometry=GEOMETRY, out=out, plan=plan
+            ),
+            case,
+            rows,
+            frost_device,
+        ),
     )
-    assert ret is q
-    torch.cuda.synchronize()
-    _check(case, q, out, ssm, conv)
 
 
 def test_verify_cuda_graph_replay_matches_eager(frost_device):
@@ -115,17 +136,18 @@ def test_verify_cuda_graph_replay_matches_eager(frost_device):
         requests=requests,
         tokens_per_request=T,
     )
-    ssm_a, conv_a = case.ssm_state.clone(), case.conv_state.clone()
-    q_a, out_a = _outputs(rows, frost_device)
-    plan.run(**_tensors(case, ssm_a, conv_a), out=q_a, out_bf16=out_a)
+    q_a, out_a, ssm_a, conv_a = _two_calls(
+        lambda t, out: plan.run(**t, out=out), case, rows, frost_device
+    )
 
-    ssm_b, conv_b = case.ssm_state.clone(), case.conv_state.clone()
-    q_b, out_b = _outputs(rows, frost_device)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        plan.run(**_tensors(case, ssm_b, conv_b), out=q_b, out_bf16=out_b)
-    graph.replay()
-    torch.cuda.synchronize()
+    def captured(tensors, out):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            plan.run(**tensors, out=out)
+        graph.replay()
+        return out
+
+    q_b, out_b, ssm_b, conv_b = _two_calls(captured, case, rows, frost_device)
     assert torch.equal(q_a.view(torch.uint8), q_b.view(torch.uint8))
     assert torch.equal(out_a, out_b)
     assert torch.equal(ssm_a, ssm_b) and torch.equal(conv_a, conv_b)

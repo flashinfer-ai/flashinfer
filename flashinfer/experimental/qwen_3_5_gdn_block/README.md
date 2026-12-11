@@ -18,9 +18,12 @@ hidden [d_model] --BA projection (ba_weight rows 0..Hv-1 -> b, Hv..2Hv-1 -> a), 
 beta = sigmoid(b);  g = -exp(A_log) * softplus(a + dt_bias)            (softplus threshold 20)
 q = q / sqrt(|q|^2 + 1e-6) / sqrt(Dk);  k = k / sqrt(|k|^2 + 1e-6)
 S = exp(g) S;  S += beta (v - S k) k^T;  o = S q                       (S: [Dv, Dk] per V head, FP32)
-o -> BF16;  y = BF16(o * rsqrt(mean_Dv(o^2) + norm_eps) * norm_weight * silu(z))
-out = FP8_E4M3(satfinite(y * fp32(1 / out_scale)))                      (static per-tensor scale)
+o -> BF16;  y = BF16(o * rsqrt(mean_Dv(o^2) + norm_eps) * norm_weight * gate(z))
+gate = silu (Qwen3.5) or sigmoid (Qwen4), geometry.output_gate
+out = y (bf16 out)  or  FP8_E4M3(satfinite(y * fp32(1 / out_scale)))   (float8_e4m3fn out, static per-tensor scale)
 ```
+
+A call writes one output, `out`, whose dtype selects it: BF16 `y` or its FP8 quantization.
 
 Two forms, each its own plan:
 
@@ -30,7 +33,9 @@ Two forms, each its own plan:
 | verify | `qwen_3_5_gdn_block_verify` | MTP verify, `T = 1 + drafts` tokens per request, `rows = requests * T` | per-token state layout: request `n` with `a = num_accepted_tokens[n]` starts from slot `state_indices[n, a - 1]` and writes the state after token `t` to slot `state_indices[n, t]`; its conv slot `state_indices[n, 0]` holds `T + K - 2` columns, the history is columns `a - 1 .. a + K - 3`, and the slot becomes `[old[a : a + K - 2], x_0 .. x_{T-1}]` |
 
 b and a may instead come precomputed: a decode call passes `ba` (`[rows, 2 Hv]`, the BA projection's BF16 output) in
-place of `hidden` and `ba_weight`, which then are `None`, and runs a plan built with `ba_input=True`.
+place of `hidden` and `ba_weight`, which then are `None`, and runs a plan built with `ba_input=True`. `qkv`, `z` and
+`ba` need only their last dimension contiguous, so all three can be views of one projection output (`[rows, q | k |
+v | z | b | a]`) without a copy.
 
 A decode row with slot `<= 0`, or a verify request whose source slot `state_indices[n, a - 1]` is `<= 0`, is padding:
 zero outputs, no state touched. A verify slot `state_indices[n, t] <= 0` (`t > 0`) skips that state write. A live
@@ -51,15 +56,14 @@ verify request needs `state_indices[n, 0] > 0` and every request carries exactly
 | `cu_seqlens` (verify) | `[requests + 1]` | int32 | contiguous |
 | `num_accepted_tokens` (verify) | `[requests]` | int32 | contiguous, each in `[1, T]` |
 | `norm_weight` | `[Dv]` | fp32 or bf16 | contiguous |
-| `out_scale` | one element | fp32 | the static FP8 scale (`out = fp8(y / out_scale)`) |
+| `out_scale` | one element | fp32 | the static FP8 scale (`out = fp8(y / out_scale)`); required for an FP8 `out`, unused (may be `None`) for a BF16 `out` |
 | `conv_state` | decode `[num_slots, C, K - 1]`; verify `[num_slots, C, T + K - 2]` | bf16 | a view, oldest column first; FROST verify needs it channel-contiguous (stored `[num_slots, L, C]`) |
 | `conv_weight` | `[C, K]` | bf16 | contiguous; tap `K - 1` multiplies the newest input |
-| `out` (optional) | `[rows, Hv, Dv]` | float8_e4m3fn | contiguous; default: the plan's buffer, overwritten by its next run |
-| `out_bf16` (optional) | `[rows, Hv, Dv]` | bf16 | contiguous; also receive `y` before quantization |
+| `out` (optional) | `[rows, Hv, Dv]` | bf16 or float8_e4m3fn | contiguous; the one output: `y`, or its FP8 quantization; default: the plan's FP8 buffer, overwritten by its next run |
 
 Every tensor lives on the plan's device (the current CUDA device) and is 16-byte aligned. Device-side values (slot
 ids, offsets, accepted counts) are not read on the host; slot ids must be valid in both pools. The dtypes of `A_log`,
-`dt_bias` and `norm_weight` are part of a plan.
+`dt_bias` and `norm_weight` are part of a plan, and so are the geometry's `norm_eps` and `output_gate`.
 
 ## Plans, the cache and CUDA graphs
 
@@ -101,13 +105,13 @@ def build_fn(spec):  # spec: api.Qwen35GdnPlanSpec
 api.register_backend("my_backend", support_fn, build_fn)
 ```
 
-The runner receives an `api.Qwen35GdnInputs` (the checked tensors of the table above; `out` always set, `out_bf16`
-`None` unless asked, `cu_seqlens` / `num_accepted_tokens` on verify only, `ba` set and `hidden` / `ba_weight` `None`
-for a `ba_input` plan):
+The runner receives an `api.Qwen35GdnInputs` (the checked tensors of the table above; `out` always set, BF16 or FP8,
+`out_scale` `None` for a BF16 `out`, `cu_seqlens` / `num_accepted_tokens` on verify only, `ba` set and `hidden` /
+`ba_weight` `None` for a `ba_input` plan):
 
 - `prepare(inputs)`: before every eager run, never under capture; compile or specialize for this binding (strides,
   alignment) and be cheap when already done. Raise `NotImplementedError` for a binding the backend does not serve.
-- `run(inputs)`: launch on `torch.cuda.current_stream()`, write `inputs.out` (and `inputs.out_bf16` when set), update
+- `run(inputs)`: launch on `torch.cuda.current_stream()`, write `inputs.out` (the only output), update
   `conv_state` and `ssm_state` in place with the semantics above (including padding rows / requests). Capturable once
   `prepare` saw an equivalent binding; raise `RuntimeError` under capture otherwise.
 
@@ -123,7 +127,8 @@ CTAs per V head at one row, 1 from two rows on) and `gdn_verify.py` (`FrostGdnVe
 conv, the per-token state layout, no programmatic dependent launch) are ported byte-identical in code from the serving
 branch they were validated in (only headers, docstrings and comments changed); `admission.py` is the lightweight gate
 and `runner.py` binds a plan's inputs to the two wrappers (whose compiled kernels are shared by every plan that compiles
-the same code).
+the same code). The kernels gate the norm with SiLU(z) only (`output_gate="sigmoid"` is declined) and write both an FP8
+and a BF16 output: the runner binds the caller's `out` to the one of its dtype and its own scratch buffer to the other.
 
 Served: decode at up to 65535 rows (one grid row per request, CUDA's grid Y limit); verify at `2 <= T <= 10` tokens per request for one request and `2 <= T <= 8` from
 two requests on, up to 4 requests (the fused conv's envelope; a grid within one wave would admit more, which no current
@@ -139,17 +144,30 @@ work unit is one (token, V head): its two FP32 state tiles (64 head_dim_v rows x
 
 - the load warp streams each unit's inputs and its two state tiles into shared-memory rings (6 tile stages) with bulk
   copies;
-- two helper warps run the conv, the q / k L2 norm, the gates and the gated RMSNorm with FP8 output;
+- two helper warps run the conv, the q / k L2 norm, the gates and the gated RMSNorm (gate SiLU(z) or sigmoid(z), a
+  compile-time choice), then store the one output: BF16 `y`, or its FP8 quantization (the dtype of `out`, also a
+  compile-time choice);
 - one compute warpgroup updates the state tiles in place;
 - the store warp writes the tiles and the new conv state back;
 - a 4-warp BA warpgroup computes each unit's b and a (`hidden ba_weight^T`), every warp a quarter of `d_model`.
 
 A `ba_input` plan (b and a precomputed) runs a second kernel built from the same code without the BA warpgroup: the
 load warp also copies each unit's row of `ba` into its input stage and the v helper reads b and a there (8 warps, 256
-threads per CTA; any `d_model`). Given the BA projection's BF16 output it matches the first kernel bit for bit. It keeps
-one compute warpgroup: two compute warpgroups (384 threads), each on half the rows of every tile, were measured no
-faster at either geometry and 1-128 rows, and slower by 1.2-2.1 % at 35B with 4-8 rows (B200, SM clock locked at
-1965 MHz).
+threads per CTA; any `d_model`). With the state ring it keeps one compute warpgroup: two compute warpgroups
+(384 threads), each on half the rows of every tile, were measured no faster at either geometry and 1-128 rows, and
+slower by 1.2-2.1 % at 35B with 4-8 rows (B200, SM clock locked at 1965 MHz).
+
+At small row counts the `ba_input` kernel takes two other paths, chosen by the host from the row count (each compiles
+separately):
+
+- direct state, while every unit is a single-unit claim and the units fit in one CTA per SM (on a 148-SM B200: 35B up
+  to 4 rows, 27B up to 3): one unit per CTA and no state ring; two compute warpgroups (384 threads) each load one tile
+  of the unit's state from global memory into registers at kernel start, overlapping the input loads and the conv, and
+  store it back once the norm is done;
+- pair tiles, while two CTAs per unit fit (35B: up to 2 rows, 27B: 1): direct state on a cluster of two CTAs per unit,
+  one tile each, so each SM moves half the state. Both CTAs run the unit's helpers; the norm's two partial sums of
+  squares are exchanged between the CTAs (`st.async`), and rank 0 writes the conv history after rank 1's copy of it
+  landed.
 
 A claim is either an item's R units (R = V heads / K heads: one CTA reads the item's q / k conv history, convolves it
 once and writes it back) or a single unit (an item's R units may run on R CTAs; each convolves q / k, and an `atom.inc`
@@ -163,10 +181,14 @@ warp's slot table.
 
 `tests/experimental/qwen_3_5_gdn_block/` (GPU modules skip unless the device is cc 10.0 and the probe serves it):
 
-- `test_support.py` (CPU): geometry form checks, typed declines of the probe (which never raises), the FROST
-  step-shape envelope, typed plan-time errors, the registry and plan cache with a fake backend, operand checks,
+- `test_support.py` (CPU): geometry form checks (including `output_gate`), typed declines of the probe (which never
+  raises; FROST declines the sigmoid gate), the FROST step-shape envelope, typed plan-time errors, the registry and plan
+  cache with a fake backend (a BF16 `out` reaches the runner without a scale), operand checks (an FP8 `out` without
+  `out_scale`, an `out` of another dtype),
   `ba_input` plans (FROST's decline, cutedsl's admission without the `d_model` rule, the `ba` operand checks and the
   plan match), and that importing the API and probing load no kernel.
+Every GPU case makes one call per output type (FP8, then BF16 without a scale) on the same inputs.
+
 - `test_frost_decode.py`: rows 1, 2, 3, 4, 8, 16, 64 (the last row a padding row from two rows on); FP32 `dt_bias` /
   norm weight with a dim-first conv pool; a CUDA-graph replay bitwise equal to the eager run.
 - `test_frost_verify.py`: requests 1, 2, 4 x T 4, 6 (the last request a padding request from two on, random accepted
@@ -174,10 +196,11 @@ warp's slot table.
   pool the fused conv cannot read.
 - `test_cutedsl_decode.py`: the 27B and 35B-A3B geometries x rows 1, 2, 3, 4, 8, 16, 32, 64, 128 x both conv
   pool layouts (the last row a padding row from two rows on; on a 148-SM B200 rows 1-4 use single-unit claims, 32 item
-  claims with a last round of single units, the others item claims); FP32 parameters without a BF16 output; CUDA-graph
-  replays bitwise equal to the eager run at 4 and 32 rows; each with `hidden` + `ba_weight` and with `ba`; and the
-  `ba` kernel against the BA-projection kernel at both geometries and the 9 row counts, every output and both pools
-  bit for bit.
+  claims with a last round of single units, the others item claims); the sigmoid gate at 1, 4 and 32 rows; FP32
+  parameters with the plan's own FP8 output; CUDA-graph replays bitwise equal to the eager run at 1, 4 and 32 rows;
+  each with `hidden` + `ba_weight` and with `ba` (with `ba`, rows 1-4 take the pair-tile and direct-state paths); the
+  `ba` kernel's path per row count; and pair tiles against direct state on one CTA (pools bit for bit, outputs within
+  one BF16 ulp).
 
 The reference (`reference.py`) is pure torch: the whole chain with the kernels' rounding points, the recurrence in
 FP64. Inputs are small-magnitude and seeded; `hidden` in {-1, 0, 1} and `ba_weight` in k/256 make the BA projection
@@ -185,8 +208,8 @@ exact before its BF16 rounding, and conv inputs whose exact SiLU lies within 2^-
 moved (the kernels' SiLU uses `ex2.approx`), so the reference's q / k / v equal the kernels'. Tolerances are the ones
 the kernels were validated with against the unfused op chain: FP8 bytes agree on more than 99.9% of live outputs, the
 BF16 `y` within 2^-6 relative + 1e-3, the conv pool bitwise, written SSM slots within 1e-4 of the FP64 recurrence,
-other slots untouched, padding outputs zero; and the FP8 output bitwise equal to the static quantization of the
-kernel's own BF16 `y`. The tests pass on a B200 (cc 10.0, 148 SMs) with nvidia-cutlass-dsl 4.8.0 and torch 2.14
+other slots untouched, padding outputs zero; and the FP8 output bitwise equal to the static quantization of the BF16
+`y` a second call on the same inputs wrote. The tests pass on a B200 (cc 10.0, 148 SMs) with nvidia-cutlass-dsl 4.8.0 and torch 2.14
 (cu130).
 
 ## Not in this draft (future work)
