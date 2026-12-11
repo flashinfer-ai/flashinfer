@@ -427,12 +427,15 @@ def test_group():
     assert os.environ["FLASHINFER_GPU_CAPACITY"] == "4"
     record = shared / {name!r}
     temporary = record.with_suffix(".tmp")
-    if os.environ.get("RANK", "0") == "0":
+    rank = int(os.environ.get("RANK", "0"))
+    if rank == 0:
         temporary.write_text(json.dumps(dict(devices=devices, port=port)))
         temporary.replace(record)
     deadline = time.monotonic() + 30
     other = shared / {peer!r}
     if {serialized!r}:
+        if rank != 0:
+            return
         lock = shared / "active-group"
         descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
