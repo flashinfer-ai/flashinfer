@@ -112,6 +112,28 @@ def test_short_queries_over_long_caches_need_d128(monkeypatch, dim):
     assert route(monkeypatch, [129] * 4, [131072] * 4, **dims)
 
 
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+def test_small_pages_admit_long_d128_chunks(monkeypatch, cc, layout, page):
+    assert route(
+        monkeypatch, [2048, 512], [34816, 8704], cc=cc, layout=layout, page_size=page
+    )
+
+
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "qs, ks, dim",
+    [([128, 64], [8192, 8192], 128), ([2048], [34816], 64), ([2048], [34816], 256)],
+)
+def test_small_pages_keep_short_chunks_and_other_dims_on_fa2(
+    monkeypatch, page, qs, ks, dim
+):
+    assert not route(
+        monkeypatch, qs, ks, page_size=page, head_dim_qk=dim, head_dim_vo=dim
+    )
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -121,7 +143,8 @@ def test_short_queries_over_long_caches_need_d128(monkeypatch, dim):
         dict(head_dim_qk=96, head_dim_vo=96),
         dict(head_dim_qk=512, head_dim_vo=512),
         dict(page_size=128),
-        dict(page_size=8),
+        dict(page_size=3),
+        dict(page_size=12),
         dict(hq=4, hk=1),
         dict(hq=128, hk=8),
         dict(hk=3),

@@ -3782,6 +3782,11 @@ def _blackwell_paged_auto_cudnn(
     HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
     (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
     and lose to FA2.
+
+    Pages of 1 / 2 / 4 / 8 keys reach cuDNN for D128 chunks longer than 128
+    tokens: FA2 gathers such pages at a fraction of its page-16 speed while
+    cuDNN's paged plans do not. Short chunks and D64 / D256 at these pages stay
+    on FA2 (unmeasured or slower).
     """
     if not (
         layout in ("HND", "NHD")
@@ -3789,7 +3794,7 @@ def _blackwell_paged_auto_cudnn(
         and q_dtype in (torch.bfloat16, torch.float16)
         and head_dim_qk == head_dim_vo
         and head_dim_qk in (64, 128, 256)
-        and page_size in (16, 32, 64)
+        and page_size in (1, 2, 4, 8, 16, 32, 64)
         and batch > 0
         and 8 <= hq <= 64
         and hk > 0
@@ -3828,6 +3833,8 @@ def _blackwell_paged_auto_cudnn(
         work = hq * total_q * max_kv
         longest = max_kv
     short = max(queries) <= 128
+    if page_size < 16 and (short or head_dim_qk != 128):
+        return False
     group = hq // hk
     if short and not (
         layout == "HND"

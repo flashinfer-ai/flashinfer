@@ -682,6 +682,13 @@ _AUTO_CUDNN_D256_MIN_UNITS_REPLAY = 64
 _AUTO_CUDNN_D256_MAX_UNITS = 256
 _AUTO_CUDNN_D256_GROUPS = (4, 8, 16)
 
+# Single-token d128 at pages of 1 / 2 / 4 keys (B200 / B300 grids in
+# _auto_decode_prefers_cudnn): cuDNN beats fa2's tensor-core decode except in a
+# band of (batch, KV head) units around one wave, where long caches lose.
+_AUTO_CUDNN_SMALL_PAGES = (1, 2, 4)
+_AUTO_CUDNN_SMALL_PAGE_GROUPS = (4, 8)
+_AUTO_CUDNN_SMALL_PAGE_UNIT_GAP = (64, 256)
+
 
 def _auto_decode_prefers_cudnn(
     *,
@@ -755,6 +762,20 @@ def _auto_decode_prefers_cudnn(
     stay on fa2; groups of 1, 2 and 32 and the non-dividing groups are
     unmeasured or run the prefill tile and stay on fa2 as well.
 
+    Single-token decode of fp16 / bf16 head_dim-128 GQA models (groups 4 and
+    8) at pages of 1, 2 or 4 keys also goes to cuDNN, outside a band of
+    ``batch_size * num_kv_heads`` units strictly between 64 and 256: fa2's
+    page gather slows it there while cuDNN's decode engine holds its page-16
+    speed. Measured on B200 (1000 W) and B300 (1100 W), cuDNN 9.27, bf16,
+    CUDA-graph replay, kernel time, 32/8 and 64/8, pages 1 and 4, batch
+    1-128, 2k / 8k / 32k caches, cuDNN vs fa2's tensor-core decode: 1.03-1.30x
+    at 8-64 and 256-1024 units; at 128 units 1.12-1.19x with 2k caches but
+    0.89-1.01x with 8k / 32k caches, so the band stays on fa2. Against the
+    CUDA-core decode (``use_tensor_cores=False``) cuDNN is 1.4-5.4x faster in
+    every measured cell. Page 2 was measured at one point (b16, 8k, 0.98x,
+    inside the band). Multi-token rows, windows and other head dims and
+    groups at these pages stay on fa2.
+
     ``fa2_available=False`` says the plan has no fa2 kernel at all (multi-token
     rows without tensor cores: the CUDA-core decode kernel is single-token);
     cudnn then takes every plan its decode path can run (fp16 / bf16 d128 /
@@ -815,6 +836,16 @@ def _auto_decode_prefers_cudnn(
     if head_dim not in (128, 256):
         return False
     group = num_qo_heads // num_kv_heads
+    if page_size in _AUTO_CUDNN_SMALL_PAGES:
+        if (
+            head_dim != 128
+            or q_len_per_req != 1
+            or window_left >= 0
+            or group not in _AUTO_CUDNN_SMALL_PAGE_GROUPS
+        ):
+            return False
+        lo, hi = _AUTO_CUDNN_SMALL_PAGE_UNIT_GAP
+        return not lo < batch_size * num_kv_heads < hi
     if page_size <= 0 or page_size % 8 != 0:
         return False
     if not (128 % page_size == 0 or page_size % 128 == 0):
