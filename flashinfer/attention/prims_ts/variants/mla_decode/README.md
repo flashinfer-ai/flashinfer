@@ -194,12 +194,13 @@ store. Reducer and capacity rules: [runtime contract](../../docs/runtime_contrac
 - The 1CTA persistent/CLC work queue has no KV-split coordinate (not implemented).
 - Parallel reducer partial-O workspace below 2^31 elements (not implemented: 64-bit strides).
 - NVFP4 paths with heads other than 8, 16, 32, 64, 128 (not yet validated).
-- Row-persistent schedule: 96 heads only, since softmax uses TMEM lane quadrants 0-2 and the
-  gathers use quadrant 3 (structural). `max_topk <= 2048`, because the gather warps hold a row's
-  indices in registers (structural). Native E4M3 pool only; no LSE, sinks, extra pool, output
-  quantization, tensor scales or KV split (not implemented). Explicit `T > 0` only, because exact
-  rescaling serializes PV and correction (structural). `sm_107a` compile target only (not yet
-  validated on family targets).
+- Row-persistent schedule: 96 heads only, since O^T, the Q latent channels and S fill all 576
+  TMEM columns (hardware/ABI). `max_topk <= 2048`: the gather warps hold a row's indices in
+  registers (hardware/ABI). Native E4M3 pool only; no LSE, sinks, extra pool, output
+  quantization, tensor scales or KV split (not implemented). Explicit `T > 0` only: exact
+  rescaling would need an O^T correction per new row maximum, so those plans keep the split-KV
+  schedules (not implemented). `sm_107a` compile target only (not yet validated on family
+  targets).
 
 ## Source map
 
@@ -221,7 +222,7 @@ flowchart LR
 | [`sparse_plan.py`](sparse_plan.py) | Sparse plan resolution, D576 reload plan, output-quantization arguments |
 | [`kernel/selection.py`](kernel/selection.py), [`kernel/sparse_selection.py`](kernel/sparse_selection.py) | Dense 1CTA/2CTA choice; sparse profile choice and grid fill |
 | [`kernel/latency_1cta/`](kernel/latency_1cta) | `config.py` profiles, `kernel.py` task graphs, `tasks/` (`common`, `load`, `page_offsets`, `mma`, `softmax`, `correction`, `scheduler`), `resources/` SMEM Q/KV/P/page offsets and TMEM S/P/O/stats/correction, `reduction.py`, `parallel_reduction.py` |
-| [`kernel/row_persistent/`](kernel/row_persistent) | SM107 sparse H96 kernel without a task graph: `config.py` (tile, stage, TMEM and warp layout), `kernel.py` (warp roles and launch), `gather.py` (KV Gather4), `scheduler.py` (row lengths, the CLC row-id ring) |
+| [`kernel/row_persistent/`](kernel/row_persistent) | SM107 sparse H96 kernel without a task graph: `config.py` (tile, stage, TMEM and warp layout), `kernel.py` (warp roles and launch), `gather.py` (KV Gather4 and the Q row-window TMA), `scheduler.py` (row lengths, the CLC row-id ring) |
 | [`kernel/throughput_2cta/`](kernel/throughput_2cta) | `config.py`, `kernel.py`, `tasks/` (`common`, `load`, `mma`, `softmax`, `correction`, `epilogue`, `scheduler`), `resources/` (page window, SMEM Q/K/V/P, TMEM S/O/correction, GmemO), `work_queue.py`, `nvfp4_kv_load.py`, `work_partition.py`, reducers |
 | [`kernel/device/`](kernel/device) | Cache formats, NVFP4 records, gather, masks, context-parallel prefixes, output quantization, sparse indices, schedule helpers |
 

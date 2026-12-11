@@ -33,10 +33,10 @@ control (CLC); 64-key tiles:
   2 RoPE-Q A tiles, 3 P^T stages.
 
 Warps: 0-2 / 4-6 softmax (row = head = TMEM lane, keys 0..31 / 32..63 of the tile);
-8-11 correction + epilogue + Q-to-TMEM; 3, 7, 14, 15 KV gathers (16 rows each; warp 3 also
-runs the CLC row scheduler); 12 MMA; 13 Q TMA loads. P is E4M3 scaled by 448 * 2**-headroom relative to a lazily
-updated per-head anchor (``headroom`` = the plan's softmax_rescale_threshold_log2); O^T is
-rescaled only when an anchor moves.
+8-11 correction + epilogue + Q-to-TMEM; 3, 7, 14, 15 KV gathers (16 rows each;
+warp 3 also runs the CLC row scheduler); 12 MMA; 13 Q TMA loads. P is E4M3 scaled by
+448 * 2**-headroom relative to a lazily updated per-head anchor (``headroom`` = the plan's
+softmax_rescale_threshold_log2); O^T is rescaled only when an anchor moves.
 """
 
 from __future__ import annotations

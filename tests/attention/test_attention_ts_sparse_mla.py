@@ -3185,21 +3185,16 @@ def test_sparse_mla_global_scales_graph_replay(monkeypatch):
 def _row_persistent_target():
     if get_compute_capability(torch.device("cuda")) != (10, 7):
         return False
-    import cutlass
-    from packaging.version import Version
-
     from flashinfer.attention.prims_ts.common.hardware import (
         is_sm107a_compile_target,
     )
 
-    return Version(cutlass.__version__) >= Version("4.8.0") and (
-        is_sm107a_compile_target()
-    )
+    return is_sm107a_compile_target()
 
 
 _REQUIRES_ROW_PERSISTENT = pytest.mark.skipif(
     not torch.cuda.is_available() or not _row_persistent_target(),
-    reason="the row-persistent schedule requires SM107 and an sm_107a CuTe DSL >= 4.8",
+    reason="the row-persistent schedule requires SM107 and an sm_107a CuTe DSL target",
 )
 
 
@@ -3406,9 +3401,21 @@ def test_row_persistent_takeover_graph(row_persistent_launches):
     changed routes."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     rows, topk = 12 * sms + 5, 513
-    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192)
-    q = q.view(rows, 96, 576)
-    lengths = torch.randint(0, topk + 1, (rows,), device="cuda", dtype=torch.int32)
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192, seed=3)
+    # Channel 0 of every head scores pool rows 8190 / 8191 at +64 / +128 over the rest,
+    # about 5.8 binades each at softmax_scale 1/16: every third row moves its anchors
+    # (an O^T correction) on tile 1 and again on tile 4.
+    q = q.float().view(rows, 96, 576)
+    q[..., 0] = 1
+    q = q.to(torch.float8_e4m3fn)
+    kv[8190, 0], kv[8191, 0] = 64, 128
+    g = torch.Generator(device="cuda").manual_seed(5)
+    lengths = torch.randint(
+        0, topk + 1, (rows,), device="cuda", dtype=torch.int32, generator=g
+    )
+    lengths[1::50] = 0
+    lengths[::3] = topk
+    indices[::3, 64], indices[::3, 4 * 64] = 8190, 8191
     w = _row_persistent_plan(rows, topk)
     offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
