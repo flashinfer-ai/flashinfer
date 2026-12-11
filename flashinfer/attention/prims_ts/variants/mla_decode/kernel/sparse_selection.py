@@ -1218,3 +1218,102 @@ def sparse_policy_heads(heads, *, dtype, rope_dim):
     if dtype != "fp8" or rope_dim != 64:
         return heads
     return next((h for h in QUALIFIED_POLICY_HEADS if heads <= h), heads)
+
+
+# Row-persistent schedule (row_persistent/, SM107 sm_107a only): one CTA per SM serves
+# whole 96-head D576 E4M3 query rows from a native E4M3 pool with lazy per-head anchors
+# of T = softmax_rescale_threshold_log2 binades (the numerics an explicit T requests
+# from the schedules above). It has no KV split, LSE, sinks, extra pool or output
+# quantization; launches with fewer rows than ``min_rows`` keep the split-KV schedules.
+ROW_PERSISTENT_HEADS = 96
+ROW_PERSISTENT_ROPE_DIM = 64
+# The gather warps hold a row's indices in registers and unroll its tile loop.
+ROW_PERSISTENT_MAX_TOPK = 2048
+
+
+@dataclass(frozen=True)
+class RowPersistentProfile:
+    """Row-persistent schedule of one plan: its compile key (``max_topk``, the
+    canonical ``softmax_rescale_threshold_log2``) and the smallest launch, in query
+    rows, that uses it."""
+
+    min_rows: int
+    max_topk: int
+    rescale_threshold_log2: float
+
+
+def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:
+    """Smallest launch, in query rows, that uses the row-persistent schedule.
+
+    Without a KV split, small launches leave the split-KV schedules ahead. These
+    are measured R100 crossovers against PDL-enabled split-KV launches (decode rows
+    over disjoint HBM-resident KV, MTP and prefill rows sharing a request's KV),
+    not supported-shape limits: half a wave up to top-k 1024, three waves above.
+    """
+    if max_topk <= 1024:
+        return max(1, sm_count // 2)
+    return 3 * sm_count
+
+
+def select_sparse_mla_row_persistent(
+    *,
+    rows,
+    heads,
+    rope_dim,
+    dtype,
+    kv_cache_format,
+    max_topk,
+    max_extra_topk,
+    use_attention_sinks,
+    return_lse,
+    has_output_quant,
+    rescale_threshold,
+    host_scales,
+    native_sm107_target,
+    sm_count,
+):
+    """Return the plan's row-persistent profile, or ``None`` to keep the others.
+
+    ``rescale_threshold`` is the canonical ``softmax_rescale_threshold_log2`` (``None``
+    without tuning). ``T = 0`` requests exact rescaling, which this schedule would
+    serve with an O^T correction per new row maximum, so it keeps the others.
+    ``host_scales`` means host-float softmax/output scales and a unit KV scale.
+    ``native_sm107_target`` means an SM107 device with an ``sm_107a`` compile target.
+    """
+    min_rows = resolve_row_persistent_min_rows(sm_count, max_topk)
+    if not (
+        native_sm107_target
+        and heads == ROW_PERSISTENT_HEADS
+        and rope_dim == ROW_PERSISTENT_ROPE_DIM
+        and dtype == "fp8"
+        and kv_cache_format == "native"
+        and 0 < max_topk <= ROW_PERSISTENT_MAX_TOPK
+        and max_extra_topk == 0
+        and not use_attention_sinks
+        and not return_lse
+        and not has_output_quant
+        and host_scales
+        and rescale_threshold is not None
+        and rescale_threshold > 0
+        and rows >= min_rows
+    ):
+        return None
+    return RowPersistentProfile(min_rows, max_topk, rescale_threshold)
+
+
+def select_row_persistent_launch(
+    profile, *, rows, has_lse, compact_query, output_scale
+):
+    """Whether one ``run()`` uses the row-persistent schedule.
+
+    It needs ``profile.min_rows`` rows, no caller LSE and a compact 16-byte aligned
+    query (read by TMA). The output scale is folded into ``scale / sum``, which stays
+    a normal float unless the scale is below ``2**-126 * 512 * max_topk``.
+    """
+    return (
+        profile is not None
+        and rows >= profile.min_rows
+        and not has_lse
+        and compact_query
+        and abs(output_scale) >= 2.0**-126 * 512.0 * profile.max_topk
+    )

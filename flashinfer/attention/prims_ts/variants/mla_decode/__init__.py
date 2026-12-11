@@ -70,6 +70,7 @@ from ...common.tensors import (
 from ...compile_cache import is_attention_kernel_cached
 from .launch import (
     COMPILE_OPTIONS,
+    ROW_PERSISTENT_COMPILE_OPTIONS,
     MLARuntime,
     MLAWorkspaceLayout,
     MLAWorkspaceViews,
@@ -81,8 +82,12 @@ from .launch import (
     validate_softmax_rescale_threshold_log2,
     derive_max_seq_len_q,
     compile_mla_decode,
+    compile_mla_row_persistent,
     get_compiled_mla_decode,
+    get_compiled_mla_row_persistent,
     launch_mla_decode,
+    launch_mla_row_persistent,
+    make_row_persistent_compile_spec,
     make_mla_workspace_layout,
     mla_kernel_compile_signature,
     normalize_mla_kv_cache,
@@ -103,6 +108,7 @@ from .launch import (
     validate_mla_query_head_extent,
     validate_mla_run_metadata,
 )
+from .kernel.sparse_selection import select_row_persistent_launch
 from .sparse_plan import (
     D576_HEAD_DIM,
     D576_V_DIM,
@@ -263,7 +269,10 @@ class BatchSparseMLADecodePagedTSWrapper:
         self.workspace_size_bytes = 0
 
     def is_kernel_cached(self) -> bool:
-        """Whether this plan's kernel has a matching on-disk export.
+        """Whether this plan's kernels have matching on-disk exports.
+
+        A plan that also selects the row-persistent schedule (see :meth:`plan`)
+        needs both exports.
 
         Call after `plan`, including `plan(compile=False)`. This scheduling hint
         neither loads nor builds a kernel. An executable plan still requires
@@ -274,8 +283,18 @@ class BatchSparseMLADecodePagedTSWrapper:
         if state is None:
             raise RuntimeError("plan() must be called before is_kernel_cached()")
         spec = state["compile_spec"]
+        row_spec = state.get("row_persistent_spec")
         with torch.cuda.device(state["device"]):
-            return is_attention_kernel_cached(
+            return (
+                row_spec is None
+                or is_attention_kernel_cached(
+                    "mla_decode",
+                    "row_persistent",
+                    row_spec,
+                    ROW_PERSISTENT_COMPILE_OPTIONS,
+                    functools.partial(compile_mla_row_persistent, row_spec),
+                )
+            ) and is_attention_kernel_cached(
                 "mla_decode",
                 "main",
                 spec,
@@ -399,8 +418,20 @@ class BatchSparseMLADecodePagedTSWrapper:
         dependent launch (PDL); each kernel waits in-kernel for the preceding
         grid before it reads its inputs. ``None`` (default) enables it on
         devices that support PDL.
+
+        On SM107 with an ``sm_107a`` compile target, plans with 96 heads, D576
+        E4M3 Q, a native E4M3 pool, ``max_topk <= 2048``, host-float scales, no
+        extra pool, sinks, LSE or output quantization, and an explicit
+        ``softmax_rescale_threshold_log2`` T > 0 also compile the row-persistent
+        schedule, with the numerics T requests from the other schedules (T binades
+        of anchor headroom, E4M3 P at ``448 * 2**-T``). ``run()`` uses it for
+        launches of at least its row threshold
+        (``kernel/sparse_selection.py``) with compact, 16-byte aligned Q, no
+        caller ``lse`` and an output scale of at least ``2**-126 * 512 * max_topk``;
+        other launches keep the split-KV schedules. ``tuning=None`` plans are
+        unaffected.
         """
-        (device, profile, spec, sections, byte_end, _, output_quant) = (
+        (device, profile, spec, sections, byte_end, _, output_quant, row_profile) = (
             resolve_sparse_mla_plan(
                 device,
                 batch_size,
@@ -422,6 +453,9 @@ class BatchSparseMLADecodePagedTSWrapper:
                 num_output_groups=num_output_groups,
                 tuning=tuning,
                 kv_lora_rank=kv_lora_rank,
+                softmax_scale=softmax_scale,
+                output_scale=output_scale,
+                kv_cache_scale=kv_cache_scale,
             )
         )
         softmax_scale = normalize_scale(
@@ -469,6 +503,11 @@ class BatchSparseMLADecodePagedTSWrapper:
                 kernel_signature=mla_kernel_compile_signature(kernel),
             )
         enable_pdl = _resolve_enable_pdl(enable_pdl, device)
+        row_spec = (
+            make_row_persistent_compile_spec(device, row_profile, enable_pdl)
+            if row_profile is not None
+            else None
+        )
         if kernel.enable_pdl != enable_pdl:
             kernel = copy.copy(kernel)
             kernel.enable_pdl = enable_pdl
@@ -478,7 +517,13 @@ class BatchSparseMLADecodePagedTSWrapper:
                 kernel_signature=mla_kernel_compile_signature(kernel),
             )
         if not compile:
-            self.state = dict(device=device, compile_spec=spec, compiled=None)
+            self.state = dict(
+                device=device,
+                compile_spec=spec,
+                compiled=None,
+                row_persistent=row_profile,
+                row_persistent_spec=row_spec,
+            )
             self.workspace_size_bytes = byte_end
             return
 
@@ -491,6 +536,13 @@ class BatchSparseMLADecodePagedTSWrapper:
         }
         compiled = get_compiled_mla_decode(spec)
         self.state = dict(
+            row_persistent=row_profile,
+            row_persistent_spec=row_spec,
+            row_persistent_compiled=(
+                get_compiled_mla_row_persistent(row_spec)
+                if row_spec is not None
+                else None
+            ),
             reload_d576=reload_d576,
             device=device,
             batch_size=batch_size,
@@ -899,6 +951,27 @@ class BatchSparseMLADecodePagedTSWrapper:
                 total_q=rows if state["packed_query"] else None,
                 out_dtype=torch.bfloat16,
             )
+        if state["row_persistent"] is not None and select_row_persistent_launch(
+            state["row_persistent"],
+            rows=rows,
+            has_lse=lse is not None,
+            compact_query=query.is_contiguous() and query.data_ptr() % 16 == 0,
+            output_scale=output_scale,
+        ):
+            # Eligible plans have no LSE, sinks, extra pool or output quantization.
+            with torch.cuda.device(state["device"]):
+                launch_mla_row_persistent(
+                    state["row_persistent_compiled"],
+                    query,
+                    primary,
+                    si,
+                    sl,
+                    out,
+                    softmax_scale=softmax_scale,
+                    output_scale=output_scale,
+                    rows=rows,
+                )
+            return out
         plan_lse = lse is None and not state["return_lse"] and views is not None
         if plan_lse:
             views["lse"].clear()
@@ -2135,7 +2208,7 @@ def get_prims_ts_sparse_mla_decode_workspace_size(*plan_args, **plan_kwargs):
     """
     # PDL does not change the scratch layout.
     plan_kwargs.pop("enable_pdl", None)
-    _, _, _, _, size_bytes, _, _ = resolve_sparse_mla_plan(*plan_args, **plan_kwargs)
+    size_bytes = resolve_sparse_mla_plan(*plan_args, **plan_kwargs)[4]
     return size_bytes
 
 

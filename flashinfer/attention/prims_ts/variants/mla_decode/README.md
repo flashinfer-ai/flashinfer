@@ -45,7 +45,7 @@ kv_cache_format="nvfp4")`, then `run(q, cache, indices, lengths)`. The eager one
 | Final LSE | Optional, base 2 (`lse_mode="base2"`) | Optional, natural log (`return_lse=True`) |
 | Sinks | None | Optional FP32 `attention_sinks[H]` |
 | Global scales | `softmax_scale`, `output_scale` (default 1.0) | `softmax_scale` (default `1/sqrt(D)`), `output_scale`, `kv_cache_scale` (FP8 primary only) |
-| Scheduling | Automatic 1CTA/2CTA and runtime split-KV | Automatic sparse profile (1CTA Swap-AB/Keep-AB, 2CTA, D576 reload) |
+| Scheduling | Automatic 1CTA/2CTA and runtime split-KV | Automatic sparse profile (1CTA Swap-AB/Keep-AB, 2CTA, D576 reload); SM107 H96 D576 E4M3 with an explicit rescale threshold also row-persistent |
 
 Sparse cache recipes (`R` is the record size per token; NVFP4 and FP8 records are `uint8`):
 
@@ -127,6 +127,20 @@ Native D576 E4M3 H64/H128 plans without extra pool, sinks or `assume_valid_prefi
 Keep-AB reload schedule (K released before V is reloaded from L2; H128 only at four or more KV
 splits). The 1CTA persistent/CLC scheduler requires `split_kv=1`; split plans run nonpersistent.
 
+The row-persistent schedule ([kernel/row_persistent/](kernel/row_persistent), selected by
+`select_sparse_mla_row_persistent` in [kernel/sparse_selection.py](kernel/sparse_selection.py)) serves
+SM107 sparse plans (compile target `sm_107a`) with H96, D576 E4M3 Q, a native E4M3 pool,
+`max_topk <= 2048`, host-float scales, no extra pool, sinks, LSE or output quantization, and an
+explicit `MLAAttentionTuning(softmax_rescale_threshold_log2=T)` with `T > 0`. It keeps the numerics
+that T requests from the schedules above (T binades of anchor headroom, E4M3 P at `448 * 2**-T`);
+`tuning=None` plans are unaffected. Such plans also compile it, and `run()` uses it for launches
+of at least `resolve_row_persistent_min_rows` rows with compact Q, no caller `lse` and an output
+scale of at least `2**-126 * 512 * max_topk`; other launches keep the split-KV schedules. It
+launches one CTA per row; one resident CTA per SM serves whole rows and takes over the rows of
+CTAs that have not started through cluster launch control. It keeps Q's latent channels in TMEM
+(QK A operand) and computes PV as O^T (swap-AB, P^T shared by four d-blocks through the B
+collector).
+
 Static persistent 2CTA launches use up to the physical cluster limit. The
 compilation key retains that limit, so different row buckets that choose
 the same profile reuse one compiled kernel. BF16 persistent 2CTA uses CLC
@@ -180,6 +194,13 @@ store. Reducer and capacity rules: [runtime contract](../../docs/runtime_contrac
 - The 1CTA persistent/CLC work queue has no KV-split coordinate (not implemented).
 - Parallel reducer partial-O workspace below 2^31 elements (not implemented: 64-bit strides).
 - NVFP4 paths with heads other than 8, 16, 32, 64, 128 (not yet validated).
+- Row-persistent schedule: 96 heads only. More heads do not fit, since O^T, the Q latent
+  channels and S fill all 576 TMEM columns (hardware/ABI); fewer are not implemented. `max_topk <= 2048`: the gather warps hold a row's indices in
+  registers (hardware/ABI). Native E4M3 pool only; no LSE, sinks, extra pool, output
+  quantization, tensor scales or KV split (not implemented). Explicit `T > 0` only: exact
+  rescaling would need an O^T correction per new row maximum, so those plans keep the split-KV
+  schedules (not implemented). `sm_107a` compile target only (not yet validated on family
+  targets).
 
 ## Source map
 
@@ -189,6 +210,7 @@ flowchart LR
   API --> SPP["sparse_plan.py"] --> SPOL["kernel/sparse_selection.py"] --> K2["kernel/throughput_2cta/"]
   POL --> K2
   SPOL --> K1
+  SPOL --> K3["kernel/row_persistent/"]
   K1 --> RT["kernel/reduction_topology.py"]
   K2 --> RT
 ```
@@ -196,10 +218,11 @@ flowchart LR
 | File | Owns |
 |---|---|
 | [`__init__.py`](__init__.py) | Public wrappers, one-shot helpers, workspace-size helpers, `MLAAttentionTuning` |
-| [`launch.py`](launch.py) | Dense validators, cached launch spec (policy, split count, workspace), compile, launch |
+| [`launch.py`](launch.py) | Dense validators, cached launch spec (policy, split count, workspace), compile, launch; row-persistent compile and launch |
 | [`sparse_plan.py`](sparse_plan.py) | Sparse plan resolution, D576 reload plan, output-quantization arguments |
 | [`kernel/selection.py`](kernel/selection.py), [`kernel/sparse_selection.py`](kernel/sparse_selection.py) | Dense 1CTA/2CTA choice; sparse profile choice and grid fill |
 | [`kernel/latency_1cta/`](kernel/latency_1cta) | `config.py` profiles, `kernel.py` task graphs, `tasks/` (`common`, `load`, `page_offsets`, `mma`, `softmax`, `correction`, `scheduler`), `resources/` SMEM Q/KV/P/page offsets and TMEM S/P/O/stats/correction, `reduction.py`, `parallel_reduction.py` |
+| [`kernel/row_persistent/`](kernel/row_persistent) | SM107 sparse H96 kernel without a task graph: `config.py` (tile, stage, TMEM and warp layout), `kernel.py` (warp roles and launch), `gather.py` (KV Gather4 and the Q row-window TMA), `scheduler.py` (row lengths, the CLC row-id ring) |
 | [`kernel/throughput_2cta/`](kernel/throughput_2cta) | `config.py`, `kernel.py`, `tasks/` (`common`, `load`, `mma`, `softmax`, `correction`, `epilogue`, `scheduler`), `resources/` (page window, SMEM Q/K/V/P, TMEM S/O/correction, GmemO), `work_queue.py`, `nvfp4_kv_load.py`, `work_partition.py`, reducers |
 | [`kernel/device/`](kernel/device) | Cache formats, NVFP4 records, gather, masks, context-parallel prefixes, output quantization, sparse indices, schedule helpers |
 
@@ -208,9 +231,11 @@ flowchart LR
 | Validated on | Stack |
 |---|---|
 | GB300 (SM103); NVFP4 paths also on Rubin (SM107) | PyTorch 26.08, CUDA 13.4, CuTe DSL 4.7.0 (correctness smoke on 4.8.1) |
+| Rubin R100 (SM107): row-persistent sparse schedule | PyTorch 2.9.1, CUDA 13.0, CuTe DSL 4.8.0 |
 
 ```bash
 pytest -q tests/attention/test_attention_ts_mla_decode.py tests/attention/test_attention_ts_mla_cp.py \
-  tests/attention/test_attention_ts_sparse_mla.py tests/jit/test_prims_ts_mla_prebuild.py \
+  tests/attention/test_attention_ts_sparse_mla.py tests/cpu/prims_ts/test_mla_row_persistent_selection.py \
+  tests/jit/test_prims_ts_mla_prebuild.py \
   tests/trace/test_prims_ts_global_scales.py
 ```
