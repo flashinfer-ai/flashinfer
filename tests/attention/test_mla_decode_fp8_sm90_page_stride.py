@@ -642,16 +642,32 @@ def test_tma_40bit_stride_bound_fails_closed():
 
 
 def test_repair_split_with_padded_page_stride():
-    """Large FP8 values (448.0) overflow the FP16 PV accumulator and trigger
-    repair_split(), which must also honor page_stride when reloading KV."""
+    """Splits >= 3 pages can overflow the packed-FP16 PV accumulator on a
+    3-to-1 same-sign run (192 * 448 = 86016 > 65504) and trigger
+    repair_split(). Assert the split planner reaches >= 4 pages/split and
+    recomputes accurately in FP32 (mean ~224 instead of saturated 448 or NaN)
+    while honoring padded page_stride."""
     _sm90_or_skip()
     device = torch.device("cuda:0")
+    sm = torch.cuda.get_device_properties(device).multi_processor_count
+    pages = 4 * sm
+    pps_split = (((pages + sm - 1) // sm) + 1) & ~1
+    assert pps_split >= 4, (
+        f"expected >= 3 pages/split to arm REPAIR_CHECK, got {pps_split}"
+    )
     page_stride = PAGE_BYTES + 1024
-    kv_lens = [192]
+    kv_lens = [pages * PAGE]
     batch = _make_workload(kv_lens, 6, page_stride, device, seed=31)
-    batch["q"].fill_(1.0)
-    batch["kv"][..., :CKV].fill_(448.0)
+    batch["q"].zero_()
+    # 3 pages of +448 followed by 1 page of -448 per 4-page split: FP16 WGMMA
+    # saturates to +inf after 3 pages (~86k), whereas FP32 repair_split recovers
+    # the exact balanced average of ~224.
+    sign = torch.where((torch.arange(pages, device=device) % 4) < 3, 448.0, -448.0)
+    batch["kv"][..., :CKV] = (
+        sign.view(pages, 1, 1).expand_as(batch["kv"][..., :CKV]).to(torch.float8_e4m3fn)
+    )
     batch["kv"][..., CKV:].fill_(0.0)
+    ref = _reference(batch)
     w = _plan_wrapper(batch, device, fp8q_backend="specialized")
     out = w.run(
         query=batch["q"],
@@ -660,5 +676,7 @@ def test_repair_split_with_padded_page_stride():
         ckv_scale=1.0,
         kpe_scale=1.0,
     )
+    assert _mla_dec_fp8q_sm90_stats()["runs_dispatched"] == 1
     assert torch.isfinite(out).all()
-    assert _matched_ratio(out, _reference(batch)) >= MATCHED
+    assert out.float().mean().item() < 300.0
+    assert _matched_ratio(out, ref) >= MATCHED
