@@ -45,6 +45,11 @@ from typing import Optional
 import torch as _torch
 
 from .cake_packed_kda_decode import run_packed_kda_decode
+from .kda_replayssm_spec_fold import (
+    commit_kda_replayssm_fold_sm103,
+    kda_replayssm_fold_sm103_supported,
+    prepare_kda_replayssm_fold_sm103,
+)
 
 packed_kda_decode = run_packed_kda_decode
 
@@ -131,6 +136,9 @@ except (ImportError, RuntimeError) as _kda_sm120_error:  # pragma: no cover
     run_kda_prefill_sm120 = None  # type: ignore
 
 __all__ = [
+    "commit_kda_replayssm_fold_sm103",
+    "kda_replayssm_fold_sm103_supported",
+    "prepare_kda_replayssm_fold_sm103",
     "run_fused_kda_decode",
     "run_fused_kda_decode_multitoken",
     "run_packed_kda_decode",
