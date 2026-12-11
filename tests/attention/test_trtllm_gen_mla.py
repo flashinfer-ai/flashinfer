@@ -4729,9 +4729,12 @@ def test_trtllm_batch_decode_mla_use_fp16_softmax(
 
 
 @pytest.fixture
-def functional_request():
+def functional_request(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA tensors")
+    # The dispatch tests read the SM100/SM103 routes; on SM107 backend="cake"
+    # hands E4M3 calls to the Rubin package first.
+    monkeypatch.setattr(core, "_cake_mla_is_rubin", lambda device: False)
     return dict(
         query=torch.empty(2, 1, 16, 576, dtype=torch.bfloat16, device="cuda"),
         kv_cache=torch.empty(4, 32, 576, dtype=torch.bfloat16, device="cuda"),
