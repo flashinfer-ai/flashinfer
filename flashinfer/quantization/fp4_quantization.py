@@ -1955,12 +1955,14 @@ def nvfp4_quantize(
             )
 
             warn_experimental_backend_once("nvfp4_quantize", "cake")
-            a_fp4, a_sf, per_token_scale = _cake_nvfp4_quantize_per_token(
-                _as_cuda(a),
-                a_global_sf,
-                out_scale=out_scale,
-                enable_pdl=enable_pdl,
-            )
+            a_cuda = _as_cuda(a)
+            with torch.cuda.device(a_cuda.device):
+                a_fp4, a_sf, per_token_scale = _cake_nvfp4_quantize_per_token(
+                    a_cuda,
+                    a_global_sf,
+                    out_scale=out_scale,
+                    enable_pdl=enable_pdl,
+                )
         else:
             raise ValueError(
                 f"Unknown backend: {backend}. Must be 'cuda', 'cute-dsl' or 'cake'."

@@ -295,15 +295,10 @@ _WRAPPER_CASES = [
 ]
 
 
-def _wrapper_target(name, backend):
-    del name, backend
-    return torch.device("cuda:3")
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("name,backend,kwargs", _WRAPPER_CASES)
 def test_wrapper_rejects_unsupported_launch_device(monkeypatch, name, backend, kwargs):
-    target = _wrapper_target(name, backend)
+    target = torch.device("cuda:3")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     capability_query = Mock(
         side_effect=lambda device: (9, 0) if device == target else (10, 0)
@@ -313,7 +308,7 @@ def test_wrapper_rejects_unsupported_launch_device(monkeypatch, name, backend, k
     monkeypatch.setattr(torch.Tensor, "item", item_read)
     if name == "nvfp4_quantize" and kwargs.get("per_token_activation"):
         kwargs = {"nvfp4_4over6": None, **kwargs}
-    x = SimpleNamespace(device=torch.device("cuda:3"), is_cuda=True)
+    x = SimpleNamespace(device=target, is_cuda=True)
     with pytest.raises(RuntimeError, match=f"{name} requires SM100 or newer; got SM90"):
         _quantize(name, x, backend, kwargs)
     capability_query.assert_called_once_with(target)
@@ -323,7 +318,7 @@ def test_wrapper_rejects_unsupported_launch_device(monkeypatch, name, backend, k
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("name,backend,kwargs", _WRAPPER_CASES)
 def test_wrapper_preserves_supported_launch_device(monkeypatch, name, backend, kwargs):
-    target = _wrapper_target(name, backend)
+    target = torch.device("cuda:3")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     capability_query = Mock(
         side_effect=lambda device: (10, 0) if device == target else (9, 0)
