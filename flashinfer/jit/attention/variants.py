@@ -173,6 +173,25 @@ attention_sink_decl = {
     "fa3": attention_sink_fa3_decl,
 }
 
+# The paged fa3 mainloop stages the bias tile with K and adds it to the logits
+# (SparseCollectiveMainloop::load, mma_f16); the variant only opts in.
+relative_bias_fa3_decl = r"""
+struct RelativeBias : AttentionVariantBase {
+  static constexpr bool use_rel_bias = true;
+  float sm_scale_log2;
+
+  template <typename MainloopParams, typename BlockCoord>
+  __device__ __host__ RelativeBias(const MainloopParams& params, const BlockCoord& block_coord) {
+    sm_scale_log2 = params.additional_params.sm_scale * math::log2e;
+  }
+
+  template <int NUM_ROWS_PER_THREAD>
+  __device__ auto GetAttentionUpdater() {
+    return OnlineSoftmax<NUM_ROWS_PER_THREAD, /*WITH_SCALE=*/true>(sm_scale_log2);
+  }
+};
+"""
+
 
 bidirectional_ranges_fa2_decl = r"""
 struct CausalBidirectionalRangesAttention : AttentionVariantBase {

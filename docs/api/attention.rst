@@ -184,6 +184,21 @@ rejected rather than ignored.
     .. automethod:: __init__
 
 
+Relative-Position Bias Prefill
+------------------------------
+
+.. currentmodule:: flashinfer.attention
+
+A paged batch-prefill wrapper (fa3, SM90) that adds a learned relative-position
+bias to the logits of keys within ``rel_extent`` of each query. The bias is read
+from the sheared table Inkling 2 builds, one tile per KV tile that meets the band.
+
+.. autoclass:: BatchPrefillWithRelativeBiasWrapper
+    :members:
+
+    .. automethod:: __init__
+
+
 Unified BatchAttention
 ----------------------
 

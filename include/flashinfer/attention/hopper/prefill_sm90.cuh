@@ -533,13 +533,18 @@ cudaError_t SinglePrefillWithKVCacheDispatched(Params& params, cudaStream_t stre
   }
   constexpr bool CAUSAL = MASK_MODE == MaskMode::kCausal;
   constexpr auto CTA_TILE_SIZE = getCTATileSize<HEAD_DIM_QK, HEAD_DIM_VO, CAUSAL>();
-  SinglePrefillWithKVCacheKernelTraitsDispatched<
-      AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
-                            /*CTA_Q_=*/get<0>(CTA_TILE_SIZE),
-                            /*CTA_KV_=*/get<1>(CTA_TILE_SIZE),
-                            /*NUM_STAGES_=*/2, typename Params::DTypeQ, typename Params::DTypeKV,
-                            typename Params::DTypeO, typename Params::IdType, AttentionVariant>,
-      LEFT_SLIDING_WINDOW, CAUSAL>(params, stream);
+  // Only the paged mainloop stages the relative bias.
+  if constexpr (variant_uses_rel_bias<AttentionVariant>::value) {
+    return cudaErrorNotSupported;
+  } else {
+    SinglePrefillWithKVCacheKernelTraitsDispatched<
+        AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
+                              /*CTA_Q_=*/get<0>(CTA_TILE_SIZE),
+                              /*CTA_KV_=*/get<1>(CTA_TILE_SIZE),
+                              /*NUM_STAGES_=*/2, typename Params::DTypeQ, typename Params::DTypeKV,
+                              typename Params::DTypeO, typename Params::IdType, AttentionVariant>,
+        LEFT_SLIDING_WINDOW, CAUSAL>(params, stream);
+  }
   cudaError_t status = cudaGetLastError();
   return status;
 }
@@ -554,13 +559,18 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params& params, bool enable_
   }
   constexpr bool CAUSAL = MASK_MODE == MaskMode::kCausal;
   constexpr auto CTA_TILE_SIZE = getCTATileSize<HEAD_DIM_QK, HEAD_DIM_VO, CAUSAL>();
-  BatchPrefillWithRaggedKVCacheKernelTraitsDispatched<
-      AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
-                            /*CTA_Q_=*/get<0>(CTA_TILE_SIZE),
-                            /*CTA_KV_=*/get<1>(CTA_TILE_SIZE),
-                            /*NUM_STAGES_=*/2, typename Params::DTypeQ, typename Params::DTypeKV,
-                            typename Params::DTypeO, typename Params::IdType, AttentionVariant>,
-      LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS>(params, stream);
+  // Only the paged mainloop stages the relative bias.
+  if constexpr (variant_uses_rel_bias<AttentionVariant>::value) {
+    return cudaErrorNotSupported;
+  } else {
+    BatchPrefillWithRaggedKVCacheKernelTraitsDispatched<
+        AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
+                              /*CTA_Q_=*/get<0>(CTA_TILE_SIZE),
+                              /*CTA_KV_=*/get<1>(CTA_TILE_SIZE),
+                              /*NUM_STAGES_=*/2, typename Params::DTypeQ, typename Params::DTypeKV,
+                              typename Params::DTypeO, typename Params::IdType, AttentionVariant>,
+        LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS>(params, stream);
+  }
   cudaError_t status = cudaGetLastError();
   return status;
 }

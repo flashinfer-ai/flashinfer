@@ -46,6 +46,17 @@ CUTLASS_DEVICE int get_swa_end_kv_tile_idx(int window_left, int q_tile_idx, cons
   return std::max(((q_tile_idx + 1) * CTA_Q + kv_len - qo_len - window_left) / CTA_KV, -1);
 }
 
+// Whether a (query tile, kv tile) pair holds a query/key pair with 0 <= pos - key < extent,
+// i.e. needs relative bias. The producer and the consumers must agree on it.
+template <int CTA_Q, int CTA_KV>
+CUTLASS_DEVICE bool rel_bias_tile_in_band(int q_tile_idx, int kv_tile_idx, int qo_len, int kv_len,
+                                          int extent) {
+  int pos_lo = q_tile_idx * CTA_Q + kv_len - qo_len;
+  int pos_hi = std::min((q_tile_idx + 1) * CTA_Q, qo_len) - 1 + kv_len - qo_len;
+  int key_lo = kv_tile_idx * CTA_KV;
+  return pos_hi >= key_lo && pos_lo - (key_lo + CTA_KV - 1) < extent;
+}
+
 template <typename TensorT>
 CUTLASS_HOST_DEVICE auto flatten_1(TensorT tensor) {
   Tensor tensor_flatten = cute::flatten(tensor);

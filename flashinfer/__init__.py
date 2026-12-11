@@ -34,6 +34,7 @@ from .attention import (
     BatchAttentionWithAttentionSinkWrapper as BatchAttentionWithAttentionSinkWrapper,
     BatchDecodeWithAttentionSinkWrapper as BatchDecodeWithAttentionSinkWrapper,
     BatchPrefillWithCausalBidirectionalRangesWrapper as BatchPrefillWithCausalBidirectionalRangesWrapper,
+    BatchPrefillWithRelativeBiasWrapper as BatchPrefillWithRelativeBiasWrapper,
 )
 from .autotune_cache import MeasurementPolicy as MeasurementPolicy
 from .autotune_cache import ReplayCoverage as ReplayCoverage
