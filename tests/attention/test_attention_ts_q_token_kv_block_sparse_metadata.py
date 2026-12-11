@@ -6146,6 +6146,202 @@ def test_fixed_query_lengths_match_explicit_metadata_and_replay(
 
 
 @_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("kv_dtype", "head_dim", "groups_per_request", "group_size", "request_lengths"),
+    (
+        # The README example: fixed G1 takes the direct Q1 route.
+        (torch.bfloat16, 128, 1, 1, (256, 100)),
+        # BF16 Q over D256 NVFP4 K/V takes the NVFP4 prims kernel.
+        (torch.uint8, 256, 2, 2, (300, 129)),
+    ),
+    ids=("bf16-d128-g1", "nvfp4-d256-g2"),
+)
+def test_fixed_q_writes_every_route_like_packed_q(
+    monkeypatch,
+    kv_dtype: torch.dtype,
+    head_dim: int,
+    groups_per_request: int,
+    group_size: int,
+    request_lengths: tuple[int, int],
+) -> None:
+    """Fixed [B, Nq, G, Hq, D] Q writes the output that packed Q writes.
+
+    Direct-Q1 and NVFP4 prims launches read the fixed-Q route offsets from the
+    plan. Outputs start as NaN, so an unwritten route fails. The fixed run is
+    also captured, by its prepared plan and by a fresh wrapper's first run,
+    and replayed with new queries.
+    """
+    import flashinfer.attention.prims_ts.common.workspace as prims_ts_workspace
+
+    batch, heads, kv_block_size, page_size, topk = 2, 16, 4, 16, 8
+    query_len = groups_per_request * group_size
+    rows = batch * query_len
+    max_seq_len_kv = max(request_lengths)
+    columns = (max_seq_len_kv + page_size - 1) // page_size
+    generator = torch.Generator(device="cuda").manual_seed(1210)
+    table = (
+        torch.randperm(batch * columns, generator=generator, device="cuda")
+        .to(torch.int32)
+        .view(batch, columns)
+    )
+    cache_shape = (batch * columns, 1, page_size)
+    kv_scale_factors = None
+    if kv_dtype == torch.uint8:
+        k_cache, v_cache = (
+            torch.randint(
+                0,
+                256,
+                (*cache_shape, head_dim // 2),
+                generator=generator,
+                device="cuda",
+            ).to(torch.uint8)
+            for _ in range(2)
+        )
+        k_scales, v_scales = (
+            (
+                torch.rand(
+                    (*cache_shape, head_dim // 16), generator=generator, device="cuda"
+                )
+                / 2
+            )
+            .add(0.05)
+            .to(torch.float8_e4m3fn)
+            for _ in range(2)
+        )
+        kv_scale_factors = (k_scales, _interleave_v_scale_factors(v_scales))
+    else:
+        k_cache, v_cache = (
+            torch.randn(
+                (*cache_shape, head_dim), generator=generator, device="cuda"
+            ).to(kv_dtype)
+            for _ in range(2)
+        )
+    fixed_q = torch.empty(
+        batch,
+        groups_per_request,
+        group_size,
+        heads,
+        head_dim,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    packed_q = fixed_q.view(rows, heads, head_dim)
+    seq_lens = torch.tensor(request_lengths, dtype=torch.int32, device="cuda")
+    requests = torch.arange(batch, dtype=torch.int32, device="cuda").repeat_interleave(
+        query_len
+    )
+    positions = torch.tensor(
+        [
+            length - query_len + j
+            for length in request_lengths
+            for j in range(query_len)
+        ],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    ids = torch.stack(
+        [
+            torch.roll(torch.arange(topk, dtype=torch.int32, device="cuda"), row % 7)
+            for row in range(rows)
+        ]
+    )
+    qo_indptr = torch.arange(0, rows + 1, group_size, dtype=torch.int32, device="cuda")
+
+    workspaces = {
+        packed: torch.zeros(
+            get_q_token_kv_block_sparse_workspace_size(
+                packed_q if packed else fixed_q,
+                k_cache,
+                table,
+                block_topk=topk,
+                max_seq_len_kv=max_seq_len_kv,
+                out_dtype=torch.bfloat16,
+                qo_indptr=qo_indptr if packed else None,
+                group_size=group_size,
+                kv_block_size=kv_block_size,
+            ),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        for packed in (False, True)
+    }
+
+    def planned_wrapper(packed: bool) -> QTokenKvBlockSparsePagedTSWrapper:
+        wrapper = QTokenKvBlockSparsePagedTSWrapper()
+        wrapper.plan(
+            batch * groups_per_request,
+            heads,
+            1,
+            head_dim,
+            kv_block_size,
+            page_size,
+            topk,
+            max_seq_len_kv,
+            device="cuda",
+            workspace_buffer=workspaces[packed],
+            group_size=group_size,
+            packed_query=packed,
+            q_dtype=torch.bfloat16,
+            kv_dtype=kv_dtype,
+            out_dtype=torch.bfloat16,
+        )
+        return wrapper
+
+    packed_wrapper = planned_wrapper(True)
+    expected = torch.empty_like(packed_q)
+    actual = torch.empty_like(fixed_q)
+
+    def run_fixed(wrapper: QTokenKvBlockSparsePagedTSWrapper) -> None:
+        wrapper.run(
+            fixed_q,
+            (k_cache, v_cache),
+            table,
+            ids,
+            seq_lens=seq_lens,
+            out=actual,
+            kv_scale_factors=kv_scale_factors,
+        )
+
+    def check(launch_fixed) -> None:
+        fixed_q.copy_(torch.randn(fixed_q.shape, generator=generator, device="cuda"))
+        expected.fill_(torch.nan)
+        packed_wrapper.run(
+            packed_q,
+            (k_cache, v_cache),
+            table,
+            ids,
+            requests,
+            positions,
+            qo_indptr=qo_indptr,
+            out=expected,
+            kv_scale_factors=kv_scale_factors,
+        )
+        actual.fill_(torch.nan)
+        launch_fixed()
+        torch.cuda.synchronize()
+        assert not expected.isnan().any()
+        unwritten = int(actual.isnan().sum())
+        assert unwritten == 0, f"{unwritten} of {actual.numel()} outputs unwritten"
+        torch.testing.assert_close(
+            actual.view_as(expected), expected, atol=1e-2, rtol=1e-2
+        )
+
+    def captured(wrapper: QTokenKvBlockSparsePagedTSWrapper):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run_fixed(wrapper)
+        return graph.replay
+
+    fixed_wrapper = planned_wrapper(False)
+    check(lambda: run_fixed(fixed_wrapper))
+    check(captured(fixed_wrapper))
+    # A fresh wrapper's first run prepares inside capture. Its plan() creates
+    # the offset table, so no eager run at this route count is needed.
+    monkeypatch.setattr(prims_ts_workspace, "STRIDED_OFFSET_CACHE", {})
+    check(captured(planned_wrapper(False)))
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
 def test_sparse_d192_full_head_stage(monkeypatch) -> None:
     """A full D192 stage preserves the output of the partial-band pipeline."""
     from dataclasses import replace
