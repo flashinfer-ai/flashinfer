@@ -682,6 +682,64 @@ _AUTO_CUDNN_D256_MIN_UNITS_REPLAY = 64
 _AUTO_CUDNN_D256_MAX_UNITS = 256
 _AUTO_CUDNN_D256_GROUPS = (4, 8, 16)
 
+_AUTO_TRTLLM_GEN_DECODE_DTYPES = (
+    (torch.bfloat16, torch.bfloat16),
+    (torch.float16, torch.float16),
+    (torch.float8_e4m3fn, torch.float8_e4m3fn),
+)
+
+
+def _auto_decode_prefers_trtllm_gen(
+    *,
+    compute_capability: Tuple[int, int],
+    q_data_type: torch.dtype,
+    kv_data_type: torch.dtype,
+    o_data_type: torch.dtype,
+    head_dim: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    page_size: int,
+    pos_encoding_mode: str,
+    logits_soft_cap: float,
+    fixed_split_size: Optional[int] = None,
+    disable_split_kv: bool = False,
+) -> bool:
+    """Whether ``backend="auto"`` should run this tensor-core decode plan on trtllm-gen.
+
+    On SM100 / SM103 trtllm-gen is the kernel ``trtllm_batch_decode_with_kv_cache``
+    runs, and it serves these rows at least as fast as fa2 and cuDNN: single-token and
+    multi-token (MTP) GQA decode at head_dim 64 / 128 / 256, with or without a sliding
+    window and attention sinks, for 16-bit Q / KV and for an e4m3 query over an e4m3
+    cache (which the fa2 tensor-core decode rejects off SM120), in HND pages of 16, 32
+    or 64 tokens. RoPE, soft-capping and fa2's explicit split controls (its
+    batch-invariance contract) keep the existing route.
+    """
+    if tuple(compute_capability) not in ((10, 0), (10, 3)):
+        return False
+    # The cuDNN rule's benchmarking override ("1") keeps reaching cuDNN.
+    if os.environ.get(_DECODE_AUTO_CUDNN_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
+    if (q_data_type, kv_data_type) not in _AUTO_TRTLLM_GEN_DECODE_DTYPES:
+        return False
+    if o_data_type not in (torch.bfloat16, torch.float16):
+        return False
+    if q_data_type != torch.float8_e4m3fn and o_data_type != q_data_type:
+        return False
+    if head_dim not in (64, 128, 256) or page_size not in (16, 32, 64):
+        return False
+    if num_kv_heads <= 0 or num_qo_heads % num_kv_heads != 0:
+        return False
+    if pos_encoding_mode != "NONE" or (logits_soft_cap or 0.0) > 0:
+        return False
+    return not (
+        (fixed_split_size is not None and fixed_split_size > 0) or disable_split_kv
+    )
+
 
 def _auto_decode_prefers_cudnn(
     *,
@@ -1716,7 +1774,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         # auto-resolved plan does not leak into a later token-head plan.
         self._requested_backend = backend
         self._cudnn_auto = False
-        self._cudnn_auto_frozen: Optional[bool] = None
+        self._auto_route_frozen: Optional[str] = None
 
         self._cute_dsl_wrapper = None
         if backend == "cute-dsl":
@@ -1806,12 +1864,55 @@ class BatchDecodeWithPagedKVCacheWrapper:
             replay_hint=self.is_cuda_graph_enabled,
         )
 
+    def _auto_prefers_trtllm_gen(
+        self,
+        q_data_type,
+        kv_data_type,
+        o_data_type,
+        head_dim,
+        num_qo_heads,
+        num_kv_heads,
+        page_size,
+        pos_encoding_mode,
+        logits_soft_cap,
+        *,
+        fixed_split_size: Optional[int] = None,
+        disable_split_kv: bool = False,
+        use_token_head_sf: bool = False,
+        user_block_tables: bool,
+    ) -> bool:
+        # A captured graph bakes the block table and max_kv_len of its plan; only
+        # a caller-owned table bounds every later replan (see the trtllm-gen plan).
+        if (
+            self._requested_backend != "auto"
+            or self._jit_module is not None
+            or not self.use_tensor_cores
+            or use_token_head_sf
+            or self._kv_layout != "HND"
+            or (self.is_cuda_graph_enabled and not user_block_tables)
+        ):
+            return False
+        return _auto_decode_prefers_trtllm_gen(
+            compute_capability=get_compute_capability(self.device),
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
+            o_data_type=o_data_type,
+            head_dim=head_dim,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            page_size=page_size,
+            pos_encoding_mode=pos_encoding_mode,
+            logits_soft_cap=logits_soft_cap,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+        )
+
     @property
     def resolved_backend(self) -> str:
         r"""The backend reported by this wrapper.
 
-        The last :meth:`plan` resolves ``backend="auto"`` to ``"cudnn"``
-        when the auto rule picked cuDNN, the tensor-core pick (``"fa2"`` / ``"fa3"``)
+        The last :meth:`plan` resolves ``backend="auto"`` to ``"trtllm-gen"`` or
+        ``"cudnn"`` when an auto rule picked it, the tensor-core pick (``"fa2"`` / ``"fa3"``)
         otherwise, ``"fa2"`` for the CUDA-core decode kernel. An explicit backend
         reports itself; a tensor-core ``auto`` wrapper reports ``"auto"`` before its
         first :meth:`plan`. An auto-selected XQA MTP plan reports ``"xqa"``;
@@ -2027,7 +2128,22 @@ class BatchDecodeWithPagedKVCacheWrapper:
             o_data_type = q_data_type
         o_data_type = canonicalize_torch_dtype(o_data_type)
 
-        if self._auto_prefers_cudnn(
+        if self._auto_prefers_trtllm_gen(
+            q_data_type,
+            kv_data_type,
+            o_data_type,
+            head_dim,
+            num_qo_heads,
+            num_kv_heads,
+            page_size,
+            pos_encoding_mode,
+            logits_soft_cap,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+            user_block_tables=user_block_tables,
+        ):
+            backend = "trtllm-gen"
+        elif self._auto_prefers_cudnn(
             q_data_type,
             kv_data_type,
             o_data_type,
@@ -2663,9 +2779,24 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 )
         self._use_token_head_sf = use_token_head_sf
 
-        # backend="auto" may resolve to cudnn; decided per plan() so that the
-        # q_len_per_req / buffer checks below already know the path.
-        cudnn_auto = self._auto_prefers_cudnn(
+        # backend="auto" may resolve to trtllm-gen or cudnn; decided per plan() so
+        # that the q_len_per_req / buffer checks below already know the path.
+        trtllm_auto = self._auto_prefers_trtllm_gen(
+            q_data_type,
+            kv_data_type,
+            o_data_type,
+            head_dim,
+            num_qo_heads,
+            num_kv_heads,
+            page_size,
+            pos_encoding_mode,
+            logits_soft_cap,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+            use_token_head_sf=use_token_head_sf,
+            user_block_tables=block_tables is not None,
+        )
+        cudnn_auto = not trtllm_auto and self._auto_prefers_cudnn(
             q_data_type,
             kv_data_type,
             o_data_type,
@@ -2692,25 +2823,33 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "disable_split_kv is not supported by CUDA-core decode; "
                 "use use_tensor_cores=True with backend='fa2'."
             )
-        # A rejected split option must leave the previous plan's route intact.
-        self._cudnn_auto = cudnn_auto
-        if self.is_cuda_graph_enabled:
+        auto_route = (
+            "cudnn" if cudnn_auto else "trtllm-gen" if trtllm_auto else "the fa2 path"
+        )
+        if (
+            self.is_cuda_graph_enabled
+            and self._auto_route_frozen is not None
+            and self._auto_route_frozen != auto_route
+        ):
             # The resolved backend is part of the frozen CUDA-graph shape: a
             # captured graph replays the kernels it was captured with, and
             # those read the metadata buffers of one path only.
-            if (
-                self._cudnn_auto_frozen is not None
-                and self._cudnn_auto_frozen != self._cudnn_auto
-            ):
-                raise ValueError(
-                    "backend='auto' is part of the frozen cudagraph shape: this "
-                    "wrapper was first planned on "
-                    f"{'cudnn' if self._cudnn_auto_frozen else 'the fa2 path'} and "
-                    f"this plan resolves to {'cudnn' if self._cudnn_auto else 'the fa2 path'}; "
-                    "keep block_tables, dtypes, window and q_len_per_req the same "
-                    "across plans, or use a separate wrapper."
-                )
-            self._cudnn_auto_frozen = self._cudnn_auto
+            raise ValueError(
+                "backend='auto' is part of the frozen cudagraph shape: this "
+                f"wrapper was first planned on {self._auto_route_frozen} and "
+                f"this plan resolves to {auto_route}; keep block_tables, dtypes, "
+                "window and q_len_per_req the same across plans, or use a "
+                "separate wrapper."
+            )
+        # A rejected split option must leave the previous plan's route intact.
+        self._cudnn_auto = cudnn_auto
+        if self.is_cuda_graph_enabled:
+            self._auto_route_frozen = auto_route
+        if self._requested_backend == "auto":
+            if trtllm_auto:
+                self._backend = "trtllm-gen"
+            elif self._backend == "trtllm-gen":
+                self._backend = "auto"
         if window_right != 0 and self._backend != "cute-dsl":
             raise NotImplementedError(
                 "BatchDecodeWithPagedKVCacheWrapper only supports window_right != 0 "
@@ -3031,6 +3170,11 @@ class BatchDecodeWithPagedKVCacheWrapper:
         elif self._backend == "trtllm-gen":
             assert logits_soft_cap == 0.0
             self._max_kv_len = kv_lens_arr_host.max().item()
+            if self._requested_backend == "auto" and self.is_cuda_graph_enabled:
+                # Captured once, replayed across replans: bound by the table width.
+                self._max_kv_len = max(
+                    self._max_kv_len, self._block_tables.shape[-1] * page_size
+                )
             # Allocated once per plan and reused across run() launches. The
             # trtllm-gen kernel self-resets the counters at the end of each
             # launch, so no per-launch re-zeroing is needed.
@@ -3043,7 +3187,10 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 )
             )
             required_size = len(kv_lens_arr_host)
-            if required_size > self._kv_lens_buffer.shape[0]:
+            if (
+                self._kv_lens_buffer is None
+                or required_size > self._kv_lens_buffer.shape[0]
+            ):
                 self._kv_lens_buffer = torch.empty(
                     (required_size,), dtype=torch.int32, device=self.device
                 )

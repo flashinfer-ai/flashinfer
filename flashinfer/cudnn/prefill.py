@@ -171,6 +171,19 @@ def _cudnn_supports_bounded_ragged(*, d128: bool = False) -> bool:
         return False
 
 
+def _cudnn_bounded_ragged_max_kv(head_dim_qk: int) -> int:
+    """KV length up to which the bounded declaration applies: FE's own d192/128
+    THD split bound where FE exposes one, else 32768."""
+    if head_dim_qk != 192 or not CUDNN_AVAILABLE:
+        return 32768
+    try:
+        from cudnn.sdpa.fwd import heuristics as _fe_heuristics
+
+        return int(getattr(_fe_heuristics, "THD_D192_SPLIT_MAX_KV", 32768))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return 32768
+
+
 def _cudnn_supports_shape_override() -> bool:
     if os.environ.get(_PREFILL_SHAPE_OVERRIDE_ENV, "1") == "0":
         return False
@@ -195,6 +208,7 @@ def _override_cache_shape(
     *,
     bounded_ragged: bool = False,
     bounded_batch: bool = False,
+    bounded_max_kv: int = 32768,
 ) -> tuple[int, int, int]:
     """Declared (batch, s_q, s_kv) of the override graph for a real (b, s_q,
     s_kv). q and kv are classed separately (a short-q / long-kv step must not
@@ -208,7 +222,7 @@ def _override_cache_shape(
         bounded_ragged
         and 1 <= batch_size <= 4
         and 2 <= max_seq_q <= 1024
-        and 2048 <= max_seq_kv <= 32768
+        and 2048 <= max_seq_kv <= bounded_max_kv
         and 4 * max_seq_q <= max_seq_kv
     ):
         cache_b, cache_q, cache_kv = (
@@ -1201,6 +1215,7 @@ class _PrefillMetadata:
     # insufficient: captured graphs can outlive later plan() calls.
     max_total_num_rows: Optional[int] = None
     _bounded_ragged: bool = False
+    _bounded_max_kv: int = 32768
     _bounded_paged: bool = False
     _bounded_batch: bool = False
     _token_offsets: bool = False
@@ -1261,8 +1276,13 @@ class _PrefillMetadata:
             and self.batch_offsets_q is not None
             and self.batch_offsets_q.device.type == "cuda"
             and get_compute_capability(self.batch_offsets_q.device)
-            in ((10, 0), (10, 7))
+            in (
+                ((10, 0), (10, 3), (10, 7))
+                if head_dim_qk == 192
+                else ((10, 0), (10, 7))
+            )
         )
+        self._bounded_max_kv = _cudnn_bounded_ragged_max_kv(head_dim_qk)
         if batch_offsets_units != "tokens":
             self.max_total_num_rows = None
             return self
@@ -1461,6 +1481,7 @@ class _PrefillMetadata:
                 self.max_sequence_kv,
                 bounded_ragged=self._bounded_ragged,
                 bounded_batch=self._bounded_batch,
+                bounded_max_kv=self._bounded_max_kv,
             )
         return None
 
