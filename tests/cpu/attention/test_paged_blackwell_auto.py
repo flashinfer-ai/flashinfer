@@ -13,6 +13,7 @@ import flashinfer.prefill as prefill
 pytestmark = pytest.mark.cpu_only
 
 FLOOR = 4 * 1024 * 1024
+SMALL_PAGE_FLOOR = 4 * 1024 * 1024
 
 
 def route(monkeypatch, qs, ks, *, cc=(10, 0), available=True, **changes):
@@ -132,6 +133,30 @@ def test_small_pages_keep_short_chunks_and_other_dims_on_fa2(
     assert not route(
         monkeypatch, qs, ks, page_size=page, head_dim_qk=dim, head_dim_vo=dim
     )
+
+
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(cc=(10, 7)),
+        dict(cc=(12, 0)),
+        dict(q_dtype=torch.float16, kv_dtype=torch.float16, o_dtype=torch.float16),
+    ],
+)
+def test_small_pages_keep_unmeasured_arches_and_dtypes_on_fa2(
+    monkeypatch, page, change
+):
+    assert not route(monkeypatch, [2048, 512], [34816, 8704], page_size=page, **change)
+
+
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+@pytest.mark.parametrize("q", [129, 512])
+def test_small_pages_keep_their_own_work_floor(monkeypatch, page, q):
+    for kv in range(q, 1 << 16, 1024 + q):
+        assert route(monkeypatch, [q], [kv], page_size=page) is (
+            causal_work(32, [q], [kv]) >= SMALL_PAGE_FLOOR
+        )
 
 
 @pytest.mark.parametrize(
