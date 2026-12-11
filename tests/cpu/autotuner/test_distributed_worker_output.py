@@ -1,28 +1,13 @@
-"""Exercise the real worker launcher with output larger than a pipe buffer."""
+"""Exercise the shared worker launcher with output larger than a pipe buffer."""
 
-import importlib.util
-from pathlib import Path
+import sys
 
 import pytest
 
-
-@pytest.fixture(scope="module")
-def worker_module():
-    path = Path(__file__).with_name("test_autotuner_distributed.py")
-    spec = importlib.util.spec_from_file_location("cache_worker_output_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from tests.autotuner.distributed_utils import run_rank_workers
 
 
-def test_cache_workers_can_write_before_peer_barrier(
-    tmp_path, monkeypatch, worker_module
-):
-    module = worker_module
-    monkeypatch.setattr(
-        module,
-        "_FINAL_SELECTION_WORKER_SRC",
-        """
+_WORKER = """
 import os, time
 from pathlib import Path
 rank = int(os.environ["RANK"])
@@ -33,9 +18,17 @@ deadline = time.monotonic() + 5
 while not all((root / str(i)).exists() for i in range(2)):
     assert time.monotonic() < deadline, "peer blocked before barrier"
     time.sleep(0.01)
-print("cache agreement OK", rank, flush=True)
-""",
+print("rendezvous OK", rank, flush=True)
+"""
+
+
+@pytest.mark.cpu_only
+def test_rank_workers_can_write_before_peer_barrier(tmp_path):
+    outputs, diagnostic = run_rank_workers(
+        tmp_path,
+        [[sys.executable, "-c", _WORKER]] * 2,
+        timeout=120,
+        CASE_ROOT=str(tmp_path),
     )
-    module.test_cache_hit_disagreement_reprofiles_together(
-        tmp_path, "final_rejected_no_borrow_and_retune", 2
-    )
+    for rank, output in enumerate(outputs):
+        assert f"rendezvous OK {rank}" in output, diagnostic
