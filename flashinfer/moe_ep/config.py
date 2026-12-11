@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class Sm107SharedExpertConfig:
+class _Mxfp8SharedExpertConfig:
     """A replicated MXFP8 shared FFN added to the routed output on each rank."""
 
     intermediate_size: int
@@ -54,6 +54,16 @@ class Sm107SharedExpertConfig:
             type(self.fc1_swizzle) is not int or self.fc1_swizzle < 0
         ):
             raise ValueError("shared fc1_swizzle must be a nonnegative integer or None")
+
+
+@dataclass(frozen=True)
+class Sm100SharedExpertConfig(_Mxfp8SharedExpertConfig):
+    """Configure a replicated MXFP8 FFN fused into Blackwell GenPhase."""
+
+
+@dataclass(frozen=True)
+class Sm107SharedExpertConfig(_Mxfp8SharedExpertConfig):
+    """Configure a replicated MXFP8 FFN fused into Rubin MegaMoE."""
 
 
 class EpAlgorithm(enum.Enum):

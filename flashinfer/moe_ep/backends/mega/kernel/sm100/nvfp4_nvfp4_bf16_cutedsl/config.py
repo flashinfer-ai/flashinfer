@@ -7,7 +7,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
 from flashinfer.moe_ep._compat import deprecated_aliases, legacy_finalize
-from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
+from flashinfer.moe_ep.config import (
+    FinalizeMode,
+    Sm100SharedExpertConfig,
+    validate_finalize_mode,
+)
+
+from ..shared_expert import validate_shared_config
 
 if TYPE_CHECKING:
     import torch
@@ -103,7 +109,10 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # selector requires fixed/offline-tuned knobs for this mode.
     finalize_mode: FinalizeMode = FinalizeMode.AUTO
 
+    shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
+        validate_shared_config(self)
         if type(self.batch_invariant) is not bool:
             raise ValueError("batch_invariant must be a bool.")
         if self.batch_invariant:

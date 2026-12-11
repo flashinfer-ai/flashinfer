@@ -100,8 +100,39 @@ def sampled_reference(
                 partial, dst=global_source, op=dist.ReduceOp.SUM, group=process_group
             )
         if source_rank == cfg.rank:
-            expected = partial[:count].to(torch.bfloat16)
-    return indices, expected
+            expected = partial[:count]
+    assert expected is not None
+    if getattr(cfg, "shared_expert", None) is not None:
+        shared = _sampled_shared_reference(symm_buffer, indices)
+        expected += shared.to(torch.bfloat16).float()
+    return indices, expected.to(torch.bfloat16)
+
+
+def _sampled_shared_reference(symm_buffer, indices):
+    """Evaluate the shared FFN locally on the same sampled rows."""
+    cfg = symm_buffer.config
+    l1, l2 = symm_buffer._shared_weights
+    x = symm_buffer.shared_x
+    sf = symm_buffer.shared_x_sf_linear
+    shared_ids = torch.zeros((indices.numel(), 1), dtype=torch.int32, device=x.device)
+    return compute_megamoe_reference_block_scaled(
+        x.view(torch.uint8)[indices].view(x.dtype),
+        sf.view(torch.uint8)[indices].view(sf.dtype),
+        shared_ids,
+        torch.ones_like(shared_ids, dtype=torch.float32),
+        l1[0].permute(0, 2, 1),
+        l1[1],
+        l2[0].permute(0, 2, 1),
+        l2[1],
+        quant_kind=cfg.shared_expert.kind,
+        local_expert_offset=0,
+        gate_up_clamp=cfg.gate_up_clamp,
+        apply_routing_weights_before_fc2=False,
+        weight_scales_are_swizzled=True,
+        return_fp32=True,
+        swiglu_alpha=cfg.swiglu_alpha,
+        swiglu_beta=cfg.swiglu_beta,
+    )
 
 
 def output_error(output, indices, expected) -> float:

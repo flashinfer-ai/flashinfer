@@ -191,6 +191,7 @@ from .config import (
     FleetParams,
     HandleParams,
     QuantType,
+    Sm100SharedExpertConfig,
 )
 from .core.bootstrap_utils import (
     bootstrap_comm_group,
@@ -258,6 +259,8 @@ from .weights import (
 )
 
 __all__ = [
+    "Sm100SharedExpertConfig",
+    "Sm100SharedExpertWeights",
     "Sm107SharedExpertConfig",
     "Sm107SharedExpertWeights",
     "AutoConfig",
@@ -546,6 +549,7 @@ from .backends.split.comm.nvlink_two_sided.communication import (  # noqa: E402
     NVLinkTwoSidedAlltoAll,
 )
 
+from .backends.mega.kernel.sm100.shared_expert import Sm100SharedExpertWeights
 from .backends.mega.kernel.sm107.shared_expert import (
     Sm107SharedExpertConfig,
     Sm107SharedExpertWeights,
