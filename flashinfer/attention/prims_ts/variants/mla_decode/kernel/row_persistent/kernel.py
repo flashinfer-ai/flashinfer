@@ -55,6 +55,9 @@ from cutlass.tensor_utils import LayoutEnum
 from .....device.softmax import NEG_FLT_MAX
 from ..device.math import FP8_E4M3_MAX
 from .config import (
+    BARRIER_OFFSET,
+    BARRIER_SLOTS,
+    BARRIERS,
     D_QK,
     D_ROPE,
     D_V,
@@ -261,55 +264,33 @@ def row_persistent_sparse_mla_kernel(
     creq = smem.allocate_tensor(
         cutlass.Int32, cute.make_layout(2)
     )  # [0]=P stage, [1]=event code
-    bars = smem.allocate_array(cutlass.Int64, 32)
-    tok_full = smem.allocate_array(cutlass.Int64, TOK_RING)
+    bars = smem.allocate_array(cutlass.Int64, BARRIER_SLOTS)
     tok_ring = smem.allocate_tensor(cutlass.Int32, cute.make_layout(TOK_RING))
-    clc_bar = smem.allocate_array(cutlass.Int64, 1)
     clc_resp = smem.allocate_array(cutlass.Int32, 4, byte_alignment=16)
-    kv_ready = bars + 0  # 4
-    kv_free = bars + 4  # 4 (PV commit)
-    s_ready = bars + 8
-    s_free = bars + 9
-    p_ready = bars + 28  # 3
-    p_free = bars + 10  # 3 (PV commit)
-    corr_done = bars + 14
-    o_ready = bars + 16
-    o_free = bars + 17
-    q_stage_ready = bars + 18
-    q_stage_free = bars + 19
-    q_tmem_ready = bars + 20
-    q_tmem_free = bars + 21  # MMA commit after the token's last QK
-    qr_ready = bars + 22  # 2
-    qr_free = bars + 24  # 2 (MMA commit)
-    norm_ready = bars + 26  # with norm_ready_odd: one per row parity
-    norm_ready_odd = bars + 31
-    corr_req = bars + 27
+    kv_ready = bars + BARRIER_OFFSET["kv_ready"]
+    kv_free = bars + BARRIER_OFFSET["kv_free"]
+    s_ready = bars + BARRIER_OFFSET["s_ready"]
+    s_free = bars + BARRIER_OFFSET["s_free"]
+    p_ready = bars + BARRIER_OFFSET["p_ready"]
+    p_free = bars + BARRIER_OFFSET["p_free"]
+    corr_req = bars + BARRIER_OFFSET["corr_req"]
+    corr_done = bars + BARRIER_OFFSET["corr_done"]
+    o_ready = bars + BARRIER_OFFSET["o_ready"]
+    o_free = bars + BARRIER_OFFSET["o_free"]
+    q_stage_ready = bars + BARRIER_OFFSET["q_stage_ready"]
+    q_stage_free = bars + BARRIER_OFFSET["q_stage_free"]
+    q_tmem_ready = bars + BARRIER_OFFSET["q_tmem_ready"]
+    q_tmem_free = bars + BARRIER_OFFSET["q_tmem_free"]
+    qr_ready = bars + BARRIER_OFFSET["qr_ready"]
+    qr_free = bars + BARRIER_OFFSET["qr_free"]
+    norm_ready = bars + BARRIER_OFFSET["norm_ready"]
+    tok_full = bars + BARRIER_OFFSET["tok_full"]
+    clc_bar = bars + BARRIER_OFFSET["clc"]
 
     if tid == 0:
-        for s in cutlass.range_constexpr(KV_STAGES):
-            cute.arch.mbarrier_init(kv_ready + s, len(GATHER_WARPS))
-            cute.arch.mbarrier_init(kv_free + s, 1)
-        cute.arch.mbarrier_init(s_ready, 1)
-        cute.arch.mbarrier_init(s_free, 6)
-        for s in cutlass.range_constexpr(P_STAGES):
-            cute.arch.mbarrier_init(p_ready + s, 6)
-            cute.arch.mbarrier_init(p_free + s, 1)
-        for s in cutlass.range_constexpr(2):
-            cute.arch.mbarrier_init(qr_ready + s, 1)
-            cute.arch.mbarrier_init(qr_free + s, 1)
-        cute.arch.mbarrier_init(o_ready, 1)
-        cute.arch.mbarrier_init(o_free, 4)
-        cute.arch.mbarrier_init(q_stage_ready, 1)
-        cute.arch.mbarrier_init(q_stage_free, 4)
-        cute.arch.mbarrier_init(q_tmem_ready, 4)
-        cute.arch.mbarrier_init(q_tmem_free, 1)
-        cute.arch.mbarrier_init(norm_ready, 6)
-        cute.arch.mbarrier_init(norm_ready_odd, 6)
-        cute.arch.mbarrier_init(corr_req, 1)
-        cute.arch.mbarrier_init(corr_done, 4)
-        for s in cutlass.range_constexpr(TOK_RING):
-            cute.arch.mbarrier_init(tok_full + s, 1)
-        cute.arch.mbarrier_init(clc_bar, 1)
+        for name, stages, arrivals, _ in BARRIERS:
+            for s in cutlass.range_constexpr(stages):
+                cute.arch.mbarrier_init(bars + BARRIER_OFFSET[name] + s, arrivals)
     cute.arch.mbarrier_init_fence()
     tmem = cutlass.memory.TmemAllocator(
         barrier_for_retrieve=pipeline.NamedBarrier(barrier_id=1, num_threads=THREADS),
@@ -468,10 +449,7 @@ def row_persistent_sparse_mla_kernel(
                 norm[head, kt % 2] = nv
             cute.arch.sync_warp()
             with cute.arch.elect_one():
-                if kt % 2 == 0:
-                    cute.arch.mbarrier_arrive(norm_ready)
-                else:
-                    cute.arch.mbarrier_arrive(norm_ready_odd)
+                cute.arch.mbarrier_arrive(norm_ready + kt % 2)
             tok_n = next_row_id(kt + 1, cta, tok_ring, tok_full)
             sl_n = row_length(lengths, tok_n, num_tokens)
             kt = kt + 1
@@ -597,10 +575,7 @@ def row_persistent_sparse_mla_kernel(
                 ov,
             )
             slot = t_iter % 2
-            if slot == 0:
-                cute.arch.mbarrier_wait(norm_ready, (t_iter // 2) % 2)
-            else:
-                cute.arch.mbarrier_wait(norm_ready_odd, (t_iter // 2) % 2)
+            cute.arch.mbarrier_wait(norm_ready + slot, (t_iter // 2) % 2)
             # Every warp must have finished reading Q(t+1) from the staging buffer before any
             # warp overwrites it with output.
             cute.arch.barrier(barrier_id=5, number_of_threads=128)
