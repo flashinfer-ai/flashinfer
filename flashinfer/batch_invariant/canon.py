@@ -561,9 +561,12 @@ class BlockedFold:
     def __post_init__(self):
         assert self.inner >= 1, self.inner
 
-    def inner_steps(self) -> range:
-        """Issue order inside a block: ascending."""
-        return range(self.inner)
+    def inner_steps(self) -> Tuple[int, ...]:
+        """Issue order inside a block: ascending. A tuple, not a ``range``: a kernel's ``for j in
+        lowering.inner_steps()`` must unroll at trace time with ``j`` a Python int, and CuTe DSL 4.9
+        stages a loop over any ``range`` object, even one a function returns (``j`` then becomes a
+        runtime value and :meth:`accumulate`'s ``if j > 0`` cannot be traced)."""
+        return tuple(range(self.inner))
 
     def step_index(self, blk, j: int):
         """Digit value of issue ``(blk, j)``; ``blk`` may be a runtime value."""

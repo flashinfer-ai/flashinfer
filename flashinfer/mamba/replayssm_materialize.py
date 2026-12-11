@@ -391,6 +391,15 @@ def replayssm_materialize(
         for tensor in dependency_outputs
     ):
         raise ValueError("dependency_outputs must be CUDA tensors")
+    if philox_rounds > 0 and state_dtype not in (
+        torch.float16,
+        torch.float8_e4m3fn,
+        torch.int8,
+    ):
+        raise ValueError(
+            "Philox SR (philox_rounds > 0) supports FP16, FP8 E4M3 and INT8 state "
+            f"only, got {state_dtype}"
+        )
     _replayssm_materialize(
         *tables,
         src_slots,

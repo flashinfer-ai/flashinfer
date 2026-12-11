@@ -61,7 +61,7 @@ __device__ __forceinline__ float approx_rcp(float x) {
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
+kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, float lower_bound)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -114,9 +114,9 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     int pre_q_shift = warp_local + 1;
     int pre_q_first = ((pre_q_shift < 4) ? pre_q_shift : pre_q_shift - 4);
     int pre_t = ((pre_q_first) < (num_tokens - 1) ? (pre_q_first) : (num_tokens - 1));
-    float pre_k[4];
-    float pre_q[4];
-    float pre_s[5];
+    alignas(8) float pre_k[4];
+    alignas(8) float pre_q[4];
+    alignas(8) float pre_s[5];
     long long pre_k_index = (long long)n * k_stride_p0 + (long long)pre_m * k_stride_p1 + (long long)h * k_stride_p2;
     {
         uint2 _vld_0;
@@ -149,9 +149,9 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     pre_s[3] = dt_bias[h];
     pre_s[4] = A_log[h];
     if (read_state_slot_valid != 0) {
-        float r_q[4];
-        float r_k[4];
-        float r_h[4];
+        alignas(8) float r_q[4];
+        alignas(8) float r_k[4];
+        alignas(8) float r_h[4];
         #pragma unroll
         for (int copy_iter = 0; copy_iter < 2; copy_iter++) {
             int copy_seg = copy_iter * 128 + tid;
@@ -270,6 +270,9 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 }
                 float _exp_9 = __expf(pre_s[4]);
                 float g_log = -_exp_9 * softplus_x;
+                if (g_log < lower_bound) {
+                    g_log = lower_bound;
+                }
                 float _exp_10 = __expf(g_log);
                 sAlpha[pre_t] = _exp_10;
             }
@@ -280,10 +283,10 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
         for (int row_group = 0; row_group < 8; row_group += 4) {
             int local_row = row_group + warp_local;
             int v_row = split_v_base + local_row;
-            float h_pair0[2];
+            alignas(8) float h_pair0[2];
             h_pair0[0] = smem_v0[local_row * 128 + k_col0];
             h_pair0[1] = smem_v0[local_row * 128 + k_col0 + 1];
-            float h_pair0_0[2];
+            alignas(8) float h_pair0_0[2];
             h_pair0_0[0] = smem_v0[local_row * 128 + k_col0 + 2];
             h_pair0_0[1] = smem_v0[local_row * 128 + k_col0 + 3];
             #pragma unroll

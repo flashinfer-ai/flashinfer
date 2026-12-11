@@ -278,9 +278,12 @@ def estimate_cycles(
     out_bytes: int = 2,
     c: Optional[Dict[str, float]] = None,
     nominal: bool = False,
+    epi_tile_cycles: float = 0.0,
 ) -> float:
     """SM-cycles of the launch for record ``k`` at the shape: waves of CTA tiles over the part's co-resident cluster
-    capacity, each the slower of its MMA and its L2 -> SMEM traffic per k-step plus a floor, bounded below by the shared
+    capacity, each the slower of its MMA and its L2 -> SMEM traffic per k-step plus a floor -- and no shorter than
+    ``epi_tile_cycles``, a caller's per-tile epilogue work (the accumulator stages overlap a tile's epilogue with the next
+    tile's mainloop, so a tile costs the longer of the two; 0 for the dense bodies) -- bounded below by the shared
     L2 fabric and by the operands' HBM bytes, plus the stall of the bytes the scheduler's tile order fetches again
     (`hbm_traffic`) beyond what the body's duration streams unnoticed, the epilogue and (workspace split) the fixup;
     raster, swizzle and 2-CTA adjustments multiply. ``b_major`` does not enter the estimate (the narrow-tile cost is
@@ -368,7 +371,7 @@ def estimate_cycles(
             )
             + p["step_floor"]
         )
-    body = waves * ksteps * step
+    body = waves * max(ksteps * step, epi_tile_cycles)
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = (
         active
@@ -513,19 +516,24 @@ def rank(
 # the memos built on a ranking (`schedule.default_config`'s pick, `schedule.rank_topk`'s list) are cleared with it, so a
 # device's registered numbers invalidate them the way they invalidate the rankings
 _RANK_DEPENDENT_CACHES: List[Callable[[], None]] = []
+_RANK_CLEAR_OBSERVERS: List[Callable[[], None]] = []
 _rank_cache_clear = rank.cache_clear
 
 
 def clear_rank_cache() -> None:
-    """Forget every cached ranking and every memo built on one."""
+    """Forget every cached ranking and every memo built on one, then run the observers: whatever an observer marks (a
+    generation counter) changes only once nothing from before the clear can be read."""
     _rank_cache_clear()
     for clear in _RANK_DEPENDENT_CACHES:
         clear()
+    for seen in _RANK_CLEAR_OBSERVERS:
+        seen()
 
 
-def on_rank_cache_clear(clear: Callable[[], None]) -> None:
-    """Register a memo's ``cache_clear`` to run whenever the rankings are forgotten (``rank.cache_clear()`` included)."""
-    _RANK_DEPENDENT_CACHES.append(clear)
+def on_rank_cache_clear(clear: Callable[[], None], after: bool = False) -> None:
+    """Register a memo's ``cache_clear`` to run whenever the rankings are forgotten (``rank.cache_clear()`` included).
+    ``after``: an observer, run once every memo is cleared, whatever the order the modules registered in."""
+    (_RANK_CLEAR_OBSERVERS if after else _RANK_DEPENDENT_CACHES).append(clear)
 
 
 rank.cache_clear = clear_rank_cache  # type: ignore[method-assign]

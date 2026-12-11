@@ -4,7 +4,10 @@ import torch
 import flashinfer
 
 
-@pytest.mark.parametrize("metadata_device", ["cpu", "cuda:1"])
+@pytest.mark.parametrize(
+    "metadata_device",
+    ["cpu", pytest.param("cuda:1", marks=pytest.mark.gpu_resources(count=2))],
+)
 def test_fast_decode_plan_rejects_metadata_off_wrapper_device(metadata_device):
     # fast_decode_plan adopts indptr/indices/last_page_len as the wrapper's
     # buffers without copying, so metadata on any other device used to reach

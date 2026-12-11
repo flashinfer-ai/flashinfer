@@ -210,6 +210,19 @@ def _auto_timing_profile() -> str:
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--exclude-test-path",
+        type=Path,
+        action="append",
+        default=[],
+        help="exclude a file or directory from test discovery",
+    )
+    parser.add_argument(
+        "--gpu-mode",
+        choices=("all", "single", "multi"),
+        default=os.environ.get("UNIT_TEST_GPU_MODE", "all"),
+        help="partition declared multi-GPU/distributed cases from ordinary work",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="used by task_run_unit_tests.sh to select plan-only mode",
@@ -300,6 +313,12 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
             "globally select every SAMPLE_RATE-th collected node using a zero-based "
             "SAMPLE_OFFSET (defaults: SAMPLE_RATE=5, SAMPLE_OFFSET=0)"
         ),
+    )
+    parser.add_argument(
+        "--pack-gpu-groups",
+        action="store_true",
+        default=os.environ.get("UNIT_TEST_PACK_GPU_GROUPS", "0") == "1",
+        help="pack independent distributed groups onto disjoint GPUs (UNIT_TEST_PACK_GPU_GROUPS)",
     )
     worker_options = parser.add_mutually_exclusive_group()
     worker_options.add_argument(
@@ -450,6 +469,8 @@ def _execute_command(args: argparse.Namespace, operation_started_at: float) -> i
         sanity_test=args.sanity_test,
         sample_rate=sample_rate,
         sample_offset=sample_offset,
+        gpu_mode=args.gpu_mode,
+        excluded_test_paths=tuple(args.exclude_test_path),
     )
     collection_timeout = (
         max(0.001, args.deadline_seconds - (time.time() - operation_started_at))
@@ -531,11 +552,16 @@ def _execute_command(args: argparse.Namespace, operation_started_at: float) -> i
             )
     if args.command == "plan":
         return 0
-    _configure_jit_parallelism(args.workers)
+    _configure_jit_parallelism(
+        max(args.workers, len(visible_devices()))
+        if args.pack_gpu_groups
+        else args.workers
+    )
     execution = ExecutionSettings(
         workers=args.workers,
         shard_index=args.shard_index,
         attempt=attempt,
+        pack_gpu_groups=args.pack_gpu_groups,
         monitor_memory=os.environ.get("MONITOR_TEST_MEMORY", "true").lower()
         not in {"0", "false", "no"},
         memory_interval=_env_positive_float("MEMORY_MONITOR_INTERVAL", 2),

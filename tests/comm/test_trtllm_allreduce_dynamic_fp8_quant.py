@@ -1,12 +1,18 @@
-import multiprocessing as mp
-import socket
-
 import pytest
+
+from tests.comm.test_helpers.distributed import (
+    gpu_cases,
+    file_rendezvous,
+    run_processes,
+)
 import torch
 import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.fp8 import assert_fp8_dequant_close
+
+pytestmark = pytest.mark.gpu_resources(count=4)
 
 
 FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -15,60 +21,38 @@ FP8_MIN_SUBNORMAL = 2.0**-9
 MIN_FP8_SCALE = FP8_MIN_SUBNORMAL / FP8_MAX
 
 
-def _get_open_port() -> int:
-    """Return a free localhost port for a spawned NCCL process group."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _reference(
     allreduce_in: torch.Tensor,
     residual: torch.Tensor | None,
     weight: torch.Tensor,
     eps: float,
     group: dist.ProcessGroup,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute torch references for allreduce, RMSNorm, and dynamic FP8 quant."""
-    reduced = allreduce_in.clone()
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Torch references for the reduced residual, the RMSNorm output and the FP8 scale.
+
+    As the kernel computes them with ``fp32_acc=True``: the ranks are summed in
+    fp32 and rounded once to the input dtype, the residual is added in that
+    dtype, and the norm is taken in fp32. Summing in the input dtype instead
+    rounds after every rank and lands on other FP8 codes.
+    """
+    reduced = allreduce_in.to(torch.float32, copy=True)
     dist.all_reduce(reduced, group=group)
+    reduced = reduced.to(allreduce_in.dtype)
     h = reduced if residual is None else reduced + residual
-    y = torch.nn.functional.rms_norm(h, (h.shape[-1],), weight=weight, eps=eps)
+    y = torch.nn.functional.rms_norm(
+        h.float(), (h.shape[-1],), weight=weight.float(), eps=eps
+    )
     scale = torch.clamp(
-        y.float().abs().amax(dim=-1, keepdim=True) / FP8_MAX,
+        y.abs().amax(dim=-1, keepdim=True) / FP8_MAX,
         min=MIN_FP8_SCALE,
     )
-    q = (
-        (y.float() / scale)
-        .clamp(
-            min=float(torch.finfo(torch.float8_e4m3fn).min),
-            max=float(torch.finfo(torch.float8_e4m3fn).max),
-        )
-        .to(torch.float8_e4m3fn)
-    )
-    return reduced, h, y, q, scale
-
-
-def _assert_dynamic_fp8_dequant_close(
-    quant_out: torch.Tensor,
-    scale_out: torch.Tensor,
-    ref_quant: torch.Tensor,
-    ref_scale: torch.Tensor,
-) -> None:
-    """Compare dequantized dynamic FP8 outputs with scale-aware tolerances."""
-    scale_max = float(ref_scale.max().item())
-    torch.testing.assert_close(
-        quant_out.float() * scale_out,
-        ref_quant.float() * ref_scale,
-        atol=scale_max * 0.05,
-        rtol=0.05,
-    )
+    return h, y, scale
 
 
 def _worker(
     rank: int,
     world_size: int,
-    port: int,
+    init_method: str,
     with_residual: bool,
     num_tokens: int,
     hidden_size: int,
@@ -80,7 +64,7 @@ def _worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -141,7 +125,7 @@ def _worker(
         )
         torch.cuda.synchronize()
 
-        _, h_ref, y_ref, q_ref, scale_ref = _reference(
+        h_ref, y_ref, scale_ref = _reference(
             allreduce_ref, residual_ref, weight, eps, group
         )
 
@@ -155,7 +139,7 @@ def _worker(
         )
         torch.testing.assert_close(scale_out, scale_ref, atol=1e-3, rtol=1e-3)
 
-        _assert_dynamic_fp8_dequant_close(quant_out, scale_out, q_ref, scale_ref)
+        assert_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
     finally:
         if workspace is not None:
             workspace.destroy()
@@ -166,7 +150,7 @@ def _worker(
 def _worker_cuda_graph(
     rank: int,
     world_size: int,
-    port: int,
+    init_method: str,
     num_tokens: int,
     hidden_size: int,
     dtype: torch.dtype,
@@ -177,7 +161,7 @@ def _worker_cuda_graph(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -245,14 +229,14 @@ def _worker_cuda_graph(
             graph.replay()
             torch.cuda.synchronize()
 
-            _, h_ref, _y_ref, q_ref, scale_ref = _reference(
+            h_ref, y_ref, scale_ref = _reference(
                 replay_input, residual, weight, eps, group
             )
             torch.testing.assert_close(
                 residual_out.float(), h_ref.float(), atol=8e-1, rtol=1e-2
             )
             torch.testing.assert_close(scale_out, scale_ref, atol=1e-3, rtol=1e-3)
-            _assert_dynamic_fp8_dequant_close(quant_out, scale_out, q_ref, scale_ref)
+            assert_fp8_dequant_close(quant_out, scale_out, y_ref, scale_ref)
     finally:
         if workspace is not None:
             workspace.destroy()
@@ -276,7 +260,8 @@ _TEST_CASES = [
 
 @pytest.mark.parametrize("with_residual", [False, True])
 @pytest.mark.parametrize(
-    "world_size,num_tokens,hidden_size,dtype,use_oneshot", _TEST_CASES
+    "world_size,num_tokens,hidden_size,dtype,use_oneshot",
+    gpu_cases(_TEST_CASES, index=0),
 )
 def test_trtllm_allreduce_dynamic_fp8_quant(
     with_residual: bool,
@@ -289,56 +274,37 @@ def test_trtllm_allreduce_dynamic_fp8_quant(
     """Spawn ranks and validate TRT-LLM dynamic FP8 fusion correctness."""
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    port = _get_open_port()
-    ctx = mp.get_context("spawn")
-    procs = [
-        ctx.Process(
-            target=_worker,
-            args=(
-                rank,
-                world_size,
-                port,
-                with_residual,
-                num_tokens,
-                hidden_size,
-                dtype,
-                use_oneshot,
-            ),
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [
+                (
+                    rank,
+                    world_size,
+                    init_method,
+                    with_residual,
+                    num_tokens,
+                    hidden_size,
+                    dtype,
+                    use_oneshot,
+                )
+                for rank in range(world_size)
+            ],
         )
-        for rank in range(world_size)
-    ]
-    for proc in procs:
-        proc.start()
-    for rank, proc in enumerate(procs):
-        proc.join()
-        assert proc.exitcode == 0, f"rank {rank} failed with exit code {proc.exitcode}"
 
 
 @pytest.mark.parametrize("use_oneshot", [True, False])
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> None:
     """Spawn ranks and validate TRT-LLM dynamic FP8 CUDA Graph replay."""
     world_size = 2
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    port = _get_open_port()
-    ctx = mp.get_context("spawn")
-    procs = [
-        ctx.Process(
-            target=_worker_cuda_graph,
-            args=(
-                rank,
-                world_size,
-                port,
-                16,
-                4096,
-                torch.bfloat16,
-                use_oneshot,
-            ),
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker_cuda_graph,
+            [
+                (rank, world_size, init_method, 16, 4096, torch.bfloat16, use_oneshot)
+                for rank in range(world_size)
+            ],
         )
-        for rank in range(world_size)
-    ]
-    for proc in procs:
-        proc.start()
-    for rank, proc in enumerate(procs):
-        proc.join()
-        assert proc.exitcode == 0, f"rank {rank} failed with exit code {proc.exitcode}"

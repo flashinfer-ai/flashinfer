@@ -15,7 +15,8 @@ from flashinfer import autotune, mm_bf16
 from flashinfer.autotuner import AutoTuner
 from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE
 from flashinfer.gemm import is_cuda_tile_available
-from flashinfer.utils import get_compute_capability, is_sm100a_supported
+from flashinfer.utils import LibraryError, get_compute_capability, is_sm100a_supported
+from tests.utils.test_helpers import pdl as pdl_helper
 from tests.utils.test_helpers.pdl import late_store
 
 
@@ -308,6 +309,19 @@ def test_mm_bf16_tgv_tactic_rejects():
     num_tactics = tgv_gemm_cute_ext.get_tgv_cute_ext_tactic_num()
     with pytest.raises(ValueError, match="not valid"):
         mm_bf16(a, b, backend="tgv", tactic=num_tactics)
+    with pytest.raises(ValueError, match="not valid"):
+        mm_bf16(a, b, backend="tgv", tactic=-1)
+    # skip_check=True skips the requirement checks; the tactic path still guards.
+    with pytest.raises(ValueError, match="backend='tgv'"):
+        mm_bf16(a, b, backend="cudnn", tactic=1, skip_check=True)
+    with pytest.raises(ValueError, match="backend='tgv'"):
+        mm_bf16(a, b, backend="tgv", tactic=-1, skip_check=True)
+    with pytest.raises(ValueError):
+        mm_bf16(a[:, :1020], b[:1020], backend="tgv", tactic=1, skip_check=True)
+    valid = tgv_gemm_cute_ext.get_tgv_cute_ext_valid_tactics(torch.device("cuda"))
+    if 29 not in valid:  # SM100/SM103: an SM107-only id is rejected
+        with pytest.raises(ValueError):
+            mm_bf16(a, b, backend="tgv", tactic=29)
     with pytest.raises(ValueError, match="batch_invariant"):
         mm_bf16(a, b, backend="auto", batch_invariant=True, tactic=1)
     with pytest.raises(ValueError, match="TGV backend supports bfloat16"):
@@ -327,6 +341,74 @@ def test_tgv_cute_ext_kernel_name():
     assert (
         repr(kernel) == "TgvGemmCuteExtKernel_cta64x16x128_2cta1_pdl1_bias0_outfloat32"
     )
+
+
+def test_mm_bf16_tinygemm_pdl_waits_for_bias(monkeypatch):
+    """tinygemm consumes a bias produced by the preceding PDL kernel."""
+    compute_capability = get_compute_capability(torch.device("cuda"))
+    cc_num = compute_capability[0] * 10 + compute_capability[1]
+    if not mm_bf16.is_backend_supported("tinygemm", cc_num):
+        pytest.skip("tinygemm backend not supported on current compute capability.")
+
+    # Keep the producer alive through the first launch of the PDL instantiation.
+    monkeypatch.setattr(pdl_helper, "_LATE_STORE_SPIN_CYCLES", 1_000_000_000)
+    torch.cuda.init()
+    torch.cuda.synchronize()
+    # The middle shape routes to a generated tcgen05 PDL program; the other two
+    # stay on tinygemm2_sm100.
+    for m, n, k in ((8, 768, 7168), (28, 2048, 3072), (1, 4096, 4096)):
+        torch.manual_seed(42)
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        # Warm the JIT module before launching a producer that stays alive while
+        # the dependent kernel is launched.  This launch must not request PDL
+        # because there is no preceding programmatic-launch producer.
+        expected = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        mm_bf16(a, weight.T, bias, pdl=False, out=expected, backend="tinygemm")
+        out = torch.empty_like(expected)
+
+        from flashinfer.gemm import routergemm
+
+        if cc_num == 90:
+            program = routergemm._tinygemm2_wgmma_program(a, weight, True, True)
+            # No wgmma window admits (8, 768, 7168); that shape keeps the reference.
+            if (m, n, k) == (8, 768, 7168):
+                assert program is None
+            else:
+                assert program is not None
+        elif cc_num in (100, 103, 107):
+            program = routergemm._tinygemm2_tcgen05_program(a, weight, out, True, True)
+            if (m, n, k) == (28, 2048, 3072):
+                assert program == "PACKED_PDL"
+            else:
+                assert program is None
+                assert routergemm._use_tinygemm2_sm100(a.device)
+        else:
+            assert cc_num in (110, 120, 121)
+            assert (
+                routergemm._tinygemm2_tcgen05_program(a, weight, out, True, True)
+                is None
+            )
+            assert not routergemm._use_tinygemm2_sm100(a.device)
+        torch.cuda.synchronize()
+
+        # late_store takes an int32 destination.  The alias updates the first two
+        # bf16 bias entries as one raw word after triggering the dependent launch.
+        words = bias.view(torch.int32)
+        expected_word = words[0].item()
+
+        # Warm the PDL specialization with a producer that writes the current
+        # value.  The actual late store below must not overlap first-use loading.
+        pdl_helper.late_store(words[:1], expected_word)
+        mm_bf16(a, weight.T, bias, pdl=True, out=out, backend="tinygemm")
+        torch.cuda.synchronize()
+
+        words[0] = 0
+        pdl_helper.late_store(words[:1], expected_word)
+
+        mm_bf16(a, weight.T, bias, pdl=True, out=out, backend="tinygemm")
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -503,6 +585,7 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
     bias = torch.randn((n,), device="cuda", dtype=torch.bfloat16)
+    bias[:2] = 8.0
     tactic = default_tactic(m, n, k)
 
     def run():
@@ -511,11 +594,15 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
 
     expected = run()
 
-    # The first two bias elements are what the previous kernel is still producing.
-    # No other kernel may run between that producer and the GEMM.
     words = bias.view(torch.int32)[:1]
     value = words.item()
     words.fill_(0)
+    stale_bias_out = run()
+    # BF16 rounding must not hide a premature read of the zeroed bias word.
+    assert not torch.equal(stale_bias_out[:, :2], expected[:, :2])
+
+    # The first two bias elements are what the previous kernel is still producing.
+    # No other kernel may run between that producer and the GEMM.
     late_store(words, value)
     out = run()
 
@@ -524,9 +611,10 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
 
 @pytest.mark.parametrize("pdl", [False, True])
 def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
-    """backend="cute-dsl" serves M <= 32 only. Under "auto", a larger M still
-    lists its low-M runners (one large-M warm-up tunes the M <= 32 buckets)
-    and cuBLASLt only once, as its own backend."""
+    """backend="cute-dsl" serves M <= 32 only, except on SM107, where a
+    persistent kernel serves larger M. Under "auto", a larger M still lists the
+    low-M runners (one large-M warm-up tunes the M <= 32 buckets), cuBLASLt
+    only once, as its own backend, and not the SM107 persistent runner."""
     if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
 
@@ -538,8 +626,18 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
 
     a = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16).T
-    with pytest.raises(ValueError, match="M <= 32"):
-        mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+    from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+
+    if get_compute_capability(a.device) == (10, 7) and is_rubin_cute_dsl_available():
+        if pdl:
+            with pytest.raises(ValueError, match="PDL"):
+                mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+        else:
+            out = mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+            torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+    else:
+        with pytest.raises((ValueError, LibraryError), match="SM107"):
+            mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
 
     choose_one = AutoTuner.choose_one
     runner_lists = []
@@ -555,6 +653,7 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
     names = [type(runner).__name__ for runner in runners]
     assert sum("Cublaslt" in name for name in names) == 1, names
     assert any(isinstance(r, gemm_base._CuteDSLBf16Runner) for r in runners), names
+    assert "CuteDSLSm107PersistentBf16Runner" not in names, names
     torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
 
 
@@ -570,6 +669,10 @@ _EXPLICIT_PDL_TRUE = {
     "cutile": "raises",
     "cute-dsl": "pdl",
 }
+# A backend that serves only a few shapes and is no tuning candidate of
+# backend="auto": what it does with pdl=True is tested with its shapes in its
+# own file (cake: raises NotImplementedError, tests/gemm/test_cake_bf16_lm_head_gemm.py).
+_SHAPE_SPECIFIC_PDL_TRUE = {"cake": "raises"}
 # backend="auto" lists every backend except cuTile, and CUTLASS only without
 # bias (no bias epilogue).
 _AUTO_PDL_CASES = [
@@ -584,7 +687,11 @@ _AUTO_PDL_CASES = [
 def test_mm_bf16_pdl_matrix_covers_every_backend():
     """A new mm_bf16 backend must state above what it does with pdl=True."""
     backend_hint = inspect.signature(mm_bf16).parameters["backend"].annotation
-    assert set(typing.get_args(backend_hint)) == {*_EXPLICIT_PDL_TRUE, "auto"}
+    assert set(typing.get_args(backend_hint)) == {
+        *_EXPLICIT_PDL_TRUE,
+        *_SHAPE_SPECIFIC_PDL_TRUE,
+        "auto",
+    }
 
 
 def _skip_unless_supported(backend: str) -> None:

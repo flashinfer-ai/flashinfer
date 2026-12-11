@@ -16,11 +16,13 @@ limitations under the License.
 
 import functools
 import math
+import os
 from typing import Any, Optional, Tuple, Union
 
 import torch
 
 from .api_logging import (
+    experimental_auto_backends_allowed,
     flashinfer_api,
     require_experimental_auto_backends,
     warn_experimental_backend_once,
@@ -227,7 +229,7 @@ def _vsa_common_checks(
         )
     if M % R != 0:
         raise ValueError(f"M={M} must be divisible by block size R={R}")
-    if N % C != 0:
+    if N % C != 0 and backend != "vsa_sm100_blk64":
         raise ValueError(f"N={N} must be divisible by block size C={C}")
     if mask is not None or packed_mask is not None:
         raise ValueError(
@@ -336,11 +338,8 @@ def _vsa_run_core_blk64(
     q_b, k_b, v_b = _vsa_reshape_qkv(q, k, v)
 
     is_sage_fp8 = q_scale is not None
-    if is_sage_fp8:
-        # Sage FP8 requires a uniform (dense) top-k: the underlying kernel
-        # only accepts q2k_block_nums=None with a fixed block_sparse_num.
-        # The uniform value is validated and cached in plan() (which already
-        # syncs on vsa_q2k_num once) so run() never has to sync on it.
+    if is_sage_fp8 and sage_fp8_block_sparse_num is not None:
+        # plan() caches the uniform-count fast path without a run-time readback.
         block_nums_arg = None
         block_sparse_num_arg = sage_fp8_block_sparse_num
     else:
@@ -559,7 +558,9 @@ class BlockSparseAttentionWrapper:
         M : int
             The number of rows of the block-sparse matrix, ``MB = ceil_div(M, R)``.
         N : int
-            The number of columns of the block-sparse matrix, ``NB = N // C``, ``N`` should be divisible by ``C``.
+            The number of columns of the block-sparse matrix. For ``vsa_sm100_blk64``,
+            ``NB = ceil_div(N, C)`` and a partial final KV block is supported.
+            Other backends require ``N`` divisible by ``C`` and use ``NB = N // C``.
         R : int
             The number of rows in each block.
         C : int
@@ -648,8 +649,9 @@ class BlockSparseAttentionWrapper:
             float32. Only supported for the ``vsa_sm100_blk64`` backend, and only when
             ``q``/``k``/``v`` are ``float8_e4m3fn``. Must be provided together with
             ``k_scale``/``v_scale``, or not at all. The Sage FP8 path additionally
-            requires ``batch_size == 1``, ``num_qo_heads in (4, 8)``, and dense
-            (non-variable) block sparsity -- see :func:`bsa_attn_sm100_blk64_fwd`.
+            requires ``batch_size == 1`` and ``num_qo_heads in (4, 8)``. Block
+            counts may vary by row, but empty rows are not supported by this
+            wrapper -- see :func:`bsa_attn_sm100_blk64_fwd`.
         k_scale : torch.Tensor, optional
             Sage FP8 quantization scale for ``k``, shape
             ``(1, num_qo_heads, ceil(seqlen_k / 16))``, float32. See ``q_scale``.
@@ -1028,7 +1030,7 @@ class BlockSparseAttentionWrapper:
             )
 
             MB = M // R
-            NB = N // C
+            NB = (N + C - 1) // C
             H = num_qo_heads
 
             if block_mask is not None:
@@ -1062,22 +1064,12 @@ class BlockSparseAttentionWrapper:
             # restriction only requires removing the check above and passing
             # allow_empty_block_nums=True through to the kernel.
 
-            # Sage FP8 requires a uniform (dense) top-k across the whole
-            # sparsity pattern. Validate and cache the uniform value here
-            # (plan()-time, already synchronizing above on the same tensor)
-            # so run() doesn't need to sync on vsa_q2k_num on every call.
+            # Retain the fixed-count fast path when metadata is uniform.
             self._vsa_sage_fp8_block_sparse_num = None
             if is_sage_fp8:
                 uniform_num = int(self._vsa_q2k_num[0, 0, 0].item())
-                if not torch.all(self._vsa_q2k_num == uniform_num):
-                    raise ValueError(
-                        "vsa_sm100_blk64 Sage FP8 requires a uniform number of "
-                        "KV blocks per Q-block across the whole sparsity "
-                        "pattern (upstream kernel limit: only a fixed "
-                        "block_sparse_num is supported, not per-row "
-                        "q2k_block_nums)."
-                    )
-                self._vsa_sage_fp8_block_sparse_num = uniform_num
+                if torch.all(self._vsa_q2k_num == uniform_num):
+                    self._vsa_sage_fp8_block_sparse_num = uniform_num
 
             self.M = M
             self.N = N
@@ -2390,9 +2382,10 @@ def _qsa_sparse_paged_attention_default(
     )  # kept for the signature; the split rule does not depend on it
     device = q.device
     major = get_compute_capability(device)[0]
-    if major not in (8, 9):
+    if major not in (8, 9, 12):
         raise RuntimeError(
-            f"QSA sparse paged attention supports SM80 through SM90, got SM{major}x"
+            "QSA sparse paged attention supports SM80 through SM90 and SM12x, "
+            f"got SM{major}x"
         )
     _qsa_check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
     num_rows, num_qo_heads, head_dim = q.shape
@@ -2530,17 +2523,222 @@ def _qsa_sparse_paged_attention_default(
 def _qsa_auto_backend(device: torch.device) -> str:
     """The route ``backend="auto"`` takes for an NVFP4 cache: ``"default"`` on compute capability
     8.x and 9.0; ``"cake"`` on any other capability the Cake package exports a library for
-    (``cake_jit.ARCH_BY_CAPABILITY``: 10.0, 10.3, 10.7 and 12.0, capability-exact); ``"default"``
-    anywhere else, so the default implementation reports the device the way it always has (a
-    12.1 device included, until the package ships for it)."""
+    (``cake_jit.ARCH_BY_CAPABILITY``: 10.0, 10.3, 10.7 and 12.0, capability-exact), except that
+    on 12.x, which the default implementation also serves, ``"cake"`` needs the experimental
+    opt-in (``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``) and ``"default"`` is taken
+    without it; ``"default"`` anywhere else, which serves 12.1 and reports any unsupported
+    device."""
     if device.type != "cuda":
         return "default"
     capability = get_compute_capability(device)
     if capability[0] in (8, 9):
         return "default"
+    # Without the opt-in, stable routing must not pick the experimental backend over a
+    # stable one; on 10.x no stable backend serves NVFP4, so the call reports the opt-in.
+    if capability[0] == 12 and not experimental_auto_backends_allowed():
+        return "default"
     from .experimental.cake_qsa_nvfp4.cake_jit import arch_for_capability
 
     return "cake" if arch_for_capability(capability) is not None else "default"
+
+
+# "specialized" backend: the SM107 FP8 serving arm of qsa_sparse_paged_attention
+# (an agent-generated pure-Triton kernel; see
+# flashinfer/triton/kernels/qsa_sparse_attention.py). It serves exactly the
+# form every other backend refuses today: an FP8 (e4m3) cache on SM107 at the
+# Qwen QSA TP4 geometry.
+
+# Kill switch: set FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 to guarantee the
+# specialized kernel is never dispatched. backend="auto" then falls back to
+# "default" (which reports the unsupported device on SM107, since no
+# composable path implements this form); explicit backend="specialized"
+# raises NotImplementedError naming the switch.
+_QSA_SPECIALIZED_KILL_SWITCH = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
+_QSA_SPECIALIZED_NUM_QO_HEADS = 6  # TP4 shard of Qwen QSA's 24 query heads
+_QSA_SPECIALIZED_PAGE_SIZE = 64
+# 512 selected blocks * 4 tokens + 3 causal-tail slots + 1 count column.
+_QSA_SPECIALIZED_WIDTH = 2052
+
+# Observability: per-backend dispatch counts, and the reason recorded each
+# time "specialized" declined a call it is scoped for (an FP8 cache on SM107).
+qsa_sparse_paged_attention_dispatch_stats: dict = {"specialized": 0}
+qsa_sparse_paged_attention_fallback_reasons: list = []
+
+
+def _qsa_specialized_unservable_reason(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    k_scale: Optional[float],
+    v_scale: Optional[float],
+    k_sf: Optional[torch.Tensor],
+    v_sf: Optional[torch.Tensor],
+) -> Optional[str]:
+    """Why the "specialized" backend cannot serve this call, or None.
+
+    GPU-free guards first (kill switch, dtype, geometry, layout), then the
+    device-capability guard. These are calls that are valid for the op but
+    outside the specialized kernel's scope; malformed-call errors
+    (``ValueError``) are raised by the runner instead.
+    """
+    if os.environ.get(_QSA_SPECIALIZED_KILL_SWITCH) == "1":
+        return f"{_QSA_SPECIALIZED_KILL_SWITCH}=1 disables the specialized kernel"
+    if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
+        return "specialized serves float8_e4m3fn caches only"
+    if k_sf is not None or v_sf is not None:
+        return "specialized takes no NVFP4 block scales"
+    if q.ndim != 3 or q.shape[1:] != (_QSA_SPECIALIZED_NUM_QO_HEADS, _QSA_HEAD_DIM):
+        return (
+            f"specialized serves [rows, {_QSA_SPECIALIZED_NUM_QO_HEADS}, "
+            f"{_QSA_HEAD_DIM}] queries only"
+        )
+    if k_cache.ndim != 4 or k_cache.shape[1:] != (
+        _QSA_SPECIALIZED_PAGE_SIZE,
+        1,
+        _QSA_HEAD_DIM,
+    ):
+        return (
+            f"specialized serves [blocks, {_QSA_SPECIALIZED_PAGE_SIZE}, 1, "
+            f"{_QSA_HEAD_DIM}] caches only"
+        )
+    if v_cache.shape != k_cache.shape:
+        return "k_cache and v_cache must have the same shape"
+    for scale in (k_scale, v_scale):
+        if scale is not None and float(scale) != 1.0:
+            return "specialized serves unit k_scale / v_scale only"
+    if logical_indices.ndim != 2 or logical_indices.shape[1] != _QSA_SPECIALIZED_WIDTH:
+        return f"specialized serves [rows, {_QSA_SPECIALIZED_WIDTH}] selections only"
+    for name, t in (
+        ("q", q),
+        ("k_cache", k_cache),
+        ("v_cache", v_cache),
+        ("logical_indices", logical_indices),
+    ):
+        if not t.is_contiguous():
+            return f"specialized requires contiguous {name}"
+    if q.device.type != "cuda":
+        return "specialized requires CUDA tensors"
+    cc = get_compute_capability(q.device)
+    if cc != (10, 7):
+        return f"specialized targets SM107 only; device is sm{cc[0]}{cc[1]}"
+    return None
+
+
+def _qsa_sparse_paged_attention_specialized(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    out: Optional[torch.Tensor],
+    *,
+    output_gate: torch.Tensor,
+    automatic: bool,
+) -> torch.Tensor:
+    """Run the specialized SM107 FP8 kernel after checking the call.
+
+    Automatic selection checks the device metadata and reads the result back.
+    Explicit selection relies on the caller's layout guarantee and supports
+    graph capture after a same-shape eager warmup.
+    """
+    device = q.device
+    num_rows = q.shape[0]
+    _qsa_check(q.dtype == torch.bfloat16, "q must be bfloat16")
+    _qsa_check(
+        block_table.ndim == 2
+        and block_table.numel() > 0
+        and block_table.dtype == torch.int32
+        and block_table.stride(1) == 1,
+        "block_table must be a non-empty int32 2D tensor with a contiguous last dim",
+    )
+    _qsa_check(k_cache.shape[0] > 0, "k_cache must not be empty")
+    _qsa_check(
+        logical_indices.shape[0] == num_rows and logical_indices.dtype == torch.int32,
+        "logical_indices must be int32 [rows, selection_width + 1]",
+    )
+    _qsa_check(
+        token_to_req.shape == (num_rows,)
+        and token_to_req.dtype == torch.int32
+        and token_to_req.is_contiguous(),
+        "token_to_req must be contiguous int32 [rows]",
+    )
+    _qsa_check(
+        output_gate.shape == q.shape
+        and output_gate.dtype == torch.bfloat16
+        and output_gate.is_contiguous(),
+        "output_gate must be contiguous bfloat16 with the shape of q",
+    )
+    if out is None:
+        out = torch.empty_like(q)
+    _qsa_check(
+        out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous(),
+        "out must be contiguous and match q in shape and dtype",
+    )
+    _qsa_check(
+        all(
+            x.device == device
+            for x in (
+                k_cache,
+                v_cache,
+                logical_indices,
+                block_table,
+                token_to_req,
+                output_gate,
+                out,
+            )
+        ),
+        "all tensors must be on the same device",
+    )
+    if num_rows == 0:
+        return out
+    from .triton.kernels import qsa_sparse_attention as _specialized_impl
+
+    # Triton launches on the current device, which may differ from q's device.
+    with torch.cuda.device(device):
+        if automatic:
+            if torch.cuda.is_current_stream_capturing():
+                reason = (
+                    "specialized eligibility requires a device readback during "
+                    "CUDA Graph capture. Select backend='specialized' explicitly "
+                    "if the layout is guaranteed on every replay"
+                )
+            elif not _specialized_impl.can_run_automatically(
+                logical_indices, block_table, token_to_req, k_cache.shape[0]
+            ):
+                reason = (
+                    "specialized eligibility requires grouped request rows, strictly "
+                    "ascending in-range selections with -1 padding, and contiguous "
+                    "referenced cache pages"
+                )
+            else:
+                reason = None
+            if reason is not None:
+                qsa_sparse_paged_attention_fallback_reasons.append(reason)
+                raise NotImplementedError(
+                    f"qsa_sparse_paged_attention backend='auto' cannot serve this "
+                    f"SM107 FP8 call: {reason}."
+                )
+        # The contiguous-page kernel consumes the first page of each request
+        # and its starting row in the grouped token_to_req array.
+        page_base = block_table[:, 0].contiguous()
+        bounds = torch.arange(
+            block_table.shape[0] + 1, device=device, dtype=token_to_req.dtype
+        )
+        cu_seqlens = torch.searchsorted(token_to_req, bounds, out_int32=True)
+        _specialized_impl.run(
+            q,
+            output_gate,
+            k_cache,
+            v_cache,
+            logical_indices,
+            cu_seqlens,
+            page_base,
+            out,
+        )
+    qsa_sparse_paged_attention_dispatch_stats["specialized"] += 1
+    return out
 
 
 @flashinfer_api(trace=qsa_sparse_paged_attention_trace)
@@ -2565,8 +2763,10 @@ def qsa_sparse_paged_attention(
 
     This is vLLM's ``qsa_sparse_paged_attention`` (Qwen QSA) contract: the same arguments in the
     same order, plus the block scales ``k_sf`` / ``v_sf`` of an NVFP4 cache. The default
-    implementation runs every cache format on SM80 through SM90. NVFP4 on 10.0, 10.3, 10.7 and
-    12.0 is served by the experimental Cake backend (see ``backend``).
+    implementation runs every cache format on SM80 through SM90 and SM12x. NVFP4 on 10.0, 10.3,
+    10.7 and 12.0 is also served by the experimental Cake backend, and an FP8 cache on SM107 at the Qwen QSA
+    TP4 geometry (6 query heads over 1 kv head, page size 64, unit scales, selection width
+    2052) is served by the specialized backend (see ``backend``).
 
     Parameters
     ----------
@@ -2601,36 +2801,114 @@ def qsa_sparse_paged_attention(
         dims. Data and scales use the layout that
         ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes.
     backend : str
-        ``"default"`` runs the default implementation (compute capability 8.x and 9.0).
+        ``"default"`` runs the default implementation (compute capability 8.x, 9.0 and 12.x).
         ``"cake"`` runs the experimental Cake kernels of
         :mod:`flashinfer.experimental.cake_qsa_nvfp4` (NVFP4 only, on the capabilities that
         package exports a library for: 12.0 on the ``mma.sync`` programs; 10.0, 10.3 and 10.7
-        on the tcgen05 programs) and emits an ``ExperimentalWarning`` once. ``"auto"`` (the
-        default) selects ``"default"`` for every cache on 8.x and 9.0 and for FP8 and BF16
-        caches anywhere. For an NVFP4 cache on a capability the Cake package exports,
-        ``"auto"`` selects ``"cake"`` only when
-        ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set and raises ``RuntimeError``
-        otherwise; anywhere else it selects ``"default"``, which reports the unsupported
-        device. The Cake kernels' results agree with the default implementation within the
+        on the tcgen05 programs) and emits an ``ExperimentalWarning`` once.
+        ``"specialized"`` runs the agent-generated SM107 Triton kernel for FP8
+        caches at the Qwen QSA TP4 geometry (see Notes); it is never silently swapped and
+        never falls back: a call it cannot serve
+        raises ``NotImplementedError`` naming the reason, which is also appended to
+        ``flashinfer.sparse.qsa_sparse_paged_attention_fallback_reasons`` (successful
+        dispatches are counted in
+        ``flashinfer.sparse.qsa_sparse_paged_attention_dispatch_stats``). The kill switch
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` guarantees the specialized kernel is never
+        dispatched, under ``"auto"`` included (the call then reaches ``"default"``, which
+        reports the unsupported device on SM107, since no composable path implements this
+        form). ``"auto"`` (the default) selects ``"specialized"`` for eager SM107 FP8
+        calls at the geometry above after checking the layout described in Notes.
+        The check synchronizes with the device and raises ``NotImplementedError`` if the
+        layout is ineligible. For CUDA graph capture, select ``"specialized"`` explicitly
+        and guarantee the layout on every replay. Outside the specialized geometry,
+        ``"auto"`` selects ``"default"`` for FP8 and BF16 caches. For an NVFP4 cache
+        on a capability the Cake package exports, ``"auto"`` selects ``"cake"`` only when
+        ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set; without it, ``"auto"``
+        selects ``"default"`` on 12.0 and raises ``RuntimeError`` on 10.x. Anywhere else it
+        selects ``"default"``, which serves 8.x, 9.0 and 12.x and reports any other device
+        as unsupported. The Cake kernels' results agree with the default implementation within the
         test tolerances but are not bit-identical to it. Any other value raises
         ``ValueError``.
+
+    Notes
+    -----
+    The specialized SM107 backend narrows this API's device-value contract. Explicit
+    ``"specialized"`` selection relies on the caller to meet these conditions. Selection
+    entries of a row must be strictly ascending, in-range logical token indices
+    with ``-1`` padding after the valid entries. Rows must be grouped by request
+    (``token_to_req`` nondecreasing, matching ``block_table``'s row order). Each request's
+    referenced pages must match the contiguous block range starting at
+    ``block_table[request, 0]``. Automatic eligibility
+    checks the first page and the referenced pages of each request that has query rows.
+    The attention kernel reads only the first column of the table. The kernel is bitwise
+    deterministic run to run. The specialized backend's persistent scratch (split-K
+    partials and TMA-descriptor staging) is process-wide, so concurrent specialized calls
+    on different CUDA streams are not supported: issue all specialized calls (captures and
+    replays included) on one stream at a time. CUDA graphs: run one eager call at the same shape before
+    capturing — the kernel keeps persistent per-process scratch sized by the input shape, so a
+    warmed-up capture performs no allocation and replay reuses stable pointers. The
+    specialized backend never installs or changes Triton's launch allocator: cache
+    sweeps use host tensor descriptors when available and ordinary pointer loads
+    otherwise. Scratch a capture recorded is retained for the process
+    lifetime, so later larger eager calls may grow the scratch without invalidating
+    earlier captured graphs.
 
     Returns
     -------
     torch.Tensor
         ``out`` when given, otherwise a new tensor.
     """
-    if backend == "auto":
-        # The Cake package takes NVFP4 caches only.
-        fp8_or_bf16 = k_cache.dtype in (torch.float8_e4m3fn, torch.bfloat16)
-        backend = "default" if fp8_or_bf16 else _qsa_auto_backend(q.device)
-        if backend == "cake":
-            require_experimental_auto_backends("qsa_sparse_paged_attention -> cake")
-            warn_experimental_backend_once(
-                "qsa_sparse_paged_attention", "cake", automatic=True
-            )
+    automatic = backend == "auto"
+    if automatic:
+        reason = _qsa_specialized_unservable_reason(
+            q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
+        )
+        if reason is None:
+            # Tensor metadata passes. The runner checks the layout values.
+            backend = "specialized"
+        else:
+            if (
+                q.device.type == "cuda"
+                and k_cache.dtype == torch.float8_e4m3fn
+                and get_compute_capability(q.device) == (10, 7)
+            ):
+                # An SM107 FP8 call the specialized backend declined: record
+                # why, because "default" is about to report the device.
+                qsa_sparse_paged_attention_fallback_reasons.append(reason)
+            # The Cake package takes NVFP4 caches only.
+            fp8_or_bf16 = k_cache.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+            backend = "default" if fp8_or_bf16 else _qsa_auto_backend(q.device)
+            if backend == "cake":
+                require_experimental_auto_backends("qsa_sparse_paged_attention -> cake")
+                warn_experimental_backend_once(
+                    "qsa_sparse_paged_attention", "cake", automatic=True
+                )
     elif backend == "cake":
         warn_experimental_backend_once("qsa_sparse_paged_attention", "cake")
+    elif backend == "specialized":
+        reason = _qsa_specialized_unservable_reason(
+            q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
+        )
+        if reason is not None:
+            qsa_sparse_paged_attention_fallback_reasons.append(reason)
+            raise NotImplementedError(
+                "qsa_sparse_paged_attention backend='specialized' cannot serve "
+                f"this call ({reason}), and it is never silently swapped for "
+                "another backend; 'default' serves SM80 through SM90 and SM12x, and "
+                "'cake' serves NVFP4 caches."
+            )
+    if backend == "specialized":
+        return _qsa_sparse_paged_attention_specialized(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            output_gate=output_gate,
+            automatic=automatic,
+        )
     if backend == "cake":
         from .experimental.cake_qsa_nvfp4.cake_backend import (
             qsa_sparse_paged_attention as run_cake,

@@ -122,7 +122,9 @@ def protocol(monkeypatch):
     )
     protocol = selection._VariantProtocol(backend, owner, (None, None), None)
     contract = {"variants": ["inference", "genphase"]}
-    monkeypatch.setattr(backend, "_eligible", lambda fleet: contract["variants"])
+    monkeypatch.setattr(
+        backend, "_eligible", lambda fleet, kernel_variant="auto": contract["variants"]
+    )
     monkeypatch.setattr(protocol, "_contract", lambda variants, context: contract)
     monkeypatch.setattr(protocol, "_install", Mock())
     return protocol, contract
@@ -322,6 +324,7 @@ def test_collective_cache_hits_reconcile_different_winners(protocol, monkeypatch
     [
         pytest.param(6, {"inference": [{}]}, id="candidates"),
         pytest.param(8, 11, id="timed_iters"),
+        pytest.param(11, 1.5, id="input_norm_const"),
     ],
 )
 def test_collective_variant_controls_must_agree(protocol, monkeypatch, index, value):
@@ -393,7 +396,7 @@ def test_prepared_eager_execution_does_not_poll_cache_or_peers(
 
     with monkeypatch.context() as patch:
         patch.setattr(backend, "_gather", unexpected)
-        patch.setattr(selection, "_cache_identity", unexpected)
+        patch.setattr(type(backend), "_cache_identity", unexpected)
         patch.setattr(native, "_unique_candidates", unexpected)
         # Rank-local invalidation is reconciled in an explicit context.
         AutoTuner.get().clear_cache()

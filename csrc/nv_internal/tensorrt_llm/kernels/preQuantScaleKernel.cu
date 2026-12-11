@@ -42,17 +42,22 @@ __global__ void apply_per_channel_scale(T_out* smoothed_act, T_in const* act,
   static constexpr int kElems = sizeof(AccessType) / sizeof(T_in);
   T_in scale[kElems], act_vec[kElems];
   int col_offset = blockIdx.y * blockDim.x + threadIdx.x;
-  int row_offset = blockIdx.x;
-  if (col_offset * kElems >= cols || row_offset * kProcessRows >= rows) return;
-  if (num_valid_tokens_ptr && (row_offset * kProcessRows >= *num_valid_tokens_ptr)) return;
-  act += row_offset * kProcessRows * cols;
-  smoothed_act += row_offset * kProcessRows * cols;
+  int64_t const firstRow = static_cast<int64_t>(blockIdx.x) * kProcessRows;
+  int64_t const validRows = num_valid_tokens_ptr
+                                ? min(static_cast<int64_t>(rows), *num_valid_tokens_ptr)
+                                : static_cast<int64_t>(rows);
+  if (col_offset * kElems >= cols || firstRow >= validRows) return;
+  int64_t const elementOffset = firstRow * cols;
+  act += elementOffset;
+  smoothed_act += elementOffset;
   *reinterpret_cast<AccessType*>(scale) =
       reinterpret_cast<AccessType const*>(per_channel_scale)[col_offset];
 #pragma unroll
   for (int i = 0; i < kProcessRows; ++i) {
+    if (firstRow + i >= validRows) return;
+    int64_t const rowElemOffset = static_cast<int64_t>(i) * cols;
     *reinterpret_cast<AccessType*>(act_vec) =
-        reinterpret_cast<AccessType const*>(act + i * cols)[col_offset];
+        reinterpret_cast<AccessType const*>(act + rowElemOffset)[col_offset];
     if constexpr ((std::is_same_v<T_in, half>
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && defined(ENABLE_BF16))
                    || std::is_same_v<T_in, __nv_bfloat16>
@@ -73,12 +78,12 @@ __global__ void apply_per_channel_scale(T_out* smoothed_act, T_in const* act,
       }
     }
     if constexpr (std::is_same_v<T_in, T_out>) {
-      reinterpret_cast<AccessType*>(smoothed_act + i * cols)[col_offset] =
+      reinterpret_cast<AccessType*>(smoothed_act + rowElemOffset)[col_offset] =
           *reinterpret_cast<AccessType*>(act_vec);
     } else {
 #pragma unroll
       for (int j = 0; j < kElems; ++j) {
-        (smoothed_act + i * cols)[col_offset * kElems + j] = static_cast<T_out>(act_vec[j]);
+        (smoothed_act + rowElemOffset)[col_offset * kElems + j] = static_cast<T_out>(act_vec[j]);
       }
     }
   }

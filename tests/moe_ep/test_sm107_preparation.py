@@ -1,5 +1,6 @@
 """Staging parity and preparation helpers under CUDA graph replay."""
 
+import dataclasses
 import gc
 from types import SimpleNamespace
 
@@ -24,6 +25,159 @@ def _buffers(capacity, hidden, topk, dtype):
         torch.empty(capacity, topk, device="cuda", dtype=dtype),
         torch.empty(capacity, topk, device="cuda"),
     )
+
+
+@pytest.mark.parametrize(
+    "kind,unaligned",
+    [
+        ("mxfp4_mxfp8", False),
+        ("nvfp4", False),
+        ("mxfp4", False),
+        ("mxfp8_e4m3", False),
+        ("mxfp8_e5m2", False),
+        ("mxfp4_mxfp8", True),
+        ("nvfp4", True),
+    ],
+)
+def test_eplb_staging_masks_invalid_slots(monkeypatch, kind, unaligned):
+    from flashinfer.moe_ep import EplbRouting
+
+    if kind == "nvfp4":
+        from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.staging import (
+            stage_mega_moe_inputs,
+        )
+
+        options = {"input_norm_const": 0.7}
+    else:
+        from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp8_bf16_cutedsl.staging import (
+            stage_mega_moe_inputs,
+        )
+
+        options = {"kind": kind}
+
+    monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
+    monkeypatch.setenv("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0")
+    rows, capacity, hidden, topk = 6, 32, 512, 4
+    activations = (
+        torch.empty(
+            rows * hidden + int(unaligned), device="cuda", dtype=torch.bfloat16
+        )[int(unaligned) :]
+        .view(rows, hidden)
+        .normal_()
+    )
+    logical = torch.tensor(
+        [
+            [-1, 0, 1, 2],
+            [0, 3, 4, 5],
+            [0, 1, 3, 4],
+            [0, 2, 4, 5],
+            [0, 3, 4, 5],
+            [0, 1, 4, 5],
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    physical = torch.tensor(
+        [
+            [-1, 3, -1, -1],
+            [6, -1, -1, -1],
+            [3, -1, -1, -1],
+            [6, -1, -1, -1],
+            [3, -1, -1, -1],
+            [6, -1, -1, -1],
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    table = torch.tensor([[3, 6], [1, 2], [1, 2], [8, -1], [-1, -1]], device="cuda")
+    counts = torch.tensor([2, 0, 3, 1, 1], dtype=torch.int32, device="cuda")
+    weights = torch.rand(rows, topk, device="cuda")
+    weights[0, 0] = float("nan")
+    routing = EplbRouting(
+        table,
+        counts,
+        torch.zeros(8, dtype=torch.int32, device="cuda"),
+        torch.ones(2, dtype=torch.bool, device="cuda")[1:],
+        torch.tensor(rows - 1, dtype=torch.int32, device="cuda"),
+    )
+
+    def buffers():
+        if kind == "nvfp4":
+            result = _buffers(capacity, hidden, topk, torch.int32)
+        else:
+            dtype = {
+                "mxfp4": torch.float4_e2m1fn_x2,
+                "mxfp4_mxfp8": torch.float8_e4m3fn,
+                "mxfp8_e4m3": torch.float8_e4m3fn,
+                "mxfp8_e5m2": torch.float8_e5m2,
+            }[kind]
+            result = (
+                torch.empty(
+                    (capacity, hidden // 2 if kind == "mxfp4" else hidden),
+                    device="cuda",
+                    dtype=dtype,
+                ),
+                torch.empty(
+                    (capacity, hidden // 32), device="cuda", dtype=torch.float8_e8m0fnu
+                ),
+                torch.empty((capacity, topk), device="cuda", dtype=torch.int32),
+                torch.empty((capacity, topk), device="cuda", dtype=torch.float32),
+            )
+        result[2].fill_(5)
+        return result
+
+    expected = buffers()
+    actual = buffers()
+    workspace = SimpleNamespace()
+    stage_mega_moe_inputs(activations, weights, physical, *expected, **options)
+    stage_mega_moe_inputs(
+        activations,
+        weights,
+        logical,
+        *actual,
+        workspace=workspace,
+        eplb_routing=routing,
+        **options,
+    )
+    assert torch.equal(actual[2], expected[2])
+    for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+        assert torch.equal(
+            actual_tensor[:rows].view(torch.uint8),
+            expected_tensor[:rows].view(torch.uint8),
+        )
+    assert routing.expert_load.tolist() == [0, 0, 0, 3, 0, 0, 2, 0]
+
+    # Prefix views share the original addresses and strides, but the active
+    # range of logical experts changes.
+    logical.fill_(4)
+    table[4, 0] = 1
+    short_routing = dataclasses.replace(
+        routing,
+        logical_to_physical_map=table[:2],
+        logical_replica_count=counts[:2],
+    )
+    for tables, expert in ((routing, 1), (short_routing, -1), (routing, 1)):
+        routing.expert_load.zero_()
+        stage_mega_moe_inputs(
+            activations,
+            weights,
+            logical,
+            *actual,
+            workspace=workspace,
+            eplb_routing=tables,
+            **options,
+        )
+        assert (actual[2][:rows] == expert).all()
+        assert routing.expert_load.tolist() == [
+            0,
+            (rows - 1) * topk if expert >= 0 else 0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

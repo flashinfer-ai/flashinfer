@@ -368,11 +368,11 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
         // state_ready: 1 barriers, init_count=1
         // snapshot_done: 1 barriers, init_count=4
         // state_read_done: 1 barriers, init_count=4
-        // dpair_ready: 1 barriers, init_count=4
+        // dpair_ready: 1 barriers, init_count=128
         // --- pipeline 'ops_pipe' ---
         // state_inp_ready: 1 barriers, init_count=4
         // u_ready: 1 barriers, init_count=1
-        // u_inp_ready: 1 barriers, init_count=4
+        // u_inp_ready: 1 barriers, init_count=128
         // u2_acc_ready: 1 barriers, init_count=1
         // u2_inp_ready: 1 barriers, init_count=4
         // final_ready: 1 barriers, init_count=1
@@ -387,11 +387,11 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
         // state_ready_0: 1 barriers, init_count=1
         // snapshot_done_0: 1 barriers, init_count=4
         // state_read_done_0: 1 barriers, init_count=4
-        // dpair_ready_0: 1 barriers, init_count=4
+        // dpair_ready_0: 1 barriers, init_count=128
         // --- pipeline 'ops_pipe_0' ---
         // state_inp_ready_0: 1 barriers, init_count=4
         // u_ready_0: 1 barriers, init_count=1
-        // u_inp_ready_0: 1 barriers, init_count=4
+        // u_inp_ready_0: 1 barriers, init_count=128
         // u2_acc_ready_0: 1 barriers, init_count=1
         // u2_inp_ready_0: 1 barriers, init_count=4
         // final_ready_0: 1 barriers, init_count=1
@@ -403,17 +403,21 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(31), "r"((uint32_t)(1)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(28), "r"((uint32_t)(4)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(27), "r"((uint32_t)(1)));
-        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(26), "r"((uint32_t)(4)));
+        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(26), "r"((uint32_t)(128)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(25), "r"((uint32_t)(1)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(24), "r"((uint32_t)(4)));
+        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(23), "r"((uint32_t)(128)));
+        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(22), "r"((uint32_t)(4)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(20), "r"((uint32_t)(1)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(19), "r"((uint32_t)(2)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(18), "r"((uint32_t)(1)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(13), "r"((uint32_t)(4)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(12), "r"((uint32_t)(1)));
-        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(11), "r"((uint32_t)(4)));
+        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(11), "r"((uint32_t)(128)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(10), "r"((uint32_t)(1)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(9), "r"((uint32_t)(4)));
+        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(8), "r"((uint32_t)(128)));
+        asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(7), "r"((uint32_t)(4)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(5), "r"((uint32_t)(1)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(4), "r"((uint32_t)(2)));
         asm volatile("{ .reg .pred p; setp.lt.u32 p, %1, %2; selp.u32 %0, %3, %0, p; }" : "+r"(_mbarrier_init_count_0_0) : "r"(lane), "n"(3), "r"((uint32_t)(1)));
@@ -507,7 +511,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     _phase_state_read_done_0 ^= 1;
                     #pragma unroll
                     for (int eye_col_block = 0; eye_col_block < 4; eye_col_block++) {
-                        float eye[32];
+                        alignas(8) float eye[32];
                         int eye_diag = state_row - eye_col_block * 32;
                         #pragma unroll
                         for (int eye_col = 0; eye_col < 32; eye_col++) {
@@ -524,10 +528,10 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                 if (step_chunks > 0) {
                     mbarrier_wait(state_ready_addr, _phase_state_ready);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float pack0[32];
-                    float pack1[32];
-                    float pack2[32];
-                    float pack3[32];
+                    alignas(8) float pack0[32];
+                    alignas(8) float pack1[32];
+                    alignas(8) float pack2[32];
+                    alignas(8) float pack3[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -549,7 +553,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         : "=f"(pack3[0]), "=f"(pack3[1]), "=f"(pack3[2]), "=f"(pack3[3]), "=f"(pack3[4]), "=f"(pack3[5]), "=f"(pack3[6]), "=f"(pack3[7]), "=f"(pack3[8]), "=f"(pack3[9]), "=f"(pack3[10]), "=f"(pack3[11]), "=f"(pack3[12]), "=f"(pack3[13]), "=f"(pack3[14]), "=f"(pack3[15]), "=f"(pack3[16]), "=f"(pack3[17]), "=f"(pack3[18]), "=f"(pack3[19]), "=f"(pack3[20]), "=f"(pack3[21]), "=f"(pack3[22]), "=f"(pack3[23]), "=f"(pack3[24]), "=f"(pack3[25]), "=f"(pack3[26]), "=f"(pack3[27]), "=f"(pack3[28]), "=f"(pack3[29]), "=f"(pack3[30]), "=f"(pack3[31])
                         : "r"(state_base + 96));
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                    unsigned int pack0_bf16[16];
+                    alignas(8) unsigned int pack0_bf16[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack0[_lp*2 + 0], pack0[_lp*2+1 + 0]));
@@ -559,7 +563,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         "tcgen05.st.sync.aligned.32x32b.x16.b32"
                         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                         :: "r"(inp_base), "r"(pack0_bf16[0]), "r"(pack0_bf16[1]), "r"(pack0_bf16[2]), "r"(pack0_bf16[3]), "r"(pack0_bf16[4]), "r"(pack0_bf16[5]), "r"(pack0_bf16[6]), "r"(pack0_bf16[7]), "r"(pack0_bf16[8]), "r"(pack0_bf16[9]), "r"(pack0_bf16[10]), "r"(pack0_bf16[11]), "r"(pack0_bf16[12]), "r"(pack0_bf16[13]), "r"(pack0_bf16[14]), "r"(pack0_bf16[15]));
-                    unsigned int pack0_bf16_0[16];
+                    alignas(8) unsigned int pack0_bf16_0[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack1[_lp*2 + 0], pack1[_lp*2+1 + 0]));
@@ -569,7 +573,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         "tcgen05.st.sync.aligned.32x32b.x16.b32"
                         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                         :: "r"(inp_base + 16), "r"(pack0_bf16_0[0]), "r"(pack0_bf16_0[1]), "r"(pack0_bf16_0[2]), "r"(pack0_bf16_0[3]), "r"(pack0_bf16_0[4]), "r"(pack0_bf16_0[5]), "r"(pack0_bf16_0[6]), "r"(pack0_bf16_0[7]), "r"(pack0_bf16_0[8]), "r"(pack0_bf16_0[9]), "r"(pack0_bf16_0[10]), "r"(pack0_bf16_0[11]), "r"(pack0_bf16_0[12]), "r"(pack0_bf16_0[13]), "r"(pack0_bf16_0[14]), "r"(pack0_bf16_0[15]));
-                    unsigned int pack0_bf16_1[16];
+                    alignas(8) unsigned int pack0_bf16_1[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack2[_lp*2 + 0], pack2[_lp*2+1 + 0]));
@@ -579,7 +583,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         "tcgen05.st.sync.aligned.32x32b.x16.b32"
                         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                         :: "r"(inp_base + 32), "r"(pack0_bf16_1[0]), "r"(pack0_bf16_1[1]), "r"(pack0_bf16_1[2]), "r"(pack0_bf16_1[3]), "r"(pack0_bf16_1[4]), "r"(pack0_bf16_1[5]), "r"(pack0_bf16_1[6]), "r"(pack0_bf16_1[7]), "r"(pack0_bf16_1[8]), "r"(pack0_bf16_1[9]), "r"(pack0_bf16_1[10]), "r"(pack0_bf16_1[11]), "r"(pack0_bf16_1[12]), "r"(pack0_bf16_1[13]), "r"(pack0_bf16_1[14]), "r"(pack0_bf16_1[15]));
-                    unsigned int pack0_bf16_2[16];
+                    alignas(8) unsigned int pack0_bf16_2[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack3[_lp*2 + 0], pack3[_lp*2+1 + 0]));
@@ -611,18 +615,15 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             int publish_dpair = ((step_chunks <= chunk + 1) ? 1 : 0);
                             if (publish_dpair != 0) {
                                 smem_dpair_0[state_row] = dpair_acc;
-                                __syncwarp();
-                                if (elect_sync()) {
-                                    asm volatile("tcgen05.fence::before_thread_sync;");
-                                    mbarrier_arrive(dpair_ready_addr);
-                                }
+                                asm volatile("tcgen05.fence::before_thread_sync;");
+                                mbarrier_arrive(dpair_ready_addr);
                                 dpair_published += 1;
                             }
                         }
-                        float decay0[32];
-                        float decay1[32];
-                        float decay2[32];
-                        float decay3[32];
+                        alignas(8) float decay0[32];
+                        alignas(8) float decay1[32];
+                        alignas(8) float decay2[32];
+                        alignas(8) float decay3[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -644,7 +645,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             : "=f"(decay3[0]), "=f"(decay3[1]), "=f"(decay3[2]), "=f"(decay3[3]), "=f"(decay3[4]), "=f"(decay3[5]), "=f"(decay3[6]), "=f"(decay3[7]), "=f"(decay3[8]), "=f"(decay3[9]), "=f"(decay3[10]), "=f"(decay3[11]), "=f"(decay3[12]), "=f"(decay3[13]), "=f"(decay3[14]), "=f"(decay3[15]), "=f"(decay3[16]), "=f"(decay3[17]), "=f"(decay3[18]), "=f"(decay3[19]), "=f"(decay3[20]), "=f"(decay3[21]), "=f"(decay3[22]), "=f"(decay3[23]), "=f"(decay3[24]), "=f"(decay3[25]), "=f"(decay3[26]), "=f"(decay3[27]), "=f"(decay3[28]), "=f"(decay3[29]), "=f"(decay3[30]), "=f"(decay3[31])
                             : "r"(state_base + 96));
                         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                        float state_scale[16];
+                        alignas(8) float state_scale[16];
                         #pragma unroll
                         for (int state_half = 0; state_half < 2; state_half++) {
                             #pragma unroll
@@ -656,7 +657,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>((decay0 + state_half * 16))[_ls], reinterpret_cast<const float2*>(state_scale)[_ls]);
                         }
                         tmem_st_x32_f32(state_base, decay0);
-                        float state_scale_0[16];
+                        alignas(8) float state_scale_0[16];
                         #pragma unroll
                         for (int state_half_1 = 0; state_half_1 < 2; state_half_1++) {
                             #pragma unroll
@@ -668,7 +669,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>((decay1 + state_half_1 * 16))[_ls], reinterpret_cast<const float2*>(state_scale_0)[_ls]);
                         }
                         tmem_st_x32_f32(state_base + 32, decay1);
-                        float state_scale_1[16];
+                        alignas(8) float state_scale_1[16];
                         #pragma unroll
                         for (int state_half_2 = 0; state_half_2 < 2; state_half_2++) {
                             #pragma unroll
@@ -680,7 +681,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>((decay2 + state_half_2 * 16))[_ls], reinterpret_cast<const float2*>(state_scale_1)[_ls]);
                         }
                         tmem_st_x32_f32(state_base + 64, decay2);
-                        float state_scale_2[16];
+                        alignas(8) float state_scale_2[16];
                         #pragma unroll
                         for (int state_half_3 = 0; state_half_3 < 2; state_half_3++) {
                             #pragma unroll
@@ -695,7 +696,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     }
                     mbarrier_wait(u_ready_addr, _phase_ops_full);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float prediction[32];
+                    alignas(8) float prediction[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -703,13 +704,13 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         : "r"(u_base));
                     #pragma unroll
                     for (int residual_half = 0; residual_half < 2; residual_half++) {
-                        float residual[16];
+                        alignas(8) float residual[16];
                         #pragma unroll
                         for (int residual_col = 0; residual_col < 16; residual_col++) {
                             float neg_beta = -smem_vec_0[vec_base + 257 + residual_half * 16 + residual_col];
                             residual[residual_col] = prediction[residual_half * 16 + residual_col] * neg_beta;
                         }
-                        unsigned int residual_bf16[8];
+                        alignas(8) unsigned int residual_bf16[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual[_lp*2 + 0], residual[_lp*2+1 + 0]));
@@ -718,21 +719,19 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         tmem_st_x8_u32(u_base + residual_half * 8, (const uint32_t*)residual_bf16);
                     }
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
-                    __syncwarp();
-                    if (elect_sync()) {
-                        asm volatile("tcgen05.fence::before_thread_sync;");
-                        mbarrier_arrive(u_inp_ready_addr);
-                    }
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("tcgen05.fence::before_thread_sync;");
+                    mbarrier_arrive(u_inp_ready_addr);
                     mbarrier_wait(u2_acc_ready_addr, _phase_ops_full);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float tmem_load[32];
+                    alignas(8) float tmem_load[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                         : "=f"(tmem_load[0]), "=f"(tmem_load[1]), "=f"(tmem_load[2]), "=f"(tmem_load[3]), "=f"(tmem_load[4]), "=f"(tmem_load[5]), "=f"(tmem_load[6]), "=f"(tmem_load[7]), "=f"(tmem_load[8]), "=f"(tmem_load[9]), "=f"(tmem_load[10]), "=f"(tmem_load[11]), "=f"(tmem_load[12]), "=f"(tmem_load[13]), "=f"(tmem_load[14]), "=f"(tmem_load[15]), "=f"(tmem_load[16]), "=f"(tmem_load[17]), "=f"(tmem_load[18]), "=f"(tmem_load[19]), "=f"(tmem_load[20]), "=f"(tmem_load[21]), "=f"(tmem_load[22]), "=f"(tmem_load[23]), "=f"(tmem_load[24]), "=f"(tmem_load[25]), "=f"(tmem_load[26]), "=f"(tmem_load[27]), "=f"(tmem_load[28]), "=f"(tmem_load[29]), "=f"(tmem_load[30]), "=f"(tmem_load[31])
                         : "r"(u2_acc_base));
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                    unsigned int u2_packed[16];
+                    alignas(8) unsigned int u2_packed[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(tmem_load[_lp*2 + 0], tmem_load[_lp*2+1 + 0]));
@@ -750,10 +749,10 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     if (step_chunks > chunk + 1) {
                         mbarrier_wait(final_ready_addr, _phase_ops_full);
                         asm volatile("tcgen05.fence::after_thread_sync;");
-                        float pack0_1[32];
-                        float pack1_1[32];
-                        float pack2_1[32];
-                        float pack3_1[32];
+                        alignas(8) float pack0_1[32];
+                        alignas(8) float pack1_1[32];
+                        alignas(8) float pack2_1[32];
+                        alignas(8) float pack3_1[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -775,7 +774,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             : "=f"(pack3_1[0]), "=f"(pack3_1[1]), "=f"(pack3_1[2]), "=f"(pack3_1[3]), "=f"(pack3_1[4]), "=f"(pack3_1[5]), "=f"(pack3_1[6]), "=f"(pack3_1[7]), "=f"(pack3_1[8]), "=f"(pack3_1[9]), "=f"(pack3_1[10]), "=f"(pack3_1[11]), "=f"(pack3_1[12]), "=f"(pack3_1[13]), "=f"(pack3_1[14]), "=f"(pack3_1[15]), "=f"(pack3_1[16]), "=f"(pack3_1[17]), "=f"(pack3_1[18]), "=f"(pack3_1[19]), "=f"(pack3_1[20]), "=f"(pack3_1[21]), "=f"(pack3_1[22]), "=f"(pack3_1[23]), "=f"(pack3_1[24]), "=f"(pack3_1[25]), "=f"(pack3_1[26]), "=f"(pack3_1[27]), "=f"(pack3_1[28]), "=f"(pack3_1[29]), "=f"(pack3_1[30]), "=f"(pack3_1[31])
                             : "r"(state_base + 96));
                         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                        unsigned int pack0_bf16_3[16];
+                        alignas(8) unsigned int pack0_bf16_3[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack0_1[_lp*2 + 0], pack0_1[_lp*2+1 + 0]));
@@ -785,7 +784,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(inp_base), "r"(pack0_bf16_3[0]), "r"(pack0_bf16_3[1]), "r"(pack0_bf16_3[2]), "r"(pack0_bf16_3[3]), "r"(pack0_bf16_3[4]), "r"(pack0_bf16_3[5]), "r"(pack0_bf16_3[6]), "r"(pack0_bf16_3[7]), "r"(pack0_bf16_3[8]), "r"(pack0_bf16_3[9]), "r"(pack0_bf16_3[10]), "r"(pack0_bf16_3[11]), "r"(pack0_bf16_3[12]), "r"(pack0_bf16_3[13]), "r"(pack0_bf16_3[14]), "r"(pack0_bf16_3[15]));
-                        unsigned int pack0_bf16_3_1[16];
+                        alignas(8) unsigned int pack0_bf16_3_1[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack1_1[_lp*2 + 0], pack1_1[_lp*2+1 + 0]));
@@ -795,7 +794,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(inp_base + 16), "r"(pack0_bf16_3_1[0]), "r"(pack0_bf16_3_1[1]), "r"(pack0_bf16_3_1[2]), "r"(pack0_bf16_3_1[3]), "r"(pack0_bf16_3_1[4]), "r"(pack0_bf16_3_1[5]), "r"(pack0_bf16_3_1[6]), "r"(pack0_bf16_3_1[7]), "r"(pack0_bf16_3_1[8]), "r"(pack0_bf16_3_1[9]), "r"(pack0_bf16_3_1[10]), "r"(pack0_bf16_3_1[11]), "r"(pack0_bf16_3_1[12]), "r"(pack0_bf16_3_1[13]), "r"(pack0_bf16_3_1[14]), "r"(pack0_bf16_3_1[15]));
-                        unsigned int pack0_bf16_4[16];
+                        alignas(8) unsigned int pack0_bf16_4[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack2_1[_lp*2 + 0], pack2_1[_lp*2+1 + 0]));
@@ -805,7 +804,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(inp_base + 32), "r"(pack0_bf16_4[0]), "r"(pack0_bf16_4[1]), "r"(pack0_bf16_4[2]), "r"(pack0_bf16_4[3]), "r"(pack0_bf16_4[4]), "r"(pack0_bf16_4[5]), "r"(pack0_bf16_4[6]), "r"(pack0_bf16_4[7]), "r"(pack0_bf16_4[8]), "r"(pack0_bf16_4[9]), "r"(pack0_bf16_4[10]), "r"(pack0_bf16_4[11]), "r"(pack0_bf16_4[12]), "r"(pack0_bf16_4[13]), "r"(pack0_bf16_4[14]), "r"(pack0_bf16_4[15]));
-                        unsigned int pack0_bf16_5[16];
+                        alignas(8) unsigned int pack0_bf16_5[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack3_1[_lp*2 + 0], pack3_1[_lp*2+1 + 0]));
@@ -889,7 +888,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     }
                     #pragma unroll
                     for (int panel = 0; panel < 4; panel++) {
-                        float tmem_load_1[32];
+                        alignas(8) float tmem_load_1[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -951,13 +950,13 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     mbarrier_wait(final_ready_addr, _phase_final_ready);
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     if (chunk_is_full != 0) {
-                        float tmem_load_1_1[16];
+                        alignas(8) float tmem_load_1_1[16];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x4.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[1])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[2])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[3])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[4])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[5])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[6])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[7])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[8])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[9])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[10])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[11])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[12])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[13])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[14])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_1[15]))
                             : "r"(out_base));
-                        float tmem_load_2[16];
+                        alignas(8) float tmem_load_2[16];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x4.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
@@ -976,7 +975,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         int out_stage_addr = smem_out_0_addr;
                         #pragma unroll
                         for (int dim_half = 0; dim_half < 2; dim_half++) {
-                            unsigned int out_packed[8];
+                            alignas(8) unsigned int out_packed[8];
                             if (dim_half == 0) {
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 8; _lp++) {
@@ -1051,7 +1050,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     int pair_outer = snap_outer_1 + block * num_heads;
                     #pragma unroll
                     for (int panel_1 = 0; panel_1 < 4; panel_1++) {
-                        float pair_frag[32];
+                        alignas(8) float pair_frag[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1068,7 +1067,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         }
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile("barrier.sync 1, 128;" ::: "memory");
-                        unsigned int pair_frag_bf16[16];
+                        alignas(8) unsigned int pair_frag_bf16[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pair_frag[_lp*2 + 0], pair_frag[_lp*2+1 + 0]));
@@ -1492,15 +1491,15 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             mbarrier_arrive_expect_tx(ops_full_addr, 23696);
                         }
                         int slot_bf16 = (int)0 * 16384;
-                        cp_async_bulk_gmem2smem(smem_qd_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_qd) + (unsigned long long)(slab * 4096) * (unsigned long long)2), 8192, ops_full_addr);
-                        cp_async_bulk_gmem2smem(smem_kd_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_kd) + (unsigned long long)(slab * 4096) * (unsigned long long)2), 8192, ops_full_addr);
+                        cp_async_bulk_gmem2smem(smem_qd_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_qd) + (unsigned long long)(slab * 4096ll) * (unsigned long long)2), 8192, ops_full_addr);
+                        cp_async_bulk_gmem2smem(smem_kd_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_kd) + (unsigned long long)(slab * 4096ll) * (unsigned long long)2), 8192, ops_full_addr);
                         if (step_chunks_3 > chunk_3 + 1) {
-                            cp_async_bulk_gmem2smem(smem_ft_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab * 6144) * (unsigned long long)2), 12288, ops_full_addr);
+                            cp_async_bulk_gmem2smem(smem_ft_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab * 6144ll) * (unsigned long long)2), 12288, ops_full_addr);
                         } else {
-                            cp_async_bulk_gmem2smem(smem_ft_0_addr + (unsigned int)((slot_bf16 + 4096) * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab * 6144 + 4096) * (unsigned long long)2), 4096, ops_full_addr);
+                            cp_async_bulk_gmem2smem(smem_ft_0_addr + (unsigned int)((slot_bf16 + 4096) * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab * 6144ll + 4096ll) * (unsigned long long)2), 4096, ops_full_addr);
                         }
-                        cp_async_bulk_gmem2smem(smem_inv_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_inv) + (unsigned long long)(slab * 1024) * (unsigned long long)2), 2048, ops_full_addr);
-                        cp_async_bulk_gmem2smem(smem_vec_0_addr + (unsigned int)((int)0 * 8192 * 4), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_vec) + (unsigned long long)(slab * 292) * (unsigned long long)4), 1168, ops_full_addr);
+                        cp_async_bulk_gmem2smem(smem_inv_0_addr + (unsigned int)(slot_bf16 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_inv) + (unsigned long long)(slab * 1024ll) * (unsigned long long)2), 2048, ops_full_addr);
+                        cp_async_bulk_gmem2smem(smem_vec_0_addr + (unsigned int)((int)0 * 8192 * 4), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_vec) + (unsigned long long)(slab * 292ll) * (unsigned long long)4), 1168, ops_full_addr);
                         _phase_ops_free ^= 1;
                     }
                     _phase_m_free ^= 1;
@@ -1559,7 +1558,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     _phase_state_read_done_0_0 ^= 1;
                     #pragma unroll
                     for (int eye_col_block_1 = 0; eye_col_block_1 < 4; eye_col_block_1++) {
-                        float eye_1[32];
+                        alignas(8) float eye_1[32];
                         int eye_diag_1 = state_row_2 - eye_col_block_1 * 32;
                         #pragma unroll
                         for (int eye_col_1 = 0; eye_col_1 < 32; eye_col_1++) {
@@ -1576,10 +1575,10 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                 if (step_chunks_4 > 0) {
                     mbarrier_wait(state_ready_0_addr, _phase_state_ready_0);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float pack0_2[32];
-                    float pack1_2[32];
-                    float pack2_2[32];
-                    float pack3_2[32];
+                    alignas(8) float pack0_2[32];
+                    alignas(8) float pack1_2[32];
+                    alignas(8) float pack2_2[32];
+                    alignas(8) float pack3_2[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1601,7 +1600,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         : "=f"(pack3_2[0]), "=f"(pack3_2[1]), "=f"(pack3_2[2]), "=f"(pack3_2[3]), "=f"(pack3_2[4]), "=f"(pack3_2[5]), "=f"(pack3_2[6]), "=f"(pack3_2[7]), "=f"(pack3_2[8]), "=f"(pack3_2[9]), "=f"(pack3_2[10]), "=f"(pack3_2[11]), "=f"(pack3_2[12]), "=f"(pack3_2[13]), "=f"(pack3_2[14]), "=f"(pack3_2[15]), "=f"(pack3_2[16]), "=f"(pack3_2[17]), "=f"(pack3_2[18]), "=f"(pack3_2[19]), "=f"(pack3_2[20]), "=f"(pack3_2[21]), "=f"(pack3_2[22]), "=f"(pack3_2[23]), "=f"(pack3_2[24]), "=f"(pack3_2[25]), "=f"(pack3_2[26]), "=f"(pack3_2[27]), "=f"(pack3_2[28]), "=f"(pack3_2[29]), "=f"(pack3_2[30]), "=f"(pack3_2[31])
                         : "r"(state_base_2 + 96));
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                    unsigned int pack0_bf16_6[16];
+                    alignas(8) unsigned int pack0_bf16_6[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack0_2[_lp*2 + 0], pack0_2[_lp*2+1 + 0]));
@@ -1611,7 +1610,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         "tcgen05.st.sync.aligned.32x32b.x16.b32"
                         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                         :: "r"(inp_base_1), "r"(pack0_bf16_6[0]), "r"(pack0_bf16_6[1]), "r"(pack0_bf16_6[2]), "r"(pack0_bf16_6[3]), "r"(pack0_bf16_6[4]), "r"(pack0_bf16_6[5]), "r"(pack0_bf16_6[6]), "r"(pack0_bf16_6[7]), "r"(pack0_bf16_6[8]), "r"(pack0_bf16_6[9]), "r"(pack0_bf16_6[10]), "r"(pack0_bf16_6[11]), "r"(pack0_bf16_6[12]), "r"(pack0_bf16_6[13]), "r"(pack0_bf16_6[14]), "r"(pack0_bf16_6[15]));
-                    unsigned int pack0_bf16_6_1[16];
+                    alignas(8) unsigned int pack0_bf16_6_1[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack1_2[_lp*2 + 0], pack1_2[_lp*2+1 + 0]));
@@ -1621,7 +1620,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         "tcgen05.st.sync.aligned.32x32b.x16.b32"
                         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                         :: "r"(inp_base_1 + 16), "r"(pack0_bf16_6_1[0]), "r"(pack0_bf16_6_1[1]), "r"(pack0_bf16_6_1[2]), "r"(pack0_bf16_6_1[3]), "r"(pack0_bf16_6_1[4]), "r"(pack0_bf16_6_1[5]), "r"(pack0_bf16_6_1[6]), "r"(pack0_bf16_6_1[7]), "r"(pack0_bf16_6_1[8]), "r"(pack0_bf16_6_1[9]), "r"(pack0_bf16_6_1[10]), "r"(pack0_bf16_6_1[11]), "r"(pack0_bf16_6_1[12]), "r"(pack0_bf16_6_1[13]), "r"(pack0_bf16_6_1[14]), "r"(pack0_bf16_6_1[15]));
-                    unsigned int pack0_bf16_7[16];
+                    alignas(8) unsigned int pack0_bf16_7[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack2_2[_lp*2 + 0], pack2_2[_lp*2+1 + 0]));
@@ -1631,7 +1630,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         "tcgen05.st.sync.aligned.32x32b.x16.b32"
                         " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                         :: "r"(inp_base_1 + 32), "r"(pack0_bf16_7[0]), "r"(pack0_bf16_7[1]), "r"(pack0_bf16_7[2]), "r"(pack0_bf16_7[3]), "r"(pack0_bf16_7[4]), "r"(pack0_bf16_7[5]), "r"(pack0_bf16_7[6]), "r"(pack0_bf16_7[7]), "r"(pack0_bf16_7[8]), "r"(pack0_bf16_7[9]), "r"(pack0_bf16_7[10]), "r"(pack0_bf16_7[11]), "r"(pack0_bf16_7[12]), "r"(pack0_bf16_7[13]), "r"(pack0_bf16_7[14]), "r"(pack0_bf16_7[15]));
-                    unsigned int pack0_bf16_8[16];
+                    alignas(8) unsigned int pack0_bf16_8[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack3_2[_lp*2 + 0], pack3_2[_lp*2+1 + 0]));
@@ -1663,18 +1662,15 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             int publish_dpair_1 = ((step_chunks_4 <= chunk_4 + 1) ? 1 : 0);
                             if (publish_dpair_1 != 0) {
                                 smem_dpair_0_0[state_row_2] = dpair_acc_1;
-                                __syncwarp();
-                                if (elect_sync()) {
-                                    asm volatile("tcgen05.fence::before_thread_sync;");
-                                    mbarrier_arrive(dpair_ready_0_addr);
-                                }
+                                asm volatile("tcgen05.fence::before_thread_sync;");
+                                mbarrier_arrive(dpair_ready_0_addr);
                                 dpair_published_1 += 1;
                             }
                         }
-                        float decay0_1[32];
-                        float decay1_1[32];
-                        float decay2_1[32];
-                        float decay3_1[32];
+                        alignas(8) float decay0_1[32];
+                        alignas(8) float decay1_1[32];
+                        alignas(8) float decay2_1[32];
+                        alignas(8) float decay3_1[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1696,7 +1692,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             : "=f"(decay3_1[0]), "=f"(decay3_1[1]), "=f"(decay3_1[2]), "=f"(decay3_1[3]), "=f"(decay3_1[4]), "=f"(decay3_1[5]), "=f"(decay3_1[6]), "=f"(decay3_1[7]), "=f"(decay3_1[8]), "=f"(decay3_1[9]), "=f"(decay3_1[10]), "=f"(decay3_1[11]), "=f"(decay3_1[12]), "=f"(decay3_1[13]), "=f"(decay3_1[14]), "=f"(decay3_1[15]), "=f"(decay3_1[16]), "=f"(decay3_1[17]), "=f"(decay3_1[18]), "=f"(decay3_1[19]), "=f"(decay3_1[20]), "=f"(decay3_1[21]), "=f"(decay3_1[22]), "=f"(decay3_1[23]), "=f"(decay3_1[24]), "=f"(decay3_1[25]), "=f"(decay3_1[26]), "=f"(decay3_1[27]), "=f"(decay3_1[28]), "=f"(decay3_1[29]), "=f"(decay3_1[30]), "=f"(decay3_1[31])
                             : "r"(state_base_2 + 96));
                         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                        float state_scale_3[16];
+                        alignas(8) float state_scale_3[16];
                         #pragma unroll
                         for (int state_half_4 = 0; state_half_4 < 2; state_half_4++) {
                             #pragma unroll
@@ -1708,7 +1704,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>((decay0_1 + state_half_4 * 16))[_ls], reinterpret_cast<const float2*>(state_scale_3)[_ls]);
                         }
                         tmem_st_x32_f32(state_base_2, decay0_1);
-                        float state_scale_3_1[16];
+                        alignas(8) float state_scale_3_1[16];
                         #pragma unroll
                         for (int state_half_5 = 0; state_half_5 < 2; state_half_5++) {
                             #pragma unroll
@@ -1720,7 +1716,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>((decay1_1 + state_half_5 * 16))[_ls], reinterpret_cast<const float2*>(state_scale_3_1)[_ls]);
                         }
                         tmem_st_x32_f32(state_base_2 + 32, decay1_1);
-                        float state_scale_4[16];
+                        alignas(8) float state_scale_4[16];
                         #pragma unroll
                         for (int state_half_6 = 0; state_half_6 < 2; state_half_6++) {
                             #pragma unroll
@@ -1732,7 +1728,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>((decay2_1 + state_half_6 * 16))[_ls], reinterpret_cast<const float2*>(state_scale_4)[_ls]);
                         }
                         tmem_st_x32_f32(state_base_2 + 64, decay2_1);
-                        float state_scale_5[16];
+                        alignas(8) float state_scale_5[16];
                         #pragma unroll
                         for (int state_half_7 = 0; state_half_7 < 2; state_half_7++) {
                             #pragma unroll
@@ -1747,7 +1743,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     }
                     mbarrier_wait(u_ready_0_addr, _phase_ops_full_0);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float prediction_1[32];
+                    alignas(8) float prediction_1[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1755,13 +1751,13 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         : "r"(u_base_1));
                     #pragma unroll
                     for (int residual_half_1 = 0; residual_half_1 < 2; residual_half_1++) {
-                        float residual_1[16];
+                        alignas(8) float residual_1[16];
                         #pragma unroll
                         for (int residual_col_1 = 0; residual_col_1 < 16; residual_col_1++) {
                             float neg_beta_1 = -smem_vec_0_0[vec_base_1 + 257 + residual_half_1 * 16 + residual_col_1];
                             residual_1[residual_col_1] = prediction_1[residual_half_1 * 16 + residual_col_1] * neg_beta_1;
                         }
-                        unsigned int residual_bf16_1[8];
+                        alignas(8) unsigned int residual_bf16_1[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_1[_lp*2 + 0], residual_1[_lp*2+1 + 0]));
@@ -1770,21 +1766,19 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         tmem_st_x8_u32(u_base_1 + residual_half_1 * 8, (const uint32_t*)residual_bf16_1);
                     }
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
-                    __syncwarp();
-                    if (elect_sync()) {
-                        asm volatile("tcgen05.fence::before_thread_sync;");
-                        mbarrier_arrive(u_inp_ready_0_addr);
-                    }
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("tcgen05.fence::before_thread_sync;");
+                    mbarrier_arrive(u_inp_ready_0_addr);
                     mbarrier_wait(u2_acc_ready_0_addr, _phase_ops_full_0);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float tmem_load_3[32];
+                    alignas(8) float tmem_load_3[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                         : "=f"(tmem_load_3[0]), "=f"(tmem_load_3[1]), "=f"(tmem_load_3[2]), "=f"(tmem_load_3[3]), "=f"(tmem_load_3[4]), "=f"(tmem_load_3[5]), "=f"(tmem_load_3[6]), "=f"(tmem_load_3[7]), "=f"(tmem_load_3[8]), "=f"(tmem_load_3[9]), "=f"(tmem_load_3[10]), "=f"(tmem_load_3[11]), "=f"(tmem_load_3[12]), "=f"(tmem_load_3[13]), "=f"(tmem_load_3[14]), "=f"(tmem_load_3[15]), "=f"(tmem_load_3[16]), "=f"(tmem_load_3[17]), "=f"(tmem_load_3[18]), "=f"(tmem_load_3[19]), "=f"(tmem_load_3[20]), "=f"(tmem_load_3[21]), "=f"(tmem_load_3[22]), "=f"(tmem_load_3[23]), "=f"(tmem_load_3[24]), "=f"(tmem_load_3[25]), "=f"(tmem_load_3[26]), "=f"(tmem_load_3[27]), "=f"(tmem_load_3[28]), "=f"(tmem_load_3[29]), "=f"(tmem_load_3[30]), "=f"(tmem_load_3[31])
                         : "r"(u2_acc_base_1));
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                    unsigned int u2_packed_1[16];
+                    alignas(8) unsigned int u2_packed_1[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(tmem_load_3[_lp*2 + 0], tmem_load_3[_lp*2+1 + 0]));
@@ -1802,10 +1796,10 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     if (step_chunks_4 > chunk_4 + 1) {
                         mbarrier_wait(final_ready_0_addr, _phase_ops_full_0);
                         asm volatile("tcgen05.fence::after_thread_sync;");
-                        float pack0_3[32];
-                        float pack1_3[32];
-                        float pack2_3[32];
-                        float pack3_3[32];
+                        alignas(8) float pack0_3[32];
+                        alignas(8) float pack1_3[32];
+                        alignas(8) float pack2_3[32];
+                        alignas(8) float pack3_3[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1827,7 +1821,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             : "=f"(pack3_3[0]), "=f"(pack3_3[1]), "=f"(pack3_3[2]), "=f"(pack3_3[3]), "=f"(pack3_3[4]), "=f"(pack3_3[5]), "=f"(pack3_3[6]), "=f"(pack3_3[7]), "=f"(pack3_3[8]), "=f"(pack3_3[9]), "=f"(pack3_3[10]), "=f"(pack3_3[11]), "=f"(pack3_3[12]), "=f"(pack3_3[13]), "=f"(pack3_3[14]), "=f"(pack3_3[15]), "=f"(pack3_3[16]), "=f"(pack3_3[17]), "=f"(pack3_3[18]), "=f"(pack3_3[19]), "=f"(pack3_3[20]), "=f"(pack3_3[21]), "=f"(pack3_3[22]), "=f"(pack3_3[23]), "=f"(pack3_3[24]), "=f"(pack3_3[25]), "=f"(pack3_3[26]), "=f"(pack3_3[27]), "=f"(pack3_3[28]), "=f"(pack3_3[29]), "=f"(pack3_3[30]), "=f"(pack3_3[31])
                             : "r"(state_base_2 + 96));
                         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                        unsigned int pack0_bf16_9[16];
+                        alignas(8) unsigned int pack0_bf16_9[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack0_3[_lp*2 + 0], pack0_3[_lp*2+1 + 0]));
@@ -1837,7 +1831,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(inp_base_1), "r"(pack0_bf16_9[0]), "r"(pack0_bf16_9[1]), "r"(pack0_bf16_9[2]), "r"(pack0_bf16_9[3]), "r"(pack0_bf16_9[4]), "r"(pack0_bf16_9[5]), "r"(pack0_bf16_9[6]), "r"(pack0_bf16_9[7]), "r"(pack0_bf16_9[8]), "r"(pack0_bf16_9[9]), "r"(pack0_bf16_9[10]), "r"(pack0_bf16_9[11]), "r"(pack0_bf16_9[12]), "r"(pack0_bf16_9[13]), "r"(pack0_bf16_9[14]), "r"(pack0_bf16_9[15]));
-                        unsigned int pack0_bf16_9_1[16];
+                        alignas(8) unsigned int pack0_bf16_9_1[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack1_3[_lp*2 + 0], pack1_3[_lp*2+1 + 0]));
@@ -1847,7 +1841,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(inp_base_1 + 16), "r"(pack0_bf16_9_1[0]), "r"(pack0_bf16_9_1[1]), "r"(pack0_bf16_9_1[2]), "r"(pack0_bf16_9_1[3]), "r"(pack0_bf16_9_1[4]), "r"(pack0_bf16_9_1[5]), "r"(pack0_bf16_9_1[6]), "r"(pack0_bf16_9_1[7]), "r"(pack0_bf16_9_1[8]), "r"(pack0_bf16_9_1[9]), "r"(pack0_bf16_9_1[10]), "r"(pack0_bf16_9_1[11]), "r"(pack0_bf16_9_1[12]), "r"(pack0_bf16_9_1[13]), "r"(pack0_bf16_9_1[14]), "r"(pack0_bf16_9_1[15]));
-                        unsigned int pack0_bf16_10[16];
+                        alignas(8) unsigned int pack0_bf16_10[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack2_3[_lp*2 + 0], pack2_3[_lp*2+1 + 0]));
@@ -1857,7 +1851,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(inp_base_1 + 32), "r"(pack0_bf16_10[0]), "r"(pack0_bf16_10[1]), "r"(pack0_bf16_10[2]), "r"(pack0_bf16_10[3]), "r"(pack0_bf16_10[4]), "r"(pack0_bf16_10[5]), "r"(pack0_bf16_10[6]), "r"(pack0_bf16_10[7]), "r"(pack0_bf16_10[8]), "r"(pack0_bf16_10[9]), "r"(pack0_bf16_10[10]), "r"(pack0_bf16_10[11]), "r"(pack0_bf16_10[12]), "r"(pack0_bf16_10[13]), "r"(pack0_bf16_10[14]), "r"(pack0_bf16_10[15]));
-                        unsigned int pack0_bf16_11[16];
+                        alignas(8) unsigned int pack0_bf16_11[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pack3_3[_lp*2 + 0], pack3_3[_lp*2+1 + 0]));
@@ -1941,7 +1935,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     }
                     #pragma unroll
                     for (int panel_2 = 0; panel_2 < 4; panel_2++) {
-                        float tmem_load_4[32];
+                        alignas(8) float tmem_load_4[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -2003,13 +1997,13 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     mbarrier_wait(final_ready_0_addr, _phase_final_ready_0);
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     if (chunk_is_full_1 != 0) {
-                        float tmem_load_1_2[16];
+                        alignas(8) float tmem_load_1_2[16];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x4.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[0])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[1])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[2])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[3])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[4])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[5])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[6])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[7])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[8])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[9])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[10])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[11])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[12])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[13])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[14])), "=r"(*reinterpret_cast<uint32_t*>(&tmem_load_1_2[15]))
                             : "r"(out_base_1));
-                        float tmem_load_2_1[16];
+                        alignas(8) float tmem_load_2_1[16];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x4.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
@@ -2028,7 +2022,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         int out_stage_addr_1 = smem_out_0_addr_0;
                         #pragma unroll
                         for (int dim_half_2 = 0; dim_half_2 < 2; dim_half_2++) {
-                            unsigned int out_packed_1[8];
+                            alignas(8) unsigned int out_packed_1[8];
                             if (dim_half_2 == 0) {
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 8; _lp++) {
@@ -2103,7 +2097,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                     int pair_outer_1 = snap_outer_5 + block_2 * num_heads;
                     #pragma unroll
                     for (int panel_3 = 0; panel_3 < 4; panel_3++) {
-                        float pair_frag_1[32];
+                        alignas(8) float pair_frag_1[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -2120,7 +2114,7 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                         }
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile("barrier.sync 2, 128;" ::: "memory");
-                        unsigned int pair_frag_bf16_1[16];
+                        alignas(8) unsigned int pair_frag_bf16_1[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pair_frag_1[_lp*2 + 0], pair_frag_1[_lp*2+1 + 0]));
@@ -2540,15 +2534,15 @@ kernel_cake_kda_prefill_b87d05a6f1c75112ddf8(int* __restrict__ items, int num_he
                             mbarrier_arrive_expect_tx(ops_full_0_addr, 23696);
                         }
                         int slot_bf16_1 = (int)0 * 16384;
-                        cp_async_bulk_gmem2smem(smem_qd_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_qd) + (unsigned long long)(slab_1 * 4096) * (unsigned long long)2), 8192, ops_full_0_addr);
-                        cp_async_bulk_gmem2smem(smem_kd_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_kd) + (unsigned long long)(slab_1 * 4096) * (unsigned long long)2), 8192, ops_full_0_addr);
+                        cp_async_bulk_gmem2smem(smem_qd_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_qd) + (unsigned long long)(slab_1 * 4096ll) * (unsigned long long)2), 8192, ops_full_0_addr);
+                        cp_async_bulk_gmem2smem(smem_kd_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_kd) + (unsigned long long)(slab_1 * 4096ll) * (unsigned long long)2), 8192, ops_full_0_addr);
                         if (step_chunks_7 > chunk_7 + 1) {
-                            cp_async_bulk_gmem2smem(smem_ft_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab_1 * 6144) * (unsigned long long)2), 12288, ops_full_0_addr);
+                            cp_async_bulk_gmem2smem(smem_ft_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab_1 * 6144ll) * (unsigned long long)2), 12288, ops_full_0_addr);
                         } else {
-                            cp_async_bulk_gmem2smem(smem_ft_0_addr_0 + (unsigned int)((slot_bf16_1 + 4096) * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab_1 * 6144 + 4096) * (unsigned long long)2), 4096, ops_full_0_addr);
+                            cp_async_bulk_gmem2smem(smem_ft_0_addr_0 + (unsigned int)((slot_bf16_1 + 4096) * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_ft) + (unsigned long long)(slab_1 * 6144ll + 4096ll) * (unsigned long long)2), 4096, ops_full_0_addr);
                         }
-                        cp_async_bulk_gmem2smem(smem_inv_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_inv) + (unsigned long long)(slab_1 * 1024) * (unsigned long long)2), 2048, ops_full_0_addr);
-                        cp_async_bulk_gmem2smem(smem_vec_0_addr_0 + (unsigned int)((int)0 * 8192 * 4), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_vec) + (unsigned long long)(slab_1 * 292) * (unsigned long long)4), 1168, ops_full_0_addr);
+                        cp_async_bulk_gmem2smem(smem_inv_0_addr_0 + (unsigned int)(slot_bf16_1 * 2), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_inv) + (unsigned long long)(slab_1 * 1024ll) * (unsigned long long)2), 2048, ops_full_0_addr);
+                        cp_async_bulk_gmem2smem(smem_vec_0_addr_0 + (unsigned int)((int)0 * 8192 * 4), reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(op_vec) + (unsigned long long)(slab_1 * 292ll) * (unsigned long long)4), 1168, ops_full_0_addr);
                         _phase_ops_free_0 ^= 1;
                     }
                     _phase_m_free_0 ^= 1;

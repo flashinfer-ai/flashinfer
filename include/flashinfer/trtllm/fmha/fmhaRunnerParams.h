@@ -343,6 +343,12 @@ struct TllmGenFmhaRunnerParams {
   int mNumPagesInMemPool;
   // Host-side V tensor-map extent for separately sized paged pools; 0 uses the common extent.
   int mNumPagesInVPool{0};
+  // Physical row counts for 2D token-sparse TMA descriptors (0 when unused).
+  // Kept separate from mNumPagesInMemPool, which is copied into the device KernelParams ABI
+  // and doubled when K and V have distinct pointers in paged attention.
+  int64_t mSparseKvNumRowsK;
+  int64_t mSparseKvNumRowsV;
+  int64_t mSlidingWindowKvPoolNumRows;
   // The number of multiProcessor for the GPU.
   int mMultiProcessorCount;
   // Scaling factor for Q.

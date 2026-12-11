@@ -91,6 +91,19 @@ the GenPhase patch path. In
 the patch adds `sf_pusher_cta_count` to the positive-value checks in
 `GenphaseTokenComm` and removes an obsolete profiling-note reference.
 
+Then apply the FlashInfer EPLB staging patch from the source export records.
+The `pre_unification/comm/inputs_process.py` launcher and its NVFP4 and MXFP8
+kernels retain the tuple annotations from the export patch. Their base
+repacker expects a padding tensor. The FlashInfer-owned BF16 stager
+consumes the replica tables.
+
+Apply the selective Rubin Decode update after the retained integration
+patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
+The update changes Gather-B padding and GenPhase pusher counts and adds proxy
+fences to the shared NVLink transport. Check the five input files against
+`selective_base_file_hashes` before applying the update. The `files` entries
+record the final package hashes.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel
@@ -121,12 +134,62 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
+The reference-op helper kernels in
+`pre_unification/moe_nvfp4_swapab/cute_ref_ops.py` launch on the caller's current
+CUDA stream, passed as a launch argument. Preserve this across future snapshot
+refreshes.
+
 Hopper retains FlashInfer's hybrid FP4 path, grouped and deduplicated return,
 batched and rotated pulls, segmented readiness and SM90 reduction routines.
-Its FP8 FC2 activation scale block is configurable: provider classes default
-to 128 channels and the FlashInfer adapter explicitly requests its existing
-64-channel contract. Input and weight scale blocks remain 128. The scale choice
-also selects the matching reference and heuristic table.
+Its FC2 activation (h) scale block is configurable, 64 or 128 channels. FP8
+blockwise uses 128, which the FlashInfer FP8 adapter requests explicitly. The
+hybrid FP4 kernels default to 64; the FlashInfer NVFP4 / MXFP4 / INT4 adapters
+choose per shape (`fc2_act_scale_k`: 128 for 384 experts / top-6, else 64).
+Input and weight scale blocks remain 128. The scale choice also selects the
+matching reference and heuristic table.
+
+The hybrid FP4 stage-release fences in
+`pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py` are an
+in-tree change made after the export (manifest hash updated); preserve them
+across future snapshot refreshes.
+
+The hybrid FP4 FC2 row-store changes in
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8}.py`
+are further in-tree changes made after the export (manifest hashes updated);
+preserve them across future snapshot refreshes.
+
+The hybrid FP4 decode forms, single-barrier tail, split reduce tail and the
+split route scatter of rank dedup (`parallel_route_scatter`) in
+`pre_unification/comm/token_comm.py`,
+`pre_unification/moe_nvfp4_swapab/fc1_fc2_fuse_sched.py` and
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_fp8_glu_fc12_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8,mxfp4_policy,mxfp4_reduce_tail}.py`
+are an in-tree change made after the export (manifest hashes updated, one file
+added); preserve them across future snapshot refreshes. The added file is
+`mxfp4_reduce_tail.py`: only the SM90 MXFP4 adapter imports it and the
+manifest's module selection does not name it, so the export does not produce
+it. On a refresh, copy it into the staged tree with the other in-tree changes
+before verifying against the manifest.
+
+BF16xMXFP8 transform and MMA issue (2026-11-09):
+`kernel_mxfp8_bf16_glu_fc12.py` adds `direct_bf16_cvt` (direct E4M3x2->BF16x2
+convert in the transform warps), `runtime_mma_split` (N128 only: one N64
+instruction for tiles of at most 64 valid tokens, one N128 instruction above
+that) and the `((256, 64, 128), "tmem", False, 128)` implementation tuple.
+`epilogue_mxfp8_bf16.py` stores FC1 hand-off rows in the N128 block-swapped
+order, which FC2's N128 instruction undoes. `num_weight_stages` decouples the
+raw weight/scale SMEM stages from the transformed stages, and
+`megamoe_kernel_mxfp8_bf16.py` forwards the arguments. All are bit-identical to
+the previous kernel. Upstream candidate.
+
+BF16xMXFP8 B-stage count (2026-11-09):
+`kernel_mxfp8_bf16_glu_fc12.py` raises the default `"b"` pipeline depth from 2
+to 4 (3 for the N256/`smem` implementation, whose 4-stage launch exceeds the
+SM100 shared-memory limit) and adds an optional `num_activation_stages`
+constructor argument (2 up to that per-implementation maximum) that overrides
+it. `megamoe_kernel_mxfp8_bf16.py` also forwards the argument (not in the MR) so
+`MegaMoEBf16Mxfp8Config` can expose it as `num_activation_stages` (default
+`None`: per-implementation depth, clamped to the SMEM left after the MegaMoE
+dispatch buffer). Drop once the MR merges and the tree re-syncs past it.
 
 ## FlashInfer selectors
 
@@ -162,3 +225,33 @@ Tuning controls and measurements remain specific to each adapter:
 Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
+
+## Clamped squared ReLU
+
+`activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
+tanh and nongated FC1 weights. It supports MXFP8 E4M3 GenPhase with BF16 combine,
+one epilogue warpgroup, an intermediate width divisible by 128, and
+`die_aware="off"`. Shared experts, dedup, and batch invariance are not supported
+for this activation.
+
+Canonical FC1 weights have shape `[E, I, H]`, without gate/up interleaving;
+FC2 remains `[E, H, I]`. Prequantized weights retain their payload bytes.
+Low-level preprocessing helpers require `gated=False`.
+
+On a vendor refresh, after release preparation, reapply the Rubin activation
+changes from [FlashInfer #9729](https://github.com/flashinfer-ai/flashinfer/pull/9729)
+to `sources/kernel_src/rubin/inference/mega/`:
+
+- `block_scaled_swap_ab_fc12_epilogue.py`: preserve the nongated FC1 layout,
+  hardware-tanh activation, and E4M3 in-thread quantization guard.
+- `block_scaled_swap_ab_fc12_mainloop_gen_specialized.py`: preserve the
+  activation-dependent FC1 staging and shared-memory budget.
+- `block_scaled_swap_ab_mega_moe_kernel.py`: retain the unsupported-activation
+  guard for the standard variant.
+- `block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py`: preserve activation
+  validation, nongated intermediate geometry, and distinct compiled identity.
+
+Update these files' SHA-256 entries in `export_manifest.json` after reapplying
+the changes; it records the final vendored bytes. Run
+`tests/moe_ep/test_provider_package.py` and the affected SM107 activation and
+EP4 graph-replay tests before accepting the refresh.

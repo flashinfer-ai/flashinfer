@@ -32,10 +32,18 @@ New cache adopters (other CuTe-DSL op families) should replicate this
 pattern for their own name functions.
 """
 
+import ast
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+import importlib.util
 import inspect
+import multiprocessing
+from pathlib import Path
 import re
+from threading import Event
 
 import pytest
+from filelock import FileLock, Timeout
 
 pytest.importorskip("cutlass")
 
@@ -138,7 +146,13 @@ def test_nvfp4_kernel_name_signature_covers_codegen_params(getter):
         ),
         pytest.param("global_scale_is_tensor", False, id="global_scale_is_tensor"),
         pytest.param("smooth_quant", True, id="smooth_quant"),
+        pytest.param("pair_fp8_blocks", True, id="pair_fp8_blocks"),
         pytest.param("fold_out_scale", True, id="fold_out_scale"),
+        pytest.param("threads", 128, id="threads"),
+        pytest.param("has_valid_rows", True, id="has_valid_rows"),
+        pytest.param("rows_per_group", 64, id="rows_per_group"),
+        pytest.param("sf_rows_per_group", 128, id="sf_rows_per_group"),
+        pytest.param("threads_per_row", 16, id="threads_per_row"),
     ],
 )
 def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
@@ -153,6 +167,31 @@ def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
         f"_nvfp4_kernel_name ignores argument {param!r}: two different "
         "kernel specializations would collide on one cache artifact."
     )
+
+
+@pytest.mark.cpu_only
+def test_nvfp4_per_token_signature_and_sf_zero_alignment():
+    """Verify positional compatibility of _get_compiled_kernel_nvfp4_per_token
+    and implicit 16-row SF zero alignment for routed-MoE sf_rows_per_group."""
+    import cutlass
+
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        NVFP4QuantizePerTokenKernel,
+    )
+
+    params = list(inspect.signature(_get_compiled_kernel_nvfp4_per_token).parameters)
+    assert params.index("threads") < params.index("has_valid_rows")
+    assert params.index("has_valid_rows") < params.index("rows_per_group")
+    assert params.index("rows_per_group") < params.index("sf_rows_per_group")
+    assert params.index("sf_rows_per_group") < params.index("threads_per_row")
+
+    routed = NVFP4QuantizePerTokenKernel(
+        cutlass.BFloat16, K=256, rows_per_group=64, sf_rows_per_group=128
+    )
+    assert routed.sf_zero_alignment == 16
+
+    plain = NVFP4QuantizePerTokenKernel(cutlass.BFloat16, K=256, rows_per_group=64)
+    assert plain.sf_zero_alignment == 0
 
 
 @pytest.mark.cpu_only
@@ -365,6 +404,12 @@ from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (  # noqa: E402
     _blockscaled_kernel_disk_name,
     _compile_block_scaled_gemm,
     _mxfp8_blockscaled_kernel_disk_name,
+    _mm_mxfp8_sm107_cache_key,
+    _mxfp8_sm107_kernel_disk_name,
+    _mm_mxfp8_sm120_cache_key,
+    _mxfp8_sm120_kernel_disk_name,
+    _blockscaled_mxfp8_sm120_cache_key_files,
+    _blockscaled_mxfp8_sm107_cache_key_files,
     _mm_fp4_cache_key,
     _mm_mxfp8_cache_key,
 )
@@ -441,17 +486,305 @@ def test_mm_fp4_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+def _imported_kernel_sources(path, root):
+    """``flashinfer.gemm.kernels`` source files imported anywhere in ``path``."""
+    package = ".".join(path.relative_to(root).parent.parts)
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.ImportFrom):
+            base = importlib.util.resolve_name(
+                "." * node.level + (node.module or ""), package
+            )
+            names = [base, *(f"{base}.{alias.name}" for alias in node.names)]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        else:
+            continue
+        for name in names:
+            if name.startswith("flashinfer.gemm.kernels."):
+                module = root.joinpath(*name.split("."))
+                for source in (module.with_suffix(".py"), module / "__init__.py"):
+                    if source.is_file():
+                        yield source.resolve()
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_source_fingerprint_covers_imported_kernel_modules():
+    """A kernel helper missing from the fingerprint lets a warm cache go stale."""
+    import flashinfer
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _blockscaled_gemm_cache_key_files
+    from flashinfer.gemm import kernels
+
+    root = Path(flashinfer.__file__).resolve().parent.parent
+    kernels_dir = Path(kernels.__file__).resolve().parent
+    sources = {Path(f).resolve() for f in _blockscaled_gemm_cache_key_files()}
+    pending = [s for s in sources if kernels_dir in s.parents]
+    seen = set(pending)
+    while pending:
+        for dep in _imported_kernel_sources(pending.pop(), root):
+            if dep not in seen:
+                seen.add(dep)
+                pending.append(dep)
+    missing = sorted(str(p.relative_to(root)) for p in seen - sources)
+    assert not missing, f"mm_fp4 source fingerprint omits {missing}"
+
+
+class _ExportedKernel:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def export_to_c(self, path, function_name):
+        Path(path).write_bytes(self.payload)
+
+
+@pytest.fixture
+def cute_dsl_cache(monkeypatch, tmp_path):
+    from flashinfer.jit import cute_dsl_core
+
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl,
+        "_load_from_disk",
+        lambda spec: spec.object_path.read_bytes(),
+    )
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_80")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    return cute_dsl_core
+
+
+def _compile_in_worker(tmp_path, name, compiling):
+    from flashinfer.jit import cute_dsl_core as cache
+
+    cache.jit_env.FLASHINFER_JIT_DIR = tmp_path
+
+    def compile_kernel():
+        compiling.wait(timeout=30)
+        return _ExportedKernel(b"kernel")
+
+    spec = cache.JitSpecCuteDsl("shared", name, compile_kernel, "source")
+    spec.compile_and_persist()
+
+
+@pytest.mark.cpu_only
+def test_different_kernels_compile_concurrently(cute_dsl_cache, tmp_path):
+    cache = cute_dsl_cache
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    workers = [
+        ctx.Process(target=_compile_in_worker, args=(tmp_path, name, barrier))
+        for name in ("a", "b")
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=90)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+    for name in ("a", "b"):
+        spec = cache.JitSpecCuteDsl(
+            "shared", name, lambda: pytest.fail("cache miss"), "source"
+        )
+        assert spec.build_and_load() == b"kernel"
+
+
+@pytest.mark.cpu_only
+def test_compiler_options_are_isolated_between_threads(cute_dsl_cache):
+    cache = cute_dsl_cache
+    entered, release, attempted = Event(), Event(), Event()
+    options = []
+
+    def compile_first():
+        options.append("first")
+        entered.set()
+        assert release.wait(timeout=10)
+        assert options.pop() == "first"
+        return _ExportedKernel(b"first")
+
+    def compile_second():
+        assert options == []
+        return _ExportedKernel(b"second")
+
+    def second_build():
+        attempted.set()
+        return cache.build_and_load_cute_dsl_kernel("shared", "second", compile_second)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            cache.build_and_load_cute_dsl_kernel, "shared", "first", compile_first
+        )
+        try:
+            assert entered.wait(timeout=10)
+            second = pool.submit(second_build)
+            assert attempted.wait(timeout=10)
+            with pytest.raises(FuturesTimeoutError):
+                second.result(timeout=0.1)
+        finally:
+            release.set()
+        assert first.result(timeout=10) == b"first"
+        assert second.result(timeout=10) == b"second"
+
+
+@pytest.mark.cpu_only
+def test_cache_read_discards_a_replaced_generation(cute_dsl_cache, monkeypatch):
+    cache = cute_dsl_cache
+
+    def make(key):
+        return cache.JitSpecCuteDsl(
+            "shared", "a", lambda: _ExportedKernel(b"kernel"), key
+        )
+
+    first, replacement = make("one"), make("two")
+    first.compile_and_persist()
+
+    def load_then_replace():
+        value = first.object_path.read_bytes()
+        replacement.compile_and_persist()
+        return value
+
+    monkeypatch.setattr(first, "_load_from_disk", load_then_replace)
+    assert first.try_load() is None
+    assert not first.is_compiled and replacement.is_compiled
+
+    def deny_read(*args, **kwargs):
+        raise PermissionError("cache read denied")
+
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "open", deny_read)
+        assert not replacement.is_compiled
+    monkeypatch.setattr(replacement, "_load_from_disk", deny_read)
+    with pytest.raises(PermissionError, match="cache read denied"):
+        replacement.load()
+
+    rmtree = cache.shutil.rmtree
+
+    def remove_retired_directory(path):
+        assert not replacement.meta_path.exists()
+        rmtree(path)
+
+    monkeypatch.setattr(cache.shutil, "rmtree", remove_retired_directory)
+
+    def invalidate_during_load():
+        make("three").compile_and_persist()
+        raise FileNotFoundError("sibling invalidated the object")
+
+    monkeypatch.setattr(replacement, "_load_from_disk", invalidate_during_load)
+    assert replacement.load() is replacement._compiled_kernel
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("engine_less_export", [False, True])
+def test_failed_export_does_not_retry_an_unloadable_object(
+    cute_dsl_cache, monkeypatch, engine_less_export
+):
+    """A failed export returns the in-process kernel, not the old object's error."""
+    cache = cute_dsl_cache
+    cache.JitSpecCuteDsl(
+        "shared", "a", lambda: _ExportedKernel(b"old"), "source"
+    ).compile_and_persist()
+
+    compiled = object()
+    spec = cache.JitSpecCuteDsl(
+        "shared",
+        "a",
+        lambda: compiled,
+        "source",
+        export_compile_fn=(
+            (lambda: _ExportedKernel(b"engine-less")) if engine_less_export else None
+        ),
+    )
+
+    def unloadable():
+        raise RuntimeError("corrupt cached object")
+
+    def deny_export(path):
+        raise PermissionError("read-only cache")
+
+    monkeypatch.setattr(spec, "_load_from_disk", unloadable)
+    monkeypatch.setattr(spec, "_export_object", deny_export)
+    assert spec.build_and_load() is compiled
+    assert spec.object_path.read_bytes() == b"old"
+
+
+@pytest.mark.cpu_only
+def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch):
+    cache = cute_dsl_cache
+    exporting, release = Event(), Event()
+    builds = []
+
+    def compile_kernel():
+        builds.append(1)
+        return _ExportedKernel(b"kernel")
+
+    def spec(kernel_name="same"):
+        return cache.JitSpecCuteDsl("shared", kernel_name, compile_kernel, "source")
+
+    first_spec = spec()
+    export = first_spec._export_object
+
+    def blocked_export(path):
+        exporting.set()
+        assert release.wait(timeout=5)
+        export(path)
+
+    monkeypatch.setattr(first_spec, "_export_object", blocked_export)
+    missed = Event()
+
+    class CacheFillingSpec(cache.JitSpecCuteDsl):
+        @property
+        def is_compiled(self):
+            hit = super().is_compiled
+            if not hit:
+                missed.set()
+            return hit
+
+    waiter = CacheFillingSpec("shared", "same", compile_kernel, "source")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(first_spec.build_and_load)
+        try:
+            assert exporting.wait(timeout=5)
+            with pytest.raises(Timeout), FileLock(spec().lock_path, timeout=0):
+                pytest.fail("the publishing worker must still hold the kernel lock")
+            second = pool.submit(spec().build_and_load)
+            filling = pool.submit(waiter.compile_and_persist, force=False)
+            assert missed.wait(timeout=5)
+        finally:
+            release.set()
+        assert filling.result(timeout=10) is None
+        assert first.result(timeout=10) == second.result(timeout=10) == b"kernel"
+    assert len(builds) == 1
+    spec().compile_and_persist()
+    assert len(builds) == 2  # Explicit unconditional rebuild.
+
+    # A read-only deployment can load a cached sibling after a miss.
+    monkeypatch.setattr(
+        cache, "get_tmpdir", lambda: pytest.fail("read-only cache requested a lock")
+    )
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    missing = spec("missing")
+    with pytest.raises(cache.MissingJITCacheError) as exc:
+        missing.build_and_load()
+    assert exc.value.spec is missing
+    assert spec().is_compiled and spec().build_and_load() == b"kernel"
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("change", ["policy", "layout", "tactic"])
-def test_sm12x_disk_cache_tracks_codegen_changes(monkeypatch, tmp_path, change):
+def test_sm12x_disk_cache_tracks_codegen_changes(
+    cute_dsl_cache, monkeypatch, tmp_path, change
+):
     """Policy selection may change without rebuilding an unchanged specialization."""
-    from pathlib import Path
-
     from flashinfer.cute_dsl import utils as cute_dsl_utils
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl as helpers
     from flashinfer.gemm.kernels.sm12x_cute import policy, runner
-    from flashinfer.jit import cute_dsl_core
+    from flashinfer.jit import MissingJITCacheError
 
+    cute_dsl_core = cute_dsl_cache
     policy_file = tmp_path / "policy.py"
     layout_file = tmp_path / "layout.py"
     policy_file.write_text("PREFERRED_TILE_K = 256\n")
@@ -459,33 +792,24 @@ def test_sm12x_disk_cache_tracks_codegen_changes(monkeypatch, tmp_path, change):
     monkeypatch.setattr(policy, "__file__", str(policy_file))
     monkeypatch.setattr(cute_dsl_utils, "__file__", str(layout_file))
     monkeypatch.setattr(cute_dsl_utils, "get_max_active_clusters", lambda _: 48)
-    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
-    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_121a")
-    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
-    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
     builds = []
-
-    class ExportedKernel:
-        def __init__(self, payload):
-            self.payload = payload
-
-        def export_to_c(self, path, function_name):
-            Path(path).write_bytes(self.payload)
 
     def make_compile_fn(kernel, *args):
         def compile_kernel():
             builds.append(kernel)
-            return ExportedKernel(str(len(builds)).encode())
+            return _ExportedKernel(str(len(builds)).encode())
 
         return compile_kernel
 
     monkeypatch.setattr(helpers, "_make_blockscaled_gemm_compile_fn", make_compile_fn)
-    monkeypatch.setattr(
-        cute_dsl_core.JitSpecCuteDsl,
-        "_load_from_disk",
-        lambda spec: spec.object_path.read_bytes(),
-    )
+    loaded = []
+
+    def load_from_disk(spec):
+        loaded.append(spec)
+        return spec.object_path.read_bytes()
+
+    monkeypatch.setattr(cute_dsl_core.JitSpecCuteDsl, "_load_from_disk", load_from_disk)
     tactic = policy.RAW_TACTICS[0]
 
     def load(choice):
@@ -493,7 +817,10 @@ def test_sm12x_disk_cache_tracks_codegen_changes(monkeypatch, tmp_path, change):
         return runner._compile(128, 34816, 5120, choice, compute_capability=(12, 1))
 
     first = load(tactic)
-    assert load(tactic) == first
+    with monkeypatch.context() as patch:
+        patch.setenv("FLASHINFER_DISABLE_JIT", "1")
+        assert load(tactic) == first
+    cached_spec = loaded[-1]
     assert len(builds) == 1
     choice = tactic
     if change == "policy":
@@ -503,7 +830,15 @@ def test_sm12x_disk_cache_tracks_codegen_changes(monkeypatch, tmp_path, change):
     else:
         choice = policy.RAW_TACTICS[1]
 
+    if change != "policy":
+        with monkeypatch.context() as patch:
+            patch.setenv("FLASHINFER_DISABLE_JIT", "1")
+            with pytest.raises(MissingJITCacheError):
+                load(choice)
     updated = load(choice)
+    if change == "layout":
+        with pytest.raises(RuntimeError, match="No valid cached"):
+            cached_spec.load()
     if change == "policy":
         assert updated == first
         assert len(builds) == 1
@@ -725,6 +1060,198 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     assert kwargs["cache_key_files_fn"] is _blockscaled_mxfp8_gemm_cache_key_files
 
 
+MM_MXFP8_SM107_NAME_BASELINE = {
+    "mma_tiler_mn": (128, 128),
+    "cluster_shape_mn": (1, 1),
+    "swap_ab": False,
+    "mma_inst_shape_m": 128,
+    "out_dtype": torch.bfloat16,
+    "batch_size": 1,
+    "max_active_clusters": 148,
+}
+MM_MXFP8_SM107_NAME_PERTURBED = {
+    "mma_tiler_mn": (256, 128),
+    "cluster_shape_mn": (2, 1),
+    "swap_ab": True,
+    "mma_inst_shape_m": 64,
+    "out_dtype": torch.float16,
+    "batch_size": 2,
+    "max_active_clusters": 74,
+}
+
+
+def _mm_mxfp8_sm107_name(**kwargs):
+    cache_key = _mm_mxfp8_sm107_cache_key(
+        kwargs["mma_tiler_mn"],
+        kwargs["cluster_shape_mn"],
+        kwargs["swap_ab"],
+        kwargs["mma_inst_shape_m"],
+        kwargs["out_dtype"],
+    )
+    return _mxfp8_sm107_kernel_disk_name(
+        cache_key, kwargs["batch_size"], kwargs["max_active_clusters"]
+    )
+
+
+def test_mm_mxfp8_sm107_cache_key_schema_is_fully_exercised():
+    name_only_params = {"batch_size", "max_active_clusters"}
+    assert set(inspect.signature(_mm_mxfp8_sm107_cache_key).parameters) == (
+        set(MM_MXFP8_SM107_NAME_BASELINE) - name_only_params
+    )
+
+
+@pytest.mark.parametrize("param", sorted(MM_MXFP8_SM107_NAME_BASELINE))
+def test_mm_mxfp8_sm107_kernel_name_varies_with_every_argument(param):
+    baseline_name = _mm_mxfp8_sm107_name(**MM_MXFP8_SM107_NAME_BASELINE)
+    kwargs = dict(MM_MXFP8_SM107_NAME_BASELINE)
+    kwargs[param] = MM_MXFP8_SM107_NAME_PERTURBED[param]
+    perturbed_name = _mm_mxfp8_sm107_name(**kwargs)
+    assert perturbed_name != baseline_name, (
+        f"_mxfp8_sm107_kernel_disk_name ignores argument {param!r}: two "
+        "different kernel specializations would collide on one cache artifact."
+    )
+    for name in (baseline_name, perturbed_name):
+        assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
+    from flashinfer.gemm.kernels import (
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm107,
+        epilogue_utils,
+        utils as kernel_utils,
+    )
+
+    sources = _blockscaled_mxfp8_sm107_cache_key_files()
+    for module in (
+        dense_blockscaled_gemm_sm107,
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        epilogue_utils,
+        kernel_utils,
+    ):
+        assert module.__file__ in sources, module.__name__
+
+
+MM_MXFP8_SM120_NAME_BASELINE = {
+    "sf_vec_size": 32,
+    "mma_tiler_mn": (128, 128),
+    "cluster_shape_mn": (1, 1),
+    "swap_ab": False,
+    "use_prefetch": False,
+    "kernel_type": "sm120",
+    "use_tma_store": None,
+    "enable_pdl": False,
+    "out_dtype": torch.bfloat16,
+    "batch_size": 1,
+    "max_active_clusters": 1,
+}
+MM_MXFP8_SM120_NAME_PERTURBED = {
+    "sf_vec_size": 16,
+    "mma_tiler_mn": (128, 64),
+    "cluster_shape_mn": (2, 1),
+    "swap_ab": True,
+    "use_prefetch": True,
+    "kernel_type": "sm120x",
+    "use_tma_store": True,
+    "enable_pdl": True,
+    "out_dtype": torch.float16,
+    "batch_size": 2,
+    "max_active_clusters": 2,
+}
+
+
+def _mm_mxfp8_sm120_name(**kwargs):
+    key_params = inspect.signature(_mm_mxfp8_sm120_cache_key).parameters
+    cache_key = _mm_mxfp8_sm120_cache_key(*(kwargs[p] for p in key_params))
+    return _mxfp8_sm120_kernel_disk_name(
+        cache_key, kwargs["batch_size"], kwargs["max_active_clusters"]
+    )
+
+
+def test_mm_mxfp8_sm120_cache_key_schema_is_fully_exercised():
+    name_only_params = {"batch_size", "max_active_clusters"}
+    assert set(inspect.signature(_mm_mxfp8_sm120_cache_key).parameters) == (
+        set(MM_MXFP8_SM120_NAME_BASELINE) - name_only_params
+    )
+
+
+@pytest.mark.parametrize("param", sorted(MM_MXFP8_SM120_NAME_BASELINE))
+def test_mm_mxfp8_sm120_kernel_name_varies_with_every_argument(param):
+    baseline_name = _mm_mxfp8_sm120_name(**MM_MXFP8_SM120_NAME_BASELINE)
+    kwargs = dict(MM_MXFP8_SM120_NAME_BASELINE)
+    kwargs[param] = MM_MXFP8_SM120_NAME_PERTURBED[param]
+    perturbed_name = _mm_mxfp8_sm120_name(**kwargs)
+    assert perturbed_name != baseline_name, (
+        f"_mxfp8_sm120_kernel_disk_name ignores argument {param!r}: two "
+        "different kernel specializations would collide on one cache artifact."
+    )
+    for name in (baseline_name, perturbed_name):
+        assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+    from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm120_b12x
+
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
+    sources = _blockscaled_mxfp8_sm120_cache_key_files()
+    assert dense_blockscaled_gemm_sm120_b12x.__file__ in sources
+    assert cute_dsl_utils.__file__ in sources
+
+
+WARP_SPLITK_NAME_BASELINE = {
+    "out_dtype": torch.bfloat16,
+    "n": 4096,
+    "k": 2048,
+    "tactic": (32, 8, 256, 4, 1),
+    "use_pdl": False,
+}
+WARP_SPLITK_NAME_PERTURBED = {
+    "out_dtype": torch.float16,
+    "n": 2048,
+    "k": 4096,
+    "tactic": (16, 16, 512, 3, 2),
+    "use_pdl": True,
+}
+
+
+def _warp_splitk_name(**kwargs):
+    from flashinfer.gemm.kernels.dense_mxfp8_gemm_warp_splitk import (
+        MxFp8WarpSplitKTactic,
+        _disk_kernel_name,
+    )
+
+    kwargs = dict(kwargs)
+    kwargs["tactic"] = MxFp8WarpSplitKTactic(*kwargs["tactic"])
+    return _disk_kernel_name(**kwargs)
+
+
+@pytest.mark.parametrize("param", sorted(WARP_SPLITK_NAME_BASELINE))
+def test_mxfp8_warp_splitk_kernel_name_varies_with_every_argument(param):
+    baseline_name = _warp_splitk_name(**WARP_SPLITK_NAME_BASELINE)
+    kwargs = dict(WARP_SPLITK_NAME_BASELINE)
+    kwargs[param] = WARP_SPLITK_NAME_PERTURBED[param]
+    perturbed_name = _warp_splitk_name(**kwargs)
+    assert perturbed_name != baseline_name, param
+    for name in (baseline_name, perturbed_name):
+        assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+def test_mxfp8_warp_splitk_tactic_fields_are_all_in_the_name():
+    """A new tactic field must change the name, or tactics would collide."""
+    import dataclasses
+
+    from flashinfer.gemm.kernels.dense_mxfp8_gemm_warp_splitk import (
+        MxFp8WarpSplitKTactic,
+    )
+
+    assert len(dataclasses.fields(MxFp8WarpSplitKTactic)) == len(
+        WARP_SPLITK_NAME_BASELINE["tactic"]
+    )
+
+
 # ---------------------------------------------------------------------------
 # SM107 FP8 groupwise GEMM (flashinfer/gemm/kernels/gemm_fp8_groupwise_sm107.py)
 # ---------------------------------------------------------------------------
@@ -755,3 +1282,59 @@ def test_sm107_fp8_groupwise_kernel_name_varies_with_every_argument(param):
     assert perturbed_name != baseline_name, param
     for name in (baseline_name, perturbed_name):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+@pytest.mark.cpu_only
+def test_get_max_active_clusters_caches_per_device(monkeypatch):
+    """Cluster capacity must be cached per CUDA device, not process-wide."""
+    import contextlib
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+
+    caps_by_device = {0: {1: 96, 2: 48}, 1: {1: 148, 2: 74}}
+    probes = []
+    active_device = [0]
+
+    class FakeHardwareInfo:
+        def __init__(self, device_id=0):
+            self.device_id = device_id
+            probes.append(("init", device_id, active_device[0]))
+
+        def get_max_active_clusters(self, cluster_size):
+            probes.append(("query", self.device_id, active_device[0], cluster_size))
+            return caps_by_device[self.device_id][cluster_size]
+
+    @contextlib.contextmanager
+    def fake_cuda_device(dev):
+        prev = active_device[0]
+        active_device[0] = dev.index if isinstance(dev, torch.device) else int(dev)
+        try:
+            yield
+        finally:
+            active_device[0] = prev
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_device[0])
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(cute_dsl_utils.cutlass.utils, "HardwareInfo", FakeHardwareInfo)
+
+    cute_dsl_utils._get_hardware_info_for_device.cache_clear()
+    cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()
+    try:
+        assert cute_dsl_utils.get_max_active_clusters(2, torch.device("cuda", 0)) == 48
+        assert cute_dsl_utils.get_max_active_clusters(2, torch.device("cuda", 1)) == 74
+        # Implicit device follows torch.cuda.current_device() and hits cache.
+        active_device[0] = 0
+        assert cute_dsl_utils.get_max_active_clusters(2) == 48
+        active_device[0] = 1
+        assert cute_dsl_utils.get_max_active_clusters(2) == 74
+        # Each device's HardwareInfo and (device, cluster_size) query ran once
+        # with matching device context and device_id.
+        assert probes == [
+            ("init", 0, 0),
+            ("query", 0, 0, 2),
+            ("init", 1, 1),
+            ("query", 1, 1, 2),
+        ]
+    finally:
+        cute_dsl_utils._get_hardware_info_for_device.cache_clear()
+        cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()

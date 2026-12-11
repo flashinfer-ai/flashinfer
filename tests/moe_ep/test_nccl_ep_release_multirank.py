@@ -22,7 +22,10 @@ from flashinfer.moe_ep import (
     dummy_moe_weights,
 )
 
-pytestmark = [pytest.mark.nvep, pytest.mark.gpu_4]
+pytestmark = [
+    pytest.mark.nvep,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+]
 
 
 def _assert_collective(condition, message):
@@ -100,7 +103,7 @@ def test_collective_assertion_reports_remote_failure(released_runtime):
 
 
 @pytest.fixture(scope="module")
-def released_runtime():
+def released_runtime(require_ep_cuda13):
     if int(os.environ.get("WORLD_SIZE", "1")) < 4 or not torch.cuda.is_available():
         pytest.skip("requires torchrun with at least four GPUs")
     ep = pytest.importorskip("nccl.ep")
