@@ -545,8 +545,23 @@ def test_sm107_backend(dist_not_initialized, monkeypatch):
                 assert blackwell_engine.instruction_k == 32
                 rubin_dict = dataclasses.asdict(rubin_engine)
                 blackwell_dict = dataclasses.asdict(blackwell_engine)
-                # SM107's 327 KiB SMEM keeps fc2_tma_stages=2 at N128 (vs 1 on SM100/SM103).
-                if rubin_engine.resolved_mma_tiler_mnk[1] == 128:
+                # SM107's 327 KiB SMEM keeps fc2_tma_stages=2 at N128 and enables
+                # 2-WG (8-warp) epilogue + TMA combine + fc2_wait_read for Pull >= 2048.
+                sm107_large_epi8 = (
+                    capacity >= 2048
+                    and rubin_engine.dispatch_protocol == "pull"
+                    and rubin_engine.resolved_mma_tiler_mnk[1] >= 128
+                )
+                if sm107_large_epi8:
+                    assert rubin_dict.pop("epilogue_warps") == 8
+                    assert blackwell_dict.pop("epilogue_warps") is None
+                    assert rubin_dict.pop("combine_warp_stores") is False
+                    assert blackwell_dict.pop("combine_warp_stores") is None
+                    assert rubin_dict.pop("fc2_wait_read") is True
+                    assert blackwell_dict.pop("fc2_wait_read") is False
+                    assert rubin_dict.pop("fc2_tma_stages") == 2
+                    assert blackwell_dict.pop("fc2_tma_stages") == 1
+                elif rubin_engine.resolved_mma_tiler_mnk[1] == 128:
                     assert rubin_dict.pop("fc2_tma_stages") == 2
                     assert blackwell_dict.pop("fc2_tma_stages") == 1
                 assert rubin_dict == blackwell_dict
@@ -1524,3 +1539,69 @@ def test_sentinel_optimizations_defaults_and_alt64(dist_not_initialized, monkeyp
     assert chosen_token_tile_n([32] * 32, 128, 64) == 64
     assert chosen_token_tile_n([64] * 32, 128, 64) == 64
     assert chosen_token_tile_n([64] * 31 + [65], 128, 64) == 128
+
+
+def test_sm107_large_batch_8warp_epilogue_and_fast_situ(
+    dist_not_initialized, monkeypatch
+):
+    """SM107 capacity >= 2048 Pull enables 8-warp epilogue + s2 + fc2_wait_read; SM100/SM103 stay 4-warp."""
+    pytest.importorskip("cutlass")
+    import inspect
+
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.engine.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_epilogue import (
+        SwapABFc1Epilogue,
+    )
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseSymmBuffer,
+        Sm107GenphaseSymmBuffer,
+        block_scaled,
+    )
+
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 212 // cluster_size
+    )
+    sm107 = create_mega_kernel(
+        RubinConfig(intermediate_size=INTERMEDIATE, top_k=TOPK, activation_clamp=CLAMP)
+    )
+    sm107.bind_ep_bootstrap(BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False))
+
+    # Below 2048 stays 4-warp even on SM107.
+    cfg1024_r = sm107._engine_config(_fleet(1024))
+    assert cfg1024_r.epilogue_warps is None
+    k1024_r = Sm107GenphaseSymmBuffer._build_kernel(cfg1024_r)
+    assert k1024_r.epilogue_warps == 4
+    assert k1024_r.threads_per_cta == 12 * 32
+
+    # At 2048 and 8192 on SM107: 8-warp epilogue, 192/64 reg split, s2, TMA combine, fc2_wait_read.
+    for cap in (2048, 8192):
+        cfg_r = sm107._engine_config(_fleet(cap))
+        assert cfg_r.epilogue_warps == 8
+        assert cfg_r.fc2_tma_stages == 2
+        assert cfg_r.combine_warp_stores is False
+        assert cfg_r.fc2_wait_read is True
+        k_r = Sm107GenphaseSymmBuffer._build_kernel(cfg_r)
+        assert k_r.epilogue_warps == 8
+        assert k_r._epi_reg_count == 192
+        assert k_r._other_reg_count == 64
+        assert k_r.threads_per_cta == 16 * 32
+        assert k_r.epilogue.epilogue_wg_count == 2
+        assert k_r.epilogue.fc2_tma_stages == 2
+        assert k_r.epilogue.fc2_wait_read is True
+        assert k_r.epilogue.combine_warp_stores is False
+        if k_r._alternate is not None:
+            assert k_r._alternate.epilogue.epilogue_wg_count == 2
+            assert k_r._alternate.epilogue.fc2_tma_stages == 2
+
+    # SM100/SM103 stays 4-warp at 2048 and 8192.
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 148 // cluster_size
+    )
+    cfg2048_b = _engine_config(2048, 8)
+    assert cfg2048_b.epilogue_warps is None
+    assert cfg2048_b.fc2_wait_read is False
+    k2048_b = Sm100GenphaseSymmBuffer._build_kernel(cfg2048_b)
+    assert k2048_b.epilogue_warps == 4
+    assert k2048_b.epilogue.fc2_tma_stages == 1
+
+    # SiTU uses tanh.approx.f32 by default.
+    assert "tanh.approx.f32" in inspect.getsource(SwapABFc1Epilogue.alpha_swiglu_clamp)

@@ -365,15 +365,26 @@ def nvlink_one_sided_tiling(
     if dispatch == "sentinel" and tile_n == 64 and max_tokens_per_rank >= 128:
         tile_n = 128
     single_group = max_tokens_per_rank <= SINGLE_GROUP_MAX_TOKENS
-    # SM107 has 327 KiB SMEM, so N128 keeps fc2_tma_stages=2 without giving up
-    # AB pipeline stages; SM100/SM103 (227 KiB SMEM) use 1 stage from N128 up.
+    # On SM107 (327 KiB SMEM) at large batch (capacity >= 2048) with >= 2
+    # subtiles, split the epilogue across 2 warpgroups (8 warps, 192/64 regs)
+    # with 2 FC2 TMA stages, TMA bulk combine stores (combine_warp_stores=False),
+    # and read-only per-tile bulk waits (fc2_wait_read=True).
+    sm107_large_epi8 = (
+        architecture == "sm_107"
+        and max_tokens_per_rank >= 2048
+        and dispatch == "pull"
+        and tile_n >= 128
+    )
+    # SM107 has 327 KiB SMEM, so N128 (and large-batch 2-WG epilogue) keep
+    # fc2_tma_stages=2 without giving up AB pipeline stages; SM100/SM103
+    # (227 KiB SMEM) use 1 stage from N128 up.
     if tile_n == 64:
         fc2_tma_stages = None
-    elif architecture == "sm_107" and tile_n == 128:
+    elif architecture == "sm_107" and (tile_n == 128 or sm107_large_epi8):
         fc2_tma_stages = 2
     else:
         fc2_tma_stages = 1
-    return dict(
+    fields = dict(
         mma_tiler_mnk=(256, tile_n, 128),
         cluster_shape_mn=(2, 1),
         fc2_tma_stages=fc2_tma_stages,
@@ -389,6 +400,11 @@ def nvlink_one_sided_tiling(
         dispatch_protocol=dispatch,
         combine_protocol="sentinel" if dispatch == "sentinel" else "counter",
     )
+    if sm107_large_epi8:
+        fields["epilogue_warps"] = 8
+        fields["combine_warp_stores"] = False
+        fields["fc2_wait_read"] = True
+    return fields
 
 
 # Config fields that select engine geometry and scheduling without changing the
@@ -430,6 +446,8 @@ TUNING_FIELDS = frozenset(
         "claim_lead_k_tiles",
         "discard_combine_slots",
         "combine_warp_stores",
+        "fc2_wait_read",
+        "epilogue_warps",
         "shared_expert_entry",
         "shared_fc2_placement",
         "shared_alternate_token_tile",

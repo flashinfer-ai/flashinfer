@@ -1107,8 +1107,16 @@ class SwapABGatedActEpilogue(KernelComponent):
     TMA store commit / drain, per-subtile dispatch) lives inside this class.
     """
 
-    _EpilogueSyncWaitBarId = 1  # Arrive and wait only
-    _EpilogueAsyncBarIdBase = 4  # Some arrive, the others arrive and wait
+    _EpilogueSyncWaitBarId = 1  # Arrive and wait only (WG 0)
+    _EpilogueSyncWaitBarIdWg1 = (
+        8  # Arrive and wait only (WG 1 when 2-WG epilogue is active)
+    )
+    _EpilogueAllSyncWaitBarId = (
+        9  # Arrive and wait across all epilogue warps (both WGs)
+    )
+    _EpilogueAsyncBarIdBase = (
+        4  # Some arrive, the others arrive and wait (barriers 4..7)
+    )
     _EpilogueFc1GateUpInterleave = 16
     _EpilogueTokenTileSize = 64  # Fundamentally the epi_tile_n
     _EpilogueFc1IntermediateGateUpTileSize = 128  # Fundamentally epi_tile_m
@@ -1160,6 +1168,8 @@ class SwapABGatedActEpilogue(KernelComponent):
             "token_back_push_data": OptionalRequirement(bool),
             "combine_protocol": OptionalRequirement(str),
             "combine_warp_stores": OptionalRequirement(bool),
+            "fc2_wait_read": OptionalRequirement(bool),
+            "epilogue_warps": OptionalRequirement(int),
             "token_tile_plan_n": OptionalRequirement(int),
             "shared_expert_marker": OptionalRequirement(Optional[int]),
         }
@@ -1293,6 +1303,21 @@ class SwapABGatedActEpilogue(KernelComponent):
                 or self.combine_warp_stores
             )
         )
+        # Defer full GMEM bulk-store drain on FC2 tiles to epilogue loop exit:
+        # at each FC2 tile boundary wait only until SMEM reads finish (read=True),
+        # valid when FC2 has no per-tile completion consumer (no token_back).
+        self.fc2_wait_read = impl_desc.get("fc2_wait_read", False)
+        if self.fc2_wait_read and self.token_back_enabled:
+            raise ValueError(
+                "fc2_wait_read cannot be enabled when token_back publishes per-tile FC2 completion."
+            )
+        # Number of epilogue warps per CTA: 4 (1 WG, default) or 8 (2 WGs splitting subtiles).
+        self.epilogue_warps = impl_desc.get("epilogue_warps", self._EpilogueWarpCnt)
+        if self.epilogue_warps not in (4, 8):
+            raise ValueError(
+                f"epilogue_warps must be 4 or 8, got {self.epilogue_warps!r}."
+            )
+        self.epilogue_wg_count = self.epilogue_warps // self._EpilogueWarpCnt
         if (
             not 1 <= self.fc1_epi_flag_batch <= self._EpilogueWarpCnt
             or not 1 <= self.fc2_epi_flag_batch <= self._EpilogueWarpCnt
@@ -1450,6 +1475,22 @@ class SwapABGatedActEpilogue(KernelComponent):
                     self.subtile_cnt,
                     available_staging_bytes // single_stage_region.nbytes,
                 )
+            if (
+                self.epilogue_wg_count > 1
+                and self.subtile_cnt >= self.epilogue_wg_count
+                and self.fc2_tma_stages < self.epilogue_wg_count
+            ):
+                self.fc2_tma_stages = self.epilogue_wg_count
+            if (
+                self.epilogue_wg_count > 1
+                and self.subtile_cnt >= self.epilogue_wg_count
+                and self.fc2_tma_stages % self.epilogue_wg_count != 0
+            ):
+                raise ValueError(
+                    f"With {self.epilogue_wg_count} epilogue warpgroups, fc2_tma_stages "
+                    f"({self.fc2_tma_stages}) must be a multiple of {self.epilogue_wg_count} "
+                    "so warpgroups own disjoint FC2 staging stages."
+                )
             self.fc2_staging_spec: Optional[SmemRegion] = self._make_fc2_staging_region(
                 self.fc2_tma_stages
             )
@@ -1458,16 +1499,31 @@ class SwapABGatedActEpilogue(KernelComponent):
             self.fc2_staging_spec = None
 
     @classmethod
-    def epilogue_sync_barrier(cls) -> pipeline.NamedBarrier:
-        """The one barrier every epilogue rendezvous uses: all four warps, arrive-and-wait.
-
-        Reused rather than split per purpose because the participant set is always the same 128
-        threads and no two uses are ever in flight together -- the tile-boundary rendezvous sits
-        outside the subtile loop, FC1's amax exchange and FC2's bulk-store handshake belong to
-        different work tiles.
-        """
+    def epilogue_sync_barrier(
+        cls, wg_idx: Optional[cutlass.Int32] = None
+    ) -> pipeline.NamedBarrier:
+        """Per-warpgroup epilogue sync barrier (128 threads, arrive-and-wait)."""
+        if wg_idx is None:
+            return pipeline.NamedBarrier(
+                barrier_id=cls._EpilogueSyncWaitBarId,
+                num_threads=32 * cls._EpilogueWarpCnt,
+            )
+        bar_id = cutlass.select_(
+            wg_idx == cutlass.Int32(0),
+            cutlass.Int32(cls._EpilogueSyncWaitBarId),
+            cutlass.Int32(cls._EpilogueSyncWaitBarIdWg1),
+        )
         return pipeline.NamedBarrier(
-            barrier_id=cls._EpilogueSyncWaitBarId, num_threads=32 * cls._EpilogueWarpCnt
+            barrier_id=bar_id, num_threads=32 * cls._EpilogueWarpCnt
+        )
+
+    def all_epilogue_sync_barrier(self) -> pipeline.NamedBarrier:
+        """CTA-wide barrier across all active epilogue warps (128 or 256 threads)."""
+        if self.epilogue_wg_count == 1:
+            return self.epilogue_sync_barrier()
+        return pipeline.NamedBarrier(
+            barrier_id=self._EpilogueAllSyncWaitBarId,
+            num_threads=32 * self.epilogue_warps,
         )
 
     def register_smem_regions(self, smem_workspace: SmemWorkspace) -> None:
@@ -1731,7 +1787,12 @@ class SwapABGatedActEpilogue(KernelComponent):
         acc_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_accumulator_pipeline_stages
         )
-        wait_only_named_barrier = self.epilogue_sync_barrier()
+        wait_only_named_barrier = self.all_epilogue_sync_barrier()
+        epi_wg_idx = (
+            tidx // cutlass.Int32(self._EpilogueWarpCnt * 32)
+            if self.epilogue_wg_count > 1
+            else cutlass.Int32(0)
+        )
         work_tile_info = sched_consumer.consume_work()
 
         flag_tracker = make_flag_batch_tracker(
@@ -1773,40 +1834,75 @@ class SwapABGatedActEpilogue(KernelComponent):
                         # counter cannot cycle with a cluster waiting on fc1_done.
                         cute.arch.cp_async_bulk_wait_group(0)
                         wait_only_named_barrier.arrive_and_wait()
-                        flag_tracker = fc1_epi.signal_fc1_done(
-                            prev_work_tile_info, prev_work_tile_info, flag_tracker
-                        )
+                        if cutlass.const_expr(self.epilogue_wg_count == 1):
+                            flag_tracker = fc1_epi.signal_fc1_done(
+                                prev_work_tile_info, prev_work_tile_info, flag_tracker
+                            )
+                        else:
+                            if epi_wg_idx == cutlass.Int32(0):
+                                flag_tracker = fc1_epi.signal_fc1_done(
+                                    prev_work_tile_info,
+                                    prev_work_tile_info,
+                                    flag_tracker,
+                                )
                         work_tile_info = sched_consumer.consume_work()
                     else:
                         work_tile_info = sched_consumer.consume_work()
                         if cutlass.const_expr(not self.fc2_ublk_uses_lsu_store):
-                            cute.arch.cp_async_bulk_wait_group(0)
+                            if cutlass.const_expr(self.fc2_wait_read):
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                            else:
+                                cute.arch.cp_async_bulk_wait_group(0)
                         wait_only_named_barrier.arrive_and_wait()
-                        flag_tracker = fc2_epi.signal_fc2_done(
-                            prev_work_tile_info, work_tile_info, flag_tracker
-                        )
+                        if cutlass.const_expr(self.epilogue_wg_count == 1):
+                            flag_tracker = fc2_epi.signal_fc2_done(
+                                prev_work_tile_info, work_tile_info, flag_tracker
+                            )
+                        else:
+                            if epi_wg_idx == cutlass.Int32(0):
+                                flag_tracker = fc2_epi.signal_fc2_done(
+                                    prev_work_tile_info, work_tile_info, flag_tracker
+                                )
                 else:
                     work_tile_info = sched_consumer.consume_work()
 
                     # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-                    # FC2 LSU store paths (Sentinel / warp_push) issue no TMA bulk copies.
+                    # FC2 LSU store paths (Sentinel / warp_push) issue no TMA bulk copies;
+                    # when fc2_wait_read is enabled (no token_back), FC2 tiles only wait for SMEM
+                    # reads to complete before scratch reuse and defer full GMEM drain to loop exit.
                     if cutlass.const_expr(self.fc2_ublk_uses_lsu_store):
                         if cur_was_linear1:
                             cute.arch.cp_async_bulk_wait_group(0)
+                    elif cutlass.const_expr(self.fc2_wait_read):
+                        if cur_was_linear1:
+                            cute.arch.cp_async_bulk_wait_group(0)
+                        else:
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
                     else:
                         cute.arch.cp_async_bulk_wait_group(0)
                     # _fence_rel_gpu()
                     wait_only_named_barrier.arrive_and_wait()
 
-                    # Publish completion for the work tile snapshotted above.
-                    if cur_was_linear1:
-                        flag_tracker = fc1_epi.signal_fc1_done(
-                            prev_work_tile_info, work_tile_info, flag_tracker
-                        )
+                    # Publish completion for the work tile snapshotted above (WG 0 owns flag signaling).
+                    if cutlass.const_expr(self.epilogue_wg_count == 1):
+                        if cur_was_linear1:
+                            flag_tracker = fc1_epi.signal_fc1_done(
+                                prev_work_tile_info, work_tile_info, flag_tracker
+                            )
+                        else:
+                            flag_tracker = fc2_epi.signal_fc2_done(
+                                prev_work_tile_info, work_tile_info, flag_tracker
+                            )
                     else:
-                        flag_tracker = fc2_epi.signal_fc2_done(
-                            prev_work_tile_info, work_tile_info, flag_tracker
-                        )
+                        if epi_wg_idx == cutlass.Int32(0):
+                            if cur_was_linear1:
+                                flag_tracker = fc1_epi.signal_fc1_done(
+                                    prev_work_tile_info, work_tile_info, flag_tracker
+                                )
+                            else:
+                                flag_tracker = fc2_epi.signal_fc2_done(
+                                    prev_work_tile_info, work_tile_info, flag_tracker
+                                )
         else:
             routed_entry_waited = cutlass.Int32(0)
             fc2_entry_waited = cutlass.Int32(0)
@@ -1849,18 +1945,35 @@ class SwapABGatedActEpilogue(KernelComponent):
                     if cur_was_linear1:
                         cute.arch.cp_async_bulk_wait_group(0)
                         wait_only_named_barrier.arrive_and_wait()
-                        flag_tracker = fc1_epi.signal_fc1_done(
-                            prev_work_tile_info, prev_work_tile_info, flag_tracker
-                        )
+                        if cutlass.const_expr(self.epilogue_wg_count == 1):
+                            flag_tracker = fc1_epi.signal_fc1_done(
+                                prev_work_tile_info, prev_work_tile_info, flag_tracker
+                            )
+                        else:
+                            if epi_wg_idx == cutlass.Int32(0):
+                                flag_tracker = fc1_epi.signal_fc1_done(
+                                    prev_work_tile_info,
+                                    prev_work_tile_info,
+                                    flag_tracker,
+                                )
                         work_tile_info = sched_consumer.consume_work()
                     else:
                         work_tile_info = sched_consumer.consume_work()
                         if cutlass.const_expr(not self.fc2_ublk_uses_lsu_store):
-                            cute.arch.cp_async_bulk_wait_group(0)
+                            if cutlass.const_expr(self.fc2_wait_read):
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                            else:
+                                cute.arch.cp_async_bulk_wait_group(0)
                         wait_only_named_barrier.arrive_and_wait()
-                        flag_tracker = fc2_epi.signal_fc2_done(
-                            prev_work_tile_info, work_tile_info, flag_tracker
-                        )
+                        if cutlass.const_expr(self.epilogue_wg_count == 1):
+                            flag_tracker = fc2_epi.signal_fc2_done(
+                                prev_work_tile_info, work_tile_info, flag_tracker
+                            )
+                        else:
+                            if epi_wg_idx == cutlass.Int32(0):
+                                flag_tracker = fc2_epi.signal_fc2_done(
+                                    prev_work_tile_info, work_tile_info, flag_tracker
+                                )
                 else:
                     work_tile_info = sched_consumer.consume_work()
 
@@ -1869,22 +1982,44 @@ class SwapABGatedActEpilogue(KernelComponent):
                     if cutlass.const_expr(self.fc2_ublk_uses_lsu_store):
                         if cur_was_linear1:
                             cute.arch.cp_async_bulk_wait_group(0)
+                    elif cutlass.const_expr(self.fc2_wait_read):
+                        if cur_was_linear1:
+                            cute.arch.cp_async_bulk_wait_group(0)
+                        else:
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
                     else:
                         cute.arch.cp_async_bulk_wait_group(0)
                     # _fence_rel_gpu()
                     wait_only_named_barrier.arrive_and_wait()
 
-                    # Publish completion for the work tile snapshotted above.
-                    if cur_was_linear1:
-                        flag_tracker = fc1_epi.signal_fc1_done(
-                            prev_work_tile_info, work_tile_info, flag_tracker
-                        )
+                    # Publish completion for the work tile snapshotted above (WG 0 owns flag signaling).
+                    if cutlass.const_expr(self.epilogue_wg_count == 1):
+                        if cur_was_linear1:
+                            flag_tracker = fc1_epi.signal_fc1_done(
+                                prev_work_tile_info, work_tile_info, flag_tracker
+                            )
+                        else:
+                            flag_tracker = fc2_epi.signal_fc2_done(
+                                prev_work_tile_info, work_tile_info, flag_tracker
+                            )
                     else:
-                        flag_tracker = fc2_epi.signal_fc2_done(
-                            prev_work_tile_info, work_tile_info, flag_tracker
-                        )
-        # Tail flush
-        flag_tracker.fire()
+                        if epi_wg_idx == cutlass.Int32(0):
+                            if cur_was_linear1:
+                                flag_tracker = fc1_epi.signal_fc1_done(
+                                    prev_work_tile_info, work_tile_info, flag_tracker
+                                )
+                            else:
+                                flag_tracker = fc2_epi.signal_fc2_done(
+                                    prev_work_tile_info, work_tile_info, flag_tracker
+                                )
+        # Tail flush: drain any deferred FC2 bulk stores before tail_signal / CTA exit.
+        if cutlass.const_expr(self.fc2_wait_read and not self.fc2_ublk_uses_lsu_store):
+            cute.arch.cp_async_bulk_wait_group(0)
+        if cutlass.const_expr(self.epilogue_wg_count == 1):
+            flag_tracker.fire()
+        else:
+            if epi_wg_idx == cutlass.Int32(0):
+                flag_tracker.fire()
         if cutlass.const_expr(self.combine_warp_stores and self.fc2_use_ublk):
             # The tail signal publishes this thread's combine stores to their peers.
             sentinel_ptx.fence_acq_rel_sys()
@@ -1920,6 +2055,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
     ):
         self.base = base
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
+        self.wg_idx = (
+            tidx // (base._EpilogueWarpCnt * 32)
+            if base.epilogue_wg_count > 1
+            else cutlass.Int32(0)
+        )
         self.warp_idx = self.tidx // 32
         self.lane_idx = self.tidx % 32
         # (token64, intermediate, stage). The swizzle travels with the layout instead of being
@@ -2015,19 +2155,47 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         acc_pipeline.consumer_wait(acc_consumer_state)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
 
-        for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
-            if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
-                self.run_subtile(
-                    work_tile_info=work_tile_info,
-                    subtile_idx=subtile_idx,
-                    tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[
-                        None, None, subtile_idx
-                    ],
-                    fc1_output=real_fc1_output,
-                    fc1_output_sf=real_fc1_output_sf,
-                    alpha_val=alpha_val,
-                    norm_const=norm_const,
+        if cutlass.const_expr(self.epilogue_wg_count == 1):
+            for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
+                if (
+                    subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize)
+                    < valid_tokens
+                ):
+                    self.run_subtile(
+                        work_tile_info=work_tile_info,
+                        subtile_idx=subtile_idx,
+                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[
+                            None, None, subtile_idx
+                        ],
+                        fc1_output=real_fc1_output,
+                        fc1_output_sf=real_fc1_output_sf,
+                        alpha_val=alpha_val,
+                        norm_const=norm_const,
+                    )
+        else:
+            for pass_idx in cutlass.range(
+                (self.subtile_cnt + self.epilogue_wg_count - 1)
+                // self.epilogue_wg_count,
+                unroll=1,
+            ):
+                subtile_idx = (
+                    pass_idx * cutlass.Int32(self.epilogue_wg_count) + self.wg_idx
                 )
+                if (subtile_idx < cutlass.Int32(self.subtile_cnt)) & (
+                    subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize)
+                    < valid_tokens
+                ):
+                    self.run_subtile(
+                        work_tile_info=work_tile_info,
+                        subtile_idx=subtile_idx,
+                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[
+                            None, None, subtile_idx
+                        ],
+                        fc1_output=real_fc1_output,
+                        fc1_output_sf=real_fc1_output_sf,
+                        alpha_val=alpha_val,
+                        norm_const=norm_const,
+                    )
 
         cute.arch.fence_view_async_tmem_load()
         acc_pipeline.consumer_release(acc_consumer_state)
@@ -2087,7 +2255,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # tmem_subtile_tensor_per_warp = cute.logical_divide(tmem_subtile_tensor, (32, None))[(None, self.warp_idx), None]
         tmem_subtile_tensor_per_warp = cute.logical_divide(
             tmem_subtile_tensor, (32, None)
-        )[(None, 0), None]
+        )[(None, self.warp_idx), None]
         # (warp_local_epi_tile_m, epi_tile_n) -> (((16, 32), 1), (2, 2))
         tmem_subtile_tensor_in_first_load_view = cute.logical_divide(
             cute.zipped_divide(tmem_subtile_tensor_per_warp, (16, 32)), ((16, 32), 1)
@@ -2131,8 +2299,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
         # gate_token_32_64 / up_token_32_64 are already in the transpose input
         # distribution documented by TmemTranspose16x32.
+        # tcgen05.ld/st encodes warp lane group in the base TMEM address (bits 16..22),
+        # so passing tmem_subtile_tensor_per_warp.iterator ensures warps in WG1 (warps 12..15)
+        # address the same 4x32 DP slices as warps 0..3 instead of relying on implicit warp_id.
         token_32_64_tmem_trans = TmemTranspose32x32Inplace(
-            tmem_subtile_tensor.iterator,
+            tmem_subtile_tensor_per_warp.iterator,
             reg_tensor_top=gate_token_32_64,
             reg_tensor_bot=up_token_32_64,
         )
@@ -2151,7 +2322,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         )
 
         token_0_32_tmem_trans = TmemTranspose16x32(
-            tmem_subtile_tensor.iterator,
+            tmem_subtile_tensor_per_warp.iterator,
             Region.Top,
             reg_tensor=token_0_32_pre_quant_pre_trans,
         )
@@ -2358,7 +2529,9 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                 )
 
             # 3) gated activation on the dequanted (and clamped) real values.
-            #    sigmoid(x) = rcp(1 + exp2(-x * log2e)) -- shared by both cores.
+            #    SwiGLU uses sigmoid(x) = rcp(1 + exp2(-x * log2e));
+            #    SiTU uses tanh.approx.f32 for tanh(g/beta), tanh(u/linear_beta),
+            #    and sigmoid(g) = 0.5 + 0.5 * tanh(0.5 * g) (3 MUFU ops vs 6).
             def _sigmoid(p0, p1):
                 neg = cute.arch.mul_packed_f32x2((p0, p1), neg_log2e_pair)
                 e = (
@@ -2368,48 +2541,48 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                 d = cute.arch.add_packed_f32x2(e, one_pair)
                 return (cute.arch.rcp_approx(d[0]), cute.arch.rcp_approx(d[1]))
 
-            sigmoid_pair = _sigmoid(g0, g1)
+            def _tanh_approx(x):
+                return cutlass.Float32(
+                    llvm.inline_asm(
+                        cutlass.Float32.mlir_type,
+                        [x.ir_value()],
+                        "tanh.approx.f32 $0, $1;",
+                        "=f,f",
+                        has_side_effects=False,
+                        is_align_stack=False,
+                        asm_dialect=llvm.AsmDialect.AD_ATT,
+                    )
+                )
 
             if cutlass.const_expr(self.situ_beta is None):
                 # SwiGLU: out = up * gate * sigmoid(gate)
+                sigmoid_pair = _sigmoid(g0, g1)
                 ug = cute.arch.mul_packed_f32x2((u0, u1), (g0, g1))
                 out_pair = cute.arch.mul_packed_f32x2(ug, sigmoid_pair)
             else:
-                # SiTU (Kimi K3), matching HF ``modeling_kimi.py``:
-                #     situ_gate = beta        * tanh(gate / beta) * sigmoid(gate)
-                #     situ_up   = linear_beta * tanh(up   / linear_beta)
-                #     out       = situ_gate * situ_up
-                #
-                # ``tanh(z) = 2 * sigmoid(2z) - 1`` keeps the whole core on the packed f32x2 path --
-                # there is no packed tanh, so calling one would force this loop back to scalar.
-                #
-                # beta * tanh(x/beta) = beta * (2*sigmoid(2x/beta) - 1) = 2*beta*sigmoid(2x/beta) - beta
-                # so the reciprocals and the 2*beta factors fold at trace time.
-                inv_2beta = cutlass.Float32(2.0 / self.situ_beta)
-                two_beta = cutlass.Float32(2.0 * self.situ_beta)
-                neg_beta = cutlass.Float32(-self.situ_beta)
-                inv_2lbeta = cutlass.Float32(2.0 / self.situ_linear_beta)
-                two_lbeta = cutlass.Float32(2.0 * self.situ_linear_beta)
-                neg_lbeta = cutlass.Float32(-self.situ_linear_beta)
+                # SiTU: beta * tanh(gate / beta) * sigmoid(gate) * linear_beta * tanh(up / linear_beta)
+                # Using sigmoid(g) = 0.5 + 0.5 * tanh(0.5 * g) and C = 0.5 * beta * linear_beta:
+                #   out = tanh(g / beta) * tanh(u / linear_beta) * (C + C * tanh(0.5 * g))
+                inv_beta = cutlass.Float32(1.0 / self.situ_beta)
+                inv_lbeta = cutlass.Float32(1.0 / self.situ_linear_beta)
+                half = cutlass.Float32(0.5)
+                c_const = cutlass.Float32(0.5 * self.situ_beta * self.situ_linear_beta)
+                c_pair = (c_const, c_const)
 
-                gs = _sigmoid(
-                    *cute.arch.mul_packed_f32x2((g0, g1), (inv_2beta, inv_2beta))
+                g_b0, g_b1 = cute.arch.mul_packed_f32x2((g0, g1), (inv_beta, inv_beta))
+                u_b0, u_b1 = cute.arch.mul_packed_f32x2(
+                    (u0, u1), (inv_lbeta, inv_lbeta)
                 )
-                tanh_g = cute.arch.add_packed_f32x2(
-                    cute.arch.mul_packed_f32x2(gs, (two_beta, two_beta)),
-                    (neg_beta, neg_beta),
-                )
+                g_h0, g_h1 = cute.arch.mul_packed_f32x2((g0, g1), (half, half))
 
-                us = _sigmoid(
-                    *cute.arch.mul_packed_f32x2((u0, u1), (inv_2lbeta, inv_2lbeta))
-                )
-                tanh_u = cute.arch.add_packed_f32x2(
-                    cute.arch.mul_packed_f32x2(us, (two_lbeta, two_lbeta)),
-                    (neg_lbeta, neg_lbeta),
-                )
+                tg = (_tanh_approx(g_b0), _tanh_approx(g_b1))
+                tu = (_tanh_approx(u_b0), _tanh_approx(u_b1))
+                th = (_tanh_approx(g_h0), _tanh_approx(g_h1))
 
-                situ_gate = cute.arch.mul_packed_f32x2(tanh_g, sigmoid_pair)
-                out_pair = cute.arch.mul_packed_f32x2(situ_gate, tanh_u)
+                scaled_sig = cute.arch.fma_packed_f32x2(th, c_pair, c_pair)
+                out_pair = cute.arch.mul_packed_f32x2(
+                    cute.arch.mul_packed_f32x2(tg, tu), scaled_sig
+                )
             if cutlass.const_expr(bf16_rounding):
                 out_pair = _round_to_bf16_pair(out_pair[0], out_pair[1])
 
@@ -2453,6 +2626,9 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             # now -- the previous tile's copy of it was drained at the tile boundary, and this
             # tile writes it only after the retire barrier below -- whereas every other stage may
             # still have a TMA store reading it. Borrowing any other stage would corrupt it.
+            wg_barrier = SwapABGatedActEpilogue.epilogue_sync_barrier(
+                self.wg_idx if self.epilogue_wg_count > 1 else None
+            )
             amax_exchange = mark_alignment(
                 cute.make_tensor(
                     cute.recast_ptr(self.staging_pointer, dtype=cutlass.Float32)
@@ -2469,7 +2645,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                 "regs_in_pair_threads",
                 lane_idx=self.lane_idx,
                 warp_idx=self.warp_idx,
-                pair_exchange_barrier=SwapABGatedActEpilogue.epilogue_sync_barrier(),
+                pair_exchange_barrier=wg_barrier,
             )
         else:
             amax_exchange = None
@@ -2534,7 +2710,9 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # quantization rather than before it puts the sync latency behind work that is already in
         # flight (the e8m0 path alone goes through MUFU).
         if cutlass.const_expr(self.needs_pair_amax_exchange):
-            SwapABGatedActEpilogue.epilogue_sync_barrier().arrive_and_wait()
+            SwapABGatedActEpilogue.epilogue_sync_barrier(
+                self.wg_idx if self.epilogue_wg_count > 1 else None
+            ).arrive_and_wait()
 
         for half in cutlass.range_constexpr(2):
             # 3) scale-factor store (predicate const-elided when statically in-bound, mirroring
@@ -2600,6 +2778,11 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
     ):
         self.base = base
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
+        self.wg_idx = (
+            tidx // (base._EpilogueWarpCnt * 32)
+            if base.epilogue_wg_count > 1
+            else cutlass.Int32(0)
+        )
         self.warp_idx = self.tidx // 32
         self.lane_idx = self.tidx % 32
         self.tma_atom_fc2_output = tma_atom_fc2_output
@@ -2754,31 +2937,77 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             self._EpilogueTokenTileSize
         )
 
-        for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
-            if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
-                self.run_subtile(
-                    work_tile_info=work_tile_info,
-                    epilogue_iter_idx=subtile_idx,
-                    subtile_idx=subtile_idx,
-                    tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[
-                        None, None, subtile_idx
-                    ],
-                    fc2_output_router=fc2_output_router,
-                    alpha_val=alpha_val,
-                    acc_pipeline=acc_pipeline,
-                    acc_consumer_state=acc_consumer_state,
-                    release_after_load=subtile_idx == last_subtile,
-                )
+        if cutlass.const_expr(self.epilogue_wg_count == 1):
+            for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
+                if (
+                    subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize)
+                    < valid_tokens
+                ):
+                    self.run_subtile(
+                        work_tile_info=work_tile_info,
+                        epilogue_iter_idx=subtile_idx,
+                        subtile_idx=subtile_idx,
+                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[
+                            None, None, subtile_idx
+                        ],
+                        fc2_output_router=fc2_output_router,
+                        alpha_val=alpha_val,
+                        acc_pipeline=acc_pipeline,
+                        acc_consumer_state=acc_consumer_state,
+                        release_after_load=subtile_idx == last_subtile,
+                    )
 
-        if cutlass.const_expr(self.fc2_releases_after_last_load):
-            # A tile always holds a valid token, so its last subtile has released
-            # the stage; this covers a tile without one.
-            if valid_tokens <= cutlass.Int32(0):
+            if cutlass.const_expr(self.fc2_releases_after_last_load):
+                # A tile always holds a valid token, so its last subtile has released
+                # the stage; this covers a tile without one.
+                if valid_tokens <= cutlass.Int32(0):
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_pipeline.consumer_release(acc_consumer_state)
+            else:
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_consumer_state)
         else:
-            cute.arch.fence_view_async_tmem_load()
-            acc_pipeline.consumer_release(acc_consumer_state)
+            # 2-WG epilogue: WG0 processes even subtiles (0, 2, ...), WG1 odd (1, 3, ...).
+            # Each WG releases its accumulator pipeline arrival after loading its last
+            # assigned subtile (or immediately if it has no valid subtiles).
+            last_wg_subtile = (last_subtile - self.wg_idx) // cutlass.Int32(
+                self.epilogue_wg_count
+            ) * cutlass.Int32(self.epilogue_wg_count) + self.wg_idx
+            wg_has_work = (
+                self.wg_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens
+            )
+            for pass_idx in cutlass.range(
+                (self.subtile_cnt + self.epilogue_wg_count - 1)
+                // self.epilogue_wg_count,
+                unroll=1,
+            ):
+                subtile_idx = (
+                    pass_idx * cutlass.Int32(self.epilogue_wg_count) + self.wg_idx
+                )
+                if (subtile_idx < cutlass.Int32(self.subtile_cnt)) & (
+                    subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize)
+                    < valid_tokens
+                ):
+                    self.run_subtile(
+                        work_tile_info=work_tile_info,
+                        epilogue_iter_idx=subtile_idx,
+                        subtile_idx=subtile_idx,
+                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[
+                            None, None, subtile_idx
+                        ],
+                        fc2_output_router=fc2_output_router,
+                        alpha_val=alpha_val,
+                        acc_pipeline=acc_pipeline,
+                        acc_consumer_state=acc_consumer_state,
+                        release_after_load=subtile_idx == last_wg_subtile,
+                    )
+            if cutlass.const_expr(self.fc2_releases_after_last_load):
+                if not wg_has_work:
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_pipeline.consumer_release(acc_consumer_state)
+            else:
+                cute.arch.fence_view_async_tmem_load()
+                acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
     def run_subtile(
@@ -3575,13 +3804,17 @@ def fc2_tma_store_function(
         cute.group_modes(gmem_subtile, 0, 2),
     )
 
-    epilogue_barrier = SwapABGatedActEpilogue.epilogue_sync_barrier()
+    epilogue_barrier = SwapABGatedActEpilogue.epilogue_sync_barrier(
+        epi.wg_idx if epi.epilogue_wg_count > 1 else None
+    )
     cute.arch.fence_proxy("async.shared", space="cta")
     epilogue_barrier.arrive_and_wait()
     if epi.warp_idx == cutlass.Int32(0):
         cute.copy(epi.tma_atom_fc2_output, tma_smem_src, tma_gmem_dst)
         cute.arch.cp_async_bulk_commit_group()
-        cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
+        cute.arch.cp_async_bulk_wait_group(
+            epi.fc2_tma_stages // epi.epilogue_wg_count - 1, read=True
+        )
     epilogue_barrier.arrive_and_wait()
 
 
@@ -3636,7 +3869,9 @@ def fc2_ublk_store_function_impl(
     else:
         data_subtile = subtile
 
-    smem_read_write_bar = SwapABGatedActEpilogue.epilogue_sync_barrier()
+    smem_read_write_bar = SwapABGatedActEpilogue.epilogue_sync_barrier(
+        epi.wg_idx if epi.epilogue_wg_count > 1 else None
+    )
     warp_idx = epi.warp_idx
     lane_idx = epi.lane_idx
     stage_idx = epilogue_iter_idx % cutlass.Int32(epi.fc2_tma_stages)
@@ -3728,7 +3963,9 @@ def fc2_ublk_store_function_impl(
 
     if cutlass.const_expr(not (sentinel_push or warp_push)):
         cute.arch.cp_async_bulk_commit_group()
-        cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
+        cute.arch.cp_async_bulk_wait_group(
+            max(0, epi.fc2_tma_stages // epi.epilogue_wg_count - 1), read=True
+        )
     smem_read_write_bar.arrive_and_wait()
 
 

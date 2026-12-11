@@ -442,6 +442,12 @@ class BlockScaledMoeConfig:
     # the pushes off the TMA unit the mainloop loads through (None: under the pull
     # dispatch from COMBINE_WARP_STORES_MIN_TOKENS tokens per rank).
     combine_warp_stores: Optional[bool] = None
+    # Defer full GMEM bulk-store drain on FC2 tiles to epilogue loop exit
+    # (waiting only for SMEM read completion between tiles).
+    fc2_wait_read: bool = False
+    # Number of epilogue warps per CTA: None/4 (1 warpgroup) or 8 (2 warpgroups
+    # splitting subtiles; requires >= 2 subtiles and no 4th-warpgroup conflict).
+    epilogue_warps: Optional[int] = None
     epi_flag_batches: Tuple[int, int] = (4, 2)
     token_in_flag_batch: int = 1
     token_padding_block: int = 64
@@ -936,11 +942,22 @@ class BlockScaledMoeConfig:
             raise ValueError("gate_up_clamp must be finite and nonnegative.")
         if self.fc2_tma_stages is not None and not (
             type(self.fc2_tma_stages) is int
-            and 1 <= self.fc2_tma_stages <= -(-tiler[1] // 64)
+            and self.fc2_tma_stages >= 1
+            and (self.fc2_tma_stages <= -(-tiler[1] // 64) or self.epilogue_warps == 8)
         ):
             raise ValueError(
                 f"fc2_tma_stages must be in [1, {-(-tiler[1] // 64)}] for tiler N "
                 f"{tiler[1]}."
+            )
+        if self.epilogue_warps is not None and (
+            type(self.epilogue_warps) is not int or self.epilogue_warps not in (4, 8)
+        ):
+            raise ValueError(
+                f"epilogue_warps must be None, 4 or 8, got {self.epilogue_warps!r}."
+            )
+        if type(self.fc2_wait_read) is not bool:
+            raise ValueError(
+                f"fc2_wait_read must be a Python bool, got {self.fc2_wait_read!r}."
             )
         # GenPhase's FC2 epilogue weights each route's partial before the in-kernel
         # reduce adds it; the inference kernel's adds need already-weighted terms.
@@ -2128,6 +2145,19 @@ class BlockScaledSymmBuffer:
             impl_fields["discard_combine_slots"] = True
         if cfg.resolved_combine_warp_stores:
             impl_fields["combine_warp_stores"] = True
+        if cfg.fc2_wait_read:
+            impl_fields["fc2_wait_read"] = True
+        if cfg.epilogue_warps is not None:
+            # Only activate 8-warp epilogue when the tactic has >=2 subtiles and no conflicting 4th WG.
+            if (
+                cfg.epilogue_warps == 8
+                and -(-tiler[1] // 64) >= 2
+                and not cfg.pull_warps
+                and cfg.resolved_gather_b_warps != 8
+            ):
+                impl_fields["epilogue_warps"] = 8
+            else:
+                impl_fields["epilogue_warps"] = 4
         if cfg.resolved_token_ab_stages:
             impl_fields["token_ab_stages"] = cfg.resolved_token_ab_stages
         if cfg.resolved_alternate_token_tile_n:
@@ -2140,7 +2170,11 @@ class BlockScaledSymmBuffer:
             )
             impl_fields["token_tile_choice"] = cfg.token_tile_choice
         if cfg.fc2_tma_stages is not None:
-            impl_fields["fc2_tma_stages"] = cfg.fc2_tma_stages
+            subtiles = -(-tiler[1] // 64)
+            stages = min(cfg.fc2_tma_stages, subtiles)
+            if impl_fields.get("epilogue_warps") == 8 and subtiles >= 2:
+                stages = max(2, stages - (stages % 2))
+            impl_fields["fc2_tma_stages"] = stages
         if cfg.pipelined_groups:
             impl_fields["pipelined_groups"] = True
         if cfg.resolved_shared_expert_entry:

@@ -396,6 +396,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "claim_lead_k_tiles": OptionalRequirement(int),
             "discard_combine_slots": OptionalRequirement(bool),
             "combine_warp_stores": OptionalRequirement(bool),
+            "fc2_wait_read": OptionalRequirement(bool),
+            "epilogue_warps": OptionalRequirement(int),
             "alternate_tile_n": OptionalRequirement(int),
             "alternate_token_ab_stages": OptionalRequirement(int),
             "alternate_weight_evict": OptionalRequirement(str),
@@ -584,6 +586,32 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             )
         if self.combine_warp_stores and self.combine_protocol != "counter":
             raise ValueError("combine_warp_stores requires the counter combine.")
+        self.fc2_wait_read = impl_desc.get("fc2_wait_read", False)
+        if not isinstance(self.fc2_wait_read, bool):
+            raise ValueError(
+                f"fc2_wait_read must be a bool, got {self.fc2_wait_read!r}."
+            )
+        self.epilogue_warps = impl_desc.get("epilogue_warps", 4)
+        if isinstance(self.epilogue_warps, bool) or self.epilogue_warps not in (4, 8):
+            raise ValueError(
+                f"epilogue_warps must be 4 or 8, got {self.epilogue_warps!r}."
+            )
+        if self.epilogue_warps == 8 and (
+            self.pull_warps or self.active_gather_b_warp_count > 4
+        ):
+            raise ValueError(
+                "epilogue_warps=8 cannot be combined with pull_warps or gather_b_warps=8."
+            )
+        # Register allocation budgets:
+        #   4 epi warps: 128 * 256 + 256 * 80 = 53,248 <= 65,536
+        #   8 epi warps (16 warps/CTA): 256 * 192 + 256 * 64 = 65,536 (0-spill budget)
+        self._epi_reg_count = (
+            192 if self.epilogue_warps == 8 else self.epilogue_register_count
+        )
+        self._other_reg_count = (
+            64 if self.epilogue_warps == 8 else self.other_warp_register_count
+        )
+        self._epi_wg1_warp_ids = (12, 13, 14, 15) if self.epilogue_warps == 8 else ()
         if self.discard_combine_slots and impl_desc["reduce_topk_in_kernel"]:
             raise ValueError(
                 "The in-kernel top-k reduce has no combine slots to discard."
@@ -669,7 +697,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         if self.reduce_topk_in_kernel and self.combine_protocol != "counter":
             raise ValueError("The in-kernel top-k reduce requires the counter combine.")
         self.threads_per_cta = (
-            16 if self.pull_warps or self.active_gather_b_warp_count > 4 else 12
+            16
+            if self.pull_warps
+            or self.active_gather_b_warp_count > 4
+            or self.epilogue_warps == 8
+            else 12
         ) * 32
         self.local_expert_count = self.expert_count // self.world_size
         self.cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
@@ -751,7 +783,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             if self.fc1_token_pool and not self.token_pool_capacity
             else self.active_gather_b_warp_count
         )
-        self.scheduler_consumer_thread_count = (7 + gather_consumer_warps) * 32
+        self.scheduler_consumer_thread_count = (
+            3 + self.epilogue_warps + gather_consumer_warps
+        ) * 32
         self._validate_communication_geometry()
         # The counter combine publishes this rank's finished pushes with one
         # signal to every rank from the grid's last CTA.
@@ -794,7 +828,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 # The walk writes each route's index lists as it fetches the route
                 # (``_open_walk_claim``), behind the token tile's readiness count.
                 "gather_index_after_gate": self.token_comm.pull_walks,
-                "num_accumulator_consumer_warps_per_cta": len(self.epilogue_warp_ids),
+                "num_accumulator_consumer_warps_per_cta": self.epilogue_warps,
+                "epilogue_warps": self.epilogue_warps,
+                "fc2_wait_read": self.fc2_wait_read,
                 "communication_enabled": True,
                 # No token-back path exists in this component, so results never
                 # take the local route and the FC2 store is always the peer-facing
@@ -1621,6 +1657,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             f"{f'claimlazy{self.claim_lead_k_tiles}' if self.lazy_claims else 'claimeager'}_"
             f"combine{self.combine_protocol}{'discard' if self.discard_combine_slots else ''}"
             f"{'warpstores' if self.combine_warp_stores else ''}"
+            f"{'_fc2wr' if self.fc2_wait_read else ''}"
+            f"{f'_epi{self.epilogue_warps}' if self.epilogue_warps != 4 else ''}"
             f"{self.token_comm.variant_suffix()}{alternate}"
             f"{'_dielocal' if self.die_local_weights else ''}"
             f"{self._shared_expert_name()}"
@@ -3516,7 +3554,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         if warp_idx == self.scheduler_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(self._other_reg_count)
             iket.range_push("genphase.scheduler")
             if cutlass.const_expr(self.shared_entry_head):
                 claim_gate_phase = Int32(0)
@@ -3628,7 +3666,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.tma_a_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(self._other_reg_count)
             iket.range_push("genphase.tma_a")
             sched_consumer = scheduler.make_consumer()
             config.mainloop.run_tma_a(
@@ -3654,7 +3692,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.tma_b_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(self._other_reg_count)
             iket.range_push("genphase.tma_b")
             sched_consumer = scheduler.make_consumer()
             config.mainloop.run_tma_b(
@@ -3696,7 +3734,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.mma_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(self._other_reg_count)
             iket.range_push("genphase.mma")
             sched_consumer = scheduler.make_consumer()
             if cutlass.const_expr(config.mainloop.uses_asymmetric_ab_stages):
@@ -3719,24 +3757,37 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 )
             iket.range_pop()
 
-        if warp_idx < len(self.epilogue_warp_ids):
-            cute.arch.warpgroup_reg_alloc(self.epilogue_register_count)
+        if (warp_idx < len(self.epilogue_warp_ids)) | (
+            cutlass.const_expr(self.epilogue_warps == 8) & (warp_idx >= Int32(12))
+        ):
+            cute.arch.warpgroup_reg_alloc(self._epi_reg_count)
+            epi_thread_idx = (
+                thread_idx
+                if cutlass.const_expr(self.epilogue_warps == 4)
+                else cutlass.select_(
+                    warp_idx < Int32(len(self.epilogue_warp_ids)),
+                    thread_idx,
+                    thread_idx - Int32(8 * 32),
+                )
+            )
             if cutlass.const_expr(prefetch_entry and self.entry_prefetch_bytes > 0):
-                iket.range_push("epilogue.entry_prefetch")
-                self._prefetch_entry(
-                    fc1_weight_address,
-                    fc1_weight_sf_address,
-                    warp_idx,
-                    linear_cta_idx,
-                    thread_idx % Int32(32),
-                )
-                iket.range_pop()
+                if warp_idx < len(self.epilogue_warp_ids):
+                    iket.range_push("epilogue.entry_prefetch")
+                    self._prefetch_entry(
+                        fc1_weight_address,
+                        fc1_weight_sf_address,
+                        warp_idx,
+                        linear_cta_idx,
+                        thread_idx % Int32(32),
+                    )
+                    iket.range_pop()
             if cutlass.const_expr(prefetch_entry and self.reduce_topk_in_kernel):
-                self._zero_output(
-                    fc2_output.iterator.toint(),
-                    thread_idx % Int32(32),
-                    peer_rank_ptr_mapper,
-                )
+                if warp_idx < len(self.epilogue_warp_ids):
+                    self._zero_output(
+                        fc2_output.iterator.toint(),
+                        thread_idx % Int32(32),
+                        peer_rank_ptr_mapper,
+                    )
             iket.range_push("genphase.epilogue")
             # FC1 reads the pool-aligned top-k scores and FC2 reads the routing
             # records; both land with the same counter. With a shared expert's entry
@@ -3791,7 +3842,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 None,
                 fc2_output,
                 fc1_done_counter,
-                thread_idx,
+                epi_thread_idx,
                 token_src_metadata,
                 None,
                 None,
@@ -3799,6 +3850,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 optional_epilogue_args,
                 **entry_waits,
             )
+            if cutlass.const_expr(self.epilogue_warps == 8):
+                # Wait for both epilogue warpgroups to finish reading TMEM before WG0 frees it.
+                config.epilogue.all_epilogue_sync_barrier().arrive_and_wait()
             tmem_allocator.relinquish_alloc_permit()
             tmem_allocator.free(
                 tmem_allocator.retrieve_ptr(self.acc_dtype),
@@ -3817,7 +3871,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         if (warp_idx >= Int32(self.gather_b_warp_ids[0])) & (
             warp_idx <= Int32(self.gather_b_warp_ids[-1])
         ):
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(self._other_reg_count)
             # Every sibling executes warpgroup register deallocation above;
             # only the active gather warps consume work and issue Gather4, and
             # none of them under a token pool of every data row, whose FC1 tokens
