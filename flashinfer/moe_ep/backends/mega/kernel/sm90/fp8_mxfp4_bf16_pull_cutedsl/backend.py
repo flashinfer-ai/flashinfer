@@ -118,6 +118,14 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
 
     supports_output_view = True
     supports_direct_output = True
+    # MoEEpLocalExperts: one-rank sessions over a rank's slice of the experts.
+    supports_local_experts = True
+
+    def rank_local_allocation(self):
+        """Scope in which this backend allocates plain CUDA workspaces."""
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import rank_local_allocation
+
+        return rank_local_allocation()
 
     def default_workspace_capacities(
         self, fleet_params: FleetParams
@@ -437,6 +445,7 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
             quantize_input=quantize_input,
             scales=t.scales,
             safe_quantization=True,
+            expert_range=self._local_expert_range,
             **self._staging_kwargs(),
         )
 
@@ -528,14 +537,19 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         self,
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
+        *,
+        zero_masked_routes: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per-route FC2 rows ``[T * top_k, hidden]``, weights, route map.
 
         Row ``t * top_k + k`` is expert ``topk_ids[t, k]``'s output for token
         ``t``. The weights are the staged routing weights, or ones when
         ``apply_routing_weights_before_fc2`` already applied them. A masked
-        route (``topk_ids < 0``) returns a zero row and weight. All three
-        borrow workspace storage until the next launch on this workspace.
+        route (``topk_ids < 0``) returns a zero row and weight; with
+        ``zero_masked_routes=False`` its row and weight are unspecified and no
+        masking kernels run, for callers that skip masked routes themselves.
+        All three borrow workspace storage until the next launch on this
+        workspace.
         """
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
@@ -563,10 +577,15 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
             ).view(capacity, k.top_k)
             workspace._unfinalized_route_map = route_map
             workspace._unfinalized_weights = torch.empty_like(workspace.topk_weights)
+        rows = rows.reshape(num_tokens * k.top_k, rows.shape[-1])
+        if not zero_masked_routes:
+            weights = workspace.topk_weights[:num_tokens]
+            if k.apply_routing_weights_before_fc2:
+                weights = workspace._unfinalized_weights[:num_tokens].fill_(1.0)
+            return rows, weights, route_map[:num_tokens]
         # Dispatch skips masked routes: their rows keep the previous launch's
         # output and their staged score may be NaN.
         masked = workspace.topk_idx[:num_tokens] < 0
-        rows = rows.reshape(num_tokens * k.top_k, rows.shape[-1])
         rows.masked_fill_(masked.reshape(-1, 1), 0)
         weights = workspace._unfinalized_weights[:num_tokens]
         if k.apply_routing_weights_before_fc2:
@@ -596,6 +615,8 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
             HUMMING_EPILOGUE_COMPENSATION,
             torch.cuda.current_device(),
             id(self._ep_comm_group),
+            # Rank-local sessions own plain CUDA storage, never symmetric heap.
+            self._rank_local,
             resolved_config,
         )
 

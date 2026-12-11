@@ -12,6 +12,7 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
     bootstrap_dist,
     finalize_dist,
     free_sym_tensor,
+    rank_local_allocation,
     reset_compiled_mega_workspaces,
     resolve_gate_up_clamp,
     sym_zeros,

@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import os
 import warnings
-from typing import Any, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 
 import torch
 
@@ -77,6 +79,29 @@ def _no_dist() -> bool:
     return bool(int(os.environ.get("MEGA_NO_DIST", "0")))
 
 
+_RANK_LOCAL = contextvars.ContextVar("mega_rank_local_allocation", default=False)
+
+
+@contextlib.contextmanager
+def rank_local_allocation() -> Iterator[None]:
+    """Allocate symmetric storage as plain CUDA memory inside this scope.
+
+    For one-rank sessions that run next to an EP group's sessions in the same
+    process (``MoEEpLocalExperts``). Unlike ``MEGA_NO_DIST=1`` it leaves
+    torch.distributed, NVSHMEM and the device binding alone, and it covers only
+    allocations made inside the scope, including the lazy ones of a first launch.
+    """
+    token = _RANK_LOCAL.set(True)
+    try:
+        yield
+    finally:
+        _RANK_LOCAL.reset(token)
+
+
+def _plain_alloc() -> bool:
+    return _no_dist() or _RANK_LOCAL.get()
+
+
 def bootstrap_dist():
     """Initialize torch.distributed + NVSHMEM (or single-rank CUDA when ``MEGA_NO_DIST=1``).
 
@@ -100,8 +125,9 @@ def bootstrap_dist():
 
 
 def sym_zeros(shape: Tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-    """Zero-initialised symmetric-heap tensor (plain CUDA when ``MEGA_NO_DIST=1``)."""
-    if _no_dist():
+    """Zero-initialised symmetric-heap tensor (plain CUDA when ``MEGA_NO_DIST=1``
+    or inside :func:`rank_local_allocation`)."""
+    if _plain_alloc():
         tensor = torch.zeros(shape, dtype=dtype, device="cuda")
         # Tag so free_sym_tensor frees by allocation kind, not by whatever
         # MEGA_NO_DIST happens to be at free time (the env can be flipped
@@ -134,7 +160,7 @@ def _compute_peer_offsets(
     sym_tensor: torch.Tensor,
     world_size: int,
 ) -> Tuple[int, Tuple[int, ...]]:
-    if _no_dist():
+    if _no_dist() or getattr(sym_tensor, "_mega_plain_alloc", False):
         local_base = int(sym_tensor.data_ptr())
         return local_base, tuple(0 for _ in range(world_size))
     import nvshmem.core

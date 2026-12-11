@@ -13,8 +13,12 @@ per-row reciprocal and an FMA-corrected quotient, which rounds to the same
 E4M3 byte as the reference division for every BF16 value of such a row. All
 other rows run the reference arithmetic of ``safe_quantize`` unchanged.
 
-Compilation is cached by hidden width, top-k, K order and device; token count
-and workspace capacity are launch-time sizes.
+With an expert range ``[begin, end)`` the routing copy also maps the ids to
+a rank-local session's experts: ``id - begin`` inside the range, ``-1`` (a
+masked route) outside it. The range is a compile-time constant.
+
+Compilation is cached by hidden width, top-k, K order, expert range and device;
+token count and workspace capacity are launch-time sizes.
 """
 
 import warnings
@@ -106,8 +110,15 @@ def _quantize_quad(word: Int64, rcp: Float32, scale: Float32):
 
 
 class _FusedStage:
-    def __init__(self, hidden: int, top_k: int, kperm: int):
+    def __init__(
+        self,
+        hidden: int,
+        top_k: int,
+        kperm: int,
+        expert_range: tuple[int, int] | None = None,
+    ):
         self.top_k = top_k
+        self.expert_range = expert_range
         self.quads = hidden // _QUAD
         # Thread t handles quads t, t + 256, ... of its row: ``full`` of them
         # in every thread and one more in the first ``tail`` threads.
@@ -266,13 +277,21 @@ class _FusedStage:
             token = index // Int64(self.top_k)
             slot = index % Int64(self.top_k)
             if token < rows:
-                topk_idx_out[token, slot] = topk_ids[token, slot]
+                if cutlass.const_expr(self.expert_range is not None):
+                    begin, end = self.expert_range
+                    expert = topk_ids[token, slot]
+                    if (expert >= Int64(begin)) & (expert < Int64(end)):
+                        topk_idx_out[token, slot] = expert - Int64(begin)
+                    else:
+                        topk_idx_out[token, slot] = Int64(-1)
+                else:
+                    topk_idx_out[token, slot] = topk_ids[token, slot]
                 topk_weights_out[token, slot] = topk_weights[token, slot]
             else:
                 topk_idx_out[token, slot] = Int64(-1)
 
 
-def _compile(hidden: int, top_k: int, kperm: int):
+def _compile(hidden: int, top_k: int, kperm: int, expert_range: tuple[int, int] | None):
     tokens = cute.sym_int()
     capacity = cute.sym_int()
     planes = (
@@ -285,7 +304,7 @@ def _compile(hidden: int, top_k: int, kperm: int):
         (Float32, capacity, top_k),
     )
     return cute.compile(
-        _FusedStage(hidden, top_k, kperm),
+        _FusedStage(hidden, top_k, kperm, expert_range),
         *(
             cute.runtime.make_fake_compact_tensor(
                 dtype, (rows, cols), stride_order=(1, 0), assumed_align=align
@@ -297,12 +316,13 @@ def _compile(hidden: int, top_k: int, kperm: int):
     )
 
 
-# (hidden, top_k, kperm, device index) -> compiled kernel, or None after a
-# failed build (the Torch path then serves that key for the process lifetime).
-_KERNELS: dict[tuple[int, int, int, int], Any] = {}
+# (hidden, top_k, kperm, expert range, device index) -> compiled kernel, or
+# None after a failed build (the Torch path then serves that key for the
+# process lifetime).
+_KERNELS: dict[tuple[Any, ...], Any] = {}
 
 
-def _launch(key: tuple[int, int, int, int], tensors: tuple) -> bool:
+def _launch(key: tuple[Any, ...], tensors: tuple) -> bool:
     """Launch on the current device and stream; build the kernel on first use."""
     if key in _KERNELS:
         kernel = _KERNELS[key]
@@ -319,13 +339,13 @@ def _launch(key: tuple[int, int, int, int], tensors: tuple) -> bool:
             torch.zeros((1, key[0]), dtype=torch.float32, device=device),
             torch.zeros((1, 1), dtype=torch.float32, device=device),
         )
-        kernel = _compile(*key[:3])
+        kernel = _compile(*key[:4])
         kernel(*tensors)
     except Exception as error:  # keep serving through the Torch path
         _KERNELS[key] = None
         warnings.warn(
             f"fused SM90 staging is disabled for hidden={key[0]}, "
-            f"top_k={key[1]}, kperm={key[2]}: {error!r}",
+            f"top_k={key[1]}, kperm={key[2]}, expert_range={key[3]}: {error!r}",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -344,6 +364,7 @@ def fused_stage(
     topk_weights_out: torch.Tensor,
     *,
     payload_kperm: int = 0,
+    expert_range: tuple[int, int] | None = None,
 ) -> bool:
     """Stage supported CUDA layouts; return False for the Torch fallback.
 
@@ -403,7 +424,7 @@ def fused_stage(
             return False
 
     with torch.cuda.device(device):
-        return _launch((hidden, top_k, payload_kperm, device), tensors)
+        return _launch((hidden, top_k, payload_kperm, expert_range, device), tensors)
 
 
 __all__ = ["fused_stage"]
