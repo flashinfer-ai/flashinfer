@@ -539,8 +539,9 @@ def cute_dsl_mla_decode(
         - Formula: ``B * 128 * q_tiles * split_kv * (kv_lora_rank + 1) * 4``
           bytes, where ``q_tiles = ceil(q_len * H / 128)``
           (0 when ``split_kv == 1``, typically once ``B * q_tiles >= num_SMs / 2``)
-        - Typical max: ~18 MB on a 148-SM GPU (e.g. B=4..8, H=128, D=512)
-        - Safe default: 128 MB covers all realistic configurations
+        - The requirement grows with the SM count and the query length; size
+          the buffer with
+          :func:`flashinfer.mla.get_cute_dsl_mla_decode_workspace_requirement`.
     kv_lora_rank : int
         Latent dimension (e.g. 512).
     qk_rope_head_dim : int

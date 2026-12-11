@@ -5842,7 +5842,9 @@ def _mla_with_kv_cache_impl(
         by kernels that use semaphore state.
         cuDNN requires at least ``total_q * num_heads * 8`` bytes for statistics
         (half as much when LSE storage is supplied or requested). Use independent
-        workspaces for overlapping streams or CUDA graph replays.
+        workspaces for overlapping streams or CUDA graph replays. With
+        ``backend="cute-dsl"``, size it with
+        :func:`get_cute_dsl_mla_decode_workspace_requirement`.
     qk_nope_head_dim : int
         Non-RoPE query dimension before absorption. SM100/SM103 TRTLLM-GEN
         sparse MLA supports ``64`` with ``kv_lora_rank=512`` and
