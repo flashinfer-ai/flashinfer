@@ -15,22 +15,30 @@ compiled_cache = pytest.importorskip("cudnn.frost.compiled_cache")
 def calls(monkeypatch):
     seen = []
     monkeypatch.setattr(compiled_cache, "set_cache_dir", seen.append)
-    utils.configure_cudnn_compiled_cache.cache_clear()
+    monkeypatch.setattr(compiled_cache, "_dir_override", None, raising=False)
+    utils._configure_cudnn_compiled_cache.cache_clear()
     yield seen
-    utils.configure_cudnn_compiled_cache.cache_clear()
+    utils._configure_cudnn_compiled_cache.cache_clear()
 
 
 def test_unset_points_the_cache_under_flashinfer_cache_dir(monkeypatch, calls):
     monkeypatch.delenv("CUDNN_FRONTEND_COMPILED_CACHE", raising=False)
-    path = utils.configure_cudnn_compiled_cache()
+    path = utils._configure_cudnn_compiled_cache()
     expected = jit_env.FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"
     assert path == str(expected)
     assert calls == [expected]
-    utils.configure_cudnn_compiled_cache()
+    utils._configure_cudnn_compiled_cache()
     assert len(calls) == 1
 
 
 def test_a_user_location_is_never_overridden(monkeypatch, calls, tmp_path):
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
-    assert utils.configure_cudnn_compiled_cache() is None
+    assert utils._configure_cudnn_compiled_cache() is None
+    assert calls == []
+
+
+def test_a_set_cache_dir_choice_is_never_overridden(monkeypatch, calls, tmp_path):
+    monkeypatch.delenv("CUDNN_FRONTEND_COMPILED_CACHE", raising=False)
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
+    assert utils._configure_cudnn_compiled_cache() is None
     assert calls == []

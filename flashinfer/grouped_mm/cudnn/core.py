@@ -32,7 +32,7 @@ from ...gemm.gemm_base import (
 )
 from ...utils import (
     _get_stream_cache_buf,
-    configure_cudnn_compiled_cache,
+    _configure_cudnn_compiled_cache,
     get_compute_capability,
 )
 
@@ -155,7 +155,7 @@ def _get_handle(device: torch.device):
     key = (device.type, device.index)
     if key not in _cudnn_handles:
         _check_cudnn()
-        configure_cudnn_compiled_cache()
+        _configure_cudnn_compiled_cache()
         _cudnn_handles[key] = cudnn.create_handle()
     stream = torch.cuda.current_stream(device).cuda_stream
     cudnn.set_stream(handle=_cudnn_handles[key], stream=stream)
