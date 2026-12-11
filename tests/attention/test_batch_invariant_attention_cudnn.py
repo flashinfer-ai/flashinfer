@@ -948,11 +948,17 @@ def test_cuda_graph_decode_full_replan_checks_page_indices():
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), bad_page
+    # a run over a larger pool does not relax the capture's bound
+    w.run(q, torch.cat([cache, cache]))
+    bad = indices.clone()
+    bad[1] = _GRAPH_POOL
+    with pytest.raises(BatchInvariantUnsupportedError, match="page"):
+        w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
 
 
 def test_cuda_graph_prefill_later_plans_trust_the_table():
     """A use_cuda_graph=True paged prefill range-checks its page indices at its first plan only: a later plan reads
-    none back to the host."""
+    none back to the host, but still refuses a kv_indptr past the kv_indices it is given."""
     d, dtype, B, cap = 128, torch.bfloat16, 2, 256
     cache, perm, q = _graph_pool(d, dtype, cap)
     i32 = dict(dtype=torch.int32, device="cuda")
@@ -975,6 +981,8 @@ def test_cuda_graph_prefill_later_plans_trust_the_table():
     bad = indices.clone()
     bad[1] = -1  # never run: the later plan trusts it
     w.plan(qo, indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    with pytest.raises(BatchInvariantUnsupportedError, match="kv_indptr"):
+        w.plan(qo, indptr, indices[:1], last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
 
 
 def test_ragged_strided_channels_are_refused():

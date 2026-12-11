@@ -863,19 +863,21 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
-            # a captured wrapper's later plans trust the table (prefill, and the fast decode replan); a full decode replan
-            # checks it, since a replay reads it without a run() in between
+            if not sizing and (
+                int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1])
+            ):  # host metadata only: every plan, trusted or not
+                raise unsupported(
+                    CLASS,
+                    f"kv_indptr up to {int(kv_host[-1])} over {kv_indices.numel()} page indices",
+                    "kv_indptr within kv_indices",
+                )
+            # a captured wrapper's later plans trust the page ids (prefill, and the fast decode replan); a full decode
+            # replan reads them back, since a replay reads them without a run() in between
             if not sizing and not (
                 self.graph
                 and self._fixed is not None
                 and (keep_format or self.kind != "decode")
             ):
-                if int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1]):
-                    raise unsupported(
-                        CLASS,
-                        f"kv_indptr up to {int(kv_host[-1])} over {kv_indices.numel()} page indices",
-                        "kv_indptr within kv_indices",
-                    )
                 used = kv_indices[: int(kv_host[-1])].to("cpu", torch.int64)
                 if used.numel() and int(used.min()) < 0:
                     raise unsupported(
@@ -1536,9 +1538,10 @@ class CudnnBatchInvariantAttention:
                     CLASS, f"a K / V cache {tuple(x.shape)} on {x.device}", want
                 )
         if self.graph and self._fixed is not None and self.kind != "ragged":
+            # the smallest pool of the wrapper's runs: a later run never relaxes a capture's bound on full decode replans
             self._fixed["pool"] = min(
-                k.shape[0], v.shape[0]
-            )  # a full decode replan is held to it
+                self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
+            )
 
     # ------------------------------------------------------------------ the cuDNN graph
     def _kv_view(self, x: torch.Tensor, fp4: bool = False, unit: bool = False):
