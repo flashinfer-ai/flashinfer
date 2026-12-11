@@ -148,13 +148,14 @@ def test_host_wall_timing_is_explicit():
     )
 
 
-def test_genphase_heuristic_is_not_inference_heuristic():
+@pytest.mark.parametrize("provider", ["cutedsl_megamoe", "cutedsl_internal"])
+def test_genphase_heuristic_uses_selected_provider(provider):
     pkg = MagicMock()
     benchmark()._selected_knobs(
-        pkg, "heuristic", 8, 256, "balanced", "nvfp4", 4, "genphase"
+        pkg, "heuristic", 8, 256, "balanced", "nvfp4", 4, "genphase", provider=provider
     )
     pkg.default_knobs.assert_called_once_with(
-        256, quant_kind="nvfp4", kernel_variant="genphase"
+        256, quant_kind="nvfp4", kernel_variant="genphase", provider=provider
     )
 
 
