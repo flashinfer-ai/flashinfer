@@ -557,6 +557,8 @@ def _resolve_cpb(
     num_heads: int,
     topk: int,
     extra_topk: int,
+    *,
+    read_only: bool = False,
 ) -> int:
     """Model-picked chunks_per_block; -1 selects the C++ heuristic fallback."""
     cpb_family = _CPB_FAMILY_ALIAS.get(family, family)
@@ -565,6 +567,15 @@ def _resolve_cpb(
         scope_epoch = _cpb._constants_version
     if c is None:
         return -1
+    if read_only:
+        return _cpb.select_cpb(
+            num_tokens,
+            num_heads,
+            topk,
+            extra_topk,
+            c,
+            chunk_width=_cpb._CHUNK_WIDTH[cpb_family],
+        )
     hot_key = (
         scope_epoch,
         _cpb._device_key(device),
@@ -611,6 +622,7 @@ def plan(
     extra_fp4: bool = False,
     compute_precision: str = "default",
     extra_page_block_size: int = 0,
+    read_only: bool = False,
 ) -> Optional[PlannedCall]:
     """Decode-first fallback when no configuration profile selects the call.
 
@@ -662,10 +674,13 @@ def plan(
             prefill_impl_pref,
             "untuned_decode_first_v2",
         )
+        planned = PlannedCall(
+            selected, 1 if selected is KernelVariant.DECODE_SPLITK else -1
+        )
+        if read_only:
+            return planned
         if key not in _precision_plan_memo:
-            _precision_plan_memo[key] = PlannedCall(
-                selected, 1 if selected is KernelVariant.DECODE_SPLITK else -1
-            )
+            _precision_plan_memo[key] = planned
         return _precision_plan_memo[key]
     decode_ok = decode_splitk_eligible(
         model_type, num_heads, topk, page_block_size, has_extra, num_tokens
@@ -693,6 +708,7 @@ def plan(
             num_heads,
             topk,
             extra_topk,
+            read_only=read_only,
         )
     variant = KernelVariant.DECODE_SPLITK if decode_ok else pf
     return PlannedCall(variant, cpb if variant is KernelVariant.DECODE_SPLITK else -1)

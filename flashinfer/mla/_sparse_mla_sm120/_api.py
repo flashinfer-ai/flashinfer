@@ -58,7 +58,7 @@ import functools
 import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Optional
+from typing import Literal, Optional, Union
 
 import torch
 
@@ -356,6 +356,321 @@ def supported_sparse_mla_sm120_configs(
         )
     result["glm_nsa"] = result["dsv3_2"]
     return result
+
+
+@dataclass(frozen=True)
+class SparseMLASm120WorkspaceRequirement:
+    """Workspace byte capacity and base alignment for functional SM120 sparse MLA.
+
+    Attributes
+    ----------
+    size_bytes : int
+        Required byte capacity for a contiguous ``uint8`` ``workspace_buffer``
+        whose base address is aligned to ``alignment`` (exact minimum for
+        ``capture_range=False``; sufficient upper bound over ``1..num_tokens``
+        for ``capture_range=True``).
+    alignment : int
+        Required base alignment in bytes (the least common multiple of the
+        alignments and element sizes of all slices carved from
+        ``workspace_buffer``). Standard CUDA allocations from
+        ``torch.empty`` / ``torch.zeros`` are at least 256-byte aligned and
+        satisfy this automatically; callers sub-allocating a slice inside a
+        larger arena should align the slice start to ``alignment`` (or reserve
+        ``size_bytes + alignment - 1`` bytes).
+    """
+
+    size_bytes: int
+    alignment: int
+
+
+@flashinfer_api
+def get_sparse_mla_sm120_workspace_requirement(
+    num_tokens: int,
+    num_heads: int,
+    topk: int,
+    *,
+    d_qk: int = 512,
+    extra_topk: int = 0,
+    page_size: int = 64,
+    extra_page_size: Optional[int] = None,
+    kv_cache_format: Literal[
+        "fp8",
+        "nvfp4",
+        "fp8_dsv41",
+        "fp8_dsv41_fp4_ca",
+        "fp8_dsv41_inline",
+        "fp8_dsv41_inline_fp4_ca",
+    ] = "fp8",
+    kv_scale_format: str = "auto",
+    caller_lse: bool = False,
+    capture_range: bool = True,
+    has_topk_length: bool = True,
+    has_extra_topk_length: Optional[bool] = None,
+    has_attn_sink: bool = False,
+    device: Optional[Union[torch.device, str, int]] = None,
+) -> SparseMLASm120WorkspaceRequirement:
+    """Return required workspace capacity and alignment for functional SM120 sparse MLA.
+
+    Queries FlashInfer's SM120 execution-plan resolver directly so callers can
+    size a shared ``workspace_buffer`` before allocation and CUDA graph capture
+    without duplicating internal split-K scratch layouts. Applies to the
+    functional SM120 sparse MLA route
+    (:func:`flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4` with
+    ``backend="sparse"`` and
+    :func:`flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla` with
+    ``sparse_mla_top_k`` on SM120/SM121; for ``backend="cake"`` use
+    :func:`flashinfer.mla.cake_sparse_mla_sm120_dsv4_nvfp4_scratch_bytes` or
+    :func:`flashinfer.mla.cake_sparse_mla_sm120_dsv41_mixed_scratch_bytes`).
+    Accounts for primary and optional secondary index widths (``topk`` and
+    ``extra_topk``), padded scratch heads, split count, per-slice alignment,
+    and whether final LSE is supplied by the caller.
+
+    Parameters
+    ----------
+    num_tokens : int
+        Total flat query token count (``batch_size * q_len_per_request``), or
+        the maximum captured flat token count when ``capture_range=True``.
+    num_heads : int
+        Number of query heads per token.
+    topk : int
+        Primary sparse index width (e.g. SWA top-k).
+    d_qk : int, default=512
+        Query/key head dimension (``512`` for DSv4 / DSv4.1 / GLM-5.3 NoPE,
+        ``576`` for DSv3.2 / GLM-NSA, ``1088`` for DOTS3 SWA in the underlying
+        SM120 resolver).
+    extra_topk : int, default=0
+        Optional secondary sparse index width for dual-cache calls (e.g.
+        compressed KV top-k). ``0`` for single-cache calls.
+    page_size : int, default=64
+        Primary KV cache page size in tokens.
+    extra_page_size : Optional[int], default=None
+        Secondary KV cache page size in tokens when ``extra_topk > 0``.
+        Defaults to ``page_size``.
+    kv_cache_format : str, default="fp8"
+        Packed SM120 KV cache format (``"fp8"``, ``"nvfp4"``, ``"fp8_dsv41"``,
+        ``"fp8_dsv41_fp4_ca"``, ``"fp8_dsv41_inline"``, or
+        ``"fp8_dsv41_inline_fp4_ca"``).
+    kv_scale_format : str, default="auto"
+        Scale format for FP8 routes (``"auto"``, ``"pow2_fp32"``,
+        ``"arbitrary_fp32"``, ``"ue8m0_g32"``, or ``"ue8m0_g32_inline"``).
+    caller_lse : bool, default=False
+        Whether the caller provides its own final LSE buffer (for example
+        ``return_lse=True`` with a caller-owned ``lse`` tensor on
+        :func:`flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla`). When
+        ``False``, the returned size also reserves the final ``[T, H]`` FP32
+        LSE slice that functional execution carves from ``workspace_buffer``.
+        :func:`flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4` always
+        reserves final LSE from ``workspace_buffer``; pass ``caller_lse=False``
+        when sizing for that entrypoint.
+    capture_range : bool, default=True
+        When ``True``, return a conservative upper bound covering every token
+        count in ``1..num_tokens`` and every reachable split-K/decode/prefill
+        plan for this shape. This bound is **invariant under recalibration**
+        (:func:`calibrate_sparse_mla_sm120` or NVFP4 calibration) and covers
+        all legal padded KV page, indices, and LSE strides for
+        ``num_tokens <= 64`` (for ``num_tokens > 64``, prefill requires
+        contiguous sparse indices while C++ candidate filtering excludes
+        split-K decode above 64 tokens, so non-contiguous sparse indices are
+        rejected at runtime regardless of workspace size). This makes
+        ``capture_range=True`` safe for
+        sizing one stable shared workspace across all captured CUDA graph
+        shapes.
+
+        When ``False``, return the exact requirement of the currently resolved
+        execution plan for ``num_tokens`` on the **canonical dense layout**
+        only: 16-byte-aligned packed KV pages
+        (``page_stride_bytes == align16(page_size * bytes_per_token)`` and
+        ``extra_page_stride_bytes == align16(extra_page_size * extra_bytes_per_token)``),
+        contiguous flattened ``[T, topk]`` ``sparse_indices``
+        (``stride(0) == topk``, ``stride(1) == 1``), contiguous flattened
+        ``[T, extra_topk]`` ``extra_sparse_indices``
+        (``stride(0) == extra_topk``, ``stride(1) == 1``), contiguous flattened
+        ``[T, num_heads]`` ``lse`` (``stride(0) == num_heads``,
+        ``stride(1) == 1``), and matching ``has_topk_length``,
+        ``has_extra_topk_length``, and ``has_attn_sink``. Runtime calls with
+        padded KV page strides, strided indices (including inter-batch padding),
+        or strided LSE can bypass calibrated profiles or DSv4.1 fast decode
+        (``Dsv4Fp8Decode``) and fall back to ordinary split-K decode requiring
+        a larger workspace; use ``capture_range=True`` for non-canonical
+        layouts. Subsequent recalibration can also switch plans (for example
+        from prefill to split-K decode, or to a smaller NVFP4 ``cpb`` with more
+        splits) and invalidate a ``capture_range=False`` result. For CUDA graph
+        capture, ``capture_range=False`` matches a freshly warmed-up plan at the
+        current calibration epoch; if calibration changed after an earlier
+        warmup, re-warm up before capture or use ``capture_range=True``.
+    has_topk_length : bool, default=True
+        Whether the runtime call supplies per-row primary top-k lengths.
+        Affects calibration profile lookup when ``capture_range=False``.
+    has_extra_topk_length : Optional[bool], default=None
+        Whether the runtime call supplies per-row secondary top-k lengths.
+        Defaults to ``extra_topk > 0``. Affects calibration profile lookup
+        when ``capture_range=False``.
+    has_attn_sink : bool, default=False
+        Whether the runtime call supplies attention sinks. Affects calibration
+        profile lookup when ``capture_range=False``.
+    device : Optional[Union[torch.device, str, int]], default=None
+        Target SM120/SM121 CUDA device whose SM count and shared-memory
+        capacity are used to resolve the plan. Defaults to the current CUDA
+        device.
+
+    Returns
+    -------
+    SparseMLASm120WorkspaceRequirement
+        Required ``size_bytes`` (exact minimum when ``capture_range=False``;
+        sufficient upper bound over ``1..num_tokens`` when
+        ``capture_range=True``) and base ``alignment`` for
+        ``workspace_buffer``.
+
+    Notes
+    -----
+    - This query validates metadata against the underlying SM120 C++ resolver
+      (requiring ``num_tokens >= 1``); top-level public wrappers may enforce
+      narrower format/head/page restrictions or early-return on empty batches
+      (``num_tokens == 0``).
+    - This query never allocates GPU scratch pools, mutates NVFP4/ordinary
+      planner or CPB memo caches, or triggers lazy GPU calibration/refinement
+      even when called inside :func:`flashinfer.autotune` (CPU-side read-only
+      capability caches and disk calibration store refreshes may still run).
+    - The first valid query on an SM12x device may load or JIT-compile the
+      SM120 sparse MLA module, so invoke it before entering CUDA graph capture.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from flashinfer.mla import get_sparse_mla_sm120_workspace_requirement
+    >>> req = get_sparse_mla_sm120_workspace_requirement(
+    ...     num_tokens=64,
+    ...     num_heads=32,
+    ...     topk=128,
+    ...     extra_topk=8192,
+    ...     kv_cache_format="fp8",
+    ... )
+    >>> workspace = torch.zeros(req.size_bytes, dtype=torch.uint8, device="cuda")
+    """
+    from ._prepared import query_functional_workspace
+
+    size_bytes, alignment = query_functional_workspace(
+        num_tokens,
+        num_heads,
+        topk,
+        d_qk=d_qk,
+        extra_topk=extra_topk,
+        page_size=page_size,
+        extra_page_size=extra_page_size,
+        kv_cache_format=kv_cache_format,
+        kv_scale_format=kv_scale_format,
+        caller_lse=caller_lse,
+        capture_range=capture_range,
+        has_topk_length=has_topk_length,
+        has_extra_topk_length=has_extra_topk_length,
+        has_attn_sink=has_attn_sink,
+        device=device,
+    )
+    return SparseMLASm120WorkspaceRequirement(
+        size_bytes=size_bytes,
+        alignment=alignment,
+    )
+
+
+@flashinfer_api
+def get_sparse_mla_sm120_workspace_size_bytes(
+    num_tokens: int,
+    num_heads: int,
+    topk: int,
+    *,
+    d_qk: int = 512,
+    extra_topk: int = 0,
+    page_size: int = 64,
+    extra_page_size: Optional[int] = None,
+    kv_cache_format: Literal[
+        "fp8",
+        "nvfp4",
+        "fp8_dsv41",
+        "fp8_dsv41_fp4_ca",
+        "fp8_dsv41_inline",
+        "fp8_dsv41_inline_fp4_ca",
+    ] = "fp8",
+    kv_scale_format: str = "auto",
+    caller_lse: bool = False,
+    capture_range: bool = True,
+    has_topk_length: bool = True,
+    has_extra_topk_length: Optional[bool] = None,
+    has_attn_sink: bool = False,
+    device: Optional[Union[torch.device, str, int]] = None,
+) -> int:
+    """Return required workspace byte capacity for functional SM120 sparse MLA.
+
+    Convenience wrapper around
+    :func:`get_sparse_mla_sm120_workspace_requirement` returning
+    ``requirement.size_bytes``. Standard CUDA allocations
+    (``torch.empty`` / ``torch.zeros``) satisfy the base alignment requirement;
+    use :func:`get_sparse_mla_sm120_workspace_requirement` if you sub-allocate
+    from a shared arena and also need ``alignment``.
+
+    Parameters
+    ----------
+    num_tokens : int
+        Total flat query token count (``batch_size * q_len_per_request``), or
+        maximum captured flat token count when ``capture_range=True``.
+    num_heads : int
+        Number of query heads per token.
+    topk : int
+        Primary sparse index width (e.g. SWA top-k).
+    d_qk : int, default=512
+        Query/key head dimension (``512``, ``576``, or ``1088`` in the
+        underlying SM120 resolver).
+    extra_topk : int, default=0
+        Optional secondary sparse index width for dual-cache calls.
+    page_size : int, default=64
+        Primary KV cache page size in tokens.
+    extra_page_size : Optional[int], default=None
+        Secondary KV cache page size in tokens when ``extra_topk > 0``.
+    kv_cache_format : str, default="fp8"
+        Packed SM120 KV cache format.
+    kv_scale_format : str, default="auto"
+        Scale format for FP8 routes.
+    caller_lse : bool, default=False
+        Whether the caller supplies its own final LSE buffer.
+    capture_range : bool, default=True
+        Whether to return a recalibration-invariant upper bound over
+        ``1..num_tokens`` (``True``) or the exact canonical-layout plan for
+        ``num_tokens`` (``False``).
+    has_topk_length : bool, default=True
+        Whether the runtime call supplies per-row primary top-k lengths.
+    has_extra_topk_length : Optional[bool], default=None
+        Whether the runtime call supplies per-row secondary top-k lengths.
+    has_attn_sink : bool, default=False
+        Whether the runtime call supplies attention sinks.
+    device : Optional[Union[torch.device, str, int]], default=None
+        Target SM120/SM121 CUDA device. Defaults to the current CUDA device.
+
+    Returns
+    -------
+    int
+        Required workspace capacity in bytes (exact minimum when
+        ``capture_range=False``; sufficient upper bound over ``1..num_tokens``
+        when ``capture_range=True``).
+    """
+    from ._prepared import query_functional_workspace
+
+    size_bytes, _ = query_functional_workspace(
+        num_tokens,
+        num_heads,
+        topk,
+        d_qk=d_qk,
+        extra_topk=extra_topk,
+        page_size=page_size,
+        extra_page_size=extra_page_size,
+        kv_cache_format=kv_cache_format,
+        kv_scale_format=kv_scale_format,
+        caller_lse=caller_lse,
+        capture_range=capture_range,
+        has_topk_length=has_topk_length,
+        has_extra_topk_length=has_extra_topk_length,
+        has_attn_sink=has_attn_sink,
+        device=device,
+    )
+    return size_bytes
 
 
 def _decode_dispatch_error_message(
