@@ -341,6 +341,8 @@ struct TllmGenFmhaRunnerParams {
   int mNumTokensPerPage;
   // The number of pages in memory pool.
   int mNumPagesInMemPool;
+  // Host-side V tensor-map extent for separately sized paged pools; 0 uses the common extent.
+  int mNumPagesInVPool{0};
   // The number of multiProcessor for the GPU.
   int mMultiProcessorCount;
   // Scaling factor for Q.

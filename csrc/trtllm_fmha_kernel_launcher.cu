@@ -210,7 +210,8 @@ void trtllm_paged_attention_launcher(
     int64_t v_sf_stride_heads, int64_t v_sf_stride_batch, bool is_causal, int64_t lse_stride_tokens,
     int64_t lse_stride_heads, double lse_scale, int64_t bf16q_fp8kv_transform_mode,
     bool use_fp16_softmax, bool uses_spcompress, float const* dsv4_inv_rope_cos_sin_cache,
-    float* dsv4_output_scale, int64_t dsv4_scale_buf_m, cudaStream_t stream) {
+    float* dsv4_output_scale, int64_t dsv4_scale_buf_m, cudaStream_t stream,
+    int64_t num_pages_in_v_pool = 0) {
   TVM_FFI_CHECK(
       (variable_window_token_starts == nullptr) == (variable_window_token_ends == nullptr),
       "variable window starts and ends must be provided together");
@@ -279,6 +280,7 @@ void trtllm_paged_attention_launcher(
   runner_params.vSfStrideHeads = v_sf_stride_heads;
   runner_params.vSfStrideBatch = v_sf_stride_batch;
   runner_params.mNumPagesInMemPool = num_pages_in_mem_pool;
+  runner_params.mNumPagesInVPool = num_pages_in_v_pool;
   runner_params.stream = stream;
   // the scaleSoftmaxLog2Ptr and outputScalePtr have higher priority than the scaleSoftmaxLog2 and
   // outputScale. if they are not nullptr, then scaleSoftmaxLog2 and outputScale will be ignored
@@ -887,6 +889,10 @@ void trtllm_paged_attention_context(
     variable_window_token_starts_ptr = static_cast<int*>(starts.data_ptr());
     variable_window_token_ends_ptr = static_cast<int*>(ends.data_ptr());
   }
+  // A compact staged V pool can have a different extent than persistent K.
+  // With separate page tables each descriptor must bound its own tensor.
+  bool const independent_pools =
+      !uses_shared_paged_kv_idx_value && key_cache.size(0) != value_cache.size(0);
   trtllm_paged_attention_launcher(
       out.data_ptr(), output_sf_ptr, query.data_ptr(), key_cache.data_ptr(), value_cache.data_ptr(),
       workspace_buffer.data_ptr(), multi_ctas_kv_counter_buffer.data_ptr(),
@@ -896,7 +902,8 @@ void trtllm_paged_attention_context(
       /*cum_seq_lens_q=*/static_cast<int*>(cum_seq_lens_q.data_ptr()),
       /*cum_seq_lens_kv=*/static_cast<int*>(cum_seq_lens_kv.data_ptr()), attention_sinks_ptr,
       lse_ptr, q_data_type, kv_data_type, o_data_type, TllmPagedAttentionMode::Context, batch_size,
-      max_q_len, max_kv_len, num_pages_in_mem_pool, num_qo_heads, num_kv_heads, head_dim_q,
+      max_q_len, max_kv_len, independent_pools ? key_cache.size(0) : num_pages_in_mem_pool,
+      num_qo_heads, num_kv_heads, head_dim_q,
       head_dim_o, page_size, q_stride_tokens, q_stride_heads, kv_stride_keys_values,
       kv_stride_heads, kv_stride_batch, max_num_blocks_per_seq, bmm1_scale_value, bmm2_scale_value,
       bmm1_scale_log2_ptr, bmm2_scale_ptr, o_sf_scale, o_sf_vec_size, o_sf_start_index, window_left,
@@ -908,7 +915,8 @@ void trtllm_paged_attention_context(
       k_sf_stride_heads, k_sf_stride_batch, v_sf_stride_heads, v_sf_stride_batch, is_causal,
       lse_stride_tokens, lse_stride_heads, lse_scale, /*bf16q_fp8kv_transform_mode=*/0,
       use_fp16_softmax_value, uses_spcompress_value, /*dsv4_inv_rope_cos_sin_cache=*/nullptr,
-      /*dsv4_output_scale=*/nullptr, /*dsv4_scale_buf_m=*/0, stream);
+      /*dsv4_output_scale=*/nullptr, /*dsv4_scale_buf_m=*/0, stream,
+      independent_pools ? value_cache.size(0) : 0);
 }
 
 void trtllm_ragged_attention_launcher(

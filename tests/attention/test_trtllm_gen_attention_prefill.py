@@ -2234,6 +2234,36 @@ def _tiny_kv_context_inputs(
     )
 
 
+def test_fp8_context_shared_prefix_with_independent_value_pool():
+    _skip_if_not_blackwell()
+    batch = 4
+    args = _tiny_kv_context_inputs(
+        batch_size=batch, input_dtype=torch.float8_e4m3fn, case="separate_indices"
+    )["kwargs"]
+    q = args["query"]
+    q.zero_()
+    k = q.new_zeros((1, 1, 64, 128))
+    v = torch.arange(batch + 1, device=q.device, dtype=torch.float32)
+    v = v[:, None, None, None].expand(-1, 1, 64, 128).to(q.dtype).contiguous()
+    args["kv_cache"] = (k, v)
+    table = args["block_tables"]
+    table[:, 0, :].zero_()  # All requests share the same K page.
+    ids = torch.arange(1, batch + 1, device=q.device, dtype=torch.int32)
+    table[:, 1, 0].copy_(ids)
+    run = flashinfer.prefill.trtllm_batch_context_with_kv_cache
+    run(**args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(**args)
+    for page_ids in (ids, ids.flip(0)):
+        table[:, 1, 0].copy_(page_ids)
+        args["out"].fill_(float("nan"))
+        graph.replay()
+        out = args["out"].unflatten(0, (batch, -1)).float()
+        expected = page_ids[:, None, None, None].float() * args["bmm2_scale"]
+        torch.testing.assert_close(out, expected.expand_as(out), rtol=0, atol=0)
+
+
 def _tiny_kv_context_reference(data):
     """Independent FP64 attention on the actual represented Q/K/V values."""
     kwargs = data["kwargs"]

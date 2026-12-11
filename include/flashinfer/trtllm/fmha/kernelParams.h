@@ -354,7 +354,7 @@ struct KernelParams {
 
   // Create the shape for K and V.
   template <class FmhaOptions>
-  static auto makeShapeKv(FmhaOptions const& options, KernelParams const& params) {
+  static auto makeShapeKv(FmhaOptions const& options, KernelParams const& params, bool isK) {
     // The number of keys/vals. WARNING: The if/else-if are sorted by priority.
     int32_t numKeysVals{options.mMaxSeqLenKv};
     if (isPagedKv(options.mQkvLayout)) {
@@ -371,7 +371,8 @@ struct KernelParams {
     // The batch dimension. WARNING: The if/else-if are sorted by priority.
     int32_t batchSize{options.mBatchSize};
     if (isPagedKv(options.mQkvLayout)) {
-      batchSize = params.mNumPagesInMemPool;
+      batchSize =
+          !isK && options.mNumPagesInVPool ? options.mNumPagesInVPool : params.mNumPagesInMemPool;
     } else if (isContiguousKv(options.mQkvLayout)) {
       batchSize = options.mBatchSize;
     } else {
@@ -423,7 +424,7 @@ struct KernelParams {
                                    Data_type dtypeKv, bool isK, bool storeTransformedKvInTmem,
                                    int reshapeFactor) {
     // The shape elements.
-    auto [numKeys, numHeadsQPerKv, batchSize] = makeShapeKv(options, params);
+    auto [numKeys, numHeadsQPerKv, batchSize] = makeShapeKv(options, params, isK);
     // The stride elements.
     auto [strideKeys, strideHeads, strideBatch] = makeStrideKv(options, isK);
 
@@ -493,7 +494,7 @@ struct KernelParams {
   static auto makeTmaShapeStrideKvSf(FmhaOptions const& options, KernelParams const& params,
                                      bool isK, int reshapeFactor) {
     // The shape elements.
-    auto [numKeys, numHeadsQPerKv, batchSize] = makeShapeKv(options, params);
+    auto [numKeys, numHeadsQPerKv, batchSize] = makeShapeKv(options, params, isK);
 
     // The headDim.
     // Note that contiguousKv or pagedKv will pad K and V to maxHeadDimKv.
