@@ -3669,11 +3669,16 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
         mask_type="causal",
         page_size=4,
     )
-    # This BS8/Hkv1 geometry resolves to fused split-KV on GB300. Starting
-    # from nonzero workspace bytes proves preparation owns the sole explicit
-    # counter initialization.
-    assert plan.workspace.split_kv_counter.numel() > 1
+    # Starting from nonzero workspace bytes proves preparation owns the sole
+    # explicit zero-at-rest state initialization. Standalone-reducer plans do
+    # not touch split_kv_counter (keeping its view at (1, 1, 1)).
+    assert plan.requested_splits > 1
+    if plan.compiled_reducer is not None:
+        assert plan.workspace.split_kv_counter.shape == (1, 1, 1)
     assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(plan.workspace.cu_seqlens_q).item()
+    assert not torch.count_nonzero(plan.workspace.attention_sinks).item()
+    assert not torch.count_nonzero(plan.workspace.route_order_counter).item()
 
     dynamic_q = case.q.clone()
     eager_out = torch.empty_like(representative_out)
@@ -10869,7 +10874,17 @@ def test_attention_ts_decode_final_statistics(
 
     out, lse = run(return_lse=True)
     state = wrapper.plan_state
-    counts = (1, state.config.splits_kv, 2) if state.config.use_split_kv else (1,)
+    # Compact runtime split-KV plans size partial buffers for
+    # ``state.requested_splits``, while ``state.config.splits_kv`` carries the
+    # compiled kernel's SM-wide capacity bound. Keep runtime fanout overrides
+    # within the planned workspace capacity so extra splits cannot write past
+    # ``partial_o`` / ``partial_stats``.
+    planned_splits = state.requested_splits
+    counts = (
+        tuple(dict.fromkeys((1, planned_splits, min(2, planned_splits))))
+        if state.config.use_split_kv
+        else (1,)
+    )
     for count in counts:
         if state.config.use_split_kv:
             wrapper.plan_state = replace(state, requested_splits=count)
