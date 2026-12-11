@@ -439,6 +439,11 @@ def test_h256_short_decode_graph(layout, width, batch, hk, hq):
         (128, 1, 8, 256, 64, "NHD", True),
         (128, 2, 16, 256, 64, "NHD", False),
         (128, 4, 32, 257, 16, "HND", False),
+        (128, 2, 16, 256, 65, "HND", True),
+        (128, 2, 16, 256, 512, "HND", True),
+        (128, 1, 8, 256, 128, "NHD", True),
+        (128, 4, 32, 255, 128, "HND", False),
+        (128, 2, 16, 256, 513, "HND", False),
     ],
 )
 def test_sharded_decode_dispatch(d, hk, hq, width, batch, layout, use_bulk):

@@ -89,7 +89,11 @@ def supported(q, k, v, sf, table):
     h128 = d == 128 and (
         (8 <= b <= 64 and width <= 1024 and hk in (2, 8) and hq == 4 * hk)
         or (hk == 1 and hq == 8 and (width <= 168 or (b <= 32 and width <= 4200)))
-        or (b <= 64 and 160 <= width <= 256 and hk in (1, 2, 4, 8) and hq == 8 * hk)
+        or (
+            hk in (1, 2, 4, 8)
+            and hq == 8 * hk
+            and ((b <= 64 and 160 <= width <= 256) or (b <= 512 and width == 256))
+        )
     )
     h256 = (
         d == 256

@@ -70,7 +70,8 @@ def paged_fp8_k_nvfp4_v_fmha(
     and 8/2 or 32/8 query/KV heads. The 8/1 schedule covers 1-64
     requests and 33-168 page-table columns. Eight query heads per KV head
     with 1, 2, 4 or 8 KV heads per rank can also use bulk decode at 1-64
-    requests and 160-256 columns. Ragged Q/O packing and optional FP32
+    requests and 160-256 columns, or up to 512 requests at 256 columns.
+    Ragged Q/O packing and optional FP32
     split reduction use graph-capturable scratch. Other shapes keep the
     Triton implementations. On SM103a, P64/H256 decode also splits the KV
     scan for 4/1, 8/1 or 16/2 rank-local heads, up to 32 requests and
