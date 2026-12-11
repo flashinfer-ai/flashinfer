@@ -1293,9 +1293,15 @@ def test_die_local_weights_admits_max_sm_count(dist_not_initialized, monkeypatch
     monkeypatch.setattr(
         block_scaled, "_max_active_clusters", lambda cluster_size: 148 // cluster_size
     )
+    # Symmetric 74/74 SM die split (37 clusters per die): single-die caps
+    # (<= 74 SMs / 37 clusters) drop lead_limit to -1; multi-die caps keep 16.
+    monkeypatch.setattr(block_scaled, "_max_die_clusters", lambda cs, tc: 74 // cs)
     for capacity, cap_sms, expected_lead in (
         (128, 120, 16),
         (1024, 100, 16),
+        (128, 76, 16),
+        (128, 74, -1),
+        (128, 60, -1),
         (128, 32, -1),
         (128, 2, -1),
     ):
@@ -1311,6 +1317,135 @@ def test_die_local_weights_admits_max_sm_count(dist_not_initialized, monkeypatch
         assert "_dielocal" in kernel.name()
         assert f"clusters{cap_sms // 2}_" in kernel.name()
 
+    # Asymmetric 70/78 SM die split (39 max-die clusters): 78 SMs -> -1, 80 SMs -> 16.
+    monkeypatch.setattr(block_scaled, "_max_die_clusters", lambda cs, tc: 78 // cs)
+    k78 = Sm100GenphaseSymmBuffer._build_kernel(
+        _engine_config(128, 8, {"max_sm_count": 78}, die_local_weights=True)
+    )
+    k80 = Sm100GenphaseSymmBuffer._build_kernel(
+        _engine_config(128, 8, {"max_sm_count": 80}, die_local_weights=True)
+    )
+    assert k78.scheduler._effective_die_claim_lead_limit == -1
+    assert k80.scheduler._effective_die_claim_lead_limit == 16
+
     # max_sm_count below one cluster is still rejected.
     with pytest.raises(MoEEpConfigError, match="at least one cluster"):
         _engine_config(128, 8, {"max_sm_count": 1}, die_local_weights=True)
+
+
+def test_sm107_routed_only_smem_descriptor_mask(dist_not_initialized, monkeypatch):
+    """SM107 uses the 15-bit SMEM descriptor start mask even when shared_expert is None."""
+    pytest.importorskip("cutlass")
+    import inspect
+
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.engine.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_mainloop_gen_specialized import (
+        BlockScaledSwapAbFc12MainloopGenSpecialized,
+    )
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm107GenphaseSymmBuffer,
+        block_scaled,
+    )
+
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 212 // cluster_size
+    )
+    # Routed-only SM107 N128 with token_ab_stages=6 places B SMEM past 256 KiB.
+    kernel = create_mega_kernel(
+        RubinConfig(
+            intermediate_size=INTERMEDIATE,
+            top_k=TOPK,
+            activation_clamp=CLAMP,
+            knobs={"token_ab_stages": 6},
+        )
+    )
+    kernel.bind_ep_bootstrap(
+        BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False)
+    )
+    cfg = kernel._engine_config(_fleet(512))
+    built = Sm107GenphaseSymmBuffer._build_kernel(cfg)
+    ml = built._mainloop
+    assert not ml.shared_a_wider
+    assert ml.architecture == "sm_107"
+    b_off = built._smem_workspace.offset(ml.b_smem_tensor_region)
+    assert b_off >= 256 * 1024
+    src = inspect.getsource(
+        BlockScaledSwapAbFc12MainloopGenSpecialized._smem_descriptor_base
+    )
+    assert 'self.architecture == "sm_107"' in src
+
+
+def test_lazy_claims_die_local_rejects_fc1_flag_batch_gt_1(dist_not_initialized):
+    """lazy_claims + die_local_weights rejects epi_flag_batches[0] > 1."""
+    # Default Pull at M=512 enables lazy_claims=True and epi_flag_batches=(1, 2).
+    ok = _engine_config(512, 8, die_local_weights=True)
+    assert ok.resolved_lazy_claims is True
+    assert ok.epi_flag_batches[0] == 1
+
+    with pytest.raises(MoEEpConfigError, match="epi_flag_batches\\[0\\] == 1"):
+        _engine_config(512, 8, {"epi_flag_batches": (2, 2)}, die_local_weights=True)
+    with pytest.raises(MoEEpConfigError, match="epi_flag_batches\\[0\\] == 1"):
+        _engine_config(16, 8, {"epi_flag_batches": (4, 2)}, die_local_weights=True)
+
+
+def test_staging_kernel_precompiles_all_shared_tactic_tiles(monkeypatch):
+    """Outside graph capture, shared-expert staging pre-compiles both id widths across all tactics."""
+    torch = pytest.importorskip("torch")
+    from flashinfer.moe_ep.backends.mega.kernel.sm103.mxfp8_mxfp4_bf16_nvlink_one_sided import (
+        staging_kernel,
+    )
+
+    recorded_keys: list[tuple] = []
+    fake_cache: dict[tuple, object] = {}
+
+    def fake_compiled(key):
+        if key not in fake_cache:
+            recorded_keys.append(key)
+            fake_cache[key] = lambda *args: None
+        return fake_cache[key]
+
+    monkeypatch.setattr(staging_kernel, "_COMPILED", fake_cache)
+    monkeypatch.setattr(staging_kernel, "_compiled", fake_compiled)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda dev: 0)
+
+    hidden, top_k, tokens, capacity = 512, 6, 8, 256
+    x_in = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    ids = torch.zeros((tokens, top_k), dtype=torch.int64)
+    wts = torch.zeros((tokens, top_k), dtype=torch.float32)
+
+    ws_x = torch.zeros((capacity, hidden), dtype=torch.float8_e4m3fn)
+    ws_x_sf = torch.zeros((capacity, hidden // 32), dtype=torch.uint8)
+    ws_ids = torch.zeros((capacity, top_k), dtype=torch.int32)
+    ws_wts = torch.zeros((capacity, top_k), dtype=torch.float32)
+    shared_sf = torch.zeros((256 * (hidden // 32),), dtype=torch.uint8)
+    records = torch.zeros((256,), dtype=torch.int64)
+    scores = torch.zeros((256,), dtype=torch.float32)
+
+    tactics = tuple(
+        SimpleNamespace(
+            kernel=SimpleNamespace(
+                shared_expert_tiles=SimpleNamespace(tile_rows=tr, slot_rows=sr)
+            )
+        )
+        for tr, sr in ((64, 64), (128, 128), (192, 256), (240, 256))
+    )
+    workspace = SimpleNamespace(
+        config=SimpleNamespace(hidden=hidden, shared_expert="fp8_in_kernel"),
+        selected_rows=capacity,
+        x=ws_x,
+        x_sf=ws_x_sf,
+        topk_idx=ws_ids,
+        topk_weights=ws_wts,
+        _tactics=tactics,
+        shared_expert_scale_layout=lambda: (shared_sf, 240, 256),
+        shared_expert_routing_layout=lambda: (records, scores, capacity, 0),
+    )
+
+    assert staging_kernel.stage(x_in, None, ids, wts, workspace, quantize=True) is True
+    expected = {
+        (hidden, top_k, True, wid, st)
+        for wid in (False, True)
+        for st in ((64, 64), (128, 128), (192, 256), (240, 256))
+    }
+    assert set(recorded_keys) == expected

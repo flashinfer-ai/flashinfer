@@ -375,6 +375,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "weight_block_rows": OptionalRequirement(int),
             "entry_prefetch_bytes": OptionalRequirement(int),
             "die_local_weights": OptionalRequirement(bool),
+            "max_die_clusters": OptionalRequirement(Optional[int]),
             # Dispatch knobs the communication component consumes (see GenphaseTokenComm).
             "comm_push_depth": OptionalRequirement(int),
             "comm_pull_depth": OptionalRequirement(int),
@@ -1093,6 +1094,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         ):
             raise ValueError(
                 f"epi_flag_batches values must be in [1, {len(self.epilogue_warp_ids)}]."
+            )
+        if self.lazy_claims and self.die_local_weights and self.epi_flag_batches[0] > 1:
+            raise ValueError(
+                "lazy_claims with die_local_weights requires epi_flag_batches[0] == 1."
             )
         if self.sf_vec_size <= 0:
             raise ValueError("sf_vec_size must be positive.")

@@ -1753,22 +1753,41 @@ class SwapABGatedActEpilogue(KernelComponent):
 
                 acc_consumer_state.advance()
 
-                work_tile_info = sched_consumer.consume_work()
-
-                # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-                cute.arch.cp_async_bulk_wait_group(0)
-                # _fence_rel_gpu()
-                wait_only_named_barrier.arrive_and_wait()
-
-                # Publish completion for the work tile snapshotted above.
-                if cur_was_linear1:
-                    flag_tracker = fc1_epi.signal_fc1_done(
-                        prev_work_tile_info, work_tile_info, flag_tracker
-                    )
+                if cutlass.const_expr(self.fc1_epi_flag_batch == 1):
+                    if cur_was_linear1:
+                        # Drain FC1 stores and signal fc1_done before blocking on
+                        # consume_work() so a scheduler waiting on the other die's
+                        # counter cannot cycle with a cluster waiting on fc1_done.
+                        cute.arch.cp_async_bulk_wait_group(0)
+                        wait_only_named_barrier.arrive_and_wait()
+                        flag_tracker = fc1_epi.signal_fc1_done(
+                            prev_work_tile_info, prev_work_tile_info, flag_tracker
+                        )
+                        work_tile_info = sched_consumer.consume_work()
+                    else:
+                        work_tile_info = sched_consumer.consume_work()
+                        cute.arch.cp_async_bulk_wait_group(0)
+                        wait_only_named_barrier.arrive_and_wait()
+                        flag_tracker = fc2_epi.signal_fc2_done(
+                            prev_work_tile_info, work_tile_info, flag_tracker
+                        )
                 else:
-                    flag_tracker = fc2_epi.signal_fc2_done(
-                        prev_work_tile_info, work_tile_info, flag_tracker
-                    )
+                    work_tile_info = sched_consumer.consume_work()
+
+                    # Every asynchronous store commits at issue; drain before completion or scratch reuse.
+                    cute.arch.cp_async_bulk_wait_group(0)
+                    # _fence_rel_gpu()
+                    wait_only_named_barrier.arrive_and_wait()
+
+                    # Publish completion for the work tile snapshotted above.
+                    if cur_was_linear1:
+                        flag_tracker = fc1_epi.signal_fc1_done(
+                            prev_work_tile_info, work_tile_info, flag_tracker
+                        )
+                    else:
+                        flag_tracker = fc2_epi.signal_fc2_done(
+                            prev_work_tile_info, work_tile_info, flag_tracker
+                        )
         else:
             routed_entry_waited = cutlass.Int32(0)
             fc2_entry_waited = cutlass.Int32(0)
@@ -1807,22 +1826,38 @@ class SwapABGatedActEpilogue(KernelComponent):
 
                 acc_consumer_state.advance()
 
-                work_tile_info = sched_consumer.consume_work()
-
-                # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-                cute.arch.cp_async_bulk_wait_group(0)
-                # _fence_rel_gpu()
-                wait_only_named_barrier.arrive_and_wait()
-
-                # Publish completion for the work tile snapshotted above.
-                if cur_was_linear1:
-                    flag_tracker = fc1_epi.signal_fc1_done(
-                        prev_work_tile_info, work_tile_info, flag_tracker
-                    )
+                if cutlass.const_expr(self.fc1_epi_flag_batch == 1):
+                    if cur_was_linear1:
+                        cute.arch.cp_async_bulk_wait_group(0)
+                        wait_only_named_barrier.arrive_and_wait()
+                        flag_tracker = fc1_epi.signal_fc1_done(
+                            prev_work_tile_info, prev_work_tile_info, flag_tracker
+                        )
+                        work_tile_info = sched_consumer.consume_work()
+                    else:
+                        work_tile_info = sched_consumer.consume_work()
+                        cute.arch.cp_async_bulk_wait_group(0)
+                        wait_only_named_barrier.arrive_and_wait()
+                        flag_tracker = fc2_epi.signal_fc2_done(
+                            prev_work_tile_info, work_tile_info, flag_tracker
+                        )
                 else:
-                    flag_tracker = fc2_epi.signal_fc2_done(
-                        prev_work_tile_info, work_tile_info, flag_tracker
-                    )
+                    work_tile_info = sched_consumer.consume_work()
+
+                    # Every asynchronous store commits at issue; drain before completion or scratch reuse.
+                    cute.arch.cp_async_bulk_wait_group(0)
+                    # _fence_rel_gpu()
+                    wait_only_named_barrier.arrive_and_wait()
+
+                    # Publish completion for the work tile snapshotted above.
+                    if cur_was_linear1:
+                        flag_tracker = fc1_epi.signal_fc1_done(
+                            prev_work_tile_info, work_tile_info, flag_tracker
+                        )
+                    else:
+                        flag_tracker = fc2_epi.signal_fc2_done(
+                            prev_work_tile_info, work_tile_info, flag_tracker
+                        )
         # Tail flush
         flag_tracker.fire()
         if cutlass.const_expr(self.combine_warp_stores and self.fc2_use_ublk):

@@ -242,6 +242,21 @@ def chosen_token_tile_n(expert_loads, tile_n: int, alternate_tile_n: int) -> int
     return alternate_tile_n if largest <= alternate_tile_n else tile_n
 
 
+def _max_die_clusters(cluster_size: int, total_clusters: int) -> int:
+    """Upper bound on clusters that can reside on a single die of a dual-die GPU.
+
+    Uses the measured SM-to-die split when CUDA is available; falls back to
+    ``ceil(total_clusters / 2)`` on host-only / non-CUDA paths.
+    """
+    if torch.cuda.is_available():
+        from .die_local import locality_domain_count, sm_die_map
+
+        if locality_domain_count() >= 2:
+            sm_counts = sm_die_map().sm_count_per_die
+            return max(sm_counts) // cluster_size
+    return -(-total_clusters // 2)
+
+
 def _max_active_clusters(cluster_size: int) -> int:
     """Occupancy probe, cached per device and cluster size."""
     key = (torch.cuda.current_device(), cluster_size)
@@ -1056,6 +1071,15 @@ class BlockScaledMoeConfig:
                 "(2, 1) with tile M 256, grouped atomic-counter scheduling, and "
                 "2 * intermediate and hidden that split into whole M256 tiles per die "
                 "(multiples of 512)."
+            )
+        if (
+            self.resolved_lazy_claims
+            and self.resolved_die_local_weights
+            and self.epi_flag_batches[0] > 1
+        ):
+            raise ValueError(
+                "lazy_claims with die_local_weights requires epi_flag_batches[0] == 1 "
+                "so FC1 completion is published before blocking on the next work claim."
             )
 
     @property
@@ -1913,7 +1937,8 @@ class BlockScaledSymmBuffer:
         preferred_count: Optional[int] = None
         fallback_count: Optional[int] = None
         if cfg.fallback_cluster_shape_mn is None:
-            launch_clusters = _max_active_clusters(cluster_size)
+            total_clusters = _max_active_clusters(cluster_size)
+            launch_clusters = total_clusters
             if cfg.max_sm_count is not None:
                 requested = cfg.max_sm_count // cluster_size
                 if requested <= 0:
@@ -1947,6 +1972,7 @@ class BlockScaledSymmBuffer:
             remaining = (fallback_capacity - preferred_capacity) // fallback_size
             fallback_count = remaining // split_factor * split_factor
             launch_clusters = preferred_count + fallback_count // split_factor
+            total_clusters = launch_clusters
 
         problem_desc = ProblemDesc(
             {
@@ -2013,6 +2039,9 @@ class BlockScaledSymmBuffer:
         }
         if cfg.resolved_die_local_weights:
             impl_fields["die_local_weights"] = True
+            impl_fields["max_die_clusters"] = _max_die_clusters(
+                cluster_size, total_clusters
+            )
         if cfg.comm_pusher_ctas is not None:
             impl_fields["comm_pusher_ctas"] = cfg.comm_pusher_ctas
         if cfg.comm_push_depth is not None:

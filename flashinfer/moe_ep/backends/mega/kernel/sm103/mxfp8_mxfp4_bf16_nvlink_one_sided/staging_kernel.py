@@ -595,12 +595,21 @@ def stage(
     wide_ids = topk_ids.dtype == torch.int64
     key = (hidden, top_k, quantize, wide_ids, shared_tiles)
     compiled = _compiled(key)
-    # Pre-compile the paired topk_ids width outside capture so warmup with one
-    # integer width (int32 or int64) leaves the other ready for graph capture.
+    # Pre-compile both topk_ids widths (and all distinct shared-expert tile
+    # geometries across the workspace's tactics) outside capture so warmup with
+    # one tactic or integer width leaves every tactic ready for graph capture.
     if not torch.cuda.is_current_stream_capturing():
-        dual_key = (hidden, top_k, quantize, not wide_ids, shared_tiles)
-        if dual_key not in _COMPILED:
-            _compiled(dual_key)
+        tile_variants = {shared_tiles}
+        if shared:
+            for tactic in getattr(workspace, "_tactics", ()):
+                tiles = getattr(tactic.kernel, "shared_expert_tiles", None)
+                if tiles is not None:
+                    tile_variants.add((int(tiles.tile_rows), int(tiles.slot_rows)))
+        for st in tile_variants:
+            for wid in (False, True):
+                pre_key = (hidden, top_k, quantize, wid, st)
+                if pre_key not in _COMPILED:
+                    _compiled(pre_key)
     import cuda.bindings.driver as cuda
 
     compiled(

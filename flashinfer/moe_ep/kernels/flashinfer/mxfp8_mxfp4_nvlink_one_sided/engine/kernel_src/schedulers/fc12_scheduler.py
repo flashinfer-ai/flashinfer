@@ -179,6 +179,7 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             "is_swap_ab": bool,
             "pipelined_groups": OptionalRequirement(bool),
             "die_local_weights": OptionalRequirement(bool),
+            "max_die_clusters": OptionalRequirement(Optional[int]),
             "shared_expert_tiles": OptionalRequirement(Optional[SharedExpertTiles]),
             **_mixed_cga_impl_requirements(),
         }
@@ -274,21 +275,24 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                     "dimensions that split into whole cluster tiles per die."
                 )
             # Every FC2 tile waits for the other die's counter to pass its
-            # group's FC1 end before publishing. With a tiny grid (small
-            # max_sm_count), every cluster can sit on one die and reach that
-            # wait while the other die's counter still trails by <= lead_limit,
-            # deadlocking (even at lead_limit=0 when two clusters both claim
-            # from own_stream before reading the updated count, or when the
-            # per-stream group's FC1 width is <= lead_limit). Using strict
-            # balancing (lead_limit = -1: always claim from the stream with
-            # strictly fewer claims, falling back to own_die on ties) whenever
-            # the launch has fewer clusters than die_claim_lead_limit guarantees
-            # both streams advance together; full-sized launches keep
+            # group's FC1 end before publishing. Whenever every launched cluster
+            # could sit on a single die (e.g. a single-die green context or a
+            # max_sm_count cap at or below one die's cluster capacity), all
+            # clusters can claim from their own die's stream and stall at that
+            # wait while the other stream trails. Using strict balancing
+            # (lead_limit = -1: always claim from the stream with strictly fewer
+            # claims, falling back to own_die on ties) whenever
+            # launch_clusters <= max(die_claim_lead_limit, max_die_clusters)
+            # ensures a positive lead limit is used only when at least one
+            # cluster is guaranteed on the other die; full-sized launches keep
             # ``die_claim_lead_limit`` unchanged.
+            self.max_die_clusters = impl_desc.get("max_die_clusters")
+            single_die_threshold = self.die_claim_lead_limit
+            if self.max_die_clusters is not None:
+                single_die_threshold = max(single_die_threshold, self.max_die_clusters)
             self._effective_die_claim_lead_limit = (
                 -1
-                if self.launch_cluster_cnt_merge_as_preferred
-                <= self.die_claim_lead_limit
+                if self.launch_cluster_cnt_merge_as_preferred <= single_die_threshold
                 else self.die_claim_lead_limit
             )
         if self.shared_expert_tiles is not None and (
@@ -989,6 +993,7 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             setattr(result, field_name, getattr(self, field_name))
         if self.die_local_weights:
             result.die_half_cta_tiles = self.die_half_cta_tiles
+            result.max_die_clusters = self.max_die_clusters
             result._effective_die_claim_lead_limit = (
                 self._effective_die_claim_lead_limit
             )

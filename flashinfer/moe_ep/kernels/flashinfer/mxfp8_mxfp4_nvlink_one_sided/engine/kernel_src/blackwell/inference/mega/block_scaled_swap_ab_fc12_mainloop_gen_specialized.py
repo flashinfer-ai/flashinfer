@@ -701,7 +701,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self, smem_tensor: cute.Tensor, descriptor_bits: int
     ) -> Int64:
         """K-major UMMA descriptor (static fields ``descriptor_bits``) of stage 0's first K block of ``smem_tensor``."""
-        start_mask = 0x7FFF if self.shared_a_wider else 0x3FFF
+        start_mask = 0x7FFF if self.architecture == "sm_107" else 0x3FFF
         start_address = (smem_tensor.iterator.toint() >> Int32(4)) & Int32(start_mask)
         return Int64(descriptor_bits) + Int64(start_address)
 
