@@ -352,6 +352,86 @@ def test_cudnn_wrapper_fp8_cuda_graph_replays_scale_tensor():
         _assert_close_fp8(out, ref)
 
 
+def test_cudnn_wrapper_fp8_captured_scalar_scales_add_no_kernels():
+    """Python-float scales warmed up eagerly are served from the cache inside a
+    capture (a side stream), so a replay launches no scale-fill kernels."""
+    from torch.profiler import ProfilerActivity, profile
+
+    batch_size, kv_len, page_size, hq, hkv, d = 2, 256, 16, 8, 2, 128
+    q, kv, indptr, indices, last, _ = _paged_case(
+        batch_size, kv_len, page_size, hq, hkv, d
+    )
+    q8, q_scale = _quantize(q)
+    kv8, kv_scale = _quantize(kv)
+    wrapper = _wrapper("HND", True, batch_size, indices.numel())
+    wrapper.plan(
+        indptr,
+        indices,
+        last,
+        hq,
+        hkv,
+        d,
+        page_size,
+        q_data_type=FP8,
+        kv_data_type=FP8,
+        o_data_type=torch.bfloat16,
+    )
+    out = torch.empty(q8.shape, dtype=torch.bfloat16, device="cuda")
+    kwargs = dict(q_scale=q_scale, k_scale=kv_scale, v_scale=kv_scale, out=out)
+    wrapper.run(q8, kv8, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(q8, kv8, **kwargs)
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        graph.replay()
+        torch.cuda.synchronize()
+    fills = [e.name for e in prof.events() if "Fill" in e.name]
+    assert not fills, fills
+
+
+def test_cudnn_wrapper_fp8_first_scalar_scale_use_inside_capture():
+    """A scale value first seen during capture is filled on the capture stream
+    (no host sync, which would invalidate the capture) and is not cached."""
+    batch_size, kv_len, page_size, hq, hkv, d = 2, 256, 16, 8, 2, 128
+    q, kv, indptr, indices, last, kv_lens = _paged_case(
+        batch_size, kv_len, page_size, hq, hkv, d
+    )
+    q8, q_scale = _quantize(q)
+    kv8, kv_scale = _quantize(kv)
+    wrapper = _wrapper("HND", True, batch_size, indices.numel())
+    wrapper.plan(
+        indptr,
+        indices,
+        last,
+        hq,
+        hkv,
+        d,
+        page_size,
+        q_data_type=FP8,
+        kv_data_type=FP8,
+        o_data_type=torch.bfloat16,
+    )
+    out = torch.empty(q8.shape, dtype=torch.bfloat16, device="cuda")
+    # Warm up with tensor scales so the graph is built but no Python-float
+    # scale has been cached yet.
+    warm = torch.tensor([q_scale], device="cuda")
+    wrapper.run(q8, kv8, q_scale=warm, k_scale=warm, v_scale=warm, out=out)
+    fresh = q_scale * 1.00048828125  # not used anywhere else
+    assert not any(key[1] == fresh for key in cudnn_decode._scalar_scales)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(q8, kv8, q_scale=fresh, k_scale=kv_scale, v_scale=kv_scale, out=out)
+    assert not any(key[1] == fresh for key in cudnn_decode._scalar_scales)
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    ref, _ = _reference(
+        q8.float() * fresh, kv8.float() * kv_scale, indptr, indices, kv_lens, d**-0.5
+    )
+    _assert_close_fp8(out, ref)
+
+
 @pytest.mark.parametrize(
     "plan_kwargs",
     [

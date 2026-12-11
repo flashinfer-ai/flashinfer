@@ -77,16 +77,14 @@ _FP8_SCALE_UIDS = (
     UIDs.S_DESCALE_UID.value,
     UIDs.O_SCALE_UID.value,
 )
-# Device scalars for Python-float descales, keyed by (device, stream, value).
-# The fill runs on the creating stream, so an entry is only served to that
-# stream; another stream could otherwise read it before the fill lands.
-# Entries are never evicted: a captured graph holds their raw pointers.
+# Device scalars for Python-float descales, keyed by (device, value). Entries
+# are never evicted: a captured graph holds their raw pointers.
 _scalar_scales: dict = {}
 _SCALAR_SCALES_MAX = 1024
 
 
 def _device_scalar(value: float, device: torch.device) -> torch.Tensor:
-    key = (device, torch.cuda.current_stream(device).cuda_stream, value)
+    key = (device, value)
     t = _scalar_scales.get(key)
     if t is not None:
         return t
@@ -96,6 +94,9 @@ def _device_scalar(value: float, device: torch.device) -> torch.Tensor:
         not torch.cuda.is_current_stream_capturing()
         and len(_scalar_scales) < _SCALAR_SCALES_MAX
     ):
+        # Wait for the fill once, so every stream (and a graph captured on a
+        # side stream) can read the entry without ordering against this one.
+        torch.cuda.current_stream(device).synchronize()
         _scalar_scales[key] = t
     return t
 
