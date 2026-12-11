@@ -167,6 +167,10 @@ def test_relative_bias_rejects_unsupported_options():
         {"pos_encoding_mode": "ROPE_LLAMA"},
         {"q_data_type": torch.float16},
         {"head_dim_vo": 64},
+        {"sm_scale": 0.0},
+        {"use_fp16_qk_reduction": True},
+        {"custom_mask": torch.ones(16, dtype=torch.bool, device=dev)},
+        {"prefix_len_ptr": torch.tensor([0], device=dev, dtype=torch.uint32)},
     ):
         with pytest.raises(ValueError):
             wrapper.plan(*plan_args, causal=True, **bad)
@@ -174,12 +178,16 @@ def test_relative_bias_rejects_unsupported_options():
     with pytest.raises(ValueError):
         wrapper.plan(*plan_args, None, None, None, True, "NONE", False, None, 1023)
 
-    # Omitted dtypes take the constructor's (bf16).
-    wrapper.plan(*plan_args, causal=True)
+    # Omitted or None dtypes take the constructor's (bf16); run() uses the planned scale.
+    wrapper.plan(*plan_args, causal=True, kv_data_type=None, sm_scale=0.5)
     q = torch.randn(4, 8, HEAD_DIM, device=dev, dtype=torch.bfloat16)
     cache = torch.randn(1, 2, PAGE_SIZE, 8, HEAD_DIM, device=dev, dtype=torch.bfloat16)
     bias = torch.zeros(4, 8, 1280, device=dev, dtype=torch.bfloat16)
-    assert torch.isfinite(wrapper.run(q, cache, bias, 1024)).all()
+    o = wrapper.run(q, cache, bias, 1024)
+    torch.testing.assert_close(o, wrapper.run(q, cache, bias, 1024, sm_scale=0.5))
+    assert not torch.allclose(
+        o, wrapper.run(q, cache, bias, 1024, sm_scale=HEAD_DIM**-0.5)
+    )
     with pytest.raises(ValueError):
         wrapper.run(q, cache, bias, 1024, sm_scale=0.0)
     with pytest.raises(ValueError):  # rows not 16-byte aligned

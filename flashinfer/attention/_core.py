@@ -784,30 +784,60 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
         return jit_args, jit_kwargs
 
     _PARENT_PLAN_SIGNATURE = inspect.signature(BatchPrefillWithPagedKVCacheWrapper.plan)
+    # The parent's plan arguments this wrapper honours. Any other one with a
+    # non-default value (custom mask, multi-item scoring, positional encoding,
+    # backend-specific inputs, ...) is rejected: the JIT module is not built for it.
+    _PLAN_ARGUMENTS = frozenset(
+        {
+            "self",
+            "qo_indptr",
+            "paged_kv_indptr",
+            "paged_kv_indices",
+            "paged_kv_last_page_len",
+            "num_qo_heads",
+            "num_kv_heads",
+            "head_dim_qk",
+            "page_size",
+            "head_dim_vo",
+            "causal",
+            "sm_scale",
+            "window_left",
+            "logits_soft_cap",
+            "q_data_type",
+            "kv_data_type",
+            "o_data_type",
+            "non_blocking",
+        }
+    )
 
     def plan(self, *args: Any, **kwargs: Any) -> None:
         r"""Plan as :meth:`BatchPrefillWithPagedKVCacheWrapper.plan`.
 
-        Omitted dtypes default to the constructor's ``q_data_type``. Options the JIT
-        module was not compiled for (another dtype or head dimension, a different
-        sliding-window mode, ``pos_encoding_mode``, ``logits_soft_cap``) are rejected
-        rather than ignored.
+        Omitted or ``None`` dtypes take the constructor's ``q_data_type``. Arguments
+        the JIT module was not compiled for (another dtype, head dimension or
+        sliding-window mode, a soft cap, and every parent option outside the paged
+        causal/windowed prefill) are rejected rather than ignored.
         """
         bound = self._PARENT_PLAN_SIGNATURE.bind(self, *args, **kwargs)
         a = bound.arguments
+        for name, value in a.items():
+            default = self._PARENT_PLAN_SIGNATURE.parameters[name].default
+            if name not in self._PLAN_ARGUMENTS and value is not default:
+                if not isinstance(default, (bool, int, str)) or value != default:
+                    raise ValueError(f"{name} is not supported by this wrapper")
         if (a.get("window_left", -1) >= 0) != self._rel_bias_window:
             raise ValueError("window_left must match the one given to the constructor")
-        if a.get("pos_encoding_mode", "NONE") != "NONE":
-            raise ValueError("pos_encoding_mode is not supported")
         if a.get("logits_soft_cap"):
             raise ValueError("logits_soft_cap is not supported")
+        if a.get("sm_scale") is not None and not a["sm_scale"] > 0:
+            raise ValueError(f"sm_scale must be positive, got {a['sm_scale']}")
         for name in ("head_dim_qk", "head_dim_vo"):
             if a.get(name) not in (None, self._rel_bias_head_dim):
                 raise ValueError(f"{name} must be {self._rel_bias_head_dim}")
         for name in ("q_data_type", "kv_data_type", "o_data_type"):
-            if canonicalize_torch_dtype(a.setdefault(name, self._rel_bias_dtype)) != (
-                self._rel_bias_dtype
-            ):
+            if a.get(name) is None:
+                a[name] = self._rel_bias_dtype
+            elif canonicalize_torch_dtype(a[name]) != self._rel_bias_dtype:
                 raise ValueError(f"{name} must be {self._rel_bias_dtype}")
         super().plan(*bound.args[1:], **bound.kwargs)
 
@@ -854,8 +884,8 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         r"""Run attention with ``rel_bias`` (see the class docstring) over keys at
         distance ``[0, rel_extent)``. ``sm_scale`` must be positive and defaults to
-        ``1 / sqrt(head_dim)``; ``out``, ``lse``, ``return_lse`` and ``enable_pdl``
-        are those of :meth:`BatchPrefillWithPagedKVCacheWrapper.run`.
+        the planned one, else ``1 / sqrt(head_dim)``. ``out``, ``lse``, ``return_lse``
+        and ``enable_pdl`` are those of :meth:`BatchPrefillWithPagedKVCacheWrapper.run`.
         """
         width = rel_bias.shape[-1]
         if (
@@ -881,7 +911,7 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
         ):
             raise ValueError("rel_bias rows must be contiguous and 16-byte aligned")
         if sm_scale is None:
-            sm_scale = 1.0 / math.sqrt(q.shape[-1])
+            sm_scale = getattr(self, "_sm_scale", None) or 1.0 / math.sqrt(q.shape[-1])
         elif not sm_scale > 0:
             raise ValueError(f"sm_scale must be positive, got {sm_scale}")
         args = (
