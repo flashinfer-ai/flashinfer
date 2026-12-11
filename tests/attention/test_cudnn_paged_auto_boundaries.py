@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Public D128/D256 paged-auto admission and captured execution on Blackwell."""
+"""Public D64/D128/D256 paged-auto admission and captured execution on B200 / B300 / Rubin."""
 
 import pytest
 import torch
@@ -93,10 +93,13 @@ def test_paged_auto_boundary_replay(case, causal):
     name, dim, qs, ks, hq, hk, layout, page, metadata_device, admitted = case
     if (
         not cudnn_prefill.CUDNN_AVAILABLE
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
         or not _cudnn_supports_paged_auto_head_dim(dim)
     ):
-        pytest.skip("requires SM100/SM103 and the cuDNN paged-auto runtime")
+        pytest.skip("requires SM100/SM103/SM107 and the cuDNN paged-auto runtime")
+    # Rubin keeps short-query batches (every request <= 128 tokens) on FA2.
+    if torch.cuda.get_device_capability() == (10, 7) and max(qs) <= 128:
+        admitted = False
     torch.manual_seed(1781)
     dtype = torch.bfloat16
     qptr = torch.tensor(
