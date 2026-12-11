@@ -40,12 +40,12 @@ struct paged_kv_t {
   uint32_t num_heads;
   uint32_t head_dim;
   uint32_t batch_size;
-  uint32_t stride_page;
-  uint32_t stride_n;
-  uint32_t stride_h;
-  uint32_t v_stride_page;
-  uint32_t v_stride_n;
-  uint32_t v_stride_h;
+  int64_t stride_page;
+  int64_t stride_n;
+  int64_t stride_h;
+  int64_t v_stride_page;
+  int64_t v_stride_n;
+  int64_t v_stride_h;
 
   // Internal layout:
   // [max_num_pages, num_heads, page_size, head_dim] if layout == HND
@@ -108,12 +108,14 @@ struct paged_kv_t {
         indptr(indptr),
         last_page_len(last_page_len),
         rope_pos_offset(rope_pos_offset) {
-    stride_page = num_heads * page_size * head_dim;
+    stride_page = static_cast<int64_t>(num_heads) * page_size * head_dim;
     v_stride_page = stride_page;
     this->k_data = k_data;
     this->v_data = v_data;
-    stride_n = layout == QKVLayout::kHND ? head_dim : num_heads * head_dim;
-    stride_h = layout == QKVLayout::kHND ? page_size * head_dim : head_dim;
+    stride_n = layout == QKVLayout::kHND ? static_cast<int64_t>(head_dim)
+                                         : static_cast<int64_t>(num_heads) * head_dim;
+    stride_h = layout == QKVLayout::kHND ? static_cast<int64_t>(page_size) * head_dim
+                                         : static_cast<int64_t>(head_dim);
     v_stride_n = stride_n;
     v_stride_h = stride_h;
   }
@@ -907,10 +909,10 @@ struct paged_kv_mla_t {
   uint32_t head_dim_ckv;
   uint32_t head_dim_kpe;
   uint32_t batch_size;
-  uint32_t stride_page_ckv;
-  uint32_t stride_page_kpe;
-  uint32_t stride_n_ckv;
-  uint32_t stride_n_kpe;
+  int64_t stride_page_ckv;
+  int64_t stride_page_kpe;
+  int64_t stride_n_ckv;
+  int64_t stride_n_kpe;
 
   // Internal layout:
   // [max_num_pages, page_size, head_dim]
@@ -971,10 +973,10 @@ struct paged_kv_mla_t {
         indptr(indptr),
         last_page_len(last_page_len),
         rope_pos_offset(rope_pos_offset) {
-    stride_page_ckv = page_size * head_dim_ckv;
-    stride_n_ckv = head_dim_ckv;
-    stride_page_kpe = page_size * head_dim_kpe;
-    stride_n_kpe = head_dim_kpe;
+    stride_page_ckv = static_cast<int64_t>(page_size) * head_dim_ckv;
+    stride_n_ckv = static_cast<int64_t>(head_dim_ckv);
+    stride_page_kpe = static_cast<int64_t>(page_size) * head_dim_kpe;
+    stride_n_kpe = static_cast<int64_t>(head_dim_kpe);
   }
 
   /*!

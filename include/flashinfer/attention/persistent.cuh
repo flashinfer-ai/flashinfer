@@ -41,8 +41,8 @@ __device__ __forceinline__ auto get_block_coord(const Params& params, const uint
 template <typename KTraits>
 __device__ __forceinline__ void prefetch_offest(
     const uint32_t packed_block_iter_base, const uint32_t packed_kv_bound,
-    const uint32_t kv_head_idx, const uint32_t kv_stride_page, const uint32_t kv_stride_h,
-    const uint32_t kv_stride_n, const uint_fastdiv& block_size, typename KTraits::IdType* indices,
+    const uint32_t kv_head_idx, const int64_t kv_stride_page, const int64_t kv_stride_h,
+    const int64_t kv_stride_n, const uint_fastdiv& block_size, typename KTraits::IdType* indices,
     size_t* kv_offset) {
   using DTypeKV = typename KTraits::DTypeKV;
   constexpr uint32_t KV_THR_LAYOUT_ROW = KTraits::KV_THR_LAYOUT_ROW;
@@ -63,9 +63,11 @@ __device__ __forceinline__ void prefetch_offest(
     block_size.divmod(packed_block_iter, page_iter, entry_idx);
     // FP4: GMEM is packed (2 FP4/byte), so the column byte offset is halved relative to fp8
     constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
-    kv_offset[i] = (packed_block_iter < packed_kv_bound ? indices[page_iter] : 0) * kv_stride_page +
-                   entry_idx * kv_stride_n + kv_head_idx * kv_stride_h +
-                   (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
+    kv_offset[i] =
+        static_cast<size_t>(packed_block_iter < packed_kv_bound ? indices[page_iter] : 0) *
+            kv_stride_page +
+        entry_idx * kv_stride_n + kv_head_idx * kv_stride_h +
+        (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
   }
 }
 
@@ -233,12 +235,12 @@ struct BlockBatchPagedAttentionPersistent {
     const uint_fastdiv& block_size = params.page_size;
     const uint32_t q_stride_n = params.q_stride_n;
     const uint32_t q_stride_h = params.q_stride_h;
-    const uint32_t k_stride_page = params.k_stride_page;
-    const uint32_t k_stride_h = params.k_stride_h;
-    const uint32_t k_stride_n = params.k_stride_n;
-    const uint32_t v_stride_page = params.v_stride_page;
-    const uint32_t v_stride_h = params.v_stride_h;
-    const uint32_t v_stride_n = params.v_stride_n;
+    const int64_t k_stride_page = params.k_stride_page;
+    const int64_t k_stride_h = params.k_stride_h;
+    const int64_t k_stride_n = params.k_stride_n;
+    const int64_t v_stride_page = params.v_stride_page;
+    const int64_t v_stride_h = params.v_stride_h;
+    const int64_t v_stride_n = params.v_stride_n;
     const uint32_t cluster_tile_q = gridDim.x * CTA_TILE_Q;
     smem_t<SWIZZLE_MODE_Q> q_smem(smem_storage->q_smem);
 

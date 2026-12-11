@@ -3402,14 +3402,16 @@ def _gqa_dec_fp8q_sm90_run_eligibility(
             or cache.shape[3] != _GQA_DEC_FP8Q_SM90_HEAD_DIM
         ):
             return f"{name} shape {tuple(cache.shape)}"
-        # one 2048-byte line per page: the kernel derives page addresses from
-        # the page id alone, so assert the strides it assumes
+        # Within each page, tokens are contiguous (2048 bytes per page);
+        # page stride may be larger for page-local KV views as long as it is
+        # 16-byte aligned for cp.async loads.
         if (
             cache.stride(3) != 1
             or cache.stride(2) != _GQA_DEC_FP8Q_SM90_HEAD_DIM
             or cache.stride(1) != _GQA_DEC_FP8Q_SM90_HEAD_DIM
             or cache.stride(0)
-            != _GQA_DEC_FP8Q_SM90_PAGE_SIZE * _GQA_DEC_FP8Q_SM90_HEAD_DIM
+            < _GQA_DEC_FP8Q_SM90_PAGE_SIZE * _GQA_DEC_FP8Q_SM90_HEAD_DIM
+            or cache.stride(0) % 16 != 0
         ):
             return f"{name} strides {tuple(cache.stride())}"
     device = q.device

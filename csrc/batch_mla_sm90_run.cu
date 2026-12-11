@@ -49,10 +49,10 @@ void BatchMLAPagedAttentionSM90Run(
   unsigned int q_nope_stride_h = q_nope.stride(1);
   unsigned int q_pe_stride_n = q_pe.stride(0);
   unsigned int q_pe_stride_h = q_pe.stride(1);
-  unsigned int ckv_stride_page = ckv_cache.stride(0);
-  unsigned int ckv_stride_n = ckv_cache.stride(1);
-  unsigned int kpe_stride_page = kpe_cache.stride(0);
-  unsigned int kpe_stride_n = kpe_cache.stride(1);
+  int64_t ckv_stride_page = ckv_cache.stride(0);
+  int64_t ckv_stride_n = ckv_cache.stride(1);
+  int64_t kpe_stride_page = kpe_cache.stride(0);
+  int64_t kpe_stride_n = kpe_cache.stride(1);
   unsigned int o_stride_n = o.stride(0);
   unsigned int o_stride_h = o.stride(1);
 

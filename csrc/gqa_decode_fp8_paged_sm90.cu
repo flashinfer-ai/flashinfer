@@ -41,8 +41,8 @@
 // Host contract of the device code (asserted by the Python dispatcher at
 // plan time and by `run` below, never read back from the device):
 //  * q / out are contiguous [batch * 6, 8, 128] (uniform q_len 6);
-//  * k_cache / v_cache are contiguous [num_pages, 16, 1, 128] e4m3
-//    (2048-byte pages);
+//  * k_cache / v_cache have shape [num_pages, 16, 1, 128] e4m3
+//    (2048-byte tokens-per-page, page stride >= 2048 and 16-byte aligned);
 //  * block_table is a contiguous int32 [batch, max_pages_per_seq] table of
 //    physical page ids, one leading run per request;
 //  * seq_lens (kv length) >= 6 per request (verify step: the 6 query rows
@@ -241,7 +241,8 @@ __global__ __launch_bounds__(NTHREAD, 3) void attn_kernel(
     const uint8_t* __restrict__ qg, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
     const int* __restrict__ bt, const int* __restrict__ sl, const float* __restrict__ qd,
     const float* __restrict__ kd, __nv_bfloat16* __restrict__ po, float* __restrict__ plse,
-    int2* __restrict__ pmeta, int B, int NB, int GSTRIDE) {
+    int2* __restrict__ pmeta, int B, int NB, int GSTRIDE, int64_t k_page_stride,
+    int64_t v_page_stride) {
   // 1024-byte alignment: wgmma_desc encodes a zero matrix base offset, and
   // the 128-byte swizzle written by sw8/sw16 matches the hardware pattern
   // only when each matrix base is aligned to the 1024-byte swizzle repeat.
@@ -339,9 +340,11 @@ __global__ __launch_bounds__(NTHREAD, 3) void attn_kernel(
       int pi = key >> 4;
       bool valid = key < n1 && pi < npg0;
       int pg = valid ? btr0[pi] : 0;
-      size_t off = (size_t)pg * 2048 + (key & 15) * 128 + copy_c * 16;
-      async_copy16(kv[0][0] + sw8(cr, copy_c * 16), kc + off, valid);
-      async_copy16(kv[0][1] + sw8(cr, copy_c * 16), vc + off, valid);
+      size_t in_page = (size_t)(key & 15) * 128 + copy_c * 16;
+      async_copy16(kv[0][0] + sw8(cr, copy_c * 16), kc + (int64_t)pg * k_page_stride + in_page,
+                   valid);
+      async_copy16(kv[0][1] + sw8(cr, copy_c * 16), vc + (int64_t)pg * v_page_stride + in_page,
+                   valid);
     }
     async_commit();
     async_wait1();
@@ -391,9 +394,11 @@ __global__ __launch_bounds__(NTHREAD, 3) void attn_kernel(
         int pi = key >> 4;
         bool valid = key < n1 && pi < npg;
         int pg = valid ? btr[pi] : 0;
-        size_t off = (size_t)pg * 2048 + (key & 15) * 128 + copy_c * 16;
-        async_copy16(kv[0][0] + sw8(cr, copy_c * 16), kc + off, valid);
-        async_copy16(kv[0][1] + sw8(cr, copy_c * 16), vc + off, valid);
+        size_t in_page = (size_t)(key & 15) * 128 + copy_c * 16;
+        async_copy16(kv[0][0] + sw8(cr, copy_c * 16), kc + (int64_t)pg * k_page_stride + in_page,
+                     valid);
+        async_copy16(kv[0][1] + sw8(cr, copy_c * 16), vc + (int64_t)pg * v_page_stride + in_page,
+                     valid);
       }
     }
     async_commit();
@@ -416,9 +421,11 @@ __global__ __launch_bounds__(NTHREAD, 3) void attn_kernel(
         int pi = key >> 4;
         bool valid = key < n1 && pi < npg;
         int pg = valid ? btr[pi] : 0;
-        size_t off = (size_t)pg * 2048 + (key & 15) * 128 + copy_c * 16;
-        async_copy16(kv[stage ^ 1][0] + sw8(cr, copy_c * 16), kc + off, valid);
-        async_copy16(kv[stage ^ 1][1] + sw8(cr, copy_c * 16), vc + off, valid);
+        size_t in_page = (size_t)(key & 15) * 128 + copy_c * 16;
+        async_copy16(kv[stage ^ 1][0] + sw8(cr, copy_c * 16),
+                     kc + (int64_t)pg * k_page_stride + in_page, valid);
+        async_copy16(kv[stage ^ 1][1] + sw8(cr, copy_c * 16),
+                     vc + (int64_t)pg * v_page_stride + in_page, valid);
       }
       async_commit();
     }
@@ -910,7 +917,9 @@ void gqa_decode_fp8_paged_sm90_run(TensorView q, TensorView k_cache, TensorView 
     TVM_FFI_ICHECK_EQ(cache->stride(3), 1);
     TVM_FFI_ICHECK_EQ(cache->stride(2), DD);
     TVM_FFI_ICHECK_EQ(cache->stride(1), DD);
-    TVM_FFI_ICHECK_EQ(cache->stride(0), PAGE * DD) << "KV pages must be 2048 contiguous bytes";
+    TVM_FFI_ICHECK_GE(cache->stride(0), PAGE * DD)
+        << "KV page stride must be >= " << (PAGE * DD) << " bytes";
+    TVM_FFI_ICHECK_EQ(cache->stride(0) % 16, 0) << "KV page stride must be 16-byte aligned";
   }
   // The kernel issues 16-byte cp.async loads from the Q/K/V base pointers;
   // PTX requires natural alignment, and contiguity alone does not establish
@@ -977,12 +986,16 @@ void gqa_decode_fp8_paged_sm90_run(TensorView q, TensorView k_cache, TensorView 
   const float* vds = static_cast<const float*>(v_descale.data_ptr());
   __nv_bfloat16* op = static_cast<__nv_bfloat16*>(out.data_ptr());
 
+  const int64_t k_page_stride = k_cache.stride(0);
+  const int64_t v_page_stride = v_cache.stride(0);
   if (B == 1) {
     attn_kernel<true, true><<<L.grid, NTHREAD, 0, stream>>>(qd, kd, vd, bt, slp, qds, kds, po, plse,
-                                                            pmeta, B, NB, L.lstride);
+                                                            pmeta, B, NB, L.lstride, k_page_stride,
+                                                            v_page_stride);
   } else {
     attn_kernel<true, false><<<L.grid, NTHREAD, 0, stream>>>(qd, kd, vd, bt, slp, qds, kds, po,
-                                                             plse, pmeta, B, NB, L.lstride);
+                                                             plse, pmeta, B, NB, L.lstride,
+                                                             k_page_stride, v_page_stride);
   }
   cudaLaunchAttribute attribute[1] = {};
   attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;

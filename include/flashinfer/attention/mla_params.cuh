@@ -63,10 +63,10 @@ struct MLAParams {
   uint32_t q_nope_stride_h;
   uint32_t q_pe_stride_n;
   uint32_t q_pe_stride_h;
-  uint32_t ckv_stride_page;
-  uint32_t ckv_stride_n;
-  uint32_t kpe_stride_page;
-  uint32_t kpe_stride_n;
+  int64_t ckv_stride_page;
+  int64_t ckv_stride_n;
+  int64_t kpe_stride_page;
+  int64_t kpe_stride_n;
   uint32_t o_stride_n;
   uint32_t o_stride_h;
 
