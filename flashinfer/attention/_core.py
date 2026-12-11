@@ -898,6 +898,10 @@ class BatchPrefillWithRelativeBiasWrapper(BatchPrefillWithPagedKVCacheWrapper):
                 "rel_bias must be [total_q, num_qo_heads, width] in the query dtype, got "
                 f"{tuple(rel_bias.shape)} {rel_bias.dtype}"
             )
+        if rel_bias.device != q.device:
+            raise ValueError(
+                f"rel_bias must be on the query device {q.device}, got {rel_bias.device}"
+            )
         if not 0 < rel_extent <= width - 256:
             raise ValueError(
                 f"need 0 < rel_extent <= width - 256, got {rel_extent}, {width}"

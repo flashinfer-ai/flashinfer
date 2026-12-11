@@ -190,6 +190,8 @@ def test_relative_bias_rejects_unsupported_options():
     )
     with pytest.raises(ValueError):
         wrapper.run(q, cache, bias, 1024, sm_scale=0.0)
+    with pytest.raises(ValueError):
+        wrapper.run(q, cache, bias.cpu(), 1024)
     with pytest.raises(ValueError):  # rows not 16-byte aligned
         wrapper.run(
             q, cache, torch.zeros(4, 8, 1281, device=dev, dtype=torch.bfloat16), 1024
