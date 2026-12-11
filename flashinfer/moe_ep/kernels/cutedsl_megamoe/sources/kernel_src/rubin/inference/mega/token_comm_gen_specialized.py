@@ -450,10 +450,6 @@ class GenphaseTokenComm(KernelComponent):
             raise NotImplementedError("Genphase token comm supports at most 16384 global experts.")
         if self.topk > self.expert_count:
             raise ValueError(f"topk must not exceed expert_count, got {self.topk} and {self.expert_count}.")
-        if self.max_tokens_per_rank > 1024:
-            raise ValueError(
-                f"Genphase token comm requires max_tokens_per_rank <= 1024, got {self.max_tokens_per_rank}."
-            )
         if self.topk_index_dtype not in (cutlass.Int32, cutlass.Int64):
             raise ValueError(f"topk_index_dtype must be Int32 or Int64, got {self.topk_index_dtype}.")
 

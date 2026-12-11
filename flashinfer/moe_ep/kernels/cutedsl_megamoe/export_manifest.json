@@ -370,7 +370,7 @@
     "sources/kernel_src/rubin/inference/mega/shared_expert_helper.py": "c4e29ddf71734089b73f9095f28583ef67b661723708722463da1a8598d55ce5",
     "sources/kernel_src/rubin/inference/mega/shared_expert_mainloop.py": "a0701d4fc05f1507ef39a4bc07f1dda3bdab28dde6673a0db9cc733df8f55bc7",
     "sources/kernel_src/rubin/inference/mega/tma_gather.py": "0fbc10e05282241250de08ccfaebd533076f29abdd3bb949c063cf80daf54496",
-    "sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py": "8a306fc3d40ce4cf2b1a1c7c7dedae70e5396c1175a8fb1ad557560fc0cc0265",
+    "sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py": "abc0c9214a2d264f6085700ff4edc31a3a3649da533f272fc0d8ad0fbe0ae1b9",
     "sources/kernel_src/rubin/inference/mega/weight_prefetch.py": "44ba70254c86ad0faae3bcacdbf6a6d966d2658681aaf0e1a63fc3a1541611e5",
     "sources/kernel_src/schedulers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "sources/kernel_src/schedulers/base.py": "22a68aede7b609cd7f770954d428098207bcb504c12cb71b0bb2198ca339cc04",

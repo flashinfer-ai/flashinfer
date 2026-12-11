@@ -11,6 +11,9 @@ from flashinfer import autotune_v2, moe_ep
 from flashinfer.autotuner import AutoTuner
 from flashinfer.autotune_cache import MeasurementPolicy
 from flashinfer.moe_ep.backends.mega.kernel.sm107 import variant_selection as selection
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
+    GENPHASE_MAX_ROUTES_PER_RANK,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import autotune as native
 from tests.moe_ep.sm107_test_utils import (
     assert_prepared_eager_execution,
@@ -119,7 +122,9 @@ def test_variant_search_replay_and_handoff(
     )
     fleet = moe_ep.FleetParams(
         num_experts=problem.NUM_EXPERTS,
-        max_tokens_per_rank=1025
+        # Routes that fill the GenPhase route words exceed the shared-memory
+        # plan of its token exchange, so only inference can be built.
+        max_tokens_per_rank=GENPHASE_MAX_ROUTES_PER_RANK // problem.TOP_K
         if scenario == "inference-only"
         else problem.NUM_TOKENS
         if scenario == "capacity-change"

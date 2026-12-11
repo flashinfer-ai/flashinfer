@@ -139,7 +139,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         choices=("inference", "genphase", "auto"),
         default="inference",
         help="kernel composition; auto compares eligible SM100 and SM107 variants; "
-        "GenPhase capacity <= 1024",
+        "GenPhase capacity <= 1024 on SM100, bounded by its token exchange on SM107",
     )
     parser.add_argument(
         "--gate-up-clamp",

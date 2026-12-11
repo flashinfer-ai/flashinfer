@@ -7,6 +7,7 @@ from flashinfer import moe_ep
 from flashinfer.moe_ep.core.kernel import workspace_pool
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
+    GENPHASE_MAX_ROUTES_PER_RANK,
     Sm107BlockScaledSymmBuffer,
 )
 from tests.moe_ep import test_moe_ep_sm107_block_scaled_mega_multirank as problem
@@ -159,8 +160,13 @@ def test_alternating_shared_scratch_graphs(
         layer = make_layer()
         control = make_layer()
         if kind == "nvfp4" and len(profiles) == 3:
-            with pytest.raises(ValueError, match="GenPhase supports at most 1024"):
-                layer.create_workspace(1025, kernel_variant="genphase")
+            with pytest.raises(
+                ValueError, match="GenPhase supports at most 65536 routes"
+            ):
+                layer.create_workspace(
+                    GENPHASE_MAX_ROUTES_PER_RANK // problem.TOP_K + 1,
+                    kernel_variant="genphase",
+                )
             _check_group_disagreement(layer, requests, rank, monkeypatch)
             _check_failed_group_cleanup(layer, requests, rank, monkeypatch, "view")
             _check_failed_group_cleanup(layer, requests, rank, monkeypatch, "binding")

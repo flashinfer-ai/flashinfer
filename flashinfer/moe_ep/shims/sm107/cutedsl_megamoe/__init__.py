@@ -14,6 +14,7 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
     sm107_schedule_candidates,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
+    GENPHASE_MAX_ROUTES_PER_RANK,
     Sm107BlockScaledMoeConfig,
     Sm107BlockScaledSymmBuffer,
     Sm107QuantKind,
@@ -84,6 +85,7 @@ def __getattr__(name):  # PEP 562
 
 __all__ = [
     *_LAZY_HELPERS,
+    "GENPHASE_MAX_ROUTES_PER_RANK",
     "KNOB_KEYS",
     "Sm107BlockScaledMoeConfig",
     "Sm107SharedExpertConfig",

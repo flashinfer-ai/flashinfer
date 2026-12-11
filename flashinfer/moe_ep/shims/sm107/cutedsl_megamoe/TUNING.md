@@ -471,8 +471,14 @@ partition, topology, or relevant runtime configuration.
 ## GenPhase selection
 
 Set `kernel_variant="genphase"`, `cluster_shape_mn=(4, 1)`, and
-`fc2_use_bulk=True` on a Rubin backend config. GenPhase accepts at most 1024
-tokens per rank and uses BF16 combine. It supports separate reduction with
+`fc2_use_bulk=True` on a Rubin backend config. GenPhase's token exchange
+bounds the capacity. A rank sends at most 65536 routes, padded capacity times
+top-k: the range of the route word's 16-bit offset. The exchange also stages
+the whole top-k plane in shared memory (4 bytes per route, 8 when routing
+weights are applied before FC2), and kernel construction rejects a capacity
+whose plan does not fit before any allocation: at top-k 6 the limit is 4838
+tokens per rank with early routing weights and 9678 with late ones. GenPhase
+uses BF16 combine. It supports separate reduction with
 either routing-weight position; in-kernel reduction requires early weights.
 Separate reduction uses the self-validating BF16 plane for top-k up to 31 and
 the static reducer for larger top-k counts.

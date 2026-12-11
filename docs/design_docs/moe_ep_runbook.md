@@ -690,7 +690,9 @@ output = layer.forward(tensors)
 
 GenPhase supports NVFP4, MXFP8 E4M3/E5M2 and mixed MXFP4 weights with MXFP8
 E4M3 activations (`kind="mxfp4_mxfp8"`). It uses standard SwiGLU and separate
-BF16 reduction, with physical capacity at most 1024 tokens per rank.
+BF16 reduction. Its token exchange bounds the physical capacity: at most
+65536 routes per rank, and a shared-memory plan that holds the top-k plane
+(4838 tokens per rank at top-k 6 with routing weights applied before FC2).
 
 | Format | Hidden alignment | Intermediate alignment | Gather4 geometries |
 | --- | --- | --- | --- |

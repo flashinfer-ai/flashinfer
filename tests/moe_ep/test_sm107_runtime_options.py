@@ -1,6 +1,7 @@
 """Rubin kernel selection, configuration limits, and cache isolation."""
 
 import dataclasses
+import math
 
 import pytest
 import torch
@@ -31,10 +32,16 @@ def _config(**overrides):
     )
 
 
+def _route_bound(topk):
+    """Largest capacity whose padded routes fit the GenPhase route words."""
+    multiple = 4 // math.gcd(topk, 4)
+    return pkg.GENPHASE_MAX_ROUTES_PER_RANK // topk // multiple * multiple
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"max_tokens_per_rank": 1025},
+        {"max_tokens_per_rank": _route_bound(3) + 1},
         {"cluster_shape_mn": (2, 1)},
         {"fallback_cluster_shape_mn": (2, 1)},
         {"fc2_use_bulk": False},
@@ -50,6 +57,37 @@ def _config(**overrides):
 def test_genphase_rejects_unsupported_geometry(overrides):
     with pytest.raises(ValueError):
         _config(**overrides)
+
+
+@pytest.mark.parametrize("topk", [1, 2, 3, 6, 8, 10, 22])
+def test_genphase_config_admits_capacity_up_to_the_route_offset_field(topk):
+    # Route words keep a 16-bit offset into the rank's top-k routes.
+    bound = _route_bound(topk)
+    common = dict(num_total_experts=32, num_topk=topk)
+    largest = _config(max_tokens_per_rank=bound, **common)
+    assert largest.padded_tokens_per_rank * topk <= pkg.GENPHASE_MAX_ROUTES_PER_RANK
+    with pytest.raises(ValueError, match="65536 routes"):
+        _config(max_tokens_per_rank=bound + 1, **common)
+    for capacity in (1024, 1025, 1200, 1280, 2048):
+        if capacity <= bound:
+            cfg = _config(max_tokens_per_rank=capacity, **common)
+            assert cfg.padded_tokens_per_rank >= capacity
+
+
+def test_genphase_exchange_plan_bounds_capacity_at_construction(monkeypatch):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import block_scaled
+
+    monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda size: 212 // size)
+    common = dict(num_total_experts=24, num_topk=6, quant_kind="nvfp4", hidden=512)
+    for capacity in (1025, 1200, 1280, 2048):
+        cfg = _config(max_tokens_per_rank=capacity, **common)
+        token_comm = pkg.Sm107BlockScaledSymmBuffer._build_kernel(cfg).token_comm
+        assert token_comm.max_tokens_per_rank == cfg.padded_tokens_per_rank
+        assert token_comm.routes_per_rank <= pkg.GENPHASE_MAX_ROUTES_PER_RANK
+    # Four bytes per staged route exceed shared memory long before the field.
+    cfg = _config(max_tokens_per_rank=_route_bound(6), **common)
+    with pytest.raises(ValueError, match="SMEM plan"):
+        pkg.Sm107BlockScaledSymmBuffer._build_kernel(cfg)
 
 
 @pytest.mark.parametrize(
