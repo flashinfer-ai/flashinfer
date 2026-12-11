@@ -356,12 +356,15 @@ class MoEEpMegaLayer(nn.Module):
             return None
         handle = self._live_profiles.get(bucket)
         if handle is None or self._workspaces.get(id(handle)) is not handle:
+            # create_workspace refuses a second fixed handle of a (capacity,
+            # live_tokens) profile, so the explicit handle of this profile
+            # serves the call, including one with its own knobs or
+            # kernel_variant.
             handle = next(
                 (
                     existing
                     for existing in self._workspaces.values()
-                    if existing._kernel is self._kernel
-                    and (existing.max_tokens_per_rank, existing.live_tokens)
+                    if (existing.max_tokens_per_rank, existing.live_tokens)
                     == (capacity, bucket)
                 ),
                 None,

@@ -651,6 +651,37 @@ def test_runtime_hint_reuses_an_explicit_handle_of_the_same_profile():
         layer.destroy()
 
 
+@dataclasses.dataclass(frozen=True)
+class _OverridableConfig:
+    top_k: int = 2
+    knobs: object = None
+    kernel_variant: str = "auto"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "override", [{"kernel_variant": "inference"}, {"knobs": {"tile": 1}}]
+)
+def test_runtime_hint_reuses_an_explicit_handle_with_its_own_backend(override):
+    from flashinfer.moe_ep.modes import mega_layer
+
+    with _live_profile_layer([8, 64]) as (layer, _, allocated, _):
+        layer._megakernel_config = _OverridableConfig()
+        own_kernel = mock.MagicMock(name="own_kernel")
+        with mock.patch.object(
+            mega_layer, "create_mega_kernel", return_value=own_kernel
+        ):
+            handle = layer.create_workspace(64, live_tokens=8, **override)
+        assert handle._kernel is own_kernel
+        layer.forward(_hinted(4, 4))
+        # The hinted call runs on the explicit handle of its profile.
+        assert own_kernel.stage_inputs.call_args.args[1] is handle._backend_workspace
+        assert not allocated
+        layer._kernel.stage_inputs.assert_not_called()
+        layer.destroy()
+        assert handle.is_destroyed
+
+
 @pytest.mark.cpu_only
 def test_runtime_hint_without_live_profiles_keeps_the_default_workspace():
     with _live_profile_layer([]) as (layer, _, allocated, buckets):
