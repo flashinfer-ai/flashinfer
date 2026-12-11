@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 import copy
 import math
+import os
 from typing import Literal, Optional
 
 import functools
@@ -2137,6 +2138,82 @@ def get_prims_ts_sparse_mla_decode_workspace_size(*plan_args, **plan_kwargs):
     plan_kwargs.pop("enable_pdl", None)
     _, _, _, _, size_bytes, _, _ = resolve_sparse_mla_plan(*plan_args, **plan_kwargs)
     return size_bytes
+
+
+def precompile_prims_ts_sparse_mla_decode(
+    device,
+    num_qo_heads: int,
+    batch_sizes,
+    *,
+    workers: Optional[int] = None,
+    **plan_kwargs,
+) -> int:
+    """Compile the kernels ``plan()`` needs for ``batch_sizes``, in parallel.
+
+    Plans every batch size with ``compile=False`` (other arguments as in
+    ``BatchSparseMLADecodePagedTSWrapper.plan``), keeps the distinct
+    specializations missing from the CuTe-DSL disk cache, and compiles them
+    in GPU-less worker processes (the BF16 GEMM precompile pool). Later
+    ``plan()`` calls then load from disk. Batch sizes often share a kernel:
+    only the KV/V split schedule chosen from the row count is specialized.
+
+    Processes sharing one cache (``FLASHINFER_WORKSPACE_BASE``), e.g. the TP
+    ranks of a host, compile one at a time: the first compiles everything,
+    the others wait and return with the kernels on disk. Call it on every
+    rank before planning.
+
+    ``workers`` defaults to one per missing kernel, capped by CPUs and host
+    memory. Returns the number of kernels the workers compiled (0 when
+    everything was cached, one kernel was missing, the cache is disabled or
+    no worker could start: ``plan()`` then compiles in process as before).
+    """
+    from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import (
+        cap_cute_dsl_compile_workers,
+        precompile_cute_dsl_payloads,
+    )
+    from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
+
+    from ...compile_cache import attention_kernel_payload
+
+    if os.environ.get("FLASHINFER_DISABLE_JIT") or cute_dsl_cache_disabled():
+        return 0
+    if plan_kwargs.pop("compile", False):
+        raise ValueError("precompile plans with compile=False")
+    specs = []
+    for batch_size in dict.fromkeys(batch_sizes):
+        wrapper = BatchSparseMLADecodePagedTSWrapper()
+        wrapper.plan(device, batch_size, num_qo_heads, compile=False, **plan_kwargs)
+        specs.append(wrapper.state["compile_spec"])
+        device = wrapper.state["device"]
+    if not specs:
+        return 0
+
+    def make_payloads():
+        payloads = {}
+        with torch.cuda.device(device):
+            for spec in specs:
+                payload = attention_kernel_payload(
+                    "mla_decode",
+                    "main",
+                    spec,
+                    COMPILE_OPTIONS,
+                    "flashinfer.attention.prims_ts.variants.mla_decode.launch:"
+                    "mla_decode_compile_fn",
+                    (spec,),
+                )
+                if payload is not None:
+                    payloads.setdefault(payload["kernel_name"], payload)
+        return list(payloads.values())
+
+    missing = len(make_payloads())
+    return precompile_cute_dsl_payloads(
+        make_payloads,
+        device.index,
+        # One MLA compile peaks at ~1.3 GB RSS.
+        cap_cute_dsl_compile_workers(
+            missing if workers is None else workers, worker_gib=2
+        ),
+    )
 
 
 def tuning_rescale_threshold(tuning: object) -> Optional[float]:
