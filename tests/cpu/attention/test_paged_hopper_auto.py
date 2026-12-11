@@ -39,6 +39,7 @@ def route(
     sms=132,
     name="NVIDIA H100 80GB HBM3",
     available=True,
+    engine=True,
     dtype=torch.bfloat16,
     **changes,
 ):
@@ -46,6 +47,7 @@ def route(
     monkeypatch.setattr(fp, "get_device_sm_count", lambda device: sms)
     monkeypatch.setattr(fp, "get_device_name", lambda device: name)
     monkeypatch.setattr(fp, "_cudnn_supports_paged_auto", lambda: available)
+    monkeypatch.setattr(fp, "_cudnn_has_hopper_d256_prefill_engine", lambda: engine)
     args = dict(
         device=torch.device("cpu"),
         layout="HND",
@@ -197,6 +199,7 @@ def test_no_admission_readback(dtype, monkeypatch, field):
         dict(name="NVIDIA H200 NVL"),
         dict(name="NVIDIA H100 PCIe"),
         dict(available=False),
+        dict(engine=False),
     ],
 )
 def test_h100_evidence_does_not_enable_other_devices(dtype, monkeypatch, hardware):

@@ -49,6 +49,7 @@ from .cudnn.prefill import (
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
+    _cudnn_has_hopper_d256_prefill_engine,
     _cudnn_supports_paged_auto,
     _cudnn_supports_paged_auto_head_dim,
     CudnnPrefillGraph,
@@ -3756,6 +3757,7 @@ def _hopper_paged_auto_cudnn(
             or (causal and get_device_name(device) == "NVIDIA H200")
         )
         and _cudnn_supports_paged_auto()
+        and _cudnn_has_hopper_d256_prefill_engine()
     )
 
 

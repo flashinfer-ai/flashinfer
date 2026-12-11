@@ -44,8 +44,10 @@ def require_h100():
     p = torch.cuda.get_device_properties(0)
     if p.name != "NVIDIA H100 80GB HBM3" or p.multi_processor_count != 132:
         pytest.skip("requires the qualified H100 80GB HBM3 target")
-    if not fp._cudnn_supports_paged_auto():
-        pytest.skip("requires the qualified cuDNN paged runtime")
+    if not (
+        fp._cudnn_supports_paged_auto() and fp._cudnn_has_hopper_d256_prefill_engine()
+    ):
+        pytest.skip("requires the qualified cuDNN paged runtime and its D256 engine")
 
 
 def require_long_key_target():
@@ -57,8 +59,10 @@ def require_long_key_target():
         or p.multi_processor_count != 132
     ):
         pytest.skip("requires the qualified H100 80GB HBM3 or H200 target")
-    if not fp._cudnn_supports_paged_auto():
-        pytest.skip("requires the qualified cuDNN paged runtime")
+    if not (
+        fp._cudnn_supports_paged_auto() and fp._cudnn_has_hopper_d256_prefill_engine()
+    ):
+        pytest.skip("requires the qualified cuDNN paged runtime and its D256 engine")
 
 
 @pytest.mark.parametrize("first", ["fa2", "fa3", "cudnn"])

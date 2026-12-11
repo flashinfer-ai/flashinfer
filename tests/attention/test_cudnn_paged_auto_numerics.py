@@ -115,6 +115,7 @@ def test_hopper_paged_auto_numerics(case, dtype):
         p.name not in ("NVIDIA H100 80GB HBM3", "NVIDIA H200")
         or p.multi_processor_count != 132
         or not fp._cudnn_supports_paged_auto()
+        or not fp._cudnn_has_hopper_d256_prefill_engine()
     ):
         pytest.skip("requires the qualified H100 / H200 target and cuDNN paged runtime")
     if not causal and p.name == "NVIDIA H200":

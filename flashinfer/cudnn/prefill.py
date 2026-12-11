@@ -93,6 +93,21 @@ def _cudnn_supports_paged_auto() -> bool:
 
 
 @functools.cache
+def _cudnn_has_hopper_d256_prefill_engine() -> bool:
+    """H100 / H200 D256 prefill leads FA3 on a backend engine cuDNN 9.26 added.
+
+    On 9.24 the frontend falls back to a slower engine (group 2: 0.07-0.47x FA3)
+    or its own kernel, which trails FA3 on long square prefill (#10756).
+    """
+    if not CUDNN_AVAILABLE:
+        return False
+    try:
+        return cudnn.backend_version() >= 92600
+    except Exception:
+        return False
+
+
+@functools.cache
 def _cudnn_supports_paged_auto_head_dim(head_dim: int) -> bool:
     """Paged auto at D64 / D256 also needs their native packed splits and physical origins."""
     if head_dim not in (64, 128, 256) or not _cudnn_supports_paged_auto():
