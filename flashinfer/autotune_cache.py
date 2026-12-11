@@ -49,7 +49,18 @@ import pathlib
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from .jit.core import logger
 
@@ -110,6 +121,12 @@ def _lock_exclusive(fd: int) -> None:
 # -- so by the rule above it does not warrant a bump, and existing stores keep
 # working rather than being silently orphaned.
 _SCHEMA = "v2"
+
+# Per-op tuning buckets of the store's winners (autotune_v2(tuning_buckets=
+# {op: ...})), next to entries/: {"ops": {op: {"buckets": [...],
+# "round_up": bool}}}. Additive like key_fields: readers that predate it
+# ignore it, and a store without it has no per-op buckets.
+_TUNING_BUCKETS_FILE = "tuning_buckets.json"
 
 # Sentinel for "this value has no round-trippable encoding" (distinct from a
 # legitimately-stored None).
@@ -701,6 +718,80 @@ class ManagedAutotuneCache:
                 skipped += 1
         return entries, total, skipped
 
+    def _tuning_buckets_path(self) -> pathlib.Path:
+        return self.env_dir / _TUNING_BUCKETS_FILE
+
+    def load_tuning_buckets(self) -> Dict[str, Tuple[Tuple[int, ...], bool]]:
+        """The per-op tuning buckets the store's winners were tuned with:
+        ``{op: (sorted buckets, round_up)}``. A missing file is empty; an
+        unreadable or malformed one is empty with a warning."""
+        path = self._tuning_buckets_path()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            records = {}
+            for op, record in data["ops"].items():
+                buckets = record["buckets"]
+                round_up = record["round_up"]
+                if (
+                    not isinstance(op, str)
+                    or not isinstance(round_up, bool)
+                    or not isinstance(buckets, list)
+                    or not buckets
+                    or not all(type(b) is int and b > 0 for b in buckets)
+                ):
+                    raise ValueError(f"invalid record for {op!r}: {record!r}")
+                records[op] = (tuple(sorted(set(buckets))), round_up)
+            return records
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            logger.warning(
+                f"[Autotuner]: Ignoring invalid tuning buckets file {path}: {e}"
+            )
+            return {}
+
+    def update_tuning_buckets(
+        self,
+        op: str,
+        merge: Callable[
+            [Optional[Tuple[Tuple[int, ...], bool]]], Tuple[Tuple[int, ...], bool]
+        ],
+    ) -> Tuple[Tuple[int, ...], bool]:
+        """Record ``merge(<the store's record of op>)`` as op's buckets and
+        return it. The file is re-read and written under its writer lock, so
+        concurrent writers merge rather than overwrite; an exception from
+        *merge* (a conflict) propagates and nothing is written. A failed
+        write is logged; the record then holds for this process only."""
+        path = self._tuning_buckets_path()
+        try:
+            self._ensure_dirs()
+        except OSError as e:
+            logger.warning(f"[Autotuner]: Failed to create {self.env_dir}: {e}")
+            return merge(self.load_tuning_buckets().get(op))
+        with self._writer_lock(_TUNING_BUCKETS_FILE):
+            records = self.load_tuning_buckets()
+            old = records.get(op)
+            merged = merge(old)
+            if merged != old:
+                records[op] = merged
+                try:
+                    _atomic_write_json(
+                        path,
+                        {
+                            "ops": {
+                                name: {"buckets": list(b), "round_up": r}
+                                for name, (b, r) in records.items()
+                            }
+                        },
+                    )
+                except OSError as e:
+                    logger.warning(
+                        f"[Autotuner]: Failed to persist tuning buckets of "
+                        f"{op!r} to {path}: {e}. They hold for this process only."
+                    )
+        return merged
+
     def clear_memo(self) -> None:
         """Forget memoized lookups (e.g. after AutoTuner.clear_cache)."""
         self._hits.clear()
@@ -850,6 +941,10 @@ def autotune_v2_reload() -> None:
         tuner._profiling_cache_selections.clear()
         tuner._profiling_cache_candidates.clear()
         tuner._managed_decoded.clear()
+        # Per-op tuning buckets follow their winners: a store's are read
+        # back from it on next use.
+        tuner._op_tuning_bucket_partitions.clear()
+        tuner._op_buckets_config_cache.clear()
         # Drop the hydration markers so every store re-hydrates on its next
         # attach instead of silently degrading to lazy per-key disk reads.
         tuner._preloaded_stores.clear()
@@ -880,7 +975,7 @@ def autotune_v2(
     cache_scope: str = "process",
     replay_report: Optional[ReplayCoverage] = None,
     strict_replay: bool = False,
-    tuning_buckets: Optional[Tuple[int, ...]] = None,
+    tuning_buckets: Union[Tuple[int, ...], Mapping[str, Sequence[int]], None] = None,
     round_up: Optional[bool] = None,
     skip_ops: Optional[Union[str, Set[str]]] = None,
 ):
@@ -956,11 +1051,25 @@ def autotune_v2(
             all planned profiles through replay before capturing. A miss raises
             without profiling or publishing replacement winners. Creates a report
             if none was supplied; the context yields that report. Defaults to False.
-        tuning_buckets: Forwarded to :func:`flashinfer.autotune`.
-        round_up: Forwarded to :func:`flashinfer.autotune`.  Context-
-            scoped: post-context lookups use each op's default bucket
-            mapper, so leave ``None`` unless tuning and serving share one
-            context.
+        tuning_buckets: Forwarded to :func:`flashinfer.autotune`.  A tuple
+            applies to every op in the context only, each op keeping its own
+            mapper (upstream v2 handling).  A dict ``{op: buckets}`` (per-op
+            buckets, as with autotuner v1) tunes the named ops at exactly
+            those sizes and is remembered with their winners: in the store
+            (``persistent_cache=True``, file ``tuning_buckets.json`` of the
+            environment directory) or with the in-memory winners of the
+            measurement policy, so a later ``mode="replay"`` attach and bare
+            serving map sizes within the tuned range to the same buckets
+            without passing them again.  ``"X"`` also covers ``"X_pdl"``.
+            Buckets of an op that would move winners already tuned for it in
+            the same store or partition (another ``round_up``, or a bucket
+            inside the tuned range) raise ``ValueError`` and are not written;
+            buckets beyond the tuned range extend it.
+        round_up: Forwarded to :func:`flashinfer.autotune`.  With a dict
+            ``tuning_buckets`` it goes with the named ops (and is remembered
+            with them); otherwise it is context-scoped: post-context lookups
+            use each op's default bucket mapper, so leave ``None`` unless
+            tuning and serving share one context.
         skip_ops: Forwarded to :func:`flashinfer.autotune`; quarantines
             specific ``custom_op`` names (e.g. an op whose tuning
             crashes) without losing autotune for everything else.

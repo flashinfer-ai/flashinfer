@@ -739,7 +739,7 @@ def _cake_nvfp4_svdquant_offered(
     finds that key's tuned CUTLASS tactic.
     """
     mapper = AutoTuner.get().get_effective_map_to_tuning_buckets(
-        _NVFP4_SVDQUANT_GEMM_TUNING_CONFIG
+        _NVFP4_SVDQUANT_GEMM_TUNING_CONFIG, custom_op="nvfp4_svdquant_gemm"
     )
     key = int(mapper(m))
     low = _tuning_bucket_low(mapper, key)

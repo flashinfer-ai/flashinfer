@@ -410,7 +410,7 @@ def get_gemm_module():
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs[:6]
                 bias = self._bias(inputs)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
-                    _FP8_GEMM_SM100_TUNING_CONFIG
+                    _FP8_GEMM_SM100_TUNING_CONFIG, custom_op="fp8_gemm"
                 )(a.shape[-2])
                 key = (
                     _cublaslt_device_key(a.device),
@@ -2738,6 +2738,19 @@ def _cake_bf16_bmm_layout_serves(
     )
 
 
+def _bf16_gemm_op(pdl: bool) -> str:
+    """The op a BF16 GEMM call is tuned and looked up as; runners that bucket
+    M themselves map it with this op's buckets.
+
+    cuDNN, cuBLASLt and CUTLASS keys do not record pdl, so a pdl=False winner
+    would answer pdl=True lookups (and vice versa): pdl=True is tuned under its
+    own op. Skipping "bf16_gemm" keeps skipping these calls.
+    """
+    if pdl and "bf16_gemm" not in AutoTuner.get()._effective_skip_ops:
+        return "bf16_gemm_pdl"
+    return "bf16_gemm"
+
+
 def _cake_bf16_bmm_serves(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -2835,7 +2848,7 @@ def _cake_bf16_bmm_bucket_verdict(
 
 
 def _cake_bf16_bmm_serves_bucket(
-    A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
+    A: torch.Tensor, B: torch.Tensor, out: torch.Tensor, custom_op: str = "bf16_gemm"
 ) -> bool:
     """Whether :func:`_run_cake_bf16_bmm` serves, with one program, every M of
     the tuning bucket of these operands' M (for operands
@@ -2855,7 +2868,7 @@ def _cake_bf16_bmm_serves_bucket(
     batch, m, k = A.shape
     n = B.shape[2]
     mapper = AutoTuner.get().get_effective_map_to_tuning_buckets(
-        _BF16_GEMM_SM100_TUNING_CONFIG
+        _BF16_GEMM_SM100_TUNING_CONFIG, custom_op=custom_op
     )
     target = None
     if os.environ.get("FLASHINFER_DISABLE_CAKE_BF16_BMM_SWAP_AB", "0") != "1":
@@ -2869,13 +2882,15 @@ def _cake_bf16_bmm_offered(
     A: torch.Tensor,
     B: torch.Tensor,
     bias: Optional[torch.Tensor],
+    pdl: bool,
     out: torch.Tensor,
 ) -> bool:
     """Whether the automatic CAKE candidate of ``bf16_gemm`` is offered for
     these operands: :func:`_cake_bf16_bmm_serves` and
-    :func:`_cake_bf16_bmm_serves_bucket`."""
+    :func:`_cake_bf16_bmm_serves_bucket` (under the buckets of the op the call
+    is tuned as, :func:`_bf16_gemm_op`)."""
     return _cake_bf16_bmm_serves(A, B, bias, out) and _cake_bf16_bmm_serves_bucket(
-        A, B, out
+        A, B, out, _bf16_gemm_op(pdl)
     )
 
 
@@ -2898,8 +2913,8 @@ def _cake_bf16_bmm_runner():
         ) -> List[int]:
             # The same bucket-wide check as the call site: a profiled bucket
             # where some M leaves CAKE out never times it.
-            a, b, bias, _, out, _ = inputs
-            return [-1] if _cake_bf16_bmm_offered(a, b, bias, out) else []
+            a, b, bias, pdl, out, _ = inputs
+            return [-1] if _cake_bf16_bmm_offered(a, b, bias, pdl, out) else []
 
         def forward(
             self,
@@ -3258,10 +3273,10 @@ def get_mm_bf16_cublaslt_module():
             def _get_algos(self, inputs) -> List[tuple]:
                 # Enumerate at the bucketed M that keys the tuned tactic, so the
                 # candidates are the same for every M of the bucket.
-                a, b, bias, _, out, workspace_buffer = inputs
+                a, b, bias, pdl, out, workspace_buffer = inputs
                 compute_dt = self._compute_dtype(out.dtype)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
-                    _BF16_GEMM_SM100_TUNING_CONFIG
+                    _BF16_GEMM_SM100_TUNING_CONFIG, custom_op=_bf16_gemm_op(pdl)
                 )(a.shape[0])
                 key = (
                     _cublaslt_device_key(a.device),
@@ -4103,19 +4118,16 @@ def bf16_gemm_sm100(
     # operands it rejects; and only where it serves every M of the tuning
     # bucket of M with one program, so every call of a bucket lists the same
     # runners (a CAKE winner is never a cache miss for another M).
-    if "cake" in runner_names and runners and _cake_bf16_bmm_offered(a, b, bias, out):
+    if (
+        "cake" in runner_names
+        and runners
+        and _cake_bf16_bmm_offered(a, b, bias, pdl, out)
+    ):
         runners.append(_cake_bf16_bmm_runner())
     assert runners, "No suitable runners found"
 
-    # cuDNN, cuBLASLt and CUTLASS keys do not record pdl, so a pdl=False winner
-    # would answer pdl=True lookups (and vice versa): tune pdl=True under its
-    # own op. Skipping "bf16_gemm" keeps skipping these calls.
-    custom_op = "bf16_gemm"
-    if pdl and custom_op not in tuner._effective_skip_ops:
-        custom_op = "bf16_gemm_pdl"
-
     runner, tactic = tuner.choose_one(
-        custom_op,
+        _bf16_gemm_op(pdl),
         runners,
         _BF16_GEMM_SM100_TUNING_CONFIG,
         inputs,
@@ -5692,7 +5704,9 @@ def _validate_bf16_output_dtype(dtype: torch.dtype):
         )
 
 
-def _effective_cache_m(tuning_config, actual_m: int, spec_idx: int = 0) -> int:
+def _effective_cache_m(
+    tuning_config, actual_m: int, spec_idx: int = 0, custom_op: str | None = None
+) -> int:
     """Bucket ``actual_m`` with the *currently effective* tuning buckets.
 
     Resolved per call rather than captured when the runner is built: the mapper
@@ -5704,7 +5718,7 @@ def _effective_cache_m(tuning_config, actual_m: int, spec_idx: int = 0) -> int:
     the AutoTuner looks the tactic up under.
     """
     return AutoTuner.get().get_effective_map_to_tuning_buckets(
-        tuning_config, spec_idx=spec_idx
+        tuning_config, spec_idx=spec_idx, custom_op=custom_op
     )(actual_m)
 
 
@@ -6728,7 +6742,9 @@ def _cudnn_gemm_fp8_runner():
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op="fp8_gemm"
+            )
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_fp8_graph_override_shape,
@@ -7217,7 +7233,7 @@ def _cudnn_gemm_bf16_runner(
             self._is_b_k_major = True if is_b_k_major is None else is_b_k_major
             self._use_override_shape = _is_cudnn_override_shape_available()
 
-        def _get_override_graph(self, a, b, bias, out, tactic=-1):
+        def _get_override_graph(self, a, b, bias, pdl, out, tactic=-1):
             a_shape, _ = _get_bf16_3d_shape_stride(a)
             b_shape, _ = _get_bf16_3d_shape_stride(b)
 
@@ -7237,7 +7253,9 @@ def _cudnn_gemm_bf16_runner(
             # contiguous tensor regardless of the real layout, so reading
             # its stride would build a different graph than the runtime
             # call, breaking tactic-index alignment.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op=_bf16_gemm_op(pdl)
+            )
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_bf16_graph_override_shape,
@@ -7270,10 +7288,10 @@ def _cudnn_gemm_bf16_runner(
             inputs: List[torch.Tensor],
             profile: OptimizationProfile,
         ) -> List[tuple]:
-            a, b, bias, _, out, _ = inputs
+            a, b, bias, pdl, out, _ = inputs
 
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, bias, out, tactic=0)
+                graph = self._get_override_graph(a, b, bias, pdl, out, tactic=0)
             else:
                 a_shape, a_stride = _get_bf16_3d_shape_stride(a)
                 b_shape, b_stride = _get_bf16_3d_shape_stride(b)
@@ -7306,11 +7324,13 @@ def _cudnn_gemm_bf16_runner(
             do_preparation: bool = False,
             **kwargs,
         ) -> torch.Tensor:
-            a, b, bias, _, out, workspace_buffer = inputs
+            a, b, bias, pdl, out, workspace_buffer = inputs
 
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, bias, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a, b, bias, pdl, out, tactic=tactic
+                    )
                     execute_cudnn_gemm_bf16_graph_override_shape(
                         graph,
                         a,
@@ -9229,7 +9249,9 @@ def _cudnn_mm_mxfp8_runner():
             actual_m = a.shape[0]
             k = a.shape[1]
             n = b.shape[1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op="mxfp8_gemm"
+            )
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_mxfp8_graph_override_shape,
                 tactic,
@@ -9967,7 +9989,9 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             # cache key in lockstep -- otherwise a tactic profiled on
             # graph ``cache_m=A`` is silently applied to graph ``cache_m=B``
             # at runtime, which has a different plan-index meaning.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op="fp4_gemm"
+            )
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_fp4_graph_override_shape,
@@ -15394,7 +15418,9 @@ def _cudnn_gemm_mxfp8_runner():
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _effective_cache_m(
+                self._tuning_config, actual_m, custom_op="mxfp8_gemm"
+            )
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_mxfp8_graph_override_shape,
