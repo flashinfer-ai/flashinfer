@@ -1591,6 +1591,72 @@ def test_block_scales_up_to_the_e4m3_maximum(
     )
 
 
+@sm100_only
+@pytest.mark.parametrize(
+    "num_qo_heads, num_kv_heads",
+    [pytest.param(qo, kv, id=f"tp{tp}") for tp, qo, kv in TP_GEOMETRIES],
+)
+def test_a_masked_future_token_cannot_move_an_earlier_query(
+    num_qo_heads, num_kv_heads, monkeypatch
+):
+    """Regression: the e4m3 headroom shift is chosen from visible tokens only.
+
+    With ``seqlen_q > 1`` and causal masking, the last KV token of a request is
+    past the causal limit of every query row but the last. Raising that token's
+    block scales to 448 must leave those rows bit-for-bit unchanged. When the
+    scale scan read every token up to the request's length, it raised the shift
+    of their CTAs to 3, and visible elements that fall below e4m3's normal range
+    after the shift were staged on its coarser subnormal grid. The block scales
+    are divided by 16 (the global scales multiplied by 16) so that most visible
+    elements are in that range.
+    """
+    seqlen_q = 4
+    # At most 16 blocks per request, so every block -- including the one that
+    # holds the last token -- is selected for every query row.
+    rows = [2048, 1500, 300, 129, 5]
+    inputs = _build_inputs(
+        len(rows),
+        rows,
+        torch.device("cuda"),
+        seed=37,
+        num_kv_heads=num_kv_heads,
+        num_qo_heads=num_qo_heads,
+    )
+    inputs["q"] = inputs["q"].repeat_interleave(seqlen_q, dim=0).contiguous()
+    inputs["q2k_indices"] = (
+        inputs["q2k_indices"].repeat_interleave(seqlen_q, dim=1).contiguous()
+    )
+    inputs["seqlen_q"] = seqlen_q
+    inputs["causal"] = True
+    for operand in ("k", "v"):
+        scale = inputs[f"{operand}_scale"]
+        small = scale.view(torch.float8_e4m3fn).float() / 16.0
+        scale.copy_(small.to(torch.float8_e4m3fn).view(torch.uint8))
+        inputs[f"{operand}_global_scale"] *= 16.0
+
+    # seqlen_q 4 is outside the CuTe-DSL geometry and the pinned envelope, so
+    # the production route reaches the parametric family.
+    before = _call_on(PARAMETRIC, inputs, monkeypatch, route="auto")
+
+    e4m3_max = 0x7E  # 448
+    tokens = torch.arange(SCALE_DIM, device=inputs["q"].device)
+    for request, seq in enumerate(rows):
+        page = int(inputs["page_table"][request, (seq - 1) // PAGE_SIZE])
+        token = (seq - 1) % PAGE_SIZE
+        inputs["k_scale"][page, :, token, :] = e4m3_max
+        row, col = _swizzled_scale_position(torch.full_like(tokens, token), tokens)
+        inputs["v_scale"][page, :, row, col] = e4m3_max
+    after = _call_on(PARAMETRIC, inputs, monkeypatch, route="auto")
+
+    earlier = torch.arange(after.shape[0], device=after.device) % seqlen_q
+    earlier = earlier < seqlen_q - 1
+    # The last row of each request sees the token, so the edit did land ...
+    assert not torch.equal(after[~earlier], before[~earlier])
+    # ... and the rows it is masked for did not move.
+    mismatched = int((after[earlier] != before[earlier]).sum())
+    assert mismatched == 0, f"{mismatched} elements of the earlier rows moved"
+
+
 _MIXED_ROWS = [9000, 130, 8500, 256, 9000, 300, 8192, 1]
 
 

@@ -964,17 +964,20 @@ __global__ __launch_bounds__(kThreads, 2) void kernel_msa_decode_nvfp4_kv_paged(
   // (see `scale_shift_flags`).  A page's scales are page_size * 2 words per
   // operand: threads 0..255 read K's (token t's eight at words 2t, 2t + 1),
   // threads 256..511 V's ((4,4) swizzle: tokens 4g..4g+3 in the byte lanes of
-  // words 8g..8g+7), one word per thread per page.  Tokens past the request's
-  // length are not read by the softmax and are left out.
+  // words 8g..8g+7), one word per thread per page.  Only the tokens the
+  // softmax keeps are scanned: one past the last is the request's length, or
+  // this query's causal limit + 1 (see the mask in the page loop), so a token
+  // masked out for this query cannot raise its shift.
   {
     const bool scans_v = tid >= 256;
     const int wp = tid & 255;
     const uint8_t* scales = scans_v ? v_scale : k_scale;
+    const int kv_end = (kFastSQ1 || !causal) ? seq : causal_limit + 1;
     uint32_t bytes_max = 0;
     if (wp < page_size * 2) {
 #pragma unroll 4
       for (int p = 0; p < npages; ++p) {
-        const int valid = min(page_size, seq - sTokenBase[p]);
+        const int valid = min(page_size, kv_end - sTokenBase[p]);
         const int n = scans_v ? valid - 4 * (wp >> 3) : ((wp >> 1) < valid ? 4 : 0);
         if (n > 0)
           bytes_max = fold_scale_magnitudes(
@@ -1941,7 +1944,8 @@ __global__ __launch_bounds__(kThreads, 2) void kernel_msa_decode_nvfp4_kv_paged_
   // t's eight K scales at words 2t / 2t + 1; V's (4,4) swizzle puts tokens
   // 4g..4g+3 in the byte lanes of words 8g..8g+7); every thread reads a K and
   // a V word of kPages * 256 / kThreads pages, so all of them are in flight
-  // at once.  Tokens past the request's length are left out.
+  // at once.  Tokens past the request's length are left out; this family
+  // serves one query token, whose causal limit is the last of them.
   {
     constexpr int kWordsPerPage = kPageSize * 2;
     uint32_t kmax = 0, vmax = 0;
