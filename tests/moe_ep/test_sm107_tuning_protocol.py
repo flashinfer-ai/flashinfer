@@ -78,6 +78,57 @@ def _stage_for_auto(workspace, num_tokens=4):
     return tensors
 
 
+@pytest.mark.parametrize(
+    "requested,caller_output,direct",
+    [
+        (47, False, False),
+        (47, True, False),
+        (0, False, False),
+        (129, True, True),
+        (132, True, True),
+    ],
+)
+def test_shared_decode_consumes_staged_rows(
+    requested, caller_output, direct, monkeypatch
+):
+    monkeypatch.setattr(block_scaled, "_expected_weight_shapes", lambda _: (None,) * 4)
+    monkeypatch.setattr(block_scaled, "_validate_weight_leg", lambda *args: None)
+    staged = 129
+    allocated = torch.full((256, 128), -1, dtype=torch.bfloat16)
+    y = torch.full_like(allocated, -1) if caller_output else None
+
+    def launch(*weights, output, num_tokens):
+        assert num_tokens == staged
+        assert (output is not None) == direct
+        if direct:
+            assert output.data_ptr() == y.data_ptr()
+        (allocated if output is None else output)[:num_tokens].fill_(1)
+
+    workspace = SimpleNamespace(
+        config=SimpleNamespace(
+            hidden=128,
+            max_tokens_per_rank=256,
+            reduce_topk_in_kernel=False,
+            shared_expert=True,
+        ),
+        device=allocated.device,
+        output_activation=allocated,
+        launch=launch,
+        staged_tokens=lambda: staged,
+        _bounds_shared_rows=True,
+    )
+    output = block_scaled.sm107_block_scaled_mega_moe(
+        y, None, None, workspace, num_tokens=requested
+    )
+    if caller_output:
+        assert output is None
+        assert y[requested:].eq(-1).all()
+        output = y[:requested]
+    assert output.shape == (requested, 128)
+    assert output[:staged].eq(1).all()
+    assert output[staged:].eq(0).all()
+
+
 def test_tuned_shared_staging_extends_without_overwriting_live_rows():
     workspace = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
     workspace.shared_x = torch.full((512, 4), 7, dtype=torch.uint8)

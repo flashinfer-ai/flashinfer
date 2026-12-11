@@ -506,15 +506,18 @@ def _sweep_sm107_block_scaled_mega_moe(
                 for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
                     # Copy the actual bound per-call scales, including defaults.
                     getattr(trial, name).copy_(symm_buffer._scalar_tensor(name))
+            staged_rows = num_tokens
             if cfg.shared_expert is not None:
+                if (source_rows := symm_buffer.staged_tokens()) is not None:
+                    staged_rows = source_rows
                 for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear"):
                     getattr(trial, name).view(torch.uint8).copy_(
                         getattr(symm_buffer, name).view(torch.uint8)
                     )
                 trial._shared_staged_rows = symm_buffer._shared_staged_rows
-                trial._extend_shared_staging(num_tokens)
+                trial._extend_shared_staging(staged_rows)
                 trial.bind_shared_weights(symm_buffer._shared_weights)
-            trial.note_staged_tokens(num_tokens)
+            trial.note_staged_tokens(staged_rows)
             trial.prepare(transformed_l1, transformed_l2)
             return trial if make_trial is None else make_trial(trial)
 

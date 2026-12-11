@@ -1694,8 +1694,9 @@ def sm107_block_scaled_mega_moe(
     """Fused dispatch, FC1, SwiGLU/SiTU, FC2, and combine; writes ``y[:num_tokens]``.
 
     The caller must have staged ``symm_buffer.x`` / ``.x_sf`` and the routing
-    slices first. With ``y=None`` returns a workspace view (valid under stream
-    ordering until the next launch).
+    slices first. Record the full input count with ``note_staged_tokens`` when
+    requesting a prefix of a shared Decode batch. With ``y=None`` returns a
+    workspace view (valid under stream ordering until the next launch).
     """
     if not fast_math:
         import warnings
@@ -1736,32 +1737,36 @@ def sm107_block_scaled_mega_moe(
         "fc2", transformed_l2, fc2_shape, fc2_sf, cfg, symm_buffer.device
     )
 
-    if (
-        y is not None
+    execution_rows = num_tokens
+    if cfg.shared_expert is not None and symm_buffer._bounds_shared_rows:
+        staged_rows = symm_buffer.staged_tokens()
+        if staged_rows is not None:
+            # The reducer clears the combine slot for every staged route.
+            execution_rows = staged_rows
+
+    # A shorter output uses workspace storage so reduction still consumes the
+    # entire staged batch. REDG also requires its symmetric destination.
+    target = (
+        y[:num_tokens]
+        if y is not None
         and num_tokens > 0
+        and execution_rows <= num_tokens
         and not cfg.reduce_topk_in_kernel
         and y.is_contiguous()
         and y.data_ptr() % 16 == 0
-    ):
-        # TopkReduce runs locally and needs no symmetric output allocation.
-        # REDG still uses the workspace's registered symmetric destination.
-        symm_buffer.launch(
-            transformed_l1, transformed_l2, output=y[:num_tokens], num_tokens=num_tokens
-        )
-        if sync:
-            torch.cuda.synchronize()
-        return None
-
-    symm_buffer.launch(transformed_l1, transformed_l2, num_tokens=num_tokens)
-    out = symm_buffer.output_activation[:num_tokens]
-    if y is None:
-        if sync:
-            torch.cuda.synchronize()
-        return out
-    y[:num_tokens].copy_(out)
+        else None
+    )
+    symm_buffer.launch(
+        transformed_l1, transformed_l2, output=target, num_tokens=execution_rows
+    )
+    out = symm_buffer.output_activation[:num_tokens] if target is None else target
+    if execution_rows < num_tokens:
+        out[execution_rows:].zero_()
+    if y is not None and target is None:
+        y[:num_tokens].copy_(out)
     if sync:
         torch.cuda.synchronize()
-    return None
+    return out if y is None else None
 
 
 def sm107_block_scaled_mega_launch_thunk(
