@@ -54,6 +54,8 @@ from .cudnn.prefill import (
     CudnnPrefillGraph,
     _PrefillMetadata,
     _CudnnPrefillPlan,
+    _OVERRIDE_CACHE_BATCH,
+    _ragged_one_wave_declaration,
     _reuse_cudnn_prefill_preparation,
 )
 from .jit.attention._lazy import _LazyPagedKVStrideModule
@@ -8022,6 +8024,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
         self._cudnn_cpu_indptr_buffers: list[Optional[torch.Tensor]] = [None, None]
+        self._cudnn_seq_lens_buffers: list[Optional[torch.Tensor]] = [None, None]
         self._cudnn_mask_buffers: Optional[tuple[torch.Tensor, ...]] = None
         self._cudnn_mask_buffers_flat: tuple[torch.Tensor, ...] = ()
 
@@ -8037,6 +8040,18 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             buffer = torch.empty(source.shape, device=self.device, dtype=source.dtype)
             self._cudnn_cpu_indptr_buffers[index] = buffer
         buffer.copy_(source, non_blocking=non_blocking)
+        return buffer
+
+    def _stage_cudnn_seq_lens(self, indptr, index):
+        # Owned like the indptr mirrors: a capture taken before a replan keeps
+        # reading these buffers.
+        buffer = self._cudnn_seq_lens_buffers[index]
+        if buffer is None or buffer.shape[0] != indptr.shape[0] - 1:
+            buffer = torch.empty(
+                (indptr.shape[0] - 1, 1, 1, 1), device=self.device, dtype=torch.int32
+            )
+            self._cudnn_seq_lens_buffers[index] = buffer
+        torch.sub(indptr[1:], indptr[:-1], out=buffer.view(-1))
         return buffer
 
     @property
@@ -9140,23 +9155,59 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     if o_data_type in (torch.float8_e4m3fn, torch.float8_e5m2)
                     else o_data_type
                 )
-                metadata = _PrefillMetadata(
+
+                def cudnn_metadata(seq_lens_q, seq_lens_kv, max_seq_q, max_seq_kv):
+                    return _PrefillMetadata(
+                        max_seq_q,
+                        max_seq_kv,
+                        causal,
+                        True,
+                        o_data_type=cudnn_out_dtype,
+                        actual_seq_lens_q=seq_lens_q,
+                        actual_seq_lens_kv=seq_lens_kv,
+                        batch_offsets_q=self._qo_indptr_buf,
+                        batch_offsets_o=self._o_indptr_buf,
+                        batch_offsets_k=self._kv_indptr_buf,
+                        batch_offsets_v=self._v_indptr_buf,
+                        batch_offsets_stats=self._cudnn_stats_offsets,
+                        max_total_num_rows=self._max_total_num_rows,
+                    ).resolve_from_plan(
+                        q_data_type,
+                        num_qo_heads,
+                        num_kv_heads,
+                        head_dim_qk,
+                        head_dim_vo,
+                    )
+
+                metadata = cudnn_metadata(
+                    self._seq_lens_q,
+                    self._seq_lens_kv,
                     self._max_token_per_sequence,
                     self._max_sequence_kv,
-                    causal,
-                    True,
-                    o_data_type=cudnn_out_dtype,
-                    actual_seq_lens_q=self._seq_lens_q,
-                    actual_seq_lens_kv=self._seq_lens_kv,
-                    batch_offsets_q=self._qo_indptr_buf,
-                    batch_offsets_o=self._o_indptr_buf,
-                    batch_offsets_k=self._kv_indptr_buf,
-                    batch_offsets_v=self._v_indptr_buf,
-                    batch_offsets_stats=self._cudnn_stats_offsets,
-                    max_total_num_rows=self._max_total_num_rows,
-                ).resolve_from_plan(
-                    q_data_type, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
                 )
+                one_wave = (
+                    _ragged_one_wave_declaration(
+                        batch_size,
+                        num_qo_heads,
+                        self._max_token_per_sequence,
+                        self._max_sequence_kv,
+                        self.device,
+                    )
+                    if self._seq_lens_q is None
+                    and self._seq_lens_kv is None
+                    and q_data_type in (torch.float16, torch.bfloat16)
+                    else None
+                )
+                if one_wave is not None:
+                    # The broad envelope runs cuDNN's split-KV plans unsplit;
+                    # bounded envelopes keep their own split launch.
+                    envelope = metadata.override_shape_from_plan(q_data_type, True)
+                    if envelope is None or envelope[0] >= _OVERRIDE_CACHE_BATCH:
+                        metadata = cudnn_metadata(
+                            self._stage_cudnn_seq_lens(self._qo_indptr_buf, 0),
+                            self._stage_cudnn_seq_lens(self._kv_indptr_buf, 1),
+                            *one_wave,
+                        )
                 self._cudnn_lse_unservable = not (
                     metadata.bind_single_token_stats_unragged(
                         total_num_rows, num_qo_heads, num_kv_heads

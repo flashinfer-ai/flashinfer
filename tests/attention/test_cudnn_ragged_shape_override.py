@@ -435,6 +435,50 @@ def test_override_matches_fa2_mla_dims():
 
 
 @requires_override
+@pytest.mark.parametrize(
+    "hq,hkv,d,dvo,lens,kv_lens,stream",
+    [
+        (16, 16, 192, 128, [512], [65536], [[300], [9000]]),
+        # Beyond the bounded envelope (kv <= 32768), which splits on its own.
+        (32, 8, 128, 128, [100, 37], [40000, 50000], [[120, 3], [45000, 60000]]),
+    ],
+)
+def test_long_kv_one_wave_uses_per_request_lengths(
+    hq, hkv, d, dvo, lens, kv_lens, stream
+):
+    # cuDNN splits KV only for per-request mask lengths outside a shape
+    # override; a long-KV step that fills less than one wave needs that split.
+    _assert_matches_fa2(lens, hq, hkv, d, dvo=dvo, kv_lens=kv_lens)
+    ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend="cudnn")
+
+    def plan(q_lens, k_lens):
+        w.plan(
+            _indptr(q_lens),
+            _indptr(k_lens),
+            hq,
+            hkv,
+            d,
+            head_dim_vo=dvo,
+            causal=True,
+            q_data_type=torch.bfloat16,
+        )
+        return w._cudnn_plan
+
+    plan_ = plan(lens, kv_lens)
+    meta = plan_.metadata
+    assert plan_.override is None
+    assert meta.cu_seq_lens_q is None and meta.actual_seq_lens_q is not None
+    assert meta.max_sequence_kv == 1 << (max(kv_lens) - 1).bit_length()
+    # Within one power-of-two length class, later steps reuse the graph.
+    _run("cudnn", stream[0], hq, hkv, d, dvo=dvo, kv_lens=stream[1], ws=ws)
+    before = cudnn_prefill._prefill_graph_builds
+    q_lens, k_lens = ([n - 1 for n in lens_] for lens_ in stream)
+    _assert_matches_fa2(q_lens, hq, hkv, d, dvo=dvo, kv_lens=k_lens)
+    assert cudnn_prefill._prefill_graph_builds == before
+
+
+@requires_override
 def test_override_handles_strided_views():
     hq, d = 32, 128
     lens = [777, 1, 1500, 96]
