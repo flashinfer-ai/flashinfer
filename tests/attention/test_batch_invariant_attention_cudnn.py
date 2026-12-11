@@ -336,7 +336,7 @@ def test_small_page_decode_matches_prefill(page, q_len, d):
     _assert_same(batched, _run("decode", reqs, tail[:1], d, dtype, page=page), "alone")
 
 
-@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("d", [64, 128, 256])
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fp8_kv_phases_agree_and_match_reference(d, kv_dtype, dtype):
@@ -347,6 +347,8 @@ def test_fp8_kv_phases_agree_and_match_reference(d, kv_dtype, dtype):
         pytest.skip("cuDNN's class takes an fp8 KV cache on SM100 / SM103 / SM107")
     if not cudnn_class.sm100_fp8_kv(cc):
         pytest.skip("this cuDNN-FE has no fp8-KV batch-invariant SDPA")
+    if d == 256 and not cudnn_class.sm100_fp8_kv_d256(cc):
+        pytest.skip("fp8 KV at head_dim 256 is SM100 / SM103 with cuDNN-FE #3466")
     reqs = _problem(d, dtype, kv_dtype=kv_dtype)
     sc = dict(k_scale=0.75, v_scale=1.25)
     full = _full(LENGTHS)
@@ -1540,10 +1542,14 @@ def test_fingerprint_names_the_class_the_wrappers_run():
             )
             == fp
         )
-    with pytest.raises(BatchInvariantUnsupportedError):
-        fingerprint(
-            op, head_dim=256, device=torch.device("cuda"), kv_dtype=torch.float8_e4m3fn
-        )
+    if not cudnn_class.sm100_fp8_kv_d256(torch.cuda.get_device_capability()):
+        with pytest.raises(BatchInvariantUnsupportedError):
+            fingerprint(
+                op,
+                head_dim=256,
+                device=torch.device("cuda"),
+                kv_dtype=torch.float8_e4m3fn,
+            )
     # with the device: the class backend="auto" runs there; without it, FlashInfer's class
     here = fingerprint(op, head_dim=128, device=torch.device("cuda"))
     w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
@@ -1749,8 +1755,10 @@ def test_auto_bits_equal_the_cudnn_fe_graph(kind, routing, real_routing, monkeyp
         "cuda_graph_ragged",
     ],
 )
-def test_outside_the_class_raises(case):
+def test_outside_the_class_raises(case, monkeypatch):
     d, dtype = 128, torch.bfloat16
+    # an FE whose D256 row takes fp8 K / V serves this case; refusing it is the older FE's contract
+    monkeypatch.setattr(cudnn_class, "sm100_fp8_kv_d256", lambda *cc: False)
     i32 = dict(dtype=torch.int32, device="cuda")
     qo, kv = torch.tensor([0, 4], **i32), torch.tensor([0, 1], **i32)
     with pytest.raises(BatchInvariantUnsupportedError):

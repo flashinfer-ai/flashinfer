@@ -189,6 +189,22 @@ def sm100_fp8_kv(cc=(10, 0)) -> bool:
     )
 
 
+def sm100_fp8_kv_d256(cc=(10, 0)) -> bool:
+    """Whether the batch-invariant class of ``cc`` serves an fp8 KV cache with per-tensor scales at head_dim 256 (its
+    D256 lookahead row takes FP8 K / V: cuDNN-FE #3466; SM100 / SM103)."""
+    if tuple(cc) not in _SM100_SM103 or not sm100_fp8_kv(cc):
+        return False
+    try:
+        from cudnn.sdpa.fwd.engines import ENGINE_SPECS  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 -- an FE without the module has no such row
+        return False
+    return any(
+        e.name == "sdpa_fwd_sm100_bi_lookahead"
+        and (256, 256) in getattr(e.capabilities, "mixed_fp8_kv_d_shapes", ())
+        for e in ENGINE_SPECS
+    )
+
+
 def sm100_nvfp4_kv(cc=(10, 0)) -> bool:
     """Whether the batch-invariant row of ``cc`` serves an NVFP4 KV cache (cuDNN-FE #3251; SM90: #3366)."""
     caps = _bi_capabilities(tuple(cc))
@@ -312,7 +328,10 @@ def fingerprint(
         kv_dt in (torch.float8_e4m3fn, torch.float8_e5m2) and not use_token_head_sf
     )
     if kv_dt != dt and (
-        D not in _FP8_HEAD_DIMS
+        (
+            D not in _FP8_HEAD_DIMS
+            and not (D == 256 and per_tensor_fp8 and sm100_fp8_kv_d256((major, minor)))
+        )
         or (major, minor) not in (_FP8_KV_ARCHS if per_tensor_fp8 else _LOW_BIT_ARCHS)
     ):
         raise unsupported(
@@ -577,8 +596,14 @@ class CudnnBatchInvariantAttention:
                 f"{name} on this architecture",
                 "SM90 / SM100 / SM103 (per-tensor fp8 also on SM107)",
             )
-        if D not in _FP8_HEAD_DIMS:
-            raise unsupported(CLASS, f"head_dim {D} with {name}", "head dims 64 or 128")
+        if D not in _FP8_HEAD_DIMS and not (
+            D == 256 and kv_fmt == "fp8" and sm100_fp8_kv_d256(self.cc)
+        ):
+            raise unsupported(
+                CLASS,
+                f"head_dim {D} with {name}",
+                "head dims 64 or 128 (per-tensor fp8 also 256 on SM100 / SM103)",
+            )
         if self.cc == (9, 0) and self.kind != "ragged" and int(page_size) < 8:
             raise unsupported(
                 CLASS,
