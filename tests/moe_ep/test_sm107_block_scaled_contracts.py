@@ -1021,13 +1021,10 @@ def test_die_aware_workspace_runs_the_decode_schedule():
         dataclasses.replace(cfg, schedule_policy=("phase_interleave", None))
 
 
-def _die_aware_workspace_config(die_aware):
+def _die_aware_backend_config(die_aware):
     from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
-    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
-        make_workspace_config,
-    )
 
-    k = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+    return Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
         intermediate_size=512,
         top_k=4,
         kernel_variant="genphase",
@@ -1035,9 +1032,16 @@ def _die_aware_workspace_config(die_aware):
         fc2_use_bulk=True,
         die_aware=die_aware,
     )
+
+
+def _die_aware_workspace_config(die_aware):
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
+        make_workspace_config,
+    )
+
     fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=1024)
     return make_workspace_config(
-        k,
+        _die_aware_backend_config(die_aware),
         fleet,
         rank=0,
         world_size=1,
@@ -1052,6 +1056,35 @@ def test_die_aware_checks_the_schedule_tuple_first():
     cfg = _die_aware_workspace_config("on")
     with pytest.raises(ValueError, match="schedule_policy requires"):
         dataclasses.replace(cfg, schedule_policy=())
+
+
+def test_die_aware_on_refuses_an_sm_budget():
+    """An SM budget can launch fewer clusters than one die holds, leaving the
+    other die without one: "on" refuses it, "expert_half" does not need it."""
+    with pytest.raises(ValueError, match="max_sm_count"):
+        dataclasses.replace(_die_aware_workspace_config("on"), max_sm_count=4)
+    dataclasses.replace(_die_aware_workspace_config("expert_half"), max_sm_count=4)
+
+
+def test_die_aware_workspace_tuning_searches_genphase():
+    """A die-aware layer's workspace tuning selects among GenPhase's knobs (its
+    config admits no other variant), whatever variant the caller names; an
+    off-mode layer keeps the selector over both variants."""
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.variant_selection import (
+        RubinVariantBackend,
+    )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
+
+    for mode, selected in (("on", "genphase"), ("off", "auto")):
+        config = _die_aware_backend_config(mode)
+        for requested in ("auto", "genphase"):
+            selector = create_mega_kernel(config).workspace_tuning_backend(
+                config, requested
+            )
+            assert isinstance(selector, RubinVariantBackend)
+            assert selector._config.kernel_variant == selected
+            assert selector._config.die_aware == mode
+            assert selector._config.knobs == "auto"
 
 
 def test_die_aware_candidates_check_the_mode_and_the_reduce_opt_in():
@@ -1204,9 +1237,7 @@ def test_die_aware_release_drains_the_placement_devices(monkeypatch):
 
     drained = []
     monkeypatch.setattr(locality_domain, "release_deferred", drained.append)
-    backend = Sm107Nvfp4BlockScaledMegaKernelBackend.__new__(
-        Sm107Nvfp4BlockScaledMegaKernelBackend
-    )
+    backend = Sm107Nvfp4BlockScaledMegaKernelBackend(_die_aware_backend_config("on"))
     backend.release_weights()  # nothing placed: nothing drained
     assert drained == []
     weights = tuple(
@@ -1244,3 +1275,33 @@ def test_die_aware_on_requires_a_stream_known_to_reach_every_sm(
     else:
         with pytest.raises(RuntimeError, match=refused):
             check(stream)
+
+
+def test_die_aware_capture_checks_record_no_agreement(monkeypatch):
+    """Only an eager launch stream the ranks agreed on is remembered: a check
+    under capture is the rank's own, so it is repeated at each capture, and the
+    first eager launch on that stream still enters the collective check (on
+    every rank, whichever streams each captured on)."""
+    checked, agreed = [], []
+    capturing = [True]
+    ws = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
+    ws._agreed_streams = set()
+    ws.config = SimpleNamespace(world_size=2)
+    ws._process_group = None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    monkeypatch.setattr(
+        block_scaled.Sm107BlockScaledSymmBuffer,
+        "_require_whole_device",
+        staticmethod(checked.append),
+    )
+    monkeypatch.setattr(
+        comm, "prepare_local", lambda fn, *args, **kwargs: agreed.append(fn())
+    )
+    stream = SimpleNamespace(cuda_stream=7)
+    ws._check_launch_stream(stream)
+    ws._check_launch_stream(stream)
+    assert checked == [stream, stream] and not agreed
+    capturing[0] = False
+    ws._check_launch_stream(stream)
+    ws._check_launch_stream(stream)
+    assert checked == [stream] * 3 and agreed == [None]

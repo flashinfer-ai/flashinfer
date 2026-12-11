@@ -560,15 +560,17 @@ shared by the layers). The layer then runs GenPhase with
 `schedule_policy=('decode', lead)` (a cached or explicit non-decode schedule is
 replaced by `('decode', None)`), so `kernel_variant="genphase"`, no shared expert
 and `batch_invariant=False` are required, and automatic tuning searches the
-decode tiles. Each CTA's die comes from `cute.arch.locality_domain_id`; where
-the CuTe DSL lacks it, from `%smid` and the SM-to-die table probed once per
-device. Outputs are bit-identical to the die-blind decode schedule's.
+decode tiles (workspace tuning searches GenPhase only, for
+`kernel_variant="auto"` too). Each CTA's die comes from
+`cute.arch.locality_domain_id`; where the CuTe DSL lacks it, from `%smid` and
+the SM-to-die table probed once per device. Outputs are bit-identical to the
+die-blind decode schedule's.
 
 `"on"` needs a resident cluster on each die, because a die never takes the
-other's FC1 work: it refuses a launching stream that cannot use every SM (a
-green context, an MPS share), or whose SM count the driver cannot report, and
-work running concurrently on one die delays
-its launch until that work ends. The ranks agree on each launching stream at
+other's FC1 work: it refuses an SM budget (`max_sm_count`) and a launching
+stream that cannot use every SM (a green context, an MPS share) or whose SM
+count the driver cannot report; work running concurrently on one die delays its
+launch until that work ends. The ranks agree on each launching stream at
 their first eager launch on it (a collective check, so they must take up their
 launch streams in the same order): if any rank's stream falls short, every rank
 raises before any launches. A first launch under CUDA graph capture checks the

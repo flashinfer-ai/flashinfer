@@ -506,8 +506,7 @@ _DEFERRED: dict[int, collections.deque] = {}
 
 def _queue(device_index: int) -> collections.deque:
     """The release queue of device ``device_index``."""
-    q = _DEFERRED.get(device_index)
-    return _DEFERRED.setdefault(device_index, collections.deque()) if q is None else q
+    return _DEFERRED.setdefault(device_index, collections.deque())
 
 
 def _capturing(device_index: int) -> bool:
@@ -551,31 +550,27 @@ def release_deferred(device: torch.device | str | int | None = None) -> None:
 
 
 def _drain(q: collections.deque) -> list:
-    """Release one device's queued mappings; the ones that fail, or whose
-    device's current stream captures, go back to the queue. The errors."""
-    queued: list = []
-    keep: list = []
-    errors, done = [], 0
-    try:
-        # what is queued now; a mapping queued meanwhile (on another thread, or
-        # by a finalizer on this one) waits
-        with contextlib.suppress(IndexError):  # (another thread took the rest)
-            for _ in range(len(q)):
-                queued.append(q.popleft())
-        for p in queued:
-            try:
-                if _capturing(p.device_index):
-                    keep.append(p)
-                else:
-                    p.release()
-            except Exception as exc:  # noqa: BLE001 - kept for a retry
-                keep.append(p)
-                errors.append(exc)
-            done += 1
-    finally:
-        # the mappings not reached (an interrupt) stay queued too
-        keep += [p for p in queued[done:] if p not in keep]
-        q.extend(keep)
+    """Release the mappings queued in ``q`` (one device's) now; a mapping queued
+    meanwhile (on another thread, or by a finalizer on this one) waits. One that
+    fails, or whose device's current stream captures, goes back to the queue
+    with its remaining steps. The errors."""
+    errors: list = []
+    for _ in range(len(q)):
+        try:
+            p = q.popleft()
+        except IndexError:  # another thread took the rest
+            break
+        try:
+            if _capturing(p.device_index):
+                q.append(p)
+            else:
+                p.release()
+        except Exception as exc:  # noqa: BLE001 - kept for a retry
+            q.append(p)
+            errors.append(exc)
+        except BaseException:  # an interrupt: kept, then raised
+            q.append(p)
+            raise
     return errors
 
 
@@ -659,8 +654,9 @@ def split_empty(
         off = (-first) % g if first and second else 0
         size = -(-(off + first + second) // g) * g
         cut = off + first  # a multiple of g when both parts are present
-        parts = [(0, cut, 0), (cut, size - cut, 1)] if first and second else []
-        if not parts:
+        if first and second:
+            parts = [(0, cut, 0), (cut, size - cut, 1)]
+        else:
             parts = [(0, size, 0 if first else 1)]
         va = int(_ok(cu.cuMemAddressReserve(size, 0, 0, 0)))
         for start, n, dom in parts:

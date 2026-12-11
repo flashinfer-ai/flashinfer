@@ -428,6 +428,11 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(
                 "die_aware requires GenPhase with schedule_policy 'decode'."
             )
+        if self.die_aware == "on" and self.max_sm_count is not None:
+            raise ValueError(
+                "die_aware 'on' needs a resident cluster on each die, which an "
+                "SM budget (max_sm_count) does not ensure."
+            )
         if hint is not None:
             if mode == "decode":
                 if type(hint) is not int or not 0 <= hint < 65536:
@@ -659,8 +664,8 @@ class Sm107BlockScaledSymmBuffer:
         self._shared_weights: (
             tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights] | None
         ) = None
-        # die_aware "on": the streams already checked to reach every SM.
-        self._whole_device_streams: set[int] = set()
+        # die_aware "on": the streams the ranks agreed reach every SM.
+        self._agreed_streams: set[int] = set()
 
         self._allocate_execution_state(prepared=execution, allocate_staging=True)
 
@@ -760,26 +765,26 @@ class Sm107BlockScaledSymmBuffer:
             )
 
     def _check_launch_stream(self, stream) -> None:
-        """die_aware "on": the launching stream must reach every SM, checked once
-        per stream. Outside a capture the ranks agree (each rank's first launch
+        """die_aware "on": the launching stream must reach every SM. The ranks
+        agree on each eager launch stream once (each rank's first eager launch
         on a stream is a collective check, so ranks must take up their launch
         streams in the same order), so that a rank that cannot launch stops
         every rank before any of them launches: a peer already in the kernel
         would wait for it (with in-kernel top-k reduction, in the cross-rank
-        barrier). Under capture nothing executes, so the check is the rank's."""
-        key = stream.cuda_stream
-        if key in self._whole_device_streams:
-            return
+        barrier). Under capture nothing executes: each capture checks the
+        rank's own stream, and records no agreement."""
         if torch.cuda.is_current_stream_capturing():
             self._require_whole_device(stream)
-        else:
-            comm.prepare_local(
-                lambda: self._require_whole_device(stream),
-                self.config.world_size,
-                self._process_group,
-                phase="die_aware launch stream check",
-            )
-        self._whole_device_streams.add(key)
+            return
+        if stream.cuda_stream in self._agreed_streams:
+            return
+        comm.prepare_local(
+            lambda: self._require_whole_device(stream),
+            self.config.world_size,
+            self._process_group,
+            phase="die_aware launch stream check",
+        )
+        self._agreed_streams.add(stream.cuda_stream)
 
     @staticmethod
     def _require_die_ids(device) -> None:
@@ -1389,7 +1394,8 @@ class Sm107BlockScaledSymmBuffer:
             )
             if self._compiled is None:
                 if self.config.die_aware != "off":
-                    # established at preparation (collectively); cached since
+                    # the die stand-in (if any) for this device's SM table,
+                    # probed at the collective preparation
                     self._require_die_ids(self.device)
                 self._compiled = cute.compile(self.kernel, **kwargs)
             self._launch_key = key
@@ -1431,13 +1437,18 @@ class Sm107BlockScaledSymmBuffer:
                 )
         self._compiled(**self._launch_kwargs)
 
-    def _release_execution_state(self) -> None:
-        """Drop cached tensor references and free owned symmetric buffers."""
-        self._compiled = None
+    def forget_launch_binding(self) -> None:
+        """Drop the cached launch arguments and the tensors they reference; the
+        next launch binds its own (the compiled kernel stays)."""
+        self._launch_key = None
         self._launch_kwargs = None
         self._launch_weights = None
         self._launch_output = None
-        self._launch_key = None
+
+    def _release_execution_state(self) -> None:
+        """Drop cached tensor references and free owned symmetric buffers."""
+        self._compiled = None
+        self.forget_launch_binding()
         self._pre_reduced_activation = None
         self._pre_reduced_activation_sf = None
         comm.free_sym_tensor(getattr(self, "shared_workspace", None))
@@ -1639,7 +1650,7 @@ def _expected_weight_shapes(
         fc2_shape = (experts, cfg.intermediate, cfg.hidden)
     fc1_sf = swizzled_flat_sf_size(fc1_out, cfg.hidden // vec)
     fc2_sf = swizzled_flat_sf_size(cfg.hidden, cfg.intermediate // vec)
-    if getattr(cfg, "die_aware", "off") == "on":
+    if cfg.die_aware == "on":
         # Die-major halves: entry half * E + e holds expert e's half of the
         # weight rows (and of its 128-row scale blocks).
         fc1_shape = (2 * experts, fc1_shape[1], fc1_out // 2)

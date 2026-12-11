@@ -6,6 +6,7 @@ CUDA and CuTe DSL imports are deferred until the backend is used.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -97,6 +98,17 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
 
             return RubinVariantBackend(config, cls)
         return cls(config)
+
+    def workspace_tuning_backend(self, config, kernel_variant):
+        """A die-aware layer runs GenPhase only (its config requires it): its
+        selector searches GenPhase's knobs, for kernel_variant "auto" too."""
+        if config.die_aware == "off":
+            return super().workspace_tuning_backend(config, kernel_variant)
+        from ..variant_selection import RubinVariantBackend
+
+        return RubinVariantBackend(
+            dataclasses.replace(config, knobs="auto"), type(self)
+        )
 
     def coordinate_workspace_replacement(
         self,
@@ -193,16 +205,15 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         """Weights placed by die are driver memory: release the mappings whose
         tensors are gone on the devices the weights were placed on
         (``flashinfer.locality_domain``), whatever the current device."""
-        devices = getattr(self, "_placed_devices", None)
-        if not devices:
+        if not self._placed_devices:
             return
         from flashinfer.locality_domain import release_deferred
 
-        for index in sorted(devices):
+        for index in sorted(self._placed_devices):
             release_deferred(index)
 
     def _note_placed(self, transformed: TransformedMegaWeights) -> None:
-        self.__dict__.setdefault("_placed_devices", set()).update(
+        self._placed_devices.update(
             t.device.index for pair in transformed for t in pair if t.is_cuda
         )
 
@@ -629,6 +640,13 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             k.die_aware,
             knobs_pool_key(self._knob_overrides(fleet_params)),
         )
+
+    def _forget_local_workspace_state(self, workspace: Any) -> None:
+        # A pooled workspace keeps the last launch's bindings, which reference
+        # that layer's weights: dropped at every owner's release, so that the
+        # layers still sharing the workspace do not keep a released layer's
+        # weights (die_aware: its placed memory). The next launch rebinds.
+        workspace.forget_launch_binding()
 
     def _forget_workspace_state(self, workspace: Any) -> None:
         workspace.note_staged_tokens(0)

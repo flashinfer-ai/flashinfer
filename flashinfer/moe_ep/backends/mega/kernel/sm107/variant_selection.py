@@ -85,10 +85,10 @@ class RubinVariantBackend(VariantBackend):
             ("inference", "genphase") if kernel_variant == "auto" else (kernel_variant,)
         )
         for variant in variants:
-            backend = self._backend(variant)
             error = None
             try:
-                cfg = backend._resolved_config(fleet)
+                # a variant the layer's config rules out is not eligible
+                cfg = self._backend(variant)._resolved_config(fleet)
                 valid = False
                 for knobs in sm107_candidates(
                     cfg.quant_kind,
@@ -97,7 +97,7 @@ class RubinVariantBackend(VariantBackend):
                     and cfg.combine_dtype == "bf16",
                     combine_dedup=cfg.combine_dedup,
                     token_back_mode=cfg.token_back_mode,
-                    die_aware=getattr(cfg, "die_aware", "off"),
+                    die_aware=cfg.die_aware,
                 ):
                     if not is_valid_sm107(knobs, cfg):
                         continue
@@ -368,11 +368,11 @@ class _VariantProtocol:
                         kernel_variant=variant,
                         allow_in_kernel_fc2_reduce=backend._config.in_kernel_fc2_reduce
                         and workspace.config.combine_dtype == "bf16",
+                        die_aware=workspace.config.die_aware,
                         **(
                             dict(
                                 combine_dedup=True,
                                 token_back_mode=workspace.config.token_back_mode,
-                                die_aware=getattr(workspace.config, "die_aware", "off"),
                             )
                             if workspace.config.combine_dedup
                             else {}

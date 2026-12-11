@@ -21,13 +21,12 @@ def make_workspace_config(
     tuning = {name: getattr(k, name) for name in KNOB_KEYS if hasattr(k, name)}
     tuning["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
     tuning.update(overrides)
-    die_aware = getattr(k, "die_aware", "off")
+    die_aware = getattr(k, "die_aware", "off")  # an NVFP4 option
     if die_aware != "off":
         # The die-aware forms run on GenPhase's decode scheduler only.
-        policy = tuning.get("schedule_policy") or ("decode", None)
-        if policy[0] != "decode":
-            policy = ("decode", None)
-        tuning["schedule_policy"] = policy
+        policy = tuning.get("schedule_policy")
+        if not policy or policy[0] != "decode":
+            tuning["schedule_policy"] = ("decode", None)
         tuning["work_id_mode"] = "atomic_counter"
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
