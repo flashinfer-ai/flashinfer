@@ -164,26 +164,42 @@ def place_weights_by_die(
     so that half is a contiguous half of its scale bytes), half 0 in die 0's memory.
     Every tensor is one allocation whose first half of bytes is in locality
     domain 0's memory and second half in domain 1's (:func:`placed_by_die`).
-    The inputs stay valid. Raises where the device's memory has no two locality
-    domains.
+    The inputs stay valid. Raises, before allocating, where the layout cannot be
+    placed, and where the device's memory has no two locality domains (then
+    what was placed is released at once).
     """
     import torch
 
-    from flashinfer.locality_domain import split_empty
+    from flashinfer.locality_domain import release_deferred, split_empty
 
-    def place(t: "torch.Tensor") -> "torch.Tensor":
-        n = t.numel() * t.element_size()
+    (w1, s1), (w2, s2) = transformed
+    tensors = (w1, s1, w2, s2)
+    for t in tensors:
         if t.stride(0) * t.shape[0] != t.numel():
             raise MoEEpConfigError(
                 f"die_aware needs dense expert-major weights, got {tuple(t.shape)} "
                 f"with strides {tuple(t.stride())}"
             )
-        if die_aware == "expert_half" and t.shape[0] % 2:
-            # "on" halves every expert instead: any expert count
-            raise MoEEpConfigError(
-                "die_aware='expert_half' needs an even number of local experts, "
-                f"got {t.shape[0]}"
-            )
+    if die_aware == "expert_half" and w1.shape[0] % 2:
+        # "on" halves every expert instead: any expert count
+        raise MoEEpConfigError(
+            "die_aware='expert_half' needs an even number of local experts, "
+            f"got {w1.shape[0]}"
+        )
+    if die_aware == "on":
+        for w in (w1, w2):
+            e, k2, rows = w.shape
+            if w.stride() != (rows * k2, 1, k2):
+                raise MoEEpConfigError("die_aware='on' needs K-major weights")
+            if rows % 256:
+                raise MoEEpConfigError(
+                    "die_aware='on' halves each expert's weight rows between the "
+                    "dies, a whole number of 128-row scale blocks each: the rows "
+                    f"must be a multiple of 256, got {rows}"
+                )
+
+    def place(t: "torch.Tensor") -> "torch.Tensor":
+        n = t.numel() * t.element_size()
         buf = split_empty(n // 2, n - n // 2, t.device)
         if buf is None:
             raise MoEEpConfigError(
@@ -197,8 +213,6 @@ def place_weights_by_die(
         raw = t.view(torch.uint8)
         if t.dim() == 3:  # weight (E, K/2, N), K-major: stored (E, N, K/2)
             e, k2, rows = t.shape
-            if t.stride() != (rows * k2, 1, k2) or rows % 2:
-                raise MoEEpConfigError("die_aware='on' needs K-major weights")
             src = raw.as_strided(
                 (e, 2, rows // 2, k2), (rows * k2, rows // 2 * k2, k2, 1)
             )
@@ -207,28 +221,47 @@ def place_weights_by_die(
                 (2 * e, k2, rows // 2), (rows // 2 * k2, 1, k2)
             )
         e, size = t.shape  # scales (E, S)
-        if size % 2:
-            raise MoEEpConfigError("die_aware='on' needs an even scale size")
         buf.view(2, e, size // 2).copy_(raw.view(e, 2, size // 2).transpose(0, 1))
         return buf.view(t.dtype).view(2 * e, size // 2)
 
-    (w1, s1), (w2, s2) = transformed
-    return (place(w1), place(s1)), (place(w2), place(s2))
+    placed: list = []
+    try:
+        for t in tensors:
+            placed.append(place(t))
+    except Exception:
+        # the tensors placed so far: dropped, so that their mappings are queued,
+        # and released now (nothing else would drain this device for them)
+        placed.clear()
+        release_deferred(w1.device)
+        raise
+    p1, ps1, p2, ps2 = placed
+    return (p1, ps1), (p2, ps2)
 
 
-def placed_by_die(transformed: TransformedMegaWeights) -> bool:
-    """Whether every tensor of ``transformed`` is placed as
-    :func:`place_weights_by_die` places it: one dense block of memory whose first
-    half of bytes is in locality domain 0's memory and second half in domain
-    1's, read back with :func:`flashinfer.locality_domain.pointer_domain` on both
-    sides of the cut (ordinary allocations read back -1). Such weights, e.g.
-    another layer's ``get_transformed_weights()``, are used as they are."""
+def placed_by_die(
+    transformed: TransformedMegaWeights, die_aware: str, experts: int
+) -> bool:
+    """Whether ``transformed`` (of ``experts`` local experts) is placed as
+    :func:`place_weights_by_die` places it for ``die_aware``: in that mode's
+    layout (``2 * experts`` die-major entries for ``"on"``, the standard
+    ``experts`` for ``"expert_half"``), every tensor one dense block of memory
+    whose first half of bytes is in locality domain 0's memory and second half
+    in domain 1's, read back with :func:`flashinfer.locality_domain.pointer_domain`
+    on both sides of the cut (ordinary allocations read back -1). Such weights,
+    e.g. another layer's ``get_transformed_weights()``, are used as they are."""
     import torch
 
     from flashinfer.locality_domain import pointer_domain
 
+    entries = 2 * experts if die_aware == "on" else experts
+
     def placed(t) -> bool:
-        if not isinstance(t, torch.Tensor) or not t.is_cuda or t.numel() < 2:
+        if (
+            not isinstance(t, torch.Tensor)
+            or not t.is_cuda
+            or t.dim() < 2
+            or t.shape[0] != entries
+        ):
             return False
         if (
             sum((d - 1) * st for d, st in zip(t.shape, t.stride(), strict=True)) + 1
