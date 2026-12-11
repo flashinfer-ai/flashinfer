@@ -3496,6 +3496,15 @@ def _build_trtllm_moe_namespace(module):
         if enable_pdl is None:
             enable_pdl = device_support_pdl(hidden_states.device)
 
+        if (
+            fp8_quantization_type == Fp8QuantizationType.DeepSeekFp8
+            and not hidden_states_scale.is_contiguous()
+        ):
+            # The kernels read the DeepSeek scales as a compact [hidden_size // 128,
+            # num_tokens] buffer. A logical view of that shape, such as the
+            # transpose of per-token-group scales, is copied into that layout.
+            hidden_states_scale = hidden_states_scale.contiguous()
+
         # Use AutoTuner to select the best tactic
         tuner = AutoTuner.get()
 

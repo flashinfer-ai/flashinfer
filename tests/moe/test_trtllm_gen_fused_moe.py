@@ -1310,6 +1310,368 @@ def test_bf16_prims_ts_rejects_noncontiguous_hidden_states(entry):
         run(hidden_states)
 
 
+def _strided_view(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s values as a non-contiguous view: the leading columns of a buffer
+    one column wider, or for a 1-D tensor column 0 of an ``[n, 2]`` table. The rest
+    of the buffer is zero, so a read at the compact pitch sees other values."""
+    if tensor.ndim == 1:
+        wider = tensor.new_zeros(tensor.shape[0], 2)
+        wider[:, 0] = tensor
+        return wider[:, 0]
+    width = tensor.shape[-1]
+    wider = tensor.new_zeros(*tensor.shape[:-1], width + 1)
+    wider[..., :width] = tensor
+    return wider[..., :width]
+
+
+def _trtllm_gen_moe_case(entry: str, name: str):
+    """Valid inputs of one TRTLLM-Gen MoE entry (T 16, H 1024, I 512, E 8, top_k 2),
+    keyed by argument name, and a function that runs the entry on such inputs."""
+    from flashinfer.fused_moe import (
+        trtllm_fp8_per_channel_scale_moe,
+        trtllm_fp8_per_channel_scale_routed_moe,
+        trtllm_fp8_per_tensor_scale_moe,
+        trtllm_fp8_per_tensor_scale_routed_moe,
+        trtllm_mxint4_block_scale_moe,
+        trtllm_mxint4_block_scale_routed_moe,
+    )
+
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("TRTLLM-Gen MoE requires SM100-family GPUs.")
+    torch.manual_seed(0)
+    T, H, I, E, K = 16, 1024, 512, 8, 2
+    family, _, routed = entry.partition("_routed")
+    routed = entry != family
+
+    def randn(*shape, scale=1.0):
+        return torch.randn(*shape, device="cuda") * scale
+
+    def uniform(*shape, low, high):
+        return torch.rand(*shape, device="cuda") * (high - low) + low
+
+    def fp8(*shape):
+        return randn(*shape, scale=0.5).to(torch.float8_e4m3fn)
+
+    def block_major_k(weights):  # [E, M, K] -> [E, K / 128, M, 128]
+        e, m, k = weights.shape
+        return weights.reshape(e, m, k // 128, 128).transpose(1, 2).contiguous()
+
+    logits = randn(T, E)
+    top_values, top_ids = torch.topk(logits, K, dim=-1)
+    t = {}
+    if routed:
+        ids = top_ids.to(torch.int32)
+        weights = torch.softmax(top_values, dim=-1).bfloat16()
+        if family in ("fp8_per_channel", "mxint4"):
+            # These routed entries take only the packed (id << 16) | bf16 weight form.
+            t["topk_ids"] = (ids << 16) | (
+                weights.view(torch.int16).to(torch.int32) & 0xFFFF
+            )
+        else:
+            t["topk_ids"], t["topk_weights"] = ids, weights
+    else:
+        t["routing_logits"] = logits
+    # Renormalize does not read routing_bias; LogitBiasSigmoidRenorm does.
+    with_bias = name == "routing_bias"
+    if with_bias:
+        t["routing_bias"] = randn(E)
+    if name == "gemm1_lora_delta":
+        t["gemm1_lora_delta"] = randn(T, K, 2 * I, scale=0.1).bfloat16()
+    common = dict(
+        num_experts=E,
+        top_k=K,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=I,
+        local_expert_offset=0,
+        local_num_experts=E,
+        routed_scaling_factor=1.0 if with_bias else None,
+        routing_method_type=(
+            RoutingMethodType.LogitBiasSigmoidRenorm
+            if with_bias
+            else RoutingMethodType.Renormalize
+        ).value,
+    )
+
+    def routing(t):
+        if routed and "topk_weights" in t:
+            return dict(topk_ids=(t["topk_ids"], t["topk_weights"]))
+        if routed:
+            return dict(topk_ids=t["topk_ids"])
+        return dict(routing_logits=t["routing_logits"])
+
+    if family == "prims_ts_bf16":
+        # Prims-TS runs its routing through the same launcher checks.
+        from flashinfer.fused_moe import prims_ts_bf16_moe
+        from flashinfer.prims_ts.utils import is_prims_ts_available
+
+        if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+            pytest.skip("Prims-TS BF16 MoE requires SM100 or SM103")
+        if not is_prims_ts_available():
+            pytest.skip("Prims-TS dependencies are unavailable")
+        t["hidden_states"] = randn(T, H).bfloat16()
+        t["gemm1_weights"] = randn(E, 2 * I, H, scale=0.05).bfloat16()
+        t["gemm2_weights"] = randn(E, H, I, scale=0.05).bfloat16()
+        names = ("hidden_states", "gemm1_weights", "gemm2_weights")
+        return t, lambda t: prims_ts_bf16_moe(
+            **routing(t),
+            routing_bias=t.get("routing_bias"),
+            **{n: t[n] for n in names},
+            **common,
+            weight_layout=WeightLayout.MajorK,
+        )
+    if family == "bf16":
+        t["hidden_states"] = randn(T, H).bfloat16()
+        t["gemm1_weights"] = block_major_k(randn(E, 2 * I, H, scale=0.05).bfloat16())
+        t["gemm2_weights"] = block_major_k(randn(E, H, I, scale=0.05).bfloat16())
+        names = ("hidden_states", "gemm1_weights", "gemm2_weights")
+        if routed:
+            return t, lambda t: trtllm_bf16_routed_moe(
+                **routing(t),
+                **{n: t[n] for n in names},
+                gemm1_lora_delta=t.get("gemm1_lora_delta"),
+                **common,
+            )
+        return t, lambda t: trtllm_bf16_moe(
+            **routing(t),
+            routing_bias=t.get("routing_bias"),
+            **{n: t[n] for n in names},
+            **common,
+        )
+    if family == "fp8_per_tensor":
+        t["hidden_states"] = fp8(T, H)
+        t["gemm1_weights"] = fp8(E, 2 * I, H)
+        t["gemm2_weights"] = fp8(E, H, I)
+        t["output1_scales_scalar"] = uniform(E, low=0.01, high=0.03)
+        t["output1_scales_gate_scalar"] = uniform(E, low=0.01, high=0.03)
+        t["output2_scales_scalar"] = uniform(E, low=0.01, high=0.03)
+        fn = (
+            trtllm_fp8_per_tensor_scale_routed_moe
+            if routed
+            else trtllm_fp8_per_tensor_scale_moe
+        )
+        names = (
+            "hidden_states",
+            "gemm1_weights",
+            "output1_scales_scalar",
+            "output1_scales_gate_scalar",
+            "gemm2_weights",
+            "output2_scales_scalar",
+        )
+        return t, lambda t: fn(
+            **routing(t),
+            routing_bias=t.get("routing_bias"),
+            **{n: t[n] for n in names},
+            **common,
+            use_routing_scales_on_input=False,
+        )
+    if family == "fp8_per_channel":
+        t["hidden_states"] = fp8(T, H)
+        t["hidden_states_scale"] = uniform(T, 1, low=0.5, high=1.0)
+        t["gemm1_weights"] = fp8(E, 2 * I, H)
+        t["gemm1_per_channel_weight_scale"] = uniform(E, 2 * I, low=0.01, high=0.03)
+        t["gemm2_weights"] = fp8(E, H, I)
+        t["gemm2_per_channel_weight_scale"] = uniform(E, H, low=0.01, high=0.03)
+        ones = torch.ones(E, device="cuda")
+        fn = (
+            trtllm_fp8_per_channel_scale_routed_moe
+            if routed
+            else trtllm_fp8_per_channel_scale_moe
+        )
+        names = (
+            "hidden_states",
+            "hidden_states_scale",
+            "gemm1_weights",
+            "gemm1_per_channel_weight_scale",
+            "gemm2_weights",
+            "gemm2_per_channel_weight_scale",
+        )
+        return t, lambda t: fn(
+            **routing(t),
+            routing_bias=t.get("routing_bias"),
+            **{n: t[n] for n in names},
+            output1_scale_scalar=ones,
+            output1_scale_gate_scalar=ones,
+            output2_scale_scalar=ones,
+            **common,
+            use_routing_scales_on_input=False,
+        )
+    if family in ("fp8_deepseek", "fp8_mxfp8"):
+        mxfp8 = family == "fp8_mxfp8"
+        t["hidden_states"] = fp8(T, H)
+        t["gemm1_weights"] = fp8(E, 2 * I, H)
+        t["gemm2_weights"] = fp8(E, H, I)
+        if mxfp8:  # UE8M0 exponents, 32-element blocks along K
+
+            def ue8m0(*shape):
+                return torch.randint(118, 128, shape, dtype=torch.uint8, device="cuda")
+
+            t["hidden_states_scale"] = ue8m0(T, H // 32)
+            t["gemm1_weights_scale"] = ue8m0(E, 2 * I, H // 32)
+            t["gemm2_weights_scale"] = ue8m0(E, H, I // 32)
+            t["gemm1_bias"] = randn(E, 2 * I, scale=0.1)
+            t["gemm2_bias"] = randn(E, H, scale=0.1)
+            layout = dict(
+                use_shuffled_weight=True,
+                weight_layout=WeightLayout.MajorK,
+                fp8_quantization_type=Fp8QuantizationType.MxFp8,
+            )
+        else:  # float32 scales of 128 x 128 blocks, [H / 128, T] for the activations
+            t["hidden_states_scale"] = uniform(H // 128, T, low=0.5, high=1.0)
+            t["gemm1_weights_scale"] = uniform(
+                E, 2 * I // 128, H // 128, low=0.01, high=0.03
+            )
+            t["gemm2_weights_scale"] = uniform(
+                E, H // 128, I // 128, low=0.01, high=0.03
+            )
+            layout = dict(fp8_quantization_type=Fp8QuantizationType.DeepSeekFp8)
+        names = (
+            "hidden_states",
+            "hidden_states_scale",
+            "gemm1_weights",
+            "gemm1_weights_scale",
+            "gemm2_weights",
+            "gemm2_weights_scale",
+        )
+        if routed:
+            return t, lambda t: trtllm_fp8_block_scale_routed_moe(
+                **routing(t),
+                routing_bias=t.get("routing_bias"),
+                **{n: t[n] for n in names},
+                gemm1_lora_delta=t.get("gemm1_lora_delta"),
+                **common,
+                **layout,
+            )
+        return t, lambda t: trtllm_fp8_block_scale_moe(
+            **routing(t),
+            routing_bias=t.get("routing_bias"),
+            **{n: t[n] for n in names},
+            gemm1_bias=t.get("gemm1_bias"),
+            gemm2_bias=t.get("gemm2_bias"),
+            **common,
+            **layout,
+        )
+    assert family == "mxint4", entry
+    t["hidden_states"] = randn(T, H).bfloat16()
+    # Two 4-bit weights per byte, BlockMajorK with 128-byte blocks; bf16 scales
+    # of 32-element blocks.
+    t["gemm1_weights"] = block_major_k(
+        torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, device="cuda")
+    )
+    t["gemm1_weights_scale"] = uniform(
+        E, 2 * I, H // 32, low=0.005, high=0.01
+    ).bfloat16()
+    t["gemm2_weights"] = block_major_k(
+        torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device="cuda")
+    )
+    t["gemm2_weights_scale"] = uniform(E, H, I // 32, low=0.005, high=0.01).bfloat16()
+    t["gemm1_alpha"] = uniform(E, low=0.5, high=1.5)
+    t["gemm1_beta"] = uniform(E, low=0.1, high=0.5)
+    t["gemm1_clamp_limit"] = uniform(E, low=1.0, high=2.0)
+    names = (
+        "hidden_states",
+        "gemm1_weights",
+        "gemm1_weights_scale",
+        "gemm1_alpha",
+        "gemm1_beta",
+        "gemm1_clamp_limit",
+        "gemm2_weights",
+        "gemm2_weights_scale",
+    )
+    if routed:
+        return t, lambda t: trtllm_mxint4_block_scale_routed_moe(
+            **routing(t),
+            **{n: t[n] for n in names},
+            gemm1_lora_delta=t.get("gemm1_lora_delta"),
+            **common,
+        )
+    return t, lambda t: trtllm_mxint4_block_scale_moe(
+        **routing(t),
+        routing_bias=t.get("routing_bias"),
+        **{n: t[n] for n in names},
+        **common,
+    )
+
+
+_TRTLLM_GEN_MOE_STRIDED_INPUTS = [
+    *(
+        (entry, name)
+        for entry in (
+            "bf16",
+            "fp8_per_tensor",
+            "fp8_per_channel",
+            "fp8_deepseek",
+            "mxint4",
+        )
+        for name in (
+            "routing_logits",
+            "routing_bias",
+            "hidden_states",
+            "gemm1_weights",
+            "gemm2_weights",
+        )
+    ),
+    *(
+        (entry, name)
+        for entry in ("bf16_routed", "fp8_deepseek_routed")
+        for name in ("topk_ids", "topk_weights")
+    ),
+    ("fp8_per_tensor_routed", "topk_weights"),
+    ("fp8_per_channel_routed", "topk_ids"),
+    ("mxint4_routed", "topk_ids"),
+    ("prims_ts_bf16", "routing_logits"),
+    ("prims_ts_bf16", "routing_bias"),
+    ("bf16_routed", "gemm1_lora_delta"),
+    ("fp8_mxfp8_routed", "gemm1_lora_delta"),
+    ("mxint4_routed", "gemm1_lora_delta"),
+    ("fp8_per_tensor", "output1_scales_scalar"),
+    ("fp8_per_tensor", "output1_scales_gate_scalar"),
+    ("fp8_per_tensor", "output2_scales_scalar"),
+    ("fp8_per_channel", "gemm1_per_channel_weight_scale"),
+    ("fp8_per_channel", "gemm2_per_channel_weight_scale"),
+    ("fp8_deepseek", "hidden_states_scale"),
+    ("fp8_deepseek", "gemm1_weights_scale"),
+    ("fp8_deepseek", "gemm2_weights_scale"),
+    ("fp8_mxfp8", "hidden_states_scale"),
+    ("fp8_mxfp8", "gemm1_weights_scale"),
+    ("fp8_mxfp8", "gemm2_weights_scale"),
+    ("fp8_mxfp8", "gemm1_bias"),
+    ("fp8_mxfp8", "gemm2_bias"),
+    ("mxint4", "gemm1_weights_scale"),
+    ("mxint4", "gemm2_weights_scale"),
+    ("mxint4", "gemm1_alpha"),
+    ("mxint4", "gemm1_beta"),
+    ("mxint4", "gemm1_clamp_limit"),
+]
+
+
+@pytest.mark.parametrize("entry,name", _TRTLLM_GEN_MOE_STRIDED_INPUTS)
+def test_trtllm_gen_moe_never_misreads_strided_inputs(entry, name):
+    """A strided view of an input (the same values at a wider pitch) was read through
+    its raw pointer as if it were compact: silently wrong output, no exception. Each
+    such input is refused, or read as the compact copy of its values is."""
+    tensors, run = _trtllm_gen_moe_case(entry, name)
+
+    def output(tensors):
+        result = run(tensors)
+        result = result[0] if isinstance(result, (list, tuple)) else result
+        torch.cuda.synchronize()
+        return result
+
+    expected = output(tensors)
+    strided = {**tensors, name: _strided_view(tensors[name])}
+    assert torch.equal(strided[name], tensors[name])
+    assert not strided[name].is_contiguous()
+    # The routed launchers name the routing tensors expert_indices / expert_weights.
+    launcher_name = {"topk_ids": "expert_indices", "topk_weights": "expert_weights"}
+    try:
+        got = output(strided)
+    except ValueError as err:
+        assert f"{launcher_name.get(name, name)} must be contiguous" in str(err)
+        return
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("num_tokens", [32])
 @pytest.mark.parametrize("hidden_size", [1024])
 @pytest.mark.parametrize("intermediate_size", [512])
