@@ -479,9 +479,11 @@ def test_long_kv_one_wave_uses_per_request_lengths(
 
 
 @requires_override
-def test_long_kv_one_wave_replan_with_fresh_device_indptr():
+@pytest.mark.parametrize("explicit_first", [False, True])
+def test_long_kv_one_wave_replan_with_fresh_device_indptr(explicit_first):
     # Same totals, different split: a capture retained across the replan must
-    # read the second plan's origins together with its lengths.
+    # read the second plan's origins together with its lengths, including
+    # O/V origins captured explicitly and then left at their default aliases.
     hq, hkv, d = 32, 8, 128
     plans = (([100, 37], [40000, 50000]), ([37, 100], [50000, 40000]))
     T, Tk = 137, 90000
@@ -492,15 +494,17 @@ def test_long_kv_one_wave_replan_with_fresh_device_indptr():
     w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend="cudnn")
     out = torch.empty(T, hq, d, dtype=torch.bfloat16, device="cuda")
 
-    def plan(wrapper, q_lens, k_lens):
+    def plan(wrapper, q_lens, k_lens, explicit=False):
+        qo, kv = _indptr(q_lens).cuda(), _indptr(k_lens).cuda()
         wrapper.plan(
-            _indptr(q_lens).cuda(),
-            _indptr(k_lens).cuda(),
+            qo,
+            kv,
             hq,
             hkv,
             d,
             causal=True,
             q_data_type=torch.bfloat16,
+            **(dict(o_indptr=qo.clone(), v_indptr=kv.clone()) if explicit else {}),
         )
 
     def reference(q_lens, k_lens):
@@ -512,7 +516,7 @@ def test_long_kv_one_wave_replan_with_fresh_device_indptr():
         plan(ref, q_lens, k_lens)
         return ref.run(q, k, v)
 
-    plan(w, *plans[0])
+    plan(w, *plans[0], explicit=explicit_first)
     assert w._cudnn_plan.override is None
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

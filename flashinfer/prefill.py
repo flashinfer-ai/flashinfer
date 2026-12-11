@@ -8059,18 +8059,14 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 torch.sub(source[1:], source[:-1], out=buffer.view(-1))
             return buffer
 
-        qo = owned(0, self._qo_indptr_buf, self._qo_indptr_buf.shape)
-        kv = owned(1, self._kv_indptr_buf, self._kv_indptr_buf.shape)
-        o = (
-            qo
-            if self._o_indptr_buf is self._qo_indptr_buf
-            else owned(2, self._o_indptr_buf, self._o_indptr_buf.shape)
-        )
-        v = (
-            kv
-            if self._v_indptr_buf is self._kv_indptr_buf
-            else owned(3, self._v_indptr_buf, self._v_indptr_buf.shape)
-        )
+        # O/V get their own buffers even when they alias Q/KV, so a capture
+        # bound to explicit O/V origins sees a later aliased plan too.
+        qo_src, kv_src = self._qo_indptr_buf, self._kv_indptr_buf
+        o_src, v_src = self._o_indptr_buf, self._v_indptr_buf
+        qo = owned(0, qo_src, qo_src.shape)
+        kv = owned(1, kv_src, kv_src.shape)
+        o = owned(2, o_src, o_src.shape)
+        v = owned(3, v_src, v_src.shape)
         self._qo_indptr_buf, self._kv_indptr_buf = qo, kv
         self._o_indptr_buf, self._v_indptr_buf = o, v
         self._cudnn_stats_offsets = qo
