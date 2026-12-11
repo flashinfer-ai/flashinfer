@@ -3,10 +3,35 @@
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.cutlass_dsl import Int32, Int64, Integer
 
 from .device_workspace import DeviceWorkspace
 from .ptx_helpers import red_add_relaxed_sys_s32
+
+
+def _static_int_value(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if (
+        isinstance(value, Integer)
+        and isinstance(value.value, int)
+        and not isinstance(value.value, bool)
+    ):
+        return value.value
+    return None
+
+
+def _compute_leader_delta(finish_sum_tag: int, actual_cta_count: Int32 | int) -> Int32:
+    """Wrap compile-time CTA counts to signed 32-bit range to avoid DSL truncation warnings."""
+    static_cta_count = _static_int_value(actual_cta_count)
+    if static_cta_count is not None:
+        wrapped = (
+            (-finish_sum_tag - (static_cta_count - 1) + (1 << 31)) % (1 << 32)
+        ) - (1 << 31)
+        return Int32(wrapped)
+    return Int32(-finish_sum_tag) - (Int32(actual_cta_count) - Int32(1))
 
 
 class SoftwareGridSync:
@@ -57,7 +82,7 @@ class SoftwareGridSync:
         thread_idx_in_group: Int32,
     ) -> None:
         self._cta_rendezvous(participating_threads)
-        leader_delta = Int32(-self.finish_sum_tag) - (actual_cta_count - Int32(1))
+        leader_delta = _compute_leader_delta(self.finish_sum_tag, actual_cta_count)
         _inline_grid_sync(
             self._grid_counter,
             linear_cta_idx,
