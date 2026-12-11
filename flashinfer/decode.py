@@ -1500,7 +1500,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
             fp16/bf16 q/kv/o of one dtype, GQA, ``return_lse``, CUDA graphs,
             multi-token decode (``q_len_per_req > 1``, bottom-right causal), a left
             sliding window (``window_left``) and attention ``sinks``, but not RoPE,
-            soft-cap, fp8 or NVFP4 KV. A sink at ``q_len_per_req == 1`` is served when
+            soft-cap or NVFP4 KV. An FP8 KV cache takes an FP8 query of the same
+            dtype (``q_data_type == kv_data_type``, ``o_data_type`` fp16 / bf16):
+            the caller quantizes q and passes ``q_scale`` / ``k_scale`` /
+            ``v_scale`` to :meth:`run` as descales (scalars or scalar float32
+            device tensors, read at execution); a bf16 query with an FP8 cache
+            and FP8 with ``sinks`` are rejected. A sink at ``q_len_per_req == 1`` is served when
             the cuDNN stack's SDPA engines accept it (cudnn-frontend 1.30+ with the
             FROST engines enabled); otherwise, the backend engine raises a not-supported error
             at the first run.
@@ -3225,12 +3230,30 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "cudnn decode backend does not apply position encoding "
                 f"(pos_encoding_mode must be 'NONE'); got {pos_encoding_mode!r}."
             )
-        if q_data_type not in (torch.float16, torch.bfloat16) or not (
+        half = (torch.float16, torch.bfloat16)
+        fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+        if q_data_type in fp8:
+            # Full FP8: the caller quantizes q; run() binds q/k/v descales.
+            if kv_data_type != q_data_type or o_data_type not in half:
+                raise NotImplementedError(
+                    "cudnn decode backend with an FP8 query requires kv_data_type "
+                    "equal to q_data_type and o_data_type torch.float16 or "
+                    f"torch.bfloat16; got q={q_data_type}, kv={kv_data_type}, "
+                    f"o={o_data_type}."
+                )
+        elif q_data_type not in half or not (
             q_data_type == kv_data_type == o_data_type
         ):
+            hint = (
+                " For an FP8 KV cache, quantize q to the cache dtype "
+                "(q_data_type=kv_data_type) and pass its descale as run(q_scale=...)."
+                if kv_data_type in fp8
+                else ""
+            )
             raise NotImplementedError(
                 "cudnn decode backend requires q, kv and o to share one fp16 or bf16 "
                 f"dtype; got q={q_data_type}, kv={kv_data_type}, o={o_data_type}."
+                + hint
             )
 
         self._page_size = page_size
@@ -3940,6 +3963,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 v_cache = v_cache.transpose(-3, -2)
             if q.stride(-1) != 1:
                 q = q.contiguous()
+            fp8_scales: dict[str, Any] = {}
+            if is_float8(q):
+                # The graph takes q/k/v descales as runtime operands (v scales
+                # O in-kernel), so the score scale excludes them.
+                sm_scale = self._sm_scale
+                if sm_scale is None:
+                    sm_scale = 1.0 / math.sqrt(q.shape[-1])
+                fp8_scales = dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+                v_scale = None
             # Staged at plan() time (device buffers, no host sync): safe to capture.
             # The graph is prepared once per signature (validation, graph-cache
             # lookup, variant pack); a step rebinds q / caches / out / lse and runs.
@@ -4011,6 +4043,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     actual_seq_lens_kv=kv_lens,
                     block_tables=self._block_tables,
                     sinks=sinks,
+                    **fp8_scales,
                 )
         elif self.use_tensor_cores:
             # trtllm-gen applies v_scale in-kernel as its bmm2 scale.
