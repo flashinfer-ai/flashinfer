@@ -1745,7 +1745,7 @@ def test_workspace_query_imports_and_device_validation_stay_jit_free(
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(_prepared, "is_sm12x_supported", lambda _dev: False)
     for dev in (None, 0, "cuda:0", torch.device("cuda", 0)):
-        with pytest.raises(ValueError, match="SM120a"):
+        with pytest.raises(ValueError, match=r"SM120a .* SM121a \(CUDA >= 12\.9\)"):
             get_sparse_mla_sm120_workspace_requirement(
                 num_tokens=16,
                 num_heads=32,
@@ -1753,9 +1753,14 @@ def test_workspace_query_imports_and_device_validation_stay_jit_free(
                 kv_cache_format="nvfp4",
                 device=dev,
             )
-    with pytest.raises(ValueError, match="out of range"):
+    for bad_dev in (1, 256, "cuda:256"):
+        with pytest.raises(ValueError, match="out of range"):
+            get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=16, num_heads=32, topk=128, device=bad_dev
+            )
+    with pytest.raises(ValueError, match="non-negative"):
         get_sparse_mla_sm120_workspace_requirement(
-            num_tokens=16, num_heads=32, topk=128, device=1
+            num_tokens=16, num_heads=32, topk=128, device="cuda:-1"
         )
 
 

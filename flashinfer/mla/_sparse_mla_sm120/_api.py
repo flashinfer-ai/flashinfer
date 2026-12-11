@@ -365,8 +365,10 @@ class SparseMLASm120WorkspaceRequirement:
     Attributes
     ----------
     size_bytes : int
-        Minimum byte capacity required for a contiguous ``uint8``
-        ``workspace_buffer`` whose base address is aligned to ``alignment``.
+        Required byte capacity for a contiguous ``uint8`` ``workspace_buffer``
+        whose base address is aligned to ``alignment`` (exact minimum for
+        ``capture_range=False``; sufficient upper bound over ``1..num_tokens``
+        for ``capture_range=True``).
     alignment : int
         Required base alignment in bytes (the least common multiple of the
         alignments and element sizes of all slices carved from
@@ -514,7 +516,9 @@ def get_sparse_mla_sm120_workspace_requirement(
     Returns
     -------
     SparseMLASm120WorkspaceRequirement
-        Minimum ``size_bytes`` and base ``alignment`` required for
+        Required ``size_bytes`` (exact minimum when ``capture_range=False``;
+        sufficient upper bound over ``1..num_tokens`` when
+        ``capture_range=True``) and base ``alignment`` for
         ``workspace_buffer``.
 
     Notes
@@ -643,7 +647,9 @@ def get_sparse_mla_sm120_workspace_size_bytes(
     Returns
     -------
     int
-        Minimum workspace capacity in bytes.
+        Required workspace capacity in bytes (exact minimum when
+        ``capture_range=False``; sufficient upper bound over ``1..num_tokens``
+        when ``capture_range=True``).
     """
     from ._prepared import query_functional_workspace
 

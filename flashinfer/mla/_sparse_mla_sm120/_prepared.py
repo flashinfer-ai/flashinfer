@@ -848,8 +848,29 @@ def _resolve_cuda_device(
             raise ValueError(f"CUDA device index must be non-negative, got {device}")
         if not torch.cuda.is_available():
             raise ValueError("SM120 sparse MLA workspace sizing requires a CUDA device")
+        # Check before torch.device(...) so 8-bit DeviceIndex narrowing cannot wrap >= 256.
+        if device >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device index out of range: cuda:{device}")
         resolved = torch.device("cuda", device)
     else:
+        if isinstance(device, str):
+            dev_type, sep, idx_str = device.partition(":")
+            if sep and dev_type == "cuda":
+                try:
+                    raw_idx: Optional[int] = int(idx_str)
+                except ValueError:
+                    raw_idx = None
+                if raw_idx is not None:
+                    if raw_idx < 0:
+                        raise ValueError(
+                            f"CUDA device index must be non-negative, got {raw_idx}"
+                        )
+                    if not torch.cuda.is_available():
+                        raise ValueError(
+                            "SM120 sparse MLA workspace sizing requires a CUDA device"
+                        )
+                    if raw_idx >= torch.cuda.device_count():
+                        raise ValueError(f"CUDA device index out of range: {device}")
         resolved = torch.device(device)
         if resolved.type != "cuda":
             raise ValueError(
@@ -863,7 +884,7 @@ def _resolve_cuda_device(
         raise ValueError(f"CUDA device index out of range: {resolved}")
     if not is_sm12x_supported(resolved):
         raise ValueError(
-            "SM120 sparse MLA requires SM120a (CUDA >= 12.8) or SM121a (CUDA >= 13.0)"
+            "SM120 sparse MLA requires SM120a (CUDA >= 12.8) or SM121a (CUDA >= 12.9)"
         )
     return resolved
 
