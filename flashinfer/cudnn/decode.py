@@ -77,8 +77,9 @@ _FP8_SCALE_UIDS = (
     UIDs.S_DESCALE_UID.value,
     UIDs.O_SCALE_UID.value,
 )
-# Device scalars for Python-float descales, keyed by (device, value). Entries
-# are never evicted: a captured graph holds their raw pointers.
+# Device scalars for Python-float descales, keyed by (device, value). A
+# published entry is never replaced or evicted: a captured graph holds its raw
+# pointer, and the cache holds the only reference keeping it alive.
 _scalar_scales: dict = {}
 _SCALAR_SCALES_MAX = 1024
 
@@ -97,7 +98,9 @@ def _device_scalar(value: float, device: torch.device) -> torch.Tensor:
         # Wait for the fill once, so every stream (and a graph captured on a
         # side stream) can read the entry without ordering against this one.
         torch.cuda.current_stream(device).synchronize()
-        _scalar_scales[key] = t
+        # Insert-if-absent: a concurrent miss that published first wins, and
+        # this call returns that entry.
+        t = _scalar_scales.setdefault(key, t)
     return t
 
 

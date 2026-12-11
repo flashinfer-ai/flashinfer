@@ -390,6 +390,64 @@ def test_cudnn_wrapper_fp8_captured_scalar_scales_add_no_kernels():
     assert not fills, fills
 
 
+def test_cudnn_wrapper_fp8_late_cold_miss_keeps_captured_scale(monkeypatch):
+    """Two cold misses race on one scale value: the first publishes and a graph
+    captures its pointer; the second (whose lookup missed before that publish)
+    must not replace the entry, or the captured buffer is freed and reused."""
+    batch_size, kv_len, page_size, hq, hkv, d = 2, 256, 16, 8, 2, 128
+    q, kv, indptr, indices, last, kv_lens = _paged_case(
+        batch_size, kv_len, page_size, hq, hkv, d
+    )
+    q8, q_scale = _quantize(q)
+    kv8, kv_scale = _quantize(kv)
+    wrapper = _wrapper("HND", True, batch_size, indices.numel())
+    wrapper.plan(
+        indptr,
+        indices,
+        last,
+        hq,
+        hkv,
+        d,
+        page_size,
+        q_data_type=FP8,
+        kv_data_type=FP8,
+        o_data_type=torch.bfloat16,
+    )
+    out = torch.empty(q8.shape, dtype=torch.bfloat16, device="cuda")
+    fresh = q_scale * 1.000244140625  # not used anywhere else
+    kwargs = dict(q_scale=fresh, k_scale=kv_scale, v_scale=kv_scale, out=out)
+    wrapper.run(q8, kv8, **kwargs)  # first cold miss publishes the entry
+    first = next(t for k, t in cudnn_decode._scalar_scales.items() if k[1] == fresh)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(q8, kv8, **kwargs)
+    torch.cuda.synchronize()
+
+    class StaleLookup(dict):
+        """The second miss: its lookup ran before the first publish."""
+
+        def get(self, key, default=None):
+            return default if key[1] == fresh else super().get(key, default)
+
+    monkeypatch.setattr(
+        cudnn_decode, "_scalar_scales", StaleLookup(cudnn_decode._scalar_scales)
+    )
+    second = cudnn_decode._device_scalar(fresh, first.device)
+    assert second is first
+    assert dict.get(cudnn_decode._scalar_scales, (first.device, fresh)) is first
+    del first, second
+    # Grab any freed small blocks with NaN, then replay the capture.
+    poison = [torch.full((1,), float("nan"), device="cuda") for _ in range(256)]
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    del poison
+    ref, _ = _reference(
+        q8.float() * fresh, kv8.float() * kv_scale, indptr, indices, kv_lens, d**-0.5
+    )
+    _assert_close_fp8(out, ref)
+
+
 def test_cudnn_wrapper_fp8_first_scalar_scale_use_inside_capture():
     """A scale value first seen during capture is filled on the capture stream
     (no host sync, which would invalidate the capture) and is not cached."""
