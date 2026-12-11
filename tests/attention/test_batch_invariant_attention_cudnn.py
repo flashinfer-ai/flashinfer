@@ -915,8 +915,9 @@ def test_cuda_graph_decode_wrapper_follows_replans(q_len):
 
 
 def test_cuda_graph_decode_full_replan_checks_page_indices():
-    """A full plan() after the first plan of a use_cuda_graph=True wrapper range-checks its own page indices: a negative
-    index is refused, and an index past the pool is held against the pool at run(), not against the first plan's."""
+    """A full decode plan() after the capture of a use_cuda_graph=True wrapper range-checks its page indices before it
+    writes the captured tables: a negative index, or one past the page pool of the wrapper's runs, is refused and the
+    replay keeps the previous plan's bits."""
     d, dtype, B = 128, torch.bfloat16, 2
     cache, perm, q = _graph_pool(d, dtype, B)
     i32 = dict(dtype=torch.int32, device="cuda")
@@ -931,18 +932,49 @@ def test_cuda_graph_decode_full_replan_checks_page_indices():
         batch_invariant=True,
     )
     opts = dict(data_type=dtype, q_data_type=dtype)
-    small = torch.arange(_GRAPH_POOL, **i32) % 8
-    w.plan(*_graph_tables([40, 20], small), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
-    w.run(q, cache)
-    indptr, indices, last = _graph_tables([40, 20], small)
+    indptr, indices, last = _graph_tables([40, 20], perm)
+    w.plan(indptr, indices, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    out = torch.empty_like(q)
+    graph = _capture(lambda: w.run(q, cache, out=out))
+    graph.replay()
+    torch.cuda.synchronize()
+    ref = out.clone()
+    for bad_page in (-1, _GRAPH_POOL, _GRAPH_POOL + 5):
+        bad = indices.clone()
+        bad[1] = bad_page
+        with pytest.raises(BatchInvariantUnsupportedError, match="page"):
+            w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+        out.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), bad_page
+
+
+def test_cuda_graph_prefill_later_plans_trust_the_table():
+    """A use_cuda_graph=True paged prefill range-checks its page indices at its first plan only: a later plan reads
+    none back to the host."""
+    d, dtype, B, cap = 128, torch.bfloat16, 2, 256
+    cache, perm, q = _graph_pool(d, dtype, cap)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        max_total_num_rows=cap,
+        backend="auto",
+        batch_invariant=True,
+    )
+    opts = dict(causal=True, q_data_type=dtype, kv_data_type=dtype)
+    qo = torch.tensor([0, 40, 60], **i32)
+    indptr, indices, last = _graph_tables([40, 20], perm)
+    w.plan(qo, indptr, indices, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
     bad = indices.clone()
-    bad[1] = -1
-    with pytest.raises(BatchInvariantUnsupportedError, match="negative page index"):
-        w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
-    bad[1] = _GRAPH_POOL + 5
-    w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
-    with pytest.raises(BatchInvariantUnsupportedError, match="page pool"):
-        w.run(q, cache)
+    bad[1] = -1  # never run: the later plan trusts it
+    w.plan(qo, indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
 
 
 def test_ragged_strided_channels_are_refused():

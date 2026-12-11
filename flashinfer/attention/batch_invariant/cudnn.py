@@ -863,9 +863,12 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
-            # a full plan checks its page indices; only the fast replan of a captured wrapper trusts its table
+            # a captured wrapper's later plans trust the table (prefill, and the fast decode replan); a full decode replan
+            # checks it, since a replay reads it without a run() in between
             if not sizing and not (
-                self.graph and self._fixed is not None and keep_format
+                self.graph
+                and self._fixed is not None
+                and (keep_format or self.kind != "decode")
             ):
                 if int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1]):
                     raise unsupported(
@@ -1157,6 +1160,13 @@ class CudnnBatchInvariantAttention:
                 CLASS,
                 f"{total} query rows over a capacity of {f['rows']}",
                 "max_total_num_rows (or the first plan's rows) of the use_cuda_graph=True wrapper",
+            )
+        pool = f.get("pool")
+        if self.kind == "decode" and pool is not None and max_page >= pool:
+            raise unsupported(
+                CLASS,
+                f"page index {max_page} over the {pool}-page pool of the wrapper's runs",
+                "page indices within the page pool the captured launch reads",
             )
         g = f["dev"]
         nb = dict(non_blocking=True)
@@ -1525,6 +1535,10 @@ class CudnnBatchInvariantAttention:
                 raise unsupported(
                     CLASS, f"a K / V cache {tuple(x.shape)} on {x.device}", want
                 )
+        if self.graph and self._fixed is not None and self.kind != "ragged":
+            self._fixed["pool"] = min(
+                k.shape[0], v.shape[0]
+            )  # a full decode replan is held to it
 
     # ------------------------------------------------------------------ the cuDNN graph
     def _kv_view(self, x: torch.Tensor, fp4: bool = False, unit: bool = False):
