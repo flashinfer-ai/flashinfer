@@ -16,13 +16,13 @@ if constexpr (kSwapABRequested) {
       const uint32_t a = half * kSwapABHalfAccumPerThread + chunk * 4;
       const uint32_t col = wg_l1_out_n_idx + half * 32 + warp_idx_in_wg * 8 + row_idx;
       if (row0 < valid_m)
-        write_intermediate(row0, col,
-                           situ(final_accum[a] * l1_global_scale,
-                                final_accum[a + 2] * l1_global_scale));
+        write_intermediate(
+            row0, col,
+            situ(final_accum[a] * l1_global_scale, final_accum[a + 2] * l1_global_scale));
       if (row1 < valid_m)
-        write_intermediate(row1, col,
-                           situ(final_accum[a + 1] * l1_global_scale,
-                                final_accum[a + 3] * l1_global_scale));
+        write_intermediate(
+            row1, col,
+            situ(final_accum[a + 1] * l1_global_scale, final_accum[a + 3] * l1_global_scale));
     }
   }
 } else {
@@ -32,20 +32,20 @@ if constexpr (kSwapABRequested) {
     const uint32_t up = gate + 4;
     const uint32_t col = wg_l1_out_n_idx + p * 8 + col_idx * 2;
     if (row_offset_r0 < valid_m) {
-      write_intermediate(row_offset_r0, col,
-                         situ(final_accum[gate] * l1_global_scale,
-                              final_accum[up] * l1_global_scale));
-      write_intermediate(row_offset_r0, col + 1,
-                         situ(final_accum[gate + 1] * l1_global_scale,
-                              final_accum[up + 1] * l1_global_scale));
+      write_intermediate(
+          row_offset_r0, col,
+          situ(final_accum[gate] * l1_global_scale, final_accum[up] * l1_global_scale));
+      write_intermediate(
+          row_offset_r0, col + 1,
+          situ(final_accum[gate + 1] * l1_global_scale, final_accum[up + 1] * l1_global_scale));
     }
     if (row_offset_r1 < valid_m) {
-      write_intermediate(row_offset_r1, col,
-                         situ(final_accum[gate + 2] * l1_global_scale,
-                              final_accum[up + 2] * l1_global_scale));
-      write_intermediate(row_offset_r1, col + 1,
-                         situ(final_accum[gate + 3] * l1_global_scale,
-                              final_accum[up + 3] * l1_global_scale));
+      write_intermediate(
+          row_offset_r1, col,
+          situ(final_accum[gate + 2] * l1_global_scale, final_accum[up + 2] * l1_global_scale));
+      write_intermediate(
+          row_offset_r1, col + 1,
+          situ(final_accum[gate + 3] * l1_global_scale, final_accum[up + 3] * l1_global_scale));
     }
   }
 }
@@ -114,8 +114,7 @@ if (quantize_rows) {
     square_sum = __shfl_sync(0xffffffffu, square_sum, 0);
 #endif
     const float rms = sqrtf(square_sum / kIntermediateHidden);
-    const float clip =
-        __bfloat162float(__float2bfloat16_rn(threshold / fmaxf(rms, threshold)));
+    const float clip = __bfloat162float(__float2bfloat16_rn(threshold / fmaxf(rms, threshold)));
 
 #pragma unroll
     for (uint32_t group = 0; group < kIntermediateHidden / kFp8Block; ++group) {

@@ -84,9 +84,9 @@ def test_weight_transform_rejects_mismatched_scales():
 def test_fp8_block_weight_transform_layout_and_trailer_scales():
     e, h, i = 2, 512, 256
     w1 = torch.ones((e, 2 * i, h), dtype=torch.float8_e4m3fn)
-    s1 = torch.arange(1, e * (2 * i // 128) * (h // 128) + 1, dtype=torch.float32).reshape(
-        e, 2 * i // 128, h // 128
-    )
+    s1 = torch.arange(
+        1, e * (2 * i // 128) * (h // 128) + 1, dtype=torch.float32
+    ).reshape(e, 2 * i // 128, h // 128)
     w2 = torch.ones((e, h, i), dtype=torch.float8_e4m3fn)
     s2 = torch.arange(1, e * (h // 128) * (i // 128) + 1, dtype=torch.float32).reshape(
         e, h // 128, i // 128
@@ -96,6 +96,11 @@ def test_fp8_block_weight_transform_layout_and_trailer_scales():
     assert l1.shape == (e, (2 * i // 128) * (h // 128), FP8_BLOCK_TILE_BYTES)
     assert l2.shape == (e, (h // 128) * (i // 128), FP8_BLOCK_TILE_BYTES)
     # Verify L2 8-byte FP32 trailer stores the exact block scale for both halves
-    l2_scales = l2[..., 16384:16392].contiguous().view(torch.float32).reshape(e, h // 128, i // 128, 2)
+    l2_scales = (
+        l2[..., 16384:16392]
+        .contiguous()
+        .view(torch.float32)
+        .reshape(e, h // 128, i // 128, 2)
+    )
     assert torch.equal(l2_scales[..., 0], s2)
     assert torch.equal(l2_scales[..., 1], s2)

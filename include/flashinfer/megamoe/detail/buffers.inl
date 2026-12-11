@@ -5,9 +5,10 @@ const auto buffers = layout::MegaMoEBuffers(
     sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk, kHidden,
     kIntermediateHidden, kNumMaxPoolTokens, kNumPaddedSFPoolTokens, kNumRemoteNodes
 #if defined(FI_MEGAMOE_HPC_TP_PARTIALS)
-    , kNumLocalRanks
+    ,
+    kNumLocalRanks
 #endif
-    );
+);
 #else
 const auto buffers = layout::MegaMoEBuffers(
     sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk, kHidden,

@@ -40,18 +40,17 @@ const int64_t compact_idx_offset_raw = static_cast<int64_t>(math::align<uint64_t
 const int64_t compact_weights_offset_raw = static_cast<int64_t>(math::align<uint64_t>(
     static_cast<uint64_t>(compact_idx_offset_raw) + static_cast<uint64_t>(num_tokens) * kIdxBytes,
     16u));
-const int64_t compact_ctrl_offset_raw = static_cast<int64_t>(math::align<uint64_t>(
-    static_cast<uint64_t>(compact_weights_offset_raw) +
-        static_cast<uint64_t>(num_tokens) * kWeightBytes,
-    16u));
+const int64_t compact_ctrl_offset_raw =
+    static_cast<int64_t>(math::align<uint64_t>(static_cast<uint64_t>(compact_weights_offset_raw) +
+                                                   static_cast<uint64_t>(num_tokens) * kWeightBytes,
+                                               16u));
 const uint64_t compact_remote_put_bytes =
     math::align<uint64_t>(static_cast<uint64_t>(compact_ctrl_offset_raw) + 16u, 16u);
 const bool use_compact_remote_put =
     (kNumRemoteNodes > 0) && (num_tokens <= kCompactPutMaxTokens) &&
     (kNumMaxTokensPerRank > kCompactPutMaxTokens) &&
     (compact_remote_put_bytes <= static_cast<uint64_t>(sf_block_offset));
-const int64_t remote_sf_offset =
-    use_compact_remote_put ? compact_sf_offset_raw : sf_block_offset;
+const int64_t remote_sf_offset = use_compact_remote_put ? compact_sf_offset_raw : sf_block_offset;
 const int64_t remote_idx_offset =
     use_compact_remote_put ? compact_idx_offset_raw : idx_block_offset;
 const int64_t remote_weights_offset =

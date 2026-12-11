@@ -87,13 +87,13 @@ using interleaved_scheduler_t =
 constexpr uint32_t kNumRoutedL1BlockNs = L1_SHAPE_N / BLOCK_N;
 constexpr uint32_t kNumRoutedL2BlockNs = L2_SHAPE_N / BLOCK_N;
 #if defined(FI_MEGAMOE_HPC_RMS_CLIP)
-FI_MEGAMOE_STATIC_ASSERT(kBlockScaledFP8Weights && BLOCK_N == 256 &&
-                             kIntermediateHidden <= 1024 && kNumRoutedL1BlockNs < 63,
+FI_MEGAMOE_STATIC_ASSERT(kBlockScaledFP8Weights&& BLOCK_N == 256 && kIntermediateHidden <= 1024 &&
+                             kNumRoutedL1BlockNs < 63,
                          "HPC RMSClip needs block FP8 and a complete intermediate row");
 constexpr uint64_t kL1TilesWrittenMask = (1ull << kNumRoutedL1BlockNs) - 1ull;
 constexpr uint64_t kRmsClipReadyBit = 1ull << 63;
-auto* hpc_clip_intermediate = reinterpret_cast<nv_bfloat16*>(math::align<uint64_t>(
-    reinterpret_cast<uint64_t>(buffers.remote.get_end_ptr()), 128));
+auto* hpc_clip_intermediate = reinterpret_cast<nv_bfloat16*>(
+    math::align<uint64_t>(reinterpret_cast<uint64_t>(buffers.remote.get_end_ptr()), 128));
 #endif
 constexpr bool kSplitMDecodedWeightReuse =
     BLOCK_M == 128 && BLOCK_N == 128 && kNumEpilogueWarpgroups == 2;
@@ -151,11 +151,10 @@ constexpr bool kDoubleDecodedB = (kWeightTileBytes == 8704) && !kSwapABRequested
                                  !kSplitMDecodedWeightReuse && !kSplitDecodeWarps &&
                                  !kInKernelWeightCopy;
 constexpr uint32_t kNumDecodedBStages =
-    kWeightTileBytes == 8704
-        ? ((kSplitMDecodedWeightReuse || kSplitDecodeWarps || kDoubleDecodedB)
-               ? 2u
-               : (kUseRSOperand ? 0u : 1u))
-        : 0u;
+    kWeightTileBytes == 8704 ? ((kSplitMDecodedWeightReuse || kSplitDecodeWarps || kDoubleDecodedB)
+                                    ? 2u
+                                    : (kUseRSOperand ? 0u : 1u))
+                             : 0u;
 // Only the split hands decoded tiles between warps, so only it needs the
 // ring's barriers; every other plan decodes and consumes in one warp.
 constexpr uint32_t kNumBRingStages = kSplitDecodeWarps ? 2u : 0u;
@@ -179,18 +178,17 @@ FI_MEGAMOE_STATIC_ASSERT(L1_SHAPE_N % kBTileRows == 0 && L2_SHAPE_N % kBTileRows
 #if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
 constexpr uint32_t kLogicalWeightHidden = FI_MEGAMOE_HPC_LOGICAL_HIDDEN;
 FI_MEGAMOE_STATIC_ASSERT(kBlockScaledFP8Weights && !kInKernelWeightCopy && kNumNodes == 2 &&
-                             kNumRanks == 16 && BLOCK_M == 64 && BLOCK_N == 256 && !kSwapABRequested,
+                             kNumRanks == 16 && BLOCK_M == 64 && BLOCK_N == 256 &&
+                             !kSwapABRequested,
                          "logical-H weights require block-FP8 EP16 BM64");
 FI_MEGAMOE_STATIC_ASSERT(kLogicalWeightHidden > 0 && kLogicalWeightHidden < kHidden &&
                              kLogicalWeightHidden % BLOCK_N == 0,
                          "logical-H weights require whole output blocks");
 // TMA and the independent scale load must resolve the same physical record.
 const auto fp8_weight_record = [&]<bool IsL2>(uint32_t expert, uint32_t n_tile,
-                                             uint32_t k_tile) -> const uint8_t* {
-  constexpr uint32_t kStoredN =
-      (IsL2 ? kLogicalWeightHidden : L1_SHAPE_N) / kBTileRows;
-  constexpr uint32_t kStoredK =
-      (IsL2 ? L2_SHAPE_K : kLogicalWeightHidden) / BLOCK_K;
+                                              uint32_t k_tile) -> const uint8_t* {
+  constexpr uint32_t kStoredN = (IsL2 ? kLogicalWeightHidden : L1_SHAPE_N) / kBTileRows;
+  constexpr uint32_t kStoredK = (IsL2 ? L2_SHAPE_K : kLogicalWeightHidden) / BLOCK_K;
   if (IsL2 ? n_tile >= kStoredN : k_tile >= kStoredK) return zero_weight_record;
   const uint64_t tile = (static_cast<uint64_t>(expert) * kStoredN + n_tile) * kStoredK + k_tile;
   return (IsL2 ? l2_weights : l1_weights) + tile * kBTileBytes;
@@ -436,9 +434,8 @@ constexpr uint32_t kDispatchGridSyncIndex = 0;
 constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
 // Counter-based push dispatch (single-node NVLink, no in-kernel weight copy).
-constexpr bool kPushDispatch =
-    kPushDispatchRequested && kUseInterleavedScheduler && (kNumRemoteNodes == 0) &&
-    !kInKernelWeightCopy;
+constexpr bool kPushDispatch = kPushDispatchRequested && kUseInterleavedScheduler &&
+                               (kNumRemoteNodes == 0) && !kInKernelWeightCopy;
 constexpr bool kNoCleanBarrier = kNoCleanBarrierRequested && kPushDispatch;
 constexpr uint32_t kNumPoolParitySlots = kNoCleanBarrier ? 2u : 1u;
 constexpr uint32_t kNumPoolBlocksTotal = kNumMaxPoolTokens / BLOCK_M;
@@ -709,8 +706,8 @@ if (warp_idx < kFirstDecodeWarp) {
               spin_dbg, ptx::ld_acq_sys(workspace.get_push_done_count_ptr()), push_done_target);
         }
         __syncwarp();
-        const uint32_t num_recv_tokens = static_cast<uint32_t>(
-            ptx::ld_volatile(recv_count_sum_ptr_p(dispatch_parity, sm_idx)));
+        const uint32_t num_recv_tokens =
+            static_cast<uint32_t>(ptx::ld_volatile(recv_count_sum_ptr_p(dispatch_parity, sm_idx)));
         const uint32_t num_blocks = math::ceil_div(num_recv_tokens, BLOCK_M);
         for (uint32_t b = lane_idx; b < num_blocks; b += 32)
           ptx::red_add_rel(
@@ -727,8 +724,8 @@ if (warp_idx < kFirstDecodeWarp) {
 
       // Stake out per-expert SM offsets via global atomic (fold empty source SMs into SM 0)
       const uint32_t num_source_sms = cute::max(
-          1u, cute::min(kNumSMs, math::ceil_div(num_tokens,
-                                                kNumActiveDispatchWarps * kNumTokensPerWarp)));
+          1u, cute::min(kNumSMs,
+                        math::ceil_div(num_tokens, kNumActiveDispatchWarps * kNumTokensPerWarp)));
       if (sm_idx < num_source_sms) {
         const uint64_t source_sm_credit =
             static_cast<uint64_t>(sm_idx == 0 ? kNumSMs - num_source_sms + 1u : 1u) << 32;
@@ -850,8 +847,8 @@ if (warp_idx < kFirstDecodeWarp) {
         if (cute::elect_one_sync()) {
           ptx::tma_load_1d(
               pull_buffer.get_base_ptr(),
-              sym_regions.map_input(input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(),
-                                    src_rank_idx),
+              sym_regions.map_input(
+                  input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), src_rank_idx),
               pull_mbarrier, kHidden);
         }
         __syncwarp();
@@ -964,9 +961,9 @@ if (warp_idx < kFirstDecodeWarp) {
               segment_start = segment_end;
               num_local = interleaved_scheduler.get_num_tokens(current_expert_idx);
               num_pulled = interleaved_scheduler.get_num_local_pulled(current_expert_idx);
-              num_remote =
-                  remote_pass ? interleaved_scheduler.get_num_remote_tokens(current_expert_idx)
-                              : 0u;
+              num_remote = remote_pass
+                               ? interleaved_scheduler.get_num_remote_tokens(current_expert_idx)
+                               : 0u;
               segment_end += remote_pass ? num_local - num_pulled + num_remote : num_pulled;
             }
             if (current_expert_idx >= kNumExpertsPerRank) break;
@@ -1183,22 +1180,21 @@ if (warp_idx < kFirstDecodeWarp) {
             constexpr auto cache_hint =
                 (kWeightTileBytes == 8704 || (kBlockScaledFP8Weights && !kSwapABRequested))
                     ? cute::TMA::CacheHintSm90::EVICT_NORMAL
-                    : ((kWeightTileBytes == 8448 && kNumRanks == 16 &&
-                        kNumMaxTokensPerRank == 2 && kBlockIsL2)
+                    : ((kWeightTileBytes == 8448 && kNumRanks == 16 && kNumMaxTokensPerRank == 2 &&
+                        kBlockIsL2)
                            ? cute::TMA::CacheHintSm90::EVICT_LAST
                            : cute::TMA::CacheHintSm90::EVICT_FIRST);
 #if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
             const auto* record = fp8_weight_record.template operator()<kBlockIsL2>(
                 local_expert_idx, n_block_idx * kNumTileLoads + i, k_block_idx);
 #else
-            const uint64_t n_tile_idx =
-                static_cast<uint64_t>(local_expert_idx) * kNumNTiles + n_block_idx * kNumTileLoads + i;
+            const uint64_t n_tile_idx = static_cast<uint64_t>(local_expert_idx) * kNumNTiles +
+                                        n_block_idx * kNumTileLoads + i;
             const uint64_t tile_idx = n_tile_idx * num_k_blocks + k_block_idx;
             const auto* record = b_base + tile_idx * kBTileBytes;
 #endif
-            ptx::tma_load_1d(smem_packed_b[stage_idx] + i * kSmemBTileBytes,
-                             record, full_barriers[stage_idx],
-                             kSmemBTileBytes, cache_hint);
+            ptx::tma_load_1d(smem_packed_b[stage_idx] + i * kSmemBTileBytes, record,
+                             full_barriers[stage_idx], kSmemBTileBytes, cache_hint);
           }
           full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_PACKED_B_SIZE_PER_STAGE);
         }
@@ -1459,8 +1455,8 @@ if (warp_idx < kFirstDecodeWarp) {
         for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++k) {
           auto desc_a = mma::sm90::make_smem_desc(
               smem_a[s_idx] + row_block_offset * BLOCK_K + k * WGMMA::K, 1);
-          auto desc_b = mma::sm90::make_smem_desc(
-              smem_b[dec_slot] + wg_n_idx * BLOCK_K + k * WGMMA::K, 1);
+          auto desc_b =
+              mma::sm90::make_smem_desc(smem_b[dec_slot] + wg_n_idx * BLOCK_K + k * WGMMA::K, 1);
           WGMMA::wgmma(desc_a, desc_b, accum, k);
         }
         ptx::warpgroup_commit_batch();
@@ -1513,398 +1509,205 @@ if (warp_idx < kFirstDecodeWarp) {
       arrive_empty_barrier(prev_stage);
       promote_accum(prev_s0, prev_s1);
     } else
-    for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-      // BM128 split-M alternates two decoded slots keyed by the
-      // pipeline stage, because its paired warpgroups share the same
-      // N range and one must not overwrite a tile the other is still
-      // reading. Every other plan decodes and consumes inside one
-      // iteration and has a single slot.
-      const uint32_t b_slot =
-          kDirectFP8Weights
-              ? stage_idx
-              : (kSplitDecodeWarps ? b_ring_idx : (kSplitMDecodedWeightReuse ? stage_idx : 0u));
-      {
-        if constexpr (kSplitDecodeWarps) {
-          // The decode warps own the packed stage and its release,
-          // so wait on the decoded tile rather than the TMA.
-          decoded_full_barriers[b_ring_idx]->wait(b_ring_phase);
-        } else {
-          full_barriers[stage_idx]->wait(phase);
+      for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+        // BM128 split-M alternates two decoded slots keyed by the
+        // pipeline stage, because its paired warpgroups share the same
+        // N range and one must not overwrite a tile the other is still
+        // reading. Every other plan decodes and consumes inside one
+        // iteration and has a single slot.
+        const uint32_t b_slot =
+            kDirectFP8Weights
+                ? stage_idx
+                : (kSplitDecodeWarps ? b_ring_idx : (kSplitMDecodedWeightReuse ? stage_idx : 0u));
+        {
+          if constexpr (kSplitDecodeWarps) {
+            // The decode warps own the packed stage and its release,
+            // so wait on the decoded tile rather than the TMA.
+            decoded_full_barriers[b_ring_idx]->wait(b_ring_phase);
+          } else {
+            full_barriers[stage_idx]->wait(phase);
+          }
         }
-      }
-      if constexpr (kUseInterleavedScheduler) {
-        if (k_block_idx == 0) interleaved_scheduler.release_task_info(lane_idx);
-      }
-      if constexpr (!kUseRSOperand and !kSplitDecodeWarps) decode_b_stage(stage_idx, b_slot);
+        if constexpr (kUseInterleavedScheduler) {
+          if (k_block_idx == 0) interleaved_scheduler.release_task_info(lane_idx);
+        }
+        if constexpr (!kUseRSOperand and !kSplitDecodeWarps) decode_b_stage(stage_idx, b_slot);
 
-      const auto smem_b_wg_ptr = [&]() {
-        return smem_b[b_slot] + wg_n_idx * BLOCK_K;
-      };
+        const auto smem_b_wg_ptr = [&]() { return smem_b[b_slot] + wg_n_idx * BLOCK_K; };
 
-      // Read SF (must precede warpgroup_arrive)
-      float sfb_gate = 1.0f, sfb_up = 1.0f;
-      if constexpr (kBlockScaledFP8Weights) {
-        constexpr uint32_t kNumTileLoads = LOAD_BLOCK_N / kBTileRows;
+        // Read SF (must precede warpgroup_arrive)
+        float sfb_gate = 1.0f, sfb_up = 1.0f;
+        if constexpr (kBlockScaledFP8Weights) {
+          constexpr uint32_t kNumTileLoads = LOAD_BLOCK_N / kBTileRows;
 #if defined(FI_MEGAMOE_HPC_LOGICAL_HIDDEN)
-        const auto* record = fp8_weight_record.template operator()<kBlockIsL2>(
-            local_expert_idx, n_block_idx * kNumTileLoads + wg_n_idx / kBTileRows, k_block_idx);
+          const auto* record = fp8_weight_record.template operator()<kBlockIsL2>(
+              local_expert_idx, n_block_idx * kNumTileLoads + wg_n_idx / kBTileRows, k_block_idx);
 #else
-        constexpr uint32_t kShapeN = kBlockIsL2 ? L2_SHAPE_N : L1_SHAPE_N;
-        constexpr uint32_t kNumNTiles = kShapeN / kBTileRows;
-        const uint64_t b_tile_idx =
-            (static_cast<uint64_t>(local_expert_idx) * kNumNTiles +
-             static_cast<uint64_t>(n_block_idx) * kNumTileLoads + wg_n_idx / kBTileRows) *
-                num_k_blocks +
-            k_block_idx;
-        const auto* record = (kBlockIsL2 ? l2_weights : l1_weights) + b_tile_idx * kBTileBytes;
+          constexpr uint32_t kShapeN = kBlockIsL2 ? L2_SHAPE_N : L1_SHAPE_N;
+          constexpr uint32_t kNumNTiles = kShapeN / kBTileRows;
+          const uint64_t b_tile_idx =
+              (static_cast<uint64_t>(local_expert_idx) * kNumNTiles +
+               static_cast<uint64_t>(n_block_idx) * kNumTileLoads + wg_n_idx / kBTileRows) *
+                  num_k_blocks +
+              k_block_idx;
+          const auto* record = (kBlockIsL2 ? l2_weights : l1_weights) + b_tile_idx * kBTileBytes;
 #endif
-        const auto* sfb_ptr = reinterpret_cast<const float*>(record + 16384u);
-        if (scale_after_loop) {
-          sfb_gate = kNumNodes > 1 ? __ldcv(sfb_ptr) : __ldcg(sfb_ptr);
-          sfb_up = kNumNodes > 1 ? __ldcv(sfb_ptr + 1u) : __ldcg(sfb_ptr + 1u);
-        } else {
-          const float2 sfb2 = __ldg(reinterpret_cast<const float2*>(sfb_ptr));
-          sfb_gate = sfb2.x;
-          sfb_up = sfb2.y;
+          const auto* sfb_ptr = reinterpret_cast<const float*>(record + 16384u);
+          if (scale_after_loop) {
+            sfb_gate = kNumNodes > 1 ? __ldcv(sfb_ptr) : __ldcg(sfb_ptr);
+            sfb_up = kNumNodes > 1 ? __ldcv(sfb_ptr + 1u) : __ldcg(sfb_ptr + 1u);
+          } else {
+            const float2 sfb2 = __ldg(reinterpret_cast<const float2*>(sfb_ptr));
+            sfb_gate = sfb2.x;
+            sfb_up = sfb2.y;
+          }
         }
-      }
-      const float scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + row_offset_r0);
-      const float scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + row_offset_r1);
-      float scale_a_0_hi = 0.0f;
-      float scale_a_1_hi = 0.0f;
-      if constexpr (kBlockIsL2 && kSplitMDecodedWeightReuse) {
-        scale_a_0_hi = ptx::ld_shared(smem_sfa[stage_idx] + kL2SFAHalfStride + row_offset_r0);
-        scale_a_1_hi = ptx::ld_shared(smem_sfa[stage_idx] + kL2SFAHalfStride + row_offset_r1);
-      }
+        const float scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + row_offset_r0);
+        const float scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + row_offset_r1);
+        float scale_a_0_hi = 0.0f;
+        float scale_a_1_hi = 0.0f;
+        if constexpr (kBlockIsL2 && kSplitMDecodedWeightReuse) {
+          scale_a_0_hi = ptx::ld_shared(smem_sfa[stage_idx] + kL2SFAHalfStride + row_offset_r0);
+          scale_a_1_hi = ptx::ld_shared(smem_sfa[stage_idx] + kL2SFAHalfStride + row_offset_r1);
+        }
 
-      if constexpr (!kBlockIsL2) {
-        if constexpr (kSwapABRequested) {
-          auto run_swap_ab_l1 = [&]<uint32_t N_SWAP>() {
-            using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-            constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-            FI_MEGAMOE_STATIC_ASSERT(kSwapABWeightHalves == 2,
-                                     "BN256 swapAB splits the weight tile into two halves");
-            float swap_accum[2][kSwapAccum];
+        if constexpr (!kBlockIsL2) {
+          if constexpr (kSwapABRequested) {
+            auto run_swap_ab_l1 = [&]<uint32_t N_SWAP>() {
+              using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
+              constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
+              FI_MEGAMOE_STATIC_ASSERT(kSwapABWeightHalves == 2,
+                                       "BN256 swapAB splits the weight tile into two halves");
+              float swap_accum[2][kSwapAccum];
 
-            using RSWGMMA = typename mma::sm90::FP8RSMMASelector<N_SWAP>::type;
-            uint32_t a_frags[kUseRSOperand ? 2 : 1][4][4];
-            const auto issue_half = [&](const uint32_t half) {
-              auto& a_frag = a_frags[kUseRSOperand ? half : 0];
-              if constexpr (kUseRSOperand) decode_rs_half(stage_idx, half, a_frag);
+              using RSWGMMA = typename mma::sm90::FP8RSMMASelector<N_SWAP>::type;
+              uint32_t a_frags[kUseRSOperand ? 2 : 1][4][4];
+              const auto issue_half = [&](const uint32_t half) {
+                auto& a_frag = a_frags[kUseRSOperand ? half : 0];
+                if constexpr (kUseRSOperand) decode_rs_half(stage_idx, half, a_frag);
 #pragma unroll
-              for (uint32_t i = 0; i < kSwapAccum; ++i)
-                ptx::warpgroup_fence_operand(swap_accum[half][i]);
-              ptx::warpgroup_arrive();
+                for (uint32_t i = 0; i < kSwapAccum; ++i)
+                  ptx::warpgroup_fence_operand(swap_accum[half][i]);
+                ptx::warpgroup_arrive();
 #pragma unroll
-              for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++k) {
+                for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++k) {
+                  if constexpr (kUseRSOperand) {
+                    auto desc_b = mma::sm90::make_smem_desc(smem_a[stage_idx] + k * RSWGMMA::K, 1);
+                    RSWGMMA::wgmma(a_frag[k], desc_b, swap_accum[half], k);
+                  } else {
+                    auto desc_a = mma::sm90::make_smem_desc(
+                        smem_b_wg_ptr() + half * 64u * BLOCK_K + k * SwapWGMMA::K, 1);
+                    auto desc_b =
+                        mma::sm90::make_smem_desc(smem_a[stage_idx] + k * SwapWGMMA::K, 1);
+                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum[half], k);
+                  }
+                }
+                ptx::warpgroup_commit_batch();
+#pragma unroll
+                for (uint32_t i = 0; i < kSwapAccum; ++i)
+                  ptx::warpgroup_fence_operand(swap_accum[half][i]);
+              };
+              const auto fence_frags = [&](const uint32_t half) {
                 if constexpr (kUseRSOperand) {
-                  auto desc_b = mma::sm90::make_smem_desc(smem_a[stage_idx] + k * RSWGMMA::K, 1);
-                  RSWGMMA::wgmma(a_frag[k], desc_b, swap_accum[half], k);
-                } else {
-                  auto desc_a = mma::sm90::make_smem_desc(
-                      smem_b_wg_ptr() + half * 64u * BLOCK_K + k * SwapWGMMA::K, 1);
-                  auto desc_b = mma::sm90::make_smem_desc(smem_a[stage_idx] + k * SwapWGMMA::K, 1);
-                  SwapWGMMA::wgmma(desc_a, desc_b, swap_accum[half], k);
+                  auto& a_frag = a_frags[half];
+#pragma unroll
+                  for (uint32_t slice = 0; slice < 4; ++slice)
+#pragma unroll
+                    for (uint32_t i = 0; i < 4; ++i)
+                      mma::sm90::warpgroup_fence_operand(a_frag[slice][i]);
                 }
-              }
-              ptx::warpgroup_commit_batch();
+              };
+              const auto accumulate_half = [&](const uint32_t half) {
 #pragma unroll
-              for (uint32_t i = 0; i < kSwapAccum; ++i)
-                ptx::warpgroup_fence_operand(swap_accum[half][i]);
-            };
-            const auto fence_frags = [&](const uint32_t half) {
-              if constexpr (kUseRSOperand) {
-                auto& a_frag = a_frags[half];
-#pragma unroll
-                for (uint32_t slice = 0; slice < 4; ++slice)
-#pragma unroll
-                  for (uint32_t i = 0; i < 4; ++i)
-                    mma::sm90::warpgroup_fence_operand(a_frag[slice][i]);
-              }
-            };
-            const auto accumulate_half = [&](const uint32_t half) {
-#pragma unroll
-              for (uint32_t i = 0; i < kSwapAccum / 4; ++i) {
-                const uint32_t accum_offset = half * kSwapABHalfAccumPerThread + i * 4;
-                const uint32_t token_0 = i * 8 + col_idx * 2;
-                const uint32_t token_1 = token_0 + 1;
-                if (token_0 < valid_m) {
-                  const float scale_0 = ptx::ld_shared(smem_sfa[stage_idx] + token_0);
-                  if constexpr (kBlockScaledFP8Weights) {
-                    final_accum[accum_offset + 0] +=
-                        (scale_0 * sfb_gate) * swap_accum[half][i * 4 + 0];
-                    final_accum[accum_offset + 2] +=
-                        (scale_0 * sfb_up) * swap_accum[half][i * 4 + 2];
-                  } else {
-                    final_accum[accum_offset + 0] += scale_0 * swap_accum[half][i * 4 + 0];
-                    final_accum[accum_offset + 2] += scale_0 * swap_accum[half][i * 4 + 2];
+                for (uint32_t i = 0; i < kSwapAccum / 4; ++i) {
+                  const uint32_t accum_offset = half * kSwapABHalfAccumPerThread + i * 4;
+                  const uint32_t token_0 = i * 8 + col_idx * 2;
+                  const uint32_t token_1 = token_0 + 1;
+                  if (token_0 < valid_m) {
+                    const float scale_0 = ptx::ld_shared(smem_sfa[stage_idx] + token_0);
+                    if constexpr (kBlockScaledFP8Weights) {
+                      final_accum[accum_offset + 0] +=
+                          (scale_0 * sfb_gate) * swap_accum[half][i * 4 + 0];
+                      final_accum[accum_offset + 2] +=
+                          (scale_0 * sfb_up) * swap_accum[half][i * 4 + 2];
+                    } else {
+                      final_accum[accum_offset + 0] += scale_0 * swap_accum[half][i * 4 + 0];
+                      final_accum[accum_offset + 2] += scale_0 * swap_accum[half][i * 4 + 2];
+                    }
+                  }
+                  if (token_1 < valid_m) {
+                    const float scale_1 = ptx::ld_shared(smem_sfa[stage_idx] + token_1);
+                    if constexpr (kBlockScaledFP8Weights) {
+                      final_accum[accum_offset + 1] +=
+                          (scale_1 * sfb_gate) * swap_accum[half][i * 4 + 1];
+                      final_accum[accum_offset + 3] +=
+                          (scale_1 * sfb_up) * swap_accum[half][i * 4 + 3];
+                    } else {
+                      final_accum[accum_offset + 1] += scale_1 * swap_accum[half][i * 4 + 1];
+                      final_accum[accum_offset + 3] += scale_1 * swap_accum[half][i * 4 + 3];
+                    }
                   }
                 }
-                if (token_1 < valid_m) {
-                  const float scale_1 = ptx::ld_shared(smem_sfa[stage_idx] + token_1);
-                  if constexpr (kBlockScaledFP8Weights) {
-                    final_accum[accum_offset + 1] +=
-                        (scale_1 * sfb_gate) * swap_accum[half][i * 4 + 1];
-                    final_accum[accum_offset + 3] +=
-                        (scale_1 * sfb_up) * swap_accum[half][i * 4 + 3];
-                  } else {
-                    final_accum[accum_offset + 1] += scale_1 * swap_accum[half][i * 4 + 1];
-                    final_accum[accum_offset + 3] += scale_1 * swap_accum[half][i * 4 + 3];
-                  }
-                }
+              };
+
+              if constexpr (kUseRSOperand || kDirectFP8Weights || kSplitDecodeWarps) {
+                issue_half(0);
+                issue_half(1);  // decodes under half 0's MMA
+                ptx::warpgroup_wait<1>();
+                fence_frags(0);
+                accumulate_half(0);
+                ptx::warpgroup_wait<0>();
+                fence_frags(1);
+                accumulate_half(1);
+              } else {
+                issue_half(0);
+                ptx::warpgroup_wait<0>();
+                accumulate_half(0);
+                issue_half(1);
+                ptx::warpgroup_wait<0>();
+                accumulate_half(1);
               }
+
+              arrive_empty_barrier(stage_idx);
             };
 
-            if constexpr (kUseRSOperand || kDirectFP8Weights || kSplitDecodeWarps) {
-              issue_half(0);
-              issue_half(1);  // decodes under half 0's MMA
-              ptx::warpgroup_wait<1>();
-              fence_frags(0);
-              accumulate_half(0);
-              ptx::warpgroup_wait<0>();
-              fence_frags(1);
-              accumulate_half(1);
-            } else {
-              issue_half(0);
-              ptx::warpgroup_wait<0>();
-              accumulate_half(0);
-              issue_half(1);
-              ptx::warpgroup_wait<0>();
-              accumulate_half(1);
-            }
-
-            arrive_empty_barrier(stage_idx);
-          };
-
-          if constexpr (BLOCK_M == 8) {
-            run_swap_ab_l1.template operator()<8>();
-          } else if constexpr (BLOCK_M == 16) {
-            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-            if (n_swap <= 8) {
+            if constexpr (BLOCK_M == 8) {
               run_swap_ab_l1.template operator()<8>();
+            } else if constexpr (BLOCK_M == 16) {
+              const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
+              if (n_swap <= 8) {
+                run_swap_ab_l1.template operator()<8>();
+              } else {
+                run_swap_ab_l1.template operator()<16>();
+              }
+            } else if constexpr (BLOCK_M == 24) {
+              const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
+              if (n_swap <= 8) {
+                run_swap_ab_l1.template operator()<8>();
+              } else if (n_swap <= 16) {
+                run_swap_ab_l1.template operator()<16>();
+              } else {
+                run_swap_ab_l1.template operator()<24>();
+              }
+            } else if constexpr (BLOCK_M == 32) {
+              const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
+              if (n_swap <= 8) {
+                run_swap_ab_l1.template operator()<8>();
+              } else if (n_swap <= 16) {
+                run_swap_ab_l1.template operator()<16>();
+              } else if (n_swap <= 24) {
+                run_swap_ab_l1.template operator()<24>();
+              } else {
+                run_swap_ab_l1.template operator()<32>();
+              }
             } else {
-              run_swap_ab_l1.template operator()<16>();
-            }
-          } else if constexpr (BLOCK_M == 24) {
-            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-            if (n_swap <= 8) {
-              run_swap_ab_l1.template operator()<8>();
-            } else if (n_swap <= 16) {
-              run_swap_ab_l1.template operator()<16>();
-            } else {
-              run_swap_ab_l1.template operator()<24>();
-            }
-          } else if constexpr (BLOCK_M == 32) {
-            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-            if (n_swap <= 8) {
-              run_swap_ab_l1.template operator()<8>();
-            } else if (n_swap <= 16) {
-              run_swap_ab_l1.template operator()<16>();
-            } else if (n_swap <= 24) {
-              run_swap_ab_l1.template operator()<24>();
-            } else {
-              run_swap_ab_l1.template operator()<32>();
+              FI_MEGAMOE_STATIC_ASSERT(
+                  BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32,
+                  "swapAB tile has no N_SWAP arm");
             }
           } else {
-            FI_MEGAMOE_STATIC_ASSERT(
-                BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32,
-                "swapAB tile has no N_SWAP arm");
-          }
-        } else {
-          float accum[kAccumPerThread];
+            float accum[kAccumPerThread];
 // Single per-128 K-block WGMMA group
-#pragma unroll
-          for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
-          ptx::warpgroup_arrive();
-#pragma unroll
-          for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++k) {
-            auto desc_a = mma::sm90::make_smem_desc(
-                smem_a[stage_idx] + row_block_offset * BLOCK_K + k * WGMMA::K, 1);
-            auto desc_b = mma::sm90::make_smem_desc(smem_b_wg_ptr() + k * WGMMA::K, 1);
-            WGMMA::wgmma(desc_a, desc_b, accum, k);
-          }
-          ptx::warpgroup_commit_batch();
-#pragma unroll
-          for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
-          ptx::warpgroup_wait<0>();
-
-          arrive_empty_barrier(stage_idx);
-
-// L1: gate/up alternate at gran=8 along N; each `i` block
-// of 8 cols belongs entirely to one of {gate, up}, so .x
-// and .y share the same scalar.
-#pragma unroll
-          for (uint32_t i = 0; i < kAccumPerThread / 4; ++i) {
-            const float sb = kBlockScaledFP8Weights ? ((i & 1u) ? sfb_up : sfb_gate) : 1.0f;
-            const float s0 = scale_a_0_lo * sb;
-            const float s1 = scale_a_1_lo * sb;
-            final_accum[i * 4 + 0] += s0 * accum[i * 4 + 0];
-            final_accum[i * 4 + 1] += s0 * accum[i * 4 + 1];
-            final_accum[i * 4 + 2] += s1 * accum[i * 4 + 2];
-            final_accum[i * 4 + 3] += s1 * accum[i * 4 + 3];
-          }
-        }
-      } else {
-        if constexpr (kSwapABRequested) {
-          FI_MEGAMOE_STATIC_ASSERT(kL2ActsSFGranK == 128,
-                                   "L2 swap-AB requires per-128 activation scales");
-          auto run_swap_ab_l2 = [&]<uint32_t N_SWAP>() {
-            using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-            constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-            FI_MEGAMOE_STATIC_ASSERT(kSwapABWeightHalves == 2,
-                                     "BN256 swapAB splits the weight tile into two halves");
-            float swap_accum[2][kSwapAccum];
-
-            using RSWGMMA = typename mma::sm90::FP8RSMMASelector<N_SWAP>::type;
-            uint32_t a_frags[kUseRSOperand ? 2 : 1][4][4];
-            const auto issue_half = [&](const uint32_t half) {
-              auto& a_frag = a_frags[kUseRSOperand ? half : 0];
-              if constexpr (kUseRSOperand) decode_rs_half(stage_idx, half, a_frag);
-#pragma unroll
-              for (uint32_t i = 0; i < kSwapAccum; ++i)
-                ptx::warpgroup_fence_operand(swap_accum[half][i]);
-              ptx::warpgroup_arrive();
-#pragma unroll
-              for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++k) {
-                if constexpr (kUseRSOperand) {
-                  auto desc_b = mma::sm90::make_smem_desc(smem_a[stage_idx] + k * RSWGMMA::K, 1);
-                  RSWGMMA::wgmma(a_frag[k], desc_b, swap_accum[half], k);
-                } else {
-                  auto desc_a = mma::sm90::make_smem_desc(
-                      smem_b_wg_ptr() + half * 64u * BLOCK_K + k * SwapWGMMA::K, 1);
-                  auto desc_b = mma::sm90::make_smem_desc(smem_a[stage_idx] + k * SwapWGMMA::K, 1);
-                  SwapWGMMA::wgmma(desc_a, desc_b, swap_accum[half], k);
-                }
-              }
-              ptx::warpgroup_commit_batch();
-#pragma unroll
-              for (uint32_t i = 0; i < kSwapAccum; ++i)
-                ptx::warpgroup_fence_operand(swap_accum[half][i]);
-            };
-            const auto fence_frags = [&](const uint32_t half) {
-              if constexpr (kUseRSOperand) {
-                auto& a_frag = a_frags[half];
-#pragma unroll
-                for (uint32_t slice = 0; slice < 4; ++slice)
-#pragma unroll
-                  for (uint32_t i = 0; i < 4; ++i)
-                    mma::sm90::warpgroup_fence_operand(a_frag[slice][i]);
-              }
-            };
-            const auto accumulate_half = [&](const uint32_t half) {
-#pragma unroll
-              for (uint32_t i = 0; i < kSwapAccum / 4; ++i) {
-                const uint32_t accum_offset = half * kSwapABHalfAccumPerThread + i * 4;
-                const uint32_t token_0 = i * 8 + col_idx * 2;
-                const uint32_t token_1 = token_0 + 1;
-                if (token_0 < valid_m) {
-                  const float scale_0 =
-                      ptx::ld_shared(smem_sfa[stage_idx] + token_0) * sfb_gate;
-                  final_accum[accum_offset + 0] += scale_0 * swap_accum[half][i * 4 + 0];
-                  final_accum[accum_offset + 2] += scale_0 * swap_accum[half][i * 4 + 2];
-                }
-                if (token_1 < valid_m) {
-                  const float scale_1 =
-                      ptx::ld_shared(smem_sfa[stage_idx] + token_1) * sfb_gate;
-                  final_accum[accum_offset + 1] += scale_1 * swap_accum[half][i * 4 + 1];
-                  final_accum[accum_offset + 3] += scale_1 * swap_accum[half][i * 4 + 3];
-                }
-              }
-            };
-
-            if constexpr (kUseRSOperand || kDirectFP8Weights || kSplitDecodeWarps) {
-              issue_half(0);
-              issue_half(1);  // decodes under half 0's MMA
-              ptx::warpgroup_wait<1>();
-              fence_frags(0);
-              accumulate_half(0);
-              ptx::warpgroup_wait<0>();
-              fence_frags(1);
-              accumulate_half(1);
-            } else {
-              issue_half(0);
-              ptx::warpgroup_wait<0>();
-              accumulate_half(0);
-              issue_half(1);
-              ptx::warpgroup_wait<0>();
-              accumulate_half(1);
-            }
-
-            arrive_empty_barrier(stage_idx);
-          };
-
-          if constexpr (BLOCK_M == 8) {
-            run_swap_ab_l2.template operator()<8>();
-          } else if constexpr (BLOCK_M == 16) {
-            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-            if (n_swap <= 8) {
-              run_swap_ab_l2.template operator()<8>();
-            } else {
-              run_swap_ab_l2.template operator()<16>();
-            }
-          } else if constexpr (BLOCK_M == 24) {
-            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-            if (n_swap <= 8) {
-              run_swap_ab_l2.template operator()<8>();
-            } else if (n_swap <= 16) {
-              run_swap_ab_l2.template operator()<16>();
-            } else {
-              run_swap_ab_l2.template operator()<24>();
-            }
-          } else if constexpr (BLOCK_M == 32) {
-            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-            if (n_swap <= 8) {
-              run_swap_ab_l2.template operator()<8>();
-            } else if (n_swap <= 16) {
-              run_swap_ab_l2.template operator()<16>();
-            } else if (n_swap <= 24) {
-              run_swap_ab_l2.template operator()<24>();
-            } else {
-              run_swap_ab_l2.template operator()<32>();
-            }
-          } else {
-            FI_MEGAMOE_STATIC_ASSERT(
-                BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32,
-                "swapAB tile has no N_SWAP arm");
-          }
-        } else {
-          float accum[kAccumPerThread];
-          const auto promote_l2_accum = [&](const float& scale_r0, const float& scale_r1) {
-#pragma unroll
-            for (uint32_t i = 0; i < kAccumPerThread / 4; ++i) {
-              final_accum[i * 4 + 0] += scale_r0 * accum[i * 4 + 0];
-              final_accum[i * 4 + 1] += scale_r0 * accum[i * 4 + 1];
-              final_accum[i * 4 + 2] += scale_r1 * accum[i * 4 + 2];
-              final_accum[i * 4 + 3] += scale_r1 * accum[i * 4 + 3];
-            }
-          };
-          if constexpr (kSplitMDecodedWeightReuse) {
-#pragma unroll
-            for (uint32_t sf_group = 0; sf_group < 2; ++sf_group) {
-#pragma unroll
-              for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
-              ptx::warpgroup_arrive();
-#pragma unroll
-              for (uint32_t k = 0; k < (BLOCK_K / 2) / WGMMA::K; ++k) {
-                const uint32_t k_off = sf_group * (BLOCK_K / 2) + k * WGMMA::K;
-                auto desc_a = mma::sm90::make_smem_desc(
-                    smem_a[stage_idx] + row_block_offset * BLOCK_K + k_off, 1);
-                auto desc_b = mma::sm90::make_smem_desc(smem_b_wg_ptr() + k_off, 1);
-                WGMMA::wgmma(desc_a, desc_b, accum, k);
-              }
-              ptx::warpgroup_commit_batch();
-#pragma unroll
-              for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
-              ptx::warpgroup_wait<0>();
-              if (sf_group == 0)
-                promote_l2_accum(scale_a_0_lo * sfb_gate, scale_a_1_lo * sfb_gate);
-              else
-                promote_l2_accum(scale_a_0_hi * sfb_gate, scale_a_1_hi * sfb_gate);
-            }
-            arrive_empty_barrier(stage_idx);
-          } else {
-// One per-128 scale permits a single four-instruction
-// WGMMA group and one accumulator promotion per K tile.
 #pragma unroll
             for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
             ptx::warpgroup_arrive();
@@ -1919,16 +1722,210 @@ if (warp_idx < kFirstDecodeWarp) {
 #pragma unroll
             for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
             ptx::warpgroup_wait<0>();
-            if constexpr (!kDirectFP8Weights) {
-              // All four warps must finish reading decoded B before the next K tile overwrites it.
-              ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-            }
+
             arrive_empty_barrier(stage_idx);
-            promote_l2_accum(scale_a_0_lo * sfb_gate, scale_a_1_lo * sfb_gate);
+
+// L1: gate/up alternate at gran=8 along N; each `i` block
+// of 8 cols belongs entirely to one of {gate, up}, so .x
+// and .y share the same scalar.
+#pragma unroll
+            for (uint32_t i = 0; i < kAccumPerThread / 4; ++i) {
+              const float sb = kBlockScaledFP8Weights ? ((i & 1u) ? sfb_up : sfb_gate) : 1.0f;
+              const float s0 = scale_a_0_lo * sb;
+              const float s1 = scale_a_1_lo * sb;
+              final_accum[i * 4 + 0] += s0 * accum[i * 4 + 0];
+              final_accum[i * 4 + 1] += s0 * accum[i * 4 + 1];
+              final_accum[i * 4 + 2] += s1 * accum[i * 4 + 2];
+              final_accum[i * 4 + 3] += s1 * accum[i * 4 + 3];
+            }
+          }
+        } else {
+          if constexpr (kSwapABRequested) {
+            FI_MEGAMOE_STATIC_ASSERT(kL2ActsSFGranK == 128,
+                                     "L2 swap-AB requires per-128 activation scales");
+            auto run_swap_ab_l2 = [&]<uint32_t N_SWAP>() {
+              using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
+              constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
+              FI_MEGAMOE_STATIC_ASSERT(kSwapABWeightHalves == 2,
+                                       "BN256 swapAB splits the weight tile into two halves");
+              float swap_accum[2][kSwapAccum];
+
+              using RSWGMMA = typename mma::sm90::FP8RSMMASelector<N_SWAP>::type;
+              uint32_t a_frags[kUseRSOperand ? 2 : 1][4][4];
+              const auto issue_half = [&](const uint32_t half) {
+                auto& a_frag = a_frags[kUseRSOperand ? half : 0];
+                if constexpr (kUseRSOperand) decode_rs_half(stage_idx, half, a_frag);
+#pragma unroll
+                for (uint32_t i = 0; i < kSwapAccum; ++i)
+                  ptx::warpgroup_fence_operand(swap_accum[half][i]);
+                ptx::warpgroup_arrive();
+#pragma unroll
+                for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++k) {
+                  if constexpr (kUseRSOperand) {
+                    auto desc_b = mma::sm90::make_smem_desc(smem_a[stage_idx] + k * RSWGMMA::K, 1);
+                    RSWGMMA::wgmma(a_frag[k], desc_b, swap_accum[half], k);
+                  } else {
+                    auto desc_a = mma::sm90::make_smem_desc(
+                        smem_b_wg_ptr() + half * 64u * BLOCK_K + k * SwapWGMMA::K, 1);
+                    auto desc_b =
+                        mma::sm90::make_smem_desc(smem_a[stage_idx] + k * SwapWGMMA::K, 1);
+                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum[half], k);
+                  }
+                }
+                ptx::warpgroup_commit_batch();
+#pragma unroll
+                for (uint32_t i = 0; i < kSwapAccum; ++i)
+                  ptx::warpgroup_fence_operand(swap_accum[half][i]);
+              };
+              const auto fence_frags = [&](const uint32_t half) {
+                if constexpr (kUseRSOperand) {
+                  auto& a_frag = a_frags[half];
+#pragma unroll
+                  for (uint32_t slice = 0; slice < 4; ++slice)
+#pragma unroll
+                    for (uint32_t i = 0; i < 4; ++i)
+                      mma::sm90::warpgroup_fence_operand(a_frag[slice][i]);
+                }
+              };
+              const auto accumulate_half = [&](const uint32_t half) {
+#pragma unroll
+                for (uint32_t i = 0; i < kSwapAccum / 4; ++i) {
+                  const uint32_t accum_offset = half * kSwapABHalfAccumPerThread + i * 4;
+                  const uint32_t token_0 = i * 8 + col_idx * 2;
+                  const uint32_t token_1 = token_0 + 1;
+                  if (token_0 < valid_m) {
+                    const float scale_0 = ptx::ld_shared(smem_sfa[stage_idx] + token_0) * sfb_gate;
+                    final_accum[accum_offset + 0] += scale_0 * swap_accum[half][i * 4 + 0];
+                    final_accum[accum_offset + 2] += scale_0 * swap_accum[half][i * 4 + 2];
+                  }
+                  if (token_1 < valid_m) {
+                    const float scale_1 = ptx::ld_shared(smem_sfa[stage_idx] + token_1) * sfb_gate;
+                    final_accum[accum_offset + 1] += scale_1 * swap_accum[half][i * 4 + 1];
+                    final_accum[accum_offset + 3] += scale_1 * swap_accum[half][i * 4 + 3];
+                  }
+                }
+              };
+
+              if constexpr (kUseRSOperand || kDirectFP8Weights || kSplitDecodeWarps) {
+                issue_half(0);
+                issue_half(1);  // decodes under half 0's MMA
+                ptx::warpgroup_wait<1>();
+                fence_frags(0);
+                accumulate_half(0);
+                ptx::warpgroup_wait<0>();
+                fence_frags(1);
+                accumulate_half(1);
+              } else {
+                issue_half(0);
+                ptx::warpgroup_wait<0>();
+                accumulate_half(0);
+                issue_half(1);
+                ptx::warpgroup_wait<0>();
+                accumulate_half(1);
+              }
+
+              arrive_empty_barrier(stage_idx);
+            };
+
+            if constexpr (BLOCK_M == 8) {
+              run_swap_ab_l2.template operator()<8>();
+            } else if constexpr (BLOCK_M == 16) {
+              const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
+              if (n_swap <= 8) {
+                run_swap_ab_l2.template operator()<8>();
+              } else {
+                run_swap_ab_l2.template operator()<16>();
+              }
+            } else if constexpr (BLOCK_M == 24) {
+              const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
+              if (n_swap <= 8) {
+                run_swap_ab_l2.template operator()<8>();
+              } else if (n_swap <= 16) {
+                run_swap_ab_l2.template operator()<16>();
+              } else {
+                run_swap_ab_l2.template operator()<24>();
+              }
+            } else if constexpr (BLOCK_M == 32) {
+              const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
+              if (n_swap <= 8) {
+                run_swap_ab_l2.template operator()<8>();
+              } else if (n_swap <= 16) {
+                run_swap_ab_l2.template operator()<16>();
+              } else if (n_swap <= 24) {
+                run_swap_ab_l2.template operator()<24>();
+              } else {
+                run_swap_ab_l2.template operator()<32>();
+              }
+            } else {
+              FI_MEGAMOE_STATIC_ASSERT(
+                  BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32,
+                  "swapAB tile has no N_SWAP arm");
+            }
+          } else {
+            float accum[kAccumPerThread];
+            const auto promote_l2_accum = [&](const float& scale_r0, const float& scale_r1) {
+#pragma unroll
+              for (uint32_t i = 0; i < kAccumPerThread / 4; ++i) {
+                final_accum[i * 4 + 0] += scale_r0 * accum[i * 4 + 0];
+                final_accum[i * 4 + 1] += scale_r0 * accum[i * 4 + 1];
+                final_accum[i * 4 + 2] += scale_r1 * accum[i * 4 + 2];
+                final_accum[i * 4 + 3] += scale_r1 * accum[i * 4 + 3];
+              }
+            };
+            if constexpr (kSplitMDecodedWeightReuse) {
+#pragma unroll
+              for (uint32_t sf_group = 0; sf_group < 2; ++sf_group) {
+#pragma unroll
+                for (uint32_t i = 0; i < kAccumPerThread; ++i)
+                  ptx::warpgroup_fence_operand(accum[i]);
+                ptx::warpgroup_arrive();
+#pragma unroll
+                for (uint32_t k = 0; k < (BLOCK_K / 2) / WGMMA::K; ++k) {
+                  const uint32_t k_off = sf_group * (BLOCK_K / 2) + k * WGMMA::K;
+                  auto desc_a = mma::sm90::make_smem_desc(
+                      smem_a[stage_idx] + row_block_offset * BLOCK_K + k_off, 1);
+                  auto desc_b = mma::sm90::make_smem_desc(smem_b_wg_ptr() + k_off, 1);
+                  WGMMA::wgmma(desc_a, desc_b, accum, k);
+                }
+                ptx::warpgroup_commit_batch();
+#pragma unroll
+                for (uint32_t i = 0; i < kAccumPerThread; ++i)
+                  ptx::warpgroup_fence_operand(accum[i]);
+                ptx::warpgroup_wait<0>();
+                if (sf_group == 0)
+                  promote_l2_accum(scale_a_0_lo * sfb_gate, scale_a_1_lo * sfb_gate);
+                else
+                  promote_l2_accum(scale_a_0_hi * sfb_gate, scale_a_1_hi * sfb_gate);
+              }
+              arrive_empty_barrier(stage_idx);
+            } else {
+// One per-128 scale permits a single four-instruction
+// WGMMA group and one accumulator promotion per K tile.
+#pragma unroll
+              for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
+              ptx::warpgroup_arrive();
+#pragma unroll
+              for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++k) {
+                auto desc_a = mma::sm90::make_smem_desc(
+                    smem_a[stage_idx] + row_block_offset * BLOCK_K + k * WGMMA::K, 1);
+                auto desc_b = mma::sm90::make_smem_desc(smem_b_wg_ptr() + k * WGMMA::K, 1);
+                WGMMA::wgmma(desc_a, desc_b, accum, k);
+              }
+              ptx::warpgroup_commit_batch();
+#pragma unroll
+              for (uint32_t i = 0; i < kAccumPerThread; ++i) ptx::warpgroup_fence_operand(accum[i]);
+              ptx::warpgroup_wait<0>();
+              if constexpr (!kDirectFP8Weights) {
+                // All four warps must finish reading decoded B before the next K tile overwrites
+                // it.
+                ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+              }
+              arrive_empty_barrier(stage_idx);
+              promote_l2_accum(scale_a_0_lo * sfb_gate, scale_a_1_lo * sfb_gate);
+            }
           }
         }
       }
-    }
 
     // The main loop is done: a redundant expert slot's planes, scales included,
     // are in place (see `load_global_scale`).
@@ -1960,8 +1957,8 @@ if (warp_idx < kFirstDecodeWarp) {
 
   // ---------------- COMBINE ----------------
   // Last-CTA TailSignal NVLink barrier: single atomic arrival + sys-scope wait.
-  comm::nvlink_tail_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
-                            kBeforeCombineReduceBarrierTag, kNumLocalRanks, true>(
+  comm::nvlink_tail_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads, kBeforeCombineReduceBarrierTag,
+                            kNumLocalRanks, true>(
       workspace.get_tail_cta_arrival_ptr(), workspace.get_tail_epoch_ptr(),
       workspace.get_tail_signal_ptr(), sym_buffer, epilogue_thread_idx,
       [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); });

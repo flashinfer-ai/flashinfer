@@ -66,7 +66,8 @@ const auto remote_pack_tokens = [&](const uint32_t& first_token, const uint32_t&
                 dst_sf[s] = src_sf[s];
             }
             if (lane_idx < kNumTopk) {
-              reinterpret_cast<int64_t*>(out_block + remote_idx_offset)[slot * kNumTopk + lane_idx] =
+              reinterpret_cast<int64_t*>(out_block +
+                                         remote_idx_offset)[slot * kNumTopk + lane_idx] =
                   __ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk +
                         lane_idx);
               reinterpret_cast<float*>(out_block +
@@ -271,31 +272,30 @@ const auto remote_early_return = [&]() {
           use_compact_remote_put
               ? reinterpret_cast<const uint32_t*>(inbox_block + remote_ctrl_offset)[0]
               : remote.header_control(header)[0];
-      const auto* inbox_idx =
-          reinterpret_cast<const int64_t*>(inbox_block + remote_idx_offset);
+      const auto* inbox_idx = reinterpret_cast<const int64_t*>(inbox_block + remote_idx_offset);
 #if defined(FI_MEGAMOE_HPC_BLOCKWISE)
-      const auto* inbox_weights = reinterpret_cast<const float*>(inbox_block + remote_weights_offset);
+      const auto* inbox_weights =
+          reinterpret_cast<const float*>(inbox_block + remote_weights_offset);
 #endif
       auto* outbox = static_cast<const uint8_t*>(remote.outbox(j));
       auto* out_rows = static_cast<uint8_t*>(remote.return_outbound(j));
 #if defined(FI_MEGAMOE_HPC_TP_PARTIALS)
       // A warp writes one destination TP column for a packed source token.
       const uint32_t jobs = num_packed * kNumLocalRanks;
-      for (uint32_t job = sm_idx * kNumDispatchWarps + warp_idx;
-           job < jobs; job += kNumSMs * kNumDispatchWarps) {
+      for (uint32_t job = sm_idx * kNumDispatchWarps + warp_idx; job < jobs;
+           job += kNumSMs * kNumDispatchWarps) {
         const uint32_t p = job / kNumLocalRanks;
         const uint32_t tp_column = job % kNumLocalRanks;
         const int64_t expert = lane_idx < kNumTopk ? inbox_idx[p * kNumTopk + lane_idx] : -1;
-        const bool owns_slot =
-            expert >= 0 &&
-            static_cast<uint32_t>(expert) / kNumExpertsPerRank == my_node * kNumLocalRanks + tp_column;
+        const bool owns_slot = expert >= 0 && static_cast<uint32_t>(expert) / kNumExpertsPerRank ==
+                                                  my_node * kNumLocalRanks + tp_column;
         const uint32_t mask = __ballot_sync(0xffffffffu, owns_slot);
         const float weight = owns_slot ? inbox_weights[p * kNumTopk + lane_idx] : 0.0f;
         auto* out_partial = reinterpret_cast<uint4*>(out_rows) + job * kUint4PerRow;
         for (uint32_t c = lane_idx; c < kUint4PerRow; c += 32) {
           out_partial[c] = hpc_tp_subtotal(mask, weight, [&](uint32_t slot) {
-            return reinterpret_cast<const uint4*>(outbox)[
-                (static_cast<uint64_t>(slot) * remote.capacity + p) * kUint4PerRow + c];
+            return reinterpret_cast<const uint4*>(
+                outbox)[(static_cast<uint64_t>(slot) * remote.capacity + p) * kUint4PerRow + c];
           });
         }
       }
@@ -317,7 +317,8 @@ const auto remote_early_return = [&]() {
         }
         mask = __ballot_sync(0xffffffff, mask);
 #if defined(FI_MEGAMOE_HPC_BLOCKWISE)
-        const float own_weight = lane_idx < kNumTopk ? inbox_weights[p * kNumTopk + lane_idx] : 0.0f;
+        const float own_weight =
+            lane_idx < kNumTopk ? inbox_weights[p * kNumTopk + lane_idx] : 0.0f;
 #endif
         // Expose independent column loads before using
         // either. Every output column retains the original ascending top-k
@@ -387,8 +388,7 @@ const auto remote_early_return = [&]() {
         const uint32_t at = remote_links.peers[j].node_at_mirror;
         io.put_warp(j, remote.return_inbox(at), remote.return_outbound(j),
                     static_cast<uint64_t>(cute::max(num_packed, 1u)) * remote.return_row_bytes,
-                    lane_idx, true,
-                    remote.return_flag(at));
+                    lane_idx, true, remote.return_flag(at));
       }
     }
   }

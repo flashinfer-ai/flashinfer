@@ -119,7 +119,8 @@ int64_t megamoe_sm90_transport_create(int64_t comm_pointer, int64_t rank, int64_
   if (gin_contexts > 0) {
     // Multi-node kernels are compiled with NCCL_GIN_GDAKI_ENABLE=0 (proxy
     // backend only); reject an explicit non-proxy NCCL_GIN_TYPE early.
-    if (const char* gin_type = std::getenv("NCCL_GIN_TYPE"); gin_type != nullptr && gin_type[0] != '\0') {
+    if (const char* gin_type = std::getenv("NCCL_GIN_TYPE");
+        gin_type != nullptr && gin_type[0] != '\0') {
       const std::string val(gin_type);
       TVM_FFI_ICHECK(val == "2" || val == "proxy" || val == "PROXY")
           << "MegaMoENcclTransport supports the NCCL GIN proxy backend only "

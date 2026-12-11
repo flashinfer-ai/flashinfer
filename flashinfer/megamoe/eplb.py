@@ -233,8 +233,14 @@ class MegaMoEExpertSlots:
         # [S][2] uint64_t GIN remote completion signals when multi-node.
         h, ih = b.hidden, b.intermediate_hidden
         planes: Dict[str, Tuple[Tuple[int, ...], torch.dtype]] = {
-            "l1_weights": ((ih * 2 // 128 * (h // 128), self.weight_tile_bytes), torch.uint8),
-            "l2_weights": ((h // 128 * (ih // 128), self.weight_tile_bytes), torch.uint8),
+            "l1_weights": (
+                (ih * 2 // 128 * (h // 128), self.weight_tile_bytes),
+                torch.uint8,
+            ),
+            "l2_weights": (
+                (h // 128 * (ih // 128), self.weight_tile_bytes),
+                torch.uint8,
+            ),
             "l1_global_scales": ((), torch.float32),
             "l2_global_scales": ((), torch.float32),
         }
@@ -273,7 +279,9 @@ class MegaMoEExpertSlots:
         self._arena_ptrs = list(self._arena_handle.buffer_ptrs)
         self._workspace_ptrs = list(self._workspace_handle.buffer_ptrs)
         self._dev_comm_ptr = (
-            transport.dev_comm_pointer if (transport is not None and b.num_nodes > 1) else 0
+            transport.dev_comm_pointer
+            if (transport is not None and b.num_nodes > 1)
+            else 0
         )
         self._gin_context = 0
         self._module = _get_jit_module(

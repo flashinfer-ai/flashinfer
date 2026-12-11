@@ -251,8 +251,7 @@ CUTLASS_DEVICE void eplb_plan_from_histogram(
         if (rn == my_node) continue;
         const uint32_t mirror = rn * kNumLocalRanks + local_rank;
         gin.put(ncclTeamWorld(*dc), static_cast<int>(mirror), win, row_off, win, row_off,
-                static_cast<size_t>(E) * sizeof(int32_t),
-                ncclGin_StrongVASignalInc{win, flag_off});
+                static_cast<size_t>(E) * sizeof(int32_t), ncclGin_StrongVASignalInc{win, flag_off});
       }
     }
     // Wait for every remote mirror's histogram row, then broadcast it intra-node.
@@ -772,9 +771,9 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads)
     }
     if (thread_idx == 0) *g.plan_ticket = 0;
     __syncthreads();
-    eplb_plan_from_histogram<R, E, S, kNumThreads, kNumNodes>(
-        ws, sm, g, block_m, open_gate_blocks, generation, dev_comm, ws_window, ws_window_base,
-        gin_context);
+    eplb_plan_from_histogram<R, E, S, kNumThreads, kNumNodes>(ws, sm, g, block_m, open_gate_blocks,
+                                                              generation, dev_comm, ws_window,
+                                                              ws_window_base, gin_context);
     __threadfence();
     __syncthreads();
     if (thread_idx == 0) {
@@ -991,8 +990,7 @@ CUTLASS_DEVICE void in_kernel_copy_share(const InKernelCopy<kNumRanks>& fc, cons
   if constexpr (kNumNodes > 1) {
 #if defined(FI_MEGAMOE_WITH_NCCL_GIN)
     if (cta_idx == 0 and thread_idx == 0) {
-      const uint32_t send_count =
-          static_cast<uint32_t>(ptx::ld_volatile(fc.remote_send_count));
+      const uint32_t send_count = static_cast<uint32_t>(ptx::ld_volatile(fc.remote_send_count));
       if (send_count > 0u) {
         const auto* dc = static_cast<const ncclDevComm*>(fc.dev_comm);
         ncclGin gin{*dc, static_cast<int>(fc.gin_context)};
@@ -1032,7 +1030,8 @@ CUTLASS_DEVICE void in_kernel_copy_share(const InKernelCopy<kNumRanks>& fc, cons
       }
     }
 #else
-    FI_MEGAMOE_DEVICE_ASSERT(false and "Cross-node in-kernel copy requires FI_MEGAMOE_WITH_NCCL_GIN");
+    FI_MEGAMOE_DEVICE_ASSERT(false and
+                             "Cross-node in-kernel copy requires FI_MEGAMOE_WITH_NCCL_GIN");
 #endif
   }
 

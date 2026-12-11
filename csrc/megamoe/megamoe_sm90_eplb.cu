@@ -47,8 +47,8 @@ void megamoe_sm90_eplb_plan_and_remap(tvm::ffi::TensorView workspace,
     TVM_FFI_ICHECK(dev_comm_ptr != 0 and ws_window_handle != 0)
         << "cross-node EPLB requires an NCCL GIN device communicator and workspace window";
   }
-  void* args[] = {&sym_ws, &idx, &tokens, &topk, &bm, &gate,
-                  &dev_comm, &ws_window, &ws_window_base, &gin_ctx};
+  void* args[] = {&sym_ws, &idx,      &tokens,    &topk,           &bm,
+                  &gate,   &dev_comm, &ws_window, &ws_window_base, &gin_ctx};
   constexpr uint32_t kSmemBytes = eplb::plan_smem_bytes(
       cfg::kNumRanks, cfg::kNumExperts, cfg::kNumRedundantSlots, cfg::kNumThreads / 32);
   auto* kernel = reinterpret_cast<void*>(
@@ -104,9 +104,9 @@ void megamoe_sm90_eplb_update_slots(tvm::ffi::TensorView workspace, int64_t rank
   auto* kernel = reinterpret_cast<void*>(
       &eplb::eplb_update_slots_kernel<cfg::kNumRanks, cfg::kNumExperts, cfg::kNumRedundantSlots,
                                       cfg::kNumNodes>);
-  TVM_FFI_ICHECK_EQ(cudaLaunchKernel(kernel, dim3(1), dim3(32), args, 0,
-                                     get_stream(new_slot_expert.device())),
-                    cudaSuccess);
+  TVM_FFI_ICHECK_EQ(
+      cudaLaunchKernel(kernel, dim3(1), dim3(32), args, 0, get_stream(new_slot_expert.device())),
+      cudaSuccess);
 }
 
 // `planes` lists (byte offset, bytes per slot) of every weight plane of the

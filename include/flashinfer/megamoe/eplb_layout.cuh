@@ -106,7 +106,8 @@ struct Workspace {
   CUTLASS_HOST_DEVICE constexpr uint32_t remote_hist_flags_offset() const {
     return math::constexpr_align(plan_generation_offset() + 1, 2u);
   }
-  // Cross-node changed redundant slots owned by this rank: [R * S] int4 {dst_rank, dst_slot, expert, 0}
+  // Cross-node changed redundant slots owned by this rank: [R * S] int4 {dst_rank, dst_slot,
+  // expert, 0}
   CUTLASS_HOST_DEVICE constexpr uint32_t remote_send_list_offset() const {
     return math::constexpr_align(remote_hist_flags_offset() + 4 * kMaxRanks, 4u);
   }

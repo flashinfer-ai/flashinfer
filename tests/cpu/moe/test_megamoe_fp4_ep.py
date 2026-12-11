@@ -165,7 +165,15 @@ def test_push_needs_one_publishing_sm_per_local_expert():
 )
 def test_mxfp4_explicit_storage_plans(ep, tile_bytes, tokens):
     plan = select_mxfp4_fused_plan(
-        78, ep, 256, 6, 4096, 2048, max(64, tokens), tokens, weight_tile_bytes=tile_bytes
+        78,
+        ep,
+        256,
+        6,
+        4096,
+        2048,
+        max(64, tokens),
+        tokens,
+        weight_tile_bytes=tile_bytes,
     )
     expected = (
         (8, 4 if tokens == 1 else 6)
@@ -342,7 +350,9 @@ def test_mxfp4_public_api_rejects_mixed_or_malformed_weight_records():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("nodes,tile_bytes", [(1, 8448), (1, 16384), (2, 8448), (2, 16384)])
+@pytest.mark.parametrize(
+    "nodes,tile_bytes", [(1, 8448), (1, 16384), (2, 8448), (2, 16384)]
+)
 def test_mxfp4_slots_fail_before_accessing_unsupported_slot_state(nodes, tile_bytes):
     y, w1, w2, buffer = _mxfp4_call_inputs(8, tile_bytes, nodes=nodes)
     with pytest.raises(ValueError, match="canonical MXFP4"):
@@ -729,7 +739,16 @@ def test_mxfp4_default_push_dispatch_and_fp8_block_plans():
     p_ep16 = select_mxfp4_fused_plan(78, 16, 384, 6, 5120, 2304, 16, 1, num_nodes=2)
     assert not p_ep16.push_dispatch
     p_eplb = select_mxfp4_fused_plan(
-        78, 8, 288, 8, 6144, 2048, 64, 16, num_logical_experts=256, weight_tile_bytes=16512
+        78,
+        8,
+        288,
+        8,
+        6144,
+        2048,
+        64,
+        16,
+        num_logical_experts=256,
+        weight_tile_bytes=16512,
     )
     assert not p_eplb.push_dispatch
     assert p_eplb.block_n == 256
