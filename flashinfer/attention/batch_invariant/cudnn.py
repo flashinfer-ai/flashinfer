@@ -1448,15 +1448,15 @@ class CudnnBatchInvariantAttention:
             if return_lse
             else None
         )
-        if self.graph and self._fixed is not None and self.kind != "ragged":
-            # after every check: the smallest pool of the wrapper's accepted runs bounds a full decode replan
-            self._fixed["pool"] = min(
-                self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
-            )
         if thd_graph and stats is not None:
             stats.zero_()  # rows past the plan's stay zero in the transposed (HN) copy
         if T:
             self._execute(p, q, k, v, out3, stats, sinks, (k_scale, v_scale), sf)
+        if self.graph and self._fixed is not None and self.kind != "ragged":
+            # after the launch: the smallest pool of the wrapper's completed runs bounds a full decode replan
+            self._fixed["pool"] = min(
+                self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
+            )
         mask = p.get("null_mask")
         if mask is not None:
             # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
