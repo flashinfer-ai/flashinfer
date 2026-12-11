@@ -108,6 +108,22 @@ def test_nvfp4_combine_scale_tma_is_opt_in():
             dataclasses.replace(config, fc2_scale_tma=True, **incompatible)
 
 
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3"])
+def test_token_tile_readiness_matches_input_and_mma_support(kind):
+    config = _config(
+        quant_kind=kind,
+        combine_dtype="nvfp4",
+        fc2_use_bulk=True,
+        fc2_scale_tma=True,
+        token_back_mode="standalone_warps",
+        work_id_mode="atomic_counter",
+    )
+    token_tile = {"token_back_ready_granularity": "token_tile"}
+    assert pkg.is_valid_sm107(token_tile, config) == (kind == "nvfp4")
+    _, n, k = config.resolved_mma_tiler_mnk
+    assert not pkg.is_valid_sm107(dict(token_tile, mma_tiler_mnk=(128, n, k)), config)
+
+
 def test_mxfp8_combine_uses_e4m3_with_per_32_e8m0_scale():
     block = torch.zeros(32)
     block[:4] = torch.tensor([448, 1.0625, 1.1875, -1.0625])

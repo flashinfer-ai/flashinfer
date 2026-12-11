@@ -100,9 +100,13 @@ consumes the replica tables.
 Apply the selective Rubin Decode update after the retained integration
 patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
 The update changes Gather-B padding and GenPhase pusher counts and adds proxy
-fences to the shared NVLink transport. Check the five input files against
-`selective_base_file_hashes` before applying the update. The `files` entries
-record the final package hashes.
+fences to the shared NVLink transport. Before applying the update, check the
+two NVLink transport files and the three GenPhase files against their
+`selective_base_file_hashes` entries.
+
+Next, apply the staged Rubin prefill update. Check the three Rubin inference
+inputs in `selective_base_file_hashes`: the FC12 epilogue, the dedup epilogue,
+and the MegaMoE kernel. The `files` entries record the final package hashes.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
