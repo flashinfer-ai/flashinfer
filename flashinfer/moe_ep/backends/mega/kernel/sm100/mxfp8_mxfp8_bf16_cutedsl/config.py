@@ -6,7 +6,13 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
-from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
+from flashinfer.moe_ep.config import (
+    FinalizeMode,
+    Sm100SharedExpertConfig,
+    validate_finalize_mode,
+)
+
+from ..shared_expert import validate_shared_config
 
 if TYPE_CHECKING:
     import torch
@@ -85,7 +91,10 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     swiglu_beta: float | None = field(default=None, kw_only=True)
     apply_routing_weights_before_fc2: bool = field(default=True, kw_only=True)
 
+    shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
+        validate_shared_config(self)
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError("unsupported combine_dtype")
         if self.combine_dtype != "bf16" and self.kernel_variant == "genphase":
