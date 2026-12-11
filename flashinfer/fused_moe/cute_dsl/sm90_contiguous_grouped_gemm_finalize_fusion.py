@@ -25,11 +25,10 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
-from ...cute_dsl import utils as cute_dsl_utils
 from ...cute_dsl.utils import get_max_active_clusters, make_ptr
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ...utils import get_compute_capability
-from ._cache_utils import canonical_cache_digest
+from ._cache_utils import cached_source_sha256, canonical_cache_digest
 from .hopper import (
     contiguous_grouped_gemm_finalize_fusion as _hopper_finalize_module,
     utils as _hopper_utils_module,
@@ -52,7 +51,6 @@ def _sm90_finalize_cache_key_files() -> Tuple[str, ...]:
         _hopper_finalize_module.__file__,
         _hopper_utils_module.__file__,
         kernel_utils.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -172,6 +170,7 @@ def _get_compiled_finalize_kernel(
         max_active_clusters=max_active_clusters,
         enable_pdl=enable_pdl,
     )
+    key_files = _sm90_finalize_cache_key_files()
     compiled = build_and_load_cute_dsl_kernel(
         _DISK_MODULE_NAME,
         disk_name,
@@ -195,7 +194,8 @@ def _get_compiled_finalize_kernel(
             stream=cuda.CUstream(stream),
             options="--enable-tvm-ffi",
         ),
-        extra_key_files=_sm90_finalize_cache_key_files(),
+        extra_key_files=key_files,
+        source_sha256=cached_source_sha256(key_files),
     )
     _finalize_kernel_cache[cache_key] = compiled
     return compiled

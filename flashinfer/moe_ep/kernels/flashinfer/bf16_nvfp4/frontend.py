@@ -14,7 +14,10 @@ from typing import Callable, Literal, Optional, Tuple
 
 import torch
 
-from flashinfer.fused_moe.cute_dsl._cache_utils import canonical_cache_digest
+from flashinfer.fused_moe.cute_dsl._cache_utils import (
+    cached_source_sha256,
+    canonical_cache_digest,
+)
 from flashinfer.moe_ep._compat import deprecated_aliases
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
     _CompiledMega,
@@ -702,12 +705,14 @@ class MegaMoEBf16Nvfp4Frontend:
                     kwargs["options"] = options
                     return cute.compile(mega.kernel, **kwargs)
 
+                key_files = _w4a16_megamoe_cache_key_files()
                 compiled = build_and_load_cute_dsl_kernel(
                     _MEGAMOE_DISK_MODULE_NAME,
                     disk_name,
                     _compile_fn,
-                    extra_key_files=_w4a16_megamoe_cache_key_files(),
+                    extra_key_files=key_files,
                     enable_tvm_ffi=False,
+                    source_sha256=cached_source_sha256(key_files),
                 )
                 _MEGAMOE_KERNEL_CACHE[mem_key] = compiled
             return compiled
@@ -1091,14 +1096,16 @@ class MegaMoEBf16Nvfp4Frontend:
                     topk_indices_arg = (
                         compact(topk_idx) if self.config.batch_invariant else None
                     )
+                    key_files = _w4a16_megamoe_reduce_cache_key_files()
                     compiled = build_and_load_cute_dsl_kernel(
                         _REDUCE_DISK_MODULE_NAME,
                         disk_name,
                         lambda: cute.compile(
                             reducer, *args, topk_indices=topk_indices_arg
                         ),
-                        extra_key_files=_w4a16_megamoe_reduce_cache_key_files(),
+                        extra_key_files=key_files,
                         enable_tvm_ffi=False,
+                        source_sha256=cached_source_sha256(key_files),
                     )
                     _REDUCE_KERNEL_CACHE[mem_key] = compiled
                 self._reduce = compiled

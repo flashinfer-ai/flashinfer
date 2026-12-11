@@ -12,12 +12,12 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
 
-from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     make_ptr,
     torch_to_cutlass_dtype,
 )
+from flashinfer.fused_moe.cute_dsl._cache_utils import cached_source_sha256
 from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 
@@ -27,7 +27,7 @@ _kernel_cache: dict[tuple, Any] = {}
 
 def _finalize_cache_key_files() -> tuple[str, ...]:
     """Source files whose content invalidates persisted finalize kernels."""
-    return (__file__, cute_dsl_utils.__file__)
+    return (__file__,)
 
 
 def _finalize_disk_kernel_name(
@@ -534,6 +534,7 @@ def moe_unpermute(
                 slot_batch,
                 vector_bits,
             )
+            key_files = _finalize_cache_key_files()
             compiled = build_and_load_cute_dsl_kernel(
                 _DISK_MODULE_NAME,
                 _finalize_disk_kernel_name(
@@ -548,8 +549,9 @@ def moe_unpermute(
                     input_is_expanded,
                 ),
                 lambda: cute.compile(kernel, *pointers, num_tokens, stream),
-                extra_key_files=_finalize_cache_key_files(),
+                extra_key_files=key_files,
                 enable_tvm_ffi=False,
+                source_sha256=cached_source_sha256(key_files),
             )
             _kernel_cache[cache_key] = compiled
         compiled(*pointers, num_tokens, stream)

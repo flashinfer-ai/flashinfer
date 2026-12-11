@@ -51,7 +51,6 @@ import cuda.bindings.driver as cuda
 import torch
 
 from flashinfer.utils import get_compute_capability
-from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
@@ -63,7 +62,7 @@ from flashinfer.cute_dsl.utils import (
 from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 # Import the Blackwell (SM100) kernel implementation
-from ._cache_utils import canonical_cache_digest
+from ._cache_utils import cached_source_sha256, canonical_cache_digest
 from .blackwell import (
     blockscaled_contiguous_grouped_gemm_finalize_fusion as _blackwell_finalize_module,
     utils as _blackwell_utils_module,
@@ -199,7 +198,6 @@ def _blackwell_finalize_cache_key_files() -> Tuple[str, ...]:
         _blackwell_finalize_module.__file__,
         _blackwell_utils_module.__file__,
         kernel_utils.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -211,7 +209,6 @@ def _rubin_finalize_cache_key_files() -> Tuple[str, ...]:
     return (
         __file__,
         str(rubin_dir / "blockscaled_contiguous_grouped_gemm_finalize_fusion.py"),
-        cute_dsl_utils.__file__,
     )
 
 
@@ -532,12 +529,14 @@ def _get_compiled_finalize_kernel(
                 enable_pdl=enable_pdl,
                 use_fused_finalize=use_fused_finalize,
             )
+            key_files = _rubin_finalize_cache_key_files()
             compiled_gemm = build_and_load_cute_dsl_kernel(
                 _RUBIN_DISK_MODULE_NAME,
                 disk_name,
                 _compile_fn,
-                extra_key_files=_rubin_finalize_cache_key_files(),
+                extra_key_files=key_files,
                 enable_tvm_ffi=False,
+                source_sha256=cached_source_sha256(key_files),
             )
         else:
             disk_name = _blackwell_finalize_disk_kernel_name(
@@ -563,12 +562,14 @@ def _get_compiled_finalize_kernel(
                 use_l2_hints=use_l2_hints,
                 unit_token_scales=bool(unit_token_scales),
             )
+            key_files = _blackwell_finalize_cache_key_files()
             compiled_gemm = build_and_load_cute_dsl_kernel(
                 _BLACKWELL_DISK_MODULE_NAME,
                 disk_name,
                 _compile_fn,
-                extra_key_files=_blackwell_finalize_cache_key_files(),
+                extra_key_files=key_files,
                 enable_tvm_ffi=False,
+                source_sha256=cached_source_sha256(key_files),
             )
 
         _finalize_kernel_cache[cache_key] = compiled_gemm

@@ -75,6 +75,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fak
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from flashinfer.fused_moe.cute_dsl._cache_utils import cached_source_sha256
 from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from flashinfer.utils import get_compute_capability
 
@@ -2732,11 +2733,20 @@ def _compile_aux():
         )
 
     key_files = _prefill_cache_key_files()
+    source_sha256 = cached_source_sha256(key_files)
     act = build_and_load_cute_dsl_kernel(
-        _AUX_DISK_MODULE_NAME, "act", _compile_act, extra_key_files=key_files
+        _AUX_DISK_MODULE_NAME,
+        "act",
+        _compile_act,
+        extra_key_files=key_files,
+        source_sha256=source_sha256,
     )
     comb = build_and_load_cute_dsl_kernel(
-        _AUX_DISK_MODULE_NAME, "comb", _compile_comb, extra_key_files=key_files
+        _AUX_DISK_MODULE_NAME,
+        "comb",
+        _compile_comb,
+        extra_key_files=key_files,
+        source_sha256=source_sha256,
     )
     return act, comb
 
@@ -2817,11 +2827,13 @@ def _compile_route():
             _route_host, lg, io, wo, make_fake_stream(), options="--enable-tvm-ffi"
         )
 
+    key_files = _prefill_cache_key_files()
     return build_and_load_cute_dsl_kernel(
         _AUX_DISK_MODULE_NAME,
         "route",
         _compile_fn,
-        extra_key_files=_prefill_cache_key_files(),
+        extra_key_files=key_files,
+        source_sha256=cached_source_sha256(key_files),
     )
 
 
@@ -3094,17 +3106,34 @@ def _compile_perm():
             _perm_place_host, idx, rank, po, ro, st, make_fake_stream(), options=opts
         )
 
+    source_sha256 = cached_source_sha256(key_files)
     k1 = build_and_load_cute_dsl_kernel(
-        _AUX_DISK_MODULE_NAME, "perm_rank", _compile_rank, extra_key_files=key_files
+        _AUX_DISK_MODULE_NAME,
+        "perm_rank",
+        _compile_rank,
+        extra_key_files=key_files,
+        source_sha256=source_sha256,
     )
     k1b = build_and_load_cute_dsl_kernel(
-        _AUX_DISK_MODULE_NAME, "perm_scan", _compile_scan, extra_key_files=key_files
+        _AUX_DISK_MODULE_NAME,
+        "perm_scan",
+        _compile_scan,
+        extra_key_files=key_files,
+        source_sha256=source_sha256,
     )
     k2 = build_and_load_cute_dsl_kernel(
-        _AUX_DISK_MODULE_NAME, "perm_rows", _compile_rows, extra_key_files=key_files
+        _AUX_DISK_MODULE_NAME,
+        "perm_rows",
+        _compile_rows,
+        extra_key_files=key_files,
+        source_sha256=source_sha256,
     )
     k3 = build_and_load_cute_dsl_kernel(
-        _AUX_DISK_MODULE_NAME, "perm_place", _compile_place, extra_key_files=key_files
+        _AUX_DISK_MODULE_NAME,
+        "perm_place",
+        _compile_place,
+        extra_key_files=key_files,
+        source_sha256=source_sha256,
     )
     return k1, k1b, k2, k3
 
@@ -3202,11 +3231,13 @@ def _compile_gather():
             options="--enable-tvm-ffi",
         )
 
+    key_files = _prefill_cache_key_files()
     return build_and_load_cute_dsl_kernel(
         _AUX_DISK_MODULE_NAME,
         "gather",
         _compile_fn,
-        extra_key_files=_prefill_cache_key_files(),
+        extra_key_files=key_files,
+        source_sha256=cached_source_sha256(key_files),
     )
 
 
@@ -3295,11 +3326,13 @@ def _compile_gather_pad():
             options="--enable-tvm-ffi",
         )
 
+    key_files = _prefill_cache_key_files()
     return build_and_load_cute_dsl_kernel(
         _AUX_DISK_MODULE_NAME,
         "gather_pad",
         _compile_fn,
-        extra_key_files=_prefill_cache_key_files(),
+        extra_key_files=key_files,
+        source_sha256=cached_source_sha256(key_files),
     )
 
 
@@ -3457,12 +3490,14 @@ def _compile_grouped_gemm(
         opt = "--opt-level 2" if gemm.use_newer_backend_codegen else "--opt-level 3"
         return cute.compile(gemm, *operands, mac, stream, options=opt)
 
+    key_files = _prefill_cache_key_files()
     return build_and_load_cute_dsl_kernel(
         _GEMM_DISK_MODULE_NAME,
         disk_name,
         _compile_fn,
-        extra_key_files=_prefill_cache_key_files(),
+        extra_key_files=key_files,
         enable_tvm_ffi=False,
+        source_sha256=cached_source_sha256(key_files),
     )
 
 

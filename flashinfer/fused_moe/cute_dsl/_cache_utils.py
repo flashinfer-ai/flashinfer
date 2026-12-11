@@ -17,10 +17,11 @@
 from __future__ import annotations
 
 import enum
+import functools
 import hashlib
 import json
 import struct
-from typing import Any
+from typing import Any, Optional, Sequence, Tuple
 
 
 def _encode_cache_value(value: Any) -> Any:
@@ -60,3 +61,25 @@ def canonical_cache_digest(payload: dict[str, Any]) -> str:
     """Return a deterministic 64-char hex SHA-256 digest for a compile key dict."""
     encoded = json.dumps(_encode_cache_value(payload), separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@functools.cache
+def _hash_source_files_cached(key_files: Tuple[str, ...], strict: bool) -> str:
+    del strict  # Keyed on strictness so toggling the env var recomputes.
+    from flashinfer.jit._cute_dsl_source import _hash_source_files
+
+    return _hash_source_files(key_files)
+
+
+def cached_source_sha256(key_files: Sequence[str]) -> Optional[str]:
+    """Memoize ``_hash_source_files(key_files)`` once per process.
+
+    Returns ``None`` on error so ``build_and_load_cute_dsl_kernel`` falls back
+    to its standard warning and cache-bypass path.
+    """
+    from flashinfer.jit._cute_dsl_source import cute_dsl_strict_cache_key
+
+    try:
+        return _hash_source_files_cached(tuple(key_files), cute_dsl_strict_cache_key())
+    except (OSError, TypeError, SyntaxError, ValueError):
+        return None

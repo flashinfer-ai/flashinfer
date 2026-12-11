@@ -10,7 +10,6 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
-from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     get_max_active_clusters,
@@ -36,7 +35,7 @@ from flashinfer.tllm_enums import (
 )
 from flashinfer.utils import get_compute_capability
 
-from .._cache_utils import canonical_cache_digest
+from .._cache_utils import cached_source_sha256, canonical_cache_digest
 from . import (
     moe_scheduler as _moe_scheduler_module,
     moe_w4a16_kernel as _moe_w4a16_kernel_module,
@@ -87,7 +86,6 @@ def _w4a16_cache_key_files() -> Tuple[str, ...]:
         kernel_utils.__file__,
         tllm_enums.__file__,
         _moe_utils_module.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -361,6 +359,7 @@ def _get_compiled_kernel(
             compile_options=compile_options,
             has_direct_fp4_to_bf16_cvt=_moe_w4a16_utils_module._HAS_DIRECT_FP4_TO_BF16_CVT,
         )
+        key_files = _w4a16_cache_key_files()
         compiled = build_and_load_cute_dsl_kernel(
             _DISK_MODULE_NAME,
             disk_name,
@@ -386,8 +385,9 @@ def _get_compiled_kernel(
                 stream=stream,
                 options=compile_options,
             ),
-            extra_key_files=_w4a16_cache_key_files(),
+            extra_key_files=key_files,
             enable_tvm_ffi=False,
+            source_sha256=cached_source_sha256(key_files),
         )
         _kernel_cache[cache_key] = compiled
     return compiled

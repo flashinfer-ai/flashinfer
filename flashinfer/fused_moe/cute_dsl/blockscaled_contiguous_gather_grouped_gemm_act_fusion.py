@@ -62,7 +62,6 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
 )
 from flashinfer.utils import get_compute_capability
-from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
@@ -80,7 +79,7 @@ from .moe_utils import (
 )
 
 # Import the Blackwell (SM100) kernel implementation
-from ._cache_utils import canonical_cache_digest
+from ._cache_utils import cached_source_sha256, canonical_cache_digest
 from .blackwell import (
     blockscaled_contiguous_gather_grouped_gemm_act_fusion as _blackwell_gather_module,
     custom_pipeline as _blackwell_custom_pipeline_module,
@@ -245,7 +244,6 @@ def _rubin_gather_cache_key_files() -> Tuple[str, ...]:
         str(rubin_dir / "utils.py"),
         tllm_enums.__file__,
         _moe_utils_module.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -335,7 +333,6 @@ def _blackwell_gather_cache_key_files() -> Tuple[str, ...]:
         quantization_cute_dsl_utils.__file__,
         tllm_enums.__file__,
         _moe_utils_module.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -712,12 +709,14 @@ def _get_compiled_gather_kernel(
                 gated=gated,
                 has_zero_out=has_zero_out,
             )
+            key_files = _rubin_gather_cache_key_files()
             compiled_gemm = build_and_load_cute_dsl_kernel(
                 _RUBIN_DISK_MODULE_NAME,
                 disk_name,
                 _compile_fn,
-                extra_key_files=_rubin_gather_cache_key_files(),
+                extra_key_files=key_files,
                 enable_tvm_ffi=False,
+                source_sha256=cached_source_sha256(key_files),
             )
         else:
             disk_name = _blackwell_gather_disk_kernel_name(
@@ -748,12 +747,14 @@ def _get_compiled_gather_kernel(
                 pre_fc2_routing=pre_fc2_routing,
                 has_zero_out=has_zero_out,
             )
+            key_files = _blackwell_gather_cache_key_files()
             compiled_gemm = build_and_load_cute_dsl_kernel(
                 _BLACKWELL_DISK_MODULE_NAME,
                 disk_name,
                 _compile_fn,
-                extra_key_files=_blackwell_gather_cache_key_files(),
+                extra_key_files=key_files,
                 enable_tvm_ffi=False,
+                source_sha256=cached_source_sha256(key_files),
             )
 
         _gather_kernel_cache[cache_key] = compiled_gemm

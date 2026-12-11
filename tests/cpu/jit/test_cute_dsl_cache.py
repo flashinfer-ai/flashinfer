@@ -1990,3 +1990,29 @@ def test_moe_disk_cache_module_names_and_megamoe_config_coverage():
     assert canonical_cache_digest({"v": float("inf")}) != canonical_cache_digest(
         {"v": float("-inf")}
     )
+
+
+@pytest.mark.cpu_only
+def test_moe_cached_source_sha256(monkeypatch, tmp_path):
+    """cached_source_sha256 memoizes per strict-mode setting and returns None on error."""
+    from flashinfer.fused_moe.cute_dsl._cache_utils import (
+        _hash_source_files_cached,
+        cached_source_sha256,
+    )
+    from flashinfer.jit._cute_dsl_source import _hash_source_files
+
+    _hash_source_files_cached.cache_clear()
+    src = tmp_path / "dummy_kernel.py"
+    src.write_text("x = 1\n")
+
+    monkeypatch.setenv("FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY", "0")
+    h0 = cached_source_sha256((str(src),))
+    assert h0 == _hash_source_files((str(src),))
+
+    monkeypatch.setenv("FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY", "1")
+    h1 = cached_source_sha256((str(src),))
+    assert h1 == _hash_source_files((str(src),))
+
+    missing = tmp_path / "missing_kernel.py"
+    assert cached_source_sha256((str(missing),)) is None
+    _hash_source_files_cached.cache_clear()

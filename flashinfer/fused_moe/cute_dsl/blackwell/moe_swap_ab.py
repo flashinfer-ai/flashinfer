@@ -20,7 +20,6 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
-from flashinfer.cute_dsl import utils as cute_dsl_utils
 from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     cutlass_to_torch_dtype,
@@ -46,7 +45,7 @@ from ..moe_utils import (
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
-from .._cache_utils import canonical_cache_digest
+from .._cache_utils import cached_source_sha256, canonical_cache_digest
 from . import (
     custom_pipeline as _custom_pipeline_module,
     moe_scheduler as _moe_scheduler_module,
@@ -76,7 +75,6 @@ def _swap_ab_cache_key_files() -> Tuple[str, ...]:
         quantization_cute_dsl_utils.__file__,
         tllm_enums.__file__,
         _moe_utils_module.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -176,12 +174,14 @@ def _compile_blockscaled_kernel(
     stream: Any,
     disk_name: str,
 ) -> Any:
+    key_files = _swap_ab_cache_key_files()
     return build_and_load_cute_dsl_kernel(
         _DISK_MODULE_NAME,
         disk_name,
         lambda: cute.compile(kernel.wrapper, *args, stream=stream),
-        extra_key_files=_swap_ab_cache_key_files(),
+        extra_key_files=key_files,
         enable_tvm_ffi=False,
+        source_sha256=cached_source_sha256(key_files),
     )
 
 

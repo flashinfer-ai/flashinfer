@@ -25,7 +25,6 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
-from ...cute_dsl import utils as cute_dsl_utils
 from ...cute_dsl.utils import get_max_active_clusters, make_ptr
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ... import tllm_enums
@@ -36,7 +35,7 @@ from ...tllm_enums import (
     ActivationType,
 )
 from ...utils import get_compute_capability
-from ._cache_utils import canonical_cache_digest
+from ._cache_utils import cached_source_sha256, canonical_cache_digest
 from .hopper import (
     contiguous_gather_grouped_gemm_act_fusion as _hopper_gather_module,
     utils as _hopper_utils_module,
@@ -68,7 +67,6 @@ def _sm90_gather_cache_key_files() -> Tuple[str, ...]:
         kernel_utils.__file__,
         tllm_enums.__file__,
         _moe_utils_module.__file__,
-        cute_dsl_utils.__file__,
     )
 
 
@@ -222,6 +220,7 @@ def _get_compiled_gather_kernel(
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
     )
+    key_files = _sm90_gather_cache_key_files()
     compiled = build_and_load_cute_dsl_kernel(
         _DISK_MODULE_NAME,
         disk_name,
@@ -243,7 +242,8 @@ def _get_compiled_gather_kernel(
             stream=cuda.CUstream(stream),
             options="--enable-tvm-ffi",
         ),
-        extra_key_files=_sm90_gather_cache_key_files(),
+        extra_key_files=key_files,
+        source_sha256=cached_source_sha256(key_files),
     )
     _gather_kernel_cache[cache_key] = compiled
     return compiled
