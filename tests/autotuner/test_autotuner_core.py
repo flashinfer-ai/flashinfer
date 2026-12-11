@@ -2283,6 +2283,60 @@ def test_choose_one_with_custom_buckets_selects_best_tactic(monkeypatch):
         )
 
 
+def test_custom_buckets_off_grid_lookup_requires_matching_context(monkeypatch):
+    """A winner tuned at an off-grid custom bucket is found only under the same
+    tuning_buckets/round_up; outside the context the op's own mapper is used."""
+    tuner = reset_autotuner()
+    runner = DummyRunner(valid_tactics=(0, 1))
+    op = "off_grid_lookup_test"
+    custom_buckets = (8, 16, 24)
+
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(8, 16, 32),
+                map_to_tuning_buckets=next_positive_power_of_2,
+            ),
+        ),
+    )
+
+    profiled: list[tuple[int, int]] = []
+
+    def fake_profile(self, runner_obj, prof_inputs, tactic, tuning_config=None, **kw):
+        m = prof_inputs[0].shape[0]
+        profiled.append((m, tactic))
+        if m == 24:
+            return {0: 5.0, 1: 1.0}[tactic]  # tactic 1 wins at 24
+        return {0: 1.0, 1: 5.0}[tactic]  # tactic 0 wins elsewhere
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+
+    inputs = [torch.empty((24, 16), dtype=torch.float32)]
+    with autotune(True, tuning_buckets=custom_buckets, round_up=True):
+        tuner.choose_one(op, [runner], config, inputs)
+
+    assert {m for m, _ in profiled} == {8, 16, 24}
+    stored = {
+        key.nearest_profile[0][0]
+        for key in tuner._winner_cache()
+        if key.custom_op == op
+    }
+    assert stored == {8, 16, 24}
+    num_profiled = len(profiled)
+
+    # Outside the context the op's own mapper sends 24 to 32: no entry.
+    _, tactic = tuner.choose_one(op, [runner], config, inputs)
+    assert tactic == -1
+
+    with autotune(False, tuning_buckets=custom_buckets, round_up=True):
+        _, tactic = tuner.choose_one(op, [runner], config, inputs)
+    assert tactic == 1
+
+    assert len(profiled) == num_profiled
+
+
 # ---------------------------------------------------------------------------
 # Tests for group-rejected cache winners
 # ---------------------------------------------------------------------------
