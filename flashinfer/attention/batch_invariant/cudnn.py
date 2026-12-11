@@ -15,7 +15,8 @@ its class (``cudnnGraphNotSupportedError``); that surfaces as :class:`BatchInvar
 since a fallback would mix two classes in one model.
 
 Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
-left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
+left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``, on prefill); sinks; the page sizes cuDNN-FE's engine takes (a multiple of 8 that
+divides the 64-row (SM90) or 128-row KV tile or is a multiple of it, and 1, 2 or 4 on SM90 / SM10x); ``NHD`` / ``HND``; GQA. Head dims are
 cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103; SM107, SM120 and SM121 serve
 64 and 128 without custom masks, over fp16 / bf16 KV caches (SM107 also the per-tensor fp8 cache below). On SM90 / SM100 / SM103 at head dims 64 and 128, also low-bit KV
 caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
@@ -213,6 +214,15 @@ def sm100_key_mask(cc=(10, 0)) -> bool:
     return bool(getattr(caps, "key_mask", False))
 
 
+def _low_bit_probe(fmt):
+    """The probe of the installed row that serves low-bit KV format ``fmt``, and the cuDNN-FE PRs that added it."""
+    return {
+        "fp8": (sm100_fp8_kv, "#3209 and #3251"),
+        "nvfp4": (sm100_nvfp4_kv, "#3251"),
+        "th": (sm100_token_head_kv, "#3252"),
+    }[fmt]
+
+
 def fingerprint(
     head_dim: int,
     causal: Optional[bool] = None,
@@ -310,6 +320,17 @@ def fingerprint(
             f"a low-bit KV cache at head_dim {D} on SM{major}{minor}",
             "a low-bit KV cache at head dims 64 or 128 on SM90 / SM100 / SM103 (per-tensor fp8 also on SM107)",
         )
+    if (
+        kv_dt != dt
+    ):  # the receipt names only a member plan() serves with the installed cuDNN-FE
+        fmt = "nvfp4" if kv_dt in _NVFP4_KV else "th" if use_token_head_sf else "fp8"
+        probe, pr = _low_bit_probe(fmt)
+        if not probe((major, minor)):
+            raise unsupported(
+                CLASS,
+                f"a {fmt} KV cache on SM{major}{minor} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                f"nvidia-cudnn-frontend whose batch-invariant SDPA serves it (cuDNN-FE {pr})",
+            )
     name = "bf16" if dt == torch.bfloat16 else "fp16"
     kv_tag = {
         torch.float8_e4m3fn: "-kv-e4m3",
@@ -564,11 +585,7 @@ class CudnnBatchInvariantAttention:
                 f"{name} at page_size {page_size} on SM90",
                 "pages of at least 8 tokens (SM90 widens whole TMA boxes per page)",
             )
-        probe, pr = {
-            "fp8": (sm100_fp8_kv, "#3209 and #3251"),
-            "nvfp4": (sm100_nvfp4_kv, "#3251"),
-            "th": (sm100_token_head_kv, "#3252"),
-        }[kv_fmt]
+        probe, pr = _low_bit_probe(kv_fmt)
         if not probe(self.cc):
             raise unsupported(
                 CLASS,
@@ -846,7 +863,10 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
-            if not sizing and not (self.graph and self._fixed is not None):
+            # a full plan checks its page indices; only the fast replan of a captured wrapper trusts its table
+            if not sizing and not (
+                self.graph and self._fixed is not None and keep_format
+            ):
                 if int(kv_host[0]) < 0 or kv_indices.numel() < int(kv_host[-1]):
                     raise unsupported(
                         CLASS,
@@ -1179,7 +1199,7 @@ class CudnnBatchInvariantAttention:
             dev=g,
             null_rows=None,
             total_q=total,
-            max_page=f["max_page"],
+            max_page=f["max_page"] if max_page < 0 else max_page,
             kv_total=n,
             graph=True,
             rows=f["rows"],
@@ -1486,8 +1506,10 @@ class CudnnBatchInvariantAttention:
                     x.dim() == 3
                     and x.shape[1:] == (Hkv, D)
                     and x.shape[0] >= p["kv_total"]
+                    and x.stride(2)
+                    == 1  # cuDNN-FE declares the ragged channel stride 1
                 )
-                want = f"({p['kv_total']}+, {Hkv}, {D}) ragged K / V"
+                want = f"({p['kv_total']}+, {Hkv}, {D}) ragged K / V with unit channel stride"
             else:
                 heads, page = (2, 1) if self.kv_layout == "NHD" else (1, 2)
                 ok = (

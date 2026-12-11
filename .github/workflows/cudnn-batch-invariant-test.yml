@@ -30,8 +30,9 @@ jobs:
     env:
       QUALIFY_PYTHON: ${{ inputs.python }}
       FE_TAG: ${{ inputs.cudnn_frontend_tag }}
-      OUT: ${{ runner.temp }}/cudnn-bi-qualification
     steps:
+      - name: Set the output directory
+        run: echo "OUT=$RUNNER_TEMP/cudnn-bi-qualification" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.authorize.outputs.ref }}

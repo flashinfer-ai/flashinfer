@@ -653,26 +653,30 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
 
 
 def test_low_bit_fingerprints():
-    """Each low-bit member has its own receipt; the scale values and the V block-scale layout do not enter it."""
-    if torch.cuda.get_device_capability() not in _LOW_BIT:
+    """Each low-bit member has its own receipt; the scale values and the V block-scale layout do not enter it. A member
+    the installed cuDNN-FE's row does not serve has no receipt, as plan() refuses it."""
+    cc = torch.cuda.get_device_capability()
+    if cc not in _LOW_BIT:
         pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM100 / SM103")
-    tags = {
-        cudnn_class.fingerprint(128, kv_dtype=kv, use_token_head_sf=th)
-        for kv, th in (
-            (None, False),
-            (torch.float8_e4m3fn, False),
-            (torch.float8_e4m3fn, True),
-            ("e5m2th", False),
-            (torch.uint8, False),
-        )
-    }
-    assert len(tags) == 5, tags
-    assert any("-kv-nvfp4-" in t for t in tags) and any(
-        "-kv-e4m3th-" in t for t in tags
+    members = (
+        (None, False, True),
+        (torch.float8_e4m3fn, False, cudnn_class.sm100_fp8_kv(cc)),
+        (torch.float8_e4m3fn, True, cudnn_class.sm100_token_head_kv(cc)),
+        ("e5m2th", False, cudnn_class.sm100_token_head_kv(cc)),
+        (torch.uint8, False, cudnn_class.sm100_nvfp4_kv(cc)),
     )
-    assert cudnn_class.fingerprint(128, kv_dtype="nvfp4") == cudnn_class.fingerprint(
-        128, kv_dtype=torch.uint8
-    )
+    tags = set()
+    for kv, th, served in members:
+        if served:
+            tags.add(cudnn_class.fingerprint(128, kv_dtype=kv, use_token_head_sf=th))
+        else:
+            with pytest.raises(BatchInvariantUnsupportedError, match="cuDNN-FE"):
+                cudnn_class.fingerprint(128, kv_dtype=kv, use_token_head_sf=th)
+    assert len(tags) == sum(served for *_, served in members), tags
+    if cudnn_class.sm100_nvfp4_kv(cc):
+        assert cudnn_class.fingerprint(
+            128, kv_dtype="nvfp4"
+        ) == cudnn_class.fingerprint(128, kv_dtype=torch.uint8)
     with pytest.raises(BatchInvariantUnsupportedError):
         cudnn_class.fingerprint(128, kv_dtype=torch.uint8, use_token_head_sf=True)
     with pytest.raises(BatchInvariantUnsupportedError):
@@ -908,6 +912,64 @@ def test_cuda_graph_decode_wrapper_follows_replans(q_len):
             if n == 0:
                 rows = slice(r * q_len, (r + 1) * q_len)
                 assert not out[rows].any() and bool(torch.isneginf(lse[rows]).all())
+
+
+def test_cuda_graph_decode_full_replan_checks_page_indices():
+    """A full plan() after the first plan of a use_cuda_graph=True wrapper range-checks its own page indices: a negative
+    index is refused, and an index past the pool is held against the pool at run(), not against the first plan's."""
+    d, dtype, B = 128, torch.bfloat16, 2
+    cache, perm, q = _graph_pool(d, dtype, B)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+    opts = dict(data_type=dtype, q_data_type=dtype)
+    small = torch.arange(_GRAPH_POOL, **i32) % 8
+    w.plan(*_graph_tables([40, 20], small), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    w.run(q, cache)
+    indptr, indices, last = _graph_tables([40, 20], small)
+    bad = indices.clone()
+    bad[1] = -1
+    with pytest.raises(BatchInvariantUnsupportedError, match="negative page index"):
+        w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    bad[1] = _GRAPH_POOL + 5
+    w.plan(indptr, bad, last, H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    with pytest.raises(BatchInvariantUnsupportedError, match="page pool"):
+        w.run(q, cache)
+
+
+def test_ragged_strided_channels_are_refused():
+    """A ragged K / V whose channels are not contiguous (a sliced V) is refused at run() with the mode's error; the
+    contiguous control runs."""
+    d, dtype, n = 128, torch.bfloat16, 64
+    i32 = dict(dtype=torch.int32, device="cuda")
+    g = torch.Generator(device="cpu").manual_seed(5)
+    q = torch.randn(n, H_Q, d, generator=g).to(dtype).cuda()
+    k = torch.randn(n, H_KV, d, generator=g).to(dtype).cuda()
+    wide = torch.randn(n, H_KV, 2 * d, generator=g).to(dtype).cuda()
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    indptr = torch.tensor([0, 40, n], **i32)
+    w.plan(
+        indptr,
+        indptr,
+        num_qo_heads=H_Q,
+        num_kv_heads=H_KV,
+        head_dim_qk=d,
+        causal=True,
+        q_data_type=dtype,
+    )
+    w.run(q, k, wide[..., :d].contiguous())
+    with pytest.raises(BatchInvariantUnsupportedError, match="unit channel stride"):
+        w.run(q, k, wide[..., ::2])
 
 
 @pytest.mark.parametrize("kind", ["fp8", "nvfp4", "th"])
