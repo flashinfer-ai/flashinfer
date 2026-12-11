@@ -33,6 +33,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 from .candidate_publication_sort import publication_sort
 from .deterministic import finish_blocks, select_dense, select_retained_blocks
+from ...._compile_cache import disk_cached_compile
 
 C = sys.modules[__name__]
 QUADC_CLUS = 288
@@ -1883,6 +1884,7 @@ def compile_block_selector(dtype, columns, *, deterministic=False):
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("block_selector")
 def _compile_block_selector(dtype, columns, deterministic):
     args = [
         cute.runtime.make_fake_compact_tensor(

@@ -32,8 +32,8 @@ QSA Sparse Paged Attention
 Gated sparse paged GQA attention of the Qwen QSA layer over an NVFP4, FP8 or
 BF16 paged KV cache, with the argument order of vLLM's
 ``qsa_sparse_paged_attention``. The default implementation runs on SM80
-through SM90. NVFP4 on compute capability 10.0, 10.3, 10.7 and 12.0 is served by
-the experimental Cake backend (``backend="cake"``).
+through SM90 and SM12x. NVFP4 on compute capability 10.0, 10.3, 10.7 and 12.0 is
+also served by the experimental Cake backend (``backend="cake"``).
 
 .. autosummary::
     :toctree: ../generated
@@ -92,6 +92,22 @@ has one query head and no head weights.
     gather_key_sample
     thresholds_from_sample
     quantize_write_index_qk_nvfp4
+
+
+SDSA Core Attention
+-------------------
+
+Attend each query row to its selected keys in an NVFP4 KV cache, computing in
+FP8, on Cake kernels tuned for nemotron-shortcut on SM100 and SM103 (CUDA 13.4
+or newer); other calls convert the selected keys to FP8 once per request, then
+run trtllm-gen token-sparse attention.
+
+.. currentmodule:: flashinfer.sdsa
+
+.. autosummary::
+    :toctree: ../generated
+
+    core_attention_nvfp4
 
 
 .. currentmodule:: flashinfer.sparse

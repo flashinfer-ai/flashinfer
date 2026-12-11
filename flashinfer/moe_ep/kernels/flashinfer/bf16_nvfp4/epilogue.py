@@ -18,6 +18,9 @@ import cutlass.pipeline as pipeline
 from cutlass.cutlass_dsl import Int64
 from cutlass.cute.nvgpu import tcgen05
 
+from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16_kernel import (
+    _w4a16_scaled_tanh_pair,
+)
 from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4.fc1_fc2_fuse_sched import (
     BlockPhase,
 )
@@ -196,21 +199,29 @@ class W4A16Epilogue:
             work_tile_info = sched_consumer.consume_work()
             iket.range_pop()
 
-            iket.range_push(
-                "epilogue_wait_store_warps",
-                (prev_work_tile_info.phase << 16) | prev_work_tile_info.expert_idx,
-            )
-            wait_only_named_barrier.arrive_and_wait()
-            iket.range_pop()
+            if cur_was_linear1 or cutlass.const_expr(self.token_back_by_dispatch):
+                iket.range_push(
+                    "epilogue_wait_store_warps",
+                    (prev_work_tile_info.phase << 16) | prev_work_tile_info.expert_idx,
+                )
+                wait_only_named_barrier.arrive_and_wait()
+                iket.range_pop()
 
             # Publish completion for the work tile snapshotted above.
             if cur_was_linear1:
                 flag_tracker = fc1_epi.signal_fc1_done(
                     prev_work_tile_info, work_tile_info, flag_tracker
                 )
-            else:
+            elif cutlass.const_expr(self.token_back_by_dispatch):
                 flag_tracker = fc2_epi.signal_fc2_done(
                     prev_work_tile_info, work_tile_info, flag_tracker
+                )
+            else:
+                # epi_warps mode flushes FC1 flags on phase exit; only track phase.
+                flag_tracker = flag_tracker._make(
+                    flag_addr=Int64(0),
+                    cumulated_flags=cutlass.Int32(0),
+                    phase=cutlass.Int32(work_tile_info.phase),
                 )
         flag_tracker.fire()
 
@@ -488,23 +499,18 @@ class W4A16Fc1Epilogue(EpilogueContext):
                 cute.arch.rcp_approx(denominator[1]),
             )
             if cutlass.const_expr(self.situ_beta is not None):
-                beta = cutlass.Float32(self.situ_beta)
-                inv_beta = cutlass.Float32(1.0 / self.situ_beta)
-                gate_activated = (
-                    beta * self._tanh(gate[0] * inv_beta) * sigmoid[0],
-                    beta * self._tanh(gate[1] * inv_beta) * sigmoid[1],
+                bounded_gate = _w4a16_scaled_tanh_pair(gate, self.situ_beta)
+                gate_activated = cute.arch.mul_packed_f32x2(
+                    bounded_gate, sigmoid, rnd="rn"
                 )
                 if cutlass.const_expr(self.situ_linear_beta is not None):
-                    linear_beta = cutlass.Float32(self.situ_linear_beta)
-                    inv_linear_beta = cutlass.Float32(1.0 / self.situ_linear_beta)
-                    up = (
-                        linear_beta * self._tanh(t_up[i] * inv_linear_beta),
-                        linear_beta * self._tanh(t_up[i + 1] * inv_linear_beta),
+                    up = _w4a16_scaled_tanh_pair(
+                        (t_up[i], t_up[i + 1]), self.situ_linear_beta
                     )
                 else:
                     up = (t_up[i], t_up[i + 1])
                 t_swiglu[i], t_swiglu[i + 1] = cute.arch.mul_packed_f32x2(
-                    up, gate_activated
+                    up, gate_activated, rnd="rn"
                 )
             elif cutlass.const_expr(self.swiglu_alpha is not None):
                 up = cute.arch.add_packed_f32x2(
@@ -520,13 +526,6 @@ class W4A16Fc1Epilogue(EpilogueContext):
                 t_swiglu[i], t_swiglu[i + 1] = cute.arch.mul_packed_f32x2(
                     (t_up[i], t_up[i + 1]), silu
                 )
-
-    @cute.jit
-    def _tanh(self, x: cutlass.Float32) -> cutlass.Float32:
-        exp = cute.math.exp2(x * cutlass.Float32(-2.8853900817779268), fastmath=True)
-        return cutlass.Float32(2.0) * cute.arch.rcp_approx(
-            cutlass.Float32(1.0) + exp
-        ) - cutlass.Float32(1.0)
 
     def __init__(
         self,

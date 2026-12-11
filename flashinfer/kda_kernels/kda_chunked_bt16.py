@@ -88,6 +88,7 @@ Reproducing the results::
 """
 
 import argparse
+import os
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
@@ -95,12 +96,16 @@ from typing import Callable, Protocol, cast
 
 import torch
 import cuda.bindings.driver as cuda_driver
+from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 import cutlass
 import cutlass.experimental.cuda as cuda
 import cutlass.experimental.primitives as prims
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+
+from ..kda_host_offsets import cast_source_of, host_cu_seqlens_for
 
 
 LOG2_E: float = 1.4426950408889634
@@ -6257,7 +6262,9 @@ def host(
 _CU_CONTENTS_MEMO: dict = {}
 
 
-def _cu_seqlens_contents(cu_seqlens: torch.Tensor) -> tuple:
+def _cu_seqlens_contents(
+    cu_seqlens: torch.Tensor, reuse_inference_memo: bool = True
+) -> tuple:
     """cu_seqlens contents as a host tuple, sync-free on the steady path.
 
     Every plan/decision cache keys on the CONTENTS of cu_seqlens: keying on
@@ -6274,20 +6281,25 @@ def _cu_seqlens_contents(cu_seqlens: torch.Tensor) -> tuple:
     owner is a different (dead or dying) object; and an unchanged
     `_version` (catches in-place mutation, which shares the version
     counter across views). Tensors without version counters (inference
-    mode) memoize with version None and still get the identity protection.
+    mode) memoize with version None and still get the identity protection;
+    ``reuse_inference_memo=False`` re-reads them instead.
     """
 
+    host_contents = host_cu_seqlens_for(cu_seqlens)
+    if host_contents is not None:
+        return host_contents
     key = cu_seqlens.data_ptr()
-    try:
-        ver = cu_seqlens._version
-    except Exception:  # inference tensors track no version counter
-        ver = None
+    ver = None if cu_seqlens.is_inference() else cu_seqlens._version
     ent = _CU_CONTENTS_MEMO.get(key)
-    if ent is not None:
+    if ent is not None and (ver is not None or reuse_inference_memo):
         wr, memo_ver, contents = ent
         if wr() is cu_seqlens and memo_ver == ver:
             return contents
-    contents = tuple(int(x) for x in cu_seqlens.cpu().tolist())
+    source = cast_source_of(cu_seqlens)
+    if source is not None:
+        contents = _cu_seqlens_contents(source, reuse_inference_memo=False)
+    else:
+        contents = tuple(int(x) for x in cu_seqlens.cpu().tolist())
     _CU_CONTENTS_MEMO[key] = (weakref.ref(cu_seqlens), ver, contents)
     return contents
 
@@ -10314,6 +10326,35 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
     return compiled_call
 
 
+def _unified_kernel_name(
+    dtype,
+    state_dtype,
+    gate_dtype,
+    safe_gate,
+    gate_lower_bound,
+    has_state_in,
+    has_state_out,
+    has_state_ckpt,
+    has_state_indices,
+    has_checkpoint_state_indices,
+    mode,
+) -> str:
+    return make_kernel_name(
+        "unified",
+        dtype,
+        state_dtype,
+        gate_dtype,
+        safe_gate,
+        gate_lower_bound,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        mode,
+    )
+
+
 @lru_cache(maxsize=None)
 def compile(  # noqa: A001
     dtype: type = cutlass.BFloat16,
@@ -10368,25 +10409,46 @@ def compile(  # noqa: A001
         has_checkpoint_state_indices,
         gate_dtype,
     )
-    unified = cute.compile(
-        host_unified,
-        *fakes,
-        make_fake_stream(),
-        0,  # seq_route
-        0,  # sm_count
-        0,  # checkpoint_stride_chunks
-        0,  # prep_num_ctas
-        0,  # prep_cpc
-        DEFAULT_SCALE,
-        fckpt,
-        fcuk,
-        fcheckpoint_state_indices,
-        safe_gate,
-        gate_scale_log2,
-        THREADS_PER_CTA,
-        mode,  # MODE constexpr (route specialization)
-        gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
-        options="--enable-tvm-ffi",
+
+    def compile_unified():
+        return cute.compile(
+            host_unified,
+            *fakes,
+            make_fake_stream(),
+            0,  # seq_route
+            0,  # sm_count
+            0,  # checkpoint_stride_chunks
+            0,  # prep_num_ctas
+            0,  # prep_cpc
+            DEFAULT_SCALE,
+            fckpt,
+            fcuk,
+            fcheckpoint_state_indices,
+            safe_gate,
+            gate_scale_log2,
+            THREADS_PER_CTA,
+            mode,  # MODE constexpr (route specialization)
+            gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
+            options="--enable-tvm-ffi",
+        )
+
+    unified = build_and_load_cute_dsl_kernel(
+        "kda_chunked_bt16",
+        _unified_kernel_name(
+            dtype,
+            state_dtype,
+            gate_dtype,
+            safe_gate,
+            gate_lower_bound,
+            has_state_in,
+            has_state_out,
+            has_state_ckpt,
+            has_state_indices,
+            has_checkpoint_state_indices,
+            mode,
+        ),
+        compile_unified,
+        (os.path.realpath(__file__),),
     )
     fn = _make_call(
         unified,

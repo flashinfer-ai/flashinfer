@@ -17,6 +17,7 @@
 import numbers
 import torch
 from ...common.attention_args import validate_positive_int
+from ...common.quant_output import quant_output_format
 from ...common.scales import host_scale_to_float32
 from ...common.tensors import (
     MAX_INT32,
@@ -86,13 +87,17 @@ def resolve_q_mode(
     qo_indptr: Optional[torch.Tensor],
     max_q_len: Optional[int],
     require_packed_max: bool,
+    packed_query: bool = False,
     validate: bool = True,
 ) -> tuple[bool, Optional[int]]:
-    """Resolve fixed versus packed Q without exposing an internal mode knob."""
+    """Resolve fixed versus packed Q mode and static Q bound."""
 
     if validate:
+        if not isinstance(packed_query, bool):
+            raise TypeError("packed_query must be a bool")
         seq_len_q = validate_seq_len_q(seq_len_q)
-    if qo_indptr is None:
+    is_packed = packed_query or qo_indptr is not None
+    if not is_packed:
         if max_q_len is not None:
             if validate:
                 max_q_len = validate_seq_len_q(max_q_len)
@@ -103,13 +108,12 @@ def resolve_q_mode(
                 )
         return False, seq_len_q
     if max_q_len is None and seq_len_q != 1:
-        # Preserve the legacy name as a packed static-bound alias.  The
-        # nullable qo_indptr alone still selects fixed versus packed storage.
+        # Preserve the legacy name as a packed static-bound alias.
         return True, seq_len_q
     if max_q_len is None:
         if require_packed_max:
             raise ValueError(
-                "max_q_len is required with qo_indptr for the standalone "
+                "max_q_len is required for packed Q in the standalone "
                 "workspace/JIT interface"
             )
         return True, None
@@ -152,18 +156,57 @@ def validate_decode_query_head_extent(
         )
 
 
+def out_scale_dtype_key(
+    out_dtype: torch.dtype, out_scale_dtype: Optional[torch.dtype]
+) -> Optional[str]:
+    """Key of the scale dtype kernels compile for; aliases such as uint8 share it."""
+    fmt = quant_output_format(out_dtype, out_scale_dtype)
+    return None if fmt is None else attention_dtype_key(fmt.sf_dtype)
+
+
 def validate_dtype_pair(
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
     v_dtype: torch.dtype,
     out_dtype: torch.dtype,
+    out_scale_dtype: Optional[torch.dtype] = None,
 ) -> None:
     attention_dtype_key(q_dtype)
     attention_dtype_key(k_dtype)
     attention_dtype_key(v_dtype)
     attention_dtype_key(out_dtype)
+    if quant_output_format(out_dtype, out_scale_dtype) is not None:
+        # make_decode_config plans a quantized output as the 16-bit output of
+        # the same inputs, so accept the inputs that some 16-bit output takes.
+        if not any(
+            is_supported_dtype_pair(q_dtype, k_dtype, v_dtype, carrier)
+            for carrier in (torch.float16, torch.bfloat16)
+        ):
+            raise NotImplementedError(
+                "attention-ts decode quantized output requires inputs that "
+                "support a 16-bit output; got "
+                f"Q_{q_dtype}_K_{k_dtype}_V_{v_dtype}->{out_dtype}"
+                f"+{out_scale_dtype}"
+            )
+        return
+    if not is_supported_dtype_pair(q_dtype, k_dtype, v_dtype, out_dtype):
+        raise NotImplementedError(
+            "attention-ts decode supports FP16->FP16, BF16->BF16, "
+            "FP8-E4M3->FP16/BF16/FP8-E4M3; "
+            "BF16 Q + FP8 K/V, BF16/FP8-E4M3 Q + NVFP4 K/V, "
+            "and BF16 Q/K + FP8 V; got "
+            f"Q_{q_dtype}_K_{k_dtype}_V_{v_dtype}->{out_dtype}"
+        )
+
+
+def is_supported_dtype_pair(
+    q_dtype: torch.dtype,
+    k_dtype: torch.dtype,
+    v_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> bool:
     matching_kv = k_dtype == v_dtype
-    supported = (
+    return (
         (
             q_dtype == torch.float16
             and k_dtype == v_dtype == torch.float16
@@ -187,14 +230,6 @@ def validate_dtype_pair(
             and out_dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
         )
     )
-    if not supported:
-        raise NotImplementedError(
-            "attention-ts decode supports FP16->FP16, BF16->BF16, "
-            "FP8-E4M3->FP16/BF16/FP8-E4M3; "
-            "BF16 Q + FP8 K/V, BF16/FP8-E4M3 Q + NVFP4 K/V, "
-            "and BF16 Q/K + FP8 V; got "
-            f"Q_{q_dtype}_K_{k_dtype}_V_{v_dtype}->{out_dtype}"
-        )
 
 
 def validate_head_dim(head_dim: int) -> int:

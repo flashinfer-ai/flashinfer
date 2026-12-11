@@ -13,7 +13,13 @@ from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 from ..hopper.workload import (
-    select_bf16_forward_geometry, workload_from_forward_context,
+    classify_hopper_board,
+    HopperMoeWorkload,
+    HopperPushDispatchPolicy,
+    select_bf16_forward_geometry,
+    select_hopper_bf16_push_policy,
+    use_h200_high_topk_dispatch,
+    workload_from_forward_context,
 )
 
 DEFAULT_MMA_TILER_MNK = (64, 128, 64)
@@ -242,7 +248,11 @@ def select_heuristic_config(
             source="heuristic",
             token_bucket=bucket,
         )
-    config = HopperBf16Config(**select_bf16_forward_geometry(workload).config_kwargs())
+    config = HopperBf16Config(
+        **select_bf16_forward_geometry(
+            workload, generate_c=generate_c, deterministic=deterministic
+        ).config_kwargs()
+    )
     # Interleave balanced source segments for narrow-intermediate H100 inference.
     # The runner enables this candidate only for opt-in automatic rank dedup.
     if (
@@ -306,14 +316,53 @@ def resolve_hopper_bf16_config(
     )
 
 
+@dataclass(frozen=True)
+class HopperBf16CommPolicy:
+    """Resolved balanced-route rank-dedup policy for Hopper BF16."""
+
+    rank_dedup: str = "off"
+    rank_source_stripe_rows: int = 0
+
+
+def select_hopper_bf16_comm_policy(
+    workload: Optional[HopperMoeWorkload],
+    *,
+    device_name: str,
+    inference_dispatch_stripe_rows: int = 0,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    rank_return_dtype: str = "bf16",
+) -> HopperBf16CommPolicy:
+    """Select balanced-route rank-dedup overrides by Hopper board tier."""
+    if workload is None:
+        return HopperBf16CommPolicy()
+    board = classify_hopper_board(device_name)
+    if board == "h100" and inference_dispatch_stripe_rows:
+        return HopperBf16CommPolicy("dispatch", inference_dispatch_stripe_rows)
+    if (
+        board == "h200"
+        and generate_c == deterministic
+        and rank_return_dtype == "bf16"
+        and use_h200_high_topk_dispatch(
+            workload.world_size, workload.num_topk, workload.mean_tokens_per_expert
+        )
+    ):
+        return HopperBf16CommPolicy("dispatch", 0)
+    return HopperBf16CommPolicy()
+
+
 __all__ = [
     "HEURISTIC_CONFIGS",
+    "HopperBf16CommPolicy",
     "HopperBf16Config",
     "HopperBf16ConfigSelection",
+    "HopperPushDispatchPolicy",
     "TAIL_SPLIT_ENV",
     "TOKEN_BUCKETS",
     "resolve_hopper_bf16_config",
     "select_heuristic_config",
+    "select_hopper_bf16_comm_policy",
+    "select_hopper_bf16_push_policy",
     "tail_split_env_enabled",
     "token_bucket",
 ]

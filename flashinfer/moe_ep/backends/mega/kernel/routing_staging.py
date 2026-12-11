@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from .eplb_routing import _eplb_mapper
+
 if TYPE_CHECKING:
     from ....tensors import EplbRouting
 
@@ -18,10 +20,6 @@ def _kernel_classes():
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
-
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage import (
-        _eplb_mapper,
-    )
 
     map_and_record = _eplb_mapper()
 

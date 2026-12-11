@@ -19,7 +19,7 @@ limitations under the License.
 # geometry the generated programs are built for). Runs under its own torchrun::
 #
 #     torchrun --nproc_per_node=4 -m pytest \
-#         tests/moe_ep/test_moe_ep_sm107_nvfp4_cake_mega.py -v -m "gpu_4 and arch_rubin"
+#         tests/moe_ep/test_moe_ep_sm107_nvfp4_cake_mega.py -v -m "gpu_resources and arch_rubin"
 #
 # Every rank builds the same global expert bank (fixed seed) and checks its
 # own tokens' output against the reference over the full bank, for each token
@@ -116,7 +116,7 @@ def _problem(tokens: int):
     return w13, w2, x, ids, scores
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "max_tokens,tokens", [(1024, 1000), (4096, 4096), (8192, 6000)]
@@ -227,7 +227,7 @@ def _local_layer(rank, world, max_tokens, w13, w2, scaled):
     return layer, pack, norm, scalars, local_scalars
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "max_tokens,tokens", [(1024, 1000), (4096, 4096), (8192, 6000)]
@@ -275,7 +275,7 @@ def test_cake_nvfp4_mega_serves_a_rank_no_route_reaches(
         layer.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 def test_cake_nvfp4_mega_takes_unaligned_and_strided_views(runtime) -> None:
     """Activations that start one or two elements into their storage, and
@@ -310,7 +310,7 @@ def test_cake_nvfp4_mega_takes_unaligned_and_strided_views(runtime) -> None:
         layer.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 def test_cake_nvfp4_mega_matches_the_cutedsl_route() -> None:
     """The same layer inputs through ``sm107_nvfp4_nvfp4_bf16_cutedsl``: the

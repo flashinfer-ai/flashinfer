@@ -1,8 +1,20 @@
-import multiprocessing as mp
 from typing import Any
 
 import numpy as np
 import pytest
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 import torch
 import torch.distributed as dist
 
@@ -10,7 +22,7 @@ import flashinfer.comm as comm
 from flashinfer.utils import get_compute_capability
 
 from flashinfer.comm.mnnvl import TorchDistBackend
-from tests.comm.test_helpers.rank_launch import get_open_port, launch_ranks
+from tests.comm.test_helpers.rank_launch import launch_ranks
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -36,17 +48,16 @@ def _run_correctness_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     legacy_api=True,
     weight_bias=0.0,
     gpu_offset=0,
 ):
     device = torch.device(f"cuda:{rank + gpu_offset}")
     torch.cuda.set_device(device)
-    distributed_init_method = f"tcp://localhost:{distributed_init_port}"
     dist.init_process_group(
         backend="nccl",
-        init_method=distributed_init_method,
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -428,7 +439,7 @@ def _run_twoshot_growing_grid_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     small_token_num,
     large_token_num,
     gpu_offset=0,
@@ -439,7 +450,7 @@ def _run_twoshot_growing_grid_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -508,30 +519,16 @@ def multi_process_parallel(
     target_args: tuple = (),
     gpu_offset: int = 0,
 ) -> None:
-    mp.set_start_method("spawn", force=True)
-
-    procs = []
-    distributed_init_port = get_open_port()
-    for i in range(world_size):
-        proc_args = (
-            (
-                world_size,
-                i,
-                dtype,
-                hidden_dim,
-                distributed_init_port,
-            )
-            + target_args
-            + (gpu_offset,)
-        )
-        proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
-        proc.start()
-        procs.append(proc)
-
-    for i in range(world_size):
-        procs[i].join()
-        assert procs[i].exitcode == 0, (
-            f"Process {i} failed with exit code {procs[i].exitcode}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            test_target,
+            [
+                (world_size, rank, dtype, hidden_dim, init_method)
+                + target_args
+                + (gpu_offset,)
+                for rank in range(world_size)
+            ],
+            timeout=7200,
         )
 
 
@@ -540,7 +537,7 @@ def _run_fp32_twoshot_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     max_token_num,
     gpu_offset=0,
 ):
@@ -550,7 +547,7 @@ def _run_fp32_twoshot_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -598,7 +595,7 @@ def _run_fp32_twoshot_worker(
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_trtllm_allreduce_fusion_fp32_twoshot_max_tokens(world_size):
     """fp32 two-shot at max_token_num must fit in the workspace (sized per element)."""
     available_gpus = torch.cuda.device_count()
@@ -616,7 +613,7 @@ def test_trtllm_allreduce_fusion_fp32_twoshot_max_tokens(world_size):
 
 
 # Run as: python tests/comm/test_trtllm_allreduce_fusion.py
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("hidden_dim", [1024, 2048, 4096, 7168, 8192])
 @pytest.mark.parametrize("legacy_api", [True, False])
@@ -652,7 +649,13 @@ def test_trtllm_allreduce_fusion(
     )
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(2, marks=pytest.mark.gpu_resources(count=3)),
+        pytest.param(4, marks=pytest.mark.gpu_resources(count=5)),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("legacy_api", [True, False])
 def test_trtllm_allreduce_fusion_gpu_offset(world_size, dtype, legacy_api):
@@ -691,7 +694,7 @@ def test_trtllm_allreduce_fusion_gpu_offset(world_size, dtype, legacy_api):
     print(f"gpu_offset allreduce fusion tp={world_size} ({api_str} API): OK")
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("hidden_dim", [4096, 7168])
 def test_trtllm_allreduce_fusion_twoshot_growing_grid(world_size, hidden_dim):
     """Two-shot calls whose grid grows between calls must not pass the barrier early.
@@ -2021,6 +2024,7 @@ def _run_ws2_graph_replay_ordering_worker(
     dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("backend", ["auto", "specialized"])
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_allocation_failure(backend):
     _ws2_skip_unless_target()
@@ -2029,27 +2033,32 @@ def test_trtllm_allreduce_fusion_ws2_specialized_divergent_allocation_failure(ba
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_optional_outputs():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_divergent_outputs_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_alignment():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_divergent_alignment_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_cross_stream_progress():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_cross_stream_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_graph_replay_ordering():
     # Unordered replays on different streams are not tested: their outcome is a cross-rank hang.
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_graph_replay_ordering_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "backend,aliasing",
     [("specialized", aliasing) for aliasing in _WS2_ALIASINGS]
@@ -2066,33 +2075,39 @@ def test_trtllm_allreduce_fusion_ws2_specialized(backend, aliasing):
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_back_to_back():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_back_to_back_worker, target_args=(60,))
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("backend", ["specialized", "auto"])
 def test_trtllm_allreduce_fusion_ws2_specialized_cuda_graph(backend):
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_cuda_graph_worker, target_args=(backend, 4))
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_kill_switch():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_kill_switch_worker)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_guards():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_guard_worker)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_fallback_equivalence():
     """Calls outside the envelope on an auto workspace run exactly what auto ran before."""
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_fallback_equivalence_worker, target_args=("auto",))
 
 
+@pytest.mark.gpu_resources(count=3)
 def test_trtllm_allreduce_fusion_ws2_specialized_gpu_offset():
     """Device index != rank (e.g. the second TP2 instance of a 4-GPU tray)."""
     if not torch.cuda.is_available() or torch.cuda.device_count() <= 2:
@@ -2114,14 +2129,28 @@ def test_trtllm_allreduce_fusion_ws2_specialized_gpu_offset():
 @pytest.mark.parametrize(
     "world_size,hidden_dim,dtype,capacity",
     [
-        (2, 6144, torch.float16, "served"),
-        (2, 7168, torch.bfloat16, "served"),
-        (4, 6144, torch.bfloat16, "served"),
+        pytest.param(
+            2, 6144, torch.float16, "served", marks=pytest.mark.gpu_resources(count=2)
+        ),
+        pytest.param(
+            2, 7168, torch.bfloat16, "served", marks=pytest.mark.gpu_resources(count=2)
+        ),
+        pytest.param(
+            4, 6144, torch.bfloat16, "served", marks=pytest.mark.gpu_resources(count=4)
+        ),
         # max_token_num below the smallest allowlisted token count.
-        (2, 6144, torch.bfloat16, "below_min"),
+        pytest.param(
+            2,
+            6144,
+            torch.bfloat16,
+            "below_min",
+            marks=pytest.mark.gpu_resources(count=2),
+        ),
         # The target configuration: outside the envelope on every compute capability but
         # 10.3 (B200); on 10.3 only backend="trtllm" is checked here (it stays stock).
-        (2, 6144, torch.bfloat16, "served"),
+        pytest.param(
+            2, 6144, torch.bfloat16, "served", marks=pytest.mark.gpu_resources(count=2)
+        ),
     ],
 )
 def test_trtllm_allreduce_fusion_ws2_specialized_inert(

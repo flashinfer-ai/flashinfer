@@ -88,6 +88,8 @@ holds `n // (I*C) * I + clamp(n % (I*C) - r*I, 0, I)` local tokens. Dense rows m
 derives these prefixes itself: no bounds tensor, no prep launch, no host readback with
 `validate=False`. For C > 1, empty local rows give zero O and LSE `-inf` through a neutral-row
 launch; `zero_empty_rows=False` omits it, leaving them unspecified (sanitize before merging).
+The neutral-row launch is a plain launch even under `enable_pdl`: stream order covers its reads,
+and the attention grid's entry wait covers its stores.
 C = 1 is ordinary dense/causal MLA. CP adds no workspace.
 
 **Softmax rescale threshold.** `MLAAttentionTuning(softmax_rescale_threshold_log2=T)` skips the O

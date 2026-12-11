@@ -122,7 +122,9 @@ def protocol(monkeypatch):
     )
     protocol = selection._VariantProtocol(backend, owner, (None, None), None)
     contract = {"variants": ["inference", "genphase"]}
-    monkeypatch.setattr(backend, "_eligible", lambda fleet: contract["variants"])
+    monkeypatch.setattr(
+        backend, "_eligible", lambda fleet, kernel_variant="auto": contract["variants"]
+    )
     monkeypatch.setattr(protocol, "_contract", lambda variants, context: contract)
     monkeypatch.setattr(protocol, "_install", Mock())
     return protocol, contract
@@ -322,6 +324,7 @@ def test_collective_cache_hits_reconcile_different_winners(protocol, monkeypatch
     [
         pytest.param(6, {"inference": [{}]}, id="candidates"),
         pytest.param(8, 11, id="timed_iters"),
+        pytest.param(11, 1.5, id="input_norm_const"),
     ],
 )
 def test_collective_variant_controls_must_agree(protocol, monkeypatch, index, value):

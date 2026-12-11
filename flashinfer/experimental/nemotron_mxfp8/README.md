@@ -10,6 +10,7 @@ There is no distributed initialization, MCore dependency or automatic dispatch.
 from flashinfer.fused_moe.nemotron_mxfp8 import (
     pack_nemotron_mxfp8_weights,
     prepare_nemotron_mxfp8_local_experts,
+    refit_nemotron_mxfp8_weights,
 )
 
 # Select the CUDA device first. Pack once per layer, before graph capture.
@@ -20,6 +21,9 @@ plan = prepare_nemotron_mxfp8_local_experts(
     local_expert_offset=128 * ep_rank,
 )
 plan.run(gathered_x, global_ids, probabilities, out=nvls_fp32_partial)
+
+# After all readers finish, update once per layer on the current stream.
+refit_nemotron_mxfp8_weights(weights, new_w1, new_s1, new_w2, new_s2)
 ```
 
 ## Contract
@@ -39,7 +43,8 @@ Invalid contribution slots may contain stale data; assembly masks their loads.
 The plan runs on the current stream. Warm before capture; keep plans, packed
 weights and graph inputs/outputs alive until graphs are destroyed and queued
 work completes. Separate buckets require separate plans. Packed weights may be
-shared but must not be mutated. Setup enqueues initialization and warmup on the
+shared. Refit updates all plans sharing those weights and temporarily allocates
+a replacement packed layer. Order every subsequent replay after the refit stream. Setup enqueues initialization and warmup on the
 current stream. Before running or capturing on another stream, the caller must
 order it after setup and any previous run, for example with
 `execution_stream.wait_stream(setup_stream)`. A plan cannot run concurrently on

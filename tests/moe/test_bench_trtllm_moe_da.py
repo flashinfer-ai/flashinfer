@@ -42,7 +42,7 @@ def _benchmark_command(cache: Path, output: Path, *, cache_only: bool) -> list[s
         "--top-k",
         "4",
         "--hidden-size",
-        "128",
+        "256",  # Minimum aligned GEMM1 K for NVFP4 activations.
         "--intermediate-size",
         "128",
         "--n-group",
