@@ -87,6 +87,8 @@ from ...quantization.nvfp4_quantization_utils import (
 )
 from ...utils import supported_compute_capability
 from .moe_utils import (
+    CuteDslPrecomputedRouting,
+    CuteDslUnfinalizedMoEOutput,
     moe_output_memset_inplace,
     moe_sort,
     normalize_cute_dsl_moe_activation_type,
@@ -688,7 +690,11 @@ def _moe_core_impl(
     gemm1_use_dynamic_scheduler: bool = True,
     gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
-) -> torch.Tensor:
+    precomputed_routing: Optional[
+        Union[CuteDslPrecomputedRouting, Tuple[torch.Tensor, ...]]
+    ] = None,
+    return_unfinalized: bool = False,
+) -> Union[torch.Tensor, CuteDslUnfinalizedMoEOutput]:
     """Core MoE implementation shared by functional and wrapper APIs.
 
     ``weight_dtype`` is the element type of ``w1_weight``/``w2_weight``:
@@ -1079,26 +1085,64 @@ def _moe_core_impl(
                     "num_non_exiting_tiles to match."
                 )
 
-    # Step 1: Sort tokens by expert
-    moe_sort_kwargs = moe_sort_buffers or {}
-    (
-        tile_idx_to_expert_idx,
-        tile_idx_to_mn_limit,
-        expanded_idx_to_permuted_idx,
-        permuted_idx_to_expanded_idx,
-        total_num_padded_tokens,
-        num_non_exiting_tiles,
-    ) = moe_sort(
-        token_selected_experts=token_selected_experts,
-        token_final_scales=token_final_scales,
-        num_experts=num_experts,
-        top_k=top_k,
-        local_expert_offset=local_expert_offset,
-        num_local_experts=num_local_experts,
-        tile_tokens_dim=tile_size,
-        enable_pdl=enable_pdl,
-        **moe_sort_kwargs,
-    )
+    # Step 1: Sort tokens by expert (or reuse matching precomputed routing)
+    if return_unfinalized:
+        if use_fused_finalize:
+            raise ValueError(
+                "return_unfinalized=True requires use_fused_finalize=False"
+            )
+        if routing_weights_before_fc2:
+            raise ValueError(
+                "return_unfinalized=True is not supported with "
+                "routing_weights_before_fc2=True"
+            )
+        if use_localized_path and fc2_split == "k":
+            raise ValueError(
+                "return_unfinalized=True is not supported with localized fc2_split='k'"
+            )
+
+    resolved_routing: Optional[Tuple[torch.Tensor, ...]] = None
+    if precomputed_routing is not None:
+        if isinstance(precomputed_routing, CuteDslPrecomputedRouting):
+            if precomputed_routing.tile_size == tile_size:
+                resolved_routing = precomputed_routing.as_routing_tuple()
+        elif isinstance(precomputed_routing, tuple) and len(precomputed_routing) == 6:
+            resolved_routing = precomputed_routing
+        else:
+            raise TypeError(
+                "precomputed_routing must be a CuteDslPrecomputedRouting or a "
+                "6-tuple of routing tensors"
+            )
+
+    if resolved_routing is not None:
+        (
+            tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit,
+            expanded_idx_to_permuted_idx,
+            permuted_idx_to_expanded_idx,
+            total_num_padded_tokens,
+            num_non_exiting_tiles,
+        ) = resolved_routing
+    else:
+        moe_sort_kwargs = moe_sort_buffers or {}
+        (
+            tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit,
+            expanded_idx_to_permuted_idx,
+            permuted_idx_to_expanded_idx,
+            total_num_padded_tokens,
+            num_non_exiting_tiles,
+        ) = moe_sort(
+            token_selected_experts=token_selected_experts,
+            token_final_scales=token_final_scales,
+            num_experts=num_experts,
+            top_k=top_k,
+            local_expert_offset=local_expert_offset,
+            num_local_experts=num_local_experts,
+            tile_tokens_dim=tile_size,
+            enable_pdl=enable_pdl,
+            **moe_sort_kwargs,
+        )
 
     if routing_weights_before_fc2:
         return _nvfp4_moe_with_pre_fc2_routing_weights(
@@ -1472,6 +1516,17 @@ def _moe_core_impl(
         )
 
     # Step 4: Deterministic routing-weight reduction
+    if return_unfinalized:
+        return CuteDslUnfinalizedMoEOutput(
+            gemm2_output=gemm2_output,
+            expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+            topk_scales=token_final_scales,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            input_is_expanded=not swap_ab,
+            enable_pdl=enable_pdl,
+        )
+
     if not use_fused_finalize:
         moe_unpermute(
             permuted_input=gemm2_output,
@@ -1728,6 +1783,8 @@ class CuteDslMoEWrapper:
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._main_event: Optional[torch.cuda.Event] = None
         self._memset_event: Optional[torch.cuda.Event] = None
+        self._cached_tile_sizes: Dict[int, int] = {}
+        self._last_tile_size: Optional[int] = None
 
         self._runner: Optional[CuteDslFusedMoERunner] = None
         self._per_token_runner: Optional[CuteDslFusedMoERunner] = None
@@ -1855,9 +1912,14 @@ class CuteDslMoEWrapper:
         gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+        precomputed_routing: Optional[
+            Union[CuteDslPrecomputedRouting, Tuple[torch.Tensor, ...]]
+        ] = None,
+        return_unfinalized: bool = False,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, CuteDslUnfinalizedMoEOutput]:
         """Forward implementation called by auto-tuner."""
+        self._last_tile_size = int(tile_size)
         return _moe_core_impl(
             x=x,
             x_sf=x_sf,
@@ -1911,7 +1973,21 @@ class CuteDslMoEWrapper:
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
+            precomputed_routing=precomputed_routing,
+            return_unfinalized=return_unfinalized,
         )
+
+    def get_cached_tile_size(self, num_tokens: int) -> Optional[int]:
+        """Return the last selected routing tile size for ``num_tokens``, if known."""
+        return self._cached_tile_sizes.get(num_tokens)
+
+    def _record_tile_size(self, num_tokens: int, tactic: Any) -> None:
+        if self._last_tile_size is not None:
+            self._cached_tile_sizes[num_tokens] = self._last_tile_size
+        elif (
+            isinstance(tactic, tuple) and len(tactic) > 0 and isinstance(tactic[0], int)
+        ):
+            self._cached_tile_sizes[num_tokens] = int(tactic[0])
 
     @flashinfer_api(trace=cute_dsl_moe_wrapper_run_trace)
     def run(
@@ -1931,7 +2007,11 @@ class CuteDslMoEWrapper:
         *,
         per_token_scale: Optional[torch.Tensor] = None,
         nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
-    ) -> torch.Tensor:
+        precomputed_routing: Optional[
+            Union[CuteDslPrecomputedRouting, Tuple[torch.Tensor, ...]]
+        ] = None,
+        return_unfinalized: bool = False,
+    ) -> Union[torch.Tensor, CuteDslUnfinalizedMoEOutput]:
         r"""Run the CuTe-DSL fused-MoE forward pass.
 
         CUDA-graph safe when the wrapper was constructed with
@@ -1976,11 +2056,24 @@ class CuteDslMoEWrapper:
             GEMM2 input; see :func:`cute_dsl_fused_moe`. Unset reads the
             environment, ``None`` turns 4over6 off, a pinned recipe requires
             ``per_token_scale`` and a matching ``fc2_input_scale``.
+        precomputed_routing : CuteDslPrecomputedRouting or tuple of 6 Tensors, optional
+            Optional precomputed :func:`moe_sort` routing metadata. When a
+            :class:`CuteDslPrecomputedRouting` is given, it is reused whenever
+            its ``tile_size`` matches the selected tactic's routing tile size
+            and falls back to :func:`moe_sort` otherwise. Not used during
+            auto-tuner tactic profiling.
+        return_unfinalized : bool
+            When ``True`` (requires ``use_fused_finalize=False`` and a
+            non-W4A16 ``quant_mode``), skip :func:`moe_unpermute` and return a
+            :class:`CuteDslUnfinalizedMoEOutput` holding the permuted/expanded
+            GEMM2 output and routing metadata for downstream fused finalize +
+            combine.
 
         Returns
         -------
-        torch.Tensor
-            Output tensor of shape ``[num_tokens, hidden_size]``.
+        torch.Tensor or CuteDslUnfinalizedMoEOutput
+            Output tensor of shape ``[num_tokens, hidden_size]``, or a
+            :class:`CuteDslUnfinalizedMoEOutput` when ``return_unfinalized=True``.
         """
         validate_pre_fc2_options(
             self.routing_weights_before_fc2,
@@ -2045,6 +2138,11 @@ class CuteDslMoEWrapper:
                     "x_sf, fc2_input_scale, and per_token_scale must be None "
                     "when quant_mode='w4a16'"
                 )
+            if precomputed_routing is not None or return_unfinalized:
+                raise ValueError(
+                    "precomputed_routing and return_unfinalized are not supported "
+                    "when quant_mode='w4a16'"
+                )
             runner = self._w4a16_runner
             inputs = [
                 x,
@@ -2072,8 +2170,16 @@ class CuteDslMoEWrapper:
         recipe_kwargs = _cute_dsl_recipe_kwargs(
             nvfp4_4over6, self.quant_mode, per_token_scale
         )
+        fused_ep_kwargs: Dict[str, Any] = {}
+        if precomputed_routing is not None:
+            fused_ep_kwargs["precomputed_routing"] = precomputed_routing
+        if return_unfinalized:
+            fused_ep_kwargs["return_unfinalized"] = True
         if tactic is not None:
-            return runner(inputs, tactic=tactic, **recipe_kwargs)
+            self._last_tile_size = None
+            result = runner(inputs, tactic=tactic, **recipe_kwargs, **fused_ep_kwargs)
+            self._record_tile_size(num_tokens, tactic)
+            return result
 
         _, best_tactic = tuner.choose_one(
             op_name,
@@ -2090,7 +2196,17 @@ class CuteDslMoEWrapper:
             runner_kwargs = {}
         else:
             raise RuntimeError(f"Unexpected quant_mode {self.quant_mode!r}")
-        return runner(inputs, tactic=best_tactic, **runner_kwargs, **recipe_kwargs)
+        self._last_tile_size = None
+        result = runner(
+            inputs,
+            tactic=best_tactic,
+            **runner_kwargs,
+            **recipe_kwargs,
+            **fused_ep_kwargs,
+        )
+        if not tuner.is_tuning_mode:
+            self._record_tile_size(num_tokens, best_tactic)
+        return result
 
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""
@@ -2990,6 +3106,8 @@ class CuteDslMxfp8Mxfp4MoEWrapper(CuteDslMoEWrapper):
 __all__ = [
     "cute_dsl_fused_moe",
     "CuteDslMoEWrapper",
+    "CuteDslPrecomputedRouting",
+    "CuteDslUnfinalizedMoEOutput",
     "cute_dsl_fused_moe_nvfp4",
     "cute_dsl_fused_moe_mxfp8_mxfp4",
     "CuteDslMxfp8Mxfp4MoEWrapper",

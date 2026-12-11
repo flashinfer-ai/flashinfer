@@ -148,6 +148,7 @@ class MoEEpDispatchResult:
     tokens_per_rank: int
     hidden_states_scale: "torch.Tensor | None" = None
     eplb_gathered_stats: "torch.Tensor | None" = None
+    precomputed_routing: "Any | None" = None
 
 
 class MoEEpCommunication(ABC):
