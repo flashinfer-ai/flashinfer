@@ -51,93 +51,32 @@ import cutlass.utils.blackwell_helpers as sm100h
 from cutlass.experimental import primitives as prims
 from cutlass.tensor_utils import LayoutEnum
 
-HEADS = 96
-D_QK = 576
-D_V = 512
-D_ROPE = D_QK - D_V
-KT = 64  # selected keys per tile
-KB = 64  # MMA K per instruction
-KV_STAGES = 4
-P_STAGES = 3
-THREADS = 512
-O_COL0 = 0  # O^T block b at b * HEADS
-Q_COL0 = 4 * HEADS  # 384
-S_COL0 = Q_COL0 + D_V // 4  # 512
-TMEM_COLS = S_COL0 + KT  # 576
-MMA_WARP = 12
-QLOAD_WARP = 13
-GATHER_WARPS = (3, 7, 14, 15)
-ROWS_PER_GATHER = KT // len(GATHER_WARPS)  # 16
-P_SCALE = 448.0
-FLT_MAX = 3.402823466e38
-
-
-@cute.jit
-def gather8_rows(atom, tensor, target, idx8, barrier, width):
-    gather_indices = cute.make_tensor(
-        idx8.iterator, cute.make_layout((8, width), stride=(1, 0))
-    )
-    dst, src, coords = cpasync.tma_partition(
-        atom,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(target, 0, 2),
-        [
-            cute.zipped_divide(tensor, (8, width)),
-            cute.zipped_divide(gather_indices, (8, width)),
-        ],
-    )
-    cute.copy(atom, [src[None, (0, 0)], coords[None, (0, 0)]], dst, tma_bar_ptr=barrier)
-
-
-@cute.jit
-def tma_load_rows(
-    atom, coords, smem, row0, rows: cutlass.Constexpr, cols: cutlass.Constexpr, barrier
-):
-    window = cute.domain_offset((row0, 0), coords)
-    dst, src = cpasync.tma_partition(
-        atom,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(smem, 0, 2),
-        cute.zipped_divide(window, (rows, cols)),
-    )
-    cute.copy(atom, src[None, (0, 0)], dst, tma_bar_ptr=barrier)
-
-
-@cute.jit
-def row_length(lengths, t, num_rows):
-    """Live length of query row t (0 past the end)."""
-    v = cutlass.Int32(0)
-    if t < num_rows:
-        v = lengths[t]
-    return v
-
-
-@cute.jit
-def active_length(length, top_k):
-    return max(0, min(top_k, length))
-
-
-# Row-id ring between the scheduler (gather warp 3) and every role. It has no empty barrier:
-# entry e is rewritten for row e + 8, and the gather warp cannot get that far ahead of the
-# slowest reader (the epilogue, at most about two rows behind) because its stages are freed
-# only by PV, which waits for the epilogue's o_free of the previous row.
-TOK_RING = 8
-EPI_TILE = (128, 96)  # one O^T d-block: (d, head) = (MMA M, MMA N); output is M-major
-EPI_STAGES = 2  # 2 x 24 KB: the Q staging buffer
-
-
-@cute.jit
-def next_row_id(k, cta, grid, tok_ring, tok_full):
-    """Token id of this CTA's k-th token (k >= 1). Tokens 0 and 1 are static (cta, cta + grid);
-    later ones come from the dynamic scheduler: ring entry e holds the id of token e + 2."""
-    t = cta + grid
-    if k >= 2:
-        e = k - 2
-        cute.arch.mbarrier_wait(tok_full + e % TOK_RING, (e // TOK_RING) % 2)
-        t = tok_ring[e % TOK_RING]
-    return t
+from .....device.softmax import NEG_FLT_MAX
+from ..device.math import FP8_E4M3_MAX
+from .config import (
+    D_QK,
+    D_ROPE,
+    D_V,
+    EPI_STAGES,
+    EPI_TILE,
+    GATHER_WARPS,
+    HEADS,
+    KB,
+    KT,
+    KV_STAGES,
+    MMA_WARP,
+    O_COL0,
+    P_STAGES,
+    Q_COL0,
+    QLOAD_WARP,
+    ROWS_PER_GATHER,
+    S_COL0,
+    THREADS,
+    TMEM_COLS,
+    TOK_RING,
+)
+from .gather import gather8_rows, tma_load_rows
+from .scheduler import active_length, next_row_id, row_length
 
 
 @cute.jit
@@ -151,8 +90,87 @@ def masked_row_max(sc, mask):
     return hm
 
 
+@cute.jit
+def copy_q_to_tmem(sqs, row, qbytes, tptr, sub_layout, tst, st_thr, ov):
+    """Copy query row ``row`` (a head) of the latent staging tile into the Q TMEM columns."""
+    if row < HEADS:
+        for c in cutlass.range_constexpr(4):
+            src = cute.local_tile(sqs, (1, 128), (row, c))
+            cute.autovec_copy(
+                src, cute.make_tensor(qbytes.iterator, cute.make_layout((1, 128)))
+            )
+            qw = cute.recast_tensor(qbytes, cutlass.Float32)
+            dstq = cute.make_tensor(tptr + Q_COL0 + 32 * c, sub_layout)
+            cute.copy(
+                tst, cute.make_tensor(qw.iterator, ov.layout), st_thr.partition_D(dstq)
+            )
+
+
+@cute.jit
+def serve_corrections_until(
+    done,
+    done_parity,
+    corr_req,
+    corr_done,
+    ncorr,
+    creq,
+    tid,
+    alpha,
+    tptr,
+    sub_layout,
+    tld,
+    tst,
+    ld_thr,
+    st_thr,
+    ov,
+):
+    """Rescale O^T for each correction the MMA warp requests until ``done`` completes its
+    phase ``done_parity``; returns the updated correction count."""
+    pending = cutlass.Int32(1)
+    while pending != 0:
+        # One thread polls (no SMEM flood); the warpgroup meets on a hardware barrier.
+        if tid == 256:
+            code = cutlass.Int32(0)
+            while code == 0:
+                if cute.arch.mbarrier_test_wait(corr_req, ncorr % 2):
+                    code = cutlass.Int32(1)
+                else:
+                    if cute.arch.mbarrier_test_wait(done, done_parity):
+                        code = cutlass.Int32(2)
+            creq[1] = code
+        cute.arch.barrier(barrier_id=5, number_of_threads=128)
+        code = creq[1]
+        cute.arch.barrier(barrier_id=5, number_of_threads=128)
+        if code == 1:
+            cute.arch.mbarrier_wait(corr_req, ncorr % 2)
+            prims.tcgen05_fence("after")
+            ps = creq[0]
+            # Column group outermost: its 32 alphas stay live across the four d-blocks
+            # (all 96 at once would exceed the 128-register budget and spill).
+            for cc in cutlass.range_constexpr(3):
+                for blk in cutlass.range_constexpr(4):
+                    ot = cute.make_tensor(
+                        tptr + O_COL0 + blk * HEADS + cc * 32, sub_layout
+                    )
+                    cute.copy(tld, ld_thr.partition_S(ot), ov)
+                    cute.arch.fence_view_async_tmem_load()
+                    for j in cutlass.range_constexpr(32):
+                        ov[j] = ov[j] * alpha[cc * 32 + j, ps]
+                    cute.copy(tst, ov, st_thr.partition_D(ot))
+            cute.arch.fence_view_async_tmem_store()
+            prims.tcgen05_fence("before")
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive(corr_done)
+            ncorr = ncorr + 1
+        else:
+            cute.arch.mbarrier_wait(done, done_parity)
+            pending = cutlass.Int32(0)
+    return ncorr
+
+
 @cute.kernel
-def rubin_h96_sparse_kernel(
+def row_persistent_sparse_mla_kernel(
     q,
     pool,
     indices,
@@ -198,7 +216,7 @@ def rubin_h96_sparse_kernel(
     fp8 = q.element_type
     # P = 448 * 2**-headroom * 2**(score - anchor): at most 448 while the anchor lags the row
     # maximum by up to ``headroom`` binades (MLAAttentionTuning.softmax_rescale_threshold_log2).
-    log2_p = math.log2(P_SCALE) - headroom
+    log2_p = math.log2(FP8_E4M3_MAX) - headroom
 
     smem = cutlass.memory.SmemAllocator()
     skv = smem.allocate_tensor(
@@ -337,24 +355,22 @@ def rubin_h96_sparse_kernel(
             # Running anchor in dot-product units: exponents are (s - anchor) * scale, so large
             # scales cannot cancel. It moves only when a tile maximum exceeds it by ``headroom``
             # binades, and only then is O^T rescaled.
-            a_init = cutlass.Float32(-FLT_MAX)
+            a_init = cutlass.Float32(NEG_FLT_MAX)
             anchor = a_init
             lsum = cutlass.Float32(0.0)
             for _i in cutlass.range(tiles, unroll=1):
                 ks = g % KV_STAGES
                 ps = g % P_STAGES
                 par = g % 2
+                # The tile's validity masks, published by the gather warps' kv_ready(g)
+                # release; acquired before the QK wait, off the S chain. kv_ready(g) cannot
+                # run a phase ahead: its stage is refilled only after PV(g), which needs P(g).
+                cute.arch.mbarrier_wait(kv_ready + ks, (g // KV_STAGES) % 2)
+                m_lo = vmask[2 * half, ks]
+                m_hi = vmask[2 * half + 1, ks]
                 cute.arch.mbarrier_wait(s_ready, g % 2)
                 prims.tcgen05_fence("after")
                 cute.copy(tred, thr.partition_S(probe), (sc, smax))
-                # The tile's validity masks. The gather warps stored them before releasing
-                # kv_ready(g); the MMA thread acquired kv_ready(g) before issuing QK(g), and
-                # s_ready(g) completes only after QK(g) completes, so the stores completed
-                # long before this load. (An mbarrier acquire of kv_ready here is formally
-                # tighter but sits on the per-tile chain and costs ~2% end to end.) The LDS
-                # overlaps the TMEM load.
-                m_lo = vmask[2 * half, ks]
-                m_hi = vmask[2 * half + 1, ks]
                 cute.arch.fence_view_async_tmem_load()
                 prims.tcgen05_fence("before")
                 cute.arch.sync_warp()
@@ -366,7 +382,8 @@ def rubin_h96_sparse_kernel(
                 if mask != -1:
                     partial = cutlass.Int32(1)
                 # A 0/1-trip loop instead of an if: ptxas if-converts the branch into ~300
-                # predicated instructions that the all-valid path would execute.
+                # predicated instructions that the all-valid path would execute (R100,
+                # 32 x 4096 rows of top-k 2048: 16.3 ms with the if, 11.7 ms with the loop).
                 for _r in cutlass.range(cute.arch.make_warp_uniform(partial), unroll=1):
                     hm = masked_row_max(sc, mask)
                 # Exact row maximum: combine the two key halves of this head.
@@ -510,20 +527,7 @@ def rubin_h96_sparse_kernel(
         nrm_t = cute.make_rmem_tensor(tTR_c.shape, cutlass.Float32)
         if cta < num_tokens:
             cute.arch.mbarrier_wait(q_stage_ready, 0)
-            if row < HEADS:
-                for c in cutlass.range_constexpr(4):
-                    src = cute.local_tile(sqs, (1, 128), (row, c))
-                    cute.autovec_copy(
-                        src,
-                        cute.make_tensor(qbytes.iterator, cute.make_layout((1, 128))),
-                    )
-                    qw = cute.recast_tensor(qbytes, cutlass.Float32)
-                    dstq = cute.make_tensor(tptr + Q_COL0 + 32 * c, sub_layout)
-                    cute.copy(
-                        tst,
-                        cute.make_tensor(qw.iterator, ov.layout),
-                        st_thr.partition_D(dstq),
-                    )
+            copy_q_to_tmem(sqs, row, qbytes, tptr, sub_layout, tst, st_thr, ov)
             cute.arch.fence_view_async_tmem_store()
             prims.tcgen05_fence("before")
             cute.arch.sync_warp()
@@ -535,108 +539,51 @@ def rubin_h96_sparse_kernel(
         while tok < num_tokens:
             tok_n = next_row_id(kt + 1, cta, grid, tok_ring, tok_full)
             # ---- phase A: wait for the token's last QK, serving corrections meanwhile.
-            pending = cutlass.Int32(1)
-            while pending != 0:
-                # One thread polls (no SMEM flood); the warpgroup meets on a hardware barrier.
-                if tid == 256:
-                    code = cutlass.Int32(0)
-                    while code == 0:
-                        if cute.arch.mbarrier_test_wait(corr_req, ncorr % 2):
-                            code = cutlass.Int32(1)
-                        else:
-                            if cute.arch.mbarrier_test_wait(q_tmem_free, t_iter % 2):
-                                code = cutlass.Int32(2)
-                    creq[1] = code
-                cute.arch.barrier(barrier_id=5, number_of_threads=128)
-                code = creq[1]
-                cute.arch.barrier(barrier_id=5, number_of_threads=128)
-                if code == 1:
-                    cute.arch.mbarrier_wait(corr_req, ncorr % 2)
-                    prims.tcgen05_fence("after")
-                    ps = creq[0]
-                    for blk in cutlass.range_constexpr(4):
-                        for cc in cutlass.range_constexpr(3):
-                            ot = cute.make_tensor(
-                                tptr + O_COL0 + blk * HEADS + cc * 32, sub_layout
-                            )
-                            cute.copy(tld, ld_thr.partition_S(ot), ov)
-                            cute.arch.fence_view_async_tmem_load()
-                            for j in cutlass.range_constexpr(32):
-                                ov[j] = ov[j] * alpha[cc * 32 + j, ps]
-                            cute.copy(tst, ov, st_thr.partition_D(ot))
-                    cute.arch.fence_view_async_tmem_store()
-                    prims.tcgen05_fence("before")
-                    cute.arch.sync_warp()
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(corr_done)
-                    ncorr = ncorr + 1
-                else:
-                    cute.arch.mbarrier_wait(q_tmem_free, t_iter % 2)
-                    pending = cutlass.Int32(0)
+            ncorr = serve_corrections_until(
+                q_tmem_free,
+                t_iter % 2,
+                corr_req,
+                corr_done,
+                ncorr,
+                creq,
+                tid,
+                alpha,
+                tptr,
+                sub_layout,
+                tld,
+                tst,
+                ld_thr,
+                st_thr,
+                ov,
+            )
             if tok_n < num_tokens:
                 cute.arch.mbarrier_wait(q_stage_ready, (t_iter + 1) % 2)
                 # The last QK of this row (q_tmem_free, observed above) precedes the overwrite.
                 prims.tcgen05_fence("after")
-                if row < HEADS:
-                    for c in cutlass.range_constexpr(4):
-                        src = cute.local_tile(sqs, (1, 128), (row, c))
-                        cute.autovec_copy(
-                            src,
-                            cute.make_tensor(
-                                qbytes.iterator, cute.make_layout((1, 128))
-                            ),
-                        )
-                        qw = cute.recast_tensor(qbytes, cutlass.Float32)
-                        dstq = cute.make_tensor(tptr + Q_COL0 + 32 * c, sub_layout)
-                        cute.copy(
-                            tst,
-                            cute.make_tensor(qw.iterator, ov.layout),
-                            st_thr.partition_D(dstq),
-                        )
+                copy_q_to_tmem(sqs, row, qbytes, tptr, sub_layout, tst, st_thr, ov)
                 cute.arch.fence_view_async_tmem_store()
                 prims.tcgen05_fence("before")
                 cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(q_tmem_ready)
             # ---- phase B: wait for the token's last PV, serving corrections meanwhile.
-            pending = cutlass.Int32(1)
-            while pending != 0:
-                # One thread polls (no SMEM flood); the warpgroup meets on a hardware barrier.
-                if tid == 256:
-                    code = cutlass.Int32(0)
-                    while code == 0:
-                        if cute.arch.mbarrier_test_wait(corr_req, ncorr % 2):
-                            code = cutlass.Int32(1)
-                        else:
-                            if cute.arch.mbarrier_test_wait(o_ready, t_iter % 2):
-                                code = cutlass.Int32(2)
-                    creq[1] = code
-                cute.arch.barrier(barrier_id=5, number_of_threads=128)
-                code = creq[1]
-                cute.arch.barrier(barrier_id=5, number_of_threads=128)
-                if code == 1:
-                    cute.arch.mbarrier_wait(corr_req, ncorr % 2)
-                    prims.tcgen05_fence("after")
-                    ps = creq[0]
-                    for blk in cutlass.range_constexpr(4):
-                        for cc in cutlass.range_constexpr(3):
-                            ot = cute.make_tensor(
-                                tptr + O_COL0 + blk * HEADS + cc * 32, sub_layout
-                            )
-                            cute.copy(tld, ld_thr.partition_S(ot), ov)
-                            cute.arch.fence_view_async_tmem_load()
-                            for j in cutlass.range_constexpr(32):
-                                ov[j] = ov[j] * alpha[cc * 32 + j, ps]
-                            cute.copy(tst, ov, st_thr.partition_D(ot))
-                    cute.arch.fence_view_async_tmem_store()
-                    prims.tcgen05_fence("before")
-                    cute.arch.sync_warp()
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(corr_done)
-                    ncorr = ncorr + 1
-                else:
-                    cute.arch.mbarrier_wait(o_ready, t_iter % 2)
-                    pending = cutlass.Int32(0)
+            ncorr = serve_corrections_until(
+                o_ready,
+                t_iter % 2,
+                corr_req,
+                corr_done,
+                ncorr,
+                creq,
+                tid,
+                alpha,
+                tptr,
+                sub_layout,
+                tld,
+                tst,
+                ld_thr,
+                st_thr,
+                ov,
+            )
             slot = t_iter % 2
             if slot == 0:
                 cute.arch.mbarrier_wait(norm_ready, (t_iter // 2) % 2)
@@ -969,7 +916,7 @@ def make_fp8_mma(fp8, m, n, src, am, bm, bc):
 
 
 @cute.jit
-def launch_rubin_h96_sparse(
+def launch_row_persistent(
     q,
     pool,
     indices,
@@ -1056,7 +1003,7 @@ def launch_rubin_h96_sparse(
             indices.iterator, cute.make_layout((8, D_ROPE), stride=(1, 0))
         ),
     )
-    rubin_h96_sparse_kernel(
+    row_persistent_sparse_mla_kernel(
         q,
         pool,
         indices,
@@ -1098,7 +1045,7 @@ def launch_rubin_h96_sparse(
     )
 
 
-def compile_rubin_h96_sparse(max_topk: int, headroom: float):
+def compile_row_persistent(max_topk: int, headroom: float, options: str):
     """Compile for one index capacity and softmax headroom (binades); query rows, pool rows,
     the index row stride and both scales are runtime arguments."""
 
@@ -1125,15 +1072,12 @@ def compile_rubin_h96_sparse(max_topk: int, headroom: float):
         compact(cutlass.Int32, (1,), 4),
     )
     return cute.compile(
-        launch_rubin_h96_sparse,
+        launch_row_persistent,
         *tensors,
         cutlass.Float32(1.0),
         cutlass.Float32(1.0),
         cutlass.Int32(1),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         float(headroom),
-        options=COMPILE_OPTIONS,
+        options=options,
     )
-
-
-COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3 --gpu-arch sm_107a"

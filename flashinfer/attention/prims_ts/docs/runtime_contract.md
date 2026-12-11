@@ -34,7 +34,7 @@ not need a new plan.
 | QToken-KV-block sparse | Caller arena passed to `plan()`: route metadata and decode scratch in disjoint regions | `get_q_token_kv_block_sparse_workspace_size`, `get_q_token_kv_block_sparse_max_workspace_size` | Zero the buffer once for shared workspaces, or let the first eager `run()` zero the tail control area |
 | Block sparse | Optional caller or plan-allocated route + Sage scratch arena | `get_prims_ts_block_sparse_workspace_size` | Not required |
 | Dense MLA | Split-KV scratch | `get_prims_ts_batch_mla_decode_workspace_size`, `get_prims_ts_batch_mla_decode_max_workspace_size` | Not required |
-| Sparse MLA | Split-KV scratch | `get_prims_ts_sparse_mla_decode_workspace_size` (takes the `plan()` arguments) | Not required |
+| Sparse MLA | Split-KV scratch; plans with the SM107 row-persistent schedule add a 4-byte row counter | `get_prims_ts_sparse_mla_decode_workspace_size` (takes the `plan()` arguments) | Not required: `run()` zeroes the row counter before each row-persistent launch |
 
 A workspace is a contiguous `torch.int8` or `torch.uint8` CUDA tensor on the
 plan device, 32-byte aligned and at least the queried size. Pass the same
@@ -153,7 +153,9 @@ attention or runs across a cluster keep plain stream ordering, and the
 synchronous inspection of the block-sparse one-shot APIs is a plain launch. So
 is the MLA neutral-row writer that context parallelism (`cp_world > 1` with
 `zero_empty_rows`) runs before attention: stream order covers its reads, and
-the attention grid's entry wait covers its stores.
+the attention grid's entry wait covers its stores. A sparse MLA `run()` that
+uses the SM107 row-persistent schedule zeroes its workspace row counter and
+launches that kernel with plain stream ordering.
 
 ## Global scale operands
 

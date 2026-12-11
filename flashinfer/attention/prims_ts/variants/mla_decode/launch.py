@@ -40,6 +40,8 @@ from typing import Any, Optional, cast
 
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 2"
+# The row-persistent kernel uses sm_107a-only tcgen05 forms.
+ROW_PERSISTENT_COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3 --gpu-arch sm_107a"
 MLA_LATENT_DIM = 512
 MLA_ROPE_DIM = 64
 MLA_QUERY_DIM = MLA_LATENT_DIM + MLA_ROPE_DIM
@@ -115,6 +117,16 @@ class MLAWorkspaceLayout:
 class MLAWorkspaceViews:
     kernel_workspace: Optional[torch.Tensor]
     lse: Optional[torch.Tensor]
+
+
+@dataclass(frozen=True)
+class RowPersistentCompileSpec:
+    """Compile identity of the row-persistent sparse kernel: the index capacity and
+    the softmax headroom; rows, pool rows, the index stride and scales are runtime."""
+
+    device_index: int
+    max_topk: int
+    headroom: float
 
 
 def bind_mla_workspace(
@@ -339,6 +351,14 @@ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
         )
 
 
+def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
+    from .kernel.row_persistent.kernel import compile_row_persistent
+
+    return compile_row_persistent(
+        compile_spec.max_topk, compile_spec.headroom, ROW_PERSISTENT_COMPILE_OPTIONS
+    )
+
+
 def derive_max_seq_len_q(
     qo_indptr: torch.Tensor,
     *,
@@ -404,6 +424,19 @@ def get_compiled_mla_decode(compile_spec: MLADecodeCompileSpec):
             compile_spec,
             COMPILE_OPTIONS,
             functools.partial(compile_mla_decode, compile_spec),
+        )
+
+
+@functools.cache
+def get_compiled_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
+    """Compile and cache one row-persistent sparse kernel."""
+    with torch.cuda.device(compile_spec.device_index):
+        return build_and_load_attention_kernel(
+            "mla_decode",
+            "row_persistent",
+            compile_spec,
+            ROW_PERSISTENT_COMPILE_OPTIONS,
+            functools.partial(compile_mla_row_persistent, compile_spec),
         )
 
 
@@ -517,6 +550,40 @@ def launch_mla_decode(
     return runtime.out
 
 
+def launch_mla_row_persistent(
+    compiled,
+    query,
+    pool,
+    indices,
+    lengths,
+    out,
+    *,
+    softmax_scale: float,
+    output_scale: float,
+    counter: torch.Tensor,
+    rows: int,
+    grid: int,
+):
+    """Enqueue the row-persistent kernel on ``rows`` query rows.
+
+    ``pool`` is the normalized ``[rows, 1, 576]`` storage-row view. ``counter`` is the
+    plan's workspace word; it is zeroed first because a shared workspace may hold
+    any value there.
+    """
+    counter.zero_()
+    compiled(
+        query.view(rows, query.shape[-2], query.shape[-1]),
+        pool.view(pool.shape[0], pool.shape[-1]),
+        indices,
+        lengths,
+        out.view(rows, out.shape[-2], out.shape[-1]),
+        counter,
+        softmax_scale,
+        output_scale,
+        grid,
+    )
+
+
 def make_mla_decode_compile_spec(
     launch_spec: MLADecodeLaunchSpec,
     *,
@@ -599,6 +666,11 @@ def make_mla_workspace_layout(
         lse=lse,
         total_bytes=align_up(byte_end),
     )
+
+
+def make_row_persistent_compile_spec(device, profile) -> RowPersistentCompileSpec:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return RowPersistentCompileSpec(index, profile.max_topk, profile.headroom)
 
 
 def mla_cp_local_length(

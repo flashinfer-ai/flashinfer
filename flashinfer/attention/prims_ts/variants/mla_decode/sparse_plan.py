@@ -21,11 +21,11 @@ from ...common.attention_args import validate_positive_int
 from ...common.scales import GlobalScale
 from ...common.tensors import resolve_cuda_device, validate_runtime_device
 from ...common.workspace import append_workspace_section
-from .rubin_h96_sparse import rubin_h96_sparse_shape_eligible
 from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
     select_sparse_mla_profile,
+    select_sparse_mla_row_persistent,
     tune_native_fp8_2cta_schedule,
 )
 from .launch import (
@@ -317,7 +317,7 @@ def resolve_sparse_d576_reload_plan(
         ("public_lse", (max_rows, num_heads), torch.float32),
     ):
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
-    return device, profile, spec, sections, byte_end, capacity, None
+    return device, profile, spec, sections, byte_end, capacity, None, None
 
 
 def resolve_sparse_mla_plan(
@@ -348,8 +348,8 @@ def resolve_sparse_mla_plan(
 ):
     """Resolve sparse geometry and scratch sizing without allocation/compilation.
 
-    Scale operands are accepted for plan() argument compatibility; they do not
-    affect geometry or workspace sizing.
+    Scale operands affect only whether the row-persistent schedule (and its
+    workspace counter) is selected: it takes host-float scales.
     """
     # Imported here: the public MLAAttentionTuning type is defined in __init__.
     from . import tuning_rescale_threshold
@@ -431,6 +431,13 @@ def resolve_sparse_mla_plan(
             # SM107 schedules assume the SM107 kernel resources gated on the
             # compile target; an sm_100f build keeps the generic schedule.
             compute_capability = None
+    native_sm107_target = False
+    if compute_capability == (10, 7):
+        from cutlass.base_dsl.arch import Arch
+        from cutlass.cutlass_dsl import BaseDSL
+
+        # The row-persistent kernel uses sm_107a-only tcgen05 forms.
+        native_sm107_target = BaseDSL._get_dsl().get_arch_enum() == Arch.sm_107a
     profile = select_sparse_mla_profile(
         rows=max_rows,
         heads=num_qo_heads,
@@ -606,27 +613,42 @@ def resolve_sparse_mla_plan(
         ("core", (core_bytes,), torch.int8),
         ("public_lse", (max_rows, num_qo_heads), torch.float32),
     ]
-    if rubin_h96_sparse_shape_eligible(
-        device,
-        num_qo_heads=num_qo_heads,
-        qk_rope_head_dim=qk_rope_head_dim,
-        kv_lora_rank=kv_lora_rank,
-        q_dtype=q_dtype,
+    row_persistent = select_sparse_mla_row_persistent(
+        rows=max_rows,
+        query_length=max_q_len,
+        heads=num_qo_heads,
+        rope_dim=qk_rope_head_dim,
+        dtype="bf16" if q_dtype == torch.bfloat16 else "fp8",
         kv_cache_format=kv_cache_format,
         max_topk=max_topk,
         max_extra_topk=max_extra_topk,
-        max_rows=max_rows,
-        sm_count=sm_count,
         use_attention_sinks=use_attention_sinks,
         return_lse=return_lse,
-        output_quant_block_size=output_quant_block_size,
+        has_output_quant=output_quant is not None,
         rescale_threshold=softmax_rescale_threshold_log2,
-    ):
-        # Row counter of the SM107 H96 kernel (rubin_h96_sparse.py).
-        buffers.append(("rubin_h96_counter", (1,), torch.int32))
+        host_scales=not any(
+            isinstance(scale, torch.Tensor)
+            for scale in (softmax_scale, output_scale, kv_cache_scale)
+        )
+        and kv_cache_scale == 1.0,
+        native_sm107_target=native_sm107_target,
+        sm_count=sm_count,
+    )
+    if row_persistent is not None:
+        # Row counter of the row-persistent schedule's dynamic scheduler.
+        buffers.append(("row_persistent_counter", (1,), torch.int32))
     for name, shape, dtype in buffers:
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
-    return device, profile, spec, sections, byte_end, capacity, output_quant
+    return (
+        device,
+        profile,
+        spec,
+        sections,
+        byte_end,
+        capacity,
+        output_quant,
+        row_persistent,
+    )
 
 
 def sparse_d576_workspace_bytes(max_rows: int, num_heads: int, split_kv: int) -> int:

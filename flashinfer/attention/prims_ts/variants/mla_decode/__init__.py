@@ -70,6 +70,7 @@ from ...common.tensors import (
 from ...compile_cache import is_attention_kernel_cached
 from .launch import (
     COMPILE_OPTIONS,
+    ROW_PERSISTENT_COMPILE_OPTIONS,
     MLARuntime,
     MLAWorkspaceLayout,
     MLAWorkspaceViews,
@@ -81,8 +82,12 @@ from .launch import (
     validate_softmax_rescale_threshold_log2,
     derive_max_seq_len_q,
     compile_mla_decode,
+    compile_mla_row_persistent,
     get_compiled_mla_decode,
+    get_compiled_mla_row_persistent,
     launch_mla_decode,
+    launch_mla_row_persistent,
+    make_row_persistent_compile_spec,
     make_mla_workspace_layout,
     mla_kernel_compile_signature,
     normalize_mla_kv_cache,
@@ -103,7 +108,7 @@ from .launch import (
     validate_mla_query_head_extent,
     validate_mla_run_metadata,
 )
-from .rubin_h96_sparse import RubinH96SparseRunner, rubin_h96_sparse_scales_eligible
+from .kernel.sparse_selection import select_row_persistent_launch
 from .sparse_plan import (
     D576_HEAD_DIM,
     D576_V_DIM,
@@ -266,8 +271,8 @@ class BatchSparseMLADecodePagedTSWrapper:
     def is_kernel_cached(self) -> bool:
         """Whether this plan's kernels have matching on-disk exports.
 
-        A plan that also selects the SM107 H96 kernel (see :meth:`plan`) needs
-        both exports.
+        A plan that also selects the row-persistent schedule (see :meth:`plan`)
+        needs both exports.
 
         Call after `plan`, including `plan(compile=False)`. This scheduling hint
         neither loads nor builds a kernel. An executable plan still requires
@@ -277,12 +282,19 @@ class BatchSparseMLADecodePagedTSWrapper:
         state = self.state
         if state is None:
             raise RuntimeError("plan() must be called before is_kernel_cached()")
-        rubin_h96 = state.get("rubin_h96")
-        if rubin_h96 is not None and not rubin_h96.is_cached():
-            return False
         spec = state["compile_spec"]
+        row_spec = state.get("row_persistent_spec")
         with torch.cuda.device(state["device"]):
-            return is_attention_kernel_cached(
+            return (
+                row_spec is None
+                or is_attention_kernel_cached(
+                    "mla_decode",
+                    "row_persistent",
+                    row_spec,
+                    ROW_PERSISTENT_COMPILE_OPTIONS,
+                    functools.partial(compile_mla_row_persistent, row_spec),
+                )
+            ) and is_attention_kernel_cached(
                 "mla_decode",
                 "main",
                 spec,
@@ -407,18 +419,20 @@ class BatchSparseMLADecodePagedTSWrapper:
         grid before it reads its inputs. ``None`` (default) enables it on
         devices that support PDL.
 
-        On SM107, plans with 96 heads, D576 E4M3 Q, a native E4M3 pool,
-        ``max_topk <= 2048``, room for at least four query rows per SM, host-float
-        scales, no extra pool, sinks, LSE or output quantization, and an explicit
-        ``softmax_rescale_threshold_log2`` T with ``0 < T <= 8`` also compile a
-        dedicated persistent kernel with the same numerics (T binades of anchor
-        headroom, E4M3 P at ``448 * 2**-T``). ``run()`` uses it for launches of at
-        least four rows per SM with compact, 16-byte aligned Q, no caller ``lse``
-        and an output scale of at least ``2**-126 * 512 * max_topk``, launched
-        without PDL; other launches keep the generic schedule. ``tuning=None``
-        plans are unaffected.
+        On SM107 with an ``sm_107a`` compile target, plans with 96 heads, D576
+        E4M3 Q, a native E4M3 pool, ``max_topk <= 2048``, host-float scales, no
+        extra pool, sinks, LSE or output quantization, and an explicit
+        ``softmax_rescale_threshold_log2`` T > 0 also compile the row-persistent
+        schedule, with the numerics T requests from the other schedules (T binades
+        of anchor headroom, E4M3 P at ``448 * 2**-T``). ``run()`` uses it for
+        launches of at least its row threshold
+        (``kernel/sparse_selection.py``) with compact, 16-byte aligned Q, no
+        caller ``lse`` and an output scale of at least ``2**-126 * 512 * max_topk``;
+        other launches keep the split-KV schedules. That launch is the exception
+        to ``enable_pdl``: it zeroes its workspace row counter and launches without
+        PDL. ``tuning=None`` plans are unaffected.
         """
-        (device, profile, spec, sections, byte_end, _, output_quant) = (
+        (device, profile, spec, sections, byte_end, _, output_quant, row_profile) = (
             resolve_sparse_mla_plan(
                 device,
                 batch_size,
@@ -440,6 +454,9 @@ class BatchSparseMLADecodePagedTSWrapper:
                 num_output_groups=num_output_groups,
                 tuning=tuning,
                 kv_lora_rank=kv_lora_rank,
+                softmax_scale=softmax_scale,
+                output_scale=output_scale,
+                kv_cache_scale=kv_cache_scale,
             )
         )
         softmax_scale = normalize_scale(
@@ -459,14 +476,6 @@ class BatchSparseMLADecodePagedTSWrapper:
             spec,
             scale_types=scale_types(softmax_scale, output_scale, kv_cache_scale),
         )
-        # SM107 H96 D576 E4M3 plans with an explicit rescale threshold (the counter
-        # section marks the geometry) also compile a dedicated kernel for launches
-        # with many rows.
-        use_rubin_h96 = "rubin_h96_counter" in sections and (
-            rubin_h96_sparse_scales_eligible(
-                softmax_scale, output_scale, kv_cache_scale
-            )
-        )
         kernel = spec.kernel
         reload_d576 = (
             profile.family == "keep" and kernel.make_config().sparse_d576_reload
@@ -476,11 +485,9 @@ class BatchSparseMLADecodePagedTSWrapper:
         workspace = self.workspace_buffer
         if workspace is not None:
             validate_workspace_buffer(workspace, device=device, required_bytes=byte_end)
-        rubin_h96 = (
-            RubinH96SparseRunner(
-                device, max_topk, tuning_rescale_threshold(tuning), compile
-            )
-            if use_rubin_h96
+        row_spec = (
+            make_row_persistent_compile_spec(device, row_profile)
+            if row_profile is not None
             else None
         )
         # Finalize the joint distribution in the main kernel or its existing
@@ -515,7 +522,8 @@ class BatchSparseMLADecodePagedTSWrapper:
                 device=device,
                 compile_spec=spec,
                 compiled=None,
-                rubin_h96=rubin_h96,
+                row_persistent=row_profile,
+                row_persistent_spec=row_spec,
             )
             self.workspace_size_bytes = byte_end
             return
@@ -529,7 +537,14 @@ class BatchSparseMLADecodePagedTSWrapper:
         }
         compiled = get_compiled_mla_decode(spec)
         self.state = dict(
-            rubin_h96=rubin_h96,
+            row_persistent=row_profile,
+            row_persistent_spec=row_spec,
+            row_persistent_compiled=(
+                get_compiled_mla_row_persistent(row_spec)
+                if row_spec is not None
+                else None
+            ),
+            sm_count=torch.cuda.get_device_properties(device).multi_processor_count,
             reload_d576=reload_d576,
             device=device,
             batch_size=batch_size,
@@ -938,20 +953,28 @@ class BatchSparseMLADecodePagedTSWrapper:
                 total_q=rows if state["packed_query"] else None,
                 out_dtype=torch.bfloat16,
             )
-        rubin_h96 = state["rubin_h96"]
-        if rubin_h96 is not None and rubin_h96.accepts(query, rows, lse, output_scale):
+        if select_row_persistent_launch(
+            state["row_persistent"],
+            rows=rows,
+            has_lse=lse is not None,
+            compact_query=query.is_contiguous() and query.data_ptr() % 16 == 0,
+            output_scale=output_scale,
+        ):
             # Eligible plans have no LSE, sinks, extra pool or output quantization.
-            rubin_h96(
-                query,
-                primary.view(primary.shape[0], primary.shape[-1]),
-                si,
-                sl,
-                out,
-                softmax_scale,
-                output_scale,
-                state["buffers"]["rubin_h96_counter"],
-                rows,
-            )
+            with torch.cuda.device(state["device"]):
+                launch_mla_row_persistent(
+                    state["row_persistent_compiled"],
+                    query,
+                    primary,
+                    si,
+                    sl,
+                    out,
+                    softmax_scale=softmax_scale,
+                    output_scale=output_scale,
+                    counter=state["buffers"]["row_persistent_counter"],
+                    rows=rows,
+                    grid=state["sm_count"],
+                )
             return out
         plan_lse = lse is None and not state["return_lse"] and views is not None
         if plan_lse:
@@ -2189,7 +2212,7 @@ def get_prims_ts_sparse_mla_decode_workspace_size(*plan_args, **plan_kwargs):
     """
     # PDL does not change the scratch layout.
     plan_kwargs.pop("enable_pdl", None)
-    _, _, _, _, size_bytes, _, _ = resolve_sparse_mla_plan(*plan_args, **plan_kwargs)
+    size_bytes = resolve_sparse_mla_plan(*plan_args, **plan_kwargs)[4]
     return size_bytes
 
 
