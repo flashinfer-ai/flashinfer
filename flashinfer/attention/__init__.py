@@ -21,10 +21,12 @@ from ._core import (
     BatchDecodeWithAttentionSinkWrapper,
     BatchPrefillWithCausalBidirectionalRangesWrapper,
 )
+from .mixed_kv import paged_fp8_k_nvfp4_v_fmha
 
 __all__ = [
     "BatchAttention",
     "BatchAttentionWithAttentionSinkWrapper",
     "BatchDecodeWithAttentionSinkWrapper",
     "BatchPrefillWithCausalBidirectionalRangesWrapper",
+    "paged_fp8_k_nvfp4_v_fmha",
 ]

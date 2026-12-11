@@ -57,6 +57,7 @@ fmha_v2_prefill_deepseek_h20_d256.json
 fmha_v2_prefill_sm120_h4_d128.json
 fmha_v2_prefill_sm120_h96_d128.json
 fmha_v2_prefill_sm120_h20_d256.json
+paged_fp8_k_nvfp4_v_fmha_h8_kv2_d128_p64.json
 gdn_decode_qk4_v8_d128.json
 gdn_decode_paged_qk4_v8_d128.json
 gdn_fused_decode_h5120_v48_d128.json
@@ -291,6 +292,22 @@ from tests.utils_fp8 import to_float8
 generate_moe_layer_traces(SAVE_DIR)
 
 device = "cuda"
+
+# Rank-local Qwen3-8B TP4 geometry. Tracing shapes does not execute kernels.
+flashinfer.paged_fp8_k_nvfp4_v_fmha.fi_trace(
+    save_dir=SAVE_DIR,
+    q=torch.empty((5, 8, 128), device="meta", dtype=torch.float8_e4m3fn),
+    k=torch.empty((3, 2, 64, 128), device="meta", dtype=torch.float8_e4m3fn),
+    v=torch.empty((3, 2, 64, 64), device="meta", dtype=torch.uint8),
+    v_block_scales=torch.empty((3, 2, 64, 8), device="meta", dtype=torch.float8_e4m3fn),
+    block_table=torch.empty((2, 2), device="meta", dtype=torch.int32),
+    seq_lens=torch.empty(2, device="meta", dtype=torch.int32),
+    qo_indptr=torch.empty(3, device="meta", dtype=torch.int32),
+    max_q_len=4,
+    qk_scale=128**-0.5,
+    v_scale=1.0,
+    out=torch.empty((5, 8, 128), device="meta", dtype=torch.bfloat16),
+)
 
 # Metadata-only SM90 MLA+SWA example, also usable without SM90 hardware.
 from flashinfer.mla import (
