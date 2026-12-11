@@ -4414,6 +4414,44 @@ def test_top_k_graph_safe_deterministic(
         assert torch.equal(graphed, run())
 
 
+@pytest.mark.parametrize(
+    "dsa_graph_safe,tie_break",
+    [
+        (True, flashinfer.TopKTieBreak.NONE),
+        (False, flashinfer.TopKTieBreak.SMALL),
+        (False, flashinfer.TopKTieBreak.LARGE),
+    ],
+)
+def test_radix_topk_deterministic_filtered_requires_values(dsa_graph_safe, tie_break):
+    """Deterministic FilteredTopK reorders the values with the indices. A direct call
+    without output_values must raise before any kernel runs, not fault."""
+    if not _can_run_required_filtered():
+        pytest.skip("FilteredTopK not supported on this device")
+    module = flashinfer.topk.get_topk_module()
+    num_rows, max_len, k = 4, 8192, 256
+    gen = torch.Generator(device="cuda").manual_seed(10534)
+    scores = torch.randn(num_rows, max_len, device="cuda", generator=gen)
+
+    def run(output_values):
+        # input, top_k, sorted_output, deterministic, tie_break, row_states_buffer,
+        # output_values, dsa_graph_safe
+        return module.radix_topk(
+            scores, k, False, True, int(tie_break), None, output_values, dsa_graph_safe
+        )
+
+    with pytest.raises(RuntimeError, match="invalid argument"):
+        run(None)
+
+    # The CUDA context stays usable, and the call with output_values still works.
+    values = torch.empty(num_rows, k, device="cuda", dtype=scores.dtype)
+    indices = run(values)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(values, torch.gather(scores, 1, indices.long()))
+    torch.testing.assert_close(
+        values.sort(dim=1).values, scores.topk(k).values.sort(dim=1).values
+    )
+
+
 if __name__ == "__main__":
     # Basic tests
     test_top_k(4, 32000, 256, torch.float32, flashinfer.TopKTieBreak.NONE)
