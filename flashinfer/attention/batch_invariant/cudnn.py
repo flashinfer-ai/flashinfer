@@ -206,6 +206,15 @@ def sm100_token_head_kv(cc=(10, 0)) -> bool:
     return bool(sm100_fp8_kv(cc) and "token_head" in getattr(caps, "kv_descales", ()))
 
 
+def sm100_ragged_token_head_kv(cc=(10, 0)) -> bool:
+    """Whether the batch-invariant row of ``cc`` serves per-(token, KV head) scales over ragged K / V, each scale tensor
+    sharing its K / V tensor's ragged offsets (cuDNN-FE #3457; SM100 / SM103)."""
+    if tuple(cc) not in ((10, 0), (10, 3)) or not sm100_token_head_kv(cc):
+        return False
+    binder = getattr(getattr(_cudnn(), "_pybind_module", None), "_SdpaThdBinder", None)
+    return bool(getattr(binder, "supports_ragged_kv_scale_th", False))
+
+
 def sm100_key_mask(cc=(10, 0)) -> bool:
     """Whether the installed cuDNN-FE's batch-invariant row of ``cc`` takes the per-row ``key_mask`` input (cuDNN-FE
     #3212; SM100 / SM103). A feature probe: an older cuDNN-FE accepts the ``key_mask`` keyword and ignores it, so no
@@ -598,11 +607,15 @@ class CudnnBatchInvariantAttention:
                 f"a custom mask over {name}",
                 "a custom mask over an fp16 / bf16 KV cache (cuDNN-FE's key_mask)",
             )
-        if kv_fmt in _SCALED_FMTS and self.kind == "ragged":
+        if (
+            kv_fmt in _SCALED_FMTS
+            and self.kind == "ragged"
+            and not (kv_fmt == "th" and sm100_ragged_token_head_kv(self.cc))
+        ):
             raise unsupported(
                 CLASS,
                 f"{name} on the ragged wrapper",
-                "the paged wrappers (cuDNN-FE addresses the scale tensors through the page table)",
+                "the paged wrappers, or per-(token, KV head) scales on SM100 / SM103 with cuDNN-FE #3457",
             )
         if v_sf_swizzled and kv_fmt != "nvfp4":
             raise unsupported(
@@ -1828,6 +1841,19 @@ class CudnnBatchInvariantAttention:
         for name, arg, (dims, strides) in zip(
             ("sf_k", "sf_v"), sf_args, sf_views, strict=False
         ):
+            if self.kind == "ragged":
+                # [tokens, Hkv, 1] scales declared like K / V, on K / V's own offset tensor in the same token units
+                t, h = strides[0], strides[1]
+                nodes[name] = paging[arg] = g.tensor(
+                    dim=[Bc, Hkv, Skv, 1],
+                    stride=[Skv * t, h, t, 1],
+                    data_type=sf_type,
+                )
+                if not p["dense"]:
+                    nodes[name].set_ragged_offset(
+                        nodes[name[-1] + "_off"]
+                    ).set_ragged_offset_multiplier(t)
+                continue
             nodes[name] = paging[arg] = g.tensor(
                 dim=list(dims), stride=list(strides), data_type=sf_type
             )
