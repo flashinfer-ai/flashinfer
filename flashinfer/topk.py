@@ -1089,7 +1089,9 @@ def top_k(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
-        sm90=get_compute_capability(input.device)[0] == 9,
+        # Native top_k needs a contiguous input while CUB accepts padded rows, so
+        # strided inputs keep the existing thresholds
+        sm90=input.is_contiguous() and get_compute_capability(input.device)[0] == 9,
     )
     if dsa_graph_safe and not use_cub:
         use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)
