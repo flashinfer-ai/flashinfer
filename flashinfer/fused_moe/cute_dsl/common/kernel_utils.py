@@ -254,6 +254,41 @@ def situ_f32(
     )
 
 
+@dsl_user_op
+def situ_glu_tanh_approx_f32(
+    gate, up, beta, linear_beta, inv_beta, inv_linear_beta, *, loc=None, ip=None
+) -> cutlass.Float32:
+    """SiTU-GLU in TRT-LLM-gen's FC1 epilogue order, with ``tanh.approx.f32``.
+
+    ``(beta * tanh(gate * inv_beta) * sigmoid(gate)) * (linear_beta * tanh(up *
+    inv_linear_beta))``, sigmoid as ``rcp.approx(1 + ex2.approx(-gate * log2(e)))``.
+    One asm block keeps the instruction order fixed.
+    """
+    operands = [
+        cutlass.Float32(value).ir_value(loc=loc, ip=ip)
+        for value in (gate, up, beta, linear_beta, inv_beta, inv_linear_beta)
+    ]
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            operands,
+            "{ .reg .f32 tg, tu, ex, rc, z; "
+            "mul.rn.f32 tg, $1, $5; tanh.approx.f32 tg, tg; "
+            "mul.rn.f32 tu, $2, $6; tanh.approx.f32 tu, tu; "
+            "mul.rn.f32 z, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 ex, z; "
+            "add.rn.f32 ex, ex, 0f3F800000; rcp.approx.ftz.f32 rc, ex; "
+            "mul.rn.f32 z, $3, tg; mul.rn.f32 z, z, rc; "
+            "mul.rn.f32 tu, $4, tu; mul.rn.f32 $0, z, tu; }",
+            "=f,f,f,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def gelu_tanh_f32(
     a: Union[float, cutlass.Float32], fastmath: bool = False
 ) -> Union[float, cutlass.Float32]:

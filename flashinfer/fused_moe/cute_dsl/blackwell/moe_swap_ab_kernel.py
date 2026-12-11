@@ -76,6 +76,7 @@ from ..common.kernel_utils import (
     fmin,
     gelu_tanh_f32,
     situ_f32,
+    situ_glu_tanh_approx_f32,
     tanh_f32,
     vectorized_atomic_add_fp32x2,
 )
@@ -585,11 +586,26 @@ class Sm100BlockScaledMoeEpilogue:
         sf_vec_size,
         sf_dtype,
         generate_sfc,
+        trtllm_gen_fc1_layout=False,
+        situ_tanh_approx=False,
     ):
         if mma_tiler_mnk[0] != 128:
             raise ValueError(
                 "The split block-scaled epilogue requires 128 channels per CTA"
             )
+        if trtllm_gen_fc1_layout and (
+            activation_type
+            not in (ActivationType.Swiglu.value, ActivationType.GegluTanh.value)
+            or scatter_output
+            or use_per_token_scale
+            or not generate_sfc
+        ):
+            raise ValueError(
+                "TRT-LLM-gen FC1 rows require a gated FC1 with block-scaled output "
+                "and no per-token scales"
+            )
+        if situ_tanh_approx and (situ_beta is None or situ_linear_beta is None):
+            raise ValueError("situ_tanh_approx requires situ_beta and situ_linear_beta")
         if activation_type not in (
             None,
             ActivationType.Swiglu.value,
@@ -646,6 +662,8 @@ class Sm100BlockScaledMoeEpilogue:
         self.swiglu_limit = swiglu_limit
         self.situ_beta = situ_beta
         self.situ_linear_beta = situ_linear_beta
+        self.trtllm_gen_fc1_layout = trtllm_gen_fc1_layout
+        self.situ_tanh_approx = situ_tanh_approx
         self.use_per_token_scale = use_per_token_scale
         self.use_fused_finalize = use_fused_finalize
         self.top_k = top_k
@@ -686,6 +704,20 @@ class Sm100BlockScaledMoeEpilogue:
             return cute.arch.mul_packed_f32x2(relu, relu)
         elif cutlass.const_expr(self.gated):
             g = cute.arch.mul_packed_f32x2((g0, g1), (a0, a1))
+            if cutlass.const_expr(self.situ_tanh_approx):
+                # TRT-LLM-gen's SiTU: tanh.approx, not 2 * sigmoid(2x) - 1.
+                beta = cutlass.Float32(self.situ_beta)
+                linear_beta = cutlass.Float32(self.situ_linear_beta)
+                inv_beta = cutlass.Float32(f32_reciprocal(self.situ_beta))
+                inv_linear_beta = cutlass.Float32(f32_reciprocal(self.situ_linear_beta))
+                return (
+                    situ_glu_tanh_approx_f32(
+                        g[0], u[0], beta, linear_beta, inv_beta, inv_linear_beta
+                    ),
+                    situ_glu_tanh_approx_f32(
+                        g[1], u[1], beta, linear_beta, inv_beta, inv_linear_beta
+                    ),
+                )
             if cutlass.const_expr(self.situ_beta is not None):
                 if cutlass.const_expr(self.situ_linear_beta is not None):
                     linear_beta = cutlass.Float32(self.situ_linear_beta)
@@ -922,7 +954,22 @@ class Sm100BlockScaledMoeEpilogue:
             # the accumulator as transpose scratch.
             up = _blockscaled_load16x32(scratch)
             gate = _blockscaled_load16x32(scratch + (16 << 16))
-            if cutlass.const_expr(self.use_per_token_scale):
+            if cutlass.const_expr(self.trtllm_gen_fc1_layout):
+                # TRT-LLM-gen rows pair up/gate 8 lanes apart within each 16-lane
+                # half: transpose both halves to token-major, then pair in registers.
+                rows = _blockscaled_transpose16x32((up, gate), scratch)
+                if cutlass.const_expr(release_acc):
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_pipeline.consumer_release(acc_state)
+                up = cute.make_rmem_tensor((16,), cutlass.Float32)
+                gate = cute.make_rmem_tensor((16,), cutlass.Float32)
+                for m in cutlass.range_constexpr(8):
+                    up[2 * m] = rows[m, 0]
+                    gate[2 * m] = rows[m + 8, 0]
+                    up[2 * m + 1] = rows[m, 1]
+                    gate[2 * m + 1] = rows[m + 8, 1]
+                values = self._activate(up, gate, alpha)
+            elif cutlass.const_expr(self.use_per_token_scale):
                 transposed = _blockscaled_transpose16x32((up, gate), scratch)
                 up, gate = transposed[None, 0], transposed[None, 1]
                 if cutlass.const_expr(release_acc):
@@ -943,7 +990,11 @@ class Sm100BlockScaledMoeEpilogue:
             else:
                 values = self._activate(up, gate, alpha)
                 values = _blockscaled_transpose16x32((values,), scratch)[None, 0]
-            if cutlass.const_expr(release_acc and not self.use_per_token_scale):
+            if cutlass.const_expr(
+                release_acc
+                and not self.use_per_token_scale
+                and not self.trtllm_gen_fc1_layout
+            ):
                 # All overlapping accumulator and transpose-scratch reads have
                 # completed before either CTA allows the next MMA to overwrite.
                 cute.arch.fence_view_async_tmem_load()
@@ -1598,6 +1649,8 @@ class Sm100BlockScaledGroupedGemmKernel:
         publish_routing_before_signal=False,
         activation_cache_policy=0,
         enable_iket=False,
+        trtllm_gen_fc1_layout=False,
+        situ_tanh_approx=False,
     ):
         if not self.is_valid_dtypes(
             activation_dtype, weight_dtype, sf_dtype, sf_vec_size
@@ -1786,6 +1839,8 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.tmem_cols = (
             1 << (self.acc_stages * self.acc_cols + scale_cols - 1).bit_length()
         )
+        if trtllm_gen_fc1_layout and not gather_input:
+            raise ValueError("TRT-LLM-gen FC1 rows apply to the gathering FC1 only")
         self.epilogue = Sm100BlockScaledMoeEpilogue(
             mma_tiler_mnk=(128, mma_tiler_mnk[1], mma_tiler_mnk[2]),
             activation_type=activation_type,
@@ -1804,6 +1859,8 @@ class Sm100BlockScaledGroupedGemmKernel:
             sf_vec_size=sf_vec_size,
             sf_dtype=sf_dtype,
             generate_sfc=generate_sfc,
+            trtllm_gen_fc1_layout=trtllm_gen_fc1_layout,
+            situ_tanh_approx=situ_tanh_approx,
         )
 
     @staticmethod

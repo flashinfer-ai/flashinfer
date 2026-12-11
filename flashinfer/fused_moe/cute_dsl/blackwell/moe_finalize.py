@@ -84,6 +84,49 @@ def _to_bf16_pair(accum, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _f32_pair(accum, loc=None, ip=None):
+    f32 = T.f32()
+    pair = llvm.inline_asm(
+        llvm.StructType.get_literal([f32, f32]),
+        [cutlass.Uint64(accum).ir_value(loc=loc, ip=ip)],
+        "mov.b64 {$0, $1}, $2;",
+        "=f,=f,l",
+        has_side_effects=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(f32, pair, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(f32, pair, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _f32_pair_to_bf16(low, high, loc=None, ip=None):
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                cutlass.Float32(low).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(high).ir_value(loc=loc, ip=ip),
+            ],
+            "cvt.rn.bf16x2.f32 $0, $2, $1;",
+            "=r,f,f",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+# TRT-LLM-gen's FC2 weight rows are shuffled in 32-row blocks (epilogue tile 128):
+# hidden column h of each block is stored at column 8 * (h % 4) + h // 4.
+_TRTLLM_GEN_COLUMN_SOURCE = tuple(8 * (h % 4) + h // 4 for h in range(32))
+
+
 def _bf16_vector(pointer, vector_bits: int = 128):
     # Every row and per-thread offset is aligned to 8 (128b) or 16 (256b) BF16 elements.
     words = vector_bits // 32
@@ -110,9 +153,16 @@ class _MoeFinalizeKernel:
         vectors_per_thread: int = 1,
         slot_batch: int = 1,
         vector_bits: int = 128,
+        trtllm_gen_columns: bool = False,
     ):
         if vector_bits not in (128, 256):
             raise ValueError(f"Unsupported finalize vector_bits: {vector_bits}")
+        if trtllm_gen_columns and (
+            vector_bits * vectors_per_thread != 512 or hidden_size % 32
+        ):
+            raise ValueError(
+                "TRT-LLM-gen column order needs 32 contiguous BF16 columns per thread"
+            )
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.threads = threads
@@ -129,6 +179,14 @@ class _MoeFinalizeKernel:
         tile_width = threads * self.elems_per_vector * vectors_per_thread
         self.hidden_tiles = (hidden_size + tile_width - 1) // tile_width
         self.check_column_bounds = (hidden_size % tile_width) != 0
+        # The TRT-LLM-gen order permutes within 32-column blocks: one block per thread.
+        self.trtllm_gen_columns = trtllm_gen_columns
+        self.thread_columns = self.elems_per_vector * (
+            vectors_per_thread if trtllm_gen_columns else 1
+        )
+        self.vector_stride = self.elems_per_vector * (
+            1 if trtllm_gen_columns else threads
+        )
         self.enable_pdl = enable_pdl
         self.input_is_expanded = input_is_expanded
 
@@ -162,7 +220,12 @@ class _MoeFinalizeKernel:
         words_per_vec: cutlass.Constexpr[int] = self.words_per_vector
         if cutlass.const_expr(self.hidden_tiles == 1):
             token_idx = bidx
-            column = tidx * elems_per_vec
+            column = tidx * self.thread_columns
+        elif cutlass.const_expr(self.trtllm_gen_columns):
+            token_idx = bidx // self.hidden_tiles
+            column = (
+                bidx % self.hidden_tiles * self.threads + tidx
+            ) * self.thread_columns
         else:
             token_idx = bidx // self.hidden_tiles
             column = (
@@ -211,9 +274,7 @@ class _MoeFinalizeKernel:
                         else:
                             row = cutlass.Int64(rows[slot])
                         for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                            vector_column = (
-                                column + vector * self.threads * elems_per_vec
-                            )
+                            vector_column = column + vector * self.vector_stride
                             if (
                                 cutlass.const_expr(not self.check_column_bounds)
                                 or vector_column < self.hidden_size
@@ -229,9 +290,7 @@ class _MoeFinalizeKernel:
                     if rows[slot] >= 0:
                         w = weights[slot]
                         for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                            vector_column = (
-                                column + vector * self.threads * elems_per_vec
-                            )
+                            vector_column = column + vector * self.vector_stride
                             if (
                                 cutlass.const_expr(not self.check_column_bounds)
                                 or vector_column < self.hidden_size
@@ -257,7 +316,7 @@ class _MoeFinalizeKernel:
                 if rows[slot] >= 0:
                     w = weights[slot]
                     for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                        vector_column = column + vector * self.threads * elems_per_vec
+                        vector_column = column + vector * self.vector_stride
                         if (
                             cutlass.const_expr(not self.check_column_bounds)
                             or vector_column < self.hidden_size
@@ -279,14 +338,27 @@ class _MoeFinalizeKernel:
                                     )
 
         out_values = cute.make_rmem_tensor((words_per_vec,), cutlass.Uint32)
+        if cutlass.const_expr(self.trtllm_gen_columns):
+            stored = cute.make_rmem_tensor((32,), cutlass.Float32)
+            for vector in cutlass.range_constexpr(self.vectors_per_thread):
+                for element in cutlass.range_constexpr(words_per_vec):
+                    s = vector * elems_per_vec + 2 * element
+                    stored[s], stored[s + 1] = _f32_pair(accum[element, vector])
         for vector in cutlass.range_constexpr(self.vectors_per_thread):
-            vector_column = column + vector * self.threads * elems_per_vec
+            vector_column = column + vector * self.vector_stride
             if (
                 cutlass.const_expr(not self.check_column_bounds)
                 or vector_column < self.hidden_size
             ):
                 for element in cutlass.range_constexpr(words_per_vec):
-                    out_values[element] = _to_bf16_pair(accum[element, vector])
+                    if cutlass.const_expr(self.trtllm_gen_columns):
+                        h = vector * elems_per_vec + 2 * element
+                        out_values[element] = _f32_pair_to_bf16(
+                            stored[_TRTLLM_GEN_COLUMN_SOURCE[h]],
+                            stored[_TRTLLM_GEN_COLUMN_SOURCE[h + 1]],
+                        )
+                    else:
+                        out_values[element] = _to_bf16_pair(accum[element, vector])
                 offset = cutlass.Int64(token_idx) * self.hidden_size + vector_column
                 cute.copy(
                     copy_atom,
@@ -395,6 +467,7 @@ def moe_unpermute(
     enable_pdl: bool = False,
     input_is_expanded: bool = False,
     expected_active_slots: int | None = None,
+    trtllm_gen_columns: bool = False,
 ) -> None:
     """Reduce BF16 expert rows in ascending top-k order using FP32 FMA.
 
@@ -416,6 +489,10 @@ def moe_unpermute(
     may be FP32, BF16, or FP16. Permuted row indices must be in bounds, as
     guaranteed by ``moe_sort``; no device values are read on the host.
     Token count is a runtime parameter of the cached kernel.
+
+    With ``trtllm_gen_columns=True`` the input columns are in TRT-LLM-gen's
+    shuffled FC2 weight-row order (32-column blocks); the output is written in
+    hidden order. The arithmetic is unchanged.
     """
     if num_tokens < 0 or top_k <= 0:
         raise ValueError("num_tokens must be nonnegative and top_k positive")
@@ -448,9 +525,16 @@ def moe_unpermute(
         return
 
     align_32 = permuted_input.data_ptr() % 32 == 0 and output.data_ptr() % 32 == 0
-    threads, vectors_per_thread, slot_batch, vector_bits = _select_finalize_config(
-        num_tokens, hidden_size, top_k, expected_active_slots, align_32=align_32
-    )
+    if trtllm_gen_columns:
+        if hidden_size % 32:
+            raise ValueError("TRT-LLM-gen column order needs hidden_size % 32 == 0")
+        threads = min(128, hidden_size // 32)
+        vector_bits, vectors_per_thread = (256, 2) if align_32 else (128, 4)
+        slot_batch = min(top_k, 2) if top_k <= 32 else 1
+    else:
+        threads, vectors_per_thread, slot_batch, vector_bits = _select_finalize_config(
+            num_tokens, hidden_size, top_k, expected_active_slots, align_32=align_32
+        )
     # On large multi-wave grids (>= 512 tokens), launching tens of thousands
     # of finalize CTAs as a PDL secondary grid incurs heavy griddepcontrol_wait
     # serialization that far outweighs the ~1-2us metadata prefetch overlap.
@@ -467,6 +551,7 @@ def moe_unpermute(
         vector_bits,
         effective_pdl,
         input_is_expanded,
+        trtllm_gen_columns,
     )
     with torch.cuda.device(output.device):
         stream = current_cuda_stream()
@@ -505,6 +590,7 @@ def moe_unpermute(
                 vectors_per_thread,
                 slot_batch,
                 vector_bits,
+                trtllm_gen_columns,
             )
             compiled = cute.compile(kernel, *pointers, num_tokens, stream)
             _kernel_cache[cache_key] = compiled

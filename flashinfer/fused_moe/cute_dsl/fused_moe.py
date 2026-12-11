@@ -94,6 +94,7 @@ from .moe_utils import (
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_pre_fc2_options,
     validate_pre_fc2_routing,
+    validate_trtllm_gen_options,
     NVFP4_BLOCK_SIZE,
     NVFP4_VALUES_PER_BYTE,
     PRE_FC2_TILE_SIZE,
@@ -688,6 +689,8 @@ def _moe_core_impl(
     gemm1_use_dynamic_scheduler: bool = True,
     gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
+    trtllm_gen_weights: bool = False,
+    situ_tanh_approx: bool = False,
 ) -> torch.Tensor:
     """Core MoE implementation shared by functional and wrapper APIs.
 
@@ -777,6 +780,10 @@ def _moe_core_impl(
             A pinned recipe requires fc2_input_scale == 1 / (6 * e4m3_max)
             (what prepare_cute_dsl_weights(..., nvfp4_4over6=...) emits), or
             ValueError is raised.
+        trtllm_gen_weights: Weights and scales are in TRT-LLM-gen's layout
+            (see cute_dsl_fused_moe). Requires swap_ab, W4A8, a gated
+            activation and the deterministic finalize.
+        situ_tanh_approx: SiTU with TRT-LLM-gen's tanh.approx sequence.
 
     Returns:
         Output tensor [num_tokens, hidden_size].
@@ -826,6 +833,23 @@ def _moe_core_impl(
         activation, clamped_relu2_limit, x.device
     )
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
+    # Recover the quant mode from the operand dtypes for the shared validator.
+    if not is_mxfp8:
+        quant_mode = "w4a4"
+    else:
+        quant_mode = "w4a8" if weight_dtype == "float4_e2m1fn" else "mxfp8"
+    validate_trtllm_gen_options(
+        trtllm_gen_weights,
+        situ_tanh_approx,
+        quant_mode,
+        activation,
+        swap_ab,
+        use_fused_finalize=use_fused_finalize,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+        routing_weights_before_fc2=routing_weights_before_fc2,
+        localized_weights=localized_weights is not None,
+    )
     if is_mxfp8:
         # The localized path may pass no full-width weights: check each shard.
         for w1_, w1_sf_, w2_, w2_sf_ in (
@@ -1016,6 +1040,8 @@ def _moe_core_impl(
         gemm1_options: Dict[str, Any] = {
             "k_steps": gemm1_k_steps,
             "use_dynamic_scheduler": gemm1_use_dynamic_scheduler,
+            "trtllm_gen_fc1_layout": trtllm_gen_weights,
+            "situ_tanh_approx": situ_tanh_approx,
         }
         gemm2_options: Dict[str, Any] = {
             "k_steps": gemm2_k_steps,
@@ -1485,6 +1511,7 @@ def _moe_core_impl(
             expected_active_slots=max(
                 1, (top_k * num_local_experts) // max(num_experts, 1)
             ),
+            trtllm_gen_columns=trtllm_gen_weights,
         )
 
     return moe_output[:num_tokens]
@@ -1571,6 +1598,8 @@ class CuteDslMoEWrapper:
         swap_ab: bool = False,
         *,
         routing_weights_before_fc2: bool = False,
+        trtllm_gen_weights: bool = False,
+        situ_tanh_approx: bool = False,
     ):
         r"""Configure the CuTe-DSL block-scaled fused-MoE wrapper.
 
@@ -1656,6 +1685,12 @@ class CuteDslMoEWrapper:
             weighting. Requires W4A4, ClampedRelu2, BF16 output,
             ``tile_size=128``, ``sf_vec_size=16`` and ``swap_ab=False``.
             Per-token scales are unsupported. See :func:`cute_dsl_fused_moe`.
+        trtllm_gen_weights : bool
+            Read weights and scales in TRT-LLM-gen's layout. See
+            :func:`cute_dsl_fused_moe`.
+        situ_tanh_approx : bool
+            Compute SiTU with TRT-LLM-gen's instruction sequence. See
+            :func:`cute_dsl_fused_moe`.
         """
         activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         quant_mode = _canonicalize_quant_mode(quant_mode)
@@ -1665,6 +1700,17 @@ class CuteDslMoEWrapper:
         validate_pre_fc2_routing(
             routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab
         )
+        validate_trtllm_gen_options(
+            trtllm_gen_weights,
+            situ_tanh_approx,
+            quant_mode,
+            activation,
+            swap_ab,
+            use_fused_finalize=use_fused_finalize,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            routing_weights_before_fc2=routing_weights_before_fc2,
+        )
         if routing_weights_before_fc2 and (
             tile_size != PRE_FC2_TILE_SIZE or sf_vec_size != NVFP4_BLOCK_SIZE
         ):
@@ -1672,6 +1718,8 @@ class CuteDslMoEWrapper:
                 "Pre-FC2 routing weighting requires tile_size=128 and sf_vec_size=16"
             )
         self.routing_weights_before_fc2 = routing_weights_before_fc2
+        self.trtllm_gen_weights = trtllm_gen_weights
+        self.situ_tanh_approx = situ_tanh_approx
         self.num_experts = num_experts
         self.top_k = top_k
         self.hidden_size = hidden_size
@@ -1766,6 +1814,8 @@ class CuteDslMoEWrapper:
                 routing_weights_before_fc2=routing_weights_before_fc2,
                 quant_mode=quant_mode,
                 swap_ab=swap_ab,
+                trtllm_gen_weights=trtllm_gen_weights,
+                situ_tanh_approx=situ_tanh_approx,
             )
             if quant_mode == "w4a4" and not routing_weights_before_fc2:
                 self._per_token_runner = CuteDslFusedMoERunner(
@@ -1787,6 +1837,7 @@ class CuteDslMoEWrapper:
                     use_per_token_activation=True,
                     quant_mode=quant_mode,
                     swap_ab=swap_ab,
+                    situ_tanh_approx=situ_tanh_approx,
                 )
 
             if use_cuda_graph and not routing_weights_before_fc2:
@@ -1911,6 +1962,8 @@ class CuteDslMoEWrapper:
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
+            trtllm_gen_weights=self.trtllm_gen_weights,
+            situ_tanh_approx=self.situ_tanh_approx,
         )
 
     @flashinfer_api(trace=cute_dsl_moe_wrapper_run_trace)
@@ -2194,6 +2247,8 @@ def _cute_dsl_fused_moe_impl(
     localized_options: Optional[dict] = None,
     gemm2_raster_along_m: bool = False,
     gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+    trtllm_gen_weights: bool = False,
+    situ_tanh_approx: bool = False,
 ) -> torch.Tensor:
     """Internal implementation called by auto-tuner for functional API."""
     return _moe_core_impl(
@@ -2249,6 +2304,8 @@ def _cute_dsl_fused_moe_impl(
         localized_options=localized_options,
         gemm2_raster_along_m=gemm2_raster_along_m,
         gemm2_epilogue=gemm2_epilogue,
+        trtllm_gen_weights=trtllm_gen_weights,
+        situ_tanh_approx=situ_tanh_approx,
     )
 
 
@@ -2298,6 +2355,8 @@ def cute_dsl_fused_moe(
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
+    trtllm_gen_weights: bool = False,
+    situ_tanh_approx: bool = False,
 ) -> torch.Tensor:
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
@@ -2500,6 +2559,24 @@ def cute_dsl_fused_moe(
         Requires W4A4, BF16 output and ``swap_ab=False`` on SM100/SM103.
         Per-token scales and localized weights are unsupported. This path
         uses a single-CTA 128x128 tactic on one stream without PDL.
+    trtllm_gen_weights : bool
+        Read ``w1_weight``/``w2_weight`` and their scales in place, in the
+        layout prepared for :func:`trtllm_fp4_block_scale_moe` (see
+        ``prepare_trtllm_fp4_weights``). Pass the scales as uint8 MMA views,
+        e.g. ``convert_sf_to_mma_layout(gemm1_weights_scale.view(torch.uint8)
+        .reshape(-1), m=2 * intermediate_size, k=hidden_size,
+        num_groups=num_local_experts, sf_vec_size=32)``, and likewise for GEMM2
+        with ``m=hidden_size, k=intermediate_size``. Requires ``swap_ab=True``,
+        ``quant_mode="w4a8"``, a gated activation and
+        ``use_fused_finalize=False``.
+    situ_tanh_approx : bool
+        Compute SiTU with TRT-LLM-gen's instruction sequence
+        (``tanh.approx.f32``) instead of ``2 * sigmoid(2x) - 1``. Requires
+        ``swap_ab=True``, a block-scaled ``quant_mode``, ``situ_beta`` and
+        ``situ_linear_beta``. With ``trtllm_gen_weights=True`` and
+        ``w1_alpha``/``w2_alpha`` of ones, the output is bitwise equal to
+        :func:`trtllm_fp4_block_scale_moe` given the same routing (tested on
+        SM100).
 
     Returns
     -------
@@ -2526,6 +2603,18 @@ def cute_dsl_fused_moe(
         output_dtype,
         swap_ab,
         per_token_scale=per_token_scale is not None,
+        localized_weights=localized_weights is not None,
+    )
+    validate_trtllm_gen_options(
+        trtllm_gen_weights,
+        situ_tanh_approx,
+        quant_mode,
+        activation,
+        swap_ab,
+        use_fused_finalize=use_fused_finalize,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+        routing_weights_before_fc2=routing_weights_before_fc2,
         localized_weights=localized_weights is not None,
     )
 
@@ -2594,6 +2683,8 @@ def cute_dsl_fused_moe(
             quant_mode=quant_mode,
             use_cuda_graph=autotune_use_cuda_graph or swap_ab,
             swap_ab=swap_ab,
+            trtllm_gen_weights=trtllm_gen_weights,
+            situ_tanh_approx=situ_tanh_approx,
         )
         if localized_weights is None:
             runners = [CuteDslFusedMoERunner(**runner_kwargs)]

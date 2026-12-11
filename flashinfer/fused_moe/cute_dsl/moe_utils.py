@@ -234,6 +234,44 @@ def validate_pre_fc2_routing(
         )
 
 
+def validate_trtllm_gen_options(
+    trtllm_gen_weights: bool,
+    situ_tanh_approx: bool,
+    quant_mode: str,
+    activation: ActivationType,
+    swap_ab: bool,
+    *,
+    use_fused_finalize: bool,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    routing_weights_before_fc2: bool = False,
+    localized_weights: bool = False,
+) -> None:
+    """Reject modes the TRT-LLM-gen layout and SiTU options do not support."""
+    if trtllm_gen_weights and (
+        not swap_ab
+        or quant_mode != "w4a8"
+        or not is_gated_activation(activation)
+        or use_fused_finalize
+        or routing_weights_before_fc2
+        or localized_weights
+    ):
+        raise ValueError(
+            "trtllm_gen_weights requires swap_ab=True, quant_mode='w4a8', a gated "
+            "activation, use_fused_finalize=False and no localized weights"
+        )
+    if situ_tanh_approx and (
+        not swap_ab
+        or quant_mode == "w4a16"
+        or situ_beta is None
+        or situ_linear_beta is None
+    ):
+        raise ValueError(
+            "situ_tanh_approx requires swap_ab=True, a block-scaled quant_mode, "
+            "situ_beta and situ_linear_beta"
+        )
+
+
 def get_max_num_tiles(
     num_tokens: int,
     top_k: int,

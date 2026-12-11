@@ -564,6 +564,8 @@ class CuteDslFusedMoERunner(TunableRunner):
         swap_ab: bool = False,
         routing_weights_before_fc2: bool = False,
         localized_options: Optional[dict] = None,
+        trtllm_gen_weights: bool = False,
+        situ_tanh_approx: bool = False,
     ):
         activation_type, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit)
@@ -589,6 +591,8 @@ class CuteDslFusedMoERunner(TunableRunner):
             localized_weights=localized_weights is not None,
         )
         self.routing_weights_before_fc2 = routing_weights_before_fc2
+        self.trtllm_gen_weights = trtllm_gen_weights
+        self.situ_tanh_approx = situ_tanh_approx
         self.forward_impl = forward_impl
         self.num_experts = num_experts
         self.top_k = top_k
@@ -791,6 +795,8 @@ class CuteDslFusedMoERunner(TunableRunner):
                 if self.routing_weights_before_fc2
                 else ()
             )
+            + (("trtllm_gen_weights",) if self.trtllm_gen_weights else ())
+            + (("situ_tanh_approx",) if self.situ_tanh_approx else ())
         )
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
@@ -812,6 +818,10 @@ class CuteDslFusedMoERunner(TunableRunner):
             extras += ("routing_weights_before_fc2",)
         if self.swap_ab:
             extras += ("swap_ab",)
+        if self.trtllm_gen_weights:
+            extras += ("trtllm_gen_weights",)
+        if self.situ_tanh_approx:
+            extras += ("situ_tanh_approx",)
         if self.use_cuda_graph:
             extras += ("cuda_graph",)
         return extras + self._localization_signature()
@@ -1178,6 +1188,11 @@ class CuteDslFusedMoERunner(TunableRunner):
 
         if self.routing_weights_before_fc2:
             kwargs["routing_weights_before_fc2"] = True
+        # Forwarded only when set, as above.
+        if self.trtllm_gen_weights:
+            kwargs["trtllm_gen_weights"] = True
+        if self.situ_tanh_approx:
+            kwargs["situ_tanh_approx"] = True
 
         return self.forward_impl(
             x=x,

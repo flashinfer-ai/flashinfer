@@ -4330,6 +4330,16 @@ cute_dsl_fused_moe_trace = TraceTemplate(
             optional=True,
             description="Apply routing weights before GEMM2-input NVFP4 quantization.",
         ),
+        "trtllm_gen_weights": Scalar(
+            "bool",
+            optional=True,
+            description="Weights and scales are in TRT-LLM-gen's shuffled layout.",
+        ),
+        "situ_tanh_approx": Scalar(
+            "bool",
+            optional=True,
+            description="SiTU with TRT-LLM-gen's tanh.approx instruction sequence.",
+        ),
         "clamped_relu2_limit": Tensor(
             ["one"],
             dtype="float32",
@@ -4411,6 +4421,16 @@ _cute_dsl_wrapper_inputs["use_fused_finalize"] = Scalar(
     description="Set at wrapper __init__, not passed to run().",
 )
 _cute_dsl_wrapper_inputs["routing_weights_before_fc2"] = Scalar(
+    "bool",
+    optional=True,
+    description="Set at wrapper __init__, not passed to run().",
+)
+_cute_dsl_wrapper_inputs["trtllm_gen_weights"] = Scalar(
+    "bool",
+    optional=True,
+    description="Set at wrapper __init__, not passed to run().",
+)
+_cute_dsl_wrapper_inputs["situ_tanh_approx"] = Scalar(
     "bool",
     optional=True,
     description="Set at wrapper __init__, not passed to run().",
@@ -5104,6 +5124,7 @@ def _cute_dsl_fused_moe_reference(
     per_token_scale=None,
     local_expert_offset=0,
     swap_ab=False,
+    trtllm_gen_weights=False,
     **_unused,
 ):
     """Reference for block-scaled MoE, including pre-FC2 weighted quantization."""
@@ -5260,7 +5281,11 @@ def _cute_dsl_fused_moe_reference(
         W1 = _dequantize_fp4_tensor(w1_weight, w1_weight_sf, is_ue8m0_scales=is_mxfp)
         W2 = _dequantize_fp4_tensor(w2_weight, w2_weight_sf, is_ue8m0_scales=is_mxfp)
     # Literal enum values and layout sizes keep the exported reference standalone.
-    if int(activation_type) in (swiglu, swiglu_step, geglu_tanh):
+    if trtllm_gen_weights:
+        # TRT-LLM-gen rows: undo the 32-row shuffle and the [up, gate] interleave.
+        W1 = _trtllm_unshuffle_weight(W1, gated=True)
+        W2 = _trtllm_unshuffle_weight(W2, gated=False)
+    elif int(activation_type) in (swiglu, swiglu_step, geglu_tanh):
         swap_ab_gated_row_group_size = 16
         gated_row_group_size = 64
         group_size = swap_ab_gated_row_group_size if swap_ab else gated_row_group_size
@@ -5292,6 +5317,7 @@ def _cute_dsl_fused_moe_reference(
 
 
 cast(Any, _cute_dsl_fused_moe_reference)._trace_reference_dependencies = (
+    _trtllm_unshuffle_weight,
     _unpack_fp4_e2m1,
     _ue8m0_to_float32,
     _decode_block_scales,

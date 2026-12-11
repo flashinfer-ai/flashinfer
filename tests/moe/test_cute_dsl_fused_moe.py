@@ -50,6 +50,7 @@ from flashinfer.fused_moe.cute_dsl.moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
+    validate_trtllm_gen_options,
 )
 from flashinfer.cute_dsl import is_cute_dsl_available
 from flashinfer.quantization.nvfp4_quantization_utils import (
@@ -394,6 +395,58 @@ def test_invalid_situ_config(activation_type, situ_beta, situ_linear_beta, error
         validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
 
 
+_TRTLLM_GEN_OPTIONS = dict(
+    trtllm_gen_weights=True,
+    situ_tanh_approx=True,
+    quant_mode="w4a8",
+    activation=ActivationType.Swiglu,
+    swap_ab=True,
+    use_fused_finalize=False,
+    situ_beta=4.0,
+    situ_linear_beta=25.0,
+)
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        pytest.param(dict(swap_ab=False), "trtllm_gen_weights", id="no-swap-ab"),
+        pytest.param(dict(quant_mode="w4a4"), "trtllm_gen_weights", id="w4a4"),
+        pytest.param(dict(quant_mode="mxfp8"), "trtllm_gen_weights", id="mxfp8"),
+        pytest.param(dict(quant_mode="w4a16"), "trtllm_gen_weights", id="w4a16"),
+        pytest.param(
+            dict(activation=ActivationType.Relu2), "trtllm_gen_weights", id="relu2"
+        ),
+        pytest.param(
+            dict(use_fused_finalize=True), "trtllm_gen_weights", id="fused-finalize"
+        ),
+        pytest.param(
+            dict(localized_weights=True), "trtllm_gen_weights", id="localized"
+        ),
+        pytest.param(
+            dict(trtllm_gen_weights=False, quant_mode="w4a16"),
+            "situ_tanh_approx",
+            id="situ-w4a16",
+        ),
+        pytest.param(
+            dict(trtllm_gen_weights=False, situ_linear_beta=None),
+            "situ_tanh_approx",
+            id="situ-no-linear-beta",
+        ),
+    ],
+)
+def test_invalid_trtllm_gen_options(change, error: str):
+    with pytest.raises(ValueError, match=f"{error} requires"):
+        validate_trtllm_gen_options(**{**_TRTLLM_GEN_OPTIONS, **change})
+
+
+@pytest.mark.parametrize("quant_mode", ["w4a4", "w4a8", "mxfp8"])
+def test_situ_tanh_approx_accepts_block_scaled_swap_ab(quant_mode: str):
+    options = {**_TRTLLM_GEN_OPTIONS, "quant_mode": quant_mode}
+    options["trtllm_gen_weights"] = quant_mode == "w4a8"
+    validate_trtllm_gen_options(**options)
+
+
 def test_clamped_relu2_activation_is_non_gated():
     activation_type, gated = normalize_cute_dsl_moe_activation_type(
         ActivationType.ClampedRelu2
@@ -528,6 +581,30 @@ def test_situ_changes_autotuner_cache_key(quant_mode: str):
     situ_beta_runner = runner_cls(**kwargs, situ_beta=2.0)
     situ_linear_runner = runner_cls(**kwargs, situ_beta=1.0, situ_linear_beta=1.5)
     runners = [swiglu_runner, situ_runner, situ_beta_runner, situ_linear_runner]
+    assert len({hash(runner) for runner in runners}) == len(runners)
+    assert len({runner.get_cache_key_extras([]) for runner in runners}) == len(runners)
+
+
+def test_trtllm_gen_options_change_autotuner_cache_keys():
+    from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoERunner
+
+    kwargs = dict(
+        forward_impl=lambda *args, **kwargs: None,
+        num_experts=8,
+        top_k=2,
+        num_local_experts=8,
+        use_fused_finalize=False,
+        situ_beta=4.0,
+        situ_linear_beta=25.0,
+        quant_mode="w4a8",
+        swap_ab=True,
+    )
+    runners = [
+        CuteDslFusedMoERunner(**kwargs),
+        CuteDslFusedMoERunner(**kwargs, trtllm_gen_weights=True),
+        CuteDslFusedMoERunner(**kwargs, situ_tanh_approx=True),
+        CuteDslFusedMoERunner(**kwargs, trtllm_gen_weights=True, situ_tanh_approx=True),
+    ]
     assert len({hash(runner) for runner in runners}) == len(runners)
     assert len({runner.get_cache_key_extras([]) for runner in runners}) == len(runners)
 

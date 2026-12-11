@@ -99,6 +99,8 @@ def _run_blockscaled_gemm(
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
+    trtllm_gen_fc1_layout: bool = False,
+    situ_tanh_approx: bool = False,
 ):
     cache_policies = {
         "normal": 0,
@@ -207,6 +209,8 @@ def _run_blockscaled_gemm(
         clamped_relu2_limit is not None,
         use_fused_finalize,
         enable_pdl,
+        trtllm_gen_fc1_layout,
+        situ_tanh_approx,
     )
     compiled = _blockscaled_kernel_cache.get(key)
     if compiled is None and not Sm100BlockScaledGroupedGemmKernel.can_implement(
@@ -311,6 +315,8 @@ def _run_blockscaled_gemm(
                 use_fused_finalize=use_fused_finalize,
                 enable_pdl=enable_pdl,
                 max_active_clusters=max_active_clusters,
+                trtllm_gen_fc1_layout=trtllm_gen_fc1_layout,
+                situ_tanh_approx=situ_tanh_approx,
             )
             args = (*pointers, channels, routes, reduction, experts, num_tokens)
             compiled = cute.compile(kernel.wrapper, *args, stream=stream)
@@ -385,9 +391,30 @@ def launch_gather_gemm(
     gated: bool = True,
     k_steps: Optional[int] = None,
     use_dynamic_scheduler: bool = True,
+    trtllm_gen_fc1_layout: bool = False,
+    situ_tanh_approx: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Gather input inside FC1 with the swap-AB weight layout."""
+    """Gather input inside FC1 with the swap-AB weight layout.
+
+    ``trtllm_gen_fc1_layout=True`` reads gated FC1 weights and scales in
+    TRT-LLM-gen's layout (``[up, gate]`` rows interleaved, then the 32-row
+    epilogue shuffle; scales in the same row order), as prepared for
+    ``trtllm_fp4_block_scale_moe``. ``situ_tanh_approx=True`` computes SiTU
+    with TRT-LLM-gen's instruction sequence (``tanh.approx.f32``) and needs
+    both ``situ_beta`` and ``situ_linear_beta``.
+    """
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
+    if type(trtllm_gen_fc1_layout) is not bool or type(situ_tanh_approx) is not bool:
+        raise TypeError("trtllm_gen_fc1_layout and situ_tanh_approx must be bools")
+    if trtllm_gen_fc1_layout and (
+        not gated or not quantize_output or a_per_token_scale is not None
+    ):
+        raise ValueError(
+            "trtllm_gen_fc1_layout requires a gated FC1 with quantized output "
+            "and no per-token activation scales"
+        )
+    if situ_tanh_approx and (situ_beta is None or situ_linear_beta is None):
+        raise ValueError("situ_tanh_approx requires situ_beta and situ_linear_beta")
     if a.dtype == torch.uint8:
         reduction = a.shape[1] * 2
     elif a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -564,6 +591,8 @@ def launch_gather_gemm(
         activation_cache_policy="evict_last",
         use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
+        trtllm_gen_fc1_layout=trtllm_gen_fc1_layout,
+        situ_tanh_approx=situ_tanh_approx,
     )
     return out, out_scale
 
