@@ -2370,10 +2370,6 @@ constexpr size_t FILTERED_TOPK_SMEM_DYNAMIC =
 constexpr uint32_t FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE = 8 * 1024;  // 8K indices per buffer
 constexpr size_t FILTERED_TOPK_COMPACT_SMEM_DYNAMIC =
     sizeof(int) * 2 * FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE;  // 64KB
-// Upper bound of the kernel's static shared memory: two radix histograms, s_indices and a few
-// scalars.
-constexpr size_t FILTERED_TOPK_SMEM_STATIC_BOUND =
-    sizeof(int) * (2 * (256 + 128) + FILTERED_TOPK_MAX_K + 64);
 
 // Output modes for unified FilteredTopK kernel
 enum class FilteredTopKMode { Plain, PageTable, Ragged };
@@ -3275,26 +3271,72 @@ cudaError_t StableSortTopKByValue(IdType* output_indices, DType* output_values, 
 inline bool CanImplementFilteredTopK();
 
 /*!
+ * \brief Raise static_smem to the static shared memory of the compact FilteredTopK kernels of one
+ * output mode, as the compiler reports it.
+ *
+ * Reads the deterministic and tie-break variants, which differ in static shared memory (the
+ * deterministic ones add the cub::BlockScan temp storage of the pivot collect). The vector size
+ * and the page-table policy do not change it.
+ */
+template <typename DType, typename IdType, FilteredTopKMode MODE>
+inline bool ReadCompactFilteredTopKStaticSmem(size_t& static_smem) {
+  constexpr int kSmemInputSize = static_cast<int>(FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE);
+  const void* kernels[] = {
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, false, MODE, TopKTieBreak::None,
+                                             kSmemInputSize>,
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, true, MODE, TopKTieBreak::None,
+                                             kSmemInputSize>,
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, true, MODE, TopKTieBreak::Small,
+                                             kSmemInputSize>,
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, true, MODE, TopKTieBreak::Large,
+                                             kSmemInputSize>};
+  for (const void* kernel : kernels) {
+    cudaFuncAttributes attr;
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) return false;
+    static_smem = std::max(static_smem, attr.sharedSizeBytes);
+  }
+  return true;
+}
+
+/*!
  * \brief Check if the GPU can run the compact FilteredTopK variant (64KB dynamic shared memory).
  *
  * The dispatchers use the compact variant only when FilteredTopK is required (dsa_graph_safe or a
- * tie-break mode) and the default 128KB variant does not fit on the GPU.
+ * tie-break mode) and the default 128KB variant does not fit on the GPU. The static shared memory
+ * of the compact kernels comes from cudaFuncGetAttributes, so the check stays exact when their
+ * declarations change. This is a template so that only its callers instantiate the kernels it
+ * reads (the dispatchers pass their own types), and it caches the result per thread and device.
  */
+template <typename DType = float, typename IdType = int32_t>
 inline bool CanImplementCompactFilteredTopK() {
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_value = false;
   int device_id;
   if (cudaGetDevice(&device_id) != cudaSuccess) return false;
-  int max_smem_per_block;
-  if (cudaDeviceGetAttribute(&max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                             device_id) != cudaSuccess) {
-    return false;
+  if (device_id != cached_device) {
+    int max_smem_per_block;
+    if (cudaDeviceGetAttribute(&max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                               device_id) != cudaSuccess) {
+      return false;
+    }
+    size_t static_smem = 0;
+    if (!ReadCompactFilteredTopKStaticSmem<DType, IdType, FilteredTopKMode::Plain>(static_smem) ||
+        !ReadCompactFilteredTopKStaticSmem<DType, IdType, FilteredTopKMode::PageTable>(
+            static_smem) ||
+        !ReadCompactFilteredTopKStaticSmem<DType, IdType, FilteredTopKMode::Ragged>(static_smem)) {
+      return false;
+    }
+    cached_value =
+        static_cast<size_t>(max_smem_per_block) >= FILTERED_TOPK_COMPACT_SMEM_DYNAMIC + static_smem;
+    cached_device = device_id;
   }
-  return static_cast<size_t>(max_smem_per_block) >=
-         FILTERED_TOPK_COMPACT_SMEM_DYNAMIC + FILTERED_TOPK_SMEM_STATIC_BOUND;
+  return cached_value;
 }
 
 /*! \brief Check if the GPU can run FilteredTopK in either variant. */
+template <typename DType, typename IdType>
 inline bool CanImplementFilteredTopKAnyVariant() {
-  return CanImplementFilteredTopK() || CanImplementCompactFilteredTopK();
+  return CanImplementFilteredTopK() || CanImplementCompactFilteredTopK<DType, IdType>();
 }
 
 template <FilteredTopKMode MODE, typename DType, typename IdType,
@@ -3557,7 +3599,7 @@ cudaError_t TopKPageTableTransformDispatch(
   }
   const bool require_filtered = dsa_graph_safe || tie_break != TopKTieBreak::None;
   if (require_filtered &&
-      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant())) {
+      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
   if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
@@ -3596,7 +3638,7 @@ cudaError_t TopKRaggedTransformDispatch(DType* input, IdType* output_indices, co
                                         cudaStream_t stream = 0, bool dsa_graph_safe = false) {
   const bool require_filtered = dsa_graph_safe || tie_break != TopKTieBreak::None;
   if (require_filtered &&
-      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant())) {
+      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
   if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
@@ -3630,7 +3672,7 @@ cudaError_t TopKDispatch(DType* input, IdType* output_indices, DType* output_val
                          cudaStream_t stream = 0, bool dsa_graph_safe = false) {
   const bool require_filtered = dsa_graph_safe || tie_break != TopKTieBreak::None;
   if (require_filtered &&
-      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant())) {
+      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
   if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
