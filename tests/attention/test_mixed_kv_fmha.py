@@ -424,7 +424,36 @@ def test_h256_short_decode_graph(layout, width, batch, hk, hq):
         assert split.called == (not use_bulk and width <= 512)
 
 
-def _check_short_decode_graph(layout, width, batch, hk, hq, d):
+@pytest.mark.parametrize(
+    ("d", "hk", "hq", "width", "batch", "layout", "use_bulk"),
+    [
+        (256, 4, 24, 160, 1, "HND", True),
+        (256, 2, 12, 512, 16, "HND", True),
+        (256, 1, 6, 4096, 32, "NHD", True),
+        (256, 1, 3, 160, 4, "HND", True),
+        (256, 2, 12, 160, 4, "NHD", False),
+        (256, 1, 6, 159, 4, "HND", False),
+        (128, 8, 64, 160, 1, "HND", True),
+        (128, 4, 32, 256, 16, "HND", True),
+        (128, 2, 16, 256, 36, "HND", True),
+        (128, 1, 8, 256, 64, "NHD", True),
+        (128, 2, 16, 256, 64, "NHD", False),
+        (128, 4, 32, 257, 16, "HND", False),
+    ],
+)
+def test_sharded_decode_dispatch(d, hk, hq, width, batch, layout, use_bulk):
+    from unittest.mock import patch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103 bulk decode")
+    from flashinfer.attention.kernels import mixed_kv_bulk_decode as bulk
+
+    with patch.object(bulk, "run", wraps=bulk.run) as dispatch:
+        _check_short_decode_graph(layout, width, batch, hk, hq, d, use_bulk)
+        assert dispatch.called == use_bulk
+
+
+def _check_short_decode_graph(layout, width, batch, hk, hq, d, expected_bulk=None):
     from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -487,10 +516,13 @@ def _check_short_decode_graph(layout, width, batch, hk, hq, d):
     if d == 128 and torch.cuda.get_device_capability() == (10, 3):
         from flashinfer.attention.kernels.mixed_kv_bulk_decode import supported
 
-        assert supported(q, k, v, sf, table) == (
-            (hk == 1 and 32 < width <= (4200 if batch <= 32 else 168))
-            or (hk in (2, 8) and layout == "HND" and batch >= 8 and 32 < width <= 1024)
-        )
+        if expected_bulk is None:
+            expected_bulk = (
+                hk == 1 and 32 < width <= (4200 if batch <= 32 else 168)
+            ) or (
+                hk in (2, 8) and layout == "HND" and batch >= 8 and 32 < width <= 1024
+            )
+        assert supported(q, k, v, sf, table) == expected_bulk
     lens = torch.tensor(lengths, device=dev, dtype=torch.int32)
     ptr = torch.tensor(offsets, device=dev, dtype=torch.int32)
     out = torch.empty_like(q, dtype=torch.bfloat16)

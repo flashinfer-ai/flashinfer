@@ -68,7 +68,9 @@ def paged_fp8_k_nvfp4_v_fmha(
     into shared memory before FP8 MMA (CuTe DSL with CUDA 13 support).
     This schedule is limited to 8-64 requests, 33-1024 page-table columns,
     and 8/2 or 32/8 query/KV heads. The 8/1 schedule covers 1-64
-    requests and 33-168 page-table columns. Ragged Q/O packing and optional FP32
+    requests and 33-168 page-table columns. Eight query heads per KV head
+    with 1, 2, 4 or 8 KV heads per rank can also use bulk decode at 1-64
+    requests and 160-256 columns. Ragged Q/O packing and optional FP32
     split reduction use graph-capturable scratch. Other shapes keep the
     Triton implementations. On SM103a, P64/H256 decode also splits the KV
     scan for 4/1, 8/1 or 16/2 rank-local heads, up to 32 requests and
@@ -76,7 +78,9 @@ def paged_fp8_k_nvfp4_v_fmha(
     For 8-32 requests with contiguous head pages this uses the bulk decoder:
     it reads the packed V page once for both 128-channel FP8 MMA tiles.
     Those H256 head geometries also support 513-4096 page-table columns at
-    1-32 requests. Interleaved multi-head pages do not use bulk transfers.
+    1-32 requests. For 3/1, 6/1, 12/2 or 24/4 rank-local heads, the bulk
+    decoder covers 160-4096 columns and 1-32 requests. Interleaved multi-head
+    pages do not use bulk transfers.
     The split decoder uses
     `4 * tokens * Hq * splits * (D + 2)` bytes for FP32 partials.
 

@@ -89,14 +89,18 @@ def supported(q, k, v, sf, table):
     h128 = d == 128 and (
         (8 <= b <= 64 and width <= 1024 and hk in (2, 8) and hq == 4 * hk)
         or (hk == 1 and hq == 8 and (width <= 168 or (b <= 32 and width <= 4200)))
+        or (b <= 64 and 160 <= width <= 256 and hk in (1, 2, 4, 8) and hq == 8 * hk)
     )
     h256 = (
         d == 256
         and b <= 32
         and q.shape[0] <= b
         and width <= 4096
-        and (b >= 8 or width > 512)
-        and (hq, hk) in ((4, 1), (8, 1), (16, 2))
+        and (
+            ((hq, hk) in ((4, 1), (8, 1), (16, 2)) and (b >= 8 or width > 512))
+            # Narrow sharded GQA underfills a serial KV scan even at batch one.
+            or ((hq, hk) in ((3, 1), (6, 1), (12, 2), (24, 4)) and width >= 160)
+        )
     )
     return (
         (h128 or h256)
