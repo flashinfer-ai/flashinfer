@@ -138,10 +138,7 @@ class TestScheduleValidation:
         )
 
     def test_validate_pdl_wait_for_num_non_exiting_ctas(self):
-        from flashinfer.prims_ts.batched_gemm.pdl_resources import (
-            PdlLaunchBarrier,
-            PdlWaitBarrier,
-        )
+        from flashinfer.prims_ts.pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
 
         from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
             build_batched_gemm_task_manager,
@@ -393,10 +390,7 @@ class TestBf16Fc2Persistent:
             WorkTileLoop,
         )
         from cutlass.experimental.task_scheduling.task import Task
-        from flashinfer.prims_ts.batched_gemm.pdl_resources import (
-            PdlLaunchBarrier,
-            PdlWaitBarrier,
-        )
+        from flashinfer.prims_ts.pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
 
         from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
             build_batched_gemm_task_manager,

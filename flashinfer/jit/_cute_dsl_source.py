@@ -85,26 +85,19 @@ def _attribute_uses(scope: ast.AST) -> dict:
     ``("JIT_DIR",)``), or to ``None`` when the bare value escapes (passed to
     ``getattr``, returned, called...), in which case every attribute counts.
     """
-    parents: dict = {}
-    for node in ast.walk(scope):
-        for child in ast.iter_child_nodes(node):
-            parents[child] = node
     uses: dict = {}
-    for node in ast.walk(scope):
-        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
-            continue
-        chain = []
-        current: ast.AST = node
-        while True:
-            parent = parents.get(current)
-            if not (isinstance(parent, ast.Attribute) and parent.value is current):
-                break
-            chain.append(parent.attr)
-            current = parent
-        if not chain:
-            uses[node.id] = None
-        elif uses.get(node.id, frozenset()) is not None:
-            uses[node.id] = uses.get(node.id, frozenset()) | {tuple(chain)}
+    pending: list[tuple[ast.AST, tuple[str, ...]]] = [(scope, ())]
+    while pending:
+        node, chain = pending.pop()
+        if isinstance(node, ast.Attribute):
+            pending.append((node.value, (node.attr, *chain)))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if not chain:
+                uses[node.id] = None
+            elif uses.get(node.id, frozenset()) is not None:
+                uses[node.id] = uses.get(node.id, frozenset()) | {chain}
+        elif node._fields:
+            pending.extend((child, ()) for child in ast.iter_child_nodes(node))
     return uses
 
 
@@ -144,21 +137,18 @@ class _Source:
             )
         }
         self._uses: dict = {}
+        self._module_scope = self._scan_scope(self.tree)
         self.importlib_names = {"importlib"}
         self.import_module_names: set = set()
-        for node in ast.walk(self.tree):
-            if isinstance(node, ast.Import):
-                self.importlib_names.update(
-                    _bound_name(node, alias)
-                    for alias in node.names
-                    if alias.name == "importlib"
-                )
-            elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
-                self.import_module_names.update(
-                    _bound_name(node, alias)
-                    for alias in node.names
-                    if alias.name == "import_module"
-                )
+        for node, alias in self._module_scope[0]:
+            if isinstance(node, ast.Import) and alias.name == "importlib":
+                self.importlib_names.add(_bound_name(node, alias))
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module == "importlib"
+                and alias.name == "import_module"
+            ):
+                self.import_module_names.add(_bound_name(node, alias))
 
     def _bind(self, name: str, statement: ast.AST, alias=None) -> None:
         self.bindings.setdefault(name, []).append((statement, alias))
@@ -242,18 +232,31 @@ class _Source:
         shared helpers."""
         key = ("imports", id(scope))
         if key not in self._uses:
-            imports = []
-            loaded = set()
-            for node in ast.walk(scope):
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    for alias in node.names:
-                        imports.append((node, alias))
-                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                    if node.id in self.bindings:
-                        loaded.add(node.id)
-            dynamic = list(self.dynamic_imports(scope))
-            self._uses[key] = (imports, sorted(loaded), dynamic)
+            imports, loaded, calls = (
+                self._module_scope if scope is self.tree else self._scan_scope(scope)
+            )
+            self._uses[key] = (imports, loaded, list(self.dynamic_imports(calls)))
         return self._uses[key]
+
+    def _scan_scope(self, scope: ast.AST) -> tuple:
+        imports: list[tuple[ast.Import | ast.ImportFrom, ast.alias]] = []
+        loaded = set()
+        calls = []
+        pending = [scope]
+        for node in pending:
+            if node._fields:
+                pending.extend(ast.iter_child_nodes(node))
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports.extend((node, alias) for alias in node.names)
+            elif isinstance(node, ast.Call):
+                calls.append(node)
+            elif (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id in self.bindings
+            ):
+                loaded.add(node.id)
+        return imports, sorted(loaded), calls
 
     def import_target(self, statement: ast.ImportFrom) -> Optional[Path]:
         """File of the module a ``from ... import`` statement imports from."""
@@ -266,7 +269,7 @@ class _Source:
         module = statement.module.split(".") if statement.module else []
         return _resolve_package_module(base + module)
 
-    def dynamic_imports(self, scope: ast.AST):
+    def dynamic_imports(self, calls: list[ast.Call]):
         """Dotted names of literal ``importlib.import_module`` / ``__import__`` calls."""
         from importlib.util import resolve_name
 
@@ -301,9 +304,7 @@ class _Source:
                 (kw.value for kw in node.keywords if kw.arg == keyword), default
             )
 
-        for node in ast.walk(scope):
-            if not isinstance(node, ast.Call):
-                continue
+        for node in calls:
             function = node.func
             builtin_import = (
                 isinstance(function, ast.Name) and function.id == "__import__"
@@ -429,7 +430,7 @@ class _ImportClosure:
                         if alias.name not in self._source(target).definite_bindings:
                             self.add_symbol(target, alias.name, frozenset())
                         continue
-                self._add_alias(source, statement, alias, frozenset())
+                self._add_alias(source, statement, alias, lambda: frozenset())
         for statement in source.star_imports:
             self.add_module(source.import_target(statement), None)
         self._add_code(source, source.executed)
@@ -499,7 +500,7 @@ class _ImportClosure:
         bindings = source.bindings.get(name, [])
         for statement, alias in bindings:
             if alias is not None:
-                self._add_alias(source, statement, alias, uses)
+                self._add_alias(source, statement, alias, lambda: uses)
             elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self._add_code(source, [statement])
             # Other bindings take their value from code already run at import.
@@ -518,17 +519,24 @@ class _ImportClosure:
         ):
             self.add_symbol(path, "__getattr__", None)
 
-    def _add_alias(self, source: _Source, statement, alias: ast.alias, uses) -> None:
-        if isinstance(statement, ast.Import):
+    def _add_alias(
+        self, source: _Source, statement, alias: ast.alias, get_uses
+    ) -> None:
+        is_import = isinstance(statement, ast.Import)
+        if is_import:
             parts = alias.name.split(".")
             # Every package along the dotted path is imported.
             for depth in range(1, len(parts) + 1):
                 self.add_module(_resolve_package_module(parts[:depth]), frozenset())
-            bound = parts if alias.asname else parts[:1]
-            self.add_module(_resolve_package_module(bound), uses)
+            target = _resolve_package_module(parts if alias.asname else parts[:1])
+        else:
+            target = source.import_target(statement)
+        if target is None or (is_import and target in self._unkeyed):
             return
-        target = source.import_target(statement)
-        if target is None:
+
+        uses = get_uses()
+        if is_import:
+            self.add_module(target, uses)
             return
         # A self re-export resolves its own binding, rather than looking
         # up an unrelated lazy export in the same initializer. Plain modules
@@ -542,23 +550,23 @@ class _ImportClosure:
             ),
         )
 
-    def _add_imports(self, source: _Source, scope: ast.AST) -> None:
-        """Follow the imports in ``scope`` as far as ``scope`` uses their names."""
-        imports, _, dynamic = source.scope_imports(scope)
+    def _add_imports(self, source: _Source, scope: ast.AST) -> list:
+        """Follow used imports, then return module-level names loaded by the scope."""
+        imports, loaded, dynamic = source.scope_imports(scope)
         for node, alias in imports:
             if alias.name == "*" and isinstance(node, ast.ImportFrom):
                 self.add_module(source.import_target(node), None)
             else:
-                uses = source.uses(scope, _bound_name(node, alias))
-                self._add_alias(source, node, alias, uses)
+                name = _bound_name(node, alias)
+                self._add_alias(source, node, alias, lambda: source.uses(scope, name))
         for name in dynamic:
             self.add_module(_resolve_package_module(name.split(".")), None)
+        return loaded
 
     def _add_code(self, source: _Source, nodes: list) -> None:
         """Follow the module-level names and imports that ``nodes`` use."""
         for node in nodes:
-            self._add_imports(source, node)
-            for name in source.scope_imports(node)[1]:
+            for name in self._add_imports(source, node):
                 # Global-name reads do not invoke a module's __getattr__.
                 self.add_symbol(
                     source.path,
