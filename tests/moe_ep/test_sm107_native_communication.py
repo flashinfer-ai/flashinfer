@@ -15,6 +15,8 @@ def _component(
     group=1,
     mode="reuse_dispatch_warps",
     split=False,
+    dedup=False,
+    **overrides,
 ):
     pytest.importorskip("cutlass")
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
@@ -28,7 +30,14 @@ def _component(
         CombineFormat,
     )
 
-    return TokenCommNonDeterministic(
+    component_type = TokenCommNonDeterministic
+    if dedup:
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.token_comm_dedup import (
+            TokenCommDedup,
+        )
+
+        component_type = TokenCommDedup
+    return component_type(
         ProblemDesc(
             dict(
                 world_size=4,
@@ -57,22 +66,29 @@ def _component(
                 comm_cta_count=4 if split else 0,
                 comm_warps=(4, 4),
             )
+            | overrides
         ),
     )
 
 
 @pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("depth,group", [(2, 1), (4, 1), (2, 4), (6, 4), (8, 8)])
+@pytest.mark.parametrize("depth,group", [(2, 1), (4, 1), (6, 4), (8, 8)])
 def test_multistage_dispatch_rejects_incomplete_scale_groups(split, depth, group):
-    with pytest.raises(ValueError, match="dispatch_sf_group=4"):
+    with pytest.raises(ValueError, match="dispatch stage and scale group sizes"):
         _component(depths=(depth, 1), group=group, split=split)
 
 
-@pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("depth", [4, 8])
-def test_multistage_dispatch_accepts_complete_scale_groups(split, depth):
+@pytest.mark.parametrize(
+    "split,depth", [(False, 2), (False, 4), (False, 8), (True, 4), (True, 8)]
+)
+def test_multistage_dispatch_accepts_compatible_scale_groups(split, depth):
     component = _component(depths=(depth, 1), group=4, split=split)
     assert component.dispatch_stage_depth == depth
+
+
+def test_dedicated_dispatch_rejects_scale_groups_larger_than_ring():
+    with pytest.raises(ValueError, match="dispatch stage and scale group sizes"):
+        _component(depths=(2, 1), group=4, split=True)
 
 
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3"])
@@ -97,6 +113,19 @@ def test_token_back_chunks_fit_registered_stages(kind, hidden, mode, depth):
         if kind == "nvfp4"
         else hidden
     )
+
+
+@pytest.mark.parametrize("chunk_bytes", [None, 1024])
+def test_dedup_order_chunk_respects_token_back_cap(chunk_bytes):
+    overrides = {} if chunk_bytes is None else {"token_back_chunk_bytes": chunk_bytes}
+    component = _component(
+        hidden=4096,
+        depths=(1, 1),
+        mode="standalone_warps",
+        dedup=True,
+        **overrides,
+    )
+    assert component.order_chunk_bytes == (2048 if chunk_bytes is None else chunk_bytes)
 
 
 @pytest.mark.arch_rubin

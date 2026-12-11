@@ -393,6 +393,12 @@ class Sm107BlockScaledMoeConfig:
             )
         if tiler[0] not in (128, 256):
             raise ValueError(f"Rubin instruction M must be 128 or 256, got {tiler[0]}.")
+        if self.token_back_ready_granularity == "token_tile" and (
+            self.quant_kind != "nvfp4" or tiler[0] != 256
+        ):
+            raise ValueError(
+                "token_tile return-ready requires NVFP4 input and two-CTA MMA."
+            )
         if tiler[1] not in (64, 128, 256):
             raise ValueError(
                 f"Rubin instruction N must be 64, 128, or 256, got {tiler[1]}."
