@@ -63,6 +63,8 @@ def _expected(ref, destination, world_size, slot_bytes):
         ("cluster-split1", "gather"),
         ("cluster-split4", "gather"),
         ("cluster-uneven", "gather"),
+        ("cluster-m128", "gather"),
+        ("cluster-n128", "gather"),
         ("tgv", "broadcast"),
         ("tgv", "gather"),
     ],
@@ -92,6 +94,10 @@ def test_peer_store(m, n, k, kernel, layout, world_size):
             tactic = cluster.SplitKTactic(64, 32, 4, 4)
         if kernel == "cluster-uneven":  # 5 chunks over 4 owners
             tactic = cluster.SplitKTactic(64, 40, 4, 4)
+        if kernel == "cluster-m128":  # 128-row weight tile, 8 chunks over 4 owners
+            tactic = cluster.SplitKTactic(128, 32, 4, 4)
+        if kernel == "cluster-n128":  # 128x128 tile, 32 chunks over 4 owners
+            tactic = cluster.SplitKTactic(128, 128, 4, 2)
         cluster.run_splitk_dense(a, w.T, None, ref, True, tactic)
         run = cluster.run_splitk_dense_peer_store
     else:
