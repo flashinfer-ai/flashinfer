@@ -24,12 +24,13 @@ import sys
 import sysconfig
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable, Optional, Sequence, TextIO
+from typing import Any, Callable, Optional, Sequence
 
 from filelock import FileLock
 
 from . import env as jit_env
 from .core import JitSpec, MissingJITCacheError, get_tmpdir, logger
+from .cpp_ext import is_windows
 from ._cute_dsl_source import (
     _hash_source_files,
     cute_dsl_strict_cache_key as cute_dsl_strict_cache_key,
@@ -197,10 +198,10 @@ class JitSpecCuteDsl(JitSpec):
     def meta_path(self) -> Path:
         return self.module_dir / _META_FILENAME
 
-    def _same_cache_generation(self, marker: TextIO) -> Optional[bool]:
+    def _same_cache_generation(self, generation: os.stat_result) -> Optional[bool]:
         """False if the marker was replaced or removed, None if it cannot be checked."""
         try:
-            return os.path.samestat(os.fstat(marker.fileno()), self.meta_path.stat())
+            return os.path.samestat(generation, self.meta_path.stat())
         except (FileNotFoundError, NotADirectoryError):
             return False
         except OSError:
@@ -221,18 +222,25 @@ class JitSpecCuteDsl(JitSpec):
                     or not self.object_path.is_file()
                 ):
                     return None
+                generation = os.fstat(marker.fileno())
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 return None
+            if is_windows:
+                # Windows refuses to unlink an open file, so a held marker would
+                # keep a sibling build from retiring this generation. Release it
+                # and rely on the identity read above: NTFS gives a replaced
+                # marker a new file ID.
+                marker.close()
 
             try:
                 value = self._load_from_disk() if load else True
             except Exception:
                 # A sibling can invalidate the object after the existence check.
                 # Preserve genuine loader errors for the same (or unknown) generation.
-                if self._same_cache_generation(marker) is False:
+                if self._same_cache_generation(generation) is False:
                     return None
                 raise
-            return value if self._same_cache_generation(marker) else None
+            return value if self._same_cache_generation(generation) else None
 
     @property
     def is_compiled(self) -> bool:

@@ -634,6 +634,37 @@ def test_cache_read_discards_a_replaced_generation(cute_dsl_cache, monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_cache_read_releases_the_marker_before_loading_on_windows(
+    cute_dsl_cache, monkeypatch
+):
+    cache = cute_dsl_cache
+    spec = cache.JitSpecCuteDsl(
+        "shared", "a", lambda: _ExportedKernel(b"kernel"), "one"
+    )
+    spec.compile_and_persist()
+    markers = []
+    open_path = Path.open
+
+    def open_and_track(path, *args, **kwargs):
+        handle = open_path(path, *args, **kwargs)
+        if path == spec.meta_path:
+            markers.append(handle)
+        return handle
+
+    def load_with_released_marker():
+        # Windows refuses to unlink an open file: a marker held across the
+        # load would keep a sibling build from retiring this generation.
+        assert markers[-1].closed
+        return spec.object_path.read_bytes()
+
+    monkeypatch.setattr(cache, "is_windows", True)
+    monkeypatch.setattr(Path, "open", open_and_track)
+    monkeypatch.setattr(spec, "_load_from_disk", load_with_released_marker)
+    assert spec.load() == b"kernel"
+    assert spec.is_compiled
+
+
+@pytest.mark.cpu_only
 def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch):
     cache = cute_dsl_cache
     exporting, release = Event(), Event()
