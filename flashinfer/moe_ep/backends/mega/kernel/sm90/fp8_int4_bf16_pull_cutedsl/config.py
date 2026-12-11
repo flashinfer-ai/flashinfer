@@ -20,6 +20,7 @@ class Sm90_Fp8_Int4_Bf16_PullCutedsl_MegaMoeConfig(
     humming_max_range: ClassVar[Literal[11]] = 11  # type: ignore[misc]
     _weight_format: ClassVar[str] = "INT4"
     _kind_contract: ClassVar[str] = "INT4 x FP8"
+    _supports_relu2_and_unfinalized: ClassVar[bool] = False
 
 
 __all__ = ["Sm90_Fp8_Int4_Bf16_PullCutedsl_MegaMoeConfig"]

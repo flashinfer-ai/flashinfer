@@ -269,6 +269,7 @@ def _stub_registry(monkeypatch, arch, *, work_bins=None, turn=None, **tables):
     for table in (
         "_RENDERED_ROUTES",
         "_RENDERED_HEAD_ROUTES",
+        "_RENDERED_SCAN_BODY_ROUTES",
         "_RENDERED_MERGE_ROUTES",
         "_RENDERED_OWNER_HELPER_ROUTES",
         "_RENDERED_OWNER_HELPER_POOL_ROUTES",

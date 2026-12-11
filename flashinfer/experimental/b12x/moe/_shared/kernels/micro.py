@@ -43,7 +43,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v4_u32,
     mx_scale_from_amax32,
     nvfp4_scale_from_amax,
-    nrv2_fp4_word,
+    prq2_fp4_word,
     quant_dequant_e4m3_2,
     pack_f32x2_to_f16x2,
     prefetch_global_l2,
@@ -72,7 +72,7 @@ from b12x.moe._shared.kernels.activations import (
     GELU_TANH,
     GELU_TANH_CUBIC,
     GELU_TANH_SIGMOID_SCALE,
-    NRV2_A4_ACTIVATIONS,
+    PRQ2_A4_ACTIVATIONS,
     SITU,
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -442,16 +442,16 @@ class MoEMicroKernelBackend:
         swiglu_beta = normalize_swiglu_beta_for_activation(activation, swiglu_beta)
         if w13_layout not in {"w13", "w31"}:
             raise ValueError(f"unsupported micro w13_layout {w13_layout!r}")
-        if weight_layout not in {"modelopt", "trellis_t256", "nrv2"}:
+        if weight_layout not in {"modelopt", "trellis_t256", "prq2"}:
             raise ValueError(f"unsupported micro weight_layout {weight_layout!r}")
-        if weight_layout == "nrv2" and (
-            activation not in NRV2_A4_ACTIVATIONS or w4a16_mode or a8_mx_mode
+        if weight_layout == "prq2" and (
+            activation not in PRQ2_A4_ACTIVATIONS or w4a16_mode or a8_mx_mode
         ):
             raise ValueError(
-                "NRV2 micro weights require A4 with ReLU², SiLU, or GELU-tanh"
+                "PRQ2 micro weights require A4 with ReLU², SiLU, or GELU-tanh"
             )
         if activation == GELU_TANH and (
-            w4a16_mode or a8_mx_mode or weight_layout not in {"modelopt", "nrv2"}
+            w4a16_mode or a8_mx_mode or weight_layout not in {"modelopt", "prq2"}
         ):
             raise ValueError("GELU-tanh micro requires NVFP4 A4 weights")
         if weight_layout == "trellis_t256":
@@ -497,7 +497,7 @@ class MoEMicroKernelBackend:
         # UE8M0 block scales (no global scale) so decode numerics track the
         # w4a8 prefill recipe. Same f16 dot-product math and weights.
         self.a8_mx_mode = a8_mx_mode
-        self.nrv2 = weight_layout == "nrv2"
+        self.prq2 = weight_layout == "prq2"
         self.weight_layout = weight_layout
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
         self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
@@ -506,7 +506,7 @@ class MoEMicroKernelBackend:
         self.trellis_scratch_u32 = 0
         self._native_packed_m1 = bool(_native_packed_m1)
         if self._native_packed_m1 and not (
-            self.nrv2
+            self.prq2
             and activation == "relu2"
             and single_token
             and share_input_across_experts
@@ -516,7 +516,7 @@ class MoEMicroKernelBackend:
             and not a8_mx_mode
         ):
             raise ValueError(
-                "Experimental packed micro requires shared-input NRV2 A4 M1 ReLU2"
+                "Experimental packed micro requires shared-input PRQ2 A4 M1 ReLU2"
             )
         self._cfg = None
         self.m_const = 0
@@ -591,7 +591,7 @@ class MoEMicroKernelBackend:
                 + w31 * x31
             )
         if cutlass.const_expr(
-            self.nrv2 and self.compile_time_phase == 0 and not self.dynamic_down_scale
+            self.prq2 and self.compile_time_phase == 0 and not self.dynamic_down_scale
         ):
             h0, h1, h2, h3 = fp4_decode_4bytes(u_packed)
             return (
@@ -640,7 +640,7 @@ class MoEMicroKernelBackend:
         return cvt_e4m3_to_f32_via_f16(byte)
 
     @cute.jit
-    def _load_nrv2_word_scale(
+    def _load_prq2_word_scale(
         self, address: Int64, base: Int64, scales: Int64
     ) -> Tuple[Uint32, Uint32]:
         """Return the decoded FP4 word and its signed G128 scale byte."""
@@ -652,17 +652,17 @@ class MoEMicroKernelBackend:
         scale = (scale_word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(
             255
         )
-        return nrv2_fp4_word(seed, scale), scale
+        return prq2_fp4_word(seed, scale), scale
 
     @cute.jit
     def _load_weight_word(self, address: Int64, base: Int64, scales: Int64) -> Uint32:
-        if cutlass.const_expr(self.nrv2):
-            word, _ = self._load_nrv2_word_scale(address, base, scales)
+        if cutlass.const_expr(self.prq2):
+            word, _ = self._load_prq2_word_scale(address, base, scales)
             return word
         return ld_global_nc_u32(address)
 
     @cute.jit
-    def _load_nrv2_v4_scale(self, address: Int64, base: Int64, scales: Int64):
+    def _load_prq2_v4_scale(self, address: Int64, base: Int64, scales: Int64):
         # The ordinary v4 load requires 16-byte alignment. Its four
         # decoded words map to two aligned seed pairs within one G128.
         word_index = (address - base) // Int64(4)
@@ -673,17 +673,17 @@ class MoEMicroKernelBackend:
             255
         )
         return (
-            nrv2_fp4_word(pair0 & Uint32(65535), scale),
-            nrv2_fp4_word(pair0 >> Uint32(16), scale),
-            nrv2_fp4_word(pair1 & Uint32(65535), scale),
-            nrv2_fp4_word(pair1 >> Uint32(16), scale),
+            prq2_fp4_word(pair0 & Uint32(65535), scale),
+            prq2_fp4_word(pair0 >> Uint32(16), scale),
+            prq2_fp4_word(pair1 & Uint32(65535), scale),
+            prq2_fp4_word(pair1 >> Uint32(16), scale),
             scale,
         )
 
     @cute.jit
     def _load_weight_v4(self, address: Int64, base: Int64, scales: Int64):
-        if cutlass.const_expr(self.nrv2):
-            w0, w1, w2, w3, _ = self._load_nrv2_v4_scale(address, base, scales)
+        if cutlass.const_expr(self.prq2):
+            w0, w1, w2, w3, _ = self._load_prq2_v4_scale(address, base, scales)
             return w0, w1, w2, w3
         return ld_global_nc_v4_u32(address)
 
@@ -691,7 +691,7 @@ class MoEMicroKernelBackend:
     def _load_scale_word(
         self, address: Int64, base: Int64, logical_k: Int32, logical_n: Int32
     ) -> Uint32:
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             offset = address - base
             expert_stride = Int64(logical_n) * Int64(logical_k // Int32(16))
             expert = offset // expert_stride
@@ -849,8 +849,8 @@ class MoEMicroKernelBackend:
         word = ld_global_nc_u32(address & ~Int64(3))
         scale = (word >> Uint32((address & Int64(3)) * Int64(8))) & Uint32(255)
         return (
-            nrv2_fp4_word(pair & Uint32(65535), scale),
-            nrv2_fp4_word(pair >> Uint32(16), scale),
+            prq2_fp4_word(pair & Uint32(65535), scale),
+            prq2_fp4_word(pair >> Uint32(16), scale),
             self._scale_byte_to_f32(scale & Uint32(127)),
         )
 
@@ -939,7 +939,7 @@ class MoEMicroKernelBackend:
             scale = u32_as_f32(Uint32(smem_xh[xh_base + Int32(2)]))
             return self._native_dot_g16(a0, a1, u_a, u_b) * scale
         if cutlass.const_expr(
-            self.nrv2 and self.compile_time_phase == 0 and not self.dynamic_down_scale
+            self.prq2 and self.compile_time_phase == 0 and not self.dynamic_down_scale
         ):
             h0, h1, h2, h3 = fp4_decode_4bytes(u_a)
             h4, h5, h6, h7 = fp4_decode_4bytes(u_b)
@@ -1077,17 +1077,17 @@ class MoEMicroKernelBackend:
     ):
         if self._native_packed_m1:
             # Deferred import: fused_moe imports this module.
-            from b12x.moe.fused_moe._tuning import _nrv2_m1_packed_geometry
+            from b12x.moe.fused_moe._tuning import _prq2_m1_packed_geometry
 
-            if not _nrv2_m1_packed_geometry(m, k, num_topk, weight_E, n):
+            if not _prq2_m1_packed_geometry(m, k, num_topk, weight_E, n):
                 raise ValueError(
                     "Experimental packed micro requires a known M1 geometry"
                 )
-        if self.nrv2 and (int(k) % 128 or int(n) % 128):
+        if self.prq2 and (int(k) % 128 or int(n) % 128):
             # _load_scale_word maps a swizzled ModelOpt scale offset back to the
             # compact G128 scale with unpadded strides: exact only for whole
             # 128-row slabs and whole K128 groups.
-            raise ValueError("NRV2 micro needs K and N divisible by 128")
+            raise ValueError("PRQ2 micro needs K and N divisible by 128")
         cfg = _make_shape_config(
             m=m, k=k, n=n, num_topk=num_topk, weight_E=weight_E, is_gated=self.is_gated
         )
@@ -1617,7 +1617,7 @@ class MoEMicroKernelBackend:
                     xh1 = Uint32(intermediate[kk_off + Int32(1 * 32) + lane])
                     xh2 = Uint32(intermediate[kk_off + Int32(2 * 32) + lane])
                     xh3 = Uint32(intermediate[kk_off + Int32(3 * 32) + lane])
-                u_packed0, nrv2_scale0 = Uint32(0), Uint32(0)
+                u_packed0, prq2_scale0 = Uint32(0), Uint32(0)
                 if w_valid > Int32(0):
                     weight_address0 = (
                         w2_base_addr
@@ -1626,17 +1626,17 @@ class MoEMicroKernelBackend:
                         + Int64(chunk_base)
                         + lane_byte_off
                     )
-                    if cutlass.const_expr(self.nrv2):
-                        u_packed0, nrv2_scale0 = self._load_nrv2_word_scale(
+                    if cutlass.const_expr(self.prq2):
+                        u_packed0, prq2_scale0 = self._load_prq2_word_scale(
                             weight_address0, w2_base_addr, w2s_base_addr
                         )
                     else:
                         u_packed0 = self._load_weight_word(
                             weight_address0, w2_base_addr, w2s_base_addr
                         )
-                if cutlass.const_expr(self.nrv2):
+                if cutlass.const_expr(self.prq2):
                     # The decoder already loaded this scale for sign folding.
-                    bsf_f0 = self._scale_byte_to_f32(nrv2_scale0 & Uint32(127))
+                    bsf_f0 = self._scale_byte_to_f32(prq2_scale0 & Uint32(127))
                 elif cutlass.const_expr(self.scale_format_e8m0_k32):
                     ebase_w2p = Int64(eid) * Int64((cfg.n // 32) * cfg.k_dim)
                     kb32_i = (chunk_base + lane * Int32(4)) >> Int32(4)
@@ -1688,7 +1688,7 @@ class MoEMicroKernelBackend:
                         if w_valid > Int32(0)
                         else Float32(0.0)
                     )
-                u_packed1, nrv2_scale1 = Uint32(0), Uint32(0)
+                u_packed1, prq2_scale1 = Uint32(0), Uint32(0)
                 if w_valid > Int32(0):
                     weight_address1 = (
                         w2_base_addr
@@ -1697,16 +1697,16 @@ class MoEMicroKernelBackend:
                         + Int64(chunk_base)
                         + lane_byte_off
                     )
-                    if cutlass.const_expr(self.nrv2):
-                        u_packed1, nrv2_scale1 = self._load_nrv2_word_scale(
+                    if cutlass.const_expr(self.prq2):
+                        u_packed1, prq2_scale1 = self._load_prq2_word_scale(
                             weight_address1, w2_base_addr, w2s_base_addr
                         )
                     else:
                         u_packed1 = self._load_weight_word(
                             weight_address1, w2_base_addr, w2s_base_addr
                         )
-                if cutlass.const_expr(self.nrv2):
-                    bsf_f1 = self._scale_byte_to_f32(nrv2_scale1 & Uint32(127))
+                if cutlass.const_expr(self.prq2):
+                    bsf_f1 = self._scale_byte_to_f32(prq2_scale1 & Uint32(127))
                 elif cutlass.const_expr(self.scale_format_e8m0_k32):
                     bsf_f1 = (
                         self._ld_e8m0_scale(
@@ -2416,7 +2416,7 @@ class MoEMicroKernelBackend:
                 if cutlass.const_expr(cfg.n % 64 != 0):
                     packed_u32 = Int32(nc * 32) + lane
                     w_valid = Int32(1) if packed_u32 < Int32(cfg.n // 8) else Int32(0)
-                if cutlass.const_expr(not self.nrv2 and nc + 1 < cfg.fc2_n_chunks):
+                if cutlass.const_expr(not self.prq2 and nc + 1 < cfg.fc2_n_chunks):
                     next_cb_idx = Int32(nc + 1) * Int32(4) + lane_cb
                     next_w_valid = Int32(1) if next_cb_idx < num_cb else Int32(0)
                     if cutlass.const_expr(cfg.n % 64 != 0):
@@ -2456,7 +2456,7 @@ class MoEMicroKernelBackend:
                             + Int64(next_chunk_base)
                             + lane_byte_off,
                         )
-                elif cutlass.const_expr(not self.nrv2 and kk + 1 < cfg.num_topk):
+                elif cutlass.const_expr(not self.prq2 and kk + 1 < cfg.num_topk):
                     next_eid_addr = t * Int32(cfg.num_topk) + Int32(kk + 1)
                     next_route_eid = Int64(topk_ids[next_eid_addr])
                     next_eid, _ = self._resolve_route_expert(next_route_eid)
@@ -5067,8 +5067,8 @@ class MoEMicroKernelBackend:
                             uw_a0, uw_a1, uw_a2, uw_a3 = self._load_weight_v4(
                                 up_byte_addr, w1_base_addr, w1s_base_addr
                             )
-                        if cutlass.const_expr(self.nrv2):
-                            gw_a0, gw_a1, gw_a2, gw_a3, sf_g = self._load_nrv2_v4_scale(
+                        if cutlass.const_expr(self.prq2):
+                            gw_a0, gw_a1, gw_a2, gw_a3, sf_g = self._load_prq2_v4_scale(
                                 gate_byte_addr, w1_base_addr, w1s_base_addr
                             )
                         else:
@@ -5123,7 +5123,7 @@ class MoEMicroKernelBackend:
                                 sf_u1 = self._scale_byte_to_f32(
                                     (sf_word_u >> sf_shift1) & Uint32(0xFF)
                                 )
-                        if cutlass.const_expr(self.nrv2):
+                        if cutlass.const_expr(self.prq2):
                             # Both G16 blocks use the same signed G128 scale.
                             sf_g0 = self._scale_byte_to_f32(sf_g & Uint32(127))
                             sf_g1 = sf_g0

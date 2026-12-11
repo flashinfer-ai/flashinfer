@@ -464,6 +464,9 @@ class KernelInputs:
     cu_seqlens: torch.Tensor | None = None  # (batch+1,) int32, uniform steps of T
     max_seqlen: int | None = None  # = mtp_len (JIT NPREDICTED key)
 
+    # Draft-tree ancestor masks (--tree) for the CUDA kernels.  None ⇒ chain.
+    tree_mask: torch.Tensor | None = None  # (batch, T) int32
+
     def reset(self) -> None:
         """Restore ``*_work`` tensors to their pristine state."""
         self.state_work.copy_(self.state0)
@@ -520,6 +523,20 @@ def _make_replay_work_items(prev_tokens, mtp_len, max_window, batch):
     return n_writes, work.contiguous()
 
 
+def _random_tree_mask(batch: int, mtp_len: int, device) -> torch.Tensor:
+    """Ancestor masks of seeded random draft trees, one per batch row, built like
+    the tests' ``_random_tree_mask``: row 0 is the root, row t > 0 hangs off a
+    random earlier row except the last row, which hangs off the root.  Bit c of
+    mask[b, t] is set iff row c is row t or one of its ancestors."""
+    gen = torch.Generator().manual_seed(0)
+    parent = (torch.rand(batch, mtp_len, generator=gen) * torch.arange(mtp_len)).long()
+    parent[:, -1] = 0
+    mask = torch.zeros(batch, mtp_len, dtype=torch.int64)
+    for t in range(mtp_len):
+        mask[:, t] = mask.gather(1, parent[:, t : t + 1]).squeeze(1) | (1 << t)
+    return mask.to(device=device, dtype=torch.int32)
+
+
 def build_kernel_inputs(
     *,
     batch: int,
@@ -533,13 +550,17 @@ def build_kernel_inputs(
     ngroups: int,
     two_kernel: bool = True,
     varlen: bool = False,
+    tree: bool = False,
 ) -> KernelInputs:
     """Build a fresh tensor bundle for one benchmark configuration.
 
     ``varlen=True`` packs x/dt/B/C/out into the (1, batch*T, ...) cu_seqlens
     layout as VIEWS of the dense build (uniform seq_len = T) — an exact A/B
     against dense: same bytes and FLOPs, only the VARLEN addressing differs.
-    CUDA kernels only (the Triton references take no cu_seqlens)."""
+    CUDA kernels only (the Triton references take no cu_seqlens).
+
+    ``tree=True`` adds a seeded random draft-tree ``tree_mask`` for the CUDA
+    kernels (dense layout only)."""
     (
         state0,
         state_scale0,
@@ -655,6 +676,7 @@ def build_kernel_inputs(
         cb_old=cb_old,
         cu_seqlens=cu_seqlens,
         max_seqlen=mtp_len if varlen else None,
+        tree_mask=_random_tree_mask(batch, mtp_len, x.device) if tree else None,
     )
 
 
@@ -892,6 +914,7 @@ def _make_run_closure(
                     algorithm=_algo,
                     cu_seqlens=inputs.cu_seqlens,
                     max_seqlen=inputs.max_seqlen,
+                    tree_mask=inputs.tree_mask,
                 )
         else:
 
@@ -928,6 +951,7 @@ def _make_run_closure(
                     algorithm=_algo,
                     cu_seqlens=inputs.cu_seqlens,
                     max_seqlen=inputs.max_seqlen,
+                    tree_mask=inputs.tree_mask,
                 )
 
         return _run
@@ -1474,6 +1498,7 @@ def _bench_config(
         ngroups=args.tp_ngroups,
         two_kernel=args.two_kernel,
         varlen=args.varlen,
+        tree=args.tree,
     )
 
     # Reuse args directly as the TimingOptions duck — it carries .warmup,
@@ -1951,6 +1976,14 @@ def _parse_args() -> argparse.Namespace:
         "VARLEN addressing path differs).  Forces the CUDA rows only: the "
         "Triton/dump/baseline impls take no cu_seqlens.",
     )
+    parser.add_argument(
+        "--tree",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Pass a seeded random draft-tree tree_mask to the CUDA rows (draft-tree "
+        "verification).  Forces the CUDA rows only: the Triton/dump/baseline impls "
+        "take no tree mask.  Incompatible with --varlen.",
+    )
     return parser.parse_args()
 
 
@@ -1998,7 +2031,11 @@ def _spec_tag(args) -> str:
 if __name__ == "__main__":
     _args = _parse_args()
 
-    if _args.varlen:
+    assert not (_args.varlen and _args.tree), "--tree is incompatible with --varlen"
+    if _args.varlen or _args.tree:
+        _flag, _input = (
+            ("--varlen", "cu_seqlens") if _args.varlen else ("--tree", "tree mask")
+        )
         _forced_off = [
             f
             for f, on in [
@@ -2010,13 +2047,13 @@ if __name__ == "__main__":
         ]
         if _forced_off:
             print(
-                f"NOTE: --varlen keeps only the CUDA rows (the other impls take no "
-                f"cu_seqlens); forcing off {_forced_off}.",
+                f"NOTE: {_flag} keeps only the CUDA rows (the other impls take no "
+                f"{_input}); forcing off {_forced_off}.",
                 file=sys.stderr,
             )
         _args.triton_replay = _args.triton_replay_pm = _args.flashinfer_dump = False
         assert _args.baseline is None, (
-            f"--varlen is incompatible with --baseline (got {_args.baseline!r})"
+            f"{_flag} is incompatible with --baseline (got {_args.baseline!r})"
         )
 
     _out_path = None

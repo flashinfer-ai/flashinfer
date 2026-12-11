@@ -72,6 +72,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
     supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(
         self,

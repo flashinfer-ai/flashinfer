@@ -35,12 +35,14 @@ class SelectiveContinuousCapacityRefreshKernel(TopKCapacityRefreshKernel):
         self,
         bound,
         next_n: cutlass.Int32,
+        num_keys: cutlass.Int32,
         stream,
         ranges=None,
     ):
         self.publish_kernel(
             *bound[:10],
             next_n,
+            num_keys,
             ranges,
             bound[10:],
         ).launch(
@@ -50,7 +52,7 @@ class SelectiveContinuousCapacityRefreshKernel(TopKCapacityRefreshKernel):
         )
 
     @cute.jit
-    def _total_capacity_code(self, kv, batches, tidx):
+    def _total_capacity_code(self, kv, batches, tidx, num_keys):
         code = cutlass.Int32(0)
         if tidx == 0:
             total = cutlass.Int64(0)
@@ -63,7 +65,7 @@ class SelectiveContinuousCapacityRefreshKernel(TopKCapacityRefreshKernel):
                     total += (
                         cutlass.Int64(kv[request + 1]) - cutlass.Int64(kv[request])
                     ) // self.ratio
-            if total > self.num_keys:
+            if total > num_keys:
                 code = cutlass.Int32(4)
         return code
 
@@ -130,12 +132,13 @@ class RefreshRangeInputs:
         ends: cutlass.Int64,
         rows: cutlass.Int32,
         batches: cutlass.Int32,
+        num_keys: cutlass.Int32,
         stream,
     ):
         qbuf, kbuf, shape = bound[:3]
         sbuf, ebuf, flags = bound[-3:]
         dst = (qbuf, kbuf, sbuf, ebuf, shape, flags)
-        self.kernel(dst, qo, kv, starts, ends, rows, batches).launch(
+        self.kernel(dst, qo, kv, starts, ends, rows, batches, num_keys).launch(
             grid=(
                 cute.ceil_div(max(rows, batches + 1), _REFRESH_THREADS)
                 + batches * self.refresh.validation_ctas,
@@ -149,6 +152,7 @@ class RefreshRangeInputs:
         self.refresh(
             bound[:-3],
             cutlass.Int32(0),
+            num_keys,
             stream,
             (ebuf, flags),
         )
@@ -161,7 +165,9 @@ class RefreshRangeInputs:
         return cute.make_tensor(ptr, cute.make_layout(size))
 
     @cute.jit
-    def validate_request(self, qb, qe, kb, ke, rows, starts, ends, block, tid, flags):
+    def validate_request(
+        self, qb, qe, kb, ke, rows, starts, ends, block, tid, flags, num_keys
+    ):
         shared = SmemAllocator().allocate_tensor(
             element_type=cutlass.Int32, layout=cute.make_layout(1), byte_alignment=16
         )
@@ -170,7 +176,7 @@ class RefreshRangeInputs:
             code = code | 2
         if (
             (qe > rows)
-            | (ke > self.refresh.num_keys)
+            | (ke > num_keys)
             | (cutlass.Int64(qe) - qb > self.refresh.max_query_rows)
         ):
             code = code | 4
@@ -215,6 +221,7 @@ class RefreshRangeInputs:
         ends: cutlass.Int64,
         rows: cutlass.Int32,
         batches: cutlass.Int32,
+        num_keys: cutlass.Int32,
     ):
         block, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -233,7 +240,7 @@ class RefreshRangeInputs:
             elif rows > 0:
                 ke = end_src[rows - 1]
             self.validate_request(
-                qb, qe, kb, ke, rows, start_src, end_src, block, tid, flags
+                qb, qe, kb, ke, rows, start_src, end_src, block, tid, flags, num_keys
             )
         else:
             i = (block - checks) * _REFRESH_THREADS + tid

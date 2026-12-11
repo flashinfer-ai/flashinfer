@@ -1053,9 +1053,11 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
     else:
         worker_src = _CACHE_HIT_WORKER_SRC
     processes = []
+    paths = [tmp_path / f"rank-{rank}.log" for rank in range(world_size)]
     deadline = time.monotonic() + 120
+    timed_out = False
     try:
-        for rank in range(world_size):
+        for rank, path in enumerate(paths):
             env = dict(
                 os.environ,
                 RANK=str(rank),
@@ -1063,23 +1065,36 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
                 WORLD_SIZE=str(world_size),
                 CASE_ROOT=str(tmp_path),
                 TORCH_DISTRIBUTED_DEBUG="DETAIL",
+                PYTHONUNBUFFERED="1",
             )
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", worker_src],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+            # Every rank must be able to log while its peers enter collectives.
+            # Reading one PIPE at a time can block a peer before its barrier.
+            with path.open("wb") as output:
+                processes.append(
+                    subprocess.Popen(
+                        [sys.executable, "-c", worker_src],
+                        env=env,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                    )
                 )
-            )
         for process in processes:
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-            assert process.returncode == 0, output
-            assert "cache agreement OK" in output
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
     finally:
         for process in processes:
             if process.poll() is None:
                 process.kill()
         for process in processes:
-            process.communicate()
+            process.wait()
+    outputs = [path.read_text(errors="replace") for path in paths]
+    diagnostic = "\n".join(
+        f"rank {rank} (exit {process.returncode}):\n{output}"
+        for rank, (process, output) in enumerate(zip(processes, outputs, strict=True))
+    )
+    assert not timed_out, (
+        f"workers exceeded the shared 120-second deadline\n{diagnostic}"
+    )
+    assert all(process.returncode == 0 for process in processes), diagnostic
+    assert all("cache agreement OK" in output for output in outputs), diagnostic

@@ -1177,6 +1177,69 @@ def test_forward_cache_contract_uses_effective_route_check_default(state, monkey
     assert execution.contract() != default
 
 
+@pytest.mark.parametrize(
+    "arch,config_attr", [("sm100", "_config"), ("sm107", "_kernel_config")]
+)
+def test_forward_cache_contract_shares_runtime_input_norm(state, arch, config_attr):
+    from importlib import import_module
+
+    module = import_module(
+        f"flashinfer.moe_ep.backends.mega.kernel.{arch}.forward_tuning"
+    )
+    cfg = SimpleNamespace(batch_invariant=False, input_norm_const=1.0)
+    execution = module.ForwardExecution(
+        SimpleNamespace(**{config_attr: cfg}),
+        _stage_for_auto(state.workspace),
+        quantize_input=True,
+        output=None,
+    )
+    unit = execution.contract()
+    assert unit["input_norm_const"] == 1.0
+    cfg.input_norm_const = 1.5
+    assert execution.contract() == unit
+
+    cfg.batch_invariant = True
+    assert execution.contract()["input_norm_const"] == 1.5
+    cfg.input_norm_const = 1.0
+    assert execution.contract()["input_norm_const"] == 1.0
+
+
+def test_full_forward_reuses_tuning_across_input_norms(state):
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.forward_tuning import (
+        ForwardExecution,
+    )
+
+    cfg = dataclasses.replace(state.workspace.config, quant_kind="nvfp4")
+    state.workspace.config = cfg
+    execution = ForwardExecution(
+        SimpleNamespace(_kernel_config=cfg),
+        _stage_for_auto(state.workspace),
+        quantize_input=True,
+        output=None,
+    )
+
+    def run():
+        return execution.tune(
+            None,
+            None,
+            state.workspace,
+            candidates=[{"fc2_use_bulk": False}],
+        )
+
+    with autotune_v2():
+        assert run() == {"fc2_use_bulk": False}
+
+    state.workspace.config = dataclasses.replace(cfg, input_norm_const=1.5)
+    state.workspace._tuning_state = AutoTuningState()
+    execution.backend._kernel_config = state.workspace.config
+    with autotune_v2(mode="replay"):
+        assert run() == {"fc2_use_bulk": False}
+    state.sweep.assert_called_once()
+
+    kernel = tuning_protocol.RubinTuningProtocol(None, None, None, state.workspace)
+    assert kernel._contract()["config"]["input_norm_const"] == 1.5
+
+
 def test_forward_cache_contract_preserves_capacity_fallback(state):
     from flashinfer.moe_ep.backends.mega.kernel.sm107.forward_tuning import (
         ForwardExecution,

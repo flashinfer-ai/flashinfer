@@ -240,6 +240,7 @@ from .gemm import bmm_mxfp8 as bmm_mxfp8
 from .gemm import mm_bf16 as mm_bf16
 from .gemm import mm_bf16_fp4 as mm_bf16_fp4
 from .gemm import gemv_bf16_fp4_gather as gemv_bf16_fp4_gather
+from .gemm import mm_fp4_gelu_quantize as mm_fp4_gelu_quantize
 from .gemm import mm_fp4 as mm_fp4
 from .gemm import mm_fp8 as mm_fp8
 from .gemm import mm_fp8_lora as mm_fp8_lora

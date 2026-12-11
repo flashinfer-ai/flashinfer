@@ -79,6 +79,7 @@ gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
 gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
+mm_fp4_gelu_quantize_N4352_kp576.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
 mm_fp16_fp8_N4096_K4096.json
@@ -955,6 +956,17 @@ try:
     flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, block_size=BS4)
 except Exception:
     pass  # Requires Blackwell (SM100+)
+
+# Dense NVFP4 GEMM with a tanh-GELU and NVFP4 output epilogue (SM120/SM121).
+try:
+    from flashinfer.trace.templates.gemm import _mm_fp4_gelu_quantize_init
+
+    flashinfer.mm_fp4_gelu_quantize(
+        **_mm_fp4_gelu_quantize_init(M=1984, N=4352, K_packed=576, device=device)
+    )
+except Exception:
+    pass  # Requires SM12x.
+
 
 # ── SVDQuant fused NVFP4 GEMM (Blackwell: M×3072@3072×3072, rank 32) ─────────
 try:

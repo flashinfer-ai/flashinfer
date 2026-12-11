@@ -104,12 +104,9 @@ The native runner accepts `--gpu-mode all|single|multi` (environment default:
 `all` retains both in one lane. Plans freeze this choice and resource metadata;
 older schema manifests remain readable for reports but must be regenerated to
 resume. The dedicated multi-GPU wrapper discovers declarations throughout the
-requested test scope, retaining separate MegaMoE qualification commands.
-An explicit BI qualification scope belongs to that qualifier and is excluded
-from the native pass, so its distributed cases execute once. The wrapper passes
-the original scopes with `--exclude-test-path` for qualifier-owned files;
-discovery expansion does not consume the user-facing scope limit. The qualifier's
-single/multi split reads resource metadata rather than marker-name aliases.
+requested test scope, including MegaMoE BI cases. GPU declarations select their
+launcher and group size; the `megamoe_bi` marker retains strict qualification
+checks without a separate wrapper-owned file list.
 Internal CI selects `single` for ordinary unit-test jobs and `multi` for
 dedicated multi-GPU jobs. Both honor the requested test scope. A hardware/CUDA
 stream without a multi-GPU job has no multi-GPU coverage; the job role is
@@ -278,3 +275,23 @@ see the kernel tutorial.
 
 Choose problem sizes that avoid OOM; the OOM handling in `tests/conftest.py`
 is a fallback, not a sizing policy.
+
+### MegaMoE batch-invariant qualification
+
+Multi-GPU CI discovers MegaMoE BI cases from their `gpu_resources` declarations
+and executes them with the same native runner as other distributed tests.
+There is no wrapper-owned BI filename list or family expansion: a file scope
+executes that file's declared cases. The tests declare physical torchrun groups
+of 2, 4 and 8 GPUs; an allocation cannot execute a group larger than its visible
+GPU capacity, and the runner records that unavailable coverage.
+
+Direct torchrun selects BI cases matching its world size. In native multi-GPU
+runs, the `megamoe_bi` marker applies strict qualification. Collection deselects
+unsupported arithmetic classes on supported GPUs, including W8A16 on CUDA
+toolkits older than 13. A group of GPUs with the same unsupported architecture
+reports its planned cases as skipped. On supported hardware, execution checks
+that the group is homogeneous, has local peer access and matches the declared
+world size. Skips, xfails or missing passing source coverage fail the batch.
+The common runner owns rank launch, timeouts and per-rank artifacts.
+The standalone `tests/moe_ep/qualify_batch_invariant.py` command remains available
+for host/Lean, single-GPU and explicitly sized multi-GPU qualification.

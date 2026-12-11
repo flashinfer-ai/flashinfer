@@ -159,6 +159,15 @@ class KernelComponent(ABC, metaclass=_KernelComponentMeta):
 class KernelClass(KernelComponent):
     """Top-level host wrapper for one composable kernel implementation."""
 
+    def _validate_desc_inputs(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+        # Component schemas allow extra fields shared with other components. A
+        # top-level kernel must explicitly support this requested numerical contract.
+        if impl_desc.get("batch_invariant", False):
+            raise ValueError("Set batch_invariant on ProblemDesc.")
+        if problem_desc.get("batch_invariant", False) and "batch_invariant" not in self.problem_desc_require():
+            raise ValueError(f"{type(self).__name__} does not support batch_invariant=True.")
+        super()._validate_desc_inputs(problem_desc, impl_desc)
+
     @abstractmethod
     def name(self) -> str:
         ...
