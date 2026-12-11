@@ -128,3 +128,108 @@ class ResourceQueue:
                 with self.condition:
                     del self.active[worker]
                     self.condition.notify_all()
+
+
+@dataclass
+class GPUGroupQueue:
+    """Reserve disjoint GPU subsets for complete distributed units.
+
+    Explicit node-exclusive units are barriers. Oversized groups reserve an
+    otherwise idle allocation so execute_batch can record unavailable coverage.
+    Reservations last until rank/process cleanup has finished.
+    """
+
+    devices: tuple[str, ...]
+    pending: list[Unit]
+    exclusive_sources: frozenset[str] = frozenset()
+    host_heavy_sources: frozenset[str] = frozenset()
+    stop: threading.Event = field(default_factory=threading.Event)
+    condition: threading.Condition = field(default_factory=threading.Condition)
+    active: dict[int, tuple[Unit, tuple[str, ...]]] = field(default_factory=dict)
+    device_architectures: dict[str, int] = field(default_factory=dict)
+
+    def request_stop(self) -> None:
+        with self.condition:
+            self.stop.set()
+            self.condition.notify_all()
+
+    def _marked(self, unit: Unit, sources: frozenset[str]) -> bool:
+        return any(batch.source_file in sources for batch in unit.batches)
+
+    def _take(self, worker: int) -> tuple[Unit, tuple[str, ...]] | None:
+        if any(
+            self._marked(unit, self.exclusive_sources)
+            for unit, _ in self.active.values()
+        ):
+            return None
+        busy = {device for _, devices in self.active.values() for device in devices}
+        host_busy = any(
+            self._marked(unit, self.host_heavy_sources)
+            for unit, _ in self.active.values()
+        )
+        for index, unit in enumerate(self.pending):
+            exclusive = self._marked(unit, self.exclusive_sources)
+            count = max(
+                (
+                    batch.gpu_resources.count if batch.gpu_resources else 1
+                    for batch in unit.batches
+                ),
+                default=1,
+            )
+            # Batches in a unit share their resource declaration.
+            resources = unit.batches[0].gpu_resources if unit.batches else None
+            architecture = resources.architecture if resources else None
+            eligible = (
+                self.devices
+                if architecture is None
+                else tuple(
+                    device
+                    for device in self.devices
+                    if self.device_architectures.get(device) == architecture
+                )
+            )
+            if exclusive or count > len(eligible):
+                # Do not backfill beyond a whole-node barrier.
+                if self.active:
+                    return None
+                # With no compatible subset, keep the serial placement so the
+                # worker can report the existing resource or architecture skip.
+                devices = (
+                    eligible
+                    + tuple(device for device in self.devices if device not in eligible)
+                    if len(eligible) >= count
+                    else self.devices
+                )
+            else:
+                free = tuple(device for device in eligible if device not in busy)
+                if count > len(free) or (
+                    host_busy and self._marked(unit, self.host_heavy_sources)
+                ):
+                    continue
+                devices = free[:count]
+            self.pending.pop(index)
+            reservation = (unit, devices)
+            self.active[worker] = reservation
+            return reservation
+        return None
+
+    @contextmanager
+    def reserve(self, worker: int) -> Iterator[tuple[Unit, tuple[str, ...]] | None]:
+        reservation = None
+        with self.condition:
+            while not self.stop.is_set() and self.pending:
+                reservation = self._take(worker)
+                if reservation is not None:
+                    break
+                self.condition.wait()
+        try:
+            yield reservation
+        except BaseException:
+            # Stop waiters before exceptional cleanup releases these devices.
+            self.request_stop()
+            raise
+        finally:
+            if reservation is not None:
+                with self.condition:
+                    del self.active[worker]
+                    self.condition.notify_all()
