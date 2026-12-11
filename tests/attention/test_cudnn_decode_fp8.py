@@ -209,6 +209,50 @@ def test_cudnn_decode_fp8_scales_do_not_rebuild_graph(monkeypatch):
     assert not torch.allclose(base.float(), uniform.float())
 
 
+def test_cudnn_decode_fp8_scalar_scale_is_ordered_across_streams():
+    """A Python-scalar descale first used on a stalled stream must not be served,
+    unfilled, to a second stream that runs ahead of it."""
+    q, kv, *_ = _paged_case(2, 256, 16, 8, 2, 128)
+    q8, q_scale = _quantize(q)
+    kv8, kv_scale = _quantize(kv)
+    tables = torch.arange(32, dtype=torch.int32, device="cuda").view(2, 16)
+    lens = torch.full((2, 1, 1, 1), 256, dtype=torch.int32, device="cuda")
+    workspace = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    # Distinct from every other test's scale, so the cache has no entry yet.
+    fresh_q_scale = q_scale * 1.0009765625
+
+    def run(scale):
+        return cudnn_decode.cudnn_batch_decode_with_kv_cache(
+            q8,
+            kv8[:, 0],
+            kv8[:, 1],
+            0.1,
+            workspace,
+            max_sequence_kv=256,
+            actual_seq_lens_kv=lens,
+            block_tables=tables,
+            q_scale=scale,
+            k_scale=kv_scale,
+            v_scale=kv_scale,
+        )
+
+    expected = run(torch.tensor([fresh_q_scale], device="cuda"))  # builds the graph
+    stalled, ahead = torch.cuda.Stream(), torch.cuda.Stream()
+    stalled.wait_stream(torch.cuda.current_stream())
+    ahead.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stalled):
+        # NaN-poison this stream's small-block pool so an unfilled scalar reads NaN.
+        poison = [torch.full((1,), float("nan"), device="cuda") for _ in range(64)]
+        del poison
+        torch.cuda._sleep(200_000_000)
+        run(fresh_q_scale)
+    with torch.cuda.stream(ahead):
+        out = run(fresh_q_scale)
+    torch.cuda.synchronize()
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out, expected)
+
+
 def _wrapper(kv_layout, use_cuda_graph=False, batch_size=None, num_indices=None):
     workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
     kwargs = {}

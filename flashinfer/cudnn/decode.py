@@ -77,14 +77,16 @@ _FP8_SCALE_UIDS = (
     UIDs.S_DESCALE_UID.value,
     UIDs.O_SCALE_UID.value,
 )
-# Device scalars for Python-float descales, keyed by (device, value). Entries
-# are never evicted: a captured graph holds their raw pointers.
+# Device scalars for Python-float descales, keyed by (device, stream, value).
+# The fill runs on the creating stream, so an entry is only served to that
+# stream; another stream could otherwise read it before the fill lands.
+# Entries are never evicted: a captured graph holds their raw pointers.
 _scalar_scales: dict = {}
 _SCALAR_SCALES_MAX = 1024
 
 
 def _device_scalar(value: float, device: torch.device) -> torch.Tensor:
-    key = (device, value)
+    key = (device, torch.cuda.current_stream(device).cuda_stream, value)
     t = _scalar_scales.get(key)
     if t is not None:
         return t
@@ -130,12 +132,14 @@ def _fp8_scale_tensor(value, device: torch.device, name: str) -> torch.Tensor:
 def _fp8_scale_buffers(q_scale, k_scale, v_scale, device):
     """Device scalars for the six sdpa_fp8 scale operands, in UID order."""
     unit = _unit_scale(device)
+    # P <= 1, so scaling it to the e4m3 max keeps small probabilities out of the
+    # subnormal range on engines that honor scale_s (FROST SM100 ignores it).
     return (
         _fp8_scale_tensor(q_scale, device, "q_scale"),
         _fp8_scale_tensor(k_scale, device, "k_scale"),
         _fp8_scale_tensor(v_scale, device, "v_scale"),
-        unit,
-        unit,
+        _device_scalar(448.0, device),
+        _device_scalar(1.0 / 448.0, device),
         unit,
     )
 

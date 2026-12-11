@@ -3755,9 +3755,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if sm_scale is None:
             head_dim = q.shape[-1]
             sm_scale = 1.0 / math.sqrt(head_dim)
-        if q_scale is not None:
+        # cuDNN FP8 binds q/k descales as graph operands; folding them here would
+        # launch two discarded tensor ops per step when they are device tensors.
+        cudnn_fp8 = self._backend == "cudnn" and is_float8(q)
+        if q_scale is not None and not cudnn_fp8:
             sm_scale *= q_scale
-        if k_scale is not None:
+        if k_scale is not None and not cudnn_fp8:
             sm_scale *= k_scale
         if rope_scale is None:
             rope_scale = 1.0
@@ -3964,12 +3967,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
             if q.stride(-1) != 1:
                 q = q.contiguous()
             fp8_scales: dict[str, Any] = {}
-            if is_float8(q):
+            if cudnn_fp8:
                 # The graph takes q/k/v descales as runtime operands (v scales
-                # O in-kernel), so the score scale excludes them.
-                sm_scale = self._sm_scale
-                if sm_scale is None:
-                    sm_scale = 1.0 / math.sqrt(q.shape[-1])
+                # O in-kernel); sm_scale was left unfolded above.
                 fp8_scales = dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
                 v_scale = None
             # Staged at plan() time (device buffers, no host sync): safe to capture.
