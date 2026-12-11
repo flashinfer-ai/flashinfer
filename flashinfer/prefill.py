@@ -9222,8 +9222,9 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     # bounded envelopes keep their own split launch.
                     envelope = metadata.override_shape_from_plan(q_data_type, True)
                     if envelope is None or envelope[0] >= _OVERRIDE_CACHE_BATCH:
+                        lens_q, lens_kv = self._stage_cudnn_one_wave()
                         metadata = cudnn_metadata(
-                            *self._stage_cudnn_one_wave(), *one_wave
+                            lens_q, lens_kv, one_wave[0], one_wave[1]
                         )
                 self._cudnn_lse_unservable = not (
                     metadata.bind_single_token_stats_unragged(
