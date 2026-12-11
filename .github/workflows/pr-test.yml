@@ -369,11 +369,14 @@ jobs:
             LANE_COMMAND=(./scripts/infra/run_with_test_sccache.sh "${LANE_COMMAND[@]}")
           fi
           TEST_RUNNER_ARGS=()
-          if [ "${MATRIX_KIND}" = "h100" ]; then
-            TEST_RUNNER_ARGS+=(--workers-per-gpu 2)
-            # The CPU Unittest lane runs tests/cpu on every run, so the H100
-            # lane's tests/ collection leaves it out. ci/bash.sh appends its own
-            # --ignore and forwards PYTEST_ADDOPTS into GPU containers.
+          if [ "${MATRIX_KIND}" = "h100" ] || [ "${MATRIX_KIND}" = "rtx-pro-6000" ]; then
+            if [ "${MATRIX_KIND}" = "h100" ]; then
+              TEST_RUNNER_ARGS+=(--workers-per-gpu 2)
+            fi
+            # The CPU Unittest lane runs tests/cpu on every run, so the H100 and
+            # RTX PRO 6000 lanes' tests/ collection leaves it out. ci/bash.sh
+            # appends its own --ignore and forwards PYTEST_ADDOPTS into GPU
+            # containers.
             export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--ignore=tests/cpu"
           elif [ "${MATRIX_KIND}" = "cpu" ]; then
             # No GPU in the container. ci/bash.sh forwards the lane identity
@@ -514,8 +517,10 @@ jobs:
         if: ${{ always() && matrix.kind != 'aot' }}
         uses: actions/upload-artifact@v4
         with:
-          # Non-H100 names add the runner SM: A10G and T4 rows can run the same script.
-          name: junit-${{ (matrix.kind == 'h100' || matrix.kind == 'cpu') && matrix.kind || format('{0}-{1}', matrix.script, matrix.runner[4]) }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # Single-lane kinds (h100, cpu, rtx-pro-6000) are named by kind, which the
+          # summary job downloads by. A10G and T4 rows can run the same script, so
+          # their names add the runner SM.
+          name: junit-${{ matrix.kind != 'gpu' && matrix.kind || format('{0}-{1}', matrix.script, matrix.runner[4]) }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             junit/**/*.xml
             junit/**/*.telemetry.json
