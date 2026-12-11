@@ -1,0 +1,210 @@
+name: PR API Compatibility Gate
+
+on:
+  workflow_run:
+    workflows: ["PR API Compatibility"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-pr:
+    name: Resolve pull request
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.pr.outputs.result }}
+    steps:
+      - name: Resolve open PR number
+        id: pr
+        uses: actions/github-script@v7
+        env:
+          CANDIDATE_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        with:
+          result-encoding: string
+          script: |
+            const candidate = String(process.env.CANDIDATE_PR || '').trim();
+            const { owner, repo } = context.repo;
+            const headSha = process.env.HEAD_SHA;
+            if (/^[1-9][0-9]*$/.test(candidate)) {
+              try {
+                const { data: candidatePr } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: Number(candidate),
+                });
+                if (
+                  candidatePr.state === 'open'
+                  && candidatePr.base.ref === 'main'
+                  && candidatePr.head.sha === headSha
+                ) {
+                  return candidate;
+                }
+                core.info(`Ignoring stale or non-main pull request candidate #${candidate}`);
+              } catch (error) {
+                core.warning(`Could not validate pull request #${candidate}: ${error.message}`);
+              }
+            }
+
+            let associated = [];
+            try {
+              const response = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner,
+                repo,
+                commit_sha: headSha,
+              });
+              associated = response.data;
+            } catch (error) {
+              core.warning(`Could not query associated PRs in ${owner}/${repo}: ${error.message}`);
+            }
+            let matches = associated.filter((pr) =>
+              pr.state === 'open'
+              && pr.head.sha === headSha
+              && pr.base.repo.full_name === `${owner}/${repo}`
+              && pr.base.ref === 'main'
+            );
+            if (!matches.length) {
+              const openPullRequests = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                base: 'main',
+                per_page: 100,
+              });
+              matches = openPullRequests.filter((pr) => pr.head.sha === headSha);
+            }
+            if (matches.length > 1) {
+              core.warning(
+                `Multiple open PRs targeting main share head ${headSha}: `
+                + matches.map((pr) => `#${pr.number}`).join(', ')
+              );
+            }
+            const pullRequest = matches[0];
+            if (!pullRequest) {
+              core.info(`No open PR targeting main found for workflow head ${headSha}`);
+              return '';
+            }
+            return String(pullRequest.number);
+
+  publish:
+    name: Trusted API compatibility scan
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: read
+      statuses: write
+    # Share the exact per-PR queue with ci-bot-commands.yml (api-break-command)
+    # so scans and expected/revoke commands serialize in order.
+    concurrency:
+      group: api-compatibility-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}
+      queue: max
+    steps:
+      - name: Mark current API gate pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          API_GATE_STATE: pending
+          API_GATE_DESCRIPTION: Preparing trusted API scan
+        run: &api-gate-status |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from urllib.request import Request, urlopen
+
+          pr_number = os.environ["PR_NUMBER"]
+          head_sha = os.environ["HEAD_SHA"]
+          root = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"]
+          target = (
+              os.environ["GITHUB_SERVER_URL"]
+              + "/"
+              + os.environ["GITHUB_REPOSITORY"]
+              + "/actions/runs/"
+              + os.environ["GITHUB_RUN_ID"]
+          )
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+          }
+          for name in ("API compatibility", f"api-scan/pr-{pr_number}"):
+              with urlopen(
+                  Request(root + "/pulls/" + pr_number, headers=headers), timeout=60
+              ) as response:
+                  latest = json.load(response)
+              if (
+                  latest["state"] != "open"
+                  or latest["base"]["ref"] != "main"
+                  or latest["head"]["sha"] != head_sha
+              ):
+                  break
+              data = {
+                  "context": name,
+                  "state": os.environ["API_GATE_STATE"],
+                  "description": os.environ["API_GATE_DESCRIPTION"],
+                  "target_url": target,
+              }
+              request = Request(
+                  root + "/statuses/" + head_sha,
+                  data=json.dumps(data).encode(),
+                  method="POST",
+                  headers={**headers, "Content-Type": "application/json"},
+              )
+              with urlopen(request, timeout=60) as response:
+                  response.read()
+          PYTHON
+
+      # Never checkout or execute the PR head in this privileged workflow.
+      # Untrusted pull_request artifacts are display-only; rescan PR git objects here.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan git objects and publish API gate
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: >-
+          python3 scripts/infra/pr_checks/api_gate.py scan
+          --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
+
+      - name: Upload trusted API evidence
+        id: evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusted-public-api-report
+          path: reports/public-api.json
+          if-no-files-found: warn
+
+      - name: Report evidence upload failure
+        if: steps.evidence.outcome == 'failure'
+        run: echo "::warning::API evidence upload failed; the completed gate result is unchanged."
+
+      - name: Fail API gate if workflow execution failed
+        if: (failure() || cancelled()) && steps.scan.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          API_GATE_STATE: error
+          API_GATE_DESCRIPTION: Trusted API workflow did not complete
+        run: *api-gate-status

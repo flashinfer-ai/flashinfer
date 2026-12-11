@@ -1,10 +1,14 @@
 """CPU-only tests for the bot-response merge gate; never execute PR code."""
 
+import contextlib
+import copy
+import io
+import os
 import sys
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts/infra/pr_checks"))
@@ -131,10 +135,10 @@ class GateTests(unittest.TestCase):
         self.assertIn("issuecomment-1", result.summary)
         self.assertIn("Waiting", result.title)
 
-    def test_cpu_and_docs_pass_without_reply(self):
-        for kind in ["cpu_only", "docs_only"]:
+    def test_exempt_classifications_pass_without_reply(self):
+        for kind in ["cpu_only", "docs_only", "benchmark_only", "experimental_only"]:
             self.assertEqual(
-                "success", gate.evaluate([], lambda: analysis(kind)).conclusion
+                "success", gate.evaluate([], lambda k=kind: analysis(k)).conclusion
             )
 
     def test_unknown_and_api_model_errors_fail_without_claiming_gpu(self):
@@ -195,17 +199,162 @@ class ImpactTests(unittest.TestCase):
         self.assertIn("CUDA compilation can run entirely on the host", prompt)
         self.assertIn("host-only CI orchestration", prompt)
         self.assertIn("a CPU runner does not justify an exemption", prompt)
+        self.assertIn("Never use one inspected file to mask another unverified", prompt)
 
-    def test_cpu_and_docs_impacts_allow_missing_patch_with_note(self):
+    def test_cpu_and_docs_exemptions_require_inspected_diff_evidence(self):
         for kind in ["cpu_only", "docs_only"]:
             self.setUp()
             self.assertEqual(
                 kind, self.select(analysis(kind)).gpu_impact["classification"]
             )
+        # Missing patch on a modified non-exempt file cannot establish an exemption.
         self.setUp()
         self.fixture.github.get_pr_files.return_value[0]["patch"] = None
-        self.assertEqual(
-            "cpu_only", self.select(analysis("cpu_only")).gpu_impact["classification"]
+        result = self.select(analysis("cpu_only"))
+        self.assertEqual("unknown", result.gpu_impact["classification"])
+        self.assertIn("flashinfer/rope.py", result.gpu_impact["reason"])
+
+    def test_one_inspected_file_cannot_mask_another_unverified_file_for_exemption(self):
+        # PR #10296 pattern: two non-exempt files (implementation + test).
+        f = self.fixture
+        f.github.get_pr_files.return_value = [
+            {
+                "filename": "flashinfer/quantization/fp4_quantization.py",
+                "status": "modified",
+                "patch": "+# reshape 1D flattened scales in CPU fallback",
+            },
+            {
+                "filename": "tests/quantization/test_nvfp4_dequantize.py",
+                "status": "modified",
+                "patch": None,
+            },
+        ]
+        result = self.select(
+            {
+                **analysis("cpu_only"),
+                "evidence_paths": ["flashinfer/quantization/fp4_quantization.py"],
+            }
+        )
+        self.assertEqual("unknown", result.gpu_impact["classification"])
+        self.assertIn(
+            "tests/quantization/test_nvfp4_dequantize.py", result.gpu_impact["reason"]
+        )
+
+    def test_pr_10296_cpu_fallback_exempts_when_both_files_have_inspected_diffs(self):
+        f = self.fixture
+        f.github.get_pr_files.return_value = [
+            {
+                "filename": "flashinfer/quantization/fp4_quantization.py",
+                "status": "modified",
+                "patch": "+# reshape 1D flattened scales in CPU fallback",
+            },
+            {
+                "filename": "tests/quantization/test_nvfp4_dequantize.py",
+                "status": "modified",
+                "patch": "+def test_cpu_fp4_dequant_1d_scales(): ...",
+            },
+        ]
+        result = self.select(
+            {
+                **analysis("cpu_only"),
+                "reason": "Only modifies CPU FP4 dequant fallback and its CPU test.",
+                "evidence_paths": [
+                    "flashinfer/quantization/fp4_quantization.py",
+                    "tests/quantization/test_nvfp4_dequantize.py",
+                ],
+            }
+        )
+        self.assertEqual("cpu_only", result.gpu_impact["classification"])
+
+    def test_pr_10277_zero_content_renames_allow_experimental_exemption(self):
+        from bot_run_rules import classify_deterministic
+
+        rename_names = (
+            "grouped_q.cuh",
+            "kext_pack16.cuh",
+            "kext_pack8.cuh",
+            "kext_utils.cuh",
+            "quant_utils.cuh",
+            "quantize.cuh",
+        )
+        changed = [
+            {
+                "filename": "csrc/experimental/resserve/grouped_q.cu",
+                "previous_filename": "csrc/resserve_grouped_q.cu",
+                "status": "renamed",
+                "patch": '-#include "flashinfer/experimental/resserve/grouped_q.cuh"\n+#include "grouped_q.cuh"',
+            },
+            *(
+                {
+                    "filename": f"csrc/experimental/resserve/{name}",
+                    "previous_filename": f"include/flashinfer/experimental/resserve/{name}",
+                    "status": "renamed",
+                    "patch": None,
+                }
+                for name in rename_names
+            ),
+            {
+                "filename": "flashinfer/experimental/resserve_mext/quantization.py",
+                "status": "modified",
+                "patch": "+# updated experimental source path",
+            },
+            {
+                "filename": "tests/experimental/test_resserve_mext.py",
+                "status": "modified",
+                "patch": "+# updated experimental test",
+            },
+        ]
+        # Deterministic rules route cross-tree experimental moves to LLM.
+        self.assertIsNone(classify_deterministic(changed, len(changed)))
+
+        metadata = {
+            (
+                "renamed",
+                f"include/flashinfer/experimental/resserve/{name}",
+                f"csrc/experimental/resserve/{name}",
+            ): (
+                f"rename from include/flashinfer/experimental/resserve/{name}\n"
+                f"rename to csrc/experimental/resserve/{name}\n"
+                "(no content changes)"
+            )
+            for name in rename_names
+        }
+        self.fixture.github.get_pr_files.return_value = copy.deepcopy(changed)
+        self.fixture.github.get_metadata_patches.return_value = metadata
+        result = self.select(
+            {
+                **analysis("experimental_only"),
+                "reason": "Moves experimental resserve sources/headers only; stable GPU paths untouched.",
+                "evidence_paths": [
+                    "csrc/experimental/resserve/grouped_q.cu",
+                    "csrc/experimental/resserve/grouped_q.cuh",
+                ],
+            }
+        )
+        self.assertEqual("experimental_only", result.gpu_impact["classification"])
+        self.assertNotIn("missing_patch_paths", result.gpu_impact)
+
+        # Missing metadata patch (e.g. modified binary rename) still fails closed to unknown.
+        self.setUp()
+        partial_metadata = dict(metadata)
+        partial_metadata.pop(
+            (
+                "renamed",
+                "include/flashinfer/experimental/resserve/grouped_q.cuh",
+                "csrc/experimental/resserve/grouped_q.cuh",
+            )
+        )
+        self.fixture.github.get_pr_files.return_value = copy.deepcopy(changed)
+        self.fixture.github.get_metadata_patches.return_value = partial_metadata
+        downgraded = self.select(
+            {
+                **analysis("experimental_only"),
+                "evidence_paths": ["csrc/experimental/resserve/grouped_q.cu"],
+            }
+        )
+        self.assertEqual("unknown", downgraded.gpu_impact["classification"])
+        self.assertIn(
+            "csrc/experimental/resserve/grouped_q.cuh", downgraded.gpu_impact["reason"]
         )
 
     def test_impact_rejects_invented_evidence_and_missing_schema(self):
@@ -356,6 +505,131 @@ class ImpactTests(unittest.TestCase):
         self.assertIn("independent", f.inference.calls[1][1])
 
 
+class DeterministicRuleTests(unittest.TestCase):
+    """Acceptance tests for narrow hard rules vs LLM routing."""
+
+    @staticmethod
+    def _mod(*paths):
+        return [{"filename": p, "status": "modified"} for p in paths]
+
+    @staticmethod
+    def _rename(old, new):
+        return {"filename": new, "previous_filename": old, "status": "renamed"}
+
+    def test_exempt_paths_skip_llm(self):
+        from bot_run_rules import classify_deterministic
+
+        cases = (
+            (
+                "PR #10473 pure benchmark",
+                self._mod(
+                    "benchmarks/routines/attention.py",
+                    "benchmarks/routines/flashinfer_benchmark_utils.py",
+                ),
+                "benchmark_only",
+            ),
+            ("tests/cpu only", self._mod("tests/cpu/test_utils.py"), "cpu_only"),
+            (
+                "mixed benchmarks + tests/cpu + docs",
+                self._mod(
+                    "benchmarks/bench_rope.py",
+                    "tests/cpu/test_utils.py",
+                    "docs/guide.rst",
+                ),
+                "cpu_only",
+            ),
+            (
+                "csrc/README.md + experimental",
+                self._mod("csrc/README.md", "flashinfer/experimental/foo.py"),
+                "experimental_only",
+            ),
+            (
+                "tests/cpu + benchmarks/*.cu",
+                self._mod("tests/cpu/test_foo.py", "benchmarks/foo.cu"),
+                "cpu_only",
+            ),
+        )
+        for label, changed, expected in cases:
+            with self.subTest(label):
+                decision = classify_deterministic(changed, len(changed))
+                self.assertIsNotNone(decision)
+                self.assertEqual(expected, decision["classification"])
+
+    def test_stable_cuda_cpp_requires_gpu_without_llm(self):
+        from bot_run_rules import classify_deterministic
+
+        cases = (
+            (
+                "PR #10550 stable CUDA/C++ headers",
+                self._mod(
+                    "csrc/fused_moe/moeTopKFuncs.cuh",
+                    "csrc/tvm_ffi_utils.h",
+                    "include/flashinfer/trtllm/fused_moe/RoutingKernelTopK.cuh",
+                ),
+                [
+                    "csrc/fused_moe/moeTopKFuncs.cuh",
+                    "csrc/tvm_ffi_utils.h",
+                    "include/flashinfer/trtllm/fused_moe/RoutingKernelTopK.cuh",
+                ],
+            ),
+            (
+                "stable header + experimental",
+                self._mod("csrc/tvm_ffi_utils.h", "flashinfer/experimental/foo.py"),
+                ["csrc/tvm_ffi_utils.h"],
+            ),
+            (
+                "stable-to-stable rename",
+                [self._rename("csrc/foo.cu", "csrc/bar.cu")],
+                ["csrc/bar.cu"],
+            ),
+            (
+                "cross-tree rename + independent stable header",
+                [
+                    self._rename("csrc/foo.cu", "csrc/experimental/foo.cu"),
+                    {"filename": "include/flashinfer/bar.cuh", "status": "modified"},
+                ],
+                ["include/flashinfer/bar.cuh"],
+            ),
+        )
+        for label, changed, evidence in cases:
+            with self.subTest(label):
+                decision = classify_deterministic(changed, len(changed))
+                self.assertIsNotNone(decision)
+                self.assertEqual("gpu_required", decision["classification"])
+                self.assertEqual(evidence, decision["evidence_paths"])
+
+    def test_ambiguous_and_cross_tree_changes_route_to_llm(self):
+        from bot_run_rules import classify_deterministic
+
+        cases = (
+            self._mod(
+                "flashinfer/quantization/fp4_quantization.py",
+                "tests/quantization/test_nvfp4_dequantize.py",
+            ),
+            *(
+                self._mod(path)
+                for path in (
+                    "flashinfer/jit/attention/modules.py",
+                    "flashinfer/aot.py",
+                    ".github/workflows/pr-test.yml",
+                    "scripts/infra/unit_test_runner.py",
+                    "tests/attention/test_rope.py",
+                    "flashinfer/rope.py",
+                    "csrc/registry.json",
+                    "3rdparty/cutlass",
+                    "tests/support/fixture.hpp",
+                    "csrc/experimental/foo.cu",
+                    "include/flashinfer/experimental/foo.cuh",
+                )
+            ),
+            [self._rename("csrc/foo.cu", "csrc/experimental/foo.cu")],
+            [self._rename("csrc/kernel.cu", "flashinfer/experimental/kernel.cu")],
+        )
+        for changed in cases:
+            with self.subTest(files=[c["filename"] for c in changed]):
+                self.assertIsNone(classify_deterministic(changed, len(changed)))
+
+
 class TransportTests(unittest.TestCase):
     def setUp(self):
         self.pr = {
@@ -365,15 +639,15 @@ class TransportTests(unittest.TestCase):
             "head": {"sha": "a" * 40},
             "changed_files": 1,
         }
+        self.run_url = "https://github.com/upstream/flashinfer/actions/runs/99"
         self.client = Mock()
         self.client.deadline = time.monotonic() + 540
-        self.client.get_pr_details.side_effect = lambda number: __import__(
-            "copy"
-        ).deepcopy(self.pr)
+        self.client.get_pr_details.side_effect = lambda number: copy.deepcopy(self.pr)
         self.client.get_current_base_sha.return_value = "b" * 40
-        self.client.checks.return_value = []
-        self.client.begin.return_value = 23
         self.client.comments.return_value = []
+        self.client.latest_status.return_value = None
+        self.client.shared_head.return_value = False
+        self.client.run_url.return_value = self.run_url
         self.client.get_pr_files.return_value = [
             {"filename": "README.md", "status": "modified"}
         ]
@@ -387,10 +661,10 @@ class TransportTests(unittest.TestCase):
 
         self.publisher = gate.Client("upstream/flashinfer")
         self.publisher.get_current_base_sha = self.client.get_current_base_sha
-        self.publisher.request = Mock(return_value={"id": 23})
-        self.client.publish.side_effect = self.publisher.publish
+        self.publisher.request = Mock(return_value={})
+        self.client.set_status.side_effect = self.publisher.set_status
 
-    def test_publication_base_read_error_completes_failed_check(self):
+    def test_publication_base_read_error_completes_failed_status(self):
         self.client.get_current_base_sha.side_effect = [
             "b" * 40,
             gate.TargetSelectionError("Final base API failed"),
@@ -400,16 +674,11 @@ class TransportTests(unittest.TestCase):
             ("failure", "evidence_error"), (result.conclusion, result.reason)
         )
         self.assertIn("Final base API failed", result.summary)
-        self.publisher.request.assert_called_once()
-        self.assertEqual(
-            "failure", self.publisher.request.call_args.args[2]["conclusion"]
-        )
+        # First request: pending; second request: failure evidence_error fallback.
+        self.assertEqual(2, self.publisher.request.call_count)
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
 
     def test_failed_analysis_is_diagnosable_from_the_job_log(self):
-        import contextlib
-        import io
-        from unittest.mock import patch
-
         self.client.get_pr_files.return_value = [
             {"filename": "flashinfer/rope.py", "status": "modified"}
         ]
@@ -433,11 +702,6 @@ class TransportTests(unittest.TestCase):
         self.assertIn("PR #42: unknown (failure)", output.getvalue())
 
     def test_diagnostic_redacts_credentials_and_cannot_emit_workflow_commands(self):
-        import contextlib
-        import io
-        import os
-        from unittest.mock import patch
-
         self.client.get_pr_files.return_value = [
             {"filename": "flashinfer/rope.py", "status": "modified"}
         ]
@@ -461,15 +725,15 @@ class TransportTests(unittest.TestCase):
         self.assertLess(len(logged), 2400)
         self.assertIn("untrusted diagnostic", logged)
 
-    def test_docs_fast_path_and_no_conversation_writes(self):
-        from unittest.mock import patch
-
+    def test_docs_fast_path_and_no_conversation_or_check_run_writes(self):
         with patch.object(
             gate, "PytestTargetSelector", side_effect=AssertionError("docs need no LLM")
         ):
             result = gate.run_pr(self.client, 42)
         self.assertEqual("docs_only", result.reason)
-        self.client.publish.assert_called_once()
+        endpoints = [call.args[0] for call in self.publisher.request.call_args_list]
+        self.assertTrue(all("/statuses/" in ep for ep in endpoints))
+        self.assertFalse(any("/check-runs" in ep for ep in endpoints))
         self.client.add_comment.assert_not_called()
 
     def test_historical_reply_skips_all_diff_and_model_calls(self):
@@ -486,62 +750,77 @@ class TransportTests(unittest.TestCase):
         result = gate.run_pr(self.client, 42)
         self.assertEqual("bot_response_found", result.reason)
         self.client.get_current_base_sha.assert_not_called()
-        self.assertIsNone(self.client.publish.call_args.args[3])
+        self.assertEqual("success", self.publisher.request.call_args.args[2]["state"])
 
-    def test_publication_rechecks_base_after_preparing_payload(self):
-        from unittest.mock import patch
-
-        client = gate.Client("upstream/flashinfer")
-        current_base = "b" * 40
-        client.get_current_base_sha = Mock(side_effect=lambda pr: current_base)
-        client.request = Mock()
-        result = gate.Result(
-            "success", "docs_only", "Bot run not required", "Docs only"
-        )
-
-        def version():
-            nonlocal current_base
-            current_base = "c" * 40
-            return "version"
-
-        with (
-            patch.object(gate, "analysis_version", side_effect=version),
-            self.assertRaises(gate.PublicationBaseError),
-        ):
-            client.publish(self.pr, result, check_id=23, base_sha="b" * 40)
-        client.request.assert_not_called()
-
-    def test_status_is_the_gate_and_links_the_details_check(self):
-        url = "https://github.com/upstream/flashinfer/runs/23"
-        self.publisher.request.return_value = {"id": 23, "html_url": url}
+    def test_status_is_sole_gate_and_links_directly_to_actions_run_summary(self):
         result = gate.run_pr(self.client, 42)
         self.assertEqual("docs_only", result.reason)
-        first, last = self.client.set_status.call_args_list
-        self.assertEqual("pending", first.args[1])
+        self.assertEqual(2, self.publisher.request.call_count)
+        first, last = (call.args[2] for call in self.publisher.request.call_args_list)
+        self.assertEqual("pending", first["state"])
+        self.assertEqual(self.run_url, first["target_url"])
         self.assertEqual(
-            (self.pr["head"]["sha"], "success", "Bot run not required", url),
-            (last.args[0]["head"]["sha"], *last.args[1:]),
-        )
-        self.assertEqual(
-            gate.CHECK_NAME, self.publisher.request.call_args.args[2]["name"]
+            (gate.STATUS_CONTEXT, "success", "Bot run not required", self.run_url),
+            (last["context"], last["state"], last["description"], last["target_url"]),
         )
 
-    def test_legacy_check_run_mirrors_status_and_is_not_reused(self):
-        legacy = {
-            "id": 7,
-            "name": gate.LEGACY_CHECK_NAME,
-            "external_id": f"{gate.VERSION}:42",
-            "app": {"slug": "github-actions"},
-        }
-        self.client.checks.return_value = [legacy]
+    def test_same_commit_lifecycle_missing_command_to_bot_reply_and_exit_codes(self):
+        # 1. Missing /bot run on stable CUDA change -> failure status, exit 0.
         self.client.get_pr_files.return_value = [
-            {"filename": "csrc/kernel.cu", "status": "modified"}
+            {"filename": "csrc/tvm_ffi_utils.h", "status": "modified"}
         ]
-        self.client.comments.return_value = [comment(ADVICE, True)]
-        result = gate.run_pr(self.client, 42)
-        self.client.begin.assert_called_once_with(self.pr, None)
-        self.client.mirror_legacy.assert_called_once_with(7, result)
-        self.assertEqual("success", self.client.set_status.call_args.args[1])
+        with patch.object(gate, "Client", return_value=self.client):
+            self.assertEqual(
+                0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
+            )
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
+        self.assertEqual(
+            "Bot run required", self.publisher.request.call_args.args[2]["description"]
+        )
+
+        # 2. Contributor comments /bot run -> waiting_for_bot failure status, exit 0.
+        self.client.comments.return_value = [comment("/bot run", False, 10)]
+        with patch.object(gate, "Client", return_value=self.client):
+            self.assertEqual(
+                0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
+            )
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
+        self.assertEqual(
+            "Waiting for flashinfer-bot",
+            self.publisher.request.call_args.args[2]["description"],
+        )
+
+        # 3. flashinfer-bot replies on same commit SHA -> status flips green, exit 0.
+        self.client.comments.return_value = [
+            comment("/bot run", False, 10),
+            comment(ACK, True, 11),
+        ]
+        with patch.object(gate, "Client", return_value=self.client):
+            self.assertEqual(
+                0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
+            )
+        self.assertEqual("success", self.publisher.request.call_args.args[2]["state"])
+        self.assertEqual(
+            "Bot response found",
+            self.publisher.request.call_args.args[2]["description"],
+        )
+        # Only commit statuses were ever written — never check runs.
+        self.assertFalse(
+            any(
+                "/check-runs" in call.args[0]
+                for call in self.publisher.request.call_args_list
+            )
+        )
+
+    def test_status_publication_failure_fails_job_nonzero(self):
+        self.publisher.request.side_effect = gate.TargetSelectionError(
+            "Status POST failed"
+        )
+        with (
+            patch.object(gate, "Client", return_value=self.client),
+            self.assertRaises(gate.TargetSelectionError),
+        ):
+            gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
 
     def test_status_write_targets_head_with_bounded_description(self):
         client = gate.Client("upstream/flashinfer")
@@ -560,28 +839,37 @@ class TransportTests(unittest.TestCase):
             ),
         )
 
-    def test_read_failure_updates_check_as_failure_not_command_missing(self):
+    def test_read_failure_updates_status_as_failure_not_command_missing(self):
         self.client.comments.side_effect = gate.TargetSelectionError(
             "Comment API failed"
         )
         result = gate.run_pr(self.client, 42)
         self.assertEqual("evidence_error", result.reason)
         self.assertEqual("failure", result.conclusion)
-        self.client.publish.assert_called_once()
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
 
     def test_push_during_analysis_never_publishes_old_success(self):
         latest = {**self.pr, "head": {"sha": "c" * 40}}
         self.client.get_pr_details.side_effect = [self.pr, latest, latest, latest]
         result = gate.run_pr(self.client, 42)
         self.assertEqual("success", result.conclusion)
-        first, last = self.client.publish.call_args_list
-        self.assertEqual("failure", first.args[1].conclusion)
-        self.assertEqual("a" * 40, first.args[0]["head"]["sha"])
-        self.assertEqual("c" * 40, last.args[0]["head"]["sha"])
+        non_pending = [
+            (call.args[0], call.args[2]["state"])
+            for call in self.publisher.request.call_args_list
+            if call.args[2]["state"] != "pending"
+        ]
+        self.assertEqual(
+            [
+                (f"repos/upstream/flashinfer/statuses/{'a' * 40}", "failure"),
+                (f"repos/upstream/flashinfer/statuses/{'c' * 40}", "success"),
+            ],
+            non_pending,
+        )
 
-    def test_base_advance_retries_current_base_and_completes(self):
-        import json
-
+    def test_main_advances_during_analysis_never_writes_stale_verdict_and_retries(self):
+        # Attempt 0 captures base b*40, evaluates docs_only -> success, then main
+        # advances to c*40 before status write; stale success must NOT be written.
+        # Attempt 1 evaluates on c*40 -> main unchanged -> writes success.
         self.client.get_current_base_sha.side_effect = [
             "b" * 40,
             "c" * 40,
@@ -590,10 +878,18 @@ class TransportTests(unittest.TestCase):
         ]
         result = gate.run_pr(self.client, 42)
         self.assertEqual("success", result.conclusion)
-        first, last = (call.args[2] for call in self.publisher.request.call_args_list)
-        self.assertEqual("failure", first["conclusion"])
-        self.assertEqual("success", last["conclusion"])
-        self.assertEqual("c" * 40, json.loads(last["output"]["text"])["base_sha"])
+        non_pending = [
+            (call.args[2]["state"], call.args[2]["description"])
+            for call in self.publisher.request.call_args_list
+            if call.args[2]["state"] != "pending"
+        ]
+        self.assertEqual(
+            [
+                ("failure", "PR changed during evaluation"),
+                ("success", "Bot run not required"),
+            ],
+            non_pending,
+        )
 
     def test_repeated_base_advance_finishes_failed_instead_of_hanging(self):
         self.client.get_current_base_sha.side_effect = [
@@ -605,48 +901,56 @@ class TransportTests(unittest.TestCase):
         result = gate.run_pr(self.client, 42)
         self.assertEqual("failure", result.conclusion)
         self.assertEqual("stale_evaluation", result.reason)
-        self.assertEqual(2, self.client.begin.call_count)
-        self.assertEqual(2, self.publisher.request.call_count)
+        non_pending = [
+            call.args[2]["state"]
+            for call in self.publisher.request.call_args_list
+            if call.args[2]["state"] != "pending"
+        ]
+        self.assertEqual(["failure", "failure"], non_pending)
 
-    def test_base_read_failure_after_begin_completes_failure(self):
+    def test_base_read_failure_after_pending_completes_failure(self):
         self.client.get_current_base_sha.side_effect = gate.TargetSelectionError(
             "Base API failed"
         )
         result = gate.run_pr(self.client, 42)
         self.assertEqual("evidence_error", result.reason)
-        self.client.publish.assert_called_once()
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
 
-    def test_failure_completion_has_time_after_evidence_deadline_expires(self):
+    def test_failure_completion_has_independent_budget_after_evidence_deadline_expires(
+        self,
+    ):
         def expired(pr):
             self.client.deadline = time.monotonic() - 1
             raise gate.TargetSelectionError("Evidence deadline exceeded")
 
         self.client.get_current_base_sha.side_effect = expired
+        observed_deadlines = []
 
-        def publish(*args):
-            self.assertGreater(self.client.deadline, time.monotonic())
+        def record_status(pr, state, description, target_url=None, **kwargs):
+            if state != "pending":
+                observed_deadlines.append(self.client.deadline)
+            return {}
 
-        self.client.publish.side_effect = publish
+        self.client.set_status.side_effect = record_status
         self.assertEqual("failure", gate.run_pr(self.client, 42).conclusion)
+        self.assertEqual(1, len(observed_deadlines))
+        self.assertGreater(observed_deadlines[0], time.monotonic())
         self.assertLess(self.client.deadline, time.monotonic())
 
-    def test_final_read_failure_after_begin_completes_failure(self):
+    def test_final_read_failure_after_pending_completes_failure(self):
         self.client.get_pr_details.side_effect = [
             self.pr,
             gate.TargetSelectionError("Final PR API failed"),
         ]
         result = gate.run_pr(self.client, 42)
         self.assertEqual("evidence_error", result.reason)
-        self.client.publish.assert_called_once()
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
 
     def test_docs_fastpath_uses_captured_commit_files_even_after_head_aba(self):
-        from unittest.mock import patch
-
         self.client.get_pr_files_at.side_effect = None
         self.client.get_pr_files_at.return_value = [
-            {"filename": "kernel.cu", "status": "modified"}
+            {"filename": "flashinfer/rope.py", "status": "modified"}
         ]
-        # The mutable endpoint shows docs, while final PR metadata is back at A.
         with patch.object(
             gate, "analyze_gpu_impact", return_value=analysis()
         ) as analyze:
@@ -659,7 +963,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual("b" * 40, pinned.get_current_base_sha(self.pr))
         changed = pinned.get_pr_files(42)
         changed[0]["filename"] = "README.md"
-        self.assertEqual("kernel.cu", pinned.get_pr_files(42)[0]["filename"])
+        self.assertEqual("flashinfer/rope.py", pinned.get_pr_files(42)[0]["filename"])
 
     def test_commit_file_comparison_is_immutable_and_count_checked(self):
         client = gate.Client("upstream/flashinfer")
@@ -681,9 +985,130 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(gate.TargetSelectionError):
             client.get_pr_files_at(self.pr, "b" * 40)
 
-    def test_experimental_only_passes_and_shows_targeted_command(self):
-        from unittest.mock import patch
+    def test_merged_source_metadata_patches_handles_zero_content_changes_only(self):
+        import subprocess
+        import tempfile
+        from merged_source import MergedSource
 
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            }
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+
+            git("init", "--quiet")
+            (repo / "include/flashinfer/experimental/resserve").mkdir(parents=True)
+            (repo / "scripts").mkdir()
+            (repo / "flashinfer/old").mkdir(parents=True)
+            (repo / "data").mkdir()
+            (
+                repo / "include/flashinfer/experimental/resserve/grouped_q.cuh"
+            ).write_text("template <int N> struct Q {};\n")
+            (repo / "scripts/run.sh").write_text("#!/bin/sh\necho hi\n")
+            (repo / "flashinfer/old/__init__.py").write_bytes(b"")
+            (repo / "flashinfer/rope.py").write_text("x = 1\n")
+            (repo / "data/weights.bin").write_bytes(b"\x00\x01\x02\x03" * 20)
+            (repo / "data/a.bin").write_bytes(b"\x00\x01\x02\x03" * 20)
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            # Zero-content changes: pure rename, mode-only change, empty add/delete.
+            (repo / "csrc/experimental/resserve").mkdir(parents=True)
+            git(
+                "mv",
+                "include/flashinfer/experimental/resserve/grouped_q.cuh",
+                "csrc/experimental/resserve/grouped_q.cuh",
+            )
+            os.chmod(repo / "scripts/run.sh", 0o755)
+            (repo / "flashinfer/new").mkdir(parents=True)
+            (repo / "flashinfer/new/__init__.py").write_bytes(b"")
+            (repo / "flashinfer/new/extra_empty.py").write_bytes(b"")
+            git("rm", "-q", "flashinfer/old/__init__.py")
+            # Content-bearing changes: text edit, binary edit, renamed+edited binary, new binary.
+            (repo / "flashinfer/rope.py").write_text("x = 2\n")
+            (repo / "data/weights.bin").write_bytes(b"\xff\x01\x02\x03" * 20)
+            git("rm", "-q", "data/a.bin")
+            (repo / "data/b.bin").write_bytes(
+                b"\x00\x01\x02\x03" * 19 + b"\xff\xff\xff\xff"
+            )
+            (repo / "data/new.bin").write_bytes(b"\x00\xff")
+            git("add", "-A")
+            git("commit", "-q", "-m", "head")
+            head_sha = git("rev-parse", "HEAD")
+
+            # Verify -M100% works on a blobless repository (no blob objects needed).
+            blobless = Path(tmp) / "blobless"
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--bare",
+                    "--filter=blob:none",
+                    f"file://{repo}",
+                    str(blobless),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            # Remove remote so any attempt to lazy-fetch blobs would fail immediately.
+            subprocess.run(
+                ["git", "-C", str(blobless), "remote", "remove", "origin"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            source = MergedSource.__new__(MergedSource)
+            source.root = blobless
+            source.env = env
+            source.deadline = time.monotonic() + 30
+            patches = source.metadata_patches(base_sha, head_sha)
+
+        self.assertIn(
+            (
+                "renamed",
+                "include/flashinfer/experimental/resserve/grouped_q.cuh",
+                "csrc/experimental/resserve/grouped_q.cuh",
+            ),
+            patches,
+        )
+        self.assertIn(("modified", None, "scripts/run.sh"), patches)
+        self.assertIn(("added", None, "flashinfer/new/__init__.py"), patches)
+        self.assertIn(("added", None, "flashinfer/new/extra_empty.py"), patches)
+        self.assertIn(("removed", None, "flashinfer/old/__init__.py"), patches)
+        for path in (
+            "flashinfer/rope.py",
+            "data/weights.bin",
+            "data/b.bin",
+            "data/new.bin",
+        ):
+            self.assertFalse(any(key[2] == path for key in patches), path)
+        self.assertIn(
+            "github.get_metadata_patches.side_effect = with_source.metadata_patches",
+            (ROOT / "scripts/infra/pr_checks/replay_ai_scope.py").read_text(),
+        )
+
+    def test_experimental_only_passes_and_shows_targeted_command(self):
         paths = (
             "flashinfer/experimental/feature/kernel.cu",
             "tests/experimental/test_new_gpu_kernel.py",
@@ -702,8 +1127,6 @@ class TransportTests(unittest.TestCase):
                 analyze.assert_not_called()
 
     def test_python_documentation_takes_priority_over_experimental_paths(self):
-        from unittest.mock import patch
-
         path = "flashinfer/experimental/a/feature.py"
         self.pr["changed_files"] = 2
         self.client.get_pr_files.return_value = [
@@ -722,8 +1145,6 @@ class TransportTests(unittest.TestCase):
         analyze.assert_not_called()
 
     def test_python_code_or_directive_changes_are_not_documentation(self):
-        from unittest.mock import patch
-
         path = "flashinfer/experimental/a/feature.py"
         self.client.get_pr_files.return_value = [
             {"filename": path, "status": "modified"},
@@ -737,8 +1158,6 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual("experimental_only", result.reason)
 
     def test_experimental_with_documentation_also_passes_without_inference(self):
-        from unittest.mock import patch
-
         self.pr["changed_files"] = 2
         self.client.get_pr_files.return_value = [
             {"filename": "README.md", "status": "modified"},
@@ -755,8 +1174,6 @@ class TransportTests(unittest.TestCase):
         analyze.assert_not_called()
 
     def test_rename_from_stable_into_experimental_requires_analysis(self):
-        from unittest.mock import patch
-
         self.client.get_pr_files.return_value = [
             {
                 "filename": "flashinfer/experimental/backend.py",
@@ -774,8 +1191,6 @@ class TransportTests(unittest.TestCase):
         analyze.assert_called_once()
 
     def test_experimental_gpu_unknown_is_not_an_exemption(self):
-        from unittest.mock import patch
-
         self.client.get_pr_files.return_value = [
             {"filename": "flashinfer/feature/backend.py"}
         ]
@@ -783,51 +1198,21 @@ class TransportTests(unittest.TestCase):
             result = gate.run_pr(self.client, 42)
         self.assertEqual(("failure", "unknown"), (result.conclusion, result.reason))
 
-    def test_stable_gpu_with_experimental_change_still_requires_bot(self):
-        from unittest.mock import patch
-
+    def test_stable_cuda_with_experimental_change_requires_bot_without_llm(self):
         self.pr["changed_files"] = 2
         self.client.get_pr_files.return_value = [
             {"filename": "flashinfer/experimental/new.py"},
             {"filename": "csrc/stable_kernel.cu"},
         ]
-        with patch.object(gate, "analyze_gpu_impact", return_value=analysis()):
+        with patch.object(gate, "analyze_gpu_impact") as analyze:
             result = gate.run_pr(self.client, 42)
         self.assertEqual("command_missing", result.reason)
-
-    def test_experimental_exemption_cache_checks_analysis_version(self):
-        import json
-
-        checks = [
-            {
-                "id": 10,
-                "external_id": gate.VERSION + ":42",
-                "app": {"slug": "github-actions"},
-                "output": {
-                    "text": json.dumps(
-                        {
-                            "base_sha": "b" * 40,
-                            "version": gate.analysis_version(),
-                            "analysis": analysis("experimental_only"),
-                        }
-                    )
-                },
-            }
-        ]
-        self.assertEqual(
-            "experimental_only",
-            gate.cached_analysis(checks, self.pr, "b" * 40)["classification"],
-        )
-        self.assertIsNone(gate.cached_analysis(checks, self.pr, "c" * 40))
+        analyze.assert_not_called()
 
     def test_analysis_timeout_restores_publication_budget(self):
-        from unittest.mock import patch
-
-        import time
-
         deadline = time.monotonic() + 540
         self.client.deadline = deadline
-        self.client.get_pr_files.return_value = [{"filename": "kernel.cu"}]
+        self.client.get_pr_files.return_value = [{"filename": "flashinfer/rope.py"}]
 
         def timeout(*args, **kwargs):
             self.client.deadline = 0
@@ -840,25 +1225,7 @@ class TransportTests(unittest.TestCase):
             result = gate.run_pr(self.client, 42)
         self.assertEqual(deadline, self.client.deadline)
         self.assertEqual("failure", result.conclusion)
-        self.client.publish.assert_called_once()
-
-    def test_check_publication_targets_pr_head_and_updates_existing(self):
-        client = gate.Client("upstream/flashinfer")
-        client.request = Mock(return_value={"id": 23})
-        client.get_current_base_sha = Mock(return_value="b" * 40)
-        result = gate.Result(
-            "failure",
-            "waiting_for_bot",
-            "Waiting for flashinfer-bot",
-            "Command detected",
-        )
-        client.publish(self.pr, result, base_sha="b" * 40)
-        args = client.request.call_args.args
-        self.assertEqual("a" * 40, args[2]["head_sha"])
-        self.assertEqual(gate.CHECK_NAME, args[2]["name"])
-        client.publish(self.pr, result, check_id=23, base_sha="b" * 40)
-        self.assertEqual("PATCH", client.request.call_args.args[1])
-        self.assertNotIn("head_sha", client.request.call_args.args[2])
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
 
     def test_comment_pagination_and_no_partial_success(self):
         client = gate.Client("upstream/flashinfer")
@@ -870,60 +1237,6 @@ class TransportTests(unittest.TestCase):
         client.request = Mock(side_effect=gate.TargetSelectionError("API failure"))
         with self.assertRaises(gate.TargetSelectionError):
             client.comments(42)
-
-    def test_cached_classification_is_bound_to_base_and_analysis_version(self):
-        import json
-
-        checks = [
-            {
-                "id": 10,
-                "name": gate.CHECK_NAME,
-                "external_id": gate.VERSION + ":42",
-                "app": {"slug": "github-actions"},
-                "output": {
-                    "text": json.dumps(
-                        {
-                            "base_sha": "b" * 40,
-                            "version": gate.analysis_version(),
-                            "analysis": analysis("cpu_only"),
-                        }
-                    )
-                },
-            }
-        ]
-        self.assertEqual(
-            "cpu_only",
-            gate.cached_analysis(checks, self.pr, "b" * 40)["classification"],
-        )
-        self.assertIsNone(gate.cached_analysis(checks, self.pr, "c" * 40))
-        checks[0]["external_id"] = gate.VERSION + ":43"
-        self.assertIsNone(gate.cached_analysis(checks, self.pr, "b" * 40))
-
-    def test_response_success_without_analysis_is_not_a_classification_cache(self):
-        import json
-
-        checks = [
-            {
-                "id": 11,
-                "name": gate.CHECK_NAME,
-                "external_id": gate.VERSION + ":42",
-                "app": {"slug": "github-actions"},
-                "output": {
-                    "text": json.dumps(
-                        {
-                            "base_sha": "b" * 40,
-                            "version": gate.analysis_version(),
-                            "reason": "bot_response_found",
-                            "analysis": None,
-                        }
-                    )
-                },
-            }
-        ]
-        self.assertIsNone(gate.cached_analysis(checks, self.pr, "b" * 40))
-        self.client.checks.return_value = checks
-        self.client.comments.return_value = [comment(ACK, True)]
-        self.assertEqual("success", gate.run_pr(self.client, 42).conclusion)
 
     def test_documentation_rename_from_gpu_source_is_not_exempt(self):
         self.assertFalse(
@@ -937,21 +1250,495 @@ class TransportTests(unittest.TestCase):
         self.assertFalse(gate.docs_only([{"filename": "docs/setup.py"}], 1))
 
     def test_workflow_trust_and_event_contract(self):
+        trigger = (ROOT / ".github/workflows/bot-run-request-trigger.yml").read_text()
         source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
-        self.assertIn("pull_request_target:", source)
+
+        self.assertIn("name: Bot Run Request Trigger", trigger)
+        self.assertIn("pull_request:", trigger)
+        self.assertNotIn("pull_request_target:", trigger)
+        self.assertIn("permissions: {}", trigger)
+        self.assertIn("github.event.changes.base.ref != null", trigger)
+        self.assertNotIn("actions/checkout@", trigger)
+        self.assertNotIn("INFERENCE_API_KEY", trigger)
+        self.assertNotIn("statuses: write", trigger)
+
+        self.assertNotIn("pull_request_target:", source)
+        self.assertIn("workflow_run:", source)
+        self.assertIn('workflows: ["Bot Run Request Trigger"]', source)
         self.assertIn("types: [created, edited, deleted]", source)
+        self.assertIn("workflow_dispatch:", source)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", source)
         self.assertIn("persist-credentials: false", source)
-        self.assertIn("checks: write", source)
+        self.assertIn("statuses: write", source)
         self.assertIn("pull-requests: read", source)
+        self.assertIn(
+            "group: bot-run-request-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}",
+            source,
+        )
+        self.assertNotIn("checks: write", source)
         self.assertNotIn("pull-requests: write", source)
         self.assertNotIn("github.event.pull_request.head", source)
+        # Upstream lookup for fork PRs (not headOwner/headRepo).
+        self.assertIn(
+            "listPullRequestsAssociatedWithCommit({\n                owner,\n                repo,",
+            source,
+        )
+        self.assertNotIn("owner: headOwner", source)
+        # issue_comment filtering and event forwarding.
+        self.assertIn("github.event.comment.user.id == 236526959", source)
+        self.assertIn("contains(github.event.comment.body, '/bot')", source)
+        self.assertIn("contains(github.event.changes.body.from, '/bot')", source)
+        self.assertIn("--event-name", source)
+        self.assertIn("--comment-action", source)
+        self.assertIn("--comment-author-id", source)
+        # Pre-checkout pending only for workflow_run; checkout-independent error fallback.
+        pending_pos = source.index("Mark bot run request pending")
+        checkout_pos = source.index("actions/checkout@")
+        fallback_pos = source.index(
+            "Fail bot run request gate if workflow execution failed"
+        )
+        self.assertLess(pending_pos, checkout_pos)
+        self.assertIn(
+            "github.event_name == 'workflow_run'", source[pending_pos:checkout_pos]
+        )
+        self.assertIn(
+            "(failure() || cancelled()) && steps.publish.outcome != 'success'",
+            source[fallback_pos:],
+        )
+        self.assertIn("comment_preserve_success", source[pending_pos:checkout_pos])
+        self.assertIn("/statuses?per_page=100", source[pending_pos:checkout_pos])
+        self.assertNotIn("Test request gate", source)
+
+    def test_inline_fallback_preserves_success_on_comment_but_fails_closed_otherwise(
+        self,
+    ):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json as _json
+        import re as _re
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+        import textwrap as _textwrap
+        import threading as _threading
+
+        source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
+        pending_pos = source.index("Mark bot run request pending")
+        checkout_pos = source.index("actions/checkout@")
+        match = _re.search(
+            r"python3 - <<'PYTHON'\n(.*?)\n[ \t]+PYTHON",
+            source[pending_pos:checkout_pos],
+            _re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        inline_script = _textwrap.dedent(match.group(1))
+
+        head_sha = "a" * 40
+        pr_state = {
+            "number": 42,
+            "state": "open",
+            "head": {"sha": head_sha},
+            "base": {"ref": "main", "sha": "b" * 40},
+        }
+        statuses = [
+            {
+                "id": 10,
+                "context": "Bot Run Request Check",
+                "state": "success",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        ]
+        next_id = [11]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send(self, code, payload):
+                body = _json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/repos/org/repo/pulls/42":
+                    self._send(200, pr_state)
+                elif (
+                    self.path
+                    == f"/repos/org/repo/commits/{head_sha}/statuses?per_page=100"
+                ):
+                    self._send(200, list(reversed(statuses)))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if self.path == f"/repos/org/repo/statuses/{head_sha}":
+                    payload = _json.loads(
+                        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    )
+                    statuses.append(
+                        {
+                            "id": next_id[0],
+                            "creator": {"login": "github-actions[bot]"},
+                            **payload,
+                        }
+                    )
+                    next_id[0] += 1
+                    self._send(201, payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        _threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with _tempfile.TemporaryDirectory() as empty_dir:
+                base_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.lower()
+                    not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+                }
+                base_env.update(
+                    {
+                        "NO_PROXY": "127.0.0.1,localhost",
+                        "GH_TOKEN": "test-token",
+                        "GITHUB_API_URL": f"http://127.0.0.1:{server.server_address[1]}",
+                        "GITHUB_SERVER_URL": "https://github.com",
+                        "GITHUB_REPOSITORY": "org/repo",
+                        "GITHUB_RUN_ID": "777",
+                        "PR_NUMBER": "42",
+                        "BOT_GATE_STATE": "error",
+                        "BOT_GATE_DESCRIPTION": "Bot run request workflow did not complete",
+                    }
+                )
+
+                def run_inline(extra_env):
+                    _subprocess.run(
+                        [sys.executable, "-c", inline_script],
+                        cwd=empty_dir,
+                        env={**base_env, **extra_env},
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+
+                # 1. Ordinary /bot comment failure must NOT overwrite existing success.
+                run_inline(
+                    {
+                        "HEAD_SHA": "",
+                        "EVENT_NAME": "issue_comment",
+                        "COMMENT_ACTION": "created",
+                        "COMMENT_AUTHOR_ID": "12",
+                    }
+                )
+                self.assertEqual("success", statuses[-1]["state"])
+                self.assertEqual(1, len(statuses))
+
+                # 2. Bot deleting its reply and failing checkout MUST overwrite success with error.
+                run_inline(
+                    {
+                        "HEAD_SHA": "",
+                        "EVENT_NAME": "issue_comment",
+                        "COMMENT_ACTION": "deleted",
+                        "COMMENT_AUTHOR_ID": str(gate.BOT_ID),
+                    }
+                )
+                self.assertEqual("error", statuses[-1]["state"])
+
+                # 3. Historical success followed by newer pending must still converge to error on comment failure.
+                statuses.append(
+                    {
+                        "id": next_id[0],
+                        "context": "Bot Run Request Check",
+                        "state": "pending",
+                        "creator": {"login": "github-actions[bot]"},
+                    }
+                )
+                next_id[0] += 1
+                run_inline(
+                    {
+                        "HEAD_SHA": "",
+                        "EVENT_NAME": "issue_comment",
+                        "COMMENT_ACTION": "created",
+                        "COMMENT_AUTHOR_ID": "12",
+                    }
+                )
+                self.assertEqual("error", statuses[-1]["state"])
+
+                # 4. workflow_run failure overwrites existing success with error.
+                statuses.append(
+                    {
+                        "id": next_id[0],
+                        "context": "Bot Run Request Check",
+                        "state": "success",
+                        "creator": {"login": "github-actions[bot]"},
+                    }
+                )
+                next_id[0] += 1
+                run_inline(
+                    {
+                        "HEAD_SHA": head_sha,
+                        "EVENT_NAME": "workflow_run",
+                        "COMMENT_ACTION": "",
+                        "COMMENT_AUTHOR_ID": "",
+                    }
+                )
+                self.assertEqual("error", statuses[-1]["state"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_issue_comment_fast_path_skips_pending_and_llm(self):
+        # 1. Existing passing status is preserved with zero status writes and zero file/LLM reads.
+        self.client.latest_status.return_value = {
+            "id": 100,
+            "state": "success",
+            "description": "Bot run not required",
+        }
+        self.client.get_pr_files.side_effect = AssertionError(
+            "Should not read diff on comment event with existing pass"
+        )
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="created",
+            comment_author_id=12,
+        )
+        self.assertEqual(
+            ("success", "existing_status_preserved"), (result.conclusion, result.reason)
+        )
+        self.assertEqual(0, self.publisher.request.call_count)
+
+        # 2. Contributor posts /bot run on a Bot run required head -> flips to Waiting without pending/LLM.
+        self.client.latest_status.return_value = {
+            "id": 101,
+            "state": "failure",
+            "description": "Bot run required",
+        }
+        self.client.comments.return_value = [comment("/bot run", False, 10)]
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="created",
+            comment_author_id=12,
+        )
+        self.assertEqual(
+            ("failure", "waiting_for_bot"), (result.conclusion, result.reason)
+        )
+        self.assertEqual(1, self.publisher.request.call_count)
+        self.assertEqual(
+            "Waiting for flashinfer-bot",
+            self.publisher.request.call_args.args[2]["description"],
+        )
+
+        # 3. Contributor deletes /bot run -> flips back to Bot run required without pending/LLM.
+        self.publisher.request.reset_mock()
+        self.client.latest_status.return_value = {
+            "id": 102,
+            "state": "failure",
+            "description": "Waiting for flashinfer-bot",
+        }
+        self.client.comments.return_value = []
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="deleted",
+            comment_author_id=12,
+        )
+        self.assertEqual(
+            ("failure", "command_missing"), (result.conclusion, result.reason)
+        )
+        self.assertEqual(1, self.publisher.request.call_count)
+        self.assertEqual(
+            "Bot run required", self.publisher.request.call_args.args[2]["description"]
+        )
+
+        # 4. flashinfer-bot replies -> flips directly to success without pending flicker.
+        self.publisher.request.reset_mock()
+        self.client.comments.return_value = [comment(ACK, True, 11)]
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="created",
+            comment_author_id=gate.BOT_ID,
+        )
+        self.assertEqual(
+            ("success", "bot_response_found"), (result.conclusion, result.reason)
+        )
+        self.assertEqual(1, self.publisher.request.call_count)
+        self.assertEqual("success", self.publisher.request.call_args.args[2]["state"])
+
+        # 5. Contributor posts /bot run on an Unable to determine GPU impact head ->
+        # flips directly to Waiting without pending or LLM re-run.
+        self.publisher.request.reset_mock()
+        self.client.latest_status.return_value = {
+            "id": 103,
+            "state": "failure",
+            "description": "Unable to determine GPU impact",
+        }
+        self.client.comments.return_value = [comment("/bot run", False, 12)]
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="created",
+            comment_author_id=12,
+        )
+        self.assertEqual(
+            ("failure", "waiting_for_bot"), (result.conclusion, result.reason)
+        )
+        self.assertEqual(1, self.publisher.request.call_count)
+        self.assertEqual(
+            "Waiting for flashinfer-bot",
+            self.publisher.request.call_args.args[2]["description"],
+        )
+
+        # 6. Existing success on a shared head must still fail closed on comment events.
+        self.publisher.request.reset_mock()
+        self.client.latest_status.return_value = {
+            "id": 104,
+            "state": "success",
+            "description": "Bot response found",
+        }
+        self.client.comments.return_value = [comment("/bot run", False, 13)]
+        self.client.shared_head.return_value = True
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="created",
+            comment_author_id=12,
+        )
+        self.assertEqual(("failure", "shared_head"), (result.conclusion, result.reason))
+        self.assertEqual(1, self.publisher.request.call_count)
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
+        self.client.shared_head.return_value = False
+
+    def test_latest_status_stops_on_first_matching_page(self):
+        client = gate.Client("upstream/flashinfer")
+        page1 = [
+            {
+                "id": 50,
+                "context": gate.STATUS_CONTEXT,
+                "state": "success",
+                "description": "Bot run not required",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        ] + [
+            {"id": i, "context": "other", "creator": {"login": "x"}} for i in range(99)
+        ]
+        client.request = Mock(
+            side_effect=[page1, AssertionError("Should not request page 2")]
+        )
+        found = client.latest_status(self.pr)
+        self.assertEqual(50, found["id"])
+        self.assertEqual(1, client.request.call_count)
+
+    def test_issue_comment_recomputes_when_bot_deletes_reply_or_status_missing(self):
+        # Bot deleting its reply must NOT preserve the old success status.
+        self.client.latest_status.return_value = {
+            "id": 200,
+            "state": "success",
+            "description": "Bot run requested",
+        }
+        self.client.comments.return_value = [comment("/bot run", False, 10)]
+        self.client.get_pr_files.return_value = [
+            {"filename": "csrc/tvm_ffi_utils.h", "status": "modified"}
+        ]
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="deleted",
+            comment_author_id=gate.BOT_ID,
+        )
+        self.assertEqual(
+            ("failure", "waiting_for_bot"), (result.conclusion, result.reason)
+        )
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
+
+        # Missing prior status on a comment event falls back to full evaluation.
+        self.publisher.request.reset_mock()
+        self.client.latest_status.return_value = None
+        self.client.comments.return_value = []
+        self.client.get_pr_files.return_value = [
+            {"filename": "README.md", "status": "modified"}
+        ]
+        result = gate.run_pr(
+            self.client,
+            42,
+            event_name="issue_comment",
+            comment_action="created",
+            comment_author_id=12,
+        )
+        self.assertEqual(("success", "docs_only"), (result.conclusion, result.reason))
+        self.assertEqual(2, self.publisher.request.call_count)
+
+    def test_shared_head_fails_closed_pre_and_post_write(self):
+        # Pre-write shared head blocks success.
+        self.client.shared_head.return_value = True
+        result = gate.run_pr(self.client, 42)
+        self.assertEqual(("failure", "shared_head"), (result.conclusion, result.reason))
+        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
+
+        # Post-write repair catches a peer PR that appeared between preflight and write.
+        self.publisher.request.reset_mock()
+        self.client.shared_head.side_effect = [False, True]
+        result = gate.run_pr(self.client, 42)
+        self.assertEqual(("failure", "shared_head"), (result.conclusion, result.reason))
+        states = [
+            call.args[2]["state"] for call in self.publisher.request.call_args_list
+        ]
+        self.assertEqual(["pending", "success", "failure"], states)
+
+    def test_deterministic_python_doc_only_not_fetched_twice(self):
+        from bot_run_rules import classify_deterministic
+
+        calls = []
+
+        def fake_read(paths):
+            requested = list(paths)
+            calls.append(requested)
+            return ((p, ("# old\nx = 1\n", "# new\nx = 1\n")) for p in requested)
+
+        changed = [
+            {"filename": "flashinfer/rope.py", "status": "modified"},
+            {"filename": "flashinfer/experimental/foo.py", "status": "modified"},
+        ]
+        decision = classify_deterministic(changed, 2, fake_read)
+        self.assertIsNotNone(decision)
+        self.assertEqual("docs_only", decision["classification"])
+        # flashinfer/rope.py is checked in py_doc_only first; the experimental
+        # doc-priority check must only fetch flashinfer/experimental/foo.py.
+        self.assertEqual(
+            [["flashinfer/rope.py"], ["flashinfer/experimental/foo.py"]], calls
+        )
+
+    def test_non_exempt_item_prioritized_over_benchmarks_and_cpu_tests(self):
+        from gpu_impact import is_non_exempt_item
+
+        self.assertFalse(is_non_exempt_item({"filename": "docs/guide.md"}))
+        self.assertFalse(is_non_exempt_item({"filename": "benchmarks/bench_moe.py"}))
+        self.assertFalse(is_non_exempt_item({"filename": "tests/cpu/test_util.py"}))
+        self.assertFalse(
+            is_non_exempt_item({"filename": "flashinfer/experimental/a.py"})
+        )
+        self.assertTrue(is_non_exempt_item({"filename": "flashinfer/rope.py"}))
+        self.assertTrue(
+            is_non_exempt_item(
+                {"filename": "docs/guide.md", "previous_filename": "flashinfer/rope.py"}
+            )
+        )
 
 
 class RetryAnalysisTests(unittest.TestCase):
     def setUp(self):
-        import time
-
         self.fixture = fixtures.PytestTargetSelectorTests()
         self.fixture.setUp()
         self.fixture.github.deadline = time.monotonic() + 540
@@ -1025,12 +1812,12 @@ class RetryAnalysisTests(unittest.TestCase):
         self.assertIn("/bot run", result.summary)
         self.assertNotIn("Rerun this check", result.summary)
 
-    def test_missing_patches_are_informational_for_any_filename(self):
+    def test_missing_patch_blocks_exemption_for_modified_non_exempt_file(self):
         from gpu_impact import validate_impact
 
         context = {
             "source_files": {"utils.py": "host code"},
-            "changed_files": [{"filename": "utils.py"}],
+            "changed_files": [{"filename": "utils.py", "status": "modified"}],
             "ci_files": {},
             "unavailable_evidence": {},
             "omitted_evidence": {"changed_files": 0},
@@ -1038,24 +1825,37 @@ class RetryAnalysisTests(unittest.TestCase):
         impact = validate_impact(
             {**analysis("cpu_only"), "evidence_paths": ["utils.py"]}, context
         )
-        self.assertEqual("cpu_only", impact["classification"])
+        self.assertEqual("unknown", impact["classification"])
         self.assertEqual(["utils.py"], impact["missing_patch_paths"])
         self.assertIn(
             "Patch content unavailable", gate.evaluate([], lambda: impact).summary
         )
-        context["omitted_evidence"]["changed_files"] = 1
+
+        # Added file with full source body CAN establish an exemption.
+        added_context = {
+            "source_files": {"utils.py": "host code"},
+            "changed_files": [{"filename": "utils.py", "status": "added"}],
+            "ci_files": {},
+            "unavailable_evidence": {},
+            "omitted_evidence": {"changed_files": 0},
+        }
+        added_impact = validate_impact(
+            {**analysis("cpu_only"), "evidence_paths": ["utils.py"]}, added_context
+        )
+        self.assertEqual("cpu_only", added_impact["classification"])
+
+        added_context["omitted_evidence"]["changed_files"] = 1
         self.assertEqual(
             "unknown",
             validate_impact(
-                {**analysis("cpu_only"), "evidence_paths": ["utils.py"]}, context
+                {**analysis("cpu_only"), "evidence_paths": ["utils.py"]}, added_context
             )["classification"],
         )
 
-    def test_budget_omitted_file_can_supply_filename_evidence(self):
+    def test_budget_omitted_filename_only_cannot_establish_exemption(self):
         from gpu_impact import validate_impact
 
-        # This validates the agreed fallback policy, not path-based ground truth.
-        for path in ("docs/large.md", "tests/cpu/host_utils.py"):
+        for path in ("docs/large.md", "tests/cpu/host_utils.py", "flashinfer/utils.py"):
             context = {
                 "source_files": {},
                 "changed_files": [{"filename": path, "patch_omitted": True}],
@@ -1066,8 +1866,13 @@ class RetryAnalysisTests(unittest.TestCase):
             impact = validate_impact(
                 {**analysis("cpu_only"), "evidence_paths": [path]}, context
             )
-            self.assertEqual("cpu_only", impact["classification"])
+            self.assertEqual("unknown", impact["classification"])
             self.assertEqual([path], impact["filename_only_evidence"])
+            # gpu_required (fail-closed) still accepts filename-only evidence.
+            gpu = validate_impact(
+                {**analysis("gpu_required"), "evidence_paths": [path]}, context
+            )
+            self.assertEqual("gpu_required", gpu["classification"])
 
     def test_missing_patch_note_is_bounded_for_large_changes(self):
         from gpu_impact import validate_impact
@@ -1082,18 +1887,20 @@ class RetryAnalysisTests(unittest.TestCase):
             "omitted_evidence": {"changed_files": 0},
         }
         impact = validate_impact(
-            {**analysis("cpu_only"), "evidence_paths": ["utils.py"]}, context
+            {**analysis("gpu_required"), "evidence_paths": ["utils.py"]}, context
         )
         self.assertEqual(30, len(impact["missing_patch_paths"]))
         self.assertEqual(100, impact["missing_patch_count"])
         self.assertIn("first 30 of 100", gate.evaluate([], lambda: impact).summary)
 
-    def test_available_body_is_not_labeled_filename_only(self):
+    def test_available_added_body_is_not_labeled_filename_only(self):
         from gpu_impact import validate_impact
 
         context = {
             "source_files": {"helper.py": "def host_only(): pass"},
-            "changed_files": [{"filename": "helper.py", "patch_omitted": True}],
+            "changed_files": [
+                {"filename": "helper.py", "status": "added", "patch_omitted": True}
+            ],
             "ci_files": {},
             "unavailable_evidence": {},
             "omitted_evidence": {"changed_files": 0},

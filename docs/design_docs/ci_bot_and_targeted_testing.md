@@ -333,74 +333,83 @@ remaining alive within the ten-minute job limit.
 
 `Bot Run Request Check` is a separate merge gate for internal `/bot run`
 requests. It does **not** aggregate pipeline results or establish test coverage.
-The gate is a commit status. Its Details link opens the `Bot run request
-details` check run, which holds all prompts and diagnostics alongside the
-Actions summary; the gate never posts conversation comments or reactions.
+The gate is a **single commit status** (`Bot Run Request Check`) whose Details
+link points directly to the Actions run summary (`$GITHUB_STEP_SUMMARY`). It
+does not create a separate Check Run, does not require `checks: write`, and
+never posts conversation comments or reactions. After normal evaluation and
+status publication, the workflow job exits `0` even when the published commit
+status is `failure` (so the PR shows one consistent verdict instead of duplicate
+red checks); only a publication/transport error fails the Actions job non-zero.
 
-The gate first scans the PR's paginated comment history for a response from the
-trusted `flashinfer-bot` account to an internal `/bot run` request. Pipeline
-acknowledgements, AI advice saying no pipeline was started, authorization
-rejections and trigger errors all qualify. A qualifying historical response
-continues to satisfy this policy after new commits. The gate does not require
-pipeline creation, a passing result or a matching tested commit. Unrelated
-bot reports, public `@flashinfer-bot` suggestions and copied replies do not count.
-Finding a qualifying response skips base SHA lookup, source inspection and
-inference. The gate still verifies that the PR head and target branch are current.
+The gate runs a three-stage decision flow:
 
-Without a reply, the gate exempts documentation-only, CPU-only and
-experimental-only changes. It checks for documentation first, including
-Python comment and docstring edits verified against both versions of the file.
-Changes confined to the experimental source/test trees and documentation can
-also be classified without inference. An experimental
-opt-in in core can qualify if the evidence establishes that stable GPU behavior
-is unchanged. The analysis prioritizes outside diffs and can use the full
-source of an added file. The Check cites the evidence that supports the
-conclusion. An uncited supplemental diff does not by itself prevent exemption.
-Mixed changes that affect stable GPU behavior still require a bot
-response. Experimental tests run in their own lane. To run a specific
-experimental test via the internal bot, use
-`/bot run tests/experimental/<test-file>.py`. The default `/bot run all`
-collection skips this directory.
+1. **Bot response check**: scan the PR's paginated comment history for a
+   response from the trusted `flashinfer-bot` account to an internal `/bot run`
+   request. Pipeline acknowledgements, AI advice saying no pipeline was started,
+   authorization rejections and trigger errors all qualify. A qualifying
+   historical response continues to satisfy this policy after new commits.
+   Unrelated bot reports, public `@flashinfer-bot` suggestions and copied
+   replies do not count. Finding a qualifying response skips base SHA lookup,
+   source inspection and inference.
+2. **Narrow deterministic rules** (`scripts/infra/pr_checks/bot_run_rules.py`,
+   no LLM):
+   - **Exempt allowlist**: documentation (`*.md`, `*.rst`, and non-executable
+     doc assets under `docs/`), AST-verified Python comment/docstring-only edits
+     compared against both base and head blobs, `benchmarks/**`
+     (`benchmark_only`), `flashinfer/experimental/**` & `tests/experimental/**`
+     (`experimental_only`), `tests/cpu/**` (`cpu_only`), and combinations of
+     those exempt categories.
+   - **Unambiguous stable CUDA/C++ GPU-required rule**: files under
+     `csrc/**` or `include/flashinfer/**` (excluding `csrc/experimental/**` and
+     `include/flashinfer/experimental/**`) whose extension is one of
+     `.cu`/`.cuh`/`.cpp`/`.cc`/`.cxx`/`.h`/`.hpp`/`.ptx`/`.sass` immediately
+     require `/bot run` without calling the LLM. For renames, both old and new
+     paths must satisfy this rule; moves across stable and experimental trees
+     fall back to the LLM unless the PR also modifies an independent stable
+     CUDA/C++ file.
+3. **LLM fallback** (`gpu_impact.py` + `ai_test_scope.py`): ambiguous changes
+   such as `flashinfer/jit/**`, `flashinfer/aot.py`, `.github/**`,
+   `scripts/infra/**`, core Python (`flashinfer/**`), and ordinary `tests/**`
+   (outside `tests/cpu/` and `tests/experimental/`) go to the LLM for
+   content-level GPU impact analysis.
 
-The optional GPU-impact analysis extends `ai_test_scope.py` with the same
-inspected source/test/CI evidence and an independent impact assessment. File
-extensions and `tests/cpu/` alone cannot establish CPU-only behavior. CUDA
-compilation can run on the host. CI scheduling, cache population, lint and
-other host-only build checks can qualify as CPU-only if GPU-free validation
-covers the change and runtime behavior stays unchanged. Changes affecting
-device execution, such as emitted device code, runtime dispatch, layouts,
-workspace, CUDA graphs, synchronization and communication, can require GPU
-validation even when a build runs on a CPU runner. New PR tests are included
-even if they are not among the recommended targets.
-Stable GPU changes still require a bot response when no test case was selected.
-The gate skips missing or invalid supplemental file requests and drops invalid
-test suggestions. Check Details lists warnings alongside the impact result.
-The gate can read requested regular files from the pinned PR tree. Ordinary
-bot commands use the model's bounded file inventory.
-The GPU-impact response uses compact JSON with default reasoning. If analysis
-fails validation or returns `unknown`, the gate retries once with
-`reasoning_effort=minimal`. A validated evidence-file request is reused only
-when its context is unchanged. If the second impact analysis is still
-uncertain or invalid, the check fails and requires
-`/bot run` and an internal bot response. A known stable GPU change requires a
-reply immediately, without a model retry.
+The LLM GPU-impact analysis extends `ai_test_scope.py` with the same inspected
+source/test/CI evidence and an independent impact assessment. CUDA compilation
+can run on the host; CI scheduling, cache population, lint and other host-only
+checks can qualify as CPU-only if GPU-free validation covers the change and
+runtime behavior stays unchanged. Changes affecting device execution, such as
+emitted device code, runtime dispatch, layouts, workspace, CUDA graphs,
+synchronization and communication, require GPU validation even when a build runs
+on a CPU runner. New PR tests are included even if they are not among the
+recommended targets. Stable GPU changes still require a bot response when no
+test case was selected. The gate skips missing or invalid supplemental file
+requests and drops invalid test suggestions, recording warnings in the Actions
+summary. If analysis fails validation or returns `unknown`, the gate retries
+once with `reasoning_effort=minimal` (reusing a validated evidence-file request
+only when its context is unchanged). If the second attempt is still uncertain
+or invalid, the check fails and requires `/bot run` and an internal bot
+response.
 
-Use retained patches and supplied file bodies whenever they are available.
-Only when neither content source is supplied and the context budget omitted it
-may GPU classification fall back to the filename/path. The check records this
-as filename-only evidence. The model still must not infer CPU-only merely from
-a `.py` suffix or a `tests/cpu/` location. Under this gate's policy, filename-only
-evidence does not by itself trigger a hard rejection of a model's CPU/docs
-classification; the model should return `unknown` if it cannot support one. Missing patch text
-is informational and does not automatically override a documentation/CPU-only
-model conclusion. The model should return `unknown` when the available evidence
-cannot support a conclusion. An incomplete changed-file list or invalid
-classification evidence still prevents an exemption. A verified bot
-response remains sufficient even when analysis is unavailable.
+**Tightened LLM exemption evidence check**: to grant *any* LLM exemption
+(`cpu_only`, `docs_only`, `benchmark_only`, `experimental_only`), every
+non-exempt changed file in the PR must have concrete inspected diff (`patch`)
+or added-file full source (`source_files`) evidence, and filename-only citations
+are rejected for exemptions. For regular files with provably zero content diff
+(pure renames, mode-only changes, and empty added/deleted files where GitHub's
+API omits `patch`), `MergedSource.metadata_patches()` synthesizes standard Git
+diff metadata headers from the pinned local `git diff --raw -M100%` tree SHAs (never
+for binary or truncated diffs), while keeping those files in LLM review so
+paths, callers, and build/JIT references are still checked. One inspected file
+can never mask another unverified or missing-patch file in the same PR. When
+evidence is incomplete or any non-exempt file lacks verified evidence, any LLM
+exemption is downgraded to `unknown` (fail closed -> `/bot run` required).
+`gpu_required` remains fail-closed and may rely on filename-only or partial
+context. A verified bot response remains sufficient even when analysis is
+unavailable.
 
 | State without a qualifying bot response | Check result |
 | --- | --- |
-| Documentation/CPU-only change | Success: bot run not required, with reason |
+| Documentation / benchmark / CPU-only change | Success: bot run not required, with reason |
 | Experimental-only change | Success: bot run optional, with an explicit experimental test command |
 | Stable GPU change, no command | Failure: comment `/bot run` |
 | Stable GPU change, command found | Failure: waiting for `flashinfer-bot`, with command link |
@@ -415,31 +424,42 @@ Quoted examples, fenced code and prose mentions do not issue commands.
 Changed files are read from an immutable comparison of the captured base and
 head commit SHAs, and that same list/base is used throughout source analysis.
 A partial comparison (including GitHub's 300-file compare limit) cannot grant
-an exemption. The gate rechecks the live PR before completing the Check.
-For conclusions that depend on source, it also rechecks the base after
-preparing the Check payload, immediately before writing it. A detected
-snapshot change completes the captured Check as stale and re-evaluates once.
-A second snapshot change finishes with a failure and rerun instruction.
-Post-start evidence read failures complete the Check with a failure reason.
-The ref read and Check write are separate GitHub API calls, so a base advance
-between them can still occur.
+an exemption. The gate rechecks the live PR before publishing the commit status.
+For conclusions that depend on source, `Client.set_status()` also re-verifies
+`base_sha` immediately before writing the status, using an independent
+45-second publication budget so an exhausted evidence deadline cannot block
+status completion. If the PR head or target branch advances during analysis,
+the stale result is never written as the current verdict: the gate publishes
+`stale_evaluation` (`failure`) and re-evaluates once; a second consecutive
+advance terminates with `stale_evaluation` (`failure`) and a rerun instruction.
+The ref read and status write are separate GitHub API calls, so a small race
+window between them remains.
 
-The trusted default-branch workflow handles PR open/synchronize/reopen/ready and
-base-edit events, plus PR comment creation/edit/deletion. It publishes the
-`Bot Run Request Check` commit status and the `Bot run request details` check
-run on the PR head (not on `issue_comment`'s default branch SHA). The gate is a
-status because these events run the workflow on the default-branch SHA, so
-GitHub cannot attach a check run created on the PR head to this workflow's check
-suite; it files it under an arbitrary other workflow instead. A status is listed
-by its context alone. Check runs published under the status name by the
-original implementation are kept at the status's conclusion when their PR is
-re-evaluated. A per-head/base/analysis-version result can reuse its impact
-assessment, but comments are read again on every event so deleted responses do
-not persist as cached exemptions. Stale head/base completions are discarded.
-A manual dispatch with `pr_number` can re-evaluate an existing PR.
-PR source is evidence only: no imports, installs or test collection are allowed
-in the credential-bearing job. A separate read-only PR workflow runs CPU tests
-of this implementation before its default-branch handler is deployed.
+PR open/synchronize/reopen/ready and base-edit events are handled without
+`pull_request_target` via a two-workflow split: an unprivileged `pull_request`
+trigger workflow (`.github/workflows/bot-run-request-trigger.yml`,
+`permissions: {}`, no secrets, no checkout) emits a `workflow_run` event for the
+trusted default-branch evaluator (`.github/workflows/bot-run-request-check.yml`),
+which also listens to PR comment creation/edit/deletion (`issue_comment`) and
+manual `workflow_dispatch` with `pr_number`. Ordinary PR conversation comments
+are filtered out before evaluation: `issue_comment` only evaluates comments
+authored by `flashinfer-bot` or mentioning `/bot` on open `main`-targeted PRs,
+and non-bot-edit/delete comment events reuse an existing passing or waiting
+head status without resetting it to `pending` or re-running the LLM (falling
+back to full evaluation only when no completed status exists on that head or
+when a `flashinfer-bot` reply is edited/deleted). Before publishing `success`,
+the gate also verifies no other open `main`-targeted PR shares the same head
+SHA (fail-closed `shared_head`, matching `API compatibility`). A minimal
+`resolve-pr` job (`contents: read`, `pull-requests: read`) resolves fork and
+same-repo PR numbers against the upstream repository before the per-PR
+serialized `evaluate` job (`contents: read`, `pull-requests: read`,
+`statuses: write`) runs default-branch code and publishes the
+`Bot Run Request Check` commit status on the PR head (not on
+`issue_comment`'s default branch SHA), with a checkout-independent error
+fallback if the job fails or is cancelled. PR source is evidence only: no
+imports, installs or test collection are allowed in the credential-bearing job.
+A separate read-only PR workflow runs CPU tests of this implementation before
+its default-branch handler is deployed.
 
 ### Enabling the merge blocker
 

@@ -9,6 +9,9 @@ import time
 
 # All mutable source preparation stays here; change this location if needed.
 MERGE_WORK_DIRECTORY = Path(tempfile.gettempdir())
+EMPTY_BLOB_SHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+ZERO_SHA = "0" * 40
+REGULAR_FILE_MODES = ("100644", "100755")
 
 
 class MergedSource:
@@ -176,6 +179,87 @@ class MergedSource:
         if int(self.git("cat-file", "-s", sha).stdout) > max_bytes:
             raise ValueError("Repository blob exceeds the evidence size limit")
         return self.git("cat-file", "blob", sha).stdout
+
+    def metadata_patches(self, base_sha, head_sha):
+        """Synthesize diff headers for zero-content regular-file changes.
+
+        GitHub's compare API omits `patch` whenever there are no text hunks,
+        conflating pure renames, mode-only changes, and empty files with
+        binary or truncated diffs. Checking local Git tree SHAs separates them
+        cryptographically without extra network requests.
+        """
+        if not all(
+            isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+            for sha in (base_sha, head_sha)
+        ):
+            raise ValueError("Invalid diff commits")
+        output = self.git(
+            "diff", "--raw", "--no-abbrev", "-z", "-M100%", f"{base_sha}...{head_sha}"
+        ).stdout
+        patches = {}
+        tokens = iter(output.split("\0"))
+        for header in tokens:
+            if not header.startswith(":"):
+                continue
+            old_mode, new_mode, old_sha, new_sha, status = header[1:].split()
+            if status.startswith(("R", "C")):
+                old_path, new_path = next(tokens), next(tokens)
+            else:
+                old_path, new_path = None, next(tokens)
+
+            if (
+                status == "R100"
+                and old_sha == new_sha
+                and old_mode in REGULAR_FILE_MODES
+                and new_mode in REGULAR_FILE_MODES
+            ):
+                lines = []
+                if old_mode != new_mode:
+                    lines += [f"old mode {old_mode}", f"new mode {new_mode}"]
+                lines += [
+                    f"rename from {old_path}",
+                    f"rename to {new_path}",
+                    "(no content changes)",
+                ]
+                patches[("renamed", old_path, new_path)] = "\n".join(lines)
+                if old_sha == EMPTY_BLOB_SHA:
+                    patches[("added", None, new_path)] = (
+                        f"new file mode {new_mode}\n(empty file)"
+                    )
+                    patches[("removed", None, old_path)] = (
+                        f"deleted file mode {old_mode}\n(empty file)"
+                    )
+            elif (
+                status == "M"
+                and old_sha == new_sha
+                and old_mode in REGULAR_FILE_MODES
+                and new_mode in REGULAR_FILE_MODES
+                and old_mode != new_mode
+            ):
+                patch = (
+                    f"old mode {old_mode}\nnew mode {new_mode}\n(no content changes)"
+                )
+                patches[("modified", None, new_path)] = patch
+                patches[("changed", None, new_path)] = patch
+            elif (
+                status == "A"
+                and old_sha == ZERO_SHA
+                and new_sha == EMPTY_BLOB_SHA
+                and new_mode in REGULAR_FILE_MODES
+            ):
+                patches[("added", None, new_path)] = (
+                    f"new file mode {new_mode}\n(empty file)"
+                )
+            elif (
+                status == "D"
+                and old_sha == EMPTY_BLOB_SHA
+                and new_sha == ZERO_SHA
+                and old_mode in REGULAR_FILE_MODES
+            ):
+                patches[("removed", None, new_path)] = (
+                    f"deleted file mode {old_mode}\n(empty file)"
+                )
+        return patches
 
     def close(self):
         self.directory.cleanup()

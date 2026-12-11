@@ -218,7 +218,7 @@ class Gate:
 
     def trusted_scan(self, record: dict) -> bool:
         return self.provenance(
-            record, "pull_request_target", "pr-api-compatibility.yml"
+            record, "workflow_run", "pr-api-compatibility-report.yml"
         ) or self.provenance(record, "issue_comment", "ci-bot-commands.yml")
 
     def command_permission(self, pr: dict, comment: dict) -> bool:
@@ -375,6 +375,18 @@ class Gate:
             state = "failure"
             blocked_reason = "Head commit is shared by multiple open PRs; push a distinct commit before retrying."
         if not self.current_head(pr):
+            latest = self.pull(pr["number"])
+            if (
+                latest["state"] == "open"
+                and latest["head"]["sha"] == pr["head"]["sha"]
+                and latest.get("base", {}).get("ref") == "main"
+            ):
+                self.status(
+                    pr,
+                    GATE,
+                    "error",
+                    "PR revision changed during gate publication; a fresh API scan is required.",
+                )
             return False
         description = blocked_reason or (
             "API scan incomplete"
@@ -394,7 +406,11 @@ class Gate:
             self.status(pr, GATE, state, blocked_reason)
         if state == "success" and not self.current_head(pr):
             latest = self.pull(pr["number"])
-            if latest["head"]["sha"] != pr["head"]["sha"]:
+            if (
+                latest["state"] != "open"
+                or latest.get("base", {}).get("ref") != "main"
+                or latest["head"]["sha"] != pr["head"]["sha"]
+            ):
                 return False
             state = "failure"
             blocked_reason = "PR revision changed during gate publication; a fresh API scan is required."
@@ -455,6 +471,18 @@ class Gate:
         except Exception as error:
             self.warning(str(error))
             if not self.current_head(pr):
+                latest = self.pull(pr["number"])
+                if (
+                    latest["state"] == "open"
+                    and latest.get("base", {}).get("ref") == "main"
+                    and latest["head"]["sha"] == pr["head"]["sha"]
+                ):
+                    self.status(
+                        pr, self.scan_context(pr), "error", "Trusted API rescan failed"
+                    )
+                    self.status(
+                        pr, GATE, "error", "API rescan failed; inspect workflow logs"
+                    )
                 return None
             self.status(pr, self.scan_context(pr), "error", "Trusted API rescan failed")
             self.status(pr, GATE, "error", "API rescan failed; inspect workflow logs")
@@ -474,41 +502,121 @@ class Gate:
                 )
             return None
         if not self.current_head(pr):
+            latest = self.pull(pr["number"])
+            if (
+                latest["state"] == "open"
+                and latest.get("base", {}).get("ref") == "main"
+                and latest["head"]["sha"] == pr["head"]["sha"]
+            ):
+                self.status(
+                    pr,
+                    GATE,
+                    "error",
+                    "PR base changed during API rescan; retry the command",
+                )
             return None
         self.status(pr, self.scan_context(pr), "success", self.scan_description(pr))
         return report
 
-    def run_scan(self) -> None:
-        pr = self.bind(self.pull(self.context.payload["pull_request"]["number"]))
-        if not self.current_head(pr):
-            return
-        self.status(pr, GATE, "pending", "Scanning public API compatibility")
-        try:
-            report = self.scan(pr)
-            if not self.current_head(pr):
+    def run_scan(
+        self, pr_number: int | None = None, *, expected_head: str | None = None
+    ) -> None:
+        number = (
+            pr_number
+            if pr_number is not None
+            else self.context.payload["pull_request"]["number"]
+        )
+        for attempt in range(2):
+            pr = self.bind(self.pull(number))
+            if pr["state"] != "open" or pr.get("base", {}).get("ref") != "main":
                 return
-            complete = report["execution_status"] == "COMPLETE"
+            if expected_head and pr["head"]["sha"] != expected_head:
+                return
+            if not self.current_head(pr):
+                latest = self.pull(number)
+                if (
+                    latest["state"] != "open"
+                    or latest.get("base", {}).get("ref") != "main"
+                    or latest["head"]["sha"] != pr["head"]["sha"]
+                ):
+                    return
+                if attempt == 0:
+                    continue
+                self.status(
+                    pr,
+                    self.scan_context(pr),
+                    "error",
+                    "PR base changed during API scan; retry",
+                )
+                self.status(
+                    pr,
+                    GATE,
+                    "error",
+                    "PR base changed during API scan; retry the workflow",
+                )
+                return
             self.status(
                 pr,
                 self.scan_context(pr),
-                "success" if complete else "error",
-                self.scan_description(pr)
-                if complete
-                else "Trusted API scan incomplete",
+                "pending",
+                "Scanning public API compatibility",
             )
-        except Exception as error:
-            self.warning(str(error))
-            if self.current_head(pr):
+            self.status(pr, GATE, "pending", "Scanning public API compatibility")
+            try:
+                report = self.scan(pr)
+                if not self.current_head(pr):
+                    latest = self.pull(number)
+                    if (
+                        latest["state"] != "open"
+                        or latest.get("base", {}).get("ref") != "main"
+                        or latest["head"]["sha"] != pr["head"]["sha"]
+                    ):
+                        return
+                    if attempt == 0:
+                        continue
+                    self.status(
+                        pr,
+                        self.scan_context(pr),
+                        "error",
+                        "PR base changed during API scan; retry",
+                    )
+                    self.status(
+                        pr,
+                        GATE,
+                        "error",
+                        "PR base changed during API scan; retry the workflow",
+                    )
+                    return
+                complete = report["execution_status"] == "COMPLETE"
                 self.status(
-                    pr, self.scan_context(pr), "error", "Trusted API scan failed"
+                    pr,
+                    self.scan_context(pr),
+                    "success" if complete else "error",
+                    self.scan_description(pr)
+                    if complete
+                    else "Trusted API scan incomplete",
                 )
-                self.status(pr, GATE, "error", "API scan failed; inspect workflow logs")
-            raise
-        self.evaluate_safely(pr, report)
+            except Exception as error:
+                self.warning(str(error))
+                latest = self.pull(number)
+                if (
+                    latest["state"] == "open"
+                    and latest.get("base", {}).get("ref") == "main"
+                    and latest["head"]["sha"] == pr["head"]["sha"]
+                ):
+                    self.status(
+                        pr, self.scan_context(pr), "error", "Trusted API scan failed"
+                    )
+                    self.status(
+                        pr, GATE, "error", "API scan failed; inspect workflow logs"
+                    )
+                raise
+            self.evaluate_safely(pr, report)
+            return
 
     def changed_approval(self, comment: dict, scan) -> None:
         pr = self.pull(self.context.payload["issue"]["number"])
-        if pr["state"] != "open":
+        if pr["state"] != "open" or pr.get("base", {}).get("ref") != "main":
             return
         records = sorted(
             (
@@ -556,6 +664,7 @@ class Gate:
         if (
             not self.command_permission(pr, comment)
             or pr["state"] != "open"
+            or pr.get("base", {}).get("ref") != "main"
             or comment["updated_at"] != comment["created_at"]
         ):
             return
@@ -640,15 +749,17 @@ class Gate:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("scan", "command"))
-    mode = parser.parse_args().mode
+    parser.add_argument("--pr", type=int, default=None)
+    parser.add_argument("--head-sha", default=None)
+    args = parser.parse_args()
     context = Context.from_env()
     api = GitHub(
         os.environ["GH_TOKEN"],
         os.environ.get("GITHUB_API_URL", "https://api.github.com"),
     )
     gate = Gate(api, context)
-    if mode == "scan":
-        gate.run_scan()
+    if args.mode == "scan":
+        gate.run_scan(args.pr, expected_head=args.head_sha)
     else:
         gate.handle_command()
 

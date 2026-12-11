@@ -267,6 +267,11 @@ class GitHub:
     def get_repository_blob(self, repository, sha, max_bytes):
         return self._merged_source.blob(sha, max_bytes)
 
+    def get_metadata_patches(self, base_sha, head_sha):
+        if self._merged_source is None:
+            return {}
+        return self._merged_source.metadata_patches(base_sha, head_sha)
+
 
 class InferenceHub:
     """Same bearer-authenticated chat-completions integration as cuDNN triage."""
@@ -511,6 +516,34 @@ class PytestTargetSelector:
             raise TargetSelectionError(
                 "PR head or base changed during target selection; retry the command"
             )
+        if any(not item.get("patch") for item in changed):
+            try:
+                metadata_patches = self.github.get_metadata_patches(
+                    snapshot["base_sha"], snapshot["head_sha"]
+                )
+            except (
+                TargetSelectionError,
+                ValueError,
+                OSError,
+                subprocess.SubprocessError,
+            ):
+                metadata_patches = {}
+            if isinstance(metadata_patches, dict) and metadata_patches:
+                changed = [
+                    {**item, "patch": patch}
+                    if not item.get("patch")
+                    and (
+                        patch := metadata_patches.get(
+                            (
+                                item.get("status"),
+                                item.get("previous_filename"),
+                                item["filename"],
+                            )
+                        )
+                    )
+                    else item
+                    for item in changed
+                ]
         changed_paths = {item["filename"] for item in changed}
         # Generated kernel variants dominate the tree. Index tests, public Python
         # wrappers and runner scripts; always include changed files at any depth.
@@ -564,12 +597,10 @@ class PytestTargetSelector:
         candidates = [path for path in inventory if _TEST_FILE.fullmatch(path)]
         candidate_set = set(candidates)
         if include_gpu_impact:
-            from gpu_impact import outside_experimental_scope
+            from gpu_impact import is_non_exempt_item
 
-            # Preserve outside diffs first when the gate needs to verify isolation.
-            changed = sorted(
-                changed, key=lambda item: not outside_experimental_scope(item)
-            )
+            # Preserve non-exempt diffs first when the gate needs to verify them.
+            changed = sorted(changed, key=lambda item: not is_non_exempt_item(item))
         try:
             budget = EvidenceContext(
                 pr,
@@ -657,7 +688,7 @@ class PytestTargetSelector:
                 if item.get("status") == "added"
                 and item["filename"] in blobs
                 and not item.get("patch")
-                and outside_experimental_scope(item)
+                and is_non_exempt_item(item)
             }
             # A complete new file can stand in for a patch trimmed from the context.
             for path in sorted(added_source_evidence):

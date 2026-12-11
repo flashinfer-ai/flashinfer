@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1217,6 +1218,511 @@ class CompactReportTest(unittest.TestCase):
         self.assertEqual(parse_command("@flashinfer-bot API BREAK revoke"), "revoke")
         self.assertFalse(can_approve("admin", "author", "author", "User"))
         self.assertFalse(can_approve("write", "owner", "author", "User"))
+
+
+class ApiGateWorkflowSplitTest(unittest.TestCase):
+    """Gate workflow split, concurrency ordering, revoke, and push invalidation."""
+
+    def _make_harness(self, *, head_sha: str, base_sha: str = "b" * 40):
+        from pr_checks.api_gate import Context, Gate
+
+        state = {
+            "pr": {
+                "number": 42,
+                "state": "open",
+                "user": {"login": "author"},
+                "head": {"sha": head_sha},
+                "base": {"ref": "main", "sha": base_sha},
+            },
+            "timeline": [],
+            "statuses": [],
+            "comments": {},
+            "runs": {},
+            "roles": {"maintainer": ("maintain", "User"), "author": ("admin", "User")},
+            "next_status_id": 100,
+        }
+
+        class FakeAPI:
+            def request(self, method, path, data=None):
+                if method == "GET" and path.endswith("/pulls/42"):
+                    return {
+                        **state["pr"],
+                        "head": dict(state["pr"]["head"]),
+                        "base": dict(state["pr"]["base"]),
+                    }
+                if method == "GET" and "/actions/runs/" in path:
+                    return state["runs"][path.rsplit("/", 1)[-1]]
+                if method == "GET" and "/collaborators/" in path:
+                    login = path.split("/collaborators/", 1)[1].split("/", 1)[0]
+                    role, kind = state["roles"][login]
+                    return {"role_name": role, "user": {"login": login, "type": kind}}
+                if method == "GET" and "/issues/comments/" in path:
+                    return state["comments"][int(path.rsplit("/", 1)[-1])]
+                if method == "POST" and "/statuses/" in path:
+                    state["next_status_id"] += 1
+                    record = {
+                        "id": state["next_status_id"],
+                        "sha": path.rsplit("/", 1)[-1],
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "creator": {"login": "github-actions[bot]"},
+                        **data,
+                    }
+                    state["statuses"].append(record)
+                    return record
+                if method == "POST" and "/reactions" in path:
+                    return {"content": data["content"]}
+                raise AssertionError(f"Unexpected API call: {method} {path}")
+
+            def paginate(self, path):
+                if path.endswith("/timeline"):
+                    return list(state["timeline"])
+                if "/statuses" in path:
+                    sha = path.split("/commits/", 1)[1].split("/", 1)[0]
+                    return [s for s in state["statuses"] if s["sha"] == sha]
+                if path.endswith("/pulls?state=open"):
+                    return [state["pr"]]
+                raise AssertionError(f"Unexpected paginate call: {path}")
+
+        api = FakeAPI()
+
+        def gate_for(run_id: str, event: str, workflow: str, payload: dict):
+            state["runs"][run_id] = {
+                "event": event,
+                "path": f".github/workflows/{workflow}",
+                "repository": {"full_name": "org/repo"},
+            }
+            gate = Gate(api, Context("org/repo", run_id, payload))
+            gate.publish = lambda *args, **kwargs: {"posted": 0}
+            return gate
+
+        def run_scan(run_id: str, report: dict, expected_head: str) -> None:
+            gate = gate_for(
+                run_id, "workflow_run", "pr-api-compatibility-report.yml", {}
+            )
+            gate.scan = lambda pr: dict(report)
+            gate.run_scan(42, expected_head=expected_head)
+
+        def run_command(
+            run_id: str, cid: int, body: str, ts: str, report: dict
+        ) -> None:
+            comment = {
+                "id": cid,
+                "body": body,
+                "user": {"login": "maintainer", "type": "User"},
+                "created_at": ts,
+                "updated_at": ts,
+                "html_url": f"https://github.com/org/repo/pull/42#issuecomment-{cid}",
+            }
+            state["comments"][cid] = comment
+            gate = gate_for(
+                run_id,
+                "issue_comment",
+                "ci-bot-commands.yml",
+                {"action": "created", "issue": {"number": 42}, "comment": comment},
+            )
+            gate.handle_command(scan=lambda pr: dict(report))
+
+        def latest_gate(sha: str | None = None) -> str:
+            return [
+                s
+                for s in state["statuses"]
+                if s["context"] == "API compatibility"
+                and (sha is None or s["sha"] == sha)
+            ][-1]["state"]
+
+        return state, gate_for, run_scan, run_command, latest_gate
+
+    def _breaking_report(self, head_sha: str, base_sha: str = "b" * 40) -> dict:
+        return {
+            "execution_status": "COMPLETE",
+            "base": base_sha,
+            "head": head_sha,
+            "findings": [
+                {
+                    "check": "public_api_removed",
+                    "path": "flashinfer/api.py",
+                    "line": 1,
+                    "message": "Removed",
+                    "level": "error",
+                    "classification": "BREAKING",
+                    "api": "flashinfer.api.foo",
+                    "before": "def foo()",
+                    "after": "(removed)",
+                    "anchors": [],
+                }
+            ],
+        }
+
+    def test_revoke_prevents_delayed_reporter_from_restoring_green(self) -> None:
+        head = "a" * 40
+        _, _, run_scan, run_command, latest_gate = self._make_harness(head_sha=head)
+        report = self._breaking_report(head)
+
+        run_scan("10", report, head)
+        self.assertEqual(latest_gate(), "failure")
+
+        run_command(
+            "11",
+            501,
+            "@flashinfer-bot API BREAK expected, reason: planned migration",
+            "2026-12-10T00:01:00Z",
+            report,
+        )
+        self.assertEqual(latest_gate(), "success")
+
+        run_command(
+            "12",
+            502,
+            "@flashinfer-bot API BREAK revoke",
+            "2026-12-10T00:02:00Z",
+            report,
+        )
+        self.assertEqual(latest_gate(), "failure")
+
+        # Delayed workflow_run reporter on the same head must stay failure.
+        run_scan("13", report, head)
+        self.assertEqual(latest_gate(), "failure")
+
+    def test_new_commit_and_incomplete_scan_invalidate_old_approval(self) -> None:
+        head1, head2 = "a" * 40, "c" * 40
+        state, gate_for, run_scan, run_command, latest_gate = self._make_harness(
+            head_sha=head1
+        )
+        report1 = self._breaking_report(head1)
+
+        run_scan("20", report1, head1)
+        run_command(
+            "21",
+            601,
+            "@flashinfer-bot API BREAK expected",
+            "2026-12-10T00:01:00Z",
+            report1,
+        )
+        self.assertEqual(latest_gate(head1), "success")
+
+        # Push head2: stale head1 reporter is ignored; old approval does not apply.
+        state["pr"]["head"]["sha"] = head2
+        stale = gate_for("22", "workflow_run", "pr-api-compatibility-report.yml", {})
+        stale.scan = lambda pr: (_ for _ in ()).throw(AssertionError("stale head"))
+        stale.run_scan(42, expected_head=head1)
+
+        run_scan("23", self._breaking_report(head2), head2)
+        self.assertEqual(latest_gate(head2), "failure")
+
+        # Force-push back to head1: new generation invalidates old approval.
+        state["pr"]["head"]["sha"] = head1
+        state["timeline"].append({"event": "head_ref_force_pushed", "id": 999})
+        run_scan("24", report1, head1)
+        self.assertEqual(latest_gate(head1), "failure")
+
+        # Incomplete scan never reuses a pass.
+        run_scan(
+            "25",
+            {
+                "execution_status": "FAILED",
+                "base": "b" * 40,
+                "head": head1,
+                "findings": [],
+                "error": "parse error",
+            },
+            head1,
+        )
+        self.assertEqual(latest_gate(head1), "error")
+
+    def test_workflows_split_readonly_pr_and_shared_concurrency_queue(self) -> None:
+        root = SCRIPTS_DIR.parents[1]
+        pr_wf = (root / ".github/workflows/pr-api-compatibility.yml").read_text()
+        report_wf = (
+            root / ".github/workflows/pr-api-compatibility-report.yml"
+        ).read_text()
+        cmd_wf = (root / ".github/workflows/ci-bot-commands.yml").read_text()
+
+        self.assertIn("pull_request:", pr_wf)
+        self.assertNotIn("pull_request_target:", pr_wf)
+        self.assertIn("contents: read", pr_wf)
+        self.assertNotIn("statuses: write", pr_wf)
+        self.assertNotIn("pull-requests: write", pr_wf)
+
+        self.assertIn("workflow_run:", report_wf)
+        self.assertIn('workflows: ["PR API Compatibility"]', report_wf)
+        self.assertIn("ref: ${{ github.event.repository.default_branch }}", report_wf)
+        self.assertIn("api_gate.py scan", report_wf)
+        self.assertIn(
+            "group: api-compatibility-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}",
+            report_wf,
+        )
+        self.assertIn("queue: max", report_wf)
+        self.assertIn("conclusion != 'cancelled'", report_wf)
+        self.assertIn(
+            "(failure() || cancelled()) && steps.scan.outcome != 'success'",
+            report_wf,
+        )
+        self.assertIn(
+            "listPullRequestsAssociatedWithCommit({\n                owner,\n                repo,",
+            report_wf,
+        )
+        self.assertNotIn("owner: headOwner", report_wf)
+        self.assertIn(
+            "group: api-compatibility-${{ github.repository }}-${{ github.event.issue.number }}",
+            cmd_wf,
+        )
+        self.assertNotIn("actions/checkout@v4", cmd_wf)
+        self.assertIn(
+            "contains(github.event.changes.body.from, '@flashinfer-bot')", cmd_wf
+        )
+        self.assertNotIn("github.event.action != 'created' ||", cmd_wf)
+
+    def test_base_advance_during_scan_retries_once_and_never_stays_pending(
+        self,
+    ) -> None:
+        head = "a" * 40
+        state, gate_for, _, _, latest_gate = self._make_harness(head_sha=head)
+
+        # Case 1: main moves once during scan -> retry succeeds and publishes terminal status.
+        calls = {"count": 0}
+
+        def scan_moving_base_once(pr: dict) -> dict:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                state["pr"]["base"]["sha"] = "d" * 40
+            return {
+                "execution_status": "COMPLETE",
+                "base": pr["base"]["sha"],
+                "head": head,
+                "findings": [],
+            }
+
+        gate = gate_for("30", "workflow_run", "pr-api-compatibility-report.yml", {})
+        gate.scan = scan_moving_base_once
+        gate.run_scan(42, expected_head=head)
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(latest_gate(head), "success")
+
+        # Case 2: main moves on both attempts -> writes error instead of staying pending.
+        calls["count"] = 0
+
+        def scan_moving_base_always(pr: dict) -> dict:
+            calls["count"] += 1
+            state["pr"]["base"]["sha"] = f"{calls['count']:040x}"
+            return {
+                "execution_status": "COMPLETE",
+                "base": pr["base"]["sha"],
+                "head": head,
+                "findings": [],
+            }
+
+        gate2 = gate_for("31", "workflow_run", "pr-api-compatibility-report.yml", {})
+        gate2.scan = scan_moving_base_always
+        gate2.run_scan(42, expected_head=head)
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(latest_gate(head), "error")
+
+        # Case 3: scan raises after main moved -> still publishes error on the active head.
+        def scan_raises_after_base_move(pr: dict) -> dict:
+            state["pr"]["base"]["sha"] = "e" * 40
+            raise RuntimeError("git fetch failed")
+
+        gate3 = gate_for("32", "workflow_run", "pr-api-compatibility-report.yml", {})
+        gate3.scan = scan_raises_after_base_move
+        with self.assertRaises(RuntimeError):
+            gate3.run_scan(42, expected_head=head)
+        self.assertEqual(latest_gate(head), "error")
+
+    def test_command_scan_base_advance_writes_error_and_ignores_non_main(self) -> None:
+        head = "a" * 40
+        state, gate_for, run_scan, _, latest_gate = self._make_harness(head_sha=head)
+        report = self._breaking_report(head)
+        run_scan("40", report, head)
+        self.assertEqual(latest_gate(head), "failure")
+
+        # Main advances during command_scan -> must write error, never stay pending.
+        comment = {
+            "id": 701,
+            "body": "@flashinfer-bot API BREAK expected",
+            "user": {"login": "maintainer", "type": "User"},
+            "created_at": "2026-12-10T00:05:00Z",
+            "updated_at": "2026-12-10T00:05:00Z",
+            "html_url": "https://github.com/org/repo/pull/42#issuecomment-701",
+        }
+        state["comments"][701] = comment
+        gate = gate_for(
+            "41",
+            "issue_comment",
+            "ci-bot-commands.yml",
+            {"action": "created", "issue": {"number": 42}, "comment": comment},
+        )
+
+        def scan_moving_base(pr: dict) -> dict:
+            state["pr"]["base"]["sha"] = "f" * 40
+            return dict(report)
+
+        gate.handle_command(scan=scan_moving_base)
+        self.assertEqual(latest_gate(head), "error")
+
+        # Non-main PRs must be ignored by handle_command and changed_approval.
+        state["pr"]["base"]["ref"] = "release"
+        before = len(state["statuses"])
+        gate_non_main = gate_for(
+            "42",
+            "issue_comment",
+            "ci-bot-commands.yml",
+            {
+                "action": "created",
+                "issue": {"number": 42},
+                "comment": {
+                    **comment,
+                    "id": 702,
+                    "body": "@flashinfer-bot API BREAK revoke",
+                },
+            },
+        )
+        gate_non_main.handle_command(
+            scan=lambda pr: (_ for _ in ()).throw(AssertionError("non-main PR"))
+        )
+        self.assertEqual(len(state["statuses"]), before)
+
+    def test_checkout_failure_overwrites_existing_success_on_same_sha(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        report_wf = (
+            SCRIPTS_DIR.parents[1] / ".github/workflows/pr-api-compatibility-report.yml"
+        ).read_text()
+        pending_pos = report_wf.index("Mark current API gate pending")
+        checkout_pos = report_wf.index("actions/checkout@")
+        fallback_pos = report_wf.index("Fail API gate if workflow execution failed")
+        self.assertLess(pending_pos, checkout_pos)
+        self.assertIn("run: &api-gate-status |", report_wf[pending_pos:checkout_pos])
+        self.assertIn("run: *api-gate-status", report_wf[fallback_pos:])
+        self.assertNotIn("api_gate.py", report_wf[pending_pos:checkout_pos])
+        self.assertNotIn("api_gate.py", report_wf[fallback_pos:])
+
+        match = re.search(
+            r"python3 - <<'PYTHON'\n(.*?)\n[ \t]+PYTHON",
+            report_wf[pending_pos:checkout_pos],
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        inline_script = textwrap.dedent(match.group(1))
+
+        head_sha = "a" * 40
+        pr_state = {
+            "number": 42,
+            "state": "open",
+            "head": {"sha": head_sha},
+            "base": {"ref": "main", "sha": "b" * 40},
+        }
+        statuses = [
+            {"sha": head_sha, "context": "API compatibility", "state": "success"},
+            {"sha": head_sha, "context": "api-scan/pr-42", "state": "success"},
+        ]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/repos/org/repo/pulls/42":
+                    self._send(200, pr_state)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if self.path == f"/repos/org/repo/statuses/{head_sha}":
+                    payload = json.loads(
+                        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    )
+                    statuses.append({"sha": head_sha, **payload})
+                    self._send(201, payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as empty_dir:
+                base_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.lower()
+                    not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+                }
+                base_env.update(
+                    {
+                        "NO_PROXY": "127.0.0.1,localhost",
+                        "GH_TOKEN": "test-token",
+                        "GITHUB_API_URL": f"http://127.0.0.1:{server.server_address[1]}",
+                        "GITHUB_SERVER_URL": "https://github.com",
+                        "GITHUB_REPOSITORY": "org/repo",
+                        "GITHUB_RUN_ID": "777",
+                        "PR_NUMBER": "42",
+                        "HEAD_SHA": head_sha,
+                    }
+                )
+
+                def run_inline(state_val: str, desc: str) -> None:
+                    subprocess.run(
+                        [sys.executable, "-c", inline_script],
+                        cwd=empty_dir,
+                        env={
+                            **base_env,
+                            "API_GATE_STATE": state_val,
+                            "API_GATE_DESCRIPTION": desc,
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+
+                def latest_pair() -> tuple[str, str]:
+                    return (
+                        [s for s in statuses if s["context"] == "API compatibility"][
+                            -1
+                        ]["state"],
+                        [s for s in statuses if s["context"] == "api-scan/pr-42"][-1][
+                            "state"
+                        ],
+                    )
+
+                # Pre-checkout pending clears old success; checkout failure writes error.
+                run_inline("pending", "Preparing trusted API scan")
+                self.assertEqual(latest_pair(), ("pending", "pending"))
+
+                run_inline("error", "Trusted API workflow did not complete")
+                self.assertEqual(latest_pair(), ("error", "error"))
+
+                # Even without prior pending, error fallback overwrites stale success.
+                statuses.append(
+                    {
+                        "sha": head_sha,
+                        "context": "API compatibility",
+                        "state": "success",
+                    }
+                )
+                run_inline("error", "Trusted API workflow did not complete")
+                self.assertEqual(latest_pair(), ("error", "error"))
+
+                # Guards: moved head or non-main base must not overwrite statuses.
+                before = len(statuses)
+                pr_state["head"]["sha"] = "c" * 40
+                run_inline("error", "Trusted API workflow did not complete")
+                pr_state["head"]["sha"] = head_sha
+                pr_state["base"]["ref"] = "release"
+                run_inline("error", "Trusted API workflow did not complete")
+                self.assertEqual(len(statuses), before)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
