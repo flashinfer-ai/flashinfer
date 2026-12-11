@@ -3402,9 +3402,10 @@ def test_row_persistent_takeover_graph(row_persistent_launches):
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     rows, topk = 12 * sms + 5, 513
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192, seed=3)
-    # Channel 0 of every head scores pool rows 8190 / 8191 at +64 / +128 over the rest,
-    # about 5.8 binades each at softmax_scale 1/16: every third row moves its anchors
-    # (an O^T correction) on tile 1 and again on tile 4.
+    # Channel 0 of every head scores pool rows 8190 / 8191 at +64 / +128 over the rest
+    # (softmax_scale 1/16): every third row moves anchors on tile 1 (about 4.5 binades over
+    # the first tile's maximum, so most heads but not all) and again on tile 4 (about 5.8),
+    # each an O^T correction.
     q = q.float().view(rows, 96, 576)
     q[..., 0] = 1
     q = q.to(torch.float8_e4m3fn)

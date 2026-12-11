@@ -194,8 +194,8 @@ store. Reducer and capacity rules: [runtime contract](../../docs/runtime_contrac
 - The 1CTA persistent/CLC work queue has no KV-split coordinate (not implemented).
 - Parallel reducer partial-O workspace below 2^31 elements (not implemented: 64-bit strides).
 - NVFP4 paths with heads other than 8, 16, 32, 64, 128 (not yet validated).
-- Row-persistent schedule: 96 heads only, since O^T, the Q latent channels and S fill all 576
-  TMEM columns (hardware/ABI). `max_topk <= 2048`: the gather warps hold a row's indices in
+- Row-persistent schedule: 96 heads only. More heads do not fit, since O^T, the Q latent
+  channels and S fill all 576 TMEM columns (hardware/ABI); fewer are not implemented. `max_topk <= 2048`: the gather warps hold a row's indices in
   registers (hardware/ABI). Native E4M3 pool only; no LSE, sinks, extra pool, output
   quantization, tensor scales or KV split (not implemented). Explicit `T > 0` only: exact
   rescaling would need an O^T correction per new row maximum, so those plans keep the split-KV
