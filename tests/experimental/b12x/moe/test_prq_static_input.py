@@ -1,4 +1,4 @@
-"""NRV A4 MoE prefill with static activation scales (NRV2Weights.w13/w2_input_scale,
+"""PRQ A4 MoE prefill with static activation scales (PRQ2Weights.w13/w2_input_scale,
 ModelOpt input_scale = A_x / 2688; the A4 quantizer multiplier is 1 / input_scale),
 alone and with W2-s: the staged phases, the fused A4 loop and the default plans
 against the B12X NVFP4 control fed with the same multipliers."""
@@ -11,11 +11,11 @@ from tests.infra.test_helpers.parametrize import (
     parametrize_product,
 )
 
-from tests.experimental.b12x.moe.nrv2_validation import (  # noqa: F401
+from tests.experimental.b12x.moe.prq2_validation import (  # noqa: F401
     drop_cached_expert_views,
-    expand_nrv2_projection,
+    expand_prq2_projection,
 )
-from tests.experimental.b12x.moe.test_nrv_w2s import (
+from tests.experimental.b12x.moe.test_prq_w2s import (
     RELU2,
     SILU,
     _configs,
@@ -130,25 +130,25 @@ def test_moe_static_input_matches_nvfp4_control(w2s, codec, group, case, tokens)
         _global(up_scale, generator).to(device),
         _global(down_scale, generator).to(device),
     )
-    up, up_sf = expand_nrv2_projection(up_seed, up_scale, codec=codec)
-    down, down_sf = expand_nrv2_projection(down_seed, down_scale, codec=codec)
+    up, up_sf = expand_prq2_projection(up_seed, up_scale, codec=codec)
+    down, down_sf = expand_prq2_projection(down_seed, down_scale, codec=codec)
     one = torch.ones(1, dtype=torch.float32, device=device)
     s1, s2 = _input_scale(A_X[0], device), _input_scale(A_X[1], device)
     gs1, gs2 = torch.div(one, s1), torch.div(one, s2)
     extra = dict(w13_prefill_global=g13, w2_prefill_global=g2) if w2s else {}
     base = moe.PackedSource(
-        format="nrv2", nrv2_group_size=group, nrv_codec=codec, nrv_w2s=w2s
+        format="prq2", prq2_group_size=group, prq_codec=codec, prq_w2s=w2s
     )
     static = moe.PackedSource(
-        format="nrv2",
-        nrv2_group_size=group,
-        nrv_codec=codec,
-        nrv_w2s=w2s,
-        nrv_static_input=True,
+        format="prq2",
+        prq2_group_size=group,
+        prq_codec=codec,
+        prq_w2s=w2s,
+        prq_static_input=True,
     )
     nvfp4 = moe.PackedSource(format="modelopt_nvfp4")
-    base_weights = moe.NRV2Weights(up_seed, up_scale, down_seed, down_scale, **extra)
-    static_weights = moe.NRV2Weights(
+    base_weights = moe.PRQ2Weights(up_seed, up_scale, down_seed, down_scale, **extra)
+    static_weights = moe.PRQ2Weights(
         up_seed,
         up_scale,
         down_seed,
@@ -200,13 +200,13 @@ def test_moe_static_input_matches_nvfp4_control(w2s, codec, group, case, tokens)
             "static_control": _run(
                 moe, session, nvfp4, control(gs1, gs2), *args, staged
             ),
-            # The default plan without determinism (M1: the FP32 atomic path for NRV
+            # The default plan without determinism (M1: the FP32 atomic path for PRQ
             # with unit globals; scaled globals must take another kernel).
             "static_default_nondet": _run(
                 moe, session, static, static_weights, *args, None, False
             ),
         }
-        # The default plan's reference (as test_nrv_w2s): P2 G128 takes the unstaged
+        # The default plan's reference (as test_prq_w2s): P2 G128 takes the unstaged
         # dynamic tile, whose atomic route sums only the NVFP4 control on the same
         # default plan matches; the other formats take the fused A4 loop or the
         # staged phases: the staged output.
@@ -256,7 +256,7 @@ def test_moe_static_input_matches_nvfp4_control(w2s, codec, group, case, tokens)
         f"base_default_nondet_rel_l2={base_nondet_rel:.3e}"
     )
     assert bitwise if base_bitwise else rel < 0.01
-    assert fused_bitwise  # same NRV operand and multipliers, same K order
+    assert fused_bitwise  # same PRQ operand and multipliers, same K order
     assert base_nondet_rel < 0.03
     assert nondet_rel <= max(0.01, 1.5 * base_nondet_rel)
     assert torch.equal(out["a16_static"], out["a16_base"])
@@ -279,30 +279,30 @@ def test_static_flag_and_scales_go_together():
 
     def plan(flag):
         return moe.plan_weights(
-            source=moe.PackedSource(format="nrv2", nrv_static_input=flag),
+            source=moe.PackedSource(format="prq2", prq_static_input=flag),
             activation=moe.ActivationSpec(
                 mode="a4", nonlinearity=act, io_dtype=torch.bfloat16
             ),
             geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=i),
         )
 
-    with pytest.raises(ValueError, match="nrv_static_input"):
-        moe.prepare_weights(plan=plan(True), weights=moe.NRV2Weights(*up, *down))
-    with pytest.raises(ValueError, match="nrv_static_input"):
+    with pytest.raises(ValueError, match="prq_static_input"):
+        moe.prepare_weights(plan=plan(True), weights=moe.PRQ2Weights(*up, *down))
+    with pytest.raises(ValueError, match="prq_static_input"):
         moe.prepare_weights(
             plan=plan(False),
-            weights=moe.NRV2Weights(*up, *down, w13_input_scale=s, w2_input_scale=s),
+            weights=moe.PRQ2Weights(*up, *down, w13_input_scale=s, w2_input_scale=s),
         )
     with pytest.raises(ValueError, match="both input scales"):
-        moe.NRV2Weights(*up, *down, w13_input_scale=s)
+        moe.PRQ2Weights(*up, *down, w13_input_scale=s)
     with pytest.raises(ValueError):
-        moe.PackedSource(format="modelopt_nvfp4", nrv_static_input=True)
+        moe.PackedSource(format="modelopt_nvfp4", prq_static_input=True)
 
 
-@pytest.mark.parametrize("flag", ["nrv_w2s", "nrv_static_input"])
-def test_tensor_weight_plan_refuses_nrv_flags_without_nrv2(flag):
+@pytest.mark.parametrize("flag", ["prq_w2s", "prq_static_input"])
+def test_tensor_weight_plan_refuses_prq_flags_without_prq2(flag):
     """The tensor contract (plan_weights(quant_modes=...)) bypasses PackedSource:
-    an NRV-only flag on a non-NRV source is refused, not silently dropped."""
+    a PRQ-only flag on a non-PRQ source is refused, not silently dropped."""
     for module in (
         "cuda.bindings.driver",
         "triton",
@@ -311,7 +311,7 @@ def test_tensor_weight_plan_refuses_nrv_flags_without_nrv2(flag):
         pytest.importorskip(module)
     from b12x.moe import fused_moe as moe
 
-    with pytest.raises(ValueError, match="source_format='nrv2'"):
+    with pytest.raises(ValueError, match="source_format='prq2'"):
         moe.plan_weights(
             quant_modes="nvfp4",
             source_format="modelopt_nvfp4",
@@ -326,8 +326,8 @@ def test_tensor_weight_plan_refuses_nrv_flags_without_nrv2(flag):
 
 @pytest.mark.parametrize("w2s", [False, True])
 def test_m1_dynamic_with_scaled_globals(w2s):
-    """One token, unstaged dynamic kernel, no determinism: the NRV M1 FP32 atomic
-    output needs unit globals, so scaled NRV globals must run another output mode
+    """One token, unstaged dynamic kernel, no determinism: the PRQ M1 FP32 atomic
+    output needs unit globals, so scaled PRQ globals must run another output mode
     (or be refused clearly), never give wrong values."""
     from b12x.moe import fused_moe as moe
     from b12x.preparation import PreparationSession
@@ -346,13 +346,13 @@ def test_m1_dynamic_with_scaled_globals(w2s):
         _global(up_scale, generator).to(device),
         _global(down_scale, generator).to(device),
     )
-    up, up_sf = expand_nrv2_projection(up_seed, up_scale, codec="p2")
-    down, down_sf = expand_nrv2_projection(down_seed, down_scale, codec="p2")
+    up, up_sf = expand_prq2_projection(up_seed, up_scale, codec="p2")
+    down, down_sf = expand_prq2_projection(down_seed, down_scale, codec="p2")
     one = torch.ones(1, dtype=torch.float32, device=device)
     s1, s2 = _input_scale(A_X[0], device), _input_scale(A_X[1], device)
     extra = dict(w13_prefill_global=g13, w2_prefill_global=g2) if w2s else {}
-    source = moe.PackedSource(format="nrv2", nrv_w2s=w2s, nrv_static_input=True)
-    weights = moe.NRV2Weights(
+    source = moe.PackedSource(format="prq2", prq_w2s=w2s, prq_static_input=True)
+    weights = moe.PRQ2Weights(
         up_seed,
         up_scale,
         down_seed,
@@ -415,8 +415,8 @@ def test_m1_dynamic_with_scaled_globals(w2s):
         base = _run(
             moe,
             session,
-            moe.PackedSource(format="nrv2"),
-            moe.NRV2Weights(up_seed, up_scale, down_seed, down_scale),
+            moe.PackedSource(format="prq2"),
+            moe.PRQ2Weights(up_seed, up_scale, down_seed, down_scale),
             *args,
             dynamic,
             False,
@@ -468,8 +468,8 @@ def test_static_scales_refuse_the_dynamic_down_scale(monkeypatch):
     up = [t.to(device) for t in _projection("p2", e, i, h, 128, generator)]
     down = [t.to(device) for t in _projection("p2", e, h, i, 128, generator)]
     s = _input_scale(A_X[0], device)
-    source = moe.PackedSource(format="nrv2", nrv_static_input=True)
-    weights = moe.NRV2Weights(*up, *down, w13_input_scale=s, w2_input_scale=s)
+    source = moe.PackedSource(format="prq2", prq_static_input=True)
+    weights = moe.PRQ2Weights(*up, *down, w13_input_scale=s, w2_input_scale=s)
     monkeypatch.setattr(_impl, "_DYNAMIC_DOWN_SCALE_CACHE", True)
     x = (torch.randn(512, h, device=device) * 0.125).bfloat16()
     ids = (

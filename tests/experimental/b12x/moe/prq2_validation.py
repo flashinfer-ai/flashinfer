@@ -1,4 +1,4 @@
-"""Stage checks for packed NRV2 BF16 prefill with ReLU squared.
+"""Stage checks for packed PRQ2 BF16 prefill with ReLU squared.
 
 The projection interval is an explicit validation budget, not an ISA guarantee.
 Routing and the final reduction must match exactly. Call before scratch reuse.
@@ -217,7 +217,7 @@ def check_prefill_stages(
 
     launch = getattr(binding, "fused_launch", None)
     expected = {
-        "weight_layout": "nrv2",
+        "weight_layout": "prq2",
         "element_dtype": "bf16",
         "activation": "relu2",
         "hidden_size": hidden,
@@ -231,7 +231,7 @@ def check_prefill_stages(
     }
     for name, value in expected.items():
         if getattr(launch, name, None) != value:
-            raise ValueError(f"packed NRV2 prefill requires launch.{name}={value!r}")
+            raise ValueError(f"packed PRQ2 prefill requires launch.{name}={value!r}")
     if (
         getattr(binding, "route_expert_map", None) is not None
         or getattr(binding, "output_expert_map", None) is not None
@@ -318,43 +318,54 @@ def check_prefill_stages(
 
 
 @torch.inference_mode()
-def expand_nrv2_projection(
+def expand_prq2_projection(
     seeds: torch.Tensor, scales: torch.Tensor, *, codec: str = "p2"
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build equivalent NVFP4 payload and swizzled G16 scales for tests only.
 
     Fold each signed scale into the payload. Repeat its magnitude once per K16
     block of its group (eight times for G128; G64/G32/G16 scales of P2_B32/B16
-    are detected from the scale shape). Runtime NRV2 kernels must retain their
+    are detected from the scale shape). Runtime PRQ2 kernels must retain their
     original compact tensors.
-    ``codec="p1"`` expands NRV1 seeds uint16 [E,N,K/16] (nrv_codec.P1);
-    ``codec="p3"`` expands packed NRV3 seeds int32 [E,N,3K/32] (nrv_codec.P3).
+    ``codec="p1"`` expands PRQ1 seeds uint16 [E,N,K/16] (prq_codec.P1);
+    ``codec="p3"`` expands packed PRQ3 seeds int32 [E,N,3K/32] (prq_codec.P3).
+    Seeds may also be the uint8 seed bytes of the B12X entry points.
     """
+    if seeds.dtype == torch.uint8:
+        from b12x._lib.prq_codec import seed_words
+
+        seeds = seed_words(seeds, torch.int32 if codec == "p3" else torch.uint16)
     if codec == "p3":
         if seeds.dtype != torch.int32 or seeds.ndim != 3:
-            raise ValueError("NRV p3 seeds must be int32 [E,N,3K/32]")
+            raise ValueError("PRQ p3 seeds must be int32 [E,N,3K/32]")
         e, n, cols = seeds.shape
         k = cols * 32 // 3
     else:
         vps = 16 if codec == "p1" else 8
         if seeds.dtype != torch.uint16 or seeds.ndim != 3:
-            raise ValueError(f"NRV seeds must be uint16 [E,N,K/{vps}]")
+            raise ValueError(f"PRQ seeds must be uint16 [E,N,K/{vps}]")
         e, n, k8 = seeds.shape
         k = k8 * vps
     if n % 128 or k % 128:
-        raise ValueError("NRV2 control requires N/K divisible by 128")
+        raise ValueError("PRQ2 control requires N/K divisible by 128")
     if (
         scales.dtype != torch.float8_e4m3fn
         or scales.ndim != 3
         or scales.shape[:2] != (e, n)
         or scales.shape[2] not in tuple(k // g for g in (128, 64, 32, 16))
     ):
-        raise ValueError("NRV2 control requires signed E4M3 G128/G64/G32/G16 scales")
+        raise ValueError("PRQ2 control requires signed E4M3 G128/G64/G32/G16 scales")
     group = k // scales.shape[2]
     if scales.device != seeds.device or not bool(torch.isfinite(scales.float()).all()):
-        raise ValueError("NRV2 control requires finite scales on the seed device")
+        raise ValueError("PRQ2 control requires finite scales on the seed device")
+    if e > 1 and 4 * e * n * k > 1 << 30:  # bound the int64 temporaries per call
+        parts = [
+            expand_prq2_projection(seeds[j : j + 1], scales[j : j + 1], codec=codec)
+            for j in range(e)
+        ]
+        return tuple(torch.cat(t) for t in zip(*parts))
     if codec in ("p1", "p3"):
-        from b12x._lib.nrv_codec import P3, expand_words, p1_active
+        from b12x._lib.prq_codec import P3, expand_words, p1_active
 
         # [E,N,K/8] words, 32-bit kernel math
         words = expand_words(p1_active() if codec == "p1" else P3, seeds)
@@ -480,7 +491,7 @@ def ieee_fp32_matmul():
 def drop_cached_expert_views():
     """Autouse wherever imported: after each test, drop the fused-MoE weight-view
     cache, which keeps every expert weight set of earlier cases alive (tens of GB
-    across the large NRV files). Compiled kernels stay cached."""
+    across the large PRQ files). Compiled kernels stay cached."""
     yield
     import sys
 

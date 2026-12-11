@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.experimental.b12x.moe.nrv2_validation import (
+from tests.experimental.b12x.moe.prq2_validation import (
     check_prefill_stages,
     projection_interval,
 )
@@ -40,7 +40,7 @@ def _case():
     packed[192] = 777
     binding = SimpleNamespace(
         fused_launch=SimpleNamespace(
-            weight_layout="nrv2",
+            weight_layout="prq2",
             element_dtype="bf16",
             activation="relu2",
             direct_topk_routes=False,
@@ -144,14 +144,14 @@ def test_projection_budget_spans_bf16_midpoint():
     assert upper.bfloat16().item() == 1.0078125
 
 
-def test_nrv2_nvfp4_control_preserves_exact_payload_and_scale_bytes():
-    from tests.experimental.b12x.moe.nrv2_validation import expand_nrv2_projection
+def test_prq2_nvfp4_control_preserves_exact_payload_and_scale_bytes():
+    from tests.experimental.b12x.moe.prq2_validation import expand_prq2_projection
 
     e, n, k = 2, 128, 256
     seeds = torch.arange(e * n * k // 8).reshape(e, n, k // 8).to(torch.uint16)
     scale_bytes = torch.tensor([0, 128, 1, 129, 24, 152, 40, 168], dtype=torch.uint8)
     scales = scale_bytes.repeat(e * n * k // 128 // 8).reshape(e, n, k // 128)
-    payload, swizzled = expand_nrv2_projection(seeds, scales.view(torch.float8_e4m3fn))
+    payload, swizzled = expand_prq2_projection(seeds, scales.view(torch.float8_e4m3fn))
     restored = (
         swizzled.reshape(e, n // 128, k // 64, 32, 4, 4)
         .permute(0, 1, 4, 3, 2, 5)
@@ -167,7 +167,7 @@ def test_nrv2_nvfp4_control_preserves_exact_payload_and_scale_bytes():
 
 
 def test_a4_bf16_order_check_accepts_two_local_ulps_and_zero():
-    from tests.experimental.b12x.moe.nrv2_validation import check_a4_equivalence
+    from tests.experimental.b12x.moe.prq2_validation import check_a4_equivalence
 
     reference = torch.full((32,), 0.06640625, dtype=torch.bfloat16)
     reference[0] = 0.25
@@ -181,7 +181,7 @@ def test_a4_bf16_order_check_accepts_two_local_ulps_and_zero():
 
 
 def test_a4_bf16_order_check_rejects_aggregate_drift_and_large_outlier():
-    from tests.experimental.b12x.moe.nrv2_validation import check_a4_equivalence
+    from tests.experimental.b12x.moe.prq2_validation import check_a4_equivalence
 
     reference = torch.full((32,), 0.03125, dtype=torch.bfloat16)
     with pytest.raises(AssertionError, match="aggregate error"):
@@ -196,7 +196,7 @@ def test_a4_bf16_order_check_rejects_aggregate_drift_and_large_outlier():
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("corruption", [None, "count", "route", "weight", "pointer"])
 def test_a4_route_check_keeps_exact_live_state(corruption, deterministic):
-    from tests.experimental.b12x.moe.nrv2_validation import check_a4_dynamic_routes
+    from tests.experimental.b12x.moe.prq2_validation import check_a4_dynamic_routes
 
     x = torch.ones(2, 4, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)

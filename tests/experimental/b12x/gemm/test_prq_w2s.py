@@ -1,10 +1,10 @@
-"""Dense NRV A4 with W2-s block scales (shared experts): the packed NRV GEMM against an
+"""Dense PRQ A4 with W2-s block scales (shared experts): the packed PRQ GEMM against an
 NVFP4 control fed with the W2-s operand (codes unchanged, s8 = T_G[|g|], global G)."""
 
 import pytest
 import torch
 
-from tests.experimental.b12x.moe.nrv2_validation import expand_nrv2_projection
+from tests.experimental.b12x.moe.prq2_validation import expand_prq2_projection
 from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
     parametrize_product,
@@ -20,12 +20,12 @@ def _device():
 
 
 def _weights(recipe, group, n, k, generator, device):
-    from b12x._lib.nrv_codec import pack_p3_seeds
+    from b12x._lib.prq_codec import pack_p3_seeds
 
-    if recipe == "nrv3":
+    if recipe == "prq3":
         seeds = pack_p3_seeds(torch.randint(0, 4096, (n, k // 4), generator=generator))
     else:
-        per_seed = 16 if recipe == "nrv1" else 8
+        per_seed = 16 if recipe == "prq1" else 8
         seeds = torch.randint(0, 65536, (n, k // per_seed), generator=generator).to(
             torch.uint16
         )
@@ -35,24 +35,24 @@ def _weights(recipe, group, n, k, generator, device):
     sign = torch.randint(2, mag.shape, generator=generator) << 7
     scales = (mag | sign).to(torch.uint8).view(torch.float8_e4m3fn)
     a_w = (6.0 * scales.float().abs().max() * 2.1).reshape(1).bfloat16()
-    return seeds.to(device), scales.to(device), a_w
+    return seeds.to(device).view(torch.uint8), scales.to(device), a_w
 
 
 @parametrize_product(
-    {"recipe": ["nrv2", "nrv1", "nrv3"], "group": [128, 32, 16], "m,n,k": SHAPES},
+    {"recipe": ["prq2", "prq1", "prq3"], "group": [128, 32, 16], "m,n,k": SHAPES},
     regular=pairwise_product_cases,  # --full: all 27 cells
 )
 def test_dense_w2s_matches_nvfp4_control(recipe, group, m, n, k):
     device = _device()
-    from b12x._lib.nrv_codec import w2s_global, w2s_scale_table
+    from b12x._lib.prq_codec import w2s_global, w2s_scale_table
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
     generator = torch.Generator().manual_seed(1207 + m + group)
     seeds, scales, a_w = _weights(recipe, group, n, k, generator, device)
     g = w2s_global(a_w).to(device)
-    codec = {"nrv2": "p2", "nrv1": "p1", "nrv3": "p3"}[recipe]
-    payload, swizzled = expand_nrv2_projection(seeds[None], scales[None], codec=codec)
+    codec = {"prq2": "p2", "prq1": "p1", "prq3": "p3"}[recipe]
+    payload, swizzled = expand_prq2_projection(seeds[None], scales[None], codec=codec)
     table = w2s_scale_table(g).to(device)  # [1, 128]
     w2s_bytes = table[0][swizzled[0].view(torch.uint8).long()]
     unit = torch.ones(1, device=device, dtype=torch.float32)
@@ -124,18 +124,18 @@ def test_dense_w2s_matches_nvfp4_control(recipe, group, m, n, k):
 def test_dense_w2s_a16_ignores_the_w2s_global():
     """A16 (decode) of a W2-s weight equals A16 of the plain weight."""
     device = _device()
-    from b12x._lib.nrv_codec import w2s_global
+    from b12x._lib.prq_codec import w2s_global
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
     generator = torch.Generator().manual_seed(77)
-    seeds, scales, a_w = _weights("nrv2", 128, 256, 1024, generator, device)
+    seeds, scales, a_w = _weights("prq2", 128, 256, 1024, generator, device)
     source = torch.randn(4, 1024, device=device, dtype=torch.bfloat16)
     out = []
     for weight in (
-        blockscaled.pack_weight(seeds, scales, recipe="nrv2"),
+        blockscaled.pack_weight(seeds, scales, recipe="prq2"),
         blockscaled.pack_weight(
-            seeds, scales, recipe="nrv2", global_scale=w2s_global(a_w).to(device)
+            seeds, scales, recipe="prq2", global_scale=w2s_global(a_w).to(device)
         ),
     ):
         with prepared(source, weight, activation_mode="a16") as plan:
@@ -152,30 +152,30 @@ def test_dense_w2s_a16_ignores_the_w2s_global():
     regular=pairwise_product_cases,  # --full: all 18 cells
 )
 def test_dense_w2s_p1_codebooks(book, group, m, n, k, monkeypatch):
-    """Dense NRV1 W2-s for every P1 seed codebook (dual32 passed explicitly):
+    """Dense PRQ1 W2-s for every P1 seed codebook (dual32 passed explicitly):
     bitwise equal to the NVFP4 control fed with the W2-s operand."""
     device = _device()
-    from b12x._lib.nrv_codec import w2s_global, w2s_scale_table
+    from b12x._lib.prq_codec import w2s_global, w2s_scale_table
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
     # The control expansion decodes P1 seeds with the default codebook; point it at `book`.
-    monkeypatch.setenv("B12X_NRV1_PRNG", book)
+    monkeypatch.setenv("B12X_PRQ1_PRNG", book)
     generator = torch.Generator().manual_seed(1211 + m + group + len(book))
-    seeds, scales, a_w = _weights("nrv1", group, n, k, generator, device)
+    seeds, scales, a_w = _weights("prq1", group, n, k, generator, device)
     g = w2s_global(a_w).to(device)
-    payload, swizzled = expand_nrv2_projection(seeds[None], scales[None], codec="p1")
+    payload, swizzled = expand_prq2_projection(seeds[None], scales[None], codec="p1")
     # Pack and run under a different default: the kernels must follow p1_codebook.
     monkeypatch.setenv(
-        "B12X_NRV1_PRNG",
+        "B12X_PRQ1_PRNG",
         {"dual32": "lcg64", "lcg64": "knuth64", "knuth64": "dual32"}[book],
     )
     table = w2s_scale_table(g).to(device)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     weights = {
-        "w1": blockscaled.pack_weight(seeds, scales, recipe="nrv1", p1_codebook=book),
+        "w1": blockscaled.pack_weight(seeds, scales, recipe="prq1", p1_codebook=book),
         "w2s": blockscaled.pack_weight(
-            seeds, scales, recipe="nrv1", p1_codebook=book, global_scale=g
+            seeds, scales, recipe="prq1", p1_codebook=book, global_scale=g
         ),
         "w1_control": blockscaled.pack_weight(
             payload[0], swizzled[0].view(torch.uint8), global_scale=unit, recipe="nvfp4"
@@ -219,23 +219,23 @@ def test_dense_w2s_p1_codebooks(book, group, m, n, k, monkeypatch):
 
 
 @parametrize_product(
-    {"recipe": ["nrv2", "nrv1", "nrv3"], "group": [128, 16], "m,n,k": SHAPES},
+    {"recipe": ["prq2", "prq1", "prq3"], "group": [128, 16], "m,n,k": SHAPES},
     regular=pairwise_product_cases,  # --full: all 18 cells
 )
 def test_dense_static_input_scale_matches_nvfp4_control(recipe, group, m, n, k):
-    """Dense NRV A4 with a static activation multiplier gs = 1 / input_scale
+    """Dense PRQ A4 with a static activation multiplier gs = 1 / input_scale
     (ModelOpt input_scale = A_x / 2688), W1 and W2-s: the same bits as the NVFP4
     control fed with the same gs (bitwise when W1 at gs 1 is bitwise)."""
     device = _device()
-    from b12x._lib.nrv_codec import w2s_global, w2s_scale_table
+    from b12x._lib.prq_codec import w2s_global, w2s_scale_table
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
     generator = torch.Generator().manual_seed(1301 + m + group)
     seeds, scales, a_w = _weights(recipe, group, n, k, generator, device)
     g = w2s_global(a_w).to(device)
-    codec = {"nrv2": "p2", "nrv1": "p1", "nrv3": "p3"}[recipe]
-    payload, swizzled = expand_nrv2_projection(seeds[None], scales[None], codec=codec)
+    codec = {"prq2": "p2", "prq1": "p1", "prq3": "p3"}[recipe]
+    payload, swizzled = expand_prq2_projection(seeds[None], scales[None], codec=codec)
     w2s_bytes = w2s_scale_table(g).to(device)[0][swizzled[0].view(torch.uint8).long()]
     unit = torch.ones(1, device=device, dtype=torch.float32)
     a_x = 11.3125  # a measured routed FC1 A_x
@@ -289,14 +289,14 @@ def test_dense_static_input_scale_matches_nvfp4_control(recipe, group, m, n, k):
         assert change > 1e-3  # the static multiplier is in effect
 
 
-@pytest.mark.parametrize("recipe,group", [("nrv2", 128), ("nrv3", 16)])
+@pytest.mark.parametrize("recipe,group", [("prq2", 128), ("prq3", 16)])
 @pytest.mark.parametrize("factor", [1e-3, 1e3])
 def test_dense_w2s_extreme_globals(recipe, group, factor):
     """The dense kernel's host-built T_G for extreme G (448 saturation for small G,
     zero and subnormal bytes for large G): bitwise equal to the NVFP4 control fed
     with the CPU reference table."""
     device = _device()
-    from b12x._lib.nrv_codec import w2s_global, w2s_scale_table
+    from b12x._lib.prq_codec import w2s_global, w2s_scale_table
     from b12x.gemm import blockscaled
     from ._blockscaled import prepared
 
@@ -304,8 +304,8 @@ def test_dense_w2s_extreme_globals(recipe, group, factor):
     n, k, m = 256, 1024, 64
     seeds, scales, a_w = _weights(recipe, group, n, k, generator, device)
     g = (w2s_global(a_w) * factor).to(device)
-    codec = {"nrv2": "p2", "nrv3": "p3"}[recipe]
-    payload, swizzled = expand_nrv2_projection(seeds[None], scales[None], codec=codec)
+    codec = {"prq2": "p2", "prq3": "p3"}[recipe]
+    payload, swizzled = expand_prq2_projection(seeds[None], scales[None], codec=codec)
     table = w2s_scale_table(g).to(device)
     used = table[0][swizzled[0].view(torch.uint8).long()]
     assert (

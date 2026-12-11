@@ -1,4 +1,4 @@
-"""Exact NRV2 native and fallback conversions, including signed zeros."""
+"""Exact PRQ2 native and fallback conversions, including signed zeros."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from b12x.moe._shared.kernels.w4a16.kernel import W4A16GemmKernel
 from b12x.testing.reference.helpers import require_b12x
 
 
-class _DecodeNRV2:
+class _DecodePRQ2:
     def __init__(self, native):
         self.consumer = W4A16GemmKernel(
             size_m=1,
@@ -27,13 +27,13 @@ class _DecodeNRV2:
             tile_k=128,
             moe_block_size=8,
             max_m_blocks=1,
-            weight_layout="nrv2",
-            scale_format="nrv2_g128",
+            weight_layout="prq2",
+            scale_format="prq2_g128",
         )
         supported = (cutlass.CUDA_VERSION.major, cutlass.CUDA_VERSION.minor) >= (13, 2)
-        assert self.consumer.nrv2_native_bf16_cvt == supported
+        assert self.consumer.prq2_native_bf16_cvt == supported
         original_key = self.consumer.__cache_key__
-        self.consumer.nrv2_native_bf16_cvt = native
+        self.consumer.prq2_native_bf16_cvt = native
         if native != supported:
             assert self.consumer.__cache_key__ != original_key
 
@@ -57,15 +57,15 @@ class _DecodeNRV2:
         block, _, _ = cute.arch.block_idx()
         row = block * 128 + tid
         if row < values.shape[0]:
-            value = self.consumer._nrv2_e2m1_pair(values[row])
-            scale = self.consumer._nrv2_scale_pair(scales[row])
+            value = self.consumer._prq2_e2m1_pair(values[row])
+            scale = self.consumer._prq2_scale_pair(scales[row])
             result[row, 0] = value
             result[row, 1] = scale
             result[row, 2] = bfloat2_mul(value, scale)
 
 
 @pytest.mark.parametrize("native", [False, True])
-def test_all_nrv2_value_pairs_and_finite_scales_are_bit_exact(native):
+def test_all_prq2_value_pairs_and_finite_scales_are_bit_exact(native):
     device = require_b12x()
     if native and (cutlass.CUDA_VERSION.major, cutlass.CUDA_VERSION.minor) < (13, 2):
         pytest.skip("native BF16 conversion requires CUDA 13.2")
@@ -98,7 +98,7 @@ def test_all_nrv2_value_pairs_and_finite_scales_are_bit_exact(native):
         from_dlpack(result),
         cuda.CUstream(torch.cuda.current_stream().cuda_stream),
     )
-    launch = cute.compile(_DecodeNRV2(native), *args)
+    launch = cute.compile(_DecodePRQ2(native), *args)
     launch(*args)
     actual_bits = result.view(torch.int16).cpu().reshape(-1, 3, 2)
     assert torch.equal(actual_bits, expected.view(torch.int16))

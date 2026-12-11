@@ -1,10 +1,10 @@
-"""NRV1 (P1; seed codebook PackedSource.p1_codebook: dual32 default, lcg64, knuth64) fused MoE on the A4 planes.
+"""PRQ1 (P1; seed codebook PackedSource.p1_codebook: dual32 default, lcg64, knuth64) fused MoE on the A4 planes.
 
-P1 stores one uint16 seed per 16 weights (seeds uint16[E,N,K/16]) and the NRV2
+P1 stores one uint16 seed per 16 weights (seeds uint16[E,N,K/16]) and the PRQ2
 signed E4M3 G128 scales. The plans are A4 with an A16 cutoff: A16 (W2A16 kernel
 on the row planes) serves N <= cutoff, the fused A4 loop N <= 128, and the staged
-phases larger N. Gates: A16 against the FP32 decoded reference (the NRV2 A16
-BF16 bound), A4 against an expanded NVFP4 control (the NRV2 A4 bound).
+phases larger N. Gates: A16 against the FP32 decoded reference (the PRQ2 A16
+BF16 bound), A4 against an expanded NVFP4 control (the PRQ2 A4 bound).
 """
 
 import pytest
@@ -12,8 +12,8 @@ import torch
 
 from b12x.moe import fused_moe as moe
 
-from .test_nrv2_hybrid import _assert_bf16_bound, _run
-from tests.experimental.b12x.moe.nrv2_validation import drop_cached_expert_views  # noqa: F401
+from .test_prq2_hybrid import _assert_bf16_bound, _run
+from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
 def _plan(
@@ -30,11 +30,11 @@ def _plan(
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2",
-            nrv2_group_size=group,
+            format="prq2",
+            prq2_group_size=group,
             w13_layout="w13",
-            nrv_codec=codec,
-            nrv2_w2_group_size=w2_group,
+            prq_codec=codec,
+            prq2_w2_group_size=w2_group,
             p1_codebook=p1_codebook,
         ),
         activation=moe.ActivationSpec(
@@ -47,11 +47,11 @@ def _plan(
     )
 
 
-def test_p1_plans_select_nrv1_r128(monkeypatch):
-    monkeypatch.delenv("B12X_NRV1_PRNG", raising=False)
+def test_p1_plans_select_prq1_r128(monkeypatch):
+    monkeypatch.delenv("B12X_PRQ1_PRNG", raising=False)
     plan = _plan(8, (2, 128, 256))._impl
-    assert plan.w4a16_scale_format == "nrv1_r128"
-    assert plan.nrv_codec == "p1"
+    assert plan.w4a16_scale_format == "prq1_r128"
+    assert plan.prq_codec == "p1"
 
 
 @pytest.mark.parametrize(
@@ -67,7 +67,7 @@ def test_p1_rejects_unsupported_plans(kwargs, match):
 
 
 def _decoded_p1(seeds, scales, book=None):
-    from b12x._lib.nrv_codec import E2M1_VALUES, expand_words, p1_active, p1_codec
+    from b12x._lib.prq_codec import E2M1_VALUES, expand_words, p1_active, p1_codec
 
     words = expand_words(p1_active() if book is None else p1_codec(book), seeds)
     shifts = 4 * torch.arange(8, device=seeds.device)
@@ -110,22 +110,22 @@ def _random_p1(e, n13, h, i, gen, device, w2_group=128):
             .to(device)
         )
 
-    return moe.NRV2Weights(
-        w13_seeds=seeds(e, n13, h // 16),
+    return moe.PRQ2Weights(
+        w13_seeds=seeds(e, n13, h // 16).view(torch.uint8),
         w13_scales=scales(e, n13, h // 128),
-        w2_seeds=seeds(e, h, i // 16),
+        w2_seeds=seeds(e, h, i // 16).view(torch.uint8),
         w2_scales=scales(e, h, i // w2_group),
     )
 
 
 def _nvfp4_control(weights, geometry, activation, device):
-    from .nrv2_validation import expand_nrv2_projection
+    from .prq2_validation import expand_prq2_projection
 
     e = geometry[0]
-    up, up_sf = expand_nrv2_projection(
+    up, up_sf = expand_prq2_projection(
         weights.w13_seeds, weights.w13_scales, codec="p1"
     )
-    down, down_sf = expand_nrv2_projection(
+    down, down_sf = expand_prq2_projection(
         weights.w2_seeds, weights.w2_scales, codec="p1"
     )
     one = torch.ones(1, dtype=torch.float32, device=device)
@@ -172,11 +172,11 @@ def test_p1_a16_and_a4_match_their_references(geometry, topk, activation, token_
 
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import _bf16_output_bound
 
-    from .nrv2_validation import a4_control_metrics
+    from .prq2_validation import a4_control_metrics
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("NRV1 runs on SM12x")
+        pytest.skip("PRQ1 runs on SM12x")
     e, h, i = geometry
     gated = activation != "relu2"
     gen = torch.Generator().manual_seed(4242)
@@ -239,9 +239,9 @@ def test_p1_a16_and_a4_match_their_references(geometry, topk, activation, token_
 
 
 def _a4_reference_p1(weights, x, ids, route_weights, i, activation, book=None):
-    """FP32 reference of the A4 kernels (test_nrv2_hybrid._a4_reference) with P1 decode
+    """FP32 reference of the A4 kernels (test_prq2_hybrid._a4_reference) with P1 decode
     (ReLU2, SiLU or GELU-tanh)."""
-    from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+    from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
     out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
     xq = _nvfp4(x.float())
@@ -277,16 +277,16 @@ def test_p1_gemma4_fc2_g64_at_i_704(tokens):
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("NRV1 runs on SM12x")
+        pytest.skip("PRQ1 runs on SM12x")
     e, h, i, topk, activation = 128, 2816, 704, 8, "gelu_tanh"
     gen = torch.Generator().manual_seed(7041)
     weights = _random_p1(e, 2 * i, h, i, gen, device, w2_group=64)
     experts = moe.prepare_weights(
         plan=_plan(8, (e, h, i), activation, w2_group=64), weights=weights
     )
-    book = experts.plan._impl.p1_codebook  # default codebook (B12X_NRV1_PRNG override)
+    book = experts.plan._impl.p1_codebook  # default codebook (B12X_PRQ1_PRNG override)
     assert experts.plan._impl.w4a16_scale_format == (
-        "nrv1_r128_w2g64" if book == "dual32" else f"nrv1_{book}_r128_w2g64"
+        "prq1_r128_w2g64" if book == "dual32" else f"prq1_{book}_r128_w2g64"
     )
     x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)
     ids = torch.stack(
@@ -317,12 +317,12 @@ def test_p1_gemma4_fc2_g64_at_i_704(tokens):
 
 
 def test_p1_codebook_plans_name_the_scale_format(monkeypatch):
-    monkeypatch.delenv("B12X_NRV1_PRNG", raising=False)
+    monkeypatch.delenv("B12X_PRQ1_PRNG", raising=False)
     for book, fmt in (
-        (None, "nrv1_r128"),
-        ("dual32", "nrv1_r128"),
-        ("lcg64", "nrv1_lcg64_r128"),
-        ("knuth64", "nrv1_knuth64_r128"),
+        (None, "prq1_r128"),
+        ("dual32", "prq1_r128"),
+        ("lcg64", "prq1_lcg64_r128"),
+        ("knuth64", "prq1_knuth64_r128"),
     ):
         plan = _plan(8, (2, 128, 256), p1_codebook=book)._impl
         assert plan.w4a16_scale_format == fmt
@@ -330,7 +330,7 @@ def test_p1_codebook_plans_name_the_scale_format(monkeypatch):
     plan = _plan(
         8, (2, 256, 256), "gelu_tanh", w2_group=64, p1_codebook="knuth64"
     )._impl
-    assert plan.w4a16_scale_format == "nrv1_knuth64_r128_w2g64"
+    assert plan.w4a16_scale_format == "prq1_knuth64_r128_w2g64"
 
 
 # Gemma 4 GeGLU (I 768 G128, I 704 FC2 G64) and a ReLU2 shape at the AutoQuant
@@ -353,7 +353,7 @@ def test_p1_codebooks_run_side_by_side_in_one_process(
 
     device = require_b12x()
     if torch.cuda.get_device_capability(device)[0] != 12:
-        pytest.skip("NRV1 runs on SM12x")
+        pytest.skip("PRQ1 runs on SM12x")
     e, h, i = geometry
     gated = activation != "relu2"
     gen = torch.Generator().manual_seed(9091)
@@ -403,7 +403,7 @@ def test_dynamic_launch_policy_carries_the_p1_codebook(monkeypatch):
     """The dynamic launch op takes the codebook in its policy integer (bits 40-41:
     1 = lcg64 and 2 = knuth64 as in the first layout, 3 = explicit dual32); the
     lower bits keep their old layout, and code 0 (no codebook given, every older
-    policy) decodes as the default codebook (B12X_NRV1_PRNG override included)."""
+    policy) decodes as the default codebook (B12X_PRQ1_PRNG override included)."""
     from b12x.moe.fused_moe import _impl
 
     fields = dict(
@@ -414,7 +414,7 @@ def test_dynamic_launch_policy_carries_the_p1_codebook(monkeypatch):
         planned_direct_routing=True,
         w4a8_n64_repacked=False,
     )
-    monkeypatch.setenv("B12X_NRV1_PRNG", "lcg64")
+    monkeypatch.setenv("B12X_PRQ1_PRNG", "lcg64")
     for book in ("dual32", "lcg64", "knuth64"):
         decoded = _impl._decode_dynamic_launch_policy(
             _impl._encode_dynamic_launch_policy(**fields, p1_codebook=book)
@@ -423,7 +423,7 @@ def test_dynamic_launch_policy_carries_the_p1_codebook(monkeypatch):
     old = _impl._encode_dynamic_launch_policy(**fields)
     assert old >> 40 == 0  # the older layout: no codebook bits
     assert _impl._decode_dynamic_launch_policy(old)[-2] == "lcg64"
-    monkeypatch.delenv("B12X_NRV1_PRNG")
+    monkeypatch.delenv("B12X_PRQ1_PRNG")
     assert _impl._decode_dynamic_launch_policy(old)[-2] == "dual32"
     # Policy integers of the first codebook layout (lcg64 = 1, knuth64 = 2).
     for code, book in ((1, "lcg64"), (2, "knuth64")):
@@ -431,7 +431,7 @@ def test_dynamic_launch_policy_carries_the_p1_codebook(monkeypatch):
     # Bit 42: W2-s A4 prefill scales; the codebook bits stay.
     w2s = _impl._decode_dynamic_launch_policy(
         _impl._encode_dynamic_launch_policy(
-            **fields, p1_codebook="knuth64", nrv_w2s=True
+            **fields, p1_codebook="knuth64", prq_w2s=True
         )
     )
     assert w2s[-3:] == (2, "knuth64", True)
@@ -439,10 +439,10 @@ def test_dynamic_launch_policy_carries_the_p1_codebook(monkeypatch):
 
 
 def test_direct_p1_preparation_resolves_an_omitted_codebook(monkeypatch):
-    """prepare_nrv2_moe_weights(codec="p1") without p1_codebook uses the default
-    codebook (B12X_NRV1_PRNG override included), as PackedSource does; an explicit
+    """prepare_prq2_moe_weights(codec="p1") without p1_codebook uses the default
+    codebook (B12X_PRQ1_PRNG override included), as PackedSource does; an explicit
     codebook stays."""
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
     from b12x.testing.reference.helpers import require_b12x
 
     device = require_b12x()
@@ -457,9 +457,9 @@ def test_direct_p1_preparation_resolves_an_omitted_codebook(monkeypatch):
         activation_mode="a4",
         codec="p1",
     )
-    monkeypatch.setenv("B12X_NRV1_PRNG", "lcg64")
-    assert prepare_nrv2_moe_weights(*args, **kw).scale_format == "nrv1_lcg64_r128"
-    explicit = prepare_nrv2_moe_weights(*args, **kw, p1_codebook="dual32")
-    assert explicit.scale_format == "nrv1_r128"
-    monkeypatch.delenv("B12X_NRV1_PRNG")
-    assert prepare_nrv2_moe_weights(*args, **kw).scale_format == "nrv1_r128"
+    monkeypatch.setenv("B12X_PRQ1_PRNG", "lcg64")
+    assert prepare_prq2_moe_weights(*args, **kw).scale_format == "prq1_lcg64_r128"
+    explicit = prepare_prq2_moe_weights(*args, **kw, p1_codebook="dual32")
+    assert explicit.scale_format == "prq1_r128"
+    monkeypatch.delenv("B12X_PRQ1_PRNG")
+    assert prepare_prq2_moe_weights(*args, **kw).scale_format == "prq1_r128"

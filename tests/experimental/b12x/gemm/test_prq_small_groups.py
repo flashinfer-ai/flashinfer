@@ -1,4 +1,4 @@
-"""Dense NRV G32/G16 (P1, P2, P3): codec, scale index models, A16 and A4 execution.
+"""Dense PRQ G32/G16 (P1, P2, P3): codec, scale index models, A16 and A4 execution.
 
 A G32 or G16 weight has one signed E4M3 scale per 32 or 16 weights. The packed
 metadata is [K/128, N, 128/G] bytes (codec "<family>_g32" / "<family>_g16").
@@ -18,20 +18,20 @@ import sys
 import pytest
 import torch
 
-from b12x._lib.nrv_codec import P2, P3, decode, expand_words, p1_active, pack_p3_seeds
+from b12x._lib.prq_codec import P2, P3, decode, expand_words, p1_active, pack_p3_seeds
 from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
     parametrize_product,
 )
 
-from .test_nrv2 import (
+from .test_prq2 import (
     _assert_close,
     _device,
     _fp4_scale_offsets,
     _quantized_activation_reference,
 )
 
-FAMILIES = ("nrv2", "nrv1", "nrv3")
+FAMILIES = ("prq2", "prq1", "prq3")
 GROUPS = (32, 16)
 CASES = [(family, group) for family in FAMILIES for group in GROUPS]
 CASE_IDS = [f"{family}_g{group}" for family, group in CASES]
@@ -42,7 +42,7 @@ def _block_codec_module():
         Path(__file__).resolve().parents[4]
         / "flashinfer/experimental/b12x/_lib/quant/block_codec.py"
     )
-    spec = importlib.util.spec_from_file_location("nrv_small_block_codec", path)
+    spec = importlib.util.spec_from_file_location("prq_small_block_codec", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     try:
@@ -54,14 +54,14 @@ def _block_codec_module():
 
 def _name(family, group):
     """Dense codec name of a weight packed with the default P1 codebook: P1 names
-    always carry it (dual32, or the test override B12X_NRV1_PRNG)."""
-    book = os.environ.get("B12X_NRV1_PRNG", "dual32")
+    always carry it (dual32, or the test override B12X_PRQ1_PRNG)."""
+    book = os.environ.get("B12X_PRQ1_PRNG", "dual32")
     name = f"{family}_g{group}"
-    return name if family != "nrv1" else f"{name}_{book}"
+    return name if family != "prq1" else f"{name}_{book}"
 
 
 def _codec(family):
-    return {"nrv2": P2, "nrv1": p1_active(), "nrv3": P3}[family]
+    return {"prq2": P2, "prq1": p1_active(), "prq3": P3}[family]
 
 
 def _scales(n, k, group, *, all_scales=False):
@@ -76,10 +76,10 @@ def _scales(n, k, group, *, all_scales=False):
 
 def _weights(family, n, k, group, *, all_scales=False):
     """Seeds cycled over every seed value, signed G32/G16 scales, BF16 reference."""
-    if family == "nrv3":
+    if family == "prq3":
         seeds = pack_p3_seeds((torch.arange(n * (k // 4)) % 4096).reshape(n, k // 4))
     else:
-        per_seed = 8 if family == "nrv2" else 16
+        per_seed = 8 if family == "prq2" else 16
         seeds = (torch.arange(n * (k // per_seed)) % 65536).reshape(n, k // per_seed)
         seeds = seeds.to(torch.uint16)
     scales = _scales(n, k, group, all_scales=all_scales)
@@ -116,33 +116,33 @@ def _metadata(scales, group):
 
 def test_codec_table_keeps_g128_and_adds_small_groups():
     module = _block_codec_module()
-    seed_bytes = {"nrv2": 64, "nrv1": 32, "nrv3": 96}
+    seed_bytes = {"prq2": 64, "prq1": 32, "prq3": 96}
     for family in FAMILIES:
-        g128 = module.NRV_DENSE_CODECS[family]
+        g128 = module.PRQ_DENSE_CODECS[family]
         assert (g128.block_weights, g128.payload_bytes, g128.base_bytes) == (
             256,
             seed_bytes[family],
             2,
         )
-        assert module.nrv_scale_unit(family) == (256, 2)
-        assert module.nrv_metadata_shape(family, 8, 512) == (2, 8, 2)
+        assert module.prq_scale_unit(family) == (256, 2)
+        assert module.prq_metadata_shape(family, 8, 512) == (2, 8, 2)
         for group in GROUPS:
-            name = module.nrv_codec_name(family, group)
+            name = module.prq_codec_name(family, group)
             assert name == f"{family}_g{group}"
-            codec = module.NRV_DENSE_CODECS[name]
+            codec = module.PRQ_DENSE_CODECS[name]
             assert (codec.payload_bytes, codec.base_bytes) == (
                 seed_bytes[family],
                 256 // group,
             )
-            assert module.nrv_family(name) == family
-            assert module.nrv_group_size(name) == group
-            assert module.nrv_scale_unit(name) == (128, 128 // group)
-            assert module.nrv_metadata_shape(name, 8, 512) == (4, 8, 128 // group)
-    assert module.dense_block_codec("nrv2") == module.NRV_DENSE_CODECS["nrv2"]
+            assert module.prq_family(name) == family
+            assert module.prq_group_size(name) == group
+            assert module.prq_scale_unit(name) == (128, 128 // group)
+            assert module.prq_metadata_shape(name, 8, 512) == (4, 8, 128 // group)
+    assert module.dense_block_codec("prq2") == module.PRQ_DENSE_CODECS["prq2"]
     with pytest.raises(ValueError):
-        module.nrv_codec_name("nrv2", 64)
+        module.prq_codec_name("prq2", 64)
     with pytest.raises(ValueError, match="unsupported"):
-        module.block_codec("nrv2_g32")
+        module.block_codec("prq2_g32")
 
 
 @pytest.mark.parametrize("family,group", CASES, ids=CASE_IDS)
@@ -158,7 +158,7 @@ def test_oracle_matches_expanded_words(family, group):
 
 @pytest.mark.parametrize("group", GROUPS)
 def test_gemv_scale_index_model(group):
-    """_iq2_xs_gemv.IQ2XSGemv._nrv_scale: one byte per K8 group."""
+    """_prq_gemv.PRQGemv._prq_scale: one byte per K8 group."""
     n, k = 24, 512
     scales = _scales(n, k, group, all_scales=True)
     flat = _metadata(scales, group).flatten()
@@ -282,8 +282,8 @@ def test_a16_dispatch_matches_g128(family, group, m, n, k):
 
 
 def _restore_seeds(weight, family, n, k):
-    row_bytes = {"nrv2": 64, "nrv1": 32, "nrv3": 96}[family]
-    dtype = torch.int32 if family == "nrv3" else torch.uint16
+    row_bytes = {"prq2": 64, "prq1": 32, "prq3": 96}[family]
+    dtype = torch.int32 if family == "prq3" else torch.uint16
     return (
         weight.values.cpu()
         .view(n // 128, k // 256, 128, row_bytes)
@@ -296,7 +296,7 @@ def _restore_seeds(weight, family, n, k):
 
 def _a16_tiles(family):
     tiles = [(16, 128, 256), (8, 64, 128), (16, 64, 128), (1, 4, 256)]
-    if family == "nrv2":
+    if family == "prq2":
         tiles.append((16, 128, 64))
     return tiles
 
@@ -308,9 +308,11 @@ def test_storage_and_every_seed_matches_oracle_a16(family, group):
     from ._blockscaled import prepared
 
     # P1 has one seed per K16: K 1024 covers all 65536 seeds.
-    n, k = 1024, 1024 if family == "nrv1" else 512
+    n, k = 1024, 1024 if family == "prq1" else 512
     seeds, scales, reference = _weights(family, n, k, group, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     assert weight.codec == _name(family, group)
     assert torch.equal(_restore_seeds(weight, family, n, k), seeds)
     assert torch.equal(weight.metadata.cpu(), _metadata(scales, group))
@@ -335,9 +337,11 @@ def test_every_seed_and_signed_scale_matches_oracle_a4(family, group):
     from ._blockscaled import prepared
 
     # P1 has one seed per K16: K 1024 covers all 65536 seeds.
-    n, k = 1024, 1024 if family == "nrv1" else 512
+    n, k = 1024, 1024 if family == "prq1" else 512
     seeds, scales, reference = _weights(family, n, k, group, all_scales=True)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     # Six quantizes exactly to E2M1 with an exact unit SF16 scale.
     source = torch.eye(k, dtype=torch.bfloat16, device=device) * 6
     unit = torch.ones(1, dtype=torch.float32, device=device)
@@ -378,7 +382,7 @@ def test_a4_matches_quantized_reference_and_nvfp4(family, group, m, n, k):
     payload, expanded_scales = _expanded_fp4(family, seeds, scales, group)
     unit = torch.ones(1, device=device, dtype=torch.float32)
     compact = blockscaled.pack_weight(
-        seeds.to(device), scales.to(device), recipe=family
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
     )
     expanded = blockscaled.pack_weight(
         payload.to(device),
@@ -415,7 +419,9 @@ def test_m1_graph_replay(family, group, mode):
 
     n, k = 5376, 4096
     seeds, scales, reference = _weights(family, n, k, group)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     reference = reference.to(device)
     source = torch.randn(1, k, device=device, dtype=torch.bfloat16)
     unit = torch.ones(1, device=device, dtype=torch.float32)
@@ -480,7 +486,9 @@ def test_model_shape_gate(family, group, shape, m, mode):
 
     n, k = MODEL_SHAPES[shape]
     seeds, scales, reference = _weights(family, n, k, group)
-    weight = blockscaled.pack_weight(seeds.to(device), scales.to(device), recipe=family)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe=family
+    )
     reference = reference.to(device)
     generator = torch.Generator(device=device).manual_seed(5 + m)
     source = torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=generator)

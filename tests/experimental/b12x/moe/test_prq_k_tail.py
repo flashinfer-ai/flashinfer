@@ -1,4 +1,4 @@
-"""NRV2 MoE K tail in the fused W4A16 loop: G128 FC2 rows with I % 128 == 64 (a
+"""PRQ2 MoE K tail in the fused W4A16 loop: G128 FC2 rows with I % 128 == 64 (a
 partial last G128 group, scales [E,H,ceil(I/128)]).
 
 The A4 planes are linear in K, so the tail needs no storage change. The fused
@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tests.experimental.b12x.moe.test_nrv2_a4_fused import _nvfp4
+from tests.experimental.b12x.moe.test_prq2_a4_fused import _nvfp4
 
 _VALUES = (0.0, -0.0, 2**-9, -(2**-9), 0.03125, -0.03125, 0.0625, -0.0625)
 
@@ -27,8 +27,10 @@ def _raw_weights(e, n, k, group, seed):
 
 
 def _decode(seeds, scales, group):
-    from tests.experimental.b12x.moe.test_nrv2 import decode
+    from tests.experimental.b12x.moe.test_prq2 import decode
 
+    if seeds.dtype == torch.uint8:  # seed bytes -> uint16 seeds
+        seeds = seeds.contiguous().view(torch.uint16)
     k = seeds.shape[-1] * 8
     unit = torch.ones(*seeds.shape[:-1], k // 64, device=seeds.device)
     codes = decode(seeds, unit.to(torch.float8_e4m3fn), 64)
@@ -39,7 +41,7 @@ def _run(activation, tokens, *, h, i, w2_group, a4, block=8):
     from b12x.testing.reference.helpers import require_b12x
     from b12x.moe._shared.kernels.w4a16.host import make_w4a16_packed_buffers
     from b12x.moe._shared.kernels.w4a16.kernel import run_w4a16_moe
-    from b12x.moe._shared.kernels.w4a16.nrv2 import prepare_nrv2_moe_weights
+    from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
 
     device = require_b12x()
     e, topk = 4, 2
@@ -47,10 +49,10 @@ def _run(activation, tokens, *, h, i, w2_group, a4, block=8):
     rows13 = 2 * i if gated else i
     up_seed, up_scale = [x.to(device) for x in _raw_weights(e, rows13, h, 128, 151)]
     down_seed, down_scale = [x.to(device) for x in _raw_weights(e, h, i, w2_group, 152)]
-    prepared = prepare_nrv2_moe_weights(
-        up_seed,
+    prepared = prepare_prq2_moe_weights(
+        up_seed.view(torch.uint8),
         up_scale,
-        down_seed,
+        down_seed.view(torch.uint8),
         down_scale,
         hidden_size=h,
         intermediate_size=i,
@@ -95,7 +97,7 @@ def _run(activation, tokens, *, h, i, w2_group, a4, block=8):
         expert_counts=buffers.expert_counts,
         fast_math=False,
         route_mode="packed",
-        nrv2_a4=a4,
+        prq2_a4=a4,
         route_block_size_m=block,
     ).float()
 
@@ -107,7 +109,7 @@ def _run(activation, tokens, *, h, i, w2_group, a4, block=8):
         for route in range(topk):
             expert = int(ids[token, route])
             hidden = (source[token].double() @ up[expert].double().T).float()
-            if gated:  # NRV2 FC1 rows are up-first: [up, gate]
+            if gated:  # PRQ2 FC1 rows are up-first: [up, gate]
                 gate = hidden[i:]
                 if activation == "gelu_tanh":
                     act = (
@@ -151,17 +153,17 @@ def test_gemma4_g128_fc2_at_i_704_public_api(activation):
     run_w4a16_moe harness above does not drive) and the A4 plan (fused loop)."""
     from b12x.testing.reference.helpers import require_b12x
     from b12x.moe import fused_moe as moe
-    from tests.experimental.b12x.moe.test_nrv2_hybrid import _assert_bf16_bound, _plan
-    from tests.experimental.b12x.moe.test_nrv2_hybrid import _run as _run_api
+    from tests.experimental.b12x.moe.test_prq2_hybrid import _assert_bf16_bound, _plan
+    from tests.experimental.b12x.moe.test_prq2_hybrid import _run as _run_api
 
     device = require_b12x()
     e, h, i, topk = 128, 2816, 704, 8
     up_seed, up_scale = _raw_weights(e, 2 * i, h, 128, 704)
     down_seed, down_scale = _raw_weights(e, h, i, 128, 705)
-    weights = moe.NRV2Weights(
-        w13_seeds=up_seed.to(device),
+    weights = moe.PRQ2Weights(
+        w13_seeds=up_seed.to(device).view(torch.uint8),
         w13_scales=up_scale.to(device),
-        w2_seeds=down_seed.to(device),
+        w2_seeds=down_seed.to(device).view(torch.uint8),
         w2_scales=down_scale.to(device),
     )
     hybrid = moe.prepare_weights(
@@ -221,20 +223,20 @@ def test_gemma4_g128_fc2_at_i_704_public_api(activation):
 def test_planner_keeps_tails_in_the_fused_loop():
     from types import SimpleNamespace
 
-    from b12x.moe.fused_moe._tuning import _nrv_fused_only
+    from b12x.moe.fused_moe._tuning import _prq_fused_only
 
     base = dict(
-        source_format="nrv2", quant_mode="nvfp4", w4a16_scale_format="nrv2_r128"
+        source_format="prq2", quant_mode="nvfp4", w4a16_scale_format="prq2_r128"
     )
-    assert _nrv_fused_only(
+    assert _prq_fused_only(
         SimpleNamespace(**base, hidden_size=2816, intermediate_size=704)
     )
-    assert not _nrv_fused_only(
+    assert not _prq_fused_only(
         SimpleNamespace(**base, hidden_size=2816, intermediate_size=768)
     )
-    assert not _nrv_fused_only(
+    assert not _prq_fused_only(
         SimpleNamespace(
-            **{**base, "w4a16_scale_format": "nrv2_r128_w2g64"},
+            **{**base, "w4a16_scale_format": "prq2_r128_w2g64"},
             hidden_size=2816,
             intermediate_size=704,
         )
@@ -246,10 +248,10 @@ def _plan_weights(h, i, w2_group):
 
     return moe.plan_weights(
         source=moe.PackedSource(
-            format="nrv2",
-            nrv2_group_size=128,
+            format="prq2",
+            prq2_group_size=128,
             w13_layout="w13",
-            nrv2_w2_group_size=w2_group,
+            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode="a4",
@@ -275,10 +277,10 @@ def test_g128_intermediate_tail_capacity_fails_at_plan_time():
     h, i, e = 256, 192, 4
     up_seed, up_scale = _raw_weights(e, 2 * i, h, 128, 151)
     down_seed, down_scale = _raw_weights(e, h, i, 128, 152)
-    weights = moe.NRV2Weights(
-        w13_seeds=up_seed.to(device),
+    weights = moe.PRQ2Weights(
+        w13_seeds=up_seed.to(device).view(torch.uint8),
         w13_scales=up_scale.to(device),
-        w2_seeds=down_seed.to(device),
+        w2_seeds=down_seed.to(device).view(torch.uint8),
         w2_scales=down_scale.to(device),
     )
     experts = moe.prepare_weights(plan=_plan_weights(h, i, None), weights=weights)
