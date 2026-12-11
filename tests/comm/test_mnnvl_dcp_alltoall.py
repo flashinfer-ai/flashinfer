@@ -28,7 +28,6 @@ Run:
 
 import socket
 
-import pynvml
 import pytest
 import torch
 
@@ -41,9 +40,9 @@ from flashinfer.comm import (
 from flashinfer.comm.mapping import Mapping
 from flashinfer.comm.mnnvl import MnnvlMemory, MpiComm
 
-from .conftest import mnnvl_available
+from .conftest import init_nvml, mnnvl_available
 
-pynvml.nvmlInit()
+init_nvml()
 
 
 # ─── SM90+ gate ──────────────────────────────────────────────────────────

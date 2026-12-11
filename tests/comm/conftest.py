@@ -62,7 +62,30 @@ def pytest_sessionfinish(session, exitstatus):
 Shared test utilities for comm tests.
 """
 
+import contextlib
+
+import pynvml
+import torch
+
 from flashinfer.comm.mnnvl import MnnvlMemory
+
+# What NVML raises on a host without an NVIDIA driver.
+_NO_NVIDIA_DRIVER = (
+    pynvml.NVMLError_LibraryNotFound,
+    pynvml.NVMLError_DriverNotLoaded,
+)
+
+
+def init_nvml() -> None:
+    """Initialize NVML for a test module, unless the host has no NVIDIA driver.
+
+    pytest imports a module to collect its tests, and CI may collect on a
+    host without a GPU (a plan job on a CPU node). There nvmlInit() raises
+    and the whole module fails to collect; mnnvl_available() reports no MNNVL
+    instead, which skips its tests.
+    """
+    with contextlib.suppress(*_NO_NVIDIA_DRIVER):
+        pynvml.nvmlInit()
 
 
 def mnnvl_available() -> bool:
@@ -71,7 +94,12 @@ def mnnvl_available() -> bool:
     Handle exchange uses either FABRIC handles or POSIX fds over SCM_RIGHTS
     sockets, so no extra container capability (e.g. SYS_PTRACE) is required.
     """
-    return MnnvlMemory.supports_mnnvl()
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return MnnvlMemory.supports_mnnvl()
+    except _NO_NVIDIA_DRIVER:
+        return False
 
 
 def _default_dist_init_method() -> str:
