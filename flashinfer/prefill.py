@@ -1083,10 +1083,16 @@ def get_batch_prefill_module(backend, *args, external_cuda_device_type=None):
 
 
 @functools.cache
-def get_batch_prefill_jit_module(module_name: str, jit_module: Any):
-    plan_func = jit_module.plan
-    workspace_size_func = getattr(jit_module, "workspace_size", None)
-    ragged_run_func = jit_module.ragged_run
+def get_batch_prefill_jit_module(
+    module_name: str, jit_module: Any, *, external_cuda_device_type=None
+):
+    plan_func = bind_external_cuda_ffi(jit_module.plan, external_cuda_device_type)
+    workspace_size_func = bind_external_cuda_ffi(
+        getattr(jit_module, "workspace_size", None), external_cuda_device_type
+    )
+    ragged_run_func = bind_external_cuda_ffi(
+        jit_module.ragged_run, external_cuda_device_type
+    )
     paged_run_func = jit_module.paged_run
 
     # torch library for ragged_run
@@ -7913,6 +7919,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             backend,
             custom_jit=jit_args is not None,
             batch_invariant=batch_invariant,
+            allow_custom_jit=True,
         )
         self._batch_invariant = None
         if batch_invariant:
@@ -7945,6 +7952,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._jit_module = get_batch_prefill_jit_module(
                 jit_args[0],
                 get_customize_batch_prefill_module(backend, *jit_args, **jit_kwargs),
+                external_cuda_device_type=self._external_cuda_device_type,
             )
             # jit_args[7] is additional_tensor_names from gen_customize_batch_prefill_module
             self._jit_additional_tensor_names = list(jit_args[7])

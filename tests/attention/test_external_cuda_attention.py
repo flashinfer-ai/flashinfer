@@ -116,3 +116,104 @@ def test_external_cuda_attention(attention_device, kind):
     scores = torch.einsum("qhd,khd->qhk", q_cpu.float(), k_ref) / (width**0.5)
     expected = torch.einsum("qhk,khd->qhd", scores.softmax(-1), v_ref)
     torch.testing.assert_close(result.cpu().float(), expected, atol=0.015, rtol=0.015)
+
+
+def test_external_cuda_custom_ragged_prefill_graph(attention_device):
+    device = attention_device
+    queries, tokens, heads, width = 5, 19, 2, 64
+    dtype = torch.bfloat16
+    rng = torch.Generator().manual_seed(29)
+    q_cpu = torch.randn(queries, heads, width, generator=rng, dtype=dtype)
+    k_cpu = torch.randn(tokens, heads, width, generator=rng, dtype=dtype)
+    v_cpu = torch.randn(tokens, heads, width, generator=rng, dtype=dtype)
+    q_indptr = torch.tensor([0, queries], dtype=torch.int32)
+    kv_indptr = torch.tensor([0, tokens], dtype=torch.int32)
+    limits = torch.tensor([2, 2, 8, 8, 19], dtype=torch.int32)
+    replay_limits = torch.tensor([4, 4, 11, 11, 16], dtype=torch.int32)
+    variant = r"""
+struct KeyLimit : AttentionVariantBase {
+  static constexpr bool use_softmax = true;
+  uint32_t qo_len, window_left;
+  float sm_scale_log2;
+
+  template <typename Params>
+  __device__ __host__ KeyLimit(const Params& params, uint32_t batch_idx, uint8_t*)
+      : qo_len(params.get_qo_len(batch_idx)),
+        window_left(params.get_kv_len(batch_idx)),
+        sm_scale_log2(params.sm_scale * math::log2e) {}
+
+  REGISTER_LOGITS_MASK(params, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx, {
+    return qo_idx < qo_len && kv_idx < static_cast<uint32_t>(params.key_limit[qo_idx]);
+  })
+};
+"""
+    jit_args = [
+        "external_cuda_test_key_limit",
+        dtype,
+        dtype,
+        dtype,
+        torch.int32,
+        width,
+        width,
+        ["key_limit"],
+        ["int32_t"],
+        ["sm_scale"],
+        ["double"],
+        "KeyLimit",
+        variant,
+    ]
+    scale = width**-0.5
+    scores = torch.einsum("qhd,khd->qhk", q_cpu.float(), k_cpu.float()) * scale
+
+    def reference(key_limit):
+        mask = torch.arange(tokens) < key_limit[:, None]
+        probs = scores.masked_fill(~mask[:, None, :], -torch.inf).softmax(-1)
+        return torch.einsum("qhk,khd->qhd", probs, v_cpu.float())
+
+    stream = torch.Stream(device=device)
+    with stream:
+        workspace = torch.empty(8 * 1024 * 1024, dtype=torch.uint8, device=device)
+        q, k, v = (tensor.to(device) for tensor in (q_cpu, k_cpu, v_cpu))
+        device_limits = limits.to(device)
+        out = torch.empty_like(q)
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace,
+            backend="fa2",
+            jit_args=jit_args,
+            variant_owns_mask=True,
+            use_cuda_graph=True,
+            qo_indptr_buf=torch.empty_like(q_indptr, device=device),
+            kv_indptr_buf=torch.empty_like(kv_indptr, device=device),
+        )
+        wrapper.plan(
+            q_indptr,
+            kv_indptr,
+            heads,
+            heads,
+            width,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+        )
+        assert wrapper.run(q, k, v, device_limits, scale, out=out) is out
+        stream.synchronize()
+        torch.testing.assert_close(
+            out.cpu().float(), reference(limits), atol=0.015, rtol=0.015
+        )
+
+        def forward():
+            return wrapper.run(q, k, v, device_limits, scale, out=out)
+
+        if device.type == "cuda":
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                forward()
+        else:
+            graph = torch.get_device_module(device).CUDAGraph()
+            assert graph.capture(forward) is out
+        device_limits.copy_(replay_limits)
+        graph.replay()
+        stream.synchronize()
+        torch.testing.assert_close(
+            out.cpu().float(), reference(replay_limits), atol=0.015, rtol=0.015
+        )
+        graph.reset()

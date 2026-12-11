@@ -33,7 +33,8 @@ def register_external_cuda_device(
     and keep the storage live while the view exists. The caller orders
     asynchronous work and keeps the backing tensors live through graph replay.
 
-    The standard FA2 ragged and paged attention wrappers use this registration.
+    The standard FA2 ragged and paged attention wrappers and custom FA2
+    ragged prefill variants use this registration.
     """
     if (
         device_type in ("cpu", "cuda", "meta")
@@ -54,13 +55,20 @@ def get_external_cuda_runtime(device: torch.device):
 
 
 def resolve_attention_backend(
-    device: torch.device, backend: str, *, custom_jit: bool, batch_invariant: bool
+    device: torch.device,
+    backend: str,
+    *,
+    custom_jit: bool,
+    batch_invariant: bool,
+    allow_custom_jit: bool = False,
 ) -> tuple[str, str | None]:
     if get_external_cuda_runtime(device) is None:
         return backend, None
-    if backend not in ("auto", "fa2") or custom_jit or batch_invariant:
+    if backend not in ("auto", "fa2") or batch_invariant:
+        raise ValueError("An external CUDA device requires the FA2 attention backend")
+    if custom_jit and not allow_custom_jit:
         raise ValueError(
-            "An external CUDA device requires the standard FA2 attention backend"
+            "Custom JIT on an external CUDA device is supported only for ragged FA2 prefill"
         )
     return "fa2", device.type
 
