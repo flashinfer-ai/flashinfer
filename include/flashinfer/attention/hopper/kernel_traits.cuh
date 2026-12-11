@@ -39,6 +39,24 @@ struct SharedStorageQKVO {
   };
 };
 
+template <typename MainloopPipeline, class DTypeQ, class DTypeKV, class DTypeOut, class IdType,
+          int CTA_KV, class SmemLayoutQ, class SmemLayoutK, class SmemLayoutV, class SmemLayoutO,
+          int BIAS_ELEMS>
+struct SharedStorageQKVOBias
+    : SharedStorageQKVO<MainloopPipeline, DTypeQ, DTypeKV, DTypeOut, IdType, CTA_KV, SmemLayoutQ,
+                        SmemLayoutK, SmemLayoutV, SmemLayoutO> {
+  // Relative-bias tiles, one per K pipeline stage.
+  cute::array_aligned<DTypeQ, BIAS_ELEMS> smem_bias;
+};
+
+// A variant opts into the staged relative bias of the paged mainloop with
+// `static constexpr bool use_rel_bias = true;`.
+template <typename Variant, typename = void>
+struct variant_uses_rel_bias : std::false_type {};
+template <typename Variant>
+struct variant_uses_rel_bias<Variant, std::void_t<decltype(Variant::use_rel_bias)>>
+    : std::bool_constant<Variant::use_rel_bias> {};
+
 template <bool USE_TMA_LOAD_KV, int HEAD_DIM_QK_, int HEAD_DIM_VO_, int CTA_Q_, int CTA_KV_,
           int NUM_STAGES_, typename DTypeQ_, typename DTypeKV_, typename DTypeO_, typename IdType_,
           typename AttentionVariant_>
@@ -115,8 +133,19 @@ struct AttentionKernelTraits {
                          typename cutlass::PipelineAsync<NUM_STAGES>>;
   using PipelineState = typename cutlass::PipelineState<NUM_STAGES>;
 
-  using SharedStorage = SharedStorageQKVO<MainloopPipeline, DTypeQ, DTypeKV, DTypeO, IdType, CTA_KV,
-                                          SmemLayoutQ, SmemLayoutK, SmemLayoutV, SmemLayoutO>;
+  static constexpr bool USE_REL_BIAS = variant_uses_rel_bias<AttentionVariant>::value;
+  // The bias table is sheared in 128-row query tiles (see SparseCollectiveMainloop::load).
+  static_assert(!USE_REL_BIAS || CTA_Q == 128, "relative bias needs 128-row query tiles");
+  // 8 elements of padding put the 8 rows of a warp's 4-byte bias reads in distinct banks.
+  static constexpr int BIAS_ROW = CTA_KV + 8;
+  static constexpr int BIAS_STAGE = CTA_Q * BIAS_ROW;
+
+  using SharedStorage = std::conditional_t<
+      USE_REL_BIAS,
+      SharedStorageQKVOBias<MainloopPipeline, DTypeQ, DTypeKV, DTypeO, IdType, CTA_KV, SmemLayoutQ,
+                            SmemLayoutK, SmemLayoutV, SmemLayoutO, BIAS_STAGE * NUM_STAGES>,
+      SharedStorageQKVO<MainloopPipeline, DTypeQ, DTypeKV, DTypeO, IdType, CTA_KV, SmemLayoutQ,
+                        SmemLayoutK, SmemLayoutV, SmemLayoutO>>;
 };
 
 }  // namespace flashinfer

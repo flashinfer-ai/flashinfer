@@ -12,6 +12,7 @@
 #include <cutlass/numeric_conversion.h>
 #include <cutlass/numeric_types.h>
 
+#include "utils.cuh"
 #include "variants.cuh"
 
 namespace flashinfer {
@@ -61,6 +62,51 @@ CUTLASS_DEVICE void mma_f16(
     pipeline.consumer_wait(smem_pipe_read, barrier_token);
   };
 
+  // Adds the bias tile the producer loaded with K (`stage`) to the unscaled logits. It runs before
+  // the variant's transform and the masks, which overwrite whatever the table holds at masked
+  // positions; only tiles that cross the band's edges compare per element.
+  [[maybe_unused]] auto apply_rel_bias = [&](auto& tSrS, int kv_tile, int stage) {
+    if constexpr (Ktraits::USE_REL_BIAS) {
+      auto const& ap = mainloop_params.additional_params;
+      const int extent = static_cast<int>(ap.rel_extent);
+      if (!rel_bias_tile_in_band<CTA_Q, CTA_KV>(q_tile_idx, kv_tile, qo_len, kv_len, extent)) {
+        return;
+      }
+      const float inv_sm_scale = 1.f / static_cast<float>(ap.sm_scale);
+      DTypeQ const* sB = shared_storage.smem_bias.data() + stage * Ktraits::BIAS_STAGE;
+      const int dist0 = kv_len - qo_len + q_tile_idx * CTA_Q - kv_tile * CTA_KV;
+      const int dist_max = dist0 + std::min(CTA_Q, qo_len - q_tile_idx * CTA_Q) - 1;
+      // Causal masking hides negative distances, so only the far edge needs checks then.
+      const bool whole = dist_max < extent && (CAUSAL || dist0 - (CTA_KV - 1) >= 0);
+      Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_QKD{}));
+      Tensor tScS = threadMmaQK.partition_C(cS);
+      cutlass::NumericArrayConverter<float, DTypeQ, 2> to_float;
+      // Accumulator values 2j and 2j + 1 are adjacent columns of one row, the first even.
+      auto add = [&](auto check) {
+#pragma unroll
+        for (int i = 0; i < size(tSrS); i += 2) {
+          int r = get<0>(tScS(i)), c = get<1>(tScS(i));
+          auto b = to_float(
+              *reinterpret_cast<cutlass::Array<DTypeQ, 2> const*>(sB + r * Ktraits::BIAS_ROW + c));
+          int dist = dist0 + r - c;
+          if (!decltype(check)::value ||
+              static_cast<unsigned>(dist) < static_cast<unsigned>(extent)) {
+            tSrS(i) = fmaf(b[0], inv_sm_scale, tSrS(i));
+          }
+          if (!decltype(check)::value ||
+              static_cast<unsigned>(dist - 1) < static_cast<unsigned>(extent)) {
+            tSrS(i + 1) = fmaf(b[1], inv_sm_scale, tSrS(i + 1));
+          }
+        }
+      };
+      if (whole) {
+        add(std::false_type{});
+      } else {
+        add(std::true_type{});
+      }
+    }
+  };
+
   tiled_mma_pv.accumulate_ = GMMA::ScaleOut::Zero;
   int kv_tile_idx = kv_tile_idx_count - 1;
 
@@ -88,6 +134,7 @@ CUTLASS_DEVICE void mma_f16(
     }
   }
   warpgroup_wait<0>();
+  apply_rel_bias(tSrS, kv_tile_idx, smem_pipe_read_k.index());
   pipeline_k.consumer_release(smem_pipe_read_k);
   ++smem_pipe_read_k;
 
@@ -195,6 +242,7 @@ CUTLASS_DEVICE void mma_f16(
                                          tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
     WarpScheduler::barrier_arrive();
     warpgroup_wait<1>();
+    apply_rel_bias(tSrS, kv_tile_idx_decrement(kv_tile_idx), smem_pipe_read_k.index());
     pipeline_k.consumer_release(smem_pipe_read_k);  // release K
     Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_QKD{}));
     Tensor tScS = threadMmaQK.partition_C(cS);
@@ -240,6 +288,7 @@ CUTLASS_DEVICE void mma_f16(
                                          tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
     WarpScheduler::barrier_arrive();
     warpgroup_wait<1>();
+    apply_rel_bias(tSrS, kv_tile_idx_decrement(kv_tile_idx), smem_pipe_read_k.index());
     pipeline_k.consumer_release(smem_pipe_read_k);  // release K
                                                     // #pragma unroll
     Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_QKD{}));
@@ -287,6 +336,7 @@ CUTLASS_DEVICE void mma_f16(
                                            tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
       WarpScheduler::barrier_arrive();
       warpgroup_wait<1>();
+      apply_rel_bias(tSrS, kv_tile_idx - 1, smem_pipe_read_k.index());
       pipeline_k.consumer_release(smem_pipe_read_k);  // release K
       Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_QKD{}));
       Tensor tScS = threadMmaQK.partition_C(cS);
