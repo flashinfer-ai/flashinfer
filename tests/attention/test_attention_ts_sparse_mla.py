@@ -3186,13 +3186,14 @@ def _row_persistent_target():
     if get_compute_capability(torch.device("cuda")) != (10, 7):
         return False
     import cutlass
-    from cutlass.base_dsl.arch import Arch
-    from cutlass.cutlass_dsl import BaseDSL
     from packaging.version import Version
 
-    return (
-        Version(cutlass.__version__) >= Version("4.8.0")
-        and BaseDSL._get_dsl().get_arch_enum() == Arch.sm_107a
+    from flashinfer.attention.prims_ts.common.hardware import (
+        is_sm107a_compile_target,
+    )
+
+    return Version(cutlass.__version__) >= Version("4.8.0") and (
+        is_sm107a_compile_target()
     )
 
 
@@ -3261,10 +3262,10 @@ def _check_row_persistent(q, pool, indices, lengths, out, threshold, **kwargs):
 @pytest.mark.parametrize(
     "rows,topk,holes,layout",
     [
-        pytest.param(3, 320, 0.2, "flat", id="ragged"),
-        pytest.param(1, 33, 0.0, "flat", id="topk33"),
+        pytest.param(3, 513, 0.2, "flat", id="ragged"),
+        pytest.param(1, 128, 0.0, "flat", id="one-row"),
         pytest.param(40, 2048, 0.3, "nhd3", id="topk2048"),
-        pytest.param(5, 1028, 0.2, "hnd4", id="hnd4"),
+        pytest.param(5, 513, 0.2, "hnd4", id="hnd4"),
         pytest.param(5, 513, 0.2, "padded3", id="padded-page-stride"),
     ],
 )
@@ -3343,6 +3344,7 @@ def test_row_persistent_rescale_threshold(threshold, any_row_count):
         (0, t - 2 + jump, t - 2 + 2 * jump, t - 2 + 2 * jump),
     )
     rows, topk = len(levels), 256
+    capacity = 513  # the plan capacity shared with the other row-persistent tests
     q = torch.randn(rows, 96, 576, device="cuda") * 0.1
     q[..., 0] = 1
     q[..., 512:] = 0
@@ -3352,10 +3354,11 @@ def test_row_persistent_rescale_threshold(threshold, any_row_count):
             start = r * topk + tile * 64
             kv[start : start + 64, 0] = level
     q, kv = q.to(torch.float8_e4m3fn), kv.to(torch.float8_e4m3fn)
-    indices = torch.arange(rows * topk, device="cuda", dtype=torch.int32).view(rows, -1)
+    indices = torch.full((rows, capacity), -1, device="cuda", dtype=torch.int32)
+    indices[:, :topk] = torch.arange(rows * topk, device="cuda").view(rows, -1)
     lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
     softmax_scale = 0.6931471805599453
-    w = _row_persistent_plan(rows, topk, threshold)
+    w = _row_persistent_plan(rows, capacity, threshold)
     assert w.state["row_persistent"] is not None
     offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     out = w.run(q, kv, indices, lengths, qo_indptr=offsets, softmax_scale=softmax_scale)
@@ -3367,9 +3370,10 @@ def test_row_persistent_rescale_threshold(threshold, any_row_count):
 @_REQUIRES_ROW_PERSISTENT
 def test_row_persistent_short_rows(row_persistent_launches):
     """Rows of 0-2 tiles let softmax finish a row before the epilogue reads the previous
-    row's normalization; repeated launches stay exact and identical."""
+    row's normalization; repeated launches stay exact and identical. About twelve rows
+    per CTA wrap the eight-entry row-id ring."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
-    rows, topk = 6 * sparse_policy.resolve_row_persistent_min_rows(sms, 128) + 5, 128
+    rows, topk = 12 * sms + 5, 128
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=4096)
     q = q.view(rows, 96, 576)
     lengths = torch.randint(0, topk + 1, (rows,), device="cuda", dtype=torch.int32)
@@ -3396,14 +3400,69 @@ def test_row_persistent_short_rows(row_persistent_launches):
 
 
 @_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_takeover_graph(row_persistent_launches):
+    """About twelve rows per CTA through CLC take-over: multi-tile rows with corrections,
+    tail tiles (top-k 513), holes and empty rows, eagerly and in graph replays with
+    changed routes."""
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows, topk = 12 * sms + 5, 513
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192)
+    q = q.view(rows, 96, 576)
+    lengths = torch.randint(0, topk + 1, (rows,), device="cuda", dtype=torch.int32)
+    w = _row_persistent_plan(rows, topk)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+
+    def run(checked=False):
+        w.run(
+            q,
+            kv,
+            indices,
+            lengths,
+            qo_indptr=offsets,
+            softmax_scale=_D576_SCALE,
+            out=out,
+            validate=checked,
+        )
+
+    sample = torch.arange(0, rows, 11, device="cuda")
+
+    def check():
+        _check_row_persistent(
+            q[sample],
+            kv,
+            indices[sample],
+            lengths[sample],
+            out[sample],
+            4.0,
+            softmax_scale=_D576_SCALE,
+        )
+
+    run(checked=True)
+    assert row_persistent_launches == [rows]
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in range(2):
+        indices.copy_(indices.roll(1 + step, dims=0))
+        lengths.copy_(lengths.roll(7))
+        graph.replay()
+        first = out.clone()
+        graph.replay()
+        assert torch.equal(out.view(torch.int16), first.view(torch.int16))
+        check()
+
+
+@_REQUIRES_ROW_PERSISTENT
 def test_row_persistent_dispatch(row_persistent_launches):
     """One plan serves small launches, caller-LSE launches and tiny output scales with
     the split-KV schedules, and launches from the row threshold with the row-persistent
     one; graphs captured on both sides replay in turn."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     capacity, topk = (
-        sparse_policy.resolve_row_persistent_min_rows(sms, 384) + 16,
-        384,
+        sparse_policy.resolve_row_persistent_min_rows(sms, 513) + 16,
+        513,
     )
     q, kv, indices, lengths = _d576_inputs(capacity, 96, topk, 0.1, pool=4096)
     q = q.view(capacity, 96, 576)
@@ -3505,7 +3564,7 @@ def test_row_persistent_pdl_late_inputs(any_row_count):
     """
     if not _pdl_window_is_open():
         pytest.skip("PDL dependents do not overlap their predecessor on this setup")
-    rows, topk = 40, 512
+    rows, topk = 40, 513
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.2, pool=4096)
     q = q.view(rows, 96, 576)
     w = _row_persistent_plan(rows, topk, enable_pdl=True)

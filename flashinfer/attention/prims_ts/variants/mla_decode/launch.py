@@ -40,7 +40,7 @@ from typing import Any, Optional, cast
 
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 2"
-# The row-persistent kernel uses sm_107a-only tcgen05 forms.
+# The row-persistent kernel is built for sm_107a (see is_sm107a_compile_target).
 ROW_PERSISTENT_COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3 --gpu-arch sm_107a"
 MLA_LATENT_DIM = 512
 MLA_ROPE_DIM = 64
@@ -126,7 +126,7 @@ class RowPersistentCompileSpec:
 
     device_index: int
     max_topk: int
-    headroom: float
+    rescale_threshold_log2: float
     enable_pdl: bool
 
 
@@ -357,7 +357,7 @@ def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
 
     return compile_row_persistent(
         compile_spec.max_topk,
-        compile_spec.headroom,
+        compile_spec.rescale_threshold_log2,
         compile_spec.enable_pdl,
         ROW_PERSISTENT_COMPILE_OPTIONS,
     )
@@ -670,7 +670,7 @@ def make_row_persistent_compile_spec(
 ) -> RowPersistentCompileSpec:
     index = device.index if device.index is not None else torch.cuda.current_device()
     return RowPersistentCompileSpec(
-        index, profile.max_topk, profile.headroom, enable_pdl
+        index, profile.max_topk, profile.rescale_threshold_log2, enable_pdl
     )
 
 

@@ -18,6 +18,7 @@ import math
 import torch
 from dataclasses import replace
 from ...common.attention_args import validate_positive_int
+from ...common.hardware import is_sm107a_compile_target
 from ...common.scales import GlobalScale
 from ...common.tensors import resolve_cuda_device, validate_runtime_device
 from ...common.workspace import append_workspace_section
@@ -431,13 +432,8 @@ def resolve_sparse_mla_plan(
             # SM107 schedules assume the SM107 kernel resources gated on the
             # compile target; an sm_100f build keeps the generic schedule.
             compute_capability = None
-    native_sm107_target = False
-    if compute_capability == (10, 7):
-        from cutlass.base_dsl.arch import Arch
-        from cutlass.cutlass_dsl import BaseDSL
-
-        # The row-persistent kernel uses sm_107a-only tcgen05 forms.
-        native_sm107_target = BaseDSL._get_dsl().get_arch_enum() == Arch.sm_107a
+    # The row-persistent kernel is built and validated for sm_107a only.
+    native_sm107_target = compute_capability == (10, 7) and is_sm107a_compile_target()
     profile = select_sparse_mla_profile(
         rows=max_rows,
         heads=num_qo_heads,
@@ -607,12 +603,6 @@ def resolve_sparse_mla_plan(
         max_q_len=1,
         packed_query=False,
     )
-    sections = {}
-    byte_end = 0
-    buffers = [
-        ("core", (core_bytes,), torch.int8),
-        ("public_lse", (max_rows, num_qo_heads), torch.float32),
-    ]
     row_persistent = select_sparse_mla_row_persistent(
         rows=max_rows,
         heads=num_qo_heads,
@@ -633,7 +623,12 @@ def resolve_sparse_mla_plan(
         native_sm107_target=native_sm107_target,
         sm_count=sm_count,
     )
-    for name, shape, dtype in buffers:
+    sections = {}
+    byte_end = 0
+    for name, shape, dtype in (
+        ("core", (core_bytes,), torch.int8),
+        ("public_lse", (max_rows, num_qo_heads), torch.float32),
+    ):
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
     return (
         device,

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TMA loads of the KV gather warps: Gather4 of 8 pool rows and a tiled row window."""
+"""TMA loads: Gather4 of 8 pool rows (KV gather warps) and a tiled row window (Q load warp)."""
 
 import cutlass
 import cutlass.cute as cute

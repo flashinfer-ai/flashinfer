@@ -951,7 +951,7 @@ class BatchSparseMLADecodePagedTSWrapper:
                 total_q=rows if state["packed_query"] else None,
                 out_dtype=torch.bfloat16,
             )
-        if select_row_persistent_launch(
+        if state["row_persistent"] is not None and select_row_persistent_launch(
             state["row_persistent"],
             rows=rows,
             has_lse=lse is not None,

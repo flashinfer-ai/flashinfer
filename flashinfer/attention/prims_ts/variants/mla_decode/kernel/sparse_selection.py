@@ -1233,12 +1233,13 @@ ROW_PERSISTENT_MAX_TOPK = 2048
 
 @dataclass(frozen=True)
 class RowPersistentProfile:
-    """Row-persistent schedule of one plan: its compile key (``max_topk``,
-    ``headroom``) and the smallest launch, in query rows, that uses it."""
+    """Row-persistent schedule of one plan: its compile key (``max_topk``, the
+    canonical ``softmax_rescale_threshold_log2``) and the smallest launch, in query
+    rows, that uses it."""
 
     min_rows: int
     max_topk: int
-    headroom: float
+    rescale_threshold_log2: float
 
 
 def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:

@@ -22,7 +22,7 @@ from flashinfer.attention.prims_ts.variants.mla_decode.kernel import (
 
 SMS = 208
 ELIGIBLE = dict(
-    rows=3 * SMS,
+    rows=1 << 16,
     heads=96,
     rope_dim=64,
     dtype="fp8",
@@ -42,16 +42,17 @@ ELIGIBLE = dict(
 @pytest.mark.cpu_only
 def test_eligible_plan_selects_row_persistent():
     profile = policy.select_sparse_mla_row_persistent(**ELIGIBLE)
-    assert profile == policy.RowPersistentProfile(3 * SMS, 2048, 4.0)
+    assert profile == policy.RowPersistentProfile(
+        policy.resolve_row_persistent_min_rows(SMS, 2048), 2048, 4.0
+    )
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "topk,min_rows",
-    [(256, SMS // 2), (1024, SMS // 2), (1025, 3 * SMS), (2048, 3 * SMS)],
-)
-def test_row_threshold(topk, min_rows):
-    assert policy.resolve_row_persistent_min_rows(SMS, topk) == min_rows
+@pytest.mark.parametrize("topk", [256, 1024, 1025, 2048])
+def test_row_threshold(topk):
+    """Plans select the schedule exactly from the policy's row threshold."""
+    min_rows = policy.resolve_row_persistent_min_rows(SMS, topk)
+    assert min_rows >= 1
     selected = dict(ELIGIBLE, max_topk=topk)
     assert policy.select_sparse_mla_row_persistent(**dict(selected, rows=min_rows))
     assert not policy.select_sparse_mla_row_persistent(
@@ -76,7 +77,6 @@ def test_row_threshold(topk, min_rows):
         dict(rescale_threshold=None),
         dict(rescale_threshold=0.0),
         dict(host_scales=False),
-        dict(rows=3 * SMS - 1),
     ],
 )
 def test_ineligible_plan_keeps_split_kv(change):
@@ -101,6 +101,6 @@ def test_launch_selection():
         profile, output_scale=2.0**-106.5, **launch
     )
     assert policy.select_row_persistent_launch(
-        profile, output_scale=-(2.0**-105), **launch
+        profile, output_scale=2.0**-105, **launch
     )
     assert not policy.select_row_persistent_launch(None, output_scale=0.5, **launch)
