@@ -1974,7 +1974,9 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     are compressed entries into ``compressed_kv_cache``. ``sparse_topk_lens``
     gives the total active sparse length for each query token and must include
     the fixed 128 SWA entries. ``seq_lens`` provides the original KV sequence
-    length for the SWA validity window.
+    length for the SWA validity window. With ``swa_topk_lens``, the launcher
+    dispatches each metadata row as a single-query request. This mode is
+    incompatible with RopeQuant because SWA lengths omit absolute query positions.
 
     On SM120/SM121, this calls the packed sparse backend. ``swa_kv_cache`` is
     the required packed uint8 SWA pool: 584 bytes per token for FP8, 528 for
@@ -2133,8 +2135,8 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         replaced by ``extra_sparse_topk_lens``.
     seq_lens : Optional[torch.Tensor]
         Original KV sequence lengths, shape ``[batch_size]`` INT32. Required
-        by ``trtllm-gen`` and by compressed-page-aligned HCA metadata
-        conversion. ``backend="cake"`` derives the per-token SWA validity
+        by ``trtllm-gen`` without ``swa_topk_lens`` and by compressed-page-aligned HCA
+        metadata conversion. ``backend="cake"`` derives the per-token SWA validity
         window from it (see above) and binds it, with ``cum_seq_lens_q`` /
         ``max_q_len`` / the dense batch layout, to every kernel variant.
     out : Optional[torch.Tensor]
@@ -2176,6 +2178,12 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         Active SWA segment lengths, shape ``[sum_q]`` INT32. On SM120/SM121
         these are sparse-segment lengths. HCA requires them as its per-row
         visible sliding-window lengths in the range 0 through 128.
+        TRTLLM-GEN accepts a contiguous INT32 tensor of shape
+        ``[metadata_rows]`` on the query device, with values in [1, 128].
+        Optional ``seq_lens`` is checked against the original request batch.
+        With trailing query padding, only the metadata prefix is dispatched
+        and returned as a flattened view. At least one metadata row is required.
+        ``FLASHINFER_VALIDATE_INPUTS=1`` checks values outside CUDA graph capture.
     extra_sparse_indices : Optional[torch.Tensor]
         Optional SM120/SM121 compressed segment indices into
         ``compressed_kv_cache``. With ``backend="cake"``, the separate
@@ -2283,7 +2291,8 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         Caller-owned, zero-initialized ``uint8`` buffer for the TRTLLM-GEN
         multi-CTA KV split semaphores, sized by
         :func:`flashinfer.utils.get_trtllm_gen_multi_ctas_kv_counter_bytes`
-        (``batch_size``, ``num_heads``, SM count). The kernel resets the
+        (``batch_size``, ``num_heads``, SM count). With ``swa_topk_lens``, use
+        the metadata row count as batch size and the query head count. The kernel resets the
         counters at the end of every launch, so one buffer can be reused across
         launches and CUDA-graph replays. When ``None`` (default) a fresh buffer
         is allocated per call, which is not CUDA-graph friendly. Only used by
@@ -2398,6 +2407,11 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         raise ValueError("dsv4_output_scale requires dsv4_inv_rope_cos_sin_cache")
     if rope_quant and backend != "trtllm-gen":
         raise ValueError("DSv4 RopeQuant requires backend='trtllm-gen'")
+    if rope_quant and swa_topk_lens is not None:
+        raise ValueError(
+            "swa_topk_lens cannot be combined with dsv4_inv_rope_cos_sin_cache: "
+            "per-row SWA lengths do not provide absolute query positions"
+        )
 
     if backend != "trtllm-gen" and (
         remapped_sparse_indices_buffer is not None
@@ -2685,23 +2699,23 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         )
 
     if backend != "cake":
-        if (
-            swa_topk_lens is not None
-            or extra_sparse_indices is not None
-            or extra_sparse_topk_lens is not None
-        ):
+        if extra_sparse_indices is not None or extra_sparse_topk_lens is not None:
             raise ValueError(
-                "swa_topk_lens, extra_sparse_indices, and extra_sparse_topk_lens "
+                "extra_sparse_indices and extra_sparse_topk_lens "
                 "are only supported on SM120/SM121 and by backend='cake'"
             )
         if sparse_topk_lens_offset != 0:
             raise ValueError(
                 "sparse_topk_lens_offset is only supported by backend='cake'"
             )
-        if sparse_topk_lens is None or compressed_kv_cache is None or seq_lens is None:
+        if (
+            sparse_topk_lens is None
+            or compressed_kv_cache is None
+            or (seq_lens is None and swa_topk_lens is None)
+        ):
             raise ValueError(
                 f"backend={backend!r} requires compressed_kv_cache, "
-                "sparse_topk_lens, and seq_lens"
+                "sparse_topk_lens, and either seq_lens or swa_topk_lens"
             )
         cake_lens = sparse_topk_lens
     else:
@@ -2776,11 +2790,12 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         # (route-dependent output base phase, see cake_dsv4._OUT_PHASE_BY_ROUTE).
         out = torch.empty(expected_out_shape, dtype=torch.bfloat16, device=query.device)
 
-    check_shape_dtype_device(
-        seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
-    )
+    if seq_lens is not None:
+        check_shape_dtype_device(
+            seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
+        )
     validate_sync_inputs = _validate_dsv4_sync_checks(query.device)
-    if validate_sync_inputs:
+    if validate_sync_inputs and seq_lens is not None:
         if cum_seq_lens_q is None:
             q_lens = seq_lens.new_full((batch_size,), q_len_per_request)
         else:
@@ -2843,7 +2858,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                 "padded query rows are not supported together with "
                 "dsv4_inv_rope_cos_sin_cache"
             )
-        if cum_seq_lens_q is None:
+        if swa_topk_lens is None and cum_seq_lens_q is None:
             if metadata_rows % q_len_per_request:
                 raise ValueError(
                     "dense padded queries must pad whole requests: "
@@ -2851,7 +2866,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                     f"q_len {q_len_per_request}"
                 )
             batch_size = metadata_rows // q_len_per_request
-        else:
+        elif swa_topk_lens is None:
             # Ragged padding drops trailing requests: the kernel takes its
             # token count from cum_seq_lens_q, so the offsets are cut at the
             # request boundary that equals the metadata row count.
@@ -2863,13 +2878,29 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                 )
             batch_size = offsets.index(metadata_rows)
             cum_seq_lens_q = cum_seq_lens_q[: batch_size + 1]
-        if seq_lens.numel() > batch_size:
-            seq_lens = seq_lens[:batch_size]
         query_flat = query_flat[:metadata_rows]
         out = out.reshape(-1, *out.shape[-2:])[:metadata_rows]
+        if seq_lens is not None:
+            seq_lens = seq_lens[:batch_size]
+            check_shape_dtype_device(
+                seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
+            )
+    if swa_topk_lens is not None:
         check_shape_dtype_device(
-            seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
+            swa_topk_lens, (metadata_rows,), torch.int32, query.device, "swa_topk_lens"
         )
+        if not swa_topk_lens.is_contiguous():
+            raise ValueError("swa_topk_lens must be contiguous")
+        if (
+            validate_sync_inputs
+            and torch.any((swa_topk_lens < 1) | (swa_topk_lens > 128)).item()
+        ):
+            raise ValueError("swa_topk_lens values must be in [1, 128]")
+        # With Q=1 the cubin uses each SWA length directly as its causal window.
+        batch_size = metadata_rows
+        q_len_per_request = 1
+        cum_seq_lens_q = None
+        seq_lens = swa_topk_lens
     sparse_indices = sparse_indices.reshape(metadata_rows, -1).contiguous()
     sparse_topk_lens = sparse_topk_lens.contiguous()
     has_strided_pages = any(
