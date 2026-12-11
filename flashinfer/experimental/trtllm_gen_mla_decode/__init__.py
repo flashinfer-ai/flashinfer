@@ -105,7 +105,8 @@ class TrtllmGenMLADecodeRunner:
         )
         head_dim = kv_lora_rank + qk_rope_head_dim
         self._query_tail = (num_heads, head_dim)
-        self._page_tail = (page_size, head_dim)
+        self._page_size = page_size
+        self._page_shape = (1, page_size, head_dim)
         self._kv_lora_rank = kv_lora_rank
         self._max_batch_size = max_batch_size
         self._dtype = dtype
@@ -130,10 +131,15 @@ class TrtllmGenMLADecodeRunner:
                 f"got {query.dtype} {tuple(query.shape)}"
             )
         kv_cache = _normalize_mla_kv_cache(kv_cache)
-        if kv_cache.shape[-2:] != self._page_tail or kv_cache.dtype != self._dtype:
+        if (
+            kv_cache.shape[1:] != self._page_shape
+            or kv_cache.dtype != self._dtype
+            or kv_cache.stride(-1) != 1
+        ):
             raise ValueError(
-                f"kv_cache must be {self._dtype} [num_pages, 1, *{self._page_tail}], "
-                f"got {kv_cache.dtype} {tuple(kv_cache.shape)}"
+                f"kv_cache must be {self._dtype} [num_pages, *{self._page_shape}] "
+                f"with unit stride in the last dimension, got {kv_cache.dtype} "
+                f"{tuple(kv_cache.shape)} with strides {kv_cache.stride()}"
             )
         if block_tables.dtype != torch.int32 or seq_lens.dtype != torch.int32:
             raise ValueError("block_tables and seq_lens must be int32")
@@ -142,10 +148,17 @@ class TrtllmGenMLADecodeRunner:
                 raise ValueError(
                     f"inputs must be on {self._device}, got {tensor.device}"
                 )
-        # Also keeps the flatten below a view.
-        if not query.is_contiguous():
-            raise ValueError("query must be contiguous")
+        # The kernel reads packed metadata, and the query flatten must be a view.
+        for tensor in (query, block_tables, seq_lens):
+            if not tensor.is_contiguous():
+                raise ValueError("query, block_tables and seq_lens must be contiguous")
         batch_size, q_len = query.shape[:2]
+        # Native kernel selection divides by these.
+        if batch_size == 0 or q_len == 0 or max_seq_len <= 0:
+            raise ValueError(
+                "batch size, q_len and max_seq_len must be positive, got "
+                f"{batch_size}, {q_len} and {max_seq_len}"
+            )
         if batch_size > self._max_batch_size:
             raise ValueError(
                 f"batch size {batch_size} exceeds max_batch_size {self._max_batch_size}"
@@ -153,7 +166,7 @@ class TrtllmGenMLADecodeRunner:
         _check_mla_dense_page_table_shape(
             block_tables,
             batch_size,
-            self._page_tail[0],
+            self._page_size,
             uses_shared_paged_kv_idx=True,
             require_aligned_block_table=False,
         )

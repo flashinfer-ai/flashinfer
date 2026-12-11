@@ -787,9 +787,9 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         functional invocation or wrapper run. Profiling reuses the functional
         conversion; graph replay retains the device conversion operation.
 
-        Also called by ``flashinfer.experimental.trtllm_gen_mla_decode``, whose
-        use of this signature is covered by
-        ``tests/cpu/mla/test_prepared_trtllm_gen_mla_launch.py``.
+        Also called by ``flashinfer.experimental.trtllm_gen_mla_decode``; the
+        signature it relies on is covered by
+        ``tests/cpu/mla/test_trtllm_gen_mla_execute.py``.
         """
         self._native_run(
             out,

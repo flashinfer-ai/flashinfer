@@ -206,6 +206,32 @@ def test_prepared_rejects_mismatched_inputs():
             seq_lens[:2],
             max_seq_len,
         )
+    with pytest.raises(ValueError, match="contiguous"):
+        runner(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens.repeat_interleave(2)[::2],
+            max_seq_len,
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        runner(query, kv_cache, block_tables.repeat(1, 2)[:, ::2], seq_lens, 128)
+    with pytest.raises(ValueError, match="unit stride"):
+        runner(
+            query,
+            kv_cache.repeat_interleave(2, dim=-1)[..., ::2],
+            block_tables,
+            seq_lens,
+            max_seq_len,
+        )
+    with pytest.raises(ValueError, match="kv_cache"):
+        runner(query, kv_cache.unsqueeze(1)[:, :0], block_tables, seq_lens, max_seq_len)
+    with pytest.raises(ValueError, match="must be positive"):
+        runner(query, kv_cache, block_tables, seq_lens, 0)
+    with pytest.raises(ValueError, match="must be positive"):
+        runner(query[:, :0], kv_cache, block_tables, seq_lens, max_seq_len)
+    with pytest.raises(ValueError, match="must be positive"):
+        runner(query[:0], kv_cache, block_tables[:0], seq_lens[:0], max_seq_len)
     with pytest.raises(ValueError, match="inputs must be on"):
         runner(query, kv_cache, block_tables, seq_lens.cpu(), max_seq_len)
     out = torch.empty(4, 1, 128, 512, dtype=torch.bfloat16)

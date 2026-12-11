@@ -7290,10 +7290,12 @@ def prepare_trtllm_batch_decode_with_kv_cache_mla(
     contiguous ``[batch, q_len, num_heads, kv_lora_rank + qk_rope_head_dim]`` of
     ``dtype`` with ``batch <= max_batch_size``; ``kv_cache`` is a ``dtype`` paged
     cache ``[num_pages, page_size, head_dim]`` or ``[num_pages, 1, page_size,
-    head_dim]``; ``block_tables`` ``[batch, max_pages_per_seq]`` and ``seq_lens``
-    ``[batch]`` are int32; ``out`` is an optional contiguous BF16
-    ``[batch, q_len, num_heads, kv_lora_rank]``. All must be on the device of
-    ``workspace_buffer``.
+    head_dim]`` with unit stride in ``head_dim``; ``block_tables``
+    ``[batch, max_pages_per_seq]`` and ``seq_lens`` ``[batch]`` are contiguous
+    int32; ``max_seq_len`` is a positive bound on ``seq_lens``; ``out`` is an
+    optional contiguous BF16 ``[batch, q_len, num_heads, kv_lora_rank]``. All
+    tensors must be on the device of ``workspace_buffer``, and the batch and
+    ``q_len`` must not be empty.
 
     A launch performs only tensor metadata checks, allocates nothing but
     ``out`` when it is not supplied, and does not synchronize with the device,
