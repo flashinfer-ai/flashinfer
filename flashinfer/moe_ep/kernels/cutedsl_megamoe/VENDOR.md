@@ -226,6 +226,12 @@ Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
 
+The `sources/helpers/software_sync.py` compile-time literal wrap in
+`SoftwareGridSync.sync` is an in-tree change made after the export (manifest
+hash updated) so static CTA counts wrap explicitly into signed 32-bit range
+without `TYPE_INT_LITERAL_OUT_OF_RANGE` compiler warnings; preserve it across
+future snapshot refreshes.
+
 ## Clamped squared ReLU
 
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
