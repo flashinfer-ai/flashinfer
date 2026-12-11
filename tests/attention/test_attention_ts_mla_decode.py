@@ -3942,9 +3942,7 @@ def test_attention_ts_mla_replanned_sizes(heads, dtype, packed_query):
 @pytest.mark.parametrize("batch,sq,kv", ((2, 3, 641), (1, 5, 769)))
 def test_attention_ts_mla_packed_query_allocation_boundary(batch, sq, kv):
     """Packed query TMA must stay within the caller's physical allocation."""
-    from tests.attention.test_attention_ts_q_token_kv_block_sparse_metadata import (
-        _query_at_unmapped_boundary,
-    )
+    from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
 
     case = _make_mla_case(
         batch_size=batch,
@@ -3955,7 +3953,7 @@ def test_attention_ts_mla_packed_query_allocation_boundary(batch, sq, kv):
         seed=90400 + batch + kv,
     )
     case, offsets = _pack_mla_case(case, (sq,) * batch)
-    with _query_at_unmapped_boundary(case.query.shape, case.query.dtype) as query:
+    with tensor_at_unmapped_boundary(case.query.shape, case.query.dtype) as query:
         query.copy_(case.query)
         case = replace(case, query=query)
         wrapper = _plan_case(case, qo_indptr=offsets, max_q_len=sq)
