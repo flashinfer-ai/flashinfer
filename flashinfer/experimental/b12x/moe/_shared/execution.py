@@ -341,6 +341,8 @@ class MoEWeightPreparationPlan:
     prq_w2s: bool = False
     # PRQ A4 prefill with static activation scales (PRQ2Weights.w13/w2_input_scale).
     prq_static_input: bool = False
+    # N64 packing is independent of whether the final N tile has 64 rows.
+    w4a8_n64_repacked: bool = False
 
     def __post_init__(self) -> None:
         specs = tuple(self.specs)
