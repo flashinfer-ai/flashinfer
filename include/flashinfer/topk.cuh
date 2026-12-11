@@ -3675,13 +3675,16 @@ cudaError_t TopKDispatch(DType* input, IdType* output_indices, DType* output_val
       (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
-  if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
-                                   dsa_graph_safe)) {
-    // The deterministic finalize step below reorders output_values together with the indices, so
-    // reject a call without them before any kernel runs. It returns early when top_k_val <= 1.
-    if (deterministic && output_values == nullptr && top_k_val > 1) {
-      return cudaErrorInvalidValue;
-    }
+  const bool use_filtered = ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len,
+                                                         deterministic, tie_break, dsa_graph_safe);
+  // The deterministic FilteredTopK finalize step and the sort by value reorder output_values
+  // together with the indices, so reject a call without them before any kernel runs. Both return
+  // early when top_k_val <= 1.
+  if (output_values == nullptr && top_k_val > 1 &&
+      (sorted_output || (use_filtered && deterministic))) {
+    return cudaErrorInvalidValue;
+  }
+  if (use_filtered) {
     FLASHINFER_CUDA_CALL((FilteredTopK<DType, IdType>(input, output_indices, output_values, nullptr,
                                                       num_rows, top_k_val, max_len, deterministic,
                                                       tie_break, stream, dsa_graph_safe)));

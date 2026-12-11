@@ -4415,16 +4415,22 @@ def test_top_k_graph_safe_deterministic(
 
 
 @pytest.mark.parametrize(
-    "dsa_graph_safe,tie_break",
+    "sorted_output,deterministic,dsa_graph_safe,tie_break",
     [
-        (True, flashinfer.TopKTieBreak.NONE),
-        (False, flashinfer.TopKTieBreak.SMALL),
-        (False, flashinfer.TopKTieBreak.LARGE),
+        (False, True, True, flashinfer.TopKTieBreak.NONE),
+        (False, True, False, flashinfer.TopKTieBreak.SMALL),
+        (False, True, False, flashinfer.TopKTieBreak.LARGE),
+        (True, False, False, flashinfer.TopKTieBreak.SMALL),
+        (True, False, True, flashinfer.TopKTieBreak.NONE),
+        (True, True, True, flashinfer.TopKTieBreak.NONE),
     ],
 )
-def test_radix_topk_deterministic_filtered_requires_values(dsa_graph_safe, tie_break):
-    """Deterministic FilteredTopK reorders the values with the indices. A direct call
-    without output_values must raise before any kernel runs, not fault."""
+def test_radix_topk_requires_values(
+    sorted_output, deterministic, dsa_graph_safe, tie_break
+):
+    """The deterministic FilteredTopK finalize step and the sort by value reorder the
+    values with the indices. A direct call without output_values must raise before
+    any kernel runs, not fault."""
     if not _can_run_required_filtered():
         pytest.skip("FilteredTopK not supported on this device")
     module = flashinfer.topk.get_topk_module()
@@ -4436,7 +4442,14 @@ def test_radix_topk_deterministic_filtered_requires_values(dsa_graph_safe, tie_b
         # input, top_k, sorted_output, deterministic, tie_break, row_states_buffer,
         # output_values, dsa_graph_safe
         return module.radix_topk(
-            scores, k, False, True, int(tie_break), None, output_values, dsa_graph_safe
+            scores,
+            k,
+            sorted_output,
+            deterministic,
+            int(tie_break),
+            None,
+            output_values,
+            dsa_graph_safe,
         )
 
     with pytest.raises(RuntimeError, match="invalid argument"):
@@ -4447,9 +4460,10 @@ def test_radix_topk_deterministic_filtered_requires_values(dsa_graph_safe, tie_b
     indices = run(values)
     torch.cuda.synchronize()
     torch.testing.assert_close(values, torch.gather(scores, 1, indices.long()))
-    torch.testing.assert_close(
-        values.sort(dim=1).values, scores.topk(k).values.sort(dim=1).values
-    )
+    ref = scores.topk(k).values
+    if not sorted_output:
+        values, ref = values.sort(dim=1).values, ref.sort(dim=1).values
+    torch.testing.assert_close(values, ref)
 
 
 if __name__ == "__main__":
