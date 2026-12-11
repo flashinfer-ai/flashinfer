@@ -89,7 +89,10 @@ def seed_cudnn_frontend_bundles() -> int:
     ):
         return 0
     from ..jit.env import FLASHINFER_AOT_DIRS
+    from ..utils import _configure_cudnn_compiled_cache
 
+    # Seeding writes into the cache directory; it must be the one the handles will use.
+    _configure_cudnn_compiled_cache()
     accepted = 0
     for aot_dir in FLASHINFER_AOT_DIRS:
         root = Path(aot_dir) / BUNDLE_DIR_NAME
