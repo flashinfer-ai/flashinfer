@@ -559,10 +559,11 @@ def test_mm_fp4_cute_dsl_stale_split_k_tactic_falls_back(m, tile_n):
     )
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("backend", ["cute-dsl", "auto"])
-def test_mm_fp4_empty_batch_returns_empty_output(backend):
-    """m = 0 returns the empty (0, n) output; the CuTe-DSL kernel used to kill
-    the process with SIGFPE."""
+def test_mm_fp4_empty_batch_returns_empty_output(backend, batch_invariant):
+    """m = 0 returns the empty (0, n) output, with or without batch_invariant;
+    the CuTe-DSL kernel used to kill the process with SIGFPE."""
     if get_compute_capability(torch.device("cuda"))[0] != 10:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     n, k = 512, 256
@@ -579,6 +580,7 @@ def test_mm_fp4_empty_batch_returns_empty_output(backend):
         None,
         block_size=16,
         backend=backend,
+        batch_invariant=batch_invariant,
     )
     torch.cuda.synchronize()
     assert res.shape == (0, n) and res.dtype == torch.bfloat16
@@ -594,9 +596,9 @@ def _row_window(x):
 @pytest.mark.parametrize("strided", ["a", "b"])
 def test_mm_fp4_cute_dsl_rejects_strided_inputs(strided):
     """A row window of a, or b as the column-major view of a K-window, is
-    refused under backend="cute-dsl", whose kernels read both as compact
-    matrices from the base pointer; backend="auto" serves it with another
-    backend."""
+    refused under backend="cute-dsl" and backend="cutlass", which read both as
+    compact matrices; backend="auto" serves it with a backend that takes the
+    view, or raises when none is available."""
     if get_compute_capability(torch.device("cuda"))[0] != 10:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     m, n, k = 24, 512, 256
@@ -608,7 +610,12 @@ def test_mm_fp4_cute_dsl_rejects_strided_inputs(strided):
     args = (a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, None)
     with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
         mm_fp4(*args, block_size=16, backend="cute-dsl")
-    res = mm_fp4(*args, block_size=16, backend="auto")
+    with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
+        mm_fp4(*args, block_size=16, backend="cutlass")
+    try:
+        res = mm_fp4(*args, block_size=16, backend="auto")
+    except BackendSupportedError:
+        return  # no backend of this build takes the view (no cuDNN FP4 here)
     cos_sim = F.cosine_similarity(
         torch.mm(a, b.T).reshape(-1).float(), res.reshape(-1).float(), dim=0
     ).item()

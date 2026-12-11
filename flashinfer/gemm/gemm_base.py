@@ -536,10 +536,16 @@ def get_gemm_module():
     return _gemm_module
 
 
+def _is_contiguous_a_column_major_b(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether A is contiguous and B is column-major (B.T contiguous): the
+    layout GEMM kernels that read both operands from their base pointers need."""
+    return a.is_contiguous() and b.transpose(-2, -1).is_contiguous()
+
+
 def _require_contiguous_a_column_major_b(
     a: torch.Tensor, b: torch.Tensor, backend: str
 ) -> None:
-    if not a.is_contiguous() or not b.transpose(-2, -1).is_contiguous():
+    if not _is_contiguous_a_column_major_b(a, b):
         raise ValueError(
             f"The {backend} backend requires a contiguous A and a column-major B "
             "(B.T contiguous)."
@@ -10285,8 +10291,8 @@ def _trtllm_gemm_fp4_requirement(
 
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
-    a: torch.Tensor,  # unused
-    b: torch.Tensor,  # unused
+    a: torch.Tensor,
+    b: torch.Tensor,
     a_descale: torch.Tensor,  # unused
     b_descale: torch.Tensor,  # unused
     alpha: Optional[torch.Tensor] = None,  # unused
@@ -10294,9 +10300,7 @@ def _cutlass_gemm_fp4_requirement(
     out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -10308,6 +10312,15 @@ def _cutlass_gemm_fp4_requirement(
     if out is not None and not out.is_contiguous():
         raise ValueError(
             "The CUTLASS FP4 GEMM backend requires a contiguous output tensor."
+        )
+    # The binding refuses a strided a or b (b.T) on every arch. Report it here so
+    # backend="auto" moves on to a backend that serves the view.
+    if not _is_contiguous_a_column_major_b(a, b):
+        if backend != "cutlass":
+            return False
+        raise ValueError(
+            "The CUTLASS FP4 GEMM backend requires a contiguous (M, K) tensor "
+            "and a column-major (K, N) tensor."
         )
     return True
 
@@ -10361,7 +10374,7 @@ def _cute_dsl_gemm_fp4_requirement(
     # The kernels read a and b through their base pointers as a compact (m, k)
     # matrix and a compact column-major (k, n) matrix, so a strided view would
     # be read as the wrong elements.
-    if not a.is_contiguous() or b.stride() != (1, b.shape[0]):
+    if not _is_contiguous_a_column_major_b(a, b):
         if backend != "cute-dsl":
             return False
         raise ValueError(
@@ -12165,6 +12178,13 @@ def mm_fp4(
     >>> out.shape
     torch.Size([48, 256])
     """
+    # An empty batch has nothing to compute, and the kernels cannot be
+    # launched on it (the CuTe-DSL one dies with SIGFPE).
+    if a.shape[0] == 0:
+        if out is None:
+            out = torch.empty((0, b.shape[1]), device=a.device, dtype=out_dtype)
+        return out
+
     if batch_invariant:
         from .batch_invariant.tuning import mm_fp4_batch_invariant_auto
 
@@ -12189,10 +12209,6 @@ def mm_fp4(
             device=a.device,
             dtype=out_dtype,
         )
-    # An empty batch has nothing to compute, and the kernels cannot be
-    # launched on it (the CuTe-DSL one dies with SIGFPE).
-    if a.shape[0] == 0:
-        return out
 
     workspace_buffer = _get_stream_cache_buf(
         "mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device
