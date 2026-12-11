@@ -2210,7 +2210,9 @@ def kda_wy_output_only(
             ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`` gate;
             otherwise the softplus gate. Only with ``use_gate_in_kernel``.
         beta_is_logit: apply sigmoid to beta inside the kernel.
-        output: optional preallocated ``[B, T, HV, 128]`` bf16 output.
+        output: optional preallocated contiguous ``[B, T, HV, 128]`` bf16
+            output; any other shape, dtype, device or layout raises
+            ``ValueError``.
 
     Returns:
         ``[B, T, HV, 128]`` bf16 output.
@@ -2311,7 +2313,18 @@ def kda_wy_output_only(
     beta = beta.contiguous()
 
     if output is not None:
-        assert output.shape == (B, T_in, HV, V_dim) and output.is_contiguous()
+        if (
+            output.shape != (B, T_in, HV, V_dim)
+            or output.dtype != torch.bfloat16
+            or output.device != device
+            or not output.is_contiguous()
+        ):
+            raise ValueError(
+                f"output must be a contiguous bf16 [B={B}, T={T_in}, HV={HV}, "
+                f"V={V_dim}] tensor on {device}, got a {output.dtype} tensor of "
+                f"shape {list(output.shape)} and strides {list(output.stride())} "
+                f"on {output.device}"
+            )
         out_t = output
     else:
         out_t = torch.empty(B, T_in, HV, V_dim, dtype=torch.bfloat16, device=device)

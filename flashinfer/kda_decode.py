@@ -319,7 +319,13 @@ def recurrent_kda(
         output (Optional[torch.Tensor]):
             Pre-allocated output tensor. Shape ``[B, 1, HV, V]`` for standard
             decode, ``[1, N*(1+S), HV, V]`` for spec decode with
-            ``cu_seqlens``. If ``None``, a new tensor is allocated.
+            ``cu_seqlens``, ``[B, 1+S, HV, V]`` for batched spec decode and
+            the shape of ``v`` with ``disable_state_update=True``; dtype of
+            ``q``. The result is written into it and it is returned (a
+            layout the kernel cannot write directly, such as a token window
+            ``buf[:, :T]``, takes one extra device copy); another shape,
+            dtype or device raises ``ValueError``. If ``None``, a new tensor
+            is allocated.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded from this pool instead of
@@ -926,8 +932,22 @@ def _run_frozen_recurrent_kda(
         kda_recoverssm_verify as _packed_frozen_verify,
     )
 
+    # A caller output is written and returned, never replaced: the kernels
+    # write it in place when they can address its layout, and otherwise write
+    # a compact buffer that is copied into it below.
+    if output is not None and (
+        output.shape != v.shape or output.dtype != v.dtype or output.device != v.device
+    ):
+        raise ValueError(
+            f"output must be a {v.dtype} tensor of shape {list(v.shape)} on "
+            f"{v.device}, got a {output.dtype} tensor of shape "
+            f"{list(output.shape)} on {output.device}"
+        )
+
     if cu_seqlens is None and not want_caches:
-        # Batched [B, T, ...] frozen decode without verify caches.
+        # Batched [B, T, ...] frozen decode without verify caches. Its kernels
+        # write a contiguous [B, T, HV, V] output.
+        out_buf = output if output is None or output.is_contiguous() else None
         out = _run_kda_output_only(
             q=q,
             k=k,
@@ -942,9 +962,11 @@ def _run_frozen_recurrent_kda(
             use_gate_in_kernel=use_gate_in_kernel,
             lower_bound=lower_bound if use_gate_in_kernel else None,
             beta_is_logit=beta_is_logit,
-            output=output,
+            output=out_buf,
             backend="auto",
         )
+        if out_buf is not output:
+            out = output.copy_(out)
         return out, None
 
     # Packed frozen verify (and every cache-requesting call): slot-indexed
@@ -969,9 +991,15 @@ def _run_frozen_recurrent_kda(
         vp = v.reshape(1, B * T_in, HV, v.shape[3])
         gp = g.reshape(1, B * T_in, HV, g.shape[3])
         bp = beta.reshape(1, B * T_in, HV)
-        outp = (
-            output.reshape(1, B * T_in, HV, v.shape[3]) if output is not None else None
-        )
+        # The verify kernel takes one token stride, so an output whose batch
+        # stride is not T x its token stride (e.g. a token window buf[:, :T])
+        # has no packed view; it is written through a compact buffer below.
+        outp = None
+        if output is not None:
+            try:
+                outp = output.view(1, B * T_in, HV, v.shape[3])
+            except RuntimeError:
+                outp = None
         spec_len = T_in
         reshape_out = (B, T_in)
     else:
@@ -1039,6 +1067,8 @@ def _run_frozen_recurrent_kda(
     )
     if reshape_out is not None:
         out = out.reshape(reshape_out[0], reshape_out[1], out.shape[2], out.shape[3])
+    if output is not None and outp is None:
+        out = output.copy_(out)
     return out, None
 
 

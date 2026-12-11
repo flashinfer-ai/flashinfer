@@ -723,6 +723,79 @@ def test_frozen_mode_caches_presigmoided_beta():
     )
 
 
+def _frozen_caller_output_call(out, with_caches, seed=4):
+    """A Kimi-style frozen verify call (batched [B, T, ...]) into ``out``."""
+    from flashinfer import recurrent_kda
+
+    B, T, H, HV = 4, 3, 8, 8
+    q, k, v, graw, _, h0, idx, A_log, dt_bias = _make_inputs(B, T, H, HV, seed=seed)
+    beta = torch.randn(B, T, HV, dtype=torch.bfloat16, device=q.device)
+    caches = {}
+    if with_caches:
+        caches = dict(
+            correction_cache=torch.zeros(
+                h0.shape[0], HV, T, 128, dtype=torch.float32, device=q.device
+            ),
+            kg_cache=torch.zeros(
+                h0.shape[0], HV, T, 256, dtype=torch.bfloat16, device=q.device
+            ),
+        )
+    res, _ = recurrent_kda(
+        q,
+        k,
+        v,
+        graw,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        use_gate_in_kernel=True,
+        lower_bound=-5.0,
+        beta_is_logit=True,
+        initial_state_source=h0,
+        initial_state_indices=idx,
+        output=out,
+        disable_state_update=True,
+        **caches,
+    )
+    return res, caches
+
+
+@pytest.mark.parametrize("with_caches", [False, True])
+def test_frozen_mode_writes_caller_output_token_window(with_caches):
+    """A caller output that is a token window buf[:, :T] of a larger buffer
+    has no packed / contiguous form: the result is still written into it, the
+    caller's tensor is returned, and the rest of the buffer is untouched."""
+    B, T, HV = 4, 3, 8
+    dev = torch.device("cuda")
+    ref, ref_caches = _frozen_caller_output_call(
+        torch.empty(B, T, HV, 128, dtype=torch.bfloat16, device=dev), with_caches
+    )
+    buf = torch.full(
+        (B, T + 2, HV, 128), float("nan"), dtype=torch.bfloat16, device=dev
+    )
+    out = buf[:, :T]
+    res, caches = _frozen_caller_output_call(out, with_caches)
+    assert res.data_ptr() == out.data_ptr() and res.stride() == out.stride()
+    assert torch.equal(out, ref)
+    assert torch.isnan(buf[:, T:]).all()
+    for name, cache in caches.items():
+        assert torch.equal(cache, ref_caches[name]), name
+
+
+@pytest.mark.parametrize(
+    "with_caches,bad", [(False, "dtype"), (False, "shape"), (True, "shape")]
+)
+def test_frozen_mode_refuses_mismatched_output(with_caches, bad):
+    """An output of another dtype or shape is refused, not replaced."""
+    B, T, HV = 4, 3, 8
+    shape = (B + 1, T, HV, 128) if bad == "shape" else (B, T, HV, 128)
+    dtype = torch.float32 if bad == "dtype" else torch.bfloat16
+    out = torch.full(shape, 7.0, dtype=dtype, device="cuda")
+    with pytest.raises(ValueError, match="output must be"):
+        _frozen_caller_output_call(out, with_caches)
+    assert torch.all(out == 7.0)
+
+
 # =============================================================================
 # 64-bit addressing (offsets past 2^31 elements) and stride validation
 # =============================================================================

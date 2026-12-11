@@ -343,7 +343,10 @@ def recurrent_kda(
             layout, or the corresponding packed/speculative shape when using
             ``cu_seqlens``. If ``None``, a new tensor is allocated. Frozen
             prefill requires storage disjoint from Q, K, V, G, beta, and
-            ``initial_state``.
+            ``initial_state``. Decode and ``disable_state_update=True`` write
+            the result into it and return it (a layout the kernel cannot
+            write directly takes one extra device copy) and raise
+            ``ValueError`` for another shape, dtype or device.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded from this pool instead of

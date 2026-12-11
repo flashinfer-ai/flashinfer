@@ -2622,6 +2622,111 @@ def test_spec_decode_batched_auto_ssi():
     assert final_state.shape == (n_pool, HV, D, D)
 
 
+# ------------------------------------------------------------------------------
+# 4c: a caller output is written in place or refused, never replaced
+# ------------------------------------------------------------------------------
+
+
+def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9):
+    """Inputs of one decode route that takes a caller ``output``: T=1 dense,
+    T=1 packed (``cu_seqlens``) or batched spec decode ``[B, 1+S, ...]``."""
+    torch.manual_seed(seed)
+    device = torch.device("cuda")
+    H, D, S = 8, 128, 2
+    lead = {"dense": (B, 1), "packed": (1, B), "spec": (B, 1 + S)}[route]
+    q = torch.randn(*lead, H, D, device=device, dtype=torch.bfloat16)
+    inputs = (
+        q,
+        torch.randn_like(q),
+        torch.randn_like(q),
+        torch.randn_like(q),
+        torch.randn(*lead, H, device=device, dtype=torch.bfloat16),
+    )
+    kwargs = dict(
+        A_log=torch.randn(H, device=device),
+        dt_bias=torch.randn(H * D, device=device),
+        use_gate_in_kernel=True,
+        lower_bound=-5.0,
+        beta_is_logit=True,
+    )
+    if route == "spec":
+        kwargs["num_spec_tokens"] = S
+        kwargs["ssm_state_indices"] = (
+            torch.arange(B * (1 + S), dtype=torch.int32, device=device).reshape(
+                B, 1 + S
+            )
+            + 2
+        )
+        num_slots = B * (1 + S) + 3
+    else:
+        kwargs["ssm_state_indices"] = torch.arange(
+            1, B + 1, dtype=torch.int32, device=device
+        )
+        num_slots = B + 2
+    if route == "packed":
+        kwargs["cu_seqlens"] = torch.arange(B + 1, dtype=torch.int32, device=device)
+    pool = (torch.randn(num_slots, H, D, D, device=device) * 0.1).to(state_dtype)
+    return inputs, kwargs, pool
+
+
+@pytest.mark.parametrize(
+    "route,B,window,state_dtype",
+    [
+        ("dense", 4, "token", torch.bfloat16),
+        ("dense", 4, "head", torch.bfloat16),
+        ("packed", 4, "head", torch.bfloat16),
+        ("spec", 4, "token", torch.bfloat16),
+        ("spec", 4, "token", torch.float32),
+        ("spec", 4, "head", torch.bfloat16),
+    ],
+)
+def test_decode_writes_non_contiguous_caller_output(route, B, window, state_dtype):
+    """A caller output of the documented shape but another layout (a token
+    window buf[:, :T] or a head window buf[:, :, :HV]) is written exactly like
+    a contiguous one, and the caller's tensor is the output returned. B * HV
+    stays below the one-warp threshold, so T=1 runs the grouped kernel."""
+    inputs, kwargs, pool = _caller_output_route(route, B, state_dtype)
+    v = inputs[2]
+    pool_ref = pool.clone()
+    ref, _ = recurrent_kda(
+        *inputs, initial_state=pool_ref, output=torch.empty_like(v), **kwargs
+    )
+    n0, n1, HV, V = v.shape
+    if window == "token":
+        buf = torch.full((n0, n1 + 2, HV, V), float("nan"), device=v.device).to(v.dtype)
+        out, tail = buf[:, :n1], buf[:, n1:]
+    else:
+        buf = torch.full((n0, n1, 2 * HV, V), float("nan"), device=v.device).to(v.dtype)
+        out, tail = buf[:, :, :HV], buf[:, :, HV:]
+    assert not out.is_contiguous()
+    res, _ = recurrent_kda(*inputs, initial_state=pool, output=out, **kwargs)
+    assert res.data_ptr() == out.data_ptr() and res.stride() == out.stride()
+    assert_close("caller_output", ref, out, atol=0, rtol=0)
+    assert torch.isnan(tail).all()
+    assert torch.equal(pool, pool_ref)
+
+
+@pytest.mark.parametrize("route", ["dense", "packed", "spec"])
+@pytest.mark.parametrize("bad", ["dtype", "shape", "device"])
+def test_decode_refuses_mismatched_caller_output(route, bad):
+    """An output of another dtype, shape or device is refused before the state
+    is touched, not replaced by a new tensor."""
+    inputs, kwargs, pool = _caller_output_route(route, 4)
+    v = inputs[2]
+    shape = (v.shape[0] + 1, *v.shape[1:]) if bad == "shape" else v.shape
+    out = torch.full(
+        shape,
+        7.0,
+        dtype=torch.float32 if bad == "dtype" else v.dtype,
+        device="cpu" if bad == "device" else v.device,
+    )
+    pool_before = pool.clone()
+    with pytest.raises(ValueError, match="output must be"):
+        recurrent_kda(*inputs, initial_state=pool, output=out, **kwargs)
+    assert torch.all(out == 7.0)
+    assert torch.equal(pool, pool_before)
+
+
 def _one_token_per_sequence_inputs(num_seqs, H, D, state_dtype):
     device = "cuda"
     torch.manual_seed(0)
