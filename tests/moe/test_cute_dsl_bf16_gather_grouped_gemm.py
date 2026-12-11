@@ -504,3 +504,53 @@ def test_cute_dsl_bf16_gather_grouped_gemm_rejects_bad_activation_config():
         make(swiglu_limit=0.0, situ_linear_beta=25.0)
     assert make(activation_type=ActivationType.Relu2.value).out_n_factor == 1
     assert make(activation_type=ActivationType.GegluTanh.value).out_n_factor == 2
+
+
+@cute_dsl_available
+@sm90_required
+def test_cute_dsl_bf16_gather_grouped_gemm_rejects_bad_x_stride():
+    """Unaligned row strides, overlapping row strides, and misaligned base pointers are rejected."""
+    from flashinfer.fused_moe.cute_dsl.sm90_contiguous_gather_grouped_gemm_act_fusion import (
+        sm90_contiguous_gather_grouped_gemm_act_fusion,
+    )
+
+    num_tokens, k, num_experts, n2, permuted_m = 4, 128, 2, 128, 128
+    w1 = torch.empty((num_experts, n2, k), device="cuda", dtype=torch.bfloat16)
+    tile_idx_to_expert_idx = torch.zeros(1, device="cuda", dtype=torch.int32)
+    tile_idx_to_mn_limit = torch.zeros(1, device="cuda", dtype=torch.int32)
+    token_id_mapping = torch.zeros(permuted_m, device="cuda", dtype=torch.int32)
+    num_non_exiting_tiles = torch.zeros(1, device="cuda", dtype=torch.int32)
+
+    def run(bad_x):
+        sm90_contiguous_gather_grouped_gemm_act_fusion(
+            bad_x,
+            w1,
+            tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit,
+            token_id_mapping,
+            num_non_exiting_tiles,
+            topk=1,
+            permuted_m=permuted_m,
+            tile_shape_mn=(128, 64),
+        )
+
+    # Row stride not divisible by 8 (not 16-byte aligned for bf16).
+    unaligned_stride = torch.empty(
+        (num_tokens, k + 4), device="cuda", dtype=torch.bfloat16
+    )[:, :k]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        run(unaligned_stride)
+
+    # Overlapping row stride (< k) even though positive and 16-byte aligned.
+    overlapping = torch.empty(
+        num_tokens * k, device="cuda", dtype=torch.bfloat16
+    ).as_strided((num_tokens, k), (8, 1))
+    with pytest.raises(ValueError, match="non-overlapping"):
+        run(overlapping)
+
+    # Misaligned base pointer (2-byte storage offset) with aligned row stride.
+    misaligned_ptr = torch.empty(
+        (num_tokens, k + 8), device="cuda", dtype=torch.bfloat16
+    )[:, 1 : 1 + k]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        run(misaligned_ptr)

@@ -226,7 +226,8 @@ def sm90_contiguous_gather_grouped_gemm_act_fusion(
 
     Args:
         x: Unpermuted activations ``[num_tokens, k]``, bf16/fp16 with
-            contiguous columns and a positive, 16-byte-aligned row stride.
+            contiguous columns and a non-overlapping, 16-byte-aligned row
+            stride (``stride(0) >= k``).
         w1_weight: Expert weights, k contiguous. Gated:
             ``[num_local_experts, 2I, k]`` with up/gate interleaved at 32
             columns (see :func:`interleave_up_gate_sm90`). Non-gated:
@@ -279,8 +280,10 @@ def sm90_contiguous_gather_grouped_gemm_act_fusion(
         )
     if x.dtype not in TORCH_TO_CUTLASS_DTYPE or x.dtype != w1_weight.dtype:
         raise ValueError(f"unsupported/mismatched dtypes: {x.dtype}, {w1_weight.dtype}")
-    if not (x.dim() == 2 and x.stride(1) == 1 and x.stride(0) > 0):
-        raise ValueError("x must be 2D [num_tokens, k] with contiguous columns")
+    if not (x.dim() == 2 and x.stride(1) == 1 and x.stride(0) >= max(1, x.shape[1])):
+        raise ValueError(
+            "x must be 2D [num_tokens, k] with contiguous columns and non-overlapping rows"
+        )
     if x.stride(0) % 8:
         raise ValueError("x row stride must be 16-byte aligned")
     if not (w1_weight.dim() == 3 and w1_weight.stride(2) == 1):
