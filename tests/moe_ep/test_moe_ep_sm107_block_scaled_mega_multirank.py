@@ -129,8 +129,12 @@ def _global_problem(world_size: int):
     pinned = list(range(0, NUM_EXPERTS, experts_per_rank))
     pinned.extend(e for e in range(NUM_EXPERTS) if e not in pinned)
     for begin in range(0, len(pinned), TOP_K):
+        row = pinned[begin : begin + TOP_K]
+        # a partial last row (an expert count not a multiple of TOP_K) is
+        # completed with other experts, so that its routes stay distinct
+        row += [e for e in pinned if e not in row][: TOP_K - len(row)]
         topk_ids[:, begin // TOP_K] = torch.tensor(
-            pinned[begin : begin + TOP_K], device="cuda", dtype=torch.int32
+            row, device="cuda", dtype=torch.int32
         )
     topk_weights = torch.softmax(
         torch.randn(
@@ -1036,12 +1040,12 @@ _DIE_AWARE_KNOBS = {
 }
 
 
-def _die_aware_case(monkeypatch, experts_per_rank=2):
+def _die_aware_case(monkeypatch, experts_per_rank=2, hidden=1024):
     """A die-aware case: ``experts_per_rank`` local experts at any world size,
     and shapes whose die halves of the weight rows (2 * INTERMEDIATE / 2 and
-    HIDDEN / 2) are a whole number of GenPhase's (4, 1) cluster tiles, 512
-    rows. ``pack()`` gives the rank's weights, ``tensors()`` its inputs (both
-    fresh copies)."""
+    HIDDEN / 2) are whole cluster tiles: 512 rows at GenPhase's (4, 1) cluster,
+    256 at (2, 1), which hidden 1536 needs. ``pack()`` gives the rank's
+    weights, ``tensors()`` its inputs (both fresh copies)."""
     from types import SimpleNamespace
 
     _require_cuda()
@@ -1050,7 +1054,7 @@ def _die_aware_case(monkeypatch, experts_per_rank=2):
         pytest.skip("requires torchrun with >= 2 ranks")
     bootstrap = BootstrapConfig(world_size=world, rank=rank)
     ensure_moe_ep_cuda_device(bootstrap)
-    monkeypatch.setitem(globals(), "HIDDEN", 1024)
+    monkeypatch.setitem(globals(), "HIDDEN", hidden)
     monkeypatch.setitem(globals(), "INTERMEDIATE", 512)
     monkeypatch.setitem(globals(), "NUM_EXPERTS", experts_per_rank * world)
     w13, w2, x, topk_ids, topk_weights = _global_problem(world)
@@ -1091,23 +1095,27 @@ def _die_aware_runtime(bootstrap, config):
     return runtime
 
 
-def _die_aware_config(mode, *, in_kernel_reduce=False):
+def _die_aware_config(mode, *, in_kernel_reduce=False, cluster=(4, 1)):
     return _megakernel_config(
         "nvfp4",
         kernel_variant="genphase",
-        cluster_shape_mn=(4, 1),
+        cluster_shape_mn=cluster,
         fc2_use_bulk=True,
-        knobs=dict(_DIE_AWARE_KNOBS, reduce_topk_in_kernel=in_kernel_reduce),
+        knobs=dict(
+            _DIE_AWARE_KNOBS,
+            cluster_shape_mn=cluster,
+            reduce_topk_in_kernel=in_kernel_reduce,
+        ),
         die_aware=mode,
         in_kernel_fc2_reduce=in_kernel_reduce,
     )
 
 
-def _die_aware_layer(case, cfg, *, transformed=None):
+def _die_aware_layer(case, cfg, *, transformed=None, auto_bootstrap=False):
     """A layer of ``cfg`` with the case's weights, or with ``transformed``."""
     return MoEEpLayer(
         bootstrap=BootstrapConfig(
-            world_size=case.world, rank=case.rank, auto_bootstrap=False
+            world_size=case.world, rank=case.rank, auto_bootstrap=auto_bootstrap
         ),
         fleet_params=FleetParams(
             num_experts=NUM_EXPERTS,
@@ -1134,6 +1142,29 @@ def _assert_on_every_rank(ok, message) -> None:
     assert not failed.item(), f"failed on another rank: {message}"
 
 
+def _assert_raises_on_every_rank(exc_type, match, fn) -> None:
+    """``pytest.raises(exc_type, match=match)`` around ``fn()`` on all ranks
+    together: each rank records what ``fn`` raised (or that it returned), and
+    the ranks agree on the result before any of them fails."""
+    import re
+
+    try:
+        fn()
+    except exc_type as exc:
+        ok, message = re.search(match, str(exc)) is not None, f"raised {exc!r}"
+    except Exception as exc:  # noqa: BLE001 - reported on every rank
+        ok, message = False, f"raised {exc!r}, not {exc_type.__name__}"
+    else:
+        ok, message = False, "did not raise"
+    _assert_on_every_rank(
+        ok, f"expected {exc_type.__name__} matching {match!r}: {message}"
+    )
+
+
+def _ptrs(transformed) -> list:
+    return [t.data_ptr() for pair in transformed for t in pair]
+
+
 def _queued_mappings() -> list:
     from flashinfer import locality_domain
 
@@ -1142,23 +1173,30 @@ def _queued_mappings() -> list:
 
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
-    "die_aware,experts_per_rank",
-    [("on", 2), ("expert_half", 2), ("on", 3)],
-    ids=["on", "expert_half", "on-3-experts-per-rank"],
+    "die_aware,experts_per_rank,hidden,cluster",
+    [
+        ("on", 2, 1024, (4, 1)),
+        ("expert_half", 2, 1024, (4, 1)),
+        ("on", 3, 1024, (4, 1)),
+        ("on", 2, 1536, (2, 1)),
+    ],
+    ids=["on", "expert_half", "on-3-experts-per-rank", "on-cluster-2x1"],
 )
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(
-    die_aware, experts_per_rank, monkeypatch
+    die_aware, experts_per_rank, hidden, cluster, monkeypatch
 ):
     """die_aware places the weights by die and splits GenPhase's decode work
     between the dies. It only reschedules: the outputs equal the die-blind
     decode schedule's bit for bit, eagerly over changing live counts and in
     CUDA graph replays of new inputs; "on" with an odd number of local experts
-    too. Destroying the layers returns the placed weights' memory."""
+    too, and at cluster (2, 1) where the dies' halves of the hidden rows (768)
+    are no whole number of (4, 1) cluster tiles. Destroying the layers returns
+    the placed weights' memory."""
     import torch.distributed as dist
 
-    case = _die_aware_case(monkeypatch, experts_per_rank)
-    configs = [_die_aware_config(mode) for mode in ("off", die_aware)]
+    case = _die_aware_case(monkeypatch, experts_per_rank, hidden)
+    configs = [_die_aware_config(mode, cluster=cluster) for mode in ("off", die_aware)]
     runtime = _die_aware_runtime(case.bootstrap, configs[0])
     layers = []
     graph = None
@@ -1228,16 +1266,12 @@ def test_sm107_nvfp4_die_aware_reuses_placed_weights(die_aware, monkeypatch):
     cfg = _die_aware_config(die_aware)
     runtime = _die_aware_runtime(case.bootstrap, cfg)
     layers = []
-
-    def ptrs(transformed):
-        return [t.data_ptr() for pair in transformed for t in pair]
-
     try:
         layers.append(_die_aware_layer(case, cfg))
         shared = layers[0].get_transformed_weights()
         layers.append(_die_aware_layer(case, cfg, transformed=shared))
         _assert_on_every_rank(
-            ptrs(layers[1].get_transformed_weights()) == ptrs(shared),
+            _ptrs(layers[1].get_transformed_weights()) == _ptrs(shared),
             "placed weights were copied",
         )
         t = case.tensors()
@@ -1261,7 +1295,7 @@ def test_sm107_nvfp4_die_aware_reuses_placed_weights(die_aware, monkeypatch):
         del blind
         layers.append(_die_aware_layer(case, cfg, transformed=source))
         _assert_on_every_rank(
-            not set(ptrs(layers[2].get_transformed_weights())) & set(ptrs(source)),
+            not set(_ptrs(layers[2].get_transformed_weights())) & set(_ptrs(source)),
             "standard-layout weights were not copied",
         )
         refs = [weakref.ref(tensor) for pair in source for tensor in pair]
@@ -1341,14 +1375,85 @@ def test_sm107_nvfp4_die_aware_pooled_workspace_releases_a_destroyed_layer(
 
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
-def test_sm107_nvfp4_die_aware_workspace_tuning(monkeypatch, tmp_path):
-    """Workspace tuning of a die-aware layer searches GenPhase's die-aware
-    knobs, for kernel_variant "auto" too (the layer runs GenPhase only), and
-    the winner serves; "inference" finds no variant, on every rank."""
-    from flashinfer import autotune_v2
+def test_sm107_nvfp4_die_aware_copies_the_other_forms_placement(monkeypatch):
+    """Weights an "expert_half" layer placed keep the standard layout: an "on"
+    layer given them copies them into its die-major placement (placed by die,
+    but not in its layout), and the two layers' outputs are bit-identical."""
+    case = _die_aware_case(monkeypatch)
+    runtime = _die_aware_runtime(case.bootstrap, _die_aware_config("on"))
+    layers = []
+    try:
+        layers.append(_die_aware_layer(case, _die_aware_config("expert_half")))
+        source = layers[0].get_transformed_weights()
+        layers.append(
+            _die_aware_layer(case, _die_aware_config("on"), transformed=source)
+        )
+        _assert_on_every_rank(
+            not set(_ptrs(layers[1].get_transformed_weights())) & set(_ptrs(source)),
+            "the other form's placement was used as it is",
+        )
+        del source
+        t = case.tensors()
+        outs = [layer.forward(t).clone() for layer in layers]
+        _assert_on_every_rank(torch.equal(outs[0], outs[1]), "the forms differ")
+    finally:
+        for layer in layers:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_failed_construction_releases_its_resources(
+    monkeypatch,
+):
+    """A constructor that fails after taking its runtime reference (here the
+    placement finds no locality-domain memory for its third tensor) returns the
+    reference, and the two tensors it had placed are released at once."""
+    from flashinfer import locality_domain
+    from flashinfer.moe_ep.core.runtime import bootstrap as runtime_state
     from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
 
     case = _die_aware_case(monkeypatch)
+    cfg = _die_aware_config("on")
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    split_empty, calls = locality_domain.split_empty, []
+
+    def third_fails(first, second, device=None):
+        calls.append(device)
+        return None if len(calls) == 3 else split_empty(first, second, device)
+
+    try:
+        references = runtime_state._STATE.ref_count
+        monkeypatch.setattr(locality_domain, "split_empty", third_fails)
+        _assert_raises_on_every_rank(
+            MoEEpConfigError,
+            "memory in two locality domains",
+            lambda: _die_aware_layer(case, cfg, auto_bootstrap=True),
+        )
+        _assert_on_every_rank(
+            len(calls) == 3
+            and runtime_state._STATE.ref_count == references
+            and not _queued_mappings(),
+            (len(calls), runtime_state._STATE.ref_count, references),
+        )
+    finally:
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_workspace_tuning(monkeypatch, tmp_path):
+    """Workspace tuning of a die-aware layer searches GenPhase's die-aware
+    knobs, for kernel_variant "auto" too (the layer runs GenPhase only), and
+    the winner serves; "inference" finds no variant, on every rank. At hidden
+    1536 the dies' halves of the hidden rows fit only cluster (2, 1)'s tiles:
+    the layer's (4, 1) and the automatic knobs give way to it, and the
+    candidates include it."""
+    from flashinfer import autotune_v2
+    from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
+
+    case = _die_aware_case(monkeypatch, hidden=1536)
     cfg = _die_aware_config("on")
     runtime = _die_aware_runtime(case.bootstrap, cfg)
     layer = None
@@ -1362,13 +1467,17 @@ def test_sm107_nvfp4_die_aware_workspace_tuning(monkeypatch, tmp_path):
             winner is not None
             and winner.kernel_variant == "genphase"
             and winner.die_aware == "on"
-            and winner.knobs["schedule_policy"][0] == "decode",
+            and winner.knobs["schedule_policy"][0] == "decode"
+            and tuple(winner.knobs["cluster_shape_mn"]) == (2, 1),
             winner,
         )
         with autotune_v2(mode="replay", cache_root=cache_root):
             auto = layer.tune_workspace(t, MAX_TOKENS)
-            with pytest.raises(MoEEpConfigError, match="no Rubin MegaMoE variant"):
-                layer.tune_workspace(t, MAX_TOKENS, kernel_variant="inference")
+            _assert_raises_on_every_rank(
+                MoEEpConfigError,
+                "no Rubin MegaMoE variant",
+                lambda: layer.tune_workspace(t, MAX_TOKENS, kernel_variant="inference"),
+            )
         _assert_on_every_rank(auto == winner, (auto, winner))
         workspace = layer.create_workspace(
             MAX_TOKENS, kernel_variant=winner.kernel_variant, knobs=winner.knobs
@@ -1410,10 +1519,16 @@ def test_sm107_nvfp4_die_aware_rank_failure_stops_every_rank(monkeypatch):
             die_id, "ensure_locality_domain_id", lambda device=None: False
         )
     layer = None
+
+    def build_and_run():
+        nonlocal layer
+        layer = _die_aware_layer(case, cfg)
+        layer.forward(case.tensors())
+
     try:
-        with pytest.raises(RuntimeError, match="die_aware needs the die of each SM"):
-            layer = _die_aware_layer(case, cfg)
-            layer.forward(case.tensors())
+        _assert_raises_on_every_rank(
+            RuntimeError, "die_aware needs the die of each SM", build_and_run
+        )
         _assert_on_every_rank(not launches, "a rank launched")
     finally:
         if layer is not None:
@@ -1455,11 +1570,12 @@ def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(reported, monke
             monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: reported)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
-        with (
-            pytest.raises(RuntimeError, match="die_aware launch stream check failed"),
-            torch.cuda.stream(side),
-        ):
-            layer.forward(t)
+        with torch.cuda.stream(side):
+            _assert_raises_on_every_rank(
+                RuntimeError,
+                "die_aware launch stream check failed",
+                lambda: layer.forward(t),
+            )
         torch.cuda.synchronize()
         # launch() entered once on every rank and refused before the kernel
         # (the check precedes the kernel call); a rank that had launched would

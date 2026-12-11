@@ -547,18 +547,20 @@ NVFP4 backend config:
 
 - `"on"` halves every expert's weight rows between the dies' memory (die-major:
   entry `half * E + e` holds expert `e`'s half) and has each die's clusters claim
-  their own half first; each half must be a whole number of cluster tiles (512
-  rows at cluster `(4, 1)`).
+  their own half first; each half must be a whole number of 128-row scale blocks
+  and of cluster tiles (512 rows at cluster `(4, 1)`, 256 at `(2, 1)`; tuning
+  tries both clusters, `(4, 1)` first).
 - `"expert_half"` homes the first and the second half of the local experts on
   one die each; it needs an even local expert count, and when few experts are
   routed the two dies get unequal work.
 
 Pass standard-layout weights as usual: the backend copies them into the
-placement when it prepares them. Weights it already placed for the mode, such
-as another layer's `get_transformed_weights()`, are used as they are (one copy
-shared by the layers). The layer then runs GenPhase with
+placement when it prepares them. Weights it already placed for the mode, in
+the mode's layout, such as another layer's `get_transformed_weights()`, are used
+as they are (one copy shared by the layers). The layer then runs GenPhase with
 `schedule_policy=('decode', lead)` (a cached or explicit non-decode schedule is
-replaced by `('decode', None)`), so `kernel_variant="genphase"`, no shared expert
+replaced by `('decode', None)`, and under `"on"` a `(4, 1)` cluster whose tiles
+do not fit the dies' halves by `(2, 1)`), so `kernel_variant="genphase"`, no shared expert
 and `batch_invariant=False` are required, and automatic tuning searches the
 decode tiles (workspace tuning searches GenPhase only, for
 `kernel_variant="auto"` too). Each CTA's die comes from
@@ -566,11 +568,12 @@ decode tiles (workspace tuning searches GenPhase only, for
 the SM-to-die table probed once per device. Outputs are bit-identical to the
 die-blind decode schedule's.
 
+Both forms launch more CTAs than the larger die has SMs, so an SM budget
+(`max_sm_count`) must leave that many; the kernel refuses a smaller one.
 `"on"` needs a resident cluster on each die, because a die never takes the
-other's FC1 work: it refuses an SM budget (`max_sm_count`) and a launching
-stream that cannot use every SM (a green context, an MPS share) or whose SM
-count the driver cannot report; work running concurrently on one die delays its
-launch until that work ends. The ranks agree on each launching stream at
+other's FC1 work: it refuses a launching stream that cannot use every SM (a
+green context, an MPS share) or whose SM count the driver cannot report; work
+running concurrently on one die delays its launch until that work ends. The ranks agree on each launching stream at
 their first eager launch on it (a collective check, so they must take up their
 launch streams in the same order): if any rank's stream falls short, every rank
 raises before any launches. A first launch under CUDA graph capture checks the
@@ -579,7 +582,8 @@ requirement.
 
 The placed weights are driver memory (`flashinfer.locality_domain`), outside
 PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the
-layer's own copy; memory that other references kept alive (aliases from
+layer's own copy, after a device synchronize, so call it while no CUDA graph
+capture is underway on the device on any stream; memory that other references kept alive (aliases from
 `get_transformed_weights()`) returns at the next placement on the device, or
 with `flashinfer.locality_domain.release_deferred(device)` once those
 references are gone and the CUDA graphs reading them have retired.

@@ -184,15 +184,17 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         bootstrap: BootstrapConfig,
         fleet_params: FleetParams,
     ) -> TransformedMegaWeights:
-        """Validate the weights. With ``die_aware``, weights already placed by die
-        (:func:`.weights.placed_by_die`, e.g. another layer's
-        ``get_transformed_weights()``) are used as they are, in the mode's layout;
-        standard-layout weights are copied into the placement."""
+        """Validate the weights. With ``die_aware``, weights already placed for
+        the mode, in its layout (:func:`.weights.placed_by_die`, e.g. another
+        layer's ``get_transformed_weights()``), are used as they are; other
+        standard-layout weights, wherever they reside, are copied into the
+        placement."""
         mode = self._kernel_config.die_aware
         if mode != "off":
             from .weights import placed_by_die
 
-            if placed_by_die(transformed_weights):
+            experts = fleet_params.num_experts // self.ep_world_size
+            if placed_by_die(transformed_weights, mode, experts):
                 self.validate_transformed_weights(
                     transformed_weights, bootstrap, fleet_params, die_major=mode == "on"
                 )

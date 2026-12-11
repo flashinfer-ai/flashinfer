@@ -428,11 +428,6 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(
                 "die_aware requires GenPhase with schedule_policy 'decode'."
             )
-        if self.die_aware == "on" and self.max_sm_count is not None:
-            raise ValueError(
-                "die_aware 'on' needs a resident cluster on each die, which an "
-                "SM budget (max_sm_count) does not ensure."
-            )
         if hint is not None:
             if mode == "decode":
                 if type(hint) is not int or not 0 <= hint < 65536:

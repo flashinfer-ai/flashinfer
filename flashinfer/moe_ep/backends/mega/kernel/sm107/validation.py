@@ -28,6 +28,18 @@ def make_workspace_config(
         if not policy or policy[0] != "decode":
             tuning["schedule_policy"] = ("decode", None)
         tuning["work_id_mode"] = "atomic_counter"
+        # "on" halves every expert's weight rows, each die's half a whole number
+        # of cluster tiles: where (4, 1)'s 512-row tiles do not fit, (2, 1)'s
+        # 256-row tiles may (e.g. hidden 3584).
+        if (
+            die_aware == "on"
+            and tuning.get("cluster_shape_mn") == (4, 1)
+            and (
+                (2 * k.intermediate_size) % 1024
+                or fleet_params.token_hidden_size % 1024
+            )
+        ):
+            tuning["cluster_shape_mn"] = (2, 1)
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
         # side stream) needs a uniform cluster launch: the mixed-CGA fallback

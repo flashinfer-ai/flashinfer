@@ -153,8 +153,10 @@ def sm107_candidates(
         raise ValueError(f"unknown die_aware {die_aware!r}")
     if die_aware != "off":
         # The die-aware forms run on GenPhase's decode scheduler only: its tiles
-        # and epilogue flag batches; in-kernel FC2 reduction only on opt-in, as
-        # for the die-blind GenPhase candidates.
+        # and epilogue flag batches, cluster (4, 1) first, then (2, 1), whose
+        # 256-row cluster tiles fit dies' halves that are no whole number of
+        # 512-row tiles (e.g. hidden 3584 under "on"); in-kernel FC2 reduction
+        # only on opt-in, as for the die-blind GenPhase candidates.
         if kernel_variant != "genphase" or batch_invariant or combine_dedup:
             raise ValueError(
                 "die-aware candidates require GenPhase without batch invariance or dedup"
@@ -163,7 +165,7 @@ def sm107_candidates(
         return [
             {
                 "mma_tiler_mnk": (256, tile_n, decode_tile_k),
-                "cluster_shape_mn": (4, 1),
+                "cluster_shape_mn": cluster,
                 "fallback_cluster_shape_mn": None,
                 "schedule_policy": ("decode", None),
                 "work_id_mode": "atomic_counter",
@@ -174,6 +176,7 @@ def sm107_candidates(
                 "token_back_mode": "epi_warps",
                 "reduce_topk_in_kernel": ikr,
             }
+            for cluster in ((4, 1), (2, 1))
             for tile_n in (128, 256)
             for epi in ((1, 4), (2, 4))
             for ikr in ((False, True) if allow_in_kernel_fc2_reduce else (False,))

@@ -972,17 +972,24 @@ def test_genphase_ll_halves_have_disjoint_storage(monkeypatch, world, early):
 
 @pytest.mark.parametrize("die_aware", ["on", "expert_half"])
 def test_die_aware_candidates_are_genphase_decode(die_aware):
+    """Decode candidates the workspace accepts: cluster (4, 1) first, then
+    (2, 1), whose cluster tiles fit dies' halves of 256-row multiples."""
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
+        is_valid_sm107,
+    )
 
     candidates = sm107_candidates(
         "nvfp4", kernel_variant="genphase", die_aware=die_aware
     )
-    assert candidates
     assert all(
         c["schedule_policy"] == ("decode", None)
         and c["work_id_mode"] == "atomic_counter"
         for c in candidates
     )
+    assert [c["cluster_shape_mn"] for c in candidates] == [(4, 1)] * 4 + [(2, 1)] * 4
+    workspace = _die_aware_workspace_config(die_aware)
+    assert all(is_valid_sm107(c, workspace) for c in candidates)
     with pytest.raises(ValueError, match="die-aware candidates"):
         sm107_candidates("nvfp4", die_aware=die_aware)
 
@@ -1034,12 +1041,14 @@ def _die_aware_backend_config(die_aware):
     )
 
 
-def _die_aware_workspace_config(die_aware):
+def _die_aware_workspace_config(die_aware, hidden=1024):
     from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
         make_workspace_config,
     )
 
-    fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=1024)
+    fleet = FleetParams(
+        num_experts=8, max_tokens_per_rank=128, token_hidden_size=hidden
+    )
     return make_workspace_config(
         _die_aware_backend_config(die_aware),
         fleet,
@@ -1051,6 +1060,20 @@ def _die_aware_workspace_config(die_aware):
     )
 
 
+def test_die_aware_on_fits_the_cluster_tiles_to_the_dies_halves():
+    """ "on" halves every expert's rows: at hidden 1536 the dies' halves (768
+    rows) are no whole number of (4, 1)'s 512-row cluster tiles, so the
+    workspace takes (2, 1)'s 256-row tiles; where (4, 1) fits, and for
+    "expert_half" (whole experts per die), the cluster stays."""
+    for die_aware, hidden, cluster in (
+        ("on", 1024, (4, 1)),
+        ("on", 1536, (2, 1)),
+        ("expert_half", 1536, (4, 1)),
+    ):
+        cfg = _die_aware_workspace_config(die_aware, hidden)
+        assert cfg.cluster_shape_mn == cluster, (die_aware, hidden)
+
+
 def test_die_aware_checks_the_schedule_tuple_first():
     """A malformed schedule_policy reports its shape, not an IndexError."""
     cfg = _die_aware_workspace_config("on")
@@ -1058,12 +1081,18 @@ def test_die_aware_checks_the_schedule_tuple_first():
         dataclasses.replace(cfg, schedule_policy=())
 
 
-def test_die_aware_on_refuses_an_sm_budget():
-    """An SM budget can launch fewer clusters than one die holds, leaving the
-    other die without one: "on" refuses it, "expert_half" does not need it."""
-    with pytest.raises(ValueError, match="max_sm_count"):
-        dataclasses.replace(_die_aware_workspace_config("on"), max_sm_count=4)
-    dataclasses.replace(_die_aware_workspace_config("expert_half"), max_sm_count=4)
+@pytest.mark.parametrize("die_aware", ["on", "expert_half"])
+def test_die_aware_needs_more_ctas_than_a_die_has_sms(monkeypatch, die_aware):
+    """An SM budget that launches no more CTAs than the larger die has SMs could
+    leave the other die without a cluster: the kernel refuses it (both forms);
+    a larger budget, or none, builds."""
+    monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda size: 212 // size)
+    cfg = _die_aware_workspace_config(die_aware)
+    build = block_scaled.Sm107BlockScaledSymmBuffer._build_kernel
+    with pytest.raises(ValueError, match="more than 112 resident CTAs"):
+        build(dataclasses.replace(cfg, max_sm_count=112))
+    for budget in (116, None):
+        build(dataclasses.replace(cfg, max_sm_count=budget))
 
 
 def test_die_aware_workspace_tuning_searches_genphase():
@@ -1179,10 +1208,11 @@ def _two_locality_domains() -> bool:
     not _two_locality_domains(), reason="needs a GPU with two locality domains"
 )
 def test_die_aware_placement_layouts():
-    """ "on" places any expert count (each expert's rows halved; three here),
-    "expert_half" needs an even one; placed weights are recognized as placed
-    (ordinary ones are not), and the reference reads die-major experts back in
-    the standard layout one at a time."""
+    """ "on" places any expert count (each expert's rows halved; three here)
+    whose rows are whole 128-row scale blocks per die, "expert_half" needs an
+    even one; placed weights are recognized as placed for their own mode's
+    layout only (ordinary ones not at all), and the reference reads die-major
+    experts back in the standard layout one at a time."""
     from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.weights import (
         place_weights_by_die,
         placed_by_die,
@@ -1206,9 +1236,10 @@ def test_die_aware_placement_layouts():
         )
 
     standard = ((weight(rows), scale()), (weight(rows // 2), scale()))
-    assert not placed_by_die(standard)
+    assert not placed_by_die(standard, "on", e)
     placed = place_weights_by_die(standard, "on")
-    assert placed_by_die(placed)
+    assert placed_by_die(placed, "on", e)
+    assert not placed_by_die(placed, "expert_half", e)
     for (w, s), (pw, ps) in zip(standard, placed, strict=True):
         n = w.shape[2]
         assert pw.shape == (2 * e, k2, n // 2) and ps.shape == (2 * e, sf // 2)
@@ -1225,6 +1256,13 @@ def test_die_aware_placement_layouts():
         assert _DieMajorExperts(pw, weight=True).shape == w.permute(0, 2, 1).shape
     with pytest.raises(MoEEpConfigError, match="even number of local experts"):
         place_weights_by_die(standard, "expert_half")
+    # "expert_half" keeps the standard layout: placed, but not as "on" places
+    two = tuple((w[:2], s[:2]) for w, s in standard)
+    halves = place_weights_by_die(two, "expert_half")
+    assert placed_by_die(halves, "expert_half", 2)
+    assert not placed_by_die(halves, "on", 2)
+    with pytest.raises(MoEEpConfigError, match="multiple of 256, got 640"):
+        place_weights_by_die(((weight(640), scale()), standard[1]), "on")
 
 
 def test_die_aware_release_drains_the_placement_devices(monkeypatch):
