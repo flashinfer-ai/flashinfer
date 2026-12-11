@@ -478,6 +478,8 @@ class CheckpointingSSURunner(TunableRunner):
         tactic: _CheckpointingSSUTactic | int = -1,
         do_preparation: bool = False,
         tree_mask: Optional[torch.Tensor] = None,
+        main_pipeline_stages: int = 0,
+        main_ctas_per_sm: int = 0,
         **kwargs: Any,
     ) -> None:
         # ``tree_mask`` travels outside ``inputs``: the tuner sees the same
@@ -491,7 +493,6 @@ class CheckpointingSSURunner(TunableRunner):
         if tactic == -1:
             algorithm = self._resolve_fallback_algorithm(inputs)
             precompute_heads_per_cta = self._precompute_heads_per_cta
-            main_pipeline_stages = main_ctas_per_sm = 0
             d_split = self._resolve_d_split(inputs, algorithm)
         else:
             if not isinstance(tactic, tuple) or len(tactic) != 4:
@@ -691,7 +692,6 @@ def _checkpointing_ssu(
         and main_ctas_per_sm == 0
         and cu_seqlens is None
     )
-    tactic = -1
     if tune:
         runner, tactic = AutoTuner.get().choose_one(
             "checkpointing_ssu",
@@ -699,7 +699,15 @@ def _checkpointing_ssu(
             runner.get_tuning_config(inputs),
             inputs,
         )
-    runner(inputs, tactic=tactic, tree_mask=tree_mask)
+        runner(inputs, tactic=tactic, tree_mask=tree_mask)
+    else:
+        runner(
+            inputs,
+            tactic=-1,
+            tree_mask=tree_mask,
+            main_pipeline_stages=main_pipeline_stages,
+            main_ctas_per_sm=main_ctas_per_sm,
+        )
 
 
 @register_fake_op("flashinfer::checkpointing_ssu")
@@ -786,6 +794,8 @@ def checkpointing_ssu(
     precompute_heads_per_cta: int = 0,
     algorithm: str = "auto",
     tree_mask: Optional[torch.Tensor] = None,
+    main_pipeline_stages: int = 0,
+    main_ctas_per_sm: int = 0,
 ) -> torch.Tensor:
     """Checkpointing SSU with MTP replay using matmul-based parallel token processing.
 
@@ -810,6 +820,7 @@ def checkpointing_ssu(
         inside a larger cache page.  Only read by the kernels.
     prev_num_accepted_tokens : torch.Tensor
         Number of old tokens to replay, shape (state_cache_size,), int32.
+        Each value must be in ``[0, max_window]``.
         May be a strided 1-D view, like ``ring_start``.  Only read by the kernels.
     x : torch.Tensor
         New token inputs, shape (batch, T, nheads, dim).
@@ -839,7 +850,8 @@ def checkpointing_ssu(
     state_scale : Optional[torch.Tensor]
         Block-scale decode factors for quantized state, shape (state_cache_size, nheads, dim), f32.
     rand_seed : Optional[torch.Tensor]
-        Single-element int64 CUDA tensor for stochastic rounding seed.
+        Single-element int64 CUDA tensor on the same device as ``state`` for
+        the stochastic rounding seed.
     philox_rounds : int
         Philox PRNG rounds for stochastic rounding (default 10).
     d_split : Optional[int]
@@ -927,11 +939,30 @@ def checkpointing_ssu(
         call without a mask: profiling runs the chain kernels only.
         ``None`` (default): chain.
 
+    main_pipeline_stages : int
+        Two-kernel MAIN pipeline depth: 0 preserves the launcher heuristic;
+        1 or 2 explicitly selects the depth. A positive MAIN control forces
+        the two-kernel path, requires its scratch trio, and is incompatible
+        with ``algorithm="monolith"``.
+    main_ctas_per_sm : int
+        Two-kernel MAIN grid cap per SM: 0 preserves the launcher heuristic;
+        positive values up to 2147483647 select the cap. The grid is capped
+        at the total work. The autotuner currently searches values 1–32.
+
     Returns
     -------
     out : torch.Tensor
         Output tensor, shape (batch, T, nheads, dim).
     """
+    if type(main_pipeline_stages) is not int or main_pipeline_stages not in (0, 1, 2):
+        raise ValueError("main_pipeline_stages must be 0 (heuristic), 1, or 2")
+    if type(main_ctas_per_sm) is not int or not 0 <= main_ctas_per_sm <= 2147483647:
+        raise ValueError("main_ctas_per_sm must be an integer in [0, 2147483647]")
+    if main_pipeline_stages or main_ctas_per_sm:
+        if algorithm not in ("auto", "two-kernel"):
+            raise ValueError("positive MAIN controls require auto or two-kernel")
+        algorithm = "two-kernel"
+
     # Validate quantized state ↔ state_scale combo.
     # int8 and fp8_e4m3fn use a per-(cache, head, dim) decode-scale tensor
     # (QUANT_MAX = 127 and 448 respectively).  Non-quantized dtypes must NOT
@@ -982,9 +1013,17 @@ def checkpointing_ssu(
             f"rand_seed must be int64, got {rand_seed.dtype}"
         )
         assert rand_seed.is_cuda, "rand_seed must be a CUDA tensor"
+        assert rand_seed.device == state.device, (
+            "rand_seed must be on the same device as state"
+        )
         assert philox_rounds > 0, (
             f"philox_rounds must be > 0 with rand_seed, got {philox_rounds}"
         )
+        if state.dtype not in (torch.float16, torch.float8_e4m3fn, torch.int8):
+            raise ValueError(
+                "Philox SR (rand_seed) supports FP16, FP8 E4M3 and INT8 state only, "
+                f"got {state.dtype}"
+            )
     else:
         philox_rounds = 0
 
@@ -1151,8 +1190,8 @@ def checkpointing_ssu(
         cumAdt_vec,
         cb_old,
         precompute_heads_per_cta,
-        0,
-        0,
+        main_pipeline_stages,
+        main_ctas_per_sm,
         algorithm_int,
         enable_pdl,
         philox_rounds=philox_rounds,
