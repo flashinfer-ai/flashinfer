@@ -15,7 +15,10 @@ limitations under the License.
 """
 
 # Multi-rank tests of the experimental MOSCA MegaMoE backend (SM100, one NVLink
-# domain). Launch with torchrun, 1 to 8 ranks:
+# domain). Every case declares a torchrun group of 1, 4 or 8 ranks
+# (``gpu_resources`` through ``gpu_cases``, docs/development/testing.md): the
+# native test runner launches each group, and a direct run keeps the cases of
+# its own world size:
 #
 #   torchrun --nproc-per-node 8 -m pytest tests/experimental/mosca/test_mosca_megamoe_multirank.py
 #
@@ -50,6 +53,8 @@ import os
 import pytest
 import torch
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 CLAMP = 10.0
 TOY_RULE = "t>=2&t<=16:block_m=32;t>=17:block_m=64,num_stages=4"
 SHAPES = {
@@ -62,15 +67,21 @@ SWITCHES = ("small_t", "sparse", "rule", "sms")
 TOKENS = (0, 1, 7, 16, 20, 21, 48, 64, 128, 300)
 UNEVEN = (0, 1, 7, 16, 21, 48, 64, 300)
 NEVER_RUN_EAGERLY = 37  # no other test uses this count
+WORLD_SIZES = (1, 4, 8)  # the torchrun groups the cases declare
 
 
 def _world() -> tuple[int, int]:
     return int(os.environ.get("RANK", "0")), int(os.environ.get("WORLD_SIZE", "1"))
 
 
-def _skip_unless_ready() -> None:
+def _skip_unless_ready(declared_world: int) -> None:
     if "WORLD_SIZE" not in os.environ:
-        pytest.skip("launch with torchrun (1 to 8 ranks)")
+        pytest.skip(f"launch with torchrun ({declared_world} ranks)")
+    if int(os.environ["WORLD_SIZE"]) != declared_world:
+        pytest.skip(
+            f"a {declared_world}-rank case; this launch has "
+            f"{os.environ['WORLD_SIZE']} ranks"
+        )
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("needs SM100-family GPUs")
 
@@ -96,9 +107,18 @@ def _random_pack(local_experts, hidden, inter, seed, dev):
     )
 
 
+@pytest.fixture(
+    scope="module",
+    params=gpu_cases(WORLD_SIZES, launcher="torchrun"),
+    ids=lambda world: f"ep{world}",
+)
+def declared_world(request) -> int:
+    return request.param
+
+
 @pytest.fixture(scope="module", params=sorted(SHAPES))
-def ctx(request):
-    _skip_unless_ready()
+def ctx(request, declared_world):
+    _skip_unless_ready(declared_world)
     import torch.distributed as dist
 
     from flashinfer.experimental.mosca.megamoe import (
@@ -327,7 +347,6 @@ def _check_against_oracle(ctx, layer, x, ids, w) -> tuple[bool, str]:
         return False, f"oracle raised {exc!r}"
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("layer", ("base", *SWITCHES))
 @pytest.mark.parametrize("tokens", (9, 48, -1))
@@ -338,7 +357,6 @@ def test_switches_match_the_torch_oracle(ctx, layer, tokens) -> None:
     assert _all_ok(ctx, ok), f"{layer}: {detail}"
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 def test_replicated_matches_the_torch_oracle(ctx) -> None:
     x, ids, w = _inputs(ctx, 64, 4321)  # the same batch on every rank
@@ -346,7 +364,6 @@ def test_replicated_matches_the_torch_oracle(ctx) -> None:
     assert _all_ok(ctx, ok), detail
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("tokens", (*TOKENS, -1))
 def test_switches_are_bitwise_equal_to_the_switches_off_kernel(ctx, tokens) -> None:
@@ -359,7 +376,6 @@ def test_switches_are_bitwise_equal_to_the_switches_off_kernel(ctx, tokens) -> N
     assert _all_ok(ctx, not bad), f"mismatch: {bad}"
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("tokens", (*TOKENS, -1))
 def test_switches_are_bitwise_equal_to_the_deepgemm_backend(ctx, tokens) -> None:
@@ -375,7 +391,6 @@ def test_switches_are_bitwise_equal_to_the_deepgemm_backend(ctx, tokens) -> None
     assert _all_ok(ctx, not bad), f"mismatch: {bad}"
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 def test_fast_math_off_matches_the_deepgemm_backend(ctx) -> None:
     if ctx["shape"] != "toy":
@@ -390,7 +405,6 @@ def test_fast_math_off_matches_the_deepgemm_backend(ctx) -> None:
     )
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("tokens", (1, 21, 64))
 def test_prequantized_input_matches_in_backend_quantization(ctx, tokens) -> None:
@@ -406,7 +420,6 @@ def test_prequantized_input_matches_in_backend_quantization(ctx, tokens) -> None
     assert _all_ok(ctx, torch.equal(y, _fwd(ctx["layers"]["small_t"], x, ids, w)))
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("total", (1, 3, 8, 13, 64, 200, 512))
 def test_replicated_equals_slices_plus_all_gather(ctx, total) -> None:
@@ -457,7 +470,6 @@ def _replays_match_eager(ctx, layer, rows, seed_of, warm_rows) -> bool:
     return ok
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "layout,rows", (("replicated", 8), ("replicated", 64), ("small_t", 16))
@@ -472,7 +484,6 @@ def test_cuda_graph_replays_match_eager(ctx, layout, rows) -> None:
     assert _all_ok(ctx, ok)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("layout", ("replicated", "rule"))
 def test_capture_of_a_count_never_run_eagerly(ctx, layout) -> None:
@@ -489,7 +500,6 @@ def test_capture_of_a_count_never_run_eagerly(ctx, layout) -> None:
     assert _all_ok(ctx, ok)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 def test_precompile_off_is_refused_with_more_than_one_rank(ctx) -> None:
     from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
@@ -513,7 +523,6 @@ class _PlanFails:
         raise RuntimeError("injected launch planning failure")
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("step", ("planner_build", "own_rows", "launch_planning"))
 def test_a_preparation_failure_on_one_rank_raises_on_every_rank(
@@ -577,7 +586,6 @@ def test_a_preparation_failure_on_one_rank_raises_on_every_rank(
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_blackwell
 def test_capture_of_an_unbuilt_configuration_raises(ctx) -> None:
     if "lazy" not in ctx["layers"]:
