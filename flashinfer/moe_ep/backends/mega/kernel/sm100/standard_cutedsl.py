@@ -524,17 +524,15 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
             validate_standard_weights,
         )
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
+            validate_shared_weights,
+        )
 
         routed, shared = split_shared_weights(self._config, transformed_weights)
         cfg = self._workspace_config(fleet_params)
         device = torch.device("cuda", torch.cuda.current_device())
         validate_standard_weights(routed, cfg, device)
-        if shared is not None:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
-                validate_shared_weights,
-            )
-
-            validate_shared_weights(shared, cfg, device)
+        validate_shared_weights(shared, cfg, device)
 
     def _allocate_workspace(self, fleet_params):
         """Allocate variant-specific buffers and initialize expert scale tensors."""

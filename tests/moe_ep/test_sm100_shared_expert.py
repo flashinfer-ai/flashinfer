@@ -110,6 +110,60 @@ def test_shared_expert_rejects_conflicting_options(options):
         )
 
 
+def test_shared_expert_requires_compatible_work_id_mode():
+    assert moe_ep.Sm100SharedExpertConfig(128).work_id_mode is None
+    assert moe_ep.Sm100SharedExpertConfig(
+        128, work_id_mode="grid_stride"
+    ).work_id_mode == ("grid_stride")
+    with pytest.raises(ValueError, match="require grid_stride"):
+        moe_ep.Sm100SharedExpertConfig(128, work_id_mode="atomic_counter")
+
+
+def test_shared_expert_normalizes_uniform_fallback():
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100GenphaseMoeConfig,
+    )
+
+    native = Sm100GenphaseMoeConfig(
+        num_total_experts=16,
+        max_tokens_per_rank=128,
+        num_topk=2,
+        hidden=128,
+        intermediate=128,
+        rank=0,
+        world_size=2,
+        cluster_shape_mn=(4, 1),
+        fallback_cluster_shape_mn=(4, 1),
+        shared_expert=moe_ep.Sm100SharedExpertConfig(128),
+    )
+    assert native.fallback_cluster_shape_mn is None
+    with pytest.raises(ValueError, match="requires uniform clusters"):
+        dataclasses.replace(native, fallback_cluster_shape_mn=(2, 1))
+
+
+def test_rejects_missing_prepared_shared_pair(monkeypatch):
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
+
+    config = moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+        128,
+        2,
+        kernel_variant="genphase",
+        shared_expert=moe_ep.Sm100SharedExpertConfig(128),
+    )
+    backend = create_mega_kernel(config)
+    bootstrap = moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
+    backend.bind_ep_bootstrap(bootstrap)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(sources, "validate_standard_weights", lambda *_: None)
+    prepared = moe_ep.Sm100SharedExpertWeights(routed=((), ()), shared=None)
+
+    with pytest.raises(ValueError, match="requires prepared shared FC1 and FC2"):
+        backend.validate_transformed_weights(
+            prepared, bootstrap, moe_ep.FleetParams(2, 128, 256)
+        )
+
+
 @pytest.mark.parametrize("variant", ["inference", "auto"])
 def test_shared_expert_requires_genphase(variant):
     with pytest.raises(MoEEpConfigError, match="requires kernel_variant='genphase'"):

@@ -174,10 +174,9 @@ class BlockScaledMoeConfig:
                 self.batch_invariant
                 or self.reduce_topk_in_kernel
                 or self.combine_dtype != "bf16"
-                or self.fallback_cluster_shape_mn is not None
             ):
                 raise ValueError(
-                    "Shared fusion requires uniform clusters and ordinary separate BF16 reduction."
+                    "Shared fusion requires ordinary separate BF16 reduction."
                 )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
@@ -344,6 +343,11 @@ class BlockScaledMoeConfig:
                         "fallback_cluster_shape_mn (mixed-CGA occupancy is "
                         "resolved from the hardware probe)."
                     )
+        if (
+            self.shared_expert is not None
+            and self.fallback_cluster_shape_mn is not None
+        ):
+            raise ValueError("Shared fusion requires uniform clusters.")
         if self.token_padding_block % 64 != 0:
             raise ValueError("token_padding_block must be a multiple of 64.")
         if self.sf_padding_block % 128 != 0:
