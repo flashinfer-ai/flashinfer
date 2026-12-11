@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union, overload
 import torch
 
 from .api_logging import flashinfer_api, flashinfer_experimental_api
+from .external_cuda import bind_external_cuda_ffi, resolve_attention_backend
 from .trace.templates.attention import (
     gqa_paged_decode_trace,
     gqa_paged_decode_plan_trace,
@@ -543,12 +544,14 @@ def get_batch_decode_jit_module(module_name: str, jit_module: Any):
 
 
 @functools.cache
-def get_batch_decode_module(*args):
+def get_batch_decode_module(*args, external_cuda_device_type=None):
     uri = get_batch_decode_uri(*args)
     mod = gen_batch_decode_module(*args).build_and_load()
-    plan_func = mod.plan
-    workspace_size_func = getattr(mod, "workspace_size", None)
-    run_func = mod.run
+    plan_func = bind_external_cuda_ffi(mod.plan, external_cuda_device_type)
+    workspace_size_func = bind_external_cuda_ffi(
+        getattr(mod, "workspace_size", None), external_cuda_device_type
+    )
+    run_func = bind_external_cuda_ffi(mod.run, external_cuda_device_type)
 
     # torch library for batch_decode_with_paged_kv_cache_run
 
@@ -1586,6 +1589,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         jit_kwargs : Optional[Dict[str, Any]]
             The keyword arguments to create the JIT module, defaults to None.
         """
+        backend, self._external_cuda_device_type = resolve_attention_backend(
+            float_workspace_buffer.device,
+            backend,
+            custom_jit=jit_args is not None,
+            batch_invariant=batch_invariant,
+        )
         if backend == "prims-ts":
             raise NotImplementedError(
                 "BatchDecodeWithPagedKVCacheWrapper uses CSR page metadata and "
@@ -3127,6 +3136,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     logits_soft_cap > 0,  # use_logits_soft_cap
                     False,  # use_fp16_qk_reduction
                     use_token_head_sf,
+                    external_cuda_device_type=self._external_cuda_device_type,
                 )
 
             args = [
@@ -3170,6 +3180,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     PosEncodingMode[pos_encoding_mode].value,
                     window_left != -1,  # use_sliding_window
                     logits_soft_cap > 0,  # use_logits_soft_cap
+                    external_cuda_device_type=self._external_cuda_device_type,
                 )
             self._plan_info = self._cached_module.plan(
                 self._float_workspace_buffer,
