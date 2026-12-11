@@ -147,7 +147,7 @@ from .batched_gemm_tasks import (
     create_epilogue_task_dsfp8,
 )
 from .mixed_cga_ts import CgaTask
-from .pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
+from ..pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
 from cutlass.experimental import primitives as prims
 
 from .mixed_cga_ts import DenseTmaPipelineGroup, LdgstsPipelineGroup

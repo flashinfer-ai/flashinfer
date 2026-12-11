@@ -20,18 +20,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.experimental.attn_scores.attn_score_reference import requires_sm100f
+
 
 @pytest.fixture(scope="module")
 def benchmark():
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "benchmarks/bench_fp8_mqa_selective_logits.py"
-    )
-    spec = importlib.util.spec_from_file_location("mqa_oracle_test_benchmark", path)
+    path = Path(__file__).resolve().parents[3] / "benchmarks/bench_mqa_topk.py"
+    spec = importlib.util.spec_from_file_location("bench_mqa_topk_under_test", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(scope="module")
+def utils():
+    return importlib.import_module(
+        "flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils"
+    )
 
 
 @pytest.mark.parametrize(
@@ -57,7 +63,7 @@ def test_benchmark_compression_ratio(benchmark, model, explicit, expected):
         (156.0, "native producer FP32"),
     ],
 )
-def test_native_half_cutoff_and_independent_math(benchmark, native_first, failure):
+def test_native_half_cutoff_and_independent_math(utils, native_first, failure):
     # At the half midpoint, valid FP32 reduction orders can differ by one ULP.
     # Native rounding makes keys 0 and 1 tie; exact native selection permits 0.
     q = torch.ones((1, 1, 1))
@@ -78,13 +84,12 @@ def test_native_half_cutoff_and_independent_math(benchmark, native_first, failur
     )
     if failure:
         with pytest.raises(AssertionError, match=failure):
-            benchmark._check_reference(**options)
+            utils._check_reference(**options)
     else:
-        result, recall = benchmark._check_reference(**options)
+        result, recall = utils._check_reference(**options)
         assert result["selective"] == 0
-        # The recall is against the FP32 scores, where key 1 alone is the top-1.
-        assert recall == {"full_gvr2": 1.0, "selective": 0.0}
         assert 0 < result["native_producer_fp32"] < 1e-4
+        assert recall == {"full_gvr2": 1.0, "selective": 0.0}
 
 
 @pytest.mark.parametrize(
@@ -153,7 +158,7 @@ def test_benchmark_native_tie_with_fp32_logits(benchmark):
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("settle_seconds", [0.0, 2.0])
 def test_same_route_settles_before_each_timed_block(
-    benchmark, monkeypatch, reverse, settle_seconds
+    utils, monkeypatch, reverse, settle_seconds
 ):
     state = {"time": 0.0, "timed": False}
     calls, samples = [], []
@@ -168,18 +173,27 @@ def test_same_route_settles_before_each_timed_block(
     def selective():
         call("b")
 
-    def event(fn):
-        state["timed"] = True
-        samples.append(len(calls))
-        fn()
-        state["timed"] = False
-        return 250000.0
+    class Event:
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+
+        def record(self):
+            self.time = state["time"]
+            if not state["timed"]:
+                samples.append(len(calls))
+            state["timed"] = not state["timed"]
+
+        def synchronize(self):
+            assert not state["timed"]
+
+        def elapsed_time(self, last):
+            return (last.time - self.time) * 1000
 
     def sleep(seconds):
         state["time"] += seconds
 
     monkeypatch.setattr(
-        benchmark,
+        utils,
         "time",
         SimpleNamespace(
             perf_counter=lambda: state["time"],
@@ -188,12 +202,11 @@ def test_same_route_settles_before_each_timed_block(
         ),
     )
     monkeypatch.setattr(
-        benchmark,
+        utils,
         "torch",
-        SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None)),
+        SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None, Event=Event)),
     )
-    monkeypatch.setattr(benchmark, "_record_event", event)
-    a, b, pauses = benchmark._paired_events(
+    a, b, pauses = utils._paired_events(
         full, selective, 20, 30, reverse=reverse, settle_seconds=settle_seconds
     )
     assert a == b == [250000.0] * 30
@@ -210,17 +223,156 @@ def test_same_route_settles_before_each_timed_block(
         assert warmup["elapsed_s"] == settle_seconds
     for label in ("a", "b"):
         assert calls.count((label, False)) == 20 + int(settle_seconds / 0.25)
-    benchmark._validate_pauses(pauses, 30, reverse, settle_seconds)
+    utils._validate_pauses(pauses, 30, reverse, settle_seconds)
+
+
+@pytest.mark.parametrize("settle_seconds", [0.0, 2.0])
+def test_benchmark_block_settles_before_its_samples(utils, monkeypatch, settle_seconds):
+    state = {"time": 0.0, "timed": False}
+    calls, samples = [], []
+
+    def call(label):
+        calls.append((label, state["timed"]))
+        state["time"] += 0.25
+
+    def full():
+        call("a")
+
+    def selective():
+        call("b")
+
+    class Event:
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+
+        def record(self):
+            self.time = state["time"]
+            if not state["timed"]:
+                samples.append(len(calls))
+            state["timed"] = not state["timed"]
+
+        def synchronize(self):
+            assert not state["timed"]
+
+        def elapsed_time(self, last):
+            return (last.time - self.time) * 1000
+
+    def sleep(seconds):
+        state["time"] += seconds
+
+    monkeypatch.setattr(
+        utils,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: state["time"],
+            time_ns=lambda: int((1700000000 + state["time"]) * 1e9),
+            sleep=sleep,
+        ),
+    )
+    monkeypatch.setattr(
+        utils,
+        "torch",
+        SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None, Event=Event)),
+    )
+    for label, replay in (("a", full), ("b", selective)):
+        before = len(calls)
+        block = utils.benchmark_block(
+            replay,
+            warmup_seconds=settle_seconds,
+            samples=3,
+            target_seconds=0.001,
+            clock_monitor=SimpleNamespace(between=lambda *args: None),
+        )
+        warmup = int(settle_seconds / 0.25)
+        assert block["samples_us"] == [250000.0] * 3
+        assert block["warmup_replays"] == warmup
+        assert calls[before : before + warmup] == [(label, False)] * warmup
+        assert calls[before + warmup :] == [(label, True)] * (32 + 3 * 10)
+        assert block["warmup_end_utc_ns"] <= block["start_utc_ns"]
+
+
+def test_decode_autotune_requires_one_construction_order():
+    import subprocess
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "benchmarks/bench_mqa_topk.py",
+            "--phase",
+            "decode",
+            "--num-heads",
+            "8",
+            "--keys",
+            "8192",
+            "--autotune",
+            "--construction-order",
+            "both",
+        ],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "--autotune requires one construction order" in result.stderr
 
 
 @pytest.mark.parametrize("duration", [-1.0, float("nan"), float("inf")])
-def test_invalid_settling_duration_is_rejected_before_cuda(benchmark, duration):
+def test_invalid_settling_duration_is_rejected_before_cuda(utils, duration):
+    with pytest.raises(ValueError, match="durations nonnegative"):
+        utils.benchmark_block(None, warmup_seconds=duration)
     with pytest.raises(ValueError, match="finite and nonnegative"):
-        benchmark._paired_events(None, None, 20, 30, settle_seconds=duration)
+        utils._paired_events(None, None, 20, 30, settle_seconds=duration)
+
+
+def test_benchmark_cli_keeps_upstream_options():
+    import subprocess
+
+    root = Path(__file__).resolve().parents[3]
+    help_text = subprocess.run(
+        [sys.executable, str(root / "benchmarks/bench_mqa_topk.py"), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    ).stdout
+    for option in (
+        "--qkv-dtype {fp8,mxfp4,mxfp8}",
+        "--logits-dtype {float32,float16,bfloat16}",
+        "--exact-oracle",
+        "--reverse-order",
+        "--timing-protocol {block,natural,legacy}",
+    ):
+        assert option in help_text, option
+
+
+def test_decode_rejects_legacy_timing():
+    import subprocess
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "benchmarks/bench_mqa_topk.py",
+            "--phase",
+            "decode",
+            "--num-heads",
+            "8",
+            "--keys",
+            "8192",
+            "--timing-protocol",
+            "legacy",
+        ],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "legacy timing is prefill only" in result.stderr
 
 
 @pytest.mark.parametrize("defect", ["wrong_route", "too_short", "after_block_start"])
-def test_settling_evidence_must_precede_its_own_block(benchmark, defect):
+def test_settling_evidence_must_precede_its_own_block(utils, defect):
     pauses = [
         dict(
             after=label,
@@ -239,7 +391,7 @@ def test_settling_evidence_must_precede_its_own_block(benchmark, defect):
         )
         for label in ("a", "b")
     ]
-    benchmark._validate_pauses(pauses, 30, settle_seconds=2.0)
+    utils._validate_pauses(pauses, 30, settle_seconds=2.0)
     warmup = pauses[1]["pre_block_warmup"]
     if defect == "wrong_route":
         warmup["route"] = "a"
@@ -248,7 +400,7 @@ def test_settling_evidence_must_precede_its_own_block(benchmark, defect):
     else:
         warmup["end_utc_ns"] = 4500000000
     with pytest.raises(ValueError, match="same-route warmup"):
-        benchmark._validate_pauses(pauses, 30, settle_seconds=2.0)
+        utils._validate_pauses(pauses, 30, settle_seconds=2.0)
 
 
 @pytest.mark.parametrize(
@@ -261,15 +413,13 @@ def test_settling_evidence_must_precede_its_own_block(benchmark, defect):
         (8193, 8195, 4, (8195, 2048)),
     ],
 )
-def test_context_capacity_uses_original_tokens(
-    benchmark, live, capacity, ratio, expected
-):
-    assert benchmark._context_capacity(live, capacity, ratio) == expected
+def test_context_capacity_uses_original_tokens(utils, live, capacity, ratio, expected):
+    assert utils._context_capacity(live, capacity, ratio) == expected
 
 
-def test_zero_physical_capacity_is_rejected(benchmark):
+def test_zero_physical_capacity_is_rejected(utils):
     with pytest.raises(ValueError, match="at least one physical key"):
-        benchmark._context_capacity(1, None, 4)
+        utils._context_capacity(1, None, 4)
 
 
 @pytest.mark.parametrize("capacity", [0, -1, 4096])
@@ -291,12 +441,7 @@ def test_context_capacity_rejected_before_cuda(benchmark, monkeypatch, capacity)
         benchmark.main()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or importlib.util.find_spec("cutlass") is None
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="requires SM100/SM103 and CuTe DSL",
-)
+@requires_sm100f
 @pytest.mark.parametrize("batch_size,encoding", [(1, "fp8"), (2, "fp8"), (4, "mxfp4")])
 def test_fixed_context_capacity_keeps_live_oracle_bounds(
     benchmark, batch_size, encoding
@@ -320,10 +465,12 @@ def test_fixed_context_capacity_keeps_live_oracle_bounds(
         full_epi_subtiles=1,
         full_w_cache_regs=160,
         seed=1,
-        warmups=1,
+        warmups=0,
         repeats=1,
         settle_seconds=0.0,
+        pause_seconds=0.0,
         layer_only=True,
+        construction_order="a-first",
     )
     result = benchmark.run_row(4096, args)
     assert result["kv"] == 4096
@@ -397,8 +544,14 @@ def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_p
     )
     path = tmp_path / "result.json"
     path.write_text(json.dumps(result))
+    public = Path(__file__).resolve().parents[3] / "benchmarks"
     rendered = subprocess.run(
-        [sys.executable, benchmark.__file__, "--summarize", str(path)],
+        [
+            sys.executable,
+            public / "bench_mqa_topk.py",
+            "--summarize",
+            str(path),
+        ],
         check=True,
         text=True,
         capture_output=True,
@@ -448,7 +601,6 @@ def continuous_dispatch(monkeypatch):
             return args, kw
 
         plan_ranges = plan
-        prepare_pool = plan
 
         def run(self, *args, **kw):
             return args, kw
@@ -508,6 +660,11 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         parameter = inspect.signature(public).parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
         assert parameter.default == default
+    # The first eager run of each K binding prepares it; prepare_pool is a
+    # deprecated alternative kept for existing callers.
+    parameter = inspect.signature(public.prepare_pool).parameters["k_scale"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is None
     parameter = inspect.signature(public.run).parameters["candidate_blocks"]
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
     assert parameter.default is None
@@ -522,7 +679,6 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
             ("self", "q", "kv", "weights", "out", "candidate_blocks"),
             ("out", "candidate_blocks"),
         ),
-        (public.prepare_pool, ("self", "k", "k_scale"), ("k_scale",)),
     ):
         params = inspect.signature(method).parameters
         assert tuple(params) == names
@@ -587,20 +743,17 @@ def test_scaled_inputs_share_storage(continuous_dispatch):
         assert kw["candidate_blocks"] is None
         assert kw["k_scale"].data_ptr() == scale.data_ptr()
         torch.testing.assert_close(kw["k_scale"], scale.view(torch.uint8).reshape(2, 4))
-    for args, kw in (op.prepare_pool(pair), op.prepare_pool(k, k_scale=scale)):
-        assert args[0].dtype == torch.uint8 and args[0].data_ptr() == k.data_ptr()
-        assert kw["k_scale"].data_ptr() == scale.data_ptr()
     for invalid_q in ((q,), (q, None), (None, qs)):
         with pytest.raises((ValueError, TypeError), match="Q"):
             op.run_scaled(invalid_q, pair, w)
     with pytest.raises(ValueError, match="pass"):
         op.run_scaled((q, qs), (k,), w)
     with pytest.raises(ValueError, match="pass"):
-        op.prepare_pool(pair, k_scale=scale)
+        op.run(q, w, pair, k_scale=scale, q_scale=qs)
     with pytest.raises(TypeError, match="tensors"):
         op.run_scaled(q, (None, scale), w)
     with pytest.raises(ValueError, match="contiguous"):
-        op.prepare_pool((k, torch.zeros(4, dtype=torch.int32)[::2]))
+        op.run_scaled((q, qs), (k, torch.zeros(4, dtype=torch.int32)[::2]), w)
 
 
 @pytest.mark.parametrize(
@@ -753,53 +906,159 @@ def test_selective_warning_and_lazy_import_in_fresh_process():
     )
 
 
-def _supports_selective_gpu():
-    return (
-        torch.cuda.is_available()
-        and importlib.util.find_spec("cutlass") is not None
-        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
-    )
-
-
-@pytest.mark.skipif(
-    not _supports_selective_gpu(), reason="requires SM100/SM103 and CuTe DSL"
+@requires_sm100f
+@pytest.mark.parametrize(
+    ("protocol", "extra", "summary_text"),
+    [
+        ("block", [], "Prefill API"),
+        ("legacy", ["--reverse-order"], "comparisons"),
+        # The PrimsTS backend takes FP8 Q/K and FP32 logits; these run on CuTeDSL.
+        (
+            "block",
+            ["--backend", "cutedsl", "--qkv-dtype", "mxfp4", "--exact-oracle"],
+            "Prefill API",
+        ),
+        (
+            "block",
+            [
+                "--backend",
+                "cutedsl",
+                "--qkv-dtype",
+                "mxfp8",
+                "--math-mode",
+                "relu_strict",
+            ],
+            "Prefill API",
+        ),
+        (
+            "block",
+            ["--backend", "cutedsl", "--logits-dtype", "bfloat16"],
+            "Prefill API",
+        ),
+        (
+            "block",
+            [
+                "--backend",
+                "cutedsl",
+                "--logits-dtype",
+                "float16",
+                "--math-mode",
+                "relu_strict",
+            ],
+            "Prefill API",
+        ),
+    ],
 )
-def test_benchmark_cli_smoke(tmp_path):
+def test_benchmark_cli_smoke(tmp_path, protocol, extra, summary_text):
     import json
     import os
     import subprocess
 
-    script = (
-        Path(__file__).resolve().parents[3]
-        / "benchmarks/bench_fp8_mqa_selective_logits.py"
-    )
+    script = Path(__file__).resolve().parents[3] / "benchmarks/bench_mqa_topk.py"
     output = tmp_path / "result.json"
     run = subprocess.run(
         [
             sys.executable,
             str(script),
+            "--timing-protocol",
+            protocol,
+            "--construction-order",
+            "a-first",
+            "--layer-only",
+            "--q",
+            "64",
+            "--kv",
+            "4096",
+            "--compression-ratio",
+            "4",
+            "--num-heads",
+            "64",
+            "--top-k",
+            "512",
+            "--warmups",
+            "0",
+            "--repeats",
+            "1",
+            "--settle-seconds",
+            "0",
+            "--pause-seconds",
+            "0",
+            "--math-mode",
+            "relu_fast",
+            "--weights-dtype",
+            "float32",
+            "--output",
+            str(output),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    data = json.loads(output.read_text())
+    assert data["status"] == "complete"
+    assert len(data["rows"]) == 1
+    row = data["rows"][0]
+    cell = {
+        key: row[key] for key in ("bs", "num_heads", "q", "compression_ratio", "kv")
+    }
+    assert cell == dict(bs=1, num_heads=64, q=64, compression_ratio=4, kv=4096)
+    assert row["correctness"]["exact_error"] == 0
+    summary = subprocess.run(
+        [sys.executable, str(script), "--summarize", str(output)],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert summary.returncode == 0, summary.stdout + summary.stderr
+    assert summary_text in summary.stdout
+
+
+@requires_sm100f
+def test_benchmark_batched_deterministic_cli_smoke(tmp_path):
+    import json
+    import os
+    import subprocess
+
+    script = Path(__file__).resolve().parents[3] / "benchmarks/bench_mqa_topk.py"
+    output = tmp_path / "result.json"
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--backend",
+            "cutedsl",
+            "--timing-protocol",
+            "legacy",
+            "--construction-order",
+            "a-first",
+            "--layer-only",
             "--total-q",
             "64",
             "--batch-size",
             "2",
             "--kv",
             "4096",
+            "--compression-ratio",
+            "4",
             "--num-heads",
             "64",
             "--top-k",
             "512",
             "--warmups",
-            "1",
+            "0",
             "--repeats",
-            "2",
+            "1",
             "--settle-seconds",
+            "0",
+            "--pause-seconds",
             "0",
             "--math-mode",
             "relu_fast",
             "--deterministic",
             "--sort",
-            "--weights-dtype",
-            "float32",
             "--output",
             str(output),
         ],
@@ -809,14 +1068,18 @@ def test_benchmark_cli_smoke(tmp_path):
     )
     assert run.returncode == 0, run.stdout + run.stderr
     data = json.loads(output.read_text())
-    assert (
-        data["rows"][0]["bs"],
-        data["rows"][0]["q"],
-        data["rows"][0]["total_q"],
-    ) == (2, 32, 64)
-    assert data["status"] == "complete" and "PASS H64" in run.stdout
-    assert data["rows"][0]["deterministic"] is True and data["rows"][0]["sort"] is True
-    assert len(data["rows"]) == 1 and data["rows"][0]["correctness"]["exact_error"] == 0
+    assert data["status"] == "complete"
+    assert len(data["rows"]) == 1
+    row = data["rows"][0]
+    cell = {
+        key: row[key]
+        for key in ("bs", "num_heads", "q", "total_q", "compression_ratio", "kv")
+    }
+    assert cell == dict(
+        bs=2, num_heads=64, q=32, total_q=64, compression_ratio=4, kv=4096
+    )
+    assert row["deterministic"] is True and row["sort"] is True
+    assert row["correctness"]["exact_error"] == 0
     summary = subprocess.run(
         [sys.executable, str(script), "--summarize", str(output)],
         env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
@@ -825,7 +1088,7 @@ def test_benchmark_cli_smoke(tmp_path):
         timeout=30,
     )
     assert summary.returncode == 0, summary.stdout + summary.stderr
-    assert "comparisons" in summary.stdout
+    assert "deterministic=True, sort=True" in summary.stdout
 
 
 @pytest.mark.parametrize(
@@ -855,22 +1118,18 @@ def test_candidate_rejects_invalid_dispatch_before_cuda(option, value, message):
         FP8MQATopKWrapper(**opts)
 
 
-@pytest.mark.skipif(
-    not _supports_selective_gpu(), reason="requires SM100/SM103 and CuTe DSL"
-)
+@requires_sm100f
 def test_benchmark_cli_fp16_accumulation(tmp_path):
     import json
     import subprocess
 
-    script = (
-        Path(__file__).resolve().parents[3]
-        / "benchmarks/bench_fp8_mqa_selective_logits.py"
-    )
+    script = Path(__file__).resolve().parents[3] / "benchmarks/bench_mqa_topk.py"
     output = tmp_path / "result.json"
     arguments = "--q 64 --kv 4096 --num-heads 32 --top-k 512 --input-distribution model"
     arguments += " --q-full-range"
     arguments += " --math-mode native_fp16 --logits-dtype float16 --acc-dtype float16"
-    arguments += " --warmups 1 --repeats 2 --settle-seconds 0"
+    arguments += " --warmups 1 --repeats 2 --settle-seconds 0 --pause-seconds 0"
+    arguments += " --construction-order a-first --layer-only"
     run = subprocess.run(
         [sys.executable, str(script), *arguments.split(), "--output", str(output)],
         capture_output=True,
@@ -879,14 +1138,13 @@ def test_benchmark_cli_fp16_accumulation(tmp_path):
     )
     assert run.returncode == 0, run.stdout + run.stderr
     data = json.loads(output.read_text())
-    assert data["status"] == "complete" and "PASS H32" in run.stdout
-    assert len(data["rows"]) == 1
-    # What the wrapper was given, and what its filter accumulates in.
-    assert data["rows"][0]["acc_dtype"] == "float16"
-    assert data["rows"][0]["filter_acc_dtype"] == "float16"
-    # The recall is against the Q as passed in, not the Q the filter rescales.
-    assert data["rows"][0]["q_full_range"] is True
-    recall = data["rows"][0]["correctness"]["topk_recall"]
+    assert data["status"] == "complete" and "PASS B 1 H 32" in run.stdout
+    (row,) = data["rows"]
+    assert row["acc_dtype"] == "float16"
+    assert row["filter_acc_dtype"] == "float16"
+    # Recall uses the input Q before the FP16 filter rescales it.
+    assert row["q_full_range"] is True
+    recall = row["correctness"]["topk_recall"]
     assert recall["full_gvr2"] >= 0.999 and 0.99 <= recall["selective"] <= 1.0
 
 

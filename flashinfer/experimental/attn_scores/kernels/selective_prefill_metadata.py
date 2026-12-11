@@ -51,17 +51,32 @@ class SelectivePrefillMetadata:
         score_ends: cute.Tensor,
         flags: cute.Tensor,
         error: cute.Tensor,
+        step_error: cute.Tensor,
+        key_extent: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         if cutlass.const_expr(self.check):
             # Not a dependent launch (see the class docstring): publish relies on it.
-            self.validate(weights, scales, q_scales, active, physical_kv, flags).launch(
+            self.validate(
+                weights, scales, q_scales, active, physical_kv, flags, key_extent
+            ).launch(
                 grid=(self.check_ctas, 1, 1),
                 block=(256, 1, 1),
                 stream=stream,
                 use_pdl=False,
             )
-        self.publish(active, row_ends, starts, ends, score_ends, flags, error).launch(
+        self.publish(
+            active,
+            physical_kv,
+            row_ends,
+            starts,
+            ends,
+            score_ends,
+            flags,
+            error,
+            step_error,
+            key_extent,
+        ).launch(
             grid=(cute.ceil_div(ends.shape[0], 32), 1, 1),
             block=(32, 1, 1),
             stream=stream,
@@ -77,6 +92,7 @@ class SelectivePrefillMetadata:
         active: cute.Tensor,
         physical_kv: cute.Tensor,
         flags: cute.Tensor,
+        key_extent=None,
     ):
         tid, _, _ = cute.arch.thread_idx()
         lane = tid % 32
@@ -100,6 +116,8 @@ class SelectivePrefillMetadata:
             weight_base = key_base = 0
             live_weights = active[0] * self.heads
             live_keys = physical_kv[1]
+            if cutlass.const_expr(key_extent is not None):
+                live_keys = min(live_keys, key_extent)
         while index < live_weights:
             w = weights[weight_base + index]
             if cutlass.const_expr(self.qwen):
@@ -158,12 +176,15 @@ class SelectivePrefillMetadata:
     def publish(
         self,
         active: cute.Tensor,
+        physical_kv: cute.Tensor,
         row_ends: cute.Tensor,
         starts: cute.Tensor,
         ends: cute.Tensor,
         score_ends: cute.Tensor,
         flags: cute.Tensor,
         error: cute.Tensor,
+        step_error: cute.Tensor,
+        key_extent: cutlass.Int32,
     ):
         lane, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
@@ -182,6 +203,9 @@ class SelectivePrefillMetadata:
                 if index < self.check_ctas:
                     bad = bad | flags[index]
             bad = cute.arch.warp_redux_sync(bad, "max")
+        capacity_bad = cutlass.Int32(physical_kv[active[1]] > key_extent)
+        numerical_bad = bad
+        bad = bad | capacity_bad
         row = block * 32 + lane
         if row < ends.shape[0]:
             if cutlass.const_expr(self.pdl):
@@ -197,9 +221,16 @@ class SelectivePrefillMetadata:
             # K3 emits all keys directly for these rows. K1/K2 see an empty
             # scoring interval, while K3/K4 retain the original valid bounds.
             score_ends[row] = bound if bound - start > self.top_k else start
-        if block == 0 and lane == 0 and bad != 0:
+        if block == 0 and lane == 0 and numerical_bad != 0:
             cute.arch.atomic_or(
                 error.iterator.llvm_ptr, cutlass.Int32(16), sem="relaxed", scope="gpu"
+            )
+        if block == 0 and lane == 0 and capacity_bad != 0:
+            cute.arch.atomic_or(
+                step_error.iterator.llvm_ptr,
+                cutlass.Int32(4),
+                sem="relaxed",
+                scope="gpu",
             )
 
 

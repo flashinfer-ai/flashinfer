@@ -1,0 +1,641 @@
+# Copyright (c) 2026 by FlashInfer team.
+# Licensed under the Apache License, Version 2.0.
+"""FP8MQATopKWrapper behaviour, observed only through its public results.
+
+Each test drives the documented call sequence (construct, plan, run;
+optionally capture and replay) and checks the returned indices against an
+FP32 reference, the error bits, or the resolved backend.
+"""
+
+import weakref
+from dataclasses import replace
+
+import pytest
+import torch
+
+from tests.experimental.attn_scores.attn_score_reference import (
+    assert_topk_rows,
+    check_prefill,
+    fp8,
+    prefill_case,
+    reference_scores,
+    requires_sm100f,
+)
+
+# NOTE: Keep this test file lean. Add a test or parameter combination only when it
+# covers a meaningful failure that existing cases would miss. Use the simplest setup and
+# assertion that expose the failure. Keep temporary repros, diagnostic checks, and
+# exploratory sweeps local.
+
+pytestmark = requires_sm100f
+
+BACKENDS = ["cutedsl", "primsts"]
+PREFILL_ROWS = 256
+PREFILL_TOKENS = 32768
+PREFILL_RATIO = 4
+
+
+def serving_case(seed):
+    return prefill_case(
+        PREFILL_ROWS, PREFILL_TOKENS, 4, seed=seed, compression_ratio=PREFILL_RATIO
+    )
+
+
+def make_wrapper(backend, case, *, top_k=512, **kwargs):
+    from flashinfer import FP8MQATopKWrapper
+
+    if backend == "cutedsl" and torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("the cutedsl backend requires SM 100 or SM 103")
+
+    return FP8MQATopKWrapper(
+        num_heads=case.q.shape[1],
+        top_k=top_k,
+        max_context_length=int(case.kv_indptr[-1]),
+        max_chunk_size=case.rows,
+        max_batch_size=1,
+        device="cuda",
+        backend=backend,
+        compression_ratio=case.compression_ratio,
+        **kwargs,
+    )
+
+
+def run_eager(wrapper, case, **plan_options):
+    wrapper.plan(
+        case.qo_indptr, case.kv_indptr, num_query_rows=case.rows, **plan_options
+    )
+    indices = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    torch.cuda.synchronize()
+    return indices
+
+
+def capture_prefill(wrapper, case):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        indices = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    return graph, indices
+
+
+def check_result(wrapper, indices, case, top_k=512, *, live_tokens=None):
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0, (
+        f"live KV {live_tokens}"
+    )
+    check_prefill(indices, case, top_k, live_tokens=live_tokens)
+
+
+# Use the same reference inputs on both backends for their shared geometries.
+# The eight-head geometry is only supported by PrimsTS.
+PREFILL_CASES = [
+    # heads, rows, tokens, top_k, ratio, backends
+    # H4 eager is checked before the graph replay test.
+    (8, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, ["primsts"]),
+    (32, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BACKENDS),
+    (64, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BACKENDS),
+    (8, 128, 16384, 1024, 1, ["primsts"]),
+    (32, 128, 16384, 2048, 1, ["primsts"]),
+    # The query span covers a short key domain (keys <= 4 x TopK); PrimsTS samples it.
+    (8, 2048, 2048, 512, 1, ["primsts"]),
+]
+
+
+@pytest.mark.parametrize(
+    ("heads", "rows", "tokens", "top_k", "ratio", "backend"),
+    [(*case[:5], b) for case in PREFILL_CASES for b in case[5]],
+)
+def test_eager_matches_reference(backend, heads, rows, tokens, top_k, ratio):
+    case = prefill_case(rows, tokens, heads, seed=heads + rows, compression_ratio=ratio)
+    wrapper = make_wrapper(backend, case, top_k=top_k)
+    indices = run_eager(wrapper, case)
+    assert wrapper.resolved_backend == backend
+    check_result(wrapper, indices, case, top_k)
+
+
+def test_fast_relu_mask_matches_mask_off_on_edge_inputs():
+    """Compare public TopK output bits on NaN and subnormal-half inputs."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    top_k, rows = 512, 32
+    case = prefill_case(rows, top_k + rows - 1, 8, seed=7)
+    q_bits, k_bits = case.q.view(torch.uint8), case.keys.view(torch.uint8)
+    # One E4M3FN NaN key, seen only by the last row. That row sees more than
+    # TopK keys, so the NaN score reaches publication in every head, including
+    # the masked heads. A NaN query would tie the whole row instead.
+    nan_key = top_k + rows - 2
+    # The finite edge row sees 512 positive scores and one zero score.
+    q_bits[1, 0].zero_()
+    q_bits[1, 0, 0] = 0x38  # E4M3FN 1.0.
+    k_bits[:, 0] = 0x38
+    k_bits[top_k, 0] = 0
+    k_bits[nan_key, 1] = 0x7F
+    case.weights[1].zero_()
+    tiny = torch.finfo(torch.float32).tiny
+
+    def run_cases():
+        wrapper = make_wrapper("primsts", case, top_k=top_k, math_mode="relu_fast")
+        case.weights[1, 0] = 2 * tiny
+        accepted = run_eager(wrapper, case).sort(dim=-1).values
+        assert wrapper.resolved_backend == "primsts"
+        assert wrapper.error.item() == wrapper.repair_error.item() == 0
+
+        # Fast mode requires nonzero weights whose halves stay normal.
+        case.weights[1, 0] = tiny
+        rejected = run_eager(wrapper, case).clone()
+        assert wrapper.error.item() == 0
+        assert wrapper.repair_error.item() == 16
+        return accepted, rejected
+
+    with use_tactic(AttnScoreTactic(relu_alu_count=2, relu_alu_period=8)):
+        masked, masked_rejected = run_cases()
+    with use_tactic(AttnScoreTactic(relu_alu_count=0, relu_alu_period=0)):
+        unmasked, unmasked_rejected = run_cases()
+
+    # Row 0 sees exactly TopK keys and row 1 drops its one zero score.
+    expected = torch.arange(top_k, dtype=torch.int32, device=masked.device)
+    assert torch.equal(masked[:2], expected.expand(2, -1))
+    assert not torch.any(masked[-1] == nan_key)
+    assert torch.equal(masked, unmasked)
+    assert torch.all(masked_rejected == -1)
+    assert torch.equal(masked_rejected, unmasked_rejected)
+
+
+@pytest.mark.parametrize(
+    ("heads", "compressed_keys", "period", "slot_period"),
+    [(4, 262144, 4, 2), (8, 32768, 8, 0), (32, 32768, 16, 0), (64, 32768, 32, 0)],
+)
+def test_mixed_relu_returns_topk_scores(heads, compressed_keys, period, slot_period):
+    """Check selected keys and their FP32 scores with the mixed drain forced."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    rows, top_k, ratio = 384, 512, 4
+    tokens = compressed_keys * ratio
+    case = prefill_case(rows, tokens, heads, seed=heads, compression_ratio=ratio)
+    tactic = AttnScoreTactic(
+        relu_alu_count=2, relu_alu_period=period, relu_alu_slot_period=slot_period
+    )
+    with use_tactic(tactic):
+        wrapper = make_wrapper(
+            "primsts", case, math_mode="relu_fast", return_topk_scores=True
+        )
+        indices, scores = run_eager(wrapper, case)
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    assert scores.shape == indices.shape and scores.dtype == torch.float32
+
+    selected_rows = [0, rows // 2, rows - 1]
+    expected = reference_scores(
+        case.q.float()[selected_rows],
+        case.weights[selected_rows],
+        case.keys,
+        case.key_scales,
+    )
+    selected = indices[selected_rows].cpu()
+    assert_topk_rows(selected, expected, case.visible(tokens)[selected_rows], top_k)
+    torch.testing.assert_close(
+        scores[selected_rows].cpu(),
+        expected.gather(1, selected.long()),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_strict_math_selects_reference_keys(backend):
+    case = serving_case(seed=5)
+    wrapper = make_wrapper(backend, case, math_mode="relu_strict")
+    check_result(wrapper, run_eager(wrapper, case), case)
+
+
+def test_pooled_plan_serves_a_shorter_supplied_extent():
+    """A pooled candidate plan prepared at capacity also serves fewer supplied rows."""
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        AttnScoreTactic,
+        use_tactic,
+    )
+
+    case = serving_case(seed=7)
+    rows = case.rows // 2
+    # The last rows of the same request keep their causal key ends.
+    short = replace(
+        case,
+        q=case.q[-rows:],
+        weights=case.weights[-rows:],
+        qo_indptr=case.qo_indptr.new_tensor([0, rows]),
+    )
+    with use_tactic(AttnScoreTactic(store_warpgroup=True)):
+        wrapper = make_wrapper("primsts", case)
+        check_result(wrapper, run_eager(wrapper, case), case)
+        check_result(wrapper, run_eager(wrapper, short), short)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_sorted_indices_and_scores_survive_tuning_and_replay(
+    backend, deterministic, tmp_path
+):
+    """Sorted indices and their scores hold after tuning picks a plan and on replay."""
+    from flashinfer.autotuner import autotune
+
+    case = serving_case(seed=13)
+    wrapper = make_wrapper(
+        backend,
+        case,
+        sort=True,
+        deterministic=deterministic,
+        return_topk_scores=True,
+    )
+    assert wrapper.resolved_backend == backend
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    graph, (indices, scores) = capture_prefill(wrapper, case)
+    graph.replay()
+    torch.cuda.synchronize()
+    check_result(wrapper, indices, case)
+    assert torch.equal(indices, indices.sort(dim=-1).values)
+    expected = reference_scores(case.q, case.weights, case.keys, case.key_scales)
+    torch.testing.assert_close(
+        scores.float().cpu(),
+        expected.gather(1, indices.long().cpu()),
+        rtol=1e-4,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.parametrize(
+    ("heads", "top_k"), [(4, 512), (8, 512), (32, 2048), (64, 1024)]
+)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_deterministic_ties_keep_the_smallest_indices(backend, heads, top_k):
+    """Exact score ties at the cutoff resolve to the smallest key indices."""
+    if backend == "cutedsl" and heads == 8:
+        pytest.skip("the eight-head geometry is only supported by PrimsTS")
+    from flashinfer import FP8MQATopKWrapper
+
+    rows, keys = 64, 16384
+    q = torch.ones(rows, heads, 128, device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.full((rows, heads), 128**-0.5, device="cuda")
+    values = torch.zeros(keys, device="cuda")
+    # TopK + 1 equal keys straddle the cutoff behind one larger key.
+    ties = 3 * torch.arange(top_k + 1, device="cuda")
+    values[ties] = 1
+    values[keys - 128] = 2
+    key = values[:, None].expand(keys, 128).to(q.dtype).contiguous()
+    scales = torch.ones(keys, device="cuda")
+    wrapper = FP8MQATopKWrapper(
+        num_heads=heads,
+        top_k=top_k,
+        max_context_length=keys,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        device="cuda",
+        backend=backend,
+        deterministic=True,
+    )
+    assert wrapper.resolved_backend == backend
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
+    wrapper.plan(qo, kv)
+
+    def check(expected):
+        assert wrapper.error.item() == wrapper.repair_error.item() == 0
+        expected = expected.sort().values.int().expand(rows, -1)
+        assert torch.equal(indices.sort(dim=-1).values, expected)
+
+    indices = wrapper.run(q, weights, key, k_scale=scales)
+    check(torch.cat((ties[: top_k - 1], ties.new_tensor([keys - 128]))))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        indices = wrapper.run(q, weights, key, k_scale=scales)
+    # TopK - 1 larger keys and three cutoff ties: only the first tie is kept.
+    higher = 3 * torch.arange(top_k - 1, device="cuda") + 1
+    cutoff_ties = higher.new_tensor([2, 17, 3 * top_k + 7])
+    values.zero_()
+    values[higher] = 2
+    values[cutoff_ties] = 1
+    key.copy_(values[:, None].expand_as(key).to(key.dtype))
+    for _ in range(2):
+        graph.replay()
+        torch.cuda.synchronize()
+        check(torch.cat((higher, cutoff_ties[:1])))
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("math_mode", ["relu_fast", "relu_strict"])
+def test_packed_requests_match_each_reference(heads, math_mode):
+    """Each packed request selects request-local keys, eagerly and on replay."""
+    from flashinfer import FP8MQATopKWrapper
+
+    ratio = 4
+    # Ragged Q tiles straddle requests, and the last KV window starts deep in the pool.
+    cases = [
+        prefill_case(rows, tokens, heads, seed=40 + i, compression_ratio=ratio)
+        for i, (rows, tokens) in enumerate(
+            ((37, 32764), (219, 32768), (8, 32764), (64, 32768))
+        )
+    ]
+    q, weights, keys, scales = (
+        torch.cat([getattr(case, name) for case in cases])
+        for name in ("q", "weights", "keys", "key_scales")
+    )
+    rows = torch.tensor([0] + [case.rows for case in cases]).cumsum(0)
+    tokens = torch.tensor([0] + [int(case.kv_indptr[-1]) for case in cases]).cumsum(0)
+    qo, kv = (t.to(device="cuda", dtype=torch.int32) for t in (rows, tokens))
+    wrapper = FP8MQATopKWrapper(
+        num_heads=heads,
+        top_k=512,
+        max_context_length=32768,
+        max_chunk_size=int(rows[-1]),
+        max_batch_size=4,
+        device="cuda",
+        backend="primsts",
+        compression_ratio=ratio,
+        math_mode=math_mode,
+    )
+    assert wrapper.resolved_backend == "primsts"
+
+    def check(indices):
+        assert wrapper.error.item() == wrapper.repair_error.item() == 0
+        for case, begin, end in zip(cases, rows[:-1], rows[1:], strict=True):
+            check_prefill(indices[begin:end], case, 512)
+
+    wrapper.plan(qo, kv)
+    check(wrapper.run(q, weights, keys, k_scale=scales))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(qo, kv)
+        indices = wrapper.run(q, weights, keys, k_scale=scales)
+    graph.replay()
+    torch.cuda.synchronize()
+    check(indices)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_capture_requires_an_eager_run_for_each_key_binding(backend):
+    case = serving_case(seed=13)
+    wrapper = make_wrapper(backend, case)
+    check_result(wrapper, run_eager(wrapper, case), case)
+    new_pool = replace(case, keys=case.keys.clone())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with pytest.raises(
+            RuntimeError, match="run each K binding once eagerly before capture"
+        ):
+            wrapper.run(
+                new_pool.q, new_pool.weights, new_pool.keys, k_scale=new_pool.key_scales
+            )
+        wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+
+    check_result(wrapper, run_eager(wrapper, new_pool), new_pool)
+    graph, indices = capture_prefill(wrapper, new_pool)
+    graph.replay()
+    check_result(wrapper, indices, new_pool)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_prefill_out_reuse_eager_and_replay(backend):
+    first, second = serving_case(seed=71), serving_case(seed=72)
+    wrapper = make_wrapper(backend, first, math_mode="relu_fast")
+    for rows in (first.rows, first.rows // 2):
+        qo = first.qo_indptr.clone()
+        qo[-1] = rows
+
+        def plan():
+            wrapper.plan(qo, first.kv_indptr, num_query_rows=rows)
+
+        def run(layer, out=None):
+            return wrapper.run(
+                layer.q[:rows],
+                layer.weights[:rows],
+                layer.keys,
+                k_scale=layer.key_scales,
+                out=out,
+            )
+
+        def check(actual, expected):
+            torch.testing.assert_close(actual.sort().values, expected)
+
+        plan()
+        expected = []
+        for layer in (first, second):
+            if rows == first.rows:
+                # A new binding must warm with the supplied weights, not stale staging.
+                wrapper.input_buffers()["weights"].fill_(float("nan"))
+            expected.append(run(layer).sort().values)
+            assert wrapper.error.item() == wrapper.repair_error.item() == 0
+
+        out_a, out_b = (torch.empty_like(result) for result in expected)
+        assert run(first, out_a) is out_a
+        check(out_a, expected[0])
+        assert run(second, out_b) is out_b
+        out_a.fill_(-7)
+        assert run(first, out_a) is out_a
+        check(out_a, expected[0])
+        check(out_b, expected[1])
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            plan()
+            run(first, out_a)
+            saved_first = out_a.clone()
+            run(second, out_b)
+            out_a.fill_(-7)
+            run(first, out_a)
+        out_a.fill_(-7)
+        out_b.fill_(-7)
+        graph.replay()
+        check(saved_first, expected[0])
+        check(out_b, expected[1])
+        check(out_a, expected[0])
+        assert wrapper.error.item() == wrapper.repair_error.item() == 0
+
+
+def test_prefill_copies_to_misaligned_out():
+    top_k = 512
+    case = prefill_case(64, 4096, 4, seed=73)
+    wrapper = make_wrapper("primsts", case, top_k=top_k, math_mode="relu_fast")
+    shared = run_eager(wrapper, case)
+    shared.fill_(-7)
+
+    storage = torch.full((case.rows * top_k + 2,), -7, dtype=torch.int32, device="cuda")
+    out = storage[1:-1].view(case.rows, top_k)
+    assert out.is_contiguous() and out.data_ptr() % 16 == 4
+    result = wrapper.run(
+        case.q, case.weights, case.keys, k_scale=case.key_scales, out=out
+    )
+    assert result is out
+    # The copy uses the shared result, which the stages repopulate.
+    assert torch.equal(out, shared)
+    check_result(wrapper, out, case, top_k)
+    assert storage[0].item() == storage[-1].item() == -7
+
+
+def test_prefill_returns_scores_for_direct_out():
+    top_k = 512
+    case = prefill_case(64, 4096, 4, seed=74)
+    wrapper = make_wrapper(
+        "primsts", case, top_k=top_k, math_mode="relu_fast", return_topk_scores=True
+    )
+    shared, _ = run_eager(wrapper, case)
+    shared.fill_(-1)
+
+    out = torch.empty_like(shared)
+    assert out.is_contiguous() and out.data_ptr() % 16 == 0
+    indices, scores = wrapper.run(
+        case.q, case.weights, case.keys, k_scale=case.key_scales, out=out
+    )
+    assert indices is out
+    assert (shared == -1).all()
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+
+    oracle = reference_scores(case.q, case.weights, case.keys, case.key_scales)
+    assert_topk_rows(indices, oracle, case.visible(int(case.kv_indptr[-1])), top_k)
+    torch.testing.assert_close(
+        scores.cpu(), oracle.gather(1, indices.cpu().long()), rtol=1e-5, atol=1e-5
+    )
+    # The wrapper keeps no reference to a direct out after the run.
+    released = weakref.ref(out)
+    del out, indices
+    assert released() is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_staged_query_prefix_pairs_with_caller_kv_prefix(backend):
+    """A plan may pass the wrapper's staged Q prefix with the caller's KV prefix."""
+    case = serving_case(seed=13)
+    wrapper = make_wrapper(backend, case)
+    staged = wrapper.input_buffers()
+    staged["qo_indptr"].copy_(case.qo_indptr)
+    # A different staged KV prefix exposes a refresh that reads it instead.
+    staged["kv_indptr"].copy_(case.kv_indptr // 4)
+    mixed = replace(case, qo_indptr=staged["qo_indptr"])
+    check_result(wrapper, run_eager(wrapper, mixed), case)
+    graph, indices = capture_prefill(wrapper, mixed)
+    live = PREFILL_TOKENS // 2
+    case.kv_indptr[-1] = live
+    graph.replay()
+    check_result(wrapper, indices, case, live_tokens=live)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_deprecated_prepare_pool_binds_before_plan_and_capture(backend):
+    """A pool bound before plan() is captured without an eager run."""
+    case = serving_case(seed=17)
+    wrapper = make_wrapper(backend, case)
+    with pytest.warns(DeprecationWarning, match="prepare_pool"):
+        wrapper.prepare_pool(case.keys, k_scale=case.key_scales)
+    graph, indices = capture_prefill(wrapper, case)
+    graph.replay()
+    check_result(wrapper, indices, case)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_graph_replay_tracks_inputs_and_lengths(backend):
+    """A captured plan+run follows in-place changes to Q, weights and KV length."""
+    case = serving_case(seed=11)
+    wrapper = make_wrapper(backend, case)
+    eager = run_eager(wrapper, case)
+    assert wrapper.resolved_backend == backend
+    check_result(wrapper, eager, case)
+    graph, indices = capture_prefill(wrapper, case)
+
+    generator = torch.Generator().manual_seed(12)
+    # The middle replay has rows on both sides of the TopK count.
+    for live in (
+        PREFILL_TOKENS // 2,
+        512 * PREFILL_RATIO + PREFILL_ROWS // 2,
+        PREFILL_ROWS,
+    ):
+        case.q.copy_(fp8(case.q.shape, generator))
+        case.weights.copy_(torch.rand(case.weights.shape, generator=generator))
+        case.kv_indptr[-1] = live
+        graph.replay()
+        torch.cuda.synchronize()
+        check_result(wrapper, indices, case, live_tokens=live)
+
+    case.qo_indptr[-1] = 0
+    case.kv_indptr[-1] = 0
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.all(indices == -1)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_all_keys_tied_returns_distinct_valid_keys(backend):
+    """Identical keys tie at the cutoff for every row and force bounded recovery."""
+    case = serving_case(seed=31)
+    case.keys.copy_(case.keys[:1].clone().expand_as(case.keys))
+    case.key_scales.fill_(1.0)
+    wrapper = make_wrapper(backend, case)
+    check_result(wrapper, run_eager(wrapper, case), case)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_over_capacity_step_sets_bit_4_and_publishes_no_rows(backend):
+    """K with fewer rows than the live compressed length fails closed."""
+    case = serving_case(seed=41)
+    wrapper = make_wrapper(backend, case)
+    short = replace(
+        case, keys=case.keys[:1024].clone(), key_scales=case.key_scales[:1024].clone()
+    )
+    indices = run_eager(wrapper, short)
+    assert wrapper.error.item() & 4
+    assert torch.all(indices.cpu() == -1)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_host_hint_violation_sets_bit_2(backend):
+    case = serving_case(seed=51)
+    wrapper = make_wrapper(backend, case)
+    run_eager(
+        wrapper,
+        case,
+        host_length_hints=(
+            torch.tensor([0, case.rows]),
+            torch.tensor([PREFILL_TOKENS // 2]),
+        ),
+    )
+    assert wrapper.error.item() & 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(num_heads=12),
+        dict(top_k=300),
+        dict(max_context_length=0),
+    ],
+)
+def test_constructor_rejects_unsupported_arguments(bad):
+    from flashinfer import FP8MQATopKWrapper
+
+    args = dict(
+        num_heads=8,
+        top_k=512,
+        max_context_length=4096,
+        max_chunk_size=64,
+        max_batch_size=1,
+        device="cuda",
+        backend="primsts",
+    )
+    with pytest.raises((ValueError, TypeError)):
+        FP8MQATopKWrapper(**{**args, **bad})
+
+
+def test_prefill_replay_stress():
+    case = prefill_case(64, 4096, 64, seed=9)
+    wrapper = make_wrapper("primsts", case)
+    run_eager(wrapper, case)
+    graph, indices = capture_prefill(wrapper, case)
+
+    generator = torch.Generator().manual_seed(10)
+    for _ in range(100):
+        # The continuous KV prefix includes all query tokens.
+        live = int(torch.randint(case.rows, 4097, (1,), generator=generator))
+        case.kv_indptr[-1] = live
+        case.q.copy_(fp8(case.q.shape, generator))
+        graph.replay()
+        torch.cuda.synchronize()
+        check_result(wrapper, indices, case, live_tokens=live)

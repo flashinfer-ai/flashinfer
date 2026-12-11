@@ -17,6 +17,37 @@ from .selection import score_key, key_score
 
 
 @cute.jit
+def _proposal_bucket(
+    value, minimum, high, scale, shift, unsigned_bucket: cutlass.Constexpr
+):
+    key = score_key(value)
+    if cutlass.const_expr(unsigned_bucket):
+        bucket = unsigned_bucket_index(key - minimum, shift)
+    else:
+        bucket = min(255, cutlass.Int32((key - minimum) >> shift))
+    if scale > 0:
+        bucket = cutlass.Int32(
+            min(cutlass.Float32(255), max(cutlass.Float32(0), (high - value) * scale))
+        )
+    # Padding sorts after every finite score, even when the finite range
+    # is constant and the unsigned key distance exceeds INT_MAX.
+    if (value == float("-inf")) | (value != value):
+        bucket = cutlass.Int32(255)
+    return bucket
+
+
+@cute.jit
+def _increment_histogram(hist, bucket):
+    if bucket < 256:
+        cute.arch.atomic_add(
+            (hist.iterator + bucket).llvm_ptr,
+            cutlass.Int32(1),
+            sem="relaxed",
+            scope="cta",
+        )
+
+
+@cute.jit
 def propose_cached(
     row,
     tid,
@@ -32,20 +63,49 @@ def propose_cached(
     sample_info,
     score_row=None,
     unsigned_bucket: cutlass.Constexpr = False,
+    cache_samples: cutlass.Constexpr = 0,
 ):
     """One adaptive 256-bin proposal, rather than an exact sample sort (K1)."""
     if cutlass.const_expr(score_row is None):
         score_row = row
     minimum = cutlass.Uint32(0xFFFFFFFF)
     maximum = cutlass.Uint32(0)
-    for i in cutlass.range(tid, samples, 128):
-        value = cutlass.Float32(scores[score_row, i])
-        key = score_key(value)
-        # Causal Q4 sampling can produce -inf padding for earlier rows.
-        # Padding participates in ranks, but must not widen the numeric range.
-        if value != float("-inf"):
-            minimum = min(minimum, key)
-            maximum = max(maximum, key)
+    if cutlass.const_expr(cache_samples):
+        # Each 128-thread CTA reads consecutive four-score vectors. The
+        # live draw count is a power of two and at least 512 on this path.
+        vector_width = 4
+        values_per_round = 128 * vector_width
+        assert cache_samples % values_per_round == 0
+        rounds = cache_samples // values_per_round
+        cached = cute.make_rmem_tensor((rounds, vector_width), cutlass.Float32)
+        for round_index in cutlass.range_constexpr(rounds):
+            base = round_index * values_per_round + tid * vector_width
+            if round_index * values_per_round < samples:
+                values = cute.make_tensor(
+                    (
+                        scores.iterator
+                        + cutlass.Int64(score_row) * scores.stride[0]
+                        + base
+                    ).align(16),
+                    cute.make_layout(vector_width),
+                ).load()
+                for element in cutlass.range_constexpr(vector_width):
+                    value = cutlass.Float32(values[element])
+                    cached[round_index, element] = value
+                    # Padding contributes to ranks without widening the range.
+                    if value != float("-inf"):
+                        key = score_key(value)
+                        minimum = min(minimum, key)
+                        maximum = max(maximum, key)
+    else:
+        for i in cutlass.range(tid, samples, 128):
+            value = cutlass.Float32(scores[score_row, i])
+            key = score_key(value)
+            # Causal Q4 sampling can produce -inf padding for earlier rows.
+            # Padding participates in ranks, but must not widen the numeric range.
+            if value != float("-inf"):
+                minimum = min(minimum, key)
+                maximum = max(maximum, key)
     minimum = cute.arch.warp_redux_sync(minimum, "umin")
     maximum = cute.arch.warp_redux_sync(maximum, "umax")
     if cute.arch.lane_idx() == 0:
@@ -76,34 +136,48 @@ def propose_cached(
     hist[tid] = 0
     hist[tid + 128] = 0
     subset_barrier(barrier_id=barrier, number_of_threads=128)
-    for i in cutlass.range(tid, samples, 128):
-        bucket = cutlass.Int32(256)
-        if i < samples:
-            value = cutlass.Float32(scores[score_row, i])
-            key = score_key(value)
-            if cutlass.const_expr(unsigned_bucket):
-                bucket = unsigned_bucket_index(key - minimum, shift)
-            else:
-                bucket = min(255, cutlass.Int32((key - minimum) >> shift))
-            if scale > 0:
-                bucket = cutlass.Int32(
-                    min(
-                        cutlass.Float32(255),
-                        max(cutlass.Float32(0), (high - value) * scale),
+    if cutlass.const_expr(cache_samples):
+        for round_index in cutlass.range_constexpr(rounds):
+            if round_index * values_per_round < samples:
+                for element in cutlass.range_constexpr(vector_width):
+                    bucket = _proposal_bucket(
+                        cached[round_index, element],
+                        minimum,
+                        high,
+                        scale,
+                        shift,
+                        unsigned_bucket,
                     )
+                    _increment_histogram(hist, bucket)
+    else:
+        for i in cutlass.range(tid, samples, 128):
+            bucket = cutlass.Int32(256)
+            if i < samples:
+                value = cutlass.Float32(scores[score_row, i])
+                key = score_key(value)
+                if cutlass.const_expr(unsigned_bucket):
+                    bucket = unsigned_bucket_index(key - minimum, shift)
+                else:
+                    bucket = min(255, cutlass.Int32((key - minimum) >> shift))
+                if scale > 0:
+                    bucket = cutlass.Int32(
+                        min(
+                            cutlass.Float32(255),
+                            max(cutlass.Float32(0), (high - value) * scale),
+                        )
+                    )
+                # Padding participates in ranks after every finite score. When
+                # the finite range is constant, its key distance can exceed INT_MAX
+                # before the signed cast and otherwise index before shared memory.
+                if (value == float("-inf")) | (value != value):
+                    bucket = cutlass.Int32(255)
+            if bucket < 256:
+                cute.arch.atomic_add(
+                    (hist.iterator + bucket).llvm_ptr,
+                    cutlass.Int32(1),
+                    sem="relaxed",
+                    scope="cta",
                 )
-            # Padding participates in ranks after every finite score. When
-            # the finite range is constant, its key distance can exceed INT_MAX
-            # before the signed cast and otherwise index before shared memory.
-            if (value == float("-inf")) | (value != value):
-                bucket = cutlass.Int32(255)
-        if bucket < 256:
-            cute.arch.atomic_add(
-                (hist.iterator + bucket).llvm_ptr,
-                cutlass.Int32(1),
-                sem="relaxed",
-                scope="cta",
-            )
     subset_barrier(barrier_id=barrier, number_of_threads=128)
     n0 = hist[tid]
     n1 = hist[tid + 128]
@@ -178,6 +252,7 @@ def propose(
     short_top16: cutlass.Constexpr = False,
     score_row=None,
     narrow_range=False,
+    cache_samples: cutlass.Constexpr = 0,
 ):
     if cutlass.const_expr(short_top16):
         if (samples == 128) & (rank <= 16) & (high_rank <= 16):
@@ -239,6 +314,7 @@ def propose(
                 sample_info,
                 score_row=score_row,
                 unsigned_bucket=ignore_padding,
+                cache_samples=cache_samples,
             )
     elif samples <= 256:
         propose_short(
@@ -273,6 +349,7 @@ def propose(
             sample_info,
             score_row=score_row,
             unsigned_bucket=ignore_padding,
+            cache_samples=cache_samples,
         )
 
     if cutlass.const_expr(extend_high):

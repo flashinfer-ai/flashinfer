@@ -83,7 +83,9 @@ Other inputs with the same shape retain the general numerical contract.
 > candidate entries per row.
 
 Construct the wrapper outside CUDA graph capture. For the planned interface,
-plan each step and prepare every layer pool before capture. Calls sharing a wrapper must be serialized;
+plan each step and run each layer's K binding once eagerly before capture: the
+first eager run of a binding prepares it, and later runs and captures reuse
+it. Calls sharing a wrapper must be serialized;
 the caller owns its graphs and keeps their inputs alive. Selective trace export is unsupported.
 
 The selective tests cover independent selection oracles, supported encodings,
@@ -99,10 +101,8 @@ accepts signed or unsigned packed bytes. The wrapper interprets these layouts
 through tensor views and retains the original K/scale binding.
 
 ```python
-for kv in layer_kv_pools:
-    wrapper.prepare_pool(kv)
-
-# Once per step, using the original token lengths.
+# Once per step, using the original token lengths. The first eager run of
+# each layer's kv prepares that binding before any capture.
 wrapper.plan(qo_indptr, kv_indptr, num_query_rows=num_q)
 for q_input, kv, weights in layer_inputs:
     indices = wrapper.run_scaled(q_input, kv, weights)
@@ -111,6 +111,11 @@ for q_input, kv, weights in layer_inputs:
 
 Layers with the same configuration and request layout share one wrapper.
 Consume the shared result before the next layer or provide a separate `out`.
+A single-request token TopK plan writes `out` directly when Q fills
+`max_chunk_size`, avoiding a copy; other plans copy the result into it.
+`plan` reads the prefix tensors in place rather than copying them, so keep
+them alive and unchanged until the step's last run (the cutedsl backend
+copies prefixes shorter than `max_batch_size + 1` entries).
 When the framework already has per-row physical K bounds, use `plan_ranges`
 once in place of `plan`.
 
@@ -189,8 +194,9 @@ supplied table over a larger source pool.
 `next_n` optionally asserts an exact query-row count. `host_length_hints`
 provides optional host upper bounds and failures set error bit 2. Read `error`
 and `repair_error` outside capture; fast-mode or Qwen numerical violations
-set bit 16 in `repair_error`. Retired modules drain at `plan`, `prepare_pool`
-and `clear_pools`, except while the caller's stream is capturing. Do not call
+set bit 16 in `repair_error`. Retired modules drain at `plan`, `clear_pools`
+and a `run` that binds new K storage, except while the caller's stream is
+capturing. Do not call
 these methods while any other thread is in global capture.
 
 ### Compiled modules
@@ -240,12 +246,14 @@ this bound sets error bit 4.
 - The scoring workspace is sized for the plan's Q, KV and batch capacities.
   Candidate-block publishers store one block score per eight request-local
   keys. Candidate-block consumers gather from the published block list.
-  Both reserve a shared alignment buffer on first pool preparation. Its size
-  is 68 bytes times `num_keys + 7 * max_batch_size` rounded up to 256 rows
-  before multiplying. Include it even when consumers read an aligned pool directly.
+  Both reserve a shared alignment buffer at the first run of a K binding and
+  replace it when a run binds a longer K; earlier bindings keep theirs until
+  `clear_pools`. Its size is 68 bytes times the largest bound
+  K row count plus `7 * max_batch_size`, rounded up to 256 rows before
+  multiplying. Include it even when consumers read an aligned pool directly.
 - To budget device memory, load the input pools first. On an otherwise idle
   device, record `torch.cuda.memory_allocated()` before constructing the wrapper
-  and again after preparing its pools. The difference measures retained PyTorch
+  and again after the first eager run of each pool. The difference measures retained PyTorch
   allocations for that plan. Measure graph capture separately if serving uses
   graphs. Allocator reservation and peak usage are separate counters.
 - Invalid prefixes or capacities (error bits 1, 2 or 4) invalidate the batch.

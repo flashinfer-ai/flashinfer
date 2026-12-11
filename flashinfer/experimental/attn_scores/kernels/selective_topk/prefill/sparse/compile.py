@@ -82,7 +82,10 @@ def compile_score(
         (layout(args[0], static_rows=math_mode is None), *map(layout, args[1:])),
         layout(pointers) if pointers is not None else None,
         tuple(map(layout, request_kv)) if request_kv is not None else None,
-        tuple(map(layout, bounds)) if bounds is not None else None,
+        # A non-tensor bound is the runtime Int32 K extent.
+        tuple(layout(t) if isinstance(t, torch.Tensor) else None for t in bounds)
+        if bounds is not None
+        else None,
     )
 
 
@@ -100,7 +103,16 @@ def _compile_score(
         )
 
     with torch.cuda.device(device):
-        tail = (tuple(tensor(t, 4) for t in bounds), cutlass.Int32(1)) if bounds else ()
+        tail = (
+            (
+                tuple(
+                    tensor(t, 4) if t is not None else cutlass.Int32(0) for t in bounds
+                ),
+                cutlass.Int32(1),
+            )
+            if bounds
+            else ()
+        )
         return cute.compile(
             SparseScore(
                 sms * (3 if stage == 1 else 1),

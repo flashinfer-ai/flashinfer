@@ -488,6 +488,11 @@ class SparseScore:
                 "griddepcontrol.wait; griddepcontrol.launch_dependents;", "~{memory}"
             )
         if cutlass.const_expr(self.stage == 1):
+            capacity_bad = cutlass.Int32(0)
+            if cutlass.const_expr(bounds is not None):
+                capacity_bad = cutlass.Int32(bounds[6][bounds[1][1]] > bounds[8])
+                if bid == 0 and tid == 0:
+                    bounds[7][0] = bounds[7][0] | (capacity_bad * 4)
             # Each CTA validates its own rows before any warp gathers their KV.
             for row in cutlass.range(
                 bid + warp * self.sms, q.shape[0], (self.threads // 32) * self.sms
@@ -495,7 +500,11 @@ class SparseScore:
                 raw = row_ends[row]
                 if cutlass.const_expr(bounds is not None):
                     live = bounds[1][0]
-                    end = bounds[0][min(row, max(live - 1, 0))]
+                    end = (
+                        bounds[0][min(row, max(live - 1, 0))]
+                        if capacity_bad == 0
+                        else cutlass.Int32(0)
+                    )
                     start = cutlass.Int32(0) if row < live else end
                     raw = end if (end > start and enabled != 0) else cutlass.Int32(0)
                     if lane == 0:
