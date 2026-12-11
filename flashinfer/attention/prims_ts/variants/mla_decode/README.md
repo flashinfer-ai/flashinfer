@@ -114,9 +114,14 @@ split-KV reduction; a shape without a 1CTA profile uses 2CTA. Split counts targe
 wave, are capped at the SM count and stay runtime operands. 2CTA is persistent only above one wave.
 
 Sparse selection ([kernel/sparse_selection.py](kernel/sparse_selection.py)) picks 1CTA Keep-AB (M64),
-1CTA Swap-AB (M8/M16) or 2CTA from measured GB300 crossovers over rows (B·Sq), heads, capacity
-(each source rounded to 128, at least 256), dtype and format; these are schedules, not shape
-limits. D576 FP8 head counts map to the next of 8/16/32/64/128. Quantized H16/H32 plans retain
+1CTA Swap-AB (M8/M16) or 2CTA from measured crossovers over rows (B·Sq), heads, capacity
+(each source rounded to 128, at least 256), dtype and format (mostly GB300; the H128 short- and
+mid-list decode picks also per device class); these are schedules, not shape limits. Packed plans
+keep the general picks (no H128 short- or mid-list pick, eight-issuer gathers or SM103 K3V2). After the pick, `tune_native_fp8_2cta_schedule`
+refines H128 native FP8 D512 2CTA plans per architecture and output: SM103/SM107 K/V stages and
+register-stored quantized output, and on SM100 two D256 output panels per row for one-wave
+BF16-output Q1 decode (one 2CTA cluster per panel, grid Z = panel, one O stage, panel 0 writes
+the LSE). D576 FP8 head counts map to the next of 8/16/32/64/128. Quantized H16/H32 plans retain
 whole converted K/V tiles; small grids fill one wave with a nonpersistent power-of-two KV split.
 Native D576 E4M3 H64/H128 plans without extra pool, sinks or `assume_valid_prefix` may use the q64
 Keep-AB reload schedule (K released before V is reloaded from L2; H128 only at four or more KV
