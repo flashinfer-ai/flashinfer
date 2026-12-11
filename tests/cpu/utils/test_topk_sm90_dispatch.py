@@ -153,28 +153,115 @@ def test_sm90_topk_eager_thresholds(num_rows, d, k, dtype, tie_break, expected_s
     assert topk(num_rows, d, k, dtype, tie_break, True) == expected_sm90
 
 
-def test_non_sm90_unchanged():
-    # sm90=False is the default and must keep every existing decision
-    for num_rows, d, k, dtype, tie_break in itertools.product(
-        (1, 16, 64, 128, 256, 4096),
-        (256, 2048, 16384, 65536, 262144),
-        (256, 2048, 4096),
-        (torch.float32, torch.bfloat16, torch.float16),
-        (NONE, SMALL),
-    ):
-        assert topk(num_rows, d, k, dtype, tie_break, False) == is_cub_topk_beneficial(
-            None, num_rows, d, k, dtype, tie_break, False, False
-        )
-        for fn, graph in itertools.product(
-            (
-                is_cub_page_table_transform_beneficial,
-                is_cub_ragged_transform_beneficial,
-            ),
-            (False, True),
-        ):
-            assert transform(fn, num_rows, d, dtype, tie_break, graph, False) == fn(
-                None, num_rows, d, dtype, tie_break, graph, False
+@pytest.mark.parametrize(
+    "num_rows, d, k, dtype, tie_break, graph, expected",
+    [
+        # existing (B200-calibrated) decisions at threshold boundaries
+        (128, 8192, 2048, torch.float32, NONE, False, True),
+        (128, 16384, 2048, torch.float32, NONE, False, False),
+        (128, 131072, 2049, torch.float16, SMALL, False, True),
+        (256, 131072, 2048, torch.bfloat16, SMALL, False, True),
+        (256, 131072, 2048, torch.float16, SMALL, False, False),
+        (128, 65536, 4096, torch.float32, NONE, False, True),
+        (128, 32768, 2048, torch.float32, NONE, True, True),
+        (128, 32768, 2048, torch.bfloat16, NONE, True, False),
+    ],
+)
+def test_non_sm90_topk_thresholds(num_rows, d, k, dtype, tie_break, graph, expected):
+    # sm90=False is the default and keeps the existing decisions
+    for kwargs in ({}, {"sm90": False}):
+        assert (
+            is_cub_topk_beneficial(
+                None, num_rows, d, k, dtype, tie_break, graph, False, **kwargs
             )
+            == expected
+        )
+
+
+@pytest.mark.parametrize(
+    "fn, num_rows, d, dtype, tie_break, graph, expected",
+    [
+        (
+            is_cub_page_table_transform_beneficial,
+            64,
+            32768,
+            torch.float32,
+            NONE,
+            True,
+            True,
+        ),
+        (
+            is_cub_page_table_transform_beneficial,
+            128,
+            32768,
+            torch.float32,
+            NONE,
+            True,
+            False,
+        ),
+        (
+            is_cub_page_table_transform_beneficial,
+            256,
+            2048,
+            torch.float32,
+            SMALL,
+            True,
+            False,
+        ),
+        (
+            is_cub_page_table_transform_beneficial,
+            32,
+            32768,
+            torch.bfloat16,
+            NONE,
+            False,
+            True,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            256,
+            65536,
+            torch.bfloat16,
+            NONE,
+            True,
+            True,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            4096,
+            65536,
+            torch.bfloat16,
+            NONE,
+            True,
+            False,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            64,
+            65536,
+            torch.float32,
+            NONE,
+            False,
+            True,
+        ),
+        (
+            is_cub_ragged_transform_beneficial,
+            128,
+            65536,
+            torch.float32,
+            NONE,
+            False,
+            False,
+        ),
+    ],
+)
+def test_non_sm90_transform_thresholds(
+    fn, num_rows, d, dtype, tie_break, graph, expected
+):
+    for kwargs in ({}, {"sm90": False}):
+        assert (
+            fn(None, num_rows, d, dtype, tie_break, graph, False, **kwargs) == expected
+        )
 
 
 def test_sm90_keeps_cub_for_tie_break_with_large_k():
