@@ -176,7 +176,8 @@ kernel_cake_deco_fp8_attention_a9be84482185ce2d3234(__nv_bfloat16* __restrict__ 
                     vw[w_1] = 0;
                 }
             }
-            reinterpret_cast<int4*>(v8 + ((bh_kv_v * s_kv_pad_v + vtok) * 128 + col_e >> 2))[0] = reinterpret_cast<int4*>(vw)[0];
+            long long v_word = ((long long)bh_kv_v * (long long)s_kv_pad_v + (long long)vtok) * 32ll + (long long)(col_e >> 2);
+            reinterpret_cast<int4*>(v8 + v_word)[0] = reinterpret_cast<int4*>(vw)[0];
         }
     } else {
         int is_k = ((rem >= q_per_b) ? 1 : 0);
@@ -384,7 +385,7 @@ kernel_cake_deco_fp8_attention_a9be84482185ce2d3234(__nv_bfloat16* __restrict__ 
                     xw[w_3] = _mov_b32_pack_u16x2_13;
                 }
             }
-            int out_word = (bh_cur * s_pad + tok2) * 128 + col_e >> 2;
+            long long out_word = ((long long)bh_cur * (long long)s_pad + (long long)tok2) * 32ll + (long long)(col_e >> 2);
             if (is_k == 1) {
                 reinterpret_cast<int4*>(k8 + out_word)[0] = reinterpret_cast<int4*>(xw)[0];
             } else {

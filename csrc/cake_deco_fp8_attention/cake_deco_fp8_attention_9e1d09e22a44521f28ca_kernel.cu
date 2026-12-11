@@ -184,7 +184,8 @@ kernel_cake_deco_fp8_attention_9e1d09e22a44521f28ca(__nv_bfloat16* __restrict__ 
                     vw[w_1] = 0;
                 }
             }
-            reinterpret_cast<int4*>(v8 + ((bh_kv_v * s_kv_pad_v + vtok) * 128 + col_e >> 2))[0] = reinterpret_cast<int4*>(vw)[0];
+            long long v_word = ((long long)bh_kv_v * (long long)s_kv_pad_v + (long long)vtok) * 32ll + (long long)(col_e >> 2);
+            reinterpret_cast<int4*>(v8 + v_word)[0] = reinterpret_cast<int4*>(vw)[0];
         }
     } else {
         int is_k = ((rem >= q_per_b) ? 1 : 0);
@@ -396,7 +397,7 @@ kernel_cake_deco_fp8_attention_9e1d09e22a44521f28ca(__nv_bfloat16* __restrict__ 
                 del_smem[smem_off + 2 * w_2] = ((valid2 == 1) ? d_lo : 0);
                 del_smem[smem_off + 2 * w_2 + 1] = ((valid2 == 1) ? d_hi : 0);
             }
-            int out_word = (bh_cur * s_pad + tok2) * 128 + col_e >> 2;
+            long long out_word = ((long long)bh_cur * (long long)s_pad + (long long)tok2) * 32ll + (long long)(col_e >> 2);
             if (is_k == 1) {
                 reinterpret_cast<int4*>(k8 + out_word)[0] = reinterpret_cast<int4*>(xw)[0];
             } else {
@@ -405,7 +406,7 @@ kernel_cake_deco_fp8_attention_9e1d09e22a44521f28ca(__nv_bfloat16* __restrict__ 
         }
         __syncthreads();
         int comp_words = 8;
-        int comp_base_word = (bh_cur * s_pad + tok_base) * comp_words;
+        long long comp_base_word = ((long long)bh_cur * (long long)s_pad + (long long)tok_base) * (long long)comp_words;
         int gid = lane >> 2;
         int tid4 = lane & 3;
         int b_lane_off = (((lane >> 4) * 8 + (lane & 7)) * 68 + (lane >> 3 & 1) * 4) * 4;
@@ -450,8 +451,8 @@ kernel_cake_deco_fp8_attention_9e1d09e22a44521f28ca(__nv_bfloat16* __restrict__ 
                 : "+f"(acc_del[4]), "+f"(acc_del[(4) + 1]), "+f"(acc_del[(4) + 2]), "+f"(acc_del[(4) + 3])
                 : "r"(a_f_0[0]), "r"(a_f_0[1]), "r"(a_f_0[2]), "r"(a_f_0[3]), "r"(b_frag[2]), "r"(b_frag[(2) + 1]));
         }
-        int off0_f = comp_base_word + row0 * comp_words + (tid4 >> 1);
-        int off1_f = comp_base_word + row1 * comp_words + (tid4 >> 1);
+        long long off0_f = comp_base_word + (long long)(row0 * comp_words + (tid4 >> 1));
+        long long off1_f = comp_base_word + (long long)(row1 * comp_words + (tid4 >> 1));
         #pragma unroll
         for (int nt = 0; nt < 2; nt++) {
             uint16_t h0_p;
@@ -477,33 +478,33 @@ kernel_cake_deco_fp8_attention_9e1d09e22a44521f28ca(__nv_bfloat16* __restrict__ 
                 asm("mov.b32 %0, {%1, %2};" : "=r"(wd1) : "h"(d1_p), "h"((uint16_t)d1_peer));
                 if (is_k == 1) {
                     if (is_k == 1) {
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + nt * 2)) + (0)) = wh0;
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + nt * 2)) + (0)) = wh1;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + (long long)(nt * 2))) + (0)) = wh0;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + (long long)(nt * 2))) + (0)) = wh1;
                     } else {
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + nt * 2)) + (0)) = wh0;
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + nt * 2)) + (0)) = wh1;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + (long long)(nt * 2))) + (0)) = wh0;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + (long long)(nt * 2))) + (0)) = wh1;
                     }
                     if (is_k == 1) {
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + 4 + nt * 2)) + (0)) = wd0;
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + 4 + nt * 2)) + (0)) = wd1;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + (long long)(4 + nt * 2))) + (0)) = wd0;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + (long long)(4 + nt * 2))) + (0)) = wd1;
                     } else {
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + 4 + nt * 2)) + (0)) = wd0;
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + 4 + nt * 2)) + (0)) = wd1;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + (long long)(4 + nt * 2))) + (0)) = wd0;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + (long long)(4 + nt * 2))) + (0)) = wd1;
                     }
                 } else {
                     if (is_k == 1) {
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + nt * 2)) + (0)) = wd0;
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + nt * 2)) + (0)) = wd1;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + (long long)(nt * 2))) + (0)) = wd0;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + (long long)(nt * 2))) + (0)) = wd1;
                     } else {
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + nt * 2)) + (0)) = wd0;
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + nt * 2)) + (0)) = wd1;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + (long long)(nt * 2))) + (0)) = wd0;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + (long long)(nt * 2))) + (0)) = wd1;
                     }
                     if (is_k == 1) {
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + 4 + nt * 2)) + (0)) = wh0;
-                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + 4 + nt * 2)) + (0)) = wh1;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off0_f + (long long)(4 + nt * 2))) + (0)) = wh0;
+                        *(reinterpret_cast<unsigned int*>(kc8 + (off1_f + (long long)(4 + nt * 2))) + (0)) = wh1;
                     } else {
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + 4 + nt * 2)) + (0)) = wh0;
-                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + 4 + nt * 2)) + (0)) = wh1;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off0_f + (long long)(4 + nt * 2))) + (0)) = wh0;
+                        *(reinterpret_cast<unsigned int*>(qc8 + (off1_f + (long long)(4 + nt * 2))) + (0)) = wh1;
                     }
                 }
             }

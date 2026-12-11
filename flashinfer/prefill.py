@@ -13225,7 +13225,7 @@ def deco_fp8_attention(
         (default ``16``); ``0`` or ``32`` on SM107 (default ``32``).
     v_smooth : str
         Value smoothing granularity: ``"head"`` (all targets) or ``"block"``
-        (SM90 with ``rank in (16, 32)``).
+        (all targets with ``rank in (16, 32)``).
     cu_seqlens_q, cu_seqlens_kv : Optional[torch.Tensor]
         Int32 ``[B + 1]`` cumulative sequence lengths for ragged varlen inputs.
     max_seqlen_q, max_seqlen_kv : Optional[int]
@@ -13235,6 +13235,13 @@ def deco_fp8_attention(
         :func:`flashinfer.deco_fp8_attention_workspace_bytes`.
     out : Optional[torch.Tensor]
         Optional caller-owned BF16 output tensor matching ``q``.
+    b_rot : Optional[torch.Tensor]
+        Optional precomputed contiguous FP32 CUDA basis tensor of shape
+        ``[B * H_kv, head_dim, rank]`` on the same device as ``q`` (requires
+        ``rank > 0``). When supplied, Stage 3 basis estimation is skipped.
+        Note that :attr:`DecoFP8AttentionRunner.b_rot` is a view into the
+        runner's workspace; clone it before reusing the workspace across
+        uncached runs or different shapes.
     backend : str
         ``"auto"`` or ``"cake"``.
 

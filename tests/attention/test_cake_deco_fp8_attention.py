@@ -334,6 +334,7 @@ def test_deco_runner_workspace_cached_basis_and_cuda_graph_bitwise(
     runner.b_rot.fill_(float("nan"))
     out_cached = runner.run(q, k, v, out=out, b_rot=cached_b).clone()
     torch.cuda.synchronize()
+    assert bool(torch.isnan(runner.b_rot).all())
     assert torch.equal(out_cached, eager)
 
     stream = torch.cuda.Stream()

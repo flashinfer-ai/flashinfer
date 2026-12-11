@@ -373,6 +373,8 @@ def _parse_inputs(
         raise ValueError(
             "Q, K, V must be contiguous in their declared layout (NHD, HND, or ragged THD)"
         )
+    if any(t.numel() > 0 and (t.data_ptr() % 16) != 0 for t in (q, k, v)):
+        raise ValueError("Q, K, V data pointers must be 16-byte aligned")
 
     is_varlen = cu_seqlens_q is not None or cu_seqlens_kv is not None
     if is_varlen:
@@ -604,29 +606,8 @@ class DecoFP8AttentionRunner:
             raise ValueError(
                 f"out must be a contiguous bfloat16 CUDA tensor matching Q shape {tuple(q.shape)}"
             )
-        if q.numel() == 0 or sq == 0:
-            return out
-        if k.numel() == 0 or skv == 0:
-            out.zero_()
-            return out
-
-        scale_log2 = (
-            self.softmax_scale_log2
-            if softmax_scale is None
-            else (float(softmax_scale) / math.log(2.0))
-        )
         views = self._views
-        cu_q = cu_seqlens_q if is_varlen else views["dummy_cu_q"]
-        cu_kv = cu_seqlens_kv if is_varlen else views["dummy_cu_kv"]
         bh_kv = B * H_kv
-        is_vl, is_c = int(is_varlen), int(self.causal)
-        block_vs = self.v_smooth == "block"
-        num_stats = (
-            g.num_kv_blocks
-            if (self.target != "sm_90a" and block_vs)
-            else g.num_live_kv_blocks
-        )
-        grid_qkv = B * (H_q * g.num_q_blocks + 2 * H_kv * g.num_kv_blocks)
         if b_rot is not None:
             if self.rank == 0:
                 raise ValueError("b_rot cannot be provided when rank == 0")
@@ -641,9 +622,44 @@ class DecoFP8AttentionRunner:
                     f"b_rot must be a contiguous float32 CUDA tensor on {q.device} "
                     f"with shape {want_shape}; got shape={tuple(b_rot.shape)}, dtype={b_rot.dtype}"
                 )
+            b_lo = b_rot.data_ptr()
+            b_hi = b_lo + b_rot.numel() * b_rot.element_size()
+            ws_lo = self.workspace.data_ptr()
+            ws_hi = ws_lo + self.workspace.numel()
+            if b_lo < ws_hi and b_hi > ws_lo:
+                wb = views["b_rot"]
+                wb_lo = wb.data_ptr()
+                wb_hi = wb_lo + wb.numel() * wb.element_size()
+                if b_lo != wb_lo or b_hi != wb_hi:
+                    raise ValueError(
+                        "b_rot must not overlap writable workspace buffers; "
+                        "clone runner.b_rot before reusing a workspace across shapes"
+                    )
             b_rot_in = b_rot
         else:
             b_rot_in = views["b_rot"]
+
+        if q.numel() == 0 or sq == 0:
+            return out
+        if k.numel() == 0 or skv == 0:
+            out.zero_()
+            return out
+
+        scale_log2 = (
+            self.softmax_scale_log2
+            if softmax_scale is None
+            else (float(softmax_scale) / math.log(2.0))
+        )
+        cu_q = cu_seqlens_q if is_varlen else views["dummy_cu_q"]
+        cu_kv = cu_seqlens_kv if is_varlen else views["dummy_cu_kv"]
+        is_vl, is_c = int(is_varlen), int(self.causal)
+        block_vs = self.v_smooth == "block"
+        num_stats = (
+            g.num_kv_blocks
+            if (self.target != "sm_90a" and block_vs)
+            else g.num_live_kv_blocks
+        )
+        grid_qkv = B * (H_q * g.num_q_blocks + 2 * H_kv * g.num_kv_blocks)
 
         with tvm_ffi.use_torch_stream():
             self._e_part(

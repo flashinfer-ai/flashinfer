@@ -271,13 +271,13 @@ kernel_cake_deco_fp8_attention_f342f46d03d7af7a283d(__nv_bfloat16* __restrict__ 
             sq_sum = sq_sum + _shfl_xor_sync_7;
         }
         if (lane == 0) {
-            red_smem[warp] = sq_sum;
+            red_smem[8 + warp] = sq_sum;
         }
         __syncthreads();
         float tr_cur = 0.0f;
         #pragma unroll
         for (int wi = 0; wi < 8; wi++) {
-            tr_cur = tr_cur + red_smem[wi];
+            tr_cur = tr_cur + red_smem[8 + wi];
         }
         float inv_tr_cur = __fdiv_rn(1.0f, fmaxf(tr_cur, 1e-12f));
         int w_m = ((1) ? warp : warp & 3);

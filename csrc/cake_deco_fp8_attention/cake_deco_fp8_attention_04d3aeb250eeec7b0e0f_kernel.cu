@@ -184,7 +184,8 @@ kernel_cake_deco_fp8_attention_04d3aeb250eeec7b0e0f(__nv_bfloat16* __restrict__ 
                     vw[w_1] = 0;
                 }
             }
-            reinterpret_cast<int4*>(v8 + ((bh_kv_v * s_kv_pad_v + vtok) * 128 + col_e >> 2))[0] = reinterpret_cast<int4*>(vw)[0];
+            long long v_word = ((long long)bh_kv_v * (long long)s_kv_pad_v + (long long)vtok) * 32ll + (long long)(col_e >> 2);
+            reinterpret_cast<int4*>(v8 + v_word)[0] = reinterpret_cast<int4*>(vw)[0];
         }
     } else {
         int is_k = ((rem >= q_per_b) ? 1 : 0);
@@ -396,7 +397,7 @@ kernel_cake_deco_fp8_attention_04d3aeb250eeec7b0e0f(__nv_bfloat16* __restrict__ 
                 del_smem[smem_off + 2 * w_2] = ((valid2 == 1) ? d_lo : 0);
                 del_smem[smem_off + 2 * w_2 + 1] = ((valid2 == 1) ? d_hi : 0);
             }
-            int out_word = (bh_cur * s_pad + tok2) * 128 + col_e >> 2;
+            long long out_word = ((long long)bh_cur * (long long)s_pad + (long long)tok2) * 32ll + (long long)(col_e >> 2);
             if (is_k == 1) {
                 reinterpret_cast<int4*>(k8 + out_word)[0] = reinterpret_cast<int4*>(xw)[0];
             } else {
@@ -405,7 +406,7 @@ kernel_cake_deco_fp8_attention_04d3aeb250eeec7b0e0f(__nv_bfloat16* __restrict__ 
         }
         __syncthreads();
         int comp_words = 16;
-        int comp_base_word = (bh_cur * s_pad + tok_base) * comp_words;
+        long long comp_base_word = ((long long)bh_cur * (long long)s_pad + (long long)tok_base) * (long long)comp_words;
         int gid = lane >> 2;
         int tid4 = lane & 3;
         int b_lane_off = (((lane >> 4) * 8 + (lane & 7)) * 68 + (lane >> 3 & 1) * 4) * 4;
@@ -452,8 +453,8 @@ kernel_cake_deco_fp8_attention_04d3aeb250eeec7b0e0f(__nv_bfloat16* __restrict__ 
         }
         float inv_sc = ((w_grp == 1) ? 16.0f : 0.0625f);
         int col_grp_off = ((w_grp == is_k) ? 8 : 0);
-        int off0 = comp_base_word + row0 * comp_words + col_grp_off + (tid4 >> 1);
-        int off1 = comp_base_word + row1 * comp_words + col_grp_off + (tid4 >> 1);
+        long long off0 = comp_base_word + (long long)(row0 * comp_words + col_grp_off + (tid4 >> 1));
+        long long off1 = comp_base_word + (long long)(row1 * comp_words + col_grp_off + (tid4 >> 1));
         #pragma unroll
         for (int nt = 0; nt < 4; nt++) {
             uint16_t p0;
@@ -468,11 +469,11 @@ kernel_cake_deco_fp8_attention_04d3aeb250eeec7b0e0f(__nv_bfloat16* __restrict__ 
                 uint32_t w1;
                 asm("mov.b32 %0, {%1, %2};" : "=r"(w1) : "h"(p1), "h"((uint16_t)p1_peer));
                 if (is_k == 1) {
-                    *(reinterpret_cast<unsigned int*>(kc8 + (off0 + nt * 2)) + (0)) = w0;
-                    *(reinterpret_cast<unsigned int*>(kc8 + (off1 + nt * 2)) + (0)) = w1;
+                    *(reinterpret_cast<unsigned int*>(kc8 + (off0 + (long long)(nt * 2))) + (0)) = w0;
+                    *(reinterpret_cast<unsigned int*>(kc8 + (off1 + (long long)(nt * 2))) + (0)) = w1;
                 } else {
-                    *(reinterpret_cast<unsigned int*>(qc8 + (off0 + nt * 2)) + (0)) = w0;
-                    *(reinterpret_cast<unsigned int*>(qc8 + (off1 + nt * 2)) + (0)) = w1;
+                    *(reinterpret_cast<unsigned int*>(qc8 + (off0 + (long long)(nt * 2))) + (0)) = w0;
+                    *(reinterpret_cast<unsigned int*>(qc8 + (off1 + (long long)(nt * 2))) + (0)) = w1;
                 }
             }
         }
