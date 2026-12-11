@@ -444,10 +444,14 @@ def test_h256_short_decode_graph(layout, width, batch, hk, hq):
 def test_sharded_decode_dispatch(d, hk, hq, width, batch, layout, use_bulk):
     from unittest.mock import patch
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires SM103 bulk decode")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires a QMUL-capable Blackwell GPU")
     from flashinfer.attention.kernels import mixed_kv_bulk_decode as bulk
 
+    use_bulk = use_bulk and torch.cuda.get_device_capability() == (10, 3)
     with patch.object(bulk, "run", wraps=bulk.run) as dispatch:
         _check_short_decode_graph(layout, width, batch, hk, hq, d, use_bulk)
         assert dispatch.called == use_bulk

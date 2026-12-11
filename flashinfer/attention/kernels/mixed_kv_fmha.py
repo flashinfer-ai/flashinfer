@@ -49,6 +49,7 @@ def _paged_mixed_qmul_fmha(
     N: tl.constexpr,
     batch_size=0,
     COMPACT: tl.constexpr = False,
+    COMPENSATE_P: tl.constexpr = False,
 ):
     tile, kv_head, req = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     if COMPACT:
@@ -111,7 +112,13 @@ def _paged_mixed_qmul_fmha(
             SF + sb[:, None] + tile_t * sf_str[2] + tile_s, n[:, None] < limit, 0
         )
         v = _expand_v(v16, sf, N, D)
-        pv = tl.dot((p * 448.0).to(tl.float8e4nv), v)
+        p_scaled = p * 448.0
+        hi = p_scaled.to(tl.float8e4nv)
+        pv = tl.dot(hi, v)
+        if COMPENSATE_P:
+            # Reuse V to accumulate the FP8 rounding residual for SM100 prefill.
+            lo = ((p_scaled - hi.to(tl.float32)) * 16.0).to(tl.float8e4nv)
+            pv += tl.dot(lo, v) * (1.0 / 16.0)
         acc = acc * alpha[:, None] + pv * (1.0 / 448.0)
         m = new_m
 
@@ -269,6 +276,7 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
             TILE_N,
             batch,
             bool(compact),
+            capability == (10, 0) and max_q_len > 1,
             num_warps=4,
             num_stages=1,
             ptx_version=94,
