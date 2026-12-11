@@ -101,6 +101,7 @@ from .moe_utils import (
     PRE_FC2_CLUSTER_SHAPE,
     validate_cute_dsl_moe_situ_config,
 )
+from .blackwell.moe_finalize import moe_unpermute
 from .blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
     blockscaled_contiguous_gather_grouped_gemm_act_fusion,
 )
@@ -684,8 +685,8 @@ def _moe_core_impl(
     weight_dtype: Optional[str] = None,
     gemm1_k_steps: Optional[int] = None,
     gemm2_k_steps: Optional[int] = None,
-    gemm1_use_clc_scheduler: bool = True,
-    gemm2_use_clc_scheduler: bool = False,
+    gemm1_use_dynamic_scheduler: bool = True,
+    gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
 ) -> torch.Tensor:
     """Core MoE implementation shared by functional and wrapper APIs.
@@ -1014,11 +1015,11 @@ def _moe_core_impl(
         finalize_gemm = launch_finalize_gemm
         gemm1_options: Dict[str, Any] = {
             "k_steps": gemm1_k_steps,
-            "use_clc_scheduler": gemm1_use_clc_scheduler,
+            "use_dynamic_scheduler": gemm1_use_dynamic_scheduler,
         }
         gemm2_options: Dict[str, Any] = {
             "k_steps": gemm2_k_steps,
-            "use_clc_scheduler": gemm2_use_clc_scheduler,
+            "use_dynamic_scheduler": gemm2_use_dynamic_scheduler,
         }
     else:
         gather_gemm = blockscaled_contiguous_gather_grouped_gemm_act_fusion
@@ -1332,11 +1333,16 @@ def _moe_core_impl(
     if use_per_token_activation:
         quantizer_options = {}
         if swap_ab:
+            expected_active_rows = max(
+                tile_size,
+                (num_tokens * top_k * num_local_experts) // max(num_experts, 1),
+            )
             quantizer_options = {
                 "valid_rows": total_num_padded_tokens,
                 "row_limits": tile_idx_to_mn_limit,
                 "rows_per_group": tile_size,
                 "sf_rows_per_group": (tile_size + 127) // 128 * 128,
+                "expected_rows": min(intermediate.shape[0], expected_active_rows),
             }
         intermediate, intermediate_sf, intermediate_per_token_scale = (
             nvfp4_quantize_per_token_cute_dsl(
@@ -1467,8 +1473,6 @@ def _moe_core_impl(
 
     # Step 4: Deterministic routing-weight reduction
     if not use_fused_finalize:
-        from .blackwell.moe_finalize import moe_unpermute
-
         moe_unpermute(
             permuted_input=gemm2_output,
             output=moe_output,
@@ -1478,6 +1482,9 @@ def _moe_core_impl(
             top_k=top_k,
             input_is_expanded=not swap_ab,
             enable_pdl=enable_pdl,
+            expected_active_slots=max(
+                1, (top_k * num_local_experts) // max(num_experts, 1)
+            ),
         )
 
     return moe_output[:num_tokens]
@@ -1844,8 +1851,8 @@ class CuteDslMoEWrapper:
         nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
         gemm1_k_steps: Optional[int] = None,
         gemm2_k_steps: Optional[int] = None,
-        gemm1_use_clc_scheduler: bool = True,
-        gemm2_use_clc_scheduler: bool = False,
+        gemm1_use_dynamic_scheduler: bool = True,
+        gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
         **kwargs,
@@ -1899,8 +1906,8 @@ class CuteDslMoEWrapper:
             nvfp4_4over6=nvfp4_4over6,
             gemm1_k_steps=gemm1_k_steps,
             gemm2_k_steps=gemm2_k_steps,
-            gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
-            gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
+            gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
+            gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
@@ -2180,8 +2187,8 @@ def _cute_dsl_fused_moe_impl(
     sm_count: Optional[int] = None,
     gemm1_k_steps: Optional[int] = None,
     gemm2_k_steps: Optional[int] = None,
-    gemm1_use_clc_scheduler: bool = True,
-    gemm2_use_clc_scheduler: bool = False,
+    gemm1_use_dynamic_scheduler: bool = True,
+    gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
     localized_options: Optional[dict] = None,
@@ -2236,8 +2243,8 @@ def _cute_dsl_fused_moe_impl(
         sm_count=sm_count,
         gemm1_k_steps=gemm1_k_steps,
         gemm2_k_steps=gemm2_k_steps,
-        gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
-        gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
+        gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
+        gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
         swap_ab=swap_ab,
         localized_options=localized_options,
         gemm2_raster_along_m=gemm2_raster_along_m,

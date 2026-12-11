@@ -17,6 +17,7 @@ from ._linear import (
 from . import META
 from ._a16 import NVFP4LinearWeight, w4a16, w8a16
 from ._iq2_xs import IQ2XSLinearWeight, BlockQuantLinearWeight
+from ._prq import PRQLinearWeight
 
 
 def workspace_size(plan: Plan) -> int:
@@ -118,7 +119,7 @@ def mm_nvfp4_input(
     workspace: torch.Tensor | None = None,
     stream: object = None,
 ) -> torch.Tensor:
-    """BF16 ``[M, N]`` = NVFP4 activation x packed NRV weight (A4 plan).
+    """BF16 ``[M, N]`` = NVFP4 activation x packed PRQ weight (A4 plan).
 
     ``values`` is the packed E2M1 activation ``[M, K/2]`` and ``scales`` its E4M3
     per-16 block scales in the F8_128x4 swizzled layout padded to 128 rows, made
@@ -130,11 +131,11 @@ def mm_nvfp4_input(
     from ._ops import linear_nvfp4_input
     from ._a16 import _weight_parts
 
-    from ._tuning import NRV_RECIPES
+    from ._tuning import PRQ_RECIPES
 
-    # IQ2_XXS and G128 NRV2 share the storage geometry: check the codec itself.
-    if not isinstance(rhs, IQ2XSLinearWeight) or rhs.codec not in NRV_RECIPES:
-        raise TypeError("mm_nvfp4_input requires a packed NRV weight")
+    # IQ2_XXS and G128 PRQ2 share the storage geometry: check the codec itself.
+    if not isinstance(rhs, IQ2XSLinearWeight) or rhs.codec not in PRQ_RECIPES:
+        raise TypeError("mm_nvfp4_input requires a packed PRQ weight")
     from ._linear import check_plan_codec
 
     check_plan_codec(plan, rhs.codec)
@@ -148,7 +149,7 @@ def mm_nvfp4_input(
         out=out,
         workspace=workspace,
         stream=stream,
-        weight_global=weight_global,  # W2-s alpha [G, G, T_G], or None
+        weight_global=weight_global,  # W2-s [G, G, T_G], scale_2 [1] or None
     )
 
 
@@ -163,6 +164,7 @@ __all__ = [
     "NVFP4LinearWeight",
     "IQ2XSLinearWeight",
     "BlockQuantLinearWeight",
+    "PRQLinearWeight",
     "is_supported",
     "mm",
     "mm_block_fp8",

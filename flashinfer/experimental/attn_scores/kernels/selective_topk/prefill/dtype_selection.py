@@ -15,6 +15,7 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 from .deterministic import select_dense, select_entries, finish_blocks
 from .recovery_selection import select
+from .selection import candidate_index, candidate_score
 from .candidate_publication_sort import publication_sort
 
 
@@ -32,7 +33,7 @@ class SparseSelector:
         )
 
     @cute.kernel
-    def kernel(self, scores, counts, lengths, blocks, out):
+    def kernel(self, scores, counts, lengths, blocks, out, token_scores=None):
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
         smem = cutlass.utils.SmemAllocator()
@@ -50,6 +51,8 @@ class SparseSelector:
             if required > 0:
                 extent = lengths[row] if cutlass.const_expr(self.recovery) else count
                 kind = cutlass.const_expr("dense" if self.recovery else "linear")
+                if cutlass.const_expr(not self.recovery and token_scores is not None):
+                    kind = cutlass.const_expr("linear_slot")
                 if cutlass.const_expr(self.deterministic):
                     if cutlass.const_expr(self.recovery):
                         select_dense(
@@ -96,11 +99,37 @@ class SparseSelector:
                 cute.arch.barrier()
                 for i in cutlass.range(tid, 512, 256):
                     local = out[row, i]
+                    if cutlass.const_expr(token_scores is not None):
+                        value = cutlass.Float32(-float("inf"))
+                        if local >= 0:
+                            entry = scores[cutlass.Int64(row), local]
+                            if cutlass.const_expr(self.recovery):
+                                value = cutlass.Float32(entry)
+                            else:
+                                value = candidate_score(entry, self.dtype, False)
+                                local = candidate_index(entry, False)
+                        token_scores[row, i] = token_scores.element_type(
+                            value if value == value else -float("inf")
+                        )
                     if local >= 0:
                         out[row, i] = blocks[row, local // 8] * 8 + local % 8
             else:
                 for i in cutlass.range(tid, 512, 256):
                     out[row, i] = -1
+                    if cutlass.const_expr(token_scores is not None):
+                        token_scores[row, i] = token_scores.element_type(-float("inf"))
+
+
+class ScoredSparseSelector(SparseSelector):
+    @cute.jit
+    def __call__(
+        self, scores, counts, lengths, blocks, out, token_scores, stream: cuda.CUstream
+    ):
+        self.kernel(scores, counts, lengths, blocks, out, token_scores).launch(
+            grid=(out.shape[0], 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )
 
 
 class Float32BlockSelector:

@@ -534,6 +534,98 @@ def test_fp8_groupwise_gemm_sm120_tile_selection(m, n, scale_major_mode):
     assert num_mismatched_repeats.item() == 0
 
 
+def _sm120_tile_grid(m, n, tile_n, num_sms):
+    """The CTA grid and wave count of an m x n GEMM on a tile_n-wide token tile, as the
+    dispatcher in csrc/gemm_groupwise_sm120.cu counts them."""
+    tiles = -(-n // 128) * -(-m // tile_n)
+    return tiles, -(-tiles // num_sms)
+
+
+# Rows are (m, n, k, token tile, waves): the tile the dispatcher picks and the wave count that
+# selects it. A two-wave 64-wide row splits K only while a tile has more than 8 K-iterations
+# (k > 1024); below that CUTLASS runs it data-parallel and the repeats never reach the partial-sum
+# reduction. No grid is two waves on both a 36-SM part and a 170-188 SM one, so the rule gets a row
+# per part and each skips on the other's card. The last two rows are above the widest swap-AB
+# tile, at a long and a short k.
+_SM120_SWAP_AB_ROWS = [
+    (64, 28672, 2048, 64, 2),
+    (64, 6144, 5120, 64, 2),
+    (512, 6656, 19968, 128, 2),
+    (1056, 8192, 256, 128, 4),
+]
+
+
+@pytest.mark.parametrize("m,n,k,tile_n,waves", _SM120_SWAP_AB_ROWS)
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+def test_fp8_groupwise_gemm_sm120_swap_ab_two_wave(
+    m, n, k, tile_n, waves, scale_major_mode
+):
+    """A two-wave grid of the 64-wide tile through the Stream-K scheduler whole, at a k that
+    leaves it a split to make, and the 128x128 tile above the widest cutoff: every row matches
+    the dequantized reference and repeats bit for bit."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] != 12:
+        pytest.skip("The swap-AB tiles and their Stream-K schedule are SM120/121 only.")
+    num_sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    _, tile_waves = _sm120_tile_grid(m, n, tile_n, num_sms)
+    _, baseline_waves = _sm120_tile_grid(m, n, 128, num_sms)
+    if tile_waves != waves or tile_waves > baseline_waves:
+        pytest.skip(
+            f"The {tile_n}-wide tile runs in {tile_waves} waves on {num_sms} SMs,"
+            f" not {waves} within the 128x128 tile's {baseline_waves}."
+        )
+    torch.random.manual_seed(0)
+    num_repeats = 1000
+    tile_size = 128
+    out_dtype = torch.bfloat16
+
+    a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
+    b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
+
+    if scale_major_mode == "K":
+        a_scale_shape = (m, k // tile_size)
+        b_scale_shape = (n // tile_size, k // tile_size)
+    else:
+        a_scale_shape = (k // tile_size, m)
+        b_scale_shape = (k // tile_size, n // tile_size)
+    a_tile_shape = (1, tile_size)
+    b_tile_shape = (tile_size, tile_size)
+
+    a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
+    b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
+
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode)
+    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
+
+    c = gemm_fp8_nt_groupwise(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        scale_major_mode,
+        out_dtype=out_dtype,
+        backend="cutlass",
+    )
+    torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
+
+    num_mismatched_repeats = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(num_repeats):
+        c_repeat = gemm_fp8_nt_groupwise(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            out_dtype=out_dtype,
+            backend="cutlass",
+        )
+        num_mismatched_repeats += (c_repeat != c).any()
+    assert num_mismatched_repeats.item() == 0
+
+
 @pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
 def test_fp8_groupwise_gemm_sm120_tile_selection_cuda_graph(scale_major_mode):
     """m = 96 queries the device's SM count on every launch, so that query has to be legal inside

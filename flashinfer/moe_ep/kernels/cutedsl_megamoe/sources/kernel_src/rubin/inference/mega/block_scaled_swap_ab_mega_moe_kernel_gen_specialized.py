@@ -153,6 +153,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     largest_die_sm_count: ClassVar[int] = 112  # upper bound on the SM count of one die
 
     # Reserve capacity for communication alongside the compute grid.
+    # The launch can choose the total pusher count and its scale-factor share.
     pusher_cta_count: ClassVar[int] = 27
     refine_participant_groups: ClassVar[int] = 2
     refine_output_stages: ClassVar[int] = 4
@@ -203,6 +204,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "reduce_topk_in_kernel": bool,
             "claim_gate_on_tma_a": OptionalRequirement(bool),
             "sf_plain_transport": OptionalRequirement(bool),
+            "pusher_cta_count": OptionalRequirement(int),
+            "sf_pusher_cta_count": OptionalRequirement(int),
             "helper_expert_count": OptionalRequirement(int),
             "total_helper_slots": OptionalRequirement(int),
             # None = off; cluster_shape_mn is not declared here: it is checked by value below.
@@ -295,8 +298,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.epi_flag_batches = impl_desc["epi_flag_batches"]
         self.launch_cluster_count = impl_desc["launch_cluster_count"]
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
-        # Scheduler claims wait for TMA-A to take the previous unit (on by default; a few tuned entries run faster without).
+        # By default, scheduler claims wait for TMA-A to take the previous unit.
         self.claim_gate_on_tma_a = impl_desc.get("claim_gate_on_tma_a", True)
+        self.pusher_cta_count = impl_desc.get("pusher_cta_count", type(self).pusher_cta_count)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
@@ -377,6 +381,20 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             }
         )
         self.token_comm = GenphaseTokenComm(problem_desc, token_comm_impl_desc)
+        if "pusher_cta_count" in impl_desc or "sf_pusher_cta_count" in impl_desc:
+            # Refine CTAs can wait for other pushers to publish their data.
+            # Keep the rounded communication grid within one resident wave.
+            status, device = cuda.cuCtxGetDevice()
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"Cannot query the GenPhase CUDA device: {status}")
+            active_clusters = utils.HardwareInfo(device_id=int(device)).get_max_active_clusters(
+                self.token_comm.launch_cluster_width
+            )
+            if self.token_comm.launch_cluster_count > active_clusters:
+                raise ValueError(
+                    f"GenPhase communication needs {self.token_comm.launch_cluster_count} resident clusters, "
+                    f"but the device supports {active_clusters}. Reduce pusher_cta_count."
+                )
         self.max_routed_rows = self.token_comm.worst_case_data_rows
         self._validate_communication_geometry()
         self.tail = GenphaseTail(world_size=self.world_size)
@@ -771,7 +789,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_reduce' if self.reduce_topk_in_kernel else 'separate_reduce'}_"
             f"claimgate{int(self.claim_gate_on_tma_a)}_sfplain{int(self.token_comm.sf_plain_transport)}_"
-            f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
+            + (
+                f"sfpusher{self.token_comm.sf_pusher_cta_count}_"
+                if self.token_comm.sf_pusher_cta_count != type(self.token_comm).sf_pusher_cta_count
+                else ""
+            )
+            + f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
             + "_llparity"
             + bi_suffix
@@ -1280,7 +1303,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     # Weight prefetch
     # ------------------------------------------------------------------
 
-    # Total across all clusters, issued once the payload flag is seen (see profiles/NOTES.md).
+    # Total across all clusters, issued once the payload flag is seen.
     l2_prefetch_budget_bytes: ClassVar[int] = 64 << 20
     l2_prefetch_chunk_bytes: ClassVar[int] = 16384
     # TMA-A arrives once per work tile it takes; the scheduler claims unit j only after
@@ -1848,7 +1871,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 self._mainloop.run_tma_gather_b1(
                     fc1_tma_b_atom=fc1_tma_b_atom,
                     gather_index=gather_index,
-                    gather_source_rows=self.world_size * self.max_tokens_per_rank,
                     ab_pipeline=token_pipeline,
                     ab_pipeline_state=gather_b_pipeline_state,
                     sched_consumer=sched_consumer,

@@ -1780,3 +1780,83 @@ class TestHopperPushDispatchPolicy:
         key_false_96 = (*fe._mega_compile_key(), ("stream_max_active_clusters", 96))
         assert fe._prepare_compile(key_false_96) is None
         assert fe._prepare_compile(key_false) is mega_false
+
+
+class TestMxfp4DeferredOutputResolution:
+    # Qwen EP8 at capacity 8192: the per-bucket default uses rank-deduplicated
+    # dispatch, which cannot keep one FC2 row per route.
+    _QWEN_EP8 = dict(
+        num_total_experts=512,
+        num_max_tokens=8192,
+        num_topk=10,
+        hidden=2560,
+        intermediate=640,
+        rank=0,
+        world_size=8,
+    )
+
+    @pytest.fixture(autouse=True)
+    def _sm90_and_isolated_cache(self, tmp_path, monkeypatch):
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            9,
+            0,
+        ):
+            pytest.skip("MXFP4 fused tactic resolution needs SM90")
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
+
+    @pytest.mark.parametrize("fc1_activation", ["swiglu", "relu2"])
+    def test_default_tactic(self, fc1_activation):
+        resolve = _pkg()._resolve_hopper_mxfp4_mega_moe_config
+        reduced = resolve(**self._QWEN_EP8, fc1_activation=fc1_activation)
+        assert reduced.dedup_dispatch
+        deferred = resolve(
+            **self._QWEN_EP8, fc1_activation=fc1_activation, defer_topk_reduce=True
+        )
+        assert deferred.defer_topk_reduce and not deferred.dedup_dispatch
+        assert (
+            dataclasses.replace(deferred, dedup_dispatch=True, defer_topk_reduce=False)
+            == reduced
+        )
+
+    def test_cached_tactic(self, monkeypatch):
+        pkg = _pkg()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
+            hopper_mxfp4,
+            mxfp4_optimization,
+            mxfp4_tuner,
+        )
+
+        shape = {k: v for k, v in self._QWEN_EP8.items() if k != "rank"}
+        tactic = pkg.resolve_hopper_mxfp4_knobs(None, **shape)
+        assert tactic["dedup_dispatch"]
+        assert pkg.record_knobs(
+            tactic,
+            dtype=hopper_mxfp4._MXFP4_TUNING_DTYPE_ID,
+            fp8_scale_mode="mxfp4_hybrid",
+            world_size=shape["world_size"],
+            hidden=shape["hidden"],
+            intermediate=shape["intermediate"],
+            num_experts=shape["num_total_experts"],
+            topk=shape["num_topk"],
+            max_tokens=shape["num_max_tokens"],
+            routing_profile=hopper_mxfp4.SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
+            tuning_provenance_sha256=mxfp4_tuner.hopper_mxfp4_cache_provenance_sha256(
+                routing_profile=hopper_mxfp4.SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
+                fc2_act_scale_k=64,
+            ),
+        )
+
+        def _no_default(*args, **kwargs):
+            raise AssertionError("the cached tactic must be used")
+
+        monkeypatch.setattr(
+            mxfp4_optimization, "hopper_mxfp4_fused_default_tactic", _no_default
+        )
+        assert pkg.resolve_hopper_mxfp4_knobs(None, **shape) == tactic
+        deferred = pkg.resolve_hopper_mxfp4_knobs(None, **shape, defer_topk_reduce=True)
+        assert deferred == {**tactic, "dedup_dispatch": False}
+        config = pkg._resolve_hopper_mxfp4_mega_moe_config(
+            **self._QWEN_EP8, defer_topk_reduce=True
+        )
+        assert not config.dedup_dispatch

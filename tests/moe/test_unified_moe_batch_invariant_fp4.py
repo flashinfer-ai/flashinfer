@@ -16,6 +16,7 @@ in the record spaces, the device check.
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import pytest
 import torch
@@ -5542,10 +5543,20 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
     assert torch.equal(bits(warm_layer(act, W)), ref)
 
 
+def _finalize_cupti_between_sessions() -> None:
+    """With a CUDA 12 toolkit, a CUDA graph launch crashes in the driver once a process has opened several profiler
+    sessions that leave CUPTI attached between them (a plain torch graph does it too); a session that finalizes CUPTI when
+    it stops does not. The sessions of this file are short and many, so they ask the profiler for the teardown."""
+    cuda = torch.version.cuda
+    if cuda and int(cuda.split(".")[0]) == 12:
+        os.environ.setdefault("TEARDOWN_CUPTI", "1")
+
+
 def _fills(fn) -> int:
     """The fill launches among the CUDA kernels of ``fn()`` (the profiler's view): a zero-fill or a host copy a form takes."""
     from torch.profiler import ProfilerActivity, profile
 
+    _finalize_cupti_between_sessions()
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         fn()
         torch.cuda.synchronize()

@@ -70,7 +70,7 @@ def _quantize(
                 weight_scale = tl.div_rn(1.0, weight_scale)
             tl.store(ALPHA, tl.div_rn(weight_scale, g))
             if W2S:
-                # NRV W2-s: ALPHA[1:36] = [G, 0, 0, T_G] (WG = [G, G, 0, 0, T_G], a bit copy).
+                # PRQ W2-s: ALPHA[1:36] = [G, 0, 0, T_G] (WG = [G, G, 0, 0, T_G], a bit copy).
                 words = tl.arange(0, 64)
                 src = (
                     WG.to(tl.pointer_type(tl.int32)) + 1 + words
