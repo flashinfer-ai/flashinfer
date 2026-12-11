@@ -1658,6 +1658,30 @@ def test_trtllm_gen_sparse_mla_swa_topk_lens_dispatch(
     for value in (0, -1, 129):
         with pytest.raises(ValueError, match=r"swa_topk_lens.*\[1, 128\]"):
             run(swa_topk_lens=torch.full_like(swa, value))
+    if not padded and backend == "trtllm-gen":
+        # The mock never reads Q or writes output, so broadcast one row of each.
+        counters = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+            65536, 8, 1, query.device
+        )
+
+        def run_rows(rows):
+            run(
+                query=query[:1].expand(rows, -1, -1),
+                out=query[1:2].expand(rows, -1, -1),
+                cum_seq_lens_q=seq.new_tensor([0, rows]),
+                max_q_len=rows,
+                sparse_indices=seq.new_empty((rows, 128)),
+                sparse_topk_lens=seq.new_full((rows,), 128),
+                swa_topk_lens=seq.new_ones((rows,)),
+                multi_ctas_kv_counter_buffer=counters,
+            )
+
+        ffi.reset_mock()
+        run_rows(65535)
+        assert ffi.call_args.args[13:15] == (65535, 1)
+        with pytest.raises(ValueError, match=r"65535.*gridDim\.z"):
+            run_rows(65536)
+        ffi.assert_called_once()
     monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "0")
     unchecked = torch.zeros_like(swa)
     run(swa_topk_lens=unchecked)
@@ -1764,8 +1788,8 @@ def test_trtllm_gen_sparse_mla_interleaved_cp_prefill(cp_size, dtype):
     _assert_close(baseline, ref, dtype)
     gathered = torch.empty_like(baseline)
     for rank in range(cp_size):
-        ids = rows[((rows - offsets[req]) % cp_size) == rank]
-        local_q = (q_lens + cp_size - 1 - rank) // cp_size
+        ids = rows[(rows % cp_size) == rank]
+        local_q = torch.bincount(req[ids], minlength=len(chunks)).to(torch.int32)
         gathered[ids] = run(ids, local_q, True)
         if rank == 0:
             wrong = run(ids, local_q, False)

@@ -2179,11 +2179,15 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         these are sparse-segment lengths. HCA requires them as its per-row
         visible sliding-window lengths in the range 0 through 128.
         TRTLLM-GEN accepts a contiguous INT32 tensor of shape
-        ``[metadata_rows]`` on the query device, with values in [1, 128].
+        ``[metadata_rows]`` on the query device. CUDA ``gridDim.z`` requires
+        ``1 <= metadata_rows <= 65535``. When building metadata, the caller
+        must retain 1 to 128 SWA entries per active query row. The default
+        path avoids a device-to-host sync. Values outside ``[1, 128]`` raise
+        ``ValueError`` only with ``FLASHINFER_VALIDATE_INPUTS=1`` outside
+        CUDA graph capture.
         Optional ``seq_lens`` is checked against the original request batch.
         With trailing query padding, only the metadata prefix is dispatched
-        and returned as a flattened view. At least one metadata row is required.
-        ``FLASHINFER_VALIDATE_INPUTS=1`` checks values outside CUDA graph capture.
+        and returned as a flattened view.
     extra_sparse_indices : Optional[torch.Tensor]
         Optional SM120/SM121 compressed segment indices into
         ``compressed_kv_cache``. With ``backend="cake"``, the separate
@@ -2886,6 +2890,11 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                 seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
             )
     if swa_topk_lens is not None:
+        if metadata_rows > 65535:
+            raise ValueError(
+                "swa_topk_lens on backend='trtllm-gen' supports at most 65535 "
+                f"metadata rows (CUDA gridDim.z limit), got {metadata_rows}"
+            )
         check_shape_dtype_device(
             swa_topk_lens, (metadata_rows,), torch.int32, query.device, "swa_topk_lens"
         )
