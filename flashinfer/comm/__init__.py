@@ -128,6 +128,12 @@ from .allreduce import AllReduceFusionWorkspace as AllReduceFusionWorkspace
 from .trtllm_mnnvl_ar import (
     MNNVLAllReduceFusionWorkspace as MNNVLAllReduceFusionWorkspace,
 )
+from .mnnvl_multicast_collectives import (
+    MNNVLMulticastCollectiveWorkspace as MNNVLMulticastCollectiveWorkspace,
+)
+from .mnnvl_multicast_collectives import (
+    is_mnnvl_multicast_collectives_supported as is_mnnvl_multicast_collectives_supported,
+)
 from .allreduce import TRTLLMAllReduceFusionWorkspace as TRTLLMAllReduceFusionWorkspace
 from .allreduce import (
     SpecializedAllReduceFusionWorkspace as SpecializedAllReduceFusionWorkspace,
