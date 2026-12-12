@@ -320,11 +320,15 @@ def _selected_knobs(
     if policy == "default":
         return None
     if policy == "heuristic":
+        # CI uses the same driver with the baseline FlashInfer source.
+        provider_kwargs = (
+            {"provider": provider} if provider != "cutedsl_megamoe" else {}
+        )
         return pkg.default_knobs(
             capacity,
             quant_kind=quant_kind,
             kernel_variant=kernel_variant,
-            provider=provider,
+            **provider_kwargs,
         )
     if policy == "cache":
         return "cache"
