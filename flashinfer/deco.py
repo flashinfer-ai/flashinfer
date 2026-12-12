@@ -42,7 +42,7 @@ class _Impl:
     supports: Callable[[torch.device, Optional[str], Dict[str, Any]], Optional[str]]
     workspace_size: Callable[..., int]
     prepare: Callable[..., Any]
-    run: Callable[[Any, torch.Tensor], torch.Tensor]
+    run: Callable[[Any, torch.Tensor, Dict[str, Any]], torch.Tensor]
 
 
 _IMPLS: Dict[str, _Impl] = {}
@@ -51,16 +51,21 @@ _PUBLIC_BACKENDS = ("auto",)
 
 @dataclasses.dataclass(frozen=True)
 class DecoAttentionOperands:
-    """Result of :func:`deco_attention_prepare`: the implementation that prepared the call and its operands, views
-    into the caller's workspace that hold until the workspace is written again."""
+    """Result of :func:`deco_attention_prepare`: the implementation that prepared the call, its operands (views into
+    the caller's workspace that hold until the workspace is written again) and the call's ``backend_options``."""
 
     impl: str
     operands: Any
+    options: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 # --- implementation "cute_dsl": the TensorRT-LLM DeCo-Attention CuTe DSL kernels -------------------------------------
 
-_CUTE_DSL_OPTIONS = ("rank", "rows")
+# Options of the vendored api.py by the step that takes them; any other key is declined.
+_CUTE_DSL_SIZE_OPTIONS = ("rank", "bases")
+_CUTE_DSL_PREPARE_OPTIONS = ("rank", "bases", "rows", "grams", "basis")
+_CUTE_DSL_RUN_OPTIONS = ("rescale_threshold",)
+_CUTE_DSL_OPTIONS = _CUTE_DSL_PREPARE_OPTIONS + _CUTE_DSL_RUN_OPTIONS
 
 
 @functools.cache
@@ -104,16 +109,18 @@ def _cute_dsl_supports(
         return f"kernels target {arch.name} in this process, but {device} is sm_{cc[0]}{cc[1]}"
     if pv_format is not None and pv_format not in mod.pv_formats():
         return f"pv_format {pv_format!r} is not offered on {arch.name}; offered: {mod.pv_formats()}"
-    rank = options.get("rank")
-    if rank is not None and rank not in mod.ranks():
-        return f"rank {rank!r} is not offered on {arch.name}; offered: {mod.ranks()}"
     return None
 
 
+def _pick(options: Dict[str, Any], keys: Tuple[str, ...]) -> Dict[str, Any]:
+    return {k: options[k] for k in keys if k in options}
+
+
 def _cute_dsl_workspace_size(batch, seq_len, heads, device, pv_format, options) -> int:
-    mod = _cute_dsl_module()[0]
-    kw = {"rank": options["rank"]} if "rank" in options else {}
-    return mod.workspace_size(batch, seq_len, heads, device, pv_format, **kw)
+    kw = _pick(options, _CUTE_DSL_SIZE_OPTIONS)
+    return _cute_dsl_module()[0].workspace_size(
+        batch, seq_len, heads, device, pv_format, **kw
+    )
 
 
 def _token_pitch_strides(x):
@@ -134,13 +141,15 @@ def _token_pitch_strides(x):
 
 def _cute_dsl_prepare(q, k, v, workspace, pv_format, valid_seq_lens, options):
     q, k, v = (_token_pitch_strides(x) for x in (q, k, v))
+    kw = _pick(options, _CUTE_DSL_PREPARE_OPTIONS)
     return _cute_dsl_module()[0].prepare(
-        q, k, v, workspace, pv_format, valid_seq_lens=valid_seq_lens, **options
+        q, k, v, workspace, pv_format, valid_seq_lens=valid_seq_lens, **kw
     )
 
 
-def _cute_dsl_run(operands, out):
-    return _cute_dsl_module()[0].attention(operands, out)
+def _cute_dsl_run(operands, out, options):
+    kw = _pick(options, _CUTE_DSL_RUN_OPTIONS)
+    return _cute_dsl_module()[0].attention(operands, out, **kw)
 
 
 _IMPLS["cute_dsl"] = _Impl(
@@ -162,11 +171,19 @@ def _select(
             f"backend {backend!r} is not supported; accepted: {list(_PUBLIC_BACKENDS)}"
         )
     options = dict(options or {})
-    key = tuple(
-        sorted((k, None if torch.is_tensor(v) else v) for k, v in options.items())
-    )
+    key = tuple(sorted((k, _key_value(v)) for k, v in options.items()))
     name = _select_impl(device, pv_format, key)
     return name, _IMPLS[name], options
+
+
+def _key_value(v: Any) -> Any:
+    """The part of an option value that supports() may read: tensors (alone or in a pair) drop out, lists become
+    tuples."""
+    if torch.is_tensor(v):
+        return None
+    if isinstance(v, (tuple, list)):
+        return None if any(torch.is_tensor(x) for x in v) else tuple(v)
+    return v
 
 
 # supports() decides from the option names and non-tensor values only, so the verdict is cached per call signature.
@@ -202,11 +219,26 @@ def deco_attention_workspace_size(
         seq_len: tokens per batch element ``S``; with ``valid_seq_lens`` the padded length.
         heads: heads ``H``.
         device: the CUDA device of the call; ``"cuda"`` is the current device.
-        pv_format: ``"fp8"`` or ``"nvfp4"`` where the GPU offers it; ``None`` is the GPU's default.
+        pv_format: ``"fp8"`` (every supported GPU; the default, ``None``) or ``"nvfp4"`` (SM120). On SM120 the FP8
+            kernel takes sequences of at least 128 tokens and the NVFP4 kernel any length.
         backend: ``"auto"``.
-        backend_options: implementation options; the current implementation takes ``rank`` (compensation rank,
-            32 by default) and, in ``deco_attention_prepare``, ``rows`` (int32 token indices the compensation basis is
-            estimated on).
+        backend_options: options of the implementation. The current one (TensorRT-LLM DeCo-Attention) takes:
+
+            * ``rank``: compensation channels ``(r_q, r_k)`` of the Q- and K-residual terms, multiples of 16 from 0
+              with ``r_q + r_k`` at most 64 (128 on SM107); an int ``r`` is ``(r, r)`` and a ``None`` count is the
+              default, 32 each (64 on SM107).
+            * ``bases``: ``"shared"`` (default) or ``"separate"`` eigenbases for the two terms.
+            * in :func:`deco_attention_prepare` also one of ``rows`` (int32 tokens the Gram matrices are estimated on,
+              one tensor or a pair for Q and K), ``grams`` (FP32 ``[2, B, H, 128, 128]`` Gram matrices of Q and K) or
+              ``basis`` (``operands.operands.basis`` of an earlier call, which skips the eigensolver). With none of
+              them, 1/256 of the tokens (at least twice the larger term's channels and at least 64) are drawn and
+              mapped into each valid prefix. TensorRT-LLM VisualGen draws 1/64 of the tokens, at least 1024: pass
+              ``rows=sample_rows(seq_len, device, rank, tokens, rate=1 / 64, min_rows=1024)`` from the vendored
+              module for that.
+            * in :func:`deco_attention_run` also ``rescale_threshold`` (binades a key tile may exceed a row's anchor
+              before the output is rescaled; one of the vendored ``rescale_thresholds(pv_format)``).
+
+            The vendored ``README.md`` and ``api.py`` document each in full.
     """
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
@@ -248,7 +280,9 @@ def deco_attention_prepare(
     name, impl, options = _select(backend, q.device, pv_format, backend_options)
     with torch.cuda.device(q.device):
         return DecoAttentionOperands(
-            name, impl.prepare(q, k, v, workspace, pv_format, valid_seq_lens, options)
+            name,
+            impl.prepare(q, k, v, workspace, pv_format, valid_seq_lens, options),
+            options,
         )
 
 
@@ -256,8 +290,8 @@ def deco_attention_prepare(
 def deco_attention_run(
     operands: DecoAttentionOperands, out: torch.Tensor
 ) -> torch.Tensor:
-    """Run the attention on the result of :func:`deco_attention_prepare`; fill and return ``out``. Enqueued on the
-    current stream.
+    """Run the attention on the result of :func:`deco_attention_prepare`, with the ``backend_options`` given there;
+    fill and return ``out``. Enqueued on the current stream.
 
     Args:
         operands: the result of :func:`deco_attention_prepare`; its workspace must not be prepared into again before
@@ -267,7 +301,7 @@ def deco_attention_run(
     if not isinstance(operands, DecoAttentionOperands):
         raise ValueError("operands is not a result of deco_attention_prepare")
     with torch.cuda.device(out.device):
-        return _IMPLS[operands.impl].run(operands.operands, out)
+        return _IMPLS[operands.impl].run(operands.operands, out, operands.options)
 
 
 @flashinfer_api(trace=deco_attention_trace)

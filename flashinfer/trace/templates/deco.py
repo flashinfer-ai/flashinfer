@@ -93,6 +93,10 @@ def _deco_attention_init(
     return {"q": q, "k": k, "v": v}
 
 
+# The renderer binds these to the definition's values; otherwise replay keeps the num_heads default.
+_deco_attention_init._trace_init_const_axes = ("num_heads",)  # type: ignore[attr-defined]
+
+
 deco_attention_trace = TraceTemplate(
     op_type="deco_attention",
     name_prefix="deco_attention",

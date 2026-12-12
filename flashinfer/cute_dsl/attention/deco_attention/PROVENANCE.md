@@ -4,7 +4,7 @@ This directory is a copy of the DeCo-Attention CuTe DSL kernels of TensorRT-LLM:
 
 - Project: NVIDIA TensorRT-LLM, https://github.com/NVIDIA/TensorRT-LLM (Apache-2.0)
 - Path: `tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/`
-- Commit: `7a44720abe0f72f78f45a9db4cf95d1d443aec77` (the latest commit touching that path when copied)
+- Commit: `46d9401d9dd963a029dd4088c3103d883af80755` (the merge of TensorRT-LLM #22970)
 - Method: DeCo-Attention, arXiv 2611.32035
 
 All credit for the method and the kernels goes to their TensorRT-LLM authors. `README.md` is upstream's own
