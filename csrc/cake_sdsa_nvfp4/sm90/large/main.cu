@@ -17,7 +17,8 @@
 // of the keys of 2 or 4 rows of a request. By shape:
 // - group (from 128 rows, at most 16 heads): 4 rows (else 2) of a request share their keys;
 //   group_split also splits a group's keys over a cooperative grid;
-// - pair (from 256 rows): 2 rows of a request share their keys;
+// - pair: 2 rows share keys from 256 rows on short tables. On wide tables
+//   a mixed grid can run pairs and single rows together beyond the first wave;
 // - one_tile (1 row): 64 CTAs of one 64-key tile each, merged by the cooperative grid;
 // - csplit16 (up to 8 rows), cluster (8 requests of 1 row), csplit2 (up to 66 rows): a row's keys
 //   split over the CTAs of a thread block cluster, merged through distributed shared memory;
@@ -135,9 +136,8 @@ const Limits& LimitsOf(int device) {
 
 int64_t large_workspace_bytes() { return kPartialBytes; }
 
-// The 1M-capacity decode table is wider than either union bitmap. Use the pair
-// dictionary only when its final wave fills at least 7/8 of the SMs. Partial
-// waves lose to per-row attention when the two rows share few keys.
+// Wide tables need a dictionary instead of the union bitmaps. The device
+// chooses a prefix to pair at replay time and runs other rows independently.
 bool sm90_wide_pair(TensorView query, TensorView kv_cache, TensorView positions,
                     TensorView block_table) {
   constexpr int kMaxTableWidth = (1 << 20) / 64;
@@ -146,13 +146,15 @@ bool sm90_wide_pair(TensorView query, TensorView kv_cache, TensorView positions,
   const int64_t width = block_table.size(1);
   const int64_t total = query.size(0);
   const int64_t rows = total / block_table.size(0);
-  if (width <= 4096 || width > kMaxTableWidth || total < kPairMinRows || total > kMaxTotalRows ||
-      rows > kMaxDecodeRows || rows % 2 != 0 || kv_cache.size(0) > kMaxPages ||
+  constexpr int kSms = cake_pair::device::kPairSms;
+  if (width <= 4096 || width > kMaxTableWidth || total <= kSms || total > kMaxTotalRows ||
+      rows > kMaxDecodeRows || rows < 2 || kv_cache.size(0) > kMaxPages ||
       reinterpret_cast<uintptr_t>(Ptr<int>(positions)) % alignof(int4) != 0) {
     return false;
   }
-  return total >= cake_pair::device::pair_threshold(static_cast<int>(total)) &&
-         SmCount(query.device().device_id) == cake_pair::device::kPairSms;
+  const auto pairs = block_table.size(0) * (rows / 2);
+  if (pairs < kSms && total - pairs > kSms) return false;
+  return SmCount(query.device().device_id) == kSms;
 }
 
 void large_run(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,

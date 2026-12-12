@@ -1182,24 +1182,31 @@ def test_sm90_decode_live_tiles(batch, rows):
     torch.testing.assert_close(output[:live], expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [2, 4, 6, 8])
-def test_sm90_wide_pair_collisions(rows):
+@pytest.mark.parametrize(
+    "batch,rows",
+    [(128, 2), (64, 3), (80, 4), (128, 4), (88, 5), (128, 6), (72, 7), (128, 8)],
+)
+def test_sm90_wide_pair_collisions(batch, rows):
     """Force primary hash collisions and high tags without a full 1M cache."""
     _sm90()
-    case = decode(128, rows, 4096, omega=0.9)
+    case = decode(batch, rows, 4096, omega=0.9)
     compact = make_inputs(case, width=4096 // PAGE)
     positions = compact["positions"]
     # One empty partner and one partially padded partner.
     positions[0].fill_(-1)
     positions[2 * rows + 1, 65:] = -1
-    # Disjoint rows fill all 4096 union slots, including the last possible tag.
-    positions[2 * rows - 2 : 2 * rows] = torch.arange(
-        2 * TOP_K, device=positions.device
-    ).view(2, TOP_K)
+    # End on a pair boundary. With an odd tail the second row cannot yet
+    # see the final key. Even cases fill all 4096 slots, including the last tag.
+    end = 2 * rows - rows % 2
+    positions[end - 2 : end] = torch.arange(2 * TOP_K, device=positions.device).view(
+        2, TOP_K
+    )
+    if rows % 2:
+        positions[end - 1, -1] = -1
     width = (1 << 20) // PAGE
     stride = 8192 // PAGE
     first = width - 1 - (compact["block_table"].size(1) - 1) * stride
-    table = positions.new_zeros((128, width))
+    table = positions.new_zeros((batch, width))
     table[:, first::stride] = compact["block_table"]
     remapped = (first + (positions // PAGE) * stride) * PAGE + positions % PAGE
     wide = dict(
@@ -1229,13 +1236,17 @@ def test_sm90_wide_pair_collisions(rows):
         positions=positions[rows:],
         block_table=compact["block_table"][1:],
     )
-    assert_close(decode(127, rows, 4096), live, out[rows:])
+    assert_close(decode(batch - 1, rows, 4096), live, out[rows:])
 
-    # The same graph must handle a mostly padded batch and switch back.
+    # Cross the first 132-SM wave boundary without recapturing the graph.
     saved = wide["positions"].clone()
-    wide["positions"][16 * rows :] = -1
-    graph.replay()
-    assert_close(decode(127, rows, 4096, empty=112), live, out[rows:])
+    for active in (16, 132 // rows, 132 // rows + 1):
+        wide["positions"].copy_(saved)
+        wide["positions"][active * rows :] = -1
+        graph.replay()
+        assert_close(
+            decode(batch - 1, rows, 4096, empty=batch - active), live, out[rows:]
+        )
     wide["positions"].copy_(saved)
     graph.replay()
     torch.testing.assert_close(out[1:], first_output[1:], rtol=0, atol=0)
