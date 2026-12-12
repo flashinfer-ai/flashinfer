@@ -281,6 +281,19 @@ class BlockScaledMoeConfig:
             raise ValueError("the swap-AB FC12 path requires cluster N=1.")
         if tiler[0] == 256 and self.cluster_shape_mn[0] % 2 != 0:
             raise ValueError("instruction M 256 requires an even cluster M.")
+        # Each CTA of a cluster loads 1/M of the token scale-factor tile (N
+        # rounded up to 128 rows, one byte per K / sf_vec_size block) and
+        # multicasts it. TMA needs each slice's shared-memory destination
+        # 128-byte aligned, so a smaller slice faults with a misaligned
+        # address. Fallback clusters divide M and load whole multiples.
+        sfb_tile_bytes = -(-tiler[1] // 128) * 128 * (tiler[2] // vec)
+        if sfb_tile_bytes % (128 * cm) != 0:
+            raise ValueError(
+                f"cluster M {cm} splits the {sfb_tile_bytes}-byte token "
+                f"scale-factor tile of {self.quant_kind} tile {tiler} into "
+                "slices smaller than 128 bytes; use cluster M <= "
+                f"{sfb_tile_bytes // 128}."
+            )
         if self.fallback_cluster_shape_mn is not None:
             fallback = tuple(self.fallback_cluster_shape_mn)
             if fallback == tuple(self.cluster_shape_mn):

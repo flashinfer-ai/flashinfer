@@ -129,6 +129,18 @@ def _kernel(config, fleet, world):
         )
     )
     kernel = BlockScaledSwapAbMegaMoeKernel(problem, ImplDesc(impl))
+    # Each CTA of a cluster loads 1/M of the token scale-factor tile (N
+    # rounded up to 128 rows, one byte per K / sf_vec_size block) and
+    # multicasts it. TMA needs each slice's shared-memory destination
+    # 128-byte aligned, so a smaller slice faults with a misaligned address.
+    sfb_tile_bytes = -(-tile[1] // 128) * 128 * (tile[2] // kernel.sf_vec_size)
+    cluster_m = kernel.cluster_shape_mn[0]
+    if sfb_tile_bytes % (128 * cluster_m) != 0:
+        raise ValueError(
+            f"cluster M {cluster_m} splits the {sfb_tile_bytes}-byte token "
+            f"scale-factor tile of {config.quant_kind} tile {tile} into slices "
+            f"smaller than 128 bytes; use cluster M <= {sfb_tile_bytes // 128}."
+        )
     if prod_config.flag("MEGAMOE_EPI_ASYNC_FLAG", kernel.quant_kind, combine):
         # Each publisher warp can retain only one pending completion.
         publishers = SwapABGatedActEpilogue._EpilogueWarpCnt
