@@ -9,11 +9,10 @@ protocol (``include/flashinfer/comm/moe_alltoall_sentinel.cuh``) every pushed
 vector carries its own arrival, so neither direction waits for flags.
 
 One symmetric workspace, laid out by ``moe_a2a_get_workspace_layout``, holds
-the round state, the dispatch receive buffers and the combine buffers of a
-rank. Its size grows with ``ep_size * max_tokens_per_rank``; the sentinel
-regions, appended by ``moe_a2a_sentinel_extend_workspace_layout``, grow with
-``ep_size * sentinel_max_tokens``. Instances with the same layout share one
-workspace.
+each protocol's regions of a rank: the fence round state, dispatch receive
+region and combine input region grow with ``ep_size * max_tokens_per_rank``,
+the sentinel round state, landing rows and receive buffers with ``ep_size *
+sentinel_max_tokens``. Instances with the same layout share one workspace.
 """
 
 from __future__ import annotations
@@ -104,7 +103,7 @@ def _probe_sentinel_support(
         return "it combines BF16 expert outputs only"
     if config.use_low_precision_combine:
         return "it has no FP8 combine"
-    if ((params.invalid_expert_id - index.SENTINEL_IDS_SENTINEL) & 0xFFFFFFFF) == 0:
+    if ((params.invalid_expert_id - index.SENTINEL_ID_ROW_SENTINEL) & 0xFFFFFFFF) == 0:
         return "invalid_expert_id equals its expert-id sentinel as an int32"
     name = getattr(params.dispatch_format, "name", None)
     if name not in _SENTINEL_FORMATS:
@@ -133,14 +132,52 @@ def _sentinel_unsupported_reason(
 
 @register_communication("nvlink_one_sided")
 class NVLinkOneSidedAlltoAll(MoEEpCommunication):
-    """Rank-major dispatch/combine with NVLink one-sided put/get kernels.
+    """Expert-parallel dispatch and combine over NVLink by one-sided writes.
 
-    ``hidden_states``, its optional scale factors, ``topk_ids`` and
-    ``topk_weights`` travel as payloads of a single dispatch. Received rows
-    beyond each source rank's token count get ``invalid_expert_id`` routing;
-    after a sentinel step, row ``source_rank * tokens_per_rank + token`` holds
-    that token and rows of tokens not routed here get ``invalid_expert_id``.
-    See :class:`NVLinkOneSidedConfig` for the sync protocols and timeouts.
+    Every rank maps the workspace of every rank of the EP group (MNNVL
+    symmetric memory). :meth:`dispatch` writes each token, with its scale
+    factors, expert ids and routing weights, straight into the receive rows of
+    the ranks that own its experts; :meth:`combine` reads the expert outputs
+    back from those ranks and sums each token's results on its source rank.
+    :class:`NVLinkOneSidedConfig` selects how a rank learns that rows have
+    arrived (the fence or the sentinel protocol) and the optional features.
+
+    .. code-block:: python
+
+        comm = create_communication(bootstrap, params, NVLinkOneSidedConfig())
+        recv = comm.dispatch(hidden_states, topk_ids, topk_weights)
+        expert_output = run_experts(recv)  # one output row per received row
+        output = comm.combine(expert_output)  # [local_num_tokens, hidden]
+        comm.destroy()
+
+    Every call is collective: each rank of the EP group constructs its
+    instances, dispatches, combines and destroys them in the same order, also
+    in steps where it has no tokens (empty ``[0, ...]`` tensors). Each
+    dispatch is followed by exactly one combine, and instances with the same
+    layout share one workspace, so their steps must not interleave. After an
+    eager step with the same shapes, dispatch and combine can be captured into
+    CUDA graphs, except with ``enable_rank_mask``.
+
+    Received rows are rank-major. A step of ``tokens_per_rank`` tokens per
+    rank returns ``ep_size * tokens_per_rank`` rows; rows ``src *
+    tokens_per_rank`` to ``(src + 1) * tokens_per_rank - 1`` hold the tokens
+    that rank ``src`` routed here, each once with its full top-k routing: in
+    an unspecified order under the fence protocol, token ``t`` at row ``src *
+    tokens_per_rank + t`` under the sentinel protocol. Rows that hold no token
+    have every expert id set to ``invalid_expert_id``. Received ``topk_ids``
+    are global expert ids; the expert computation evaluates only this rank's
+    experts, applies ``topk_weights`` and writes one output row per received
+    row for :meth:`combine`.
+
+    Parameters
+    ----------
+    bootstrap : BootstrapConfig
+        The EP group: ``world_size`` ranks, of which this is ``rank``.
+    params : MoEEpCommParams
+        Experts, top-k, the per-rank token capacity and the token row; they
+        size the workspace.
+    config : NVLinkOneSidedConfig, optional
+        Backend options; ``None`` uses the defaults.
     """
 
     # Dispatch sends a token only to the ranks owning one of its valid expert
@@ -178,12 +215,6 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             raise TypeError("timeout_sec must be an integer number of seconds")
         if not 0 < config.timeout_sec <= _MAX_TIMEOUT_SEC:
             raise ValueError(f"timeout_sec must be in 1..{_MAX_TIMEOUT_SEC}")
-        if config.lamport_max_tokens is not None and (
-            isinstance(config.lamport_max_tokens, bool)
-            or not isinstance(config.lamport_max_tokens, int)
-            or config.lamport_max_tokens <= 0
-        ):
-            raise ValueError("lamport_max_tokens must be a positive integer or None")
         if params.top_k not in _SUPPORTED_TOP_K:
             raise ValueError(
                 f"NVLinkOneSidedAlltoAll supports top_k in {_SUPPORTED_TOP_K}, "
@@ -208,24 +239,23 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             else config.enable_pdl
         )
 
-        # Every rank must agree on the protocol and, under "auto", on an explicit
-        # sentinel limit (they decide each step's protocol and the workspace
-        # layout) and on whether all of them support the sentinel protocol: one
-        # collective for all.
+        # Every rank must agree on the protocol and, under "auto", on an
+        # explicit sentinel limit (they decide each step's protocol and the
+        # workspace layout) and on whether all of them support the sentinel
+        # protocol: one collective for all.
         protocol = config._effective_sync_protocol()
+        auto_limit = (
+            config._effective_auto_sentinel_max_tokens() if protocol == "auto" else None
+        )
         sentinel_reason = None
         if protocol != "fence":
             sentinel_reason = _sentinel_unsupported_reason(
                 self._module, params, config, self.ep_size, index
             )
         votes = comm.allgather(
-            (
-                protocol,
-                config.lamport_max_tokens if protocol == "auto" else None,
-                protocol != "fence" and sentinel_reason is None,
-            )
+            (protocol, auto_limit, protocol != "fence" and sentinel_reason is None)
         )
-        for i, name in enumerate(("sync_protocol", "lamport_max_tokens")):
+        for i, name in enumerate(("sync_protocol", "auto_sentinel_max_tokens")):
             if len({v[i] for v in votes}) > 1:
                 raise ValueError(
                     f"{name} must be the same on every EP rank, got "
@@ -255,6 +285,27 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         # Expert outputs come back unquantized, at least 16 bits wide.
         combine_element_size = max(params.token_dtype.itemsize, 2)
         combine_input_bytes = tokens * params.hidden_size * combine_element_size
+        self._sentinel_max_tokens = 0
+        self._sentinel_format: Optional[str] = None
+        self._sentinel_row: Optional[_SentinelRow] = None
+        sentinel_format_index = 0
+        if protocol == "sentinel":
+            max_tokens = params.max_tokens_per_rank
+        elif auto_limit is not None:
+            max_tokens = auto_limit
+        else:
+            max_tokens = config_module.AUTO_SENTINEL_MAX_TOKENS
+        max_tokens = min(max_tokens, params.max_tokens_per_rank)
+        if sentinel_capable and max_tokens > 0:
+            sentinel_format = _SENTINEL_FORMATS[
+                getattr(params.dispatch_format, "name", None)
+            ]
+            self._sentinel_row = _sentinel_row(
+                self._module, index, sentinel_format, params
+            )
+            self._sentinel_max_tokens = max_tokens
+            self._sentinel_format = sentinel_format
+            sentinel_format_index = getattr(index, f"SENTINEL_FORMAT_{sentinel_format}")
         metainfo = torch.empty(index.NUM_METAINFO_FIELDS, dtype=torch.int64)
         # The module's CFT counted-write path stays unused: no CFT receive inbox
         # or counters.
@@ -267,37 +318,11 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             0,
             config.eplb_stats_num_experts,
             False,
+            self.sentinel_max_tokens,
+            sentinel_format_index,
+            params.hidden_size,
             metainfo,
         )
-        self._sentinel_max_tokens = 0
-        self._sentinel_format: Optional[str] = None
-        self._sentinel_row: Optional[_SentinelRow] = None
-        self._sentinel_workspace_bytes = 0
-        if protocol == "sentinel":
-            max_tokens = params.max_tokens_per_rank
-        elif config.lamport_max_tokens is not None:
-            max_tokens = config.lamport_max_tokens
-        else:
-            max_tokens = config_module.AUTO_SENTINEL_MAX_TOKENS
-        max_tokens = min(max_tokens, params.max_tokens_per_rank)
-        if sentinel_capable and max_tokens > 0:
-            sentinel_format = _SENTINEL_FORMATS[
-                getattr(params.dispatch_format, "name", None)
-            ]
-            row = _sentinel_row(self._module, index, sentinel_format, params)
-            size_before = int(metainfo[index.WORKSPACE_SIZE_INDEX])
-            self._module.moe_a2a_sentinel_extend_workspace_layout(
-                metainfo,
-                max_tokens,
-                getattr(index, f"SENTINEL_FORMAT_{sentinel_format}"),
-                params.hidden_size,
-            )
-            self._sentinel_max_tokens = max_tokens
-            self._sentinel_format = sentinel_format
-            self._sentinel_row = row
-            self._sentinel_workspace_bytes = (
-                int(metainfo[index.WORKSPACE_SIZE_INDEX]) - size_before
-            )
         self._state = self._acquire_workspace(mapping, comm, metainfo)
         self.workspace: "torch.Tensor" = self._state["workspace"]
         self.metainfo: "torch.Tensor" = self._state["metainfo"]
@@ -328,11 +353,14 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             # cleared its own slice.
             comm.barrier()
             if self.sentinel_max_tokens and self.ep_rank == 0:
+                sentinel_bytes = size - int(
+                    metainfo[self._index.SENTINEL_STATE_OFFSET_INDEX]
+                )
                 logger.info(
                     "NVLink one-sided sentinel protocol: steps of up to %d tokens per "
                     "rank, %.1f MiB of workspace per rank",
                     self.sentinel_max_tokens,
-                    self._sentinel_workspace_bytes / (1 << 20),
+                    sentinel_bytes / (1 << 20),
                 )
             state = {
                 "key": key,
@@ -355,7 +383,20 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         return nvlink_platform_supported()
 
     def active_rank_mask(self, active_ranks: Sequence[int]) -> "torch.Tensor":
-        """CPU ``uint64`` bitmask of ``active_ranks`` for ``active_rank_mask``."""
+        """The ``active_rank_mask`` argument of dispatch and combine that marks
+        ``active_ranks`` as live (see the fault tolerance notes of
+        :class:`NVLinkOneSidedConfig`).
+
+        Parameters
+        ----------
+        active_ranks : Sequence[int]
+            EP ranks taking part in the step, this rank among them.
+
+        Returns
+        -------
+        torch.Tensor
+            CPU ``uint64`` bitmask, bit ``r`` for rank ``r``.
+        """
         import torch
 
         mask = 0
@@ -397,27 +438,6 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     def sentinel_enabled(self) -> bool:
         """Whether the sentinel protocol is available to this instance's steps."""
         return self._state is not None and self.sentinel_max_tokens > 0
-
-    @property
-    def lamport_enabled(self) -> bool:
-        """Deprecated alias of :attr:`sentinel_enabled`."""
-        warnings.warn(
-            "NVLinkOneSidedAlltoAll.lamport_enabled is deprecated; use sentinel_enabled.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.sentinel_enabled
-
-    @property
-    def lamport_max_tokens(self) -> int:
-        """Deprecated alias of :attr:`sentinel_max_tokens`."""
-        warnings.warn(
-            "NVLinkOneSidedAlltoAll.lamport_max_tokens is deprecated; use "
-            "sentinel_max_tokens.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.sentinel_max_tokens
 
     def _sentinel_carries(
         self,
@@ -488,24 +508,51 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         eplb_local_stats: "torch.Tensor | None" = None,
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> MoEEpDispatchResult:
-        """See :meth:`MoEEpCommunication.dispatch`.
+        """Send each token to the ranks that own its experts.
 
-        ``active_rank_mask`` is a CPU ``uint64`` mask from
-        :meth:`active_rank_mask`; tokens routed to a masked-off rank are
-        dropped. Requires ``enable_rank_mask=True``.
+        A step takes the sentinel protocol if its ``runtime_max_tokens_per_rank``
+        is at most :attr:`sentinel_max_tokens` and it meets the other
+        conditions listed in :class:`NVLinkOneSidedConfig`; otherwise it takes
+        the fence protocol.
 
-        A step takes the sentinel protocol only if its
-        ``runtime_max_tokens_per_rank`` (the capacity when ``None``) is at most
-        ``sentinel_max_tokens``; :class:`NVLinkOneSidedConfig` lists the other
-        conditions.
+        Parameters
+        ----------
+        hidden_states : torch.Tensor
+            ``[local_num_tokens, *]`` token rows, as
+            ``MoEEpCommParams.dispatch_format`` describes them.
+        topk_ids : torch.Tensor
+            ``[local_num_tokens, top_k]`` global expert ids.
+        topk_weights : torch.Tensor, optional
+            ``[local_num_tokens, top_k]`` routing weights, forwarded with the
+            tokens. Every rank passes them in a step or none does; a rank
+            without tokens passes an empty ``[0, top_k]`` tensor, not ``None``.
+            A mismatch is not detected: a rank that passes weights reads, for
+            a peer that passed none, whatever an earlier step left in its
+            weight rows, and a sentinel step can also leave a stale weight row
+            for a later step or time out.
+        hidden_states_scale : torch.Tensor, optional
+            ``[local_num_tokens, *]`` per-token scale factors of quantized
+            ``hidden_states``.
+        runtime_max_tokens_per_rank : int, optional
+            Largest ``local_num_tokens`` over all ranks for this step, the
+            same on every rank, at most ``MoEEpCommParams.max_tokens_per_rank``.
+            It sets ``tokens_per_rank`` of the result and is fixed in a
+            captured CUDA graph. ``None`` uses ``max_tokens_per_rank``.
+        eplb_local_stats : torch.Tensor, optional
+            This rank's EPLB statistics, a 1-D ``int32`` tensor of at most
+            ``eplb_stats_num_experts`` values, all-gathered with the dispatch.
+        active_rank_mask : torch.Tensor, optional
+            Live ranks, from :meth:`active_rank_mask`; tokens routed to a
+            masked-off rank are dropped. Requires ``enable_rank_mask=True``.
 
-        Every rank passes ``topk_weights`` in a step or none does (a rank
-        without tokens passes an empty ``[0, top_k]`` tensor, not ``None``),
-        as every rank passes the same ``runtime_max_tokens_per_rank``. A
-        mismatch is not detected: on the fence path a rank that passes weights
-        reads, for a peer that passed none, whatever an earlier step left in
-        its weight rows; a sentinel step can also leave a stale weight row for a
-        later step, or time out (``timeout_sec``).
+        Returns
+        -------
+        MoEEpDispatchResult
+            Views of this rank's workspace, valid until :meth:`combine`:
+            ``hidden_states``, ``hidden_states_scale``, ``topk_ids`` and
+            ``topk_weights`` with ``ep_size * tokens_per_rank`` rank-major
+            rows, the step's ``tokens_per_rank``, and ``eplb_gathered_stats``
+            (``[ep_size, n]``) when ``eplb_local_stats`` was passed.
         """
         import torch
 
@@ -601,8 +648,15 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         )
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor":
-        """``[ep_size * tokens_per_rank, hidden_size]`` view of the combine
-        input region of this rank's workspace."""
+        """``[ep_size * tokens_per_rank, hidden_size]`` view of this rank's
+        combine input region, valid between :meth:`dispatch` and
+        :meth:`combine`.
+
+        Under the fence protocol, an expert computation that writes its output
+        here and passes this tensor to :meth:`combine` saves combine a copy
+        into the workspace; a sentinel combine reads ``expert_output`` where
+        it is.
+        """
         if self._round is None:
             raise RuntimeError("get_combine_input_buffer called before dispatch")
         rows = self.ep_size * self._round["tokens_per_rank"]
@@ -624,9 +678,26 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         output: "torch.Tensor | None" = None,
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> "torch.Tensor":
-        """See :meth:`MoEEpCommunication.combine`.
+        """Return each token's expert outputs, summed over the ranks it was
+        sent to.
 
-        ``active_rank_mask`` must match the mask passed to :meth:`dispatch`.
+        Parameters
+        ----------
+        expert_output : torch.Tensor
+            ``[ep_size * tokens_per_rank, hidden]``, or ``[ep_size,
+            tokens_per_rank, hidden]``, outputs of the expert computation, one
+            row per received row, already weighted and reduced over this
+            rank's experts. Under the fence protocol it may be the tensor from
+            :meth:`get_combine_input_buffer`.
+        output : torch.Tensor, optional
+            Preallocated ``[local_num_tokens, hidden]`` result.
+        active_rank_mask : torch.Tensor, optional
+            The mask passed to :meth:`dispatch`.
+
+        Returns
+        -------
+        torch.Tensor
+            ``[local_num_tokens, hidden]`` in the dtype of ``expert_output``.
         """
         import torch
 
@@ -707,7 +778,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
 
     def checkpoint_restore(self, comm_backend: "CommBackend") -> None:
         """Back the workspace with new memory after :meth:`checkpoint_prepare`
-        and re-arm its sentinel regions.
+        and fill its sentinel regions with their sentinels again.
 
         Collective over ``comm_backend``, a fresh backend that must span the
         EP group with the original ranks and world size. Every rank calls it
@@ -758,3 +829,32 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         torch.cuda.synchronize()
         cls._WORKSPACES.pop(state["key"], None)
         state.clear()
+
+    @property
+    def lamport_enabled(self) -> bool:
+        """Alias of :attr:`sentinel_enabled`.
+
+        .. deprecated:: 0.7.5
+            Use :attr:`sentinel_enabled`. Scheduled for removal in v0.9.0.
+        """
+        warnings.warn(
+            "NVLinkOneSidedAlltoAll.lamport_enabled is deprecated; use sentinel_enabled.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.sentinel_enabled
+
+    @property
+    def lamport_max_tokens(self) -> int:
+        """Alias of :attr:`sentinel_max_tokens`.
+
+        .. deprecated:: 0.7.5
+            Use :attr:`sentinel_max_tokens`. Scheduled for removal in v0.9.0.
+        """
+        warnings.warn(
+            "NVLinkOneSidedAlltoAll.lamport_max_tokens is deprecated; use "
+            "sentinel_max_tokens.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.sentinel_max_tokens
