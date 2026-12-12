@@ -126,6 +126,7 @@ from ..utils import (
     is_sm100f_supported,
     is_sm12x_supported,
     LibraryError,
+    sm_budget_cache_key,
     backend_requirement,
     supported_compute_capability,
 )
@@ -8348,8 +8349,10 @@ def _cute_dsl_gemm_mxfp8_runner(
     class CuteDSLMxfp8GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
-            extras = (str(out.dtype), enable_pdl)
-            return (*extras, "low_m_only") if low_m_only else extras
+            extras: tuple = (str(out.dtype), enable_pdl)
+            if low_m_only:
+                extras = (*extras, "low_m_only")
+            return (*extras, *sm_budget_cache_key())
 
         def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
             # The tactic budget trims get_valid_tactics() but is not part of the
@@ -8706,7 +8709,7 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
     class CuteDSLMxfp8Sm107GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
-            return (str(out.dtype),)
+            return (str(out.dtype), *sm_budget_cache_key())
 
         def get_valid_tactics(
             self,
@@ -10942,6 +10945,9 @@ def _cute_dsl_gemm_fp4_runner(
             - use_tma_store: None for sm100, True/False for sm103
         """
 
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -11493,6 +11499,9 @@ def _b12x_gemm_fp4_runner(
         where kernel_type is always "sm120" and use_tma_store=None selects
         the store path from the output row alignment.
         """
+
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
 
         def get_valid_tactics(
             self,

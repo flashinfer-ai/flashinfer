@@ -288,6 +288,21 @@ def get_max_active_clusters(
     )
 
 
+def get_budgeted_max_active_clusters(cluster_size: int) -> int:
+    """:func:`get_max_active_clusters`, capped by :func:`flashinfer.sm_budget`."""
+    from ..utils import get_sm_budget
+
+    clusters = get_max_active_clusters(cluster_size)
+    budget = get_sm_budget()
+    if budget is None:
+        return clusters
+    if budget < cluster_size:
+        raise ValueError(
+            f"SM budget {budget} is smaller than one {cluster_size}-CTA cluster"
+        )
+    return min(clusters, budget // cluster_size)
+
+
 # WAR for CuTeDSL make_ptr implementation for flashinfer
 class _Pointer(Pointer):
     """Runtime representation of a pointer that can inter-operate with

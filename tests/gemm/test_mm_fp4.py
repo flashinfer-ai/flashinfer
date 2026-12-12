@@ -10,6 +10,7 @@ from flashinfer import (
     SfLayout,
     autotune,
     mm_fp4,
+    sm_budget,
     nvfp4_quantize,
     mxfp4_quantize,
 )
@@ -1027,3 +1028,57 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     out = run()
 
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_sm_budget_shrinks_grid(backend):
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
+
+    device = torch.device("cuda")
+    if backend == "cute-dsl" and get_compute_capability(device)[0] != 10:
+        pytest.skip("cute-dsl FP4 GEMM needs SM100/SM103.")
+    if backend == "b12x" and not (
+        is_sm12x_supported(device) and version_at_least(torch.version.cuda, "13.0")
+    ):
+        pytest.skip("b12x backend requires SM120/SM121 + CUDA 13+.")
+    m, n, k, budget = 4096, 3072, 3072, 8
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    caches = (
+        gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE,
+        gemm_base._B12X_MM_FP4_KERNEL_CACHE,
+    )
+
+    def run(tune=False):
+        AutoTuner.get().clear_cache()
+        with autotune(tune):
+            return mm_fp4(
+                a_fp4,
+                b_fp4.T,
+                a_s,
+                b_s.T,
+                alpha,
+                torch.bfloat16,
+                None,
+                block_size=16,
+                use_8x4_sf_layout=False,
+                backend=backend,
+                use_nvfp4=True,
+            )
+
+    # Same (untuned) tactic, so only the grid differs: outputs match exactly.
+    full = run()
+    with sm_budget(budget):
+        budgeted = run()
+        # Tuning compiles through the precompile pool as well as in-process;
+        # both must build budgeted kernels.
+        run(tune=True)
+    budget_entries = [
+        mac
+        for cache in caches
+        for key, (_, mac) in cache.items()
+        if len(key) == 3 and key[2] == budget
+    ]
+    assert budget_entries and all(mac <= budget for mac in budget_entries)
+    assert max(mac for cache in caches for _, mac in cache.values()) > budget
+    torch.testing.assert_close(budgeted, full, rtol=0, atol=0)

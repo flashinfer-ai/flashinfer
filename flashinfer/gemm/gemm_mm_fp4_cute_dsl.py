@@ -56,6 +56,16 @@ def _blockscaled_mxfp8_gemm_cache_key_files() -> tuple:
     )
 
 
+def _block_scaled_kernel_cache_key(device_index, cache_key):
+    """In-memory kernel cache key; carries the SM budget, which sets the grid size."""
+    from ..utils import get_sm_budget
+
+    budget = get_sm_budget()
+    if budget is None:
+        return (device_index, cache_key)
+    return (device_index, cache_key, budget)
+
+
 def _compile_block_scaled_gemm(
     cache,
     cache_key,
@@ -95,16 +105,16 @@ def _compile_block_scaled_gemm(
     """
     if device_index is None:
         device_index = torch.cuda.current_device()
-    mem_key = (device_index, cache_key)
+    mem_key = _block_scaled_kernel_cache_key(device_index, cache_key)
     if mem_key in cache:
         return cache[mem_key]
 
-    from flashinfer.cute_dsl.utils import get_max_active_clusters
+    from flashinfer.cute_dsl.utils import get_budgeted_max_active_clusters
 
     gemm = make_gemm_kernel()
 
     launch_cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1] * cluster_shape_k
-    max_active_clusters = get_max_active_clusters(launch_cluster_size)
+    max_active_clusters = get_budgeted_max_active_clusters(launch_cluster_size)
 
     compile_kernel = _make_blockscaled_gemm_compile_fn(
         gemm,
@@ -726,7 +736,7 @@ def precompile_mm_fp4_tactics(
     if _get_mm_fp4_cute_dsl_compile_workers() <= 1:
         return
 
-    from flashinfer.cute_dsl.utils import get_max_active_clusters
+    from flashinfer.cute_dsl.utils import get_budgeted_max_active_clusters
 
     sf_vec_size = 16 if use_nvfp4 else 32
     device_index = get_device_index(device)
@@ -754,12 +764,14 @@ def precompile_mm_fp4_tactics(
             per_token_alpha_mode(per_token_alpha, swap_ab),
             mm_fp4_l2_policy(m, mma_tiler_mn, swap_ab, kernel_type),
         )
-        if (device_index, cache_key) in kernel_cache:
+        if _block_scaled_kernel_cache_key(device_index, cache_key) in kernel_cache:
             continue
 
         cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
         if cluster_size not in max_clusters_cache:
-            max_clusters_cache[cluster_size] = get_max_active_clusters(cluster_size)
+            max_clusters_cache[cluster_size] = get_budgeted_max_active_clusters(
+                cluster_size
+            )
         mac = max_clusters_cache[cluster_size]
         kernel_name = _blockscaled_kernel_disk_name(cache_key, 1, mac)
         spec = JitSpecCuteDsl("mm_fp4", kernel_name, lambda: None, source_sha256)

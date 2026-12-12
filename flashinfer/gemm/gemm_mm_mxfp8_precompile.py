@@ -15,6 +15,7 @@ from filelock import FileLock
 from ..utils import get_device_index
 from .gemm_mm_fp4_cute_dsl import (
     _available_host_memory_bytes,
+    _block_scaled_kernel_cache_key,
     _blockscaled_mxfp8_gemm_cache_key_files,
     _make_blockscaled_gemm_compile_fn,
     _mm_mxfp8_cache_key,
@@ -136,7 +137,7 @@ def _run_mm_mxfp8_precompile_pool(payloads, workers):
 def precompile_mm_mxfp8_tactics(
     tactics, m, n, k, enable_pdl, out_dtype, kernel_cache, device
 ):
-    from ..cute_dsl.utils import get_max_active_clusters
+    from ..cute_dsl.utils import get_budgeted_max_active_clusters
     from ..jit.core import get_tmpdir
     from ..jit.cute_dsl_core import (
         JitSpecCuteDsl,
@@ -173,11 +174,13 @@ def precompile_mm_mxfp8_tactics(
                 key = _mm_mxfp8_cache_key(
                     32, tile, cluster, swap, prefetch, enable_pdl, out_dtype, slices
                 )
-                if (device_index, key) in kernel_cache:
+                if _block_scaled_kernel_cache_key(device_index, key) in kernel_cache:
                     continue
                 cluster_size = cluster[0] * cluster[1] * slices
                 if cluster_size not in max_clusters:
-                    max_clusters[cluster_size] = get_max_active_clusters(cluster_size)
+                    max_clusters[cluster_size] = get_budgeted_max_active_clusters(
+                        cluster_size
+                    )
                 mac = max_clusters[cluster_size]
                 name = _mxfp8_blockscaled_kernel_disk_name(key, 1, mac)
                 spec = JitSpecCuteDsl("mm_mxfp8", name, None, source_hash)
