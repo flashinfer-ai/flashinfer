@@ -3512,9 +3512,14 @@ def test_moe_nvfp4_prequantized_partial_sf_group_empty_expert():
     reason="NVFP4 is only supported on SM100+",
 )
 @_CUTLASS_MOE_ARCH_SKIP
-@pytest.mark.parametrize("num_experts", [1, 2])
-def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
-    """Pre-quantized NVFP4 allows a [1] per-expert FC1 scale for 1 expert, and rejects >1 experts."""
+@pytest.mark.parametrize(
+    "swizzled_input_sf", [True, False], ids=["swizzled_sf", "linear_sf"]
+)
+@pytest.mark.parametrize("num_experts", [1, 4])
+def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(
+    num_experts, swizzled_input_sf
+):
+    """Pre-quantized NVFP4 accepts a broadcast [num_experts] FC1 activation scale matching scalar."""
     hidden_size, intermediate_size, num_tokens = 128, 128, 64
     case = _build_prequantized_nvfp4_moe_case(
         num_tokens,
@@ -3528,6 +3533,7 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
         torch.arange(num_tokens, device="cuda", dtype=torch.int32) % num_experts
     ).unsqueeze(1)
     weights = torch.ones((num_tokens, 1), device="cuda", dtype=torch.float32)
+    x_sf = case["x_sf_swiz"] if swizzled_input_sf else case["x_sf_lin"]
 
     per_expert_scales = list(case["quant_scales"])
     per_expert_scales[0] = case["a1_gs"].repeat(num_experts)
@@ -3535,22 +3541,6 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
     out_per_expert = torch.empty(
         (num_tokens, hidden_size), device="cuda", dtype=case["otype"]
     )
-    if num_experts > 1:
-        with pytest.raises(RuntimeError, match="per-expert FC1 activation scale"):
-            fused_moe.cutlass_fused_moe(
-                case["x_q"],
-                selected,
-                weights,
-                case["w1_q"],
-                case["w2_q"],
-                case["otype"],
-                quant_scales=per_expert_scales,
-                input_sf=case["x_sf_swiz"],
-                swizzled_input_sf=True,
-                output=out_per_expert,
-            )
-        return
-
     out_scalar = torch.empty_like(out_per_expert)
     fused_moe.cutlass_fused_moe(
         case["x_q"],
@@ -3560,8 +3550,8 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
         case["w2_q"],
         case["otype"],
         quant_scales=case["quant_scales"],
-        input_sf=case["x_sf_swiz"],
-        swizzled_input_sf=True,
+        input_sf=x_sf,
+        swizzled_input_sf=swizzled_input_sf,
         output=out_scalar,
     )
     fused_moe.cutlass_fused_moe(
@@ -3572,10 +3562,11 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
         case["w2_q"],
         case["otype"],
         quant_scales=per_expert_scales,
-        input_sf=case["x_sf_swiz"],
-        swizzled_input_sf=True,
+        input_sf=x_sf,
+        swizzled_input_sf=swizzled_input_sf,
         output=out_per_expert,
     )
+    assert torch.isfinite(out_per_expert).all()
     torch.testing.assert_close(out_per_expert, out_scalar, rtol=0, atol=0)
 
 
