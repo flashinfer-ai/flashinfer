@@ -2971,6 +2971,63 @@ def _claim_launch_epochs(plan, launch_epochs, grid):
         _EPOCH_GRIDS[key] = users
 
 
+#: The ``launch_epochs`` storage key of every live plan's ``split_barriers``
+#: (caller-owned or the plan's own), by the barrier storage's
+#: (data pointer, bytes, device): barrier lines are stamped with
+#: ``(launch_epochs[bid] + 1) * 128`` and double-buffered by
+#: ``launch_epochs[bid] % 2``, so plans sharing ``split_barriers`` must also
+#: share ``launch_epochs``. Read and updated under ``_BARRIER_EPOCHS_LOCK``.
+_BARRIER_EPOCHS: dict = {}
+_BARRIER_EPOCHS_LOCK = threading.Lock()
+
+
+def _claim_split_barriers(plan, split_barriers, launch_epochs):
+    """Record ``plan`` as a user of ``split_barriers`` paired with
+    ``launch_epochs``; refuse the barrier storage while another live plan uses
+    it with a different ``launch_epochs`` storage. The tensor must own its
+    whole storage (offset 0, spanning the storage), so two views of overlapping
+    memory cannot carry different keys."""
+    storage = split_barriers.untyped_storage()
+    nbytes = split_barriers.numel() * split_barriers.element_size()
+    if split_barriers.storage_offset() != 0 or storage.nbytes() != nbytes:
+        raise ValueError(
+            "split_barriers must own its whole storage (storage offset 0 and "
+            f"{split_barriers.numel()} elements spanning the storage); a sliced or "
+            f"offset view (offset {split_barriers.storage_offset()}, storage of "
+            f"{storage.nbytes()} bytes) is refused"
+        )
+    epochs_storage = launch_epochs.untyped_storage()
+    epochs_nbytes = launch_epochs.numel() * launch_epochs.element_size()
+    epochs_key = (
+        epochs_storage.data_ptr(),
+        epochs_nbytes,
+        launch_epochs.device.index,
+    )
+    key = (storage.data_ptr(), nbytes, split_barriers.device.index)
+    with _BARRIER_EPOCHS_LOCK:
+        for stale in [
+            k
+            for k, users in _BARRIER_EPOCHS.items()
+            if not any(ref() for ref, _ in users)
+        ]:
+            del _BARRIER_EPOCHS[stale]
+        users = [
+            (ref, other_epochs)
+            for ref, other_epochs in _BARRIER_EPOCHS.get(key, ())
+            if ref() is not None
+        ]
+        for _ref, other_epochs in users:
+            if other_epochs != epochs_key:
+                raise ValueError(
+                    "split_barriers is in use by a live plan with a different "
+                    "launch_epochs tensor: plans sharing split_barriers must "
+                    "also share launch_epochs so barrier epoch stamps and "
+                    "parities stay synchronized"
+                )
+        users.append((weakref.ref(plan), epochs_key))
+        _BARRIER_EPOCHS[key] = users
+
+
 def _raw_storage(tensor):
     import torch
 
@@ -3039,7 +3096,12 @@ class MegaMHCPlan:
     ``launch_epochs`` must not be reused across plans of different grids: use a
     fresh zeroed tensor per grid, since the slots an earlier smaller grid
     advanced leave the storage non-uniform and the next full-grid launch waits
-    forever.
+    forever. Likewise, plans sharing ``split_barriers`` -- caller-owned or
+    another plan's own -- must also share ``launch_epochs`` (barrier lines are
+    stamped from ``launch_epochs``), and a caller-owned ``split_barriers`` must
+    own its whole storage (offset 0, spanning the storage). Once no live plan
+    holds a ``split_barriers``, zero it before pairing it with another
+    ``launch_epochs``: the earlier plans' epoch tags stay in the barrier lines.
     """
 
     def __init__(
@@ -3280,8 +3342,9 @@ class MegaMHCPlan:
         require("scratch", scratch, torch.float32, scratch_shape)
         require("split_barriers", split_barriers, torch.uint64, (SPLIT_BARRIER_WORDS,))
         require("launch_epochs", launch_epochs, torch.uint64, (sms,))
-        # every plan registers its epoch storage, caller-owned or its own, so a
-        # plan's own tensor handed to another plan is checked the same way
+        # every plan registers its barrier and epoch storage, caller-owned or its
+        # own, so a plan's own tensors handed to another plan are checked the same way
+        _claim_split_barriers(self, split_barriers, launch_epochs)
         _claim_launch_epochs(self, launch_epochs, launch_sms)
         if store_fp8:
             if fnp is not None:

@@ -63,7 +63,9 @@ def prepare_mega_mhc(
     is accepted. Plans sharing a launch_epochs (caller-owned or another plan's)
     must launch the same grid (one epoch slot per active CTA); a reuse with
     another grid is refused, and a caller-owned launch_epochs must own its whole
-    storage (a sliced or offset view is refused). See MegaMHCPlan for
+    storage (a sliced or offset view is refused). Plans sharing split_barriers
+    must also share launch_epochs, and a caller-owned split_barriers must own
+    its whole storage. See MegaMHCPlan for
     caller-owned output/workspace layouts and invocation-state ownership. The
     prepared plan follows the current PyTorch stream and CUDA Graph replay.
     """
