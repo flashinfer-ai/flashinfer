@@ -532,8 +532,10 @@ kernel_cake_fmha_decode_balanced_bf16_hd256_p16(const __grid_constant__ CUtensor
                 #pragma unroll 1
                 for (int n = 0; n < cta_n_blocks; n++) {
                     mbarrier_wait(s_full_addr + (sm_stage_s) * 8, sm_phase_s);
+                    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                     float _tmem_load_0[8];
                     tmem_ld_x8(&_tmem_load_0[0], my_tmem_s + sm_stage_s * 8);
+                    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                     int my_block = block_begin_s + cta_n_blocks - 1 - n;
                     int kv_pos = my_block * BLOCK_N + warp_in_wg * 32 + lane;
                     if (kv_pos >= seqlen_kv) {
@@ -584,7 +586,7 @@ kernel_cake_fmha_decode_balanced_bf16_hd256_p16(const __grid_constant__ CUtensor
                     }
                     tmem_st_x8_f32(my_tmem_stats, acc_scale);
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
-                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                     mbarrier_arrive(corr_scale_addr);
                     float exp_vals[8];
                     #pragma unroll
@@ -723,6 +725,7 @@ kernel_cake_fmha_decode_balanced_bf16_hd256_p16(const __grid_constant__ CUtensor
                     tmem_ld_x8(&_tmem_load_2[0], taddr + 24 + (unsigned int)corr_row);
                     float _tmem_load_3[8];
                     tmem_ld_x8(&_tmem_load_3[0], taddr + 32 + (unsigned int)corr_row);
+                    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                     #pragma unroll
                     for (int h_1 = 0; h_1 < 8; h_1++) {
                         _tmem_load_2[h_1] = _tmem_load_2[h_1] * _tmem_load_1[h_1];
@@ -731,6 +734,7 @@ kernel_cake_fmha_decode_balanced_bf16_hd256_p16(const __grid_constant__ CUtensor
                     tmem_st_x8_f32(taddr + 24 + (unsigned int)corr_row, _tmem_load_2);
                     tmem_st_x8_f32(taddr + 32 + (unsigned int)corr_row, _tmem_load_3);
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+                    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                     mbarrier_arrive(p_full_addr);
                 }
                 mbarrier_wait(final_stats_addr, _phase_final_stats_0);
@@ -755,6 +759,8 @@ kernel_cake_fmha_decode_balanced_bf16_hd256_p16(const __grid_constant__ CUtensor
                 tmem_ld_x8(&_tmem_load_4[0], taddr + 24 + (unsigned int)corr_row);
                 float _tmem_load_5[8];
                 tmem_ld_x8(&_tmem_load_5[0], taddr + 32 + (unsigned int)corr_row);
+                asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 mbarrier_arrive(o_empty_addr);
                 int row_qh_base = row_tile_c * num_q_heads + kv_head_idx * group_ratio;
                 int publish_split = ((n_chunks_c > 1) ? 1 : 0);
@@ -1156,6 +1162,7 @@ kernel_cake_fmha_decode_balanced_bf16_hd256_p16(const __grid_constant__ CUtensor
             unsigned int _phase_tmem_dealloc_0 = 0;
             mbarrier_wait(tmem_dealloc_addr, _phase_tmem_dealloc_0);
             _phase_tmem_dealloc_0 ^= 1;
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
             int _tmem_dealloc_addr = *((volatile int*)tmem_addr_storage);
             asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(_tmem_dealloc_addr), "r"(64));
         }
