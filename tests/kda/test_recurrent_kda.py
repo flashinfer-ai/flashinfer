@@ -2627,13 +2627,24 @@ def test_spec_decode_batched_auto_ssi():
 # ------------------------------------------------------------------------------
 
 
-def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9, H=8):
+# The launcher each T=1 dense route ends in, when it is not the CuTe kernels.
+_CALLER_OUTPUT_ROUTE_LAUNCHER = {
+    "t1_fast_path": "launch_unpacked_kda_decode_cute",
+    "cake": "_run_flash_kda_decode",
+}
+
+
+def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9):
     """Inputs of one decode route that takes a caller ``output``: T=1 dense,
-    T=1 packed (``cu_seqlens``) or batched spec decode ``[B, 1+S, ...]``.
-    With H=12 a T=1 dense call takes the T=1 fast path."""
+    T=1 packed (``cu_seqlens``), batched spec decode ``[B, 1+S, ...]``, the
+    T=1 fast path (T=1 dense with H=12) or the Cake route (T=1 dense with
+    ``lower_bound=None`` under ``backend="auto"``)."""
     torch.manual_seed(seed)
     device = torch.device("cuda")
     D, S = 128, 2
+    H = 12 if route == "t1_fast_path" else 8
+    lower_bound = None if route == "cake" else -5.0
+    route = "dense" if route in _CALLER_OUTPUT_ROUTE_LAUNCHER else route
     lead = {"dense": (B, 1), "packed": (1, B), "spec": (B, 1 + S)}[route]
     q = torch.randn(*lead, H, D, device=device, dtype=torch.bfloat16)
     inputs = (
@@ -2647,7 +2658,7 @@ def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9, H=8):
         A_log=torch.randn(H, device=device),
         dt_bias=torch.randn(H * D, device=device),
         use_gate_in_kernel=True,
-        lower_bound=-5.0,
+        lower_bound=lower_bound,
         beta_is_logit=True,
     )
     if route == "spec":
@@ -2719,14 +2730,31 @@ def _caller_output_window(shape, dtype, window):
         ("dense", 16, "offset", torch.bfloat16),
         ("packed", 16, "feature", torch.bfloat16),
         ("packed", 16, "rowpad", torch.bfloat16),
+        # T=1 fast path and Cake: the output layout does not change the kernel
+        *(
+            (route, B, window, torch.bfloat16)
+            for route in _CALLER_OUTPUT_ROUTE_LAUNCHER
+            for B in (4, 16)
+            for window in ("token", "head", "feature", "rowpad", "offset")
+        ),
     ],
 )
-def test_decode_writes_caller_output_window(route, B, window, state_dtype):
+def test_decode_writes_caller_output_window(route, B, window, state_dtype, monkeypatch):
     """A caller output of the documented shape but another layout is written
-    exactly like a contiguous one, and the caller's tensor is the output
-    returned: the kernel writes it in place when it addresses the layout, and
-    otherwise writes a compact buffer copied into it."""
+    exactly like a contiguous one, by the same kernel, and the caller's tensor
+    is the output returned: the kernel writes it in place when it addresses
+    the layout, and otherwise writes a compact buffer copied into it."""
     inputs, kwargs, pool = _caller_output_route(route, B, state_dtype)
+    launches = []
+    if route in _CALLER_OUTPUT_ROUTE_LAUNCHER:
+        name = _CALLER_OUTPUT_ROUTE_LAUNCHER[route]
+        launcher = getattr(recurrent_kda_module, name)
+
+        def counted(*args, **kw):
+            launches.append(name)
+            return launcher(*args, **kw)
+
+        monkeypatch.setattr(recurrent_kda_module, name, counted)
     v = inputs[2]
     pool_ref = pool.clone()
     ref, _ = recurrent_kda(
@@ -2736,21 +2764,22 @@ def test_decode_writes_caller_output_window(route, B, window, state_dtype):
     inside = torch.zeros(buf.shape, dtype=torch.bool, device=buf.device)
     inside.as_strided(out.shape, out.stride(), out.storage_offset()).fill_(True)
     res, _ = recurrent_kda(*inputs, initial_state=pool, output=out, **kwargs)
+    if route in _CALLER_OUTPUT_ROUTE_LAUNCHER:
+        assert len(launches) == 2, launches  # the contiguous run and this one
     assert res.data_ptr() == out.data_ptr() and res.stride() == out.stride()
     assert_close("caller_output", ref, out, atol=0, rtol=0)
     assert torch.isnan(buf[~inside]).all()
     assert torch.equal(pool, pool_ref)
 
 
-@pytest.mark.parametrize("route", ["dense", "packed", "spec", "t1_fast_path"])
+@pytest.mark.parametrize(
+    "route", ["dense", "packed", "spec", *_CALLER_OUTPUT_ROUTE_LAUNCHER]
+)
 @pytest.mark.parametrize("bad", ["dtype", "shape", "device"])
 def test_decode_refuses_mismatched_caller_output(route, bad):
     """An output of another dtype, shape or device is refused before the state
     is touched, not replaced by a new tensor."""
-    if route == "t1_fast_path":
-        inputs, kwargs, pool = _caller_output_route("dense", 4, H=12)
-    else:
-        inputs, kwargs, pool = _caller_output_route(route, 4)
+    inputs, kwargs, pool = _caller_output_route(route, 4)
     v = inputs[2]
     shape = (v.shape[0] + 1, *v.shape[1:]) if bad == "shape" else v.shape
     out = torch.full(

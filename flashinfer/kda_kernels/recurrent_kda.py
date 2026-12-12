@@ -139,11 +139,12 @@ def _t1_fast_path_mode(
     ssm_state_indices,
     num_spec_tokens,
     num_accepted_tokens,
-    output,
     initial_state_source,
     beta_is_logit,
 ):
-    """Return "raw", "precomputed", or None when not eligible."""
+    """Return "raw", "precomputed", or None when not eligible. A caller output
+    does not decide eligibility: the dispatch writes it in place or through a
+    compact buffer (``_launch_output``)."""
     H = _T1_FAST_PATH_HEADS
     K = _T1_FAST_PATH_HEAD_DIM
     if os.environ.get("FLASHINFER_KDA_T1_FAST_PATH", "1") != "1":
@@ -211,12 +212,6 @@ def _t1_fast_path_mode(
             return None
         if dt_bias.numel() != H * K or not dt_bias.is_contiguous():
             return None
-    if output is not None and (
-        output.dtype != torch.bfloat16
-        or output.shape != (B, 1, H, K)
-        or not output.is_contiguous()
-    ):
-        return None
     if get_compute_capability(q.device) not in ((10, 0), (10, 3), (10, 7)):
         return None
     if not is_cuda_version_at_least("12.8"):
@@ -1927,26 +1922,21 @@ def _run_flash_kda_decode(
     module.run(*common_args, int(beta_is_logit), _current_raw_stream(q.device))
 
 
-def _check_caller_output(
-    output: Optional[torch.Tensor],
+def _caller_output_refusal(
+    output: torch.Tensor,
     shapes: tuple,
     dtype: torch.dtype,
     device: torch.device,
-) -> None:
-    """Refuse a caller ``output`` the decode cannot write: one of another
-    shape (``shapes`` lists the accepted ones), dtype or device is never
-    silently replaced by a new tensor."""
-    if output is not None and (
-        tuple(output.shape) not in {tuple(shape) for shape in shapes}
-        or output.dtype != dtype
-        or output.device != device
-    ):
-        raise ValueError(
-            f"output must be a {dtype} tensor of shape "
-            f"{' or '.join(str(list(shape)) for shape in shapes)} on {device}, "
-            f"got a {output.dtype} tensor of shape {list(output.shape)} on "
-            f"{output.device}"
-        )
+) -> ValueError:
+    """The error for a caller ``output`` of another shape (``shapes`` lists the
+    accepted ones), dtype or device: it is refused, never silently replaced by
+    a new tensor."""
+    return ValueError(
+        f"output must be a {dtype} tensor of shape "
+        f"{' or '.join(str(list(shape)) for shape in shapes)} on {device}, "
+        f"got a {output.dtype} tensor of shape {list(output.shape)} on "
+        f"{output.device}"
+    )
 
 
 def _one_warp_writes(out: torch.Tensor) -> bool:
@@ -1987,15 +1977,18 @@ def _launch_output(out: torch.Tensor, writes_in_place: bool, zero: bool = False)
 def _finish_caller_output(
     out_buf: torch.Tensor,
     caller_output: Optional[torch.Tensor],
+    copy_back: bool,
     batched_shape: Optional[tuple],
 ) -> torch.Tensor:
-    """Copy the packed result into the caller's batched ``output`` when it had
-    no packed view, and restore the batched spec-decode shape."""
+    """The batched spec-decode result: the caller's batched ``output`` itself
+    (with the packed result copied into it when it had no packed view), or
+    else the packed result in the batched shape."""
     if caller_output is not None:
-        caller_output.copy_(out_buf.view(caller_output.shape))
-        out_buf = caller_output
-    if batched_shape is not None and tuple(out_buf.shape) != batched_shape:
-        out_buf = out_buf.reshape(batched_shape)
+        if copy_back:
+            caller_output.copy_(out_buf.view(caller_output.shape))
+        return caller_output
+    if batched_shape is not None:
+        return out_buf.reshape(*batched_shape)  # varargs parse faster than a tuple
     return out_buf
 
 
@@ -2106,10 +2099,10 @@ def run_recurrent_kda(
             (``num_spec_tokens=S`` without ``cu_seqlens``). Must be
             pre-allocated for CUDA graph capture; auto-allocated if ``None``.
             The dtype is that of ``q``; another shape, dtype or device raises
-            ``ValueError``. The result always lands in it: a layout the kernel
-            cannot address (a batched spec token window ``buf[:, :1+S]``, or
-            any non-contiguous output on the grouped kernel) is written
-            through a compact buffer that is then copied into it.
+            ``ValueError``. The result always lands in it, from the kernel a
+            contiguous output would get: a layout that kernel cannot address
+            (e.g. a token window ``buf[:, :T]``) is written through a compact
+            buffer that is then copied into it.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded directly from this pool instead of from
@@ -2206,7 +2199,12 @@ def run_recurrent_kda(
         else:  # batched [B, 1+S, ...], or its packed [1, B*(1+S), ...] form
             T_spec = 1 + num_spec_tokens
             out_shapes = ((B, T_spec, HV, V), (1, B * T_spec, HV, V))
-        _check_caller_output(output, out_shapes, q.dtype, device)
+        if (
+            output.shape not in out_shapes
+            or output.dtype != q.dtype
+            or output.device != device
+        ):
+            raise _caller_output_refusal(output, out_shapes, q.dtype, device)
 
     if (
         T == 1
@@ -2233,14 +2231,17 @@ def run_recurrent_kda(
                 ssm_state_indices,
                 num_spec_tokens,
                 num_accepted_tokens,
-                output,
                 initial_state_source,
                 beta_is_logit,
             )
         )
         is not None
     ):
-        o = output if output is not None else q.new_empty((B, 1, H, V))
+        # The T=1 kernel writes compact [B, H, V] rows.
+        if output is None:
+            o, o_into = q.new_empty((B, 1, H, V)), None
+        else:
+            o, o_into = _launch_output(output, output.is_contiguous())
         if fast_path_mode == "raw":
             fp_a_log, fp_dt_bias = A_log, dt_bias.view(-1)
         else:
@@ -2258,6 +2259,8 @@ def run_recurrent_kda(
             o.view(B, H, V),
             precomputed_gate=(fast_path_mode == "precomputed"),
         )
+        if o_into is not None:
+            o = o_into.copy_(o)
         return o, None
 
     if (initial_state_source is None) != (initial_state_indices is None):
@@ -2295,8 +2298,10 @@ def run_recurrent_kda(
 
     # Batched spec-decode shim: auto-converts [B,T,...] to packed [1,B*T,...] format.
     batched_out_shape = None
-    # Batched caller output without a packed view, copied back at return.
+    # The caller's batched output, returned as given; copy_back when it has no
+    # packed view and the kernels write a packed buffer instead.
     caller_output = None
+    copy_back = False
     if num_spec_tokens is not None and cu_seqlens is None:
         T_spec = 1 + num_spec_tokens
         if T_spec != T:
@@ -2335,10 +2340,11 @@ def run_recurrent_kda(
         # token window buf[:, :1+S]) has no packed view: it is written through
         # a packed buffer and copied back at return.
         if output is not None and output.shape != (1, B * T_spec, HV, V):
+            caller_output = output
             try:
                 output = output.view(1, B * T_spec, HV, V)
             except RuntimeError:
-                caller_output = output
+                copy_back = True
                 output = torch.empty(1, B * T_spec, HV, V, device=device, dtype=q.dtype)
         # Update B, T to reflect packed format
         B, T = 1, B * T_spec
@@ -2534,11 +2540,17 @@ def run_recurrent_kda(
     frozen_v = v
     frozen_g = g
     frozen_beta = beta
-    frozen_out = out_buf
     frozen_cu_seqlens = cu_seqlens_i32
     frozen_ssi = ssi
     frozen_num_accepted_tokens = num_accepted_tokens_i32
     auto_unbounded_softplus = auto_unbounded_softplus_candidate and NUM_TOKENS == 1
+    # The Cake kernels write a contiguous output. A caller output of another
+    # layout is written through a compact buffer when a Cake variant runs, so
+    # its layout does not move the call to the CuTe kernels.
+    cake_out, cake_into = out_buf, None
+    if backend == "cake" or auto_unbounded_softplus:
+        cake_out, cake_into = _launch_output(out_buf, out_buf.is_contiguous())
+    frozen_out = cake_out
     if (
         (backend == "cake" or auto_unbounded_softplus)
         and NUM_TOKENS == 1
@@ -2590,9 +2602,9 @@ def run_recurrent_kda(
                 (grid_seqs * beta_strides[0], beta_strides[0], beta_strides[2]),
                 storage_offset=beta.storage_offset(),
             )
-            out_strides = out_buf.stride()
+            out_strides = cake_out.stride()
             frozen_out = torch.as_strided(
-                out_buf,
+                cake_out,
                 (1, grid_seqs, HV, V),
                 (
                     grid_seqs * out_strides[0],
@@ -2600,7 +2612,7 @@ def run_recurrent_kda(
                     out_strides[2],
                     out_strides[3],
                 ),
-                storage_offset=out_buf.storage_offset(),
+                storage_offset=cake_out.storage_offset(),
             )
             g_strides = g.stride()
             frozen_g = g.as_strided(
@@ -2715,7 +2727,11 @@ def run_recurrent_kda(
             lower_bound=lower_bound if lower_bound is not None else 0.0,
             beta_is_logit=beta_is_logit,
         )
-        out_buf = _finish_caller_output(out_buf, caller_output, batched_out_shape)
+        if cake_into is not None:
+            cake_into.copy_(cake_out)
+        out_buf = _finish_caller_output(
+            out_buf, caller_output, copy_back, batched_out_shape
+        )
         return (out_buf, state if output_final_state else None)
 
     if dt_bias is not None and dt_bias.ndim != 1:
@@ -2899,6 +2915,8 @@ def run_recurrent_kda(
         initial_state[copy_back_indices] = state
 
     # Batched spec decode: back to [B, T, HV, V], into the caller's output
-    out_buf = _finish_caller_output(out_buf, caller_output, batched_out_shape)
+    out_buf = _finish_caller_output(
+        out_buf, caller_output, copy_back, batched_out_shape
+    )
 
     return (out_buf, state if output_final_state else None)
