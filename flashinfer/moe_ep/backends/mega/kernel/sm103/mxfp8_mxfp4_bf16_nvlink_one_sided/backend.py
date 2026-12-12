@@ -185,7 +185,10 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             sync_protocol=k.sync_protocol,
             architecture=arch,
         )
-        fields.update(self._knob_overrides())
+        overrides = self._knob_overrides()
+        if "mma_tiler_mnk" in overrides and "fc2_tma_stages" not in overrides:
+            fields["fc2_tma_stages"] = None
+        fields.update(overrides)
         try:
             config = self._engine_config_type()(
                 num_total_experts=fleet_params.num_experts,

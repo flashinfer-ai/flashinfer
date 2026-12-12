@@ -1110,9 +1110,9 @@ class BlockScaledMoeConfig:
                 "(multiples of 512)."
             )
         if (
-            self.resolved_lazy_claims
+            self.epi_flag_batches[0] > 1
+            and self.resolved_lazy_claims
             and self.resolved_die_local_weights
-            and self.epi_flag_batches[0] > 1
         ):
             raise ValueError(
                 "lazy_claims with die_local_weights requires epi_flag_batches[0] == 1 "

@@ -1660,7 +1660,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             f"{'_fc2wr' if self.fc2_wait_read else ''}"
             f"{f'_epi{self.epilogue_warps}' if self.epilogue_warps != 4 else ''}"
             f"{self.token_comm.variant_suffix()}{alternate}"
-            f"{'_dielocal' if self.die_local_weights else ''}"
+            f"{f'_dielocal{self.scheduler._effective_die_claim_lead_limit}' if self.die_local_weights else ''}"
             f"{self._shared_expert_name()}"
             f"{self._workspace_layout_name()}"
         )
@@ -3237,14 +3237,16 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         derives it from the same sizes, so both CTAs of a cluster agree.
 
         The rule: both configurations run the plan's token tiles, and a tile
-        costs the alternate N128 tile less (its AB ring holds more stages at the
-        same instruction N), but the alternate holds at most 128 rows of one.
-        The launch therefore takes the alternate exactly when every tile of the
+        costs the alternate tile less (its AB ring holds more stages at the
+        narrower tile N), but the alternate holds at most ``alternate_tile_n``
+        rows of one (128 under a strided plan or 64 under an N128 plan). The
+        launch therefore takes the alternate exactly when every tile of the
         plan fits it. The largest tile of an expert is its first, of
-        ``balanced_tile_rows`` routes. ``token_tile_choice`` "primary" bounds the
-        largest tile at zero rows instead, so only a launch without routes takes
-        the alternate. CTA 0 records the tile N it chose in
-        ``token_tile_record_region``.
+        ``balanced_tile_rows`` routes for strided slots or
+        ``min(load, cta_tile_n)`` routes for dense slots. ``token_tile_choice``
+        "primary" bounds the largest tile at zero rows instead, so only a
+        launch without routes takes the alternate. CTA 0 records the tile N it
+        chose in ``token_tile_record_region``.
         """
         choice = cute.make_tensor(
             cute.recast_ptr(
@@ -3360,9 +3362,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 size = expert_num_tokens_in_order[position]
             route_end = carried + _warp_inclusive_sum(size, lane)
             if position < Int32(self.local_expert_count):
-                plan[Int32(1) + expert_order[position]] = (
-                    (route_end - size) << Int32(8)
-                ) | balanced_tile_rows(size, self.cta_tile_n)
+                expert = expert_order[position]
+                if expert < Int32(self.local_expert_count):
+                    plan[Int32(1) + expert] = (
+                        (route_end - size) << Int32(8)
+                    ) | balanced_tile_rows(size, self.cta_tile_n)
             carried = Int32(cute.arch.shuffle_sync(route_end, Int32(31)))
         capacity = Int32(self.token_pool_capacity)
         if cutlass.const_expr(self.token_comm.fc1_token_pool_fallback == "launch"):

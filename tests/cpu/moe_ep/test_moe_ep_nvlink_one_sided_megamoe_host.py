@@ -1341,8 +1341,19 @@ def test_die_local_weights_admits_max_sm_count(dist_not_initialized, monkeypatch
         assert kernel.die_local_weights is True
         assert kernel.launch_cluster_count == cap_sms // 2
         assert kernel.scheduler._effective_die_claim_lead_limit == expected_lead
-        assert "_dielocal" in kernel.name()
+        assert f"_dielocal{expected_lead}" in kernel.name()
         assert f"clusters{cap_sms // 2}_" in kernel.name()
+
+    # Same launch cluster count with different effective die lead limits must
+    # produce distinct kernel cache names.
+    cfg_same = _engine_config(128, 8, {"max_sm_count": 76}, die_local_weights=True)
+    monkeypatch.setattr(block_scaled, "_max_die_clusters", lambda cs, tc: 74 // cs)
+    k_lead_pos = Sm100GenphaseSymmBuffer._build_kernel(cfg_same)
+    monkeypatch.setattr(block_scaled, "_max_die_clusters", lambda cs, tc: 78 // cs)
+    k_lead_neg = Sm100GenphaseSymmBuffer._build_kernel(cfg_same)
+    assert k_lead_pos.scheduler._effective_die_claim_lead_limit == 16
+    assert k_lead_neg.scheduler._effective_die_claim_lead_limit == -1
+    assert k_lead_pos.name() != k_lead_neg.name()
 
     # Asymmetric 70/78 SM die split (39 max-die clusters): 78 SMs -> -1, 80 SMs -> 16.
     monkeypatch.setattr(block_scaled, "_max_die_clusters", lambda cs, tc: 78 // cs)
@@ -1498,6 +1509,11 @@ def test_sentinel_optimizations_defaults_and_alt64(dist_not_initialized, monkeyp
     assert cfg64.resolved_mma_tiler_mnk == (256, 64, 128)
     assert cfg64.resolved_alternate_token_tile_n == 0
     assert cfg64.resolved_entry_prefetch_bytes == 32 * 1024 * 1024
+    # Dense N64 tiles share 128-row SFB atoms across even/odd tiles, so
+    # sentinel_tile_ready stays off at N64 and enables from N128 up.
+    k64 = Sm100GenphaseSymmBuffer._build_kernel(cfg64)
+    assert k64.token_comm.sentinel_tile_ready is False
+    assert k64.token_comm.uses_tile_ready is False
 
     cfg128 = _engine_config(128, 8)
     assert cfg128.dispatch_protocol == "sentinel"
@@ -1605,3 +1621,57 @@ def test_sm107_large_batch_8warp_epilogue_and_fast_situ(
 
     # SiTU uses tanh.approx.f32 by default.
     assert "tanh.approx.f32" in inspect.getsource(SwapABFc1Epilogue.alpha_swiglu_clamp)
+
+
+def test_sm107_n64_tiler_override_and_cpu_only_validation(
+    dist_not_initialized, monkeypatch
+):
+    """Overriding SM107 to N64 resets default fc2_tma_stages; default epi_flag_batches skips CUDA init."""
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        die_local,
+    )
+
+    # Default epi_flag_batches[0] == 1 must not trigger CUDA die-local probing
+    # during config validation (matters on CPU-only test runners).
+    def _fail_cuda(*_args, **_kwargs):
+        raise AssertionError(
+            "die_local probe must not run for epi_flag_batches[0] == 1"
+        )
+
+    monkeypatch.setattr(die_local, "locality_domain_count", _fail_cuda)
+    cfg_pull = _engine_config(512, 8, sync_protocol="fence")
+    assert cfg_pull.epi_flag_batches[0] == 1
+    assert cfg_pull.resolved_lazy_claims is True
+
+    # On SM107 at C=128, nvlink_one_sided_tiling defaults to N128 + fc2_tma_stages=2.
+    # Overriding mma_tiler_mnk to N64 without explicit fc2_tma_stages must clear
+    # the inherited stage count so validation succeeds instead of rejecting 2 > 1.
+    sm107_n64 = create_mega_kernel(
+        RubinConfig(
+            intermediate_size=INTERMEDIATE,
+            top_k=TOPK,
+            activation_clamp=CLAMP,
+            knobs={"mma_tiler_mnk": (256, 64, 128)},
+        )
+    )
+    sm107_n64.bind_ep_bootstrap(
+        BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False)
+    )
+    cfg_n64 = sm107_n64._engine_config(_fleet(128))
+    assert cfg_n64.resolved_mma_tiler_mnk == (256, 64, 128)
+    assert cfg_n64.fc2_tma_stages is None
+
+    # Explicit invalid fc2_tma_stages with N64 override is still rejected.
+    sm107_bad = create_mega_kernel(
+        RubinConfig(
+            intermediate_size=INTERMEDIATE,
+            top_k=TOPK,
+            activation_clamp=CLAMP,
+            knobs={"mma_tiler_mnk": (256, 64, 128), "fc2_tma_stages": 2},
+        )
+    )
+    sm107_bad.bind_ep_bootstrap(
+        BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False)
+    )
+    with pytest.raises(MoEEpConfigError, match="fc2_tma_stages"):
+        sm107_bad._engine_config(_fleet(128))

@@ -1096,14 +1096,14 @@ class GenphaseTokenComm(KernelComponent):
         )
         # Under the Sentinel dispatch: count verified routes per token tile into
         # ``fc1_tile_ready`` and gate each FC1 tile on its own tile rather than
-        # on its whole expert. Even at N64, where two tiles share a 128-row
-        # canonical SFB atom, each row owns disjoint 4-byte words inside every
-        # 512-byte atom (columns 0..1 for the even tile, columns 2..3 for the
-        # odd tile) and the MMA reads only its own tile's columns, so tiles can
-        # open independently without waiting for the sibling tile.
+        # on its whole expert. A tile must own its 128-row canonical SFB atoms
+        # exclusively so refine never writes into an atom that TMA is already
+        # reading for a sibling tile, which holds for every token tile from N128
+        # up (adjacent dense N64 tiles share a 128-row SFB atom).
         self.sentinel_tile_ready = (
             bool(impl_desc.get("sentinel_tile_ready", True))
             and self.dispatch_protocol == "sentinel"
+            and self.token_tile_n >= 128
         )
         self.uses_tile_ready = self.pull_tile_ready or self.sentinel_tile_ready
 
@@ -4706,9 +4706,13 @@ class GenphaseTokenComm(KernelComponent):
             own_key = expert
             if cutlass.const_expr(not index_ties):
                 own_key = cutlass.select_(
-                    expert < Int32(half),
-                    expert * Int32(2),
-                    (expert - Int32(half)) * Int32(2) + Int32(1),
+                    expert < Int32(self.experts_per_rank),
+                    cutlass.select_(
+                        expert < Int32(half),
+                        expert * Int32(2),
+                        (expert - Int32(half)) * Int32(2) + Int32(1),
+                    ),
+                    Int32(buckets) + expert,
                 )
             outranked = Int32(0)
             for step in cutlass.range_constexpr(per_share):
@@ -4717,9 +4721,13 @@ class GenphaseTokenComm(KernelComponent):
                 other_key = other
                 if cutlass.const_expr(not index_ties):
                     other_key = cutlass.select_(
-                        other < Int32(half),
-                        other * Int32(2),
-                        (other - Int32(half)) * Int32(2) + Int32(1),
+                        other < Int32(self.experts_per_rank),
+                        cutlass.select_(
+                            other < Int32(half),
+                            other * Int32(2),
+                            (other - Int32(half)) * Int32(2) + Int32(1),
+                        ),
+                        Int32(buckets) + other,
                     )
                 outranks = (other_load > own_load) | (
                     (other_load == own_load) & (other_key < own_key)

@@ -44,6 +44,7 @@ from .....helpers.cute_py_helpers import tcgen05_block_scaled_acc_dtype
 from .....helpers.dsl_helpers import mark_alignment
 from .....helpers.flag_batch import make_flag_batch_tracker
 from .....helpers.ptx_helpers import (
+    barrier_sync_unaligned,
     cp_async_bulk_s2g,
     cp_reduce_async_bulk_add_bf16_s2g,
     cvt_f32_to_fp8_to_f32,
@@ -57,6 +58,21 @@ from ....function_mapping import CoordinateSpace, FunctionMapping
 from ....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo
 from ....schedulers.base import SchedulerConsumer
 from .block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
+
+
+@dataclasses.dataclass(frozen=True)
+class _UnalignedNamedBarrier:
+    """Counted CTA barrier using ``barrier.cta.sync`` without ``.aligned``.
+
+    Used for per-warpgroup epilogue rendezvous when two epilogue warpgroups can
+    take different control-flow paths across subtiles.
+    """
+
+    barrier_id: cutlass.Int32
+    num_threads: int
+
+    def arrive_and_wait(self) -> None:
+        barrier_sync_unaligned(self.barrier_id, self.num_threads)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1501,7 +1517,7 @@ class SwapABGatedActEpilogue(KernelComponent):
     @classmethod
     def epilogue_sync_barrier(
         cls, wg_idx: Optional[cutlass.Int32] = None
-    ) -> pipeline.NamedBarrier:
+    ) -> Union[pipeline.NamedBarrier, _UnalignedNamedBarrier]:
         """Per-warpgroup epilogue sync barrier (128 threads, arrive-and-wait)."""
         if wg_idx is None:
             return pipeline.NamedBarrier(
@@ -1513,7 +1529,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             cutlass.Int32(cls._EpilogueSyncWaitBarId),
             cutlass.Int32(cls._EpilogueSyncWaitBarIdWg1),
         )
-        return pipeline.NamedBarrier(
+        return _UnalignedNamedBarrier(
             barrier_id=bar_id, num_threads=32 * cls._EpilogueWarpCnt
         )
 
