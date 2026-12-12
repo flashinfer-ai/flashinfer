@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cstdint>
 #include <flashinfer/pos_enc.cuh>
 
 #include "tvm_ffi_utils.h"
@@ -21,21 +22,134 @@ using namespace flashinfer;
 
 using tvm::ffi::Tensor;
 
+namespace {
+
+void check_rows_16b_aligned(const TensorView& t, const char* name, const char* op_name,
+                            bool is_output = false) {
+  if (t.numel() == 0) {
+    return;
+  }
+  TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, ValueError)
+      << op_name << ": " << name << " must start on a 16-byte boundary";
+  const int64_t elem_size = get_element_size(t);
+  for (int i = 0; i + 1 < t.ndim(); ++i) {
+    if (t.size(i) <= 1) {
+      continue;
+    }
+    const int64_t stride = t.stride(i);
+    TVM_FFI_CHECK(stride >= 0, ValueError)
+        << op_name << ": " << name << ".stride(" << i << ") must be non-negative, got " << stride;
+    if (is_output) {
+      TVM_FFI_CHECK(stride > 0, ValueError) << op_name << ": output " << name << ".stride(" << i
+                                            << ") must be positive when size(" << i << ") > 1";
+    }
+    TVM_FFI_CHECK((stride * elem_size) % 16 == 0, ValueError)
+        << op_name << ": " << name << ".stride(" << i << ") is " << stride * elem_size
+        << " bytes, which is not a multiple of 16";
+  }
+}
+
+void check_rope_outer_strides(const TensorView& t, const char* name, const char* op_name,
+                              bool is_output = false) {
+  if (t.numel() == 0) {
+    return;
+  }
+  for (int i = 0; i + 1 < t.ndim(); ++i) {
+    if (t.size(i) <= 1) {
+      continue;
+    }
+    const int64_t stride = t.stride(i);
+    TVM_FFI_CHECK(stride >= 0, ValueError)
+        << op_name << ": " << name << ".stride(" << i << ") must be non-negative, got " << stride;
+    if (is_output) {
+      TVM_FFI_CHECK(stride > 0, ValueError) << op_name << ": output " << name << ".stride(" << i
+                                            << ") must be positive when size(" << i << ") > 1";
+    }
+  }
+}
+
+void check_rope_qk_tensors(const TensorView& q, const TensorView& k, const TensorView& q_rope,
+                           const TensorView& k_rope, const char* op_name,
+                           bool require_16b_aligned) {
+  CHECK_CUDA(q);
+  CHECK_CUDA(k);
+  CHECK_CUDA(q_rope);
+  CHECK_CUDA(k_rope);
+
+  CHECK_DEVICE(q, k);
+  CHECK_DEVICE(q, q_rope);
+  CHECK_DEVICE(q, k_rope);
+  CHECK_SAME_DTYPE(q, k);
+  CHECK_SAME_DTYPE(q, q_rope);
+  CHECK_SAME_DTYPE(k, k_rope);
+  CHECK_DIM(3, q);       // q: (nnz, H_Q, D)
+  CHECK_DIM(3, k);       // k: (nnz, H_K, D)
+  CHECK_DIM(3, q_rope);  // q_rope: (nnz, H_Q, D)
+  CHECK_DIM(3, k_rope);  // k_rope: (nnz, H_K, D)
+
+  TVM_FFI_ICHECK_EQ(q.size(0), k.size(0));
+  TVM_FFI_ICHECK_EQ(q.size(2), k.size(2));
+  CHECK_SHAPE(q_rope, q);
+  CHECK_SHAPE(k_rope, k);
+
+  if (q.numel() > 0) {
+    CHECK_LAST_DIM_CONTIGUOUS(q);
+    CHECK_LAST_DIM_CONTIGUOUS(q_rope);
+  }
+  if (k.numel() > 0) {
+    CHECK_LAST_DIM_CONTIGUOUS(k);
+    CHECK_LAST_DIM_CONTIGUOUS(k_rope);
+  }
+
+  if (require_16b_aligned) {
+    check_rows_16b_aligned(q, "q", op_name, /*is_output=*/false);
+    check_rows_16b_aligned(k, "k", op_name, /*is_output=*/false);
+    check_rows_16b_aligned(q_rope, "q_rope", op_name, /*is_output=*/true);
+    check_rows_16b_aligned(k_rope, "k_rope", op_name, /*is_output=*/true);
+  } else {
+    check_rope_outer_strides(q, "q", op_name, /*is_output=*/false);
+    check_rope_outer_strides(k, "k", op_name, /*is_output=*/false);
+    check_rope_outer_strides(q_rope, "q_rope", op_name, /*is_output=*/true);
+    check_rope_outer_strides(k_rope, "k_rope", op_name, /*is_output=*/true);
+  }
+}
+
+template <typename DType>
+void check_vec_rotary_dim(int64_t rotary_dim, uint32_t head_dim, bool interleave,
+                          const char* op_name) {
+  TVM_FFI_CHECK(rotary_dim >= 0 && rotary_dim <= static_cast<int64_t>(head_dim), ValueError)
+      << op_name << ": rotary_dim (" << rotary_dim << ") must be in [0, head_dim=" << head_dim
+      << "]";
+  TVM_FFI_CHECK(rotary_dim % 2 == 0, ValueError)
+      << op_name << ": rotary_dim (" << rotary_dim << ") must be even";
+  const uint32_t vec_size = RopeVecSize<DType>(head_dim);
+  if (vec_size != 0) {
+    TVM_FFI_CHECK(!RopeVectorPathIsWrong(interleave, static_cast<uint32_t>(rotary_dim), vec_size),
+                  ValueError)
+        << op_name << ": rotary_dim (" << rotary_dim << ") is incompatible with "
+        << (interleave ? "interleaved" : "non-interleaved") << " vector width vec_size=" << vec_size
+        << " (requires " << (interleave ? "rotary_dim" : "rotary_dim / 2") << " % vec_size == 0)";
+  }
+}
+
+// RopeQuantizeAppendPagedKVCacheKernel moves 16 elements per lane with 16-byte accesses (two
+// per FP16/BF16 input vector, one per FP8 output vector), so every row it touches must start
+// on a 16-byte boundary; otherwise the launch fails with a sticky cudaErrorMisalignedAddress.
+// Padded rows are fine as long as their strides stay multiples of 16 bytes.
+void check_append_rows_16b_aligned(const TensorView& t, const char* name) {
+  check_rows_16b_aligned(t, name, "rope_quantize_fp8_append_paged_kv_cache", /*is_output=*/false);
+}
+
+}  // namespace
+
 void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope, TensorView indptr,
                 TensorView offsets, int64_t rotary_dim, bool interleave, double rope_scale,
                 double rope_theta) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
+  check_rope_qk_tensors(q, k, q_rope, k_rope, "apply_rope", /*require_16b_aligned=*/true);
   CHECK_INPUT(indptr);
   CHECK_INPUT(offsets);
-
-  CHECK_DEVICE(q, k);
-  CHECK_DIM(3, q);        // q: (nnz, H_Q, D)
-  CHECK_DIM(3, k);        // k: (nnz, H_K, D)
   CHECK_DIM(1, indptr);   // indptr: (B + 1)
   CHECK_DIM(1, offsets);  // offsets: (B)
-  TVM_FFI_ICHECK_EQ(q.size(0), k.size(0));
-  TVM_FFI_ICHECK_EQ(q.size(2), k.size(2));
   unsigned int num_qo_heads = q.size(1);
   unsigned int num_kv_heads = k.size(1);
   unsigned int head_dim = q.size(2);
@@ -54,6 +168,7 @@ void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_rope");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(indptr.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyRotary(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -73,15 +188,8 @@ void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope
 void apply_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope,
                         TensorView pos_ids, int64_t rotary_dim, bool interleave, double rope_scale,
                         double rope_theta) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
+  check_rope_qk_tensors(q, k, q_rope, k_rope, "apply_rope_pos_ids", /*require_16b_aligned=*/true);
   CHECK_INPUT(pos_ids);
-
-  CHECK_DEVICE(q, k);
-  CHECK_DIM(3, q);  // q: (nnz, H_Q, D)
-  CHECK_DIM(3, k);  // k: (nnz, H_K, D)
-  TVM_FFI_ICHECK_EQ(q.size(0), k.size(0));
-  TVM_FFI_ICHECK_EQ(q.size(2), k.size(2));
   unsigned int num_qo_heads = q.size(1);
   unsigned int num_kv_heads = k.size(1);
   unsigned int head_dim = q.size(2);
@@ -98,6 +206,7 @@ void apply_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, TensorVie
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_rope_pos_ids");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(pos_ids.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyRotaryPosIds(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -117,20 +226,15 @@ void apply_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, TensorVie
 void apply_rope_pos_ids_cos_sin_cache(TensorView q, TensorView k, TensorView q_rope,
                                       TensorView k_rope, TensorView cos_sin_cache,
                                       TensorView pos_ids, bool interleave) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
+  check_rope_qk_tensors(q, k, q_rope, k_rope, "apply_rope_pos_ids_cos_sin_cache",
+                        /*require_16b_aligned=*/false);
   CHECK_INPUT(cos_sin_cache);
   CHECK_INPUT(pos_ids);
-  CHECK_DEVICE(q, k);
   CHECK_DEVICE(q, cos_sin_cache);
   CHECK_DEVICE(q, pos_ids);
-  CHECK_DIM(3, q);  // q: (nnz, H_Q, D)
-  CHECK_DIM(3, k);  // k: (nnz, H_K, D)
   // cos_sin_cache: (max_seq_len, R)
   // First half of R is cos, second half is sin
   CHECK_DIM(2, cos_sin_cache);
-  TVM_FFI_ICHECK_EQ(q.size(0), k.size(0));
-  TVM_FFI_ICHECK_EQ(q.size(2), k.size(2));
   unsigned int rotary_dim = cos_sin_cache.size(1);
   unsigned int num_qo_heads = q.size(1);
   unsigned int num_kv_heads = k.size(1);
@@ -169,18 +273,11 @@ void apply_llama31_rope(TensorView q, TensorView k, TensorView q_rope, TensorVie
                         TensorView indptr, TensorView offsets, int64_t rotary_dim, bool interleave,
                         double rope_scale, double rope_theta, double low_freq_factor,
                         double high_freq_factor, double old_context_length) {
-  CHECK_CUDA(q);  // not necessarily contiguous
-  CHECK_CUDA(k);  // not necessarily contiguous
+  check_rope_qk_tensors(q, k, q_rope, k_rope, "apply_llama31_rope", /*require_16b_aligned=*/true);
   CHECK_INPUT(indptr);
   CHECK_INPUT(offsets);
-
-  CHECK_DEVICE(q, k);
-  CHECK_DIM(3, q);        // q: (nnz, H_Q, D)
-  CHECK_DIM(3, k);        // k: (nnz, H_K, D)
   CHECK_DIM(1, indptr);   // indptr: (B + 1)
   CHECK_DIM(1, offsets);  // offsets: (B)
-  TVM_FFI_ICHECK_EQ(q.size(0), k.size(0));
-  TVM_FFI_ICHECK_EQ(q.size(2), k.size(2));
   unsigned int num_qo_heads = q.size(1);
   unsigned int num_kv_heads = k.size(1);
   unsigned int head_dim = q.size(2);
@@ -200,6 +297,7 @@ void apply_llama31_rope(TensorView q, TensorView k, TensorView q_rope, TensorVie
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_llama31_rope");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(indptr.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyLlama31Rotary(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -221,15 +319,9 @@ void apply_llama31_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, T
                                 TensorView pos_ids, int64_t rotary_dim, bool interleave,
                                 double rope_scale, double rope_theta, double low_freq_factor,
                                 double high_freq_factor, double old_context_length) {
-  CHECK_CUDA(q);  // not necessarily contiguous
-  CHECK_CUDA(k);  // not necessarily contiguous
+  check_rope_qk_tensors(q, k, q_rope, k_rope, "apply_llama31_rope_pos_ids",
+                        /*require_16b_aligned=*/true);
   CHECK_INPUT(pos_ids);
-
-  CHECK_DEVICE(q, k);
-  CHECK_DIM(3, q);  // q: (nnz, H_Q, D)
-  CHECK_DIM(3, k);  // k: (nnz, H_K, D)
-  TVM_FFI_ICHECK_EQ(q.size(0), k.size(0));
-  TVM_FFI_ICHECK_EQ(q.size(2), k.size(2));
   unsigned int num_qo_heads = q.size(1);
   unsigned int num_kv_heads = k.size(1);
   unsigned int head_dim = q.size(2);
@@ -246,6 +338,7 @@ void apply_llama31_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, T
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(q.dtype(), c_type, [&] {
+    check_vec_rotary_dim<c_type>(rotary_dim, head_dim, interleave, "apply_llama31_rope_pos_ids");
     return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(pos_ids.dtype(), c_idtype, [&] {
       cudaError_t status = BatchQKApplyLlama31RotaryPosIds(
           static_cast<c_type*>(q.data_ptr()), static_cast<c_type*>(k.data_ptr()),
@@ -421,28 +514,6 @@ void rope_quantize(TensorView q_rope_in, TensorView k_rope_in, TensorView q_nope
     });
   });
 }
-
-namespace {
-
-// RopeQuantizeAppendPagedKVCacheKernel moves 16 elements per lane with 16-byte accesses (two
-// per FP16/BF16 input vector, one per FP8 output vector), so every row it touches must start
-// on a 16-byte boundary; otherwise the launch fails with a sticky cudaErrorMisalignedAddress.
-// Padded rows are fine as long as their strides stay multiples of 16 bytes.
-void check_append_rows_16b_aligned(const TensorView& t, const char* name) {
-  if (t.numel() == 0) {
-    return;
-  }
-  const int64_t elem_size = get_element_size(t);
-  TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, ValueError)
-      << "rope_quantize_fp8_append_paged_kv_cache: " << name << " must start on a 16-byte boundary";
-  for (int i = 0; i + 1 < t.ndim(); ++i) {
-    TVM_FFI_CHECK(t.size(i) <= 1 || (t.stride(i) * elem_size) % 16 == 0, ValueError)
-        << "rope_quantize_fp8_append_paged_kv_cache: " << name << ".stride(" << i << ") is "
-        << t.stride(i) * elem_size << " bytes, which is not a multiple of 16";
-  }
-}
-
-}  // namespace
 
 /*!
  * TVM FFI binding for fused RoPE + quantization + paged KV cache append kernel
