@@ -3240,11 +3240,11 @@ def _build_trtllm_moe_namespace(module):
         hidden_states_scale: torch.Tensor,
         gemm1_weights: torch.Tensor,
         gemm1_per_channel_weight_scale: torch.Tensor,
-        output1_scale_scalar: torch.Tensor,
-        output1_scale_gate_scalar: torch.Tensor,
+        output1_scale_scalar: Optional[torch.Tensor],
+        output1_scale_gate_scalar: Optional[torch.Tensor],
         gemm2_weights: torch.Tensor,
         gemm2_per_channel_weight_scale: torch.Tensor,
-        output2_scale_scalar: torch.Tensor,
+        output2_scale_scalar: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
         n_group: Optional[int],
@@ -3347,11 +3347,11 @@ def _build_trtllm_moe_namespace(module):
             routing_bias=routing_bias,
             gemm1_weights=gemm1_weights,
             gemm1_per_channel_weight_scale=gemm1_per_channel_weight_scale,
-            output1_scale_scalar=output1_scale_scalar,
-            output1_scale_gate_scalar=output1_scale_gate_scalar,
+            output1_scale_scalar=None,
+            output1_scale_gate_scalar=None,
             gemm2_weights=gemm2_weights,
             gemm2_per_channel_weight_scale=gemm2_per_channel_weight_scale,
-            output2_scale_scalar=output2_scale_scalar,
+            output2_scale_scalar=None,
             num_experts=num_experts,
             n_group=n_group,
             topk_group=topk_group,
@@ -3364,6 +3364,20 @@ def _build_trtllm_moe_namespace(module):
             enable_pdl=enable_pdl,
             activation_type=activation_type,
         )
+        # The GEMMs do not read the per-expert scalars: fold them into the
+        # per-channel scales for the launch (their values do not change the
+        # tactic timings).
+        gemm1_scale, gemm2_scale = _fold_fp8_per_channel_output_scalars(
+            gemm1_per_channel_weight_scale,
+            output1_scale_scalar,
+            output1_scale_gate_scalar,
+            gemm2_per_channel_weight_scale,
+            output2_scale_scalar,
+            activation_type,
+            hidden_size,
+            intermediate_size,
+            local_num_experts,
+        )
         intermediate_output = moe_op.trtllm_fp8_per_channel_scale_moe(
             routing_logits,
             topk_ids,
@@ -3372,12 +3386,12 @@ def _build_trtllm_moe_namespace(module):
             hidden_states,
             hidden_states_scale,
             gemm1_weights,
-            gemm1_per_channel_weight_scale,
-            output1_scale_scalar,
-            output1_scale_gate_scalar,
+            gemm1_scale,
+            None,  # output1_scale_scalar, folded into gemm1_scale
+            None,  # output1_scale_gate_scalar, folded into gemm1_scale
             gemm2_weights,
-            gemm2_per_channel_weight_scale,
-            output2_scale_scalar,
+            gemm2_scale,
+            None,  # output2_scale_scalar, folded into gemm2_scale
             output,
             num_experts,
             top_k,
@@ -3411,11 +3425,11 @@ def _build_trtllm_moe_namespace(module):
         hidden_states_scale: torch.Tensor,
         gemm1_weights: torch.Tensor,
         gemm1_per_channel_weight_scale: torch.Tensor,
-        output1_scale_scalar: torch.Tensor,
-        output1_scale_gate_scalar: torch.Tensor,
+        output1_scale_scalar: Optional[torch.Tensor],
+        output1_scale_gate_scalar: Optional[torch.Tensor],
         gemm2_weights: torch.Tensor,
         gemm2_per_channel_weight_scale: torch.Tensor,
-        output2_scale_scalar: torch.Tensor,
+        output2_scale_scalar: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
         n_group: Optional[int],
@@ -5490,6 +5504,80 @@ def _validate_fp8_per_tensor_step_limit(
     )
 
 
+def _fold_fp8_per_channel_output_scalars(
+    gemm1_per_channel_weight_scale: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
+    gemm2_per_channel_weight_scale: torch.Tensor,
+    output2_scale_scalar: Optional[torch.Tensor],
+    activation_type: int,
+    hidden_size: int,
+    intermediate_size: int,
+    local_num_experts: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply the per-expert scalars of the FP8 per-channel MoE to its per-channel scales.
+
+    Its GEMMs scale by the per-token activation and per-channel weight scales only, so
+    the given scalars (``None`` means 1) are folded into the latter with the meaning the
+    FP8 per-tensor kernels give them. ``output1_scale_gate_scalar`` scales the FC1 rows
+    the activation takes as its gate (every FC1 row for a non-gated activation or SiTU).
+    ``output1_scale_scalar`` scales the FC1 output: the up rows of a gated activation,
+    otherwise the FC2 scales, which is the same because FC1's output is requantized
+    per row before FC2. ``output2_scale_scalar`` scales the FC2 scales.
+    """
+    gated = is_gated_activation(activation_type)
+    device = gemm1_per_channel_weight_scale.device
+    for name, tensor, shape in (
+        (
+            "gemm1_per_channel_weight_scale",
+            gemm1_per_channel_weight_scale,
+            (local_num_experts, (2 if gated else 1) * intermediate_size),
+        ),
+        (
+            "gemm2_per_channel_weight_scale",
+            gemm2_per_channel_weight_scale,
+            (local_num_experts, hidden_size),
+        ),
+        ("output1_scale_scalar", output1_scale_scalar, (local_num_experts,)),
+        ("output1_scale_gate_scalar", output1_scale_gate_scalar, (local_num_experts,)),
+        ("output2_scale_scalar", output2_scale_scalar, (local_num_experts,)),
+    ):
+        if tensor is not None:
+            check_shape_dtype_device(tensor, shape, torch.float32, device, name)
+    gemm1_scale, gemm2_factor = gemm1_per_channel_weight_scale, output2_scale_scalar
+    if gated and int(activation_type) != int(ActivationType.Situ):
+        if output1_scale_scalar is not None or output1_scale_gate_scalar is not None:
+            up = output1_scale_scalar
+            gate = output1_scale_gate_scalar
+            up_gate = torch.stack(
+                (
+                    up if up is not None else torch.ones_like(gate),
+                    gate if gate is not None else torch.ones_like(up),
+                ),
+                1,
+            )
+            # The rows are in the shuffled layout of gemm1_weights
+            # (reorder_rows_for_gated_act_gemm, then shuffle_matrix_a): each group
+            # of 16 rows holds 8 up rows followed by 8 gate rows.
+            gemm1_scale = (
+                gemm1_scale.reshape(local_num_experts, -1, 2, 8)
+                * up_gate.reshape(local_num_experts, 1, 2, 1)
+            ).reshape(local_num_experts, -1)
+    else:
+        if output1_scale_gate_scalar is not None:
+            gemm1_scale = gemm1_scale * output1_scale_gate_scalar.unsqueeze(1)
+        if output1_scale_scalar is not None:
+            gemm2_factor = (
+                output1_scale_scalar
+                if gemm2_factor is None
+                else gemm2_factor * output1_scale_scalar
+            )
+    gemm2_scale = gemm2_per_channel_weight_scale
+    if gemm2_factor is not None:
+        gemm2_scale = gemm2_scale * gemm2_factor.unsqueeze(1)
+    return gemm1_scale, gemm2_scale
+
+
 def _validate_clamped_relu2_params(
     gemm1_alpha: Optional[torch.Tensor],
     gemm1_beta: Optional[torch.Tensor],
@@ -6451,11 +6539,11 @@ def trtllm_fp8_per_channel_scale_moe(
     hidden_states_scale: torch.Tensor,
     gemm1_weights: torch.Tensor,
     gemm1_per_channel_weight_scale: torch.Tensor,
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
     gemm2_weights: torch.Tensor,
     gemm2_per_channel_weight_scale: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output2_scale_scalar: Optional[torch.Tensor],
     num_experts: int,
     top_k: int,
     n_group: Optional[int],
@@ -6486,13 +6574,22 @@ def trtllm_fp8_per_channel_scale_moe(
         gemm1_per_channel_weight_scale: [local_num_experts, M] per-channel
             weight dequantization multipliers for gemm1, in the same shuffled row
             order as gemm1_weights
-        output1_scale_scalar: [local_num_experts] per-expert output scales for gemm1
-        output1_scale_gate_scalar: [local_num_experts] per-expert gate scales for gemm1
+        output1_scale_scalar: Optional [local_num_experts] per-expert output scales for gemm1
+        output1_scale_gate_scalar: Optional [local_num_experts] per-expert gate scales
+            for gemm1
         gemm2_weights: [num_experts, hidden_size, intermediate_size] FP8 second layer weights
         gemm2_per_channel_weight_scale: [local_num_experts, hidden_size]
             per-channel dequantization multipliers for gemm2, in the same shuffled
             row order as gemm2_weights
-        output2_scale_scalar: [local_num_experts] per-expert output scales for gemm2
+        output2_scale_scalar: Optional [local_num_experts] per-expert output scales
+            for gemm2. For the three scalars ``None`` means 1. The GEMMs do not read
+            them, so given ones are folded into the per-channel weight scales on each
+            call: output1_scale_gate_scalar multiplies the gate rows of gemm1 (every
+            gemm1 row for a non-gated activation or SiTU), output1_scale_scalar the up
+            rows of a gated activation (the activation output otherwise) and
+            output2_scale_scalar the gemm2 output. That adds up to three small
+            elementwise kernels per call; static per-expert factors are cheaper folded
+            into the per-channel weight scales once, passing ``None`` here.
         num_experts: Total number of experts
         top_k: Number of experts to route to per token
         n_group: Number of expert groups
@@ -6571,11 +6668,11 @@ def trtllm_fp8_per_channel_scale_routed_moe(
     hidden_states_scale: torch.Tensor,
     gemm1_weights: torch.Tensor,
     gemm1_per_channel_weight_scale: torch.Tensor,
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
     gemm2_weights: torch.Tensor,
     gemm2_per_channel_weight_scale: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output2_scale_scalar: Optional[torch.Tensor],
     num_experts: int,
     top_k: int,
     n_group: Optional[int],
@@ -6612,17 +6709,20 @@ def trtllm_fp8_per_channel_scale_routed_moe(
     gemm1_per_channel_weight_scale : torch.Tensor
         ``[local_num_experts, M]`` per-channel weight dequantization multipliers
         for GEMM1, in the same shuffled row order as ``gemm1_weights``.
-    output1_scale_scalar : torch.Tensor
+    output1_scale_scalar : Optional[torch.Tensor]
         ``[local_num_experts]`` per-expert output scales for GEMM1.
-    output1_scale_gate_scalar : torch.Tensor
+    output1_scale_gate_scalar : Optional[torch.Tensor]
         ``[local_num_experts]`` per-expert gate scales for GEMM1.
     gemm2_weights : torch.Tensor
         ``[num_experts, hidden_size, intermediate_size]`` FP8 second-layer weights.
     gemm2_per_channel_weight_scale : torch.Tensor
         ``[local_num_experts, hidden_size]`` per-channel dequantization
         multipliers for GEMM2, in the same shuffled row order as ``gemm2_weights``.
-    output2_scale_scalar : torch.Tensor
-        ``[local_num_experts]`` per-expert output scales for GEMM2.
+    output2_scale_scalar : Optional[torch.Tensor]
+        ``[local_num_experts]`` per-expert output scales for GEMM2. The three
+        scalars (``None`` means 1) are applied as in
+        :func:`trtllm_fp8_per_channel_scale_moe`, folded into the per-channel
+        weight scales on each call.
     num_experts : int
         Total number of experts.
     top_k : int
@@ -7651,6 +7751,10 @@ def trtllm_fp4_block_scale_moe(
         output.
     output2_scale_scalar : Optional[torch.Tensor]
         ``[local_num_experts]`` scaling factors for the second-layer output.
+        The three scalars are required with NVFP4 activations and with FP8
+        activations that have no block scales. With MXFP4 weights and BF16 or
+        MXFP8 activations the GEMMs do not apply them, so they must be ``None``
+        (``ValueError`` otherwise).
     num_experts : int
         Total number of experts.
     top_k : int
@@ -8063,6 +8167,10 @@ def trtllm_fp4_block_scale_routed_moe(
         output.
     output2_scale_scalar : Optional[torch.Tensor]
         ``[local_num_experts]`` scaling factors for the second-layer output.
+        The three scalars are required with NVFP4 activations and with FP8
+        activations that have no block scales. With MXFP4 weights and BF16 or
+        MXFP8 activations the GEMMs do not apply them, so they must be ``None``
+        (``ValueError`` otherwise).
     num_experts : int
         Total number of experts.
     top_k : int

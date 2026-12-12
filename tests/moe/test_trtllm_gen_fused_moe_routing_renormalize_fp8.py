@@ -21,7 +21,15 @@ limitations under the License.
 """
 
 import pytest
+import torch
 
+from flashinfer import shuffle_matrix_a
+from flashinfer.fused_moe import (
+    reorder_rows_for_gated_act_gemm,
+    trtllm_fp8_per_channel_scale_moe,
+    trtllm_fp8_per_channel_scale_routed_moe,
+)
+from flashinfer.utils import get_compute_capability
 from tests.moe.trtllm_gen_fused_moe_utils import (
     ActivationType,
     FP8BlockScaleMoe,
@@ -151,3 +159,131 @@ def test_fp8_per_channel_renormalize(
         activation_type,
         cache_permute_indices,
     )
+
+
+@pytest.mark.parametrize(
+    "scalar",
+    [None, "output1_scale_scalar", "output1_scale_gate_scalar", "output2_scale_scalar"],
+)
+@pytest.mark.parametrize(
+    "activation_type",
+    [
+        pytest.param(ActivationType.Swiglu, id="Swiglu"),
+        pytest.param(ActivationType.Relu2, id="Relu2"),
+    ],
+)
+@pytest.mark.parametrize("routed", [False, True], ids=["logits", "routed"])
+def test_fp8_per_channel_applies_output_scalars(routed, activation_type, scalar):
+    """Each per-expert output scalar scales the result as in the FP8 per-tensor MoE;
+    ``None`` scalars mean 1."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("FP8 per-channel MoE requires SM100-family GPUs.")
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = 37, 1024, 512, 8, 2
+    gated = activation_type == ActivationType.Swiglu
+    rows = (2 if gated else 1) * intermediate_size
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(*shape, device=device, generator=generator)
+
+    def rand(*shape):
+        return torch.rand(*shape, device=device, generator=generator)
+
+    # FC1 rows are [up; gate] for a gated activation.
+    w1 = randn(num_experts, rows, hidden_size).to(torch.float8_e4m3fn)
+    w2 = randn(num_experts, hidden_size, intermediate_size).to(torch.float8_e4m3fn)
+    w1_scale = (0.75 + 0.5 * rand(num_experts, rows)) / hidden_size**0.5
+    w2_scale = (0.75 + 0.5 * rand(num_experts, hidden_size)) / intermediate_size**0.5
+    x = randn(num_tokens, hidden_size).to(torch.float8_e4m3fn)
+    x_scale = 0.75 + 0.5 * rand(num_tokens, 1)
+    logits = randn(num_tokens, num_experts)
+    names = (
+        "output1_scale_scalar",
+        "output1_scale_gate_scalar",
+        "output2_scale_scalar",
+    )
+    scalars = {
+        name: None if scalar is None else torch.ones(num_experts, device=device)
+        for name in names
+    }
+    if scalar is not None:
+        # A different factor per expert, below and above one.
+        scalars[scalar] = torch.linspace(0.5, 2.0, num_experts, device=device)
+
+    def shuffle_rows(t, gated_rows):
+        if gated_rows:
+            t = reorder_rows_for_gated_act_gemm(t)
+        return shuffle_matrix_a(t, 128)
+
+    def shuffle_weights(w, gated_rows):
+        return torch.stack(
+            [shuffle_rows(e.view(torch.uint8), gated_rows) for e in w]
+        ).view(torch.float8_e4m3fn)
+
+    def shuffle_scales(scale, gated_rows):
+        return torch.stack(
+            [shuffle_rows(e.unsqueeze(-1), gated_rows).squeeze(-1) for e in scale]
+        )
+
+    topk_logits, topk_ids = torch.topk(logits, top_k, dim=-1)
+    topk_weights = torch.softmax(topk_logits, dim=-1)
+    common = dict(
+        routing_bias=None,
+        hidden_states=x,
+        hidden_states_scale=x_scale,
+        gemm1_weights=shuffle_weights(w1, gated),
+        gemm1_per_channel_weight_scale=shuffle_scales(w1_scale, gated),
+        gemm2_weights=shuffle_weights(w2, False),
+        gemm2_per_channel_weight_scale=shuffle_scales(w2_scale, False),
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=0,
+        local_num_experts=num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.Renormalize.value,
+        activation_type=activation_type.value,
+        **scalars,
+    )
+    if routed:
+        packed = (topk_ids.to(torch.int32) << 16) | topk_weights.to(
+            torch.bfloat16
+        ).view(torch.int16).to(torch.int32)
+        output = trtllm_fp8_per_channel_scale_routed_moe(topk_ids=packed, **common)
+    else:
+        output = trtllm_fp8_per_channel_scale_moe(
+            routing_logits=logits, use_routing_scales_on_input=False, **common
+        )
+
+    def reference(o1, o1g, o2):
+        # fp64 MoE with the per-tensor kernels' meaning of the scalars: the gate
+        # scale inside the activation, the FC1 output scale on its output.
+        hidden = x.double() * x_scale.double()
+        out = torch.zeros(num_tokens, hidden_size, dtype=torch.float64, device=device)
+        for e in range(num_experts):
+            tok, slot = (topk_ids == e).nonzero(as_tuple=True)
+            fc1 = hidden[tok] @ (w1[e].double() * w1_scale[e].double()[:, None]).t()
+            if gated:
+                up, gate = fc1[:, :intermediate_size], fc1[:, intermediate_size:]
+                act = torch.nn.functional.silu(o1g[e] * gate) * (o1[e] * up)
+            else:
+                act = o1[e] * torch.relu(o1g[e] * fc1).square()
+            fc2 = act @ (w2[e].double() * w2_scale[e].double()[:, None]).t()
+            out.index_add_(0, tok, o2[e] * fc2 * topk_weights[tok, slot, None].double())
+        return out
+
+    def rel_l2(a, b):
+        return float((a.double() - b).norm() / b.norm())
+
+    ones = torch.ones(num_experts, dtype=torch.float64, device=device)
+    expected = reference(
+        *(ones if scalars[name] is None else scalars[name].double() for name in names)
+    )
+    if scalar is not None:
+        # The scalar moves the result well beyond the tolerance, so dropping it fails.
+        assert rel_l2(reference(ones, ones, ones), expected) > 0.3
+    # FC1's output is requantized to FP8 per row before FC2.
+    assert rel_l2(output.float(), expected) < 0.1

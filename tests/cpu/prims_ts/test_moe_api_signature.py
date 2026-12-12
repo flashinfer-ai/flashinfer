@@ -255,7 +255,6 @@ def _fp8_block_scale_moe(enable_pdl):
 def _fp4_block_scale_moe(enable_pdl):
     weight = torch.empty((8, 256, 64), dtype=torch.uint8)
     scale = torch.empty(0, dtype=torch.uint8)
-    ones = torch.ones(8)
     prims_ts_fp4_block_scale_moe(
         routing_logits=torch.empty((4, 8)),
         routing_bias=None,
@@ -270,9 +269,9 @@ def _fp4_block_scale_moe(enable_pdl):
         gemm2_weights=weight,
         gemm2_weights_scale=scale,
         gemm2_bias=None,
-        output1_scale_scalar=ones,
-        output1_scale_gate_scalar=ones,
-        output2_scale_scalar=ones,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
         **_moe_shape_args(),
         routed_scaling_factor=None,
         enable_pdl=enable_pdl,
@@ -282,7 +281,6 @@ def _fp4_block_scale_moe(enable_pdl):
 def _fp4_block_scale_moe_partitioned(enable_pdl):
     weight = torch.empty((8, 256, 64), dtype=torch.uint8)
     scale = torch.empty(0, dtype=torch.uint8)
-    ones = torch.ones(8)
     prims_ts_fp4_block_scale_moe_partitioned(
         routing_logits=torch.empty((4, 8)),
         routing_bias=None,
@@ -294,9 +292,9 @@ def _fp4_block_scale_moe_partitioned(enable_pdl):
         gemm1_weights_scale=[scale, scale],
         gemm2_weights=[weight, weight],
         gemm2_weights_scale=[scale, scale],
-        output1_scale_scalar=ones,
-        output1_scale_gate_scalar=ones,
-        output2_scale_scalar=ones,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
         **_moe_shape_args(),
         partition_resources=SimpleNamespace(),
         partition_strategy="tp_n_tp_n",
