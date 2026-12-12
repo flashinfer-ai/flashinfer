@@ -644,6 +644,8 @@ using C16Q = Cfg<2, 2, 4, 4, true>;  // C16 on a BF16 activation
 // out [M, N] BF16 = mm_fp4_prepared(fp4_quantize(x, global_scale) under the recipe Q46, ...): x
 // [M, K] BF16, quantized in the GEMM's prologue (16-token tile); global_scale one FP32 value
 // (fp4_quantize's global_scale, not inversed); w, w_sf, alpha, workspace as mm_fp4_prepared.
+// out must not overlap x (other CTAs still read x while one writes its tile); default fast-math
+// quantization only. The Python wrapper checks both.
 void mm_fp4_prepared_bf16a(TensorView x, TensorView global_scale, TensorView w, TensorView w_sf,
                            TensorView alpha, TensorView out,
                            tvm::ffi::Optional<TensorView> workspace) {
