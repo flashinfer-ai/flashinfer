@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 // sm_90a "large" (Cake): CTAs of 384 threads, one per SM, over one query row, or over the union
-// of the keys of 2 or 4 rows of a request. By shape:
+// of the keys of up to eight rows of a request. By shape:
+// - request: up to eight rows share an exact key bitmap for tables of up to 128 pages;
 // - group (from 128 rows, at most 16 heads): 4 rows (else 2) of a request share their keys;
 //   group_split also splits a group's keys over a cooperative grid;
 // - pair: 2 rows share keys from 256 rows on short tables. On wide tables
@@ -110,6 +111,7 @@ const Limits& LoadLimits(int device) {
       {reinterpret_cast<const void*>(SDSA_KERNEL(swap)), kSmemSwap},
       {reinterpret_cast<const void*>(SDSA_KERNEL(cluster)), kSmemCluster},
       {reinterpret_cast<const void*>(SDSA_KERNEL(csplit16)), kSmemCsplit},
+      {reinterpret_cast<const void*>(cake_group::device::kernel_kf_cake_request), kSmemGroup},
       {reinterpret_cast<const void*>(SDSA_KERNEL(group)), kSmemGroup},
       {reinterpret_cast<const void*>(SDSA_KERNEL(group_split)), kSmemGroup},
   };
@@ -272,6 +274,19 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
                                  extra...),
               "large launch");
   };
+
+  // Amortize the fixed bitmap scan over at least five rows. At eight rows
+  // the existing four-row route also shares keys, so require a fuller wave.
+  constexpr int request_sms = cake_pair::device::kPairSms;
+  const int min_batch = rows == 8 ? 5 * request_sms / 6 : 2 * request_sms / 3;
+  if (tw <= cake_group::device::kRequestPages && rows >= 5 && rows <= 8 && B >= min_batch &&
+      B <= request_sms && (nh <= 8 || (nh <= 16 && rows == 7)) &&
+      reinterpret_cast<uintptr_t>(pos) % alignof(int4) == 0 && max_coop == request_sms) {
+    const int width = nh <= 8 ? 8 : 4;
+    launch(cake_group::device::kernel_kf_cake_request, B * ((rows + width - 1) / width), kThreads,
+           kSmemGroup, 0, 1, width);
+    return;
+  }
 
   // Groups of G rows of at most 16 heads share the union of their keys: the union's bitmap holds
   // G bits per position of the request (G tw <= 8192).
