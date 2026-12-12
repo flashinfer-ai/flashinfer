@@ -518,6 +518,7 @@ def get_topk_module():
         cub_topk=cub_topk,
         cub_topk_workspace_size=module.cub_topk_workspace_size,
         can_implement_filtered_topk=module.can_implement_filtered_topk,
+        can_implement_compact_filtered_topk=module.can_implement_compact_filtered_topk,
         fast_topk_clusters_exact=_fast_topk_clusters_exact,
         fast_topk_clusters_exact_page_table_transform=_fast_topk_clusters_exact_page_table_transform,
         fast_topk_clusters_exact_ragged_transform=_fast_topk_clusters_exact_ragged_transform,
@@ -536,6 +537,23 @@ def can_implement_filtered_topk() -> bool:
         True if GPU supports FilteredTopK, False otherwise.
     """
     return get_topk_module().can_implement_filtered_topk()
+
+
+def can_implement_compact_filtered_topk() -> bool:
+    r"""Check if the GPU can run the compact FilteredTopK variant.
+
+    The compact variant needs 64KB of dynamic shared memory instead of 128KB, so it
+    runs on GPUs such as SM86, SM89, SM120 and SM121. FlashInfer uses it only when a
+    call requires FilteredTopK and no other backend can serve it, for example
+    ``dsa_graph_safe=True`` together with ``deterministic=True``. Long rows are
+    slower than with the default variant, but the results are the same.
+
+    Returns
+    -------
+    bool
+        True if GPU supports the compact FilteredTopK variant, False otherwise.
+    """
+    return get_topk_module().can_implement_compact_filtered_topk()
 
 
 def roundup_kbyte(x):
@@ -708,16 +726,22 @@ def _resolve_graph_safe_backend(api_name, k, algo, cub_supported, device):
         native_supported = k <= 2048 and can_implement_filtered_topk()
     if native_supported:
         return False
-    if not cub_supported:
-        raise NotImplementedError(
-            f"{api_name} with dsa_graph_safe=True requires "
-            "native FilteredTopK (k <= 2048 and 128 KiB shared memory) "
-            "or a supported CUB call. Native FilteredTopK cannot serve "
-            f"this call (k={k}, device={device}), and CUB is unavailable "
-            "for the requested dtype, shape, sorted output, deterministic mode, or "
-            f"FLASHINFER_TOPK_ALGO override ({algo!r})."
-        )
-    return True
+    if cub_supported:
+        return True
+    # CUB cannot serve this call (for example in deterministic mode). Devices
+    # without 128 KiB then run the compact FilteredTopK, which needs 64 KiB.
+    with torch.cuda.device(device):
+        compact_supported = k <= 2048 and can_implement_compact_filtered_topk()
+    if compact_supported:
+        return False
+    raise NotImplementedError(
+        f"{api_name} with dsa_graph_safe=True requires "
+        "native FilteredTopK (k <= 2048 and 128 KiB shared memory, or 64 KiB "
+        "for its compact variant) or a supported CUB call. Native FilteredTopK "
+        f"cannot serve this call (k={k}, device={device}), and CUB is unavailable "
+        "for the requested dtype, shape, sorted output, deterministic mode, or "
+        f"FLASHINFER_TOPK_ALGO override ({algo!r})."
+    )
 
 
 def is_cub_topk_beneficial(

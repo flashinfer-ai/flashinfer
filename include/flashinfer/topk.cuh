@@ -2363,6 +2363,13 @@ constexpr uint32_t FILTERED_TOPK_BLOCK_THREADS = 1024;
 constexpr uint32_t FILTERED_TOPK_SMEM_INPUT_SIZE = 16 * 1024;  // 16K indices per buffer
 constexpr size_t FILTERED_TOPK_SMEM_DYNAMIC =
     sizeof(int) * 2 * FILTERED_TOPK_SMEM_INPUT_SIZE;  // 128KB
+// Compact variant for GPUs that cannot give one block 128KB of dynamic shared memory (for
+// example SM86, SM89, SM120 and SM121, which allow about 99KB per block). Its threshold-bin
+// buffers are half the size, so long rows overflow them more often and take the full-scan
+// fallback in the kernel. That fallback keeps the result exact and deterministic but is slower.
+constexpr uint32_t FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE = 8 * 1024;  // 8K indices per buffer
+constexpr size_t FILTERED_TOPK_COMPACT_SMEM_DYNAMIC =
+    sizeof(int) * 2 * FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE;  // 64KB
 
 // Output modes for unified FilteredTopK kernel
 enum class FilteredTopKMode { Plain, PageTable, Ragged };
@@ -2374,6 +2381,7 @@ enum class FilteredTopKMode { Plain, PageTable, Ragged };
  * \tparam IdType Index type (int32_t)
  * \tparam VEC_SIZE Vector size for input loads (1, 2, 4, or 8)
  * \tparam MODE Output mode (Plain, PageTable, Ragged)
+ * \tparam SMEM_INPUT_SIZE Indices per threshold-bin buffer (16K, or 8K for the compact variant)
  * \tparam PageTablePolicy Index-layout and optional-output policy
  * \tparam PageTableArgs Policy arguments; empty when the policy has no runtime state
  *
@@ -2383,8 +2391,9 @@ enum class FilteredTopKMode { Plain, PageTable, Ragged };
  * - Ragged: output = indices, aux_input = offsets, aux_output/aux_stride/row_to_batch unused
  */
 template <typename DType, typename IdType, int VEC_SIZE, bool DETERMINISTIC, FilteredTopKMode MODE,
-          TopKTieBreak TIE_BREAK, typename PageTablePolicy = DirectPageTableKernelPolicy<IdType>,
-          typename... PageTableArgs>
+          TopKTieBreak TIE_BREAK,
+          int SMEM_INPUT_SIZE = static_cast<int>(FILTERED_TOPK_SMEM_INPUT_SIZE),
+          typename PageTablePolicy = DirectPageTableKernelPolicy<IdType>, typename... PageTableArgs>
 __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
     FilteredTopKUnifiedKernel(const DType* __restrict__ input, IdType* __restrict__ output,
                               DType* __restrict__ aux_output,           // values for Plain mode
@@ -2400,7 +2409,6 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
   static_assert(IsValidPageTableKernelArgs<PageTablePolicy, PageTableArgs...>);
   constexpr uint32_t BLOCK_SIZE = FILTERED_TOPK_BLOCK_THREADS;
   constexpr int RADIX = 256;
-  constexpr int SMEM_INPUT_SIZE = FILTERED_TOPK_SMEM_INPUT_SIZE;
   static_assert(BLOCK_SIZE % 32 == 0, "BLOCK_SIZE must be a multiple of warp size");
   const PageTablePolicy page_table_policy{page_table_args...};
 
@@ -2487,8 +2495,18 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
 
   auto& s_histogram = s_histogram_buf[0];
 
-  // Dynamic shared memory for input double buffer
-  extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
+  // Dynamic shared memory for input double buffer. An extern __shared__ name has one type in all
+  // instantiations, so each buffer size gets its own array; the default keeps the original one.
+  extern __shared__ int s_input_idx[][FILTERED_TOPK_SMEM_INPUT_SIZE];
+  extern __shared__ int s_input_idx_compact[][FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE];
+  auto input_buf = [](int buf, int pos) -> int& {
+    if constexpr (SMEM_INPUT_SIZE == static_cast<int>(FILTERED_TOPK_SMEM_INPUT_SIZE)) {
+      return s_input_idx[buf][pos];
+    } else {
+      static_assert(SMEM_INPUT_SIZE == static_cast<int>(FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE));
+      return s_input_idx_compact[buf][pos];
+    }
+  };
 
   using Traits = FilteredTopKTraits<DType>;
   using OrderedType = typename Traits::OrderedType;
@@ -2661,7 +2679,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
       } else if (bin == threshold_bin) {
         const auto pos = atomicAdd(&s_num_input[0], 1);
         if (__builtin_expect(pos < SMEM_INPUT_SIZE, 1)) {
-          s_input_idx[0][pos] = index;
+          input_buf(0, pos) = index;
           const auto ordered = Traits::ToOrdered(raw_input);
           const auto sub_bin = (ordered >> FIRST_SHIFT) & 0xFF;
           atomicAdd(&s_histogram[sub_bin], 1);
@@ -2680,7 +2698,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
     auto collect_with_threshold_last_round = [&](int r_idx, int num_input, int offset,
                                                  int threshold) {
       for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-        const auto idx = s_input_idx[r_idx][i];
+        const auto idx = input_buf(r_idx, i);
         const auto raw_input = score[idx];
         const auto bin = (Traits::ToOrdered(raw_input) >> offset) & 0xFF;
         collect_gt_and_nondet_eq_threshold(static_cast<int>(bin), threshold, idx,
@@ -2695,7 +2713,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
       if (tx < RADIX + 1) s_histogram[tx] = 0;
       __syncthreads();
       for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-        const auto idx = s_input_idx[r_idx][i];
+        const auto idx = input_buf(r_idx, i);
         const auto raw_input = score[idx];
         const auto bin = (Traits::ToOrdered(raw_input) >> offset) & 0xFF;
         if (static_cast<int>(bin) > threshold) {
@@ -2704,7 +2722,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
         } else if (static_cast<int>(bin) == threshold) {
           const auto pos = atomicAdd(&s_num_input[next_r_idx], 1);
           if (__builtin_expect(pos < SMEM_INPUT_SIZE, 1)) {
-            s_input_idx[next_r_idx][pos] = idx;
+            input_buf(next_r_idx, pos) = idx;
             const auto bin32 = Traits::ToOrdered(raw_input);
             const auto sub_bin = (bin32 >> (offset - 8)) & 0xFF;
             atomicAdd(&s_histogram[sub_bin], 1);
@@ -2734,7 +2752,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
       if (topk == 0) {
         // Final round reached: only collect bins strictly greater than threshold.
         for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-          const auto idx = s_input_idx[r_idx][i];
+          const auto idx = input_buf(r_idx, i);
           const auto bin = (Traits::ToOrdered(score[idx]) >> offset) & 0xFF;
           if (static_cast<int>(bin) > threshold) {
             const auto pos = atomicAdd(&s_counter, 1);
@@ -3250,6 +3268,77 @@ cudaError_t StableSortTopKByValue(IdType* output_indices, DType* output_values, 
   return status;
 }
 
+inline bool CanImplementFilteredTopK();
+
+/*!
+ * \brief Raise static_smem to the static shared memory of the compact FilteredTopK kernels of one
+ * output mode, as the compiler reports it.
+ *
+ * Reads the deterministic and tie-break variants, which differ in static shared memory (the
+ * deterministic ones add the cub::BlockScan temp storage of the pivot collect). The vector size
+ * and the page-table policy do not change it.
+ */
+template <typename DType, typename IdType, FilteredTopKMode MODE>
+inline bool ReadCompactFilteredTopKStaticSmem(size_t& static_smem) {
+  constexpr int kSmemInputSize = static_cast<int>(FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE);
+  const void* kernels[] = {
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, false, MODE, TopKTieBreak::None,
+                                             kSmemInputSize>,
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, true, MODE, TopKTieBreak::None,
+                                             kSmemInputSize>,
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, true, MODE, TopKTieBreak::Small,
+                                             kSmemInputSize>,
+      (const void*)FilteredTopKUnifiedKernel<DType, IdType, 1, true, MODE, TopKTieBreak::Large,
+                                             kSmemInputSize>};
+  for (const void* kernel : kernels) {
+    cudaFuncAttributes attr;
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) return false;
+    static_smem = std::max(static_smem, attr.sharedSizeBytes);
+  }
+  return true;
+}
+
+/*!
+ * \brief Check if the GPU can run the compact FilteredTopK variant (64KB dynamic shared memory).
+ *
+ * The dispatchers use the compact variant only when FilteredTopK is required (dsa_graph_safe or a
+ * tie-break mode) and the default 128KB variant does not fit on the GPU. The static shared memory
+ * of the compact kernels comes from cudaFuncGetAttributes, so the check stays exact when their
+ * declarations change. This is a template so that only its callers instantiate the kernels it
+ * reads (the dispatchers pass their own types), and it caches the result per thread and device.
+ */
+template <typename DType = float, typename IdType = int32_t>
+inline bool CanImplementCompactFilteredTopK() {
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_value = false;
+  int device_id;
+  if (cudaGetDevice(&device_id) != cudaSuccess) return false;
+  if (device_id != cached_device) {
+    int max_smem_per_block;
+    if (cudaDeviceGetAttribute(&max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                               device_id) != cudaSuccess) {
+      return false;
+    }
+    size_t static_smem = 0;
+    if (!ReadCompactFilteredTopKStaticSmem<DType, IdType, FilteredTopKMode::Plain>(static_smem) ||
+        !ReadCompactFilteredTopKStaticSmem<DType, IdType, FilteredTopKMode::PageTable>(
+            static_smem) ||
+        !ReadCompactFilteredTopKStaticSmem<DType, IdType, FilteredTopKMode::Ragged>(static_smem)) {
+      return false;
+    }
+    cached_value =
+        static_cast<size_t>(max_smem_per_block) >= FILTERED_TOPK_COMPACT_SMEM_DYNAMIC + static_smem;
+    cached_device = device_id;
+  }
+  return cached_value;
+}
+
+/*! \brief Check if the GPU can run FilteredTopK in either variant. */
+template <typename DType, typename IdType>
+inline bool CanImplementFilteredTopKAnyVariant() {
+  return CanImplementFilteredTopK() || CanImplementCompactFilteredTopK<DType, IdType>();
+}
+
 template <FilteredTopKMode MODE, typename DType, typename IdType,
           typename PageTablePolicy = DirectPageTableKernelPolicy<IdType>>
 cudaError_t LaunchFilteredTopKUnified(DType* input, IdType* output, DType* aux_output,
@@ -3262,7 +3351,13 @@ cudaError_t LaunchFilteredTopKUnified(DType* input, IdType* output, DType* aux_o
                                       cudaStream_t stream = 0, bool dsa_graph_safe = false,
                                       const PageTablePolicy& page_table_policy = {}) {
   static_assert(IsValidPageTablePolicy<PageTablePolicy>);
-  constexpr size_t smem_size = FILTERED_TOPK_SMEM_DYNAMIC;
+  // GPUs without room for the default 128KB buffers run the compact variant. The dispatchers
+  // send calls here on such GPUs only when FilteredTopK is required.
+  const bool compact = !CanImplementFilteredTopK();
+  const size_t smem_size =
+      compact ? FILTERED_TOPK_COMPACT_SMEM_DYNAMIC : FILTERED_TOPK_SMEM_DYNAMIC;
+  constexpr int kSmemInputSize = static_cast<int>(FILTERED_TOPK_SMEM_INPUT_SIZE);
+  constexpr int kCompactSmemInputSize = static_cast<int>(FILTERED_TOPK_COMPACT_SMEM_INPUT_SIZE);
   constexpr int MAX_VEC = 16 / sizeof(DType);
   const bool deterministic_selection = deterministic || tie_break != TopKTieBreak::None;
 
@@ -3293,16 +3388,26 @@ cudaError_t LaunchFilteredTopKUnified(DType* input, IdType* output, DType* aux_o
     return cudaLaunchKernel((void*)kernel, grid, block, args, smem_size, stream);
   };
 
-#define LAUNCH_FILTERED_KERNEL(VS, DET, TIE)                                                       \
-  do {                                                                                             \
-    if constexpr (!std::is_empty_v<PageTablePolicy>) {                                             \
-      auto kernel = FilteredTopKUnifiedKernel<DType, IdType, VS, DET, MODE, TIE, PageTablePolicy,  \
-                                              PageTablePolicy>;                                    \
-      FLASHINFER_CUDA_CALL(launch_kernel(kernel, page_table_policy));                              \
-    } else {                                                                                       \
-      auto kernel = FilteredTopKUnifiedKernel<DType, IdType, VS, DET, MODE, TIE, PageTablePolicy>; \
-      FLASHINFER_CUDA_CALL(launch_kernel(kernel));                                                 \
-    }                                                                                              \
+#define LAUNCH_FILTERED_KERNEL_WITH_SMEM(VS, DET, TIE, SMEM)                                   \
+  do {                                                                                         \
+    if constexpr (!std::is_empty_v<PageTablePolicy>) {                                         \
+      auto kernel = FilteredTopKUnifiedKernel<DType, IdType, VS, DET, MODE, TIE, SMEM,         \
+                                              PageTablePolicy, PageTablePolicy>;               \
+      FLASHINFER_CUDA_CALL(launch_kernel(kernel, page_table_policy));                          \
+    } else {                                                                                   \
+      auto kernel =                                                                            \
+          FilteredTopKUnifiedKernel<DType, IdType, VS, DET, MODE, TIE, SMEM, PageTablePolicy>; \
+      FLASHINFER_CUDA_CALL(launch_kernel(kernel));                                             \
+    }                                                                                          \
+  } while (0)
+
+#define LAUNCH_FILTERED_KERNEL(VS, DET, TIE)                                 \
+  do {                                                                       \
+    if (compact) {                                                           \
+      LAUNCH_FILTERED_KERNEL_WITH_SMEM(VS, DET, TIE, kCompactSmemInputSize); \
+    } else {                                                                 \
+      LAUNCH_FILTERED_KERNEL_WITH_SMEM(VS, DET, TIE, kSmemInputSize);        \
+    }                                                                        \
   } while (0)
 
 #define DISPATCH_VEC_SIZE(VS)                                \
@@ -3327,6 +3432,7 @@ cudaError_t LaunchFilteredTopKUnified(DType* input, IdType* output, DType* aux_o
   }
 #undef DISPATCH_VEC_SIZE
 #undef LAUNCH_FILTERED_KERNEL
+#undef LAUNCH_FILTERED_KERNEL_WITH_SMEM
 
   return cudaSuccess;
 }
@@ -3492,7 +3598,8 @@ cudaError_t TopKPageTableTransformDispatch(
     page_table_row_starts = row_starts;
   }
   const bool require_filtered = dsa_graph_safe || tie_break != TopKTieBreak::None;
-  if (require_filtered && (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopK())) {
+  if (require_filtered &&
+      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
   if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
@@ -3530,7 +3637,8 @@ cudaError_t TopKRaggedTransformDispatch(DType* input, IdType* output_indices, co
                                         TopKTieBreak tie_break = TopKTieBreak::None,
                                         cudaStream_t stream = 0, bool dsa_graph_safe = false) {
   const bool require_filtered = dsa_graph_safe || tie_break != TopKTieBreak::None;
-  if (require_filtered && (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopK())) {
+  if (require_filtered &&
+      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
   if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
@@ -3563,11 +3671,20 @@ cudaError_t TopKDispatch(DType* input, IdType* output_indices, DType* output_val
                          bool deterministic = false, TopKTieBreak tie_break = TopKTieBreak::None,
                          cudaStream_t stream = 0, bool dsa_graph_safe = false) {
   const bool require_filtered = dsa_graph_safe || tie_break != TopKTieBreak::None;
-  if (require_filtered && (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopK())) {
+  if (require_filtered &&
+      (top_k_val > FILTERED_TOPK_MAX_K || !CanImplementFilteredTopKAnyVariant<DType, IdType>())) {
     return cudaErrorNotSupported;
   }
-  if (ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len, deterministic, tie_break,
-                                   dsa_graph_safe)) {
+  const bool use_filtered = ShouldUseFilteredTopK<DType>(num_rows, top_k_val, max_len,
+                                                         deterministic, tie_break, dsa_graph_safe);
+  // The deterministic FilteredTopK finalize step and the sort by value reorder output_values
+  // together with the indices, so reject a call without them before any kernel runs. Both return
+  // early when top_k_val <= 1.
+  if (output_values == nullptr && top_k_val > 1 &&
+      (sorted_output || (use_filtered && deterministic))) {
+    return cudaErrorInvalidValue;
+  }
+  if (use_filtered) {
     FLASHINFER_CUDA_CALL((FilteredTopK<DType, IdType>(input, output_indices, output_values, nullptr,
                                                       num_rows, top_k_val, max_len, deterministic,
                                                       tie_break, stream, dsa_graph_safe)));

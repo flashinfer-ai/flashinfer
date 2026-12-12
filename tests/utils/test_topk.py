@@ -22,10 +22,18 @@ import torch
 
 import flashinfer
 import flashinfer.utils as flashinfer_utils
-from flashinfer.topk import can_implement_filtered_topk
+from flashinfer.topk import (
+    can_implement_compact_filtered_topk,
+    can_implement_filtered_topk,
+)
 from flashinfer.utils import get_compute_capability
 from tests.infra.test_helpers.parametrize import parametrize_product
 from tests.utils.test_helpers.pdl import late_store
+
+
+def _can_run_required_filtered():
+    """Tie-break and graph-safe calls need FilteredTopK in either variant."""
+    return can_implement_filtered_topk() or can_implement_compact_filtered_topk()
 
 
 @pytest.fixture
@@ -144,7 +152,7 @@ def _top_k_case_id(case):
 )
 def test_top_k(batch_size, vocab_size, k, dtype, tie_break):
     """Test top_k returns correct values and indices."""
-    if tie_break != flashinfer.TopKTieBreak.NONE and not can_implement_filtered_topk():
+    if tie_break != flashinfer.TopKTieBreak.NONE and not _can_run_required_filtered():
         pytest.skip("Tie-break modes require filtered top-k support on this device")
     if k > vocab_size:
         pytest.skip("k should be less than vocab_size")
@@ -192,7 +200,7 @@ def test_top_k(batch_size, vocab_size, k, dtype, tie_break):
 )
 def test_top_k_sorted(batch_size, vocab_size, k, dtype, tie_break):
     """Test top_k with sorted=True returns sorted values."""
-    if tie_break != flashinfer.TopKTieBreak.NONE and not can_implement_filtered_topk():
+    if tie_break != flashinfer.TopKTieBreak.NONE and not _can_run_required_filtered():
         pytest.skip("Tie-break modes require filtered top-k support on this device")
     if k > vocab_size:
         pytest.skip("k should be less than vocab_size")
@@ -239,7 +247,7 @@ def test_top_k_sorted(batch_size, vocab_size, k, dtype, tie_break):
 )
 def test_top_k_single_batch(vocab_size, k, tie_break):
     """Test top_k with batch_size=1 (common inference case)."""
-    if tie_break != flashinfer.TopKTieBreak.NONE and not can_implement_filtered_topk():
+    if tie_break != flashinfer.TopKTieBreak.NONE and not _can_run_required_filtered():
         pytest.skip("Tie-break modes require filtered top-k support on this device")
     torch.manual_seed(42)
     logits = torch.randn(1, vocab_size, device="cuda", dtype=torch.float32)
@@ -273,7 +281,7 @@ def test_top_k_single_batch(vocab_size, k, tie_break):
 )
 def test_top_k_large_batch(batch_size, vocab_size, k, det, tie_break):
     """Test top_k with large batch sizes (multi-CTA path)."""
-    if tie_break != flashinfer.TopKTieBreak.NONE and not can_implement_filtered_topk():
+    if tie_break != flashinfer.TopKTieBreak.NONE and not _can_run_required_filtered():
         pytest.skip("Tie-break modes require filtered top-k support on this device")
     torch.manual_seed(42)
     logits = torch.randn(batch_size, vocab_size, device="cuda", dtype=torch.float32)
@@ -998,7 +1006,7 @@ def test_top_k_siblings_graph_safe_fallback(
     [("auto", True), ("default", False), ("filtered", False), ("multi_cta", False)],
 )
 def test_top_k_graph_safe_unsupported(api_name, k, algo, deterministic, set_topk_algo):
-    if k <= 2048 and can_implement_filtered_topk():
+    if k <= 2048 and _can_run_required_filtered():
         pytest.skip("Requires a device without FilteredTopK support")
     set_topk_algo(algo)
     scores = torch.zeros((1, 16384), device="cuda")
@@ -1022,7 +1030,7 @@ def test_top_k_graph_safe_unsupported(api_name, k, algo, deterministic, set_topk
 @pytest.mark.parametrize("k", [128, 4096])
 def test_top_k_graph_safe_sorted_unsupported(k, set_topk_algo):
     """CUB fallback must not silently drop the sorted-output requirement."""
-    if k <= 2048 and can_implement_filtered_topk():
+    if k <= 2048 and _can_run_required_filtered():
         pytest.skip("Requires a device without FilteredTopK support")
     set_topk_algo("auto")
     scores = torch.zeros((128, 16384), device="cuda")
@@ -1110,7 +1118,7 @@ def test_top_k_page_table_transform_compact_pages_cuda_graph_replay(
     page_size, dtype, num_rows, max_len, k
 ):
     """Graph replay should consume updated inputs and reuse both output buffers."""
-    if not can_implement_filtered_topk():
+    if not _can_run_required_filtered():
         pytest.skip("Filtered top-k not supported on this device")
 
     device = torch.device("cuda")
@@ -1281,7 +1289,10 @@ def test_top_k_transform_with_row_starts(
     set_topk_algo,
 ):
     """Transform APIs should honor score windows and page-table layout options."""
-    if (algo == "filtered" or dsa_graph_safe) and not can_implement_filtered_topk():
+    if dsa_graph_safe:
+        if not _can_run_required_filtered():
+            pytest.skip("Filtered top-k not supported on this device")
+    elif algo == "filtered" and not can_implement_filtered_topk():
         pytest.skip("Filtered top-k not supported on this device")
 
     set_topk_algo(algo)
@@ -2950,7 +2961,7 @@ def test_top_k_tie_break_modes(
     """tie_break=1|2 should select row-global smallest/largest pivot indices."""
     if algo == "cub":
         _require_cub_tie_break_support()
-    elif not can_implement_filtered_topk():
+    elif not _can_run_required_filtered():
         pytest.skip("Filtered top-k not supported on this device")
 
     set_topk_algo(algo)
@@ -2996,7 +3007,7 @@ def test_top_k_tie_break_modes_transform_apis(
     """Transform APIs should honor tie_break selection before remapping outputs."""
     if algo == "cub":
         _require_cub_tie_break_support()
-    elif not can_implement_filtered_topk():
+    elif not _can_run_required_filtered():
         pytest.skip("Filtered top-k not supported on this device")
 
     set_topk_algo(algo)
@@ -3105,7 +3116,7 @@ def test_top_k_tie_break_explicit_deterministic_order(
     tie_break, algo, batch_size, vocab_size, k, set_topk_algo
 ):
     """Explicit deterministic mode should retain canonical tie-break output order."""
-    if not can_implement_filtered_topk():
+    if not _can_run_required_filtered():
         pytest.skip("Filtered top-k not supported on this device")
 
     set_topk_algo(algo)
@@ -3158,7 +3169,7 @@ def test_top_k_tie_break_explicit_deterministic_transform_order(
     tie_break, algo, num_rows, max_len, k, page_size, set_topk_algo
 ):
     """Deterministic transform APIs should sort local indices before remapping."""
-    if not can_implement_filtered_topk():
+    if not _can_run_required_filtered():
         pytest.skip("Filtered top-k not supported on this device")
 
     set_topk_algo(algo)
@@ -4283,6 +4294,176 @@ def test_cub_transform_workspace_paths(transform_mode, d, k):
         tiny = torch.empty(1, dtype=torch.uint8, device="cuda")
         with pytest.raises(RuntimeError, match="workspace too small"):
             run(tiny)
+
+
+def _graph_safe_scores(pattern, num_rows, max_len, dtype, seed):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    if pattern == "unique":
+        rows = [
+            torch.randperm(max_len, device="cuda", generator=gen)
+            for _ in range(num_rows)
+        ]
+        return torch.stack(rows).to(dtype)
+    if pattern == "ties":
+        return torch.randint(
+            0, 16, (num_rows, max_len), device="cuda", generator=gen
+        ).to(dtype)
+    return torch.zeros((num_rows, max_len), device="cuda", dtype=dtype)
+
+
+@pytest.mark.parametrize(
+    "api_name", ["top_k", "top_k_page_table_transform", "top_k_ragged_transform"]
+)
+@pytest.mark.parametrize("max_len,k", [(65536, 512), (131072, 2048)])
+@pytest.mark.parametrize(
+    "dtype,pattern",
+    [
+        (torch.float32, "unique"),
+        (torch.float32, "ties"),
+        (torch.float32, "all_equal"),
+        (torch.bfloat16, "ties"),
+        (torch.bfloat16, "all_equal"),
+    ],
+)
+def test_top_k_graph_safe_deterministic(
+    api_name, max_len, k, dtype, pattern, set_topk_algo
+):
+    """Deterministic graph-safe top-k selects a valid top-k set, returns the same
+    result on every call, and replays under a CUDA graph (#10391).
+
+    On GPUs without 128 KiB of shared memory this runs the compact FilteredTopK.
+    Long rows and ties overflow its buffers and take the full-scan fallback.
+    """
+    if not _can_run_required_filtered():
+        pytest.skip("FilteredTopK not supported on this device")
+    if dtype == torch.bfloat16:
+        _require_sm80_for_bf16()
+    set_topk_algo("auto")
+    num_rows = 4 if api_name == "top_k" else 8
+    scores = _graph_safe_scores(pattern, num_rows, max_len, dtype, seed=10391)
+    if api_name == "top_k":
+        lengths = torch.full((num_rows,), max_len, device="cuda", dtype=torch.int32)
+    else:
+        lengths = torch.tensor(
+            [max_len, max_len - 1, max_len // 2, k + 1, k, k - 1, 1, 0],
+            device="cuda",
+            dtype=torch.int32,
+        )
+    # Identity page table and zero offsets: outputs are raw score positions.
+    page_table = torch.arange(max_len, device="cuda", dtype=torch.int32).repeat(
+        num_rows, 1
+    )
+    offsets = torch.zeros(num_rows, device="cuda", dtype=torch.int32)
+
+    def run():
+        kwargs = dict(deterministic=True, dsa_graph_safe=True)
+        if api_name == "top_k":
+            return flashinfer.top_k(scores, k, **kwargs)[1].int()
+        if api_name == "top_k_page_table_transform":
+            return flashinfer.top_k_page_table_transform(
+                scores, page_table, lengths, k, **kwargs
+            )
+        return flashinfer.top_k_ragged_transform(scores, offsets, lengths, k, **kwargs)
+
+    def check(out):
+        pos = torch.arange(k, device="cuda")[None, :]
+        padded = pos >= lengths.clamp(max=k)[:, None]
+        assert torch.equal(out < 0, padded)
+        valid = torch.arange(max_len, device="cuda")[None, :] < lengths[:, None]
+        masked = scores.float().masked_fill(~valid, -float("inf"))
+        ref = masked.topk(k)
+        ref_vals = ref.values.masked_fill(padded, -float("inf"))
+        got_vals = masked.gather(1, out.long().clamp_min(0))
+        got_vals = got_vals.masked_fill(padded, -float("inf"))
+        torch.testing.assert_close(
+            got_vals.sort(dim=1).values, ref_vals.sort(dim=1).values, rtol=0, atol=0
+        )
+        for row in out:
+            selected = row[row >= 0]
+            assert selected.unique().numel() == selected.numel()
+        if pattern == "unique":
+            ref_idx = ref.indices.masked_fill(padded, -1)
+            torch.testing.assert_close(
+                out.long().sort(dim=1).values,
+                ref_idx.sort(dim=1).values,
+                rtol=0,
+                atol=0,
+            )
+
+    first = run().clone()
+    check(first)
+    for _ in range(4):
+        assert torch.equal(run(), first)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graphed = run()
+    for _ in range(2):
+        # Replay must read the updated scores and lengths.
+        scores.copy_(scores.roll(17, dims=1))
+        if api_name != "top_k":
+            lengths.copy_(lengths.flip(0))
+        graph.replay()
+        torch.cuda.synchronize()
+        check(graphed)
+        assert torch.equal(graphed, run())
+
+
+@pytest.mark.parametrize(
+    "sorted_output,deterministic,dsa_graph_safe,tie_break",
+    [
+        (False, True, True, flashinfer.TopKTieBreak.NONE),
+        (False, True, False, flashinfer.TopKTieBreak.SMALL),
+        (False, True, False, flashinfer.TopKTieBreak.LARGE),
+        (True, False, False, flashinfer.TopKTieBreak.SMALL),
+        (True, False, True, flashinfer.TopKTieBreak.NONE),
+        (True, True, True, flashinfer.TopKTieBreak.NONE),
+    ],
+)
+def test_radix_topk_requires_values(
+    sorted_output, deterministic, dsa_graph_safe, tie_break
+):
+    """The deterministic FilteredTopK finalize step and the sort by value reorder the
+    values with the indices. A direct call without output_values must raise before
+    any kernel runs, not fault."""
+    if not _can_run_required_filtered():
+        pytest.skip("FilteredTopK not supported on this device")
+    module = flashinfer.topk.get_topk_module()
+    num_rows, max_len, k = 4, 8192, 256
+    gen = torch.Generator(device="cuda").manual_seed(10534)
+    scores = torch.randn(num_rows, max_len, device="cuda", generator=gen)
+
+    def run(output_values):
+        # input, top_k, sorted_output, deterministic, tie_break, row_states_buffer,
+        # output_values, dsa_graph_safe
+        return module.radix_topk(
+            scores,
+            k,
+            sorted_output,
+            deterministic,
+            int(tie_break),
+            None,
+            output_values,
+            dsa_graph_safe,
+        )
+
+    with pytest.raises(RuntimeError, match="invalid argument"):
+        run(None)
+
+    # The CUDA context stays usable, and the call with output_values still works.
+    values = torch.empty(num_rows, k, device="cuda", dtype=scores.dtype)
+    indices = run(values)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(values, torch.gather(scores, 1, indices.long()))
+    ref = scores.topk(k).values
+    if not sorted_output:
+        values, ref = values.sort(dim=1).values, ref.sort(dim=1).values
+    torch.testing.assert_close(values, ref)
 
 
 if __name__ == "__main__":
