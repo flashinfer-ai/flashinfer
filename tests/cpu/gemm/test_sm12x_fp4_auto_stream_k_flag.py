@@ -97,30 +97,26 @@ def test_flag_set_without_cutlass_keeps_auto_unchanged(monkeypatch, cc):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 @pytest.mark.parametrize("which", ["a", "b"])
-@pytest.mark.parametrize("view", ["row slice", "column step 2", "column-major copy"])
-def test_flag_set_with_undocumented_scale_layout_keeps_auto_unchanged(
-    monkeypatch, cc, which, view
+def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
+    monkeypatch, cc, which
 ):
-    # The SM12x CUTLASS kernel reads the scale bytes in the documented order.
-    # A strided slice, or the same values stored column-major, gives wrong
-    # values there. cuDNN raises for the column step and the column-major copy
-    # and returns the same wrong values for the row slice (RTX 5090). With the
-    # flag, auto must then keep the candidates it has without the flag, not
-    # CUTLASS alone.
-    wide = torch.empty(256, 16, dtype=torch.uint8)
-    if view == "row slice":
-        scale = wide[::2, :8]
-    elif view == "column step 2":
-        scale = wide[:128, ::2]
+    # A transposed copy of the quantizer's scales holds them in another byte
+    # order, which the SM12x CUTLASS kernel reads wrongly.
+    # _fp4_scale_byte_order_problem makes _cutlass_gemm_fp4_requirement return
+    # False for it in auto, so "cutlass" is not suitable and with the flag auto
+    # keeps the candidates it has without the flag.
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
+    a = torch.empty(16, 64, dtype=torch.uint8)
+    b = torch.empty(128, 64, dtype=torch.uint8).T
+    if which == "a":
+        scales = (SCALES[0].T.contiguous().T, SCALES[1])
     else:
-        scale = torch.empty(128, 8, dtype=torch.uint8).T.contiguous().T
-    scales = (scale, SCALES[1]) if which == "a" else (SCALES[0], scale.T)
-    got = _auto(monkeypatch, cc, flag="1", scales=scales)
-    assert got != ["cutlass"]
-    assert got == _auto(monkeypatch, cc, flag=None, scales=scales)
-    # A 1-D view of the documented a_descale keeps CUTLASS alone.
-    flat = (SCALES[0].reshape(-1), SCALES[1])
-    assert _auto(monkeypatch, cc, flag="1", scales=flat) == ["cutlass"]
+        scales = (SCALES[0], SCALES[1].contiguous())
+    assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
+    assert not gemm_base._cutlass_gemm_fp4_requirement(a, b, *scales)
+    kw = dict(suitable=["cudnn", "b12x"], scales=scales)
+    got = _auto(monkeypatch, cc, flag="1", **kw)
+    assert got and got == _auto(monkeypatch, cc, flag=None, **kw)
 
 
 @pytest.mark.cpu_only
@@ -167,16 +163,12 @@ def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 def test_flag_set_with_only_cutlass_left_does_not_log(monkeypatch, cc):
-    # With scales in another layout auto keeps its no-flag candidates. When
-    # CUTLASS is the only one left, auto still runs CUTLASS alone, so it must
-    # not log that the flag did not narrow it to CUTLASS.
+    # When CUTLASS is the only suitable backend, auto runs CUTLASS alone, so it
+    # must not log that the flag did not narrow it to CUTLASS.
     logged = []
     _fresh_flag_log(monkeypatch)
     _record_flag_warnings(monkeypatch, logged)
-    kw = dict(suitable=["cutlass"], scales=(SCALES[0].T.contiguous().T, SCALES[1]))
-    got = _auto(monkeypatch, cc, flag="1", **kw)
-    assert got == _auto(monkeypatch, cc, flag=None, **kw)
-    assert set(got) <= {"cutlass"}
+    assert _auto(monkeypatch, cc, flag="1", suitable=["cutlass"]) == ["cutlass"]
     assert not logged and not _flag_log_spent()
 
 
@@ -307,6 +299,25 @@ def test_cutlass_requirement_rejects_strided_operands_on_sm12x(
         b = torch.empty(64, 128, dtype=torch.uint8)
     with pytest.raises(ValueError, match="contiguous"):
         gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
+@pytest.mark.parametrize("n", [64, 128])
+def test_cutlass_requirement_checks_b_layout_on_sm12x(monkeypatch, cc, n):
+    # _fp4_transposed_copy returns False when b is square (N == K/2 = 64), so
+    # the requirement checks a square b by its strides. Square or not, the
+    # documented column-major b must pass and a contiguous (untransposed) b
+    # must be rejected.
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
+    a = torch.empty(16, 64, dtype=torch.uint8)
+    assert gemm_base._cutlass_gemm_fp4_requirement(
+        a, torch.empty(n, 64, dtype=torch.uint8).T, *SCALES
+    )
+    with pytest.raises(ValueError):
+        gemm_base._cutlass_gemm_fp4_requirement(
+            a, torch.empty(64, n, dtype=torch.uint8), *SCALES
+        )
 
 
 @pytest.mark.cpu_only

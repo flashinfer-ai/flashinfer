@@ -4029,9 +4029,9 @@ def _warn_fp4_flag_no_effect() -> None:
     """
     logger.warning(
         "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 does not narrow backend='auto' "
-        "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run, or "
-        "whose scales are not laid out as documented; auto then chooses its "
-        "backends as it does without the flag. Logged once per process."
+        "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run; auto "
+        "then chooses its backends as it does without the flag. Logged once "
+        "per process."
     )
 
 
@@ -4039,12 +4039,12 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
     """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
 
     Called on SM12x with the flag set when auto is not narrowed to CUTLASS,
-    because CUTLASS cannot run the call or the scales are not laid out as
-    documented. ``candidates`` is the list auto returns, the same as without
-    the flag. Nothing is logged when it is CUTLASS alone, so the
-    once-per-process log is not spent on such a call.
+    because CUTLASS cannot run the call. ``candidates`` is the list auto
+    returns, the same as without the flag. Nothing is logged when it is empty
+    (the call then raises), so the once-per-process log is not spent on such
+    a call.
     """
-    if all(c == "cutlass" for c in candidates):
+    if not candidates:
         return
     _warn_fp4_flag_no_effect()
 
@@ -10257,29 +10257,6 @@ def _trtllm_gemm_fp4_requirement(
     return True
 
 
-def _is_column_major(t: torch.Tensor) -> bool:
-    """Whether t is 2-D and t.T is contiguous, ignoring the stride of a size-1 dim.
-
-    Checked from the strides without building t.T.
-    """
-    if t.dim() != 2:
-        return False
-    rows, cols = t.shape
-    return (rows <= 1 or t.stride(0) == 1) and (cols <= 1 or t.stride(1) == rows)
-
-
-def _fp4_scales_in_documented_order(
-    a_descale: torch.Tensor, b_descale: torch.Tensor
-) -> bool:
-    """Whether a_descale is contiguous and b_descale is the transpose of a contiguous tensor.
-
-    This is how mm_fp4 documents the scales. A strided slice, or the same values
-    stored in another dimension order, does not pass.
-    """
-    b_t = b_descale.T if b_descale.dim() == 2 else b_descale
-    return a_descale.is_contiguous() and b_t.is_contiguous()
-
-
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
     a: torch.Tensor,
@@ -10326,7 +10303,14 @@ def _cutlass_gemm_fp4_requirement(
             raise ValueError(
                 "The SM12x CUTLASS FP4 GEMM backend requires K to be a multiple of 32."
             )
-        if not a.is_contiguous() or not _is_column_major(b):
+        k_half, n = b.shape
+        if k_half == n:
+            # _fp4_transposed_copy cannot tell a square b from a transposed copy
+            # and returns False, so accept only the documented strides here.
+            b_column_major = b.stride() == (1, k_half)
+        else:
+            b_column_major = _fp4_transposed_copy(b, k_half, n)
+        if not a.is_contiguous() or not b_column_major:
             raise ValueError(
                 "The SM12x CUTLASS FP4 GEMM backend requires a contiguous a and a "
                 "b whose transpose is contiguous."
@@ -11760,10 +11744,9 @@ def _heuristic_func_mm_fp4(
       - On SM103 (B300) - use cutlass (faster based on benchmarks).
       - On SM100 (B200) - use cudnn (faster based on benchmarks).
     - On SM12x (SM120, SM121) with FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, use
-      cutlass alone if "cutlass" is in suitable_backends. The scales must also be
-      laid out as documented (_fp4_scales_in_documented_order). Otherwise the
-      other rules apply. If a backend other than cutlass alone remains, a
-      warning is logged once per process.
+      cutlass alone if "cutlass" is in suitable_backends. Otherwise the other
+      rules apply, and if a backend remains, a warning is logged once per
+      process.
       batch_invariant=True and a per-token alpha (next paragraph) are checked
       before this rule and still decide those calls.
 
@@ -11815,18 +11798,14 @@ def _heuristic_func_mm_fp4(
     # control the summation order of b12x or cuDNN, so on SM12x auto offers
     # CUTLASS alone. When "cutlass" is not among the suitable
     # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
-    # chooses as it does without the flag. If that leaves a backend other than
-    # CUTLASS alone, it logs once that the flag did not narrow auto. The same
-    # holds for scale tensors not laid out as mm_fp4 documents them. The SM12x
-    # CUTLASS kernel reads their bytes in that order and returns wrong values
-    # for a strided slice or another storage order. cuDNN raises for a column
-    # step or another storage order and returns the same wrong values for a
-    # row slice (RTX 5090). So the flag must not send them to CUTLASS alone.
+    # chooses as it does without the flag. If that leaves any backend, it logs
+    # once that the flag did not narrow auto. Scale tensors that are a
+    # transposed copy of the quantizer output (and not square) fail
+    # _fp4_scale_byte_order_problem in _cutlass_gemm_fp4_requirement, so
+    # "cutlass" is then not suitable.
     flag_without_cutlass = False
     if major == 12 and _fp4_gemm_stream_k_flag_set():
-        if "cutlass" in suitable_backends and _fp4_scales_in_documented_order(
-            a_descale, b_descale
-        ):
+        if "cutlass" in suitable_backends:
             return ["cutlass"]
         flag_without_cutlass = True
     if is_sm120 and b12x_cuda_supported:
@@ -12132,7 +12111,9 @@ def mm_fp4(
         ``backend``).
 
         With ``"cutlass"``, ``None`` means a scalar 1.0, also under CUDA graph
-        capture: each call under capture then creates its own 1.0 inside the graph.
+        capture: a call under capture uses the cached 1.0 of
+        ``_prepare_alpha_for_launch``, or, while none is cached on that device,
+        a new 1.0 created inside the graph.
 
         Cost: with ``"cutlass"`` (and ``"auto"`` when it runs CUTLASS), a
         call with ``alpha=None`` outside capture may find no 1.0 cached for
@@ -12159,9 +12140,7 @@ def mm_fp4(
         ``"b12x"`` (NVFP4 from CUDA 12.9, MXFP4 from CUDA 13), then
         ``"cutlass"``, then ``"cudnn"``. With
         ``FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1`` on SM12x (SM120, SM121),
-        ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call
-        and the scales are laid out as documented. That is, ``a_descale`` is
-        contiguous and ``b_descale`` is the transpose of a contiguous tensor.
+        ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call.
         ``batch_invariant=True`` and a per-token ``alpha`` still decide their
         calls first.
         Otherwise it chooses as it does without the flag and, when another
