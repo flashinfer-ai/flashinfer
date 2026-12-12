@@ -36,3 +36,11 @@ def stratified_sample_key(
         (cutlass.Uint64(h) * cutlass.Uint64(max(1, finish - begin))) >> 32
     )
     return max(cutlass.Int32(0), min(upper - 1, lower + offset))
+
+
+def sampler_reference_policy(attrs):
+ """Position and proposal routines used by the FP8 sampler's active branches."""
+ heads=attrs['num_heads']
+ return dict(shape_keys=heads in (4,32),coverage=4 if heads==32 else 8,
+             parallel_proposal=heads==64,
+             extend_short=heads==32 and not attrs.get('glm_short_quantile',False))

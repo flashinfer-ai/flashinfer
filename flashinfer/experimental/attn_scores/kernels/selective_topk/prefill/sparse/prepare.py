@@ -11,6 +11,7 @@
 """Prepare candidate-domain stages for ThrowawayTopK."""
 
 import torch
+import cutlass
 from cutlass import testing
 import cuda.bindings.driver as cuda
 from ...mqa_logits_util import KernelLaunch
@@ -136,11 +137,14 @@ def prepare_stages(self, x, math_mode, logits_dtype):
     ]
 
 
-def prepare_live_bounds(self, row_ends, active, starts, ends, score_ends):
+def prepare_live_bounds(
+    self, row_ends, active, starts, ends, score_ends, physical_kv, step_error, key_extent
+):
     if not self._packed_consumer:
         return
     x = self._candidate_inputs
-    bounds = (row_ends, active, starts, ends, score_ends, x["ends"])
+    tensors = (row_ends, active, starts, ends, score_ends, x["ends"], physical_kv, step_error)
+    bounds = (*tensors, cutlass.Int32(key_extent))
     pointers = x["packed_kv_addresses"]
     request_kv = x["request_kv"]
     device = x["q"].device

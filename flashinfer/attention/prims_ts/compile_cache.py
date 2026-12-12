@@ -94,20 +94,23 @@ def build_and_load_attention_kernel(
     )
 
 
-def compile_cache_key(spec: object, options: str, extra: tuple = ()) -> str | None:
+def compile_cache_key(
+    spec: object, options: str, extra: tuple = (), *, sort_fields: bool = False
+) -> str | None:
     """Hash compile identity, excluding only device placement and non-key fields.
 
     MLA's non-comparing kernel object is represented by its kernel_signature.
+    Configs that opt in to sorted fields key each dataclass by field name.
     Unsupported values bypass persistence rather than risking a stale artifact.
     """
     if dataclasses.is_dataclass(spec) and not isinstance(spec, type):
         spec = tuple(
             (field.name, getattr(spec, field.name))
-            for field in dataclasses.fields(spec)
+            for field in _key_fields(spec, sort_fields=sort_fields)
             if field.compare and field.name != "device_index"
         )
     try:
-        encoded = repr(stable_value((spec, options, extra)))
+        encoded = repr(stable_value((spec, options, extra), sort_fields=sort_fields))
     except TypeError:
         return None
     return hashlib.sha256(encoded.encode()).hexdigest()
@@ -189,7 +192,12 @@ def kernel_source_sha256(paths: tuple[str, ...], strict: bool) -> str:
     return _hash_source_files(paths)
 
 
-def stable_value(value: object) -> object:
+def _key_fields(value, *, sort_fields):
+    fields = dataclasses.fields(value)
+    return sorted(fields, key=lambda field: field.name) if sort_fields else fields
+
+
+def stable_value(value: object, *, sort_fields: bool = False) -> object:
     if isinstance(value, enum.Enum):
         return (type(value).__module__, type(value).__qualname__, value.name)
     if value is None or type(value) in (bool, int, float, str):
@@ -203,11 +211,14 @@ def stable_value(value: object) -> object:
             type(value).__module__,
             type(value).__qualname__,
             tuple(
-                (field.name, stable_value(getattr(value, field.name)))
-                for field in dataclasses.fields(value)
+                (
+                    field.name,
+                    stable_value(getattr(value, field.name), sort_fields=sort_fields),
+                )
+                for field in _key_fields(value, sort_fields=sort_fields)
                 if field.compare
             ),
         )
     if isinstance(value, (tuple, list)):
-        return tuple(stable_value(item) for item in value)
+        return tuple(stable_value(item, sort_fields=sort_fields) for item in value)
     raise TypeError(f"no stable cache-key encoding for {type(value).__name__}")

@@ -1,0 +1,676 @@
+# Copyright (c) 2026 by FlashInfer team.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""PrimsTS paged decode plan behind ``FP8PagedMQATopKWrapper``."""
+
+from collections import OrderedDict
+from typing import Any
+
+import torch
+
+
+class _BindingCache:
+    """Prepared input bindings by pointer identity.
+
+    A binding used during capture stays until ``clear``: its graph launches
+    with those pointers. Bindings used only eagerly beyond ``limit`` are
+    released, oldest first, outside capture. A binding is views of its
+    inputs over a template workspace that owns the scratch, so releasing one
+    frees no device memory and rebuilding it launches nothing.
+    """
+
+    def __init__(self, limit=4096):
+        self._entries = OrderedDict()
+        self._pinned = set()
+        self._limit = limit
+
+    def get(self, key):
+        value = self._entries.get(key)
+        if value is not None:
+            self._entries.move_to_end(key)
+            if torch.cuda.is_current_stream_capturing():
+                self._pinned.add(key)
+        return value
+
+    def __contains__(self, key):
+        return key in self._entries
+
+    def __getitem__(self, key):
+        return self.get(key)
+
+    def __setitem__(self, key, value):
+        self._entries[key] = value
+        self._entries.move_to_end(key)
+        if torch.cuda.is_current_stream_capturing():
+            self._pinned.add(key)
+            return
+        unpinned = [k for k in self._entries if k not in self._pinned]
+        for stale in unpinned[: max(0, len(unpinned) - self._limit)]:
+            del self._entries[stale]
+
+    def values(self):
+        return self._entries.values()
+
+    def clear(self):
+        self._entries.clear()
+        self._pinned.clear()
+
+
+def _is_contiguous_tensor(tensor, device, dtype):
+    return (
+        isinstance(tensor, torch.Tensor)
+        and tensor.device == device
+        and tensor.dtype == dtype
+        and tensor.is_contiguous()
+    )
+
+
+def _capacity_tuning_inputs(seq_lens, block_table, kv_fused, max_keys):
+    lengths = torch.full_like(seq_lens, max_keys)
+    if torch.equal(seq_lens, lengths):
+        return lengths, block_table, kv_fused
+
+    # Inactive page entries and backing pages need not be initialized.
+    # Give every tactic the same valid full-capacity input.
+    page_size = kv_fused.shape[1]
+    pages_per_row = (max_keys + page_size - 1) // page_size
+    batch, table_width = block_table.shape
+    num_pages = batch * pages_per_row
+    # Preserve the caller's table stride. Only the capacity prefix is live.
+    columns = torch.arange(
+        table_width, dtype=block_table.dtype, device=block_table.device
+    ).clamp_max_(pages_per_row - 1)
+    offsets = torch.arange(batch, dtype=block_table.dtype, device=block_table.device)
+    table = offsets[:, None] * pages_per_row + columns
+    pages = kv_fused.new_empty((num_pages, *kv_fused.shape[1:]))
+    payload = pages.view(num_pages, -1)
+    key_bytes = pages.shape[1] * 128
+    from flashinfer.experimental.attn_scores.prims_ts.runner import _fill_profile_fp8
+
+    generator = torch.Generator(device=pages.device).manual_seed(0)
+    _fill_profile_fp8(payload[:, :key_bytes], generator)
+    payload[:, key_bytes:].view(torch.float32).fill_(1)
+    return lengths, table, pages
+
+
+def _layer_runner(workspace):
+    """Time a trial's per-layer chain; only its first call publishes bounds.
+
+    Later calls skip the step's METADATA/BALANCE, or K1's inline bounds.
+    """
+    published = []
+
+    def run():
+        output = workspace.run(step_metadata=not published)
+        published.append(True)
+        return output
+
+    return run
+
+
+class PagedSelectiveTopK:
+    """PrimsTS paged decode TopK: validation, workspaces, tuning and launch.
+
+    ``FP8PagedMQATopKWrapper`` checks the shared arguments and hands off here;
+    its docstrings define the contract.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_context_length,
+        max_chunk_size,
+        max_batch_size,
+        device,
+        num_heads,
+        strategy,
+        head_dim,
+        top_k,
+        math_mode,
+        compression_ratio,
+        qkv_dtype,
+        logits_dtype,
+        weights_dtype,
+        model_config,
+        page_size,
+        deterministic,
+        sort,
+        return_topk_scores,
+    ):
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
+            direct_prefill_shape_supported,
+        )
+
+        self._deterministic = deterministic
+        self._sort = sort
+        self._return_topk_scores = return_topk_scores
+        if (
+            head_dim != 128
+            or qkv_dtype != "fp8"
+            or logits_dtype != torch.float32
+            or weights_dtype != torch.float32
+        ):
+            raise ValueError(
+                "backend='primsts' requires head_dim 128, FP8 Q/K and FP32 weights and logits"
+            )
+        from flashinfer.experimental.attn_scores.indexer_config import (
+            resolve_model_config,
+        )
+
+        resolve_model_config(
+            num_heads, head_dim, top_k, compression_ratio, model_config
+        )
+        if not direct_prefill_shape_supported(num_heads):
+            raise ValueError("backend='primsts' does not support this head geometry")
+        if page_size not in (32, 64, 128) or top_k not in (512, 1024, 2048):
+            raise ValueError(
+                "backend='primsts' requires page size 32/64/128 and top_k=512/1024/2048"
+            )
+        dimensions = (
+            max_context_length,
+            max_chunk_size,
+            max_batch_size,
+            compression_ratio,
+        )
+        if any(type(x) is not int or x < 1 for x in dimensions):
+            raise ValueError(
+                "capacity dimensions and compression_ratio must be positive integers"
+            )
+        self._device = torch.device(device)
+        if self._device.type != "cuda":
+            raise ValueError("paged selective TopK requires a CUDA device")
+        if self._device.index is None:
+            self._device = torch.device("cuda", torch.cuda.current_device())
+        self._num_heads, self._page_size, self._top_k = num_heads, page_size, top_k
+        self._compression_ratio = compression_ratio
+        self._max_keys = max_context_length // compression_ratio
+        if self._max_keys < 1:
+            raise ValueError(
+                "context capacity must contain at least one compressed key"
+            )
+        if self._max_keys >= 1 << 31:
+            raise ValueError(
+                "context capacity requires fewer than 2**31 compressed keys"
+            )
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+            AttnScoreBindingEnvelope,
+        )
+
+        AttnScoreBindingEnvelope.validate_context(self._max_keys)
+        if max_batch_size > AttnScoreBindingEnvelope.decode_batch:
+            raise ValueError(
+                f"PrimsTS paged shortlist supports at most {AttnScoreBindingEnvelope.decode_batch} requests"
+            )
+        self._max_chunk_size, self._max_batch_size = max_chunk_size, max_batch_size
+        self._math_mode = "relu_fast" if math_mode is None else math_mode
+        if self._math_mode not in ("relu_fast", "relu_strict"):
+            raise ValueError("backend='primsts' requires relu_fast or relu_strict")
+        from flashinfer.experimental.attn_scores.selective_decode import decode_dispatch
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+            attn_score_arch,
+            warn_untuned_attn_score,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+            active_sampler_tactic,
+            active_tactic,
+        )
+
+        capability = torch.cuda.get_device_capability(self._device)
+        arch = attn_score_arch(capability)
+        if arch is None:
+            raise ValueError("backend='primsts' requires an SM10x device")
+        warn_untuned_attn_score(capability)
+        dispatch = decode_dispatch(
+            num_heads=num_heads,
+            max_batch_size=max_batch_size,
+            max_chunk_size=max_chunk_size,
+            arch=arch,
+        )
+        self._global_pooled = dispatch.global_pooled
+        self._split_kv = dispatch.balanced_kv
+        self._l2_raster = dispatch.l2_raster
+        self._construction_tactic = active_tactic()
+        self._construction_sampler_tactic = active_sampler_tactic()
+        self._strategy = strategy
+        self._candidate_plans: dict[Any, Any] = {}
+        self._plan: tuple[torch.Tensor, torch.Tensor, int] | None = None
+        # Counts plans; a workspace publishes METADATA/BALANCE or request
+        # bounds once per step.
+        self._step = 0
+        self._workspaces = _BindingCache()
+        self._tactic_bindings = _BindingCache()
+        self._tactic_plans: dict[Any, Any] = {}
+        # The autotuned offer per decode geometry, reused by later bindings.
+        self._tactic_selected: dict[Any, Any] = {}
+        # The workspace owning scratch per (plan, input layout).
+        self._templates: dict[Any, Any] = {}
+        self._last_workspace = None
+
+    def plan(self, seq_lens, block_table, *, next_n=1):
+        if not isinstance(seq_lens, torch.Tensor) or not isinstance(
+            block_table, torch.Tensor
+        ):
+            raise TypeError("seq_lens and block_table must be tensors")
+        if (
+            not _is_contiguous_tensor(seq_lens, self.device, torch.int32)
+            or not _is_contiguous_tensor(block_table, self.device, torch.int32)
+            or seq_lens.ndim != 1
+            or block_table.ndim != 2
+        ):
+            raise ValueError(
+                "seq_lens and block_table must be contiguous CUDA int32 tensors"
+            )
+        if seq_lens.data_ptr() % 16 or block_table.data_ptr() % 16:
+            raise ValueError("seq_lens and block_table must be 16-byte aligned")
+        batch = seq_lens.numel()
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+            AttnScoreBindingEnvelope,
+        )
+
+        if type(next_n) is int and next_n > AttnScoreBindingEnvelope.decode_query_rows:
+            raise ValueError(
+                f"PrimsTS paged shortlist supports at most {AttnScoreBindingEnvelope.decode_query_rows} query rows per request"
+            )
+        if (
+            type(next_n) is not int
+            or next_n < 1
+            or batch < 1
+            or batch > self.max_batch_size
+            or batch * next_n > self.max_chunk_size
+            or block_table.shape[0] != batch
+            or block_table.shape[1]
+            < (self.max_keys + self.page_size - 1) // self.page_size
+        ):
+            raise ValueError("paged plan exceeds its query or page-table capacity")
+        self._plan = (seq_lens, block_table, next_n)
+        self._step += 1
+
+    def run(self, q, weights, kv_fused, *, out=None):
+        with torch.cuda.device(self.device):
+            return self._run(q, weights, kv_fused, out=out)
+
+    def _run(self, q, weights, kv_fused, *, out):
+        if self._plan is None:
+            raise RuntimeError("plan must be called before run")
+        seq_lens, block_table, next_n = self._plan
+        batch = seq_lens.numel()
+        if not _is_contiguous_tensor(q, self.device, torch.float8_e4m3fn) or tuple(
+            q.shape
+        ) != (batch, next_n, self.num_heads, 128):
+            raise ValueError("q must be contiguous FP8 [B,next_n,H,128]")
+        if not _is_contiguous_tensor(weights, self.device, torch.float32) or tuple(
+            weights.shape
+        ) != (batch, next_n, self.num_heads):
+            raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
+        if (
+            not _is_contiguous_tensor(kv_fused, self.device, torch.uint8)
+            or kv_fused.ndim != 4
+            or kv_fused.shape[0] < 1
+            or tuple(kv_fused.shape[1:]) != (self.page_size, 1, 132)
+        ):
+            raise ValueError(
+                "kv_fused must be contiguous uint8 [pages,page_size,1,132]"
+            )
+        inputs = (q, weights, kv_fused, seq_lens, block_table)
+        if out is not None:
+            if not _is_contiguous_tensor(out, self.device, torch.int32) or tuple(
+                out.shape
+            ) != (batch * next_n, self.top_k):
+                raise ValueError("out must be contiguous int32 [B*next_n,top_k]")
+            from flashinfer.experimental.attn_scores._topk_runtime import (
+                _byte_range,
+                _overlap,
+            )
+
+            out_bounds = _byte_range(out)
+            if any(_overlap(out_bounds, _byte_range(t)) for t in inputs):
+                raise ValueError("out must not overlap inputs")
+        tensors = inputs if out is None else (*inputs, out)
+        if any(t.data_ptr() % 16 for t in tensors):
+            raise ValueError("paged inputs and output must be 16-byte aligned")
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+            active_sampler_tactic,
+            active_tactic,
+            use_tactic,
+        )
+
+        sampler_tactic = active_sampler_tactic() or self._construction_sampler_tactic
+        requested = active_tactic() or self._construction_tactic
+        tactic_key = requested.key() if requested is not None else None
+
+        tuning_inputs = None
+        layout = tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in inputs)
+
+        def prepare_workspace(candidate_plan, *, tuning=False):
+            nonlocal tuning_inputs
+            if tuning:
+                if tuning_inputs is None:
+                    tuning_inputs = _capacity_tuning_inputs(
+                        seq_lens, block_table, kv_fused, self.max_keys
+                    )
+                lengths, table, pages = tuning_inputs
+            else:
+                tuning_inputs = None
+                lengths, table, pages = seq_lens, block_table, kv_fused
+                # New pointers of one plan and layout rebind its template.
+                template_key = (id(candidate_plan), next_n, layout)
+                entry = self._templates.get(template_key)
+                if entry is not None and entry[0] is candidate_plan:
+                    return entry[1].rebind(q, weights, pages, lengths, table, out)
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "run each input shape once eagerly before capture"
+                    )
+            with use_tactic(requested, sampler=sampler_tactic):
+                workspace = DecodeSelectiveWorkspace(
+                    q,
+                    weights,
+                    pages,
+                    lengths,
+                    table,
+                    page_size=self.page_size,
+                    max_keys=self.max_keys,
+                    next_n=next_n,
+                    top_k=self.top_k,
+                    math_mode=self.math_mode,
+                    global_pooled=candidate_plan.dispatch.global_pooled,
+                    candidate_plan=candidate_plan,
+                    compression_ratio=self._compression_ratio,
+                    max_batch_size=self.max_batch_size,
+                    max_chunk_size=self.max_chunk_size,
+                    out=None if tuning else out,
+                    deterministic=self.deterministic,
+                    sort=self.sort,
+                    return_topk_scores=self.return_topk_scores,
+                )
+            if not tuning:
+                self._templates[template_key] = (candidate_plan, workspace)
+                # The step an eager run and a capture last published, shared
+                # by every binding of this workspace's scratch.
+                workspace.published_steps = [None, None]
+            return workspace
+
+        from flashinfer.experimental.attn_scores.selective_decode import (
+            DecodeSelectiveWorkspace,
+        )
+
+        binding = (
+            *((t.data_ptr(), tuple(t.shape), tuple(t.stride())) for t in tensors),
+            next_n,
+            out is None,
+            sampler_tactic,
+            tactic_key,
+        )
+        if requested is None and sampler_tactic is None:
+            selected = self._tactic_workspace(
+                binding,
+                seq_lens,
+                block_table.shape[1],
+                kv_fused.shape[0],
+                next_n,
+                prepare_workspace,
+            )
+            if selected is not None:
+                self._last_workspace = selected
+                return self._launch(selected)
+
+        # The selected sampler determines whether K2 needs a written range.
+        plan_key = (batch, next_n, tactic_key, sampler_tactic)
+        if plan_key not in self._candidate_plans:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("run each input shape once eagerly before capture")
+            from flashinfer.experimental.attn_scores.selective_decode import (
+                decode_candidate_plan,
+            )
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+                attn_score_arch,
+            )
+
+            props = torch.cuda.get_device_properties(self.device)
+
+            def choice(name, default):
+                value = getattr(requested, name, None)
+                return default if value is None else value
+
+            with use_tactic(requested, sampler=sampler_tactic):
+                self._candidate_plans[plan_key] = decode_candidate_plan(
+                    compression_ratio=self._compression_ratio,
+                    batch=batch,
+                    num_heads=self.num_heads,
+                    next_n=next_n,
+                    page_size=self.page_size,
+                    max_keys=self.max_keys,
+                    top_k=self.top_k,
+                    math_mode=self.math_mode,
+                    num_sms=props.multi_processor_count,
+                    arch=attn_score_arch(torch.cuda.get_device_capability(self.device)),
+                    global_pooled=choice("_global_pooled", self._global_pooled),
+                    balanced_kv=choice("_balanced_kv", self._split_kv),
+                    l2_raster=choice("_l2_raster", self._l2_raster),
+                    max_batch_size=self.max_batch_size,
+                    max_chunk_size=self.max_chunk_size,
+                    l2_cache_bytes=props.L2_cache_size,
+                )
+        candidate_plan = self._candidate_plans[plan_key]
+        mode = candidate_plan.dispatch
+        key = (
+            *binding[:-1],
+            (mode.global_pooled, mode.balanced_kv, mode.l2_raster),
+            tactic_key,
+        )
+        if key not in self._workspaces:
+            # During capture only a shape with a prepared template may bind.
+            self._workspaces[key] = prepare_workspace(candidate_plan)
+        self._last_workspace = self._workspaces[key]
+        return self._launch(self._last_workspace)
+
+    def _launch(self, workspace):
+        """Run a layer; the step's first run of a workspace publishes bounds.
+
+        That run launches the step's METADATA/BALANCE or publishes K1's inline
+        request bounds; later runs skip both. A capture records that once per
+        workspace and step, so each replay publishes the lengths it reads. A
+        replay rewrites the shared bounds without updating the eager record,
+        so once a workspace has been captured, every eager run publishes its
+        own.
+        """
+        captured = int(torch.cuda.is_current_stream_capturing())
+        published = workspace.published_steps
+        stale = published[captured] != self._step or (
+            not captured and published[1] is not None
+        )
+        output = workspace.run(step_metadata=stale)
+        # A run that raises leaves the step unpublished.
+        published[captured] = self._step
+        return output
+
+    def _tactic_workspace(
+        self, binding, lengths, page_table_extent, num_pages, next_n, prepare_workspace
+    ):
+        bound = self._tactic_bindings.get(binding)
+        geometry = lengths.numel(), next_n, page_table_extent, num_pages
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and (bound is not None or geometry not in self._tactic_selected):
+            return bound
+
+        from flashinfer.autotuner import AutoTuner
+
+        tuner = AutoTuner.get()
+        if bound is not None and not tuner.is_tuning_mode:
+            return bound
+
+        if geometry not in self._tactic_plans:
+            self._tactic_plans[geometry] = self._tactic_offers(*geometry)
+        resolved = self._tactic_plans[geometry]
+        if resolved is None:
+            return None
+        shape, indices, offers, plans, context, tactic_keys = resolved
+
+        from flashinfer.experimental.attn_scores.prims_ts.runner import (
+            PrimsTsAttnScoreRunner,
+        )
+
+        index = 0
+        if capturing:
+            # A new binding in capture reuses the offer an eager run selected.
+            index = self._tactic_selected[geometry]
+        elif len(offers) > 1:
+            runner = PrimsTsAttnScoreRunner(
+                "prims_ts_decode_chain",
+                offers,
+                lambda trial: _layer_runner(
+                    prepare_workspace(plans[trial], tuning=True)
+                ),
+                context,
+                tactic_keys=tactic_keys,
+                tactic_indices=indices,
+                capture_owned=True,
+            )
+            index = runner.choose_index(tuner, self.device)
+        self._tactic_selected[geometry] = index
+        tactic_key, plan = offers[index].key(), plans[index]
+        key = (*binding, tactic_key)
+        if key not in self._workspaces:
+            self._workspaces[key] = prepare_workspace(plan)
+        state = self._workspaces[key]
+        state.tactic = indices[index]
+        state.shortlist_plan = plan
+        self._candidate_plans[("shortlist", shape, tactic_key)] = plan
+        self._tactic_bindings[binding] = state
+        return state
+
+    def _tactic_offers(self, batch, next_n, page_table_extent, num_pages):
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+            attn_score_arch,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+            DecodeShape,
+            decode_shortlist,
+            table_decode_offers,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+            offer_key,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.runner import (
+            decode_winner_source_digest,
+        )
+
+        props = torch.cuda.get_device_properties(self.device)
+        arch = attn_score_arch(torch.cuda.get_device_capability(self.device))
+        shape = DecodeShape(
+            arch=arch.name,
+            num_sms=props.multi_processor_count,
+            heads=self.num_heads,
+            head_dim=128,
+            next_n=next_n,
+            rows=batch * next_n,
+            keys=self.max_keys,
+            page_size=self.page_size,
+            page_table_extent=page_table_extent,
+            top_k=self.top_k,
+            math_mode=self.math_mode,
+            compression_ratio=self._compression_ratio,
+            max_batch_size=self.max_batch_size,
+            max_chunk_size=self.max_chunk_size,
+            l2_cache_bytes=props.L2_cache_size,
+            global_pooled=self._global_pooled,
+            balanced=self._split_kv,
+            l2_raster=self._l2_raster,
+        )
+        entries = tuple(
+            table_decode_offers(
+                shape,
+                num_pages=num_pages,
+                limits=dict(
+                    max_batch_size=self.max_batch_size,
+                    max_chunk_size=self.max_chunk_size,
+                ),
+                compression_ratio=self._compression_ratio,
+                alternates=True,
+            )
+        )
+        if not entries:
+            return None
+        indices, offers, plans = zip(*entries, strict=True)
+        context, tactic_keys = (), ()
+        if len(offers) > 1:
+            choices = decode_shortlist(shape)
+            tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
+            context = (shape.tuning_key(), decode_winner_source_digest())
+            options = (self.deterministic, self.sort, self.return_topk_scores)
+            if any(options):
+                context = (*context, options)
+        return shape, indices, offers, plans, context, tactic_keys
+
+    def clear_pools(self):
+        with torch.cuda.device(self.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("clear_pools must run outside CUDA graph capture")
+            for _, workspace in self._templates.values():
+                workspace.close()
+        self._workspaces.clear()
+        self._tactic_bindings.clear()
+        self._tactic_plans.clear()
+        self._tactic_selected.clear()
+        self._candidate_plans.clear()
+        self._templates.clear()
+        self._last_workspace = None
+
+    @property
+    def compression_ratio(self) -> int:
+        return self._compression_ratio
+
+    # Construction-time capacities and selection; the workspaces depend on them.
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def num_heads(self) -> int:
+        return self._num_heads
+
+    @property
+    def page_size(self) -> int:
+        return self._page_size
+
+    @property
+    def top_k(self) -> int:
+        return self._top_k
+
+    @property
+    def math_mode(self) -> str:
+        return self._math_mode
+
+    @property
+    def deterministic(self) -> bool:
+        """Whether smaller indices win ties at the cutoff."""
+        return self._deterministic
+
+    @property
+    def sort(self) -> bool:
+        """Whether the returned indices are in ascending order."""
+        return self._sort
+
+    @property
+    def return_topk_scores(self) -> bool:
+        """Whether run returns a score for each selected index."""
+        return self._return_topk_scores
+
+    @property
+    def max_keys(self) -> int:
+        return self._max_keys
+
+    @property
+    def max_batch_size(self) -> int:
+        return self._max_batch_size
+
+    @property
+    def max_chunk_size(self) -> int:
+        return self._max_chunk_size

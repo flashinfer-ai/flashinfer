@@ -29,7 +29,11 @@ from .deterministic import (
     recovery_row_group,
 )
 from .half_bucket_uniform import uniform_half_bucket
-from .decode_queue_recovery import enqueue_request, request_recovery_arguments
+from .decode_queue_recovery import (
+    enqueue_failed_row,
+    enqueue_request,
+    request_recovery_arguments,
+)
 from .bank_local_index import bank_index, emit_selected_scores, scored_output_layout, selection_index
 import cutlass
 import cutlass.cute as cute
@@ -211,7 +215,7 @@ class Crossing:
     def kernel(
         self, candidates, counts, starts, ends, out, thresholds, samples, recovery_queue, scores, score_ready
     ):
-        request_queue = None
+        request_marks, request_queue, request_rows = None, None, None
         if cutlass.const_expr(isinstance(recovery_queue, tuple)):
             recovery_queue, request_marks, request_queue, request_rows = recovery_queue
         pdl_prologue(self.pdl)
@@ -750,8 +754,10 @@ class Crossing:
                             prefix_word = prefix_meta[j]
                             prefix_index = cutlass.Int32(prefix_word & cutlass.Uint32(0xFFFFF))
                             prefix_bucket = cutlass.Int32(prefix_word >> 20)
+                        # Keep record slots until the epilogue has read both
+                        # the score and the key. Pooled segment counts vary.
                         if cutlass.const_expr(self.with_scores):
-                            prefix_index = offset * 8 + bank
+                            prefix_index = offset * self.banks + bank
                         if (prefix_bucket < crossing) | (whole & (prefix_bucket == crossing)):
                             prefix_pos = cute.arch.atomic_add(
                                 (hist.iterator + prefix_bucket).llvm_ptr,
@@ -808,7 +814,7 @@ class Crossing:
                                 self.packed,
                                 bank,
                                 offset,
-                                8,
+                                self.banks,
                                 self.bank_local,
                                 self.with_scores,
                             )
@@ -944,7 +950,7 @@ class Crossing:
                         self.barrier_id,
                         self.dtype,
                         self.packed,
-                        8,
+                        self.banks,
                         self.bank_local,
                         self.threads,
                     )
@@ -976,7 +982,16 @@ class Crossing:
             else:
                 if cutlass.const_expr(self.det_words):
                     if tid == 0:
-                        counts[row] = CROSSING_PENDING + n
+                        if cutlass.const_expr(self.pooled_segments and self.recover_failed_row):
+                            # K4 rescans the request when its pooled crossing bin
+                            # exceeds the selector's tie-refinement scratch.
+                            counts[row] = 0
+                            enqueue_failed_row(
+                                row, recovery_queue, request_queue,
+                                request_marks, request_rows,
+                            )
+                        else:
+                            counts[row] = CROSSING_PENDING + n
                 else:
                     select_stream(
                         row,
@@ -1001,15 +1016,9 @@ class Crossing:
             if cutlass.const_expr(self.recover_failed_row):
                 # This CTA owns the row and already classified its prefix.
                 if tid == 0:
-                    position = cute.arch.atomic_add(
-                        recovery_queue.iterator.llvm_ptr,
-                        cutlass.Int32(1),
-                        sem="relaxed",
-                        scope="gpu",
+                    enqueue_failed_row(
+                        row, recovery_queue, request_queue, request_marks, request_rows,
                     )
-                    recovery_queue[position + 1] = row
-                    if cutlass.const_expr(request_queue is not None):
-                        enqueue_request(row, request_rows, request_marks, request_queue)
 
 
         if cutlass.const_expr(self.with_scores):

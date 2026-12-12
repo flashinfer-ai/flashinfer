@@ -37,14 +37,19 @@ _MODULE = "attn_scores_selective"
 
 @functools.cache
 def _source_files() -> Tuple[str, ...]:
-    """Every Python source of the selective package and its external CuTe-DSL deps.
+    """Selective CuTe-DSL sources and dependencies used by this cache.
 
     The kernels import helpers across the package (plus GvrMainKernel for FP32
     block publication), so editing any of those files invalidates every cached
-    kernel of this module rather than risking a stale one.
+    kernel of this module rather than risking a stale one. PrimsTS tracks
+    its own kernel sources separately.
     """
     root = Path(__file__).resolve().parent
-    files = [str(path) for path in root.rglob("*.py")]
+    files = [
+        str(path)
+        for path in root.rglob("*.py")
+        if path.relative_to(root).parts[0] != "prims_ts"
+    ]
     gvr = root.parents[1] / "topk_varlen" / "kernels" / "gvr2_topk_decode.py"
     if gvr.is_file():
         files.append(str(gvr))

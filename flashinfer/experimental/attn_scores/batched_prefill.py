@@ -57,26 +57,30 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
         stream = _current_stream(state.device)
         if not self._align_blocks:
             return
-        if self._aligned_keys is None:
-            if self._qkv_dtype != "mxfp4":
-                raise ValueError("candidate block alignment requires MXFP4 keys")
-            padded = (
-                (self._num_keys + 7 * self._capacity.max_batch_size + 255) // 256 * 256
-            )
-            if padded >= 2**31:
-                raise ValueError("aligned candidate-block pool exceeds int32 indexing")
+        if self._qkv_dtype != "mxfp4":
+            raise ValueError("candidate block alignment requires MXFP4 keys")
+        # The key-capacity guard empties steps whose live keys exceed K's rows.
+        padded = (keys.shape[0] + 7 * self._capacity.max_batch_size + 255) // 256 * 256
+        if padded >= 2**31:
+            raise ValueError("aligned candidate-block pool exceeds int32 indexing")
+        if self._aligned_keys is None or self._aligned_keys.shape[0] < padded:
+            # Bindings prepared earlier keep the smaller pool their engines use.
             self._aligned_keys = keys.new_zeros((padded, 64))
             self._aligned_scales = self._scales.new_zeros((padded, 4))
-        args = tuple(
-            from_dlpack(t)
-            for t in (
-                state.physical_kv_indptr,
-                keys.view(torch.int32),
-                self._scales.view(torch.int32).flatten(),
-                self._aligned_keys.view(torch.int32),
-                self._aligned_scales.view(torch.int32).flatten(),
-                self._packed_kv_addresses if self._candidate_capacity else self._starts,
-            )
+        # The kernels address K and scales through their base pointers, so the
+        # pool-sized layouts stay dynamic and one compile serves every K binding.
+        pool = (
+            keys.view(torch.int32),
+            self._scales.view(torch.int32).flatten(),
+            self._aligned_keys.view(torch.int32),
+            self._aligned_scales.view(torch.int32).flatten(),
+        )
+        args = (
+            from_dlpack(state.physical_kv_indptr),
+            *(from_dlpack(t).mark_layout_dynamic() for t in pool),
+            from_dlpack(
+                self._packed_kv_addresses if self._candidate_capacity else self._starts
+            ),
         )
         layout_args = None
         if self._candidate_capacity:
@@ -92,13 +96,18 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
                         state.device, ConsumerPoolLayout(), layout_args, stream
                     )
                 )
-        self._align_args[self._pool_key(keys)] = (args, layout_args)
+        self._align_args[self._pool_key(keys)] = (
+            args,
+            layout_args,
+            (self._aligned_keys, self._aligned_scales),
+        )
         if self._align_kernel is None:
             self._align_kernel = _bind_metadata_module_lifetime(
                 _compile_for_device(
                     state.device,
+                    # The request context bounds each request's keys for any bound K.
                     AlignBlockKeys(
-                        min(self._num_keys, self._capacity.max_context_length),
+                        self._capacity.max_context_length,
                         bool(self._candidate_capacity),
                     ),
                     args,
@@ -108,7 +117,7 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
 
     def _align_pool(self, key):
         if self._align_blocks:
-            args, layout_args = self._align_args[key]
+            args, layout_args, _ = self._align_args[key]
             stream = _current_stream(self._state.device)
             if layout_args is not None:
                 self._layout_kernel(layout_args, stream)

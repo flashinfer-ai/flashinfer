@@ -25,7 +25,6 @@ code depends on (see :func:`_disk_kernel_name`).
 
 from __future__ import annotations
 
-import enum
 import functools
 import hashlib
 import json
@@ -35,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from flashinfer.jit.cute_dsl_core import _get_compile_arch
+from flashinfer.prims_ts._compile_key import _arg_type_key
 from flashinfer.prims_ts.cutlass_dsl import clc_exit_cluster_barrier_required
 from flashinfer.prims_ts.utils import get_prims_ts_compile_options
 
@@ -118,34 +118,6 @@ def _kernel_source_files() -> tuple[str, ...]:
         root.parent / "cute_dsl" / "fp4_common.py",
     ]
     return tuple(sorted(str(path) for path in files))
-
-
-def _type_key(value: Any) -> Any:
-    """JSON-encodable, process-independent form of one compile-time property."""
-    if isinstance(value, type):
-        return f"{value.__module__}.{value.__qualname__}"
-    if isinstance(value, enum.Enum):
-        return f"{type(value).__qualname__}.{value.name}"
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, (tuple, list)):
-        return [_type_key(item) for item in value]
-    return repr(value)
-
-
-def _arg_type_key(value: Any) -> Any:
-    """What ``cute.compile`` specializes on for one launch argument.
-
-    A CuTe pointer contributes its ``__cache_key__`` (element type, address
-    space and assumed alignment); Python scalars only their type, since they
-    become dynamic kernel arguments; tuples their structure.
-    """
-    cache_key = getattr(value, "__cache_key__", None)
-    if cache_key is not None:
-        return [type(value).__qualname__, _type_key(cache_key)]
-    if isinstance(value, (tuple, list)):
-        return [_arg_type_key(item) for item in value]
-    return type(value).__qualname__
 
 
 def _disk_kernel_name(cfg_hash: str, fc1_or_fc2: str, io: dict) -> str:

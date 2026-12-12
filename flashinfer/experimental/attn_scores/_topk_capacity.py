@@ -127,6 +127,9 @@ class _CapacityStepInputs:
     """Stage copies or bind caller inputs at stable addresses for graph replay.
     The supplied Q extent bounds live rows. Refresh validates extents, prefixes
     and capacity (bits 1, 2 and 4). Errors publish zero active rows and owner -1.
+
+    Refresh reads the caller's step prefixes in place when its compiled
+    operands accept their extent, and stages copies of any other extent.
     """
 
     def __init__(
@@ -134,11 +137,11 @@ class _CapacityStepInputs:
         capacity: _TopKCapacity,
         *,
         device,
-        num_keys,
         qkv_dtype,
         weights_dtype,
         refresh_type,
         max_query_rows=None,
+        num_keys=None,
     ):
         from ._topk_runtime import _require_cute
 
@@ -148,14 +151,12 @@ class _CapacityStepInputs:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("capacity device must be CUDA")
-        if type(num_keys) is not int or not 0 <= num_keys < 2**31:
-            raise ValueError("num_keys must be a nonnegative int32 value")
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("capacity buffers must be prepared outside capture")
             device = torch.device("cuda", torch.cuda.current_device())
         self.capacity = capacity
-        self.num_keys = num_keys
+        self._num_keys = num_keys
         self.device = device
         self.q = torch.empty(
             (
@@ -176,6 +177,9 @@ class _CapacityStepInputs:
             prefix_shape, dtype=torch.int32, device=self.device
         )
         self.kv_indptr = torch.zeros_like(self.qo_indptr)
+        # The prefixes the next refresh reads: the caller's, or these copies.
+        self.step_prefixes = (self.qo_indptr, self.kv_indptr)
+        self._prefix_bindings: dict[tuple[int, int], _BoundPlanTensors] = {}
         self.step_shape = torch.zeros(2, dtype=torch.int32, device=self.device)
         self._written_step_shape: tuple[int, int] | None = None
         self._skip_repeated_step_shape = True
@@ -292,6 +296,13 @@ class _CapacityStepInputs:
             (self.kv_indptr[: kv_indptr.numel()], kv_indptr),
         )
 
+    def reads_prefixes_in_place(self, qo_indptr) -> bool:
+        """Whether refresh reads prefixes of this extent without staging them.
+
+        The static refresh is compiled for the capacity extent ``[B+1]``.
+        """
+        return qo_indptr.shape == self.qo_indptr.shape
+
     def _check_staging_aliases(self, copies) -> None:
         """Reject all cross-aliases before enqueuing the first staging copy."""
         from ._topk_runtime import _byte_range
@@ -375,8 +386,8 @@ class _CapacityStepInputs:
             cutlass.Int64(ranges[0].data_ptr()),
             cutlass.Int64(ranges[1].data_ptr()),
             *self._range_extents,
-            self.num_keys,
             _current_stream(self.device),
+            self._num_keys,
         )
         if self._ranges_compiled is None:
             from ._topk_runtime import _compile_for_device
@@ -397,6 +408,8 @@ class _CapacityStepInputs:
             for _, tensor in copies:
                 tensor.record_stream(stream)
         self._ranges_compiled(*args)
+        # The range kernel snapshots the caller's prefixes into staging.
+        self.step_prefixes = (self.qo_indptr, self.kv_indptr)
         self._using_ranges = True
         self._next_n = 0
         # An explicit-range replay can overwrite step_shape after any eager plan.
@@ -414,7 +427,7 @@ class _CapacityStepInputs:
         prefix_copies=None,
         _shape_validated=False,
     ):
-        """Stage shared prefixes/map and publish the supplied Q extent."""
+        """Bind or stage shared prefixes and publish the supplied Q extent."""
         if not _shape_validated:
             _validate_step_shape(self.capacity, num_query_rows, next_n)
         copies = (
@@ -422,10 +435,14 @@ class _CapacityStepInputs:
             if prefix_copies is not None
             else self._prefix_copies(qo_indptr, kv_indptr)
         )
+        in_place = self.reads_prefixes_in_place(qo_indptr)
+        if in_place:
+            copies = ()
         step_shape = (num_query_rows, qo_indptr.numel() - 1)
         capturing = torch.cuda.is_current_stream_capturing()
         if (
             capturing
+            and copies
             and self._stage_prefixes is not None
             and not (qo_indptr.is_neg() or kv_indptr.is_neg())
             and (
@@ -453,6 +470,9 @@ class _CapacityStepInputs:
                 self.step_shape.view(torch.int64).fill_(
                     step_shape[0] | step_shape[1] << 32
                 )
+        self.step_prefixes = (
+            (qo_indptr, kv_indptr) if in_place else (self.qo_indptr, self.kv_indptr)
+        )
         self._using_ranges = False
         self._next_n = 0 if next_n is None else next_n
         self._written_step_shape = step_shape
@@ -460,19 +480,51 @@ class _CapacityStepInputs:
             self._skip_repeated_step_shape = False
 
     def refresh(self) -> None:
-        from ._topk_runtime import _current_stream
-
         self.prepare()
         with torch.cuda.device(self.device):
-            args = (
-                self._bound_args,
-                self._next_n,
-                self.num_keys,
-                _current_stream(self.device),
-            )
-            assert self._compiled is not None
-            self._compiled(*args)
+            self._launch_refresh()
             self._host_hint_validation.check(self)
+
+    def _launch_refresh(self):
+        from ._topk_runtime import _current_stream
+
+        assert self._compiled is not None
+        args = self._bound_args
+        qo_indptr, kv_indptr = self.step_prefixes
+        # The static operands read both staging buffers; a caller may pass only one.
+        if qo_indptr is not self.qo_indptr or kv_indptr is not self.kv_indptr:
+            args = self._bind_prefixes(qo_indptr, kv_indptr)
+        self._compiled(
+            args, self._next_n, _current_stream(self.device), None, self._num_keys
+        )
+
+    def _bind_prefixes(self, qo_indptr, kv_indptr):
+        """Refresh operands that read the caller's prefixes in place."""
+        from cutlass.cute.runtime import from_dlpack
+
+        key = (qo_indptr.data_ptr(), kv_indptr.data_ptr())
+        bound = self._prefix_bindings.get(key)
+        if bound is None:
+            if len(self._prefix_bindings) >= 8:
+                # Steps usually reuse one prefix pair; rebuild the rest.
+                self._prefix_bindings.clear()
+            prefixes = (from_dlpack(t, assumed_align=4) for t in (qo_indptr, kv_indptr))
+            bound = _BoundPlanTensors((*prefixes, *self._args[2:]))
+            self._prefix_bindings[key] = bound
+        return bound
+
+    def _compile_refresh(self):
+        from ._topk_runtime import _compile_for_device, _current_stream
+
+        return _compile_for_device(
+            self.device,
+            self._refresh_kernel,
+            tuple(self._args),
+            0,
+            _current_stream(self.device),
+            None,
+            self._num_keys,
+        )
 
     def prepared_for(self, ranges):
         return (self._ranges_compiled if ranges else self._compiled) is not None
@@ -490,16 +542,7 @@ class _CapacityStepInputs:
         with torch.cuda.device(self.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("metadata must be prepared outside capture")
-            compiled = _bind_metadata_module_lifetime(
-                _compile_for_device(
-                    self.device,
-                    self._refresh_kernel,
-                    tuple(self._args),
-                    0,
-                    self.num_keys,
-                    _current_stream(self.device),
-                )
-            )
+            compiled = _bind_metadata_module_lifetime(self._compile_refresh())
             from .kernels.continuous_topk_metadata import StagePrefixes
 
             self._bound_args = _BoundPlanTensors(self._args)

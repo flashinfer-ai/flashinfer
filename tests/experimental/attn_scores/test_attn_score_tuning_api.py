@@ -1,0 +1,150 @@
+# Copyright (c) 2026 by FlashInfer team.
+# Licensed under the Apache License, Version 2.0.
+"""Autotuning and packaged tactics, judged by the public results they produce.
+
+Tuning may pick any packaged offer, so each offer in the selected serving bands
+must return correct indices. Each forced run supplies one offer to the normal
+wrapper binder and checks the public result. A K1 x K2 pairing that no offer
+stores reaches the standard autotuner, which keeps it when it measures fastest.
+"""
+
+import torch
+
+from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import offer_key
+from tests.experimental.attn_scores.attn_score_reference import (
+    check_decode,
+    check_prefill,
+    decode_case,
+    prefill_case,
+    requires_sm100f,
+)
+
+# NOTE: Keep this test file lean. Add a test or parameter combination only when it
+# covers a meaningful failure that existing cases would miss. Use the simplest setup and
+# assertion that expose the failure. Keep temporary repros, diagnostic checks, and
+# exploratory sweeps local.
+
+pytestmark = requires_sm100f
+DECODE_KEYS = 16384
+DECODE_LENGTHS = [DECODE_KEYS, 5000, 300, 0, 12000, 16000, 1, 8192]
+PREFILL_KEYS = 32768
+PREFILL_RATIO = 4
+
+
+def decode_wrapper(case, heads, max_keys):
+    from flashinfer import FP8PagedMQATopKWrapper
+
+    batch = case.seq_lens.numel()
+    return FP8PagedMQATopKWrapper(
+        num_heads=heads,
+        max_context_length=max_keys,
+        max_chunk_size=batch * case.next_n,
+        max_batch_size=batch,
+        device="cuda",
+        page_size=case.page_size,
+    )
+
+
+def prefill_wrapper(case):
+    from flashinfer import FP8MQATopKWrapper
+
+    return FP8MQATopKWrapper(
+        num_heads=case.q.shape[1],
+        max_context_length=int(case.kv_indptr[-1]),
+        max_chunk_size=case.rows,
+        max_batch_size=1,
+        device="cuda",
+        backend="primsts",
+        compression_ratio=case.compression_ratio,
+    )
+
+
+def test_tuned_decode_is_correct_eager_and_replayed(tmp_path):
+    """Tune before capture, then the tuned choice serves eager calls and replays."""
+    from flashinfer.autotuner import autotune
+
+    case = decode_case(DECODE_LENGTHS, 1, 8, page_size=64, max_keys=DECODE_KEYS, seed=1)
+    wrapper = decode_wrapper(case, 8, DECODE_KEYS)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    torch.cuda.synchronize()
+    check_decode(indices, case, 512)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = wrapper.run(case.q, case.weights, case.pool)
+    case.seq_lens.copy_(torch.tensor(DECODE_LENGTHS[::-1], dtype=torch.int32))
+    graph.replay()
+    torch.cuda.synchronize()
+    check_decode(replayed, case, 512)
+
+
+def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
+    from flashinfer.autotuner import autotune
+
+    case = prefill_case(
+        256, PREFILL_KEYS * PREFILL_RATIO, 64, seed=3, compression_ratio=PREFILL_RATIO
+    )
+    wrapper = prefill_wrapper(case)
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        indices = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    torch.cuda.synchronize()
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    check_prefill(indices, case, 512)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        replayed = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    case.kv_indptr[-1] = 20000
+    graph.replay()
+    torch.cuda.synchronize()
+    check_prefill(replayed, case, 512, live_tokens=20000)
+
+
+def test_autotune_picks_a_faster_unstored_pairing(tmp_path, monkeypatch):
+    """Autotune crosses K1 and K2 blocks, and keeps a pairing no offer stores.
+
+    Measured times are mocked so the choice is deterministic; kernels still run.
+    Which pairings bind depends on the band, so any served pairing that no
+    stored offer lists may win.
+    """
+    from flashinfer.autotuner import AutoTuner, autotune
+    from flashinfer.experimental.attn_scores.prims_ts import (
+        attn_score_shortlists as shortlists,
+    )
+
+    stored = {
+        offer_key(tactic)
+        for tactics in shortlists._shortlists().values()
+        for tactic in tactics
+    }
+
+    def offered(runner, tactic):
+        return runner.tactic_keys[tactic][1] not in stored
+
+    def measure(self, runner, inputs, tactic, *args, **kwargs):
+        return 1.0 if offered(runner, tactic) else 2.0
+
+    selections = []
+    choose_one = AutoTuner.choose_one
+
+    def spy(self, name, runners, *args, **kwargs):
+        runner, tactic = choose_one(self, name, runners, *args, **kwargs)
+        selections.append(offered(runners[0], tactic))
+        return runner, tactic
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", measure)
+    monkeypatch.setattr(AutoTuner, "choose_one", spy)
+    # An earlier test may have tuned this geometry; start from an empty winner cache.
+    AutoTuner.get().clear_cache()
+    case = decode_case(DECODE_LENGTHS, 1, 8, page_size=64, max_keys=DECODE_KEYS, seed=2)
+    wrapper = decode_wrapper(case, 8, DECODE_KEYS)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    torch.cuda.synchronize()
+    assert selections == [True], "an unstored pairing must reach autotune and win"
+    check_decode(indices, case, 512)
