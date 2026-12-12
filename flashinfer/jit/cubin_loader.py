@@ -256,6 +256,17 @@ def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
     return None
 
 
+def _cubin_retry_window_seconds() -> int:
+    value = os.environ.get("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", "0")
+    try:
+        return max(int(value), 0)
+    except ValueError:
+        logger.warning(
+            f"Ignoring invalid FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS={value!r}"
+        )
+        return 0
+
+
 def get_artifact(
     file_name: str, sha256: str, session: "requests.Session | None" = None
 ) -> bytes:
@@ -283,7 +294,21 @@ def get_artifact(
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
     uri = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, file_name)
     logger.info(f"Fetching {file_name} from {uri}")
-    download_file(uri, local_path, session=session, expected_sha256=sha256)
+    retry_window = _cubin_retry_window_seconds()
+    deadline = time.monotonic() + retry_window
+    backoff_cap = 5.0
+    while True:
+        if download_file(uri, local_path, session=session, expected_sha256=sha256):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if retry_window:
+                logger.error(f"Retry window exhausted for {file_name}")
+            break
+        backoff = min(backoff_cap + random.uniform(0, backoff_cap), remaining)  # noqa: S311
+        logger.warning(f"Download failed for {file_name}; retrying in {backoff:.1f}s")
+        time.sleep(backoff)
+        backoff_cap = min(backoff_cap * 2, 150.0)
     return load_cubin(local_path, sha256) or b""
 
 
