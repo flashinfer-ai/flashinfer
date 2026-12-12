@@ -8023,55 +8023,69 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         # cuDNN < 9.27, single-token GQA batch with zero-length requests: the
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
-        self._cudnn_cpu_indptr_buffers: list[Optional[torch.Tensor]] = [None, None]
-        self._cudnn_one_wave_buffers: list[Optional[torch.Tensor]] = [None] * 6
+        self._cudnn_owned_buffers: dict[int, torch.Tensor] = {}
+        self._cudnn_retired_buffers: list[torch.Tensor] = []
+        self._cudnn_one_wave_buffers: dict[int, tuple[torch.Tensor, ...]] = {}
         self._cudnn_mask_buffers: Optional[tuple[torch.Tensor, ...]] = None
         self._cudnn_mask_buffers_flat: tuple[torch.Tensor, ...] = ()
+
+    def _cudnn_owned_buffer(self, key, numel, dtype=torch.int32):
+        """First `numel` elements of a wrapper-owned buffer. Outgrown storage is
+        retired, not freed: a capture taken before the replan still reads it.
+        Power-of-two capacity bounds the retired buffers to a few per key."""
+        buffer = self._cudnn_owned_buffers.get(key)
+        if buffer is None or buffer.numel() < numel or buffer.dtype != dtype:
+            if buffer is not None:
+                self._cudnn_retired_buffers.append(buffer)
+            buffer = torch.empty(
+                1 << (numel - 1).bit_length(), device=self.device, dtype=dtype
+            )
+            self._cudnn_owned_buffers[key] = buffer
+        return buffer[:numel]
 
     def _stage_cudnn_indptr(self, source, index, non_blocking):
         if source.device.type != "cpu":
             return source.to(self.device, non_blocking=non_blocking)
-        buffer = self._cudnn_cpu_indptr_buffers[index]
-        if (
-            buffer is None
-            or buffer.shape != source.shape
-            or buffer.dtype != source.dtype
-        ):
-            buffer = torch.empty(source.shape, device=self.device, dtype=source.dtype)
-            self._cudnn_cpu_indptr_buffers[index] = buffer
+        buffer = self._cudnn_owned_buffer(index, source.numel(), source.dtype).view(
+            source.shape
+        )
         buffer.copy_(source, non_blocking=non_blocking)
         return buffer
 
-    def _stage_cudnn_one_wave(self):
-        """Owned origins and per-request lengths, rewritten together by every
-        plan(), so a capture retained across a replan never pairs one plan's
-        origins with another plan's lengths."""
-        buffers = self._cudnn_one_wave_buffers
-
-        def owned(slot, source, shape):
-            buffer = buffers[slot]
-            if buffer is None or buffer.shape != shape:
-                buffer = torch.empty(shape, device=self.device, dtype=torch.int32)
-                buffers[slot] = buffer
-            if shape == source.shape:
-                buffer.copy_(source)
-            else:
-                torch.sub(source[1:], source[:-1], out=buffer.view(-1))
-            return buffer
-
+    def _stage_cudnn_one_wave(self, create):
+        """Owned origins and per-request lengths, one set per batch size and
+        kept for the wrapper's lifetime. Every plan() rewrites the set of its
+        batch, whichever metadata or backend it selects, so a retained capture
+        reads one consistent plan and its storage is never released."""
+        batch = self._qo_indptr_buf.shape[0] - 1
+        buffers = self._cudnn_one_wave_buffers.get(batch)
+        if buffers is None:
+            if not create:
+                return None
+            buffers = tuple(
+                torch.empty(n, device=self.device, dtype=torch.int32)
+                for n in (batch + 1,) * 4 + (batch,) * 2
+            )
+            self._cudnn_one_wave_buffers[batch] = buffers
         # O/V get their own buffers even when they alias Q/KV, so a capture
         # bound to explicit O/V origins sees a later aliased plan too.
-        qo_src, kv_src = self._qo_indptr_buf, self._kv_indptr_buf
-        o_src, v_src = self._o_indptr_buf, self._v_indptr_buf
-        qo = owned(0, qo_src, qo_src.shape)
-        kv = owned(1, kv_src, kv_src.shape)
-        o = owned(2, o_src, o_src.shape)
-        v = owned(3, v_src, v_src.shape)
-        self._qo_indptr_buf, self._kv_indptr_buf = qo, kv
-        self._o_indptr_buf, self._v_indptr_buf = o, v
-        self._cudnn_stats_offsets = qo
-        batch = qo.shape[0] - 1
-        return owned(4, qo, (batch, 1, 1, 1)), owned(5, kv, (batch, 1, 1, 1))
+        sources = (
+            self._qo_indptr_buf,
+            self._kv_indptr_buf,
+            self._o_indptr_buf,
+            self._v_indptr_buf,
+        )
+        for buffer, source in zip(buffers[:4], sources, strict=True):
+            buffer.copy_(source)
+        for buffer, explicit, offsets in (
+            (buffers[4], self._seq_lens_q, buffers[0]),
+            (buffers[5], self._seq_lens_kv, buffers[1]),
+        ):
+            if explicit is None:
+                torch.sub(offsets[1:], offsets[:-1], out=buffer)
+            else:
+                buffer.copy_(explicit.reshape(-1))
+        return buffers
 
     @property
     def is_cuda_graph_enabled(self) -> bool:
@@ -9121,6 +9135,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             if self._backend == "cudnn":
                 self._seq_lens_q, self._seq_lens_kv = self._cudnn_mask_buffers
 
+        one_wave_staged = False
         if self._backend == "cudnn":
             if not _CUDNN_GRAPH_AVAILABLE and (
                 window_left >= 0 or getattr(self, "_sinks", None) is not None
@@ -9221,11 +9236,25 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     # The broad envelope runs cuDNN's split-KV plans unsplit;
                     # bounded envelopes keep their own split launch.
                     envelope = metadata.override_shape_from_plan(q_data_type, True)
-                    if envelope is None or envelope[0] >= _OVERRIDE_CACHE_BATCH:
-                        lens_q, lens_kv = self._stage_cudnn_one_wave()
-                        metadata = cudnn_metadata(
-                            lens_q, lens_kv, one_wave[0], one_wave[1]
-                        )
+                    if envelope is not None and envelope[0] < _OVERRIDE_CACHE_BATCH:
+                        one_wave = None
+                one_wave_staged = True
+                staged = self._stage_cudnn_one_wave(create=one_wave is not None)
+                if one_wave is not None:
+                    assert staged is not None
+                    (
+                        self._qo_indptr_buf,
+                        self._kv_indptr_buf,
+                        self._o_indptr_buf,
+                        self._v_indptr_buf,
+                    ) = staged[:4]
+                    self._cudnn_stats_offsets = self._qo_indptr_buf
+                    metadata = cudnn_metadata(
+                        staged[4].view(-1, 1, 1, 1),
+                        staged[5].view(-1, 1, 1, 1),
+                        one_wave[0],
+                        one_wave[1],
+                    )
                 self._cudnn_lse_unservable = not (
                     metadata.bind_single_token_stats_unragged(
                         total_num_rows, num_qo_heads, num_kv_heads
@@ -9234,6 +9263,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 self._cudnn_plan = _CudnnPrefillPlan.prepare(
                     metadata, q_data_type, self.device, previous_cudnn_plan
                 )
+        if not one_wave_staged and self._cudnn_one_wave_buffers:
+            # Not refreshed above (auto chose another backend): an earlier
+            # one-wave capture may still be live.
+            self._stage_cudnn_one_wave(create=False)
 
         if self._backend == "cutlass":
             # In CUDA-graph mode only the first plan reaches here: a re-plan is

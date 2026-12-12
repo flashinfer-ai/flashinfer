@@ -478,33 +478,46 @@ def test_long_kv_one_wave_uses_per_request_lengths(
     assert cudnn_prefill._prefill_graph_builds == before
 
 
-@requires_override
-@pytest.mark.parametrize("explicit_first", [False, True])
-def test_long_kv_one_wave_replan_with_fresh_device_indptr(explicit_first):
-    # Same totals, different split: a capture retained across the replan must
-    # read the second plan's origins together with its lengths, including
-    # O/V origins captured explicitly and then left at their default aliases.
+def _one_wave_replan_setup(backend="cudnn", Tk=90000):
     hq, hkv, d = 32, 8, 128
-    plans = (([100, 37], [40000, 50000]), ([37, 100], [50000, 40000]))
-    T, Tk = 137, 90000
+    T = 137
     q = torch.randn(T, hq, d, dtype=torch.bfloat16, device="cuda")
     k = torch.randn(Tk, hkv, d, dtype=torch.bfloat16, device="cuda")
     v = torch.randn(Tk, hkv, d, dtype=torch.bfloat16, device="cuda")
-    ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
-    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend="cudnn")
-    out = torch.empty(T, hq, d, dtype=torch.bfloat16, device="cuda")
 
-    def plan(wrapper, q_lens, k_lens, explicit=False):
-        qo, kv = _indptr(q_lens).cuda(), _indptr(k_lens).cuda()
+    def plan(
+        wrapper,
+        q_lens,
+        k_lens,
+        explicit_ov=False,
+        lengths=False,
+        host=False,
+        mask=False,
+    ):
+        qo, kv = _indptr(q_lens), _indptr(k_lens)
+        if not host:
+            qo, kv = qo.cuda(), kv.cuda()
+        extra = {}
+        if explicit_ov:
+            extra.update(o_indptr=qo.clone(), v_indptr=kv.clone())
+        if lengths:
+            extra.update(
+                seq_lens_q=torch.tensor(q_lens, dtype=torch.int32, device="cuda"),
+                seq_lens=torch.tensor(k_lens, dtype=torch.int32, device="cuda"),
+            )
+        if mask:
+            # Bottom-right causal as an explicit mask: auto keeps it off cuDNN.
+            extra["custom_mask"] = torch.cat(
+                [
+                    (
+                        torch.arange(kl, device="cuda")[None, :]
+                        <= torch.arange(ql, device="cuda")[:, None] + (kl - ql)
+                    ).reshape(-1)
+                    for ql, kl in zip(q_lens, k_lens, strict=True)
+                ]
+            )
         wrapper.plan(
-            qo,
-            kv,
-            hq,
-            hkv,
-            d,
-            causal=True,
-            q_data_type=torch.bfloat16,
-            **(dict(o_indptr=qo.clone(), v_indptr=kv.clone()) if explicit else {}),
+            qo, kv, hq, hkv, d, causal=not mask, q_data_type=torch.bfloat16, **extra
         )
 
     def reference(q_lens, k_lens):
@@ -516,22 +529,111 @@ def test_long_kv_one_wave_replan_with_fresh_device_indptr(explicit_first):
         plan(ref, q_lens, k_lens)
         return ref.run(q, k, v)
 
-    plan(w, *plans[0], explicit=explicit_first)
-    assert w._cudnn_plan.override is None
+    ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend=backend)
+    out = torch.empty(T, hq, d, dtype=torch.bfloat16, device="cuda")
+    return (q, k, v), w, out, plan, reference
+
+
+def _capture(w, qkv, out):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        w.run(q, k, v, out=out)
+        w.run(*qkv, out=out)
     torch.cuda.current_stream().wait_stream(stream)
     capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        w.run(*qkv, out=out)
+    return capture
+
+
+@requires_override
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({}, {}),
+        ({"explicit_ov": True}, {}),
+        ({}, {"lengths": True}),
+        ({"host": True}, {"lengths": True, "host": True}),
+    ],
+    ids=["fresh_indptr", "explicit_ov_first", "explicit_lengths", "host_lengths"],
+)
+def test_long_kv_one_wave_replan_refreshes_capture(first, second):
+    # Same totals, different split: a capture retained across the replan must
+    # read the second plan's origins together with its lengths, whether the
+    # second plan takes the one-wave path or binds explicit lengths.
+    qkv, w, out, plan, reference = _one_wave_replan_setup()
+    plans = (([100, 37], [40000, 50000]), ([37, 100], [50000, 40000]))
+    plan(w, *plans[0], **first)
+    assert w._cudnn_plan.override is None
+    capture = _capture(w, qkv, out)
     try:
-        with torch.cuda.graph(capture):
-            w.run(q, k, v, out=out)
-        plan(w, *plans[1])
+        plan(w, *plans[1], **second)
         expected = reference(*plans[1])
-        torch.testing.assert_close(w.run(q, k, v), expected, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(w.run(*qkv), expected, atol=2e-2, rtol=2e-2)
         out.fill_(float("nan"))
         capture.replay()
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    finally:
+        capture.reset()
+
+
+@requires_override
+def test_long_kv_one_wave_capture_refreshed_when_auto_leaves_cudnn():
+    qkv, w, out, plan, reference = _one_wave_replan_setup("auto")
+    plans = (([100, 37], [40000, 50000]), ([37, 100], [50000, 40000]))
+    plan(w, *plans[0])
+    if w._backend != "cudnn":
+        pytest.skip(f"auto chose {w._backend} for the one-wave plan")
+    assert w._cudnn_plan.override is None
+    capture = _capture(w, qkv, out)
+    try:
+        plan(w, *plans[1], mask=True)
+        assert w._backend != "cudnn"
+        expected = reference(*plans[1])
+        torch.testing.assert_close(w.run(*qkv), expected, atol=2e-2, rtol=2e-2)
+        out.fill_(float("nan"))
+        capture.replay()
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    finally:
+        capture.reset()
+
+
+@requires_override
+@pytest.mark.parametrize("host", [False, True])
+def test_long_kv_one_wave_capture_survives_batch_changes(host):
+    # One-wave replans at other batch sizes, enough to evict the first plan
+    # from the wrapper's prepared-graph cache, must not release the buffers
+    # the first capture reads; a later plan at its batch size refreshes them.
+    qkv, w, out, plan, reference = _one_wave_replan_setup(Tk=135000)
+    plan(w, [100, 37], [60000, 75000], host=host)
+    assert w._cudnn_plan.override is None
+    capture = _capture(w, qkv, out)
+    try:
+        for q_lens, k_lens in (
+            ([50, 50, 37], [45000] * 3),
+            ([35, 34, 34, 34], [33750] * 4),
+            ([137], [135000]),
+            ([37, 50, 50], [40000, 50000, 45000]),
+            ([34, 35, 34, 34], [34000, 33500, 33750, 33750]),
+        ):
+            plan(w, q_lens, k_lens, host=host)
+            assert w._cudnn_plan.override is None
+            torch.testing.assert_close(
+                w.run(*qkv), reference(q_lens, k_lens), atol=2e-2, rtol=2e-2
+            )
+        torch.cuda.synchronize()
+        # Occupy freed small blocks so a dangling binding would read zeros.
+        scratch = [
+            torch.zeros(128, dtype=torch.int32, device="cuda") for _ in range(512)
+        ]
+        last = ([37, 100], [75000, 60000])
+        plan(w, *last, host=host)
+        expected = reference(*last)
+        out.fill_(float("nan"))
+        capture.replay()
+        torch.cuda.synchronize()
+        del scratch
         torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
     finally:
         capture.reset()
