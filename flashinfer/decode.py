@@ -1377,6 +1377,21 @@ def _batch_invariant_decode_causal(
     return True if q_len_per_req <= 1 or is_causal is None else bool(is_causal)
 
 
+def _keep_route_on_failure(plan):
+    # A plan() that raises must leave the wrapper serving its previous plan:
+    # restore the route state it may already have changed.
+    @functools.wraps(plan)
+    def wrapper(self, *args, **kwargs):
+        saved = (self._cudnn_auto, getattr(self, "_use_token_head_sf", False))
+        try:
+            return plan(self, *args, **kwargs)
+        except BaseException:
+            self._cudnn_auto, self._use_token_head_sf = saved
+            raise
+
+    return wrapper
+
+
 class BatchDecodeWithPagedKVCacheWrapper:
     r"""Wrapper class for decode attention with a paged KV cache (first proposed in
     `vLLM <https://arxiv.org/abs/2309.06180>`_) for a batch of requests.
@@ -2274,6 +2289,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         return int(float_workspace_size), int(int_workspace_size)
 
     @flashinfer_api(trace=gqa_paged_decode_plan_trace)
+    @_keep_route_on_failure
     def plan(
         self,
         indptr: torch.Tensor,
@@ -2745,7 +2761,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     "keep block_tables, dtypes, window and q_len_per_req the same "
                     "across plans, or use a separate wrapper."
                 )
-        # Commit only after the checks above: a rejected plan keeps the live route.
         # The graph route freezes at the end of the first plan that succeeds.
         self._cudnn_auto = cudnn_auto
         if window_right != 0 and self._backend != "cute-dsl":
