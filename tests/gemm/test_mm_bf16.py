@@ -15,7 +15,12 @@ from flashinfer import autotune, mm_bf16
 from flashinfer.autotuner import AutoTuner
 from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE
 from flashinfer.gemm import is_cuda_tile_available
-from flashinfer.utils import LibraryError, get_compute_capability, is_sm100a_supported
+from flashinfer.utils import (
+    LibraryError,
+    get_compute_capability,
+    is_sm100a_supported,
+    is_sm120a_supported,
+)
 from tests.utils.test_helpers import pdl as pdl_helper
 from tests.utils.test_helpers.pdl import late_store
 
@@ -88,8 +93,12 @@ def test_mm_bf16(
             )
 
     if backend == "cute-dsl":
-        if not is_sm100a_supported(torch.device("cuda")):
-            pytest.skip("CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+.")
+        device = torch.device("cuda")
+        if not (is_sm100a_supported(device) or is_sm120a_supported(device)):
+            pytest.skip(
+                "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
+                "CUDA 12.8+."
+            )
 
         from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -130,6 +139,17 @@ def test_mm_bf16(
         reference = torch.mm(input, mat2.T)
 
     out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+    if (
+        backend == "cute-dsl"
+        and is_sm120a_supported(torch.device("cuda"))
+        and k % 256
+        and k // 128 > 64
+    ):
+        # SM120 has no cluster Split-K, and this K is neither within the warp
+        # Split-K tile bound nor a direct K tiling.
+        with pytest.raises(ValueError, match="on SM120"):
+            mm_bf16(input, mat2.T, bias, pdl, out, res_dtype, backend)
+        return
     with autotune(auto_tuning):
         mm_bf16(input, mat2.T, bias, pdl, out, res_dtype, backend)
 
@@ -527,8 +547,13 @@ def test_cublaslt_bf16_runner_zero_algos(monkeypatch):
 @pytest.mark.parametrize("pdl", [False, True])
 def test_mm_bf16_cute_dsl_direct_fallback(pdl: bool):
     """The no-autotune fallback uses direct in its measured crossover band."""
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -547,8 +572,13 @@ def test_mm_bf16_cute_dsl_direct_fallback(pdl: bool):
 @pytest.mark.parametrize("enable_bias", [False, True])
 def test_mm_bf16_cute_dsl_one_stage_splitk(enable_bias: bool):
     """K=128 exercises the shallow one-stage tensor-core pipeline."""
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -568,8 +598,13 @@ def test_mm_bf16_cute_dsl_one_stage_splitk(enable_bias: bool):
 
 
 def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -615,8 +650,13 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
     persistent kernel serves larger M. Under "auto", a larger M still lists the
     low-M runners (one large-M warm-up tunes the M <= 32 buckets), cuBLASLt
     only once, as its own backend, and not the SM107 persistent runner."""
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
     from flashinfer.gemm import gemm_base
@@ -711,8 +751,26 @@ def _skip_unless_runnable(backend: str) -> None:
 
         if not is_cute_dsl_available():
             pytest.skip("nvidia-cutlass-dsl is not available.")
-    if backend == "cute-dsl" and not is_sm100a_supported(torch.device("cuda")):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+.")
+    device = torch.device("cuda")
+    if backend == "cute-dsl" and not (
+        is_sm100a_supported(device) or is_sm120a_supported(device)
+    ):
+        pytest.skip(
+            "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with CUDA 12.8+."
+        )
+
+
+def test_mm_bf16_cute_dsl_sm120_rejects_unserved_shape():
+    """On SM120 a shape beyond the warp Split-K K bound and outside the direct
+    M x N region fails the requirement instead of reaching dispatch."""
+    _skip_unless_runnable("cute-dsl")
+    if not is_sm120a_supported(torch.device("cuda")):
+        pytest.skip("SM120 has its own cute-dsl shape check.")
+    # K = 32768 is 256 K tiles (warp Split-K takes at most 64); M * N > 4096.
+    a = torch.randn(32, 32768, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(256, 32768, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="on SM120"):
+        mm_bf16(a, b.T, backend="cute-dsl")
 
 
 def _record_pdl_launches(monkeypatch, backend: str) -> list:

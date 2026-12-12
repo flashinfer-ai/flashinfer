@@ -1262,7 +1262,7 @@ routine_cc_to_supported_backends = {
             "batch_invariant",
         ],
         "11.0": ["cudnn", "cublaslt", "tinygemm", "cutile", "auto"],
-        "12.0": ["cudnn", "cublaslt", "tinygemm", "cutile", "auto"],
+        "12.0": ["cudnn", "cublaslt", "tinygemm", "cutile", "cute-dsl", "auto"],
         "12.1": ["cudnn", "cublaslt", "tinygemm", "cutile", "auto"],
     },
     # cutlass flashinfer/gemm/gemm_base.py, cudnn, cutile, tgv.
