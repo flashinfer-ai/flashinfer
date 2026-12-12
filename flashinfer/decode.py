@@ -4753,6 +4753,10 @@ def trtllm_batch_decode_with_kv_cache(
         The implementation backend, could be ``auto``/``xqa``/``trtllm-gen`` or
         ``cake``. Defaults to ``auto``. ``cake`` selects the separately versioned
         Cake FMHA product and never participates in automatic backend selection.
+        On SM107 an FP8 query over an NVFP4 KV cache with ``cake`` takes the
+        experimental ``flashinfer.experimental.cake_rubin_gqa_nvfp4kv_decode``
+        package (one query token per request, head dim 128, FP8 or BF16 output,
+        host float scales; see its README).
         When set to ``auto``, the backend will be chosen based on the device architecture and kernel availability.
         For sm_100 and sm_103 (blackwell architecture), ``auto`` will choose ``trtllm-gen`` backend.
         For sm_90 (hopper architecture) and sm_120/sm_121 (blackwell architecture), ``auto`` will choose ``xqa`` backend.
@@ -5480,6 +5484,46 @@ def trtllm_batch_decode_with_kv_cache(
             if return_lse:
                 return empty_out, lse
             return empty_out
+
+        if backend == "cake" and k_block_scales is not None:
+            # An NVFP4 cache on SM107 takes the experimental Rubin package; every
+            # other backend="cake" call keeps the Cake FMHA module below.
+            from .experimental.cake_rubin_gqa_nvfp4kv_decode import cake_backend
+
+            if cake_backend.is_rubin(get_compute_capability(query.device)):
+                from .api_logging import warn_experimental_backend_once
+
+                warn_experimental_backend_once(
+                    "trtllm_batch_decode_with_kv_cache", "cake"
+                )
+                return cake_backend.trtllm_decode(
+                    query,
+                    k_cache,
+                    v_cache,
+                    k_block_scales,
+                    v_block_scales,
+                    workspace_buffer,
+                    block_tables,
+                    seq_lens,
+                    max_seq_len,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    out=out,
+                    multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+                    q_len_per_req=q_len_per_req,
+                    cum_seq_lens_q=cum_seq_lens_q,
+                    window_left=window_left,
+                    sinks=sinks,
+                    mask=mask,
+                    skip_softmax_threshold_scale_factor=(
+                        skip_softmax_threshold_scale_factor
+                    ),
+                    enable_block_sparse_attention=enable_block_sparse_attention,
+                    uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+                    bmm1_scale_log2=bmm1_scale_log2,
+                    return_lse=return_lse,
+                    lse=lse,
+                )
 
         if backend == "cake":
             from .cake_fmha import (
