@@ -432,6 +432,218 @@ def test_trtllm_gen_routed_fused_moe_unpacked_fp32(
         )
 
 
+def _fp4_moe_contract_case(quant_mode: str, num_tokens: int = 16) -> dict:
+    """Small FP4 MoE inputs (E 8, top_k 2, H 1024, I 512) for the input-contract tests."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("TRTLLM-Gen FP4 MoE requires SM100-family GPUs.")
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    num_experts, top_k, hidden_size, intermediate_size = 8, 2, 1024, 512
+    # Quantize at least one row, then keep num_tokens of them.
+    rows = max(num_tokens, 1)
+    hidden_states = (torch.randn(rows, hidden_size, device=device) * 0.1).bfloat16()
+    hidden_states_scale, act_scale = None, 1.0
+    if quant_mode == "NvFP4xNvFP4":
+        hidden_states, hidden_states_scale = fp4_quantize(
+            hidden_states,
+            torch.tensor([448.0 * 6.0], device=device),
+            sf_vec_size=16,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=False,
+        )
+        act_scale = 1.0 / 448.0 / 6.0
+    elif quant_mode == "MxFP4xMxFP8":
+        hidden_states, hidden_states_scale = mxfp8_quantize(hidden_states, False)
+    if hidden_states_scale is not None:
+        hidden_states_scale = (
+            hidden_states_scale.view(torch.float8_e4m3fn)
+            .reshape(rows, -1)[:num_tokens]
+            .contiguous()
+        )
+    hidden_states = hidden_states[:num_tokens].contiguous()
+    nvfp4_weights = quant_mode == "NvFP4xNvFP4"
+    weight_scale = 1.0 / 448.0 / 6.0 if nvfp4_weights else 1.0
+    weights = {}
+    for name, shape in (
+        ("gemm1", (num_experts, 2 * intermediate_size, hidden_size)),
+        ("gemm2", (num_experts, hidden_size, intermediate_size)),
+    ):
+        w, w_scale = fp4_quantize(
+            (torch.randn(shape, device=device) * 0.1).bfloat16(),
+            torch.tensor([1.0 / weight_scale], device=device),
+            sf_vec_size=16 if nvfp4_weights else 32,
+            sf_use_ue8m0=not nvfp4_weights,
+        )
+        weights[f"{name}_weights"] = w
+        weights[f"{name}_weights_scale"] = w_scale.view(torch.float8_e4m3fn).reshape(
+            *shape[:2], -1
+        )
+    out_scale = torch.full((num_experts,), act_scale * weight_scale, device=device)
+    routing_logits = torch.rand(num_tokens, num_experts, device=device).bfloat16()
+    top_values, topk_ids = torch.topk(routing_logits.float(), top_k, dim=-1)
+    topk_weights = torch.softmax(top_values, dim=-1)
+    gemm1_rows = 2 * intermediate_size
+    return dict(
+        routing_logits=routing_logits,
+        topk_ids=topk_ids.to(torch.int32),
+        topk_weights=topk_weights,
+        packed_topk_ids=pack_topk_for_routed_moe(topk_ids, topk_weights),
+        # Valid values for the optional inputs the tests below pass.
+        optional=dict(
+            routing_bias=torch.zeros(num_experts, dtype=torch.bfloat16, device=device),
+            per_token_scale=torch.ones(num_tokens, device=device),
+            gemm1_bias=torch.ones(num_experts, gemm1_rows, device=device),
+            gemm1_lora_delta=torch.zeros(
+                num_tokens, top_k, gemm1_rows, dtype=torch.bfloat16, device=device
+            ),
+            gemm1_alpha=torch.ones(num_experts, device=device),
+            gemm1_beta=torch.ones(num_experts, device=device),
+            gemm1_clamp_limit=torch.full((num_experts,), 7.0, device=device),
+            gemm2_bias=torch.zeros(num_experts, hidden_size, device=device),
+        ),
+        kwargs=dict(
+            routing_bias=None,
+            hidden_states=hidden_states,
+            hidden_states_scale=hidden_states_scale,
+            gemm1_bias=None,
+            gemm1_alpha=None,
+            gemm1_beta=None,
+            gemm1_clamp_limit=None,
+            gemm2_bias=None,
+            output1_scale_scalar=out_scale,
+            output1_scale_gate_scalar=out_scale.clone(),
+            output2_scale_scalar=out_scale.clone(),
+            num_experts=num_experts,
+            top_k=top_k,
+            n_group=None,
+            topk_group=None,
+            intermediate_size=intermediate_size,
+            local_expert_offset=0,
+            local_num_experts=num_experts,
+            routed_scaling_factor=None,
+            routing_method_type=RoutingMethodType.Renormalize.value,
+            **weights,
+        ),
+    )
+
+
+def _run_fp4_moe_contract_case(case: dict, entry: str, **overrides):
+    kwargs = {**case["kwargs"], **overrides}
+    if entry == "logits":
+        kwargs.setdefault("routing_logits", case["routing_logits"])
+        return trtllm_fp4_block_scale_moe(**kwargs)
+    if entry == "packed":
+        kwargs.setdefault("topk_ids", case["packed_topk_ids"])
+    else:
+        kwargs.setdefault("topk_ids", (case["topk_ids"], case["topk_weights"]))
+    return trtllm_fp4_block_scale_routed_moe(**kwargs)
+
+
+@pytest.mark.parametrize("do_finalize", [True, False])
+@pytest.mark.parametrize("entry", ["logits", "packed", "unpacked"])
+@pytest.mark.parametrize("quant_mode", ["NvFP4xNvFP4", "MxFP4xMxFP8", "MxFP4xBf16"])
+def test_trtllm_fp4_moe_empty_batch_returns_empty_result(
+    quant_mode, entry, do_finalize
+):
+    """0 tokens (an expert- or data-parallel rank with no tokens this step) divided
+    by the empty activation-scale count in the launcher: SIGFPE, no exception."""
+    case = _fp4_moe_contract_case(quant_mode, num_tokens=0)
+    hidden_size = case["kwargs"]["gemm2_weights"].shape[1]
+    result = _run_fp4_moe_contract_case(case, entry, do_finalize=do_finalize)
+    torch.cuda.synchronize()
+    if do_finalize:
+        assert len(result) == 1
+        assert result[0].shape == (0, hidden_size)
+        assert result[0].dtype == torch.bfloat16
+        output = torch.empty(0, hidden_size, dtype=torch.bfloat16, device="cuda")
+        returned = _run_fp4_moe_contract_case(case, entry, output=output)[0]
+        assert returned.data_ptr() == output.data_ptr()
+    else:
+        gemm2_output, expert_weights, expanded_idx_to_permuted_idx = result
+        assert gemm2_output.shape == (0, hidden_size)
+        assert expert_weights.shape == (0, case["kwargs"]["top_k"])
+        assert expanded_idx_to_permuted_idx.shape == (0,)
+
+
+def _column_window(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s values as a window of a wider buffer: the leading columns of a
+    buffer one column wider, or for a 1-D tensor column 0 of an ``[n, 2]`` table."""
+    if tensor.ndim == 1:
+        wider = tensor.new_empty(tensor.shape[0], 2)
+        wider[:, 0] = tensor
+        return wider[:, 0]
+    width = tensor.shape[-1]
+    wider = tensor.new_empty(*tensor.shape[:-1], width + 1)
+    wider[..., :width] = tensor
+    return wider[..., :width]
+
+
+@pytest.mark.parametrize(
+    "name,entry,quant_mode",
+    [
+        ("routing_logits", "logits", "NvFP4xNvFP4"),
+        ("routing_bias", "logits", "NvFP4xNvFP4"),
+        ("topk_ids", "packed", "NvFP4xNvFP4"),
+        ("topk_ids", "unpacked", "NvFP4xNvFP4"),
+        ("topk_weights", "unpacked", "NvFP4xNvFP4"),
+        ("hidden_states", "packed", "NvFP4xNvFP4"),
+        ("hidden_states", "packed", "MxFP4xBf16"),
+        ("hidden_states_scale", "packed", "NvFP4xNvFP4"),
+        ("per_token_scale", "packed", "NvFP4xNvFP4"),
+        ("gemm1_bias", "packed", "MxFP4xBf16"),
+        ("gemm1_lora_delta", "packed", "MxFP4xBf16"),
+        ("gemm1_alpha", "packed", "MxFP4xBf16"),
+        ("gemm1_beta", "packed", "MxFP4xBf16"),
+        ("gemm1_clamp_limit", "packed", "MxFP4xBf16"),
+        ("gemm2_bias", "packed", "MxFP4xBf16"),
+        ("output1_scale_scalar", "logits", "NvFP4xNvFP4"),
+        ("output1_scale_gate_scalar", "logits", "NvFP4xNvFP4"),
+        ("output2_scale_scalar", "logits", "NvFP4xNvFP4"),
+    ],
+)
+def test_trtllm_fp4_moe_rejects_strided_inputs(name, entry, quant_mode):
+    """A window of a wider buffer (same values, larger stride) was read through its
+    raw pointer as if it were compact: silently wrong output, no exception."""
+    case = _fp4_moe_contract_case(quant_mode)
+    routing = {"topk_ids": case["topk_ids"], "topk_weights": case["topk_weights"]}
+    sources = {
+        **case["kwargs"],
+        **case["optional"],
+        **routing,
+        "routing_logits": case["routing_logits"],
+    }
+    if entry == "packed":
+        sources["topk_ids"] = case["packed_topk_ids"]
+    compact = sources[name]
+    strided = _column_window(compact)
+    assert strided.shape == compact.shape and not strided.is_contiguous()
+
+    def run(tensor):
+        if entry == "unpacked":
+            ids_and_weights = tuple({**routing, name: tensor}.values())
+            return _run_fp4_moe_contract_case(case, entry, topk_ids=ids_and_weights)
+        return _run_fp4_moe_contract_case(case, entry, **{name: tensor})
+
+    run(compact)
+    with pytest.raises(RuntimeError, match=f"{name} must be contiguous"):
+        run(strided)
+
+
+@pytest.mark.parametrize("quant_mode", ["MxFP4xBf16", "MxFP4xMxFP8"])
+def test_trtllm_fp4_routed_moe_rejects_gemm1_bias_with_lora_delta(quant_mode):
+    """The FP4 launcher kept only the LoRA delta in the shared GEMM1 bias slot and
+    dropped the bias silently; the FP8 block-scale launcher refuses the pair."""
+    case = _fp4_moe_contract_case(quant_mode)
+    bias = case["optional"]["gemm1_bias"]
+    delta = case["optional"]["gemm1_lora_delta"]
+    _run_fp4_moe_contract_case(case, "packed", gemm1_bias=bias)
+    _run_fp4_moe_contract_case(case, "packed", gemm1_lora_delta=delta)
+    with pytest.raises(RuntimeError, match="cannot both be provided"):
+        _run_fp4_moe_contract_case(
+            case, "packed", gemm1_bias=bias, gemm1_lora_delta=delta
+        )
+
+
 def test_prims_ts_fp4_nvfp4_routed_renormalize_smoke():
     """Representative PrimTS FP4 routed case after env-switch removal."""
     compute_capability = get_compute_capability(torch.device(device="cuda"))

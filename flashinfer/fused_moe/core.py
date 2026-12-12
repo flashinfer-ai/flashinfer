@@ -4161,6 +4161,40 @@ def _build_trtllm_moe_namespace(module):
                     f"got {output.shape[1]}"
                 )
 
+        if num_tokens == 0:
+            # Empty batch (e.g. an expert- or data-parallel rank with no tokens
+            # this step): nothing to route or compute, and the launcher needs at
+            # least one token. Return each result tensor with zero rows.
+            device = hidden_states.device
+            no_slots = torch.empty(0, dtype=torch.int32, device=device)
+            if do_finalize:
+                result = [output] if gemm1_lora_delta is None else [output, no_slots]
+            else:
+                gemm2_width = _infer_trtllm_moe_output_hidden_size(
+                    hidden_size, valid_hidden_size
+                )
+                result = [
+                    torch.empty(0, gemm2_width, dtype=torch.bfloat16, device=device),
+                    topk_weights,
+                    no_slots,
+                ]
+            if gemm1_lora_delta is not None:
+                # The FC1 output as GEMM1 writes it: BF16, or the requantized
+                # activation (packed NVFP4, FP8) as bytes.
+                quantized = (
+                    hidden_states.dtype != torch.bfloat16 and per_token_scale is None
+                )
+                nvfp4 = quantized and hidden_states.dtype == torch.uint8
+                result.append(
+                    torch.empty(
+                        0,
+                        intermediate_size // 2 if nvfp4 else intermediate_size,
+                        dtype=torch.uint8 if quantized else torch.bfloat16,
+                        device=device,
+                    )
+                )
+            return result
+
         tuner = AutoTuner.get()
         moe_inputs = MoeRunnerInputs(
             output=output,
@@ -7588,6 +7622,11 @@ def trtllm_fp4_block_scale_moe(
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
+    The routing, activation and bias tensors and the per-expert scalars must
+    be contiguous (``RuntimeError`` otherwise): they are read as compact
+    row-major buffers. With ``seq_len == 0`` every returned tensor has zero
+    rows.
+
     Parameters
     ----------
     routing_logits : torch.Tensor
@@ -7995,15 +8034,22 @@ def trtllm_fp4_block_scale_routed_moe(
     This function supports two pre-computed routing formats:
     1. Packed format: ``topk_ids`` is a single int32 tensor with
        ``(expert_id << 16) | weight`` entries (high 16 bits = int16 expert
-       id, low 16 bits = float16/bfloat16 weight, matching
+       id, low 16 bits = the bits of a bfloat16 weight, matching
        ``PackedScoreIdx`` in ``include/flashinfer/trtllm/fused_moe/RoutingKernel.h``).
+       The weight is always decoded as bfloat16; float16 bits are misread.
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
+
+    The routing, activation and bias tensors and the per-expert scalars must
+    be contiguous (``RuntimeError`` otherwise): they are read as compact
+    row-major buffers. With ``seq_len == 0`` every returned tensor has zero
+    rows.
 
     Parameters
     ----------
     topk_ids : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
         Pre-computed routing decision.  Either a single int32 tensor of shape
-        ``[seq_len, top_k]`` in packed format ``(expert_id << 16) | weight`` or
+        ``[seq_len, top_k]`` in packed format
+        ``(expert_id << 16) | (weight_bf16.view(int16))`` or
         a tuple ``(ids, weights)`` where ``ids`` is int32 of shape
         ``[seq_len, top_k]`` (plain expert indices) and ``weights`` is
         ``bfloat16`` or ``float32`` of the same shape (routing weights). The
@@ -8031,7 +8077,8 @@ def trtllm_fp4_block_scale_routed_moe(
         ``[num_experts, 2 * intermediate_size, hidden_size // (32 if mxfp4 else 16)]``
         FC1 weight block scales, float8.
     gemm1_bias : Optional[torch.Tensor]
-        ``[num_experts, 2 * intermediate_size]`` FC1 bias, float32.
+        ``[num_experts, 2 * intermediate_size]`` FC1 bias, float32.  Cannot
+        be combined with ``gemm1_lora_delta`` (``RuntimeError``).
     gemm1_alpha : Optional[torch.Tensor]
         ``[num_experts]`` swiglu alpha, float32.
         For SiTU this is ``[local_num_experts]``, finite and positive;
@@ -8123,7 +8170,9 @@ def trtllm_fp4_block_scale_routed_moe(
         Optional MoE LoRA delta of shape
         ``[num_tokens, top_k, 2 * intermediate_size]``, ``bfloat16``.  When
         set it is added to FC1 before the fused gated activation and the
-        post-activation FC1 output is appended to the return list.
+        post-activation FC1 output is appended to the return list.  It takes
+        the slot of the FC1 bias, so it cannot be combined with
+        ``gemm1_bias`` (``RuntimeError``).
     hidden_states_scale_layout : Optional[flashinfer.tllm_enums.SfLayout]
         Layout of ``hidden_states_scale``.  See
         :func:`trtllm_fp4_block_scale_moe` — validation only, linear layout
