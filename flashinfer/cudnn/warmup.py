@@ -14,6 +14,8 @@ from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 
+from ..api_logging import flashinfer_api
+
 # (batch, query tokens per request): batch one and the short-chunk classes at both
 # query bounds, then fresh prompts at batch one and above.
 _REPRESENTATIVE_STEPS: Tuple[Tuple[int, int], ...] = (
@@ -26,6 +28,7 @@ _REPRESENTATIVE_STEPS: Tuple[Tuple[int, int], ...] = (
 )
 
 
+@flashinfer_api
 def precompile_cudnn_paged_prefill(
     num_qo_heads: int,
     num_kv_heads: int,
