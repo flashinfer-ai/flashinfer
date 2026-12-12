@@ -355,6 +355,13 @@ __device__ __forceinline__ void store(const float (&acc)[C::MI][C::NJ][4],
       }
     }
 }
+// alpha x 2^12, read where it is applied: read at kernel entry, the multiply waited for the load
+// ahead of the first weight prefetch. asm volatile keeps it from being hoisted back there.
+__device__ __forceinline__ float out_scale(const float* __restrict__ alpha) {
+  float a;
+  asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(a) : "l"(alpha));
+  return a * 4096.f;
+}
 __device__ __forceinline__ int sk_owner(long long i, long long I, int G) {
   return (int)(((i + 1) * G - 1) / I);
 }
@@ -382,8 +389,8 @@ __device__ __forceinline__ void reduce_units(const float* __restrict__ wsp,
     for (int jj = 0; jj < JU; ++jj)
 #pragma unroll
       for (int q = 0; q < 4; ++q) v[uu][jj][q] = 0.f;
-  // CB partials are loaded before any is added, so a tile split over many CTAs costs about
-  // (chi - clo + 1) / CB L2 round trips instead of one per partial; the adds keep CTA order.
+  // CB partials are loaded before any is added, so up to CB L2 loads are in flight at once
+  // instead of each add waiting on its own load; the adds keep CTA order.
   constexpr int CB = 64 / (UMAX * JU * 4) > 1 ? 64 / (UMAX * JU * 4) : 1;
   for (int c0 = clo; c0 <= chi; c0 += CB) {
     float p[CB][UMAX][JU][4];
@@ -451,13 +458,12 @@ __global__ void __launch_bounds__(NT, C::MINB)
   const int arow = (lane & 7) + ((lane >> 3) & 1) * 8, ach = lane >> 4;
   const int brow = (lane & 7) + (lane >> 4) * 8, bch = (lane >> 3) & 1;
   const uint32_t s0 = smem_u32(smem);
-  const float f = alpha[0] * 4096.f;
   float acc[MI][NJ][4];
   for (int t = c; t < Tdp; t += G) {
     int nb, m0;
     tile(t, NB, MB, GM, BM, nb, m0);
     run<C>(acc, s0, Wt, WS, X4, XS4, nb, m0, KT, 0, KT, M, K, wn, wm, arow, ach, brow, bch, lane);
-    store<C>(acc, out, f, nb * BN, m0, wr, wt, lane, M, N);
+    store<C>(acc, out, out_scale(alpha), nb * BN, m0, wr, wt, lane, M, N);
   }
   const long long I = (long long)(T - Tdp) * KT;
   if (I <= 0) return;
@@ -475,7 +481,7 @@ __global__ void __launch_bounds__(NT, C::MINB)
     tile(t, NB, MB, GM, BM, nb, m0);
     run<C>(acc, s0, Wt, WS, X4, XS4, nb, m0, KT, kb, ke, M, K, wn, wm, arow, ach, brow, bch, lane);
     if (kb == 0 && ke == KT) {
-      store<C>(acc, out, f, nb * BN, m0, wr, wt, lane, M, N);
+      store<C>(acc, out, out_scale(alpha), nb * BN, m0, wr, wt, lane, M, N);
     } else {
       float* my = wsp + (size_t)(2 * c + (tl == tl0 ? 0 : 1)) * (ACCN * NT);
 #pragma unroll
@@ -502,7 +508,8 @@ __global__ void __launch_bounds__(NT, C::MINB)
                      : "l"(cnt + tl)
                      : "memory");
         s_last = prev == n;
-        if (prev == n) asm volatile("st.relaxed.gpu.global.s32 [%0], 0;" ::"l"(cnt + tl) : "memory");
+        if (prev == n)
+          asm volatile("st.relaxed.gpu.global.s32 [%0], 0;" ::"l"(cnt + tl) : "memory");
       }
       __syncthreads();
       if (s_last) {
@@ -522,6 +529,7 @@ __global__ void __launch_bounds__(NT, C::MINB)
               chi = sk_owner((long long)tl * KT + KT - 1, I, G);
     int nb, m0;
     tile(t, NB, MB, GM, BM, nb, m0);
+    const float f = out_scale(alpha);
 #pragma unroll
     for (int u0 = 0; u0 < UN; u0 += UMAX)
       reduce_units<C>(wsp, out, f, u0, min(u0 + UMAX, UN), clo, chi, tl, I, G, KT, nb, m0, M, N, wr,
