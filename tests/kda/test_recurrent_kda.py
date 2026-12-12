@@ -2627,12 +2627,13 @@ def test_spec_decode_batched_auto_ssi():
 # ------------------------------------------------------------------------------
 
 
-def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9):
+def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9, H=8):
     """Inputs of one decode route that takes a caller ``output``: T=1 dense,
-    T=1 packed (``cu_seqlens``) or batched spec decode ``[B, 1+S, ...]``."""
+    T=1 packed (``cu_seqlens``) or batched spec decode ``[B, 1+S, ...]``.
+    With H=12 a T=1 dense call takes the T=1 fast path."""
     torch.manual_seed(seed)
     device = torch.device("cuda")
-    H, D, S = 8, 128, 2
+    D, S = 128, 2
     lead = {"dense": (B, 1), "packed": (1, B), "spec": (B, 1 + S)}[route]
     q = torch.randn(*lead, H, D, device=device, dtype=torch.bfloat16)
     inputs = (
@@ -2669,49 +2670,87 @@ def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9):
     return inputs, kwargs, pool
 
 
+def _caller_output_window(shape, dtype, window):
+    """A NaN-filled buffer and a view of it with ``shape`` and another layout
+    than the compact one: a token window ``buf[:, :T]``, a head window
+    ``buf[:, :, :HV]``, a feature window ``buf[..., :V]``, padded row strides,
+    or a compact view at a 2-byte offset (an unaligned base)."""
+    n0, n1, HV, V = shape
+    numel = n0 * n1 * HV * V
+
+    def nan(*size):
+        return torch.full(size, float("nan"), device="cuda").to(dtype)
+
+    if window == "token":
+        buf = nan(n0, n1 + 2, HV, V)
+        return buf, buf[:, :n1]
+    if window == "head":
+        buf = nan(n0, n1, 2 * HV, V)
+        return buf, buf[:, :, :HV]
+    if window == "feature":
+        buf = nan(n0, n1, HV, 2 * V)
+        return buf, buf[..., :V]
+    if window == "rowpad":
+        row = HV * V + 1
+        buf = nan(n0 * (n1 * row + 1))
+        return buf, buf.as_strided(shape, (n1 * row + 1, row, V, 1))
+    assert window == "offset", window
+    buf = nan(numel + 1)
+    return buf, buf[1:].view(shape)
+
+
 @pytest.mark.parametrize(
     "route,B,window,state_dtype",
     [
+        # grouped kernel (B * HV below the one-warp threshold)
         ("dense", 4, "token", torch.bfloat16),
         ("dense", 4, "head", torch.bfloat16),
+        ("dense", 4, "offset", torch.bfloat16),
         ("packed", 4, "head", torch.bfloat16),
         ("spec", 4, "token", torch.bfloat16),
         ("spec", 4, "token", torch.float32),
         ("spec", 4, "head", torch.bfloat16),
+        ("spec", 4, "offset", torch.bfloat16),
+        # one-warp kernel (B * HV = 128)
+        ("dense", 16, "token", torch.bfloat16),
+        ("dense", 16, "head", torch.bfloat16),
+        ("dense", 16, "feature", torch.bfloat16),
+        ("dense", 16, "rowpad", torch.bfloat16),
+        ("dense", 16, "offset", torch.bfloat16),
+        ("packed", 16, "feature", torch.bfloat16),
+        ("packed", 16, "rowpad", torch.bfloat16),
     ],
 )
-def test_decode_writes_non_contiguous_caller_output(route, B, window, state_dtype):
-    """A caller output of the documented shape but another layout (a token
-    window buf[:, :T] or a head window buf[:, :, :HV]) is written exactly like
-    a contiguous one, and the caller's tensor is the output returned. B * HV
-    stays below the one-warp threshold, so T=1 runs the grouped kernel."""
+def test_decode_writes_caller_output_window(route, B, window, state_dtype):
+    """A caller output of the documented shape but another layout is written
+    exactly like a contiguous one, and the caller's tensor is the output
+    returned: the kernel writes it in place when it addresses the layout, and
+    otherwise writes a compact buffer copied into it."""
     inputs, kwargs, pool = _caller_output_route(route, B, state_dtype)
     v = inputs[2]
     pool_ref = pool.clone()
     ref, _ = recurrent_kda(
         *inputs, initial_state=pool_ref, output=torch.empty_like(v), **kwargs
     )
-    n0, n1, HV, V = v.shape
-    if window == "token":
-        buf = torch.full((n0, n1 + 2, HV, V), float("nan"), device=v.device).to(v.dtype)
-        out, tail = buf[:, :n1], buf[:, n1:]
-    else:
-        buf = torch.full((n0, n1, 2 * HV, V), float("nan"), device=v.device).to(v.dtype)
-        out, tail = buf[:, :, :HV], buf[:, :, HV:]
-    assert not out.is_contiguous()
+    buf, out = _caller_output_window(v.shape, v.dtype, window)
+    inside = torch.zeros(buf.shape, dtype=torch.bool, device=buf.device)
+    inside.as_strided(out.shape, out.stride(), out.storage_offset()).fill_(True)
     res, _ = recurrent_kda(*inputs, initial_state=pool, output=out, **kwargs)
     assert res.data_ptr() == out.data_ptr() and res.stride() == out.stride()
     assert_close("caller_output", ref, out, atol=0, rtol=0)
-    assert torch.isnan(tail).all()
+    assert torch.isnan(buf[~inside]).all()
     assert torch.equal(pool, pool_ref)
 
 
-@pytest.mark.parametrize("route", ["dense", "packed", "spec"])
+@pytest.mark.parametrize("route", ["dense", "packed", "spec", "t1_fast_path"])
 @pytest.mark.parametrize("bad", ["dtype", "shape", "device"])
 def test_decode_refuses_mismatched_caller_output(route, bad):
     """An output of another dtype, shape or device is refused before the state
     is touched, not replaced by a new tensor."""
-    inputs, kwargs, pool = _caller_output_route(route, 4)
+    if route == "t1_fast_path":
+        inputs, kwargs, pool = _caller_output_route("dense", 4, H=12)
+    else:
+        inputs, kwargs, pool = _caller_output_route(route, 4)
     v = inputs[2]
     shape = (v.shape[0] + 1, *v.shape[1:]) if bad == "shape" else v.shape
     out = torch.full(

@@ -930,6 +930,8 @@ def _run_frozen_recurrent_kda(
     from .kda_kernels.kda_decode_wy_output_only import (
         _dummy_f32,
         kda_recoverssm_verify as _packed_frozen_verify,
+        output_only_writes,
+        recoverssm_output_layout_error,
     )
 
     # A caller output is written and returned, never replaced: the kernels
@@ -946,8 +948,8 @@ def _run_frozen_recurrent_kda(
 
     if cu_seqlens is None and not want_caches:
         # Batched [B, T, ...] frozen decode without verify caches. Its kernels
-        # write a contiguous [B, T, HV, V] output.
-        out_buf = output if output is None or output.is_contiguous() else None
+        # write a contiguous, 16 B-aligned [B, T, HV, V] output.
+        out_buf = output if output is None or output_only_writes(output) else None
         out = _run_kda_output_only(
             q=q,
             k=k,
@@ -1038,6 +1040,11 @@ def _run_frozen_recurrent_kda(
         # Batched call without caches but through the packed kernel is not
         # reachable (handled above); guard for completeness.
         raise AssertionError("unreachable: packed path without caches")
+    # An output layout the verify kernel cannot write (e.g. a feature window
+    # buf[..., :V] or an unaligned base) is written through a compact buffer,
+    # copied into the caller's output below.
+    if outp is not None and recoverssm_output_layout_error(outp) is not None:
+        outp = None
     H = qp.shape[2]
     K_dim = qp.shape[3]
     A_log_eff = A_log if A_log is not None else _dummy_f32(device, H)

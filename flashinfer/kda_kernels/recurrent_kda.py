@@ -100,6 +100,11 @@ _T1_FAST_PATH_HEADS = 12
 _T1_FAST_PATH_HEAD_DIM = 128
 _T1_FAST_PATH_LOWER_BOUND = -5.0
 
+# Base alignment (bytes) the compiled one-warp and grouped kernels assume for
+# their tensors; the launch refuses a less aligned data pointer.
+_ONE_WARP_ASSUMED_ALIGN = 32
+_GROUPED_ASSUMED_ALIGN = 16
+
 
 @functools.cache
 def _t1_fast_path_dummy_params(device_index: int):
@@ -1002,7 +1007,7 @@ def _get_grouped_compiled(
 
         def dyn(t, ld):
             return from_dlpack(
-                t, assumed_align=16, enable_tvm_ffi=True
+                t, assumed_align=_GROUPED_ASSUMED_ALIGN, enable_tvm_ffi=True
             ).mark_layout_dynamic(leading_dim=ld)
 
         def compile_fn():
@@ -1183,7 +1188,7 @@ def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS, state_dtype=cute.BFloat16):
         return cute.runtime.make_fake_compact_tensor(
             dtype,
             shape,
-            assumed_align=32,
+            assumed_align=_ONE_WARP_ASSUMED_ALIGN,
             stride_order=tuple(reversed(range(len(shape)))),
         )
 
@@ -1924,22 +1929,59 @@ def _run_flash_kda_decode(
 
 def _check_caller_output(
     output: Optional[torch.Tensor],
-    shape: tuple,
+    shapes: tuple,
     dtype: torch.dtype,
     device: torch.device,
 ) -> None:
     """Refuse a caller ``output`` the decode cannot write: one of another
-    shape, dtype or device is never silently replaced by a new tensor."""
+    shape (``shapes`` lists the accepted ones), dtype or device is never
+    silently replaced by a new tensor."""
     if output is not None and (
-        tuple(output.shape) != tuple(shape)
+        tuple(output.shape) not in {tuple(shape) for shape in shapes}
         or output.dtype != dtype
         or output.device != device
     ):
         raise ValueError(
-            f"output must be a {dtype} tensor of shape {list(shape)} on {device}, "
+            f"output must be a {dtype} tensor of shape "
+            f"{' or '.join(str(list(shape)) for shape in shapes)} on {device}, "
             f"got a {output.dtype} tensor of shape {list(output.shape)} on "
             f"{output.device}"
         )
+
+
+def _one_warp_writes(out: torch.Tensor) -> bool:
+    """The one-warp kernel declares its output compact (``_make_compile_inputs``)
+    with symbolic batch and head counts: it writes ``out`` in place when the
+    (head, value) strides are ``(V, 1)``, the stride of every other dimension
+    longer than 1 is a multiple of V (not necessarily the compact one), and the
+    base is aligned."""
+    V = out.shape[-1]
+    return (
+        tuple(out.stride()[-2:]) == (V, 1)
+        and all(
+            stride % V == 0
+            for size, stride in zip(out.shape[:-2], out.stride()[:-2], strict=True)
+            if size > 1
+        )
+        and out.data_ptr() % _ONE_WARP_ASSUMED_ALIGN == 0
+    )
+
+
+def _grouped_writes(out: torch.Tensor) -> bool:
+    """The grouped kernel addresses its packed ``[1, tokens, HV, V]`` output as
+    compact from an aligned base."""
+    return out.is_contiguous() and out.data_ptr() % _GROUPED_ASSUMED_ALIGN == 0
+
+
+def _launch_output(out: torch.Tensor, writes_in_place: bool, zero: bool = False):
+    """The buffer a kernel launch writes for ``out``, and the tensor to copy it
+    into after the launch: ``(out, None)`` when the kernel addresses ``out``'s
+    layout, else a compact buffer of its shape (zeroed when the kernel leaves
+    rows unwritten) and ``out``."""
+    if writes_in_place:
+        return out, None
+    make = torch.zeros if zero else torch.empty
+    return make(out.shape, dtype=out.dtype, device=out.device), out
 
 
 def _finish_caller_output(
@@ -2151,6 +2193,21 @@ def run_recurrent_kda(
         if lower_bound >= 0.0:
             raise ValueError("lower_bound must be negative")
 
+    # One acceptance rule for a caller output on every route, the T=1 fast
+    # path included, checked before any kernel runs; the route's kernel then
+    # writes it in place or through a compact buffer copied into it.
+    if output is not None:
+        out_shapes: tuple[tuple[int, ...], ...]
+        if num_spec_tokens is None:
+            out_shapes = ((B, T, HV, V),)
+        elif cu_seqlens is not None:
+            num_seqs = cu_seqlens.shape[0] - 1
+            out_shapes = ((1, num_seqs * (1 + num_spec_tokens), HV, V),)
+        else:  # batched [B, 1+S, ...], or its packed [1, B*(1+S), ...] form
+            T_spec = 1 + num_spec_tokens
+            out_shapes = ((B, T_spec, HV, V), (1, B * T_spec, HV, V))
+        _check_caller_output(output, out_shapes, q.dtype, device)
+
     if (
         T == 1
         and H == HV == _T1_FAST_PATH_HEADS
@@ -2276,10 +2333,8 @@ def run_recurrent_kda(
         # The kernels write the packed output with one token stride. A batched
         # caller output whose batch stride is not 1+S token strides (e.g. a
         # token window buf[:, :1+S]) has no packed view: it is written through
-        # a packed buffer and copied back at return. A packed [1, B*T, HV, V]
-        # output is checked with the packed form below.
+        # a packed buffer and copied back at return.
         if output is not None and output.shape != (1, B * T_spec, HV, V):
-            _check_caller_output(output, batched_out_shape, q.dtype, device)
             try:
                 output = output.view(1, B * T_spec, HV, V)
             except RuntimeError:
@@ -2356,7 +2411,6 @@ def run_recurrent_kda(
         if num_spec_tokens is not None:
             # The grouped-CTA kernel defines padded and orphan output positions,
             # so reuse the caller buffer without a separate zero-fill launch.
-            _check_caller_output(output, (1, N * NUM_TOKENS, HV, V), q.dtype, device)
             if output is not None:
                 out_buf = output
             else:
@@ -2365,7 +2419,6 @@ def run_recurrent_kda(
                 )
         else:
             zero_padded_output = use_one_warp and K == 128 and v.shape[1] == N
-            _check_caller_output(output, v.shape, q.dtype, device)
             if output is not None:
                 # D128 one-warp writes inactive rows itself. D64 one-warp still
                 # needs the fill; the grouped path defines every output slot.
@@ -2424,7 +2477,6 @@ def run_recurrent_kda(
             state = initial_state
         else:
             state = initial_state.contiguous()
-        _check_caller_output(output, (B, 1, HV, V), q.dtype, device)
         if output is not None:
             out_buf = output
         else:
@@ -2696,6 +2748,12 @@ def run_recurrent_kda(
             HAS_NAT,
             1 if state.dtype == torch.float32 else 0,
         )
+        # Rows the kernel does not write were zero-filled above (D64 packed).
+        out_one_warp, out_into = _launch_output(
+            out_buf,
+            _one_warp_writes(out_buf),
+            zero=cu_seqlens_i32 is not None and not zero_padded_output,
+        )
         compiled(
             q,
             k,
@@ -2707,7 +2765,7 @@ def run_recurrent_kda(
             initial_state_indices.to(torch.int32).contiguous()
             if initial_state_indices is not None
             else dc["i32_1"],
-            out_buf,
+            out_one_warp,
             A_log if A_log is not None else dc["f32_1"],
             dt_bias if dt_bias is not None else dc["f32_1"],
             cu_seqlens_i32 if cu_seqlens_i32 is not None else dc["i32_1"],
@@ -2717,6 +2775,8 @@ def run_recurrent_kda(
             1e-6,
             lower_bound if lower_bound is not None else 0.0,
         )
+        if out_into is not None:
+            out_into.copy_(out_one_warp)
     else:
         # Normalize both dense and indexed calls to the grouped kernel's packed
         # token axis. Only a non-contiguous gate requires materialization.
@@ -2727,16 +2787,12 @@ def run_recurrent_kda(
         if not g_grouped.is_contiguous():
             g_grouped = g_grouped.contiguous()
         beta_grouped = beta.reshape(1, -1, HV)
+        # A caller output of another layout (a token or head window) is
+        # written through a compact buffer and copied into it after the launch.
         out_grouped = out_buf.reshape(1, -1, HV, V)
-        # The grouped kernel writes its output as compact [tokens, HV, V]. A
-        # caller output of another layout (a token or head window) is written
-        # through a compact buffer and copied into it after the launch.
-        out_strided = None
-        if not out_grouped.is_contiguous():
-            out_strided = out_grouped
-            out_grouped = torch.empty(
-                out_strided.shape, device=device, dtype=out_strided.dtype
-            )
+        out_grouped, out_into = _launch_output(
+            out_grouped, _grouped_writes(out_grouped)
+        )
 
         # The grouped kernel always uses packed sequence metadata. Cache the
         # identity forms needed by dense standard decode and optional sources.
@@ -2836,8 +2892,8 @@ def run_recurrent_kda(
             float(lower_bound if lower_bound is not None else 0.0),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
-        if out_strided is not None:
-            out_strided.copy_(out_grouped)
+        if out_into is not None:
+            out_into.copy_(out_grouped)
 
     if cu_seqlens_i32 is None and copy_back_indices is not None:
         initial_state[copy_back_indices] = state

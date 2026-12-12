@@ -2162,6 +2162,12 @@ def _compile_options(device: torch.device) -> tuple:
     return (cute.GPUArch(f"sm_{major}{minor}a"),) if major == 12 else ()
 
 
+def output_only_writes(out: torch.Tensor) -> bool:
+    """Whether :func:`kda_wy_output_only` writes ``out`` in place: both of its
+    kernels address the output as compact from a 16 B-aligned base."""
+    return out.is_contiguous() and out.data_ptr() % 16 == 0
+
+
 def kda_wy_output_only(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2210,9 +2216,9 @@ def kda_wy_output_only(
             ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`` gate;
             otherwise the softplus gate. Only with ``use_gate_in_kernel``.
         beta_is_logit: apply sigmoid to beta inside the kernel.
-        output: optional preallocated contiguous ``[B, T, HV, 128]`` bf16
-            output; any other shape, dtype, device or layout raises
-            ``ValueError``.
+        output: optional preallocated contiguous, 16 B-aligned
+            ``[B, T, HV, 128]`` bf16 output; any other shape, dtype, device or
+            layout raises ``ValueError``.
 
     Returns:
         ``[B, T, HV, 128]`` bf16 output.
@@ -2317,13 +2323,13 @@ def kda_wy_output_only(
             output.shape != (B, T_in, HV, V_dim)
             or output.dtype != torch.bfloat16
             or output.device != device
-            or not output.is_contiguous()
+            or not output_only_writes(output)
         ):
             raise ValueError(
-                f"output must be a contiguous bf16 [B={B}, T={T_in}, HV={HV}, "
-                f"V={V_dim}] tensor on {device}, got a {output.dtype} tensor of "
-                f"shape {list(output.shape)} and strides {list(output.stride())} "
-                f"on {output.device}"
+                f"output must be a contiguous, 16 B-aligned bf16 [B={B}, T={T_in}, "
+                f"HV={HV}, V={V_dim}] tensor on {device}, got a {output.dtype} "
+                f"tensor of shape {list(output.shape)} and strides "
+                f"{list(output.stride())} on {output.device}"
             )
         out_t = output
     else:
@@ -2565,6 +2571,28 @@ NULL_BLOCK_ID = 0  # matches vllm.v1.attention.backends.utils.NULL_BLOCK_ID
 _MAX_ROW_STRIDE = 1 << 26
 
 
+def recoverssm_output_layout_error(out: torch.Tensor) -> Optional[str]:
+    """Why :func:`kda_recoverssm_verify` cannot write ``out``
+    ``[1, tokens, heads, V]`` in place, or ``None`` when it can: output rows
+    are stored as 16 B vectors at one token stride, with compact heads."""
+    total_tokens, value_dim = out.shape[1], out.shape[3]
+    if out.stride()[2:] != (value_dim, 1):
+        return "KDA RecoverSSM output heads must be contiguous"
+    if out.data_ptr() % 16 != 0:
+        return "KDA RecoverSSM out must be 16B-aligned"
+    if total_tokens > 1 and out.stride(1) % 8 != 0:
+        return (
+            "KDA RecoverSSM out token stride must be a multiple of 8 "
+            f"elements (16B); got {out.stride(1)}"
+        )
+    if total_tokens > 1 and out.stride(1) >= _MAX_ROW_STRIDE:
+        return (
+            "KDA RecoverSSM token / cache-position strides must be below "
+            f"{_MAX_ROW_STRIDE} elements"
+        )
+    return None
+
+
 def kda_recoverssm_verify(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2666,12 +2694,13 @@ def kda_recoverssm_verify(
         out = torch.empty_like(v)
     if out.shape != v.shape:
         raise ValueError("KDA RecoverSSM output shape is incompatible")
-    if out.stride()[2:] != (value_dim, 1):
-        raise ValueError("KDA RecoverSSM output heads must be contiguous")
     if out.dtype != v.dtype:
         raise ValueError("KDA RecoverSSM output must match the activation dtype")
+    out_error = recoverssm_output_layout_error(out)
+    if out_error is not None:
+        raise ValueError(out_error)
     # q/k/v/gate rows are loaded and output rows stored as 16 B vectors.
-    for name, t_ in (("q", q), ("k", k), ("v", v), ("gate", raw_g), ("out", out)):
+    for name, t_ in (("q", q), ("k", k), ("v", v), ("gate", raw_g)):
         if t_.data_ptr() % 16 != 0:
             raise ValueError(f"KDA RecoverSSM {name} must be 16B-aligned")
         if total_tokens > 1 and t_.stride(1) % 8 != 0:
@@ -2681,7 +2710,7 @@ def kda_recoverssm_verify(
             )
     row_strides = [0]
     if total_tokens > 1:
-        row_strides += [t_.stride(1) for t_ in (q, k, v, raw_g, raw_beta, out)]
+        row_strides += [t_.stride(1) for t_ in (q, k, v, raw_g, raw_beta)]
     if spec_query_len > 1:
         row_strides += [correction_cache.stride(2), kg_cache.stride(2)]
     if max(row_strides) >= _MAX_ROW_STRIDE:
