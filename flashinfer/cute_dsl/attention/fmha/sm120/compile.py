@@ -320,8 +320,8 @@ def compile_sm120_fmha_fp8_ragged_kernel(
     from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
     device = torch.device(device)
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        raise RuntimeError("SM120 PRIMS FMHA compilation requires SM120")
+    if torch.cuda.get_device_capability(device)[0] != 12:
+        raise RuntimeError("SM120 PRIMS FMHA compilation requires an SM12x GPU")
     kernel_name = (
         f"ragged_{_dtype_name(in_dtype)}_{_dtype_name(out_dtype)}"
         f"_hq{num_qo_heads}_hkv{num_kv_heads}_d{head_dim}"
@@ -329,25 +329,27 @@ def compile_sm120_fmha_fp8_ragged_kernel(
         f"_lse{int(with_lse)}_balanced{int(balanced_scheduler)}"
         f"_skip{int(enable_skip_softmax)}"
     )
-    return build_and_load_cute_dsl_kernel(
-        "sm120_prims_fmha_fp8",
-        kernel_name,
-        lambda: _compile_sm120_fmha_fp8_ragged_kernel(
-            in_dtype,
-            out_dtype,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-            is_causal,
-            kv_tile,
-            q_tile,
-            device,
-            with_lse,
-            balanced_scheduler,
-            enable_skip_softmax,
-        ),
-        extra_key_files=_cache_key_files(),
-    )
+    # The cache key and the build target come from the current device.
+    with torch.cuda.device(device):
+        return build_and_load_cute_dsl_kernel(
+            "sm120_prims_fmha_fp8",
+            kernel_name,
+            lambda: _compile_sm120_fmha_fp8_ragged_kernel(
+                in_dtype,
+                out_dtype,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                is_causal,
+                kv_tile,
+                q_tile,
+                device,
+                with_lse,
+                balanced_scheduler,
+                enable_skip_softmax,
+            ),
+            extra_key_files=_cache_key_files(),
+        )
 
 
 @functools.cache
@@ -373,8 +375,8 @@ def compile_sm120_fmha_fp8_paged_kernel(
     from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
     device = torch.device(device)
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        raise RuntimeError("SM120 PRIMS FMHA compilation requires SM120")
+    if torch.cuda.get_device_capability(device)[0] != 12:
+        raise RuntimeError("SM120 PRIMS FMHA compilation requires an SM12x GPU")
     kernel_name = (
         f"paged_hnd_{_dtype_name(in_dtype)}_{_dtype_name(out_dtype)}"
         f"_hq{num_qo_heads}_hkv{num_kv_heads}_d{head_dim}"
@@ -385,25 +387,27 @@ def compile_sm120_fmha_fp8_paged_kernel(
         + ("_kvsplit" if with_kv_tile_ranges else "")
         + (f"_gqa{gqa_pack_size}" if gqa_pack_size > 1 else "")
     )
-    return build_and_load_cute_dsl_kernel(
-        "sm120_prims_fmha_fp8",
-        kernel_name,
-        lambda: _compile_sm120_fmha_fp8_paged_kernel(
-            in_dtype,
-            out_dtype,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-            is_causal,
-            kv_tile,
-            q_tile,
-            num_tokens_per_page,
-            device,
-            with_lse,
-            balanced_scheduler,
-            enable_skip_softmax,
-            with_kv_tile_ranges,
-            gqa_pack_size,
-        ),
-        extra_key_files=_cache_key_files(),
-    )
+    # The cache key and the build target come from the current device.
+    with torch.cuda.device(device):
+        return build_and_load_cute_dsl_kernel(
+            "sm120_prims_fmha_fp8",
+            kernel_name,
+            lambda: _compile_sm120_fmha_fp8_paged_kernel(
+                in_dtype,
+                out_dtype,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                is_causal,
+                kv_tile,
+                q_tile,
+                num_tokens_per_page,
+                device,
+                with_lse,
+                balanced_scheduler,
+                enable_skip_softmax,
+                with_kv_tile_ranges,
+                gqa_pack_size,
+            ),
+            extra_key_files=_cache_key_files(),
+        )

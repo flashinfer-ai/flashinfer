@@ -82,9 +82,9 @@ def _cutlass_dtype(torch_dtype: torch.dtype):
 
 def _check_sm120(device: torch.device) -> None:
     major, minor = torch.cuda.get_device_capability(device)
-    if not (major == 12 and minor == 0):
+    if major != 12:
         raise RuntimeError(
-            f"SM120 FMHA kernel requires SM120 GPU (compute capability 12.0), "
+            f"SM120 FMHA kernel requires an SM12x GPU (compute capability 12.x), "
             f"got {major}.{minor}"
         )
 
