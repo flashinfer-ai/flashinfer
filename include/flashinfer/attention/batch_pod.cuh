@@ -359,27 +359,27 @@ cudaError_t BatchPODWithKVCacheTensorDispatched(PrefillParams prefill_params,
           // Post-kernel stuff for split-kv prefill
           if (tmp_v_p != nullptr) {
             if constexpr (PrefillAttentionVariant::use_softmax) {
-              FLASHINFER_CUDA_CALL(VariableLengthMergeStates(
+              FLASHINFER_CUDA_CALL(VariableLengthMergeStatesDispatched<HEAD_DIM_VO>(
                   tmp_v_p, tmp_s_p, prefill_params.merge_indptr, o_p, lse_p,
                   prefill_params.max_total_num_rows, prefill_params.total_num_rows, num_qo_heads,
-                  HEAD_DIM_VO, enable_pdl, stream));
+                  enable_pdl, stream));
             } else {
-              FLASHINFER_CUDA_CALL(VariableLengthAttentionSum(
+              FLASHINFER_CUDA_CALL(VariableLengthAttentionSumDispatched<HEAD_DIM_VO>(
                   tmp_v_p, prefill_params.merge_indptr, o_p, prefill_params.max_total_num_rows,
-                  prefill_params.total_num_rows, num_qo_heads, HEAD_DIM_VO, enable_pdl, stream));
+                  prefill_params.total_num_rows, num_qo_heads, enable_pdl, stream));
             }
           }
           // Post-kernel stuff for split-kv decode
           if (tmp_v_d != nullptr) {
             if constexpr (DecodeAttentionVariant::use_softmax) {
-              FLASHINFER_CUDA_CALL(VariableLengthMergeStates(
+              FLASHINFER_CUDA_CALL(VariableLengthMergeStatesDispatched<HEAD_DIM_VO>(
                   tmp_v_d, tmp_s_d, decode_params.merge_indptr, o_d, lse_d,
                   decode_params.max_total_num_rows, decode_params.total_num_rows, num_qo_heads,
-                  HEAD_DIM_VO, enable_pdl, stream));
+                  enable_pdl, stream));
             } else {
-              FLASHINFER_CUDA_CALL(VariableLengthAttentionSum(
+              FLASHINFER_CUDA_CALL(VariableLengthAttentionSumDispatched<HEAD_DIM_VO>(
                   tmp_v_d, decode_params.merge_indptr, o_d, decode_params.max_total_num_rows,
-                  decode_params.total_num_rows, num_qo_heads, HEAD_DIM_VO, enable_pdl, stream));
+                  decode_params.total_num_rows, num_qo_heads, enable_pdl, stream));
             }
           }
         }
