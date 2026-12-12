@@ -1017,6 +1017,65 @@ def test_sm90_nvfp4_cuda_matches_triton(offset_scales, monkeypatch) -> None:
 
 
 @pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
+@pytest.mark.parametrize("groups,capacity", [(17, 1 << 20), (65, 3073), (257, 3073)])
+@torch.inference_mode()
+def test_sm90_nvfp4_ragged_score_replay(groups, capacity, monkeypatch) -> None:
+    """Exercise partial panels and rounded CTA runs at all three minimum run sizes."""
+    torch.manual_seed(42)
+    rows, pages = 3, 128
+    query, query_scales = rows_of("nvfp4", groups * rows)
+    keys, scales = rows_of("nvfp4", pages * 64)
+    table = torch.randint(
+        pages, (groups, -(-capacity // 64)), dtype=torch.int32, device="cuda"
+    )
+    lengths = torch.zeros(groups, dtype=torch.int32, device="cuda")
+    mapping = torch.arange(groups, device="cuda", dtype=torch.int32).flip(0)
+    requests = mapping.clone()
+    scores = torch.empty(groups * rows, capacity, device="cuda")
+
+    def run(out):
+        indexer_scores(
+            query,
+            keys.view(pages, 64, 64),
+            table,
+            lengths,
+            requests=requests,
+            scores=out,
+            query_scales=query_scales,
+            key_scales=scales.view(pages, 64, 8),
+        )
+
+    run(scores)
+    graph = torch.cuda.CUDAGraph()
+    module = indexer._sm90_module()
+    calls = []
+
+    def record_module():
+        calls.append("cuda")
+        return module
+
+    with monkeypatch.context() as capture:
+        capture.setattr(indexer, "_sm90_module", record_module)
+        with torch.cuda.graph(graph):
+            run(scores)
+        assert calls == ["cuda"]
+    monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
+    for live in (
+        [0] * (groups - 1) + [capacity],
+        [capacity - 1, 0, 1, 63, 64, 65, 257] + [0] * (groups - 7),
+        [capacity // 4 + 1] + [1] * (groups - 1),
+        [min(capacity, 191 * 256 - 1)] * (groups - 1) + [1],
+    ):
+        lengths.copy_(torch.tensor(live, dtype=torch.int32))
+        requests.copy_(mapping.masked_fill(lengths == 0, 2**31 - 1))
+        scores.fill_(-torch.inf)
+        graph.replay()
+        expected = torch.full_like(scores, -torch.inf)
+        run(expected)
+        assert torch.equal(scores.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
 @pytest.mark.parametrize("repair", [False, True])
 @torch.inference_mode()
 def test_sm90_select_rejects_misaligned_candidates(repair) -> None:

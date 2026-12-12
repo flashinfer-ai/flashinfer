@@ -33,6 +33,7 @@
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -933,16 +934,21 @@ __global__ void __launch_bounds__(kThreads, 1) repair_kernel(const Params p) {
 }
 
 // The decode scorer: scores of groups of 1 to 8 query rows against their request's paged keys,
-// with the Triton scorer's MMAs, so its scores bit for bit: mma.sync m16n8k16 with the group's rows
-// (padded to 16 with zeros) as A and 8 keys as B, in Triton's K order for 8-bit-sourced FP16
+// with the Triton scorer's arithmetic. Put 16 keys in A and up to 8 queries in B so no MMA
+// computes a second, unused half of the query tile. Keep Triton's K order for 8-bit-sourced FP16
 // operands (kWidth 8). k-step 4b + s (b, s < 4) holds, in lane c's slots 2c and 2c + 1, the two
 // values of byte 32b + 4c + s, and in slots 2c + 8 and 2c + 9 those of byte 32b + 16 + 4c + s. So
 // lane c needs words c, c + 4, c + 8 and c + 12 of a row, and byte s of each feeds k-step s.
 // A warp scores a 64-key page per iteration.
 constexpr int kScoreWarps = 4;
-constexpr int kScorePages = 8;  // pages per CTA
+constexpr int kScoreStep = kScoreWarps * kPage;
+constexpr int kScoreGroups = 16;    // groups sharing a CTA budget
+constexpr int kScoreBudget = 1024;  // enough CTAs for multiple waves on Hopper
+constexpr int kTwoStepGroups = 64;
+constexpr int kFourStepGroups = 256;
 
 struct ScoreParams {
+  int32_t groups, min_steps;
   const uint8_t* query;
   const uint8_t* query_scales;
   const uint8_t* keys;
@@ -961,49 +967,79 @@ struct ScoreParams {
 // 4b + s) from its words c + 8b and c + 8b + 4, with scale bytes 2b + c / 2 and 2b + 2 + c / 2.
 __device__ __forceinline__ void decode_operand(const uint32_t (&words)[4], uint2 scales, int c,
                                                uint32_t (&low)[8], uint32_t (&high)[8]) {
+  // Lane c uses even or odd scale bytes. Convert two scales per instruction and broadcast
+  // each FP16 half to the four packed pairs that share it.
+  const uint32_t bytes = __byte_perm(scales.x, scales.y, 0x6420 + (c / 2) * 0x1111);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {  // word c + 4i: b = i / 2, slots low (i even) or high (i odd)
-    const uint32_t word = i < 2 ? scales.x : scales.y;
-    const uint32_t scale = scale_pair((word >> (8 * (2 * (i & 1) + c / 2))) & 0xFF);
-    const uint4 pairs = decode8(words[i], scale, scale);
-    uint32_t(&out)[8] = (i & 1) ? high : low;
-    const int t = 4 * (i / 2);
-    out[t] = pairs.x;
-    out[t + 1] = pairs.y;
-    out[t + 2] = pairs.z;
-    out[t + 3] = pairs.w;
+  for (int b = 0; b < 2; ++b) {
+    const uint16_t two = bytes >> (16 * b);
+    uint32_t fp;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(fp) : "h"(two));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(fp) : "r"(0x54005400u));  // times 2**6
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint32_t scale = __byte_perm(fp, fp, i ? 0x3232 : 0x1010);
+      const uint4 pairs = decode8(words[2 * b + i], scale, scale);
+      uint32_t(&out)[8] = i ? high : low;
+      out[4 * b] = pairs.x;
+      out[4 * b + 1] = pairs.y;
+      out[4 * b + 2] = pairs.z;
+      out[4 * b + 3] = pairs.w;
+    }
   }
 }
 
-__device__ __forceinline__ void mma_m16n8k16(float (&d)[4], uint32_t a0, uint32_t a2, uint32_t b0,
-                                             uint32_t b1) {
-  // Rows 8 to 15 of A (a1, a3) are the zero padding.
+__device__ __forceinline__ void mma_m16n8k16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2,
+                                             uint32_t a3, uint32_t b0, uint32_t b1) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
       "{%8, %9}, {%0, %1, %2, %3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScoreParams p) {
-  const int group = blockIdx.x;
-  const int length = p.lengths[group];
-  const int first_page = blockIdx.y * kScorePages;
-  if (first_page * kPage >= length) return;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  // The score width is a graph capacity. Share CTAs according to device lengths so one
+  // long request can use the whole grid of its panel even if its neighbors are empty.
+  const int base = kScoreGroups * blockIdx.x;
+  const bool valid = lane < kScoreGroups && base + lane < p.groups;
+  const int n = valid ? p.lengths[base + lane] : 0;
+  const int request_id = n > 0 ? p.requests[base + lane] : 0;
+  const int steps = n > 0 ? 1 + (n - 1) / kScoreStep : 0;
+  const int total = __reduce_add_sync(0xffffffff, steps);
+  if (blockIdx.y >= total) return;
+
+  // The sum of unrounded block counts is at most kScoreBudget. Rounding each group's
+  // count up needs at most one extra CTA per group. Each warp computes the same prefix sums.
+  const unsigned chunk = max(p.min_steps, (total + kScoreBudget - 1) / kScoreBudget);
+  const int count = (steps + chunk - 1) / chunk;
+  int end = count;
+#pragma unroll
+  for (int i = 1; i < kScoreGroups; i *= 2) {
+    const int other = __shfl_up_sync(0xffffffff, end, i);
+    if (lane >= i) end += other;
+  }
+  const unsigned mask = __ballot_sync(0xffffffff, lane < kScoreGroups && end > blockIdx.y);
+  if (!mask) return;
+  const int owner = __ffs(mask) - 1;
+  const int group = base + owner;
+  const int length = __shfl_sync(0xffffffff, n, owner);
+  const int run = kScoreWarps * chunk;
+  const int first_page = (blockIdx.y - __shfl_sync(0xffffffff, end - count, owner)) * run;
   const int g = lane / 4, c = lane % 4;
-  const int64_t request = p.requests[group];
+  const int64_t request = __shfl_sync(0xffffffff, request_id, owner);
   const int32_t* pages = p.block_table + request * p.block_table_stride;
 
-  uint32_t a0[8] = {}, a2[8] = {};  // query row g
+  uint32_t q_low[8] = {}, q_high[8] = {};  // query row g
   if (g < p.rows) {
     const int64_t row = static_cast<int64_t>(group) * p.rows + g;
     const uint32_t* v = reinterpret_cast<const uint32_t*>(p.query + row * kPacked);
     const uint32_t words[4] = {v[c], v[c + 4], v[c + 8], v[c + 12]};
-    decode_operand(words, *reinterpret_cast<const uint2*>(p.query_scales + row * kScales), c, a0,
-                   a2);
+    decode_operand(words, *reinterpret_cast<const uint2*>(p.query_scales + row * kScales), c, q_low,
+                   q_high);
   }
-  const int last_page = min(first_page + kScorePages, (length + kPage - 1) / kPage);
+  const int last_page = min(first_page + run, 1 + (length - 1) / kPage);
   for (int page = first_page + warp; page < last_page; page += kScoreWarps) {
     const int64_t block = pages[page];
     const uint8_t* values = p.keys + block * p.key_page_stride + g * p.key_row_stride;
@@ -1019,24 +1055,25 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {  // keys 16j to 16j + 15 of the page
-      float d[2][4] = {};
+      uint32_t low[2][8], high[2][8];
 #pragma unroll
-      for (int h = 0; h < 2;
-           ++h) {  // keys 16j + 8h to 16j + 8h + 7: B column g is row 16j + 8h + g
-        uint32_t b0[8], b1[8];
-        decode_operand(words[2 * j + h], scales[2 * j + h], c, b0, b1);
-#pragma unroll
-        for (int t = 0; t < 8; ++t) mma_m16n8k16(d[h], a0[t], a2[t], b0[t], b1[t]);
+      for (int h = 0; h < 2; ++h) {
+        decode_operand(words[2 * j + h], scales[2 * j + h], c, low[h], high[h]);
       }
-      // d[h][0], d[h][1]: query row g, keys 16j + 8h + 2c and + 1.
-      if (g < p.rows) {
-        float* out = p.scores + (static_cast<int64_t>(group) * p.rows + g) * p.scores_stride;
+      float d[4] = {};
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int key = page * kPage + 16 * j + 8 * h + 2 * c;
-          if (key < length) out[key] = d[h][0];
-          if (key + 1 < length) out[key + 1] = d[h][1];
-        }
+      for (int t = 0; t < 8; ++t) {
+        mma_m16n8k16(d, low[0][t], low[1][t], high[0][t], high[1][t], q_low[t], q_high[t]);
+      }
+      // Lane (g, c) owns keys g and g + 8 of this tile for queries 2c and 2c + 1.
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        if (2 * c + q >= p.rows) continue;
+        const int64_t row = static_cast<int64_t>(group) * p.rows + 2 * c + q;
+        float* out = p.scores + row * p.scores_stride;
+        const int key = page * kPage + 16 * j + g;
+        if (key < length) out[key] = d[q];
+        if (key + 8 < length) out[key + 8] = d[q + 2];
       }
     }
   }
@@ -1191,10 +1228,17 @@ void sdsa_score_nvfp4(TensorView query, TensorView query_scales, TensorView key_
   p.requests = static_cast<const int32_t*>(requests.data_ptr());
   p.scores = static_cast<float*>(scores.data_ptr());
   p.scores_stride = scores.stride(0);
-  const int groups = static_cast<int>(requests.size(0));
-  p.rows = static_cast<int32_t>(scores.size(0) / groups);
-  const int64_t ctas = (scores.size(1) + kScorePages * kPage - 1) / (kScorePages * kPage);
-  score_kernel<<<dim3(groups, static_cast<unsigned>(ctas)), 32 * kScoreWarps, 0,
+  p.groups = static_cast<int32_t>(requests.size(0));
+  p.rows = static_cast<int32_t>(scores.size(0) / p.groups);
+  const int panels = (p.groups + kScoreGroups - 1) / kScoreGroups;
+  // Many groups (notably prefill samples) provide enough parallelism to amortize
+  // each query load across more pages. The host bound must round up per group.
+  p.min_steps = p.groups >= kFourStepGroups ? 4 : (p.groups >= kTwoStepGroups ? 2 : 1);
+  const int keys = kScoreStep * p.min_steps;
+  const int64_t runs = (scores.size(1) + keys - 1) / keys;
+  const int64_t ctas =
+      std::min<int64_t>(runs * std::min(p.groups, kScoreGroups), kScoreBudget + kScoreGroups);
+  score_kernel<<<dim3(panels, static_cast<unsigned>(ctas)), 32 * kScoreWarps, 0,
                  get_stream(query.device())>>>(p);
   TVM_FFI_ICHECK_EQ(cudaGetLastError(), cudaSuccess) << "SM90 scorer launch failed";
 }
