@@ -1027,7 +1027,6 @@ def prepare_cudnn_batch_decode(
         lse=lse,
         q_len_per_req=q_len_per_req,
         sinks=sinks,
-        o_data_type=out.dtype,
     )
     bs, sinks_view = inputs.batch_size, inputs.sinks
     seq_lens_q = actual_seq_lens_q
