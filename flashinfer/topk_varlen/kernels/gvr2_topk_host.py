@@ -28,7 +28,8 @@ explicit ``--gpu-arch``; ``route()`` adds two register-kernel rungs in the
 register band by the device SM count ``sms`` instead of the hard-coded 148
 (see the inline note; DKG #61); ``run_varlen`` accepts ``pre_idx=None`` and runs
 the hint-free compiled engines (TRT-LLM #18410: identity sample, no hint loads;
-``_varlen_launcher(..., hint_free=True)``).
+``_varlen_launcher(..., hint_free=True)``). The hint-free Hopper decode
+launcher limits split fan-out for K=2048 when the grid exceeds one wave.
 FlashInfer's ``top_k_varlen(backend="gvr_2")``
 calls ``run_varlen`` below; the batch-uniform ``run``/``run_ws`` entries are
 kept for parity tests and benchmarking. Keep future diffs against upstream
@@ -94,7 +95,7 @@ _SM_COUNT = {}
 def _sm_count() -> int:
     """SM count of the CURRENT device (per-device cache). FlashInfer-local
     knob of ``route()``'s register-resident band (``wide`` / one-wave tests);
-    the streaming-path constants stay at upstream's 148 — see route()."""
+    the hint-free Hopper decode launcher also checks split-grid residency."""
     d = torch.cuda.current_device()
     v = _SM_COUNT.get(d)
     if v is None:
@@ -914,6 +915,21 @@ def _regclus_stage_out(num_rows: int, k: int, paged: bool) -> bool:
     return bool(_REGCLUS_STAGE_OUT) and paged and (k <= 1024 or num_rows >= 16)
 
 
+def _hint_free_splits(rows: int, k: int, cr: int, splits: int, sms: int, arch: str) -> int:
+    """Unpaged GVR2 decode only. Keep the upstream route and all row bounds intact."""
+    if (
+        k == 2048 and cr == 1 and splits > 4 and rows * splits > sms
+        and arch in ("sm90", "sm90a", "sm_90", "sm_90a")
+    ):
+        # On Hopper the 1024-thread split CTAs occupy one SM each. A second wave
+        # delays the last CTA that merges the row. A 64-CTA budget limits contention
+        # at low concurrency. Allow up to eight CTAs per row beyond eight rows so
+        # one long request in a ragged batch still has enough parallelism.
+        budget = min(sms, max(64, 8 * rows))
+        return max(4, budget // rows)
+    return splits
+
+
 def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page_shift=None):
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
@@ -940,7 +956,8 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    arch = _arch_token()
+    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, arch, sms)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1061,6 +1078,8 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
     rt = plan["rt"]
     r_const = rt["R"]
+    if hint_free and not paged:
+        r_const = _hint_free_splits(num_rows, k, cr, r_const, sms, arch)
     # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
     # machinery in whenever SPLIT); normalize it out of the compile key so
     # row counts differing only in that slot share one engine
@@ -2778,6 +2797,7 @@ def warmup_varlen(
     r = nn
     r_max = req_rows[-1]
     sms = _sm_count()
+    arch = _arch_token()
     while r <= r_max:
         plan_free = route(
             r, max(min(n_env_c, npad_c), int(top_k) + 1), npad_c, int(top_k), sms=sms
@@ -2798,7 +2818,10 @@ def warmup_varlen(
                 int(top_k),
                 force_main=True,
             )
-            ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
+            # Warm both the original (hinted/paged) and the hint-free split bands.
+            splits = p["rt"]["R"]
+            hf_splits = _hint_free_splits(r, int(top_k), int(compress_ratio), splits, sms, arch)
+            ekey = ("main", tuple(p["tpl"][:6]), splits, hf_splits)
         if ekey not in seen_keys:
             seen_keys.add(ekey)
             rows_list.append(r)

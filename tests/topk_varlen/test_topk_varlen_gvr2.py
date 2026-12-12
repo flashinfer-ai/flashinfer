@@ -1357,6 +1357,74 @@ def test_gvr2_k2048_register_rung_oracle(rows, n, hinted):
     _check_varlen_rows(logits, indices, n_r, top_k, values)
 
 
+def test_gvr2_hopper_split_budget():
+    splits = _host._hint_free_splits
+    assert splits(1, 2048, 1, 148, 132, "sm90") == 64
+    assert splits(8, 2048, 1, 18, 132, "sm_90a") == 8
+    assert splits(12, 2048, 1, 12, 132, "sm90") == 8
+    assert splits(24, 2048, 1, 6, 132, "sm90a") == 5
+    assert splits(28, 2048, 1, 5, 132, "sm90") == 4
+    assert splits(8, 2048, 1, 16, 132, "sm90") == 16  # already one wave
+    assert splits(8, 2048, 4, 18, 132, "sm90") == 18
+    assert splits(8, 1024, 1, 18, 132, "sm90") == 18
+    assert splits(8, 2048, 1, 18, 132, "sm100") == 18
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (9, 0)
+    or not _cute_dsl_available(),
+    reason="requires 132-SM Hopper and CuTe DSL",
+)
+def test_gvr2_hopper_hint_free_warmup_bands():
+    """At 22 and 23 rows the original plan has six splits, but only 22 fit one wave."""
+    if _host._sm_count() != 132:
+        pytest.skip("the 22/23-row boundary requires 132 SMs")
+    k, width = 2048, 196608
+    _host.warmup_varlen(k, width, num_rows_list=[22, 23])
+    for rows, hint_free, expected in ((22, True, 6), (23, True, 5), (23, False, 6)):
+        key = (rows, width, k, width, 1, 1, hint_free, None, _host._arch_token(), 132)
+        family, launch, pre, _ = _host._VARLEN_CACHE[key]
+        assert family == "main" and pre[5] == expected
+        assert _host._first_call_done(launch)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (9, 0)
+    or not _cute_dsl_available(),
+    reason="requires Hopper and CuTe DSL",
+)
+def test_gvr2_hopper_hint_free_split_replay():
+    """The SDSA indexer uses the host entry directly with a 1M score buffer."""
+    rows, next_n, k, width = 8, 4, 2048, 1 << 20
+    logits = torch.randn(rows, width, device=_DEV)
+    lengths = torch.tensor([width, 0], dtype=torch.int32, device=_DEV)
+    indices = torch.empty(rows, k, device=_DEV, dtype=torch.int32)
+    workspace = torch.zeros(
+        _host.workspace_bytes() // 4, dtype=torch.int32, device=_DEV
+    )
+    _host.warmup_varlen(k, width, next_n=next_n, num_rows_list=[rows])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _host.run_varlen(
+            logits,
+            None,
+            lengths,
+            indices,
+            next_n=next_n,
+            top_k=k,
+            max_seq_len=width,
+            workspace=workspace,
+        )
+    for live in ([width, 0], [k + 2, 215821], [0, width - 1]):
+        lengths.copy_(torch.tensor(live, dtype=torch.int32))
+        graph.replay()
+        _check_varlen_rows(
+            logits, indices, _row_valid_lens(live, rows, next_n, 1, width), k
+        )
+
+
 @requires_gvr2
 def test_gvr2_hint_free_cuda_graph_replay():
     """Hint-free calls replay under CUDA graphs: the hint-free engines are
