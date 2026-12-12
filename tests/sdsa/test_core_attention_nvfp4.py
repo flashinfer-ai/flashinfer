@@ -1242,6 +1242,48 @@ def test_sm90_request_union(rows, heads):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("width", [128, (1 << 20) // PAGE])
+def test_sm90_pair_ignores_unselected_token(width):
+    """Masked padding must not read NaN scales from another token on the page."""
+    _sm90()
+    inputs = make_inputs(decode(128, 7, 4096), width=width)
+    positions = inputs["positions"]
+    positions.fill_(-1)
+    positions[:, 0] = 1
+    expected = _run(inputs)
+    assert torch.isfinite(expected).all()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _run(inputs)
+    # In the V scale layout, token zero owns every fourth byte of the first quad.
+    pages = inputs["block_table"][:, 0].long()
+    flat = inputs["kv_cache"].view(-1, PAGE_BYTES)
+    flat[pages, V_SCALES : V_SCALES + 64 : 4] = 0xFF
+    graph.replay()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("batch", [94, 128])
+def test_sm90_compact_odd_pairs(batch):
+    """Switch between pairs plus singleton tails and plain rows during replay."""
+    _sm90()
+    rows, length = 7, 8192
+    case = decode(batch, rows, length, omega=0.65)
+    inputs = make_inputs(case, width=length // PAGE)
+    positions = inputs["positions"]
+    full = positions.clone()
+    expected = _run(inputs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _run(inputs)
+    for live in (1, 63, 64, batch):
+        positions.copy_(full)
+        positions[live * rows :] = -1
+        graph.replay()
+        assert_close(decode(batch, rows, length, empty=batch - live), inputs, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("batch,rows,heads", [(128, 4, 8), (120, 8, 16)])
 def test_sm90_wide_quad_collisions(batch, rows, heads):
     """Replay colliding, shared and short key lists in the same graph."""
