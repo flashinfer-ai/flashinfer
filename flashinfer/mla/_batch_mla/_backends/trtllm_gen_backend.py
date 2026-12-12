@@ -577,6 +577,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             seq_lens=self._seq_lens,
             batch_size=self._batch_size,
             max_q_len=self._max_q_len,
+            max_seq_len=self._max_seq_len,
             counter_buffer=self._multi_ctas_kv_counter_buffer,
             bmm1_scale=(
                 _lower_bmm1_scale(resolved_bmm1_scale)
@@ -746,6 +747,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             seq_lens=seq_lens,
             batch_size=batch_size,
             max_q_len=max_q_len,
+            max_seq_len=self._max_seq_len,
             counter_buffer=counter_buffer,
             bmm1_scale=self._bmm1_scale,
             bmm2_scale=self._bmm2_scale,
@@ -768,6 +770,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         seq_lens,
         batch_size,
         max_q_len,
+        max_seq_len,
         counter_buffer,
         bmm1_scale,
         bmm2_scale,
@@ -783,6 +786,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         Adapters lower device scales at their execution boundary: once per
         functional invocation or wrapper run. Profiling reuses the functional
         conversion; graph replay retains the device conversion operation.
+
+        Also called by ``flashinfer.experimental.trtllm_gen_mla_decode``; the
+        signature it relies on is covered by
+        ``tests/cpu/mla/test_trtllm_gen_mla_execute.py``.
         """
         self._native_run(
             out,
@@ -795,7 +802,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             block_tables,
             seq_lens,
             max_q_len,
-            self._max_seq_len,
+            max_seq_len,
             bmm1_scale,
             bmm2_scale,
             -1,  # o_sf_scale

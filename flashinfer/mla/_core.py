@@ -7432,6 +7432,70 @@ def trtllm_batch_decode_with_kv_cache_mla(
 trtllm_batch_decode_with_kv_cache_mla.__doc__ = _mla_with_kv_cache_impl.__doc__
 
 
+@flashinfer_experimental_api(feature="Prepared TRTLLM-GEN MLA decode")
+def prepare_trtllm_batch_decode_with_kv_cache_mla(
+    workspace_buffer: torch.Tensor,
+    *,
+    num_heads: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    page_size: int,
+    max_batch_size: int,
+    dtype: torch.dtype = torch.bfloat16,
+    bmm1_scale: float = 1.0,
+    bmm2_scale: float = 1.0,
+    enable_pdl: Optional[bool] = None,
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
+    backend: str = "trtllm-gen",
+):
+    """Prepare launch-only dense TRTLLM-GEN MLA decode for repeated calls.
+
+    Validates the static configuration once, loads the kernel module and binds
+    the multi-CTA KV counter buffer (allocated for ``max_batch_size`` requests
+    when not given). The returned ``TrtllmGenMLADecodeRunner`` is called as
+    ``runner(query, kv_cache, block_tables, seq_lens, max_seq_len, out=None)``
+    and launches the same kernel as
+    :func:`trtllm_batch_decode_with_kv_cache_mla` with ``backend="trtllm-gen"``
+    and these arguments, skipping its per-call dispatch: ``query`` is a
+    contiguous ``[batch, q_len, num_heads, kv_lora_rank + qk_rope_head_dim]`` of
+    ``dtype`` with ``batch <= max_batch_size``; ``kv_cache`` is a ``dtype`` paged
+    cache ``[num_pages, page_size, head_dim]`` or ``[num_pages, 1, page_size,
+    head_dim]`` with unit stride in ``head_dim``; ``block_tables``
+    ``[batch, max_pages_per_seq]`` and ``seq_lens`` ``[batch]`` are contiguous
+    int32; ``max_seq_len`` is a positive bound on ``seq_lens``; ``out`` is an
+    optional contiguous BF16 ``[batch, q_len, num_heads, kv_lora_rank]``. All
+    tensors must be on the device of ``workspace_buffer``, and the batch and
+    ``q_len`` must not be empty.
+
+    A launch performs only tensor metadata checks, allocates nothing but
+    ``out`` when it is not supplied, and does not synchronize with the device,
+    so it may be captured in a CUDA graph. LSE, sinks, skip-softmax, sparse
+    top-k, ragged queries and DCP are not supported; use
+    :func:`trtllm_batch_decode_with_kv_cache_mla` for those. Calls sharing the
+    workspace or counter buffer must be stream-ordered.
+    """
+    if backend != "trtllm-gen":
+        raise ValueError(
+            "Prepared MLA decode currently supports backend='trtllm-gen', "
+            f"got {backend!r}"
+        )
+    from ..experimental.trtllm_gen_mla_decode import TrtllmGenMLADecodeRunner
+
+    return TrtllmGenMLADecodeRunner(
+        workspace_buffer,
+        num_heads=num_heads,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        page_size=page_size,
+        max_batch_size=max_batch_size,
+        dtype=dtype,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=bmm2_scale,
+        enable_pdl=enable_pdl,
+        multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+    )
+
+
 @flashinfer_experimental_api
 def prepare_nvfp4_batch_decode_with_kv_cache_mla(
     query: torch.Tensor,
