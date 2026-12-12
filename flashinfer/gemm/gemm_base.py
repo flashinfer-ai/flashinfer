@@ -1741,6 +1741,15 @@ def _check_bmm_bf16_problem_size(
                 f"Output dtype mismatch. Expected {out_dtype}, got {out.dtype}."
             )
 
+    if out is not None and not out.is_contiguous():
+        raise ValueError(f"bmm_bf16 with backend={backend!r} requires contiguous out.")
+    # Contiguity does not guarantee alignment for offset views.
+    for name, tensor in (("A", A), ("B", B), ("out", out)):
+        if tensor is not None and tensor.data_ptr() % 16:
+            raise ValueError(
+                f"bmm_bf16 with backend={backend!r} requires 16-byte aligned {name}."
+            )
+
     return True
 
 
@@ -1811,12 +1820,15 @@ def bmm_bf16(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (b, m, n), bf16, fp16, or fp32, defaults to ``None``.
+        Must be contiguous for all backends, including row strides without padding.
 
     out_dtype: torch.dtype
         Output dtype, bf16 (default), fp16, or fp32.
 
     backend: Literal["cudnn", "cutlass", "cutile", "tgv", "cake", "auto"]
-        Backend to use, defaults to "cudnn". ``"cake"`` selects the frozen
+        Backend to use, defaults to "cudnn". All backends
+        require 16-byte aligned addresses for A, B, and out.
+        ``"cake"`` selects the frozen
         SM100a/SM103a CAKE-generated dispatcher for contiguous A/output, exact
         transposed column-major B, 16-byte-aligned tensor data, N divisible by
         8, and K in {64, 256, 1024}. The output must not overlap either input.
