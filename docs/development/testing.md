@@ -102,7 +102,8 @@ precedence over an inherited `RANK`, while torchrun retains its own `RANK`.
 
 The native runner accepts `--gpu-mode all|single|multi` (environment default:
 `UNIT_TEST_GPU_MODE`). `single` and `multi` partition declared distributed cases;
-`all` retains both in one lane. Plans freeze this choice and resource metadata;
+`all` retains both in one lane. Public H100 CI runs a `single` job and a `multi`
+job on two runners; targeted H100 runs keep `all` in one job. Plans freeze this choice and resource metadata;
 older schema manifests remain readable for reports but must be regenerated to
 resume. The dedicated multi-GPU wrapper discovers declarations throughout the
 requested test scope, including MegaMoE BI cases. GPU declarations select their

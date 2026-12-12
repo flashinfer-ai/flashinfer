@@ -374,16 +374,22 @@ jobs:
                 timeout: 360
               }'
 
+              # Two H100 jobs, as in internal CI: declared multi-GPU cases run
+              # serially after the parallel pool, so one job running both
+              # pays the two phases back to back.
               if [ "$RUN_H100" = "true" ]; then
-                jq -nc '{
-                  name: "JIT Unittest (H100)",
-                  kind: "h100",
-                  gpu_name: "H100",
-                  runner: ["self-hosted", "linux", "x64", "gpu", "h100"],
-                  cuda: "cu129",
-                  script: "task_run_unit_tests.sh",
-                  timeout: 480
-                }'
+                for gpu_mode in single multi; do
+                  jq -nc --arg gpu_mode "$gpu_mode" '{
+                    name: "JIT Unittest (H100, \($gpu_mode)-GPU)",
+                    kind: "h100",
+                    gpu_name: "H100",
+                    gpu_mode: $gpu_mode,
+                    runner: ["self-hosted", "linux", "x64", "gpu", "h100"],
+                    cuda: "cu129",
+                    script: "task_run_unit_tests.sh",
+                    timeout: 480
+                  }'
+                done
               fi
             elif [ "$SKIP_GPU" != "true" ]; then
               # A `@flashinfer-bot run <paths>` comment retargets the GPU lanes at those
@@ -563,9 +569,10 @@ jobs:
         if: needs.gate.outputs.authorized == 'true' && needs.test.result != 'cancelled'
         uses: actions/download-artifact@v4
         with:
+          # Not merged: the single- and multi-GPU jobs each upload a
+          # run-summary.json, so each artifact keeps its own directory.
           pattern: junit-h100-*
           path: junit-h100
-          merge-multiple: true
         continue-on-error: true
 
       - name: Download CPU JUnit artifacts
@@ -594,9 +601,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           SUMMARY_ARGS=""
-          if [ -f junit-h100/run-summary.json ]; then
-            SUMMARY_ARGS="--summary junit-h100/run-summary.json"
-          fi
+          for summary in junit-h100/*/run-summary.json; do
+            [ -f "$summary" ] && SUMMARY_ARGS="$SUMMARY_ARGS --summary $summary"
+          done
           # The CPU lane runs the same sharded runner, so it has a run summary.
           if [ -f junit-cpu/run-summary.json ]; then
             SUMMARY_ARGS="$SUMMARY_ARGS --summary junit-cpu/run-summary.json --junit-dir junit-cpu"
