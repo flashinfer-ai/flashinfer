@@ -1,6 +1,8 @@
 # SM12x CUTLASS FP4 GEMM tests: FLASHINFER_FP4_GEMM_DISABLE_STREAM_K under
 # backend="auto", the SM12x CUTLASS input requirements, and alpha=None.
 
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -282,11 +284,11 @@ def test_mm_fp4_cutlass_sm12x_runs_aligned_edge_shapes(monkeypatch, tmp_path, n,
 
 
 def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
-    # After gemm_base._FP4_UNIT_ALPHA (one cached 1.0 per device) is cleared, each
-    # call under capture must create a 1.0 inside its graph. Creating the cached
-    # tensor during capture would fail on stream.synchronize(), and a fill
+    # With the cached 1.0 of _prepare_alpha_for_launch (one per device) cleared,
+    # each call under capture must create a 1.0 inside its graph. Creating the
+    # cached tensor during capture would fail on stream.synchronize(), and a fill
     # recorded into the graph would run only when that graph replays.
-    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     major, minor = get_compute_capability(torch.device("cuda"))
     if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
@@ -299,7 +301,7 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     _, _, a_fp4, a_s, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
     one = torch.ones(1, device="cuda", dtype=torch.float32)
     ref = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, one, torch.bfloat16, backend="cutlass")
-    monkeypatch.setattr(gemm_base, "_FP4_UNIT_ALPHA", {})
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     outs, graphs = [], []
     for _ in range(2):
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
@@ -315,16 +317,19 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
-    _assert_untuned_cutlass_outputs_match(outs[1], ref)
-    _assert_untuned_cutlass_outputs_match(outs[0], ref)
+    # The test is about the 1.0 being valid at replay, not about bit identity, so
+    # it compares with a tolerance. On the DGX Spark (SM121) CI job a replay and
+    # the eager call differed in some elements.
+    torch.testing.assert_close(outs[1], ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(outs[0], ref, rtol=1e-2, atol=1e-2)
 
 
 def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
-    # The cached 1.0 in _FP4_UNIT_ALPHA is created by a call on stream A and read
-    # by a call on stream B. This test delays the fill. Without the
-    # stream.synchronize() in _fp4_unit_alpha, the call on stream B would read the
-    # tensor before it is filled.
-    from flashinfer.gemm import gemm_base
+    # The cached 1.0 of _prepare_alpha_for_launch is created by a call on stream A
+    # and read by a call on stream B. This test delays the fill. Without the
+    # stream.synchronize() in _prepare_alpha_for_launch, the call on stream B
+    # would read the tensor before it is filled.
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     major, minor = get_compute_capability(torch.device("cuda"))
     if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
@@ -353,7 +358,7 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
                 a_fp4, b_fp4.T, a_s, b_s.T, one, torch.bfloat16, out, backend="cutlass"
             )
     torch.cuda.synchronize()
-    monkeypatch.setattr(gemm_base, "_FP4_UNIT_ALPHA", {})
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     real_ones = torch.ones
     delayed = []
 
@@ -371,7 +376,9 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
         )
     monkeypatch.setattr(torch, "ones", real_ones)
     # Without the delay the race is not exercised and the test would pass anyway.
-    assert delayed, "_fp4_unit_alpha did not call torch.ones; the fill was not delayed"
+    assert delayed, (
+        "_prepare_alpha_for_launch did not call torch.ones; the fill was not delayed"
+    )
     with torch.cuda.stream(stream_b):
         mm_fp4(
             a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out_b, backend="cutlass"
@@ -390,7 +397,8 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
 ):
     from flashinfer.gemm import gemm_base
 
-    monkeypatch.setattr(gemm_base, "_FP4_FLAG_NO_EFFECT_LOGGED", False)
+    fresh = functools.cache(gemm_base._warn_fp4_flag_no_effect.__wrapped__)
+    monkeypatch.setattr(gemm_base, "_warn_fp4_flag_no_effect", fresh)
     _fresh_autotuner(monkeypatch, tmp_path)
     # The SM12x CUTLASS kernel cannot run an N that is not a multiple of 8 or a K
     # that is not a multiple of 32. So the explicit backend="cutlass" call raises

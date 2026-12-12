@@ -1,5 +1,7 @@
 """CPU checks: FLASHINFER_FP4_GEMM_DISABLE_STREAM_K narrows mm_fp4 auto on SM12x."""
 
+import functools
+
 import pytest
 import torch
 from packaging.version import Version
@@ -38,6 +40,16 @@ def _auto(
     )
 
 
+def _fresh_flag_log(monkeypatch):
+    # A new once-per-process log for this test; monkeypatch restores the old one.
+    fresh = functools.cache(gemm_base._warn_fp4_flag_no_effect.__wrapped__)
+    monkeypatch.setattr(gemm_base, "_warn_fp4_flag_no_effect", fresh)
+
+
+def _flag_log_spent():
+    return gemm_base._warn_fp4_flag_no_effect.cache_info().currsize > 0
+
+
 def _record_flag_warnings(monkeypatch, logged):
     # Record only the warnings that name the flag, so a warning logged by other
     # code on the same path does not change the count.
@@ -74,7 +86,7 @@ def test_flag_set_without_cutlass_keeps_auto_unchanged(monkeypatch, cc):
     # unchanged (not return an empty list) and log once that it had no effect.
     kw = dict(suitable=["cudnn", "b12x"], use_nvfp4=False)
     logged = []
-    monkeypatch.setattr(gemm_base, "_FP4_FLAG_NO_EFFECT_LOGGED", False)
+    _fresh_flag_log(monkeypatch)
     _record_flag_warnings(monkeypatch, logged)
     got = _auto(monkeypatch, cc, flag="1", **kw)
     _auto(monkeypatch, cc, flag="1", **kw)
@@ -144,10 +156,10 @@ def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
     # log that auto chose as it does without the flag, nor spend the
     # once-per-process log, so a later call the flag misses is still logged.
     logged = []
-    monkeypatch.setattr(gemm_base, "_FP4_FLAG_NO_EFFECT_LOGGED", False)
+    _fresh_flag_log(monkeypatch)
     _record_flag_warnings(monkeypatch, logged)
     assert _auto(monkeypatch, cc, flag="1", suitable=[], use_nvfp4=False) == []
-    assert not logged and not gemm_base._FP4_FLAG_NO_EFFECT_LOGGED
+    assert not logged and not _flag_log_spent()
     assert _auto(monkeypatch, cc, flag="1", suitable=["cudnn", "b12x"], use_nvfp4=False)
     assert len(logged) == 1
 
@@ -159,13 +171,13 @@ def test_flag_set_with_only_cutlass_left_does_not_log(monkeypatch, cc):
     # CUTLASS is the only one left, auto still runs CUTLASS alone, so it must
     # not log that the flag did not narrow it to CUTLASS.
     logged = []
-    monkeypatch.setattr(gemm_base, "_FP4_FLAG_NO_EFFECT_LOGGED", False)
+    _fresh_flag_log(monkeypatch)
     _record_flag_warnings(monkeypatch, logged)
     kw = dict(suitable=["cutlass"], scales=(SCALES[0].T.contiguous().T, SCALES[1]))
     got = _auto(monkeypatch, cc, flag="1", **kw)
     assert got == _auto(monkeypatch, cc, flag=None, **kw)
     assert set(got) <= {"cutlass"}
-    assert not logged and not gemm_base._FP4_FLAG_NO_EFFECT_LOGGED
+    assert not logged and not _flag_log_spent()
 
 
 @pytest.mark.cpu_only

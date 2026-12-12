@@ -4021,33 +4021,18 @@ def _fp4_gemm_stream_k_flag_set() -> bool:
     return os.environ.get("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "0") == "1"
 
 
-# The CUTLASS runner's own cached 1.0; it is never created during CUDA graph
-# capture (see _fp4_unit_alpha).
-_FP4_UNIT_ALPHA: dict[torch.device, torch.Tensor] = {}
-_FP4_STATE_LOCK = threading.Lock()
-_FP4_FLAG_NO_EFFECT_LOGGED = False
+@functools.cache
+def _warn_fp4_flag_no_effect() -> None:
+    """Warn that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
 
-
-def _fp4_unit_alpha(device: torch.device) -> torch.Tensor:
-    """A cached per-device 1.0 that CutlassFp4GemmRunner passes for alpha=None.
-
-    The first call for a device fills the 1.0 on a new private stream. It
-    synchronizes only that stream, before caching the tensor. On the RTX 5090
-    there was one more wait. When this private stream was the first CUDA stream
-    the process created, creating it also waited for work queued on the default
-    stream. The tensor is shared for the life of the process: do not modify it.
+    functools.cache runs the body once per process.
     """
-    one = _FP4_UNIT_ALPHA.get(device)
-    if one is None:
-        stream = torch.cuda.Stream(device=device)
-        with torch.cuda.stream(stream):
-            fresh = torch.ones(1, dtype=torch.float32, device=device)
-        # Wait for the fill before publishing the tensor: once published, a call on
-        # another stream may read it.
-        stream.synchronize()
-        with _FP4_STATE_LOCK:
-            one = _FP4_UNIT_ALPHA.setdefault(device, fresh)
-    return one
+    logger.warning(
+        "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 does not narrow backend='auto' "
+        "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run, or "
+        "whose scales are not laid out as documented; auto then chooses its "
+        "backends as it does without the flag. Logged once per process."
+    )
 
 
 def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
@@ -4059,19 +4044,9 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
     the flag. Nothing is logged when it is CUTLASS alone, so the
     once-per-process log is not spent on such a call.
     """
-    global _FP4_FLAG_NO_EFFECT_LOGGED
     if all(c == "cutlass" for c in candidates):
         return
-    with _FP4_STATE_LOCK:  # check and set together, so the log runs at most once
-        first = not _FP4_FLAG_NO_EFFECT_LOGGED
-        _FP4_FLAG_NO_EFFECT_LOGGED = True
-    if first:
-        logger.warning(
-            "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 does not narrow backend='auto' "
-            "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run, or "
-            "whose scales are not laid out as documented; auto then chooses its "
-            "backends as it does without the flag. Logged once per process."
-        )
+    _warn_fp4_flag_no_effect()
 
 
 def _create_cutlass_fp4_gemm_module(
@@ -4171,20 +4146,7 @@ def _create_cutlass_fp4_gemm_module(
                     b_descale = b_descale.view(torch.uint8)
                 if alpha is None:
                     # alpha is optional in mm_fp4, but the C++ op needs a tensor.
-                    # A call under CUDA graph capture makes its own 1.0 inside the
-                    # graph instead of using _fp4_unit_alpha. Its
-                    # stream.synchronize() is not allowed during capture. A fill
-                    # recorded into the graph would also run only when the graph
-                    # replays, so eager calls would read an unfilled cached tensor.
-                    # Outside capture the cached tensor is used. Capture is checked
-                    # on the current stream, with a's device made the current device;
-                    # the 1.0 is made under the same device.
-                    with torch.cuda.device(a.device):
-                        capturing = torch.cuda.is_current_stream_capturing()
-                        if capturing:
-                            alpha = torch.ones(1, dtype=torch.float32, device=a.device)
-                        else:
-                            alpha = _fp4_unit_alpha(a.device)
+                    alpha = _prepare_alpha_for_launch(None, a.device)
                 module.fp4_gemm(
                     a, b.T, a_descale, b_descale.T, alpha, out, workspace_buffer, tactic
                 )
