@@ -1471,8 +1471,18 @@ class FusedMoeLauncher {
                    int64_t weight_layout, ActivationType activation_type, int64_t gemm1_bias_type,
                    bool norm_topk_prob = true);
 
+  // The kernels take every caller tensor as a raw data pointer and read it as a compact
+  // row-major buffer, so a strided view (a column window, a stride-2 vector) would be read as if
+  // it were compact.
+  static void check_contiguous_input(Optional<TensorView> const& tensor, char const* name) {
+    if (tensor.has_value() && !tensor.value().IsContiguous()) {
+      TVM_FFI_THROW(ValueError) << name << " must be contiguous.";
+    }
+  }
+
   // Routing logits [num_tokens, num_experts]
   void check_routing_logits() const {
+    check_contiguous_input(routing_logits, "routing_logits");
     if (routing_logits.has_value()) {
       // Check shape
       TVM_FFI_ICHECK_EQ(routing_logits.value().ndim(), 2) << "routing_logits must be 2D.";
@@ -1520,6 +1530,7 @@ class FusedMoeLauncher {
       TVM_FFI_ICHECK_EQ(routing_bias.value().size(0), args->num_experts)
           << "routing_bias has incorrect shape.";
     }
+    check_contiguous_input(routing_bias, "routing_bias");
   }
 
   // Hidden states [num_tokens, hidden_size]
@@ -1735,6 +1746,13 @@ class FusedMoeLauncher {
         << "TRTLLM ClampedRelu2 requires BF16 or MXFP8.";
     // Hidden states [num_tokens, hidden_size]
     TVM_FFI_ICHECK_EQ(hidden_states.ndim(), 2) << "hidden_states must be 2D.";
+    check_contiguous_input(hidden_states, "hidden_states");
+    check_contiguous_input(gemm1_weights, "gemm1_weights");
+    check_contiguous_input(gemm2_weights, "gemm2_weights");
+    // The LoRA delta takes the GEMM1 bias slot as an Mn bias.
+    check_contiguous_input(gemm1_bias, gemm1_bias_type == batchedGemm::gemm::BiasType::Mn
+                                           ? "gemm1_lora_delta"
+                                           : "gemm1_bias");
     check_gemm1_bias_mn(gemm1_bias, gemm1_bias_type, args->num_tokens, args->top_k,
                         args->intermediate_size, allow_bias_with_none_type);
   }
@@ -2087,6 +2105,8 @@ class Bf16MoeLauncher : public FusedMoeLauncher {
       TVM_FFI_ICHECK_EQ(expert_weights.size(1), args->top_k)
           << "expert_weights dim1 must match top_k.";
     }
+    check_contiguous_input(expert_indices, "expert_indices");
+    check_contiguous_input(expert_weights, "expert_weights");
 
     // TODO n_group, topk_group validation?
   }
@@ -4059,6 +4079,8 @@ class Fp8PerTensorLauncher : public FusedMoeLauncher {
           << "expert_weights and hidden_states must have same number of tokens.";
       TVM_FFI_ICHECK_EQ(weights.size(1), args->top_k) << "expert_weights dim1 must match top_k.";
     }
+    // The routed entry checks expert_indices.
+    check_contiguous_input(expert_weights, "expert_weights");
   }
 
   void prepare_routing() override {
@@ -4155,6 +4177,9 @@ class Fp8PerTensorLauncher : public FusedMoeLauncher {
         << "output2_scales_scalar must be 1D.";
     TVM_FFI_ICHECK_EQ(output2_scales_scalar.value().size(0), args->local_num_experts)
         << "output2_scales_scalar has incorrect dim 0.";
+    check_contiguous_input(output1_scales_scalar, "output1_scales_scalar");
+    check_contiguous_input(output1_scales_gate_scalar, "output1_scales_gate_scalar");
+    check_contiguous_input(output2_scales_scalar, "output2_scales_scalar");
 
     TVM_FFI_ICHECK(hidden_states.dtype() == dl_float8_e4m3fn ||
                    hidden_states.dtype() == dl_float16 || hidden_states.dtype() == dl_bfloat16)
@@ -4369,6 +4394,8 @@ class Fp8PerChannelLauncher : public FusedMoeLauncher {
           << "expert_indices dim1 must match top_k.";
       TVM_FFI_ICHECK_EQ(expert_indices_.dtype(), dl_int32) << "expert_indices must be int32.";
     }
+    check_contiguous_input(expert_indices_, "expert_indices");
+    check_contiguous_input(expert_weights_, "expert_weights");
   }
 
   void prepare_routing() override {
@@ -4422,6 +4449,8 @@ class Fp8PerChannelLauncher : public FusedMoeLauncher {
     TVM_FFI_ICHECK_EQ(hidden_states_scale_.size(1), 1) << "hidden_states_scale dim 1 must be 1.";
     TVM_FFI_ICHECK(hidden_states_scale_.IsContiguous())
         << "hidden_states_scale must be contiguous.";
+    check_contiguous_input(gemm1_per_channel_weight_scale_, "gemm1_per_channel_weight_scale");
+    check_contiguous_input(gemm2_per_channel_weight_scale_, "gemm2_per_channel_weight_scale");
 
     TVM_FFI_ICHECK_EQ(gemm1_per_channel_weight_scale_.dtype(), dl_float32)
         << "gemm1_per_channel_weight_scale must be float32.";
@@ -4666,6 +4695,8 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
       TVM_FFI_ICHECK_EQ(expert_weights.size(1), args->top_k)
           << "expert_weights dim1 must match top_k.";
     }
+    check_contiguous_input(expert_indices, "expert_indices");
+    check_contiguous_input(expert_weights, "expert_weights");
 
     FusedMoeLauncher::check_routing_common();
 
@@ -4779,6 +4810,10 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
 
   void check_moe() const override {
     FusedMoeLauncher::check_moe_common(/*allow_bias_with_none_type=*/true);
+    check_contiguous_input(hidden_states_scale, "hidden_states_scale");
+    check_contiguous_input(gemm1_weights_scale, "gemm1_weights_scale");
+    check_contiguous_input(gemm2_weights_scale, "gemm2_weights_scale");
+    check_contiguous_input(gemm2_bias, "gemm2_bias");
 
     TVM_FFI_ICHECK_EQ(hidden_states.dtype(), dl_float8_e4m3fn) << "hidden_states must be fp8.";
     if (quantization_type == Fp8QuantizationType::DeepSeekFp8) {
@@ -5233,6 +5268,8 @@ class MxInt4BlockScaleLauncher : public FusedMoeLauncher {
           << "expert_indices dim1 must match top_k.";
       TVM_FFI_ICHECK_EQ(expert_indices.dtype(), dl_int32) << "expert_indices must be int32.";
     }
+    check_contiguous_input(expert_indices, "expert_indices");
+    check_contiguous_input(expert_weights, "expert_weights");
   }
 
   void prepare_routing() override {
@@ -5282,6 +5319,11 @@ class MxInt4BlockScaleLauncher : public FusedMoeLauncher {
     TVM_FFI_ICHECK_EQ(gemm2_weights_scale.dtype(), dl_bfloat16)
         << "gemm2_weights_scale must be bf16.";
     // MXINT4 packs two 4-bit weights per byte along K, so only the M extent is checked.
+    check_contiguous_input(gemm1_weights_scale, "gemm1_weights_scale");
+    check_contiguous_input(gemm2_weights_scale, "gemm2_weights_scale");
+    check_contiguous_input(gemm1_alpha, "gemm1_alpha");
+    check_contiguous_input(gemm1_beta, "gemm1_beta");
+    check_contiguous_input(gemm1_clamp_limit, "gemm1_clamp_limit");
   }
 
   void prepare_moe(int64_t& moe_tactic) override {
