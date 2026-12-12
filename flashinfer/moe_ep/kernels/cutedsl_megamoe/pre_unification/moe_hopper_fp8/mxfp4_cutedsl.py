@@ -365,8 +365,13 @@ def convert_packed_a_kblock_from_offset(
     fragment_k_block: cutlass.Constexpr,
     offset_k_block: cutlass.Constexpr,
     stage_idx: Int32,
+    first_pair: cutlass.Constexpr = 0,
 ) -> None:
-    """Convert a local fragment slot with an independently selected SF slot."""
+    """Convert the M64 pairs requested by the output fragment.
+
+    For M128, both pairs are read in order. A single M64 destination selects
+    one of the same pairs in the packed M128 registers and folded offsets.
+    """
 
     packed_slot = packed_registers[(None, None, fragment_k_block)]
     fp8_slot = fp8_fragment_a[(None, None, fragment_k_block)]
@@ -376,9 +381,11 @@ def convert_packed_a_kblock_from_offset(
     offsets = partitioned_offsets[(None, None, offset_k_block, stage_idx)]
     offsets_div = cute.zipped_divide(offsets, cute.make_layout(8))
     offsets_vm = cute.group_modes(offsets_div, 1, cute.rank(offsets_div))
-    pair_count = cute.size(packed_words) // 2
+    pair_count = cute.size(fp8_words) // 4
+    assert (first_pair + pair_count) * 2 <= cute.size(packed_words)
     for pair in cutlass.range_constexpr(pair_count):
-        row_offsets = cute.filter(offsets_vm[(None, pair * 2)])
+        source = (first_pair + pair) * 2
+        row_offsets = cute.filter(offsets_vm[(None, source)])
         lo_offset = Int32(row_offsets[0])
         scale_value_count = cute.size(row_offsets)
         assert scale_value_count in (2, 8), (
@@ -388,8 +395,8 @@ def convert_packed_a_kblock_from_offset(
         hi_index = 4 if scale_value_count == 8 else 1
         hi_offset = Int32(row_offsets[hi_index])
         out0, out1, out2, out3 = convert_mxfp4_pair_preprocessed_signs(
-            packed_words[pair * 2],
-            packed_words[pair * 2 + 1],
+            packed_words[source],
+            packed_words[source + 1],
             lo_offset,
             hi_offset,
         )
