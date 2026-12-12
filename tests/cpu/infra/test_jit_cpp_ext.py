@@ -1,4 +1,5 @@
 import struct
+import shlex
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +63,51 @@ def test_generate_ninja_uses_sccache_compatible_nvcc_depfile_flag(
 
     assert "--generate-dependencies-with-compile -MF $out.d" in ninja
     assert "--dependency-output" not in ninja
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(cpp_ext.is_windows, reason="Validates POSIX command quoting")
+@pytest.mark.parametrize(
+    "directory", ["plain", "with space", "with$dollar", "with:colon"]
+)
+def test_generate_ninja_preserves_posix_paths(monkeypatch, tmp_path, directory):
+    root = tmp_path / directory
+    root.mkdir()
+    includes = root / "include files"
+    cuda_home = root / "cuda toolkit"
+    sources = [root / "kernel.cu", root / "binding.cpp"]
+    for source in sources:
+        source.touch()
+    monkeypatch.setattr(cpp_ext, "is_windows", False)
+    monkeypatch.setattr(cpp_ext, "get_cuda_path", lambda: str(cuda_home))
+    monkeypatch.setattr(cpp_ext.jit_env, "FLASHINFER_JIT_DIR", root / "jit")
+    monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "8.0")
+    monkeypatch.delenv("FLASHINFER_NVCC", raising=False)
+    monkeypatch.delenv("FLASHINFER_CXX_LAUNCHER", raising=False)
+    monkeypatch.delenv("FLASHINFER_NVCC_LAUNCHER", raising=False)
+    ninja = root / "build.ninja"
+    ninja.write_text(
+        cpp_ext.generate_ninja_build_for_op(
+            name="test_module",
+            sources=sources,
+            extra_cflags=None,
+            extra_cuda_cflags=None,
+            extra_ldflags=None,
+            extra_include_dirs=[includes],
+        )
+    )
+    commands = subprocess.check_output(
+        ["ninja", "-f", str(ninja), "-t", "commands"], text=True
+    ).splitlines()
+    assert len(commands) == 3
+    for source, command in zip(sources, commands[:2], strict=True):
+        argv = shlex.split(command)
+        assert argv[argv.index("-c") + 1] == str(source)
+        assert f"-I{includes}" in argv
+        assert str(cuda_home / "include") in argv
+        assert Path(argv[argv.index("-o") + 1]).parent == root / "jit/test_module"
+    assert shlex.split(commands[0])[0] == str(cuda_home / "bin/nvcc")
+    assert f"-L{cuda_home}/lib64" in shlex.split(commands[-1])
 
 
 @pytest.mark.cpu_only
@@ -319,7 +365,7 @@ def test_generate_ninja_embeds_cubins_as_coff_objects_on_windows(monkeypatch, tm
         tmp_path / "jit" / "test_module" / "embedded_cubin_alphamoe_small_sm_103a.o"
     ).resolve()
     # The generator escapes paths for ninja ("C:\" -> "C$:\"); expect them escaped.
-    escape = cpp_ext._ninja_windows_path
+    escape = cpp_ext._ninja_path
     assert "tvm_ffi.utils.embed_cubin" not in ninja
     assert "embed_cubin_coff.py" in ninja
     assert (
@@ -331,16 +377,17 @@ def test_generate_ninja_embeds_cubins_as_coff_objects_on_windows(monkeypatch, tm
 
 
 @pytest.mark.cpu_only
-def test_ninja_windows_path_escapes_drive_colon_and_spaces():
+def test_ninja_path_escapes_drive_colon_and_spaces():
     assert (
-        cpp_ext._ninja_windows_path(r"C:\Users\a b\jit\embedded_cubin_x.o")
+        cpp_ext._ninja_path(r"C:\Users\a b\jit\embedded_cubin_x.o")
         == r"C$:\Users\a$ b\jit\embedded_cubin_x.o"
     )
 
 
 @pytest.mark.cpu_only
+@pytest.mark.skipif(cpp_ext.is_windows, reason="Validates POSIX command quoting")
 def test_generate_ninja_merges_cubins_into_host_object_on_linux(monkeypatch, tmp_path):
-    cubin = tmp_path / "small.cubin"
+    cubin = tmp_path / "small $: cubin.cubin"
     cubin.write_bytes(b"\x7fELF")
     monkeypatch.setattr(cpp_ext, "is_windows", False)
     monkeypatch.setattr(cpp_ext, "get_cuda_path", lambda: "/usr/local/cuda")
@@ -362,8 +409,22 @@ def test_generate_ninja_merges_cubins_into_host_object_on_linux(monkeypatch, tmp
     embedded_obj = module_dir / "embedded_0_generated_router.cuda.o"
     assert "-m tvm_ffi.utils.embed_cubin" in ninja
     assert "embed_cubin_coff.py" not in ninja
-    assert f"build {embedded_obj}: embed_cubin {host_obj} | {cubin.resolve()}" in ninja
-    assert f": link {embedded_obj}\n" in ninja
+    escape = cpp_ext._ninja_path
+    assert (
+        f"build {escape(embedded_obj)}: embed_cubin {escape(host_obj)} "
+        f"| {escape(cubin.resolve())}" in ninja
+    )
+    assert f": link {escape(embedded_obj)}\n" in ninja
+    build_file = tmp_path / "build.ninja"
+    build_file.write_text(ninja)
+    commands = subprocess.check_output(
+        ["ninja", "-f", str(build_file), "-t", "commands"], text=True
+    ).splitlines()
+    embed_command = next(c for c in commands if "-m tvm_ffi.utils.embed_cubin" in c)
+    argv = shlex.split(embed_command)
+    assert argv[argv.index("--cubin") + 1] == str(cubin)
+    assert argv[argv.index("--input-obj") + 1] == str(host_obj)
+    assert argv[argv.index("--output-obj") + 1] == str(embedded_obj)
 
 
 @pytest.fixture
