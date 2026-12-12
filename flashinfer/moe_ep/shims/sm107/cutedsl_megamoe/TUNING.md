@@ -558,3 +558,6 @@ The peer-facing bulk store does not support FP4 payloads. With
 when `standalone_warps` or `reuse_dispatch_warps` returns the data from a local
 buffer. The NVFP4 combine cache fallback keeps epilogue warps and disables bulk
 stores. MXFP8 combine supports the peer-facing bulk store.
+
+With NVFP4 combine and a local bulk store, set `knobs={"fc2_scale_tma": True}`
+to store the scales with TMA. It defaults to off.

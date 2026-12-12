@@ -1522,6 +1522,9 @@ class TokenCommNonDeterministic(KernelComponent):
     grid_sync_barrier_id: ClassVar[int] = 10
     standalone_size_barrier_id: ClassVar[int] = 11
     token_in_size_barrier_id: ClassVar[int] = 12
+    supported_token_back_modes: ClassVar[tuple] = ("epi_warps", "standalone_warps", "reuse_dispatch_warps")
+    # Modes whose combine runs on the four warps above the dispatch warps.
+    standalone_combine_modes: ClassVar[tuple] = ("standalone_warps",)
 
     fc1_ready_region = "nvlink.token_comm.fc1_ready"
     fc1_activation_region = "nvlink.token_comm.fc1_activation"
@@ -1650,7 +1653,7 @@ class TokenCommNonDeterministic(KernelComponent):
         ll_route_exchange = bool(impl_desc.get("ll_route_exchange", False)) and not self.ll_route_exchange_blockers(
             problem_desc, impl_desc
         )
-        self._router = _MetadataPushRouter(
+        self._router = self._make_router(
             problem_desc, ImplDesc({**impl_desc, "ll_route_exchange": ll_route_exchange})
         )
         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
@@ -1664,6 +1667,10 @@ class TokenCommNonDeterministic(KernelComponent):
         self._combine_warp_idx = None
         self._dispatch_worker_idx = None
         self._combine_worker_idx = None
+
+    def _make_router(self, problem_desc: ProblemDesc, impl_desc: ImplDesc):
+        """The metadata router of this component; subclasses with their own record layout override it."""
+        return _MetadataPushRouter(problem_desc, impl_desc)
 
     @property
     def dispatch_stage_depth(self) -> int:
@@ -1704,8 +1711,10 @@ class TokenCommNonDeterministic(KernelComponent):
 
     @property
     def sf_k_group_count(self) -> int:
-        """Scale vectors of one token, in groups of four -- the width the destination interleaves at."""
-        return self.activation_sf_hidden_padded // 4
+        """K-atoms of one token's scales in the FC1 scale pool: four scale vectors each, the last one padded."""
+        if not self.activation_is_quantized:
+            return 0
+        return ceil_div(self.hidden_size, 4 * self.activation_sf_vector_size)
 
     def _validate_configuration(self) -> None:
         positive_fields = (
@@ -1732,7 +1741,7 @@ class TokenCommNonDeterministic(KernelComponent):
             raise NotImplementedError("TokenComm supports at most 16384 global experts.")
         if self.topk > self.expert_count:
             raise ValueError(f"topk must not exceed expert_count, got {self.topk} and {self.expert_count}.")
-        if self.token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
+        if self.token_back_mode not in self.supported_token_back_modes:
             raise ValueError(f"Unsupported token_back_mode {self.token_back_mode!r}.")
         if self.token_back_schedule_mode not in ("static", "atomic_counter"):
             raise ValueError(
@@ -1755,9 +1764,16 @@ class TokenCommNonDeterministic(KernelComponent):
             raise ValueError("In-kernel top-k reduction requires BF16 combine data.")
         if self.activation_is_quantized:
             if self.dispatch_stage_depth > 1 and (
-                self.dispatch_sf_group != 4 or self.dispatch_stage_depth % self.dispatch_sf_group != 0
+                self.dispatch_sf_group != 4
+                or (
+                    self.dispatch_stage_depth % self.dispatch_sf_group != 0
+                    and (
+                        self.cta_specialized
+                        or self.dispatch_sf_group % self.dispatch_stage_depth != 0
+                    )
+                )
             ):
-                raise ValueError("Multi-stage quantized dispatch requires dispatch_sf_group=4 and a stage depth divisible by 4.")
+                raise ValueError("Multistage quantized dispatch requires compatible dispatch stage and scale group sizes.")
             # Scale storage is padded for vector copies; the logical row needs 64-element alignment.
             element_block = max(64, self.activation_sf_vector_size)
             if self.hidden_size % element_block != 0:
@@ -2514,12 +2530,16 @@ class TokenCommNonDeterministic(KernelComponent):
         together and writing that run turns the 112 four-byte stores into 112 sixteen-byte ones, which is why
         the worker space strides over ``(block, j)`` pairs rather than tokens.
 
-        Those four stages stay pinned until the run is written, so the ring is consumed a group at a time and
-        the depth must be a multiple of the group.
+        A depth that is a multiple of the group reads a whole group at once. A smaller depth (a divisor of
+        the group) reads the group in batches of ``depth`` tokens; only the scale group buffer spans the group.
         """
         group_size = self.dispatch_sf_group
         depth = self.dispatch_stage_depth
         group_stage_sets = depth // group_size
+        # Tokens read per batch: the whole group, or ``depth`` of them when the ring is narrower than a group.
+        batch_tokens = min(depth, group_size)
+        if cutlass.const_expr(group_size % batch_tokens != 0 or (depth > group_size and depth % group_size != 0)):
+            raise ValueError("comm_stage_depths[0] must divide dispatch_sf_group or be a multiple of it.")
         k_groups = self.sf_k_group_count
         # One 128-token atom block is 112 atoms of 512 bytes, and that is also the stride between blocks.
         sf_block_bytes = k_groups * 512
@@ -2575,24 +2595,25 @@ class TokenCommNonDeterministic(KernelComponent):
             # because every group issued here is consumed here, so the ring holds nothing unconsumed at the
             # boundary; the per-stage mbarrier phases do NOT restart, since a stage's parity is the count of
             # waits it has served.
-            if group_count > Int32(0):
-                self._issue_token_group(
-                    smem_workspace,
-                    smem_base,
-                    Int32(0),
-                    first_group_in_this_expert,
-                    expert_group_begin,
-                    global_warp_count,
-                    expert_token_count,
-                    pool_expert_base,
-                    Int32(0),
-                    transfer_warp_idx,
-                    lane_idx,
-                )
+            if cutlass.const_expr(group_stage_sets >= 1):
+                if group_count > Int32(0):
+                    self._issue_token_group(
+                        smem_workspace,
+                        smem_base,
+                        Int32(0),
+                        first_group_in_this_expert,
+                        expert_group_begin,
+                        global_warp_count,
+                        expert_token_count,
+                        pool_expert_base,
+                        Int32(0),
+                        transfer_warp_idx,
+                        lane_idx,
+                    )
 
             stage_base = Int32(0)
             for group_round in cutlass.range(group_count, unroll=1):
-                next_stage_base = stage_base + Int32(group_size)
+                next_stage_base = stage_base + Int32(group_size if group_stage_sets >= 1 else 0)
                 # Both arms assign: a value carried out of a staged conditional has to be written on
                 # every path, so the else is required rather than redundant.
                 if next_stage_base >= Int32(depth):
@@ -2621,9 +2642,30 @@ class TokenCommNonDeterministic(KernelComponent):
                 column_in_block = group_in_this_expert - block_idx * Int32(32)
 
                 for token_in_group in cutlass.range_constexpr(group_size):
+                    if cutlass.const_expr(group_stage_sets == 0 and token_in_group % batch_tokens == 0):
+                        # A ring narrower than the group: its stages are reused once the last batch's rows left SMEM.
+                        if cutlass.const_expr(token_in_group > 0):
+                            if lane_idx == Int32(0):
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                            cute.arch.sync_warp()
+                        self._issue_token_group(
+                            smem_workspace,
+                            smem_base,
+                            group_round,
+                            first_group_in_this_expert,
+                            expert_group_begin,
+                            global_warp_count,
+                            expert_token_count,
+                            pool_expert_base,
+                            Int32(0),
+                            transfer_warp_idx,
+                            lane_idx,
+                            token_begin=token_in_group,
+                            token_count=batch_tokens,
+                        )
                     token_in_expert = block_idx * Int32(128) + column_in_block + Int32(32 * token_in_group)
                     if token_in_expert < expert_token_count:
-                        stage_idx = stage_base + Int32(token_in_group)
+                        stage_idx = stage_base + Int32(token_in_group % batch_tokens if group_stage_sets == 0 else token_in_group)
                         cute.arch.mbarrier_wait(
                             warp_mbarrier + stage_idx,
                             (pull_phase_mask >> stage_idx) & Int32(1),
@@ -2754,6 +2796,8 @@ class TokenCommNonDeterministic(KernelComponent):
         stage_base,
         warp_slot,
         lane_idx,
+        token_begin: int = 0,
+        token_count: Optional[int] = None,
     ) -> None:
         """Start the remote reads for one token group into stages ``stage_base .. stage_base + G - 1``.
 
@@ -2778,7 +2822,9 @@ class TokenCommNonDeterministic(KernelComponent):
         group_in_this_expert = first_group_in_this_expert + group_round * worker_count - expert_group_begin
         block_idx = group_in_this_expert // Int32(32)
         column_in_block = group_in_this_expert - block_idx * Int32(32)
-        for token_in_group in cutlass.range_constexpr(group_size):
+        if cutlass.const_expr(token_count is None):
+            token_count = group_size
+        for token_in_group in cutlass.range_constexpr(token_begin, token_begin + token_count):
             token_in_expert = block_idx * Int32(128) + column_in_block + Int32(32 * token_in_group)
             if token_in_expert < expert_token_count:
                 pool_token_idx = pool_expert_base + token_in_expert
@@ -2802,7 +2848,7 @@ class TokenCommNonDeterministic(KernelComponent):
                     self._token_comm_args.activation_sf.layout,
                 )
                 remote_sf_row = remote_sf[Int64(metadata.src_token), None]
-                stage_idx = stage_base + Int32(token_in_group)
+                stage_idx = stage_base + Int32(token_in_group - token_begin)
                 stage_mbarrier = warp_mbarrier + stage_idx
                 if lane_idx == Int32(0):
                     cute.arch.mbarrier_arrive_and_expect_tx(
@@ -2887,7 +2933,7 @@ class TokenCommNonDeterministic(KernelComponent):
         )
         token_in_size_barrier.arrive_and_wait()
         iket.range_pop()
-        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode == "standalone_warps"):
+        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode in self.standalone_combine_modes):
             sizes_ready_barrier = pipeline.NamedBarrier(
                 barrier_id=self.standalone_size_barrier_id,
                 num_threads=2 * self.transfer_thread_count,
@@ -2905,6 +2951,14 @@ class TokenCommNonDeterministic(KernelComponent):
                 global_warp_idx,
                 global_warp_count,
             )
+            if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
+                # The staged loop drained every group, so its stages are free for the combine laid over them.
+                iket.range_push("token_in.transfer_barrier")
+                pipeline.NamedBarrier(
+                    barrier_id=self.transfer_lifetime_barrier_id,
+                    num_threads=dispatch_thread_count,
+                ).arrive_and_wait()
+                iket.range_pop()
             return
 
         token_in_mbarriers = smem_workspace.ptr(self.token_in_mbarrier_region, smem_base)

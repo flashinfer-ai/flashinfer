@@ -2,7 +2,7 @@
 
 import hashlib
 
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, Optional, Tuple, Union
 
 import os
 
@@ -82,6 +82,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     scheduler_consumer_thread_count: ClassVar[int] = 7 * 32
     epilogue_register_count: ClassVar[int] = 256
     scheduler_register_count: ClassVar[int] = 72
+    # Register count of the token transfer warps; None keeps other_warp_register_count.
+    transfer_warp_register_count: ClassVar[Optional[int]] = None
 
     @classmethod
     def problem_desc_require(cls) -> dict[str, object]:
@@ -118,6 +120,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "sf_padding_block": int,
             "work_id_mode": str,
             "fc2_use_bulk": bool,
+            "fc2_scale_tma": OptionalRequirement(bool),
             "epi_flag_batches": tuple,
             "launch_cluster_count": int,
             "fallback_cluster_shape_mn": OptionalRequirement(Optional[tuple]),
@@ -250,11 +253,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {self.epilogue_warpgroups!r}.")
         self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
         if self.two_epilogue_warpgroups and (
-            self.token_back_mode != "epi_warps" or self.combine_dedup or self.comm_clusters > 0
+            self.token_back_mode not in ("epi_warps", "reuse_dispatch_warps", "standalone_warps")
+            or self.comm_clusters > 0
         ):
             raise ValueError(
-                "epilogue_warpgroups=2 requires token_back_mode epi_warps, no combine dedup and no communication "
-                "clusters."
+                "epilogue_warpgroups=2 requires token_back_mode epi_warps, reuse_dispatch_warps or standalone_warps "
+                "and no communication clusters."
             )
         n_warps = 16 if self.token_back_mode in ("standalone_warps", "hybrid_warps") else 12
         # Two epilogue warpgroups share every accumulator tile (see SwapABGatedActEpilogue), which takes the CTA to
@@ -270,6 +274,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             self.token_in_end_warp_idx = 16
             self.scheduler_consumer_thread_count = 11 * 32
             self.epilogue_register_count = 176
+            if self.token_back_mode == "standalone_warps":
+                # Warps 16-19 push the combine rows. 640 threads launch with at most about 61K registers in total,
+                # so the epilogue and the eight transfer warps take less than in the 16-warp layout.
+                n_warps = 20
+                self.epilogue_register_count = 160
+                self.transfer_warp_register_count = 40
         self.threads_per_cta = n_warps * 32
         # With fewer registers, cuTeDSL 4.10 spills the accumulator-barrier address here and reloads it every tile.
         self.other_warp_register_count = 80
@@ -355,6 +365,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.token_comm = (TokenCommDedup if self.combine_dedup else TokenCommNonDeterministic)(
             problem_desc, token_comm_impl_desc
         )
+        self._validate_fused_token_in_stages()
         self.max_tokens = self.token_comm.worst_case_token_count
 
         fc12_problem_desc = ProblemDesc({**problem_desc, "expert_count": self.local_expert_count})
@@ -412,6 +423,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             self.epilogue = SwapABGatedActEpilogueDedup(fc12_problem_desc, resolved_impl_desc)
         else:
             self.epilogue = SwapABGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
+        if impl_desc.get("fc2_scale_tma", False) and not getattr(self.epilogue, "fc2_sf_use_tma", False):
+            raise ValueError("fc2_scale_tma requires local bulk FC2 stores with NVFP4 combine.")
         self._make_shared_epilogue(fc12_problem_desc, resolved_impl_desc)
         if self.token_back_ready_granularity == "token_tile":
             self._validate_token_tile_ready_contract()
@@ -509,6 +522,16 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if dispatch_depth > 1 and (self.dispatch_sf_group != 4 or dispatch_depth % 4):
             raise ValueError("Multistage token-in needs dispatch_sf_group=4 and a depth divisible by four.")
 
+    def _validate_fused_token_in_stages(self) -> None:
+        """Refuse the multistage token-in combinations a fused kernel cannot run."""
+        dispatch_depth = self.comm_stage_depths[0]
+        if self.comm_clusters > 0 or dispatch_depth == 1:
+            return
+        if self.dispatch_sf_group != 4 or (4 % dispatch_depth and dispatch_depth % 4):
+            raise ValueError(
+                "Multistage token-in needs dispatch_sf_group=4 and a depth that divides four or is a multiple of it."
+            )
+
     def _transfer_impl_desc_fields(self) -> dict:
         return {
             "comm_cta_count": self.comm_clusters * self.cluster_shape_mn[0] * self.cluster_shape_mn[1],
@@ -544,7 +567,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         logical CTA coordinates. Using active-cluster dimensions here would
         permit token-back before the other fallback clusters finish their data.
         """
-        if not self.epilogue.fc2_use_tma:
+        if not (self.epilogue.fc2_use_tma or getattr(self, "combine_dedup", False)):
+            # The dedup epilogue drains its per-token bulk stores before it publishes a CTA tile.
             raise ValueError("token_tile return-ready requires FC2 TMA stores.")
         mapping_tile = self.scheduler.mapping_cta_tile_shape_mnk
         mapping_cluster = self.scheduler.mapping_cluster_shape_mn
@@ -624,9 +648,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 raise ValueError("combine_dedup stages FC2 subtiles in SMEM for per-token bulk stores; fc2_use_bulk must be on.")
             if self.comm_clusters > 0:
                 raise ValueError("combine_dedup does not support the communication CTA split (comm_clusters must be 0).")
-            if self.token_back_ready_granularity != "expert":
-                # The dedup combine warps poll one fc2_done counter per local expert (expert-prefix wait).
-                raise ValueError("combine_dedup signals FC2 completion per expert; token_back_ready_granularity must be 'expert'.")
         if self.intermediate_gateup_size % 2 != 0:
             raise ValueError("The SwiGLU intermediate dimension must be even.")
         intermediate_downproj = self.intermediate_gateup_size // 2
@@ -860,6 +881,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + f"_{'dedup' if self.combine_dedup else 'nodedup'}"
             # Only the non-default value changes the name, so existing compiled kernels keep their keys.
             + ("_epiwarpgroups2" if self.two_epilogue_warpgroups else "")
+            + ("_fc2sftma" if getattr(self.epilogue, "fc2_sf_use_tma", False) else "")
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             # Explicit dedup knobs only, so the default kernels keep their names.
@@ -888,6 +910,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + self._shared_name_suffix()
             # The LL route exchange changes the router protocol and the workspace layout (tail-reset LL regions).
             + ("_llroutes_v2" if self.token_comm.ll_route_exchange else "")
+            # Only non-default depths change the name; the scale group selects code only with a multistage token-in.
+            + (
+                f"_commdepth{self.comm_stage_depths[0]}x{self.comm_stage_depths[1]}_sfgroup{self.dispatch_sf_group}"
+                if self.comm_stage_depths != (1, 1)
+                else ""
+            )
             # The tmp buffer is a third pointer operand, an ABI change: it keys the compiled kernel and its AOT symbol.
             + ("_tmpbuf_v1" if self.separate_tmp_buffer else "")
         )
@@ -1317,7 +1345,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
 
         (fc1_output_tma_atom, fc1_output_tma_tensor, fc2_output_tma_atom, fc2_output_tma_tensor) = (
-            self.epilogue.prepare_tma_store_params(fc1_output_gemm, fc2_output)
+            self.epilogue.prepare_tma_store_params(fc1_output_gemm, fc2_output, fc2_output_sf)
         )
         (
             shared_tma_params,
@@ -1470,8 +1498,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc2_tma_sfb_atom_or_pair: TmaAtomOrPair,
         fc1_output_tma_atom: cute.CopyAtom,
         fc1_output_tma_tensor: cute.Tensor,
-        fc2_output_tma_atom: Optional[cute.CopyAtom],
-        fc2_output_tma_tensor: Optional[cute.Tensor],
+        fc2_output_tma_atom: Union[cute.CopyAtom, Tuple[cute.CopyAtom, cute.CopyAtom], None],
+        fc2_output_tma_tensor: Union[cute.Tensor, Tuple[cute.Tensor, cute.Tensor], None],
         fc2_output: cute.Tensor,
         fc2_output_sf: Optional[cute.Tensor],
         actual_expert_shape: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
@@ -1651,6 +1679,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             if self.token_back_mode in ("standalone_warps", "hybrid_warps") or self.two_epilogue_warpgroups
             else 8 * 32
         )
+        if cutlass.const_expr(self.two_epilogue_warpgroups and self.token_back_mode == "standalone_warps"):
+            # Eight epilogue warps, four token-in warps and four token-back warps.
+            finalize_barrier_thread_count = 16 * 32
         finalize_barrier = pipeline.NamedBarrier(barrier_id=13, num_threads=finalize_barrier_thread_count)
 
         if warp_idx == self.scheduler_warp_id:
@@ -1803,7 +1834,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             finalize_barrier.arrive_unaligned()
 
         if warp_idx >= Int32(self.transfer_warp_idx_start):
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(
+                self.other_warp_register_count
+                if self.transfer_warp_register_count is None
+                else self.transfer_warp_register_count
+            )
             if warp_idx < Int32(self.token_in_end_warp_idx):
                 iket.range_push("mega.token_in")
                 self.token_comm.token_in(self._smem_workspace, smem_base)
@@ -1859,8 +1894,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc2_tma_sfb_atom_or_pair: TmaAtomOrPair,
         fc1_output_tma_atom: cute.CopyAtom,
         fc1_output_tma_tensor: cute.Tensor,
-        fc2_output_tma_atom: Optional[cute.CopyAtom],
-        fc2_output_tma_tensor: Optional[cute.Tensor],
+        fc2_output_tma_atom: Union[cute.CopyAtom, Tuple[cute.CopyAtom, cute.CopyAtom], None],
+        fc2_output_tma_tensor: Union[cute.Tensor, Tuple[cute.Tensor, cute.Tensor], None],
         fc2_output: cute.Tensor,
         fc2_output_sf: Optional[cute.Tensor],
         actual_expert_shape: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],

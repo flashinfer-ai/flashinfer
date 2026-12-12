@@ -106,7 +106,6 @@ def test_shared_config_reaches_native_and_isolates_workspaces(
         dict(fc2_use_bulk=False),
         dict(token_back_mode="epi_warps"),
         dict(reduce_topk_in_kernel=True),
-        dict(epilogue_warpgroups=2),
         dict(world_size=64, num_total_experts=128),
     ],
 )
@@ -116,6 +115,18 @@ def test_dedup_rejects_incompatible_execution(overrides):
     )
     with pytest.raises(ValueError, match="combine_dedup"):
         _native_config(**(options | overrides))
+
+
+def test_dedup_two_epilogue_warpgroups_require_nvfp4():
+    options = dict(
+        combine_dedup=True,
+        fc2_use_bulk=True,
+        token_back_mode="reuse_dispatch_warps",
+        epilogue_warpgroups=2,
+    )
+    with pytest.raises(ValueError, match="Two epilogue warpgroups require"):
+        _native_config(quant_kind="mxfp8_e4m3", **options)
+    assert _native_config(quant_kind="nvfp4", **options).epilogue_warpgroups == 2
 
 
 @pytest.mark.parametrize("prequantized", [False, True])
@@ -425,6 +436,7 @@ def test_public_shared_and_dedup_graph(
     reuse_routed_shared_input=False,
     raw_scales=False,
     schedule_policy=None,
+    num_tokens=None,
 ):
     """Compare captured public forwards after route and shared-weight changes."""
     bootstrap = ep_runtime
@@ -499,7 +511,9 @@ def test_public_shared_and_dedup_graph(
             quantize_input=not prequantized,
         ),
     )
-    count = 0 if zero_rank and rank == 0 else 9 + rank % 4
+    count = 9 + rank % 4 if num_tokens is None else num_tokens
+    if zero_rank and rank == 0:
+        count = 0
     torch.manual_seed(18928 + rank)
     x = torch.randn(count, hidden, device="cuda", dtype=torch.bfloat16)
     # Several experts on one remote rank exercise combine deduplication.
