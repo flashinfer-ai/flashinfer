@@ -1137,8 +1137,8 @@ def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> 
         ]
     replays = [(live, 0) for live in cases]
     if groups == 8:
-        # Cross 4, 12 and 40 MiB of live scores without recapture. Vary
-        # the first page independently around the shared-prefix check.
+        # Cross 4, 12 and 40 MiB of live scores without recapture. Keep
+        # the reuse check active as a short request crosses the probe page.
         small = capacity // 2
         replays.extend(
             (live, shared)
@@ -1149,15 +1149,24 @@ def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> 
                 [small] * 3 + [0] * 5,
                 [capacity] * 5 + [0] * 3,
                 [capacity] * 5 + [1, 0, 0],
+                *(
+                    [n] + [capacity] * 3 + [0] * 4
+                    for n in (1, 16383, 16384, 16385, 16448)
+                ),
             )
             for shared in (0, 2, groups)
         )
-        distinct = torch.arange(groups, device="cuda", dtype=torch.int32)
+        original = table.clone()
+        distinct = torch.arange(1, groups + 1, device="cuda", dtype=torch.int32)
     for live, shared in replays:
         if groups == 8:
-            table[:, 0] = distinct
+            table.copy_(original)
+            table[:, 0] = 0
+            table[:, 255:257] = distinct[:, None]
             if shared:
-                table[mapping[:shared].long(), 0] = 0
+                table[mapping[:shared].long(), 255:257] = 0
+            for request, n in enumerate(reversed(live)):
+                table[request, (n + 63) // 64 :] = 2**31 - 1
         lengths.copy_(torch.tensor(live, dtype=torch.int32))
         requests.copy_(mapping.masked_fill(lengths == 0, 2**31 - 1))
         scores.fill_(-torch.inf)
