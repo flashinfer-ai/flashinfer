@@ -42,6 +42,9 @@ from .api import (
     CudnnFrostMxfp8Mxfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
+    RecordsNvfp4Bf16Config,
+    RecordsNvfp4Config,
+    RecordsMxfp4Config,
     SpecializedW4A16Config,
     CakeStepFunConfig,
     CakeWarpDecodeConfig,
@@ -138,6 +141,11 @@ from .runners import (
     TrtllmMxInt4RoutedRunner,
     W4A16MxFp4LatentRunner,
 )
+from .records_runners_sm8x import (
+    RecordsMxfp4Runner,
+    RecordsNvfp4Bf16Runner,
+    RecordsNvfp4Runner,
+)
 from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner
 from .backends.cudnn_frost.nvfp4.moe import CudnnFrostNvfp4MoeRunner
@@ -205,6 +213,9 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    RecordsNvfp4Bf16Runner,
+    RecordsNvfp4Runner,
+    RecordsMxfp4Runner,
     BatchInvariantFp8BlockRunner,
     BatchInvariantFp4Runner,
     SpecializedMoERunner,
@@ -265,6 +276,9 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     TrtllmMxInt4Config: TrtllmMxInt4RoutedRunner,
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
+    RecordsNvfp4Bf16Config: RecordsNvfp4Bf16Runner,
+    RecordsNvfp4Config: RecordsNvfp4Runner,
+    RecordsMxfp4Config: RecordsMxfp4Runner,
     BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
     BatchInvariantFp8BlockConfig: BatchInvariantFp8BlockRunner,
     BatchInvariantFp4Config: BatchInvariantFp4Runner,

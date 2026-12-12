@@ -25,6 +25,7 @@ from .. import env as jit_env
 from ..core import (
     JitSpec,
     gen_jit_spec,
+    sm89_nvcc_flags,
     sm90a_nvcc_flags,
     sm100a_nvcc_flags,
     sm100f_nvcc_flags,
@@ -68,6 +69,15 @@ def gen_gemm_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "flashinfer_gemm_binding.cu",
         ],
         extra_ldflags=["-lcublas", "-lcublasLt"],
+    )
+
+
+def gen_fp4_dense_sm89_module() -> JitSpec:
+    """SM89 NVFP4 x NVFP4 dense GEMM on the FP8 tensor cores (sm_89 only), prepared weights."""
+    return gen_jit_spec(
+        "fp4_dense_sm89",
+        [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm89.cu"],
+        extra_cuda_cflags=sm89_nvcc_flags,
     )
 
 

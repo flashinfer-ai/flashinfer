@@ -32,6 +32,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 
+from .narrow_cvt_sm8x import target_arch, target_inline_asm
 from .utils import mbarrier_wait_acquire_cluster
 
 
@@ -680,7 +681,7 @@ def half2_to_float2_scaled(
 def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Multiply two BFloat2 values element-wise: (a.x*b.x, a.y*b.y)."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
             "mul.bf16x2 $0, $1, $2;",
@@ -813,7 +814,7 @@ def bfloat2_to_float2_scaled(
 def cvt_f32_to_e4m3(a: Float32, *, loc=None, ip=None) -> Uint32:
     """Convert float32 to E4M3 using native cvt.rn.satfinite.e4m3x2.f32."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [Float32(a).ir_value(loc=loc, ip=ip)],
             """
@@ -843,7 +844,7 @@ def cvt_e4m3x4_to_f32x4(
     Input: uint32 containing bytes [b0, b1, b2, b3] (low to high).
     Output: (f0, f1, f2, f3) as Float32.
     """
-    result = llvm.inline_asm(
+    result = target_inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
         [Uint32(packed).ir_value(loc=loc, ip=ip)],
         """
@@ -943,7 +944,7 @@ def fp8_e4m3_to_f32_and_rcp(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
     core decodes the same byte.
     """
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [Uint32(fp8_val).ir_value(loc=loc, ip=ip)],
             """
@@ -985,7 +986,7 @@ def nvfp4_compute_output_scale(
         outputScale = rcp_approx(SFValue * rcp_approx(SFScaleVal));
     """
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [
                 Uint32(fp8_val).ir_value(loc=loc, ip=ip),
@@ -1026,7 +1027,7 @@ def nvfp4_compute_output_scale_rn(
 ) -> Float32:
     """Compute TE-exact NVFP4 output scale when FP4 quant fast math is disabled."""
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [
                 Uint32(fp8_val).ir_value(loc=loc, ip=ip),
@@ -1319,7 +1320,7 @@ def cvt_e2m1x8_f32(
 ) -> Uint32:
     """Convert eight float32 values to eight E2M1 (4-bit) values packed into uint32."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [
                 Float32(v0).ir_value(loc=loc, ip=ip),
@@ -2240,7 +2241,7 @@ def f16x2_to_f32x2(packed_h2: Uint32, *, loc=None, ip=None) -> Tuple[Float32, Fl
 def cvt_e4m3_to_f32_via_f16(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
     """Convert one E4M3 byte to f32 through native E4M3-to-f16 conversion."""
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [Uint32(fp8_val).ir_value(loc=loc, ip=ip)],
             """
@@ -2262,6 +2263,16 @@ def cvt_e4m3_to_f32_via_f16(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def cvt_e4m3_byte_to(byte, dtype, *, loc=None, ip=None):
+    """``byte.bitcast(Float8E4M3FN).to(dtype)``. The native E4M3 conversion needs
+    SM89; earlier targets decode the byte in software."""
+    if target_arch() >= (8, 9):
+        return byte.bitcast(cutlass.Float8E4M3FN).to(dtype)
+    value = cvt_e4m3_to_f32_via_f16(byte.to(Uint32), loc=loc, ip=ip)
+    return value if dtype is Float32 else value.to(dtype)
 
 
 @dsl_user_op
@@ -2362,7 +2373,7 @@ def fp4_decode_4bytes(
 def fp4_decode_2(byte_val: Uint32, *, loc=None, ip=None) -> Uint32:
     """Decode one FP4 byte into one f16x2 register."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [Uint32(byte_val).ir_value(loc=loc, ip=ip)],
             """
