@@ -25,6 +25,11 @@ from tests.attention.test_helpers.sink_attention_reference import sink_attention
 from tests.attention.test_helpers.test_helpers import (
     assert_close_with_mismatch_tolerance,
 )
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+    valid_pairwise_product_cases,
+)
 
 from tests.attention.test_trtllm_gen_attention_decode import (
     DTYPE_MAP,
@@ -810,25 +815,27 @@ TRTLLM_BATCH_PREFILL_DTYPES = [
 ]
 
 
-@pytest.mark.parametrize("kv_layout", ["HND", "NHD"])
-@pytest.mark.parametrize(
-    "batch_size,page_size,num_kv_heads,head_grp_size",
-    TRTLLM_BATCH_PREFILL_SHAPES,
+@parametrize_product(
+    {
+        "kv_layout": ["HND", "NHD"],
+        "batch_size,page_size,num_kv_heads,head_grp_size": TRTLLM_BATCH_PREFILL_SHAPES,
+        "window_left": [-1],  # window_left=127 is not covered here yet
+        "q_dtype,kv_dtype,o_dtype": TRTLLM_BATCH_PREFILL_DTYPES,
+        "enable_pdl": [None],
+        "enable_sink": [True, False],
+        "max_q_len": [511],
+        "max_kv_len": [2047],
+        "head_dim": [128, 256],
+        "non_contiguous_query": [False, True],
+        "skips_softmax": [False, True],
+        "uses_shared_paged_kv_idx": [True, False],
+        "causal": [True, False],
+    },
+    # skips_softmax requires matching Q/KV dtypes.
+    regular=valid_pairwise_product_cases(
+        lambda row: not (row[10] and row[3][0] != row[3][1])
+    ),
 )
-@pytest.mark.parametrize("window_left", [-1])  # todo(Siyuan): add 127 window_left
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,o_dtype",
-    TRTLLM_BATCH_PREFILL_DTYPES,
-)
-@pytest.mark.parametrize("enable_pdl", [None])
-@pytest.mark.parametrize("enable_sink", [True, False])
-@pytest.mark.parametrize("max_q_len", [511])
-@pytest.mark.parametrize("max_kv_len", [2047])
-@pytest.mark.parametrize("head_dim", [128, 256])
-@pytest.mark.parametrize("non_contiguous_query", [False, True])
-@pytest.mark.parametrize("skips_softmax", [False, True])
-@pytest.mark.parametrize("uses_shared_paged_kv_idx", [True, False])
-@pytest.mark.parametrize("causal", [True, False])
 def test_trtllm_batch_prefill(
     kv_layout: str,
     batch_size: int,
@@ -1422,33 +1429,32 @@ def test_trtllm_batch_prefill_dynamic_page_size_gqa(
     )
 
 
-@pytest.mark.parametrize("kv_layout", ["HND", "NHD"])
-@pytest.mark.parametrize(
-    "batch_size,page_size,num_kv_heads,head_grp_size",
-    [
-        (4, 16, 2, 1),
-        (4, 32, 4, 5),
-        (128, 16, 2, 8),
-    ],
+@parametrize_product(
+    {
+        "kv_layout": ["HND", "NHD"],
+        "batch_size,page_size,num_kv_heads,head_grp_size": [
+            (4, 16, 2, 1),
+            (4, 32, 4, 5),
+            (128, 16, 2, 8),
+        ],
+        "window_left": [-1],
+        "q_dtype,kv_dtype,o_dtype": [
+            ("bf16", "bf16", "bf16"),
+            ("fp16", "fp16", "fp16"),
+            ("fp8", "fp8", "fp8"),
+            ("fp8", "fp8", "bf16"),
+        ],
+        "enable_pdl": [None],
+        "enable_sink": [False],
+        "max_q_len": [1, 255, 511],
+        "max_kv_len": [511, 2047],
+        "head_dim": [512],
+        "non_contiguous_query": [False],
+        "skips_softmax": [False, True],
+        "uses_shared_paged_kv_idx": [True, False],
+    },
+    regular=pairwise_product_cases,
 )
-@pytest.mark.parametrize("window_left", [-1])
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,o_dtype",
-    [
-        ("bf16", "bf16", "bf16"),
-        ("fp16", "fp16", "fp16"),
-        ("fp8", "fp8", "fp8"),
-        ("fp8", "fp8", "bf16"),
-    ],
-)
-@pytest.mark.parametrize("enable_pdl", [None])
-@pytest.mark.parametrize("enable_sink", [False])
-@pytest.mark.parametrize("max_q_len", [1, 255, 511])
-@pytest.mark.parametrize("max_kv_len", [511, 2047])
-@pytest.mark.parametrize("head_dim", [512])
-@pytest.mark.parametrize("non_contiguous_query", [False])
-@pytest.mark.parametrize("skips_softmax", [False, True])
-@pytest.mark.parametrize("uses_shared_paged_kv_idx", [True, False])
 def test_trtllm_batch_prefill_head_dim_512(
     kv_layout: str,
     batch_size: int,
@@ -1491,18 +1497,25 @@ def test_trtllm_batch_prefill_head_dim_512(
     )
 
 
-@pytest.mark.parametrize("backend", ["trtllm-native", "cute-dsl"])
-@pytest.mark.parametrize(
-    "mla_dimensions", [deepseek_mla_dimensions, smaller_mla_dimensions]
+@parametrize_product(
+    {
+        "backend": ["trtllm-native", "cute-dsl"],
+        "mla_dimensions": [deepseek_mla_dimensions, smaller_mla_dimensions],
+        "batch_size": [4, 128, 256],
+        "s_qo": [32, 64, 87],
+        "s_kv": [32, 64, 87],
+        "num_kv_heads": [16, 32],
+        "head_grp_size": [1, 5, 8],
+        "causal": [True, False],
+        "skips_softmax": [False, True],
+        "enable_sink": [False, True],
+    },
+    # Drop rows the test skips: s_qo > s_kv, and cute-dsl with head_dim_qk 192.
+    regular=valid_pairwise_product_cases(
+        lambda row: row[3] <= row[4]
+        and not (row[0] == "cute-dsl" and row[1] == deepseek_mla_dimensions)
+    ),
 )
-@pytest.mark.parametrize("batch_size", [4, 128, 256])
-@pytest.mark.parametrize("s_qo", [32, 64, 87])
-@pytest.mark.parametrize("s_kv", [32, 64, 87])
-@pytest.mark.parametrize("num_kv_heads", [16, 32])
-@pytest.mark.parametrize("head_grp_size", [1, 5, 8])
-@pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("skips_softmax", [False, True])
-@pytest.mark.parametrize("enable_sink", [False, True])
 def test_trtllm_gen_prefill(
     backend: str,
     mla_dimensions: MLAHeadDimensions,
