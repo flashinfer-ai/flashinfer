@@ -137,6 +137,7 @@ class MegaKernelBackend(ABC):
     # this capability during backend registration.  Keep the default false so
     # existing backends retain the materializing output path.
     supports_output_view: bool = False
+    supports_staging_buffers: bool = False
     # The final reduction can write a caller-owned ``t.output`` itself
     # (``forward(direct_output=True)``) and add ``output_addend`` to it.
     supports_direct_output: bool = False
@@ -501,6 +502,23 @@ class MegaKernelBackend(ABC):
         quantize_input: bool,
     ) -> None:
         """Copy or quantize activations into workspace buffers."""
+
+    def staging_buffers(
+        self,
+        workspace: Any,
+        num_tokens: int,
+        runtime_max_tokens_per_rank: int | None = None,
+    ) -> "MoEEpTensors":
+        """Return writable workspace staging views packaged as ``MoEEpTensors``.
+
+        Backends that support upstream fused staging (skipping their own
+        staging launch when the returned bundle is passed back to ``forward``
+        or ``stage_inputs``) set ``supports_staging_buffers = True`` and
+        override this method.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not expose workspace staging buffers"
+        )
 
     def validate_eplb_routing(
         self,

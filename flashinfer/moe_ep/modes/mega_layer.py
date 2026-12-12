@@ -116,6 +116,13 @@ class MoEEpMegaLayer(nn.Module):
     the one the graph writes on every replay — consume that same tensor
     across replays (standard graph practice). Lazy compile/alloc/autotune
     paths raise if they would fire mid-capture instead of corrupting it.
+
+    Per-call engines: a backend may pick each call's engine from the call's
+    largest token count over the EP ranks, ``MoEEpTensors.
+    runtime_max_tokens_per_rank`` (or ``compile_tokens_per_rank`` of
+    :meth:`stage_inputs`), within the workspace's capacity. Every EP rank then
+    passes the same value for a call, call after call in the same order, as
+    for any collective; a captured graph keeps the engine of its capture.
     """
 
     def __init__(
@@ -605,6 +612,67 @@ class MoEEpMegaLayer(nn.Module):
         return self._kernel.supports_output_view
 
     @property
+    def supports_staging_buffers(self) -> bool:
+        """Whether ``staging_buffers()`` is supported for zero-copy caller staging."""
+        return self._kernel.supports_staging_buffers
+
+    def staging_buffers(
+        self,
+        num_tokens: int,
+        runtime_max_tokens_per_rank: int | None = None,
+        *,
+        workspace: MoEEpMegaWorkspace | None = None,
+    ) -> "MoEEpTensors":
+        """Return writable workspace staging views packaged as ``MoEEpTensors``.
+
+        An upstream fused producer (for example a fused norm/router/quantizer)
+        writes quantized activations, scales, and routing directly into the
+        returned views and then passes the same ``MoEEpTensors`` object to
+        :meth:`forward` (or :meth:`stage_inputs`). Because the returned bundle
+        carries an internal receipt bound to ``workspace``, the backend skips
+        its own staging launch for that call while ordinary ``MoEEpTensors``
+        instances on the same workspace continue to run staging normally.
+
+        ``num_tokens`` is this rank's live token count.
+        ``runtime_max_tokens_per_rank`` is the step's largest token count across
+        EP ranks (``None`` uses the workspace capacity). The caller must obey
+        the backend's staging-buffer contract (for example, Sentinel non-``0xFF``
+        bytes and ``-1`` padding routes up to the selected tactic's row count).
+        """
+        if not self._bootstrap_validated:
+            ensure_bootstrap_dist_validated(self._bootstrap)
+            self._bootstrap_validated = True
+        fleet_params, backend_workspace, kernel = self._resolve_workspace(workspace)
+        if not kernel.supports_staging_buffers:
+            raise MoEEpConfigError(
+                f"{kernel.kernel_name()} does not expose workspace staging buffers"
+            )
+        if type(num_tokens) is not int or not (
+            0 <= num_tokens <= fleet_params.max_tokens_per_rank
+        ):
+            raise MoEEpConfigError(
+                f"num_tokens must be an int in [0, {fleet_params.max_tokens_per_rank}], "
+                f"got {num_tokens!r}"
+            )
+        if runtime_max_tokens_per_rank is not None and (
+            type(runtime_max_tokens_per_rank) is not int
+            or not (
+                num_tokens
+                <= runtime_max_tokens_per_rank
+                <= fleet_params.max_tokens_per_rank
+            )
+        ):
+            raise MoEEpConfigError(
+                f"runtime_max_tokens_per_rank={runtime_max_tokens_per_rank!r} must be "
+                f"an int in [{num_tokens}, {fleet_params.max_tokens_per_rank}]"
+            )
+        return kernel.staging_buffers(
+            backend_workspace,
+            num_tokens,
+            runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+        )
+
+    @property
     def default_workspace_capacities(self) -> tuple[int, ...] | None:
         """Per-rank token capacities the backend's default tactics for this
         layer were measured at (create workspaces with these), or None."""
@@ -803,6 +871,8 @@ class MoEEpMegaLayer(nn.Module):
             )
 
     def _resolve_quantize_input(self, t: "MoEEpTensors") -> bool:
+        if getattr(t, "_prestaged_workspace", None) is not None:
+            return False
         if not self._mega_config.quantize_input:
             return False
         if t.hidden_states.dtype != torch.bfloat16:
@@ -877,6 +947,7 @@ class MoEEpMegaLayer(nn.Module):
                 kernel = self._default_workspace_handle._kernel
         else:
             fleet_params, backend_workspace, kernel = self._resolve_workspace(workspace)
+        is_prestaged = getattr(t, "_prestaged_workspace", None) is not None
         quantize_input = self._resolve_quantize_input(t)
         if eplb_routing is not None:
             kernel.validate_eplb_routing(
@@ -886,10 +957,10 @@ class MoEEpMegaLayer(nn.Module):
         validation_key = None if backend_workspace is None else id(backend_workspace)
         previous_signature = (
             None
-            if validation_key is None
+            if is_prestaged or validation_key is None
             else self._forward_signatures.get(validation_key)
         )
-        if previous_signature is None:
+        if is_prestaged or previous_signature is None:
             kernel.validate_forward(
                 t,
                 fleet_params,
@@ -920,7 +991,7 @@ class MoEEpMegaLayer(nn.Module):
             self._workspace = backend_workspace = replacement
             validation_key = id(backend_workspace)
             previous_signature = None
-        if previous_signature is None:
+        if not is_prestaged and previous_signature is None:
             assert validation_key is not None
             self._forward_signatures[validation_key] = signature
 

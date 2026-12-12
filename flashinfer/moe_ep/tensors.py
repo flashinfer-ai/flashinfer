@@ -6,8 +6,8 @@ optional outputs the backend may populate during dispatch/combine.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     import torch
@@ -108,13 +108,29 @@ class MoEEpTensors:
     # every rank. ``MoEEpSplitLayer`` passes it to
     # :meth:`MoEEpCommunication.dispatch` as ``runtime_max_tokens_per_rank``,
     # which sizes the receive rows and the inner kernel's batch; ``None``
-    # uses ``FleetParams.max_tokens_per_rank``. Fleet/Handle transports and
-    # ``MoEEpMegaLayer`` ignore it.
+    # uses ``FleetParams.max_tokens_per_rank``. ``MoEEpMegaLayer`` hands it to
+    # its backend, where the NVLinkOneSided MegaMoE picks the step's tactic
+    # (synchronization protocol and schedule) from it while the capacity only
+    # sizes the workspace; every rank then passes the same value, step after
+    # step in the same order. Fleet/Handle transports and the other mega
+    # backends ignore it.
     runtime_max_tokens_per_rank: Optional[int] = None
     # Shared-expert input when routed activations are already quantized in a
     # different format. BF16 is quantized by the backend; MXFP8 also needs scales.
     shared_hidden_states: Optional["torch.Tensor"] = None
     shared_scales: Optional["torch.Tensor"] = None
+    # Internal receipt populated only by ``MoEEpMegaLayer.staging_buffers()`` so
+    # ``forward()`` / ``stage_inputs()`` can verify and skip re-staging when an
+    # upstream fused kernel wrote directly into the workspace's staging planes.
+    _prestaged_workspace: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _prestaged_rows: Optional[int] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _prestaged_protocol: Optional[str] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def num_tokens(self) -> int:

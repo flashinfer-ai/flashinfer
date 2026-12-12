@@ -4,7 +4,12 @@ Times the MegaMoE call (dispatch, expert GEMMs and combine in the backend's
 fused kernels) of the backend that ``--kernel_name`` selects, for a model
 profile over a sweep of local batch sizes; every rank runs the same batch.
 Each batch size builds its own layer whose capacity per rank is that batch, as
-a deployment sized for it would, and warms it up untimed.
+a deployment sized for it would, and warms it up untimed. With
+``--max_tokens_per_rank`` one layer of that capacity runs every batch instead,
+as a server sized for its largest batch runs the smaller ones. Every call names
+its batch as its largest token count over the ranks
+(``MoEEpTensors.runtime_max_tokens_per_rank``), from which a backend may pick
+its engine per call.
 
 A time is a CUPTI kernel span: first kernel start to last kernel end inside a
 window delimited by two CUDA events, per rank and iteration. Warmup and timed
@@ -31,14 +36,23 @@ offers one. Other options:
 - ``--kernel_breakdown``: also every kernel's time inside the window.
 - ``--backend_config``: further fields of the selected backend's kernel
   config, as a JSON object.
+- ``--shared_expert``: one MXFP8 shared expert fused into the layer, on
+  backends whose config has a ``shared_expert`` field (the NVLinkOneSided
+  MegaMoE). FlashInfer's DeepGEMM backend (``sm100_fp8_fp4_bf16_deepgemm``)
+  does not expose DeepGEMM's fused shared expert, so it rejects the option.
 
 Profiles with MXFP4 weights give every backend the same packed MXFP4 weights;
 the others give BF16 weights for the backend to quantize.
 
 Launch on one node, for example (B300; ``sm_100a`` on B200):
 
-    # DeepSeek-V4.1-Flash routed experts, local batches 1, 4, ..., 4096, on
-    # DeepGEMM's MegaMoE.
+    # DeepSeek-V4.1-Flash routed experts, local batches 1, 4, ..., 4096, on the
+    # NVLinkOneSided MegaMoE and then on DeepGEMM's.
+    CUTE_DSL_ARCH=sm_103a torchrun --standalone --nproc-per-node=8 \\
+        benchmarks/moe_ep/bench_moe_ep_mega_layer.py \\
+        --kernel_name sm103_mxfp8_mxfp4_bf16_nvlink_one_sided \\
+        --profile deepseek_v4_1_flash --activation_clamp 10 --perfect_router \\
+        -b 1 -e 4096 -f 4 --kernel_breakdown --output_file ours.json
     CUTE_DSL_ARCH=sm_103a torchrun --standalone --nproc-per-node=8 \\
         benchmarks/moe_ep/bench_moe_ep_mega_layer.py \\
         --kernel_name sm100_fp8_fp4_bf16_deepgemm \\
@@ -122,6 +136,12 @@ def _kernel_config(args: argparse.Namespace, shape: Dict[str, Any]):
     }
     if args.activation_clamp is not None:
         kwargs["activation_clamp"] = args.activation_clamp
+    if args.shared_expert:
+        if "shared_expert" not in fields:
+            raise ValueError(f"{args.kernel_name} has no fused shared expert")
+        kwargs["shared_expert"] = "fp8_in_kernel"
+        if args.activation_clamp is not None and "shared_gate_up_clamp" in fields:
+            kwargs["shared_gate_up_clamp"] = args.activation_clamp
     extra = json.loads(args.backend_config)
     if not isinstance(extra, dict):
         raise ValueError("--backend_config must be a JSON object")
@@ -178,20 +198,42 @@ def _quantize_mx(x: torch.Tensor, fp4: bool) -> Tuple[torch.Tensor, torch.Tensor
 
 def _weights(args: argparse.Namespace, shape: Dict[str, Any], ep_size: int, device):
     """This rank's expert weights as the layer takes them."""
-    from flashinfer.moe_ep import MoEWeightPack
+    from flashinfer.moe_ep import MoEWeightPack, PrequantizedMoEWeightsWithSharedExpert
 
     hidden, intermediate = shape["hidden_size"], shape["intermediate_size"]
     w13, w2 = random_expert_weights(
         shape["num_experts"] // ep_size, hidden, intermediate, device
     )
     if shape["weight_quant"] != "mxfp4":
+        if args.shared_expert:
+            raise ValueError("--shared_expert needs a profile with MXFP4 weights")
         return MoEWeightPack(w13=w13, w2=w2)
     # One expert at a time bounds the quantization's scratch memory.
     w13_q, w13_sf = zip(*(_quantize_mx(w, fp4=True) for w in w13), strict=True)
     w2_q, w2_sf = zip(*(_quantize_mx(w, fp4=True) for w in w2), strict=True)
     routed = [torch.stack(leg) for leg in (w13_q, w2_q, w13_sf, w2_sf)]
     del w13, w2
-    return MoEWeightPack(*routed)
+    if not args.shared_expert:
+        return MoEWeightPack(*routed)
+    # The shared expert is the same on every rank.
+    generator = torch.Generator(device=device).manual_seed(int(args.random_seed))
+    shared_w13, shared_w13_sf = _quantize_mx(
+        torch.randn(2 * intermediate, hidden, device=device, generator=generator)
+        * hidden**-0.5,
+        fp4=False,
+    )
+    shared_w2, shared_w2_sf = _quantize_mx(
+        torch.randn(hidden, intermediate, device=device, generator=generator)
+        * intermediate**-0.5,
+        fp4=False,
+    )
+    return PrequantizedMoEWeightsWithSharedExpert(
+        *routed,
+        shared_w13=shared_w13,
+        shared_w2=shared_w2,
+        shared_w13_scale=shared_w13_sf,
+        shared_w2_scale=shared_w2_sf,
+    )
 
 
 def _build_layer(
@@ -293,6 +335,18 @@ def parse_args() -> argparse.Namespace:
         help="Further kernel-config fields as a JSON object.",
     )
     parser.add_argument(
+        "--shared_expert",
+        action="store_true",
+        help="Fuse one MXFP8 shared expert of the routed experts' shape.",
+    )
+    parser.add_argument(
+        "--max_tokens_per_rank",
+        type=int,
+        default=None,
+        help="Capacity per rank of one layer that runs every batch of the sweep "
+        "(default: each batch builds a layer of its own size).",
+    )
+    parser.add_argument(
         "--timing_scope",
         choices=TIMING_SCOPES,
         default="mega",
@@ -301,6 +355,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.list_kernels and not args.kernel_name:
         parser.error("--kernel_name is required (--list_kernels prints the names)")
+    if args.max_tokens_per_rank is not None and args.max_tokens_per_rank <= 0:
+        parser.error("--max_tokens_per_rank must be positive")
     return args
 
 
@@ -326,6 +382,11 @@ def main() -> None:
 
     shape = layer_shape(args, ep_size)
     batch_sizes = local_batch_sizes(args)
+    capacity = args.max_tokens_per_rank
+    if capacity is not None and max(batch_sizes) > capacity:
+        raise ValueError(
+            f"local batch {max(batch_sizes)} exceeds --max_tokens_per_rank {capacity}"
+        )
     scope = args.timing_scope
     kernel_config = _kernel_config(args, shape)
 
@@ -345,6 +406,8 @@ def main() -> None:
             "kernel_config": json.loads(
                 json.dumps(dataclasses.asdict(kernel_config), default=str)
             ),
+            "shared_expert": bool(args.shared_expert),
+            "max_tokens_per_rank": capacity,
             "timing_scope": scope,
             "reported": [scope],
         }
@@ -373,15 +436,16 @@ def main() -> None:
         )
         timings, error = None, None
         try:
-            layer = _build_layer(
-                kernel_config,
-                weights,
-                rank=rank,
-                ep_size=ep_size,
-                local_rank=local_rank,
-                shape=shape,
-                capacity=local_num_tokens,
-            )
+            if layer is None:
+                layer = _build_layer(
+                    kernel_config,
+                    weights,
+                    rank=rank,
+                    ep_size=ep_size,
+                    local_rank=local_rank,
+                    shape=shape,
+                    capacity=capacity or local_num_tokens,
+                )
             t = MoEEpTensors(
                 hidden_states=hidden_states,
                 topk_ids=topk_ids.long(),
@@ -389,6 +453,7 @@ def main() -> None:
                 output=None
                 if layer.supports_output_view
                 else torch.empty_like(hidden_states),
+                runtime_max_tokens_per_rank=local_num_tokens,
             )
             timings = _time_layer(
                 layer,
@@ -415,7 +480,7 @@ def main() -> None:
         output: Dict[str, Any] = {
             "kernel_name": args.kernel_name,
             "local_batch_size": int(local_num_tokens),
-            "max_tokens_per_rank": int(local_num_tokens),
+            "max_tokens_per_rank": int(capacity or local_num_tokens),
             "cuda_graph": use_cuda_graph,
             **gather_window_results(
                 times,
@@ -426,8 +491,9 @@ def main() -> None:
             ),
         }
         # Workspace release is collective and drains every rank first.
-        layer.destroy()
-        layer = None
+        if capacity is None:
+            layer.destroy()
+            layer = None
         if rank == 0:
             slowest = output[f"{scope}_max_rank_us"]
             print(
