@@ -640,8 +640,12 @@ __launch_bounds__(128 * 3)
         uint32_t* __restrict__ const semaphores =
             nullptr,  // [nbReq][nbKHeads][divUp(specDecParams.qSeqLen, inputTokensPerCta)]
         void* __restrict__ const scratch = nullptr) {
-  float const qScaleValue = qScalePtr != nullptr ? qScalePtr[0] : qScale;
-  float const kvCacheScaleValue = kvScalePtr != nullptr ? kvScalePtr[0] : kvCacheScale;
+  // Device-tensor scales may be written by the preceding kernel. With PDL, a thread may read them
+  // only after griddepcontrol.wait (acqBulk), so each warp group loads them where it uses them.
+  auto const loadQScale = [&]() { return qScalePtr != nullptr ? qScalePtr[0] : qScale; };
+  auto const loadKVCacheScale = [&]() {
+    return kvScalePtr != nullptr ? kvScalePtr[0] : kvCacheScale;
+  };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900 && defined(__CUDA_ARCH_FEAT_SM90_ALL) && \
     (IS_SUPPORTED_F16_CASE || CACHE_ELEM_ENUM == 2) && BEAM_WIDTH == 1
   uint32_t const idxReq = blockIdx.z / nbKHeads;
@@ -778,8 +782,13 @@ __launch_bounds__(128 * 3)
       unused(b.consumed.arrive());
     }
 
+#if ENABLE_PDL
+    if (qScalePtr != nullptr || (isKVCacheQuantized && kvScalePtr != nullptr)) {
+      acqBulk();
+    }
+#endif
     float const qkScale =
-        qScaleValue * (isKVCacheQuantized ? kvCacheScaleValue : 1.f) *
+        loadQScale() * (isKVCacheQuantized ? loadKVCacheScale() : 1.f) *
         rsqrtf(validElemsPerHead);  // qkScale is applied onto Q*K.T before softmax.
     uint32_t const warpRank = warpIdx.x;
 
@@ -968,7 +977,12 @@ __launch_bounds__(128 * 3)
 #else
     constexpr float oScale = 1.F;
 #endif
-    float const xvoScale = xScale * (isKVCacheQuantized ? kvCacheScaleValue : 1.f) * oScale;
+#if ENABLE_PDL
+    if (isKVCacheQuantized && kvScalePtr != nullptr) {
+      acqBulk();
+    }
+#endif
+    float const xvoScale = xScale * (isKVCacheQuantized ? loadKVCacheScale() : 1.f) * oScale;
 
     Gemm1Acc acc{};  // init to zeros to avoid runtime checking for first gmma instruction.
     gmma::fence();
@@ -1322,7 +1336,7 @@ __launch_bounds__(128 * 3)
               headGrpSize * nbKHeads + idxHeadGrp + (headGrpSize + 2) * nbKHeads * idxReq;
           IOHead const& inKHead = qkv[inputKHeadOffset];
           uint32_t const lane = laneId();
-          float const rcpKScale = 1.F / kvCacheScaleValue;
+          float const rcpKScale = 1.F / loadKVCacheScale();
 #if ROPE_STYLE == 0
           constexpr bool isNeox = false;
           auto const pairs =
@@ -1381,7 +1395,7 @@ __launch_bounds__(128 * 3)
               (headGrpSize + 1) * nbKHeads + idxHeadGrp + (headGrpSize + 2) * nbKHeads * idxReq;
           IOHead const& inVHead = qkv[inputVHeadOffset];
           uint32_t const lane = laneId();
-          float const rcpVScale = 1.F / kvCacheScaleValue;
+          float const rcpVScale = 1.F / loadKVCacheScale();
           constexpr bool isNeox = false;
           auto const pairs =
               loadHead<InputElem, isNeox, warp_size, float>(inVHead, lane) * rcpVScale;
