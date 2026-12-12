@@ -2490,6 +2490,7 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
         [k + 2, 215821],
         [8192, 8193],
         [8193, _host._GCAP + 1],
+        [8193, 2 * _host._GCAP + 3],
         [0, width - 1],
     ):
         live = (pair * batch)[:batch]
@@ -2497,8 +2498,12 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
         if 8193 in pair:
             for row, n in enumerate(valid):
                 logits[row, :n].zero_()
-                # Keep the oversized row all equal so the tie set overflows the slab.
-                if row % 2 and n <= _host._GCAP:
+                if n > _host._GCAP + 1:
+                    # Force full-row narrowing with all four tail sizes. The last
+                    # winner is one ULP above a tie spanning the entire slab.
+                    logits[row, :n] = -1.0
+                    logits[row, n - 1] = -1.0 + 2**-24
+                elif row % 2 and n <= _host._GCAP:
                     logits[row, :n:3] = 1.0
                 logits[row, n:] = 3e38
         else:
