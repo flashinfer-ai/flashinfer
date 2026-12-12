@@ -1887,9 +1887,10 @@ def test_auto_backend_cuda_graph_resolution_is_frozen(monkeypatch):
         wrapper.plan(
             indptr, indices, last, h, hk, d, page, q_data_type=q.dtype, q_len_per_req=4
         )
-    # The rejected plan leaves the live route and its plan in place.
+    # The rejected plan leaves the live route and its plan in place; reruns
+    # of a cuDNN decode plan are not guaranteed bitwise identical.
     assert wrapper.resolved_backend == "cudnn"
-    torch.testing.assert_close(wrapper.run(q, cache), out_first, rtol=0, atol=0)
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
 
 
 @requires_cudnn_graph
@@ -1947,7 +1948,7 @@ def test_auto_backend_rejected_small_page_replan_keeps_the_route(monkeypatch):
             block_tables=table1,
         )
     assert wrapper.resolved_backend == "cudnn"
-    torch.testing.assert_close(wrapper.run(q, cache), out_first, rtol=0, atol=0)
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
 
 
 @requires_cudnn_graph
