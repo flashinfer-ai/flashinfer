@@ -3669,11 +3669,22 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
         mask_type="causal",
         page_size=4,
     )
-    # This BS8/Hkv1 geometry resolves to fused split-KV on GB300. Starting
-    # from nonzero workspace bytes proves preparation owns the sole explicit
-    # counter initialization.
-    assert plan.workspace.split_kv_counter.numel() > 1
+    # Starting from nonzero workspace bytes proves preparation owns the sole
+    # explicit zero-at-rest state initialization across the entire tail-anchored
+    # control slice. Standalone-reducer plans do not touch split_kv_counter
+    # (keeping its view at (1, 1, 1)).
+    assert plan.requested_splits > 1
+    if plan.compiled_reducer is not None:
+        assert plan.workspace.split_kv_counter.shape == (1, 1, 1)
+    state_offset = plan.workspace.cu_seqlens_q.data_ptr() - workspace.data_ptr()
+    assert 0 <= state_offset < workspace.numel()
+    state_tail = workspace[state_offset:]
+    assert state_tail.numel() > 1
+    assert not torch.count_nonzero(state_tail).item()
     assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(plan.workspace.cu_seqlens_q).item()
+    assert not torch.count_nonzero(plan.workspace.attention_sinks).item()
+    assert not torch.count_nonzero(plan.workspace.route_order_counter).item()
 
     dynamic_q = case.q.clone()
     eager_out = torch.empty_like(representative_out)
@@ -3688,7 +3699,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
         is eager_out
     )
     _assert_case_correct(eager_out, case)
-    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(state_tail).item()
 
     graph_out = torch.empty_like(representative_out)
     graph = torch.cuda.CUDAGraph()
@@ -3704,7 +3715,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     graph.replay()
     torch.cuda.synchronize()
     _assert_case_correct(graph_out, case)
-    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(state_tail).item()
 
     with pytest.raises(ValueError, match="query must preserve"):
         plan.run(
@@ -10869,13 +10880,38 @@ def test_attention_ts_decode_final_statistics(
 
     out, lse = run(return_lse=True)
     state = wrapper.plan_state
-    counts = (1, state.config.splits_kv, 2) if state.config.use_split_kv else (1,)
+    # Compact runtime split-KV plans size partial buffers for
+    # ``state.requested_splits``, while ``state.config.splits_kv`` carries the
+    # compiled kernel's SM-wide capacity bound. Keep runtime fanout overrides
+    # within the planned workspace capacity so extra splits cannot write past
+    # ``partial_o`` / ``partial_stats``.
+    can_override_splits = state.config.use_split_kv and state.config.runtime_split_kv
+    planned_splits = state.requested_splits
+    counts = (
+        tuple(dict.fromkeys((1, planned_splits, min(2, planned_splits))))
+        if can_override_splits
+        else (planned_splits,)
+    )
     for count in counts:
-        if state.config.use_split_kv:
+        if can_override_splits:
             wrapper.plan_state = replace(state, requested_splits=count)
+        out.fill_(torch.nan)
+        lse.fill_(torch.nan)
         run(out=out, lse=lse)
-        torch.testing.assert_close(out.float(), ref, atol=0.02, rtol=0.05)
-        torch.testing.assert_close(lse, expected, atol=0.015, rtol=0.002)
+        torch.testing.assert_close(
+            out.float(),
+            ref,
+            atol=0.02,
+            rtol=0.05,
+            msg=lambda m, c=count: f"requested_splits={c}\n{m}",
+        )
+        torch.testing.assert_close(
+            lse,
+            expected,
+            atol=0.015,
+            rtol=0.002,
+            msg=lambda m, c=count: f"requested_splits={c}\n{m}",
+        )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run(out=out, lse=lse, validate=False)
