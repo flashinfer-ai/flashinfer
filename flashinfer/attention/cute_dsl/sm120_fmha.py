@@ -227,6 +227,25 @@ def _validate_hnd_paged_pool(name: str, pool: torch.Tensor) -> None:
         )
 
 
+def _prepare_v_scale(
+    scale: Optional[Union[float, torch.Tensor]], device: torch.device, num_kv_heads: int
+) -> Union[Float32, torch.Tensor]:
+    if not isinstance(scale, torch.Tensor):
+        return Float32(1.0 if scale is None else float(scale))
+    if (
+        scale.device != device
+        or not scale.is_cuda
+        or scale.dtype != torch.float32
+        or scale.shape != (num_kv_heads,)
+        or not scale.is_contiguous()
+    ):
+        raise ValueError(
+            f"v_scale must be a contiguous CUDA float32 tensor of shape "
+            f"({num_kv_heads},) on {device}"
+        )
+    return scale
+
+
 def sm120_fmha_fp8_ragged_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -240,7 +259,7 @@ def sm120_fmha_fp8_ragged_prefill(
     kv_tile: Optional[int] = None,
     q_tile: Optional[int] = None,
     lse: Optional[torch.Tensor] = None,
-    v_scale: Optional[float] = None,
+    v_scale: Optional[Union[float, torch.Tensor]] = None,
     enable_pdl: bool = False,
     skip_softmax_threshold: Optional[Union[float, torch.Tensor]] = None,
 ) -> None:
@@ -273,8 +292,11 @@ def sm120_fmha_fp8_ragged_prefill(
         Q tile size (64 or 128). Defaults to 128.
     lse : torch.Tensor, optional
         Preallocated float32 log2 LSE output, shape ``(total_q, Hq)``.
-    v_scale : float, optional
-        Scalar multiplier folded into the normalized output. Defaults to 1.
+    v_scale : float or torch.Tensor, optional
+        Multiplier folded into the normalized output. Defaults to 1. A tensor
+        must be contiguous CUDA float32 with shape ``(Hkv,)`` on the Q device.
+        Warm up the tensor variant before graph capture and update its values
+        in place between replays.
     enable_pdl : bool
         Whether to enable Programmatic Dependent Launch.
     skip_softmax_threshold : float or torch.Tensor, optional
@@ -313,6 +335,7 @@ def sm120_fmha_fp8_ragged_prefill(
 
     _, Hq, D = q.shape
     _, Hkv, D_k = k.shape
+    output_scale = _prepare_v_scale(v_scale, q.device, Hkv)
     if D_k != D:
         raise ValueError(f"head_dim mismatch: q={D}, k={D_k}")
     if k.shape != v.shape:
@@ -359,12 +382,16 @@ def sm120_fmha_fp8_ragged_prefill(
         with_lse=lse is not None,
         balanced_scheduler=_use_balanced_scheduler(is_causal),
         enable_skip_softmax=threshold is not None,
+        **(
+            {"with_per_head_v_scale": True}
+            if isinstance(output_scale, torch.Tensor)
+            else {}
+        ),
     )
 
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(D)
     scale_log2 = Float32(sm_scale * math.log2(math.e))
-    output_scale = Float32(1.0 if v_scale is None else float(v_scale))
 
     kernel_fn(
         q,
@@ -404,7 +431,7 @@ def sm120_fmha_fp8_paged_prefill(
     kv_tile: Optional[int] = None,
     q_tile: Optional[int] = None,
     lse: Optional[torch.Tensor] = None,
-    v_scale: Optional[float] = None,
+    v_scale: Optional[Union[float, torch.Tensor]] = None,
     enable_pdl: bool = False,
     skip_softmax_threshold: Optional[Union[float, torch.Tensor]] = None,
     kv_tile_ranges: Optional[torch.Tensor] = None,
@@ -454,8 +481,11 @@ def sm120_fmha_fp8_paged_prefill(
         Q tile size (64 or 128).  Auto-selected if ``None``.
     lse : torch.Tensor, optional
         Preallocated float32 log2 LSE output, shape ``(total_q, Hq)``.
-    v_scale : float, optional
-        Scalar multiplier folded into the normalized output. Defaults to 1.
+    v_scale : float or torch.Tensor, optional
+        Multiplier folded into the normalized output. Defaults to 1. A tensor
+        must be contiguous CUDA float32 with shape ``(Hkv,)`` on the Q device.
+        Warm up the tensor variant before graph capture and update its values
+        in place between replays.
     enable_pdl : bool
         Whether to enable Programmatic Dependent Launch.
     skip_softmax_threshold : float or torch.Tensor, optional
@@ -509,6 +539,7 @@ def sm120_fmha_fp8_paged_prefill(
     if k_pool.device != q.device or v_pool.device != q.device:
         raise ValueError("q, k_pool, and v_pool must be on the same device")
     _, Hkv, page_size, D_k = k_pool.shape
+    output_scale = _prepare_v_scale(v_scale, q.device, Hkv)
     assert D_k == D, f"head_dim mismatch: q={D}, k_pool={D_k}"
 
     assert block_tables.ndim == 2, (
@@ -577,12 +608,16 @@ def sm120_fmha_fp8_paged_prefill(
         enable_skip_softmax=threshold is not None,
         **({"with_kv_tile_ranges": True} if kv_tile_ranges is not None else {}),
         **({"gqa_pack_size": gqa_pack_size} if gqa_pack_size > 1 else {}),
+        **(
+            {"with_per_head_v_scale": True}
+            if isinstance(output_scale, torch.Tensor)
+            else {}
+        ),
     )
 
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(D)
     scale_log2 = Float32(sm_scale * math.log2(math.e))
-    output_scale = Float32(1.0 if v_scale is None else float(v_scale))
 
     # TVM-FFI ABI (env stream):
     # kernel_fn(
@@ -1179,12 +1214,14 @@ class SM120PrimsBatchPrefillBackend:
         enable_pdl: bool,
         q_scale: Optional[float],
         k_scale: Optional[float],
-        v_scale: Optional[float],
+        v_scale: Optional[Union[float, torch.Tensor]],
     ) -> None:
         self._validate_run(q, k, v, out)
         if self._mode != "ragged":
             raise RuntimeError("SM120 PRIMS backend was not planned for ragged KV")
-        self._ensure_kernel(with_lse=lse is not None)
+        if not isinstance(v_scale, torch.Tensor):
+            self._ensure_kernel(with_lse=lse is not None)
+            v_scale = self._scalar_scale("v_scale", v_scale)
         sm_scale = (
             self._sm_scale
             if self._sm_scale is not None
@@ -1192,7 +1229,6 @@ class SM120PrimsBatchPrefillBackend:
         )
         sm_scale *= self._scalar_scale("q_scale", q_scale)
         sm_scale *= self._scalar_scale("k_scale", k_scale)
-        scale_v = self._scalar_scale("v_scale", v_scale)
         sm120_fmha_fp8_ragged_prefill(
             q,
             k,
@@ -1203,7 +1239,7 @@ class SM120PrimsBatchPrefillBackend:
             max_seqlen_q=self._max_seqlen_q,
             is_causal=self._causal,
             sm_scale=sm_scale,
-            v_scale=scale_v,
+            v_scale=v_scale,
             lse=lse,
             enable_pdl=enable_pdl,
         )
@@ -1220,7 +1256,7 @@ class SM120PrimsBatchPrefillBackend:
         enable_pdl: bool,
         q_scale: Optional[float],
         k_scale: Optional[float],
-        v_scale: Optional[float],
+        v_scale: Optional[Union[float, torch.Tensor]],
     ):
         self._validate_run(q, k, v, out)
         if self._mode != "paged":
@@ -1234,7 +1270,9 @@ class SM120PrimsBatchPrefillBackend:
                 )
         else:
             lse = None
-        self._ensure_kernel(with_lse=return_lse)
+        if not isinstance(v_scale, torch.Tensor):
+            self._ensure_kernel(with_lse=return_lse)
+            v_scale = self._scalar_scale("v_scale", v_scale)
         sm_scale = (
             self._sm_scale
             if self._sm_scale is not None
@@ -1242,7 +1280,6 @@ class SM120PrimsBatchPrefillBackend:
         )
         sm_scale *= self._scalar_scale("q_scale", q_scale)
         sm_scale *= self._scalar_scale("k_scale", k_scale)
-        scale_v = self._scalar_scale("v_scale", v_scale)
         split = self._kv_split
         if split is not None:
             from flashinfer.cascade import get_cascade_module
@@ -1257,7 +1294,7 @@ class SM120PrimsBatchPrefillBackend:
                 self._qo_indptr,
                 is_causal=self._causal,
                 sm_scale=sm_scale,
-                v_scale=scale_v,
+                v_scale=v_scale,
                 max_seqlen_q=self._max_seqlen_q,
                 lse=split.lse,
                 enable_pdl=enable_pdl,
@@ -1284,7 +1321,7 @@ class SM120PrimsBatchPrefillBackend:
             self._qo_indptr,
             is_causal=self._causal,
             sm_scale=sm_scale,
-            v_scale=scale_v,
+            v_scale=v_scale,
             max_seqlen_q=self._max_seqlen_q,
             lse=lse,
             enable_pdl=enable_pdl,
