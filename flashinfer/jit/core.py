@@ -297,7 +297,7 @@ class JitSpec(abc.ABC):
     (``JitSpecNvcc`` for nvcc/ninja modules, ``JitSpecCuteDsl`` for CuTe-DSL
     kernels; future DSLs follow the same shape). The shared lifecycle policy
     lives in the concrete `build_and_load` template method: cached-
-    artifact fast path, cross-process locking with a double-check, and
+    artifact fast path, cross-process locking with a load-free re-check, and
     ``FLASHINFER_DISABLE_JIT`` enforcement.
 
     Subclass contract:
@@ -326,7 +326,13 @@ class JitSpec(abc.ABC):
     @property
     @abc.abstractmethod
     def is_compiled(self) -> bool:
-        """Whether a valid on-disk artifact exists for this spec."""
+        """Whether a valid on-disk artifact exists for this spec.
+
+        Must be load-free: build_and_load() calls it while holding the
+        ``lock_path`` lock, so it must not load anything. Existence is
+        not freshness — an nvcc .so can predate a source change, and
+        only build()'s ninja scan refreshes it.
+        """
         ...
 
     @abc.abstractmethod
@@ -366,7 +372,9 @@ class JitSpec(abc.ABC):
         """Load the artifact that build() produced; raises on failure.
 
         Called by build_and_load() only after a successful build(), so a
-        failure here is a genuine error, not a cache miss.
+        failure here is a genuine error, not a cache miss. Runs outside
+        the ``lock_path`` lock: loading can block on GPU work owned by
+        another process, so it must never wait on the build lock.
         """
         ...
 
@@ -385,12 +393,37 @@ class JitSpec(abc.ABC):
             )
 
         with FileLock(self.lock_path, thread_local=False):
-            # Another process may have built the artifact while we waited.
-            cached = self.try_load()
-            if cached is not None:
-                return cached
+            # Load-free re-check: another process may have built the
+            # artifact while we waited. try_load() cannot be used here:
+            # it loads the artifact (CuTe-DSL reloads it from disk),
+            # and loading under the lock can deadlock against a rank
+            # waiting on this lock (see #10500). is_compiled() is
+            # load-free for every subclass (nvcc: artifact exists;
+            # CuTe-DSL: meta.json + object generation).
+            #
+            # nvcc still builds unconditionally: is_compiled() only
+            # reports that the .so exists, and a stale .so after a
+            # source change is refreshed only by ninja's dependency
+            # scan inside build(). Skipping it would load a stale kernel
+            # instead of rebuilding; build() no-ops when fresh.
+            if not self.is_compiled or isinstance(self, JitSpecNvcc):
+                self._timed_build()
 
-            self._timed_build()
+        # Load outside the lock on purpose: loading a .so initializes
+        # CUDA modules and can block on GPU work owned by another rank,
+        # while that rank may be waiting on this lock (see #10500).
+        cached = self.try_load()
+        if cached is not None:
+            return cached
+        try:
+            return self.load()
+        except Exception:
+            # The artifact was unloadable after the re-check (e.g. a
+            # corrupt AOT artifact with no JIT artifact yet): build once
+            # more under the lock and retry, so the corrupt-AOT fallback
+            # today's code provides is preserved.
+            with FileLock(self.lock_path, thread_local=False):
+                self._timed_build()
             return self.load()
 
     def _timed_build(self) -> None:
@@ -616,7 +649,8 @@ class JitSpecNvcc(JitSpec):
     def _build_and_load_jit_fallback(self) -> Any:
         with FileLock(self.lock_path, thread_local=False):
             self._timed_build()
-            return self.load()
+        # Load outside the lock: see build_and_load().
+        return self.load()
 
     def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
