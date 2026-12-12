@@ -140,9 +140,22 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 }
 
 constexpr int kPairSms = 132;
+constexpr int kCompactOddRows = 7;
+constexpr int kCompactOddMinBatch = 64;
 constexpr int kTailMargin = 32;
 constexpr int kSecondWave = 3 * kPairSms + kTailMargin;
 constexpr int kFourthWave = 7 * kPairSms + kTailMargin;
+
+// Keep the original per-row schedule for a mostly padded replay. If two
+// full waves of pairs leave at most one wave of single rows, a third
+// partial wave of pairs delays the tail without saving a wave.
+__device__ __forceinline__ int compact_paired_requests(const int* pos, int total) {
+    constexpr int probe = (kCompactOddMinBatch - 1) * kCompactOddRows;
+    if (probe >= total || pos[probe * 2048] < 0) return 0;
+    constexpr int two_waves = 2 * kPairSms / (kCompactOddRows / 2);
+    const int batch = total / kCompactOddRows;
+    return total <= 5 * kPairSms ? min(batch, two_waves) : batch;
+}
 
 // Prefer full waves of pairs. A partial wave is useful if it also absorbs
 // the remaining single rows. Every CTA probes the same immutable positions.
@@ -168,10 +181,11 @@ template <bool Quad>
 __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     int first_row = 2 * int(blockIdx.x);
-    if (tw > 4096) {
+    if (tw > 4096 || rows == kCompactOddRows) {
         // One CTA per pair in a prefix of whole requests. Next come the odd
         // rows of that prefix, then the remaining requests, one CTA per row.
-        const int prefix = paired_requests(pos, gridDim.x, rows);
+        const int prefix = tw > 4096 ? paired_requests(pos, gridDim.x, rows)
+                                     : compact_paired_requests(pos, gridDim.x);
         const int pairs = prefix * (rows / 2);
         const int id = blockIdx.x;
         if (id >= gridDim.x - pairs) return;
@@ -947,8 +961,12 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             n = (int)sCnt[0];
             ntiles = (n + 64 - 1) / 64;
             int dpage = 0;
+            unsigned int dtoken = 0;
             if (n % 64 != 0) {
+                // A masked value still enters the value MMA. Reuse a selected
+                // token, since other slots in the same page can contain NaNs.
                 int p0 = sList[0];
+                dtoken = p0 & 63;
                 if (bt_smem) {
                     dpage = sBt[p0 >> 6];
                 } else {
@@ -985,7 +1003,7 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                         pv_1 = sList[e_1];
                         km = (unsigned int)sMask[e_1];
                     }
-                    unsigned int tok = ((pv_1 >= 0) ? (unsigned int)(pv_1 & 63) : 0);
+                    unsigned int tok = ((pv_1 >= 0) ? (unsigned int)(pv_1 & 63) : dtoken);
                     if (e_1 < ntiles * 64) {
                         sOff[e_1] = (unsigned int)pg[k_6] * 144 + tok;
                         sList[e_1] = (int)((unsigned int)pg[k_6] * 1152 + (tok & 60));

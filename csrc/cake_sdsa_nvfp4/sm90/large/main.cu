@@ -18,7 +18,8 @@
 // - request: up to eight rows share an exact key bitmap for tables of up to 128 pages;
 // - group (from 128 rows, at most 16 heads): 4 rows (else 2) of a request share their keys;
 //   group_split also splits a group's keys over a cooperative grid;
-// - pair: 2 rows share keys from 256 rows on short tables. On wide tables
+// - pair: 2 rows share keys on short tables. Seven-row verification can
+//   schedule the unpaired rows after the pairs. On wide tables
 //   a mixed grid runs pairs and single rows; quad can fold two waves of pairs
 //   into one wave of four-row groups for up to 16 heads;
 // - one_tile (1 row): 64 CTAs of one 64-key tile each, merged by the cooperative grid;
@@ -308,6 +309,14 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     return;
   }
   // The short-table path uses bitmaps. Wide tables use a bounded dictionary.
+  if (rows == cake_pair::device::kCompactOddRows && nh == 32 &&
+      tw <= cake_group::device::kRequestPages && B >= cake_pair::device::kCompactOddMinBatch &&
+      B <= request_sms && max_coop == request_sms &&
+      reinterpret_cast<uintptr_t>(pos) % alignof(int4) == 0) {
+    // Keep enough CTAs and shared memory for the unpaired replay path.
+    launch(SDSA_KERNEL(pair), R, kThreads, std::max(kSmemPlain, kSmemPair), 0, 1);
+    return;
+  }
   if (rows % 2 == 0 && tw <= 2048 && R >= kPairMinRows) {
     launch(SDSA_KERNEL(pair), R / 2, kThreads, kSmemPair, 0, 1);
     return;
