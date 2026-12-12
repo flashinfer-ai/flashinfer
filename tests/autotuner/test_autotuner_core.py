@@ -1883,22 +1883,34 @@ def test_cold_l2_profile_uses_full_flush_buffer(monkeypatch):
         cuda_graph_profile_replays=2,
     )
     flushes = []
+    events = []
     original_make_l2_flush = autotuner_module.make_l2_flush
 
     def tracked_make_l2_flush(num_bytes, device):
         flushes.append((num_bytes, device))
-        return original_make_l2_flush(num_bytes, device)
+        flush = original_make_l2_flush(num_bytes, device)
+
+        def tracked_flush():
+            events.append("flush")
+            return flush()
+
+        return tracked_flush
 
     monkeypatch.setattr(tuner, "_get_l2_cache_size_in_bytes", lambda device_id: 4096)
     monkeypatch.setattr(autotuner_module, "make_l2_flush", tracked_make_l2_flush)
     monkeypatch.setattr(
-        "flashinfer.autotuner.autotuner.delay_kernel", lambda delay_us: None
+        "flashinfer.autotuner.autotuner.delay_kernel",
+        lambda delay_us: events.append("delay"),
     )
 
     latency = tuner._profile_single_kernel(runner, inputs, 0, config)
 
     assert latency >= 0
     assert flushes == [(8192, inputs[0].device)]
+    # The flush kernel must launch (and so load) before the delay kernel;
+    # otherwise its lazy module load stalls the host while the delay drains.
+    assert "delay" in events
+    assert events.index("flush") < events.index("delay")
 
 
 class _CudaAddRunner(DummyRunner):

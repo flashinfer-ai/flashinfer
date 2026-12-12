@@ -4719,6 +4719,11 @@ class AutoTuner:
                     graph.replay()
                     warm_end.record(stream)
 
+                # Run the flush once before the delay kernel. Its first launch in
+                # a process loads the reduction kernel (lazy module loading); in
+                # the sample loop that host stall lets the delay kernel drain, and
+                # the first candidate's samples then time host launch overhead.
+                l2_flush()
                 stream.synchronize()
                 if chain:
                     chain_ms = max(warm_start.elapsed_time(warm_end), 1e-3)
