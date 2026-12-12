@@ -339,3 +339,71 @@ def test_init_fi_trace_roundtrip(func, template, label):
             continue
         bad.append(k)
     assert not bad, f"[{label}] init produced inputs with unknown dtype: {bad}"
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    ["bsa_attn_sm100_sage_fwd_cake", "sm100_sage_fwd_cake_dispatch"],
+)
+def test_cake_sage_legacy_ffi_attention_on_nondefault_stream(monkeypatch, entrypoint):
+    """Requires SM100/SM103 CUDA and Cake JIT; exercises legacy FFI stream handling."""
+    import math
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires an SM100/SM103 CUDA device")
+    pytest.importorskip("tvm_ffi")
+    from flashinfer import cake_sage_block_sparse_attention_backend as backend
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not backend.is_cake_sage_sm100_supported(device):
+        pytest.skip("requires SM100/SM103 Cake Sage attention support")
+
+    monkeypatch.setattr(backend, "_FFI_TAKES_TORCH_STREAM", False)
+    stream = torch.cuda.Stream(device=device)
+    shape = (1, 64, 1, 128)
+    with torch.cuda.stream(stream):
+        query = torch.zeros(shape, dtype=torch.bfloat16, device=device).to(
+            torch.float8_e4m3fn
+        )
+        key = query.clone()
+        value_bf16 = torch.ones(shape, dtype=torch.bfloat16, device=device)
+        value_bf16[:, 1::2, :, :] = 3.0
+        value = value_bf16.to(torch.float8_e4m3fn)
+        query_scale = torch.ones((1, 1, 64), dtype=torch.float32, device=device)
+        key_scale = torch.ones((1, 1, 4), dtype=torch.float32, device=device)
+        value_scale = torch.full((1, 128), 2.0, dtype=torch.float32, device=device)
+        block_indices = torch.zeros((1, 1, 1, 1), dtype=torch.int32, device=device)
+        output = torch.full(shape, -77.0, dtype=torch.bfloat16, device=device)
+        lse = torch.full((1, 1, 64), float("nan"), dtype=torch.float32, device=device)
+
+        result = getattr(backend, entrypoint)(
+            query,
+            key,
+            value,
+            block_indices,
+            1,
+            q_scale=query_scale,
+            k_scale=key_scale,
+            v_scale=value_scale,
+            return_lse=True,
+            out=output,
+            lse=lse,
+        )
+        assert result is not None
+        actual_output, actual_lse = result
+        assert actual_output is output
+        assert actual_lse is lse
+        observed_output = actual_output.clone()
+        observed_lse = actual_lse.clone()
+
+    stream.synchronize()
+    torch.testing.assert_close(
+        observed_output, torch.full_like(observed_output, 4.0), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        observed_lse,
+        torch.full_like(observed_lse, math.log(64)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
