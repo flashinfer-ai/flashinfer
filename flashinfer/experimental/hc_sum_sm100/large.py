@@ -74,10 +74,12 @@ def _hc_down_batched_sum_post_kernel(
     WIDE_INDEX: gl.constexpr,
     EPS: gl.constexpr,
     BLOCK: gl.constexpr,
+    K_SPLITS: gl.constexpr = 1,
 ):
     gl.static_assert(C == 4)
     gl.static_assert(LOWRANK > 0)
     gl.static_assert(BLOCK == 256)
+    gl.static_assert(K_SPLITS >= 1)
     layout: gl.constexpr = gl.BlockedLayout([2], [32], [4], [0])
     n: gl.constexpr = LOWRANK + C
     # Only index width specializes on T, not the exact branch stride. The host
@@ -109,10 +111,16 @@ def _hc_down_batched_sum_post_kernel(
         source = ((row - first_row) * C + branch).to(gl.int32)
         inv = _shuffle_inv_pair(carrier_inv, source, branch % 2)
         p = gl.load(
-            partial + row64 * NP + col + branch * batch_stride,
+            partial + row64 * NP + col + branch * K_SPLITS * batch_stride,
             live,
             other=0.0,
         )
+        for split in gl.static_range(1, K_SPLITS):
+            p += gl.load(
+                partial + row64 * NP + col + (branch * K_SPLITS + split) * batch_stride,
+                live,
+                other=0.0,
+            )
         # Keep FP32 FMA rounding; pair packing must not emit FMUL2 + FADD.
         total = gl.fma(p, inv, total)
     raw = total.to(down.dtype.element_ty).to(gl.float32)

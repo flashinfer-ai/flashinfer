@@ -1266,6 +1266,10 @@ _EXPERIMENTAL_SOURCES_KEEP = frozenset(
     {
         "flashinfer/experimental/hc_sum_sm100/csrc/binding.cu",
         "flashinfer/experimental/hc_sum_sm100/csrc/kernels.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_binding.cu",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_down_nt.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_up.cuh",
     }
 )
 _THIRD_PARTY_ROOTS = (

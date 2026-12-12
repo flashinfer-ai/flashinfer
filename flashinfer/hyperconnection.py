@@ -19,6 +19,7 @@ __all__ = [
     "HCSumRuntime",
     "HCSumState",
     "prepare_hc_sum_weights",
+    "prepare_hc_sum_w8a16_weights",
     "bind_hc_sum_weights",
     "hc_apply_sum",
     "hc_sum_support_reason",
@@ -74,8 +75,7 @@ class HCApplyContext:
     sum_sq: torch.Tensor
     partial_sums: torch.Tensor | None
     _workspace: Any
-    # Bootstrap/realignment may create a temporary hidden from the caller.
-    # Keep it through the core/Apply handoff, including PDL launches.
+    # Retain Mix input sums, including bootstrap temporaries, through Apply.
     _mix_input_sum: torch.Tensor | None = None
 
     def with_residual(self, residual):
@@ -230,6 +230,46 @@ def prepare_hc_sum_weights(
     ``apply``. Inference only; no autograd or cross-batch bitwise guarantee.
     """
     from .experimental.hc_sum_sm100.api import prepare
+
+    return prepare(
+        down_weight,
+        up_weight,
+        inject_weight,
+        norm_weight,
+        rms_eps=rms_eps,
+        device=device,
+    )
+
+
+@flashinfer_experimental_api
+def prepare_hc_sum_w8a16_weights(
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    rms_eps: float = 1e-6,
+    device: Optional[Union[str, torch.device]] = None,
+) -> Any:
+    """Prepare FP8 E4M3FN weights for BF16 HC inference on SM100/SM103.
+
+    Checkpoint shapes match :func:`prepare_hc_sum_weights`. CPU preparation
+    folds RMS gamma into BF16 Down/Inject, then quantizes each branch/output
+    channel with ``scale=max(abs(weight))/448`` and FP8 round-to-nearest-even.
+    Zero channels use scale one. Up is quantized per output channel; RMS
+    weights remain BF16. Projection matrices reside on the GPU as natural-order
+    E4M3FN bytes with FP32 scales, shared by the small and large paths.
+    Small-token GEMMs load into registers and use BF16 mma.sync operands.
+    rms_eps must remain finite and positive normal after conversion to FP32.
+    Activations are never quantized to eight bits. This is a lossy format and
+    requires model-level accuracy validation before deployment.
+
+    Returns a plan with ``bootstrap``, ``allocate_workspace``, ``mix`` and
+    ``apply``, also accepted by :class:`HCSumRuntime`. Preparation is outside
+    capture. Prepared weights are immutable for the lifetime of plans/graphs;
+    there is no online weight-update hook or automatic backend selection.
+    """
+    from .experimental.hc_sum_sm100.weight_only import prepare
 
     return prepare(
         down_weight,

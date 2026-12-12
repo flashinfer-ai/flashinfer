@@ -51,3 +51,14 @@ Upstream notices below apply to inherited source components.
 Files newly wiring the interface/JIT contain Apache-2.0 identifiers. The root
 `NOTICE` records these origins; the packaging manifest includes the required
 license/notice files and CUDA sources.
+
+The FP8 small-token path uses register-fed BF16 `mma.sync` with natural-order
+E4M3FN weights. Its vector-load/register-transpose reference is FlashInfer
+PR #8806, `include/flashinfer/megamoe/sm120_mxfp4_mega_moe.cuh` at
+`4e3fbeefe83507b61d3413e1fe628fc2555f24da` (Apache-2.0). The reference is SM120
+MXFP4/MXFP8; the HC implementation targets SM100/SM103 with BF16 activations.
+The shared-memory Up variant in `csrc/weight_only_up.cuh` is new to this
+backend; it reuses the same converter, fragment mapping and epilogue. The
+default Down in `csrc/weight_only_down_nt.cuh` derives from this backend's
+earlier register-load and distributed-reduction experiments.
+The larger-token path reuses FlashInfer's FP8 converter and mixed-input GEMM.
