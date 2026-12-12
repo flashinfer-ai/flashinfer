@@ -119,35 +119,6 @@ def nvfp4_kperm_index(length: int, kperm: int, device=None) -> "torch.Tensor":
     return nvfp4_kperm(torch.arange(length, device=device), 0, kperm)
 
 
-def copy_nvfp4_kperm_hidden(
-    dst: "torch.Tensor", src: "torch.Tensor", *, kperm: int
-) -> None:
-    """Write natural-order rows ``src`` into contiguous ``dst`` in pi order.
-
-    Used by activation staging: one strided copy, no extra pass or buffer.
-    pi never splits a run of four consecutive K values (the innermost factor),
-    so 1-byte rows move as 4-byte words: on H200 a byte-granular permuted copy
-    of 32768x7168 bytes takes 590 us against 116 us for the plain copy, the
-    word copy 183 us.
-    """
-    import torch
-
-    sizes, order = _NVFP4_KPERM_FACTORS[validate_nvfp4_kperm(kperm)]
-    if sizes[-1] != 4 or order[-1] != len(order) - 1:
-        raise AssertionError("pi must keep runs of four K values")
-    if src.element_size() != 1 or src.storage_offset() % 4 or dst.storage_offset() % 4:
-        view = nvfp4_kperm_view(src, -1, kperm)
-        dst.view(view.shape).copy_(view)
-        return
-    words = src.view(torch.int32)
-    split = words.reshape(*words.shape[:-1], -1, *sizes[:-1])
-    first = words.ndim
-    dims = list(range(split.ndim))
-    dims[first:] = [first + factor for factor in order[:-1]]
-    view = split.permute(dims)
-    dst.view(torch.int32).view(view.shape).copy_(view)
-
-
 def _kperm_payload(payload: "torch.Tensor", kperm: int) -> "torch.Tensor":
     """Permute the K order of packed E2M1 bytes (two codes per byte, low first)."""
     import torch

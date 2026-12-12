@@ -47,6 +47,21 @@ COPY ci/cuda-versions.json /install/ci/cuda-versions.json
 RUN bash /install/install_python_packages.sh "${PYTORCH_INDEX}" "${CUDNN_VERSION}" deps
 RUN bash /install/install_python_packages.sh "${PYTORCH_INDEX}" "${CUDNN_VERSION}" cudnn
 
+# The H100 lane uses x86-64/cu129 and exercises the external FA3 backend.
+# PyPI has no usable FA3 release; `pip install flash-attn` installs FA2.
+# Pin upstream #1851 for the public return_attn_probs/LSE API used by our adapter.
+# v2.8.3 tags lack that API. Build against this image's PyTorch ABI.
+# Keep Hopper FP16/BF16 forward kernels for parallel-attention coverage.
+RUN if [ "${PYTORCH_INDEX}" = "cu129" ] && [ "$(uname -m)" = "x86_64" ]; then \
+    MAX_JOBS=32 FLASH_ATTENTION_FORCE_BUILD=TRUE \
+    FLASH_ATTENTION_DISABLE_BACKWARD=TRUE \
+    FLASH_ATTENTION_DISABLE_SM80=TRUE \
+    FLASH_ATTENTION_DISABLE_FP8=TRUE \
+        pip3 install --no-cache-dir --no-build-isolation --no-deps \
+        "git+https://github.com/Dao-AILab/flash-attention.git@203b9b3dba39d5d08dffb49c09aa622984dff07d#subdirectory=hopper" \
+    && python3 -c "import flash_attn_interface"; \
+    fi
+
 RUN conda install -n "$FLASHINFER_PYTHON_ENV" -y mpi4py mpich
 
 FROM base AS dev
@@ -82,6 +97,12 @@ RUN bash -c 'source /install/jit_cache_build_common.sh \
 # ~/.cache/sccache would leave ~/.cache unwritable and break the JIT cache.
 RUN mkdir -p "/home/${USERNAME}/.cache/sccache" \
     && chown -R "${USER_UID}:${USER_GID}" "/home/${USERNAME}/.cache"
+
+# The devcontainers mount a volume for the guardword scanner checkout here. A
+# mount point Docker creates itself is owned by root, so the checkout could not
+# be cloned into it.
+RUN mkdir -p "/home/${USERNAME}/.flashinfer-guardwords-scan" \
+    && chown "${USER_UID}:${USER_GID}" "/home/${USERNAME}/.flashinfer-guardwords-scan"
 
 USER ${USERNAME}
 WORKDIR /home/${USERNAME}

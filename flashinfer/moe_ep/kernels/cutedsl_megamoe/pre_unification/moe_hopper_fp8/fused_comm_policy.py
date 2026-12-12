@@ -27,7 +27,6 @@ def resolve_fused_comm_optimizations(
     combine_format: str = "bf16",
     token_back_by_dispatch: bool = False,
     fc2_in_kernel_topk_reduce: bool = False,
-    dedup_dispatch: bool = False,
     paired_stores: bool = True,
     skip_zero_counts: bool = True,
 ) -> FusedCommOptimizations:
@@ -50,7 +49,7 @@ def resolve_fused_comm_optimizations(
     shape = tuple(static_expert_shape) if static_expert_shape is not None else None
     # This first shared domain is swapAB only. Non-swapAB uses another consumer
     # coordinate mapping and has not been qualified for these defaults.
-    shared_protocol = fused_token_comm and swap_ab and not dedup_dispatch
+    shared_protocol = fused_token_comm and swap_ab
     paired_layout = (
         shared_protocol
         and bf16_output

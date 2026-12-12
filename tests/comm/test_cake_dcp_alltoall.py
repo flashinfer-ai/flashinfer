@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 
 from tests.comm.test_ulysses_a2a import multi_process_parallel
+from tests.comm.test_helpers.distributed import gpu_cases
 
 # (batch, head_dim, stats_dim, dtype). The first four rows are the generated
 # routes; the last two exercise the portable helix fallback through the same
@@ -75,11 +76,11 @@ def _check_transpose(rank, world_size, partial_o, softmax_stats, recv_o, recv_s)
         )
 
 
-def _correctness_worker(world_size, rank, port):
+def _correctness_worker(world_size, rank, init_method):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -134,12 +135,12 @@ def _correctness_worker(world_size, rank, port):
         dist.destroy_process_group()
 
 
-def _graph_worker(world_size, rank, port):
+def _graph_worker(world_size, rank, init_method):
     """The preallocated-output form must capture and replay in a CUDA graph."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -200,7 +201,7 @@ def _graph_worker(world_size, rank, port):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_generated_dcp_alltoall_correctness(world_size):
     reason = _supported_platform(world_size)
     if reason:
@@ -208,7 +209,7 @@ def test_generated_dcp_alltoall_correctness(world_size):
     multi_process_parallel(world_size, _correctness_worker)
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_generated_dcp_alltoall_cuda_graph(world_size):
     reason = _supported_platform(world_size)
     if reason:

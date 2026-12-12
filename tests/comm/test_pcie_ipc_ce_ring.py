@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Optional
 
 import pytest
+from tests.comm.test_helpers.distributed import gpu_cases
 import torch
 import torch.distributed as dist
 
@@ -25,7 +26,7 @@ from tests.comm.test_pcie_ipc_all_reduce import (
     multi_process_parallel,
 )
 
-pytestmark = pytest.mark.node_exclusive
+pytestmark = [pytest.mark.node_exclusive, pytest.mark.gpu_resources(count=4)]
 
 _HIDDEN = 6144
 _BATCH = 64
@@ -196,7 +197,7 @@ def _skewed_ranks_worker(
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("variant", _VARIANTS, ids=lambda v: v.name.lower())
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]))
 def test_ce_ring_survives_graph_replay(
     world_size: int, variant: IpcVariant, dtype: torch.dtype
 ) -> None:
@@ -207,7 +208,7 @@ def test_ce_ring_survives_graph_replay(
 # Both 2-byte dtypes share the flag protocol and specialize packed_add_u4.
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("variant", _VARIANTS, ids=lambda v: v.name.lower())
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]))
 def test_ce_ring_is_correct_with_skewed_ranks(
     world_size: int, variant: IpcVariant, dtype: torch.dtype
 ) -> None:
@@ -264,7 +265,7 @@ def _mixed_memop_worker(world_size, rank, port, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]))
 def test_ce_memop_preserves_mixed_protocol_reuse(world_size, dtype):
     _skip_unless_runnable(world_size, IpcVariant.COPY_ENGINE_RING_MEMOP)
     multi_process_parallel(world_size, _mixed_memop_worker, args=(dtype,))
@@ -373,7 +374,7 @@ _HOP_MASKS = {
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("mask", sorted(_HOP_MASKS))
-@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([4, 8]))
 def test_ce_piped_ring_is_exact_under_every_hop_mask(world_size, mask, dtype):
     _skip_unless_runnable(world_size, IpcVariant.COPY_ENGINE_RING_PIPED)
     slow_hops = _HOP_MASKS[mask](world_size)

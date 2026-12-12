@@ -121,6 +121,8 @@ _ROUTING_METHOD_NAME_TO_TYPE = {
     "minimax2": int(RoutingMethodType.MiniMax2),
     "sigmoid": int(RoutingMethodType.Sigmoid),
     "topk_sigmoid": int(RoutingMethodType.TopKSigmoid),
+    "logit_bias_sigmoid_renorm": int(RoutingMethodType.LogitBiasSigmoidRenorm),
+    "logit_bias_sigmoid": int(RoutingMethodType.LogitBiasSigmoid),
     "hash": -1,
 }
 
@@ -721,6 +723,18 @@ def _reference_routing(
             weights = weights / weights.sum(dim=-1, keepdim=True)
     elif method == RoutingMethodType.TopK:
         weights, ids = logits.topk(top_k, dim=-1)
+    elif method in (
+        RoutingMethodType.LogitBiasSigmoidRenorm,
+        RoutingMethodType.LogitBiasSigmoid,
+    ):
+        if routing_bias is None:
+            raise ValueError(f"{method.name} routing requires a routing bias")
+        ids = (logits + routing_bias.float()).topk(top_k, dim=-1).indices
+        weights = torch.sigmoid(logits).gather(1, ids)
+        if method == RoutingMethodType.LogitBiasSigmoidRenorm:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        if routed_scaling_factor is not None:
+            weights = weights * routed_scaling_factor
     else:
         raise ValueError(f"No reference routing for {method!r}")
     return ids.to(torch.int32), weights.float().contiguous()

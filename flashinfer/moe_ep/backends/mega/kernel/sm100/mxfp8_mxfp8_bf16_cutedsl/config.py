@@ -27,11 +27,12 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     ``kernel_variant="genphase"`` opts into the Blackwell decoding pipeline.
     It supports E4M3, E5M2 and ``kind="mxfp4_mxfp8"`` (packed MXFP4 weights
     with E4M3 activations). The latter requires 128-aligned intermediate size.
-    Its ``knobs=None`` selects an exact cached profile or a host heuristic;
+    Its ``knobs="cache"`` selects a compatible cached profile or a host heuristic;
     dictionaries and explicit tile/cluster/schedule fields constrain selection.
     GenPhase and standard inference use ``knobs="auto"``
     with ``autotune_v2()`` for collective warmup before graph capture.
-    Both variants support independent automatic handles through
+    Set ``kernel_variant="auto", knobs="auto"`` to compare their complete
+    forwards during warmup. Both variants support independent handles through
     ``create_workspace()``.
 
     ``kernel_name="sm100_mxfp8_mxfp8_bf16_cutedsl"`` selects the standard
@@ -62,12 +63,13 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     num_valid_tokens_tensor: Optional["torch.Tensor"] = field(
         default=None, kw_only=True
     )
-    # None uses the heuristic or an exact GenPhase cache entry. Dictionaries
-    # constrain native knobs; "auto" searches within autotune_v2().
+    # None uses configured fields and built-in defaults without cache lookup.
+    # "cache" uses compatible offline tuning, then heuristics; dictionaries
+    # constrain native knobs. "auto" searches within autotune_v2().
     knobs: dict | str | None = None
     # Select standard inference or the GenPhase decoding pipeline.
-    kernel_variant: Literal["inference", "genphase"] = "inference"
-    # GenPhase only: None selects cached knobs or geometry-based heuristics.
+    kernel_variant: Literal["inference", "genphase", "auto"] = "inference"
+    # GenPhase only: None uses geometry-based defaults for this field.
     # Explicit fields constrain the heuristic and automatic candidate sweep.
     mma_tiler_mnk: tuple[int, int, int] | None = None
     cluster_shape_mn: tuple[int, int] | None = None

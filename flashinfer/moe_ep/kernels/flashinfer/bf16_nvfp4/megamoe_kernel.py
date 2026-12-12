@@ -92,7 +92,7 @@ class _MegaMixedInput(Sm100W4A16GroupedGemmKernel):
         transform_a_source,
         smem_buffer_align_bytes,
         use_fused_finalize,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
     ):
         assert mma_tiler_mnk in (
             (128, 32, 256),
@@ -302,6 +302,17 @@ class Sm100W4A16MegaMoEKernel:
         fc2_publishes_per_token_cluster_tile = (
             (hidden + cluster_fc2_tile_hidden - 1) // cluster_fc2_tile_hidden
         ) * cluster_shape_mnk[0]
+        # In reuse_dispatch_warps mode, bound per-SM pull buffers to ~14-20 KiB
+        # so reclaimed SMEM deepens raw NVFP4 weight staging while avoiding
+        # NVLink read-queue contention; keep all 4 dispatch warps in epi_warps
+        # mode for low-latency decode pulls.
+        active_dispatch_warps = (
+            (1 if self.hidden_bytes >= 12288 else 2) if by_dispatch else 4
+        )
+        compact_pull_buffer = active_dispatch_warps < 4
+        pull_topk_weights = (
+            apply_routing_weights_before_fc2 or self.in_kernel_fc2_reduce
+        )
         self.token_comm = W4A16TokenComm(
             world_size=world_size,
             num_topk=num_topk,
@@ -324,6 +335,9 @@ class Sm100W4A16MegaMoEKernel:
             flag_batch=flag_batch,
             is_swap_ab=True,
             token_back_schedule_mode=self.token_back_schedule_mode,
+            active_dispatch_warps=active_dispatch_warps,
+            compact_pull_buffer=compact_pull_buffer,
+            pull_topk_weights=pull_topk_weights,
         )
         self._local_region_specs = self._build_local_region_specs()
         self._shared_region_specs = self._build_shared_region_specs()
@@ -396,7 +410,7 @@ class Sm100W4A16MegaMoEKernel:
             situ_linear_beta=None,
             use_fused_finalize=False,
             enable_pdl=False,
-            use_clc_scheduler=False,
+            use_dynamic_scheduler=False,
             raster_along_m=True,
             transform_fragment_size=fragment_size,
             m_cluster_aligned=False,
@@ -475,21 +489,25 @@ class Sm100W4A16MegaMoEKernel:
         # CuTe's 227KiB per-block capacity already excludes CUDA's 1KiB
         # reservation from the SM's 228KiB. All user storage is counted below.
         capacity = utils.get_smem_capacity_in_bytes("sm_100")
-        # Prefer three activation stages; preserve the two-stage fallback for
-        # geometries where three cannot coexist with the minimum raw ring.
-        for activation_stages in (3, 2):
-            for raw_stages in range(5, 1, -1):
-                mixed = self._make_mixed(
-                    128, output_tensor, raw_stages, activation_stages
-                )
-                storage_cls = self._make_shared_storage(
-                    sched_storage_cls,
-                    raw_stages,
-                    mixed.num_trans2mma_stage,
-                    activation_stages,
-                )
-                if self._smem_size(storage_cls, comm_storage_cls, mixed) <= capacity:
-                    return mixed, storage_cls, activation_stages
+        # Maximize NVFP4 raw weight pipeline depth within SM100's 227KiB SMEM:
+        # promote activations to 4 stages when >=6 raw stages also fit (N32/N64),
+        # otherwise keep 3 activation stages with up to 8 raw stages (N128 with
+        # compact pull buffers reaches 6 raw stages) before falling back to 2.
+        stage_candidates = (
+            [(4, r) for r in range(8, 5, -1)]
+            + [(3, r) for r in range(8, 1, -1)]
+            + [(2, r) for r in range(8, 1, -1)]
+        )
+        for activation_stages, raw_stages in stage_candidates:
+            mixed = self._make_mixed(128, output_tensor, raw_stages, activation_stages)
+            storage_cls = self._make_shared_storage(
+                sched_storage_cls,
+                raw_stages,
+                mixed.num_trans2mma_stage,
+                activation_stages,
+            )
+            if self._smem_size(storage_cls, comm_storage_cls, mixed) <= capacity:
+                return mixed, storage_cls, activation_stages
         raise ValueError("W4A16 MegaMoE cannot fit two raw stages in shared memory.")
 
     @cute.jit
@@ -1539,7 +1557,8 @@ class Sm100W4A16MegaMoEKernel:
                 ),
                 token_comm_args=token_comm_args,
             )
-            cute.arch.fence_acq_rel_sys()
+            if cutlass.const_expr(not self.token_back_by_dispatch):
+                cute.arch.fence_acq_rel_sys()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem.retrieve_ptr(cutlass.Float32), 512)
 
@@ -1558,15 +1577,34 @@ class Sm100W4A16MegaMoEKernel:
                     lane_idx=cute.arch.lane_idx(),
                 )
                 iket.range_pop()
-            iket.range_push("dispatch_exchange_tokens")
-            self.token_comm.dispatch_warp_body(
-                token_comm_args,
-                comm_storage,
-                warp_idx=warp,
-                lane_idx=cute.arch.lane_idx(),
-                tidx=tidx,
-            )
-            iket.range_pop()
+            if cutlass.const_expr(
+                self.token_comm.active_dispatch_warps
+                < self.token_comm.num_dispatch_warps
+            ):
+                if warp < 8 + self.token_comm.active_dispatch_warps:
+                    iket.range_push("dispatch_exchange_tokens")
+                    self.token_comm.dispatch_warp_body(
+                        token_comm_args,
+                        comm_storage,
+                        warp_idx=warp,
+                        lane_idx=cute.arch.lane_idx(),
+                        tidx=tidx,
+                    )
+                    iket.range_pop()
+                cute.arch.barrier(
+                    barrier_id=3,
+                    number_of_threads=self.token_comm.num_dispatch_threads,
+                )
+            else:
+                iket.range_push("dispatch_exchange_tokens")
+                self.token_comm.dispatch_warp_body(
+                    token_comm_args,
+                    comm_storage,
+                    warp_idx=warp,
+                    lane_idx=cute.arch.lane_idx(),
+                    tidx=tidx,
+                )
+                iket.range_pop()
             if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") != "1"):
                 # Input publication retires previous-bank readers on every
                 # rank. The existing drain publishes these clears before the

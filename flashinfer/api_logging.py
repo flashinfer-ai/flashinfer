@@ -2218,10 +2218,20 @@ _TRACE_FI_API_ALIASES = {
 }
 
 
+# PrimTS attention features live under ``prims_ts/variants/`` but keep their
+# public module paths, so their trace tags keep the paths without ``variants``.
+_TRACE_FI_API_PREFIX_ALIASES = (
+    ("flashinfer.attention.prims_ts.variants.", "flashinfer.attention.prims_ts."),
+)
+
+
 def _trace_fi_api_for(original: Callable) -> str:
     module = getattr(original, "__module__", "") or ""
     qualname = getattr(original, "__qualname__", "") or ""
     fi_api = f"{module}.{qualname}" if module else qualname
+    for prefix, public_prefix in _TRACE_FI_API_PREFIX_ALIASES:
+        if fi_api.startswith(prefix):
+            fi_api = public_prefix + fi_api[len(prefix) :]
     return _TRACE_FI_API_ALIASES.get(fi_api, fi_api)
 
 
@@ -2397,9 +2407,15 @@ def _attach_fi_trace(
     return wrapped
 
 
-def flashinfer_api(func: Callable = None, *, trace=None) -> Callable:
+def flashinfer_api(
+    func: Callable = None, *, trace=None, pdl_static: Tuple[str, ...] = ()
+) -> Callable:
     """
     Decorator to FlashInfer's APIs.
+
+    ``pdl_static`` names the tensor parameters that the preceding kernel never
+    writes, such as weights, so that a PDL launch may read them before
+    ``griddepcontrol.wait``. Every other tensor parameter is read after it.
 
     .. warning::
         This API logging feature is experimental and may change in future versions.
@@ -2482,12 +2498,17 @@ def flashinfer_api(func: Callable = None, *, trace=None) -> Callable:
     - The %i pattern is automatically replaced with the process ID for multi-process environments.
     - The logger does not propagate to the root logger to avoid duplicate logs.
     """
+
     # If logging is disabled, return original function with zero overhead.
     # We still attach fi_trace so it is always available regardless of log level.
+    def attach(wrapped: Callable, original: Callable) -> Callable:
+        wrapped.pdl_static = frozenset(pdl_static)  # type: ignore[attr-defined]
+        return _attach_fi_trace(wrapped, original, trace_template=trace)
+
     if _API_LOG_LEVEL == 0:
         if func is None:
-            return lambda f: _attach_fi_trace(f, f, trace_template=trace)
-        return _attach_fi_trace(func, func, trace_template=trace)
+            return lambda f: attach(f, f)
+        return attach(func, func)
 
     def decorator(f: Callable) -> Callable:
         @functools.wraps(f)
@@ -2510,6 +2531,9 @@ def flashinfer_api(func: Callable = None, *, trace=None) -> Callable:
                         "BatchMLAPagedAttentionWrapper",
                         "MoELayer",
                         "NVFP4KVMaterializer",
+                        "MNNVLCuteDSLAllGatherDualNormWorkspace",
+                        "MNNVLCuteDSLAllGatherNormQuantWorkspace",
+                        "MNNVLCuteDSLMoEFinalizeAllReduceWorkspace",
                     ]:
                         func_name = f"{class_name}.{func_name}"
                         self_id = id(args[0])
@@ -2577,7 +2601,7 @@ def flashinfer_api(func: Callable = None, *, trace=None) -> Callable:
 
             return result
 
-        return _attach_fi_trace(wrapper, f, trace_template=trace)
+        return attach(wrapper, f)
 
     if func is None:
         return decorator
@@ -2636,8 +2660,12 @@ def cake_auto_candidates_enabled() -> bool:
     Several APIs append their Cake backend as the last candidate of a measured
     selection (``flashinfer.autotune()`` or ``MoELayer``'s per-bucket timing).
     The appended candidate never changes the untuned default, which stays the
-    first candidate, and wins only when it measures faster.
-    ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` removes those candidates.
+    first candidate, and wins only when it measures faster. One exception:
+    untuned ``backend="auto"`` of ``mm_mxfp8``, ``mm_fp8`` and ``mm_bf16`` runs
+    the Cake program directly on the few measured ``sm_107a`` decode shapes
+    their docstrings list.
+    ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` removes those candidates and
+    those direct routes.
     Explicit ``backend="cake"`` is not affected. Experimental Cake backends
     additionally need ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``.
 

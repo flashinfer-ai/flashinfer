@@ -1954,6 +1954,7 @@ def _dist_setup() -> tuple[int, int]:
     return rank, world_size
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("wire", WIRES)
 @pytest.mark.parametrize(
@@ -2006,6 +2007,7 @@ def test_ep_forward_modes(mode: str, dedup_dispatch: bool, wire: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize(
     "mode", ["random", "hot", "masked", "dup_rank", "dup_remote", "empty_rank"]
@@ -2053,6 +2055,7 @@ def test_ep_grid_dispatch_matches_vendored(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "dup_remote"])
 def test_ep_grid_dispatch_default_bound(mode: str, monkeypatch) -> None:
@@ -2135,6 +2138,7 @@ def test_ep_grid_dispatch_default_bound(mode: str, monkeypatch) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("wire", WIRES)
 @pytest.mark.parametrize("mode", ["random", "hot", "dup_remote", "empty_rank"])
@@ -2194,6 +2198,7 @@ def test_ep_copy_forms_bitwise(mode: str, wire: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "dup_remote", "empty_rank"])
 def test_ep_per_route_publish_pdl_bitwise(mode: str) -> None:
@@ -2249,6 +2254,7 @@ def test_ep_per_route_publish_pdl_bitwise(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "masked", "empty_rank"])
 def test_ep_shared_workspace_round_paths(mode: str) -> None:
@@ -2331,6 +2337,7 @@ def test_ep_shared_workspace_round_paths(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "masked", "empty_rank"])
 def test_ep_fc2_early_straddle_bitwise(mode: str) -> None:
@@ -2416,6 +2423,7 @@ def test_ep_fc2_early_straddle_bitwise(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "masked", "empty_rank"])
 def test_ep_dispatch_switches_straddle_bitwise(mode: str) -> None:
@@ -2541,6 +2549,7 @@ def _direct_place_rounds(
             )
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("wire", WIRES)
 @pytest.mark.parametrize(
@@ -2570,6 +2579,7 @@ def test_ep_direct_place_bitwise(mode: str, wire: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep_direct_place_default(monkeypatch) -> None:
     """With no config value and no environment override, direct placement is
@@ -2651,6 +2661,7 @@ def test_ep_direct_place_default(monkeypatch) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep_direct_place_graph_replay() -> None:
     """A captured direct-placement round replays with new inputs bitwise equal to its
@@ -2720,6 +2731,7 @@ def test_ep_direct_place_graph_replay() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "dup_remote"])
 def test_ep_direct_place_mixed_request(mode: str) -> None:
@@ -2800,6 +2812,7 @@ def test_ep_direct_place_mixed_request(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("prefix_form", [0, 1])
 @pytest.mark.parametrize("fused_begin", [0, 1, 2])
@@ -2833,6 +2846,7 @@ def test_ep_direct_place_levels(fused_begin: int, prefix_form: int) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("top_k", [1, 4, 8])
 def test_ep_direct_place_top_k(top_k: int) -> None:
@@ -2861,6 +2875,7 @@ def test_ep_direct_place_top_k(top_k: int) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "dup_rank", "empty_rank"])
 def test_ep_direct_place_activation_rows(mode: str) -> None:
@@ -2915,6 +2930,7 @@ def test_ep_direct_place_activation_rows(mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep_direct_place_capacity_boundary() -> None:
     """Hot routing fills rank 0's activation matrix exactly (m == m_cap) in a direct
@@ -2949,6 +2965,7 @@ def test_ep_direct_place_capacity_boundary() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep_combine_wire_mismatch_raises() -> None:
     """The combine wire is a cross-rank contract: a mixed pipe must fail on every rank."""
@@ -2994,6 +3011,7 @@ def test_ep_combine_wire_mismatch_raises() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_ep_init_timeout_is_restored_after_workspace_setup() -> None:
     """``init_timeout_s`` must not leak into the caller's EP process group."""
@@ -3030,6 +3048,7 @@ def test_ep_init_timeout_is_restored_after_workspace_setup() -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("wire", WIRES)
 def test_ep_uneven_tokens_and_recovery(wire: str) -> None:
@@ -3079,6 +3098,7 @@ def test_ep_uneven_tokens_and_recovery(wire: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("wire", WIRES)
 def test_ep_graph_replay(wire: str) -> None:
@@ -3142,6 +3162,7 @@ def test_ep_graph_replay(wire: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "masked", "empty_rank"])
 @pytest.mark.parametrize("wire", WIRES)
@@ -3251,6 +3272,7 @@ def test_ep_wcx_straddle_bitwise(wire: str, mode: str) -> None:
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize("mode", ["random", "hot", "masked"])
 def test_ep_wcx_window_straddle_bitwise(mode: str, monkeypatch) -> None:
