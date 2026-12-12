@@ -232,7 +232,8 @@ class DenseGemmKernel:
               mma_k 32, tile_k 128 (needs cutlass-dsl >= 4.6.0 for MmaMXF8Op)
         - Tile shape constraints:
             * FP4: tile_m divisible by 64, tile_n divisible by 16 and <= 128
-              (tile_n < 64 requires swap_ab)
+              (tile_n < 64 requires swap_ab), plus the small-M tiles
+              (16|32, 64|128) without swap_ab
             * MXFP8: tile_m and tile_n divisible by 64 with tile_n <= 128,
               plus the small-M tiles (16|32, 64|128)
             * tile_k must be divisible by 64 (sf_vec_size=16) or 128 (sf_vec_size=32)
@@ -2932,6 +2933,11 @@ class DenseGemmKernel:
                 or mma_tiler_mn[1] > 128
             ):
                 return False
+        elif mma_tiler_mn in _FP4_SMALL_M_TILES:
+            # Small-M FP4 tiles reuse the 2- and 4-warp MMA layouts of the
+            # MXFP8 small-M tiles. The swapped layout is not built for them.
+            if swap_ab or svdquant_rank is not None:
+                return False
         elif (
             mma_tiler_mn[0] % 64 != 0
             or mma_tiler_mn[1] % 16 != 0
@@ -3062,6 +3068,47 @@ class DenseGemmKernel:
 _ALPHA_ONE_CACHE: dict = {}
 
 
+# FP4 token tiles below the 64-row floor. A decode step multiplies 1 to a few
+# dozen token rows by a wide weight; a 64-row tile then spends most of its MMA
+# work and its A/SFA loads on rows that do not exist.
+_FP4_SMALL_M_TILES = ((16, 64), (16, 128), (32, 64), (32, 128))
+# Largest live M served by a small-M FP4 tile, and the narrowest N for which
+# the small-M plan is selected (below it the M=1 probe rules stay in force).
+_FP4_SMALL_M_MAX_M = 32
+_FP4_SMALL_M_MIN_N = 1024
+# From this N up the 128-wide weight tile wins; below it the 64-wide tile does.
+_FP4_SMALL_M_WIDE_N = 8192
+# Shortest K for which a deeper mainloop stage pays off.
+_FP4_SMALL_M_DEEP_K_MIN_K = 4096
+
+
+def _select_default_fp4_tile_k(
+    mma_tiler_mn: Tuple[int, int],
+    k: int,
+    *,
+    sf_vec_size: int = 16,
+    swap_ab: bool = False,
+) -> Optional[int]:
+    """K depth of one mainloop stage for an FP4 tile (None: the kernel default).
+
+    A small-M tile leaves most of the shared memory of a stage unused at the
+    default depth of 128. A deeper stage moves the same weight bytes with fewer
+    TMA loads and fewer pipeline turns. The depth is only raised for NVFP4
+    (16-element scale groups), for long K, and when K is a whole number of
+    stages. These conditions (K >= 4096 and whole stages) are shared with b12x's
+    own _select_fp4_tile_k, which only returns 128 or 256. The depth of 512 for
+    16-row tiles comes from this PR's sweep.
+    """
+    if sf_vec_size != 16 or swap_ab or mma_tiler_mn not in _FP4_SMALL_M_TILES:
+        return None
+    if k < _FP4_SMALL_M_DEEP_K_MIN_K:
+        return None
+    for tile_k in (512, 256) if mma_tiler_mn[0] == 16 else (256,):
+        if k % tile_k == 0:
+            return tile_k
+    return None
+
+
 def _select_default_mma_tiler_mn(
     m: int,
     n: int,
@@ -3070,6 +3117,7 @@ def _select_default_mma_tiler_mn(
     is_mxfp8: bool = False,
     expected_m: Optional[int] = None,
     k: Optional[int] = None,
+    allow_small_m_fp4: bool = False,
 ) -> Tuple[int, int]:
     coarse_tile = (128, 128)
     if is_mxfp8 and n > 1536:
@@ -3098,6 +3146,11 @@ def _select_default_mma_tiler_mn(
             return (64, 128)
         return (64, 64)
     plan_m = expected_m if expected_m is not None else m
+    if allow_small_m_fp4 and plan_m <= _FP4_SMALL_M_MAX_M and n > _FP4_SMALL_M_MIN_N:
+        return (
+            16 if plan_m <= 16 else 32,
+            128 if n >= _FP4_SMALL_M_WIDE_N else 64,
+        )
     if plan_m == 1 and k is not None:
         # Flushed M=1 FP4 probe (benchmarks/probe_dense_fp4_tile_load_sweep.py)
         # across the repo's common shapes:
@@ -3146,6 +3199,7 @@ def _select_default_dense_gemm_plan(
     *,
     is_mxfp8: bool = False,
     expected_m: Optional[int] = None,
+    allow_small_m_fp4: bool = False,
 ) -> _DenseGemmPlan:
     tile = _select_default_mma_tiler_mn(
         m,
@@ -3154,6 +3208,7 @@ def _select_default_dense_gemm_plan(
         is_mxfp8=is_mxfp8,
         expected_m=expected_m,
         k=k,
+        allow_small_m_fp4=allow_small_m_fp4,
     )
     # MXFP8 never auto-swaps: its narrow tiles are M-narrow (16/32 rows), not
     # N-narrow like the FP4 (64,32) tile.

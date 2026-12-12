@@ -11469,6 +11469,7 @@ def _b12x_gemm_fp4_runner(
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
         _select_default_dense_gemm_plan,
+        _select_default_fp4_tile_k,
     )
 
     from ..cute_dsl.utils import torch_to_cutlass_dtype
@@ -11482,8 +11483,23 @@ def _b12x_gemm_fp4_runner(
 
     def _default_dense_plan(m, n, real_k, device):
         return _select_default_dense_gemm_plan(
-            m, n, real_k, get_device_sm_count(device), expected_m=m
+            m,
+            n,
+            real_k,
+            get_device_sm_count(device),
+            expected_m=m,
+            allow_small_m_fp4=True,
         )
+
+    def _small_m_tile_fits(tactic, m):
+        # The default plan gives a 16- or 32-row tile only to a batch that
+        # fits in one M tile. A tactic tuned for a smaller M (a cache tuned
+        # with a lower token cap, a foreign config file) is rejected here, and
+        # the autotuner falls back to the default plan for this M.
+        if tactic is None or tactic == -1:
+            return True
+        tile_m = tactic[0][0]
+        return tile_m >= 64 or m <= tile_m
 
     class B12xFp4GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled FP4 dense GEMM on SM120.
@@ -11546,6 +11562,16 @@ def _b12x_gemm_fp4_runner(
             _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
             return valid_tactics
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            """Reject a cached small-M tactic for a batch taller than its tile."""
+            return _small_m_tile_fits(tactic, int(inputs[0].shape[0]))
+
+        def validate_tactic_for_profile(
+            self, inputs: List[torch.Tensor], tactic, profile: OptimizationProfile
+        ) -> bool:
+            """Validate a warm bucket against its profiled row count."""
+            return _small_m_tile_fits(tactic, int(profile.get_opt_shapes()[0][0]))
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -11597,6 +11623,11 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            # Small-M tiles run deeper K stages; None keeps the kernel default.
+            tile_k = _select_default_fp4_tile_k(
+                mma_tiler_mn, real_k, sf_vec_size=sf_vec_size, swap_ab=swap_ab
+            )
+
             cache_key = (
                 sf_vec_size,
                 mma_tiler_mn,
@@ -11607,6 +11638,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                tile_k,
             )
 
             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
@@ -11615,6 +11647,7 @@ def _b12x_gemm_fp4_runner(
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
+                tile_k=tile_k,
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,

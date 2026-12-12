@@ -426,6 +426,140 @@ def test_mm_fp4_b12x_output_row_alignment(
                 check_output()
 
 
+def test_b12x_fp4_small_m_plan_selection():
+    """Small-M FP4 tiles are opt-in, bounded in M and N, and deepen K only when it divides."""
+    pytest.importorskip("cutlass")
+    from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm120_b12x import (
+        _select_default_dense_gemm_plan,
+        _select_default_fp4_tile_k,
+    )
+
+    def plan(m, n, k, **kw):
+        return _select_default_dense_gemm_plan(m, n, k, 188, expected_m=m, **kw)
+
+    for m, n, k in [(1, 5120, 5120), (16, 34816, 5120), (32, 5120, 17408)]:
+        # Callers that do not opt in keep the 64-row plan.
+        assert plan(m, n, k).mma_tiler_mn[0] == 64
+    small = dict(allow_small_m_fp4=True)
+    assert plan(1, 5120, 5120, **small).mma_tiler_mn == (16, 64)
+    assert plan(16, 34816, 5120, **small).mma_tiler_mn == (16, 128)
+    assert plan(17, 5120, 17408, **small).mma_tiler_mn == (32, 64)
+    assert plan(32, 8192, 5120, **small).mma_tiler_mn == (32, 128)
+    assert not plan(32, 8192, 5120, **small).swap_ab
+    # Above the small-M range and at narrow N the plan is unchanged.
+    for m, n, k in [
+        (33, 5120, 5120),
+        (64, 34816, 5120),
+        (1, 1024, 5376),
+        (1, 512, 4096),
+    ]:
+        assert plan(m, n, k, **small) == plan(m, n, k)
+
+    assert _select_default_fp4_tile_k((16, 64), 5120) == 512
+    assert _select_default_fp4_tile_k((16, 128), 4352) == 256
+    assert _select_default_fp4_tile_k((32, 64), 5120) == 256
+    assert _select_default_fp4_tile_k((32, 64), 4128) is None  # ragged K
+    assert _select_default_fp4_tile_k((16, 64), 2048) is None  # short K
+    assert _select_default_fp4_tile_k((64, 128), 5120) is None
+    assert _select_default_fp4_tile_k((16, 64), 5120, swap_ab=True) is None
+    assert _select_default_fp4_tile_k((16, 64), 5120, sf_vec_size=32) is None  # MXFP4
+
+
+@pytest.mark.parametrize(
+    "m,n,k,out_dtype,use_nvfp4",
+    [
+        (1, 2048, 4096, torch.bfloat16, True),  # (16, 64), tile_k 512
+        (16, 8192, 4096, torch.float16, True),  # (16, 128), tile_k 512
+        (17, 2048, 4352, torch.bfloat16, True),  # (32, 64), tile_k 256
+        (32, 8200, 4096, torch.bfloat16, True),  # (32, 128), tile_k 256
+        (3, 2049, 4128, torch.bfloat16, True),  # tail N (no TMA store), ragged K
+        (9, 1536, 256, torch.float16, True),  # short K keeps tile_k 128
+        (32, 2048, 4096, torch.bfloat16, False),  # MXFP4: small tile, tile_k 128
+        (1, 2048, 4096, torch.bfloat16, False),  # MXFP4: 16-row tile, N > 1024
+    ],
+)
+def test_mm_fp4_b12x_small_m_tiles(m, n, k, out_dtype, use_nvfp4):
+    """M <= 32 runs 16- and 32-row tiles; results match the 64-row kernel bit for bit."""
+    min_cuda = "12.9" if use_nvfp4 else "13.0"
+    if not (
+        is_sm12x_supported(torch.device("cuda")) and is_cuda_version_at_least(min_cuda)
+    ):
+        pytest.skip(f"b12x FP4 requires SM120/SM121 + CUDA {min_cuda}+.")
+
+    from flashinfer.gemm.gemm_base import _b12x_gemm_fp4_runner
+    from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm120_b12x import (
+        _FP4_SMALL_M_TILES,
+    )
+
+    sm_major, sm_minor = get_compute_capability(torch.device("cuda"))
+    runner = _b12x_gemm_fp4_runner(sm_major, sm_minor, True, out_dtype, use_nvfp4)
+    torch.manual_seed(0)
+    # Bounded, lossless operands: every partial sum is exact in FP32 up to
+    # K=4352, so the result does not depend on the K order of the stages.
+    a_fp4, a_s, b_fp4, b_s, alpha, reference = _exact_b12x_fp4_operands(
+        m, n, k, use_nvfp4
+    )
+    reference = reference.to(out_dtype)
+    guard = 128
+    storage = torch.full(
+        (guard + m * n + m * 128 + guard,), 42, device="cuda", dtype=out_dtype
+    )
+    out = storage[guard : guard + m * n].view(m, n)
+    inputs = [
+        a_fp4,
+        b_fp4.T,
+        a_s,
+        b_s.T,
+        alpha,
+        out_dtype,
+        out,
+        16 if use_nvfp4 else 32,
+        use_nvfp4,
+        None,
+    ]
+
+    def check_output():
+        torch.cuda.synchronize()
+        assert torch.all(storage[:guard] == 42)
+        assert torch.all(storage[guard + m * n :] == 42)
+        torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+    tactics = runner.get_valid_tactics(inputs, None)
+    small = [t for t in tactics if t[0] in _FP4_SMALL_M_TILES]
+    assert small, "the default small-M tile must be offered to the tuner"
+    small += [
+        (tile, (1, 1), False, False, "sm120", None)
+        for tile in _FP4_SMALL_M_TILES
+        if tile != small[0][0]
+    ]
+    base = ((64, 128), (1, 1), False, False, "sm120", None)
+    # The autotuner rejects a cached small tile that cannot hold M and falls
+    # back to the default plan.
+    assert runner.validate_tactic(inputs, -1)
+    assert runner.validate_tactic(inputs, base)
+    for tactic in small:
+        assert runner.validate_tactic(inputs, tactic) == (m <= tactic[0][0])
+    # Called directly, every small tile still runs, over several M tiles
+    # when it is shorter than M, and must stay exact.
+    # 64-row kernel first: it is the behaviour before small-M tiles.
+    for tactic in [base] + small:
+        out.fill_(float("nan"))
+        runner.forward(inputs, tactic=tactic)
+        check_output()
+
+    # Default path (the small-M plan), eagerly and replayed from a CUDA graph.
+    out.fill_(float("nan"))
+    runner.forward(inputs)
+    check_output()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.forward(inputs)
+    for _ in range(2):
+        out.fill_(float("nan"))
+        graph.replay()
+        check_output()
+
+
 def test_mm_fp4_b12x_short_k_multi_wave():
     # One K tile and more work tiles than SMs stress the epilogue smem
     # handoff between a persistent CTA's work tiles, a regime the
