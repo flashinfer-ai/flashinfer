@@ -37,11 +37,13 @@ from .utils import (
     _check_cached_qkv_data_type,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_workspace_buffer_alignment,
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
     _get_range_buf,
     _unpack_paged_kv_cache,
     canonicalize_torch_dtype,
+    check_shape_dtype_device,
     device_support_pdl,
 )
 
@@ -1142,6 +1144,8 @@ class BatchPODWithPagedKVCacheWrapper:
         return_lse: bool = False,
         use_fp16_qk_reduction: bool = False,
         enable_pdl: Optional[bool] = None,
+        out_p: Optional[torch.Tensor] = None,
+        out_d: Optional[torch.Tensor] = None,
     ) -> Union[
         Tuple[torch.Tensor, torch.Tensor],
         Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]],
@@ -1188,6 +1192,17 @@ class BatchPODWithPagedKVCacheWrapper:
         enable_pdl : Optional[bool]
             Programmatic Dependent Launch toggle.  When ``None`` (default), the
             wrapper auto-detects support from the query device.
+        out_p : Optional[torch.Tensor]
+            Optional output buffer for the prefill side, shape ``[qo_indptr_p[-1], num_qo_heads,
+            head_dim]``, same dtype and device as ``q_p``, contiguous and 16-byte aligned. If
+            ``None`` (default), a new tensor is allocated. Lets the caller have POD write directly
+            into its own buffer (for example a slice of an engine's output tensor) instead of
+            copying afterwards. Must not overlap ``out_d`` or any input tensor.
+        out_d : Optional[torch.Tensor]
+            Optional output buffer for the decode side, shape ``[batch_size_d, num_qo_heads,
+            head_dim]``, same dtype and device as ``q_d``, contiguous and 16-byte aligned. If
+            ``None`` (default), a new tensor is allocated. Must not overlap ``out_p`` or any input
+            tensor. When ``v_scale`` is given it is applied to this buffer in place.
 
         Returns
         -------
@@ -1244,7 +1259,13 @@ class BatchPODWithPagedKVCacheWrapper:
             lse_p = torch.empty(
                 (q_p.size(0), q_p.size(1)), dtype=torch.float32, device=q_p.device
             )
-        out_p = torch.empty_like(q_p)
+        if out_p is None:
+            out_p = torch.empty_like(q_p)
+        else:
+            check_shape_dtype_device(out_p, q_p.shape, q_p.dtype, q_p.device, "out_p")
+            if not out_p.is_contiguous():
+                raise ValueError("out_p must be contiguous")
+            _check_workspace_buffer_alignment(out_p, "out_p")
 
         # Decode setup
         k_cache_d, v_cache_d = _unpack_paged_kv_cache(paged_kv_cache_d, self._kv_layout)
@@ -1278,7 +1299,13 @@ class BatchPODWithPagedKVCacheWrapper:
             lse_d = torch.empty(
                 (q_d.size(0), q_d.size(1)), dtype=torch.float32, device=q_d.device
             )
-        out_d = torch.empty_like(q_d)
+        if out_d is None:
+            out_d = torch.empty_like(q_d)
+        else:
+            check_shape_dtype_device(out_d, q_d.shape, q_d.dtype, q_d.device, "out_d")
+            if not out_d.is_contiguous():
+                raise ValueError("out_d must be contiguous")
+            _check_workspace_buffer_alignment(out_d, "out_d")
 
         module_getter = get_batch_pod_module(
             # Prefill params
