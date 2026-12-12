@@ -8855,6 +8855,8 @@ def trtllm_fused_moe_workspace_size(
     other, such as the MoE layers of one forward pass. Overlapping
     micro-batches on separate streams each need their own buffer.
     ``workspace_buffer`` requires ``do_finalize=True``.
+    Supplying this buffer keeps the call on the ordinary launcher when automatic
+    distribution-aware dispatch is enabled.
     """
     if tactic is not None:
         if (
