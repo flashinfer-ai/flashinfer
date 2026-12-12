@@ -1961,7 +1961,7 @@ glm5_mla_dimensions = MLAHeadDimensions(
 )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 @pytest.mark.parametrize("batch_size", [4, 16])
 @pytest.mark.parametrize("s_qo", [32, 64])
 @pytest.mark.parametrize("s_kv", [64, 256])
