@@ -789,6 +789,65 @@ def test_sm90_decode_live_tiles(batch, rows):
     torch.testing.assert_close(output[:live], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("rows", [2, 4, 6, 8])
+def test_sm90_wide_pair_collisions(rows):
+    """Force primary hash collisions and high tags without a full 1M cache."""
+    _sm90()
+    case = decode(128, rows, 4096, omega=0.9)
+    compact = make_inputs(case, width=4096 // PAGE)
+    positions = compact["positions"]
+    # One empty partner and one partially padded partner.
+    positions[0].fill_(-1)
+    positions[2 * rows + 1, 65:] = -1
+    # Disjoint rows fill all 4096 union slots, including the last possible tag.
+    positions[2 * rows - 2 : 2 * rows] = torch.arange(
+        2 * TOP_K, device=positions.device
+    ).view(2, TOP_K)
+    width = (1 << 20) // PAGE
+    stride = 8192 // PAGE
+    first = width - 1 - (compact["block_table"].size(1) - 1) * stride
+    table = positions.new_zeros((128, width))
+    table[:, first::stride] = compact["block_table"]
+    remapped = (first + (positions // PAGE) * stride) * PAGE + positions % PAGE
+    wide = dict(
+        compact,
+        block_table=table,
+        positions=torch.where(positions >= 0, remapped, -1),
+    )
+    _run(wide)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _run(wide)
+    graph.replay()
+    first_output = out.clone()
+    graph.replay()
+    torch.testing.assert_close(out[1:], first_output[1:], rtol=0, atol=0)
+    # Only the empty row's output is unspecified.
+    partner = dict(
+        compact,
+        query=compact["query"][1:rows],
+        positions=positions[1:rows],
+        block_table=compact["block_table"][:1],
+    )
+    assert_close(decode(1, rows - 1, 4096), partner, out[1:rows])
+    live = dict(
+        compact,
+        query=compact["query"][rows:],
+        positions=positions[rows:],
+        block_table=compact["block_table"][1:],
+    )
+    assert_close(decode(127, rows, 4096), live, out[rows:])
+
+    # The same graph must handle a mostly padded batch and switch back.
+    saved = wide["positions"].clone()
+    wide["positions"][16 * rows :] = -1
+    graph.replay()
+    assert_close(decode(127, rows, 4096, empty=112), live, out[rows:])
+    wide["positions"].copy_(saved)
+    graph.replay()
+    torch.testing.assert_close(out[1:], first_output[1:], rtol=0, atol=0)
+
+
 def test_sm90_padded_cuda_graph():
     """A call of 8 heads after calls of other head counts and top_k on one
     workspace, captured and replayed with new inputs, gives the eager bits."""

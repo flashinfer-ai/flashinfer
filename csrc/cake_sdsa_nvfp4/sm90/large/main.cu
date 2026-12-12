@@ -35,11 +35,13 @@
 #include "cake_generated/group_device.cuh"
 #include "cake_generated/group_split_device.cuh"
 #include "cake_generated/one_tile_device.cuh"
-#include "cake_generated/pair_device.cuh"
 #include "cake_generated/plain_device.cuh"
 #include "cake_generated/split_device.cuh"
 #include "cake_generated/split_lean_device.cuh"
 #include "cake_generated/swap_device.cuh"
+
+// Wide pair decode can fall back to the plain body during graph replay.
+#include "cake_generated/pair_device.cuh"
 
 using namespace flashinfer::sdsa_nvfp4;
 
@@ -86,7 +88,7 @@ const Limits& LimitsOf(int device) {
       {reinterpret_cast<const void*>(SDSA_KERNEL(plain)), kSmemPlain},
       {reinterpret_cast<const void*>(SDSA_KERNEL(split)), kSmemSplit},
       {reinterpret_cast<const void*>(SDSA_KERNEL(split_lean)), kSmemSplitLean},
-      {reinterpret_cast<const void*>(SDSA_KERNEL(pair)), kSmemPair},
+      {reinterpret_cast<const void*>(SDSA_KERNEL(pair)), std::max(kSmemPlain, kSmemPair)},
       {reinterpret_cast<const void*>(SDSA_KERNEL(one_tile)), kSmemOneTile},
       {reinterpret_cast<const void*>(SDSA_KERNEL(swap)), kSmemSwap},
       {reinterpret_cast<const void*>(SDSA_KERNEL(cluster)), kSmemCluster},
@@ -132,6 +134,26 @@ const Limits& LimitsOf(int device) {
 }  // namespace
 
 int64_t large_workspace_bytes() { return kPartialBytes; }
+
+// The 1M-capacity decode table is wider than either union bitmap. Use the pair
+// dictionary only when its final wave fills at least 7/8 of the SMs. Partial
+// waves lose to per-row attention when the two rows share few keys.
+bool sm90_wide_pair(TensorView query, TensorView kv_cache, TensorView positions,
+                    TensorView block_table) {
+  constexpr int kMaxTableWidth = (1 << 20) / 64;
+  constexpr int kMaxDecodeRows = 8;
+  constexpr int kMaxTotalRows = 128 * kMaxDecodeRows;
+  const int64_t width = block_table.size(1);
+  const int64_t total = query.size(0);
+  const int64_t rows = total / block_table.size(0);
+  if (width <= 4096 || width > kMaxTableWidth || total < kPairMinRows || total > kMaxTotalRows ||
+      rows > kMaxDecodeRows || rows % 2 != 0 || kv_cache.size(0) > kMaxPages ||
+      reinterpret_cast<uintptr_t>(Ptr<int>(positions)) % alignof(int4) != 0) {
+    return false;
+  }
+  return total >= cake_pair::device::pair_threshold(static_cast<int>(total)) &&
+         SmCount(query.device().device_id) == cake_pair::device::kPairSms;
+}
 
 void large_run(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,
                double bmm1_scale, double bmm2_scale, TensorView out, char* workspace) {
@@ -199,10 +221,13 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     }
     return;
   }
-  // Row pairs share the union of their keys: even rows per request, contexts of at most 2048
-  // pages. From 256 rows the pairs fill the GPU without key splits.
+  // The short-table path uses bitmaps. Wide tables use a bounded dictionary.
   if (rows % 2 == 0 && tw <= 2048 && R >= kPairMinRows) {
     launch(SDSA_KERNEL(pair), R / 2, kThreads, kSmemPair, 0, 1);
+    return;
+  }
+  if (sm90_wide_pair(query, kv_cache, positions, block_table)) {
+    launch(SDSA_KERNEL(pair), R, kThreads, std::max(kSmemPlain, kSmemPair), 0, 1);
     return;
   }
   if (R == 1 && max_coop >= kOneTileCtas) {

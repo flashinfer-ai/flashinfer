@@ -139,11 +139,29 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
     return r;
 }
 
+constexpr int kPairSms = 132;
+
+// Minimum live rows for a 7/8-full final wave of row pairs.
+__host__ __device__ constexpr int pair_threshold(int rows) {
+    constexpr int min_pairs = (7 * kPairSms + 7) / 8;
+    return 2 * ((rows / 2 - 1) / kPairSms * kPairSms + min_pairs);
+}
+
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
 kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
+    // Graph padding can empty the last wave. Probe one row at the occupancy
+    // threshold. All CTAs read the same immutable key; non-trailing padding
+    // can affect the choice, but neither path assumes that all rows are live.
+    if (tw > 4096) {
+        if (pos[(pair_threshold(gridDim.x) - 1) * 2048] < 0) {
+            cake_plain::device::sdsa_plain_body(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+            return;
+        }
+        if (blockIdx.x >= gridDim.x / 2) return;
+    }
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
     const int lane = tid % 32;
@@ -230,7 +248,13 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
     float sc1u = fmaxf(((sc1 < 0.0f) ? -sc1 : sc1), 1e-30f);
     float sc2s = ((sc1 < 0.0f) ? -sc2 : sc2);
     unsigned int lgS = (unsigned int)__popc((unsigned int)(S - 1));
-    int bmw = 4096 >> lgS;
+    // The prologue can borrow 72 KiB from the raw stages before the page table.
+    constexpr unsigned slots = 8192;
+    const bool wide = tw > 4096;
+    int bmw = wide ? slots : 4096 >> lgS;
+    auto bucket = [](unsigned key) { return key & (slots - 1); };
+    // Fibonacci hashing breaks ties between positions with the same low bits.
+    auto secondary = [](unsigned key) { return slots + ((key * 2654435769u) >> 19); };
 
     // ---- Role: cons ----
     if (warp <= 3) {
@@ -745,18 +769,37 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
             }
             asm volatile("cp.async.wait_group 0;");
             asm volatile("barrier.sync 1, 256;" ::: "memory");
-            #pragma unroll
-            for (int k_1 = 0; k_1 < 8; k_1++) {
-                if (pa[k_1] >= 0) {
-                    if ((pa[k_1] & S - 1) == jsplit) {
-                        unsigned int ca = (unsigned int)pa[k_1] >> lgS;
-                        atomicOr(&sBm[(int)(ca >> 5)], 1 << (ca & 31));
+            if (wide) {
+                // A's valid prefix goes into the union without a scan.
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    reinterpret_cast<int4*>(sList)[ct * 2 + i] =
+                        make_int4(pa[4 * i], pa[4 * i + 1], pa[4 * i + 2], pa[4 * i + 3]);
+                reinterpret_cast<uint2*>(sMask)[ct] = make_uint2(0x01010101u, 0x01010101u);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (pa[k] >= 0) {
+                        const unsigned index = 8 * ct + k;
+                        // Nonzero tag above the 11-bit index. The host caps keys at 2^20 - 1.
+                        const unsigned entry = ((unsigned(pa[k]) + 1) << 11) | index;
+                        atomicMax(sBm + bucket(pa[k]), entry);
+                        atomicMax(sBm + secondary(pa[k]), entry);
                     }
                 }
-                if (pb[k_1] >= 0) {
-                    if ((pb[k_1] & S - 1) == jsplit) {
-                        unsigned int cb = (unsigned int)pb[k_1] >> lgS;
-                        atomicOr(&sBm[bmw + (int)(cb >> 5)], 1 << (cb & 31));
+            } else {
+                #pragma unroll
+                for (int k_1 = 0; k_1 < 8; k_1++) {
+                    if (pa[k_1] >= 0) {
+                        if ((pa[k_1] & S - 1) == jsplit) {
+                            unsigned int ca = (unsigned int)pa[k_1] >> lgS;
+                            atomicOr(&sBm[(int)(ca >> 5)], 1 << (ca & 31));
+                        }
+                    }
+                    if (pb[k_1] >= 0) {
+                        if ((pb[k_1] & S - 1) == jsplit) {
+                            unsigned int cb = (unsigned int)pb[k_1] >> lgS;
+                            atomicOr(&sBm[bmw + (int)(cb >> 5)], 1 << (cb & 31));
+                        }
                     }
                 }
             }
@@ -764,23 +807,45 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
             unsigned int ma[8];
             unsigned int mb[8];
             unsigned int cnt2 = 0;
-            #pragma unroll
-            for (int k_2 = 0; k_2 < 8; k_2++) {
-                ma[k_2] = 0;
-                if (pa[k_2] >= 0) {
-                    if ((pa[k_2] & S - 1) == jsplit) {
-                        unsigned int ca2 = (unsigned int)pa[k_2] >> lgS;
-                        ma[k_2] = 1 | (sBm[bmw + (int)(ca2 >> 5)] >> (ca2 & 31) & 1) << 1;
-                        cnt2 += 1;
+            if (wide) {
+                // A is already in prefix order. A hit marks A's key for both
+                // rows. Misses (including collisions) stay private to B.
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    ma[k] = 0;
+                    mb[k] = 0;
+                    cnt2 += pa[k] >= 0;
+                    if (pb[k] >= 0) {
+                        unsigned tag = unsigned(pb[k]) + 1;
+                        unsigned first = sBm[bucket(pb[k])];
+                        unsigned second = sBm[secondary(pb[k])];
+                        unsigned hit = (first >> 11) == tag ? first : second;
+                        if ((hit >> 11) == tag) sMask[hit & 2047] = 3;
+                        else {
+                            mb[k] = 2;
+                            cnt2 += 65536;
+                        }
                     }
                 }
-                mb[k_2] = 0;
-                if (pb[k_2] >= 0) {
-                    if ((pb[k_2] & S - 1) == jsplit) {
-                        unsigned int cb2 = (unsigned int)pb[k_2] >> lgS;
-                        if ((sBm[(int)(cb2 >> 5)] >> (cb2 & 31) & 1) == 0) {
-                            mb[k_2] = 2;
-                            cnt2 += 65536;
+            } else {
+                #pragma unroll
+                for (int k_2 = 0; k_2 < 8; k_2++) {
+                    ma[k_2] = 0;
+                    if (pa[k_2] >= 0) {
+                        if ((pa[k_2] & S - 1) == jsplit) {
+                            unsigned int ca2 = (unsigned int)pa[k_2] >> lgS;
+                            ma[k_2] = 1 | (sBm[bmw + (int)(ca2 >> 5)] >> (ca2 & 31) & 1) << 1;
+                            cnt2 += 1;
+                        }
+                    }
+                    mb[k_2] = 0;
+                    if (pb[k_2] >= 0) {
+                        if ((pb[k_2] & S - 1) == jsplit) {
+                            unsigned int cb2 = (unsigned int)pb[k_2] >> lgS;
+                            if ((sBm[(int)(cb2 >> 5)] >> (cb2 & 31) & 1) == 0) {
+                                mb[k_2] = 2;
+                                cnt2 += 65536;
+                            }
                         }
                     }
                 }
@@ -847,7 +912,7 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
             n = (int)sCnt[0];
             ntiles = (n + 64 - 1) / 64;
             int dpage = 0;
-            if (n > 0) {
+            if (n % 64 != 0) {
                 int p0 = sList[0];
                 if (bt_smem) {
                     dpage = sBt[p0 >> 6];
@@ -858,7 +923,7 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
             // All conversion warps must read sList[0] before any warp rewrites it.
             asm volatile("barrier.sync 1, 256;" ::: "memory");
             #pragma unroll 1
-            for (int k0 = 0; k0 < 16; k0 += 8) {
+            for (int k0 = 0; k0 * 256 < n; k0 += 8) {
                 int pg[8];
                 #pragma unroll
                 for (int k_5 = 0; k_5 < 8; k_5++) {
