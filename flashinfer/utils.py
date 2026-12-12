@@ -1693,6 +1693,22 @@ def backend_requirement(
         sig = inspect.signature(func)
         bind_with_defaults = _make_bind_with_defaults(sig)
 
+        backend_param = sig.parameters.get("backend")
+        backend_pos_index = None
+        backend_default = None
+        backend_accepts_kw = backend_param is not None and backend_param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        if backend_param is not None:
+            if backend_param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                backend_pos_index = list(sig.parameters).index("backend")
+            if backend_param.default is not inspect.Parameter.empty:
+                backend_default = backend_param.default
+
         # Backends whose checker carries @experimental_backend. Placement is the
         # backstop: a checker defined under flashinfer.experimental without the
         # marker is a policy violation, caught here at import time rather than
@@ -1819,6 +1835,21 @@ def backend_requirement(
             wrapper.suitable_auto_backends = suitable_backends
             return True
 
+        def _select_auto_backends(capability, kwargs_with_defaults):
+            if not suitable_auto_backends(capability, **kwargs_with_defaults):
+                dropped = wrapper.dropped_experimental_backends
+                hint = (
+                    f" (experimental backend(s) {sorted(dropped)} were "
+                    f"excluded from automatic selection; set "
+                    f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
+                    f"include them, or pass backend= explicitly)"
+                    if dropped
+                    else ""
+                )
+                raise BackendSupportedError(
+                    f"No suitable auto backends found for {func.__name__}{hint}"
+                )
+
         def _get_capability(*args, **kwargs):
             capability = None
             # Find the first tensor argument.
@@ -1864,21 +1895,7 @@ def backend_requirement(
 
                 if has_backend_choices():
                     if backend == "auto":
-                        if not suitable_auto_backends(
-                            capability, **kwargs_with_defaults
-                        ):
-                            dropped = wrapper.dropped_experimental_backends
-                            hint = (
-                                f" (experimental backend(s) {sorted(dropped)} were "
-                                f"excluded from automatic selection; set "
-                                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
-                                f"include them, or pass backend= explicitly)"
-                                if dropped
-                                else ""
-                            )
-                            raise BackendSupportedError(
-                                f"No suitable auto backends found for {func.__name__}{hint}"
-                            )
+                        _select_auto_backends(capability, kwargs_with_defaults)
                     else:
                         if not is_backend_supported(backend, capability):
                             extra = (
@@ -1911,12 +1928,26 @@ def backend_requirement(
                         raise ValueError(
                             f"Problem size is not supported for {func.__name__}"
                         )
-            elif skip_check:
-                backend = kwargs.get("backend")
+            elif has_backend_choices():
+                has_kw_backend = backend_accepts_kw and "backend" in kwargs
+                has_pos_backend = (
+                    backend_pos_index is not None and len(args) > backend_pos_index
+                )
+                if has_kw_backend and has_pos_backend:
+                    # Malformed call with duplicate backend argument; let func() raise TypeError.
+                    backend = None
+                elif has_kw_backend:
+                    backend = kwargs["backend"]
+                elif has_pos_backend:
+                    backend = args[backend_pos_index]
+                else:
+                    backend = backend_default
+
                 if backend == "auto" and heuristic_func is not None:
                     # This needs to be called for heuristic function
+                    kwargs_with_defaults = bind_with_defaults(args, kwargs)
                     capability = _get_capability(*args, **kwargs)
-                    suitable_auto_backends(capability, *args, **kwargs)
+                    _select_auto_backends(capability, kwargs_with_defaults)
                 elif backend in experimental_backends:
                     warn_experimental_backend_once(func.__name__, backend)
 
