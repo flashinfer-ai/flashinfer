@@ -1189,6 +1189,11 @@ class BlackwellFusedMultiHeadAttentionForward:
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
                 # End of persistent scheduler loop
+            # Wait until the MMA warp has released every Q and KV stage: its last
+            # tcgen05.commit arrives on the empty barriers asynchronously, and must
+            # land before the CTA exits.
+            load_q_producer.tail()
+            load_kv_producer.tail()
         # ///////////////////////////////////////////////////////////////////////////////
         #  MMA
         # ///////////////////////////////////////////////////////////////////////////////
