@@ -140,18 +140,20 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 }
 
 constexpr int kPairSms = 132;
+constexpr int kTailMargin = 32;
+constexpr int kSecondWave = 3 * kPairSms + kTailMargin;
+constexpr int kFourthWave = 7 * kPairSms + kTailMargin;
 
 // Prefer full waves of pairs. A partial wave is useful if it also absorbs
 // the remaining single rows. Every CTA probes the same immutable positions.
 __device__ __forceinline__ int paired_requests(const int* pos, int total, int rows) {
     constexpr int max_waves = 4;  // at most 1024 rows
-    constexpr int tail_margin = 32;  // avoid thin later waves with little key reuse
     const int per_request = rows / 2;
     const int available = total / rows * per_request;
     int pairs = 0;
     #pragma unroll
     for (int w = 0; w < max_waves; ++w) {
-        const int probe = (2 * w + 1) * kPairSms + (w ? tail_margin : 0);
+        const int probe = (2 * w + 1) * kPairSms + (w ? kTailMargin : 0);
         const int capacity = (w + 1) * kPairSms;
         const int count = min(available, capacity);
         if (probe < total && (count == capacity || total - count <= capacity) &&
@@ -162,10 +164,8 @@ __device__ __forceinline__ int paired_requests(const int* pos, int total, int ro
     return pairs / per_request;
 }
 
-extern "C" {
-
-__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
+template <bool Quad>
+__device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     int first_row = 2 * int(blockIdx.x);
     if (tw > 4096) {
@@ -175,6 +175,20 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
         const int pairs = prefix * (rows / 2);
         const int id = blockIdx.x;
         if (id >= gridDim.x - pairs) return;
+        if (Quad && 2 * pairs == gridDim.x) {
+            // Only a fully paired grid can switch to four-row groups. Probe
+            // the same immutable rows on every CTA, including graph replays.
+            constexpr int top_k = 2048, probe = top_k / 2 - 1;
+            const int last = gridDim.x <= 4 * kPairSms ? kSecondWave : kFourthWave;
+            const bool use_quad = (pos[probe] | pos[(last / 2) * top_k + probe] |
+                                   pos[last * top_k + probe]) >= 0;
+            if (use_quad) {
+                if (id < gridDim.x / 4)
+                    cake_group::device::sdsa_group_body<true>(
+                        q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, 1, nh, 4);
+                return;
+            }
+        }
         if (id >= pairs) {
             const int single = id - pairs;
             const int row = (rows % 2 && single < prefix) ? single * rows + rows - 1 : id + pairs;
@@ -1510,5 +1524,15 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
     // Cleanup
 }
 
+extern "C" {
+__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
+kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
+{
+    sdsa_pair_body<false>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+}
+__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
+kernel_kf_cake_quad(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
+{
+    sdsa_pair_body<true>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+}
 } // extern "C"
-

@@ -1217,6 +1217,50 @@ def test_sm90_decode_live_tiles(batch, rows, heads):
     torch.testing.assert_close(output[:live], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("batch,rows,heads", [(128, 4, 8), (120, 8, 16)])
+def test_sm90_wide_quad_collisions(batch, rows, heads):
+    """Replay colliding, shared and short key lists in the same graph."""
+    _sm90()
+    case = decode(batch, rows, 4 * TOP_K)
+    compact = make_inputs(case, heads=heads, width=4 * TOP_K // PAGE)
+    positions = compact["positions"]
+    # Each tag maps a different 2048-key range onto the same buckets.
+    # Preserve the within-page offsets in the compact FP32 reference.
+    tags = positions.new_tensor([0, 5, 10, 15])[:, None]
+    keys = torch.arange(TOP_K, dtype=positions.dtype, device=positions.device)
+    keys = (keys % 1024) | ((keys // 1024) << 15)  # both packed buckets
+    logical = (tags << 16) | (keys ^ ((tags * 40503) & 32767))
+    pages = torch.unique(logical // PAGE, sorted=True)
+    table = positions.new_zeros(batch, (1 << 20) // PAGE)
+    table[:, pages.long()] = compact["block_table"]
+    wide = dict(
+        compact, positions=logical.repeat(batch * rows // 4, 1), block_table=table
+    )
+    _run(wide)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _run(wide)
+    graph.replay()
+    expected = out.clone()
+    for selected, length, empty in (
+        (logical, TOP_K, 0),
+        (logical[:1], TOP_K, 0),
+        (logical, 1025, 1),
+        (logical, 65, 0),
+        (logical, TOP_K, 0),
+    ):
+        wide["positions"].copy_(selected.repeat(batch * rows // len(selected), 1))
+        positions.copy_(torch.searchsorted(pages, wide["positions"] // PAGE) * PAGE)
+        positions.add_(wide["positions"] % PAGE)
+        wide["positions"][:, length:] = -1
+        positions[:, length:] = -1
+        wide["positions"][(batch - empty) * rows :] = -1
+        positions[(batch - empty) * rows :] = -1
+        graph.replay()
+        assert_close(decode(batch, rows, 4 * TOP_K, empty=empty), compact, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "batch,rows",
     [(128, 2), (64, 3), (80, 4), (128, 4), (88, 5), (128, 6), (72, 7), (128, 8)],
