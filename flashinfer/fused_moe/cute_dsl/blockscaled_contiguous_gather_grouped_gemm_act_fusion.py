@@ -702,6 +702,13 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     intermediate_size = n // (2 if gated else 1)
     permuted_m = token_id_mapping.shape[0]
 
+    # The kernel reads b as a compact (experts, n, k) tensor and alpha as a
+    # dense per-expert vector from their base pointers, so a strided view
+    # would give an expert another expert's weights or scale.
+    for name, tensor in (("b", b), ("alpha", alpha)):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+
     use_a_per_token_scale = a_per_token_scale is not None
     if use_a_per_token_scale:
         if a_per_token_scale.device.type != "cuda":

@@ -516,6 +516,13 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     seq_len = token_final_scales.shape[0]
     topk = token_final_scales.shape[1]
 
+    # The kernel reads b as a compact (experts, n, k) tensor and alpha as a
+    # dense per-expert vector from their base pointers, so a strided view
+    # would give an expert another expert's weights or scale.
+    for name, tensor in (("b", b), ("alpha", alpha)):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+
     use_a_per_token_scale = a_per_token_scale is not None
     if use_a_per_token_scale:
         if a_per_token_scale.device.type != "cuda":

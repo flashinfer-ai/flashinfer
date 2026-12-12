@@ -409,6 +409,12 @@ def launch_gather_gemm(
         )
     ):
         raise ValueError("same-device contiguous CUDA tensors required")
+    # The kernel reads b as a compact (experts, n, k) tensor and alpha as a
+    # dense per-expert vector from their base pointers, so a strided view
+    # would give an expert another expert's weights or scale.
+    for name, tensor in (("b", b), ("alpha", alpha)):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
     if (
         a_scale.numel() != a.shape[0] * (reduction // sf_vec_size)
         or a_scale.element_size() != 1
@@ -608,6 +614,12 @@ def launch_finalize_gemm(
         raise TypeError(f"Unsupported routing weight dtype: {token_final_scales.dtype}")
     if out_dtype_cutlass not in (cutlass.Float32, cutlass.BFloat16, cutlass.Float16):
         raise ValueError(f"Unsupported FC2 output dtype: {out_dtype}")
+    # The kernel reads b as a compact (experts, n, k) tensor and alpha as a
+    # dense per-expert vector from their base pointers, so a strided view
+    # would give an expert another expert's weights or scale.
+    for name, tensor in (("b", b), ("alpha", alpha)):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
     if (
         a_dtype_cutlass is not b_dtype_cutlass
         and out_dtype_cutlass is not cutlass.BFloat16
