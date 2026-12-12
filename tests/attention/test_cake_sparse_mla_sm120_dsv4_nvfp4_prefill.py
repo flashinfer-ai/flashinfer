@@ -1055,3 +1055,72 @@ def test_cake_wrapper_run_crossover(num_tokens: int) -> None:
         assert "mid_out" not in runner.__dict__.get("_cake_arenas", {})
     assert runner.run(q, cache, indices, output2, sm_scale) is None
     assert 64 in cake_sparse_mla_sm120_dsv4_nvfp4_supported_heads()
+
+
+@pytest.mark.parametrize(
+    "accumulator_type_name,scale_type_name",
+    [
+        pytest.param("Float16", "Float8E8M0FNU", id="reject-f16-accumulator"),
+        pytest.param("Float32", "Float8E4M3FN", id="reject-non-e8m0-scale"),
+    ],
+)
+def test_sm120_scalar_mma_rejects_incompatible_accumulator_or_scale(
+    accumulator_type_name: str, scale_type_name: str
+) -> None:
+    """Requires SM120/SM121 CUDA hardware and CUTLASS CuTe DSL for compilation.
+
+    Unlike the attention argument-validation cases, this checks the scalar
+    MMA helper's accumulator/scale guard using real FP8 register fragments.
+    Each specialization violates exactly one side of the dtype condition.
+    """
+    _require_sm120()
+    cutlass = pytest.importorskip("cutlass")
+    cute = pytest.importorskip("cutlass.cute")
+    from flashinfer.moe_ep.kernels.flashinfer.sm120_split.moe_sm120_mxfp4mxfp8_split.sm120_mma import (
+        _arch_mma_m16n8k32_mxfp8,
+    )
+
+    @cute.kernel
+    def scalar_mma_dtype_guard_kernel(
+        accumulator_type: cutlass.Constexpr,
+        scale_type: cutlass.Constexpr,
+    ):
+        operand_a = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
+        operand_b = cute.make_rmem_tensor((8,), cutlass.Float8E4M3FN)
+        accumulator = cute.make_rmem_tensor((4,), accumulator_type)
+        operand_a.fill(0)
+        operand_b.fill(0)
+        accumulator.fill(0)
+        scale_a = cutlass.Uint8(127).bitcast(scale_type)
+        scale_b = cutlass.Uint8(127).bitcast(scale_type)
+        _arch_mma_m16n8k32_mxfp8(
+            accumulator,
+            operand_a,
+            operand_b,
+            scale_a,
+            scale_b,
+            a_dtype=cutlass.Float8E4M3FN,
+            b_dtype=cutlass.Float8E4M3FN,
+            acc_dtype=accumulator_type,
+            sf_dtype=scale_type,
+        )
+
+    @cute.jit
+    def compile_scalar_mma_dtype_guard(
+        accumulator_type: cutlass.Constexpr,
+        scale_type: cutlass.Constexpr,
+    ):
+        scalar_mma_dtype_guard_kernel(accumulator_type, scale_type).launch(
+            grid=(1, 1, 1), block=(32, 1, 1)
+        )
+
+    with pytest.raises(
+        Exception,
+        match="m16n8k32 MXFP8 requires F32 accumulators and E8M0 scales",
+    ):
+        cute.compile(
+            compile_scalar_mma_dtype_guard,
+            getattr(cutlass, accumulator_type_name),
+            getattr(cutlass, scale_type_name),
+        )
+
