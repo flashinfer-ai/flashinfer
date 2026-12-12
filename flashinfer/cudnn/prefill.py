@@ -156,17 +156,6 @@ def _cudnn_single_token_gqa_ragged_stats_broken() -> bool:
 
 
 @functools.cache
-def _cudnn_ragged_auto_wide_head_dims() -> bool:
-    """D64 and D512 ragged `auto` was measured against cuDNN 9.29 and 9.30 only."""
-    if not CUDNN_AVAILABLE:
-        return False
-    try:
-        return cudnn.backend_version() >= 92900
-    except Exception:
-        return False
-
-
-@functools.cache
 def _cudnn_version_supports_shape_override() -> bool:
     """The supported FE supplies shape overrides; the backend needs 9.22+."""
     if not CUDNN_AVAILABLE:
