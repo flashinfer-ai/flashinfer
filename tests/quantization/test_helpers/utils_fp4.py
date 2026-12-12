@@ -133,7 +133,7 @@ def ref_fp4_quant(x, global_scale, block_size, sf_use_ue8m0=False):
         round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
         exponent = (exponent + round_up.to(torch.int32)).clamp(max=254)
         inverse = ((254 - exponent) << 23).view(torch.float32)
-        inverse = torch.where(exponent == 0, 0.0, inverse)
+        inverse = torch.where(vec_max == 0, 0.0, inverse)
         scaled = sliced_x * inverse
         q = _ref_e2m1_values(scaled).reshape_as(x)
         return q, (exponent << 23).view(torch.float32).squeeze(-1)
