@@ -27,7 +27,7 @@ from ...common.scales import (
     scale_types,
 )
 
-from flashinfer.api_logging import flashinfer_experimental_api
+from flashinfer.api_logging import flashinfer_api, flashinfer_experimental_api
 from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.trace.templates.attention import (
@@ -657,7 +657,7 @@ class PrimsTSBatchDecodePlan:
         return out
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def suggest_q_token_kv_block_sparse_group_size(
     batch_size: int,
     seq_len_q: int,
@@ -803,7 +803,7 @@ def suggest_q_token_kv_block_sparse_group_size(
     )
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def validate_q_token_kv_block_sparse_group_size(
     query_start_loc_cpu: Optional[torch.Tensor],
     num_query_tokens: int,
@@ -860,7 +860,7 @@ def validate_q_token_kv_block_sparse_group_size(
     )
 
 
-@flashinfer_experimental_api
+@flashinfer_api
 def make_q_token_kv_block_sparse_qo_indptr(
     query_start_loc_cpu: torch.Tensor,
     num_query_tokens: int,

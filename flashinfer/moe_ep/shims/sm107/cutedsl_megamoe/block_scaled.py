@@ -494,8 +494,14 @@ class Sm107BlockScaledMoeConfig:
                 and (
                     self.quant_kind == "mxfp8_e4m3"
                     or (
-                        self.quant_kind in ("mxfp4_mxfp8", "nvfp4")
-                        and self.cluster_shape_mn == (4, 1)
+                        self.cluster_shape_mn == (4, 1)
+                        and (
+                            self.quant_kind in ("mxfp4_mxfp8", "nvfp4")
+                            or (
+                                mode == "decode"
+                                and self.quant_kind in ("mxfp4", "mxfp8_e5m2")
+                            )
+                        )
                     )
                 )
             )
@@ -517,14 +523,28 @@ class Sm107BlockScaledMoeConfig:
                 raise ValueError(
                     "GenPhase requires tile N 128 or 256, or an admitted N64 decode geometry."
                 )
-            if n64_decode and self.world_size > 1 and mode != "grouped":
-                # EP1 phase-interleave coverage does not establish multirank
-                # liveness: an EP2 dense/replay case stalls with this geometry.
-                # Reject before allocation or compilation; autotune applies
-                # this same config validation through is_valid_sm107.
+            if (
+                n64_decode
+                and self.world_size > 1
+                and mode == "decode"
+                and self.shared_expert is not None
+            ):
                 raise ValueError(
-                    "GenPhase N64 with world_size > 1 requires grouped scheduling; "
-                    "multirank phase_interleave/decode is not qualified."
+                    "Multirank GenPhase Decode with shared experts requires tile N128 or N256."
+                )
+            # An EP2 N64 phase-interleave run stalled in changing-route qualification.
+            # The provider's N64 Decode schedule uses a uniform (4, 1) cluster.
+            if (
+                n64_decode
+                and self.world_size > 1
+                and (
+                    mode == "phase_interleave"
+                    or (mode == "decode" and self.cluster_shape_mn != (4, 1))
+                )
+            ):
+                raise ValueError(
+                    "Multirank GenPhase N64 requires grouped scheduling "
+                    "or Decode with cluster (4, 1)."
                 )
             if tiler[2] != 2 * instruction_k:
                 raise ValueError(

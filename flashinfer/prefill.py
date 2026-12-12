@@ -46,6 +46,7 @@ from .cudnn import cudnn_batch_prefill_with_kv_cache
 from .cudnn.prefill import (
     CUDNN_AVAILABLE as _CUDNN_GRAPH_AVAILABLE,
     _CUDNN_NATIVE_HN_SUPPORTED,
+    _cudnn_ragged_auto_wide_head_dims,
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
@@ -3900,6 +3901,11 @@ _RAGGED_AUTO_ORDER_ENV = "FLASHINFER_RAGGED_AUTO_BACKEND_ORDER"
 
 # (head_dim_qk, head_dim_vo) pairs validated against FA2 on the cuDNN path.
 _CUDNN_RAGGED_AUTO_HEAD_DIMS = frozenset({(128, 128), (192, 128), (256, 256)})
+# Pairs that also need cuDNN >= 9.29. SM100 / SM103 / SM107, bf16 causal: cuDNN
+# ran D64 at 0.50-0.60x FA2 and 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2.
+_CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS = frozenset({(64, 64), (512, 512)})
+# SM120 takes only D512 (0.48x FA2); D64-D256 measure at parity with FA2.
+_CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS = frozenset({(512, 512)})
 
 # (head_dim_qk, head_dim_vo) pairs `auto` may route to CUTLASS. `DISPATCH_head_dim`
 # in csrc/fmha_cutlass_sm100.cu accepts exactly (192,128), (128,128) and (64,64);
@@ -4029,8 +4035,21 @@ def _blackwell_ragged_auto_upgrade(
     needs_window_or_sinks = window_left >= 0 or has_sinks
     for backend in _blackwell_ragged_auto_order(head_dim_qk, head_dim_vo):
         if backend == "cudnn":
+            dims = (head_dim_qk, head_dim_vo)
             if (
-                is_sm100a_supported(device)
+                (
+                    is_sm100a_supported(device)
+                    and (
+                        dims in _CUDNN_RAGGED_AUTO_HEAD_DIMS
+                        or (
+                            dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
+                            and _cudnn_ragged_auto_wide_head_dims()
+                        )
+                    )
+                    or get_compute_capability(device) == (12, 0)
+                    and dims in _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS
+                    and _cudnn_ragged_auto_wide_head_dims()
+                )
                 # fp16 / bf16 only. cuDNN itself does fp8 (`sdpa_fp8`), and the
                 # wrapper's cuDNN branch now normalises scalar scales so an fp8
                 # call reaches it intact -- but `auto` still stays away: the fp8
@@ -4040,7 +4059,6 @@ def _blackwell_ragged_auto_upgrade(
                 # only asked for "auto". Explicit `backend="cudnn"` works.
                 and q_data_type in (torch.float16, torch.bfloat16)
                 and _cudnn_supports_direct_seqlens(q_data_type)
-                and (head_dim_qk, head_dim_vo) in _CUDNN_RAGGED_AUTO_HEAD_DIMS
                 # cuDNN reads the indptrs as int32. plan() can re-dtype them
                 # eagerly, but not buffers already registered with a captured
                 # graph, where it raises instead -- so in that case cuDNN
@@ -13261,6 +13279,7 @@ def deco_fp8_attention(
     max_seqlen_kv: Optional[int] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    b_rot: Optional[torch.Tensor] = None,
     backend: Literal["auto", "cake"] = "auto",
 ) -> torch.Tensor:
     """Single-pass block-scaled FP8 DeCo-Attention forward pass.
@@ -13288,7 +13307,7 @@ def deco_fp8_attention(
         (default ``16``); ``0`` or ``32`` on SM107 (default ``32``).
     v_smooth : str
         Value smoothing granularity: ``"head"`` (all targets) or ``"block"``
-        (SM90 with ``rank in (16, 32)``).
+        (all targets with ``rank in (16, 32)``).
     cu_seqlens_q, cu_seqlens_kv : Optional[torch.Tensor]
         Int32 ``[B + 1]`` cumulative sequence lengths for ragged varlen inputs.
     max_seqlen_q, max_seqlen_kv : Optional[int]
@@ -13298,6 +13317,13 @@ def deco_fp8_attention(
         :func:`flashinfer.deco_fp8_attention_workspace_bytes`.
     out : Optional[torch.Tensor]
         Optional caller-owned BF16 output tensor matching ``q``.
+    b_rot : Optional[torch.Tensor]
+        Optional precomputed contiguous FP32 CUDA basis tensor of shape
+        ``[B * H_kv, head_dim, rank]`` on the same device as ``q`` (requires
+        ``rank > 0``). When supplied, Stage 3 basis estimation is skipped.
+        Note that :attr:`DecoFP8AttentionRunner.b_rot` is a view into the
+        runner's workspace; clone it before reusing the workspace across
+        uncached runs or different shapes.
     backend : str
         ``"auto"`` or ``"cake"``.
 
@@ -13327,4 +13353,5 @@ def deco_fp8_attention(
         max_seqlen_kv=max_seqlen_kv,
         workspace_buffer=workspace_buffer,
         out=out,
+        b_rot=b_rot,
     )

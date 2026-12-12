@@ -6756,6 +6756,7 @@ def trtllm_fp8_block_scale_moe(
     gemm1_bias: Optional[torch.Tensor] = None,
     gemm2_bias: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_sms: Optional[int] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""FP8 block-scaled MoE operation.
 
@@ -6956,6 +6957,11 @@ def trtllm_fp8_block_scale_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_sms : Optional[int]
+        Optional SM cap for the MoE GEMMs (keyword-only). When given, routes
+        MXFP8 SwiGLU decode on SM100a/SM103a through the SM-capped Cake
+        ``StaticPersistent`` FC1 + resident FC2 backend so remaining SMs stay
+        available for concurrent streams. Default ``None`` (uncapped).
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -6981,6 +6987,47 @@ def trtllm_fp8_block_scale_moe(
         gemm1_beta,
         gemm1_clamp_limit,
     )
+    if num_sms is not None:
+        from . import cake_mxfp8
+
+        return cake_mxfp8.cake_mxfp8_fused_moe(
+            routing_logits,
+            routing_bias,
+            hidden_states,
+            hidden_states_scale,
+            gemm1_weights,
+            gemm1_weights_scale,
+            gemm2_weights,
+            gemm2_weights_scale,
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            intermediate_size,
+            local_expert_offset,
+            local_num_experts,
+            routed_scaling_factor,
+            routing_method_type=routing_method_type,
+            use_shuffled_weight=use_shuffled_weight,
+            weight_layout=weight_layout,
+            do_finalize=do_finalize,
+            enable_pdl=enable_pdl,
+            fp8_quantization_type=fp8_quantization_type,
+            num_fused_shared_experts=num_fused_shared_experts,
+            activation_type=activation_type,
+            norm_topk_prob=norm_topk_prob,
+            routing_replay_out=routing_replay_out,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
+            output=output,
+            valid_hidden_size=valid_hidden_size,
+            valid_intermediate_size=valid_intermediate_size,
+            gemm1_bias=gemm1_bias,
+            gemm2_bias=gemm2_bias,
+            workspace_buffer=workspace_buffer,
+            num_sms=num_sms,
+        )
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         RoutingInputMode.FromLogits,
         routing_logits,

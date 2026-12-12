@@ -35,6 +35,7 @@ from typing import (
     Literal,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
 )
 
@@ -1008,7 +1009,7 @@ def _batch_invariant_requested(*args, **kwargs) -> bool:
     heuristic_func=_heuristic_func_mm_bf16,
     bypass=_batch_invariant_requested,
 )
-@flashinfer_api(trace=mm_bf16_trace)
+@flashinfer_api(trace=mm_bf16_trace, pdl_static=("b",))
 def mm_bf16(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1055,10 +1056,10 @@ def mm_bf16(
         PDL, while cuDNN, cuBLASLt, and CUTLASS compete without it. Tuning
         entries for ``pdl=True`` use the op name ``"bf16_gemm_pdl"``, while
         ``skip_ops={"bf16_gemm"}`` still skips such calls. PDL kernels may read
-        ``b`` and ``bias`` before waiting for the preceding kernel, so pass
-        ``pdl=False`` if a kernel that may still be running writes them.
-        Defaults to ``False``. ``None`` is accepted as ``False`` for backward
-        compatibility with 0.7.4rc1.
+        ``b`` before waiting for the preceding kernel, so pass ``pdl=False`` if
+        a kernel that may still be running writes it. Defaults to ``False``.
+        ``None`` is accepted as ``False`` for backward compatibility with
+        0.7.4rc1.
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16, fp16, or fp32. FP16 and FP32 output are enabled
@@ -4641,7 +4642,7 @@ def _cutedsl_low_latency_blockscaled_tgv_requirement(
     return True
 
 
-@flashinfer_api(trace=tgv_gemm_sm100_trace)
+@flashinfer_api(trace=tgv_gemm_sm100_trace, pdl_static=("b", "b_descale"))
 def tgv_gemm_sm100(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -5538,7 +5539,11 @@ def _check_cudnn_plan_build_not_capturing(what: str) -> None:
 
 
 def _finalize_cudnn_graph_for_tactic(
-    graph, tactic, heur_modes, deselect_eng0: bool = False
+    graph,
+    tactic,
+    heur_modes,
+    deselect_eng0: bool = False,
+    plans_to_deselect: Optional[Callable[[Any], Sequence[str]]] = None,
 ) -> None:
     _check_cudnn_plan_build_not_capturing("GEMM")
     graph.validate()
@@ -5561,6 +5566,10 @@ def _finalize_cudnn_graph_for_tactic(
             graph.deselect_engines(["eng0"])
 
     graph.check_support()
+    if policy is not None and tactic < 0 and plans_to_deselect is not None:
+        to_deselect = plans_to_deselect(graph)
+        if to_deselect:
+            graph.deselect_engines(list(to_deselect))
     if policy is None:
         graph.build_plans()
     else:
@@ -11955,6 +11964,43 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
 )
 
 
+# bmm_mxfp8(backend="cudnn") inputs: A [b, m, k], B, A_scale, B_scale, out, workspace.
+# The cuDNN graph reads A_scale as [b, pad128(m), pad4(k / 32)] for the profiled M,
+# so A_scale must grow with the M bucket like A and out do.
+_BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
+    dynamic_tensor_specs=(
+        DynamicTensorSpec(
+            (0,),  # a_tensor_index
+            (-2,),
+            get_hybrid_num_tokens_buckets,
+            map_to_hybrid_bucket_uncapped,
+        ),
+    ),
+    constraint_specs=(
+        ConstraintSpec(
+            2,  # a_descale_tensor_index
+            0,
+            lambda shapes: (
+                shapes[0][0]
+                * _mxfp8_swizzled_scale_len(
+                    shapes[0][1], shapes[0][2], SfLayout.layout_128x4
+                )
+            ),
+        ),
+        ConstraintSpec(
+            4,  # out_tensor_index
+            -2,
+            lambda shapes: shapes[0][-2],
+        ),
+        ConstraintSpec(
+            5,  # workspace_buffer index: wildcarded out of the cache key, as in
+            0,  # _FP8_GEMM_SM100_TUNING_CONFIG
+            lambda shapes: shapes[5][0],
+        ),
+    ),
+)
+
+
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -11969,7 +12015,7 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
     heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
     bypass=_batch_invariant_requested,
 )
-@flashinfer_api(trace=mm_fp4_trace)
+@flashinfer_api(trace=mm_fp4_trace, pdl_static=("b", "b_descale"))
 def mm_fp4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -15384,7 +15430,7 @@ def _cudnn_gemm_mxfp8_runner():
     class CudnnMxfp8GemmRunner(TunableRunner):
         def __init__(self):
             super().__init__()
-            self._tuning_config = _FP8_GEMM_SM100_TUNING_CONFIG
+            self._tuning_config = _BMM_MXFP8_CUDNN_TUNING_CONFIG
             self._use_override_shape = _is_cudnn_override_shape_available()
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
@@ -15519,7 +15565,7 @@ def mxfp8_gemm_sm100(
     runner, tactic = tuner.choose_one(
         "mxfp8_gemm",  # TODO: check if this is correct
         runners,
-        _FP8_GEMM_SM100_TUNING_CONFIG,  # TODO: check if this is correct
+        _BMM_MXFP8_CUDNN_TUNING_CONFIG,
         inputs,
     )
 

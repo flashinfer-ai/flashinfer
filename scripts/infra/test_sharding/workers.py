@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -11,7 +13,8 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
@@ -58,6 +61,7 @@ class BatchExecutionRequest:
     monitor_memory: bool
     memory_interval: float
     gpu_capacity: int | None = None
+    rendezvous_port: int | None = None
     pytest_command_prefix: tuple[str, ...] = ()
     abort_event: threading.Event | None = None
 
@@ -501,7 +505,9 @@ def _pytest_command(
 
     resources = request.batch.gpu_resources
     if resources is not None and resources.launcher != "self":
-        return launch_command(resources, arguments)
+        return launch_command(
+            resources, arguments, rendezvous_port=request.rendezvous_port
+        )
     prefix = () if resources is not None else request.pytest_command_prefix
     return [*prefix, sys.executable, "-m", "pytest", *arguments]
 
@@ -513,6 +519,32 @@ def _worker_master_port(worker_index: int) -> str:
     if port + _MASTER_PORT_STRIDE - 1 > _MAX_TCP_PORT:
         raise ValueError(f"worker {worker_index} has no valid rendezvous port block")
     return str(port)
+
+
+@contextmanager
+def reserve_master_port_block() -> Iterator[int]:
+    """Lease a local block across packed coordinators sharing a network namespace.
+
+    A listening guard just outside the usable block provides a kernel-backed
+    lease without relying on shared container filesystems. Probe the usable
+    ports too, so existing services are excluded. Explicit user ports bypass it.
+    """
+    width = _MASTER_PORT_STRIDE
+    for base in range(_DEFAULT_MASTER_PORT, _MAX_TCP_PORT - width + 1, width + 1):
+        with socket.socket() as guard:
+            try:
+                guard.bind(("127.0.0.1", base + width))
+                guard.listen(1)
+                for port in range(base, base + width):
+                    with socket.socket() as probe:
+                        probe.bind(("0.0.0.0", port))
+            except OSError as error:
+                if error.errno in {errno.EADDRINUSE, errno.EACCES}:
+                    continue
+                raise
+            yield base
+            return
+    raise RuntimeError("no available local rendezvous port block")
 
 
 def _pytest_environment(request: BatchExecutionRequest) -> dict[str, str]:
@@ -536,7 +568,9 @@ def _pytest_environment(request: BatchExecutionRequest) -> dict[str, str]:
         env["FLASHINFER_TEST_LAUNCHER"] = resources.launcher
     # Isolate each concurrent worker's rendezvous and sibling TCPStore ports.
     # Preserve explicit launcher configuration.
-    if "MASTER_PORT" not in env:
+    if request.rendezvous_port is not None:
+        env["MASTER_PORT"] = str(request.rendezvous_port)
+    elif "MASTER_PORT" not in env:
         env["MASTER_PORT"] = _worker_master_port(request.worker_index)
     return env
 

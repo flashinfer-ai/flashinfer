@@ -124,6 +124,9 @@ from .jit.fused_moe import (
 from .jit.cake_fused_moe_warp_decode import (
     gen_cake_fused_moe_warp_decode_module,
 )
+from .jit.cake_fused_moe_mxfp8 import (
+    aot_specs as gen_cake_fused_moe_mxfp8_aot_modules,
+)
 from .jit.bgmv_moe import (
     BGMV_MOE_SUPPORTED_MAJOR_VERSIONS,
     gen_bgmv_moe_module,
@@ -235,6 +238,9 @@ from .jit.rmsnorm_silu import (
 )
 from .jit.page import gen_page_module
 from .jit.quantization import gen_quantization_module
+from .jit.q_token_kv_block_sparse_metadata import (
+    gen_prims_ts_q_token_kv_block_sparse_metadata_module,
+)
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
@@ -826,6 +832,9 @@ def gen_all_modules(
     # targets.
     if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
+    # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
+    if has_sm100 or has_sm103 or has_sm107:
+        jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())
     # Cake SM120 block-64 block-sparse attention (backend="vsa_sm120_blk64" of
     # BlockSparseAttentionWrapper): the bfloat16 and float16 programs, one
     # library each per exact target.
@@ -1022,6 +1031,7 @@ def gen_all_modules(
                 )
         if sm_capabilities.get("sm100a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm100a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_100a"))
         # DSv4 hash-based MoE routing (SM-portable)
         jit_specs.append(gen_hash_topk_module())
         # For cuDNN grouped_mm unified MoE API
@@ -1121,6 +1131,7 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm103_module_cutlass_fp4())
         if sm_capabilities.get("sm103a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm103a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_103a"))
         # Kernels of the specialized MoELayer backend register their own modules
         # (flashinfer/fused_moe/backends/specialized/kernels/).
         jit_specs.extend(gen_specialized_moe_aot_modules(sm_capabilities))

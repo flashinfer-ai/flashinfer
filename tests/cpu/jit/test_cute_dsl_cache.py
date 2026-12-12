@@ -32,8 +32,10 @@ New cache adopters (other CuTe-DSL op families) should replicate this
 pattern for their own name functions.
 """
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+import importlib.util
 import inspect
 import multiprocessing
 from pathlib import Path
@@ -484,6 +486,48 @@ def test_mm_fp4_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+def _imported_kernel_sources(path, root):
+    """``flashinfer.gemm.kernels`` source files imported anywhere in ``path``."""
+    package = ".".join(path.relative_to(root).parent.parts)
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.ImportFrom):
+            base = importlib.util.resolve_name(
+                "." * node.level + (node.module or ""), package
+            )
+            names = [base, *(f"{base}.{alias.name}" for alias in node.names)]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        else:
+            continue
+        for name in names:
+            if name.startswith("flashinfer.gemm.kernels."):
+                module = root.joinpath(*name.split("."))
+                for source in (module.with_suffix(".py"), module / "__init__.py"):
+                    if source.is_file():
+                        yield source.resolve()
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_source_fingerprint_covers_imported_kernel_modules():
+    """A kernel helper missing from the fingerprint lets a warm cache go stale."""
+    import flashinfer
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _blockscaled_gemm_cache_key_files
+    from flashinfer.gemm import kernels
+
+    root = Path(flashinfer.__file__).resolve().parent.parent
+    kernels_dir = Path(kernels.__file__).resolve().parent
+    sources = {Path(f).resolve() for f in _blockscaled_gemm_cache_key_files()}
+    pending = [s for s in sources if kernels_dir in s.parents]
+    seen = set(pending)
+    while pending:
+        for dep in _imported_kernel_sources(pending.pop(), root):
+            if dep not in seen:
+                seen.add(dep)
+                pending.append(dep)
+    missing = sorted(str(p.relative_to(root)) for p in seen - sources)
+    assert not missing, f"mm_fp4 source fingerprint omits {missing}"
+
+
 class _ExportedKernel:
     def __init__(self, payload):
         self.payload = payload
@@ -631,6 +675,40 @@ def test_cache_read_discards_a_replaced_generation(cute_dsl_cache, monkeypatch):
 
     monkeypatch.setattr(replacement, "_load_from_disk", invalidate_during_load)
     assert replacement.load() is replacement._compiled_kernel
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("engine_less_export", [False, True])
+def test_failed_export_does_not_retry_an_unloadable_object(
+    cute_dsl_cache, monkeypatch, engine_less_export
+):
+    """A failed export returns the in-process kernel, not the old object's error."""
+    cache = cute_dsl_cache
+    cache.JitSpecCuteDsl(
+        "shared", "a", lambda: _ExportedKernel(b"old"), "source"
+    ).compile_and_persist()
+
+    compiled = object()
+    spec = cache.JitSpecCuteDsl(
+        "shared",
+        "a",
+        lambda: compiled,
+        "source",
+        export_compile_fn=(
+            (lambda: _ExportedKernel(b"engine-less")) if engine_less_export else None
+        ),
+    )
+
+    def unloadable():
+        raise RuntimeError("corrupt cached object")
+
+    def deny_export(path):
+        raise PermissionError("read-only cache")
+
+    monkeypatch.setattr(spec, "_load_from_disk", unloadable)
+    monkeypatch.setattr(spec, "_export_object", deny_export)
+    assert spec.build_and_load() is compiled
+    assert spec.object_path.read_bytes() == b"old"
 
 
 @pytest.mark.cpu_only

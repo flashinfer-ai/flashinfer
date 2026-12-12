@@ -68,8 +68,9 @@ multi-GPU tests, mark only the cases that need extra devices; a module-wide
 GPU count also applies to otherwise unmarked host and single-GPU cases.
 Batches and logical units never mix
 incompatible resource declarations. Multi-GPU and externally launched batches
-run sequentially after ordinary workers drain, see only their reserved subset
-of the allocation, and retain their reservation through rank cleanup. An
+run sequentially by default after ordinary workers drain, see only their
+reserved subset of the allocation, and retain it through rank cleanup. See
+[GPU-group packing](#packing-independent-local-gpu-groups) for opt-in overlap. An
 explicit one-GPU declaration also prevents sharing on that GPU. A declaration
 exceeding the allocation is reported as unavailable coverage; a capable declared
 case that skips for insufficient GPUs or a missing launcher fails.
@@ -295,3 +296,34 @@ world size. Skips, xfails or missing passing source coverage fail the batch.
 The common runner owns rank launch, timeouts and per-rank artifacts.
 The standalone `tests/moe_ep/qualify_batch_invariant.py` command remains available
 for host/Lean, single-GPU and explicitly sized multi-GPU qualification.
+
+### Packing independent local GPU groups
+
+`--pack-gpu-groups` (or `UNIT_TEST_PACK_GPU_GROUPS=1`) enables disjoint-device
+reservations during the native runner's distributed phase. Ordinary local work
+still drains first. Independent declared groups can then overlap when their
+physical GPU counts fit: two four-GPU groups can use an eight-GPU allocation.
+Each group receives its own CUDA visibility, physical capacity, worker port
+block, claim, timeout/checkpoints and rank-report directory. Automatically
+selected port blocks are leased across packed coordinators in the same local
+network namespace and exclude ports already occupied when the lease is acquired.
+Reservations last through subprocess cleanup. Infrastructure errors stop new packed launches
+before reservations are released. This does not change the declared rank count.
+
+Files explicitly marked `node_exclusive` remain whole-allocation barriers.
+Architecture-declared groups are packed onto GPUs of the requested compute
+capability. If there is no confirmed compatible subset, the group keeps serial
+placement. A phase with only single-GPU self-managed work also runs serially.
+Host-memory-heavy sources retain their mutual exclusion. These are categorical
+constraints, not measured memory admission; mark allocation-wide tests explicitly.
+Groups larger than the allocation record unavailable coverage without launching.
+Failures and retries retain the existing unit checkpoint contract. Packing is
+opt-in; without it the distributed phase remains serial.
+
+Group worker slots are bounded by visible GPU count and queued units, separately
+from the ordinary `--workers` pool. Automatic JIT budgets account for the visible
+GPU count to avoid giving each concurrent rank the full host compilation budget.
+An explicit `MASTER_PORT`, or a non-standalone `TORCHRUN_PREFIX` when a pending
+batch uses torchrun, forces one group worker so independently launched tests
+cannot share a fixed rendezvous.
+Multi-node placement and coordination are unchanged.
