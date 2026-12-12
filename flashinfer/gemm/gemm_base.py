@@ -111,6 +111,7 @@ from .kernels.utils import (
     _SM100_MMA_TILER_MN_CANDIDATES,
     _SM107_MXFP8_MMA_INST_SHAPE_K,
     _SM107_MXFP8_MMA_TILER_K,
+    _check_sm12x_blockscaled_alignment,
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
     _rank_mm_mxfp8_autotune_tactics,
@@ -4421,6 +4422,14 @@ def _create_cutlass_fp4_gemm_module(
                     a_descale = a_descale.view(torch.uint8)
                 if b.dtype == torch.uint8 and b_descale.dtype == torch.float8_e4m3fn:
                     b_descale = b_descale.view(torch.uint8)
+                if alpha is None and _match_sm_version(a.device, ["120", "121"]):
+                    # CUTLASS needs a tensor. Initialize it inside the graph to
+                    # avoid a host copy on the first call with omitted alpha.
+                    with torch.cuda.device(a.device):
+                        if torch.cuda.is_current_stream_capturing():
+                            alpha = torch.ones(1, dtype=torch.float32, device=a.device)
+                        else:
+                            alpha = _prepare_alpha_for_launch(None, a.device)
                 module.fp4_gemm(
                     a, b.T, a_descale, b_descale.T, alpha, out, workspace_buffer, tactic
                 )
@@ -8028,6 +8037,7 @@ def _cutlass_gemm_mxfp8_requirement(
         # K and N must be multiples of 32.
         if a.shape[1] % 32 != 0 or b.shape[1] % 32 != 0:
             return False
+        _check_sm12x_blockscaled_alignment("cutlass", a, b, a_descale, b_descale, out)
     elif use_8x4_sf_layout or a_descale.ndim != 1 or b_descale.ndim != 1:
         raise ValueError(
             "cutlass mm_mxfp8 requires 1D 128x4-swizzled block scales; the "
@@ -8140,6 +8150,8 @@ def _cudnn_mm_mxfp8_requirement(
         return False
     if a_descale.ndim != 1 or b_descale.ndim != 1:
         return False
+    if _match_sm_version(a.device, ["120", "121"]):
+        _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -9586,6 +9598,9 @@ def mm_mxfp8(
         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
+        - On SM120/SM121, b12x, CUTLASS and cuDNN require nonempty, 16-byte
+          aligned inputs, scales and output. b12x requires 32-byte alignment
+          for ``a`` and ``b``. Auto skips incompatible backends.
         - The ``"cute-dsl"`` backend currently requires swizzled 1D scales
           (``mxfp8_quantize(..., is_sf_swizzled_layout=True)``).
         - The ``"cutedsl_low_latency"`` backend requires SM100/SM103, ``M <= 8``,
@@ -10222,7 +10237,7 @@ def _cudnn_gemm_fp4_requirement(
     b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
     backend: Literal[
@@ -10245,15 +10260,17 @@ def _cudnn_gemm_fp4_requirement(
             raise
         return False
 
-    if (
-        not use_nvfp4
-        and _match_sm_version(a.device, ["120", "121"])
-        and cudnn.backend_version() < 91400
-    ):
+    if not _match_sm_version(a.device, ["120", "121"]):
+        return True
+    if not use_nvfp4 and cudnn.backend_version() < 91400:
         if backend != "cudnn":
             return False
         raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
 
+    # Flat b12x scales cannot be expanded into cuDNN's batched descriptor.
+    if a_descale.ndim not in (2, 3) or b_descale.ndim not in (2, 3):
+        raise ValueError("cuDNN mm_fp4 requires 2D or 3D block scales.")
+    _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -10287,10 +10304,10 @@ def _trtllm_gemm_fp4_requirement(
 
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
-    a: torch.Tensor,  # unused
-    b: torch.Tensor,  # unused
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,
@@ -10311,6 +10328,8 @@ def _cutlass_gemm_fp4_requirement(
         raise ValueError(
             "The CUTLASS FP4 GEMM backend requires a contiguous output tensor."
         )
+    if _match_sm_version(a.device, ["120", "121"]):
+        _check_sm12x_blockscaled_alignment("cutlass", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -10416,11 +10435,11 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
     backend: Literal[
@@ -10450,6 +10469,7 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
+    _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     _check_cute_dsl_availability()
     return True
 
@@ -12080,8 +12100,11 @@ def mm_fp4(
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
         Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
-        ``"b12x"`` (NVFP4 only), then ``"cutlass"``, then ``"cudnn"``. On other
-        architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
+        ``"b12x"``, then ``"cutlass"`` (NVFP4 only), then ``"cudnn"``.
+        On SM120/SM121 these backends require nonempty, 16-byte aligned inputs,
+        scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
+        Auto skips incompatible backends. On other architectures, ``"auto"``
+        selects between ``"cudnn"`` and ``"cutlass"``
         based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
