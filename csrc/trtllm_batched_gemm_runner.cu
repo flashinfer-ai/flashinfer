@@ -756,22 +756,35 @@ std::vector<int64_t> TrtllmGenBatchedGemmRunner::getValidConfigIndices(
       return optionsA.mNumSlicesForSplitK < optionsB.mNumSlicesForSplitK;
     }
 
-    // Tier 2+: When previous comparators are the same, and when the number of estimated CTAs is on
-    // the larger side, prefer persistent tile scheduler. The estimate drops split-K and clusters so
-    // it only depends on the tile shape, which both configs share here; otherwise cmp(a, b) and
-    // cmp(b, a) could disagree and the sort would not be a strict weak ordering.
-    bool const persistentA =
-        optionsA.mTileScheduler == batchedGemm::gemm::TileScheduler::Persistent;
-    bool const persistentB =
-        optionsB.mTileScheduler == batchedGemm::gemm::TileScheduler::Persistent;
-    if (persistentA != persistentB) {
+    // Tier 2+: When previous comparators are the same, rank by tile scheduler. With more estimated
+    // CTAs than SMs prefer StaticPersistent, whose grid is fixed by the SM count and whose work is
+    // sized on device, so a token dimension that is only a host-side upper bound costs no idle-CTA
+    // drain; only after that the dynamic Persistent scheduler. With fewer CTAs than SMs the static
+    // grid is cheapest. The estimate drops split-K and clusters so it only depends on the tile
+    // shape, which both configs share here; otherwise cmp(a, b) and cmp(b, a) could disagree and
+    // the sort would not be a strict weak ordering. Schedulers of equal rank stay tied for the
+    // tiers below.
+    if (optionsA.mTileScheduler != optionsB.mTileScheduler) {
       auto options = bmm.getOptionsFromConfigAndData(configs[idx0], gemmData);
       options.mNumSlicesForSplitK = 1;
       options.mClusterDimX = 1;
       options.mClusterDimY = 1;
       options.mClusterDimZ = 1;
       auto numCtas = bmm.getNumCtas(options, gemmData.mProblemDimensions.mMaxNumCtasInTokenDim);
-      return numCtas > multiProcessorCount ? persistentA : persistentB;
+      auto schedulerRank = [&](batchedGemm::gemm::TileScheduler scheduler) {
+        using batchedGemm::gemm::TileScheduler;
+        if (numCtas > multiProcessorCount) {
+          return scheduler == TileScheduler::StaticPersistent ? 0
+                 : scheduler == TileScheduler::Persistent     ? 1
+                                                              : 2;
+        }
+        return scheduler == TileScheduler::Static ? 0 : 1;
+      };
+      int const rankA = schedulerRank(optionsA.mTileScheduler);
+      int const rankB = schedulerRank(optionsB.mTileScheduler);
+      if (rankA != rankB) {
+        return rankA < rankB;
+      }
     }
 
     // The tiers below only order configs the tiers above leave tied. The untuned default is the
