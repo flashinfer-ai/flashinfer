@@ -213,7 +213,10 @@ def _check_sparse_to_dense_graph_multirank(
             signals[1] = world if phase in (2, 3) else 0
             _barrier()
 
-        states = ("dense129", "empty", "tail", "holes", "asymmetric", "restore")
+        states = ["dense129", "empty", "tail", "holes", "asymmetric"]
+        if family == "inference" and ws.kernel.token_comm.ll_route_exchange:
+            states.append("one_receiver")
+        states.append("restore")
         for step, state in enumerate(states):
             ids = (base_ids + 5 * step) % experts
             if state == "dense129":
@@ -233,6 +236,10 @@ def _check_sparse_to_dense_graph_multirank(
                 valid_counts = (0, capacity) if world == 2 else (0, 1, 129, capacity)
                 ids[valid_counts[rank % len(valid_counts)] :] = -1
                 ids[::3, 0] = -1
+            elif state == "one_receiver":
+                # Most ranks publish routes but have no incoming records to wait for.
+                ids.fill_(-1)
+                ids[:129, 0] = (world - 1) * (experts // world)
             # Keep pointers, descriptors and graph fixed; change their contents.
             ws.topk_idx.copy_(ids)
             qx, sx = pkg.quantize_mxfp8_block32(x * (1 + step / 8), torch.float8_e4m3fn)
