@@ -1680,3 +1680,35 @@ def test_multi_head_latent_moe_apply_prepared_weights(backend, return_routing):
         assert out is x and got_idx is idx and got_probs is probs
     else:
         assert result is x
+
+
+@pytest.mark.cpu_only
+def test_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
+    """A registered solution works on every row, so a call bounded by a device
+    token count keeps the original API."""
+    import functools
+
+    import flashinfer.fused_moe.core as core
+
+    calls = []
+
+    @functools.wraps(core.cutlass_fused_moe)
+    def cpu_original(*args, **kwargs):
+        calls.append("original")
+        return torch.zeros(1)
+
+    def solution(**kwargs):
+        calls.append("solution")
+        return torch.zeros(1)
+
+    monkeypatch.setattr(core, "cutlass_fused_moe", cpu_original)
+    # The template's own name prefix is a name it can produce, so the API is wrapped.
+    assert ta.enable_apply({"cutlass_fused_moe": solution})
+    core.cutlass_fused_moe(num_active_tokens=torch.tensor([4], dtype=torch.int32))
+    assert calls == ["original"]
+    fallbacks = sum(
+        stats.get("fallback_num_active_tokens", 0)
+        for fi_api, stats in ta.stats().items()
+        if fi_api.endswith(".cutlass_fused_moe")
+    )
+    assert fallbacks == 1
