@@ -3,6 +3,7 @@
 Owner: @ShawRong. [Tracking issue](https://github.com/flashinfer-ai/flashinfer/issues/6886).
 These SM100 APIs are experimental. Calling them explicitly opts in; they do not
 participate in automatic backend selection and provide no compatibility guarantee.
+SM103 (B300/GB300) is untested and currently rejected.
 
 ## API and constraints
 

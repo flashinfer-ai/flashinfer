@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // TVM-FFI adapter for ResServe's grouped Q residue quantizer.
 #include <climits>
-#include <flashinfer/experimental/resserve/grouped_q.cuh>
+#include "grouped_q.cuh"
 
 #include "tvm_ffi_utils.h"
 

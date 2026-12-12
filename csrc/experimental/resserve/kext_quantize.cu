@@ -4,8 +4,8 @@
 #include <tvm/ffi/extra/cuda/device_guard.h>
 
 #include <climits>
-#include <flashinfer/experimental/resserve/kext_pack16.cuh>
-#include <flashinfer/experimental/resserve/kext_pack8.cuh>
+#include "kext_pack16.cuh"
+#include "kext_pack8.cuh"
 
 #include "tvm_ffi_utils.h"
 

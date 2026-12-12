@@ -4,7 +4,7 @@
 #include <tvm/ffi/extra/cuda/device_guard.h>
 
 #include <climits>
-#include <flashinfer/experimental/resserve/quantize.cuh>
+#include "quantize.cuh"
 
 #include "tvm_ffi_utils.h"
 
