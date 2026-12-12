@@ -2806,14 +2806,18 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "BatchDecodeWithPagedKVCacheWrapper only supports window_right != 0 "
                 "with backend='cute-dsl'"
             )
+        indptr_host = indptr.to("cpu")
+        last_page_len_host = last_page_len.to("cpu")
+        if seq_lens is None:
+            kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
+        else:
+            kv_lens_arr_host = seq_lens.cpu().to(torch.int32)
         if self._uses_cudnn:
             # Before any shared page buffer or cached dtype changes.
             self._check_cudnn_plan(
                 batch_size,
                 page_size,
-                get_seq_lens(indptr.to("cpu"), last_page_len.to("cpu"), page_size)
-                if seq_lens is None
-                else seq_lens.cpu(),
+                kv_lens_arr_host,
                 block_tables,
                 q_data_type,
                 kv_data_type,
@@ -2887,9 +2891,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 self.device, non_blocking=non_blocking
             )
 
-        indptr_host = indptr.to("cpu")
-        last_page_len_host = last_page_len.to("cpu")
-
         if fixed_split_size is not None and not self.use_tensor_cores:
             raise ValueError(
                 "fixed_split_size is only supported by tensor core decode for now."
@@ -2907,10 +2908,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._user_block_tables = block_tables is not None
         self._max_kv_len: Optional[int] = None
 
-        if seq_lens is None:
-            kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
-        else:
-            kv_lens_arr_host = seq_lens.cpu().to(torch.int32)
         use_xqa_mtp_decode = _is_xqa_mtp_decode_supported(
             self.device,
             self._backend,
@@ -3391,6 +3388,27 @@ class BatchDecodeWithPagedKVCacheWrapper:
         non_blocking: bool,
     ) -> None:
         """Plan for backend='cudnn': validate, stage KV lengths and a dense block table."""
+        if not self._user_block_tables:
+            max_kv_len, max_pages = _cudnn_auto_table_extent(
+                int(kv_lens_arr_host.max()), page_size
+            )
+            table = self._cudnn_block_tables
+            reuse = (
+                table is not None
+                and table.shape[0] == batch_size
+                and table.shape[1] >= max_pages
+            )
+            if reuse:
+                max_pages = table.shape[1]
+                max_kv_len = max_pages * page_size
+            # Fill on the host first: a malformed row fails before the live plan changes.
+            indices_host = indices.to("cpu")
+            host_table = torch.zeros((batch_size, max_pages), dtype=torch.int32)
+            for i in range(batch_size):
+                begin = int(indptr_host[i])
+                end = int(indptr_host[i + 1])
+                host_table[i, : end - begin] = indices_host[begin:end]
+
         self._page_size = page_size
         if self._cudnn_q_lens_shape != (batch_size, q_len_per_req):
             # CUDA-graph mode freezes both dimensions before reaching here.
@@ -3429,26 +3447,11 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._max_kv_len = self._block_tables.shape[1] * page_size
             return
 
-        max_kv_len, max_pages = _cudnn_auto_table_extent(
-            int(kv_lens_arr_host.max()), page_size
-        )
-        table = self._cudnn_block_tables
-        if table is None or table.shape[0] != batch_size or table.shape[1] < max_pages:
-            table = torch.zeros(
+        if not reuse:
+            table = torch.empty(
                 (batch_size, max_pages), dtype=torch.int32, device=self.device
             )
             self._cudnn_block_tables = table
-        else:
-            table.zero_()
-            max_pages = table.shape[1]
-            max_kv_len = max_pages * page_size
-
-        indices_host = indices.to("cpu")
-        host_table = torch.zeros((batch_size, max_pages), dtype=torch.int32)
-        for i in range(batch_size):
-            begin = int(indptr_host[i])
-            end = int(indptr_host[i + 1])
-            host_table[i, : end - begin] = indices_host[begin:end]
         table.copy_(host_table, non_blocking=non_blocking)
         self._block_tables = table
         self._max_kv_len = max_kv_len

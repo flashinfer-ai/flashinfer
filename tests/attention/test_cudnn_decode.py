@@ -2102,6 +2102,12 @@ def test_auto_backend_rejected_fast_plan_keeps_the_route(monkeypatch):
         )
     assert wrapper.resolved_backend == "cudnn"
     torch.testing.assert_close(wrapper.run(q, cache), out_first)
+    # indptr promises one more page than indices holds: the owned table fill
+    # fails before the live table or KV lengths change.
+    with pytest.raises(RuntimeError):
+        wrapper.plan(indptr, indices[:-1], last, h, hk, d, page, q_data_type=q.dtype)
+    assert wrapper.resolved_backend == "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
 
 
 @requires_cudnn_graph
