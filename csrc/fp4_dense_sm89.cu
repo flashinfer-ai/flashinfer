@@ -382,17 +382,38 @@ __device__ __forceinline__ void reduce_units(const float* __restrict__ wsp,
     for (int jj = 0; jj < JU; ++jj)
 #pragma unroll
       for (int q = 0; q < 4; ++q) v[uu][jj][q] = 0.f;
-  for (int cc = clo; cc <= chi; ++cc) {
-    const int tcc = (int)(((long long)cc * I / G) / KT);
-    const float* src = wsp + (size_t)(2 * cc + (tl == tcc ? 0 : 1)) * (ACCN * NT) +
-                       (size_t)ulo * JU * 4 * NT + tid;
+  // CB partials are loaded before any is added, so a tile split over many CTAs costs about
+  // (chi - clo + 1) / CB L2 round trips instead of one per partial; the adds keep CTA order.
+  constexpr int CB = 64 / (UMAX * JU * 4) > 1 ? 64 / (UMAX * JU * 4) : 1;
+  for (int c0 = clo; c0 <= chi; c0 += CB) {
+    float p[CB][UMAX][JU][4];
 #pragma unroll
-    for (int uu = 0; uu < UMAX; ++uu)
-      if (ulo + uu < uhi)
+    for (int b = 0; b < CB; ++b) {
+      const int cc = c0 + b;
+      if (cc > chi) break;
+      const int tcc = (int)(((long long)cc * I / G) / KT);
+      const float* src = wsp + (size_t)(2 * cc + (tl == tcc ? 0 : 1)) * (ACCN * NT) +
+                         (size_t)ulo * JU * 4 * NT + tid;
 #pragma unroll
-        for (int jj = 0; jj < JU; ++jj)
+      for (int uu = 0; uu < UMAX; ++uu)
+        if (ulo + uu < uhi)
 #pragma unroll
-          for (int q = 0; q < 4; ++q) v[uu][jj][q] += __ldcg(src + (uu * JU * 4 + jj * 4 + q) * NT);
+          for (int jj = 0; jj < JU; ++jj)
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+              p[b][uu][jj][q] = __ldcg(src + (uu * JU * 4 + jj * 4 + q) * NT);
+    }
+#pragma unroll
+    for (int b = 0; b < CB; ++b) {
+      if (c0 + b > chi) break;
+#pragma unroll
+      for (int uu = 0; uu < UMAX; ++uu)
+        if (ulo + uu < uhi)
+#pragma unroll
+          for (int jj = 0; jj < JU; ++jj)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) v[uu][jj][q] += p[b][uu][jj][q];
+    }
   }
 #pragma unroll
   for (int uu = 0; uu < UMAX; ++uu) {
