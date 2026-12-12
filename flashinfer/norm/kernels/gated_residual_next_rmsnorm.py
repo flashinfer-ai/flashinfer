@@ -24,6 +24,7 @@ import cutlass.utils as cu_utils
 import torch
 from cutlass import Float32, Int32, const_expr
 
+from ...cute_dsl import utils as cute_dsl_utils
 from ...cute_dsl.utils import mbarrier_wait_acquire_cluster
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
@@ -391,7 +392,7 @@ def _get_compiled(
             cuda_stream,
             options="--enable-tvm-ffi",
         ),
-        extra_key_files=(__file__,),
+        extra_key_files=(__file__, cute_dsl_utils.__file__),
     )
 
 

@@ -32,6 +32,7 @@ GEMM_MODULES = {
         "gemm/batch_invariant/blocks/epilogue.py",
         "gemm/batch_invariant/blocks/operands.py",
         "gemm/batch_invariant/blocks/scheduler.py",
+        "cute_dsl/utils.py",
     },
     "batch_invariant_gemm_blockscaled_mixed": {
         "gemm/batch_invariant/blocks/compile_blockscaled_mixed.py",
@@ -41,6 +42,7 @@ GEMM_MODULES = {
         "gemm/batch_invariant/blocks/epilogue.py",
         "gemm/batch_invariant/blocks/operands.py",
         "gemm/batch_invariant/blocks/scheduler.py",
+        "cute_dsl/utils.py",
     },
     "batch_invariant_gemm_fp8_blockscale": {
         "gemm/batch_invariant/blocks/compile_fp8bs.py",
@@ -72,6 +74,7 @@ KEY_PREFIXES = (
     "batch_invariant/canon.py",
     "batch_invariant/fp_interface/",
     "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
+    "cute_dsl/utils.py",
 )
 
 #: Host-side code of the GEMM family: it selects or wraps kernels and never enters one.

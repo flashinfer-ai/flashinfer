@@ -103,9 +103,11 @@ MODULE_EXTRA_SOURCES: Dict[str, Tuple[str, ...]] = {
     ),
     "batch_invariant_gemm_blockscaled": (
         "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
+        "cute_dsl/utils.py",
     ),
     "batch_invariant_gemm_blockscaled_mixed": (
         "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
+        "cute_dsl/utils.py",
     ),
     "batch_invariant_gemm_fp8_blockscale": (
         "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
