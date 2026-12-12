@@ -82,7 +82,12 @@ only persistence and measurement differ.
 
 **Attach semantics.** The default `cache_scope="process"` keeps the managed store
 attached after warmup, so bare inference continues using it. Sequential process
-attachments are last-wins. `cache_scope="context"` instead selects the store only
+attachments are last-wins. Replacing an attached store of a different identity
+(root or environment hash) logs a WARNING once per (old, new) pair, because every
+later bare lookup in the process then reads the new store.
+`flashinfer.attached_autotune_cache()` returns the attached store's root,
+environment hash and entry directory (or `None`), so an integration can check that
+its store is still the ambient one before capture or serving. `cache_scope="context"` instead selects the store only
 inside the context, without changing the ambient pointer. Both use the same
 store registry, measurement identities and atomic persistence.
 

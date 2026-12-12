@@ -82,6 +82,9 @@ When a FlashInfer operation executes, the autotuner resolves the best
 3. **Managed v2 store** — the FlashInfer-managed per-entry store attached by
    :func:`flashinfer.autotune_v2` (experimental), consulted when a store is
    active for the current context or attached to the process.
+   :func:`flashinfer.attached_autotune_cache` reports the store attached to
+   the process; replacing it with a store of a different identity logs a
+   warning.
 4. **Bundled package configs** — legacy ``.py`` config files shipped with
    FlashInfer (only when the ``FLASHINFER_AUTOTUNER_LOAD_FROM_FILE=1``
    environment variable is set and tuning mode is off).

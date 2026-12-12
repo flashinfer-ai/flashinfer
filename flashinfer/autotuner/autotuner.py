@@ -2205,6 +2205,9 @@ class AutoTuner:
         # re-reading disk.  Explicit invalidation is autotune_v2_reload() /
         # clear_cache(), never an implicit switch.
         self._managed_stores: dict[tuple[str, str], Any] = {}
+        # (old, new) (root, env_hash) pairs already warned about when a
+        # process-scope attach replaced the ambient store; warn once per pair.
+        self._warned_store_replacements: set[tuple[tuple[str, str], ...]] = set()
         # Per-thread record of the single active autotune_v2 context (no
         # stack: v2 does not nest).  Keeps concurrent threads isolated.
         self._v2_local: _V2Local = _V2Local()
