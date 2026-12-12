@@ -232,6 +232,7 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/blocks/epilogue_mx.py",
             "fused_moe/batch_invariant/blocks/epilogue_fp8bs.py",
             "fused_moe/batch_invariant/blocks/fp8bs_small.py",
+            "fused_moe/batch_invariant/blocks/swap_w4a16.py",
             "fused_moe/batch_invariant/route.py",
             "fused_moe/batch_invariant/route_plan.py",
             "fused_moe/batch_invariant/permute.py",
@@ -262,6 +263,14 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/schedule_fp8bs.py",
             "fused_moe/batch_invariant/runner_fp8bs.py",
             "fused_moe/batch_invariant/reference_fp8bs.py",
+            # the W4A16 classes' host modules (the weight view, the op, the runner) and the non-invariant CuTe-DSL MoE
+            # kernels, whose decode check the W4A16 body keeps its own copy of
+            "fused_moe/batch_invariant/api_w4a16.py",
+            "fused_moe/batch_invariant/runner_w4a16.py",
+            "fused_moe/batch_invariant/reference_w4a16.py",
+            "fused_moe/batch_invariant/spec_w4a16.py",
+            "fused_moe/batch_invariant/lean_cases_w4a16.py",
+            "fused_moe/cute_dsl/",
         ),
     ),
     # the GDN class's step, span and stash kernels: their own sources and the mode's fp primitives
