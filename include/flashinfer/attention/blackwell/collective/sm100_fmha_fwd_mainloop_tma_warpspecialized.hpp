@@ -1124,6 +1124,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     clear(tOrO);
 
     copy(tiled_copy, tOrO, tOgO(_, _, _, _0{}));
+    cutlass::arch::fence_view_async_shared();
 
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
@@ -1141,9 +1142,9 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     pipeline_epi.producer_commit(pipeline_epi_producer_state);
     ++pipeline_epi_producer_state;
 
+    pipeline_epi.producer_acquire(pipeline_epi_producer_state);
     copy(tiled_copy, tOrO, tOgO(_, _, _, _1{}));
     cutlass::arch::fence_view_async_shared();
-    pipeline_epi.producer_acquire(pipeline_epi_producer_state);
 
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
@@ -1158,7 +1159,6 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       }
     }
 
-    cutlass::arch::fence_view_async_shared();
     pipeline_epi.producer_commit(pipeline_epi_producer_state);
     ++pipeline_epi_producer_state;
   }

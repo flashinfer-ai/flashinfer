@@ -312,10 +312,18 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     typename CollectiveMainloop::OrderBarrierSoftmax order_s01(shared_storage.pipelines.order_s01,
                                                                params_order_s01);
 
+    if (!tile_scheduler.is_valid()) {
+      return;
+    }
+
     TmemAllocator tmem_allocator;
 
     if (role == WarpRole::Load && lane_predicate) {
       shared_storage.barrier_O.init(/*num_threads=*/1);
+    }
+    if (role == WarpRole::MMA) {
+      tmem_allocator.allocate(TmemAllocator::Sm100TmemCapacityColumns,
+                              &shared_storage.tmem_base_ptr);
     }
 
     __syncthreads();
@@ -432,10 +440,6 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
     } else if (role == WarpRole::MMA) {
       warpgroup_reg_set<NumRegsOther>();
-
-      tmem_allocator.allocate(TmemAllocator::Sm100TmemCapacityColumns,
-                              &shared_storage.tmem_base_ptr);
-      __syncwarp();
 
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {

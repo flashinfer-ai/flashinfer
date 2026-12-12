@@ -66,7 +66,8 @@ struct HostPrecomputedTileScheduler {
     this->params = params;
     work_ptr = params.work_indptr[blockIdx.x];
     work_ptr_end = params.work_indptr[blockIdx.x + 1];
-    if (work_ptr < work_ptr_end) {
+    is_valid_ = work_ptr < work_ptr_end;
+    if (is_valid_) {
       qo_tile_idx = params.qo_tile_indices[work_ptr];
       batch_idx = params.batch_indices[work_ptr];
       qo_head_idx = params.qo_head_indices[work_ptr];
@@ -75,7 +76,6 @@ struct HostPrecomputedTileScheduler {
       batch_idx = 0;
       qo_head_idx = 0;
     }
-    is_valid_ = true;
   }
 
   static Params to_underlying_arguments(Arguments const& args, KernelHardwareInfo hw_info) {
