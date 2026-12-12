@@ -125,10 +125,26 @@ def segment_packbits(
     --------
     packbits
     """
-    seglen = indptr[1:] - indptr[:-1]
-    packed_len = (seglen + 7) // 8
-    indptr_new = torch.zeros(len(indptr), dtype=indptr.dtype, device=indptr.device)
-    indptr_new[1:] = torch.cumsum(packed_len, 0)
+    num_offsets = len(indptr)
+    # For small CUDA batches, compute byte offsets in one block. The bit
+    # count bound keeps both the original length arithmetic and the packed
+    # offsets representable in int32.
+    if (
+        1 < num_offsets <= 129
+        and indptr.ndim == 1
+        and indptr.is_cuda
+        and indptr.device == x.device
+        and indptr.is_contiguous()
+        and indptr.dtype in (torch.int32, torch.int64)
+        and x.numel() <= torch.iinfo(torch.int32).max - 7
+    ):
+        indptr_new = torch.empty_like(indptr, dtype=torch.int32)
+        get_quantization_module().segment_packbits_indptr(indptr, indptr_new)
+    else:
+        seglen = indptr[1:] - indptr[:-1]
+        packed_len = (seglen + 7) // 8
+        indptr_new = torch.zeros(num_offsets, dtype=indptr.dtype, device=indptr.device)
+        indptr_new[1:] = torch.cumsum(packed_len, 0)
     output_nnzs = indptr_new[-1].item()
 
     device = x.device
