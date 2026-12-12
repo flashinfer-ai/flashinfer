@@ -1085,9 +1085,11 @@ def gen_all_modules(
         if has_sm100 or has_sm107 or has_sm110:
             # The SM100-named MoE also serves SM107 (via SM100f) and SM110.
             jit_specs.append(gen_cutlass_fused_moe_sm100_module())
-        # Both TGV variants share a module name, so a build that also targets SM103
-        # must keep only the SM100f one, which runs on both.
-        if has_sm100 and not has_sm103:
+        # The sm100a and sm100f TGV builds have distinct module names, so
+        # keeping sm100a under has_sm100 intentionally ships it as a hedge for
+        # B200 environments where PyTorch's CUDA (< 12.9) disagrees with the
+        # build toolkit, without shadowing the sm100f build.
+        if has_sm100:
             # Add TGV GEMM modules for both bf16 and fp16
             jit_specs.append(
                 gen_tgv_gemm_sm10x_module(torch.bfloat16, use_sm_100f=False)
