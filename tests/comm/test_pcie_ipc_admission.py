@@ -81,3 +81,25 @@ def _admission_worker(
 )
 def test_workspace_admission_agrees_across_cpu_ranks(scenario: str) -> None:
     multi_process_parallel(2, _admission_worker, args=(scenario,), timeout_s=60)
+
+
+def test_timeout_uint64_nanosecond_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU only; no GPU required. Check adjacent timeouts at the uint64 limit."""
+    import math
+
+    from flashinfer.comm.pcie_ipc_ar import _spin_timeout_ns
+
+    limit_ns = 2**64
+    limit_seconds = limit_ns / 1_000_000_000
+    largest_valid_seconds = math.nextafter(limit_seconds, 0.0)
+    expected_ns = int(math.nextafter(float(limit_ns), 0.0))
+
+    monkeypatch.setenv(
+        "FLASHINFER_PCIE_IPC_TIMEOUT_S", repr(largest_valid_seconds)
+    )
+    assert _spin_timeout_ns() == expected_ns
+
+    monkeypatch.setenv("FLASHINFER_PCIE_IPC_TIMEOUT_S", repr(limit_seconds))
+    with pytest.raises(ValueError, match="does not fit in 64-bit nanoseconds"):
+        _spin_timeout_ns()
+
