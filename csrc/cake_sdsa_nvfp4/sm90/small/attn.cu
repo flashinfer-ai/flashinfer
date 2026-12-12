@@ -512,6 +512,7 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
   }
 
   int ntiles, nkeys = 0;
+  bool live_tile = false;
   int tn2 = 0, tn0 = 0, tn1 = 0;  // G == 4: tiles of class 2, 0, 1
   uint32_t* kts = reinterpret_cast<uint32_t*>(smem + SM_KT);
   uint32_t* ktg = p.ulist + (size_t)item * (G * TOPK + 3 * TILE);
@@ -522,17 +523,21 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
     // key table: all position and block-table loads in flight at once
     constexpr int NE = (TOPK + NTHR_ - 1) / NTHR_;
     const int* prow = p.pos + (size_t)row0 * TOPK + split * nkeys;
+    // Rotate the lane that sees the first position of each tile. A thread
+    // votes for at most one tile, without an extra position load.
+    static_assert(NTHR_ % TILE == 0 && NE <= 32);
     int pv[NE], pg[NE];
 #pragma unroll
     for (int k = 0; k < NE; ++k) {
-      const int idx = tid + k * NTHR_;
+      const int idx = (FP8 ? tid : tid ^ k) + k * NTHR_;
       pv[k] = idx < nkeys ? __ldg(prow + idx) : -1;
+      if constexpr (!FP8) live_tile |= idx % TILE == 0 && pv[k] >= 0;
     }
 #pragma unroll
     for (int k = 0; k < NE; ++k) pg[k] = pv[k] >= 0 ? __ldg(btr + (pv[k] >> 6)) : 0;
 #pragma unroll
     for (int k = 0; k < NE; ++k) {
-      const int idx = tid + k * NTHR_;
+      const int idx = (FP8 ? tid : tid ^ k) + k * NTHR_;
       if (idx < nkeys)
         kts[idx] = pv[k] >= 0 ? (((uint32_t)pg[k] << 10) | ((uint32_t)(pv[k] & 63) << 4) | 1u) : 0u;
     }
@@ -721,7 +726,13 @@ __global__ void __launch_bounds__(nthreads<G>(), 1) attn_kernel(const Params p) 
     }
     cp_commit();
   }
-  __syncthreads();
+  if constexpr (G == 1 && !FP8) {
+    // Valid positions precede -1. One vote per tile at the existing prologue
+    // barrier keeps both sides of the pipeline in step, even for empty splits.
+    ntiles = __shfl_sync(0xffffffff, __syncthreads_count(live_tile), 0);
+  } else {
+    __syncthreads();
+  }
 
   if (tid < 128 * NCONV) {
     // ================= converter warpgroups: ch converts keys 32ch .. 32ch+31 of every tile
