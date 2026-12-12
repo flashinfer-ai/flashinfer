@@ -13,8 +13,16 @@ from flashinfer.cudnn.utils import (
     cudnn_frontend_frost_runtime_available,
     cudnn_frontend_serves_frost_decode,
 )
-from flashinfer.decode import _DECODE_AUTO_CUDNN_ENV
+from flashinfer.decode import _DECODE_AUTO_CUDNN_ENV, _DECODE_AUTO_TRTLLM_GEN_ENV
 from flashinfer.utils import get_compute_capability
+
+
+@pytest.fixture(autouse=True)
+def _auto_without_trtllm_gen(monkeypatch):
+    # These tests cover the cudnn rule of backend="auto"; the trtllm-gen rule,
+    # checked first, would take several of their shapes.
+    monkeypatch.setenv(_DECODE_AUTO_TRTLLM_GEN_ENV, "0")
+
 
 # The fallback (cubin) decode path is bf16-only and has no lse output; tests
 # exercising fp16 or return_lse need the cuDNN graph backend.
