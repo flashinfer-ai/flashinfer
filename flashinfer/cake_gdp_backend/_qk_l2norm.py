@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-The q / k L2 normalization of the Cake GDP prefill (``use_qk_l2norm_in_kernel=True``) on SM100 / SM103: one launch
+The q / k L2 normalization of the Cake GDP prefill (``use_qk_l2norm_in_kernel=True``) on SM90 / SM100 / SM103: one launch
 of ``cake_gdp_qk_l2norm.cu`` over q and k, each 128-element row ``x * rsqrt(sum(x^2) + 1e-6)`` in FP32, rounded
 once to BF16 (the operand dtype of the prefill kernels).  The library is built through FlashInfer's JIT, named by
 the digest of its source.
@@ -23,26 +23,60 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import os
+import shutil
 from pathlib import Path
 from typing import Any, Optional
 
 import torch
 
 _SOURCE = Path(__file__).with_name("cake_gdp_qk_l2norm.cu")
-# Architectures of the Blackwell prefill body, as ``device_arch`` names them.
+# Architectures of the prefill bodies, as ``device_arch`` names them.
 _GENCODE = {
+    "sm_90a": "-gencode=arch=compute_90a,code=sm_90a",
     "sm_100a": "-gencode=arch=compute_100a,code=sm_100a",
     "sm_103a": "-gencode=arch=compute_103a,code=sm_103a",
 }
 _VECTOR_BYTES = 16
 
 
+def _missing_cuda_toolchain(error: RuntimeError) -> bool:
+    """Whether the compiler was unavailable, rather than present but unable to compile the source."""
+    message = str(error)
+    if message.startswith("Could not find nvcc and default cuda_home="):
+        return message.endswith("doesn't exist")
+    if not message.startswith("Ninja build failed."):
+        return False
+    if message == "Ninja build failed.":
+        # Verbose builds stream ninja's diagnostics instead of including them in the error.
+        nvcc = os.environ.get("FLASHINFER_NVCC")
+        if nvcc is None:
+            try:
+                from flashinfer.jit.cpp_ext import get_cuda_path
+
+                nvcc = str(Path(get_cuda_path()) / "bin" / "nvcc")
+            except RuntimeError as cuda_error:
+                return _missing_cuda_toolchain(cuda_error)
+        return shutil.which(nvcc) is None
+    for line in message.splitlines():
+        shell, _, diagnostic = line.partition(": ")
+        if (
+            shell.rsplit("/", 1)[-1] in {"sh", "bash", "dash"}
+            and "nvcc" in diagnostic
+            and diagnostic.endswith(
+                (": not found", ": command not found", ": No such file or directory")
+            )
+        ):
+            return True
+    return False
+
+
 @functools.cache
 def _module(arch: str) -> Any:
-    """The loaded library of ``arch``, or None without FlashInfer's JIT (a package vendored without FlashInfer)."""
+    """The loaded library of ``arch``, or None without FlashInfer's JIT or a CUDA compiler."""
 
     try:
-        from flashinfer.jit.core import gen_jit_spec
+        from flashinfer.jit.core import MissingJITCacheError, gen_jit_spec
     except ImportError:
         return None
 
@@ -53,7 +87,14 @@ def _module(arch: str) -> Any:
         extra_cuda_cflags=[_GENCODE[arch]],
         use_fast_math=False,
     )
-    return spec.build_and_load()
+    try:
+        return spec.build_and_load()
+    except MissingJITCacheError:
+        return None
+    except RuntimeError as error:
+        if _missing_cuda_toolchain(error):
+            return None
+        raise
 
 
 def _readable(x: torch.Tensor) -> torch.Tensor:
@@ -75,7 +116,7 @@ def qk_l2norm(
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Dense BF16 ``(l2norm(q), l2norm(k))`` of q ``[T, H, 128]`` and k ``[T n, H, 128]`` (BF16 or FP16, one
     dtype) in one launch on the current stream, capturable in a CUDA graph; None when the library cannot be built
-    here (no FlashInfer JIT)."""
+    here (no FlashInfer JIT or CUDA compiler)."""
 
     import tvm_ffi
 

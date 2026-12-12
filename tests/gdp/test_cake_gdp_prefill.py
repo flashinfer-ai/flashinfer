@@ -382,8 +382,9 @@ def _reference(c: Case) -> tuple[torch.Tensor, torch.Tensor]:
     device = _device()
     T, N, H, n = c.T, c.N, c.H, c.n
     if c.l2norm:
-        q = _l2norm_fp64(c.q).to(c.dtype).to(torch.float64)
-        k = _l2norm_fp64(c.k).to(c.dtype).to(torch.float64)
+        # Both the fused pre-pass and the Torch fallback normalize the BF16 operands read by the prefill body.
+        q = _l2norm_fp64(c.q).to(torch.bfloat16).to(torch.float64)
+        k = _l2norm_fp64(c.k).to(torch.bfloat16).to(torch.float64)
     else:
         q, k = c.q.to(torch.float64), c.k.to(torch.float64)
     k = k.contiguous().view(T, n, H, K)
@@ -689,10 +690,79 @@ def test_int64_metadata() -> None:
     )
 
 
-def test_qk_l2norm_in_kernel() -> None:
-    _run_and_check(
-        Case(lens=(257, 64, 1), H=6, n=3, initial="given", l2norm=True, seed=11)
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_qk_l2norm_in_kernel(dtype: torch.dtype) -> None:
+    """One q/k normalization launch handles dense and strided BF16 / FP16 inputs before the SM90 body."""
+    c = _make(
+        Case(
+            lens=(257, 64, 1),
+            H=6,
+            n=3,
+            initial="given",
+            l2norm=True,
+            dtype=dtype,
+            cu_cpu=True,
+            seed=11,
+        )
     )
+    out, state = _run(c)
+    _check(c, out, state)
+    names = _count_device_events(lambda: _run(c))
+    if pkg._qk_l2norm._module(_arch()) is not None:
+        assert sum("qk_l2norm" in name for name in names) == 1, names
+    assert sum("cake_gdp" in name and "qk_l2norm" not in name for name in names) == 1, (
+        names
+    )
+
+    q_wide = torch.empty(c.T, 2 * c.H, K, dtype=dtype, device=_device())
+    k_wide = torch.empty(c.T * c.n, 2 * c.H, K, dtype=dtype, device=_device())
+    q_wide[:, c.H :] = c.q
+    k_wide[:, : c.H] = c.k
+    strided = dataclasses.replace(c, q=q_wide[:, c.H :], k=k_wide[:, : c.H])
+    strided_out, strided_state = _run(strided)
+    _check(strided, strided_out, strided_state)
+    assert torch.equal(strided_out, out) and torch.equal(strided_state, state)
+
+
+def test_qk_l2norm_in_kernel_empty_batch() -> None:
+    _run_and_check(Case(lens=(0, 0), H=3, n=3, initial="given", l2norm=True, seed=12))
+
+
+def test_qk_l2norm_in_kernel_captures_into_a_cuda_graph() -> None:
+    c = _make(
+        Case(
+            lens=(257, 64, 1),
+            H=6,
+            n=3,
+            initial="given",
+            l2norm=True,
+            cu_cpu=True,
+            seed=13,
+        )
+    )
+    graph, (graph_out, graph_state) = _capture(lambda: _run(c), warm_up=True)
+    fresh = _make(
+        Case(
+            lens=(257, 64, 1),
+            H=6,
+            n=3,
+            initial="given",
+            l2norm=True,
+            cu_cpu=True,
+            seed=14,
+        )
+    )
+    for name in ("q", "k", "v", "g", "beta", "initial_state"):
+        getattr(c, name).copy_(getattr(fresh, name))
+    c.initial_before = c.initial_state.clone()
+    out, state = _run(c)
+    _check(c, out, state)
+    for _ in range(3):
+        graph_out.zero_()
+        graph_state.zero_()
+        graph.replay()
+        torch.cuda.synchronize(_device())
+        assert torch.equal(graph_out, out) and torch.equal(graph_state, state)
 
 
 @pytest.mark.parametrize("unit_g,unit_beta", ((True, False), (False, True)))
