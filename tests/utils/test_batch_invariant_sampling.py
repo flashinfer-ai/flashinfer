@@ -1681,3 +1681,38 @@ def test_every_vocabulary_up_to_the_covered_size_has_a_member():
             assert C.default_config(N, 64, eb, 148, True) in set(space), (N, eb)
     with pytest.raises(ValueError, match="no configuration"):
         C.default_config(C.VOCAB_COVERED + 1, 64, 4, 148, True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", DT, ids=["bf16", "f16", "f32"])
+def test_log_softmax_default_on_any_cuda_device(dtype):
+    """Default log_softmax (batch_invariant=False) must work on SM90/SM89 as well as SM100+ (#10091)."""
+    x = torch.randn(4, 33, device="cuda", dtype=dtype)
+    out = flashinfer.sampling.log_softmax(x)
+    assert out.dtype == torch.float32 and out.shape == (4, 33)
+    torch.testing.assert_close(
+        out, torch.log_softmax(x.float(), dim=-1), rtol=1e-4, atol=1e-4
+    )
+
+    temps = torch.tensor([0.5, 1.0, 1.5, 2.0], device="cuda", dtype=dtype)
+    out_t = flashinfer.sampling.log_softmax(x, temperature=temps)
+    torch.testing.assert_close(
+        out_t,
+        torch.log_softmax(x.float() / temps.float().unsqueeze(-1), dim=-1),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    if dtype != torch.float32:
+        out_16 = flashinfer.sampling.log_softmax(x, out_dtype=dtype)
+        assert out_16.dtype == dtype
+        torch.testing.assert_close(
+            out_16.float(),
+            torch.log_softmax(x.float(), dim=-1),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+    if not bi.is_supported_device(x.device, LSE_ROW_ARCHS):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
+            flashinfer.sampling.log_softmax(x, batch_invariant=True)

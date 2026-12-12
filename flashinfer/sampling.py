@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import functools
+import math
 from numbers import Real
 from threading import Lock
 from types import SimpleNamespace
@@ -1246,6 +1247,106 @@ def log_probs(
     )
 
 
+def _log_softmax_regular(
+    logits: torch.Tensor,
+    temperature: Optional[Union[torch.Tensor, float]] = None,
+    *,
+    out_dtype: Optional[torch.dtype] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fallback FP32 log-softmax path when ``batch_invariant=False`` on devices outside ``LSE_ROW_ARCHS``."""
+    from .batch_invariant.sampling.api import (
+        MAX_VOCAB,
+        _DTYPE_STR,
+        _TEMPERATURE_DTYPES,
+    )
+    from .batch_invariant.support import check_no_overlap, out_buffer
+
+    if logits.dtype not in _DTYPE_STR:
+        raise ValueError(
+            f"logits must have dtype bfloat16, float16, or float32, got {logits.dtype}"
+        )
+    if logits.dim() < 1:
+        raise ValueError(
+            f"logits must have shape (..., vocab_size), got {logits.dim()}-D input"
+        )
+    vocab_size = int(logits.shape[-1])
+    if not (0 < vocab_size < MAX_VOCAB):
+        raise ValueError(
+            f"vocab_size must satisfy 0 < vocab_size < 2^31, got {vocab_size}"
+        )
+
+    if out_dtype is None or out_dtype == torch.float32:
+        row_dtype = torch.float32
+    elif out_dtype == logits.dtype:
+        row_dtype = logits.dtype
+    else:
+        raise ValueError(
+            f"out_dtype {out_dtype} is unsupported for {logits.dtype} logits; expected None, torch.float32, or {logits.dtype}"
+        )
+
+    lead = tuple(logits.shape[:-1])
+    num_rows = logits.numel() // vocab_size
+    temp_t: Optional[torch.Tensor] = None
+    temp_scalar: Optional[float] = None
+    if isinstance(temperature, torch.Tensor):
+        if temperature.dtype not in _TEMPERATURE_DTYPES:
+            raise ValueError(
+                f"temperature tensor must have dtype float16, bfloat16, float32, or float64, got {temperature.dtype}"
+            )
+        t = temperature.to(device=logits.device, dtype=torch.float32)
+        if t.dim() == 0 or t.numel() == 1:
+            t = t.reshape(1).expand(num_rows)
+        elif tuple(t.shape) == lead:
+            t = t.reshape(num_rows)
+        if t.shape != (num_rows,):
+            raise ValueError(
+                f"temperature must have one value per row: shape ({num_rows},) or {lead}; got shape {tuple(temperature.shape)}"
+            )
+        temp_t = t
+    elif temperature is not None:
+        temp_scalar = float(temperature)
+        if not (temp_scalar > 0.0) or not math.isfinite(temp_scalar):
+            raise ValueError(
+                f"temperature must be a positive finite number; got {temperature!r}"
+            )
+
+    yb = out_buffer(out, "out", tuple(logits.shape), row_dtype, logits, 16)
+    check_no_overlap(
+        [("out", yb)],
+        [
+            ("logits", logits),
+            (
+                "temperature",
+                temperature if isinstance(temperature, torch.Tensor) else None,
+            ),
+        ],
+        in_place=(("out", "logits"),),
+    )
+    if num_rows == 0:
+        return (
+            yb
+            if yb is not None
+            else torch.empty(logits.shape, dtype=row_dtype, device=logits.device)
+        )
+
+    scaled = logits.to(torch.float32)
+    if temp_t is not None:
+        scaled = (scaled.reshape(num_rows, vocab_size) / temp_t.unsqueeze(-1)).reshape(
+            logits.shape
+        )
+    elif temp_scalar is not None:
+        scaled = scaled / temp_scalar
+
+    logprobs = torch.log_softmax(scaled, dim=-1)
+    if row_dtype != torch.float32:
+        logprobs = logprobs.to(row_dtype)
+    if yb is not None:
+        yb.copy_(logprobs)
+        return yb
+    return logprobs
+
+
 @flashinfer_api(trace=log_softmax_trace)
 def log_softmax(
     logits: torch.Tensor,
@@ -1285,16 +1386,18 @@ def log_softmax(
         Whether to launch with Programmatic Dependent Launch; ``None`` (default) follows the device.
     batch_invariant : bool
         ``True`` runs the batch-invariant class ``lse.row`` (the pinned contract: the fingerprint and the
-        guarantees above). ``False`` (the default) runs the operator's regular kernel for this entry, which
-        today is the same class: a future release may route it to a faster kernel without the invariance
-        contract, so callers that need the contract pass ``True`` explicitly.
+        guarantees above). ``False`` (the default) runs ``lse.row`` on architectures that support it
+        (SM100 / SM103 / SM107) and falls back to a regular FP32 ``log_softmax`` path on other CUDA
+        architectures (e.g., SM80 / SM89 / SM90), so callers that require the invariance contract pass ``True``
+        explicitly.
     out_dtype : Optional[torch.dtype]
         ``None`` (default) or ``torch.float32``: the fp32 row. The input's own 16-bit dtype (``torch.bfloat16`` for
         bfloat16 logits, ``torch.float16`` for float16 logits): the same fp32 row converted once (round to nearest
         even) to it -- bit for bit ``log_softmax(logits, temperature).to(logits.dtype)`` without the fp32 round trip,
         the shape of ``aten::_log_softmax`` on 16-bit inputs that the trainers' batch-invariant modes override. A
         different member of the class with its own receipt: ``fingerprint("log_softmax", N=, dtype=, temperature=,
-        out_dtype=)``. Any other dtype raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`.
+        out_dtype=)``. Any other dtype raises :class:`ValueError` (or
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` when ``lse.row`` runs).
     out : Optional[torch.Tensor]
         A caller-owned output buffer of the output dtype and ``logits.shape`` (contiguous, 16-byte aligned), written
         in place and returned, so no output is allocated: a trainer re-scoring rows in chunks reuses one buffer instead
@@ -1309,16 +1412,19 @@ def log_softmax(
     Raises
     ------
     flashinfer.batch_invariant.BatchInvariantUnsupportedError
-        For inputs outside the class (dtype, device, architecture); the entry never falls back.
+        When ``batch_invariant=True`` for inputs outside ``lse.row`` (dtype, device, architecture); the batch-invariant
+        mode never falls back.
     """
-    # batch_invariant=False routes to the operator's regular kernel for this entry, which today is the same class
     if not logits.is_cuda:
         raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
-    from .batch_invariant.sampling.api import log_softmax_batch_invariant
+    from .batch_invariant.sampling.api import LSE_ROW_ARCHS, log_softmax_batch_invariant
+    from .batch_invariant.support import is_supported_device
 
-    return log_softmax_batch_invariant(
-        logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
-    )
+    if batch_invariant or is_supported_device(logits.device, LSE_ROW_ARCHS):
+        return log_softmax_batch_invariant(
+            logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
+        )
+    return _log_softmax_regular(logits, temperature, out_dtype=out_dtype, out=out)
 
 
 @flashinfer_api(trace=sampling_from_logits_trace)
