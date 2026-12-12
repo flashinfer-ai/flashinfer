@@ -50,6 +50,14 @@ class UIDs(Enum):
 
     SINK_UID = 300  # Attention sink logits, (1, num_heads_qo, 1, 1) fp32
 
+    # FP8 (sdpa_fp8) scalar fp32 operands, same UIDs as the prefill graph.
+    Q_SCALE_UID = 150
+    K_SCALE_UID = 151
+    V_SCALE_UID = 152
+    S_SCALE_UID = 153
+    S_DESCALE_UID = 154
+    O_SCALE_UID = 155
+
     O_UID = 1000  # Output tensor
     STATS_UID = 1001  # Stats tensor
 
@@ -58,6 +66,86 @@ def _tensor_layout_key(t: Optional[torch.Tensor]):
     if t is None:
         return None
     return (tuple(t.shape), tuple(t.stride()), t.dtype)
+
+
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+_FP8_SCALE_UIDS = (
+    UIDs.Q_SCALE_UID.value,
+    UIDs.K_SCALE_UID.value,
+    UIDs.V_SCALE_UID.value,
+    UIDs.S_SCALE_UID.value,
+    UIDs.S_DESCALE_UID.value,
+    UIDs.O_SCALE_UID.value,
+)
+# Device scalars for Python-float descales, keyed by (device, value). A
+# published entry is never replaced or evicted: a captured graph holds its raw
+# pointer, and the cache holds the only reference keeping it alive.
+_scalar_scales: dict = {}
+_SCALAR_SCALES_MAX = 1024
+
+
+def _device_scalar(value: float, device: torch.device) -> torch.Tensor:
+    key = (device, value)
+    t = _scalar_scales.get(key)
+    if t is not None:
+        return t
+    t = torch.full((1,), value, device=device, dtype=torch.float32)
+    # A fill issued during capture only runs on replay; keep it out of the cache.
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        and len(_scalar_scales) < _SCALAR_SCALES_MAX
+    ):
+        # Wait for the fill once, so every stream (and a graph captured on a
+        # side stream) can read the entry without ordering against this one.
+        torch.cuda.current_stream(device).synchronize()
+        # Insert-if-absent: a concurrent miss that published first wins, and
+        # this call returns that entry.
+        t = _scalar_scales.setdefault(key, t)
+    return t
+
+
+def _unit_scale(device: torch.device) -> torch.Tensor:
+    return _device_scalar(1.0, device)
+
+
+def _fp8_scale_tensor(value, device: torch.device, name: str) -> torch.Tensor:
+    """A scalar fp32 device tensor for an FP8 descale operand.
+
+    Tensors are bound as-is, so a captured graph reads their current value on
+    replay. A Python scalar is served from a per-value device cache, so
+    steady-state calls launch no fill kernel.
+    """
+    if value is None:
+        return _unit_scale(device)
+    if isinstance(value, torch.Tensor):
+        if (
+            value.dtype != torch.float32
+            or value.numel() != 1
+            or not value.is_contiguous()
+            or value.device != device
+        ):
+            raise ValueError(
+                f"{name} must be a Python scalar or a contiguous scalar float32 "
+                f"tensor on {device}, got dtype {value.dtype}, shape "
+                f"{tuple(value.shape)} on {value.device}"
+            )
+        return value
+    return _device_scalar(float(value), device)
+
+
+def _fp8_scale_buffers(q_scale, k_scale, v_scale, device):
+    """Device scalars for the six sdpa_fp8 scale operands, in UID order."""
+    unit = _unit_scale(device)
+    # P <= 1, so scaling it to the e4m3 max keeps small probabilities out of the
+    # subnormal range on engines that honor scale_s (FROST SM100 ignores it).
+    return (
+        _fp8_scale_tensor(q_scale, device, "q_scale"),
+        _fp8_scale_tensor(k_scale, device, "k_scale"),
+        _fp8_scale_tensor(v_scale, device, "v_scale"),
+        _device_scalar(448.0, device),
+        _device_scalar(1.0 / 448.0, device),
+        unit,
+    )
 
 
 def _sdpa_decode_key_fn(
@@ -75,6 +163,7 @@ def _sdpa_decode_key_fn(
     window_left: int = -1,
     sinks: Optional[torch.Tensor] = None,
     is_cuda_graph_compatible: bool = False,
+    o_data_type: Optional[torch.dtype] = None,
     stats_use_log2: bool = False,
 ):
     return (
@@ -99,6 +188,7 @@ def _sdpa_decode_key_fn(
         q.dtype,
         k_cache.dtype,
         v_cache.dtype,
+        q.dtype if o_data_type is None else o_data_type,
         # attn_scale is baked into the built graph as a compile-time constant;
         # omitting it silently replays a stale-scale graph on same-shape calls.
         scale,
@@ -161,6 +251,7 @@ if CUDNN_AVAILABLE:
         window_left: int = -1,
         sinks: Optional[torch.Tensor] = None,
         is_cuda_graph_compatible: bool = False,
+        o_data_type: Optional[torch.dtype] = None,
         stats_use_log2: bool = False,
     ):
         handle = _create_cudnn_handle(torch.cuda.current_stream(q.device))
@@ -182,7 +273,10 @@ if CUDNN_AVAILABLE:
         # tensors via tensor_like below); derive them from q.dtype instead of
         # hardcoding, so fp16 callers are not silently reinterpreted as bf16.
         cudnn_q_data_type = cudnn.datatypes._torch_to_cudnn_data_type(q.dtype)
-        cudnn_o_data_type = cudnn_q_data_type
+        cudnn_o_data_type = cudnn.datatypes._torch_to_cudnn_data_type(
+            q.dtype if o_data_type is None else o_data_type
+        )
+        is_fp8 = q.dtype in _FP8_DTYPES
 
         with cudnn.graph(handle, **graph_kwargs) as (g, _):
             if q.dim() == 3:
@@ -268,12 +362,13 @@ if CUDNN_AVAILABLE:
             if s_qo > 1 or window_left >= 0:
                 mask_kwargs["use_causal_mask_bottom_right"] = True
             if window_left >= 0:
-                mask_kwargs["diagonal_band_left_bound"] = window_left + 1
+                # sdpa_fp8 names the same band bound left_bound.
+                band_key = "left_bound" if is_fp8 else "diagonal_band_left_bound"
+                mask_kwargs[band_key] = window_left + 1
             if cudnn_sinks is not None:
                 mask_kwargs["sink_token"] = cudnn_sinks
 
-            O, Stats = g.sdpa(
-                name="sdpa",
+            sdpa_kwargs: dict[str, Any] = dict(
                 q=cudnn_q,
                 k=cudnn_k_cache,
                 v=cudnn_v_cache,
@@ -295,6 +390,47 @@ if CUDNN_AVAILABLE:
                 **mask_kwargs,
                 **({"stats_use_log2": True} if stats_use_log2 else {}),
             )
+            if is_fp8:
+                # Q/K/V descales are runtime scalars: calibration changes
+                # neither the graph key nor a captured launch. S and O are
+                # unscaled (P is quantized internally; O is fp16/bf16).
+                fp8_scales = []
+                for name, uid in zip(
+                    (
+                        "descale_q",
+                        "descale_k",
+                        "descale_v",
+                        "scale_s",
+                        "descale_s",
+                        "scale_o",
+                    ),
+                    _FP8_SCALE_UIDS,
+                    strict=True,
+                ):
+                    t = g.tensor(
+                        name=name,
+                        dim=(1, 1, 1, 1),
+                        stride=(1, 1, 1, 1),
+                        data_type=cudnn.data_type.FLOAT,
+                    )
+                    t.set_uid(uid)
+                    fp8_scales.append(t)
+                O, Stats, amax_s, amax_o = g.sdpa_fp8(
+                    name="sdpa_fp8",
+                    descale_q=fp8_scales[0],
+                    descale_k=fp8_scales[1],
+                    descale_v=fp8_scales[2],
+                    scale_s=fp8_scales[3],
+                    descale_s=fp8_scales[4],
+                    scale_o=fp8_scales[5],
+                    **sdpa_kwargs,
+                )
+                for amax in (amax_s, amax_o):
+                    amax.set_output(False).set_dim((1, 1, 1, 1)).set_stride(
+                        (1, 1, 1, 1)
+                    ).set_data_type(cudnn.data_type.FLOAT)
+            else:
+                O, Stats = g.sdpa(name="sdpa", **sdpa_kwargs)
 
             # O is bound to a contiguous (batch * s_qo, h_qo, d_vo) buffer:
             # token-major rows, heads inside a row.
@@ -422,6 +558,8 @@ def _normalize_decode_inputs(
     lse,
     q_len_per_req,
     sinks,
+    o_data_type=None,
+    scales=(None, None, None),
 ) -> _DecodeInputs:
     """Shared cold validation, output allocation and query/sink normalization.
 
@@ -440,17 +578,56 @@ def _normalize_decode_inputs(
     h_qo = q.shape[1]
     d_vo = v_cache.shape[3]
 
-    supported_dtypes = (torch.float16, torch.bfloat16)
-    for name, t in (("q", q), ("k_cache", k_cache), ("v_cache", v_cache)):
-        if t.dtype not in supported_dtypes:
+    half_dtypes = (torch.float16, torch.bfloat16)
+    if q.dtype in _FP8_DTYPES:
+        # Full-FP8 contract: the caller quantizes Q (q_scale is its descale).
+        if k_cache.dtype != q.dtype or v_cache.dtype != q.dtype:
             raise ValueError(
-                f"cudnn_batch_decode_with_kv_cache only supports torch.float16 "
-                f"and torch.bfloat16, got {name}.dtype={t.dtype}"
+                f"an FP8 query needs an FP8 KV cache of the same dtype, got "
+                f"q={q.dtype}, k_cache={k_cache.dtype}, v_cache={v_cache.dtype}"
             )
-    if out is not None and out.dtype != q.dtype:
+        if sinks is not None:
+            # Measured on SM100/SM103 (cuDNN 9.29): sink outputs off by ~6x
+            # the FP8 no-sink error; reject until the engine is fixed.
+            raise NotImplementedError(
+                "cudnn FP8 decode does not support attention sinks yet"
+            )
+        if o_data_type is None:
+            o_data_type = torch.bfloat16 if out is None else out.dtype
+        if o_data_type not in half_dtypes:
+            raise ValueError(
+                f"FP8 decode writes torch.float16 or torch.bfloat16 output, got "
+                f"{o_data_type}"
+            )
+    else:
+        for name, t in (("q", q), ("k_cache", k_cache), ("v_cache", v_cache)):
+            if t.dtype in _FP8_DTYPES:
+                raise ValueError(
+                    "cudnn decode with an FP8 KV cache takes an FP8 query: "
+                    "quantize q to the cache's dtype and pass its descale as "
+                    f"q_scale (got q={q.dtype}, {name}={t.dtype})"
+                )
+            if t.dtype not in half_dtypes:
+                raise ValueError(
+                    f"cudnn_batch_decode_with_kv_cache only supports torch.float16 "
+                    f"and torch.bfloat16 (or an FP8 query with an FP8 KV cache), "
+                    f"got {name}.dtype={t.dtype}"
+                )
+        if any(s is not None for s in scales):
+            raise ValueError(
+                "q_scale / k_scale / v_scale apply to FP8 inputs only; fold "
+                "them into scale for fp16/bf16"
+            )
+        if o_data_type is None:
+            o_data_type = q.dtype
+        if o_data_type != q.dtype:
+            raise ValueError(
+                f"o_data_type ({o_data_type}) must match q.dtype ({q.dtype}) for "
+                "fp16/bf16 inputs"
+            )
+    if out is not None and out.dtype != o_data_type:
         raise ValueError(
-            f"out.dtype ({out.dtype}) must match q.dtype ({q.dtype}); the "
-            "output is produced in the query's data type"
+            f"out.dtype ({out.dtype}) must match the output data type ({o_data_type})"
         )
 
     if return_lse:
@@ -474,7 +651,7 @@ def _normalize_decode_inputs(
             )
 
     if out is None:
-        out = torch.empty(rows, h_qo, d_vo, device=q.device, dtype=q.dtype)
+        out = torch.empty(rows, h_qo, d_vo, device=q.device, dtype=o_data_type)
     elif (
         out.shape != (rows, h_qo, d_vo)
         or out.device != q.device
@@ -523,6 +700,7 @@ def _execute_decode(
     sinks,
     execution_bindings=None,
     stats_use_log2=False,
+    fp8_scales=None,
 ):
     """Bind call-local pointers and apply the public base-2 LSE contract."""
     handle_ = _create_cudnn_handle(device=q.device)
@@ -547,6 +725,8 @@ def _execute_decode(
         buffers.extend(
             (actual_seq_lens_q, actual_seq_lens_kv, block_tables, block_tables)
         )
+        if fp8_scales is not None:
+            buffers.extend(fp8_scales)
         graph.execute(
             buffers,
             workspace=workspace_buffer,
@@ -572,6 +752,8 @@ def _execute_decode(
         if block_tables is not None:
             var_map[UIDs.BLOCK_TABLES_K_UID.value] = block_tables
             var_map[UIDs.BLOCK_TABLES_V_UID.value] = block_tables
+        if fp8_scales is not None:
+            var_map.update(zip(_FP8_SCALE_UIDS, fp8_scales, strict=True))
 
         graph.execute(var_map, workspace=workspace_buffer, handle=handle_)
     if return_lse and not stats_use_log2:
@@ -612,6 +794,8 @@ class CudnnDecodeGraph:
         "execution_bindings",
         "requested_stats_use_log2",
         "stats_use_log2",
+        "o_data_type",
+        "is_fp8",
     )
 
     def __init__(
@@ -626,9 +810,13 @@ class CudnnDecodeGraph:
         lse_shape: Optional[tuple],
         sinks_view: Optional[torch.Tensor],
         seq_lens_q: torch.Tensor,
+        o_data_type: torch.dtype,
+        is_fp8: bool = False,
     ):
         self.key = key
         self.requested_stats_use_log2 = key[-1]
+        self.o_data_type = o_data_type
+        self.is_fp8 = is_fp8
         self.stats_use_log2 = return_lse and getattr(
             graph, "_flashinfer_stats_use_log2", False
         )
@@ -660,6 +848,8 @@ class CudnnDecodeGraph:
                     UIDs.BLOCK_TABLES_V_UID.value,
                 )
             )
+            if is_fp8:
+                uids.extend(_FP8_SCALE_UIDS)
             self.execution_bindings = tuple(uids)
 
     def _q_graph(self, q: torch.Tensor) -> torch.Tensor:
@@ -697,7 +887,7 @@ class CudnnDecodeGraph:
         if (
             out.shape != self.out_shape
             or not out.is_contiguous()
-            or out.dtype != q.dtype
+            or out.dtype != self.o_data_type
             or out.device != q.device
         ):
             return False
@@ -726,6 +916,7 @@ class CudnnDecodeGraph:
             window_left=window_left,
             sinks=self.sinks_view,
             is_cuda_graph_compatible=is_cuda_graph_compatible,
+            o_data_type=self.o_data_type,
             stats_use_log2=self.requested_stats_use_log2,
         )
         return key == self.key
@@ -742,7 +933,13 @@ class CudnnDecodeGraph:
         actual_seq_lens_kv: torch.Tensor,
         block_tables: torch.Tensor,
         sinks: Optional[torch.Tensor] = None,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
+        k_scale: Optional[Union[float, torch.Tensor]] = None,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
     ) -> torch.Tensor:
+        """Run one step. ``q_scale`` / ``k_scale`` / ``v_scale`` are the FP8
+        descales (a scalar or a scalar float32 tensor on ``q``'s device); a
+        tensor is read at execution, so a captured run follows its value."""
         # Matching graph metadata does not enforce the runtime device contract.
         # Revalidate every rebound buffer before handing raw pointers to cuDNN,
         # including the plan-owned constant and a replaced workspace.
@@ -774,6 +971,11 @@ class CudnnDecodeGraph:
             sinks=self.sinks_view if sinks is None else _decode_sinks(q, sinks),
             execution_bindings=self.execution_bindings,
             stats_use_log2=self.stats_use_log2,
+            fp8_scales=(
+                _fp8_scale_buffers(q_scale, k_scale, v_scale, q.device)
+                if self.is_fp8
+                else None
+            ),
         )
 
 
@@ -825,6 +1027,7 @@ def prepare_cudnn_batch_decode(
         lse=lse,
         q_len_per_req=q_len_per_req,
         sinks=sinks,
+        o_data_type=out.dtype,
     )
     bs, sinks_view = inputs.batch_size, inputs.sinks
     seq_lens_q = actual_seq_lens_q
@@ -852,6 +1055,7 @@ def prepare_cudnn_batch_decode(
         window_left=window_left,
         sinks=sinks_view,
         is_cuda_graph_compatible=is_cuda_graph_compatible,
+        o_data_type=out.dtype,
     )
     kwargs["stats_use_log2"] = return_lse and supports_native_cudnn_log2(
         cudnn, q.device
@@ -868,6 +1072,8 @@ def prepare_cudnn_batch_decode(
         lse_shape=tuple(lse.shape) if return_lse else None,
         sinks_view=sinks_view,
         seq_lens_q=seq_lens_q,
+        o_data_type=out.dtype,
+        is_fp8=q.dtype in _FP8_DTYPES,
     )
 
 
@@ -893,6 +1099,10 @@ def cudnn_batch_decode_with_kv_cache(
     q_len_per_req: int = 1,
     window_left: int = -1,
     sinks: Optional[torch.Tensor] = None,
+    q_scale: Optional[Union[float, torch.Tensor]] = None,
+    k_scale: Optional[Union[float, torch.Tensor]] = None,
+    v_scale: Optional[Union[float, torch.Tensor]] = None,
+    o_data_type: Optional[torch.dtype] = None,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     r"""Batched decode attention with paged KV cache, backed by cuDNN SDPA.
 
@@ -901,8 +1111,13 @@ def cudnn_batch_decode_with_kv_cache(
     q : torch.Tensor
         Query tensor of shape ``(batch_size * q_len_per_req, num_heads_qo, head_dim)``
         (``(batch_size, num_heads_qo, head_dim)`` for plain one-token decode),
-        ``torch.float16`` or ``torch.bfloat16`` (the output uses ``q.dtype``).
-        With ``q_len_per_req > 1`` the rows of one request are consecutive.
+        ``torch.float16`` or ``torch.bfloat16`` (the output uses ``q.dtype``),
+        or FP8 (``torch.float8_e4m3fn`` / ``torch.float8_e5m2``) with a KV cache
+        of the same FP8 dtype; FP8 writes a ``torch.bfloat16`` (default) or
+        ``torch.float16`` output and takes its descales from ``q_scale`` /
+        ``k_scale`` / ``v_scale``. A fp16 / bf16 query with an FP8 KV cache is
+        rejected: quantize the query first. With ``q_len_per_req > 1`` the rows
+        of one request are consecutive.
         ``torch.float16`` requires the cuDNN graph backend; the fallback
         (cubin) path is bf16-only and raises ``NotImplementedError``.
     k_cache : torch.Tensor
@@ -968,6 +1183,19 @@ def cudnn_batch_decode_with_kv_cache(
         cuDNN stack serves a sink at ``q_len_per_req == 1`` is decided by its
         SDPA engines (cudnn-frontend 1.30+ with the FROST engines enabled does;
         the backend engine raises a not-supported error at graph build).
+    q_scale : Optional[Union[float, torch.Tensor]]
+        FP8 only: the query descale, ``q ~= q_fp8 * q_scale``. A Python scalar
+        or a contiguous scalar ``torch.float32`` tensor on ``q``'s device; a
+        tensor is read when the graph executes, so a CUDA-graph replay uses
+        its current value. ``None`` means ``1.0``.
+    k_scale : Optional[Union[float, torch.Tensor]]
+        FP8 only: the key-cache descale, same forms as ``q_scale``.
+    v_scale : Optional[Union[float, torch.Tensor]]
+        FP8 only: the value-cache descale, same forms as ``q_scale``. It
+        scales the output, not the LSE.
+    o_data_type : Optional[torch.dtype]
+        Output dtype. ``q.dtype`` for fp16 / bf16 inputs; for FP8 inputs
+        ``torch.bfloat16`` (default, or ``out.dtype``) or ``torch.float16``.
 
     Returns
     -------
@@ -1005,6 +1233,8 @@ def cudnn_batch_decode_with_kv_cache(
         lse=lse,
         q_len_per_req=q_len_per_req,
         sinks=sinks,
+        o_data_type=o_data_type,
+        scales=(q_scale, k_scale, v_scale),
     )
     if CUDNN_AVAILABLE and (batch_offsets_q is not None or batch_offsets_o is not None):
         _check_dense_decode_offsets(
@@ -1023,7 +1253,13 @@ def cudnn_batch_decode_with_kv_cache(
         inputs.batch_size,
     )
 
+    is_fp8 = q.dtype in _FP8_DTYPES
     if not CUDNN_AVAILABLE:
+        if is_fp8:
+            raise NotImplementedError(
+                "FP8 decode requires the cuDNN graph backend (the cudnn-frontend "
+                "python package)"
+            )
         if q_len_per_req > 1 or window_left >= 0 or sinks is not None:
             raise NotImplementedError(
                 "q_len_per_req > 1, window_left and sinks require the cuDNN graph "
@@ -1079,6 +1315,7 @@ def cudnn_batch_decode_with_kv_cache(
             window_left=window_left,
             sinks=sinks_view,
             is_cuda_graph_compatible=is_cuda_graph_compatible,
+            o_data_type=out.dtype,
             stats_use_log2=return_lse and supports_native_cudnn_log2(cudnn, q.device),
         )
         _execute_decode(
@@ -1096,6 +1333,11 @@ def cudnn_batch_decode_with_kv_cache(
             sinks=sinks_view,
             stats_use_log2=return_lse
             and getattr(graph, "_flashinfer_stats_use_log2", False),
+            fp8_scales=(
+                _fp8_scale_buffers(q_scale, k_scale, v_scale, q.device)
+                if is_fp8
+                else None
+            ),
         )
 
     if return_lse:
