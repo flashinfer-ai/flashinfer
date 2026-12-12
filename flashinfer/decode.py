@@ -382,6 +382,94 @@ def prepare_balanced_batch_decode_with_kv_cache(
     )
 
 
+@flashinfer_experimental_api(feature="SM90 NVFP4 paged decode (permuted page layout)")
+def sm90_nvfp4_batch_decode_with_kv_cache(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    workspace_buffer: Optional[torch.Tensor],
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    k_scale: float,
+    v_scale: float,
+    *,
+    sm_scale: Optional[float] = None,
+    num_splits: Optional[int] = None,
+    out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+    return_lse: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    r"""Paged GQA decode over an NVFP4 KV cache on SM90, one query token per request.
+
+    The cache holds standard NVFP4 numbers (E2M1 codes, one E4M3 scale per 16 values, fp32 global scales
+    ``k_scale`` / ``v_scale``) in a write-time permuted page layout (contract and a pure-torch reference
+    packer in ``flashinfer/experimental/sm90_nvfp4_decode/``: ``README.md``, ``layout.py``). The kernel
+    streams pages with TMA, rebuilds FP16 K and V^T in registers by bit placement and runs both matrix
+    products on ``wgmma``; split-KV partials are merged by a second kernel.
+
+    For the design and measurements, please refer to the paper: https://arxiv.org/abs/2611.30027.
+
+    Parameters
+    ----------
+    query : torch.Tensor
+        bfloat16 ``[batch_size, num_qo_heads, 128]``; query head ``h`` attends to kv head
+        ``h // (num_qo_heads // num_kv_heads)``. ``num_qo_heads / num_kv_heads`` must be 4 or 8.
+        The kernel computes with ``query`` rounded to float16.
+    kv_cache : torch.Tensor
+        uint8 ``[num_pages, num_kv_heads, 9216]``: 64-token pages (layout contract in
+        ``flashinfer/experimental/sm90_nvfp4_decode/README.md``).
+    workspace_buffer : Optional[torch.Tensor]
+        uint8 with at least ``workspace_size(batch_size, num_kv_heads, group_size, num_splits)`` bytes
+        (``flashinfer.experimental.sm90_nvfp4_decode.backend``); allocated per call when ``None``.
+    block_tables : torch.Tensor
+        int32 ``[batch_size, max_num_pages]`` page ids per request. Entries that cover a token below
+        ``seq_lens[b]`` must be valid page ids (not checked on the device).
+    seq_lens : torch.Tensor
+        int32 ``[batch_size]`` KV lengths, each in ``[1, 64 * max_num_pages]`` (not checked on the device).
+    k_scale, v_scale : float
+        Positive finite global decode scales of K and V (those the cache was written with).
+    sm_scale : Optional[float]
+        Softmax scale; defaults to ``1 / sqrt(128)``.
+    num_splits : Optional[int]
+        Split-KV count; defaults to about two CTAs per SM, at most 16.
+    out : Optional[torch.Tensor]
+        Optional bfloat16 output shaped like ``query``.
+    lse : Optional[torch.Tensor]
+        Optional float32 ``[batch_size, num_qo_heads]`` log-sum-exp in base 2 (FlashInfer's convention).
+    return_lse : bool
+        Also return ``lse``.
+
+    Returns
+    -------
+    Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
+        ``out``, or ``(out, lse)`` when ``return_lse``.
+
+    Notes
+    -----
+    Experimental, ``sm_90a`` only; validated on H200 SXM and H200 NVL, H100 not yet tested. The
+    release wheel on PyPI omits this kernel's sources (see the package README); use a nightly wheel
+    or a source install. Supported: head dimension 128, 4 or 8 query heads per kv head,
+    64-token pages, bfloat16 query and output, one query token per request. No sliding window, logits
+    soft-cap, attention sinks or speculative (``q_len_per_req > 1``) decode; attention sinks kept outside
+    the cache can be merged by the caller through ``lse`` (e.g. :func:`flashinfer.cascade.merge_state`).
+    """
+    from .experimental.sm90_nvfp4_decode.backend import decode
+
+    return decode(
+        query,
+        kv_cache,
+        workspace_buffer,
+        block_tables,
+        seq_lens,
+        k_scale,
+        v_scale,
+        sm_scale=sm_scale,
+        num_splits=num_splits,
+        out=out,
+        lse=lse,
+        return_lse=return_lse,
+    )
+
+
 @flashinfer_experimental_api(feature="Prepared SM110 GQA decode launch")
 def launch_sm110_gqa_decode_prepared(prepared: dict[str, Any]) -> torch.Tensor:
     r"""Launch prepared decode on the current PyTorch stream and return its O.
