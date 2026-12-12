@@ -37,8 +37,8 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 #define SMEM_SCV_STAGE_BYTES 65536
 #define SMEM_SCV_STRIDE 65536
 #define SMEM_SRAW_OFF 66560
-#define SMEM_SRAW_STAGE_BYTES 122880
-#define SMEM_SRAW_STRIDE 122880
+#define SMEM_SRAW_STAGE_BYTES 49152
+#define SMEM_SRAW_STRIDE 49152
 #define SMEM_STAB_OFF 189440
 #define SMEM_STAB_STAGE_BYTES 2048
 #define SMEM_STAB_STRIDE 2048
@@ -57,10 +57,7 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 #define SMEM_STOK_OFF 224272
 #define SMEM_STOK_STAGE_BYTES 80
 #define SMEM_STOK_STRIDE 80
-#define SMEM_SBT_OFF 164864
-#define SMEM_SBT_STAGE_BYTES 16384
-#define SMEM_SBT_STRIDE 16384
-#define SMEM_SMRG_OFF 66560
+#define SMEM_SMRG_OFF 115712
 #define SMEM_SMRG_STAGE_BYTES 49536
 #define SMEM_SMRG_STRIDE 49536
 #define SMEM_TOTAL 224384
@@ -173,10 +170,7 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
 
     const int mbar_base = smem;
     #define full_addr (mbar_base + 0)
-    #define empty_addr (mbar_base + 16)
     #define raw_full_addr (mbar_base + 32)
-    #define raw_empty_addr (mbar_base + 72)
-    #define rdy_addr (mbar_base + 112)
     #define mfull_addr (mbar_base + 120)
 
     const int bid = blockIdx.x;
@@ -205,14 +199,24 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
     const int sVb_addr = smem + 224256;
     unsigned int* sTok = reinterpret_cast<unsigned int*>(smem_raw + 224272);
     const int sTok_addr = smem + 224272;
-    int* sBt = reinterpret_cast<int*>(smem_raw + 164864);
-    const int sBt_addr = smem + 164864;
-    float* sMrg = reinterpret_cast<float*>(smem_raw + 66560);
-    const int sMrg_addr = smem + 66560;
+    // Keep remote partials disjoint from both raw tiles. No rank needs to
+    // signal that its converter finished reading a buffer before reuse.
+    static_assert(SMEM_SRAW_OFF + 2 * 24576 <= SMEM_SMRG_OFF);
+    static_assert(SMEM_SMRG_OFF + SMEM_SMRG_STAGE_BYTES <= SMEM_STAB_OFF);
+    float* sMrg = reinterpret_cast<float*>(smem_raw + SMEM_SMRG_OFF);
+    const int sMrg_addr = smem + SMEM_SMRG_OFF;
 
-    // Mbarrier init (6 pipeline groups, 0 ordered-sequence groups, 16 barriers)
-    // Mbarriers at smem_raw[0..128)
-
+    // Each rank takes only 128 positions. Resolve them while warp zero
+    // initializes the barriers. Scalar table loads also handle sliced tables.
+    constexpr int splits = 16, tile_keys = 64, n = 2048 / splits;
+    const int row = blockIdx.x / splits;
+    int selected = -1;
+    int page = 0;
+    if (tid >= 128 && tid < 128 + n) {
+        selected = pos[(long long)row * 2048 + cta_rank * n + tid - 128];
+        if (selected >= 0)
+            page = bt[(long long)(row / rows) * tw + (selected >> 6)];
+    }
     if (warp == 0) {
         uint32_t leader = elect_sync();
         if (leader) {
@@ -220,23 +224,9 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
             // full: 2 barriers, init_count=256
             mbarrier_init(smem + 0, 256);
             mbarrier_init(smem + 8, 256);
-            // empty: 2 barriers, init_count=128
-            mbarrier_init(smem + 16, 128);
-            mbarrier_init(smem + 24, 128);
-            // raw_full: 5 barriers, init_count=264
+            // Each of the two raw and converted stages is used at most once.
             mbarrier_init(smem + 32, 264);
             mbarrier_init(smem + 40, 264);
-            mbarrier_init(smem + 48, 264);
-            mbarrier_init(smem + 56, 264);
-            mbarrier_init(smem + 64, 264);
-            // raw_empty: 5 barriers, init_count=256
-            mbarrier_init(smem + 72, 256);
-            mbarrier_init(smem + 80, 256);
-            mbarrier_init(smem + 88, 256);
-            mbarrier_init(smem + 96, 256);
-            mbarrier_init(smem + 104, 256);
-            // rdy: 1 barriers, init_count=16
-            mbarrier_init(smem + 112, 16);
             // mfull: 1 barriers, init_count=1
             mbarrier_init(smem + 120, 1);
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -245,18 +235,14 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
 
     // Kernel post-init ops
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-    __syncthreads();
-    int row = blockIdx.x / 16;
+    // Positions are a valid prefix. Even an empty rank participates
+    // in the cluster merge with a zero partial.
+    const bool live = (tid == 128 || tid == 128 + tile_keys) && selected >= 0;
+    const int ntiles = make_warp_uniform(__syncthreads_count(live));
     int jsplit = cta_rank;
     int rper = (nh + 16 - 1) / 16;
     int r_lo = ((nh) < (jsplit * rper) ? (nh) : (jsplit * rper));
     int r_hi = ((nh) < (r_lo + rper) ? (nh) : (r_lo + rper));
-    int b = row / rows;
-    int per = 128;
-    int lo = ((2048) < (jsplit * per) ? (2048) : (jsplit * per));
-    int hi = ((2048) < (lo + per) ? (2048) : (lo + per));
-    int n = hi - lo;
-    int ntiles = (n + 64 - 1) / 64;
 
     // ---- Role: cons ----
     if (warp <= 3) {
@@ -422,7 +408,6 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
                 asm volatile("" : "+f"(o[32]), "+f"(o[33]), "+f"(o[34]), "+f"(o[35]), "+f"(o[36]), "+f"(o[37]), "+f"(o[38]), "+f"(o[39]), "+f"(o[40]), "+f"(o[41]), "+f"(o[42]), "+f"(o[43]), "+f"(o[44]), "+f"(o[45]), "+f"(o[46]), "+f"(o[47]), "+f"(o[48]), "+f"(o[49]), "+f"(o[50]), "+f"(o[51]), "+f"(o[52]), "+f"(o[53]), "+f"(o[54]), "+f"(o[55]), "+f"(o[56]), "+f"(o[57]), "+f"(o[58]), "+f"(o[59]), "+f"(o[60]), "+f"(o[61]), "+f"(o[62]), "+f"(o[63]) :: "memory");
                 asm volatile("" : "+f"(o[64]), "+f"(o[65]), "+f"(o[66]), "+f"(o[67]), "+f"(o[68]), "+f"(o[69]), "+f"(o[70]), "+f"(o[71]), "+f"(o[72]), "+f"(o[73]), "+f"(o[74]), "+f"(o[75]), "+f"(o[76]), "+f"(o[77]), "+f"(o[78]), "+f"(o[79]), "+f"(o[80]), "+f"(o[81]), "+f"(o[82]), "+f"(o[83]), "+f"(o[84]), "+f"(o[85]), "+f"(o[86]), "+f"(o[87]), "+f"(o[88]), "+f"(o[89]), "+f"(o[90]), "+f"(o[91]), "+f"(o[92]), "+f"(o[93]), "+f"(o[94]), "+f"(o[95]) :: "memory");
                 asm volatile("" : "+f"(o[96]), "+f"(o[97]), "+f"(o[98]), "+f"(o[99]), "+f"(o[100]), "+f"(o[101]), "+f"(o[102]), "+f"(o[103]), "+f"(o[104]), "+f"(o[105]), "+f"(o[106]), "+f"(o[107]), "+f"(o[108]), "+f"(o[109]), "+f"(o[110]), "+f"(o[111]), "+f"(o[112]), "+f"(o[113]), "+f"(o[114]), "+f"(o[115]), "+f"(o[116]), "+f"(o[117]), "+f"(o[118]), "+f"(o[119]), "+f"(o[120]), "+f"(o[121]), "+f"(o[122]), "+f"(o[123]), "+f"(o[124]), "+f"(o[125]), "+f"(o[126]), "+f"(o[127]) :: "memory");
-                mbarrier_arrive(empty_addr + (stage) * 8);
                 stage += 1;
                 if (stage == 2) { stage = 0; _phase_full ^= 1; }
             }
@@ -434,7 +419,6 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
             float ov[8];
             unsigned int ob[4];
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-            mbarrier_wait(rdy_addr, 0);
             int owner = head / rper;
             int pslot = (head - owner * rper) * 16 + jsplit;
             uint32_t dst_o;
@@ -489,90 +473,9 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
             int ct = tid - 128;
             int cw = ct >> 5;
             int lane_1 = lane;
-            long long pos_row = (long long)row * 2048 + (long long)lo;
-            for (int c_1 = ct; c_1 < n / 4; c_1 += 256) {
-                asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(sList_addr + (unsigned int)(c_1 * 16)), "l"(pos + (pos_row + (long long)(c_1 * 4))));
-            }
-            long long bt_row = (long long)b * (long long)tw;
-            bool bt_smem = tw <= 4096;
-            if (bt_smem) {
-                if ((tw & 3) == 0 && (reinterpret_cast<uint64_t>(bt) & 15) == 0) {
-                    for (int c_2 = ct; c_2 < tw / 4; c_2 += 256) {
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(sBt_addr + (unsigned int)(c_2 * 16)), "l"(bt + (bt_row + (long long)(c_2 * 4))));
-                    }
-                } else {
-                    for (int c_3 = ct; c_3 < tw; c_3 += 256) {
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 4;"
-                            :: "r"(sBt_addr + (unsigned int)(c_3 * 4)), "l"(bt + (bt_row + (long long)c_3)));
-                    }
-                }
-            }
-            asm volatile("cp.async.commit_group;");
-            unsigned int sb = (unsigned int)ct;
-            unsigned int ex = sb >> 3 & 15;
-            unsigned int mt = sb & 7;
-            float mag = (float)mt * 0.001953125f;
-            if (ex != 0) {
-                mag = __uint_as_float(ex + 120 << 23 | mt << 20);
-            }
-            if ((sb & 127) == 127) {
-                mag = __uint_as_float(2143289344);
-            }
-            float sf = (((sb & 128) != 0) ? -mag : mag);
-            float sixth = __uint_as_float(1042983595);
-            float ta;
-            asm("mul.rn.f32 %0, %1, %2;" : "=f"(ta) : "f"(sf), "f"(sixth));
-            float tb;
-            asm("mul.rn.f32 %0, %1, %2;" : "=f"(tb) : "f"(mul_f32_rn_noftz(sf, 1.5f)), "f"(sixth));
-            if (ct < 256) {
-                uint16_t _cvt_satfinite_e4m3x2_f32_0;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_0) : "f"(ta * 0.5f), "f"(0.0f));
-                uint16_t _cvt_satfinite_e4m3x2_f32_1;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_1) : "f"(tb), "f"(ta));
-                unsigned int tab_lo = (unsigned int)_cvt_satfinite_e4m3x2_f32_0 | (unsigned int)_cvt_satfinite_e4m3x2_f32_1 << 16;
-                uint16_t _cvt_satfinite_e4m3x2_f32_2_1;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_2_1) : "f"(tb * 2.0f), "f"(ta * 2.0f));
-                uint16_t _cvt_satfinite_e4m3x2_f32_3_1;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_3_1) : "f"(tb * 4.0f), "f"(ta * 4.0f));
-                unsigned int tab_hi = (unsigned int)_cvt_satfinite_e4m3x2_f32_2_1 | (unsigned int)_cvt_satfinite_e4m3x2_f32_3_1 << 16;
-                #pragma unroll
-                for (int rc = 0; rc < 1; rc++) {
-                    int cpy = rc + lane_1 & 0;
-                    asm volatile("st.shared.v2.b32 [%0], {%1,%2};" :: "r"(sTab_addr + (unsigned int)((ct + cpy) * 8)), "r"(tab_lo), "r"(tab_hi) : "memory");
-                }
-            }
-            asm volatile("cp.async.wait_group 0;");
-            asm volatile("barrier.sync 1, 256;" ::: "memory");
-            int pg[8];
-            #pragma unroll
-            for (int k_1 = 0; k_1 < 8; k_1++) {
-                int e = ct + k_1 * 256;
-                int pv_1 = -1;
-                if (e < n) {
-                    pv_1 = sList[e];
-                }
-                pg[k_1] = 0;
-                if (pv_1 >= 0) {
-                    if (bt_smem) {
-                        pg[k_1] = sBt[pv_1 >> 6];
-                    } else {
-                        pg[k_1] = bt[bt_row + (long long)(pv_1 >> 6)];
-                    }
-                }
-            }
-            #pragma unroll
-            for (int k_2 = 0; k_2 < 8; k_2++) {
-                int e_1 = ct + k_2 * 256;
-                if (e_1 < ntiles * 64) {
-                    int pv_2 = -1;
-                    if (e_1 < n) {
-                        pv_2 = sList[e_1];
-                    }
-                    sList[e_1] = ((pv_2 >= 0) ? pg[k_2] * 64 + (pv_2 & 63) : -1);
-                    sOff[e_1] = ((pv_2 >= 0) ? (unsigned int)pg[k_2] * 1152 + (unsigned int)(pv_2 & 63) * 8 : 1);
-                }
+            if (ct < n) {
+                sList[ct] = selected < 0 ? -1 : page * 64 + (selected & 63);
+                sOff[ct] = selected < 0 ? 1u : (unsigned)page * 1152 + (selected & 63) * 8;
             }
             asm volatile("barrier.sync 1, 256;" ::: "memory");
             unsigned int tab_lane = sTab_addr + (unsigned int)((lane_1 & 0) * 8);
@@ -674,110 +577,46 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
                     "}"
                     :: "r"(raw_full_addr + 8) : "memory");
             }
-            if (2 < ntiles) {
-                unsigned int rs_2 = sRaw_addr + (unsigned int)(2 % 5 * 24576);
-                {
-                    unsigned int off_4 = sOff[2 * 64 + dkey];
-                    unsigned int sz_4 = 16 - ((off_4 & 1) << 4);
-                    uint8_t* src_4 = kv_lane + ((long long)off_4 * 16);
-                    unsigned int dst_4 = rs_2 + dst_lane + 0;
-                    asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                        :: "r"(dst_4), "l"(src_4), "r"(sz_4));
-                    asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                        :: "r"(dst_4 + 10240), "l"(src_4 + 9216), "r"(sz_4));
-                    unsigned int off_5 = sOff[2 * 64 + dkey + 32];
-                    unsigned int sz_5 = 16 - ((off_5 & 1) << 4);
-                    uint8_t* src_5 = kv_lane + ((long long)off_5 * 16);
-                    unsigned int dst_5 = rs_2 + dst_lane + 4608;
-                    asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                        :: "r"(dst_5), "l"(src_5), "r"(sz_5));
-                    asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                        :: "r"(dst_5 + 10240), "l"(src_5 + 9216), "r"(sz_5));
-                }
-                {
-                    int sl2_2 = sList[2 * 64 + skey];
-                    unsigned int sz2_2 = ((sl2_2 >= 0) ? 16 : 0);
-                    unsigned int slot2_2 = ((sl2_2 >= 0) ? (unsigned int)sl2_2 : 0);
-                    unsigned int tok_2 = slot2_2 & 63;
-                    unsigned int pg16_2 = (slot2_2 >> 6) * 1152;
-                    asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                        :: "r"(rs_2 + (unsigned int)(19456 + skey * 80 + schunk * 16)), "l"(kv + ((long long)(pg16_2 + (tok_2 >> 2) * 4 + (unsigned int)(1088 + schunk)) * 16)), "r"(sz2_2));
-                    if (schunk == 0) {
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                            :: "r"(rs_2 + (unsigned int)(9216 + skey * 16)), "l"(kv + ((long long)(pg16_2 + tok_2 + 512) * 16)), "r"(sz2_2));
-                    }
-                    unsigned int tbits_2 = (((lane_1 & 3) == 0) ? (tok_2 & 3) << (unsigned int)(2 * (lane_1 / 4)) : 0);
-                    unsigned int packed_2;
-                    asm volatile("redux.sync.or.b32 %0, %1, 0xffffffff;" : "=r"(packed_2) : "r"(tbits_2));
-                    if (lane_1 == 0) {
-                        asm volatile("st.shared.b16 [%0], %1;" :: "r"(sTok_addr + (unsigned int)(2 % 5 * 16 + cw * 2)), "h"((uint16_t)(packed_2)) : "memory");
-                        mbarrier_arrive(raw_full_addr + 16);
-                    }
-                }
-                asm volatile(
-                    "{\n\t"
-                    "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n\t"
-                    "}"
-                    :: "r"(raw_full_addr + 16) : "memory");
+            // Overlap the conversion table with both raw gathers.
+            unsigned int sb = (unsigned int)ct;
+            unsigned int ex = sb >> 3 & 15;
+            unsigned int mt = sb & 7;
+            float mag = (float)mt * 0.001953125f;
+            if (ex != 0) {
+                mag = __uint_as_float(ex + 120 << 23 | mt << 20);
             }
+            if ((sb & 127) == 127) {
+                mag = __uint_as_float(2143289344);
+            }
+            float sf = (((sb & 128) != 0) ? -mag : mag);
+            float sixth = __uint_as_float(1042983595);
+            float ta;
+            asm("mul.rn.f32 %0, %1, %2;" : "=f"(ta) : "f"(sf), "f"(sixth));
+            float tb;
+            asm("mul.rn.f32 %0, %1, %2;" : "=f"(tb) : "f"(mul_f32_rn_noftz(sf, 1.5f)), "f"(sixth));
+            if (ct < 256) {
+                uint16_t _cvt_satfinite_e4m3x2_f32_0;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_0) : "f"(ta * 0.5f), "f"(0.0f));
+                uint16_t _cvt_satfinite_e4m3x2_f32_1;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_1) : "f"(tb), "f"(ta));
+                unsigned int tab_lo = (unsigned int)_cvt_satfinite_e4m3x2_f32_0 | (unsigned int)_cvt_satfinite_e4m3x2_f32_1 << 16;
+                uint16_t _cvt_satfinite_e4m3x2_f32_2_1;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_2_1) : "f"(tb * 2.0f), "f"(ta * 2.0f));
+                uint16_t _cvt_satfinite_e4m3x2_f32_3_1;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_3_1) : "f"(tb * 4.0f), "f"(ta * 4.0f));
+                unsigned int tab_hi = (unsigned int)_cvt_satfinite_e4m3x2_f32_2_1 | (unsigned int)_cvt_satfinite_e4m3x2_f32_3_1 << 16;
+                #pragma unroll
+                for (int rc = 0; rc < 1; rc++) {
+                    int cpy = rc + lane_1 & 0;
+                    asm volatile("st.shared.v2.b32 [%0], {%1,%2};" :: "r"(sTab_addr + (unsigned int)((ct + cpy) * 8)), "r"(tab_lo), "r"(tab_hi) : "memory");
+                }
+            }
+            asm volatile("barrier.sync 1, 256;" ::: "memory");
             unsigned int stage_1 = 0;
-            unsigned int _phase_empty = 1;
             #pragma unroll 1
             for (int i_1 = 0; i_1 < ntiles; i_1++) {
-                if (i_1 + 5 - 2 < ntiles) {
-                    int _stage_raw_empty = (int)((unsigned int)(i_1 + 5 - 2) % 5);
-                    int _parity_raw_empty = (int)((unsigned int)(i_1 + 5 - 2) / 5 % 2) ^ 1;
-                    mbarrier_wait(raw_empty_addr + (_stage_raw_empty) * 8, _parity_raw_empty);
-                    unsigned int rs_3 = sRaw_addr + (unsigned int)((i_1 + 5 - 2) % 5 * 24576);
-                    {
-                        unsigned int off_6 = sOff[(i_1 + 5 - 2) * 64 + dkey];
-                        unsigned int sz_6 = 16 - ((off_6 & 1) << 4);
-                        uint8_t* src_6 = kv_lane + ((long long)off_6 * 16);
-                        unsigned int dst_6 = rs_3 + dst_lane + 0;
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                            :: "r"(dst_6), "l"(src_6), "r"(sz_6));
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                            :: "r"(dst_6 + 10240), "l"(src_6 + 9216), "r"(sz_6));
-                        unsigned int off_7 = sOff[(i_1 + 5 - 2) * 64 + dkey + 32];
-                        unsigned int sz_7 = 16 - ((off_7 & 1) << 4);
-                        uint8_t* src_7 = kv_lane + ((long long)off_7 * 16);
-                        unsigned int dst_7 = rs_3 + dst_lane + 4608;
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                            :: "r"(dst_7), "l"(src_7), "r"(sz_7));
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                            :: "r"(dst_7 + 10240), "l"(src_7 + 9216), "r"(sz_7));
-                    }
-                    {
-                        int sl2_3 = sList[(i_1 + 5 - 2) * 64 + skey];
-                        unsigned int sz2_3 = ((sl2_3 >= 0) ? 16 : 0);
-                        unsigned int slot2_3 = ((sl2_3 >= 0) ? (unsigned int)sl2_3 : 0);
-                        unsigned int tok_3 = slot2_3 & 63;
-                        unsigned int pg16_3 = (slot2_3 >> 6) * 1152;
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                            :: "r"(rs_3 + (unsigned int)(19456 + skey * 80 + schunk * 16)), "l"(kv + ((long long)(pg16_3 + (tok_3 >> 2) * 4 + (unsigned int)(1088 + schunk)) * 16)), "r"(sz2_3));
-                        if (schunk == 0) {
-                            asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
-                                :: "r"(rs_3 + (unsigned int)(9216 + skey * 16)), "l"(kv + ((long long)(pg16_3 + tok_3 + 512) * 16)), "r"(sz2_3));
-                        }
-                        unsigned int tbits_3 = (((lane_1 & 3) == 0) ? (tok_3 & 3) << (unsigned int)(2 * (lane_1 / 4)) : 0);
-                        unsigned int packed_3;
-                        asm volatile("redux.sync.or.b32 %0, %1, 0xffffffff;" : "=r"(packed_3) : "r"(tbits_3));
-                        if (lane_1 == 0) {
-                            asm volatile("st.shared.b16 [%0], %1;" :: "r"(sTok_addr + (unsigned int)((i_1 + 5 - 2) % 5 * 16 + cw * 2)), "h"((uint16_t)(packed_3)) : "memory");
-                            mbarrier_arrive(raw_full_addr + ((int)((unsigned int)(i_1 + 5 - 2) % 5)) * 8);
-                        }
-                    }
-                    asm volatile(
-                        "{\n\t"
-                        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n\t"
-                        "}"
-                        :: "r"(raw_full_addr + ((int)((unsigned int)(i_1 + 5 - 2) % 5)) * 8) : "memory");
-                }
-                int _stage_raw_full = (int)((unsigned int)i_1 % 5);
-                int _parity_raw_full = (int)((unsigned int)i_1 / 5 % 2);
-                mbarrier_wait(raw_full_addr + (_stage_raw_full) * 8, _parity_raw_full);
-                mbarrier_wait(empty_addr + (stage_1) * 8, _phase_empty);
-                unsigned int rs_4 = sRaw_addr + (unsigned int)(i_1 % 5 * 24576);
+                mbarrier_wait(raw_full_addr + i_1 * 8, 0);
+                unsigned int rs_4 = sRaw_addr + (unsigned int)(i_1 * 24576);
                 unsigned int cv_1 = sCV_addr + stage_1 * 32768;
                 int hk = cw & 1;
                 int c2 = cw >> 1;
@@ -1181,34 +1020,23 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
                         sVb[2 * (int)stage_1 + 1] = bhi;
                     }
                 }
-                mbarrier_arrive(raw_empty_addr + ((int)((unsigned int)i_1 % 5)) * 8);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 mbarrier_arrive(full_addr + (stage_1) * 8);
                 stage_1 += 1;
-                if (stage_1 == 2) { stage_1 = 0; _phase_empty ^= 1; }
             }
-            asm volatile("barrier.sync 1, 256;" ::: "memory");
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-            if (ct == 0) {
-                #pragma unroll 1
-                for (int k_3 = 0; k_3 < 16; k_3++) {
-                    asm volatile(
-                        "{\n\t"
-                        ".reg .b32 remAddr32;\n\t"
-                        "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
-                        "}"
-                        :: "r"(rdy_addr), "r"(k_3) : "memory");
-                }
-            }
         }
     }
 
     // Kernel teardown ops
     mbarrier_wait_cluster_hint(mfull_addr, 0, 10000000);
     int mlane = lane;
-    unsigned int ob2[4];
-    for (int t = warp; t < r_hi - r_lo; t += 12) {
+    // A rank owns at most two heads. Each head uses four warps,
+    // each warp covering 64 consecutive channels.
+    constexpr int warps_per_head = 4;
+    const int t = warp / warps_per_head;
+    if (t < r_hi - r_lo) {
+        const int column = ((warp % warps_per_head) * 32 + mlane) * 2;
         float mr = -CUDART_INF_F;
         float lr = 0.0f;
         if (mlane < 16) {
@@ -1225,33 +1053,18 @@ kernel_kf_cake_csplit16(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* 
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
             lsum += __shfl_xor_sync(0xFFFFFFFF, lsum, offset);
-        float acc[8] = {0};
-        float xr[8];
+        float acc0 = 0.f, acc1 = 0.f;
         #pragma unroll
-        for (int sp = 0; sp < 16; sp++) {
-            float wsp = __shfl_sync(0xFFFFFFFF, wgt, sp);
-            asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(*reinterpret_cast<uint32_t*>(&xr[0])), "=r"(*reinterpret_cast<uint32_t*>(&xr[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&xr[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&xr[(0) + 3]))
-                : "r"(sMrg_addr + (unsigned int)((t * 16 + sp) * 1024 + mlane * 32)));
-            asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(*reinterpret_cast<uint32_t*>(&xr[4])), "=r"(*reinterpret_cast<uint32_t*>(&xr[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&xr[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&xr[(4) + 3]))
-                : "r"(sMrg_addr + (unsigned int)((t * 16 + sp) * 1024 + mlane * 32 + 16)));
-            #pragma unroll
-            for (int d = 0; d < 8; d++) {
-                acc[d] = __fmaf_rn(wsp, xr[d], acc[d]);
-            }
+        for (int sp = 0; sp < splits; ++sp) {
+            const float scale = __shfl_sync(0xffffffff, wgt, sp);
+            const float* partial = sMrg + (t * splits + sp) * 256 + column;
+            acc0 = __fmaf_rn(scale, partial[0], acc0);
+            acc1 = __fmaf_rn(scale, partial[1], acc1);
         }
-        float minv = ((lsum > 0.0f) ? sc2 / lsum : 0.0f);
-        #pragma unroll
-        for (int d_1 = 0; d_1 < 8; d_1++) {
-            acc[d_1] = acc[d_1] * minv;
-        }
-        #pragma unroll
-        for (int _lp = 0; _lp < 4; _lp++) {
-            __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc[_lp*2 + 0], acc[_lp*2+1 + 0]));
-            ob2[_lp] = *(uint32_t*)&_bf2;
-        }
-        reinterpret_cast<int4*>(out + (((row * nh + r_lo + t) * 256 + mlane * 8) / 2))[0] = reinterpret_cast<int4*>(ob2)[0];
+        const float inv = lsum > 0.f ? sc2 / lsum : 0.f;
+        const int dst = ((row * nh + r_lo + t) * 256 + column) / 2;
+        reinterpret_cast<__nv_bfloat162*>(out)[dst] =
+            __float22bfloat162_rn(make_float2(acc0 * inv, acc1 * inv));
     }
 
     // Cleanup
