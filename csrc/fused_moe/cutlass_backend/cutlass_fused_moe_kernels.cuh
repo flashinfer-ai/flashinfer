@@ -680,8 +680,9 @@ int64_t computeNumTokensPerBlock(int64_t const num_tokens, int64_t const num_exp
 template <int kNumTokensPerBlock>
 __global__ void blockExpertPrefixSumKernel(
     int const* token_selected_experts, int* blocked_expert_counts,
-    int* blocked_row_to_unpermuted_row, int64_t const num_tokens, int const* num_active_tokens_ptr,
-    int64_t const num_experts_per_token, int const start_expert_id) {
+    int* blocked_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
+    int64_t const num_tokens, int const* num_active_tokens_ptr, int64_t const num_experts_per_token,
+    int const start_expert_id) {
   using BlockScan = cub::BlockScan<int, kNumTokensPerBlock>;
   __shared__ typename BlockScan::TempStorage temp_storage;
 
@@ -709,8 +710,14 @@ __global__ void blockExpertPrefixSumKernel(
       int const expert_id =
           token_selected_experts[token_id * num_experts_per_token + i] - start_expert_id;
       if (expert_id == target_expert_id) {
-        expanded_token_id = i * num_tokens + token_id;
-        break;
+        if (expanded_token_id < 0) {
+          expanded_token_id = i * num_tokens + token_id;
+        } else {
+          // Only the first occurrence contributes in the three-step path; later duplicate
+          // slots must have zero weight. Mark them invalid (-1) so finalize kernels skip
+          // them instead of reading uninitialized workspace entries.
+          unpermuted_row_to_permuted_row[i * num_tokens + token_id] = -1;
+        }
       }
     }
   }
@@ -733,11 +740,11 @@ __global__ void blockExpertPrefixSumKernel(
 }
 
 void blockExpertPrefixSum(int const* token_selected_experts, int* blocked_expert_counts,
-                          int* blocked_row_to_unpermuted_row, int64_t const num_tokens,
-                          int const* num_active_tokens_ptr, int64_t const num_experts_per_node,
-                          int64_t const num_experts_per_token, int64_t const num_tokens_per_block,
-                          int64_t const num_blocks_per_seq, int const start_expert_id,
-                          bool enable_pdl, cudaStream_t stream) {
+                          int* blocked_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
+                          int64_t const num_tokens, int const* num_active_tokens_ptr,
+                          int64_t const num_experts_per_node, int64_t const num_experts_per_token,
+                          int64_t const num_tokens_per_block, int64_t const num_blocks_per_seq,
+                          int const start_expert_id, bool enable_pdl, cudaStream_t stream) {
   dim3 const blocks(num_experts_per_node, num_blocks_per_seq);
   dim3 const threads(num_tokens_per_block);
 
@@ -765,8 +772,8 @@ void blockExpertPrefixSum(int const* token_selected_experts, int* blocked_expert
     func = blockExpertPrefixSumKernel<512>;
   }
   cudaLaunchKernelEx(&config, func, token_selected_experts, blocked_expert_counts,
-                     blocked_row_to_unpermuted_row, num_tokens, num_active_tokens_ptr,
-                     num_experts_per_token, start_expert_id);
+                     blocked_row_to_unpermuted_row, unpermuted_row_to_permuted_row, num_tokens,
+                     num_active_tokens_ptr, num_experts_per_token, start_expert_id);
 }
 
 template <int kNumThreadsPerBlock>
@@ -997,9 +1004,9 @@ void threeStepBuildExpertMapsSortFirstToken(
       tensorrt_llm::common::ceilDiv(num_tokens, num_tokens_per_block);
 
   blockExpertPrefixSum(token_selected_experts, blocked_expert_counts, blocked_row_to_unpermuted_row,
-                       num_tokens, num_active_tokens_ptr, num_experts_per_node,
-                       num_experts_per_token, num_tokens_per_block, num_blocks_per_seq,
-                       start_expert_id, enable_pdl, stream);
+                       unpermuted_row_to_permuted_row, num_tokens, num_active_tokens_ptr,
+                       num_experts_per_node, num_experts_per_token, num_tokens_per_block,
+                       num_blocks_per_seq, start_expert_id, enable_pdl, stream);
   sync_check_cuda_error(stream);
 
   globalExpertPrefixSum(blocked_expert_counts, blocked_expert_counts_cumsum,
@@ -2587,6 +2594,10 @@ __global__ void finalizeMoeRoutingNoFillingKernel(
 
         int64_t const expanded_permuted_row_from_k_idx =
             unpermuted_row_to_permuted_row[source_row + k_idx * num_rows];
+        if (expanded_permuted_row_from_k_idx < 0 ||
+            expanded_permuted_row_from_k_idx >= num_valid_tokens) {
+          continue;
+        }
 
         float const row_scale = (SCALE_MODE == ScaleMode::NO_SCALE) ? 1.f : scales[k_offset];
 
