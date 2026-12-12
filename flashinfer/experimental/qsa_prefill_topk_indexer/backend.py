@@ -1,0 +1,150 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+
+"""SM107 backend of :func:`flashinfer.qsa.qsa_prefill_topk_indexer`: the
+loader cache, the torch custom-op registration, and the backend support
+check. Shared validation and backend selection stay in the core entry point."""
+
+import functools
+import os
+from types import SimpleNamespace
+from typing import Optional
+
+import torch
+
+from ...utils import (
+    get_compute_capability,
+    register_custom_op,
+    register_fake_op,
+)
+from .jit import gen_qsa_prefill_topk_indexer_module
+
+# Kill switch: FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 guarantees the
+# specialized kernel is never dispatched. This op has no other implementation
+# in FlashInfer, so the core entry point then raises NotImplementedError.
+_SPECIALIZED_KILL_SWITCH = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
+
+
+@functools.cache
+def _get_qsa_prefill_topk_indexer_module():
+    module = gen_qsa_prefill_topk_indexer_module().build_and_load()
+
+    @register_custom_op(
+        "flashinfer::qsa_prefill_topk_indexer", mutates_args=("selected", "scratch")
+    )
+    def _qsa_prefill_topk_indexer(
+        selected: torch.Tensor,
+        q: torch.Tensor,
+        compressed_keys: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        query_positions: torch.Tensor,
+        sequence_lengths_for_rows: torch.Tensor,
+        max_row_keys: int,
+        scratch: torch.Tensor,
+    ) -> None:
+        module.run(
+            q,
+            compressed_keys,
+            row_starts,
+            row_ends,
+            query_positions,
+            sequence_lengths_for_rows,
+            max_row_keys,
+            scratch,
+            selected,
+        )
+
+    @register_fake_op("flashinfer::qsa_prefill_topk_indexer")
+    def _fake_qsa_prefill_topk_indexer(
+        selected: torch.Tensor,
+        q: torch.Tensor,
+        compressed_keys: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        query_positions: torch.Tensor,
+        sequence_lengths_for_rows: torch.Tensor,
+        max_row_keys: int,
+        scratch: torch.Tensor,
+    ) -> None:
+        pass
+
+    return SimpleNamespace(
+        run=_qsa_prefill_topk_indexer, scratch_bytes=module.scratch_bytes
+    )
+
+
+def unservable_reason(
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    max_row_keys: int,
+    *,
+    explicit: bool,
+) -> Optional[str]:
+    """Why the "specialized" backend does not serve this call, or None.
+
+    GPU-free guards first (the kill switch), then the device guard, then, for
+    ``backend="auto"`` only, the measured performance gate. An explicit
+    ``backend="specialized"`` request skips the performance gate. Contract
+    violations (dtype / geometry / contiguity) are caller errors and raise
+    ValueError in the core entry point's shared validation instead.
+    """
+    if os.environ.get(_SPECIALIZED_KILL_SWITCH) == "1":
+        return f"{_SPECIALIZED_KILL_SWITCH}=1 disables the specialized kernel"
+    cc = get_compute_capability(q.device)
+    if cc != (10, 7):
+        return f"specialized kernel targets SM107 only; device is sm{cc[0]}{cc[1]}"
+    if not explicit:
+        return auto_gate_reason(q.shape[0], compressed_keys.shape[0], max_row_keys)
+    return None
+
+
+# backend="auto" gate, from per-shape timing against the serving stack's own
+# indexer on SM107 (eager and CUDA-graph replay). The kernel won on every
+# measured call with at least 512 rows, and on every measured call where no
+# row sees more than 512 blocks (nothing is scored then). Calls with fewer
+# rows over longer contexts were slower under graph replay, or only on par,
+# for part of that region, so "auto" leaves them to the caller.
+AUTO_GATE_MIN_ROWS = 512
+AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS = 512
+
+
+def auto_gate_reason(rows: int, num_keys: int, max_row_keys: int) -> Optional[str]:
+    """Performance gate of ``backend="auto"``; None inside the gate."""
+    if rows >= AUTO_GATE_MIN_ROWS or max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
+        return None
+    return (
+        f"outside the measured auto gate: rows={rows} < {AUTO_GATE_MIN_ROWS} with "
+        f"max_row_keys={max_row_keys} > {AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS}"
+    )
+
+
+def run(
+    selected: torch.Tensor,
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths_for_rows: torch.Tensor,
+    max_row_keys: int,
+) -> None:
+    module = _get_qsa_prefill_topk_indexer_module()
+    # Candidate-list workspace, sized from the shapes alone. It is allocated
+    # per call through torch so that it follows the caller's allocator, stream
+    # and CUDA-graph capture; nothing is cached inside the extension.
+    scratch_bytes = int(module.scratch_bytes(q.shape[0], max_row_keys))
+    scratch = torch.empty(
+        max(1, (scratch_bytes + 7) // 8), dtype=torch.int64, device=q.device
+    )
+    module.run(
+        selected,
+        q,
+        compressed_keys,
+        row_starts,
+        row_ends,
+        query_positions,
+        sequence_lengths_for_rows,
+        max_row_keys,
+        scratch,
+    )
