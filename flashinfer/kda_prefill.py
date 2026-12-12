@@ -666,6 +666,16 @@ def _is_token_row_strided_cuda_tensor(
     )
 
 
+def _supports_cute_beta_layout(beta: torch.Tensor) -> bool:
+    """Whether [B, T, H] beta can be flattened without moving token rows."""
+    _, tokens, heads = beta.shape
+    return beta.is_contiguous() or (
+        beta.stride(-1) == 1
+        and beta.stride(-2) >= heads
+        and (beta.shape[0] == 1 or beta.stride(0) == tokens * beta.stride(1))
+    )
+
+
 def _is_state_pool_tensor(
     tensor: Optional[torch.Tensor],
     *,

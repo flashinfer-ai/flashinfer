@@ -56,6 +56,7 @@ _BT16_BASELINE = dict(
     has_state_indices=False,
     has_checkpoint_state_indices=False,
     mode=None,
+    strided_beta=False,
 )
 _BT16_ALTERNATES = dict(
     dtype=cutlass.Float16,
@@ -69,6 +70,7 @@ _BT16_ALTERNATES = dict(
     has_state_indices=True,
     has_checkpoint_state_indices=True,
     mode="engine",
+    strided_beta=True,
 )
 
 

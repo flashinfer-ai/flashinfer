@@ -431,6 +431,7 @@ def _stateless(
         has_state_ckpt=ck is not None,
         has_state_indices=False,
         has_checkpoint_state_indices=False,
+        strided_beta=not beta.is_contiguous(),
     )
     ckpt_kwargs = {}
     if ck is not None:
