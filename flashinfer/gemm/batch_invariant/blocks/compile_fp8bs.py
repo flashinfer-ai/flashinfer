@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """Compile wrapper for the block-scale fp8 GEMM (the class ``gemm.e4m3.kblock128`` behind
-:func:`flashinfer.gemm_fp8_nt_groupwise`): one TVM-FFI object per (compile-time knobs, output format) with dynamic
+:func:`flashinfer.gemm.gemm_fp8_nt_groupwise`): one TVM-FFI object per (compile-time knobs, output format) with dynamic
 M, N, K, the persistent grid, swizzle size and raster order Int32 arguments of the call (``blocks/scheduler.py``); cache module ``batch_invariant_gemm_fp8_blockscale`` in FlashInfer's CuTe-DSL disk cache (its own module: an edit to
 the block-scale body leaves the dense and the block-scaled modules' objects valid and vice versa). Operand conventions:
 A (M, K) and B (N, K) e4m3 with K contiguous (the NT operator's row-major weight), SFA (M, K / 128) and SFB
