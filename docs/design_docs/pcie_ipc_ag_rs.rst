@@ -48,7 +48,7 @@ visit peer destinations in cyclic order. Enum names and values remain stable.
      - Schedule and intended tradeoff
    * - AG ``FLAT_PUSH``
      - 4
-     - Load a local pack once, push it directly to each peer, synchronize once, then materialize peer shards from local staging. Low synchronization overhead is useful for small shards.
+     - Load a local pack once, push it directly to each peer, synchronize once, then materialize peer shards from local staging. Low synchronization overhead targets small shards; the seed does not select it, but ``tune()`` measures it.
    * - AG ``RECURSIVE_DOUBLING``
      - 2, 4, 8
      - Exchange accumulated shards with one XOR peer per pass, using SM load/store. More pass barriers, with less traffic across the slow boundary on ordered 4+4 TP8.
