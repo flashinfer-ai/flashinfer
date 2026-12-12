@@ -2512,6 +2512,33 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
             published = (slab != -1).any(dim=1)
             assert torch.equal(published, torch.tensor(valid, device=_DEV) > 8192)
 
+    if 32 < rows <= _host._sm_count() // 2:
+        # At this length the sampler takes eight scores every 680 columns.
+        # Force a first bracket of 64 scores and a lower bracket that can
+        # underfill, fit, or overflow. Include a winner in the scalar tail.
+        n, stride = 131075, 680
+        lengths.zero_()
+        lengths[0] = n
+        valid = _row_valid_lens([n] + [0] * (batch - 1), rows, next_n, 1, width)
+        target = next_n - 1
+        row = logits[target]
+        sample = torch.arange(16, device=_DEV)[:, None] * stride + torch.arange(
+            8, device=_DEV
+        )
+        for extra in (0, 4096, 16000):
+            row[:n].zero_()
+            row[n:] = 3e38
+            row[sample[:8]] = 10
+            row[sample[8:]] = 2
+            gaps = torch.arange(extra, device=_DEV)
+            row[gaps // (stride - 8) * stride + 8 + gaps % (stride - 8)] = 5
+            row[n - 1] = 6
+            slab.fill_(-1)
+            graph.replay()
+            assert (slab[target, 1::2] != -1).sum() == 64
+            _check_varlen_rows(logits, indices, valid, k)
+            assert not workspace[:first].any()
+
 
 @requires_gvr2
 def test_gvr2_hint_free_cuda_graph_replay():

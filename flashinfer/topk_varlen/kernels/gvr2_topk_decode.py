@@ -1659,6 +1659,42 @@ class GvrMainKernel:
             _st_s_v2_u32(cb2 + ps * cutlass.Int32(8), C.u32_of_f32(xv), cutlass.Uint32(idx))
         return pos + cutlass.Int32(1)
 
+    @cute.jit
+    def _refill_local(self, x_addr, n, lower, tidx, cb2, s_scal):
+        """Stage the lower bracket, returning a count above capacity on overflow."""
+        if tidx == cutlass.Int32(0):
+            s_scal[0] = cutlass.Int32(0)
+        cute.arch.barrier()
+        atom = C.g2r_atom_f32(128, invariant=True)
+        line = cute.make_rmem_tensor((4,), cutlass.Float32)
+        end = n >> cutlass.Int32(2)
+        i = tidx
+        while i < end:
+            C.ld_g_f32x4(atom, x_addr, i, line)
+            for j in cutlass.range_constexpr(4):
+                if line[j] >= lower:
+                    slot = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
+                    if slot < cutlass.Int32(self.scpb):
+                        pos = i * cutlass.Int32(4) + cutlass.Int32(j)
+                        _st_s_v2_u32(
+                            cb2 + slot * cutlass.Int32(8), C.u32_of_f32(line[j]), cutlass.Uint32(pos)
+                        )
+                    else:
+                        # Once full, avoid issuing atomics for the rest of a dense row.
+                        i = end
+            i = i + cutlass.Int32(self.blk)
+        tail = (n & cutlass.Int32(-4)) + tidx
+        if tail < n:
+            value = C.ldg_f32(x_addr, tail)
+            if value >= lower:
+                slot = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
+                if slot < cutlass.Int32(self.scpb):
+                    _st_s_v2_u32(
+                        cb2 + slot * cutlass.Int32(8), C.u32_of_f32(value), cutlass.Uint32(tail)
+                    )
+        cute.arch.barrier()
+        return s_scal[0]
+
     # ------------------------------------------------------------------
     # two-predicate warp-ballot emit step (shared by P6 and both degen
     # emits): q1 winners to out[base1+p] p<cap1, q2 ties to out[base2+p]
@@ -3171,6 +3207,19 @@ class GvrMainKernel:
                     if valid != cutlass.Int32(0):
                         if complete != cutlass.Int32(0):
                             dga = cutlass.Int32(1)
+                    if cutlass.const_expr(self.local_split):
+                        # Only the last CTA is alive. On underfill, try one row read
+                        # before repeated full-row radix scans. A complete lower
+                        # bracket contains every winner; otherwise keep degen B.
+                        if k == cutlass.Int32(2048) and listN > cutlass.Int32(0) and listN < k:
+                            lower = s_tsh[0]
+                            if lower > cutlass.Float32(_NEG_INF) and lower < TF:
+                                count = self._refill_local(
+                                    x_addr, n, lower, tidx, cb2_pin, s_scal
+                                )
+                                if count >= k and count <= cutlass.Int32(SCPB):
+                                    listN = count
+                                    dga = cutlass.Int32(1)
                     if dga != cutlass.Int32(0):
                         # ---- degen A: narrowing over STAGED candidates ----
                         rlo = cutlass.Uint32(0)
