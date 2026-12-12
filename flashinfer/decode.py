@@ -1377,16 +1377,34 @@ def _batch_invariant_decode_causal(
     return True if q_len_per_req <= 1 or is_causal is None else bool(is_causal)
 
 
+# Host fields a failing plan may rebind before it raises. Device buffers that
+# captured graphs read are only written after validation.
+_PLAN_ROUTE_STATE = (
+    "_cudnn_auto",
+    "_backend",
+    "_use_tensor_cores",
+    "_use_token_head_sf",
+    "_block_tables",
+    "_user_block_tables",
+    "_max_kv_len",
+    "_page_size",
+)
+_UNSET = object()
+
+
 def _keep_route_on_failure(plan):
-    # A plan() that raises must leave the wrapper serving its previous plan:
-    # restore the route state it may already have changed.
+    # A plan that raises leaves the wrapper serving its previous plan.
     @functools.wraps(plan)
     def wrapper(self, *args, **kwargs):
-        saved = (self._cudnn_auto, getattr(self, "_use_token_head_sf", False))
+        saved = {k: getattr(self, k, _UNSET) for k in _PLAN_ROUTE_STATE}
         try:
             return plan(self, *args, **kwargs)
         except BaseException:
-            self._cudnn_auto, self._use_token_head_sf = saved
+            for k, v in saved.items():
+                if v is not _UNSET:
+                    setattr(self, k, v)
+                elif hasattr(self, k):
+                    delattr(self, k)
             raise
 
     return wrapper
@@ -2289,7 +2307,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
         return int(float_workspace_size), int(int_workspace_size)
 
     @flashinfer_api(trace=gqa_paged_decode_plan_trace)
-    @_keep_route_on_failure
     def plan(
         self,
         indptr: torch.Tensor,
@@ -2555,6 +2572,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._rope_scale = rope_scale
         self._rope_theta = rope_theta
 
+    @_keep_route_on_failure
     def _plan_impl(
         self,
         indptr: torch.Tensor,
@@ -3292,6 +3310,45 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 f"dtype; got q={q_data_type}, kv={kv_data_type}, o={o_data_type}."
             )
 
+        # Validate before the first write: a captured graph reads these buffers.
+        longest = int(kv_lens_arr_host.max())
+        if self._user_block_tables:
+            if self._block_tables.device != self.device:
+                raise ValueError(
+                    "cudnn decode backend requires block_tables on the wrapper "
+                    f"device ({self.device}), got {self._block_tables.device}"
+                )
+            required_pages = -(-longest // page_size)
+            if (
+                self._block_tables.shape[0] != batch_size
+                or self._block_tables.shape[1] < required_pages
+            ):
+                raise ValueError(
+                    "cudnn decode backend: block_tables "
+                    f"{tuple(self._block_tables.shape)} cannot hold every planned "
+                    f"sequence (need {(batch_size, required_pages)} for "
+                    f"max kv_len={longest}, page_size={page_size})."
+                )
+        else:
+            # cuDNN bakes max_seq_len_kv and the block-table width into the built
+            # graph, so bucket both: consecutive decode steps then replay one cached
+            # graph instead of rebuilding it every time the longest sequence grows.
+            max_kv_len = -(-longest // _CUDNN_DECODE_MAX_KV_BUCKET) * (
+                _CUDNN_DECODE_MAX_KV_BUCKET
+            )
+            max_pages = -(-max_kv_len // page_size)
+            table = self._cudnn_block_tables
+            if (
+                self.is_cuda_graph_enabled
+                and table is not None
+                and (table.shape[0] != batch_size or table.shape[1] < max_pages)
+            ):
+                raise ValueError(
+                    "cudnn decode backend: the auto-built block table "
+                    f"{tuple(table.shape)} is captured by the CUDA graph and cannot "
+                    f"grow to {(batch_size, max_pages)}; pass a fixed block_tables to "
+                    "plan() sized for the longest sequence the graph will see."
+                )
         self._page_size = page_size
         if self._cudnn_q_lens_shape != (batch_size, q_len_per_req):
             # CUDA-graph mode freezes both dimensions before reaching here.
@@ -3325,44 +3382,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
             kv_lens_arr_host.to(torch.int32), non_blocking=non_blocking
         )
 
-        max_kv_len = int(kv_lens_arr_host.max())
         if self._user_block_tables:
             # Caller-owned table: its width bounds the walk, so key the graph on it.
-            if self._block_tables.device != self.device:
-                raise ValueError(
-                    "cudnn decode backend requires block_tables on the wrapper "
-                    f"device ({self.device}), got {self._block_tables.device}"
-                )
-            required_pages = -(-max_kv_len // page_size)
-            if (
-                self._block_tables.shape[0] != batch_size
-                or self._block_tables.shape[1] < required_pages
-            ):
-                raise ValueError(
-                    "cudnn decode backend: block_tables "
-                    f"{tuple(self._block_tables.shape)} cannot hold every planned "
-                    f"sequence (need {(batch_size, required_pages)} for "
-                    f"max kv_len={max_kv_len}, page_size={page_size})."
-                )
             self._max_kv_len = self._block_tables.shape[1] * page_size
             return
 
-        # cuDNN bakes max_seq_len_kv and the block-table width into the built graph,
-        # so bucket both: consecutive decode steps then replay one cached graph
-        # instead of rebuilding it every time the longest sequence grows by a page.
-        max_kv_len = -(-max_kv_len // _CUDNN_DECODE_MAX_KV_BUCKET) * (
-            _CUDNN_DECODE_MAX_KV_BUCKET
-        )
-        max_pages = -(-max_kv_len // page_size)
-        table = self._cudnn_block_tables
         if table is None or table.shape[0] != batch_size or table.shape[1] < max_pages:
-            if self.is_cuda_graph_enabled and table is not None:
-                raise ValueError(
-                    "cudnn decode backend: the auto-built block table "
-                    f"{tuple(table.shape)} is captured by the CUDA graph and cannot "
-                    f"grow to {(batch_size, max_pages)}; pass a fixed block_tables to "
-                    "plan() sized for the longest sequence the graph will see."
-                )
             table = torch.zeros(
                 (batch_size, max_pages), dtype=torch.int32, device=self.device
             )
