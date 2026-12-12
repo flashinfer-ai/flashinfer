@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 import torch
 
@@ -78,8 +78,11 @@ def build_cudnn_frontend_bundle(
 
 
 @functools.cache
-def seed_cudnn_frontend_bundles() -> int:
-    """Install every bundled entry this process's cuDNN-FE accepts; returns how many were accepted."""
+def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
+    """Install every bundled entry cuDNN-FE accepts for ``device`` (default: current); returns how many.
+
+    Seeding is best effort: a cache that cannot be written leaves the kernels to compile as usual.
+    """
     try:
         from cudnn.frost import compiled_cache
     except ImportError:
@@ -88,6 +91,7 @@ def seed_cudnn_frontend_bundles() -> int:
         hasattr(compiled_cache, "read_entry") and hasattr(compiled_cache, "seed_entry")
     ):
         return 0
+    from ..jit.core import logger
     from ..jit.env import FLASHINFER_AOT_DIRS
     from ..utils import _configure_cudnn_compiled_cache
 
@@ -100,6 +104,11 @@ def seed_cudnn_frontend_bundles() -> int:
             continue
         for record in root.rglob("entry.json"):
             entry = compiled_cache.read_entry(record.parent)
-            if entry is not None and compiled_cache.seed_entry(*entry):
-                accepted += 1
+            if entry is None:
+                continue
+            try:
+                accepted += compiled_cache.seed_entry(*entry, device=device)
+            except OSError as e:
+                logger.warning("cuDNN-FE bundle seeding stopped: %s", e)
+                return accepted
     return accepted

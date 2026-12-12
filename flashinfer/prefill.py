@@ -4598,6 +4598,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._cudnn_paged_bounds: Optional[Tuple[int, int]] = None
         self._cudnn_qo_indptr_buffer: Optional[torch.Tensor] = None
         self._cudnn_class_qo_indptr: Optional[torch.Tensor] = None
+        self._cudnn_qo_offsets: Optional[torch.Tensor] = None
         # cuDNN < 9.27, single-token GQA batch with zero-length requests: the
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
@@ -5886,11 +5887,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._backend = planned_backend
 
         self._cudnn_paged_bounds = None
-        if (
+        paged_auto = (
             self._requested_backend == "auto"
             and self._backend == "cudnn"
             and get_compute_capability(self.device) in ((10, 0), (10, 3))
-        ):
+        )
+        if paged_auto:
             # Actual per-request lengths still drive masking and addressing.
             # Stable declared bounds and table capacity avoid a graph per step.
             # These buckets are qualified for Blackwell; Hopper keeps the exact
@@ -5911,27 +5913,30 @@ class BatchPrefillWithPagedKVCacheWrapper:
         # Short-chunk classes share one graph per class batch (padded rows are
         # empty). Caller-owned tables keep exact batches. Owned buffers hold
         # cudnn_rows: under CUDA graphs, every class this fixed batch can reach,
-        # so a replan into another class never moves a captured pointer.
+        # reserved even by a caller-owned plan, so no replan moves a captured
+        # pointer.
         cudnn_batch = cudnn_rows = batch_size
         if (
-            self._cudnn_paged_bounds is not None
-            and block_tables is None
+            paged_auto
             and head_dim_qk == head_dim_vo == 128
             and _cudnn_supports_device_split_count()
         ):
-            classes = {
-                q_bound: cudnn_class_batch(
+
+            def class_batch(q_bound: int) -> int:
+                return cudnn_class_batch(
                     batch_size,
                     q_bound,
                     num_qo_heads,
                     num_kv_heads,
                     get_device_sm_count(self.device),
                 )
-                for q_bound in (64, 128, self._cudnn_paged_bounds[0])
-            }
-            cudnn_batch = classes[self._cudnn_paged_bounds[0]]
+
+            if self._cudnn_paged_bounds is not None and block_tables is None:
+                cudnn_batch = class_batch(self._cudnn_paged_bounds[0])
             cudnn_rows = (
-                max(classes.values()) if self.is_cuda_graph_enabled else cudnn_batch
+                max(cudnn_batch, class_batch(64), class_batch(128))
+                if self.is_cuda_graph_enabled
+                else cudnn_batch
             )
 
         # Resolve auto before staging backend-specific metadata. A cuDNN call
@@ -6516,6 +6521,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 self._cudnn_q_lens_buffer is None
                 or self._cudnn_q_lens_buffer.shape[0] < cudnn_rows
             ):
+                if self.is_cuda_graph_enabled and self._cudnn_q_lens_buffer is not None:
+                    raise ValueError("captured cuDNN query lengths cannot grow")
                 self._cudnn_q_lens_buffer = torch.empty(
                     cudnn_rows, dtype=torch.int32, device=self.device
                 )
@@ -6542,7 +6549,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 padded = self._cudnn_class_qo_indptr = torch.empty(
                     cudnn_rows + 1, dtype=torch.int32, device=self.device
                 )
-            if padded is not None:
+            # Eager plans drop a class buffer they no longer use; a CUDA-graph
+            # wrapper keeps refreshing it for the captures that hold it.
+            if padded is not None and (
+                cudnn_rows > batch_size or self.is_cuda_graph_enabled
+            ):
                 padded[: batch_size + 1].copy_(
                     self._qo_indptr_buf[: batch_size + 1], non_blocking=non_blocking
                 )
@@ -6552,6 +6563,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     ),
                     non_blocking=non_blocking,
                 )
+            self._cudnn_qo_offsets = (
+                padded[: cudnn_batch + 1]
+                if cudnn_batch > batch_size
+                else self._qo_indptr_buf
+            )
             # Retained-metadata maintenance refreshes an owned table that an
             # earlier capture may hold, but only a cuDNN plan creates one.
             if block_tables is None and (
@@ -6623,9 +6639,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         self._max_q_len,
                         self._max_kv_len,
                     )
-                    qo_offsets = self._qo_indptr_buf
-                    if cudnn_batch > batch_size:
-                        qo_offsets = self._cudnn_class_qo_indptr[: cudnn_batch + 1]
+                    qo_offsets = self._cudnn_qo_offsets
                     metadata = _PrefillMetadata(
                         graph_q,
                         graph_kv,
@@ -7497,8 +7511,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     q_scale=q_scale,
                     k_scale=k_scale,
                     v_scale=v_scale,
-                    batch_offsets_q=self._qo_indptr_buf,
-                    batch_offsets_stats=self._qo_indptr_buf if return_lse else None,
+                    batch_offsets_q=self._cudnn_qo_offsets,
+                    batch_offsets_stats=self._cudnn_qo_offsets if return_lse else None,
                     batch_offsets_units="tokens",
                     window_left=window_left if window_left >= 0 else None,
                     out=out,

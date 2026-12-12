@@ -46,6 +46,35 @@ def precompile_cudnn_paged_prefill(
 
     Steps that the auto backend routes away from cuDNN compile nothing here. Call it
     once per worker, after the cuDNN compiled cache is configured, before serving.
+
+    Parameters
+    ----------
+    num_qo_heads : int
+        Query/output heads of the served model, as passed to ``plan``.
+    num_kv_heads : int
+        Key/value heads; must divide ``num_qo_heads``.
+    head_dim : int
+        Head dimension of Q, K and V.
+    page_size : int
+        Tokens per KV-cache page.
+    dtype : torch.dtype
+        Q and KV-cache dtype. Default ``torch.bfloat16``.
+    kv_layout : str
+        ``"HND"`` (default) or ``"NHD"``, as passed to the wrapper.
+    causal : bool
+        Whether the served attention is causal. Default ``True``.
+    kv_len : int
+        KV length that short-chunk steps read. Default ``8192``.
+    steps : Sequence[Tuple[int, int]]
+        ``(batch, query tokens per request)`` pairs to plan and run. The default
+        covers batch one and the short-chunk classes, then fresh prompts.
+    device : Optional[torch.device]
+        Device to compile for. Default: the current CUDA device.
+
+    Returns
+    -------
+    Dict[Tuple[int, int], str]
+        The backend ``backend="auto"`` chose for each step.
     """
     import flashinfer
 

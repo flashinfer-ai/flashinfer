@@ -471,6 +471,136 @@ def test_captured_class_graph_replans_within_retained_buffers():
     assert other._cudnn_plan.exact_keys[True] == key
 
 
+def _short_chunk_step(qs, ks, page, hq, hk, dim, dtype, indices):
+    pages = [(n + page - 1) // page for n in ks]
+    pptr = [0] + torch.tensor(pages).cumsum(0).tolist()
+    args = (
+        torch.tensor([0] + torch.tensor(qs).cumsum(0).tolist(), dtype=torch.int32),
+        torch.tensor(pptr, dtype=torch.int32),
+        indices[: pptr[-1]],
+        torch.tensor([(n - 1) % page + 1 for n in ks], dtype=torch.int32),
+        hq,
+        hk,
+        dim,
+        page,
+    )
+    kwargs = dict(
+        causal=True, q_data_type=dtype, seq_lens=torch.tensor(ks, dtype=torch.int32)
+    )
+    q = torch.randn(sum(qs), hq, dim, device="cuda", dtype=dtype)
+    return args, kwargs, q, pptr
+
+
+def _fa2_reference(args, kwargs, q, kv, **run_kwargs):
+    ref = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(512 << 20, dtype=torch.uint8, device="cuda"), "HND", backend="fa2"
+    )
+    ref.plan(*args, **kwargs)
+    return ref.run(q, kv, **run_kwargs)
+
+
+def test_caller_owned_capture_survives_class_replan():
+    """A capture planned on caller-owned tables replays the lengths of a later class-padded owned plan."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    torch.manual_seed(1801)
+    dtype, page, hq, hk, dim = torch.bfloat16, 16, 32, 8, 128
+    ks = [9000, 16000, 8200]
+    capacity = sum((n + page - 1) // page for n in ks)
+    kv = torch.randn(capacity, 2, hk, page, dim, device="cuda", dtype=dtype)
+    indices = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+    args, kwargs, q, pptr = _short_chunk_step(
+        [48, 64, 17], ks, page, hq, hk, dim, dtype, indices
+    )
+    table = torch.zeros(3, 16384 // page, dtype=torch.int32, device="cuda")
+    for i in range(3):
+        table[i, : pptr[i + 1] - pptr[i]] = indices[pptr[i] : pptr[i + 1]]
+    wrapper = _graph_wrapper(3, capacity, max_total_num_rows=3 * 128)
+    wrapper.plan(*args, **kwargs, block_tables=table)
+    assert wrapper._backend == "cudnn"
+    q_lens = wrapper._cudnn_q_lens_buffer.data_ptr()
+    static_q = torch.zeros(3 * 64, hq, dim, device="cuda", dtype=dtype)
+    static_q[: q.shape[0]].copy_(q)
+    out = torch.empty_like(static_q)
+    wrapper.run(static_q[: q.shape[0]], kv, out=out[: q.shape[0]])
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        wrapper.run(static_q[: q.shape[0]], kv, out=out[: q.shape[0]])
+    # Same pages, new query lengths, wrapper-owned tables: a padded class plan.
+    args, kwargs, q2, _ = _short_chunk_step(
+        [64, 3, 40], ks, page, hq, hk, dim, dtype, indices
+    )
+    wrapper.plan(*args, **kwargs)
+    assert wrapper._cudnn_plan.metadata.actual_seq_lens_q.shape[0] > 3
+    assert wrapper._cudnn_q_lens_buffer.data_ptr() == q_lens
+    static_q[: q2.shape[0]].copy_(q2)
+    out.fill_(torch.nan)
+    capture.replay()
+    torch.testing.assert_close(
+        out[: q2.shape[0]],
+        _fa2_reference(args, kwargs, q2, kv),
+        atol=0.02,
+        rtol=0.02,
+    )
+
+
+def test_eager_batch_grows_past_its_class():
+    """An eager wrapper plans a class-padded batch, then an exact batch larger than that class."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    torch.manual_seed(1811)
+    dtype, page, hq, hk, dim = torch.bfloat16, 16, 32, 8, 128
+    capacity = 17 * (8704 // page)
+    kv = torch.randn(capacity, 2, hk, page, dim, device="cuda", dtype=dtype)
+    indices = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(512 << 20, dtype=torch.uint8, device="cuda"), "HND", backend="auto"
+    )
+    for qs, ks in (
+        ([48, 64, 17], [9000, 8600, 8200]),
+        ([64] * 17, [8192 + 29 * i for i in range(17)]),
+    ):
+        args, kwargs, q, _ = _short_chunk_step(
+            qs, ks, page, hq, hk, dim, dtype, indices
+        )
+        wrapper.plan(*args, **kwargs)
+        assert wrapper._backend == "cudnn"
+        torch.testing.assert_close(
+            wrapper.run(q, kv),
+            _fa2_reference(args, kwargs, q, kv),
+            atol=0.02,
+            rtol=0.02,
+        )
+
+
+def test_scaled_run_on_a_class_padded_plan():
+    """A non-identity scale takes the direct cuDNN call; it must use the class offsets of a padded plan."""
+    _skip_unless_blackwell_runtime()
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
+    torch.manual_seed(1823)
+    dtype, page, hq, hk, dim = torch.bfloat16, 16, 32, 8, 128
+    ks = [9000, 12000, 8200]
+    capacity = sum((n + page - 1) // page for n in ks)
+    kv = torch.randn(capacity, 2, hk, page, dim, device="cuda", dtype=dtype)
+    indices = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+    args, kwargs, q, _ = _short_chunk_step(
+        [48, 17, 64], ks, page, hq, hk, dim, dtype, indices
+    )
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(512 << 20, dtype=torch.uint8, device="cuda"), "HND", backend="auto"
+    )
+    wrapper.plan(*args, **kwargs)
+    assert wrapper._backend == "cudnn"
+    assert wrapper._cudnn_plan.metadata.actual_seq_lens_q.shape[0] > 3
+    out, lse = wrapper.run(q, kv, q_scale=0.5, return_lse=True)
+    ref, ref_lse = _fa2_reference(args, kwargs, q, kv, q_scale=0.5, return_lse=True)
+    torch.testing.assert_close(out, ref, atol=0.02, rtol=0.02)
+    torch.testing.assert_close(lse, ref_lse, atol=0.02, rtol=0.02)
+
+
 def test_precompile_covers_later_requests():
     """After warmup, requests of other lengths, batches and KV extents compile no cuDNN-FE kernel."""
     _skip_unless_blackwell_runtime()
