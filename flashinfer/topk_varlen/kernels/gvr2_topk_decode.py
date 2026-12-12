@@ -1696,6 +1696,39 @@ class GvrMainKernel:
         cute.arch.barrier()
         return s_scal[0]
 
+    @cute.jit
+    def _merge_slab(self, addr, count, tidx, threshold, scale, fromg, cb2, hist):
+        """Overlap independent reads while the last Hopper CTA rebuilds the histogram."""
+        # Six 1024-entry stripes cover the usual ~4K candidates in one
+        # iteration without the register cost of staging the entire 8K slab.
+        stripes = 6
+        i = tidx
+        while i < count:
+            values = cute.make_rmem_tensor((stripes,), cutlass.Int32)
+            indices = cute.make_rmem_tensor((stripes,), cutlass.Int32)
+            for off in cutlass.range_constexpr(stripes):
+                src = i + cutlass.Int32(off * self.blk)
+                vx = cutlass.Int32(0)
+                vy = cutlass.Int32(0)
+                if src < count:
+                    vx, vy = C._ldcg_v2_i32(addr + cutlass.Int64(src) * cutlass.Int64(8))
+                values[off] = vx
+                indices[off] = vy
+            for off in cutlass.range_constexpr(stripes):
+                dst = i + cutlass.Int32(off * self.blk)
+                if dst < count:
+                    if fromg == cutlass.Int32(0):
+                        _st_s_v2_u32(
+                            cb2 + dst * cutlass.Int32(8),
+                            cutlass.Uint32(values[off]),
+                            cutlass.Uint32(indices[off]),
+                        )
+                    bucket = C.f2s_rz((C.f32_of_i32(values[off]) - threshold) * scale)
+                    if bucket > cutlass.Int32(self.nbs - 1):
+                        bucket = cutlass.Int32(self.nbs - 1)
+                    _red_shared_add1(hist + (bucket << cutlass.Int32(2)))
+            i = i + cutlass.Int32(stripes * self.blk)
+
     # ------------------------------------------------------------------
     # two-predicate warp-ballot emit step (shared by P6 and both degen
     # emits): q1 winners to out[base1+p] p<cap1, q2 ties to out[base2+p]
@@ -2823,6 +2856,12 @@ class GvrMainKernel:
                             if total > cutlass.Int32(SCPB):
                                 fromg = cutlass.Int32(1)
                             i = tidx
+                            if cutlass.const_expr(self.hopper_split and self.blk == 1024):
+                                if local_row == cutlass.Int32(0):
+                                    self._merge_slab(
+                                        gbuf_row, listN, tidx, TF, SC, fromg, cb2_pin, hb_pin
+                                    )
+                                    i = listN  # only local rows need the scalar loop
                             while i < listN:
                                 gvx = cutlass.Int32(0)
                                 if local_row != cutlass.Int32(0):

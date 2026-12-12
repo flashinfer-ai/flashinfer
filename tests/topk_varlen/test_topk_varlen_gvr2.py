@@ -2517,6 +2517,27 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
             published = (slab != -1).any(dim=1)
             assert torch.equal(published, torch.tensor(valid, device=_DEV) > 8192)
 
+    if rows <= _host._sm_count() // 2:
+        # A high plateau fixes the candidate count. Scatter mandatory winners
+        # through the input and exercise partial second and third merge tiles.
+        n = 16385
+        lengths.zero_()
+        lengths[0] = n
+        valid = _row_valid_lens([n] + [0] * (batch - 1), rows, next_n, 1, width)
+        target = next_n - 1
+        for count in (6143, 6144, 6145, 8192, 8193, 12289):
+            logits[target, :count] = 2
+            logits[target, :count:31] = 3
+            logits[target, count - 1] = 4
+            logits[target, count:n] = -1
+            logits[target, n:] = 3e38
+            slab.fill_(-1)
+            indices.fill_(-2)
+            graph.replay()
+            assert (slab[target, 1::2] != -1).sum() == count
+            _check_varlen_rows(logits, indices, valid, k)
+            assert not workspace[:first].any()
+
     if 32 < rows <= _host._sm_count() // 2:
         # At this length the sampler takes eight scores every 680 columns.
         # Force a first bracket of 64 scores and a lower bracket that can
