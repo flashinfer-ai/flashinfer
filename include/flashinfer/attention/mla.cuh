@@ -55,7 +55,12 @@ struct SharedStorageQKVO {
   union {
     struct {
       alignas(16) DTypeQ q_smem_nope[CTA_TILE_Q * HEAD_DIM_CKV];
+#ifdef _WIN32
+      // HEAD_DIM_KPE is 0 for no-PE MLA; MSVC rejects the zero-length array that GCC accepts.
+      alignas(16) DTypeQ q_smem_pe[CTA_TILE_Q * (HEAD_DIM_KPE > 0 ? HEAD_DIM_KPE : 1)];
+#else
       alignas(16) DTypeQ q_smem_pe[CTA_TILE_Q * HEAD_DIM_KPE];
+#endif
       alignas(16) DTypeKV ckv_smem[NUM_STAGES][CTA_TILE_KV * HEAD_DIM_CKV];
       alignas(16) DTypeKV
           kpe_p_smem[NUM_STAGES]
