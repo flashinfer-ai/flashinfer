@@ -18,15 +18,10 @@ import gc
 import pytest
 import torch
 
-try:
-    import cutlass.cute as cute
-
-    if not hasattr(cute, "FastDivmodDivisorV2") and hasattr(cute, "FastDivmodDivisor"):
-        cute.FastDivmodDivisorV2 = cute.FastDivmodDivisor
-except ImportError:
-    pass
-
-from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+from flashinfer import (
+    BatchPrefillWithPagedKVCacheWrapper,
+    BatchPrefillWithRaggedKVCacheWrapper,
+)
 
 
 def _make_batch(
@@ -209,28 +204,72 @@ def test_plan_wrapper_deallocation_overlap():
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
-def test_wrapper_double_buffers():
+@pytest.mark.parametrize("backend", ["fa2"])
+def test_plan_async_double_buffer_overlap_ragged(backend):
     dev = torch.device("cuda:0")
-    workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=dev)
-    wrapper = BatchPrefillWithPagedKVCacheWrapper(workspace, "NHD")
+    num_qo_heads, num_kv_heads, head_dim = 16, 8, 128
 
-    # Double buffers are pre-allocated pinned CPU memory
-    assert len(wrapper._pin_memory_int_workspace_buffers) == 2
-    assert len(wrapper._pin_memory_copy_events) == 2
-    for buf in wrapper._pin_memory_int_workspace_buffers:
-        assert isinstance(buf, torch.Tensor)
-        assert buf.device.type == "cpu"
-        assert buf.is_pinned()
+    def make_ragged(batch, q_len, kv_len):
+        qo_indptr = torch.arange(batch + 1, dtype=torch.int32) * q_len
+        kv_indptr = torch.arange(batch + 1, dtype=torch.int32) * kv_len
+        q = torch.randn(
+            batch * q_len, num_qo_heads, head_dim, dtype=torch.float16, device=dev
+        )
+        k = torch.randn(
+            batch * kv_len, num_kv_heads, head_dim, dtype=torch.float16, device=dev
+        )
+        v = torch.randn(
+            batch * kv_len, num_kv_heads, head_dim, dtype=torch.float16, device=dev
+        )
+        return q, k, v, qo_indptr, kv_indptr
 
-    # Active buffer points to slot 0 initially
-    assert (
-        wrapper._pin_memory_int_workspace_buffer
-        is wrapper._pin_memory_int_workspace_buffers[0]
+    q_a, k_a, v_a, qo_indptr_a, kv_indptr_a = make_ragged(
+        batch=8, q_len=64, kv_len=1024
     )
+    _, _, _, qo_indptr_b, kv_indptr_b = make_ragged(batch=1, q_len=1, kv_len=16)
+
+    workspace = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device=dev)
+    wrapper = BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD", backend=backend)
+
+    wrapper.plan(
+        qo_indptr_a,
+        kv_indptr_a,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        causal=True,
+        q_data_type=torch.float16,
+    )
+    ref = wrapper.run(q_a, k_a, v_a)
+    torch.cuda.synchronize()
+
+    for _ in range(3):
+        torch.cuda._sleep(200_000_000)
+        wrapper.plan(
+            qo_indptr_a,
+            kv_indptr_a,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            causal=True,
+            q_data_type=torch.float16,
+        )
+        out = wrapper.run(q_a, k_a, v_a)
+        wrapper.plan(
+            qo_indptr_b,
+            kv_indptr_b,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            causal=True,
+            q_data_type=torch.float16,
+        )
+        torch.cuda.synchronize()
+        assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
 if __name__ == "__main__":
     test_plan_async_double_buffer_overlap("fa2")
     test_plan_wrapper_deallocation_overlap()
-    test_wrapper_double_buffers()
+    test_plan_async_double_buffer_overlap_ragged("fa2")
     print("All tests in test_batch_prefill_plan_race.py passed!")

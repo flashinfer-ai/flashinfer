@@ -4106,7 +4106,82 @@ def _blackwell_ragged_auto_upgrade(
     return None
 
 
-class BatchPrefillWithPagedKVCacheWrapper:
+class _PinnedPlanBufferMixin:
+    """Pinned host staging for the int planner workspace (issue #6533).
+
+    ``plan()`` copies this host buffer to the device asynchronously. Two slots
+    alternate, and an event per slot records when that slot's copy is queued,
+    so ``plan()`` never overwrites a host buffer a queued copy still reads.
+    The second slot is allocated on first reuse, so a wrapper that is planned
+    once (for example one per CUDA graph bucket) pins one buffer, not two.
+    """
+
+    def _alloc_pinned_plan_buffer(self) -> torch.Tensor:
+        return torch.empty(
+            self._int_workspace_buffer.shape,
+            dtype=self._int_workspace_buffer.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+
+    def _reset_pinned_plan_buffers(self) -> None:
+        self._pin_memory_int_workspace_buffers = [
+            self._alloc_pinned_plan_buffer(),
+            None,
+        ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
+
+    def _init_pinned_plan_buffers(self) -> None:
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._reset_pinned_plan_buffers()
+
+    def _wait_for_pinned_plan_copies(self) -> None:
+        # A wrapper made without __init__ has no events yet.
+        for ev in getattr(self, "_pin_memory_copy_events", ()):
+            if not ev.query():
+                ev.synchronize()
+
+    def _acquire_pinned_plan_buffer(self) -> Tuple[int, torch.Tensor]:
+        """Return the next slot index and its pinned buffer, safe to overwrite."""
+        buf_idx = self._pin_buffer_idx % 2
+        ev = self._pin_memory_copy_events[buf_idx]
+        if not ev.query():
+            ev.synchronize()
+        pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+        if pin_buf is None:
+            pin_buf = self._alloc_pinned_plan_buffer()
+            self._pin_memory_int_workspace_buffers[buf_idx] = pin_buf
+        self._pin_memory_int_workspace_buffer = pin_buf
+        return buf_idx, pin_buf
+
+    def _record_pinned_plan_copy(self, buf_idx: int) -> None:
+        self._pin_memory_copy_events[buf_idx].record(
+            torch.cuda.current_stream(self.device)
+        )
+        self._pin_buffer_idx += 1
+
+    def __del__(self) -> None:
+        try:
+            # cudaEventQuery is not allowed while a CUDA graph capture is
+            # active and would invalidate it, so skip the wait in that case.
+            if (
+                hasattr(torch.cuda, "is_current_stream_capturing")
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                self._wait_for_pinned_plan_copies()
+        except Exception:
+            pass
+
+
+class BatchPrefillWithPagedKVCacheWrapper(_PinnedPlanBufferMixin):
     r"""Wrapper class for prefill/append attention with a paged KV cache for a batch of
     requests.
 
@@ -4504,23 +4579,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
         # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (issue #6533)
-        self._pin_memory_int_workspace_buffers = [
-            torch.empty(
-                self._int_workspace_buffer.shape,
-                dtype=self._int_workspace_buffer.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(2)
-        ]
-        with torch.cuda.device(self.device):
-            self._pin_memory_copy_events = [
-                torch.cuda.Event(enable_timing=False) for _ in range(2)
-            ]
-        self._pin_buffer_idx = 0
-        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
-            0
-        ]
+        self._init_pinned_plan_buffers()
         self._use_cuda_graph = use_cuda_graph
         if use_cuda_graph:
             if not torch.is_tensor(qo_indptr_buf):
@@ -4656,25 +4715,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._cudnn_prepared = None
         self._cudnn_prepared_cache.clear()
         self._int_workspace_buffer = int_workspace_buffer
-        # Wait for in-flight copies from the old pinned buffers. A wrapper made
-        # without __init__ has no events yet.
-        for ev in getattr(self, "_pin_memory_copy_events", ()):
-            if not ev.query():
-                ev.synchronize()
-        self._pin_memory_int_workspace_buffers = [
-            torch.empty(
-                self._int_workspace_buffer.shape,
-                dtype=self._int_workspace_buffer.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(2)
-        ]
+        # Wait for in-flight copies from the old pinned buffers.
+        self._wait_for_pinned_plan_copies()
         # The events from __init__ stay valid: the device does not change here.
-        self._pin_buffer_idx = 0
-        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
-            0
-        ]
+        self._reset_pinned_plan_buffers()
 
     def _determine_auto_backend(
         self,
@@ -6281,12 +6325,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 kv_lens_arr_host = kv_lens_arr_host.to(
                     paged_kv_indptr.dtype
                 ).contiguous()
-            buf_idx = self._pin_buffer_idx % 2
-            ev = self._pin_memory_copy_events[buf_idx]
-            if not ev.query():
-                ev.synchronize()
-            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
-            self._pin_memory_int_workspace_buffer = pin_buf
+            buf_idx, pin_buf = self._acquire_pinned_plan_buffer()
             args = [
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
@@ -6332,10 +6371,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     # A later builder may fail and discard this staged pinned
                     # buffer while the planner's H2D copy is still in flight.
                     torch.cuda.current_stream(self.device).synchronize()
-            self._pin_memory_copy_events[buf_idx].record(
-                torch.cuda.current_stream(self.device)
-            )
-            self._pin_buffer_idx += 1
+            self._record_pinned_plan_copy(buf_idx)
             if getattr(self, "_verify_fa2_capture", False) and (
                 accepted._cached_module is not self._cached_module
                 or list(accepted._plan_info) != list(self._plan_info)
@@ -7652,7 +7688,7 @@ def _compute_mask_indptr(
     return mask_indptr
 
 
-class BatchPrefillWithRaggedKVCacheWrapper:
+class BatchPrefillWithRaggedKVCacheWrapper(_PinnedPlanBufferMixin):
     r"""Wrapper class for prefill/append attention with a ragged (tensor) KV cache for a
     batch of requests.
 
@@ -7978,23 +8014,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
         # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (issue #6533)
-        self._pin_memory_int_workspace_buffers = [
-            torch.empty(
-                self._int_workspace_buffer.shape,
-                dtype=torch.uint8,
-                pin_memory=True,
-                device="cpu",
-            )
-            for _ in range(2)
-        ]
-        with torch.cuda.device(self.device):
-            self._pin_memory_copy_events = [
-                torch.cuda.Event(enable_timing=False) for _ in range(2)
-            ]
-        self._pin_buffer_idx = 0
-        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
-            0
-        ]
+        self._init_pinned_plan_buffers()
         self._use_cuda_graph = use_cuda_graph
         # Set once an explicit-CUTLASS plan exists: `fmha_varlen_plan` allocates
         # fresh work-index buffers per call, so in CUDA-graph mode the first
@@ -8091,25 +8111,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._cudnn_prepared = None
         self._cudnn_prepared_cache.clear()
         self._int_workspace_buffer = int_workspace_buffer
-        # Wait for in-flight copies from the old pinned buffers. A wrapper made
-        # without __init__ has no events yet.
-        for ev in getattr(self, "_pin_memory_copy_events", ()):
-            if not ev.query():
-                ev.synchronize()
-        self._pin_memory_int_workspace_buffers = [
-            torch.empty(
-                self._int_workspace_buffer.shape,
-                dtype=self._int_workspace_buffer.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            for _ in range(2)
-        ]
+        # Wait for in-flight copies from the old pinned buffers.
+        self._wait_for_pinned_plan_copies()
         # The events from __init__ stay valid: the device does not change here.
-        self._pin_buffer_idx = 0
-        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
-            0
-        ]
+        self._reset_pinned_plan_buffers()
 
     @flashinfer_api
     def plan(
@@ -9213,12 +9218,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             "cutile",
         ):
             assert self._cached_module is not None, "cached module is not initialized"
-            buf_idx = self._pin_buffer_idx % 2
-            ev = self._pin_memory_copy_events[buf_idx]
-            if not ev.query():
-                ev.synchronize()
-            pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
-            self._pin_memory_int_workspace_buffer = pin_buf
+            buf_idx, pin_buf = self._acquire_pinned_plan_buffer()
 
             args = [
                 self._float_workspace_buffer,
@@ -9262,10 +9262,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._plan_info = self._cached_module.plan(
                 *args,
             )
-            self._pin_memory_copy_events[buf_idx].record(
-                torch.cuda.current_stream(self.device)
-            )
-            self._pin_buffer_idx += 1
+            self._record_pinned_plan_copy(buf_idx)
 
         _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
 
