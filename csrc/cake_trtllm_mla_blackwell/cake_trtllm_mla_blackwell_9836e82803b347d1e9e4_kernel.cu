@@ -429,7 +429,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
             const int exchange_idx = n_half * 64 + my_row;
             const int quarter_lane = warp % 4 * 32;
             int softmax_tile_cursor = 0;
-            float seed_zero[4];
+            alignas(8) float seed_zero[4];
             #pragma unroll
             for (int seed_i = 0; seed_i < 4; seed_i++) {
                 seed_zero[seed_i] = 0.0f;
@@ -481,7 +481,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int s_off = ((phase != 0) ? 64 : 0);
                     int s_base = taddr + (unsigned int)s_off + (unsigned int)(quarter_lane << 16);
-                    float sv[64];
+                    alignas(8) float sv[64];
                     float tile_max = -CUDART_INF_F;
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
@@ -651,7 +651,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     int _parity_stats_empty = (int)((unsigned int)(softmax_tile_cursor + tile) / 2 % 2) ^ 1;
                     mbarrier_wait(stats_empty_addr + (_stage_stats_empty) * 8, _parity_stats_empty);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float meta[4];
+                    alignas(8) float meta[4];
                     meta[0] = row_sum_val;
                     meta[1] = row_max_val;
                     meta[2] = acc_scale;
@@ -665,7 +665,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     int _parity_p_empty = (int)((unsigned int)(softmax_tile_cursor + tile) / 2 % 2) ^ 1;
                     mbarrier_wait(p_empty_addr + (_stage_p_empty) * 8, _parity_p_empty);
                     const int p_row = my_row;
-                    unsigned int sv_bf16[32];
+                    alignas(8) unsigned int sv_bf16[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(sv[_lp*2 + 0], sv[_lp*2+1 + 0]));
@@ -746,7 +746,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     mbarrier_wait(stats_addr + (_stage_stats) * 8, _parity_stats);
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int meta_addr_1 = taddr + 384 + (unsigned int)(phase_1 * 8) + (unsigned int)(n_half_1 * 4) + (unsigned int)corr_row;
-                    float tmem_load[4];
+                    alignas(8) float tmem_load[4];
                     tmem_ld_x4(&tmem_load[0], meta_addr_1);
                     asm volatile("tcgen05.wait::ld.sync.aligned;");
                     final_sum_val = tmem_load[0];
@@ -765,7 +765,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                                 #pragma unroll
                                 for (int vs_local = 0; vs_local < 1; vs_local++) {
                                     int o_base = taddr + 128 + (unsigned int)(vs_local * 64) + (unsigned int)corr_row;
-                                    float _tmem_load_g4[64];
+                                    alignas(8) float _tmem_load_g4[64];
                                     #pragma unroll
                                     for (int c = 0; c < 64; c += 16) {
                                         tmem_ld_x16(&(_tmem_load_g4 + c)[0], o_base + c);
@@ -825,7 +825,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                             int o_base_epi = taddr + 128 + (unsigned int)(vs_local_1 * 64) + (unsigned int)corr_row;
                             #pragma unroll
                             for (int c_2 = 0; c_2 < 64; c_2 += 32) {
-                                float _tmem_load_4[32];
+                                alignas(8) float _tmem_load_4[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -834,12 +834,12 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                                 int gmem_base = o_offset + logical_vs * 64 + c_2;
                                 #pragma unroll
                                 for (int j = 0; j < 32; j += 8) {
-                                    float _scaled_0[8];
+                                    alignas(8) float _scaled_0[8];
                                     const float2 _scale2_3 = {inv_sum * output_scale, inv_sum * output_scale};
                                     #pragma unroll
                                     for (int _ls = 0; _ls < 4; _ls++)
                                         reinterpret_cast<float2*>(_scaled_0)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>((_tmem_load_4 + j))[_ls], _scale2_3);
-                                    unsigned int _packed_0[4];
+                                    alignas(8) unsigned int _packed_0[4];
                                     #pragma unroll
                                     for (int _lp = 0; _lp < 1; _lp++) {
                                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(_scaled_0[_lp*2 + 0], _scaled_0[_lp*2+1 + 0]));
@@ -868,7 +868,7 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                 }
                 if (seqlen_kv_b_1 <= 0) {
                     {
-                        unsigned int zero_words[4];
+                        alignas(8) unsigned int zero_words[4];
                         #pragma unroll
                         for (int w = 0; w < 4; w++) {
                             zero_words[w] = 0;
@@ -1042,14 +1042,12 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                             mbarrier_wait(p_full_addr + (_stage_p_full) * 8, _parity_p_full);
                             #pragma unroll
                             for (int pair = 0; pair < 2; pair++) {
-                                #pragma unroll
-                                for (int acc_stage = 0; acc_stage < ((UNSPLIT) ? 2 : 1); acc_stage++) {
-                                    mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
-                                    asm volatile("tcgen05.fence::after_thread_sync;");
-                                    int output_col_lo = 128 + acc_stage * 128;
-                                    int _mma_a_lo_lo = (((smem_p_addr) >> 4) & 0x3FFF) + (prev_phase * 4 + 2 * pair) * 256;
-                                    int _mma_b_lo_lo = ((((smem_vquarter_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
-                                    asm volatile(
+                                mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
+                                asm volatile("tcgen05.fence::after_thread_sync;");
+                                int output_col_lo = 128;
+                                int _mma_a_lo_lo = (((smem_p_addr) >> 4) & 0x3FFF) + (prev_phase * 4 + 2 * pair) * 256;
+                                int _mma_b_lo_lo = ((((smem_vquarter_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
+                                asm volatile(
                     "{\n\t"
                     ".reg .pred leader, p0, p1;\n\t"
                     ".reg .b32 adhi, bdhi, alo, blo, id, m0, m1, m2, m3, m4, m5, m6, m7;\n\t"
@@ -1073,14 +1071,11 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_lo), "r"(_mma_b_lo_lo), "r"((tmem_tmem_scratch + (output_col_lo))), "r"(((((pair == 0) ? first_pv : 0)) ? 0 : 1)) : "memory");
-                                }
-                                #pragma unroll
-                                for (int acc_stage_1 = 0; acc_stage_1 < ((UNSPLIT) ? 2 : 1); acc_stage_1++) {
-                                    asm volatile("tcgen05.fence::after_thread_sync;");
-                                    int output_col_hi = 128 + acc_stage_1 * 128;
-                                    int _mma_a_lo_hi = (((smem_p_addr) >> 4) & 0x3FFF) + (prev_phase * 4 + 2 * pair + 1) * 256;
-                                    int _mma_b_lo_hi = ((((smem_vquarter_hi_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
-                                    asm volatile(
+                                asm volatile("tcgen05.fence::after_thread_sync;");
+                                int output_col_hi = 128;
+                                int _mma_a_lo_hi = (((smem_p_addr) >> 4) & 0x3FFF) + (prev_phase * 4 + 2 * pair + 1) * 256;
+                                int _mma_b_lo_hi = ((((smem_vquarter_hi_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
+                                asm volatile(
                     "{\n\t"
                     ".reg .pred leader, p0, p1;\n\t"
                     ".reg .b32 adhi, bdhi, alo, blo, id, m0, m1, m2, m3, m4, m5, m6, m7;\n\t"
@@ -1104,10 +1099,9 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_hi), "r"(_mma_b_lo_hi), "r"((tmem_tmem_scratch + (output_col_hi))), "r"(((((0) ? first_pv : 0)) ? 0 : 1)) : "memory");
-                                    elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
-                                    mma_kv_stage += 1;
-                                    if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
-                                }
+                                elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
+                                mma_kv_stage += 1;
+                                if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                             }
                             first_pv = 0;
                             elect_commit_cg2_multicast(p_empty_addr + ((int)((unsigned int)(mma_tile_cursor + tile_2 - 2) % 2)) * 8, (uint16_t)(3));
@@ -1124,14 +1118,12 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                         mbarrier_wait(p_full_addr + (_stage_p_full_1) * 8, _parity_p_full_1);
                         #pragma unroll
                         for (int pair_1 = 0; pair_1 < 2; pair_1++) {
-                            #pragma unroll
-                            for (int acc_stage_2 = 0; acc_stage_2 < ((UNSPLIT) ? 2 : 1); acc_stage_2++) {
-                                mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
-                                asm volatile("tcgen05.fence::after_thread_sync;");
-                                int output_col_lo_1 = 128 + acc_stage_2 * 128;
-                                int _mma_a_lo_lo_1 = (((smem_p_addr) >> 4) & 0x3FFF) + (prev2_phase * 4 + 2 * pair_1) * 256;
-                                int _mma_b_lo_lo_1 = ((((smem_vquarter_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
-                                asm volatile(
+                            mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
+                            asm volatile("tcgen05.fence::after_thread_sync;");
+                            int output_col_lo_1 = 128;
+                            int _mma_a_lo_lo_1 = (((smem_p_addr) >> 4) & 0x3FFF) + (prev2_phase * 4 + 2 * pair_1) * 256;
+                            int _mma_b_lo_lo_1 = ((((smem_vquarter_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
+                            asm volatile(
                     "{\n\t"
                     ".reg .pred leader, p0, p1;\n\t"
                     ".reg .b32 adhi, bdhi, alo, blo, id, m0, m1, m2, m3, m4, m5, m6, m7;\n\t"
@@ -1155,14 +1147,11 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_lo_1), "r"(_mma_b_lo_lo_1), "r"((tmem_tmem_scratch + (output_col_lo_1))), "r"(((((pair_1 == 0) ? first_pv : 0)) ? 0 : 1)) : "memory");
-                            }
-                            #pragma unroll
-                            for (int acc_stage_3 = 0; acc_stage_3 < ((UNSPLIT) ? 2 : 1); acc_stage_3++) {
-                                asm volatile("tcgen05.fence::after_thread_sync;");
-                                int output_col_hi_1 = 128 + acc_stage_3 * 128;
-                                int _mma_a_lo_hi_1 = (((smem_p_addr) >> 4) & 0x3FFF) + (prev2_phase * 4 + 2 * pair_1 + 1) * 256;
-                                int _mma_b_lo_hi_1 = ((((smem_vquarter_hi_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
-                                asm volatile(
+                            asm volatile("tcgen05.fence::after_thread_sync;");
+                            int output_col_hi_1 = 128;
+                            int _mma_a_lo_hi_1 = (((smem_p_addr) >> 4) & 0x3FFF) + (prev2_phase * 4 + 2 * pair_1 + 1) * 256;
+                            int _mma_b_lo_hi_1 = ((((smem_vquarter_hi_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
+                            asm volatile(
                     "{\n\t"
                     ".reg .pred leader, p0, p1;\n\t"
                     ".reg .b32 adhi, bdhi, alo, blo, id, m0, m1, m2, m3, m4, m5, m6, m7;\n\t"
@@ -1186,10 +1175,9 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_hi_1), "r"(_mma_b_lo_hi_1), "r"((tmem_tmem_scratch + (output_col_hi_1))), "r"(((((0) ? first_pv : 0)) ? 0 : 1)) : "memory");
-                                elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
-                                mma_kv_stage += 1;
-                                if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
-                            }
+                            elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
+                            mma_kv_stage += 1;
+                            if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                         }
                         first_pv = 0;
                         elect_commit_cg2_multicast(p_empty_addr + ((int)((unsigned int)(mma_tile_cursor - 2) % 2)) * 8, (uint16_t)(3));
@@ -1203,14 +1191,12 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     mbarrier_wait(p_full_addr + (_stage_p_full_2) * 8, _parity_p_full_2);
                     #pragma unroll
                     for (int pair_2 = 0; pair_2 < 2; pair_2++) {
-                        #pragma unroll
-                        for (int acc_stage_4 = 0; acc_stage_4 < ((UNSPLIT) ? 2 : 1); acc_stage_4++) {
-                            mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
-                            asm volatile("tcgen05.fence::after_thread_sync;");
-                            int output_col_lo_2 = 128 + acc_stage_4 * 128;
-                            int _mma_a_lo_lo_2 = (((smem_p_addr) >> 4) & 0x3FFF) + (last_phase * 4 + 2 * pair_2) * 256;
-                            int _mma_b_lo_lo_2 = ((((smem_vquarter_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
-                            asm volatile(
+                        mbarrier_wait(kv_full_addr + (mma_kv_stage) * 8, _phase_kv_full);
+                        asm volatile("tcgen05.fence::after_thread_sync;");
+                        int output_col_lo_2 = 128;
+                        int _mma_a_lo_lo_2 = (((smem_p_addr) >> 4) & 0x3FFF) + (last_phase * 4 + 2 * pair_2) * 256;
+                        int _mma_b_lo_lo_2 = ((((smem_vquarter_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
+                        asm volatile(
                     "{\n\t"
                     ".reg .pred leader, p0, p1;\n\t"
                     ".reg .b32 adhi, bdhi, alo, blo, id, m0, m1, m2, m3, m4, m5, m6, m7;\n\t"
@@ -1234,14 +1220,11 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_lo_2), "r"(_mma_b_lo_lo_2), "r"((tmem_tmem_scratch + (output_col_lo_2))), "r"(((((pair_2 == 0) ? first_pv : 0)) ? 0 : 1)) : "memory");
-                        }
-                        #pragma unroll
-                        for (int acc_stage_5 = 0; acc_stage_5 < ((UNSPLIT) ? 2 : 1); acc_stage_5++) {
-                            asm volatile("tcgen05.fence::after_thread_sync;");
-                            int output_col_hi_2 = 128 + acc_stage_5 * 128;
-                            int _mma_a_lo_hi_2 = (((smem_p_addr) >> 4) & 0x3FFF) + (last_phase * 4 + 2 * pair_2 + 1) * 256;
-                            int _mma_b_lo_hi_2 = ((((smem_vquarter_hi_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
-                            asm volatile(
+                        asm volatile("tcgen05.fence::after_thread_sync;");
+                        int output_col_hi_2 = 128;
+                        int _mma_a_lo_hi_2 = (((smem_p_addr) >> 4) & 0x3FFF) + (last_phase * 4 + 2 * pair_2 + 1) * 256;
+                        int _mma_b_lo_hi_2 = ((((smem_vquarter_hi_addr) >> 4) & 0x3FFF) | 0x1000000) + (mma_kv_stage) * 512;
+                        asm volatile(
                     "{\n\t"
                     ".reg .pred leader, p0, p1;\n\t"
                     ".reg .b32 adhi, bdhi, alo, blo, id, m0, m1, m2, m3, m4, m5, m6, m7;\n\t"
@@ -1265,10 +1248,9 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_hi_2), "r"(_mma_b_lo_hi_2), "r"((tmem_tmem_scratch + (output_col_hi_2))), "r"(((((0) ? first_pv : 0)) ? 0 : 1)) : "memory");
-                            elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
-                            mma_kv_stage += 1;
-                            if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
-                        }
+                        elect_commit_cg2_multicast(kv_empty_addr + (mma_kv_stage) * 8, (uint16_t)(3));
+                        mma_kv_stage += 1;
+                        if (mma_kv_stage == 15) { mma_kv_stage = 0; _phase_kv_full ^= 1; }
                     }
                     elect_commit_cg2_multicast(p_empty_addr + ((int)((unsigned int)(mma_tile_cursor - 1) % 2)) * 8, (uint16_t)(3));
                     elect_commit_cg2_multicast(o_full_addr, (uint16_t)(3));
@@ -1494,31 +1476,25 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     #pragma unroll
                     for (int pair_3 = 0; pair_3 < 2; pair_3++) {
                         int pg_v_lo = __shfl_sync(0xFFFFFFFF, drp_v, 2 * pair_3);
-                        #pragma unroll
-                        for (int acc_stage_6 = 0; acc_stage_6 < ((UNSPLIT) ? 2 : 1); acc_stage_6++) {
-                            mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
-                            int v_group_quarter_lo = value_split_1 * 2 + cta_rank;
-                            if (cta_rank == 0) {
-                                if (elect_sync()) {
-                                    asm volatile(
-                                        "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
-                                        :: "r"((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(16384)) : "memory");
-                                }
-                            }
+                        mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
+                        int v_group_quarter_lo = value_split_1 * 2 + cta_rank;
+                        if (cta_rank == 0) {
                             if (elect_sync()) {
-                                tma_4d_gmem2smem_cta2(smem_vquarter_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_lo, pg_v_lo, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
+                                asm volatile(
+                                    "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                                    :: "r"((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(16384)) : "memory");
                             }
+                        }
+                        if (elect_sync()) {
+                            tma_4d_gmem2smem_cta2(smem_vquarter_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_lo, pg_v_lo, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                         }
                         int pg_v_hi = __shfl_sync(0xFFFFFFFF, drp_v, 2 * pair_3 + 1);
-                        #pragma unroll
-                        for (int acc_stage_7 = 0; acc_stage_7 < ((UNSPLIT) ? 2 : 1); acc_stage_7++) {
-                            int v_group_quarter_hi = value_split_1 * 2 + cta_rank;
-                            if (elect_sync()) {
-                                tma_4d_gmem2smem_cta2(smem_vquarter_hi_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_hi, pg_v_hi, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
-                            }
-                            load_kv_stage += 1;
-                            if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
+                        int v_group_quarter_hi = value_split_1 * 2 + cta_rank;
+                        if (elect_sync()) {
+                            tma_4d_gmem2smem_cta2(smem_vquarter_hi_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_hi, pg_v_hi, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                         }
+                        load_kv_stage += 1;
+                        if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                     }
                 }
                 if (num_kv_tiles_3 >= 2) {
@@ -1528,43 +1504,8 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                     #pragma unroll
                     for (int pair_4 = 0; pair_4 < 2; pair_4++) {
                         int pg_v_lo_1 = __shfl_sync(0xFFFFFFFF, drp_v_1, 2 * pair_4);
-                        #pragma unroll
-                        for (int acc_stage_8 = 0; acc_stage_8 < ((UNSPLIT) ? 2 : 1); acc_stage_8++) {
-                            mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
-                            int v_group_quarter_lo_1 = value_split_1 * 2 + cta_rank;
-                            if (cta_rank == 0) {
-                                if (elect_sync()) {
-                                    asm volatile(
-                                        "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
-                                        :: "r"((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(16384)) : "memory");
-                                }
-                            }
-                            if (elect_sync()) {
-                                tma_4d_gmem2smem_cta2(smem_vquarter_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_lo_1, pg_v_lo_1, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
-                            }
-                        }
-                        int pg_v_hi_1 = __shfl_sync(0xFFFFFFFF, drp_v_1, 2 * pair_4 + 1);
-                        #pragma unroll
-                        for (int acc_stage_9 = 0; acc_stage_9 < ((UNSPLIT) ? 2 : 1); acc_stage_9++) {
-                            int v_group_quarter_hi_1 = value_split_1 * 2 + cta_rank;
-                            if (elect_sync()) {
-                                tma_4d_gmem2smem_cta2(smem_vquarter_hi_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_hi_1, pg_v_hi_1, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
-                            }
-                            load_kv_stage += 1;
-                            if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
-                        }
-                    }
-                }
-                int abs_tile_last = start_tile_3 + num_kv_tiles_3 - 1;
-                int _min_10 = ((pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base >> page_shift) < (max_pages_per_seq - 1) ? (pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base >> page_shift) : (max_pages_per_seq - 1));
-                int drp_v_2 = ((pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base >> page_shift < max_pages_per_seq) ? page_table[pt_base + _min_10] * (1 << page_shift) + (pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base & (1 << page_shift) - 1) : -1);
-                #pragma unroll
-                for (int pair_5 = 0; pair_5 < 2; pair_5++) {
-                    int pg_v_lo_2 = __shfl_sync(0xFFFFFFFF, drp_v_2, 2 * pair_5);
-                    #pragma unroll
-                    for (int acc_stage_10 = 0; acc_stage_10 < ((UNSPLIT) ? 2 : 1); acc_stage_10++) {
                         mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
-                        int v_group_quarter_lo_2 = value_split_1 * 2 + cta_rank;
+                        int v_group_quarter_lo_1 = value_split_1 * 2 + cta_rank;
                         if (cta_rank == 0) {
                             if (elect_sync()) {
                                 asm volatile(
@@ -1573,19 +1514,42 @@ kernel_cake_trtllm_mla_blackwell_9836e82803b347d1e9e4(const __grid_constant__ CU
                             }
                         }
                         if (elect_sync()) {
-                            tma_4d_gmem2smem_cta2(smem_vquarter_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_lo_2, pg_v_lo_2, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
+                            tma_4d_gmem2smem_cta2(smem_vquarter_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_lo_1, pg_v_lo_1, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                         }
-                    }
-                    int pg_v_hi_2 = __shfl_sync(0xFFFFFFFF, drp_v_2, 2 * pair_5 + 1);
-                    #pragma unroll
-                    for (int acc_stage_11 = 0; acc_stage_11 < ((UNSPLIT) ? 2 : 1); acc_stage_11++) {
-                        int v_group_quarter_hi_2 = value_split_1 * 2 + cta_rank;
+                        int pg_v_hi_1 = __shfl_sync(0xFFFFFFFF, drp_v_1, 2 * pair_4 + 1);
+                        int v_group_quarter_hi_1 = value_split_1 * 2 + cta_rank;
                         if (elect_sync()) {
-                            tma_4d_gmem2smem_cta2(smem_vquarter_hi_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_hi_2, pg_v_hi_2, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
+                            tma_4d_gmem2smem_cta2(smem_vquarter_hi_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_hi_1, pg_v_hi_1, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
                         }
                         load_kv_stage += 1;
                         if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                     }
+                }
+                int abs_tile_last = start_tile_3 + num_kv_tiles_3 - 1;
+                int _min_10 = ((pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base >> page_shift) < (max_pages_per_seq - 1) ? (pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base >> page_shift) : (max_pages_per_seq - 1));
+                int drp_v_2 = ((pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base >> page_shift < max_pages_per_seq) ? page_table[pt_base + _min_10] * (1 << page_shift) + (pt_base + 4 * abs_tile_last + ((int)lane & 3) - pt_base & (1 << page_shift) - 1) : -1);
+                #pragma unroll
+                for (int pair_5 = 0; pair_5 < 2; pair_5++) {
+                    int pg_v_lo_2 = __shfl_sync(0xFFFFFFFF, drp_v_2, 2 * pair_5);
+                    mbarrier_wait(kv_empty_addr + (load_kv_stage) * 8, _phase_kv_empty);
+                    int v_group_quarter_lo_2 = value_split_1 * 2 + cta_rank;
+                    if (cta_rank == 0) {
+                        if (elect_sync()) {
+                            asm volatile(
+                                "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                                :: "r"((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(16384)) : "memory");
+                        }
+                    }
+                    if (elect_sync()) {
+                        tma_4d_gmem2smem_cta2(smem_vquarter_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_lo_2, pg_v_lo_2, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
+                    }
+                    int pg_v_hi_2 = __shfl_sync(0xFFFFFFFF, drp_v_2, 2 * pair_5 + 1);
+                    int v_group_quarter_hi_2 = value_split_1 * 2 + cta_rank;
+                    if (elect_sync()) {
+                        tma_4d_gmem2smem_cta2(smem_vquarter_hi_addr + load_kv_stage * 8192, (&tmap_v), 0, 0, v_group_quarter_hi_2, pg_v_hi_2, ((kv_full_addr + (load_kv_stage) * 8) & 0xFEFFFFFF));
+                    }
+                    load_kv_stage += 1;
+                    if (load_kv_stage == 15) { load_kv_stage = 0; _phase_kv_empty ^= 1; }
                 }
             }
             mbarrier_wait(q_empty_addr, _phase_q_empty_0);

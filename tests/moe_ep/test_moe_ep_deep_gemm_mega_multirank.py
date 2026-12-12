@@ -1,7 +1,7 @@
 """Multi-rank smoke + correctness tests for MoEEpMegaLayer (DeepGEMM backend).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_deep_gemm_mega_multirank.py -v -m "gpu_4 and arch_blackwell"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_deep_gemm_mega_multirank.py -v -m "gpu_resources and arch_blackwell"
 
 Requires Blackwell (sm_100+), >=4 GPUs, and the ``deep_gemm`` package with
 ``fp8_fp4_mega_moe`` support.
@@ -313,7 +313,7 @@ def _run_mega_layer(rank, world_size):
     return rank
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_mega_layer_matches_deep_gemm_reference():
     """MoEEpMegaLayer matches the deep_gemm mega-MoE reference."""
@@ -597,7 +597,7 @@ def _run_mega_torch_oracle(rank, world_size):
         symm_buffer.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_deep_gemm_mega_multirank_torch_oracle():
     """Real cross-rank EP kernel vs pure-torch global math (see helper doc)."""

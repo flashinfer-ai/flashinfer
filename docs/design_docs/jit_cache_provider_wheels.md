@@ -303,7 +303,7 @@ Set `OUTPUT_DIR`, `FLASHINFER_DEV_RELEASE_SUFFIX`, or
 output is retained unless `CLEAN_OUTPUT=1` is explicit.
 
 Use the same wrapper for a CUDA 13.4 provider by selecting the central matrix
-label. This chooses the `nightly/cu134` PyTorch index and CUDA 13.4 builder:
+label. This chooses the `cu134` PyTorch index and CUDA 13.4 builder:
 
 ```bash
 FLASHINFER_LOCAL_VERSION=cu134 \

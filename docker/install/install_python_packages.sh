@@ -40,7 +40,7 @@ case "${STAGE}" in
 esac
 want_stage() { [[ "${STAGE}" == "all" || "${STAGE}" == "$1" ]]; }
 
-# Accept a PyTorch wheel index path (e.g., cu129 or nightly/cu134).
+# Accept a PyTorch wheel index path (e.g., cu129 or nightly/cu135).
 PYTORCH_INDEX=${1:-cu129}
 if [[ ! "${PYTORCH_INDEX}" =~ ^(nightly/)?cu[0-9]+$ ]]; then
   echo "ERROR: invalid PyTorch index path: ${PYTORCH_INDEX}" >&2
@@ -56,7 +56,7 @@ if [[ "${STAGE}" != "torch" ]]; then
   fi
 fi
 
-CUDA_TAG="${PYTORCH_INDEX##*/}"  # nightly/cu134 -> cu134
+CUDA_TAG="${PYTORCH_INDEX##*/}"  # nightly/cu135 -> cu135
 CUDA_MAJOR="${CUDA_TAG:2:2}"     # cu129 -> 12, cu134 -> 13
 CUDA_MINOR="${CUDA_TAG:4}"       # cu129 -> 9, cu134 -> 4
 PYTORCH_INDEX_URL="https://download.pytorch.org/whl/${PYTORCH_INDEX}"

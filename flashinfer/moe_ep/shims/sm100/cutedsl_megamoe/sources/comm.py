@@ -72,6 +72,39 @@ def ensure_not_capturing(what: str) -> None:
         )
 
 
+def sym_empty_bytes(nbytes: int) -> Any:
+    """Allocate the raw buffer before rank-local DLPack conversion."""
+    if _no_dist():
+        return torch.empty((max(nbytes, 1),), dtype=torch.uint8, device="cuda")
+    import nvshmem.core
+
+    return nvshmem.core.buffer(max(nbytes, 1))
+
+
+def zero_sym_view(
+    root: Any, shape: Tuple[int, ...], dtype: torch.dtype, nbytes: int
+) -> torch.Tensor:
+    """Zero the bytes and make a typed view, including for packed dtypes."""
+    plain_alloc = isinstance(root, torch.Tensor)
+    byte_tensor = root if plain_alloc else torch.utils.dlpack.from_dlpack(root)
+    byte_tensor.zero_()
+    tensor = byte_tensor[:nbytes].view(dtype).reshape(shape)
+    if plain_alloc:
+        tensor._mega_plain_alloc = True
+    else:
+        tensor._mega_sym_root = byte_tensor
+    return cast(torch.Tensor, tensor)
+
+
+def free_sym_root(root: Any) -> None:
+    """Free a symmetric buffer even if conversion to Torch failed."""
+    if isinstance(root, torch.Tensor):
+        return
+    import nvshmem.core
+
+    nvshmem.core.free(root)
+
+
 def sym_zeros(shape: Tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     """Zero-initialised symmetric-heap tensor (plain CUDA when ``MEGA_NO_DIST=1``).
 

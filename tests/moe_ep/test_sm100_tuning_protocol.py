@@ -1,4 +1,4 @@
-"""Blackwell managed tuning, exact native-cache lookup and workspace state."""
+"""Blackwell managed tuning, cache replay and workspace state."""
 
 import dataclasses
 import json
@@ -129,11 +129,12 @@ def state(request, monkeypatch, tmp_path):
         rank=0,
         world_size=1,
     )
-    knobs = (
+    candidates = (
         tuning.sm100_genphase_candidates(cfg, sm_count=148, live_tokens=4)
         if request.param == "genphase"
         else tuning.sm100_standard_candidates(cfg)
-    )[0]
+    )
+    knobs = candidates[0]
     workspace = Workspace(
         config=cfg,
         staged_tokens=lambda: 4,
@@ -156,6 +157,7 @@ def state(request, monkeypatch, tmp_path):
     yield SimpleNamespace(
         workspace=workspace,
         knobs=knobs,
+        other_knobs=candidates[-1],
         sweep=sweep,
         run=run,
         tuner=tuner,
@@ -182,6 +184,12 @@ def test_deferred_search_and_fresh_store_replay_writes_native_file(state):
     assert other in contents["entries"]
     records = list(state.root.glob("v2/*/entries/*.json"))
     assert records
+    winner = next(e for e in contents["entries"] if e != other)
+    newer = {**winner, "p50_us": 0.5}
+    assert knob_cache.write_record(newer)
+    with autotune_v2(mode="replay"):
+        assert state.run() == state.knobs
+    assert newer in json.loads(state.path.read_text())["entries"]
     state.path.unlink()
     state.tuner.clear_cache()
     state.tuner._managed_cache = None
@@ -193,16 +201,17 @@ def test_deferred_search_and_fresh_store_replay_writes_native_file(state):
     state.sweep.assert_called_once()
 
 
-def test_native_import_exact_workload_and_configuration(state):
+def test_native_import_requires_matching_capacity_and_configuration(state):
     cfg = state.workspace.config
     knob_cache.record_knobs(state.knobs, cfg, live_tokens=4, p50_us=1.0)
     with autotune_v2(mode="replay"):
         assert state.run() == state.knobs
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=5) == state.knobs
     assert state.tuner.get_protocol_records(tuning_protocol.NAMESPACE)
     assert not list(state.root.glob("v2/*/entries/*.json"))
     for changes, count in [
         ({"max_tokens_per_rank": 256}, 4),
-        ({}, 5),
         ({"gate_up_clamp": 7.0}, 4),
         ({"max_sm_count": 16}, 4),
     ]:
@@ -210,6 +219,225 @@ def test_native_import_exact_workload_and_configuration(state):
         with autotune_v2(mode="replay"):
             assert state.run(num_tokens=count) is None
     state.sweep.assert_not_called()
+
+
+def test_replay_uses_saved_profile_without_satisfying_exact_tuning(state):
+    cfg = state.workspace.config
+    with autotune_v2():
+        assert state.run(num_tokens=96) == state.knobs
+
+    anchor = knob_cache._read(str(state.path))["entries"][0]
+    assert knob_cache.write_record({**anchor, "p50_us": 3.0})
+
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=65) == state.knobs
+    assert [e["live_tokens"] for e in knob_cache._read(str(state.path))["entries"]] == [
+        96
+    ]
+
+    exact = state.other_knobs
+    assert exact != state.knobs
+    assert knob_cache.record_knobs(exact, cfg, live_tokens=65, p50_us=2.0)
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=65) == exact
+    state.sweep.assert_called_once()
+
+    with autotune_v2():
+        assert state.run(num_tokens=97) == state.knobs
+    assert state.sweep.call_count == 2
+    entries = knob_cache._read(str(state.path))["entries"]
+    assert {e["live_tokens"]: e["p50_us"] for e in entries} == {
+        65: 2.0,
+        96: 3.0,
+        97: 1.0,
+    }
+
+
+@pytest.mark.parametrize("store", ["managed", "file"])
+@pytest.mark.parametrize("complete_forward", [False, True])
+def test_capacity_replay_preserves_workload_and_requires_fresh_tuning(
+    state, store, complete_forward
+):
+    capacity = state.workspace.config.max_tokens_per_rank
+    extra = (
+        dict(make_trial=Mock(), execution_contract={"quantize_input": True})
+        if complete_forward
+        else {}
+    )
+    with autotune_v2():
+        assert state.run(num_tokens=capacity, **extra) == state.knobs
+    original = knob_cache._read(str(state.path))["entries"][0]
+    if store == "managed":
+        state.path.unlink()
+    root = state.root if store == "managed" else state.root / "fresh-store"
+    state.workspace.config = dataclasses.replace(
+        state.workspace.config, max_tokens_per_rank=2 * capacity
+    )
+    with autotune_v2(mode="replay", cache_root=root):
+        assert state.run(num_tokens=4, **extra) == state.knobs
+    state.sweep.assert_called_once()
+    assert knob_cache._read(str(state.path))["entries"] == [original]
+    records = state.tuner.get_protocol_records(tuning_protocol.NAMESPACE).values()
+    assert all(r["problem"]["max_tokens_per_rank"] == capacity for r in records)
+
+    with autotune_v2(cache_root=root):
+        assert state.run(num_tokens=4, **extra) == state.knobs
+    assert state.sweep.call_count == 2
+    assert {
+        (e["problem"]["max_tokens_per_rank"], e["live_tokens"])
+        for e in knob_cache._read(str(state.path))["entries"]
+    } == {(capacity, capacity), (2 * capacity, 4)}
+
+
+def test_file_replay_prefers_valid_exact_capacity_then_full_capacity_buckets(state):
+    cfg = state.workspace.config
+    for capacity, knobs in ((64, state.knobs), (256, state.other_knobs)):
+        assert knob_cache.record_knobs(
+            knobs,
+            dataclasses.replace(cfg, max_tokens_per_rank=capacity),
+            live_tokens=capacity,
+            p50_us=1.0,
+        )
+
+    def lookup():
+        return knob_cache.lookup_knobs(cfg, live_tokens=4, allow_replay_fallback=True)
+
+    assert lookup() == state.other_knobs
+    assert knob_cache.lookup_knobs(cfg, live_tokens=4) is None
+    assert knob_cache.record_knobs(state.knobs, cfg, live_tokens=8, p50_us=2.0)
+    assert lookup() == state.knobs
+
+    entries = knob_cache._read(str(state.path))["entries"]
+    entries[-1]["knobs"] = {}
+    state.path.write_text(json.dumps(dict(version=KNOB_CACHE_VERSION, entries=entries)))
+    assert lookup() == state.other_knobs
+    assert (
+        knob_cache.lookup_knobs(
+            dataclasses.replace(cfg, max_tokens_per_rank=512),
+            live_tokens=4,
+            allow_replay_fallback=True,
+        )
+        == state.other_knobs
+    )
+
+
+def test_capacity_replay_rejects_knobs_invalid_for_target_workspace(state, monkeypatch):
+    cfg = state.workspace.config
+    assert knob_cache.record_knobs(
+        state.knobs, cfg, live_tokens=cfg.max_tokens_per_rank, p50_us=1.0
+    )
+    state.workspace.config = dataclasses.replace(cfg, max_tokens_per_rank=256)
+
+    def reject_target(config):
+        assert config.max_tokens_per_rank == 256
+        raise ValueError("unsupported target geometry")
+
+    monkeypatch.setattr(Workspace, "_build_kernel", staticmethod(reject_target))
+    with autotune_v2(mode="replay"):
+        assert state.run() is None
+    state.sweep.assert_not_called()
+
+
+def test_automatic_preparation_retry_keeps_complete_forward_inputs(state, monkeypatch):
+    from flashinfer.moe_ep.backends.mega.kernel.sm100 import forward_tuning
+
+    inputs = SimpleNamespace(), True
+    state.workspace._tuning_inputs = inputs
+    execution = SimpleNamespace(
+        output=None,
+        prepare_trial_output=Mock(side_effect=[MemoryError("trial output"), None]),
+        make_trial=Mock(),
+        contract=lambda: {"quantize_input": True},
+    )
+    monkeypatch.setattr(forward_tuning, "ForwardExecution", lambda *a, **kw: execution)
+    backend = SimpleNamespace(
+        _config=SimpleNamespace(knobs="auto", enable_in_kernel_fc2_reduce=False),
+        ep_world_size=1,
+        _genphase_constraints=lambda: None,
+    )
+    with autotune_v2(persistent_cache=False):
+        with pytest.raises(native.PreparationFailed, match="trial output"):
+            automatic.prepare_auto_configuration(
+                backend, state.workspace, (None, None), None, 4
+            )
+        assert state.workspace._tuning_inputs is inputs
+        automatic.prepare_auto_configuration(
+            backend, state.workspace, (None, None), None, 4
+        )
+    assert state.sweep.call_args.kwargs["make_trial"] is execution.make_trial
+    assert state.workspace._tuning_inputs is None
+
+
+@pytest.mark.parametrize("state", ["standard"], indirect=True)
+def test_ikr_permission_requires_expanded_search(state):
+    with autotune_v2():
+        assert state.run() == state.knobs
+
+        protocol = tuning_protocol.BlackwellTuningProtocol(
+            None, None, None, state.workspace, allow_nondeterministic=True
+        )
+        assert (
+            state.tuner.choose_with_protocol(tuning_protocol.NAMESPACE, protocol)
+            == state.knobs
+        )
+        assert any(
+            knobs["reduce_topk_in_kernel"]
+            for knobs in state.sweep.call_args.kwargs["candidates"]
+        )
+
+        assert state.run() == state.knobs
+        assert state.run(allow_nondeterministic=True) == state.knobs
+
+    assert state.sweep.call_count == 2
+    narrow, expanded = json.loads(state.path.read_text())["entries"]
+    assert not knob_cache.allows_nondeterministic(narrow)
+    assert knob_cache.allows_nondeterministic(expanded)
+    assert narrow["knobs"] == expanded["knobs"]
+
+    # A managed replay can fill a missing profile without replacing a newer one.
+    assert knob_cache.write_record({**expanded, "p50_us": 2.0})
+    assert knob_cache.write_record(expanded, overwrite=False)
+    assert json.loads(state.path.read_text())["entries"][-1]["p50_us"] == 2.0
+
+
+def test_complete_forward_replay_preserves_kernel_only_record(state):
+    knob_cache.record_knobs(
+        state.knobs, state.workspace.config, live_tokens=4, p50_us=1.0
+    )
+    forward = dict(make_trial=Mock(), execution_contract={"quantize_input": True})
+    with autotune_v2(mode="replay"):
+        assert state.run(**forward) == state.knobs
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=3, **forward) == state.knobs
+    state.sweep.assert_not_called()
+    assert [e["live_tokens"] for e in knob_cache._read(str(state.path))["entries"]] == [
+        4
+    ]
+    with autotune_v2():
+        assert state.run(**forward) == state.knobs
+    state.sweep.assert_called_once()
+    entries = json.loads(state.path.read_text())["entries"]
+    assert {entry.get("timing_boundary", "kernel") for entry in entries} == {
+        "kernel",
+        "complete_forward",
+    }
+    with autotune_v2(mode="replay"):
+        assert state.run(**forward) == state.knobs
+    state.sweep.assert_called_once()
+
+    assert knob_cache.record_knobs(
+        state.other_knobs, state.workspace.config, live_tokens=3, p50_us=2.0
+    )
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=2, **forward) == state.other_knobs
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=5, **forward) == state.knobs
+    assert knob_cache.record_knobs(
+        state.other_knobs, state.workspace.config, live_tokens=6, p50_us=2.0
+    )
+    with autotune_v2(mode="replay"):
+        assert state.run(num_tokens=5, **forward) == state.other_knobs
+    state.sweep.assert_called_once()
 
 
 def test_memory_partition_skip_and_forced_offline_search(state):
@@ -427,7 +655,7 @@ def test_standard_fixed_workspace_profiles(monkeypatch, tmp_path):
     for live, knobs in ((128, full), (16, decode), (4, reduced)):
         assert knob_cache.record_knobs(knobs, base, live_tokens=live, p50_us=1.0)
 
-    fixed = backend(None)
+    fixed = backend("cache")
     profile = dataclasses.replace(fleet, tuning_live_tokens=16)
     assert fixed.supports_live_token_tuning
     assert fixed.live_token_buckets(fleet) == [16, 128]
@@ -437,14 +665,26 @@ def test_standard_fixed_workspace_profiles(monkeypatch, tmp_path):
     assert selected.max_tokens_per_rank == 128
     assert (
         fixed._workspace_config(dataclasses.replace(fleet, tuning_live_tokens=4))
-        == base
+        == selected
+    )
+    assert fixed._workspace_config(
+        dataclasses.replace(fleet, tuning_live_tokens=17)
+    ) == dataclasses.replace(base, **full)
+    larger_fleet = dataclasses.replace(
+        fleet, max_tokens_per_rank=256, tuning_live_tokens=17
+    )
+    assert fixed._workspace_config(larger_fleet) == dataclasses.replace(
+        fixed._standard_base_config(larger_fleet), **full
     )
     assert backend(full)._workspace_config(profile) == dataclasses.replace(base, **full)
     assert automatic._workspace_config(profile) == base
     assert automatic.live_token_buckets(fleet) == []
+    defaults = backend(None)
+    assert defaults._workspace_config(profile) == base
+    assert defaults.live_token_buckets(fleet) == []
 
     persistent = backend(
-        None,
+        "cache",
         finalize_mode=FinalizeMode.PERSISTENT,
         num_valid_tokens_tensor=torch.tensor([16], dtype=torch.int32),
         enable_in_kernel_fc2_reduce=True,
@@ -455,7 +695,9 @@ def test_standard_fixed_workspace_profiles(monkeypatch, tmp_path):
     # An existing selection stays paired with its workspace pool key.
     assert knob_cache.record_knobs(full, base, live_tokens=16, p50_us=0.9)
     assert fixed._workspace_config(profile) is selected
-    assert backend(None)._workspace_config(profile) == dataclasses.replace(base, **full)
+    assert backend("cache")._workspace_config(profile) == dataclasses.replace(
+        base, **full
+    )
 
 
 @pytest.mark.parametrize("live_tokens", [None, 16])
@@ -473,7 +715,7 @@ def test_standard_cached_workspace_agrees_before_pool_lookup(
     group = object()
     fleet = FleetParams(8, 128, 512, tuning_live_tokens=live_tokens)
     cfg = Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-        256, 2, enable_in_kernel_fc2_reduce=True
+        256, 2, knobs="cache", enable_in_kernel_fc2_reduce=True
     )
 
     def bind(rank):
@@ -493,7 +735,7 @@ def test_standard_cached_workspace_agrees_before_pool_lookup(
     second = right._workspace_config(fleet)
     assert first.reduce_topk_in_kernel and not second.reduce_topk_in_kernel
 
-    peer = None, dataclasses.replace(second, rank=0)
+    peer = "cache", dataclasses.replace(second, rank=0)
 
     def gather(reports, report, *, group):
         assert group is left.ep_comm_group
@@ -515,7 +757,7 @@ def test_standard_cached_workspace_agrees_before_pool_lookup(
     assert second in pool.call_args.args[0]
 
 
-def test_genphase_auto_ignores_fixed_profile_count(monkeypatch):
+def test_genphase_auto_ignores_fixed_profile_count(monkeypatch, tmp_path):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
@@ -535,10 +777,38 @@ def test_genphase_auto_ignores_fixed_profile_count(monkeypatch):
     )
     assert resolve.call_count == 1
     assert resolve.call_args.kwargs["live_tokens"] is None
-    fixed = create_mega_kernel(dataclasses.replace(cfg, knobs=None))
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
+    monkeypatch.setattr(knob_cache, "device_identity", lambda: "test-device")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(
+            major=10, minor=0, name="test-device", multi_processor_count=148
+        ),
+    )
+    fixed = create_mega_kernel(dataclasses.replace(cfg, knobs="cache"))
     fixed.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=1))
-    fixed._genphase_config(dataclasses.replace(fleet, tuning_live_tokens=16))
-    assert resolve.call_args.kwargs["live_tokens"] == 16
+    base = fixed._genphase_base_config(fleet)
+    candidates = tuning.sm100_genphase_candidates(base, sm_count=148)
+    lower, upper = candidates[-2:]
+    assert knob_cache.record_knobs(lower, base, live_tokens=64, p50_us=1.0)
+    assert knob_cache.record_knobs(upper, base, live_tokens=96, p50_us=1.0)
+    for live, knobs in [(64, lower), (65, upper), (97, upper), (None, upper)]:
+        assert fixed._genphase_config(
+            dataclasses.replace(fleet, tuning_live_tokens=live)
+        ) == dataclasses.replace(base, **knobs)
+    read = Mock(side_effect=AssertionError("fixed defaults must not read the cache"))
+    monkeypatch.setattr(knob_cache, "_read", read)
+    for overrides in (None, {"schedule_policy": ("grouped", 333)}):
+        defaults = create_mega_kernel(
+            dataclasses.replace(cfg, knobs=overrides, schedule_policy=("grouped", 333))
+        )
+        defaults.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=1))
+        assert defaults._genphase_config(fleet).schedule_policy == ("grouped", 333)
+        assert defaults.live_token_buckets(fleet) == []
+    read.assert_not_called()
 
 
 def _subgroup_worker(rank, rendezvous):
@@ -686,7 +956,8 @@ def test_ep_subgroup_agreement_and_preparation_failure(tmp_path):
     )
 
 
-def test_cli_forces_search_and_persists_by_default(state, monkeypatch):
+@pytest.mark.parametrize("limited", [False, True])
+def test_cli_forces_search_and_persists_by_default(state, limited, monkeypatch):
     from flashinfer.moe_ep import tune
     from flashinfer.moe_ep.backends.mega.kernel.sm100 import next_tuning
 
@@ -718,10 +989,12 @@ def test_cli_forces_search_and_persists_by_default(state, monkeypatch):
     ]
     if state.workspace.config.kernel_variant == "genphase":
         options.extend(["--kernel-variant", "genphase"])
+    if limited:
+        options.extend(["--max-candidates", "1"])
     for _ in range(2):
         assert tune.main(options) == 0
-        assert state.path.is_file()
-        assert list(state.root.glob("v2/*/entries/*.json"))
+        assert state.path.is_file() is not limited
+        assert bool(list(state.root.glob("v2/*/entries/*.json"))) is not limited
     assert state.sweep.call_count == 2
     state.workspace.install_tuned_knobs.assert_not_called()
 

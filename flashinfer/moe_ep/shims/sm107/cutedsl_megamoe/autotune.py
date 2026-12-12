@@ -33,6 +33,7 @@ KNOB_KEYS = (
     "fc2_tma_stages",
     "epi_flag_batches",
     "token_in_flag_batch",
+    "genphase_pusher_ctas",
     "token_back_mode",
     "reduce_topk_in_kernel",
 )
@@ -139,7 +140,8 @@ def sm107_candidates(
     FC2 bulk stores use one stage for N64 and two for the wider tiles.
 
     Default GenPhase candidates use cluster (4, 1) and require FC2 bulk stores.
-    MXFP8 E4M3 and mixed FP4/FP8 additionally include the N64 decode tile,
+    Wider tiles try grouped, phase-interleave and decode scheduling.
+    MXFP8 E4M3 and mixed FP4/FP8 additionally include the N64 tile,
     using one FC2 stage and deterministic separate top-k reduction.
 
     ``token_in_flag_batch`` and the phase-interleave hint are skew-sensitive —
@@ -301,6 +303,12 @@ def sm107_candidates(
             for index in _GENPHASE_CANDIDATE_ORDER
             if index < len(groups)
             for candidate in groups[index]
+        ]
+        out += [
+            dict(candidate, schedule_policy=("decode", None))
+            for candidate in out
+            if candidate["mma_tiler_mnk"][1] in (128, 256)
+            and candidate["schedule_policy"][0] == "phase_interleave"
         ]
     if combine_dedup:
         out = [

@@ -3,9 +3,8 @@
 CPU tests cover the cache file semantics (round trip, bucket selection,
 fallback, corruption tolerance, disable switch); the GPU test verifies
 ``get_symm_buffer_for_mega_moe(knobs=None)`` actually picks a cached entry up
-into the compiled config. The hot path must be a pure lookup: knobs="auto"
-is a collective multi-minute compile+timing sweep, unusable in a serving
-engine.
+into the compiled config. Automatic layer selection follows autotune_v2();
+prepared forwards must not repeat cache lookup or collective selection.
 """
 
 from __future__ import annotations
@@ -475,12 +474,15 @@ def test_corrupt_cache_file_warns_and_misses(monkeypatch, tmp_path):
         assert lookup_knobs(max_tokens=2048, device="testgpu", **_KEY) is None
 
 
-def test_backend_warns_on_auto_knobs():
+def test_retained_auto_backend_defers_tuning_without_a_warning():
     from flashinfer.moe_ep import Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    with pytest.warns(UserWarning, match="offline"):
-        create_mega_kernel(
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        backend = create_mega_kernel(
             Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
                 intermediate_size=128,
                 top_k=2,
@@ -488,6 +490,7 @@ def test_backend_warns_on_auto_knobs():
                 kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
             )
         )
+    assert backend.supports_auto_workspaces
 
 
 @pytest.mark.arch_blackwell

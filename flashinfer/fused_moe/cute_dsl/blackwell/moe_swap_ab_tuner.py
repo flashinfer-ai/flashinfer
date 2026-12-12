@@ -39,12 +39,11 @@ def get_swap_ab_gemm_valid_tactics(tile_size: int) -> List[Tuple]:
 
 
 ALL_SWAP_AB_MOE_TACTICS = [
-    (route_tile, gemm1, gemm2, k_steps, use_clc)
+    (route_tile, gemm1, gemm2, k_steps)
     for route_tile in SWAP_AB_ROUTE_TILES
     for gemm1 in get_swap_ab_gemm_valid_tactics(route_tile)
     for gemm2 in get_swap_ab_gemm_valid_tactics(route_tile)
     for k_steps in itertools.product((4, 8), repeat=2)
-    for use_clc in (False, True)
 ]
 
 DEFAULT_SWAP_AB_MOE_TACTIC = (
@@ -52,15 +51,20 @@ DEFAULT_SWAP_AB_MOE_TACTIC = (
     ((128, 128), (1, 1), False),
     ((128, 128), (1, 1), False),
     (None, None),
-    True,
 )
 
 
 def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
-    """Canonicalize the five-field swap-AB tactic from Python or JSON."""
-    if not isinstance(tactic, (tuple, list)) or len(tactic) != 5:
+    """Canonicalize the swap-AB tactic from Python or JSON.
+
+    Accepts the 4-field ``(tile_size, gemm1, gemm2, k_steps_pair)`` tuple and
+    also tolerates legacy 5-field tuples carrying a trailing scheduler boolean.
+    Always returns the 5-tuple ``(tile_size, gemm1, gemm2, k_steps_pair,
+    use_dynamic)``.
+    """
+    if not isinstance(tactic, (tuple, list)) or len(tactic) not in (4, 5):
         raise ValueError(
-            "swap-AB tactic must be (tile_size, gemm1, gemm2, k_steps_pair, use_clc)"
+            "swap-AB tactic must be (tile_size, gemm1, gemm2, k_steps_pair)"
         )
 
     def as_tuple(value):
@@ -69,7 +73,13 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
         return value
 
     result = as_tuple(tactic)
-    _, gemm1, gemm2, k_steps, use_clc = result
+    if len(result) == 5:
+        tile_size, gemm1, gemm2, k_steps, use_dynamic = result
+        if type(use_dynamic) is not bool:
+            raise ValueError("Dynamic scheduling choice must be a boolean")
+    else:
+        tile_size, gemm1, gemm2, k_steps = result
+        use_dynamic = True
     if not isinstance(gemm1, tuple) or not isinstance(gemm2, tuple):
         raise ValueError("GEMM sub-tactics must be tuples or lists")
     if len(gemm1) != 3 or len(gemm2) != 3:
@@ -81,9 +91,7 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
         for depth in k_steps
     ):
         raise ValueError("Blackwell K-step depths must be None (automatic), 4, or 8")
-    if type(use_clc) is not bool:
-        raise ValueError("CLC scheduling choice must be a boolean")
-    return result
+    return (tile_size, gemm1, gemm2, k_steps, use_dynamic)
 
 
 def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]:
@@ -111,8 +119,17 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
         gemm1_c_dtype = activation_dtype
     gemm2_c_dtype = torch_to_cutlass_dtype(runner.output_dtype)
 
+    # Each token selects distinct experts, so no expert can receive more than
+    # num_tokens tokens. Larger routing tiles only add zero-padding.
+    num_tokens = x.shape[0]
+    max_route_tile = (
+        max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
+    )
+
     def tactic_ok(tactic):
-        tile_size, gemm1, gemm2, k_steps, _ = tactic
+        tile_size, gemm1, gemm2, k_steps = tactic
+        if tile_size > max_route_tile:
+            return False
         route_slots = get_max_num_permuted_tokens(
             x.shape[0], runner.top_k, runner.num_local_experts, tile_size
         )

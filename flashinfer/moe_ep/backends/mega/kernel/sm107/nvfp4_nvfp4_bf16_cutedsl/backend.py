@@ -21,6 +21,7 @@ from ......core.validation.common import (
 )
 from ......weights import MoEWeightPack
 from ..validation import (
+    validate_eplb_staging,
     validate_input_norm_const,
     validate_nvfp4_scalars,
     validate_routing_values,
@@ -41,7 +42,7 @@ from .weights import (
 )
 
 if TYPE_CHECKING:
-    from ......tensors import MoEEpTensors
+    from ......tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
     )
@@ -55,6 +56,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(self, config: Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig) -> None:
         super().__init__(config)
@@ -94,7 +96,11 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         return cls(config)
 
     def coordinate_workspace_replacement(
-        self, workspace: Sm107BlockScaledSymmBuffer
+        self,
+        workspace: Sm107BlockScaledSymmBuffer,
+        *,
+        num_tokens=None,
+        output_mode=None,
     ) -> bool:
         from ..automatic import coordinate_workspace_replacement
 
@@ -354,8 +360,35 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             )
         return values
 
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        validate_eplb_staging(self._kernel_config, t, fleet_params, eplb_routing)
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
+
     def stage_inputs(
-        self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        *,
+        quantize_input: bool,
+        eplb_routing: EplbRouting | None = None,
     ) -> None:
         """Stage NVFP4 inputs, fusing eligible route checks with quantization."""
         stage_shared_inputs(t, workspace, quantize_input=quantize_input)
@@ -375,6 +408,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 batch_invariant=self._kernel_config.batch_invariant,
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
             workspace.note_staged_tokens(staged)
             return
@@ -389,15 +423,24 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         num_tokens = t.hidden_states.shape[0]
         capacity = workspace.x.shape[0]
         if num_tokens > 0:
+            from ..routing_staging import stage_packed_inputs, stage_routes
+
+            scales = t.scales
+            assert scales is not None
+            sf_cols = scales.shape[1]
+            if stage_packed_inputs(
+                t, workspace, scale_cols=sf_cols, eplb_routing=eplb_routing
+            ):
+                workspace.note_staged_tokens(num_tokens)
+                return
+
             workspace.x[:num_tokens].view(torch.uint8).copy_(
                 t.hidden_states.view(torch.uint8)
             )
-            sf_cols = t.scales.shape[1]
             workspace.x_sf[:num_tokens].view(torch.uint8).zero_()
             workspace.x_sf[:num_tokens, :sf_cols].view(torch.uint8).copy_(
-                t.scales.view(torch.uint8)
+                scales.view(torch.uint8)
             )
-            from ..routing_staging import stage_routes
 
             stage_routes(
                 t.topk_ids,
@@ -405,6 +448,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 workspace.topk_idx,
                 workspace.topk_weights,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
         if num_tokens < capacity:
             workspace.topk_idx[num_tokens:capacity].fill_(-1)

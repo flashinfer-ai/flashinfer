@@ -790,7 +790,20 @@ CASES += [
 ]
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            *case.values,
+            marks=[
+                *case.marks,
+                pytest.mark.gpu_resources(count=case.values[0].ep_size),
+            ],
+            id=case.id,
+        )
+        for case in CASES
+    ],
+)
 def test_nvlink_one_sided(case: Case) -> None:
     _assert_results(case, _run(case))
 
@@ -952,6 +965,7 @@ def _cft_endpoints_worker(rank: int, world: int, out_dir: str) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_cft_endpoints() -> None:
     """Every rank sees the same logical-endpoint ID per rank, a rebind after a
     release keeps the IDs, a process holds one binding, and the endpoints keep

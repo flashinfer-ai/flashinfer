@@ -183,6 +183,7 @@ class KdaDecodeWyOutputOnlyKernel:
         emit_corrections=False,
         vllm_dropin=False,
         null_min=1,
+        wide_addr=False,
     ):
         """Bind the compile-time specialization knobs (see class docstring)."""
         self._min_blocks_per_mp = min_blocks_per_mp
@@ -213,6 +214,13 @@ class KdaDecodeWyOutputOnlyKernel:
         # (zero outputs, untouched caches). 1 = vLLM (slot 0 reserved),
         # 0 = flashinfer recurrent_kda (only negative slots are padding).
         self._null_min = int(null_min)
+        # 64-bit global address math. The host sets this only when some
+        # tensor's reachable element offset (bf16 elements; 2-byte units for
+        # the fp32 correction cache) can reach 2^31, so normal sizes compile
+        # the 32-bit offsets. When set, the per-CTA sequence / slot term is
+        # folded into a 64-bit base address; head and per-row offsets stay
+        # 32-bit (bounded by the host-side row-stride check).
+        self._wide = bool(wide_addr)
         if self._dropin:
             self._emit = True
             # beta_is_logit is NOT forced here: the vLLM contract uses beta
@@ -244,11 +252,11 @@ class KdaDecodeWyOutputOnlyKernel:
         s_g_tok: cutlass.Int32,
         s_b_tok: cutlass.Int32,
         s_o_tok: cutlass.Int32,
-        s_c_blk: cutlass.Int32,
-        s_c_head: cutlass.Int32,
+        s_c_blk: cutlass.Int64,
+        s_c_head: cutlass.Int64,
         s_c_pos: cutlass.Int32,
-        s_kg_blk: cutlass.Int32,
-        s_kg_head: cutlass.Int32,
+        s_kg_blk: cutlass.Int64,
+        s_kg_head: cutlass.Int64,
         s_kg_pos: cutlass.Int32,
         s_h0_blk: cutlass.Int64,
         HV: cutlass.Int32,
@@ -293,6 +301,13 @@ class KdaDecodeWyOutputOnlyKernel:
             sH_tma_layout,
             (V_DIM_C, K_HALF),
         )
+        # Cache block / head strides arrive as Int64; the 32-bit build
+        # narrows them so its slot offsets are plain int32 math.
+        if const_expr(not self._wide):
+            s_c_blk = cutlass.Int32(s_c_blk)
+            s_c_head = cutlass.Int32(s_c_head)
+            s_kg_blk = cutlass.Int32(s_kg_blk)
+            s_kg_head = cutlass.Int32(s_kg_head)
         self.kernel(
             gQ,
             gK,
@@ -359,11 +374,11 @@ class KdaDecodeWyOutputOnlyKernel:
         s_g_tok: cutlass.Int32,
         s_b_tok: cutlass.Int32,
         s_o_tok: cutlass.Int32,
-        s_c_blk: cutlass.Int32,
-        s_c_head: cutlass.Int32,
+        s_c_blk,
+        s_c_head,
         s_c_pos: cutlass.Int32,
-        s_kg_blk: cutlass.Int32,
-        s_kg_head: cutlass.Int32,
+        s_kg_blk,
+        s_kg_head,
         s_kg_pos: cutlass.Int32,
         tiled_mma: cute.TiledMma,
         HV: cutlass.Int32,
@@ -428,12 +443,24 @@ class KdaDecodeWyOutputOnlyKernel:
         _beta_bf16 = f32(0.0)
         if const_expr(self._dropin):
             if warp_id == 3 and lane_id < _seq_len:
-                _beta_bf16 = gBeta.iterator[(_bos + lane_id) * s_b_tok + pid_hv].to(f32)
+                if const_expr(self._wide):
+                    _beta_bf16 = (gBeta.iterator + Int64(_bos) * s_b_tok)[
+                        lane_id * s_b_tok + pid_hv
+                    ].to(f32)
+                else:
+                    _beta_bf16 = gBeta.iterator[(_bos + lane_id) * s_b_tok + pid_hv].to(
+                        f32
+                    )
         else:
             if warp_id == 3 and lane_id < _nv:
-                _beta_bf16 = gBeta.iterator[
-                    pid_b * sb_b + lane_id * sb_t + pid_hv * sb_hv
-                ].to(f32)
+                if const_expr(self._wide):
+                    _beta_bf16 = (gBeta.iterator + Int64(pid_b) * sb_b)[
+                        lane_id * sb_t + pid_hv * sb_hv
+                    ].to(f32)
+                else:
+                    _beta_bf16 = gBeta.iterator[
+                        pid_b * sb_b + lane_id * sb_t + pid_hv * sb_hv
+                    ].to(f32)
         # Per-head gate constants for the in-kernel gate modes: A_log scalar
         # (broadcast) and one dt_bias element per K channel (thread == channel).
         _exp_A = f32(0.0)
@@ -531,23 +558,44 @@ class KdaDecodeWyOutputOnlyKernel:
         # ============================================================
         # cp.async stage 1: K + Q + G (8 bf16 / instr, .ca)
         # ============================================================
-        k_base = pid_b * sk_b + i_h * sk_h
-        q_base = pid_b * sq_b + i_h * sq_h
-        g_base = pid_b * sg_b + pid_hv * sg_hv
         _sq_tok = cutlass.Int32(sq_t)
         _sk_tok = cutlass.Int32(sk_t)
         _sg_tok = cutlass.Int32(sg_t)
-        if const_expr(self._dropin):
-            # varlen token addressing: rows live at (bos + t) * token_stride
-            k_base = _bos * s_k_tok + i_h * sk_h
-            q_base = _bos * s_q_tok + i_h * sq_h
-            g_base = _bos * s_g_tok + pid_hv * sg_hv
-            _sq_tok = s_q_tok
-            _sk_tok = s_k_tok
-            _sg_tok = s_g_tok
-        _gK_base = gK.iterator.toint()
-        _gQ_base = gQ.iterator.toint()
-        _gG_base = gG.iterator.toint()
+        if const_expr(self._wide):
+            # 64-bit address math: the sequence term (batch / token offset,
+            # which can exceed 2^31 elements on large inputs) is folded into
+            # the 64-bit base address; head + per-row offsets stay 32-bit
+            # (bounded by H * 2K + T * token stride, validated on the host).
+            k_base = i_h * sk_h
+            q_base = i_h * sq_h
+            g_base = pid_hv * sg_hv
+            _gK_base = gK.iterator.toint() + Int64(pid_b) * (sk_b * 2)
+            _gQ_base = gQ.iterator.toint() + Int64(pid_b) * (sq_b * 2)
+            _gG_base = gG.iterator.toint() + Int64(pid_b) * (sg_b * 2)
+            if const_expr(self._dropin):
+                # varlen token addressing: rows at (bos + t) * token_stride
+                _sq_tok = s_q_tok
+                _sk_tok = s_k_tok
+                _sg_tok = s_g_tok
+                _gK_base = gK.iterator.toint() + Int64(_bos) * s_k_tok * 2
+                _gQ_base = gQ.iterator.toint() + Int64(_bos) * s_q_tok * 2
+                _gG_base = gG.iterator.toint() + Int64(_bos) * s_g_tok * 2
+        else:
+            # 32-bit element offsets (host-checked to stay below 2^31).
+            k_base = pid_b * sk_b + i_h * sk_h
+            q_base = pid_b * sq_b + i_h * sq_h
+            g_base = pid_b * sg_b + pid_hv * sg_hv
+            if const_expr(self._dropin):
+                # varlen token addressing: rows at (bos + t) * token_stride
+                k_base = _bos * s_k_tok + i_h * sk_h
+                q_base = _bos * s_q_tok + i_h * sq_h
+                g_base = _bos * s_g_tok + pid_hv * sg_hv
+                _sq_tok = s_q_tok
+                _sk_tok = s_k_tok
+                _sg_tok = s_g_tok
+            _gK_base = gK.iterator.toint()
+            _gQ_base = gQ.iterator.toint()
+            _gG_base = gG.iterator.toint()
         _sK_i32 = cute.recast_tensor(sK, cutlass.Int32)
         _sQ_i32 = cute.recast_tensor(sQ, cutlass.Int32)
         _kpad_i32 = K_PADDED // 2
@@ -678,12 +726,25 @@ class KdaDecodeWyOutputOnlyKernel:
         if const_expr(self._dropin):
             # skip null slots (avoid DSL `not` on runtime bool)
             if _state_idx >= cutlass.Int32(self._null_min):
-                _kg_cta = _state_idx * s_kg_blk + pid_hv * s_kg_head
-                for _kt in cutlass.range_constexpr(T):
-                    if cutlass.Int32(_kt) < _seq_len:
-                        _kg_off = _kg_cta + _kt * s_kg_pos + tidx
-                        gKg.iterator[_kg_off] = sK.iterator[_kt * K_PADDED + tidx]
-                        gKg.iterator[_kg_off + K_DIM] = sG.iterator[_kt * K_DIM + tidx]
+                if const_expr(self._wide):
+                    # 64-bit slot term: blocks * H * spec_len * 2K > 2^31
+                    _kg_cta = gKg.iterator + (
+                        Int64(_state_idx) * s_kg_blk + Int64(pid_hv) * s_kg_head
+                    )
+                    for _kt in cutlass.range_constexpr(T):
+                        if cutlass.Int32(_kt) < _seq_len:
+                            _kg_off = _kt * s_kg_pos + tidx
+                            _kg_cta[_kg_off] = sK.iterator[_kt * K_PADDED + tidx]
+                            _kg_cta[_kg_off + K_DIM] = sG.iterator[_kt * K_DIM + tidx]
+                else:
+                    _kg_cta = _state_idx * s_kg_blk + pid_hv * s_kg_head
+                    for _kt in cutlass.range_constexpr(T):
+                        if cutlass.Int32(_kt) < _seq_len:
+                            _kg_off = _kg_cta + _kt * s_kg_pos + tidx
+                            gKg.iterator[_kg_off] = sK.iterator[_kt * K_PADDED + tidx]
+                            gKg.iterator[_kg_off + K_DIM] = sG.iterator[
+                                _kt * K_DIM + tidx
+                            ]
             sync_threads()
 
         if const_expr(self._t_input <= 8):
@@ -819,9 +880,15 @@ class KdaDecodeWyOutputOnlyKernel:
             if const_expr(self._emit and not self._dropin):
                 # kg cache row: sK still holds the L2-normalized k here; sG
                 # holds the raw gate. Coalesced 2-byte stores across channels.
-                _kg_off = pid_b * skg_b + t * skg_t + pid_hv * skg_hv + tidx
-                gKg.iterator[_kg_off] = sK.iterator[_koff]
-                gKg.iterator[_kg_off + K_DIM] = sG.iterator[t * K_DIM + tidx]
+                if const_expr(self._wide):
+                    _kg_cta = gKg.iterator + Int64(pid_b) * skg_b
+                    _kg_off = t * skg_t + pid_hv * skg_hv + tidx
+                    _kg_cta[_kg_off] = sK.iterator[_koff]
+                    _kg_cta[_kg_off + K_DIM] = sG.iterator[t * K_DIM + tidx]
+                else:
+                    _kg_off = pid_b * skg_b + t * skg_t + pid_hv * skg_hv + tidx
+                    gKg.iterator[_kg_off] = sK.iterator[_koff]
+                    gKg.iterator[_kg_off + K_DIM] = sG.iterator[t * K_DIM + tidx]
             sK.iterator[_koff] = (_kval * _ep).to(io)
             sKtil.iterator[_koff] = (_kval * _en).to(io)
             sQ.iterator[_koff] = (_qval * _ep).to(io)
@@ -1142,13 +1209,20 @@ class KdaDecodeWyOutputOnlyKernel:
         # Same t-aware iteration count / zero-propagation proof as GDN:
         # sPowk[0..t-1, 8..15] == 0 at t<=8, so sV rows [8:16) garbage * 0 = 0.
         # ============================================================
-        _gV_base = gV.iterator.toint()
         _sV_base_async = sV.iterator.toint()
-        _v_base_bf16 = pid_b * sv_b + pid_hv * sv_hv
         _sv_tok = cutlass.Int32(sv_t)
-        if const_expr(self._dropin):
-            _v_base_bf16 = _bos * s_v_tok + pid_hv * sv_hv
-            _sv_tok = s_v_tok
+        if const_expr(self._wide):
+            _v_base_bf16 = pid_hv * sv_hv
+            _gV_base = gV.iterator.toint() + Int64(pid_b) * (sv_b * 2)
+            if const_expr(self._dropin):
+                _sv_tok = s_v_tok
+                _gV_base = gV.iterator.toint() + Int64(_bos) * s_v_tok * 2
+        else:
+            _gV_base = gV.iterator.toint()
+            _v_base_bf16 = pid_b * sv_b + pid_hv * sv_hv
+            if const_expr(self._dropin):
+                _v_base_bf16 = _bos * s_v_tok + pid_hv * sv_hv
+                _sv_tok = s_v_tok
         _v_iters = 1 if self._t_input <= 8 else (T * V_DIM_C // (THREADS * 8))
         for i in cutlass.range_constexpr(_v_iters):
             _v_group = tidx + i * THREADS
@@ -1468,12 +1542,19 @@ class KdaDecodeWyOutputOnlyKernel:
         # ============================================================
         _qt_a0, _qt_a1, _qt_a2, _qt_a3 = _ldmatrix_x4(sPowk, lane_id)
         _sV_base = sV.iterator.toint()
-        _gOut_base = gOut.iterator.toint()
-        _out_base = pid_b * so_b + pid_hv * so_hv
         _so_tok = cutlass.Int32(so_t)
-        if const_expr(self._dropin):
-            _out_base = _bos * s_o_tok + pid_hv * so_hv
-            _so_tok = s_o_tok
+        if const_expr(self._wide):
+            _out_base = pid_hv * so_hv
+            _gOut_base = gOut.iterator.toint() + Int64(pid_b) * (so_b * 2)
+            if const_expr(self._dropin):
+                _so_tok = s_o_tok
+                _gOut_base = gOut.iterator.toint() + Int64(_bos) * s_o_tok * 2
+        else:
+            _gOut_base = gOut.iterator.toint()
+            _out_base = pid_b * so_b + pid_hv * so_hv
+            if const_expr(self._dropin):
+                _out_base = _bos * s_o_tok + pid_hv * so_hv
+                _so_tok = s_o_tok
         _v_off_base = Int32(0)
         _sOutStage_base = sH.iterator.toint()
         # EMIT: D = (V - U_hat) staging tile in the upper part of h_buf at
@@ -1626,11 +1707,20 @@ class KdaDecodeWyOutputOnlyKernel:
                             _wr[h_iter * 4 + 3],
                         )
                 sync_threads()
-                _gCorr_base = gCorr.iterator.toint()
-                _sW_base = _sOutStage_base
                 # slot-indexed base in f32 elements; the 16 B store helper
                 # offsets in 2-byte units, so f32 element index * 2.
-                _corr_cta = _state_idx * s_c_blk + pid_hv * s_c_head
+                _corr_cta = Int32(0)
+                if const_expr(self._wide):
+                    # 64-bit: blocks * H * spec_len * V can exceed 2^30, so
+                    # the slot term is folded into the base address.
+                    _gCorr_base = (
+                        gCorr.iterator.toint()
+                        + (Int64(_state_idx) * s_c_blk + Int64(pid_hv) * s_c_head) * 4
+                    )
+                else:
+                    _gCorr_base = gCorr.iterator.toint()
+                    _corr_cta = _state_idx * s_c_blk + pid_hv * s_c_head
+                _sW_base = _sOutStage_base
                 # 32 x 16 B chunks per row of 128 f32.
                 for _fl_pass in cutlass.range_constexpr(4 if self._t_input > 8 else 2):
                     _fl_chunk = _fl_pass * 128 + tidx
@@ -1660,8 +1750,12 @@ class KdaDecodeWyOutputOnlyKernel:
                             _wr[h_iter * 4 + 3],
                         )
                 sync_threads()
-                _gCorr_base = gCorr.iterator.toint()
-                _corr_base = pid_b * so_b + pid_hv * so_hv
+                if const_expr(self._wide):
+                    _gCorr_base = gCorr.iterator.toint() + Int64(pid_b) * (so_b * 2)
+                    _corr_base = pid_hv * so_hv
+                else:
+                    _gCorr_base = gCorr.iterator.toint()
+                    _corr_base = pid_b * so_b + pid_hv * so_hv
                 for _fl_pass in cutlass.range_constexpr(2 if self._t_input > 8 else 1):
                     _fl_chunk = _fl_pass * 128 + tidx
                     _fl_row = _fl_chunk // 16
@@ -2041,6 +2135,27 @@ def _dummy_bf16(device):
     return t
 
 
+# The 32-bit build forms every global offset as an int32 count of the
+# tensor's address unit (bf16 elements; 2-byte halves for the fp32 drop-in
+# correction cache). Any tensor whose reachable offset can reach this limit
+# selects the 64-bit build (``wide_addr``) instead.
+_I32_OFFSET_LIMIT = 1 << 31
+
+
+def _addr_units(t: torch.Tensor, unit: int = 1) -> int:
+    """Host bound on the kernel's offsets into ``t``: (largest element
+    offset of the view + 1) * ``unit`` address units per element."""
+    if t.numel() == 0:
+        return 0
+    span = sum((n - 1) * st for n, st in zip(t.shape, t.stride(), strict=True)) + 1
+    return span * unit
+
+
+def _needs_wide_addr(*tensors_units) -> bool:
+    """True when some (tensor, unit) can reach a 2^31-unit offset."""
+    return any(_addr_units(t, u) >= _I32_OFFSET_LIMIT for t, u in tensors_units)
+
+
 def _compile_options(device: torch.device) -> tuple:
     """Explicit CuTe compile target for SM12x; default target elsewhere."""
     major, minor = torch.cuda.get_device_capability(device)
@@ -2333,6 +2448,13 @@ def kda_wy_output_only(
     if _mbp_env:
         mbp = int(_mbp_env)
     t_disc = 4 if T_in <= 4 else (8 if T_in <= 8 else 16)
+    # 64-bit address math only when a batch-sized tensor can pass 2^31
+    # elements (e.g. B * T * HV * 2K for the kg cache); otherwise the 32-bit
+    # build (no 64-bit per-CTA base) is used.
+    _addr_tensors = [q, k, v, g, beta, out_t]
+    if emit_corrections:
+        _addr_tensors += [corr_t, kg_t]
+    wide_addr = _needs_wide_addr(*((t_, 1) for t_ in _addr_tensors))
 
     cache_key = (
         str(device),
@@ -2347,6 +2469,7 @@ def kda_wy_output_only(
         HV,
         H,
         V_dim,
+        wide_addr,
     )
     args = [
         mk_dyn(q),
@@ -2392,6 +2515,7 @@ def kda_wy_output_only(
             beta_is_logit=beta_is_logit,
             n_valid=T_in,
             emit_corrections=emit_corrections,
+            wide_addr=wide_addr,
         )
         options = _compile_options(device)
         _CACHE[cache_key] = (
@@ -2422,6 +2546,10 @@ __all__ = [
 # ============================================================================
 
 NULL_BLOCK_ID = 0  # matches vllm.v1.attention.backends.utils.NULL_BLOCK_ID
+# Per-row (token / cache-position) strides are applied in 32-bit inside a CTA
+# (at most 16 rows past a 64-bit per-CTA base address), so they must keep
+# 16 * stride (scaled to 2-byte units for the fp32 cache) within int32.
+_MAX_ROW_STRIDE = 1 << 26
 
 
 def kda_recoverssm_verify(
@@ -2462,6 +2590,13 @@ def kda_recoverssm_verify(
     state GEMMs). Requires SM90+ (validated on SM100a / B200),
     ``K = V = 128``, ``spec_query_len <= 16``, and a bf16 checkpoint pool.
     The checkpoint rows must be dense, but its block stride may include padding.
+
+    ``state_indices`` values must lie in ``[null_min, num_blocks)`` (a real
+    slot) or below ``null_min`` (a null / padding slot: ``NULL_BLOCK_ID`` = 0
+    with the default ``null_min=1``, or any negative value): those rows write
+    zero outputs and leave both caches untouched. Values ``>= num_blocks``
+    are not range-checked (that would need a device-to-host sync); they
+    write past the end of the correction and kg caches.
     """
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
@@ -2522,6 +2657,25 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM output heads must be contiguous")
     if out.dtype != v.dtype:
         raise ValueError("KDA RecoverSSM output must match the activation dtype")
+    # q/k/v/gate rows are loaded and output rows stored as 16 B vectors.
+    for name, t_ in (("q", q), ("k", k), ("v", v), ("gate", raw_g), ("out", out)):
+        if t_.data_ptr() % 16 != 0:
+            raise ValueError(f"KDA RecoverSSM {name} must be 16B-aligned")
+        if total_tokens > 1 and t_.stride(1) % 8 != 0:
+            raise ValueError(
+                f"KDA RecoverSSM {name} token stride must be a multiple of 8 "
+                f"elements (16B); got {t_.stride(1)}"
+            )
+    row_strides = [0]
+    if total_tokens > 1:
+        row_strides += [t_.stride(1) for t_ in (q, k, v, raw_g, raw_beta, out)]
+    if spec_query_len > 1:
+        row_strides += [correction_cache.stride(2), kg_cache.stride(2)]
+    if max(row_strides) >= _MAX_ROW_STRIDE:
+        raise ValueError(
+            "KDA RecoverSSM token / cache-position strides must be below "
+            f"{_MAX_ROW_STRIDE} elements"
+        )
     if any(t.dtype != torch.bfloat16 for t in (q, k, v, raw_g, raw_beta)):
         raise ValueError("KDA RecoverSSM activations must be bf16")
     if any(
@@ -2566,6 +2720,21 @@ def kda_recoverssm_verify(
     lb = float(lower_bound) if lower_bound is not None else 0.0
     q_scale = float(scale) if scale is not None else float(key_dim**-0.5)
 
+    # 64-bit address math only when an activation (token stride * tokens),
+    # the output, or a slot-indexed cache (block stride * num_blocks) can
+    # reach a 2^31-unit offset; the fp32 correction cache is addressed in
+    # 2-byte units. Normal sizes compile the 32-bit build.
+    wide_addr = _needs_wide_addr(
+        (q, 1),
+        (k, 1),
+        (v, 1),
+        (raw_g, 1),
+        (raw_beta, 1),
+        (out, 1),
+        (correction_cache, 2),
+        (kg_cache, 1),
+    )
+
     cache_key = (
         "dropin",
         str(device),
@@ -2577,6 +2746,7 @@ def kda_recoverssm_verify(
         int(null_min),
         HV,
         H,
+        wide_addr,
     )
     mk = from_dlpack
 
@@ -2637,6 +2807,7 @@ def kda_recoverssm_verify(
             emit_corrections=True,
             vllm_dropin=True,
             null_min=null_min,
+            wide_addr=wide_addr,
         )
         options = _compile_options(device)
         _CACHE[cache_key] = (

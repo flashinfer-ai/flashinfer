@@ -2,8 +2,8 @@
 # Copyright (c) 2026 by FlashInfer team.
 
 """The paged scorer of the SDSA (Simplified DSA) indexer: FP32 dot products of
-query rows with their request's paged BF16 or NVFP4 keys, on SM100 tensor cores
-(tcgen05), stored as scores or selected against per-row thresholds."""
+query rows with their request's paged BF16, FP8 or NVFP4 keys, on SM100 tensor
+cores (tcgen05), stored as scores or selected against per-row thresholds."""
 
 from functools import cache
 from typing import Optional
@@ -42,9 +42,10 @@ THREADS = 32 * (LOAD_WARP + 1)
 ALIGN = 128  # bytes, of the shared-memory operands TMA writes
 SMEM_RESERVED_PER_CTA = 1024  # bytes the driver keeps per CTA
 # The most key tiles a CTA runs over, since it stages their page indices (8 bytes
-# a tile): 256 in decode, so a run covers 32K keys, and 128 in select.
+# a tile): 256 in decode, so a run covers 32K keys, and 96 in select (so two FP8
+# select CTAs per SM still fit two key stages).
 TILES_PER_CTA = 256
-SELECT_TILES_PER_CTA = 128
+SELECT_TILES_PER_CTA = 96
 # Select's CTAs per query tile, when the keys allow: at least SELECT_CTAS_PER_TILE,
 # each running over at least SELECT_MIN_TILES key tiles.
 SELECT_CTAS_PER_TILE = 16
@@ -64,6 +65,12 @@ PACKED_DIM, MXF4_K = DIM // 2, DIM // 2
 SCALES_PER_KEY = DIM // SCALE_VECTOR
 SCALE_WORDS = SCALES_PER_KEY // 4
 E2M1_MAX = 6.0
+# The values of each key format. FP8 (E4M3) keys and queries have no scales.
+VALUES = {
+    "bf16": cutlass.BFloat16,
+    "fp8": cutlass.Float8E4M3FN,
+    "nvfp4": cutlass.Float4E2M1FN,
+}
 # Select: a job is a TILE-row query tile on the TMEM lanes, scored by
 # SELECT_THREADS threads; each warpgroup compares its rows' scores of KEY_GROUP
 # keys of every tile. A selected (key, score) pair takes PAIR_BYTES.
@@ -125,8 +132,8 @@ def partition_scales(shared: cute.Tensor, tensor: cute.Tensor):
 
 
 class PagedScorer:
-    """Scores of query rows against their request's paged keys, BF16 or NVFP4
-    (``nvfp4``: E2M1 values with E4M3 scales).
+    """Scores of query rows against their request's paged keys, in format
+    ``fmt``: "bf16", "fp8" (E4M3) or "nvfp4" (E2M1 values with E4M3 scales).
 
     A job is ``rows`` consecutive query rows that share block-table row
     ``tile_requests[j]``. In "decode", a job is 1 to 8 rows that all see keys
@@ -150,11 +157,11 @@ class PagedScorer:
     last of a tile's CTAs repairs the rows that miss (see the sweep loop).
     """
 
-    def __init__(self, mode: str, rows: int, nvfp4: bool):
+    def __init__(self, mode: str, rows: int, fmt: str):
         self.decode = mode == "decode"
         self.rows = rows  # query rows per job
-        self.values = cutlass.Float4E2M1FN if nvfp4 else cutlass.BFloat16
-        self.scaled = nvfp4
+        self.values = VALUES[fmt]
+        self.scaled = fmt == "nvfp4"
         # The MMA tile (M, N, K) of TILE keys, MAX_ROWS query columns and DIM
         # values; two accumulators of MAX_ROWS columns and NVFP4's scale blocks in
         # the 32 TMEM columns tcgen05.alloc takes at least.
@@ -211,7 +218,7 @@ class PagedScorer:
                     tcgen05.OperandSource.SMEM,
                 )
             )
-        else:  # BF16 with FP32 accumulation, K = 16: eight per 128-value tile
+        else:  # FP32 accumulation; K = 16 for BF16, 32 for FP8
             tiled_mma = sm100_utils.make_trivial_tiled_mma(
                 self.values,
                 self.values,
@@ -866,7 +873,7 @@ class PagedScorer:
         partial = accumulator[None, None, None, acc_empty.index]
         stage_a, stage_b = (key_full.index, 0) if self.decode else (0, key_full.index)
         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-        # MMAs per tile: NVFP4 2, BF16 8.
+        # MMAs per tile: NVFP4 2, FP8 4, BF16 8.
         for depth in cutlass.range(cute.size(fragment_a, mode=[2]), unroll_full=True):
             if cutlass.const_expr(self.scaled):
                 tiled_mma.set(tcgen05.Field.SFA, scale_a[None, None, depth].iterator)

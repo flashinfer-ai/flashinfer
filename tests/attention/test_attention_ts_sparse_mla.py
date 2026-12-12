@@ -7,13 +7,20 @@ The test-only preparer adapts vLLM's page-stride mapping and stable compaction
 (0aee727ff6131a1b647941186ceef8f4777bdac2); native Q/KV are never repacked.
 """
 
+import dataclasses
 import functools
+from unittest.mock import patch
+import weakref
 
 import pytest
 import torch
 
-from flashinfer.attention.prims_ts import mla_decode as mla_decode_module
-from flashinfer.attention.prims_ts.kernels.mla_decode import sparse_policy
+from flashinfer.attention.prims_ts.variants import mla_decode as mla_decode_module
+import flashinfer.attention.prims_ts.variants.mla_decode.launch as mla_launch
+import flashinfer.attention.prims_ts.variants.mla_decode.sparse_plan as mla_sparse
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel import (
+    sparse_selection as sparse_policy,
+)
 
 pytest.importorskip("cutlass", minversion="4.7.0")
 triton = pytest.importorskip("triton")
@@ -36,6 +43,19 @@ pytestmark = pytest.mark.skipif(
 
 
 # Reference: FP64 math, explicit masks, and an unchanged FP8 rounding bound.
+_MLA_MODULES = (mla_decode_module, mla_launch, mla_sparse)
+
+
+def _patch_mla(monkeypatch, name, value):
+    """Patch a helper in every split module that looks it up."""
+    patched = False
+    for module in _MLA_MODULES:
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
+            patched = True
+    assert patched, name
+
+
 def _reference(
     query,
     kv_cache,
@@ -188,7 +208,7 @@ def prepare_sparse_mla_indices(
     out reuses addresses and supports preparation in graph-lifetime tests.
     Scales and attention_sinks are passed directly to run(); this adapter does not copy them.
     """
-    state = wrapper._state
+    state = wrapper.state
     if state is None:
         raise ValueError("a prepared attention plan is required")
     rows = query.numel() // (state["num_qo_heads"] * query.shape[-1])
@@ -264,19 +284,29 @@ def _dequant_output(output, scales, block_size):
         (128, 1, 16, 513, 128, "ue8m0", False),
         (32, 1, 32, 513, 32, "ue8m0", False),
         (32, 1, 32, 513, 128, "fp32", False),
+        # H64 on the padded 2CTA tile: heads 64..127 are inactive rows of the
+        # fused-output epilogue (FP8 Q).
+        (32, 1, 64, 513, 128, "fp32", False),
         (1, 1, 16, 513, 128, "ue8m0", False),
         (1, 1, 8, 8193, 32, "fp32", False),
         (2, 2, 24, 513, 32, "ue8m0", True),
         (1, 3, 64, 129, 128, "ue8m0", False),
         (1, 1, 128, 2049, 128, "fp32", False),
+        # Capacity 1152 at one and eight rows (the M64 split grid).
+        (1, 1, 128, 1024, 128, "fp32", False),
+        (8, 1, 128, 1024, 32, "ue8m0", False),
         # T == G and T != G, T > 1: token-major and group-major differ here.
         (16, 1, 128, 513, 128, "ue8m0", False),
         (5, 1, 128, 513, 32, "fp32", False),
         (5, 1, 16, 513, 128, "ue8m0", False),
-        # Short lists on the H128 2CTA schedule (capacity 256), fused output.
+        # Short lists (capacity 256), fused output: 80-row plans keep the
+        # staged output tile; 1025-row plans store from registers on SM103/SM107
+        # (token-flattened ones on SM107 only).
         (80, 1, 128, 64, 128, "fp32", False),
         (80, 1, 128, 64, 32, "ue8m0", False),
-        (1, 161, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 32, "ue8m0", False),
+        (1025, 1, 128, 64, 128, "fp32", False),
         (1, 161, 64, 513, 32, "ue8m0", False),
         # Packed multiwave queries reuse the quantized output's shared stages.
         (2, 81, 128, 513, 32, "fp32", True),
@@ -331,8 +361,15 @@ def test_rope_quant_graph(
         kv_scale=0.5 if dtype == torch.float8_e4m3fn else 1.0,
         output_scale=0.75,
     )
-    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
-        shape[:-2]
+    # Positions past the run's last token must never be read: an out-of-range
+    # sentinel follows the live positions, so such a read (for example an
+    # off-by-one in the row mapping) faults instead of passing silently.
+    position_storage = torch.full(
+        (rows + 1,), 1 << 30, device="cuda", dtype=torch.int32
+    )
+    positions = position_storage[:rows].view(shape[:-2])
+    positions.copy_(
+        (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(shape[:-2])
     )
     theta = torch.randn(rows * 3 + 64, 32, device="cuda")
     # Vectorized RoPE loads must honor the public 16-byte alignment contract.
@@ -461,21 +498,144 @@ def test_rope_quant_graph(
         assert torch.count_nonzero(actual[0]) == 0
 
 
+@pytest.mark.parametrize(
+    "batch,queries,topk,block,fmt,output_scale",
+    [
+        # 1025 rows at capacity 256 with 128-value blocks, FP32 and UE8M0
+        # scales (the configuration the planner folds on SM107).
+        (1, 1025, 64, 128, "fp32", 1.0),
+        (1, 1025, 64, 128, "ue8m0", 1.0),
+        # A huge output scale on an all-zero row overflows the folded
+        # multiplier; the quantizer must fall back to the unfolded order.
+        (1, 1025, 64, 128, "fp32", 1e37),
+    ],
+)
+def test_rope_quant_fold_matches_unfolded(
+    batch, queries, topk, block, fmt, output_scale, monkeypatch
+):
+    """Folding the row normalization into the quantizer keeps every block scale.
+
+    The planner folds only on SM107; forcing both settings covers the folded
+    epilogue on every SM10x device. UE8M0 scales are powers of two, so the
+    folded data is bitwise equal; FP32 scales may move a byte by one code.
+    """
+    tune = mla_sparse.tune_native_fp8_2cta_schedule
+    torch.manual_seed(511)
+    heads, extra_topk = 128, 128
+    rows = batch * queries
+    q = (torch.randn(batch, queries, heads, 512, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    kv = (torch.randn(1024, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    extra = (torch.randn(256, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    indices = torch.randint(1024, (rows, topk), device="cuda", dtype=torch.int32)
+    extra_indices = torch.randint(
+        256, (rows, extra_topk), device="cuda", dtype=torch.int32
+    )
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    extra_lengths = torch.full((rows,), extra_topk, device="cuda", dtype=torch.int32)
+    lengths[0], extra_lengths[0] = 0, 0
+    # Row 1 attends to one all-zero KV row only: its output is exactly zero.
+    kv[0].zero_()
+    indices[1, 0], lengths[1], extra_lengths[1] = 0, 1, 0
+    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
+        batch, queries
+    )
+    theta = torch.randn(rows * 3 + 64, 32, device="cuda")
+    cos_sin = torch.cat((theta.cos(), theta.sin()), -1).contiguous()
+
+    forced_plans = []
+
+    def run(fold):
+        def forced(profile, **kwargs):
+            tuned = tune(profile, **kwargs)
+            if (
+                tuned.family == "2cta"
+                and tuned.split_kv == 1
+                and kwargs["fused_output_quant"]
+                and kwargs["q_is_fp8"]
+            ):
+                tuned = dataclasses.replace(tuned, fold_output_norm=fold)
+                forced_plans.append(fold)
+            return tuned
+
+        monkeypatch.setattr(mla_sparse, "tune_native_fp8_2cta_schedule", forced)
+        wrapper = BatchSparseMLADecodePagedTSWrapper()
+        wrapper.plan(
+            "cuda",
+            batch,
+            heads,
+            max_topk=topk,
+            max_extra_topk=extra_topk,
+            max_q_len=queries,
+            q_dtype=torch.float8_e4m3fn,
+            output_quant_block_size=block,
+            out_scale_format=fmt,
+            num_output_groups=heads // 8,
+        )
+        metadata = prepare_sparse_mla_indices(
+            wrapper,
+            q,
+            kv,
+            indices,
+            lengths,
+            extra_kv_cache=extra,
+            extra_indices=extra_indices,
+            extra_lengths=extra_lengths,
+        )
+        output, scales = wrapper.run(
+            q,
+            kv,
+            **metadata,
+            extra_kv_cache=extra,
+            token_positions=positions,
+            cos_sin_cache=cos_sin,
+            softmax_scale=512**-0.5,
+            output_scale=output_scale,
+        )[:2]
+        # Premise of the comparison: the forced setting reached the kernel.
+        kernel = wrapper.state["compile_spec"].kernel
+        assert kernel.make_config().fold_output_norm is fold
+        return output.clone(), scales.clone()
+
+    ref_output, ref_scales = run(False)
+    output, scales = run(True)
+    # The empty row and the all-zero row stay exactly zero (no NaN from
+    # 0 * inf).
+    for result in (ref_output, output):
+        assert not torch.any(result[:2].view(torch.uint8) & 0x7F)
+    # Both runs planned the H128 2CTA fused-output kernel, so the flag applied.
+    assert False in forced_plans and True in forced_plans
+    # The public scale view is strided; compare the stored values bitwise.
+    assert torch.equal(
+        scales.contiguous().view(torch.uint8), ref_scales.contiguous().view(torch.uint8)
+    )
+    codes = output.view(torch.uint8).to(torch.int16)
+    ref_codes = ref_output.view(torch.uint8).to(torch.int16)
+    if fmt == "ue8m0":
+        assert torch.equal(codes, ref_codes)
+    else:
+        # Same sign; at most one E4M3 code apart (sign-magnitude encoding).
+        assert torch.equal(codes >> 7, ref_codes >> 7)
+        assert int(((codes & 127) - (ref_codes & 127)).abs().max()) <= 1
+        assert float((codes != ref_codes).float().mean()) < 1e-4
+
+
 def _plan_with_deferred_compilation(wrapper, *args, **kwargs):
-    cache_info = mla_decode_module._get_compiled_mla_decode.cache_info()
+    cache_info = mla_decode_module.get_compiled_mla_decode.cache_info()
     wrapper.plan(*args, **kwargs, compile=False)
-    spec = wrapper._state["compile_spec"]
-    assert wrapper._state["compiled"] is None
-    assert mla_decode_module._get_compiled_mla_decode.cache_info() == cache_info
+    spec = wrapper.state["compile_spec"]
+    assert wrapper.state["compiled"] is None
+    assert mla_decode_module.get_compiled_mla_decode.cache_info() == cache_info
     with pytest.raises(RuntimeError, match=r"plan\(compile=True\)"):
         wrapper.run(None, None, None, None, validate=False)
     wrapper.plan(*args, **kwargs)
-    compiled = wrapper._state["compiled"]
-    assert compiled is not None and wrapper._state["compile_spec"] == spec
+    compiled = wrapper.state["compiled"]
+    assert compiled is not None and wrapper.state["compile_spec"] == spec
     wrapper.plan(*args, **kwargs, compile=False)
-    assert wrapper._state["compiled"] is None
+    assert wrapper.state["compiled"] is None
     wrapper.plan(*args, **kwargs)
-    assert wrapper._state["compiled"] is compiled
+    assert wrapper.state["compiled"] is compiled
 
 
 @pytest.mark.parametrize("block", [32, 128])
@@ -709,6 +869,10 @@ def test_rope_quant_plan_options():
         pytest.param(1, 0, 64, 513, True, False, True, id="multiwave-prefill"),
         pytest.param(0, 4, 128, 2049, True, False, True, id="multiwave-decode"),
         pytest.param(0, 1, 128, 1025, True, False, True, id="two-cta-wave"),
+        # Long decode lists with holes: softmax also reads the offset ring.
+        pytest.param(
+            0, 1, 128, 1025, True, False, False, id="two-cta-wave-holes-decode"
+        ),
         # Mid-grid H64 rows on one padded 2CTA cluster per row.
         pytest.param(32, 1, 64, 513, True, False, True, id="h64-two-cta-mid"),
         pytest.param(16, 4, 64, 1025, True, False, False, id="h64-two-cta-mid-holes"),
@@ -719,10 +883,29 @@ def test_rope_quant_plan_options():
         pytest.param(0, 1, 128, 64, True, False, True, id="short-two-cta-decode"),
         pytest.param(1, 0, 128, 64, True, False, True, id="short-two-cta-prefill"),
         pytest.param(0, 1, 128, 256, True, False, True, id="short-two-cta-384"),
+        # Short lists below one 2CTA wave: one 2CTA cluster per row.
+        pytest.param(64, 1, 128, 64, True, False, True, id="short-two-cta-one-wave"),
+        pytest.param(
+            64, 1, 128, 256, True, False, True, id="short-two-cta-one-wave-384"
+        ),
         pytest.param(1, 3, 8, 8193, True, False, False, id="long-split-reduction"),
+        # Lists of nine KV tiles (capacity 1152) at one and eight rows: the M64
+        # split grid with four V partitions, and retained K tiles with holes.
+        pytest.param(1, 1, 128, 1024, True, False, True, id="mid-list-one-row"),
+        pytest.param(8, 1, 128, 1024, True, False, False, id="mid-list-eight-rows"),
     ],
 )
-def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix):
+def test_native_graph(
+    dtype,
+    batch,
+    queries,
+    heads,
+    topk,
+    extra,
+    packed,
+    prefix,
+    late_max=False,
+):
     # Scale throughput cases with hardware, without asserting exact
     # tiles, split counts, register budgets or private policy identities.
     sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -737,6 +920,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     a_storage[:, 32] = torch.nan
     b_storage[:, 16] = torch.nan
     a, b = a_storage[:, :32], b_storage[:, :16]
+    if late_max:
+        # The first extra KV tile raises every row max, forcing correction
+        # before either D256 panel can reuse its TMEM accumulator.
+        q[..., 0] = 16
+        b[..., 0] = 32
     ka, kb = (128, topk) if extra else (topk, 0)
     ai = (torch.arange(ka, device="cuda", dtype=torch.int32) % 128).repeat(rows, 1)
     bi = (
@@ -746,9 +934,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     )
     al = torch.full((rows,), ka, device="cuda", dtype=torch.int32)
     bl = torch.full((rows,), kb, device="cuda", dtype=torch.int32) if extra else None
-    al[0] = 0
-    if extra:
-        bl[0] = 0
+    if rows > 1:
+        # An empty first row; a single-row plan keeps its lists.
+        al[0] = 0
+        if extra:
+            bl[0] = 0
     attention_sinks = torch.randn(heads, device="cuda")
     attention_sinks[0], attention_sinks[1] = torch.inf, -torch.inf
     kv_scale = 0.75 if dtype == torch.float8_e4m3fn else 1.0
@@ -803,14 +993,16 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     out = torch.empty_like(q, dtype=torch.bfloat16)
     lse = torch.empty(q.shape[:-1], device=q.device)
 
-    def run(checked=False, target_lse=lse):
+    def run(
+        checked=False, target_lse=lse, target_offsets=offsets, **metadata_overrides
+    ):
         """Launch into caller-owned outputs using the current host-composed scales."""
         return w.run(
             q,
             primary,
-            **meta,
+            **(meta | metadata_overrides),
             extra_kv_cache=secondary if extra else None,
-            qo_indptr=offsets,
+            qo_indptr=target_offsets,
             out=out,
             lse=target_lse,
             validate=checked,
@@ -850,11 +1042,13 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     # empty row, and empty the last row. Preparation refreshes stable buffers.
     ai.copy_(ai.flip(-1))
     ai[:, 5::17] = -1
-    al[0], al[-1] = 1, 0
+    if rows > 1:
+        al[0], al[-1] = 1, 0
     if extra:
         bi.copy_(bi.flip(-1))
         bi[:, 3::11] = -1
-        bl[0], bl[-1] = 1, 0
+        if rows > 1:
+            bl[0], bl[-1] = 1, 0
     graph.replay()
     torch.cuda.synchronize()
     check()
@@ -888,12 +1082,22 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             validate=False,
             **invalid_scales,
         )
-    assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
-    assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
+    if rows > 1:
+        # The replay emptied the last row (a single row keeps its lists).
+        assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
+        assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
     if packed:
+        if extra:
+            for name in ("indices", "lengths", "extra_indices", "extra_lengths"):
+                with pytest.raises(
+                    ValueError, match="indices and lengths are required"
+                ):
+                    run(**{name: None})
+        with pytest.raises(TypeError, match="qo_indptr must be a torch.Tensor"):
+            run(target_offsets=None)
         unaligned = torch.empty(lse.numel() + 1, device=q.device)[1:].view_as(lse)
         with pytest.raises(ValueError, match="16-byte-aligned"):
-            run(target_lse=unaligned)
+            run(checked=True, target_lse=unaligned)
     if packed and heads == 6 and dtype == torch.bfloat16:
         empty_meta = prepare_sparse_mla_indices(
             w,
@@ -905,6 +1109,16 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             extra_indices=bi[:0],
             extra_lengths=bl[:0],
         )
+        with pytest.raises(ValueError, match="extra indices and lengths are required"):
+            w.run(
+                q[:0],
+                primary,
+                **(empty_meta | {"extra_lengths": None}),
+                extra_kv_cache=secondary,
+                qo_indptr=torch.zeros_like(offsets),
+                validate=False,
+                **scales,
+            )
         empty, empty_lse = w.run(
             q[:0],
             primary,
@@ -914,6 +1128,16 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             **scales,
         )
         assert empty.numel() == empty_lse.numel() == 0
+
+
+@pytest.mark.parametrize("batch,topk", [(16, 1024), (24, 128)])
+def test_dv_panel_graph(batch, topk):
+    # One-wave BF16-output rows at capacity 1152 and 256 (two D256 output
+    # panels per row on SM100): the first extra KV tile raises every row max,
+    # so correction must finish before a panel reuses its TMEM accumulator.
+    test_native_graph(
+        torch.float8_e4m3fn, batch, 1, 128, topk, True, False, False, late_max=True
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -926,8 +1150,7 @@ def test_large_query_native_graph(dtype):
 
 @pytest.mark.parametrize("scheduler", ["static", "clc"])
 def test_keep_ab_runtime_task_cache(scheduler, monkeypatch):
-    from flashinfer.attention.prims_ts import mla_decode
-    from flashinfer.attention.prims_ts.kernels.mla_decode.sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
     )
 
@@ -945,14 +1168,12 @@ def test_keep_ab_runtime_task_cache(scheduler, monkeypatch):
         kv_tile_size=64,
         page_pipeline_stages=1,
     )
-    monkeypatch.setattr(
-        mla_decode, "select_sparse_mla_profile", lambda **kwargs: profile
-    )
-    compile_kernel = mla_decode._get_compiled_mla_decode
+    _patch_mla(monkeypatch, "select_sparse_mla_profile", lambda **kwargs: profile)
+    compile_kernel = mla_launch.get_compiled_mla_decode
     configs = []
 
     def checked_compile(spec):
-        cfg = spec.kernel._make_config()
+        cfg = spec.kernel.make_config()
         assert cfg.kernel_variant == "keeps_mma_ab"
         assert cfg.num_insts_kv == 1
         assert cfg.tile_size_q == cfg.tile_size_kv == 64
@@ -967,7 +1188,7 @@ def test_keep_ab_runtime_task_cache(scheduler, monkeypatch):
         configs.append(cfg)
         return compile_kernel(spec)
 
-    monkeypatch.setattr(mla_decode, "_get_compiled_mla_decode", checked_compile)
+    _patch_mla(monkeypatch, "get_compiled_mla_decode", checked_compile)
     # Keep the independent oracle and changed-metadata replay gates unchanged.
     test_native_graph(torch.bfloat16, sms + 1, 1, 64, 513, True, False, True)
     assert configs
@@ -996,22 +1217,19 @@ _WS_GATHER_PROFILE = dict(
 @pytest.mark.parametrize("q_in_kv", [False, True])
 def test_keep_ab_ws_gather_graph(q_in_kv, monkeypatch):
     """Q staged in two K/V ring slices lets the WS schedule retain ten D128 stages."""
-    from flashinfer.attention.prims_ts import mla_decode
-    from flashinfer.attention.prims_ts.kernels.mla_decode.sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
     )
 
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     options = dict(ws_q_in_kv=True, reuse_kv_stages=10) if q_in_kv else {}
     profile = SparseMlaProfile(**_WS_GATHER_PROFILE, **options)
-    monkeypatch.setattr(
-        mla_decode, "select_sparse_mla_profile", lambda **kwargs: profile
-    )
-    compile_kernel = mla_decode._get_compiled_mla_decode
+    _patch_mla(monkeypatch, "select_sparse_mla_profile", lambda **kwargs: profile)
+    compile_kernel = mla_launch.get_compiled_mla_decode
     configs = []
 
     def checked_compile(spec):
-        cfg = spec.kernel._make_config()
+        cfg = spec.kernel.make_config()
         assert cfg.kernel_variant == "keeps_mma_ab"
         assert cfg.ws_pv and cfg.ws_tma_output
         assert cfg.q_in_kv == q_in_kv
@@ -1020,7 +1238,7 @@ def test_keep_ab_ws_gather_graph(q_in_kv, monkeypatch):
         configs.append(cfg)
         return compile_kernel(spec)
 
-    monkeypatch.setattr(mla_decode, "_get_compiled_mla_decode", checked_compile)
+    _patch_mla(monkeypatch, "get_compiled_mla_decode", checked_compile)
     # Keep the independent oracle and changed-metadata replay gates unchanged.
     test_native_graph(torch.float8_e4m3fn, sms + 1, 1, 64, 513, True, False, True)
     assert configs
@@ -1050,15 +1268,12 @@ def test_keep_ab_ws_gather_profile_rejected(overrides, message, monkeypatch):
     """Profile options a schedule cannot honor fail at plan time."""
     from dataclasses import replace
 
-    from flashinfer.attention.prims_ts import mla_decode
-    from flashinfer.attention.prims_ts.kernels.mla_decode.sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
     )
 
     profile = replace(SparseMlaProfile(**_WS_GATHER_PROFILE), **overrides)
-    monkeypatch.setattr(
-        mla_decode, "select_sparse_mla_profile", lambda **kwargs: profile
-    )
+    _patch_mla(monkeypatch, "select_sparse_mla_profile", lambda **kwargs: profile)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     w = BatchSparseMLADecodePagedTSWrapper()
     with pytest.raises(ValueError, match=message):
@@ -1083,19 +1298,16 @@ def test_keep_ab_ws_tma_store_rejects_two_cta_output_quant(monkeypatch):
     MlaOutputQuant's shared output is the two-CTA box layout, so the WS TMA
     quantized store must refuse it instead of writing past the warp's slice.
     """
-    from flashinfer.attention.prims_ts import mla_decode
-    from flashinfer.attention.prims_ts.kernels.mla_decode.helpers.output_quant import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.device.output_quant import (
         MlaOutputQuant,
     )
-    from flashinfer.attention.prims_ts.kernels.mla_decode.sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
     )
 
     assert not MlaOutputQuant.stages_ws_sw128_rows
     profile = SparseMlaProfile(**_WS_GATHER_PROFILE)
-    monkeypatch.setattr(
-        mla_decode, "select_sparse_mla_profile", lambda **kwargs: profile
-    )
+    _patch_mla(monkeypatch, "select_sparse_mla_profile", lambda **kwargs: profile)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     w = BatchSparseMLADecodePagedTSWrapper()
     with pytest.raises(ValueError, match="stages_ws_sw128_rows"):
@@ -1116,8 +1328,7 @@ def test_keep_ab_ws_tma_store_rejects_two_cta_output_quant(monkeypatch):
 
 def test_retained_nvfp4_keep_ab_rejects_v_split(monkeypatch):
     """Retained NVFP4 Keep-AB runs WS N256 PV passes, which cannot split V."""
-    from flashinfer.attention.prims_ts import mla_decode
-    from flashinfer.attention.prims_ts.kernels.mla_decode.sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
     )
 
@@ -1131,9 +1342,7 @@ def test_retained_nvfp4_keep_ab_rejects_v_split(monkeypatch):
         reuse_kv=True,
         kv_tile_size=128,
     )
-    monkeypatch.setattr(
-        mla_decode, "select_sparse_mla_profile", lambda **kwargs: profile
-    )
+    _patch_mla(monkeypatch, "select_sparse_mla_profile", lambda **kwargs: profile)
     w = BatchSparseMLADecodePagedTSWrapper()
     with pytest.raises(ValueError, match="requires one V owner"):
         w.plan(
@@ -1337,7 +1546,7 @@ def _same_bytes(a, b):
 
 def _pdl_outputs(run_test, check_config, profile, wait_after_prologue):
     """Run ``run_test`` (an existing oracle and replay test) with each attention
-    kernel compiled with ``use_pdl`` and ``wait_after_prologue`` as its
+    kernel compiled with ``enable_pdl`` and ``wait_after_prologue`` as its
     ``pdl_wait_after_prologue``, each launch preceded by the late predecessor
     (_late_inputs), its compiled configs checked, and ``profile`` instead of the
     policy's schedule when one is given.
@@ -1354,24 +1563,24 @@ def _pdl_outputs(run_test, check_config, profile, wait_after_prologue):
     from dataclasses import replace
 
     from flashinfer.attention.prims_ts import mla_decode
-    from flashinfer.attention.prims_ts.kernels.mla_decode.throughput_latency_1cta.kernel import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.kernel import (
         ThroughputLatencyMlaDecodeTs,
     )
 
-    compile_kernel = mla_decode._get_compiled_mla_decode
+    compile_kernel = mla_decode.get_compiled_mla_decode
     waits_after_prologue = ThroughputLatencyMlaDecodeTs.waits_after_prologue
     configs, outputs, first = [], [], {}
 
     def checked_compile(spec):
         kernel = copy.copy(spec.kernel)
-        kernel.use_pdl = True
+        kernel.enable_pdl = True
         kernel.pdl_wait_after_prologue = wait_after_prologue
         spec = replace(
             spec,
             kernel=kernel,
-            kernel_signature=mla_decode._mla_kernel_compile_signature(kernel),
+            kernel_signature=mla_decode.mla_kernel_compile_signature(kernel),
         )
-        cfg = spec.kernel._make_config()
+        cfg = spec.kernel.make_config()
         check_config(cfg)
         configs.append(cfg)
         traced = []
@@ -1407,9 +1616,9 @@ def _pdl_outputs(run_test, check_config, profile, wait_after_prologue):
     with pytest.MonkeyPatch.context() as patch:
         if profile is not None:
             patch.setattr(
-                mla_decode, "select_sparse_mla_profile", lambda **kwargs: profile
+                mla_sparse, "select_sparse_mla_profile", lambda **kwargs: profile
             )
-        patch.setattr(mla_decode, "_get_compiled_mla_decode", checked_compile)
+        patch.setattr(mla_decode, "get_compiled_mla_decode", checked_compile)
         patch.setattr(BatchSparseMLADecodePagedTSWrapper, "run", recording_run)
         run_test()
     assert configs and outputs and first["launches"]
@@ -1445,7 +1654,7 @@ def _early_start_paths(spec, compiled, args, attempts=3):
     with pytest.MonkeyPatch.context() as trace:
         trace.setenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "1")
         trace.setattr(prims, "griddepcontrol", without_wait)
-        twin = mla_decode._get_compiled_mla_decode.__wrapped__(spec)
+        twin = mla_decode.get_compiled_mla_decode.__wrapped__(spec)
     # Load the twin (lazy module loading) before any launch that must overlap.
     twin(*args)
     torch.cuda.synchronize()
@@ -1491,7 +1700,7 @@ def test_pdl_wait_after_prologue_graph(schedule):
     grid started late, the arms could not tell a misplaced wait from a correct
     one, and the case is skipped as inconclusive.
     """
-    from flashinfer.attention.prims_ts.kernels.mla_decode.sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
         SparseMlaProfile,
     )
 
@@ -1578,7 +1787,19 @@ def test_caller_workspace_single_source_and_eager_api(monkeypatch, tmp_path):
     _plan_with_deferred_compilation(wrapper, **args)
     assert wrapper.is_kernel_cached() == (not cute_dsl_core.cute_dsl_cache_disabled())
     metadata = prepare_sparse_mla_indices(wrapper, q, kv, indices)
-    result, lse = wrapper.run(q, kv, **metadata)
+    with (
+        patch.object(
+            mla_decode_module,
+            "validate_mla_query",
+            side_effect=AssertionError("query validation"),
+        ),
+        patch.object(
+            mla_decode_module,
+            "validate_mla_out",
+            side_effect=AssertionError("output validation"),
+        ),
+    ):
+        result, lse = wrapper.run(q, kv, **metadata, validate=False)
     torch.testing.assert_close(result, torch.full_like(q, 1.5))
     eager, eager_lse = batch_sparse_mla_decode_with_paged_kv_cache(
         q, kv, **metadata, return_lse=True
@@ -1592,6 +1813,7 @@ def test_caller_workspace_single_source_and_eager_api(monkeypatch, tmp_path):
     _, next_lse = wrapper.run(q, kv, **shorter)
     torch.testing.assert_close(next_lse, torch.zeros_like(next_lse), atol=0, rtol=0)
     torch.testing.assert_close(lse, first_lse, atol=0, rtol=0)
+    torch.testing.assert_close(result, eager, atol=0, rtol=0)
     short = BatchSparseMLADecodePagedTSWrapper(workspace[:-1])
     for compile_kernel in (False, True):
         with pytest.raises(ValueError, match="workspace"):
@@ -1602,6 +1824,94 @@ def test_caller_workspace_single_source_and_eager_api(monkeypatch, tmp_path):
         wrapper.run(q, kv, **dict(metadata, indices=bad.view(1, 3)))
     with pytest.raises(ValueError, match="positive"):
         wrapper.run(q, kv, **metadata, softmax_scale=1e-100)
+
+    # Repeated bindings must keep reading live storage when only one input changes.
+    for _ in range(2):
+        wrapper.run(q, kv, **metadata, out=result, lse=lse, validate=False)
+    kv.add_(2)
+    wrapper.run(q, kv, **metadata, out=result, lse=lse, validate=False)
+    torch.testing.assert_close(result, torch.full_like(result, 3.5))
+    replacement_kv = kv + 4
+    wrapper.run(q, replacement_kv, **metadata, out=result, lse=lse, validate=False)
+    torch.testing.assert_close(result, torch.full_like(result, 7.5))
+    replacement_q = torch.ones_like(q)
+    wrapper.run(replacement_q, kv, **metadata, out=result, lse=lse, validate=False)
+    torch.testing.assert_close(result, torch.full_like(result, 4.0))
+    replacement_indices = torch.zeros_like(metadata["indices"])
+    replacement_out = torch.full_like(result, torch.nan)
+    old_output = result.clone()
+    wrapper.run(
+        replacement_q,
+        kv,
+        **dict(metadata, indices=replacement_indices),
+        out=replacement_out,
+        lse=lse,
+        validate=False,
+    )
+    torch.testing.assert_close(replacement_out, torch.full_like(result, 3.0))
+    torch.testing.assert_close(result, old_output, atol=0, rtol=0)
+
+    # Same object/address, different pool extent: checked calls must use the new bound.
+    pointer = kv.data_ptr()
+    kv.resize_(1, 1, 512)
+    assert kv.data_ptr() == pointer
+    with pytest.raises(ValueError, match="outside pool"):
+        wrapper.run(q, kv, **metadata)
+
+    # Model the allocator reusing the old address after a bound storage grows.
+    binding = wrapper.state["view_cache"]["out"]
+    growing = torch.empty_like(result)
+    for _ in range(2):
+        wrapper.run(q, replacement_kv, **metadata, out=growing, lse=lse, validate=False)
+    old_pointer = growing.data_ptr()
+    growing.resize_(growing.numel() + 8192)
+    assert growing.data_ptr() != old_pointer
+    recycled = torch.empty_like(result)
+    data_ptr = torch.Tensor.data_ptr
+    with patch.object(
+        torch.Tensor,
+        "data_ptr",
+        lambda t: old_pointer if t is recycled else data_ptr(t),
+    ):
+        assert binding.get(recycled) is None
+
+    # A live plan must release its aliases when the caller drops a bound input.
+    owner = torch.ones_like(q)
+    query_view = owner.view_as(q)
+    for _ in range(2):
+        wrapper.run(
+            query_view, replacement_kv, **metadata, out=result, lse=lse, validate=False
+        )
+    owner_ref = weakref.ref(owner)
+    del query_view, owner
+    assert owner_ref() is None
+    assert wrapper.state["view_cache"]["query"].views is None
+
+    wrapper.plan(**(args | {"return_lse": False}))
+    for _ in range(2):
+        wrapper.run(
+            q,
+            replacement_kv,
+            **metadata,
+            extra_kv_cache=replacement_kv,
+            out=result,
+            lse=lse,
+            validate=False,
+        )
+    slots = wrapper.state["view_cache"]
+    assert slots["lse"].views and slots["extra_kv_cache"].views
+    wrapper.run(q, replacement_kv, **metadata, out=result, validate=False)
+    assert slots["lse"].views is None and slots["extra_kv_cache"].views is None
+
+    # A hit through a detached alias transfers the cached views' lifetime to it.
+    pool = slots["kv_cache"]
+    cached_rows = weakref.ref(pool.views[0])
+    kv_alias = replacement_kv.detach()
+    replacement_kv.set_(kv)
+    wrapper.run(q, kv_alias, **metadata, out=result, validate=False)
+    assert pool.views[0] is cached_rows()
+    del kv_alias
+    assert cached_rows() is None
 
 
 def test_valid_prefix_eager_contract():
@@ -2327,7 +2637,7 @@ def test_tensor_fp8_nvfp4_rescale_threshold_graph(heads):
 def test_tensor_fp8_nvfp4_host_scales_packed_capacity_graph(heads, capacity):
     """One host-scale plan serves varying row counts; graphs retain captured scales."""
     from unittest.mock import patch
-    import flashinfer.attention.prims_ts.mla_decode as mla_decode_module
+    import flashinfer.attention.prims_ts.variants.mla_decode as mla_decode_module
 
     torch.manual_seed(127)
     topk = 129
@@ -2346,8 +2656,8 @@ def test_tensor_fp8_nvfp4_host_scales_packed_capacity_graph(heads, capacity):
     owners = []
     with patch.object(
         mla_decode_module,
-        "_get_compiled_mla_decode",
-        wraps=mla_decode_module._get_compiled_mla_decode,
+        "get_compiled_mla_decode",
+        wraps=mla_launch.get_compiled_mla_decode,
     ) as compile_calls:
         wrapper.plan(
             "cuda",
@@ -2438,9 +2748,8 @@ def test_quantized_kv_reuses_compiled_kernel_across_row_buckets(
     monkeypatch, cache_format
 ):
     """Row buckets that select the same profile reuse one compiled kernel."""
-    import flashinfer.attention.prims_ts.mla_decode as mla_decode_module
 
-    compile_kernel = mla_decode_module._get_compiled_mla_decode
+    compile_kernel = mla_launch.get_compiled_mla_decode
     kernels = []
 
     def record_kernel(spec):
@@ -2449,7 +2758,7 @@ def test_quantized_kv_reuses_compiled_kernel_across_row_buckets(
         kernels.append(compiled)
         return compiled
 
-    monkeypatch.setattr(mla_decode_module, "_get_compiled_mla_decode", record_kernel)
+    _patch_mla(monkeypatch, "get_compiled_mla_decode", record_kernel)
     clusters = torch.cuda.get_device_properties("cuda").multi_processor_count // 2
     for rows in (clusters, clusters + 1, 2 * clusters + 1):
         test_d512_nvfp4_sources_graph(
@@ -2694,7 +3003,7 @@ def test_sparse_d576_rejected(change, match):
 def test_sparse_d576_compile_capacity_bucket():
     """Capacities in one 128-key tile bucket resolve to one compiled kernel."""
     signatures = {
-        mla_decode_module._resolve_sparse_mla_plan(
+        mla_sparse.resolve_sparse_mla_plan(
             torch.device("cuda"),
             150,
             64,
@@ -2759,8 +3068,8 @@ def test_sparse_d576_rejects_d512_plan_options(option, match):
 def test_sparse_mla_global_scales_graph_replay(monkeypatch):
     """Global tensor scales preserve independent FP8 and NVFP4 source scaling."""
     kinds = (True, False, True)
-    monkeypatch.setattr(
-        mla_decode_module,
+    _patch_mla(
+        monkeypatch,
         "select_sparse_mla_profile",
         lambda **_: sparse_policy.SparseMlaProfile(
             family="2cta",

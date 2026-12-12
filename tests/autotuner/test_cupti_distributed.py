@@ -4,11 +4,8 @@
 
 import contextlib
 import datetime
-import os
 from pathlib import Path
-import subprocess
 import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -224,36 +221,19 @@ def _worker(rank, store, use_graph):
 @pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "graph"])
 def test_cupti_fallback_is_collective(tmp_path, use_graph):
     """A rank-local tracing failure changes timers for the whole tuning subgroup."""
-    processes = []
-    deadline = time.monotonic() + 120
-    try:
-        for rank in range(3):
-            processes.append(
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(Path(__file__).resolve()),
-                        str(rank),
-                        str(tmp_path / "store"),
-                        str(int(use_graph)),
-                    ],
-                    env={**os.environ, "TORCH_DISTRIBUTED_DEBUG": "DETAIL"},
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-            )
-        outputs = []
-        for rank, process in enumerate(processes):
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-            outputs.append(f"rank {rank}:\n{output}")
-        assert all(process.returncode == 0 for process in processes), "\n".join(outputs)
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-        for process in processes:
-            process.communicate()
+    from tests.autotuner.distributed_utils import run_rank_workers
+
+    worker_script = str(Path(__file__).resolve())
+    store = str(tmp_path / "store")
+    run_rank_workers(
+        tmp_path,
+        [
+            [sys.executable, worker_script, str(rank), store, str(int(use_graph))]
+            for rank in range(3)
+        ],
+        timeout=120,
+        TORCH_DISTRIBUTED_DEBUG="DETAIL",
+    )
 
 
 if __name__ == "__main__":

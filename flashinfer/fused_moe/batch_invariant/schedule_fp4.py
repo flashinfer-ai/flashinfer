@@ -22,6 +22,7 @@ from ...gemm.batch_invariant.generator import (
     Knobs,
     knob_product,
 )
+from ...gemm.batch_invariant.heuristic import on_rank_cache_clear
 from .blocks.epilogue import GroupedEpilogueBlock, Mxfp4Chain
 from .blocks.swap import swapped_knobs
 from .schedule import (  # noqa: F401  (re-exported)
@@ -72,8 +73,6 @@ def swapped_knobs_blockscaled() -> List[Knobs]:
     return swapped_knobs("nvfp4")
 
 
-#: Records the fp4 runners hand the autotuner per GEMM: the ranked list's head (its raster twins included).
-TOP_K_FP4 = 6
 #: The structural rule's fill bound: the average rows per active expert fill at most three quarters of the swapped token
 #: tile (a declared empirical constant).
 SWAP_TILE_FILL = (3, 4)
@@ -439,3 +438,7 @@ def default_configs_fp4(
             f"no grouped block-scaled record implements (H={H}, I={I}, E={E}, {in_fmts})"
         )
     return c1[0], c2[0]
+
+
+# the ranking memo is built on the part's registered numbers: it is forgotten with the dense rankings
+on_rank_cache_clear(_rank_grouped_fp4.cache_clear)

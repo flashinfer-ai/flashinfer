@@ -11,7 +11,8 @@ namespace flashinfer::sparse_mla_sm120 {
 
 cudaError_t dispatch_decode(const execution::AttentionParams& p,
                             const execution::ExecutionPlan& plan, cudaStream_t stream) {
-  const bool compatibility = is_dsv41(static_cast<ModelType>(plan.metadata.model)) &&
+  const auto mt = static_cast<ModelType>(plan.metadata.model);
+  const bool compatibility = (is_dsv41(mt) || mt == ModelType::GLM53_NOPE) &&
                              plan.implementation == execution::Implementation::Ordinary;
   if (!compatibility && plan.implementation != execution::Implementation::Dsv4Fp8SplitKVDecode)
     return dispatch_legacy_decode(p, plan, stream);
@@ -43,6 +44,9 @@ cudaError_t dispatch_decode(const execution::AttentionParams& p,
   a.extra_page_size = m.extra_page_size;
   a.page_div = flashinfer::uint_fastdiv(uint32_t(m.page_size));
   a.extra_page_div = flashinfer::uint_fastdiv(uint32_t(m.extra_topk ? m.extra_page_size : 1));
+  a.page_gap = mt == ModelType::GLM53_NOPE
+                   ? m.page_stride_bytes - size_t(m.page_size) * m.row_stride_bytes
+                   : 0;
   a.sm_scale = p.sm_scale;
   a.lse_stride = m.lse_stride;
   a.lse_scale = p.lse_scale;
@@ -55,12 +59,15 @@ cudaError_t dispatch_decode(const execution::AttentionParams& p,
   a.chunks_per_block = compatibility ? plan.cpb : 0;
   a.indices_stride = m.indices_stride;
   a.extra_indices_stride = m.extra_indices_stride;
-  auto launch = [&](auto groups, auto fused, auto split, auto inline_scale, auto partial) {
+  auto launch = [&](auto groups, auto fused, auto split, auto inline_scale, auto partial,
+                    auto scale_mode) {
     constexpr int W = decltype(groups)::value;
     constexpr bool PartialOnly = decltype(partial)::value;
     constexpr bool Mega = decltype(fused)::value;
-    auto kernel = dsv4_fp8_splitkv_decode::decode<W, Mega, decltype(split)::value,
-                                                  decltype(inline_scale)::value, PartialOnly>;
+    constexpr cute_prefill::ScaleMode Scale = decltype(scale_mode)::value;
+    auto kernel =
+        dsv4_fp8_splitkv_decode::decode<W, Mega, decltype(split)::value,
+                                        decltype(inline_scale)::value, PartialOnly, Scale>;
     static thread_local bool configured[32] = {};
     auto status = configure_dynamic_smem_per_device(
         kernel, sizeof(dsv4_fp8_splitkv_decode::Shared<W>), configured);
@@ -97,29 +104,40 @@ cudaError_t dispatch_decode(const execution::AttentionParams& p,
     }
     return cudaSuccess;
   };
-  auto heads = [&](auto fused, auto inline_scale, auto partial) {
+  auto heads = [&](auto fused, auto inline_scale, auto partial, auto scale_mode) {
     if (compatibility) {
       if (m.heads <= 8)
-        return a.splits == 8 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                             : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial);
-      return a.splits == 8 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                           : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial);
+        return a.splits == 8 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial,
+                                      scale_mode)
+                             : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial,
+                                      scale_mode);
+      return a.splits == 8
+                 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial, scale_mode)
+                 : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial, scale_mode);
     }
     if (m.heads == 8)
-      return a.splits == 8 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                           : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial);
+      return a.splits == 8
+                 ? launch(cute::Int<1>{}, fused, cute::Int<8>{}, inline_scale, partial, scale_mode)
+                 : launch(cute::Int<1>{}, fused, cute::Int<0>{}, inline_scale, partial, scale_mode);
     if (m.heads <= 64)
-      return a.splits == 8 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial)
-                           : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial);
+      return a.splits == 8
+                 ? launch(cute::Int<2>{}, fused, cute::Int<8>{}, inline_scale, partial, scale_mode)
+                 : launch(cute::Int<2>{}, fused, cute::Int<0>{}, inline_scale, partial, scale_mode);
     return cudaErrorInvalidValue;
   };
+  if (mt == ModelType::GLM53_NOPE) {
+    return heads(std::false_type{}, std::true_type{}, std::true_type{},
+                 std::integral_constant<cute_prefill::ScaleMode,
+                                        cute_prefill::ScaleMode::ArbitraryFp32G128>{});
+  }
+  constexpr auto ue8m0 =
+      std::integral_constant<cute_prefill::ScaleMode, cute_prefill::ScaleMode::Ue8m0G32>{};
   auto layout = [&](auto inlined) {
-    if (!p.mega.output) return heads(std::false_type{}, inlined, std::true_type{});
-    if (compatibility) return heads(std::true_type{}, inlined, std::true_type{});
-    return heads(std::true_type{}, inlined, std::false_type{});
+    if (!p.mega.output) return heads(std::false_type{}, inlined, std::true_type{}, ue8m0);
+    if (compatibility) return heads(std::true_type{}, inlined, std::true_type{}, ue8m0);
+    return heads(std::true_type{}, inlined, std::false_type{}, ue8m0);
   };
-  return m.model == int(ModelType::DSV4_1_INLINE) ? layout(std::true_type{})
-                                                  : layout(std::false_type{});
+  return mt == ModelType::DSV4_1_INLINE ? layout(std::true_type{}) : layout(std::false_type{});
 }
 
 namespace execution {

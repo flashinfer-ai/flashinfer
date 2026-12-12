@@ -23,6 +23,7 @@ from typing import Tuple
 import torch
 
 from ..jit.cubin_loader import setup_cubin_loader
+from ..utils import _configure_cudnn_compiled_cache
 from ..jit import gen_cudnn_fmha_module
 
 
@@ -121,6 +122,7 @@ def require_native_cudnn_log2(graph, backend):
 
 class _AttentionHandle:
     def __init__(self, backend):
+        _configure_cudnn_compiled_cache()
         self.value = backend.create_handle()
         weakref.finalize(self, backend.destroy_handle, self.value)
 

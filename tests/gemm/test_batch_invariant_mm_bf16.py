@@ -453,6 +453,19 @@ def test_cache_key_covers_every_kernel_source():
     )
 
 
+def test_lowering_inner_steps_are_not_a_range():
+    """The mainloops unroll ``for j in lowering.inner_steps()`` at trace time and branch on ``j`` in Python
+    (``BlockedFold.accumulate``). CuTe DSL 4.9 stages a loop over any ``range`` object, even one a function returns,
+    which makes ``j`` a runtime value, so the steps are a tuple of Python ints."""
+    from flashinfer.gemm.batch_invariant.generator import MainloopBlock
+
+    for in_fmt in ("bf16", "e4m3", "mxfp8", "nvfp4", "mxfp4w8a"):
+        low = MainloopBlock(in_fmt).lowering()
+        steps = low.inner_steps()
+        assert not isinstance(steps, range), in_fmt
+        assert steps == tuple(range(low.inner)), in_fmt
+
+
 def test_unsupported_device_raises_before_any_kernel():
     a = torch.zeros(4, 64, dtype=torch.bfloat16)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="gemm.bf16"):
