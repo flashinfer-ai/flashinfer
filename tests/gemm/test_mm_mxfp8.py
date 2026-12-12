@@ -688,7 +688,8 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "m,n,k", [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096)]
+    "m,n,k",
+    [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096), (8192, 4096, 1024)],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
@@ -1238,3 +1239,67 @@ def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
     out = torch.empty(128, 128, dtype=torch.bfloat16)
     inputs = [a, b, None, None, torch.bfloat16, out, None]
     assert runner.get_valid_tactics(inputs, None) == []
+
+
+def test_mm_mxfp8_cute_dsl_clc_scheduler_from_ten_waves():
+    pytest.importorskip("cutlass")
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_use_clc_scheduler
+
+    def use_clc(tile, cluster, kernel_m, kernel_n, split_k=1):
+        max_active_clusters = 148 // (cluster[0] * cluster[1])
+        return _mm_mxfp8_use_clc_scheduler(
+            tile, cluster, kernel_m, kernel_n, split_k, max_active_clusters
+        )
+
+    assert not use_clc((128, 128), (1, 1), 128, 3072)
+    assert not use_clc((128, 128), (1, 1), 4096, 3072)
+    assert use_clc((128, 128), (1, 1), 16384, 1536)
+    assert not use_clc((128, 128), (1, 1), 16384, 1536, split_k=2)
+    assert not use_clc((256, 128), (2, 1), 128, 128 * 739)
+    assert use_clc((256, 128), (2, 1), 128, 128 * 740)
+    assert use_clc((128, 128), (1, 1), 128, 128 * 65535)
+    assert not use_clc((128, 128), (1, 1), 128, 128 * 65536)
+
+
+def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch):
+    """Compare both schedulers for every valid persistent tactic on a multi-wave GEMM."""
+    _skip_if_unsupported("cute-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    monkeypatch.delenv("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", raising=False)
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    m, n, k = 8192, 3072, 1024
+    input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+    input_mxfp8, mat2_mxfp8, input_descale, mat2_descale = _prepare_mxfp8_tensors(
+        input,
+        mat2,
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    reference = torch.mm(input, mat2.T)
+    static = torch.empty_like(reference)
+    clc = torch.empty_like(reference)
+    inputs = [input_mxfp8, mat2_mxfp8.T, input_descale, mat2_descale, torch.bfloat16]
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(
+        *cc, enable_pdl=False, out_dtype=torch.bfloat16
+    )
+    tactics = [
+        t for t in runner.get_valid_tactics([*inputs, static, None], None) if t[-1] == 1
+    ]
+    assert any(t[1] != (1, 1) for t in tactics)
+    assert any(t[0][0] == 256 for t in tactics)
+    for tactic in tactics:
+        for out, use_clc in ((static, False), (clc, True)):
+            out.fill_(float("nan"))
+            monkeypatch.setattr(
+                gemm_base,
+                "_mm_mxfp8_use_clc_scheduler",
+                lambda *args, use_clc=use_clc: use_clc,
+            )
+            runner([*inputs, out, None], tactic=tactic)
+        _assert_cosine_similarity(reference, static, context=str(tactic))
+        assert torch.equal(static.view(torch.int16), clc.view(torch.int16)), tactic
+    assert len(gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE) == 2 * len(tactics)

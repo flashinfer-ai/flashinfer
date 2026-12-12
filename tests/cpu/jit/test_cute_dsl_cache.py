@@ -862,6 +862,7 @@ MM_MXFP8_NAME_BASELINE = {
     "enable_pdl": False,
     "out_dtype": torch.bfloat16,
     "split_k_slices": 1,
+    "use_clc_scheduler": False,
     "batch_size": 1,
     "max_active_clusters": 74,
 }
@@ -874,6 +875,7 @@ MM_MXFP8_NAME_PERTURBED = {
     "enable_pdl": True,
     "out_dtype": torch.float16,
     "split_k_slices": 4,
+    "use_clc_scheduler": True,
     "batch_size": 2,
     "max_active_clusters": 148,
 }
@@ -889,6 +891,7 @@ def _mm_mxfp8_name(**kwargs):
         kwargs["enable_pdl"],
         kwargs["out_dtype"],
         kwargs["split_k_slices"],
+        kwargs["use_clc_scheduler"],
     )
     return _mxfp8_blockscaled_kernel_disk_name(
         cache_key, kwargs["batch_size"], kwargs["max_active_clusters"]
@@ -944,6 +947,7 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
                 "enable_pdl",
                 "out_dtype",
                 "split_k_slices",
+                "use_clc_scheduler",
             )
         )
     )
@@ -981,7 +985,7 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
         cache_module_name="mm_mxfp8",
         device_index=0,
         disk_kernel_name_fn=lambda key, batch, clusters: (
-            f"mxfp8_{key[-1]}_{batch}_{clusters}"
+            f"mxfp8_{key[-2]}_{batch}_{clusters}"
         ),
         cache_key_files_fn=lambda: extra_key_files,
     )
@@ -1031,6 +1035,7 @@ def _mm_mxfp8_split_k_test_tactic(m, k):
     ],
 )
 def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
     from flashinfer.gemm import gemm_base
 
     compile_calls = []
@@ -1042,6 +1047,7 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     monkeypatch.setattr(gemm_base, "_compile_block_scaled_gemm", fake_compile)
     monkeypatch.setattr(gemm_base, "_prepare_alpha_for_launch", lambda *args: None)
     monkeypatch.setattr(gemm_base, "get_device_index", lambda device: 0)
+    monkeypatch.setattr(cute_dsl_utils, "get_max_active_clusters", lambda size: 148)
 
     runner = gemm_base._cute_dsl_gemm_mxfp8_runner(10, 0, False, torch.bfloat16)
     a = torch.empty((m, k))
@@ -1053,7 +1059,7 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     assert len(compile_calls) == 1
     args, kwargs = compile_calls[0]
     split_k_slices = tactic[-1]
-    assert args[1][-1] == split_k_slices
+    assert args[1][-2:] == (split_k_slices, False)
     assert kwargs["cluster_shape_k"] == split_k_slices
     assert kwargs["cache_module_name"] == "mm_mxfp8"
     assert kwargs["disk_kernel_name_fn"] is _mxfp8_blockscaled_kernel_disk_name

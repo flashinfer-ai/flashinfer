@@ -100,10 +100,10 @@ def cpu_cache(monkeypatch, tmp_path):
     return tmp_path
 
 
-def prepare(tactics, memory_cache=None):
+def prepare(tactics, memory_cache=None, m=8):
     precompile.precompile_mm_mxfp8_tactics(
         tactics,
-        8,
+        m,
         512,
         4096,
         False,
@@ -136,7 +136,7 @@ def test_concurrent_preparation_rechecks_disk_and_deduplicates(cpu_cache, monkey
     assert len(pools) == 1
     payloads, workers = pools[0]
     assert len(payloads) == workers == 2
-    split = next(p for p in payloads if p["cache_key"][-1] == 2)
+    split = next(p for p in payloads if p["cache_key"][-2] == 2)
     assert (split["sf_m"], split["sf_n"], split["sf_k"]) == (4, 1, 32)
     assert split["max_active_clusters"] == 74
     prepare(tactics)
@@ -163,7 +163,15 @@ def test_no_unnecessary_compile_pool(cpu_cache, monkeypatch, mode):
                 (
                     0,
                     _mm_mxfp8_cache_key(
-                        32, tile, cluster, swap, prefetch, False, torch.bfloat16, slices
+                        32,
+                        tile,
+                        cluster,
+                        swap,
+                        prefetch,
+                        False,
+                        torch.bfloat16,
+                        slices,
+                        False,
                     ),
                 )
             ] = object()
@@ -174,8 +182,10 @@ def test_no_unnecessary_compile_pool(cpu_cache, monkeypatch, mode):
     prepare(tactics, cache)
 
 
-@pytest.mark.parametrize("tactic", [PERSISTENT, SPLITK])
-def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
+@pytest.mark.parametrize(
+    "tactic,clc", [(PERSISTENT, False), (PERSISTENT, True), (SPLITK, False)]
+)
+def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic, clc):
     import cutlass
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100 as persistent
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100_splitk as splitk
@@ -186,7 +196,7 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     monkeypatch.setattr(
         persistent,
         "Sm100BlockScaledPersistentDenseGemmKernel",
-        lambda *a: created.append(("persistent", a)),
+        lambda *a, **kw: created.append(("persistent", a, kw)),
     )
     monkeypatch.setattr(
         splitk,
@@ -205,7 +215,7 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     payload = dict(
         kernel_name="test",
         cache_key=_mm_mxfp8_cache_key(
-            32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
+            32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices, clc
         ),
         device_index=0,
         sf_m=1,
@@ -219,13 +229,34 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     expected = (
         ("splitk", (32, tile, slices, True))
         if slices > 1
-        else ("persistent", (32, tile, cluster, prefetch, True))
+        else (
+            "persistent",
+            (32, tile, cluster, prefetch, True),
+            {"use_clc_scheduler": clc},
+        )
     )
     assert created == [expected]
     assert compiled[0]["ab_cutlass_dtype"] is cutlass.Float8E4M3FN
     assert compiled[0]["sf_dtype"] is cutlass.Float8E8M0FNU
     assert compiled[0]["ab_assumed_align"] == 16
     assert compiled[0]["swap_ab"] == swap
+
+
+def test_preparation_compiles_clc_kernel_from_ten_waves(cpu_cache, monkeypatch):
+    pools = []
+    monkeypatch.setattr(
+        precompile,
+        "_run_mm_mxfp8_precompile_pool",
+        lambda payloads, workers: pools.append(payloads),
+    )
+    # Four N tiles per M tile and 148 active clusters: 370 M tiles fill ten waves.
+    prepare([PERSISTENT, SPLITK], m=369 * 128)
+    prepare([PERSISTENT, SPLITK], m=370 * 128)
+    assert [sorted(p["cache_key"][-2:] for p in payloads) for payloads in pools] == [
+        [(1, False), (2, False)],
+        [(1, True), (2, False)],
+    ]
+    assert any("_clc1_" in p["kernel_name"] for p in pools[1])
 
 
 def test_worker_budget_respects_cpu_and_cgroup(monkeypatch):
