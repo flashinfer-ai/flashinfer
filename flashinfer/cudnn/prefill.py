@@ -197,6 +197,36 @@ def _cudnn_supports_bounded_ragged(*, d128: bool = False) -> bool:
         return False
 
 
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _ragged_one_wave_declaration(
+    batch: int, num_qo_heads: int, max_seq_q: int, max_seq_kv: int, device
+) -> Optional[tuple[int, int]]:
+    """Declared (s_q, s_kv) for a long-KV ragged step whose 128-row query
+    tiles fit in one wave, else None.
+
+    Such a step needs split-KV to fill the GPU. cuDNN offers its split-KV plans
+    only with per-request mask lengths, and runs them unsplit under a shape
+    override, so these steps get an exact-batch graph instead of the override
+    envelope. Power-of-two length classes keep graphs reusable across steps.
+    """
+    if batch < 1 or max_seq_q < 1 or max_seq_kv < max(4 * max_seq_q, 4096):
+        return None
+    if get_compute_capability(device)[0] != 10:
+        return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if batch * num_qo_heads * -(-max_seq_q // 128) > _sm_count(index):
+        return None
+
+    def pow2(n: int) -> int:
+        return 1 << (int(n) - 1).bit_length()
+
+    return (1 if max_seq_q == 1 else pow2(max_seq_q), pow2(max_seq_kv))
+
+
 def _cudnn_supports_shape_override() -> bool:
     if os.environ.get(_PREFILL_SHAPE_OVERRIDE_ENV, "1") == "0":
         return False
