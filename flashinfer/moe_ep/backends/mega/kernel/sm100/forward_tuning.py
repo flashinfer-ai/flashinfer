@@ -48,9 +48,16 @@ class ForwardExecution:
         for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
             value = getattr(self.tensors, name)
             inputs[name] = value if value is not None else getattr(cfg, name, None)
+        # Staging takes normalization as a runtime scalar. Preserve its exact
+        # value in the batch-invariant arithmetic contract.
+        input_norm_const = (
+            getattr(cfg, "input_norm_const", 1.0)
+            if getattr(cfg, "batch_invariant", False)
+            else 1.0
+        )
         return {
             "quantize_input": self.quantize_input,
-            "input_norm_const": getattr(cfg, "input_norm_const", 1.0),
+            "input_norm_const": input_norm_const,
             "inputs": {
                 name: layout(value, batched=name in batched)
                 for name, value in inputs.items()

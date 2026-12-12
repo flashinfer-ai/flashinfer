@@ -52,6 +52,12 @@ namespace moe::dev::routing {
 
 /// No-op: scores are passed through unchanged.
 struct NoOpPreprocess {
+  /// Elementwise: each score is transformed independently of the others.
+  /// Elementwise preprocess policies can run with any expert-to-thread partitioning
+  /// (see routingIndicesCoopBlockKernel); non-elementwise ones (softmax) require the
+  /// one-warp-per-token layout of the classic kernels.
+  static constexpr bool IsElementwise = true;
+
   /// Opts into the block-per-token kernel (provides applyToSmem below).
   static constexpr bool kSupportsBlockPerToken = true;
 
@@ -85,6 +91,9 @@ struct NoOpPreprocess {
 
 /// Softmax: applies softmax over all expert scores before topK selection.
 struct SoftmaxPreprocess {
+  /// Softmax couples all scores of a token — NOT elementwise (see NoOpPreprocess).
+  static constexpr bool IsElementwise = false;
+
   /// Opts into the block-per-token kernel (provides applyToSmem below).
   static constexpr bool kSupportsBlockPerToken = true;
 
@@ -160,6 +169,9 @@ struct SoftmaxPreprocess {
 
 /// Sigmoid: applies sigmoid(score) for topK selection (no bias).
 struct SigmoidPreprocess {
+  /// Elementwise — see NoOpPreprocess.
+  static constexpr bool IsElementwise = true;
+
   /// Opts into the block-per-token kernel (provides applyToSmem below).
   static constexpr bool kSupportsBlockPerToken = true;
 
@@ -202,6 +214,9 @@ struct SigmoidPreprocess {
 /// SigmoidBias: applies sigmoid(score) + bias[expertIdx] for topK selection.
 /// Used by DeepSeek-style routing where expert selection is based on biased sigmoid scores.
 struct SigmoidBiasPreprocess {
+  /// Elementwise — see NoOpPreprocess.
+  static constexpr bool IsElementwise = true;
+
   /// Opts into the block-per-token kernel (provides applyToSmem below).
   static constexpr bool kSupportsBlockPerToken = true;
 
@@ -258,6 +273,9 @@ struct SigmoidBiasPreprocess {
 /// sigmoid(score): the selection key needs no transcendental, so sigmoid is evaluated only for
 /// the K selected experts on the warp-per-token path.
 struct LogitBiasPreprocess {
+  /// Elementwise — see NoOpPreprocess.
+  static constexpr bool IsElementwise = true;
+
   /// Opts into the block-per-token kernel (provides applyToSmem below).
   static constexpr bool kSupportsBlockPerToken = true;
 
@@ -924,6 +942,8 @@ static constexpr int MaxNumTokensSingleClusterScores = NumBlocksPerCluster * Num
 static constexpr int BlockKernelMaxNumTokens = 4;
 static constexpr int DynBlockKernelMaxNumTokens = 16;
 static constexpr int DynBlockKernelMaxNumExperts = 512;
+// Cooperative block kernel: one thread per expert, so at most 1024 experts (1 CUDA block).
+static constexpr int CoopBlockKernelMaxNumExperts = 1024;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

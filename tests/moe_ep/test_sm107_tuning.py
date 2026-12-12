@@ -18,6 +18,86 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
 )
 
 
+@pytest.mark.parametrize(
+    "overrides, counts",
+    [({}, None), ({"genphase_pusher_ctas": (43, 24)}, (43, 24))],
+)
+def test_genphase_workspace_allocator_forwards_pusher_counts(
+    monkeypatch, overrides, counts
+):
+    allocate = mock.Mock()
+    monkeypatch.setattr(block_scaled, "Sm107BlockScaledSymmBuffer", allocate)
+    block_scaled.get_symm_buffer_for_sm107_block_scaled_mega_moe(
+        32,
+        128,
+        4,
+        512,
+        256,
+        0,
+        1,
+        kernel_variant="genphase",
+        cluster_shape_mn=(4, 1),
+        fc2_use_bulk=True,
+        **overrides,
+    )
+    config = allocate.call_args.args[0]
+    assert config.genphase_pusher_ctas == counts
+
+
+@pytest.mark.parametrize("plain_scales", [False, True])
+@pytest.mark.parametrize(
+    "counts, required_clusters", [((43, 24), 24), ((44, 24), 25), ((4097, 4096), 2051)]
+)
+def test_genphase_pusher_grid_must_fit_one_wave(
+    monkeypatch, counts, required_clusters, plain_scales
+):
+    cutlass_utils = pytest.importorskip("cutlass.utils")
+    from cuda.bindings import driver
+
+    from flashinfer.moe_ep.kernels import cutedsl_megamoe
+
+    kernel_type = cutedsl_megamoe.RubinInferenceGenphaseMegaMoE
+
+    def build(problem, impl, *, separate_tmp_buffer=False):
+        return kernel_type(
+            problem,
+            type(impl)({**impl, "sf_plain_transport": plain_scales}),
+            separate_tmp_buffer=separate_tmp_buffer,
+        )
+
+    monkeypatch.setattr(cutedsl_megamoe, "RubinInferenceGenphaseMegaMoE", build)
+    monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda _: 24)
+    monkeypatch.setattr(
+        driver, "cuCtxGetDevice", lambda: (driver.CUresult.CUDA_SUCCESS, 1)
+    )
+    hardware = mock.Mock()
+    hardware.return_value.get_max_active_clusters.return_value = 24
+    monkeypatch.setattr(cutlass_utils, "HardwareInfo", hardware)
+    cfg = Sm107BlockScaledMoeConfig(
+        num_total_experts=32,
+        max_tokens_per_rank=128,
+        num_topk=4,
+        hidden=4096,
+        intermediate=2048,
+        rank=0,
+        world_size=4,
+        kernel_variant="genphase",
+        cluster_shape_mn=(4, 1),
+        fc2_use_bulk=True,
+        genphase_pusher_ctas=counts,
+    )
+    if required_clusters <= 24:
+        kernel = block_scaled.Sm107BlockScaledSymmBuffer._build_kernel(cfg)
+        assert kernel.token_comm.launch_cluster_count == required_clusters
+    else:
+        with pytest.raises(
+            ValueError, match=f"needs {required_clusters} resident clusters"
+        ):
+            block_scaled.Sm107BlockScaledSymmBuffer._build_kernel(cfg)
+    hardware.assert_called_once_with(device_id=1)
+    hardware.return_value.get_max_active_clusters.assert_called_once_with(2)
+
+
 def test_candidate_deduplication_preserves_order_and_normalizes_json():
     grid = autotune.sm107_candidates()
     first, second = grid[1], grid[0]
@@ -149,7 +229,9 @@ def test_benchmark_default_config_preserves_standard_settings(
     assert cfg.kernel_variant == "inference"
     assert cfg.activation == "swiglu" and cfg.gate_up_clamp is None
     assert cfg.apply_routing_weights_before_fc2 is True
-    assert cfg.knobs is None and cfg.fc2_use_bulk is False
+    assert cfg.knobs is None
+    expected_bulk = None if kind == "mxfp4_mxfp8" else False
+    assert cfg.fc2_use_bulk is expected_bulk
     assert cfg.use_tanh_sigmoid is False and cfg.epilogue_warpgroups == 1
 
 

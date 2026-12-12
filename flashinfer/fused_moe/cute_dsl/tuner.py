@@ -518,7 +518,9 @@ class CuteDslFusedMoERunner(TunableRunner):
         output_dtype: Output data type (default: torch.bfloat16).
         use_per_token_activation: Whether inputs include per-token row scales
             for GEMM1.
-        use_cuda_graph: Whether autotuning profiles CUDA Graph replay.
+        use_cuda_graph: Whether autotuning profiles CUDA Graph replay. When
+            ``None`` (default), enables CUDA Graph replay for ``swap_ab=True``
+            and keeps eager profiling otherwise.
         localized_weights: Optional per-locality-domain weight shards.
         localized_streams: One green-context stream per localized shard.
         localized_sm_count: SM count assigned to each localized shard.
@@ -554,7 +556,7 @@ class CuteDslFusedMoERunner(TunableRunner):
         clamped_relu2_limit: Optional[torch.Tensor] = None,
         use_per_token_activation: bool = False,
         quant_mode: str = "w4a4",
-        use_cuda_graph: bool = False,
+        use_cuda_graph: Optional[bool] = None,
         localized_weights: Optional[list] = None,
         localized_streams: Optional[list] = None,
         localized_sm_count: Optional[int] = None,
@@ -606,7 +608,9 @@ class CuteDslFusedMoERunner(TunableRunner):
         self.use_per_token_activation = use_per_token_activation
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
-        self.use_cuda_graph = use_cuda_graph
+        self.use_cuda_graph = (
+            bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
+        )
         self.localized_weights = localized_weights
         self.localized_streams = localized_streams
         self.localized_sm_count = localized_sm_count
@@ -733,8 +737,11 @@ class CuteDslFusedMoERunner(TunableRunner):
             # CuteDslFusedMoERunner.tuning_config; flushing L2
             # between profile iterations yields autotune timings
             # representative of production cold-cache conditions.
+            # SwapAB defaults to CUDA-graph replay so eager host-enqueue
+            # latency cannot exhaust delay_kernel(5000 us) mid-loop and
+            # flatten tactic timings across routing tile sizes.
             use_cold_l2_cache=True,
-            use_cuda_graph=use_cuda_graph,
+            use_cuda_graph=self.use_cuda_graph,
         )
 
     def _localization_signature(self) -> tuple:
@@ -1080,8 +1087,10 @@ class CuteDslFusedMoERunner(TunableRunner):
                  w1_weight, w1_weight_sf, w1_alpha, fc2_input_scale,
                  w2_weight, w2_weight_sf, w2_alpha, per_token_scale (optional),
                  moe_output (optional)]
-            tactic: Tactic tuple (tile_size, gemm1_tactic, gemm2_tactic), with
-                k_steps_pair and use_clc appended for swap-AB, or None for default.
+            tactic: Tactic tuple (tile_size, gemm1_tactic, gemm2_tactic), or for
+                swap-AB the 4-tuple (tile_size, gemm1_tactic, gemm2_tactic,
+                k_steps_pair) with an optional legacy 5th boolean controlling
+                dynamic scheduling for both GEMMs, or None for default.
             do_preparation: If True, perform one-time setup (not used).
             **kwargs: Additional keyword arguments passed to forward_impl.
 
@@ -1103,14 +1112,14 @@ class CuteDslFusedMoERunner(TunableRunner):
 
             if tactic is None or tactic == -1:
                 tactic = DEFAULT_SWAP_AB_MOE_TACTIC
-            tile_size, gemm1, gemm2, k_steps, use_clc = canonicalize_swap_ab_tactic(
+            tile_size, gemm1, gemm2, k_steps, use_dynamic = canonicalize_swap_ab_tactic(
                 tactic
             )
             kwargs.update(
                 gemm1_k_steps=k_steps[0],
                 gemm2_k_steps=k_steps[1],
-                gemm1_use_clc_scheduler=use_clc,
-                gemm2_use_clc_scheduler=use_clc,
+                gemm1_use_dynamic_scheduler=use_dynamic,
+                gemm2_use_dynamic_scheduler=use_dynamic,
             )
             tactic = (tile_size, gemm1, gemm2)
         else:
@@ -1214,8 +1223,8 @@ class CuteDslFusedMoERunner(TunableRunner):
 
 _W4A16_ROUTE_TILES = (8, 16, 32, 64, 128, 192)
 _W4A16_K_TILE = 256
-# W4A16 maps output channels to M and routed rows to N. Preserve the current
-# M-major static scheduler order; CLC scheduling owns its traversal order.
+# W4A16 maps output channels to M and routed rows to N, using M-major
+# traversal order for both static and dynamic schedulers.
 _W4A16_RASTER_ALONG_M = True
 # Grouped expert scheduling requires cluster N=1 when multiple routed rows
 # target the same expert.
@@ -1269,6 +1278,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
     is bitwise independent of the other tokens in the batch. The fused
     finalize path is not batch invariant.
 
+    When ``use_cuda_graph`` is ``None`` (default), autotuning enables CUDA
+    Graph replay for ``swap_ab=True`` and keeps eager profiling otherwise.
+
     Inputs:
         [x, token_selected_experts, token_final_scales,
          w1_weight, w1_weight_sf, w1_alpha,
@@ -1291,6 +1303,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swap_ab: bool = False,
+        use_cuda_graph: Optional[bool] = None,
     ):
         activation_type, _ = normalize_cute_dsl_moe_activation_type(
             activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
@@ -1312,6 +1325,9 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
         self.situ_beta = situ_beta
         self.situ_linear_beta = situ_linear_beta
         self.swap_ab = swap_ab
+        self.use_cuda_graph = (
+            bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
+        )
         # Match production EP routing density while retaining seeded load
         # variance around route-tile boundaries.
         self.tuning_config = TuningConfig(
@@ -1363,6 +1379,7 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 ),
             ),
             use_cold_l2_cache=True,
+            use_cuda_graph=self.use_cuda_graph,
         )
 
     def __hash__(self):
@@ -1381,12 +1398,13 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 self.swiglu_limit,
                 self.situ_beta,
                 self.situ_linear_beta,
+                self.use_cuda_graph,
             )
             + (("swap_ab",) if self.swap_ab else ())
         )
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-        return (
+        extras: tuple[Any, ...] = (
             self.num_experts,
             self.top_k,
             self.num_local_experts,
@@ -1399,7 +1417,12 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
             self.swiglu_limit,
             self.situ_beta,
             self.situ_linear_beta,
-        ) + (("swap_ab",) if self.swap_ab else ())
+        )
+        if self.swap_ab:
+            extras += ("swap_ab",)
+        if self.use_cuda_graph:
+            extras += ("cuda_graph",)
+        return extras
 
     def get_valid_tactics(  # type: ignore[override]
         self,
@@ -1436,10 +1459,18 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 use_2cta_instrs=mma_tiler_m == 256,
             )
 
+        # Each token selects distinct experts, so no expert can receive more
+        # than num_tokens tokens. Larger routing tiles only add zero-padding;
+        # keep a floor of 16 so 2-CTA (mma_m=256) tactics stay eligible at <= 8.
+        max_route_tile = (
+            max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
+        )
         valid_tactics = []
         for tactic in W4A16_MOE_TACTICS:
             gemm1_tactic, gemm2_tactic = tactic
             route_tile = gemm1_tactic[0][1]
+            if route_tile > max_route_tile:
+                continue
             route_slots = get_max_num_permuted_tokens(
                 num_tokens,
                 self.top_k,

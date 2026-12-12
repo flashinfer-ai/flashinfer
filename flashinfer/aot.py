@@ -109,6 +109,7 @@ from .fused_moe.backends.specialized.registry import gen_specialized_moe_aot_mod
 from .jit.nvfp4_attention_sm120 import gen_nvfp4_attention_sm120_module
 from .jit.fp8_quantization import gen_mxfp8_quantization_sm100_module
 from .jit.cudnn_frost import FROST_DTYPES, gen_cudnn_frost_moe_module
+from .jit.fused_qk_norm_rope import gen_fused_qk_norm_rope_module
 from .jit.fused_moe import (
     gen_alphamoe_fused_router_module,
     gen_alphamoe_sm100_module,
@@ -122,6 +123,9 @@ from .jit.fused_moe import (
 )
 from .jit.cake_fused_moe_warp_decode import (
     gen_cake_fused_moe_warp_decode_module,
+)
+from .jit.cake_fused_moe_mxfp8 import (
+    aot_specs as gen_cake_fused_moe_mxfp8_aot_modules,
 )
 from .jit.bgmv_moe import (
     BGMV_MOE_SUPPORTED_MAJOR_VERSIONS,
@@ -150,6 +154,7 @@ from .jit.gemm import (
     gen_gemm_sm100_module_cutlass_mxfp8,
     gen_gemm_sm103_module_cutlass_fp4,
     gen_gemm_sm120_module,
+    gen_fp4_gemm_gelu_quantize_sm120_module,
     gen_gemm_sm120_module_cutlass_fp4,
     gen_gemm_sm100_module_cutlass_bf16,
     gen_mm_bf16_cublaslt_module,
@@ -211,6 +216,9 @@ from .jit.cake_concat_mla_kv_quant_fp8 import (
 from .jit.cake_grouped_mxfp8_quantize import (
     aot_specs as gen_cake_grouped_mxfp8_quantize_aot_modules,
 )
+from .jit.cake_deco_fp8_attention import (
+    aot_specs as gen_cake_deco_fp8_attention_aot_modules,
+)
 from .jit.cake_bf16_bmm_swap_ab import (
     aot_specs as gen_cake_bf16_bmm_swap_ab_aot_modules,
 )
@@ -230,6 +238,9 @@ from .jit.rmsnorm_silu import (
 )
 from .jit.page import gen_page_module
 from .jit.quantization import gen_quantization_module
+from .jit.q_token_kv_block_sparse_metadata import (
+    gen_prims_ts_q_token_kv_block_sparse_metadata_module,
+)
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
@@ -817,9 +828,13 @@ def gen_all_modules(
         jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
-    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x and 9.x targets.
-    if has_sm80 or has_sm90:
+    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
+    # targets.
+    if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
+    # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
+    if has_sm100 or has_sm103 or has_sm107:
+        jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())
     # Cake SM120 block-64 block-sparse attention (backend="vsa_sm120_blk64" of
     # BlockSparseAttentionWrapper): the bfloat16 and float16 programs, one
     # library each per exact target.
@@ -866,6 +881,19 @@ def gen_all_modules(
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_100a"))
     if has_sm103a_exact:
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_103a"))
+
+    # Cake FP8 DeCo-Attention (deco_fp8_attention): five-stage pipeline across
+    # SM90, SM100, SM103 and SM107.
+    if sm_capabilities.get("sm90a_exact", False):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_90a"))
+    if has_sm100a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_100a"))
+    if has_sm103a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_103a"))
+    if sm_capabilities.get("sm107a_exact", False) and get_cuda_version() >= Version(
+        "13.4"
+    ):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_107a"))
 
     # Register the physical source-closed portfolio independently for each
     # exact Blackwell target. Each JitSpec contains one generated selector TU.
@@ -1003,6 +1031,7 @@ def gen_all_modules(
                 )
         if sm_capabilities.get("sm100a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm100a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_100a"))
         # DSv4 hash-based MoE routing (SM-portable)
         jit_specs.append(gen_hash_topk_module())
         # For cuDNN grouped_mm unified MoE API
@@ -1102,6 +1131,7 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm103_module_cutlass_fp4())
         if sm_capabilities.get("sm103a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm103a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_103a"))
         # Kernels of the specialized MoELayer backend register their own modules
         # (flashinfer/fused_moe/backends/specialized/kernels/).
         jit_specs.extend(gen_specialized_moe_aot_modules(sm_capabilities))
@@ -1163,6 +1193,7 @@ def gen_all_modules(
             jit_specs.append(gen_cutlass_fused_moe_sm120_module())
             jit_specs.append(gen_gemm_sm120_module())
             jit_specs.append(gen_gemm_sm120_module_cute())
+            jit_specs.append(gen_fp4_gemm_gelu_quantize_sm120_module())
             jit_specs.append(gen_gemm_sm120_module_cutlass_fp4())
             jit_specs.append(gen_gemm_sm120_module_cutlass_mxfp8())
             jit_specs.append(gen_trtllm_fmha_v2_sm120_module())
@@ -1303,6 +1334,7 @@ def gen_all_modules(
             gen_api_log_stats_module(),
             gen_cascade_module(),
             gen_mhc_module(),
+            gen_fused_qk_norm_rope_module(),
             gen_norm_module(),
             gen_page_module(),
             gen_quantization_module(),

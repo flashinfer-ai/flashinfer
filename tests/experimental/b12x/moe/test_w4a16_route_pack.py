@@ -498,10 +498,20 @@ def test_pack_topk_routes_by_expert_applies_expert_map(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_pack_topk_routes_by_expert_ignores_invalid_ids() -> None:
+@pytest.mark.parametrize(
+    "small_prefix", [True, False], ids=["small-prefix", "parallel"]
+)
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_pack_topk_routes_by_expert_ignores_invalid_ids(
+    ids_dtype: torch.dtype, small_prefix: bool, monkeypatch
+) -> None:
+    if not small_prefix:
+        monkeypatch.setattr(route_pack_module, "_SMALL_PREFIX_MAX_PACKED_ROUTES", 0)
+    # int64: (1 << 32) + 4 and 1 << 32 wrap to experts 4 and 0 if narrowed first.
+    beyond = [(1 << 32) + 4, 1 << 32] if ids_dtype == torch.int64 else [99, 8]
     topk_ids = torch.tensor(
-        [[0, -1, 4], [7, 99, 4], [3, 3, -5]],
-        dtype=torch.int32,
+        [[0, -1, 4], [7, beyond[0], 4], [3, 3, -5], [beyond[1], 8, 1]],
+        dtype=ids_dtype,
         device="cuda",
     )
     block_size = 4

@@ -83,7 +83,9 @@ exclude = [
 
 [tool.setuptools.package-data]
 "flashinfer.fused_moe.specialized" = ["*.json"]
+"flashinfer.mamba.specialized" = ["*.json"]
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
+"flashinfer.cute_dsl.attention.deco_attention" = ["README.md", "PROVENANCE.md"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
 "flashinfer.gemm" = ["specialized_fp8_blockwise_sm120_allowlist.json"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
@@ -302,6 +304,8 @@ exclude = [
   # Self-sampling GVR V2: verbatim TRT-LLM drops (see the ruff exclude note).
   "flashinfer/topk_varlen/kernels/gvr2_topk_decode.py",
   "flashinfer/topk_varlen/kernels/gvr2_topk_host.py",
+  # DeCo attention CuTe DSL kernels from TRT-LLM (see the ruff exclude note).
+  "flashinfer/cute_dsl/attention/deco_attention/",
   # Same class: a CuTe DSL kernel body, kept byte-faithful to the artifact its
   # kernel-level numbers were measured on.
   "flashinfer/msa_ops/cute_dsl/sparse_decode_nvfp4_sm100.py",
@@ -311,6 +315,8 @@ exclude = [
 ]
 
 # CuTe DSL FMHA kernels from TRTLLM VisualGen; kept as-is for clean re-sync.
+# DeCo attention CuTe DSL kernels from TRT-LLM; kept as-is for clean re-sync
+# (cute_dsl/attention/deco_attention/PROVENANCE.md lists the one edit).
 # Provider kernels are refreshed from source exports and keep their bytes.
 # Maintained adapters under moe_ep/shims/ stay linted.
 # The GVR top-k kernels are CuTe-DSL device code ported verbatim from
@@ -329,6 +335,7 @@ extend-exclude = [
   "flashinfer/cute_dsl/attention/fmha/helpers",
   "flashinfer/cute_dsl/attention/fmha/rubin",
   "flashinfer/cute_dsl/attention/fmha/rubin_gqa",
+  "flashinfer/cute_dsl/attention/deco_attention",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources",
   "flashinfer/moe_ep/kernels/cutedsl_internal",

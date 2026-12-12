@@ -146,6 +146,7 @@ class MegaKernelBackend(ABC):
     # Opt-out adapters must support use_cache=False in their knob resolver.
     _default_knobs_from_cache: bool = True
     supports_auto_workspaces: bool = False
+    supports_variant_tuning: bool = False
     _knob_cache_module: str
 
     def __init__(self, config: object) -> None:
@@ -162,6 +163,18 @@ class MegaKernelBackend(ABC):
     def create(cls, config: Any) -> MegaKernelBackend:
         """Construct a backend, including an opt-in variant selector."""
         return cls(config)
+
+    def workspace_tuning_backend(
+        self, config: Any, kernel_variant: str
+    ) -> MegaKernelBackend:
+        """Build the selector used to prepare a workspace plan."""
+        import dataclasses
+
+        from .registry import create_mega_kernel
+
+        return create_mega_kernel(
+            dataclasses.replace(config, kernel_variant="auto", knobs="auto")
+        )
 
     def ep_weight_pack(self, weights):
         """Convert the selector's [up, gate] FC1 rows to the backend's input order."""

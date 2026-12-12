@@ -19,6 +19,33 @@ def _validate_math_mode(math_mode):
     return math_mode
 
 
+_FP16_ACC_TOP_K = {4: (512, 1024, 2048), 32: (512, 2048), 64: (2048,)}
+
+
+def validate_acc_dtype(
+    acc_dtype, math_mode, *, qkv_dtype, num_heads, logits_dtype, top_k
+):
+    """Type the filter (K2) accumulates the QK dots in: FP32, or FP16 where the FP16 head math can read it."""
+    if acc_dtype == torch.float32:
+        return acc_dtype
+    if acc_dtype != torch.float16:
+        raise ValueError("acc_dtype must be torch.float32 or torch.float16")
+    if (
+        math_mode != "native_fp16"
+        or qkv_dtype != "fp8"
+        or num_heads not in _FP16_ACC_TOP_K
+        or logits_dtype != torch.float16
+        or top_k not in _FP16_ACC_TOP_K[num_heads]
+    ):
+        raise ValueError(
+            "acc_dtype=torch.float16 requires math_mode='native_fp16', FP8 inputs, torch.float16 logits "
+            "and H4 (top_k=512, 1024 or 2048), H32 (top_k=2048 or 512) or H64 (top_k=2048); got "
+            f"math_mode={math_mode!r}, qkv_dtype={qkv_dtype!r}, num_heads={num_heads!r}, "
+            f"logits_dtype={logits_dtype!r}, top_k={top_k!r}"
+        )
+    return acc_dtype
+
+
 def validate_math_mode(math_mode, *, qkv_dtype, num_heads, logits_dtype):
     if qkv_dtype == "mxfp8" and math_mode == "relu_fast":
         raise ValueError("MXFP8 requires strict ReLU; relu_fast is unsupported")

@@ -1057,12 +1057,13 @@ def autotune(
         tuning_buckets: Optional sequence of integer measurement points.
             When provided, replaces the default power-of-2 buckets for all
             operations within this context.  For example,
-            ``tuning_buckets=(64, 128, 256, 512, 1024)`` profiles those batch
-            sizes.  Listed sizes that an op maps to the same bucket share one
-            tuned entry, profiled at the size equal to that bucket, or else at
-            the largest of them.  Duplicates are removed and values are sorted
+            ``tuning_buckets=(64, 128, 256, 512, 1024)`` profiles exactly
+            those batch sizes.  Duplicates are removed and values are sorted
             automatically.  Must contain **at least one** value when provided;
             pass ``None`` (or omit) to inherit the current buckets.
+
+            The override applies only while this context is active, at
+            tuning time and at lookup time alike; see *Bucket scope* below.
 
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
@@ -1074,8 +1075,6 @@ def autotune(
             for throughput-oriented serving, cover the larger range.
 
         round_up: Controls how runtime sizes map to profiled buckets.
-            Ignored when ``tuning_buckets`` is given (each op's own mapper
-            is used then).
 
             * ``None`` (default) -- inherit from enclosing ``autotune()``
               context, or ``False`` if there is none.
@@ -1089,6 +1088,8 @@ def autotune(
             selects 256.  Rounding up can improve performance when the best
             kernel for a larger bucket also performs well at nearby smaller
             sizes (see the PR discussion for benchmark data on cuDNN plans).
+            Like ``tuning_buckets``, the setting applies only while this
+            context is active.
 
         skip_ops: Optional set of ``custom_op`` names to exclude from
             autotuning.  Operations whose ``custom_op`` string matches an
@@ -1139,19 +1140,36 @@ def autotune(
     ``map_to_tuning_buckets`` maps the runtime size to the nearest profiled
     bucket, so an unsupported raw size never reaches the kernel directly.
 
-    **Round-up beyond the largest bucket** -- When ``round_up=True`` is used
-    without ``tuning_buckets`` and the runtime size exceeds every bucket, the
-    value is clamped to the largest bucket (see
-    :func:`~flashinfer.fused_moe.utils.round_to_nearest_bucket`).
+    **Round-up beyond the largest bucket** -- When ``round_up=True`` and the
+    runtime size exceeds every bucket, the value is clamped to the largest
+    bucket (see :func:`~flashinfer.fused_moe.utils.round_to_nearest_bucket`).
 
     **Nested / sequential contexts** -- Overrides are managed on a per-thread
     stack.  A nested ``autotune()`` pushes its overrides; on exit the outer
-    context's values are restored.  Sequential contexts are fully independent.
+    context's values are restored.  Sequential contexts do not inherit each
+    other's ``tuning_buckets`` or ``round_up``, but they share one cache.
+    A cache entry is keyed by the bucket that the runtime size maps to, not
+    by the bucket list, so two lists containing the same size (for example
+    ``(8, 16)`` and ``(16, 32)``) use the same entry for that size.
 
-    **Using both parameters together** -- ``round_up`` has no effect.  Each
-    op's own mapper decides which bucket a runtime size uses, and a size whose
-    op bucket no listed size maps to finds no tuned entry inside the context
-    and uses the default tactic.
+    **Using both parameters together** is fully supported:
+    ``autotune(tuning_buckets=(100, 300, 600), round_up=True)`` profiles
+    at 100, 300, and 600 and, while the context is active, rounds runtime
+    sizes *up* to the nearest of those buckets.
+
+    **Bucket scope** -- ``tuning_buckets`` and ``round_up`` apply only
+    inside the ``autotune()`` context that sets them.  After it exits, each
+    operation maps runtime sizes with its own bucket mapper again.  A tactic
+    tuned for a bucket that is not on the operation's own grid (for example
+    24 when the operation uses powers of two) is stored under that bucket,
+    and outside the context a runtime size maps to a different bucket, so
+    that tactic is not found: the lookup uses the entry of the other bucket
+    if there is one, otherwise the fallback tactic.  To use such results,
+    run inference inside
+    ``autotune(False, tuning_buckets=..., round_up=...)`` with the same
+    values that were used for tuning.  A cache file does not store these
+    settings, and loading it with ``cache=`` does not restore them: pass
+    them again together with ``cache=``.
 
     Examples::
 
@@ -1167,9 +1185,24 @@ def autotune(
         with autotune(False, cache="my_configs.json", round_up=True):
             model(inputs)
 
-        # round_up has no effect together with tuning_buckets
+        # Combine custom buckets with round-up
         with autotune(True, tuning_buckets=(100, 300, 600), round_up=True):
             model(inputs)  # profiles at 100, 300, 600
+
+        # Off-grid buckets: use the same settings at tuning and at inference
+        buckets = (8, 16, 24)
+        with autotune(True, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)  # profiles at 8, 16, 24
+        with autotune(False, tuning_buckets=buckets, round_up=True):
+            model(inputs)  # a batch of 20 uses the tactic tuned for 24
+        model(inputs)  # outside: the op's own mapper; 20 may not reach 24
+
+        # Later process: the cache file does not carry the settings,
+        # pass them again when loading it
+        with autotune(False, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)
 
         # Nested contexts: inner overrides, outer restored on exit
         with autotune(True, tuning_buckets=(128, 256)):
@@ -3180,22 +3213,8 @@ class AutoTuner:
             new_gen: tuple[int, ...] | Callable[[int], Iterable[int]]
             new_map: Callable[[int], int]
             if buckets is not None:
-                # Keep the op's own mapper so tuning and inference build the
-                # same cache key even if the largest bucket is off the op's grid
-                # (e.g. 21504 vs. 32768).
-                new_map = spec.map_to_tuning_buckets
-                # Profile one listed size per key: the size equal to the key,
-                # else the largest.  The smallest would store e.g. the tactic
-                # measured at M=1 under key 1024.
-                sizes_by_key: dict[int, list[int]] = {}
-                for size in sorted(set(buckets)):
-                    sizes_by_key.setdefault(new_map(size), []).append(size)
-                new_gen = tuple(
-                    sorted(
-                        key if key in sizes else sizes[-1]
-                        for key, sizes in sizes_by_key.items()
-                    )
-                )
+                new_gen = tuple(sorted(set(buckets)))
+                new_map = make_bucket_mapper(new_gen, round_map=round_up_flag)
             elif round_up_flag:
                 if isinstance(spec.gen_tuning_buckets, (list, tuple)):
                     sorted_gen = tuple(sorted(set(spec.gen_tuning_buckets)))
@@ -4020,6 +4039,18 @@ class AutoTuner:
                 ).file_key
             )
 
+    def _keep_listed_record(self, custom_op: str):
+        """Managed-record predicate for this process's tactics blocklist.
+
+        None when no blocklist is loaded, so retirement removes every record.
+        """
+        if not self._blocklist.is_loaded:
+            return None
+        blocklist = self._blocklist
+        return lambda record: blocklist.is_blocked(
+            custom_op, record.runner, record.tactic
+        )
+
     def _discard_profile_cache(
         self,
         custom_op,
@@ -4036,11 +4067,18 @@ class AutoTuner:
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        A managed record whose tactic this process's tactics blocklist lists
+        stays on disk: no lookup here serves it, and the store is shared with
+        processes that may run without the blocklist. The store decides on
+        the record on disk, not on this process's lookup memos, since another
+        process may have published since. A successful retune overwrites it
+        through publish.
         """
         winners = self._winner_cache()
         ranked = self._ranked_cache()
         identity = self._winner_cache_identity()
         store = self._active_managed_store
+        keep = self._keep_listed_record(custom_op) if store is not None else None
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
@@ -4083,7 +4121,7 @@ class AutoTuner:
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
-                        store.discard(key.file_key)
+                        store.discard(key.file_key, keep=keep)
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
             for table in (winners, ranked):
@@ -4962,7 +5000,13 @@ class AutoTuner:
             # Re-raise even if the collective itself failed, so the original
             # profiling error is never masked by a secondary reduce error.
             if profile_exc is not None:
-                raise profile_exc
+                try:
+                    raise profile_exc
+                finally:
+                    # Break the frame -> exception -> traceback cycle, so the
+                    # failed tactic's graph and its pool reference are freed
+                    # when the caller handles the error, not at the next GC.
+                    del profile_exc
 
         shapes = self._get_input_sizes(inputs)
         logger.debug(

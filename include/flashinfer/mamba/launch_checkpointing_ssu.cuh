@@ -161,12 +161,7 @@ void launchCheckpointingSsuImpl(CheckpointingSsuParams& params, int precompute_h
             pcfg.numAttrs = 1;
             FLASHINFER_CUDA_CHECK(cudaLaunchKernelEx(&pcfg, pfunc, params));
           };
-      static int const num_sms = [] {
-        int dev = 0, n = 0;
-        FLASHINFER_CUDA_CHECK(cudaGetDevice(&dev));
-        FLASHINFER_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev));
-        return n;
-      }();
+      int const num_sms = GetCudaMultiProcessorCount();
 
       // ── Head-tiling default: heads/CTA == warps/CTA (1 head/warp), coupled in
       // launch_precompute (PRECOMPUTE_NUM_WARPS = max(hc, 4)).  hc=8 (→ 8 warps) measured as
@@ -400,7 +395,8 @@ void launchCheckpointingSsuImpl(CheckpointingSsuParams& params, int precompute_h
 // (`params.cu_seqlens != nullptr` → VARLEN=true).  Each (D_SPLIT, VARLEN)
 // pair gets its own template specialization — the JIT URI distinguishes them
 // only via `d_split` today, so the same compiled `.so` will hold all four
-// specializations after this commit.
+// specializations after this commit.  Tree modules (TREE_MASK) hold only the
+// two VARLEN=false ones.
 template <typename input_t, typename dt_t, typename weight_t, typename matrixA_t, typename state_t,
           typename stateIndex_t, typename state_scale_t>
 void launchCheckpointingSsu(CheckpointingSsuParams& params, int precompute_heads_per_cta,
@@ -412,7 +408,12 @@ void launchCheckpointingSsu(CheckpointingSsuParams& params, int precompute_heads
         params, precompute_heads_per_cta, main_pipeline_stages, main_ctas_per_sm, stream);
   };
   auto launch_d_split = [&]<int D_SPLIT>() {
-    if (is_varlen) {
+    if constexpr (TREE_MASK) {
+      // The binding refuses tree_mask with cu_seqlens, so tree modules
+      // compile no VARLEN=true kernels.
+      FLASHINFER_CHECK(!is_varlen, "tree_mask is not supported with cu_seqlens (varlen)");
+      launch.template operator()<D_SPLIT, false>();
+    } else if (is_varlen) {
       launch.template operator()<D_SPLIT, true>();
     } else {
       launch.template operator()<D_SPLIT, false>();

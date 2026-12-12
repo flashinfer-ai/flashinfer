@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "../utils.cuh"
+
 // Hopper max dynamic shared memory per block (opt-in).
 // This is the hardware limit reported by cudaDevAttrMaxSharedMemoryPerBlockOptin.
 static constexpr size_t SM90_MAX_SMEM = 232448;

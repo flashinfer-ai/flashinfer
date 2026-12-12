@@ -7,6 +7,7 @@ The test-only preparer adapts vLLM's page-stride mapping and stable compaction
 (0aee727ff6131a1b647941186ceef8f4777bdac2); native Q/KV are never repacked.
 """
 
+import dataclasses
 import functools
 from unittest.mock import patch
 import weakref
@@ -283,19 +284,29 @@ def _dequant_output(output, scales, block_size):
         (128, 1, 16, 513, 128, "ue8m0", False),
         (32, 1, 32, 513, 32, "ue8m0", False),
         (32, 1, 32, 513, 128, "fp32", False),
+        # H64 on the padded 2CTA tile: heads 64..127 are inactive rows of the
+        # fused-output epilogue (FP8 Q).
+        (32, 1, 64, 513, 128, "fp32", False),
         (1, 1, 16, 513, 128, "ue8m0", False),
         (1, 1, 8, 8193, 32, "fp32", False),
         (2, 2, 24, 513, 32, "ue8m0", True),
         (1, 3, 64, 129, 128, "ue8m0", False),
         (1, 1, 128, 2049, 128, "fp32", False),
+        # Capacity 1152 at one and eight rows (the M64 split grid).
+        (1, 1, 128, 1024, 128, "fp32", False),
+        (8, 1, 128, 1024, 32, "ue8m0", False),
         # T == G and T != G, T > 1: token-major and group-major differ here.
         (16, 1, 128, 513, 128, "ue8m0", False),
         (5, 1, 128, 513, 32, "fp32", False),
         (5, 1, 16, 513, 128, "ue8m0", False),
-        # Short lists on the H128 2CTA schedule (capacity 256), fused output.
+        # Short lists (capacity 256), fused output: 80-row plans keep the
+        # staged output tile; 1025-row plans store from registers on SM103/SM107
+        # (token-flattened ones on SM107 only).
         (80, 1, 128, 64, 128, "fp32", False),
         (80, 1, 128, 64, 32, "ue8m0", False),
-        (1, 161, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 32, "ue8m0", False),
+        (1025, 1, 128, 64, 128, "fp32", False),
         (1, 161, 64, 513, 32, "ue8m0", False),
         # Packed multiwave queries reuse the quantized output's shared stages.
         (2, 81, 128, 513, 32, "fp32", True),
@@ -350,8 +361,15 @@ def test_rope_quant_graph(
         kv_scale=0.5 if dtype == torch.float8_e4m3fn else 1.0,
         output_scale=0.75,
     )
-    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
-        shape[:-2]
+    # Positions past the run's last token must never be read: an out-of-range
+    # sentinel follows the live positions, so such a read (for example an
+    # off-by-one in the row mapping) faults instead of passing silently.
+    position_storage = torch.full(
+        (rows + 1,), 1 << 30, device="cuda", dtype=torch.int32
+    )
+    positions = position_storage[:rows].view(shape[:-2])
+    positions.copy_(
+        (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(shape[:-2])
     )
     theta = torch.randn(rows * 3 + 64, 32, device="cuda")
     # Vectorized RoPE loads must honor the public 16-byte alignment contract.
@@ -478,6 +496,129 @@ def test_rope_quant_graph(
     assert torch.count_nonzero(actual[:, 0]) == 0
     if rows > 1:
         assert torch.count_nonzero(actual[0]) == 0
+
+
+@pytest.mark.parametrize(
+    "batch,queries,topk,block,fmt,output_scale",
+    [
+        # 1025 rows at capacity 256 with 128-value blocks, FP32 and UE8M0
+        # scales (the configuration the planner folds on SM107).
+        (1, 1025, 64, 128, "fp32", 1.0),
+        (1, 1025, 64, 128, "ue8m0", 1.0),
+        # A huge output scale on an all-zero row overflows the folded
+        # multiplier; the quantizer must fall back to the unfolded order.
+        (1, 1025, 64, 128, "fp32", 1e37),
+    ],
+)
+def test_rope_quant_fold_matches_unfolded(
+    batch, queries, topk, block, fmt, output_scale, monkeypatch
+):
+    """Folding the row normalization into the quantizer keeps every block scale.
+
+    The planner folds only on SM107; forcing both settings covers the folded
+    epilogue on every SM10x device. UE8M0 scales are powers of two, so the
+    folded data is bitwise equal; FP32 scales may move a byte by one code.
+    """
+    tune = mla_sparse.tune_native_fp8_2cta_schedule
+    torch.manual_seed(511)
+    heads, extra_topk = 128, 128
+    rows = batch * queries
+    q = (torch.randn(batch, queries, heads, 512, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    kv = (torch.randn(1024, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    extra = (torch.randn(256, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    indices = torch.randint(1024, (rows, topk), device="cuda", dtype=torch.int32)
+    extra_indices = torch.randint(
+        256, (rows, extra_topk), device="cuda", dtype=torch.int32
+    )
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    extra_lengths = torch.full((rows,), extra_topk, device="cuda", dtype=torch.int32)
+    lengths[0], extra_lengths[0] = 0, 0
+    # Row 1 attends to one all-zero KV row only: its output is exactly zero.
+    kv[0].zero_()
+    indices[1, 0], lengths[1], extra_lengths[1] = 0, 1, 0
+    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
+        batch, queries
+    )
+    theta = torch.randn(rows * 3 + 64, 32, device="cuda")
+    cos_sin = torch.cat((theta.cos(), theta.sin()), -1).contiguous()
+
+    forced_plans = []
+
+    def run(fold):
+        def forced(profile, **kwargs):
+            tuned = tune(profile, **kwargs)
+            if (
+                tuned.family == "2cta"
+                and tuned.split_kv == 1
+                and kwargs["fused_output_quant"]
+                and kwargs["q_is_fp8"]
+            ):
+                tuned = dataclasses.replace(tuned, fold_output_norm=fold)
+                forced_plans.append(fold)
+            return tuned
+
+        monkeypatch.setattr(mla_sparse, "tune_native_fp8_2cta_schedule", forced)
+        wrapper = BatchSparseMLADecodePagedTSWrapper()
+        wrapper.plan(
+            "cuda",
+            batch,
+            heads,
+            max_topk=topk,
+            max_extra_topk=extra_topk,
+            max_q_len=queries,
+            q_dtype=torch.float8_e4m3fn,
+            output_quant_block_size=block,
+            out_scale_format=fmt,
+            num_output_groups=heads // 8,
+        )
+        metadata = prepare_sparse_mla_indices(
+            wrapper,
+            q,
+            kv,
+            indices,
+            lengths,
+            extra_kv_cache=extra,
+            extra_indices=extra_indices,
+            extra_lengths=extra_lengths,
+        )
+        output, scales = wrapper.run(
+            q,
+            kv,
+            **metadata,
+            extra_kv_cache=extra,
+            token_positions=positions,
+            cos_sin_cache=cos_sin,
+            softmax_scale=512**-0.5,
+            output_scale=output_scale,
+        )[:2]
+        # Premise of the comparison: the forced setting reached the kernel.
+        kernel = wrapper.state["compile_spec"].kernel
+        assert kernel.make_config().fold_output_norm is fold
+        return output.clone(), scales.clone()
+
+    ref_output, ref_scales = run(False)
+    output, scales = run(True)
+    # The empty row and the all-zero row stay exactly zero (no NaN from
+    # 0 * inf).
+    for result in (ref_output, output):
+        assert not torch.any(result[:2].view(torch.uint8) & 0x7F)
+    # Both runs planned the H128 2CTA fused-output kernel, so the flag applied.
+    assert False in forced_plans and True in forced_plans
+    # The public scale view is strided; compare the stored values bitwise.
+    assert torch.equal(
+        scales.contiguous().view(torch.uint8), ref_scales.contiguous().view(torch.uint8)
+    )
+    codes = output.view(torch.uint8).to(torch.int16)
+    ref_codes = ref_output.view(torch.uint8).to(torch.int16)
+    if fmt == "ue8m0":
+        assert torch.equal(codes, ref_codes)
+    else:
+        # Same sign; at most one E4M3 code apart (sign-magnitude encoding).
+        assert torch.equal(codes >> 7, ref_codes >> 7)
+        assert int(((codes & 127) - (ref_codes & 127)).abs().max()) <= 1
+        assert float((codes != ref_codes).float().mean()) < 1e-4
 
 
 def _plan_with_deferred_compilation(wrapper, *args, **kwargs):
@@ -728,6 +869,10 @@ def test_rope_quant_plan_options():
         pytest.param(1, 0, 64, 513, True, False, True, id="multiwave-prefill"),
         pytest.param(0, 4, 128, 2049, True, False, True, id="multiwave-decode"),
         pytest.param(0, 1, 128, 1025, True, False, True, id="two-cta-wave"),
+        # Long decode lists with holes: softmax also reads the offset ring.
+        pytest.param(
+            0, 1, 128, 1025, True, False, False, id="two-cta-wave-holes-decode"
+        ),
         # Mid-grid H64 rows on one padded 2CTA cluster per row.
         pytest.param(32, 1, 64, 513, True, False, True, id="h64-two-cta-mid"),
         pytest.param(16, 4, 64, 1025, True, False, False, id="h64-two-cta-mid-holes"),
@@ -738,10 +883,29 @@ def test_rope_quant_plan_options():
         pytest.param(0, 1, 128, 64, True, False, True, id="short-two-cta-decode"),
         pytest.param(1, 0, 128, 64, True, False, True, id="short-two-cta-prefill"),
         pytest.param(0, 1, 128, 256, True, False, True, id="short-two-cta-384"),
+        # Short lists below one 2CTA wave: one 2CTA cluster per row.
+        pytest.param(64, 1, 128, 64, True, False, True, id="short-two-cta-one-wave"),
+        pytest.param(
+            64, 1, 128, 256, True, False, True, id="short-two-cta-one-wave-384"
+        ),
         pytest.param(1, 3, 8, 8193, True, False, False, id="long-split-reduction"),
+        # Lists of nine KV tiles (capacity 1152) at one and eight rows: the M64
+        # split grid with four V partitions, and retained K tiles with holes.
+        pytest.param(1, 1, 128, 1024, True, False, True, id="mid-list-one-row"),
+        pytest.param(8, 1, 128, 1024, True, False, False, id="mid-list-eight-rows"),
     ],
 )
-def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix):
+def test_native_graph(
+    dtype,
+    batch,
+    queries,
+    heads,
+    topk,
+    extra,
+    packed,
+    prefix,
+    late_max=False,
+):
     # Scale throughput cases with hardware, without asserting exact
     # tiles, split counts, register budgets or private policy identities.
     sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -756,6 +920,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     a_storage[:, 32] = torch.nan
     b_storage[:, 16] = torch.nan
     a, b = a_storage[:, :32], b_storage[:, :16]
+    if late_max:
+        # The first extra KV tile raises every row max, forcing correction
+        # before either D256 panel can reuse its TMEM accumulator.
+        q[..., 0] = 16
+        b[..., 0] = 32
     ka, kb = (128, topk) if extra else (topk, 0)
     ai = (torch.arange(ka, device="cuda", dtype=torch.int32) % 128).repeat(rows, 1)
     bi = (
@@ -765,9 +934,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     )
     al = torch.full((rows,), ka, device="cuda", dtype=torch.int32)
     bl = torch.full((rows,), kb, device="cuda", dtype=torch.int32) if extra else None
-    al[0] = 0
-    if extra:
-        bl[0] = 0
+    if rows > 1:
+        # An empty first row; a single-row plan keeps its lists.
+        al[0] = 0
+        if extra:
+            bl[0] = 0
     attention_sinks = torch.randn(heads, device="cuda")
     attention_sinks[0], attention_sinks[1] = torch.inf, -torch.inf
     kv_scale = 0.75 if dtype == torch.float8_e4m3fn else 1.0
@@ -871,11 +1042,13 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     # empty row, and empty the last row. Preparation refreshes stable buffers.
     ai.copy_(ai.flip(-1))
     ai[:, 5::17] = -1
-    al[0], al[-1] = 1, 0
+    if rows > 1:
+        al[0], al[-1] = 1, 0
     if extra:
         bi.copy_(bi.flip(-1))
         bi[:, 3::11] = -1
-        bl[0], bl[-1] = 1, 0
+        if rows > 1:
+            bl[0], bl[-1] = 1, 0
     graph.replay()
     torch.cuda.synchronize()
     check()
@@ -909,8 +1082,10 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             validate=False,
             **invalid_scales,
         )
-    assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
-    assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
+    if rows > 1:
+        # The replay emptied the last row (a single row keeps its lists).
+        assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
+        assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
     if packed:
         if extra:
             for name in ("indices", "lengths", "extra_indices", "extra_lengths"):
@@ -953,6 +1128,16 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             **scales,
         )
         assert empty.numel() == empty_lse.numel() == 0
+
+
+@pytest.mark.parametrize("batch,topk", [(16, 1024), (24, 128)])
+def test_dv_panel_graph(batch, topk):
+    # One-wave BF16-output rows at capacity 1152 and 256 (two D256 output
+    # panels per row on SM100): the first extra KV tile raises every row max,
+    # so correction must finish before a panel reuses its TMEM accumulator.
+    test_native_graph(
+        torch.float8_e4m3fn, batch, 1, 128, topk, True, False, False, late_max=True
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])

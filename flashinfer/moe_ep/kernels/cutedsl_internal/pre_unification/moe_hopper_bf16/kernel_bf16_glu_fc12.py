@@ -80,6 +80,20 @@ class Sm90SwigluBf16Fc12Kernel:
         self._iket_fc1_weight_load_range = f"{variant}_fc1_{weight_load}"
         self._iket_fc2_weight_load_range = f"{variant}_fc2_{weight_load}"
 
+    # The default keeps the existing offline-interleaved ABI and code path.
+    fc1_gateup_group = 0
+    no_weight_interleave = False
+
+    def set_no_weight_interleave(self, enabled: bool = False) -> None:
+        from ..hopper.gateup_layout import configure_no_weight_interleave
+        configure_no_weight_interleave(self, enabled)
+
+
+    def set_fc1_weight_layout(self, layout: str) -> None:
+        """Select W1 storage before compilation (forward inference only)."""
+        from ..hopper.gateup_layout import configure_fc1_weight_layout
+        configure_fc1_weight_layout(self, layout)
+
     def __init__(
         self,
         # Geometry (no defaults; perf-sensitive + coupled by the validator):
@@ -431,7 +445,8 @@ class Sm90SwigluBf16Fc12Kernel:
         # The MMA->epilogue acc pipeline is a strict single-stage handoff.
         # fc2 output dtype is hard-coded BFloat16 in both epilogues.
         self.use_fc2_tma_store = (
-            not self.enable_token_comm or self.token_back_by_dispatch
+            not getattr(self, "direct_rank_rows", False)
+            and (not self.enable_token_comm or self.token_back_by_dispatch)
         )
         effective_fc2_store_stages = (
             self.fc2_store_pipeline_stages if self.use_fc2_tma_store else 1
@@ -460,6 +475,8 @@ class Sm90SwigluBf16Fc12Kernel:
         )
         _epi_common["fc1_store_offload"] = self.fc1_store_offload
         _epi_common["fc1_early_done_publish"] = self.fc1_early_done_publish
+        if getattr(self, "direct_rank_rows", False):
+            _epi_common["token_back_by_dispatch"] = False
         self.epilogue = self._make_epilogue(_epi_common)
 
         if self.num_sched_stages is None:
@@ -1315,13 +1332,37 @@ class Sm90SwigluBf16Fc12Kernel:
         # B_gemm (fc1 weights): (experts, hidden, intermediate_gateup) with hidden stride-1 (K-major)
         # -> (N=intermediate_gateup, K=hidden, L=experts).
         experts, hidden_b, intermediate_gateup = fc1_weight.shape
-        fc1_weight_gemm = cute.make_tensor(
-            fc1_weight.iterator,
-            cute.make_layout(
-                (intermediate_gateup, hidden_b, experts),
-                stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
-            ),
-        )
+        online_group = self.fc1_gateup_group
+        if cutlass.const_expr(online_group != 0):
+            # TMA gathers canonical gate/up rows directly into the selected
+            # shared layout; no intermediate weight buffer is materialized.
+            fc1_weight_gemm = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (
+                        (online_group, 2, intermediate_gateup // (2 * online_group)),
+                        hidden_b,
+                        experts,
+                    ),
+                    stride=(
+                        (
+                            fc1_weight.stride[2],
+                            (intermediate_gateup // 2) * fc1_weight.stride[2],
+                            online_group * fc1_weight.stride[2],
+                        ),
+                        fc1_weight.stride[1],
+                        fc1_weight.stride[0],
+                    ),
+                ),
+            )
+        else:
+            fc1_weight_gemm = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (intermediate_gateup, hidden_b, experts),
+                    stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
+                ),
+            )
 
         # C_gemm is a user-view output tensor; epilogue owns its store path.
         intermediate_downproj = fc1_output.shape[1]
@@ -1559,7 +1600,7 @@ class Sm90SwigluBf16Fc12Kernel:
 
         sched_params = MoEFusedFc12SchedulerParams(
             scenario=self.scenario,
-            expert_shape=(expert_cnt, intermediate_gateup, hidden_dim),
+            expert_shape=(expert_cnt, 0 if getattr(self, "phase_mode", "both") == "fc2" else intermediate_gateup, 0 if getattr(self, "phase_mode", "both") == "fc1" else hidden_dim),
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             group_hint=self.group_hint,
@@ -1673,6 +1714,93 @@ class Sm90SwigluBf16Fc12Kernel:
         tma_tensor_weight_single: Optional[cute.Tensor] = None,
         tma_atom_fc2_weight_single: Optional[cute.CopyAtom] = None,
         tma_tensor_fc2_weight_single: Optional[cute.Tensor] = None,
+        shared_smem_base=None,
+        control_smem_base=None,
+    ):
+        self.device_main(
+            tiled_mma,
+            tma_atom_fc1_activation,
+            tma_tensor_fc1_activation,
+            tma_atom_weight,
+            tma_tensor_weight,
+            tma_atom_fc1_output,
+            tma_tensor_fc1_output,
+            tma_atom_fc2_activation,
+            tma_tensor_fc2_activation,
+            tma_atom_fc2_weight,
+            tma_tensor_fc2_weight,
+            tma_atom_fc2_output,
+            activation_gemm,
+            fc1_weight_gemm,
+            fc1_output_gemm,
+            fc2_weight_gemm,
+            fc2_output_gemm,
+            topk_scores,
+            fc1_done_counter,
+            offs,
+            sched_params,
+            cluster_layout_mnk,
+            cluster_layout_vmnk,
+            a_smem_layout_staged,
+            b_smem_layout_staged,
+            c_smem_layout_staged,
+            fc2_c_smem_layout_staged,
+            token_comm_args,
+            fc1_c_gemm,
+            tma_atom_weight_single,
+            tma_tensor_weight_single,
+            tma_atom_fc2_weight_single,
+            tma_tensor_fc2_weight_single,
+            shared_smem_base,
+            control_smem_base,
+        )
+
+    @cute.jit
+    def device_main(
+        self,
+        tiled_mma: cute.TiledMma,
+        # fc1 TMA atoms / tensors
+        tma_atom_fc1_activation: cute.CopyAtom,
+        tma_tensor_fc1_activation: cute.Tensor,
+        tma_atom_weight: cute.CopyAtom,
+        tma_tensor_weight: cute.Tensor,
+        tma_atom_fc1_output: cute.CopyAtom,
+        tma_tensor_fc1_output: cute.Tensor,
+        # fc2 TMA atoms / tensors (fc1_output→A, fc2_weight→B)
+        tma_atom_fc2_activation: cute.CopyAtom,
+        tma_tensor_fc2_activation: cute.Tensor,
+        tma_atom_fc2_weight: cute.CopyAtom,
+        tma_tensor_fc2_weight: cute.Tensor,
+        tma_atom_fc2_output: cute.CopyAtom,
+        # GEMM-domain tensors (fc1)
+        activation_gemm: cute.Tensor,
+        fc1_weight_gemm: cute.Tensor,
+        fc1_output_gemm: cute.Tensor,
+        # GEMM-domain tensors (fc2)
+        fc2_weight_gemm: cute.Tensor,
+        fc2_output_gemm: cute.Tensor,
+        # topk + cross-phase sync workspace
+        topk_scores: cute.Tensor,
+        fc1_done_counter: cute.Tensor,
+        # Scheduling
+        offs: Optional[cute.Tensor],
+        sched_params: MoEFusedFc12SchedulerParams,
+        cluster_layout_mnk: cute.Layout,
+        cluster_layout_vmnk: cute.Layout,
+        # SMEM layouts
+        a_smem_layout_staged: cute.ComposedLayout,
+        b_smem_layout_staged: cute.ComposedLayout,
+        c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
+        fc2_c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
+        token_comm_args=None,
+        fc1_c_gemm: Optional[cute.Tensor] = None,
+        # Non-multicast weight atoms (None unless tail_split_pairs).
+        tma_atom_weight_single: Optional[cute.CopyAtom] = None,
+        tma_tensor_weight_single: Optional[cute.Tensor] = None,
+        tma_atom_fc2_weight_single: Optional[cute.CopyAtom] = None,
+        tma_tensor_fc2_weight_single: Optional[cute.Tensor] = None,
+        shared_smem_base=None,
+        control_smem_base=None,
     ):
         """Device kernel for fused fc1+fc2 non-swap-AB BF16 grouped GEMM.
 
@@ -1691,7 +1819,7 @@ class Sm90SwigluBf16Fc12Kernel:
         # whole cluster-N groups because edge CTAs still publish completion.
         ext_fc2_spin_threshold = (
             (
-                fc1_weight_gemm.shape[0]
+                cute.size(fc1_weight_gemm, mode=[0])
                 + self.cta_tile_shape_mnk[1] * self.cluster_shape_mn[1]
                 - 1
             )
@@ -1725,6 +1853,11 @@ class Sm90SwigluBf16Fc12Kernel:
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
         tidx, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(getattr(self,'_expanded_fusion_producers',False)):
+            if warp_idx >= cutlass.Int32(8):
+                warp_idx = warp_idx-cutlass.Int32(4)
+                tidx = tidx-cutlass.Int32(128)
+
         cta_rank_in_cluster = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
         )
@@ -1798,7 +1931,11 @@ class Sm90SwigluBf16Fc12Kernel:
                 ]
                 sched_storage: SchedStorage
 
-        smem = utils.SmemAllocator()
+        if cutlass.const_expr(shared_smem_base is None):
+            smem = utils.SmemAllocator()
+        else:
+            from ..hopper.kernel_composition import OverlaySmemAllocator
+            smem = OverlaySmemAllocator(shared_smem_base, capacity=getattr(self, "overlay_capacity", 232448),control_base=control_smem_base,control_capacity=getattr(self,"control_slot_bytes",2048))
         storage = smem.allocate(SharedStorage)
 
         # MegaMoE-only dispatch-warp SMEM (pull_buffer, mbarriers, etc.).
@@ -1936,9 +2073,14 @@ class Sm90SwigluBf16Fc12Kernel:
         )
 
         # Cluster wait after pipeline init and before producer/consumer use.
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        if cutlass.const_expr(getattr(self, 'external_compute', False)):
+            # The independent communication warp keeps running across both
+            # compute bodies; only the seven compute-role warps join here.
+            pipeline.NamedBarrier(barrier_id=13, num_threads=self.threads_per_cta-32).arrive_and_wait()
+        else:
+            pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
-        if cutlass.const_expr(self.enable_token_comm):
+        if cutlass.const_expr(self.enable_token_comm and not getattr(self,"_disable_register_hints",False)):
             if warp_idx < cutlass.Int32(len(self.epilogue_warp_id)):
                 cute.arch.setmaxregister_increase(self.epi_reg_cnt)
             elif warp_idx == self.tma_a_warp_id:
@@ -1979,7 +2121,7 @@ class Sm90SwigluBf16Fc12Kernel:
         # matches the number of scheduler-published FC1 task tiles.
         fc2_spin_threshold = (
             (
-                fc1_weight_gemm.shape[0]
+                cute.size(fc1_weight_gemm, mode=[0])
                 + self.cta_tile_shape_mnk[1] * self.cluster_shape_mn[1]
                 - 1
             )
@@ -2387,7 +2529,7 @@ class Sm90SwigluBf16Fc12Kernel:
             # None).  Passing Python None explicitly to @cute.jit methods
             # triggers a CuteDSL codegen issue; const_expr dispatch avoids any
             # None-as-JIT-argument path.
-            if cutlass.const_expr(token_comm_args is not None):
+            if cutlass.const_expr(token_comm_args is not None and not getattr(self, "local_epilogue", False)):
                 self.epilogue.run(
                     **_run_kwargs, token_comm_args=token_comm_args
                 )
