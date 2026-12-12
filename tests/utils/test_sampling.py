@@ -2496,13 +2496,90 @@ _TOP_P_SPECIALIZED_SHAPES = [
 ]
 
 
+_TOP_P_SPECIALIZED_SHAPES_SM90 = [
+    (4, 154880),
+    (5, 154880),
+    (6, 154880),
+    (7, 154880),
+    (10, 154880),
+    (11, 154880),
+    (12, 154880),
+    (13, 154880),
+    (14, 154880),
+    (15, 154880),
+    (16, 154880),
+    (17, 154880),
+    (18, 154880),
+    (19, 154880),
+    (20, 154880),
+    (4, 248320),
+    (5, 248320),
+    (6, 248320),
+    (7, 248320),
+    (10, 248320),
+    (11, 248320),
+    (12, 248320),
+    (13, 248320),
+    (14, 248320),
+    (15, 248320),
+    (18, 248320),
+    (19, 248320),
+    (20, 248320),
+    (46, 248320),
+    (47, 248320),
+]
+_TOP_P_SPECIALIZED_SHAPES_ALL = list(
+    dict.fromkeys(_TOP_P_SPECIALIZED_SHAPES + _TOP_P_SPECIALIZED_SHAPES_SM90)
+)
+
+
 def _is_sm103():
     return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
 
 
-def _skip_unless_sm103():
-    if not _is_sm103():
-        pytest.skip("The specialized top-p renorm kernel dispatches on SM103 only")
+def _is_sm90():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
+def _is_specialized():
+    return _is_sm103() or _is_sm90()
+
+
+def _skip_unless_specialized():
+    if not _is_specialized():
+        pytest.skip("The specialized top-p renorm kernel requires SM90 or SM103")
+
+
+def _top_p_specialized_device_shapes(device=None):
+    capability = torch.cuda.get_device_capability(device)
+    return (
+        _TOP_P_SPECIALIZED_SHAPES_SM90
+        if capability == (9, 0)
+        else _TOP_P_SPECIALIZED_SHAPES
+    )
+
+
+def _top_p_specialized_dispatch_expected(normalized_prob):
+    return torch.cuda.get_device_capability(normalized_prob.device) in (
+        (9, 0),
+        (10, 3),
+    ) and tuple(normalized_prob.shape) in _top_p_specialized_device_shapes(
+        normalized_prob.device
+    )
+
+
+def _top_p_specialized_device_shape(vocab_size=None):
+    return next(
+        (b, v)
+        for b, v in _top_p_specialized_device_shapes()
+        if vocab_size is None or v == vocab_size
+    )
+
+
+def _skip_unless_specialized_shape(batch_size, vocab_size):
+    _skip_unless_specialized()
+    if (batch_size, vocab_size) not in _top_p_specialized_device_shapes():
+        pytest.skip("Shape is not allowlisted on this architecture")
 
 
 def _top_p_specialized_stats():
@@ -2626,7 +2703,7 @@ def _assert_top_p_specialized_contract(out, ref):
     torch.testing.assert_close(out, ref.to(out.device), atol=1e-6, rtol=1e-5)
 
 
-@pytest.mark.parametrize("batch_size,vocab_size", _TOP_P_SPECIALIZED_SHAPES)
+@pytest.mark.parametrize("batch_size,vocab_size", _TOP_P_SPECIALIZED_SHAPES_ALL)
 @pytest.mark.parametrize("p", [0.1, 0.5, 0.9, 1.0, "per_request"])
 def test_top_p_renorm_probs_specialized_shapes(
     batch_size, vocab_size, p, top_p_specialized_enabled
@@ -2652,8 +2729,10 @@ def test_top_p_renorm_probs_specialized_shapes(
 
     dispatched = _top_p_specialized_stats()["dispatch_count"]
     renorm_prob = flashinfer.sampling.top_p_renorm_probs(normalized_prob, top_p_arr)
-    # SM103 serves the call with the specialized kernel; every other GPU keeps the AIR path.
-    assert _top_p_specialized_stats()["dispatch_count"] == dispatched + int(_is_sm103())
+    # SM90/SM103 serve allowlisted calls with the specialized kernel; other GPUs keep AIR.
+    assert _top_p_specialized_stats()["dispatch_count"] == dispatched + int(
+        _top_p_specialized_dispatch_expected(normalized_prob)
+    )
     torch.testing.assert_close(
         renorm_prob_ground_truth,
         renorm_prob,
@@ -2662,9 +2741,28 @@ def test_top_p_renorm_probs_specialized_shapes(
     )
 
 
+def test_top_p_renorm_probs_specialized_dispatch_expectation_uses_input_device(
+    monkeypatch,
+):
+    normalized_prob = torch.empty((4, 154880), device="cuda:0")
+
+    def fake_capability(device=None):
+        if device is None:
+            return (10, 3)  # current device: SM103
+        assert torch.device(device) == normalized_prob.device
+        return (9, 0)  # input device: SM90
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", fake_capability)
+    # This shape is allowlisted on SM90, but not on the current SM103 device.
+    assert _top_p_specialized_dispatch_expected(normalized_prob)
+
+
 def test_top_p_renorm_probs_specialized_allowlist():
     assert _top_p_renorm_specialized._load_allowlist() == frozenset(
         _TOP_P_SPECIALIZED_SHAPES
+    )
+    assert _top_p_renorm_specialized._load_allowlist((9, 0)) == frozenset(
+        _TOP_P_SPECIALIZED_SHAPES_SM90
     )
 
 
@@ -3138,7 +3236,8 @@ def test_top_p_renorm_probs_specialized_stats_report_the_compile_footprint():
     stats = _top_p_specialized_stats()
     assert stats["allowlist_rows"] == len(_TOP_P_SPECIALIZED_SHAPES)
     assert stats["compiled_variants"] in (0, 1)
-    assert stats["kernel_instantiations"] == 18
+    assert stats["kernel_instantiations"] == 26
+    assert stats["sm90_allowlist_rows"] == len(_TOP_P_SPECIALIZED_SHAPES_SM90)
     # the allowlisted rows (float4 rows) reach 8 of the 9 launch configurations (all but the
     # short-row one)
     assert stats["distinct_kernels_for_allowlist"] == 8
@@ -3184,11 +3283,11 @@ def test_top_p_renorm_probs_specialized_never_served_calls_are_silent(
     assert top_p_specialized_markers.records == []
 
 
-@pytest.mark.parametrize("batch_size,vocab_size", _TOP_P_SPECIALIZED_SHAPES)
+@pytest.mark.parametrize("batch_size,vocab_size", _TOP_P_SPECIALIZED_SHAPES_ALL)
 def test_top_p_renorm_probs_specialized_matches_reference(
     batch_size, vocab_size, top_p_specialized_enabled, monkeypatch
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized_shape(batch_size, vocab_size)
     probs, top_p = _top_p_specialized_inputs(
         batch_size, vocab_size, seed=batch_size * 7 + vocab_size
     )
@@ -3208,8 +3307,8 @@ def test_top_p_renorm_probs_specialized_matches_reference(
 def test_top_p_renorm_probs_specialized_dispatch_marker_is_written_once(
     top_p_specialized_enabled, top_p_specialized_markers, capsys
 ):
-    _skip_unless_sm103()
-    batch_size, vocab_size = _TOP_P_SPECIALIZED_SHAPES[0]
+    _skip_unless_specialized()
+    batch_size, vocab_size = _top_p_specialized_device_shape()
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=11)
     flashinfer.sampling.top_p_renorm_probs(probs, top_p)
     flashinfer.sampling.top_p_renorm_probs(probs, top_p)
@@ -3220,8 +3319,8 @@ def test_top_p_renorm_probs_specialized_dispatch_marker_is_written_once(
 
 
 def test_top_p_renorm_probs_specialized_kill_switch_takes_the_stock_path(monkeypatch):
-    _skip_unless_sm103()
-    batch_size, vocab_size = _TOP_P_SPECIALIZED_SHAPES[0]
+    _skip_unless_specialized()
+    batch_size, vocab_size = _top_p_specialized_device_shape()
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=1)
     monkeypatch.setenv(_TOP_P_SPECIALIZED_KILL_SWITCH, "1")
     before = _top_p_specialized_stats()
@@ -3241,7 +3340,7 @@ def test_top_p_renorm_probs_specialized_kill_switch_takes_the_stock_path(monkeyp
 def test_top_p_renorm_probs_specialized_unlisted_shape_takes_the_stock_path(
     batch_size, vocab_size, top_p_specialized_enabled
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=2)
     before = _top_p_specialized_stats()["dispatch_count"]
     out = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
@@ -3251,28 +3350,33 @@ def test_top_p_renorm_probs_specialized_unlisted_shape_takes_the_stock_path(
     )
 
 
-@pytest.mark.parametrize("batch_size,vocab_size", [(7, 248320), (54, 154880)])
+@pytest.mark.parametrize("batch_size,vocab_size", _TOP_P_SPECIALIZED_SHAPES_ALL)
 def test_top_p_renorm_probs_specialized_uninitialised_output(
     batch_size, vocab_size, top_p_specialized_enabled
 ):
     # The kernel must not rely on a zero-filled output: every element is written.
-    _skip_unless_sm103()
+    _skip_unless_specialized_shape(batch_size, vocab_size)
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=3)
     module = _top_p_renorm_specialized._get_module()
     assert module is not None
     out = torch.full_like(probs, float("nan"))
-    module.top_p_renorm_probs_specialized(probs, top_p, out)
+    launch = (
+        module.top_p_renorm_probs_specialized_sm90
+        if _is_sm90()
+        else module.top_p_renorm_probs_specialized
+    )
+    launch(probs, top_p, out)
     _assert_top_p_specialized_contract(out, _top_p_specialized_reference(probs, top_p))
 
 
 @pytest.mark.parametrize("kind", [0, 1, 2, 3, 4])
-@pytest.mark.parametrize("top_p", [0.95, 0.5, 0.999, 1.0])
+@pytest.mark.parametrize("top_p", [0.0, 0.95, 0.5, 0.999, 1.0])
 def test_top_p_renorm_probs_specialized_row_kinds(
     kind, top_p, top_p_specialized_enabled
 ):
     # Head-set rows (0, 1: one-entry exit and warp-level resolve; 4: block-wide resolve) and
     # exact radix-fallback rows (2, 3) at several thresholds.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     probs, tp = _top_p_specialized_inputs(
         6, 154880, seed=10 + kind, top_p=top_p, kinds=(kind,)
     )
@@ -3281,7 +3385,7 @@ def test_top_p_renorm_probs_specialized_row_kinds(
 
 
 def test_top_p_renorm_probs_specialized_mixed_per_row_top_p(top_p_specialized_enabled):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     probs, tp = _top_p_specialized_inputs(
         12,
         248320,
@@ -3296,7 +3400,7 @@ def test_top_p_renorm_probs_specialized_mixed_per_row_top_p(top_p_specialized_en
 def test_top_p_renorm_probs_specialized_ties_at_the_threshold(
     top_p_specialized_enabled,
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 5, 154880
     probs = torch.zeros(batch_size, vocab_size)
     probs[:, :5] = 0.125  # five exact ties
@@ -3310,7 +3414,7 @@ def test_top_p_renorm_probs_specialized_ties_at_the_threshold(
 
 def test_top_p_renorm_probs_specialized_tiny_top_p(top_p_specialized_enabled):
     # A top_p below the fixed-point resolution keeps the row maximum.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     probs, _ = _top_p_specialized_inputs(4, 248320, seed=5, kinds=(1, 2))
     tp = torch.full((4,), 1e-30, device="cuda")
     out = flashinfer.sampling.top_p_renorm_probs(probs, tp)
@@ -3325,7 +3429,7 @@ def test_top_p_renorm_probs_specialized_zero_mass_rows(
     # exactly like the AIR path (norm 1.0), never 0/0 = NaN or x/0 = inf. The nucleus target is
     # relative to the row's mass there too: of the different vanishing values in row 2, top_p 0.5
     # keeps 2^-28 alone, like AIR (an absolute target would keep both).
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 4, 248320
     probs = torch.zeros(batch_size, vocab_size, device="cuda")
     probs[1] = 1e-14  # every entry vanishing: total mass 2.5e-9
@@ -3350,7 +3454,7 @@ def test_top_p_renorm_probs_specialized_nan_entries_are_never_kept(
     # mass): the output is the float64 reference of the row with its NaNs set to 0. The AIR path
     # writes no NaN either, but its float32 sums become NaN, so it keeps every finite positive
     # entry of such a row (top_p is lost); only the absence of NaN is compared with it.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     vocab_size = 154880  # 6 rows: an allowlisted shape
     g = torch.Generator().manual_seed(31)
     # radix, radix (keep all at top_p 1), radix, and the head paths: warp-level (a +NaN is a
@@ -3386,7 +3490,7 @@ def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
 ):
     # Rows whose kept mass lies within the 2^-56 fixed-point rounding of the 1e-8 cutoff: the
     # kernel decides on the exact kept mass, not on the rounded fixed-point sum.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 5, 154880
     below = 1.9531246411852443e-11  # 512 x = 9.999998e-9; its fixed-point sum rounds above 1e-8
     above = 3.300330148059416e-11  # 303 x = 1e-8 + 29.5 * 2^-56; its fixed-point sum rounds below
@@ -3469,7 +3573,7 @@ def test_top_p_renorm_probs_specialized_non_unit_mass_rows_match_air(
 ):
     # The nucleus target is top_p times the row's own mass, as on the AIR path (blockSum * p),
     # so rows that do not sum to 1 keep the same entries as there.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 7, 248320
     probs, tp = _top_p_specialized_non_unit_rows(
         vocab_size, torch.Generator().manual_seed(12)
@@ -3535,7 +3639,7 @@ def test_top_p_renorm_probs_specialized_vanishing_rows_match_air(
     # radix path selects in a per-row power-of-two fixed point (the row's mass in [2^58, 2^61)
     # units), so these rows keep the same entries as AIR and the float64 reference, left
     # unnormalised (kept mass <= 1e-8).
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 6, 154880
     probs, tp = _top_p_specialized_vanishing_rows(
         vocab_size, torch.Generator().manual_seed(21)
@@ -3569,7 +3673,7 @@ def test_top_p_renorm_probs_specialized_exact_mass_contract(top_p_specialized_en
     # output is [0.625, 0.375]. AIR's float32 row sum rounds to 1.0 here and keeps 0.5 alone; at
     # such ties AIR's float32 result depends on its accumulation order (float atomics across
     # CTAs), so the kernel follows exact arithmetic instead (documented in the kernel header).
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 5, 154880
     probs = torch.zeros(batch_size, vocab_size)
     probs[0, :3] = torch.tensor([0.5, 0.3, 0.2])
@@ -3599,7 +3703,7 @@ def test_top_p_renorm_probs_specialized_fixed_point_target_and_resolution(
     # The radix path's masses are whole units of 2^-q of the row's scale (q = 59 for these rows of
     # mass ~1): an entry of at least 2^-35 of the mass converts exactly, a smaller one rounds to
     # the nearest unit, and the target top_p * mass is rounded up to a whole unit.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 5, 154880
     probs = torch.zeros(batch_size, vocab_size, dtype=torch.float64)
     # row 0: 2^-16, then 131070 x 2^-17 and one 2^-46, at top_p 2^-16. The exact target is
@@ -3643,17 +3747,23 @@ def test_top_p_renorm_probs_specialized_fixed_point_target_and_resolution(
 def test_top_p_renorm_probs_specialized_launch_plan_matches_the_kernel(
     top_p_specialized_enabled,
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     module = _top_p_renorm_specialized._get_module()
-    for b, v in _TOP_P_SPECIALIZED_SHAPES + [
+    capability = (9, 0) if _is_sm90() else (10, 3)
+    kernel_plan = (
+        module.top_p_renorm_probs_specialized_plan_sm90
+        if _is_sm90()
+        else module.top_p_renorm_probs_specialized_plan
+    )
+    for b, v in _top_p_specialized_device_shapes() + [
         (1, 1000),
         (200, 32000),
         (9, 262144),
         (21, 200001),
         (41, 200001),
     ]:
-        c, nt, mb, unr, vec = _top_p_renorm_specialized._plan_config(b, v)
-        assert module.top_p_renorm_probs_specialized_plan(b, v) == (
+        c, nt, mb, unr, vec = _top_p_renorm_specialized._plan_config(b, v, capability)
+        assert kernel_plan(b, v) == (
             c * 100000000 + nt * 10000 + mb * 1000 + unr * 10 + int(vec)
         )
 
@@ -3661,7 +3771,7 @@ def test_top_p_renorm_probs_specialized_launch_plan_matches_the_kernel(
 def test_top_p_renorm_probs_specialized_cuda_graph_after_eager_dispatch(
     top_p_specialized_enabled,
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = 7, 248320
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=6)
     # eager: builds and loads the module
@@ -3690,7 +3800,7 @@ def test_top_p_renorm_probs_specialized_cuda_graph_after_eager_dispatch(
 def test_top_p_renorm_probs_specialized_capture_before_jit(
     top_p_specialized_enabled, monkeypatch
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     probs, top_p = _top_p_specialized_inputs(6, 154880, seed=8)
     # warm the AIR path eagerly so its module is loaded outside the capture
     monkeypatch.setenv(_TOP_P_SPECIALIZED_KILL_SWITCH, "1")
@@ -3729,7 +3839,7 @@ def test_top_p_renorm_probs_specialized_capture_on_another_device(
 ):
     # A graph captured on cuda:1 while cuda:0 is current, before the module is built: the call
     # on cuda:1 takes the (capture-safe) stock path instead of building inside the capture.
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     if torch.cuda.device_count() < 2 or torch.cuda.get_device_capability(1) != (10, 3):
         pytest.skip("needs two SM103 GPUs")
     probs, top_p = _top_p_specialized_inputs(6, 154880, seed=13)
@@ -3769,10 +3879,64 @@ def test_top_p_renorm_probs_specialized_capture_on_another_device(
     )
 
 
+def test_top_p_renorm_probs_specialized_outputs_are_bitwise_repeatable(
+    top_p_specialized_enabled,
+):
+    _skip_unless_specialized()
+    batch_size, vocab_size = _top_p_specialized_device_shape()
+    probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=91)
+    out = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    for _ in range(3):
+        again = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+        assert torch.equal(out, again)
+
+
+def test_top_p_renorm_probs_specialized_launch_failure_falls_back(
+    top_p_specialized_enabled, monkeypatch
+):
+    _skip_unless_specialized()
+    batch_size, vocab_size = _top_p_specialized_device_shape()
+    probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=92)
+    monkeypatch.setattr(_top_p_renorm_specialized, "_launch_failed_devices", set())
+
+    class FailingModule:
+        def __getattr__(self, name):
+            if name in {
+                "top_p_renorm_probs_specialized",
+                "top_p_renorm_probs_specialized_sm90",
+            }:
+
+                def fail(*args):
+                    raise RuntimeError("injected launch failure")
+
+                return fail
+            raise AttributeError(name)
+
+    monkeypatch.setattr(
+        _top_p_renorm_specialized, "_get_module", lambda: FailingModule()
+    )
+    before = _top_p_specialized_stats()
+    out = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    after = _top_p_specialized_stats()
+    assert after["dispatch_count"] == before["dispatch_count"]
+    assert after["launch_errors"] == before["launch_errors"] + 1
+    assert after["fallback_reasons"]["launch_error"] == (
+        before["fallback_reasons"].get("launch_error", 0) + 1
+    )
+    _assert_top_p_specialized_contract(out, _top_p_specialized_reference(probs, top_p))
+
+    # A rejected launch disables the specialized path on this device for the process.
+    again = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    assert _top_p_specialized_stats()["launch_errors"] == after["launch_errors"]
+    _assert_top_p_specialized_contract(
+        again, _top_p_specialized_reference(probs, top_p)
+    )
+
+
 def test_top_p_renorm_probs_specialized_other_compute_capability(
     top_p_specialized_enabled, monkeypatch
 ):
-    _skip_unless_sm103()
+    _skip_unless_specialized()
     batch_size, vocab_size = _TOP_P_SPECIALIZED_SHAPES[0]
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=9)
     monkeypatch.setattr(

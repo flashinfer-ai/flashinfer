@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-"""Benchmark ``top_p_renorm_probs`` on compute capability 10.3 (B300 / GB300): the SM103 cluster
+"""Benchmark ``top_p_renorm_probs`` on SM90 (H20) and SM103 (B300 / GB300): the cluster
 kernel against the stock AIR top-p path, on the same inputs, back to back.
 
 Kernel time (``--sections sweep,scan``): ``flashinfer.testing.bench_gpu_time`` with CUPTI
@@ -29,7 +29,7 @@ of one call, from its first kernel's start to its last kernel's end; the median 
 
 The two paths:
 
-- ``specialized``: the SM103 kernel. Through ``top_p_renorm_probs`` for a ``(batch_size,
+- ``specialized``: the cluster kernel. Through ``top_p_renorm_probs`` for a ``(batch_size,
   vocab_size)`` on its allowlist (``via=api``, the dispatch is checked); through the private
   module for any other shape (``via=module``), so ``scan`` can time batch sizes it does not serve.
 - ``stock``: ``top_p_renorm_probs`` with ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``.
@@ -44,7 +44,7 @@ Inputs (``--dists``): float32 rows that sum to 1, ``top_p`` a per-row float32 te
 - ``rand_pow8``: ``rand ** 8``, normalised: flat, no entry reaches the kernel's 2^-8 fast path.
 - ``uniform``: ``torch.rand``, normalised (the input of ``flashinfer_benchmark.py``'s routine).
 
-Host time (``--sections host``): the host cost of the ``top_p_renorm_probs`` calls the SM103 kernel
+Host time (``--sections host``): the host cost of the ``top_p_renorm_probs`` calls the cluster kernel
 never serves (scalar ``top_p``, a shape off the allowlist, any other GPU): per call, the
 specialized guard alone, and the whole call with and without the guard (the stock path as it was
 before the guard existed), timed while a sleep kernel keeps the GPU busy so that launches only
@@ -73,6 +73,19 @@ from flashinfer import _top_p_renorm_specialized as specialized
 from flashinfer.testing import bench_gpu_time
 
 KILL_SWITCH = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
+_SUPPORTED_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def _on_specialized_device() -> bool:
+    return torch.cuda.get_device_capability() in _SUPPORTED_CAPABILITIES
+
+
+def _current_allowlist():
+    capability = torch.cuda.get_device_capability()
+    if capability not in _SUPPORTED_CAPABILITIES:
+        capability = (10, 3)
+    return specialized._load_allowlist(capability)
+
 
 # Default (batch_size, vocab_size) shapes for the sweep, whether allowlisted or not.
 SERVING_SHAPES: Tuple[Tuple[int, int], ...] = (
@@ -200,7 +213,7 @@ def _specialized_fn(
 ) -> Tuple[Callable[..., Any], str]:
     """The SM103 kernel for this shape: through the API when the shape is allowlisted (the
     dispatch is checked), else through the private module."""
-    if (batch_size, vocab_size) in specialized._load_allowlist():
+    if (batch_size, vocab_size) in _current_allowlist():
         return sampling.top_p_renorm_probs, "api"
     module = specialized._get_module()
     if module is None:
@@ -210,7 +223,12 @@ def _specialized_fn(
     out = torch.empty_like(probs)
 
     def run(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        module.top_p_renorm_probs_specialized(p, t, out)
+        launch = (
+            module.top_p_renorm_probs_specialized_sm90
+            if torch.cuda.get_device_capability(p.device) == (9, 0)
+            else module.top_p_renorm_probs_specialized
+        )
+        launch(p, t, out)
         return out
 
     return run, "module"
@@ -260,8 +278,7 @@ def compare_paths(
                 "mode": mode,
                 "via": via,
                 "dispatched": dispatched,
-                "allowlisted": (batch_size, vocab_size)
-                in specialized._load_allowlist(),
+                "allowlisted": (batch_size, vocab_size) in _current_allowlist(),
                 "spec_us": spec["median_us"],
                 "spec_p10_us": spec["p10_us"],
                 "spec_p90_us": spec["p90_us"],
@@ -392,7 +409,7 @@ def run_host_overhead(
     calls: int = 64, reps: int = 30, json_out: Optional[Any] = None
 ) -> List[Dict[str, Any]]:
     """Host cost of the specialized guard on ``top_p_renorm_probs`` calls (any GPU)."""
-    on_sm103 = torch.cuda.get_device_capability() == (10, 3)
+    on_specialized = _on_specialized_device()
     guard = specialized.top_p_renorm_probs_specialized
     real_guard = sampling._top_p_renorm_probs_specialized
     rows = []
@@ -403,9 +420,9 @@ def run_host_overhead(
     )
     for label, probs, top_p in _host_cases():
         served = (
-            on_sm103
+            on_specialized
             and isinstance(top_p, torch.Tensor)
-            and tuple(probs.shape) in specialized._load_allowlist()
+            and tuple(probs.shape) in _current_allowlist()
         )
 
         def call(probs=probs, top_p=top_p):
@@ -472,7 +489,7 @@ def describe_environment() -> Dict[str, Any]:
         "torch": torch.__version__,
         "flashinfer": flashinfer.__version__,
         "timer": _cupti_timer(),
-        "allowlist": sorted(specialized._load_allowlist()),
+        "allowlist": sorted(_current_allowlist()),
     }
     print(" ".join(f"{k}={v}" for k, v in env.items() if k != "allowlist"), flush=True)
     return env
@@ -492,11 +509,11 @@ class _Lines:
 def run_default_suite() -> None:
     """Every section with its default settings, rows also as ``TOPP_BENCH {json}`` lines on
     stdout (callable without arguments, e.g. by a test runner on a remote GPU node): the host
-    overhead on any GPU, then the sweep and the batch scan on compute capability 10.3."""
+    overhead on any GPU, then the sweep and the batch scan on SM90 or SM103."""
     out = _Lines()
     _emit(describe_environment(), out)
     run_host_overhead(json_out=out)
-    if torch.cuda.get_device_capability() == (10, 3):
+    if _on_specialized_device():
         run_sweep(json_out=out)
         run_batch_scan(json_out=out)
 
@@ -535,13 +552,11 @@ def main() -> None:
     with ExitStack() as stack:
         json_out = stack.enter_context(open(args.json, "w")) if args.json else None
         _emit(describe_environment(), json_out)
-        on_sm103 = torch.cuda.get_device_capability() == (10, 3)
+        on_specialized = _on_specialized_device()
         if "host" in sections:
             run_host_overhead(json_out=json_out)
-        if (sections & {"sweep", "scan"}) and not on_sm103:
-            print(
-                "sweep / scan: the specialized kernel runs on compute capability 10.3 only"
-            )
+        if (sections & {"sweep", "scan"}) and not on_specialized:
+            print("sweep / scan: the specialized kernel runs on SM90 or SM103 only")
             return
         if "sweep" in sections:
             shapes = [

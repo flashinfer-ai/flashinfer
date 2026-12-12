@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Specialized top-p renormalisation on compute capability 10.3 (B300 / GB300).
+Specialized top-p renormalisation on SM90 (H20) and SM103 (B300 / GB300).
 
 Private implementation module, not public API: its only caller is
 :func:`flashinfer.sampling.top_p_renorm_probs`, which calls :func:`top_p_renorm_probs_specialized`
@@ -40,7 +40,7 @@ whose exact mass is ``1 + 2**-26``) the two can keep different entries.
 The decision is made at call time. The calls the kernel can never serve return ``None`` first,
 before the compile check, the environment, any counter or any diagnostics, so the stock path's
 host cost is unchanged for them: ``is_deterministic=True``, a scalar ``top_p``, non-float32
-inputs, a device other than a CUDA device of compute capability exactly 10.3 (a flag cached per
+inputs, a device other than a CUDA device of SM90 or SM103 (a flag cached per
 device on its first call) and, after the ``torch.compile`` check below, a ``(batch_size,
 vocab_size)`` off the allowlist (checked after it because under dynamo tracing that check would
 specialize the batch size: one recompile per batch size). These calls are not counted and write
@@ -69,7 +69,7 @@ Markers, once per process each: :data:`DISPATCH_MARKER` on the first specialized
 (layout, alignment, capture before the build, build or launch error, an unavailable allowlist),
 so a silent non-dispatch of a served shape is visible in serving logs. They are written directly
 to ``sys.stderr`` (serving frameworks may route or drop library loggers) and to the
-``flashinfer.jit`` logger only for calls whose ``probs`` live on a compute capability 10.3 device
+``flashinfer.jit`` logger only for calls whose ``probs`` live on a SM90 or SM103 device
 (the dispatch marker always does). Calls on any other device write nothing to stderr: the lines
 of the few that reach the full guard (one whose arguments the first checks cannot read) go once
 each to the ``flashinfer.jit`` logger at DEBUG level. That gate's capability comes from a
@@ -101,6 +101,10 @@ _DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 _WORKLOAD_FILE = "top_p_renorm_probs_specialized_workloads.json"
 _WORKLOAD_FIELDS = ("batch_size", "vocab_size")
 _COMPUTE_CAPABILITY = (10, 3)
+_SM90_COMPUTE_CAPABILITY = (9, 0)
+_SUPPORTED_COMPUTE_CAPABILITIES = frozenset(
+    {_COMPUTE_CAPABILITY, _SM90_COMPUTE_CAPABILITY}
+)
 
 # Mirror of ``kLaunchConfigs`` / ``plan_launch`` in the kernel header: (cluster size, threads per
 # CTA, minimum CTAs per SM, float4 loads in flight per thread). Every entry is compiled into the
@@ -116,14 +120,17 @@ _LAUNCH_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = (
     (8, 512, 2, 16),  # B <= 40, V > 200000
     (8, 512, 4, 8),  # B > 40,  V > 200000
 )
-_KERNEL_INSTANTIATIONS = 2 * len(_LAUNCH_CONFIGS)
+_SM90_LAUNCH_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = tuple(
+    (8, nt, min_blocks, unroll) for _, nt, min_blocks, unroll in _LAUNCH_CONFIGS
+)
+_KERNEL_INSTANTIATIONS = 2 * len(set(_LAUNCH_CONFIGS + _SM90_LAUNCH_CONFIGS))
 
-DISPATCH_MARKER = "top_p_renorm_probs: specialized SM103 cluster kernel dispatched"
+DISPATCH_MARKER = "top_p_renorm_probs: specialized cluster kernel dispatched"
 KILL_SWITCH_MARKER = (
-    "top_p_renorm_probs: specialized SM103 cluster kernel disabled by "
+    "top_p_renorm_probs: specialized cluster kernel disabled by "
     "FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1, using the AIR top-p path"
 )
-FALLBACK_MARKER = "top_p_renorm_probs: specialized SM103 path fallback"
+FALLBACK_MARKER = "top_p_renorm_probs: specialized path fallback"
 
 _module: Optional[Any] = None
 _module_error: Optional[str] = None
@@ -148,7 +155,7 @@ _markers_logged_debug: Set[str] = set()
 # Compute capability per CUDA device index, recorded by the guard and by the marker gate; the
 # marker gate never queries a device inside a CUDA-graph capture.
 _device_capability: Dict[int, Tuple[int, int]] = {}
-# Whether the kernel can run on a device (CUDA, compute capability 10.3), per ``torch.device``:
+# Whether the kernel can run on a device (CUDA, SM90 or SM103), per ``torch.device``:
 # recorded on the first call on that device, read before any other work of the call.
 _device_supported: Dict[torch.device, bool] = {}
 # Error of a failed allowlist load (every call then falls back as ``shape_not_allowlisted``);
@@ -178,7 +185,7 @@ def _is_capturing(device: torch.device) -> bool:
 
 
 def _is_target_device(device: Optional[torch.device]) -> bool:
-    """Whether ``device`` is a CUDA device of compute capability 10.3 (the device whose calls
+    """Whether ``device`` is a CUDA device of SM90 or SM103 (the device whose calls
     write markers to stderr). Inside a CUDA-graph capture only a capability recorded before is
     used: a device not seen yet counts as another device. Never raises."""
     try:
@@ -190,7 +197,7 @@ def _is_target_device(device: Optional[torch.device]) -> bool:
                 return False
             capability = get_compute_capability(device)
             _device_capability[device.index] = capability
-        return capability == _COMPUTE_CAPABILITY
+        return capability in _SUPPORTED_COMPUTE_CAPABILITIES
     except Exception:  # noqa: BLE001 - diagnostics must never break the call
         return False
 
@@ -216,7 +223,9 @@ def _report_once(
 
 
 @functools.cache
-def _load_allowlist() -> FrozenSet[Tuple[int, int]]:
+def _load_allowlist(
+    target_capability: Tuple[int, int] = _COMPUTE_CAPABILITY,
+) -> FrozenSet[Tuple[int, int]]:
     """The allowlisted ``(batch_size, vocab_size)`` rows; empty => never dispatch (the error is
     kept in ``_allowlist_error`` and reported with the first ``shape_not_allowlisted``
     fallback)."""
@@ -231,7 +240,22 @@ def _load_allowlist() -> FrozenSet[Tuple[int, int]]:
         capability = tuple(int(v) for v in payload["compute_capability"])
         if capability != _COMPUTE_CAPABILITY:
             raise ValueError(f"unexpected compute capability: {capability}")
-        rows = frozenset((int(b), int(v)) for b, v in payload["workloads"])
+        if target_capability == _COMPUTE_CAPABILITY:
+            workload_key = "workloads"
+        elif target_capability == _SM90_COMPUTE_CAPABILITY:
+            sm90_capability = tuple(int(v) for v in payload["sm90_compute_capability"])
+            if sm90_capability != _SM90_COMPUTE_CAPABILITY:
+                raise ValueError(
+                    f"unexpected SM90 compute capability: {sm90_capability}"
+                )
+            workload_key = "sm90_workloads"
+        else:
+            workload_key = None
+        rows = (
+            frozenset((int(b), int(v)) for b, v in payload[workload_key])
+            if workload_key is not None
+            else frozenset()
+        )
     except (
         FileNotFoundError,
         ModuleNotFoundError,
@@ -287,7 +311,10 @@ def _reject_reason(
         return "shape"
     if not (probs.is_contiguous() and top_p.is_contiguous()):
         return "non_contiguous"
-    if (int(probs.shape[0]), int(probs.shape[1])) not in _load_allowlist():
+    capability = _device_capability.get(probs.device.index, _COMPUTE_CAPABILITY)
+    if capability not in _SUPPORTED_COMPUTE_CAPABILITIES:
+        capability = _COMPUTE_CAPABILITY
+    if (int(probs.shape[0]), int(probs.shape[1])) not in _load_allowlist(capability):
         return "shape_not_allowlisted"
     # float4 loads: 16-byte aligned rows (torch allocations are; an offset view may not be).
     if probs.data_ptr() % 16:
@@ -297,7 +324,7 @@ def _reject_reason(
         return "device"
     capability = get_compute_capability(probs.device)
     _device_capability[probs.device.index] = capability
-    if capability != _COMPUTE_CAPABILITY:
+    if capability not in _SUPPORTED_COMPUTE_CAPABILITIES:
         return "compute_capability"
     if probs.device.index in _launch_failed_devices:
         return "launch_error"
@@ -352,7 +379,7 @@ def _probe_device(device: torch.device) -> bool:
         if device.type == "cuda" and device.index is not None:
             capability = get_compute_capability(device)
             _device_capability[device.index] = capability
-            supported = capability == _COMPUTE_CAPABILITY
+            supported = capability in _SUPPORTED_COMPUTE_CAPABILITIES
     except Exception:  # noqa: BLE001 - an unreadable device keeps the stock path
         supported = False
     _device_supported[device] = supported
@@ -402,7 +429,7 @@ def top_p_renorm_probs_specialized(
         # precedes the allowlist check, which dynamo would specialize the batch size on.
         if torch.compiler.is_compiling():
             return None
-        listed = probs.shape in _load_allowlist()
+        listed = probs.shape in _load_allowlist(_device_capability[probs.device.index])
     except Exception:  # noqa: BLE001 - arguments these checks cannot read: the guard reports them
         if torch.compiler.is_compiling():
             return None
@@ -428,7 +455,12 @@ def top_p_renorm_probs_specialized(
 
     out = torch.empty_like(probs, memory_format=torch.contiguous_format)
     try:
-        module.top_p_renorm_probs_specialized(probs, top_p, out)
+        launch = (
+            module.top_p_renorm_probs_specialized_sm90
+            if _device_capability[probs.device.index] == _SM90_COMPUTE_CAPABILITY
+            else module.top_p_renorm_probs_specialized
+        )
+        launch(probs, top_p, out)
     except Exception as exc:  # noqa: BLE001 - a rejected launch falls back to the stock path
         error = f"{type(exc).__name__}: {exc}"[:500]
         _launch_failed_devices.add(probs.device.index)
@@ -467,10 +499,19 @@ def _plan_index(batch_size: int, vocab_size: int) -> int:
     return 7 if b <= 40 else 8
 
 
-def _plan_config(batch_size: int, vocab_size: int) -> Tuple[int, int, int, int, bool]:
+def _plan_config(
+    batch_size: int,
+    vocab_size: int,
+    target_capability: Tuple[int, int] = _COMPUTE_CAPABILITY,
+) -> Tuple[int, int, int, int, bool]:
     """``(cluster_size, num_threads, min_blocks, unroll, vectorized)`` the host plan picks for a
     16-byte aligned row."""
-    cluster_size, num_threads, min_blocks, unroll = _LAUNCH_CONFIGS[
+    configs = (
+        _SM90_LAUNCH_CONFIGS
+        if target_capability == _SM90_COMPUTE_CAPABILITY
+        else _LAUNCH_CONFIGS
+    )
+    cluster_size, num_threads, min_blocks, unroll = configs[
         _plan_index(batch_size, vocab_size)
     ]
     return cluster_size, num_threads, min_blocks, unroll, vocab_size % 4 == 0
@@ -480,7 +521,7 @@ def _top_p_renorm_probs_specialized_stats() -> Dict[str, Any]:
     """Diagnostics: dispatch counters, JIT state and the compile footprint.
 
     ``calls`` and the fallback counters cover the calls that pass the first checks (float32
-    inputs, a ``top_p`` tensor, ``is_deterministic=False``, a compute capability 10.3 device, an
+    inputs, a ``top_p`` tensor, ``is_deterministic=False``, a SM90 or SM103 device, an
     allowlisted shape); the calls the kernel can never serve return before any counter.
 
     One JIT module (``compiled_variants`` is 0 or 1) holds every kernel instantiation the host
@@ -490,6 +531,12 @@ def _top_p_renorm_probs_specialized_stats() -> Dict[str, Any]:
     """
     allowlist = sorted(_load_allowlist(), key=lambda row: (row[1], row[0]))
     configs = sorted({_plan_config(b, v) for b, v in allowlist})
+    sm90_allowlist = sorted(
+        _load_allowlist(_SM90_COMPUTE_CAPABILITY), key=lambda row: (row[1], row[0])
+    )
+    sm90_configs = sorted(
+        {_plan_config(b, v, _SM90_COMPUTE_CAPABILITY) for b, v in sm90_allowlist}
+    )
     return {
         **_stats,
         "fallback_reasons": dict(_stats["fallback_reasons"]),
@@ -512,10 +559,16 @@ def _top_p_renorm_probs_specialized_stats() -> Dict[str, Any]:
         ],
         "precompiled": _module is not None,
         "allowlist_rows": len(allowlist),
+        "sm90_allowlist_rows": len(sm90_allowlist),
+        "distinct_kernels_for_sm90_allowlist": len(sm90_configs),
+        "sm90_allowlist": [list(row) for row in sm90_allowlist],
         "allowlist_fields": list(_WORKLOAD_FIELDS),
         "allowlist": [list(row) for row in allowlist],
         "allowlist_error": _allowlist_error,
         "compute_capability": list(_COMPUTE_CAPABILITY),
+        "supported_compute_capabilities": [
+            list(capability) for capability in sorted(_SUPPORTED_COMPUTE_CAPABILITIES)
+        ],
         "dispatch_marker": DISPATCH_MARKER,
         "kill_switch_marker": KILL_SWITCH_MARKER,
         "fallback_marker": FALLBACK_MARKER,

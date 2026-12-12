@@ -1342,9 +1342,8 @@ def gen_all_modules(
             gen_sampling_module(),
             gen_topk_module(),
         ]
-        # Specialized cluster top-p renorm (top_p_renorm_probs on compute capability 10.3):
-        # one module, built for the exact sm_103a target only.
-        if has_sm103a_exact:
+        # Specialized cluster top-p renorm: one module for the exact SM90a / SM103a targets.
+        if has_sm90 or has_sm103a_exact:
             jit_specs.append(gen_top_p_renorm_specialized_module())
         if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_blackwell_softmax_module())
