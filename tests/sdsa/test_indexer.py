@@ -20,9 +20,13 @@ from flashinfer.sdsa import (
     top_k_from_candidates,
 )
 
-SM10X = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+MAJOR = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+SM10X = MAJOR == 10
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-sm10x_only = pytest.mark.skipif(not SM10X, reason="requires SM10x")
+# The CuTe kernels run on SM10x, and on SM90 with Triton scorers and selects.
+sm90_or_sm10x = pytest.mark.skipif(
+    MAJOR not in (9, 10), reason="requires SM10x or SM90"
+)
 
 
 def rows_of(keys: str, rows: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -51,9 +55,15 @@ def check_top_keys(
 ) -> None:
     """Each row's keys are distinct keys of the pairs in its range, then -1, and
     their scores are the row's top_k largest (ties at the cutoff in any
-    order)."""
+    order). A row with a range (-1, n) gets keys 0 to n - 1, then -1."""
     top_k = top_keys.shape[1]
     for row, (first, last) in enumerate(ranges.T.tolist()):
+        if first < 0:
+            dense = torch.arange(top_k, device="cuda").masked_fill_(
+                torch.arange(top_k, device="cuda") >= last, -1
+            )
+            assert torch.equal(top_keys[row].long(), dense)
+            continue
         keys, bits = candidates[row, first:last].long().unbind(1)
         count = min(top_k, last - first)
         assert bool((top_keys[row, count:] == -1).all())
@@ -83,7 +93,16 @@ def dequantize(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tenso
 )
 @pytest.mark.parametrize("rows", [1, 3, 8])
 @pytest.mark.parametrize(
-    "keys", ["bf16", "bf16_triton", "fp8", "nvfp4", "nvfp4_packed"]
+    "keys",
+    [
+        "bf16",
+        "bf16_triton",
+        "fp8",
+        "fp8_triton",
+        "nvfp4",
+        "nvfp4_packed",
+        "nvfp4_triton",
+    ],
 )
 @torch.inference_mode()
 def test_indexer_scores_match_reference_and_replay(
@@ -93,11 +112,12 @@ def test_indexer_scores_match_reference_and_replay(
     and scores past it stay unwritten. A replay sees new lengths and tables.
     nvfp4_packed: keys and scales are views of one cache, each page's 64 keys
     then their scales."""
-    if not keys.startswith("bf16") and not SM10X:
-        pytest.skip("Off SM10x, keys are BF16 (scored by Triton)")
-    if keys == "bf16_triton":  # the path off SM10x, also on SM10x
+    if not keys.startswith("bf16") and MAJOR not in (9, 10):
+        pytest.skip("Off SM10x and SM90, keys are BF16 (scored by Triton)")
+    if keys.endswith("_triton"):  # the SM90 Triton path, also on SM10x
         monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
-        keys = "bf16"
+        monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
+        keys = keys.removesuffix("_triton")
     torch.manual_seed(rows)
     fmt = keys.removesuffix("_packed")
     nvfp4 = fmt == "nvfp4"
@@ -178,7 +198,7 @@ SELECT_SHAPES = (
 )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize(
     ("keys", "repair", "top_k", "shape"),
     [
@@ -190,17 +210,28 @@ SELECT_SHAPES = (
         ("nvfp4", False, 2048, 2),
         ("nvfp4", True, 512, 1),
         ("nvfp4", True, 2048, 2),
+        ("nvfp4_triton", True, 512, 1),
+        ("bf16_triton", True, 2048, 2),
+        # Rows of at most top_k keys, alone and with longer rows in a tile.
+        ("nvfp4", True, 64, 0),
+        ("nvfp4", True, 66, 0),  # enough slots for cooperative SM90 repair
+        ("nvfp4_triton", True, 64, 0),
+        ("bf16_triton", True, 64, 0),
     ],
 )
 @torch.inference_mode()
 def test_indexer_threshold_select_matches_reference_and_replay(
-    keys, repair, top_k, shape
+    keys, repair, top_k, shape, monkeypatch
 ) -> None:
     """Causal 128-row tiles, odd ones reversed; rows 2 mod 8 score 0 (ties past
     the tie slots), rows 5 mod 8 NaN. Counts are exact, and each written slot
     holds a distinct key of its class with its score (less the threshold). The
     repair reselects each row that misses at or below its Top-K cutoff, and
     top_k_from_candidates then writes each row's Top-K keys."""
+    if keys.endswith("_triton"):  # the SM90 Triton path, also on SM10x
+        monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
+        monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
+        keys = keys.removesuffix("_triton")
     query_lens, context_lens = SELECT_SHAPES[shape]
     torch.manual_seed(0)
     nvfp4, width = keys == "nvfp4", max(context_lens)
@@ -232,6 +263,8 @@ def test_indexer_threshold_select_matches_reference_and_replay(
     counters = torch.empty(rows, 2, dtype=torch.int32, device="cuda")
     candidates = torch.empty(rows, top_k + capacity, 2, dtype=torch.int32).cuda()
     top_keys = torch.empty(rows, top_k, dtype=torch.int32, device="cuda")
+    top_slots = torch.empty_like(top_keys)
+    sm90 = indexer.get_compute_capability(query.device)[0] == 9
 
     def run() -> None:
         thresholds.copy_(requested)
@@ -262,6 +295,17 @@ def test_indexer_threshold_select_matches_reference_and_replay(
         return scores, torch.arange(width, device="cuda") < ends[:, None]
 
     def check(scores: torch.Tensor, valid: torch.Tensor) -> None:
+        # On SM90 the repair's rows of at most top_k keys skip the sweep: they
+        # keep their threshold, count nothing, and their range is (-1, end).
+        full = valid
+        dense = valid.sum(1) <= top_k if repair and sm90 else valid[:, 0] & False
+        if dense.any():
+            end = valid.sum(1).int()
+            assert torch.equal(thresholds[dense], requested[dense])
+            assert bool((counters[dense] == 0).all())
+            assert bool((ranges[0, dense] == -1).all())
+            assert torch.equal(ranges[1, dense], end[dense])
+        valid = valid & ~dense[:, None]
         if repair:  # rows that fit keep the threshold, the others go at or below
             need = valid.sum(1).clamp(max=top_k)
             above = (valid & (scores > requested[:, None])).sum(1)
@@ -279,8 +323,11 @@ def test_indexer_threshold_select_matches_reference_and_replay(
         if repair:  # every row fits, its slots in its range
             need = valid.sum(1).clamp(max=top_k)
             assert bool(((fit + tie >= need) & (above.sum(1) <= capacity)).all())
-            assert torch.equal(ranges, torch.stack((top_k - tie, top_k + fit)).int())
+            sparse = torch.stack((top_k - tie, top_k + fit)).int()
+            assert torch.equal(ranges[:, ~dense], sparse[:, ~dense])
         for row in range(rows):
+            if dense[row]:
+                continue
             fitted, tied_count = int(fit[row]), int(tie[row])
             written = candidates[row, top_k - tied_count : top_k + fitted]
             if not repair:  # a repaired row's first sweep leaves stale slots
@@ -296,6 +343,32 @@ def test_indexer_threshold_select_matches_reference_and_replay(
             torch.testing.assert_close(stored, exact, rtol=0, atol=0, equal_nan=True)
         if repair:  # the Top-K keys, from the candidates and of the scores
             check_top_keys(candidates, ranges, top_keys)
+            # The Top-K as cache slots: back through the pages (distinct across
+            # requests), they are a Top-K too (ties may differ between calls).
+            top_k_from_candidates(
+                candidates,
+                ranges,
+                top_keys=top_slots,
+                block_table=table,
+                tile_requests=requests,
+            )
+            block = torch.full((pages,), -1, dtype=torch.long, device="cuda")
+            block[table.flatten().long()] = (
+                torch.arange(blocks).cuda().repeat(len(table))
+            )
+            live = top_slots >= 0
+            assert bool((top_slots[~live] == -1).all())
+            slot = top_slots.long().clamp(min=0)
+            physical_page = slot // 64
+            logical_page = block[physical_page]
+            row_requests = requests.repeat_interleave(128)[:, None].expand_as(slot)
+            assert torch.equal(
+                table[row_requests[live], logical_page[live]].long(),
+                physical_page[live],
+            )
+            back = logical_page * 64 + slot % 64
+            check_top_keys(candidates, ranges, back.masked_fill(~live, -1))
+            valid = full
             count = valid.sum(1).clamp(max=top_k)
             for row in range(rows):
                 row_scores = scores[row, valid[row]]
@@ -320,7 +393,7 @@ def test_indexer_threshold_select_matches_reference_and_replay(
     check(scores, valid)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize("scores", ["normal", "few", "same", "special"])
 @pytest.mark.parametrize("top_k", [512, 2048, 65535])
 @torch.inference_mode()
@@ -355,6 +428,7 @@ def test_top_k_from_candidates_matches_reference_and_replay(top_k, scores) -> No
         count[:4] = torch.tensor([0, top_k - 1, top_k, top_k + 1])
         first[4], count[4] = 0, slots
         ranges.copy_(torch.stack((first, first + count)))
+        ranges[:, 5:8] = torch.tensor([[-1] * 3, [0, 1, top_k]])  # dense rows
 
     new_ranges()
     top_k_from_candidates(candidates, ranges, top_keys=top_keys)
@@ -368,7 +442,7 @@ def test_top_k_from_candidates_matches_reference_and_replay(top_k, scores) -> No
     check_top_keys(candidates, ranges, top_keys)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_top_k_from_candidates_rejects_bad_shapes() -> None:
     zeros = partial(torch.zeros, dtype=torch.int32, device="cuda")
@@ -390,9 +464,33 @@ def test_top_k_from_candidates_rejects_bad_shapes() -> None:
             top_k_from_candidates(wrong[0], wrong[1], top_keys=wrong[2])
     with pytest.raises(ValueError, match="below 65536"):
         top_k_from_candidates(candidates, ranges, top_keys=zeros(4, 1 << 16))
+    table, requests = zeros(2, 3), zeros(1)
+    with pytest.raises(ValueError, match="both block_table and tile_requests"):
+        top_k_from_candidates(candidates, ranges, top_keys=top_keys, block_table=table)
+    for table, requests in (
+        (zeros(6), requests),
+        (table, zeros(2)),
+        (table.T, requests),
+    ):
+        with pytest.raises(ValueError, match="block_table must be int32"):
+            top_k_from_candidates(
+                candidates,
+                ranges,
+                top_keys=top_keys,
+                block_table=table,
+                tile_requests=requests,
+            )
+    with pytest.raises(ValueError, match="block_table rows must be 16-byte aligned"):
+        top_k_from_candidates(
+            candidates,
+            ranges,
+            top_keys=top_keys,
+            block_table=zeros(2, 5)[:, :4],
+            tile_requests=zeros(1),
+        )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize("far", [False, True])
 @pytest.mark.parametrize("keys", ["bf16", "fp8", "nvfp4"])
 @torch.inference_mode()
@@ -449,7 +547,7 @@ def test_gather_key_sample_matches_reference(keys, far) -> None:
         assert torch.equal(got, expected[1].view(torch.uint8))
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_thresholds_from_sample_matches_reference() -> None:
     """A row's threshold is the least of its sampled scores at its Top
@@ -488,7 +586,7 @@ def nvfp4_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return scale, (e2m1(blocks * inverse[..., None]) * scale[..., None]).flatten(1)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @pytest.mark.parametrize(
     ("tokens", "queries"), [(1, 9), (9, 300), (300, 1), (0, 5), (5, 0)]
 )
@@ -540,7 +638,7 @@ def test_quantize_write_index_qk_nvfp4_matches_reference(
         assert bool((written[untouched] == 7).all())
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_quantize_write_index_qk_nvfp4_rejects_bad_inputs(monkeypatch) -> None:
     key = torch.zeros(1, 128, dtype=torch.bfloat16, device="cuda")
@@ -581,13 +679,13 @@ def test_quantize_write_index_qk_nvfp4_rejects_bad_inputs(monkeypatch) -> None:
             run(**wrong)
     monkeypatch.setattr(
         "flashinfer.sdsa.indexer.get_compute_capability",
-        lambda device: (9, 0),
+        lambda device: (8, 0),
     )
-    with pytest.raises(ValueError, match="requires SM10x"):
+    with pytest.raises(ValueError, match="requires SM10x or SM90"):
         run()
 
 
-@sm10x_only
+@pytest.mark.skipif(not SM10X, reason="checks the CuTe scorer's TMA layouts")
 @torch.inference_mode()
 def test_indexer_scores_rejects_bad_shapes() -> None:
     query = torch.zeros(4, 128, dtype=torch.bfloat16, device="cuda")
@@ -639,7 +737,7 @@ def test_indexer_scores_rejects_bad_shapes() -> None:
         )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_indexer_threshold_select_rejects_bad_shapes() -> None:
     query = torch.zeros(128, 128, dtype=torch.bfloat16, device="cuda")
@@ -729,7 +827,7 @@ def test_indexer_scores_off_sm10x_rejects_bad_layouts(
         run(query, key_cache, table, context.repeat(2)[::2], scores=scores)
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_thresholds_from_sample_rejects_bad_counters() -> None:
     scores = torch.zeros(4, 128, device="cuda")
@@ -744,7 +842,7 @@ def test_thresholds_from_sample_rejects_bad_counters() -> None:
         )
 
 
-@sm10x_only
+@sm90_or_sm10x
 @torch.inference_mode()
 def test_gather_key_sample_rejects_bad_shapes() -> None:
     """Sample scales short of slots or of scales per key, and keys or scales not
@@ -818,3 +916,281 @@ def test_sample_helpers_need_cute_dsl_4_7(monkeypatch) -> None:
             zeros(2, 4, dtype=torch.int32),
             top_keys=zeros(4, 8, dtype=torch.int32),
         )
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
+@pytest.mark.parametrize("offset_scales", [False, True])
+@torch.inference_mode()
+def test_sm90_nvfp4_cuda_matches_triton(offset_scales, monkeypatch) -> None:
+    """The SM90 CUDA NVFP4 scorer and select sweep give the Triton kernels'
+    scores and selections bit for bit, with E4M3 scale bytes over their whole
+    finite positive range, so that sums round in FP32. The context ends inside a
+    page, query rows end at different keys, and each select CTA runs several
+    steps. With query scales one byte off their allocation (a valid view the
+    CUDA loads cannot read), Triton runs."""
+    torch.manual_seed(0)
+    keys, pages, tile = 65499, 1024, 128
+
+    def scales(rows: int) -> torch.Tensor:
+        return torch.randint(1, 127, (rows, 8), device="cuda", dtype=torch.uint8)
+
+    def query_scales(rows: int) -> torch.Tensor:
+        if not offset_scales:
+            return scales(rows).view(torch.float8_e4m3fn)
+        buffer = torch.empty(rows * 8 + 1, device="cuda", dtype=torch.uint8)
+        buffer[1:] = scales(rows).flatten()
+        return buffer[1:].view(rows, 8).view(torch.float8_e4m3fn)
+
+    key_cache = torch.randint(256, (pages, 64, 64), device="cuda").byte()
+    key_scales = scales(pages * 64).view(pages, 64, 8).view(torch.float8_e4m3fn)
+    block_table = torch.randperm(pages, device="cuda").int().view(1, pages)
+    one = torch.zeros(1, device="cuda", dtype=torch.int32)
+    rows = 8
+    query, q_scales = (
+        torch.randint(256, (rows, 64), device="cuda").byte(),
+        query_scales(rows),
+    )
+    tile_query = torch.randint(256, (tile, 64), device="cuda").byte()
+    tile_scales = query_scales(tile)
+    ends = keys - 97 * torch.arange(tile, device="cuda", dtype=torch.int32)
+    top_k = 64
+
+    def run() -> tuple[torch.Tensor, torch.Tensor]:
+        scores = torch.empty(rows, keys, device="cuda")
+        indexer_scores(
+            query,
+            key_cache,
+            block_table,
+            one + keys,
+            requests=one,
+            scores=scores,
+            query_scales=q_scales,
+            key_scales=key_scales,
+        )
+        # Every key below a row's end is a candidate above -inf, stored with its
+        # score; unwritten slots keep -1.
+        counters = torch.zeros(tile, 2, device="cuda", dtype=torch.int32)
+        candidates = torch.full(
+            (tile, top_k + keys, 2), -1, device="cuda", dtype=torch.int32
+        )
+        indexer_threshold_select(
+            tile_query,
+            key_cache,
+            ends,
+            one,
+            block_table,
+            thresholds=torch.full((tile,), -torch.inf, device="cuda"),
+            counters=counters,
+            candidates=candidates,
+            max_context=keys,
+            top_k=top_k,
+            query_scales=tile_scales,
+            key_scales=key_scales,
+        )
+        assert torch.equal(counters[:, 0], ends)
+        pairs = candidates[:, top_k:]
+        order = pairs[..., 0].argsort(1).unsqueeze(2).expand(-1, -1, 2)
+        return scores.view(torch.int32), pairs.gather(1, order)
+
+    # Record the CUDA kernels that run; with offset scales, none may.
+    calls = []
+    module = None if offset_scales else indexer._sm90_module()
+
+    class Recorder:
+        def __getattr__(self, name):
+            calls.append(name)
+            if module is None:
+                pytest.fail(f"{name} ran on unaligned query scales")
+            return getattr(module, name)
+
+    monkeypatch.setattr(indexer, "_sm90_module", Recorder)
+    first = run()
+    assert calls == ([] if offset_scales else ["score_nvfp4", "select_nvfp4"])
+    monkeypatch.undo()
+    if offset_scales:  # Triton ran: the CUDA kernels on an aligned copy agree
+        q_scales, tile_scales = q_scales.clone(), tile_scales.clone()
+    else:
+        monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
+    second = run()
+    assert torch.equal(first[0], second[0]), "CUDA and Triton scores differ"
+    assert torch.equal(first[1], second[1]), "CUDA and Triton selections differ"
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
+@pytest.mark.parametrize("groups,capacity", [(17, 1 << 20), (65, 3073), (257, 3073)])
+@torch.inference_mode()
+def test_sm90_nvfp4_ragged_score_replay(groups, capacity, monkeypatch) -> None:
+    """Exercise partial panels and rounded CTA runs at all three minimum run sizes."""
+    torch.manual_seed(42)
+    rows, pages = 3, 128
+    query, query_scales = rows_of("nvfp4", groups * rows)
+    keys, scales = rows_of("nvfp4", pages * 64)
+    table = torch.randint(
+        pages, (groups, -(-capacity // 64)), dtype=torch.int32, device="cuda"
+    )
+    lengths = torch.zeros(groups, dtype=torch.int32, device="cuda")
+    mapping = torch.arange(groups, device="cuda", dtype=torch.int32).flip(0)
+    requests = mapping.clone()
+    scores = torch.empty(groups * rows, capacity, device="cuda")
+
+    def run(out):
+        indexer_scores(
+            query,
+            keys.view(pages, 64, 64),
+            table,
+            lengths,
+            requests=requests,
+            scores=out,
+            query_scales=query_scales,
+            key_scales=scales.view(pages, 64, 8),
+        )
+
+    run(scores)
+    graph = torch.cuda.CUDAGraph()
+    module = indexer._sm90_module()
+    calls = []
+
+    def record_module():
+        calls.append("cuda")
+        return module
+
+    with monkeypatch.context() as capture:
+        capture.setattr(indexer, "_sm90_module", record_module)
+        with torch.cuda.graph(graph):
+            run(scores)
+        assert calls == ["cuda"]
+    monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
+    for live in (
+        [0] * (groups - 1) + [capacity],
+        [capacity - 1, 0, 1, 63, 64, 65, 257] + [0] * (groups - 7),
+        [capacity // 4 + 1] + [1] * (groups - 1),
+        [min(capacity, 191 * 256 - 1)] * (groups - 1) + [1],
+    ):
+        lengths.copy_(torch.tensor(live, dtype=torch.int32))
+        requests.copy_(mapping.masked_fill(lengths == 0, 2**31 - 1))
+        scores.fill_(-torch.inf)
+        graph.replay()
+        expected = torch.full_like(scores, -torch.inf)
+        run(expected)
+        assert torch.equal(scores.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
+@pytest.mark.parametrize("repair", [False, True])
+@torch.inference_mode()
+def test_sm90_select_rejects_misaligned_candidates(repair) -> None:
+    """A contiguous candidate buffer one int32 off its allocation cannot hold the
+    8-byte (key, score) pairs: the NVFP4 select rejects it before any launch,
+    with or without the repair, and the GPU stays usable."""
+    tiles, pages, slots = 1, 4, 64
+    query, query_scales = rows_of("nvfp4", 128 * tiles)
+    keys, key_scales = rows_of("nvfp4", 64 * pages)
+    buffer = torch.zeros(128 * slots * 2 + 1, dtype=torch.int32, device="cuda")
+    repair_args = {}
+    if repair:
+        repair_args = dict(
+            arrivals=torch.zeros(tiles, dtype=torch.int32, device="cuda"),
+            ranges=torch.empty(2, 128, dtype=torch.int32, device="cuda"),
+        )
+    with pytest.raises(RuntimeError):
+        indexer_threshold_select(
+            query,
+            keys.view(pages, 64, 64),
+            torch.full((128,), 256, dtype=torch.int32, device="cuda"),
+            torch.zeros(tiles, dtype=torch.int32, device="cuda"),
+            torch.arange(pages, dtype=torch.int32, device="cuda").view(1, pages),
+            thresholds=torch.zeros(128, device="cuda"),
+            counters=torch.zeros(128, 2, dtype=torch.int32, device="cuda"),
+            candidates=buffer[1:].view(128, slots, 2),
+            max_context=256,
+            top_k=32,
+            query_scales=query_scales,
+            key_scales=key_scales.view(pages, 64, 8),
+            **repair_args,
+        )
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(MAJOR != 9, reason="requires SM90")
+@pytest.mark.parametrize("padding", [0, 16])
+@torch.inference_mode()
+def test_sm90_select_repairs_nan_threshold(padding) -> None:
+    # Padded query rows force Triton. Packed rows can use cooperative repair.
+    query = torch.zeros(128, 64 + padding, device="cuda", dtype=torch.uint8)[:, :64]
+    query[:, 0] = 2  # E2M1 value 1
+    keys = torch.zeros(1, 64, 64, device="cuda", dtype=torch.uint8)
+    keys[0, 2, 0] = 4  # E2M1 value 2, the only nonzero score
+    scales = torch.ones(1, 64, 8, device="cuda").to(torch.float8_e4m3fn)
+    query_scales = torch.ones(128, 8, device="cuda").to(torch.float8_e4m3fn)
+    ends = torch.full((128,), 3, device="cuda", dtype=torch.int32)
+    ends[0] = 1
+    arrivals = torch.zeros(1, device="cuda", dtype=torch.int32)
+    ranges = torch.empty(2, 128, device="cuda", dtype=torch.int32)
+    thresholds = torch.full((128,), torch.nan, device="cuda")
+    counters = torch.zeros(128, 2, device="cuda", dtype=torch.int32)
+    candidates = torch.empty(128, 130, 2, device="cuda", dtype=torch.int32)
+    top_keys = torch.empty(128, 1, device="cuda", dtype=torch.int32)
+    indexer_threshold_select(
+        query,
+        keys,
+        ends,
+        torch.zeros_like(arrivals),
+        torch.zeros_like(arrivals).view(1, 1),
+        thresholds=thresholds,
+        counters=counters,
+        candidates=candidates,
+        max_context=3,
+        top_k=1,
+        query_scales=query_scales,
+        key_scales=scales,
+        arrivals=arrivals,
+        ranges=ranges,
+    )
+    top_k_from_candidates(candidates, ranges, top_keys=top_keys)
+    assert ranges[:, 0].tolist() == [-1, 1]
+    assert thresholds[0].isnan().item()
+    assert not thresholds[1:].isnan().any().item()
+    assert top_keys[0].item() == 0
+    assert (top_keys[1:] == 2).all().item()
+
+
+@pytest.mark.skipif(
+    MAJOR != 9 or torch.cuda.device_count() < 2, reason="requires two CUDA devices"
+)
+@torch.inference_mode()
+def test_sm90_triton_launches_on_tensor_device() -> None:
+    device = torch.device("cuda:1")
+    if torch.cuda.get_device_capability(device)[0] != 9:
+        pytest.skip("requires SM90 on cuda:1")
+    query = torch.ones(1, 128, device=device)
+    lengths = torch.ones(1, device=device, dtype=torch.int32)
+    output = torch.empty(1, 1, device=device)
+    fp8_keys = query.expand(64, -1).to(torch.float8_e4m3fn).view(1, 64, 128)
+    packed_keys = torch.empty(1, 64, 64, dtype=torch.uint8, device=device)
+    key_scales = torch.empty(1, 64, 8, dtype=torch.float8_e4m3fn, device=device)
+    packed_query = torch.empty(1, 64, dtype=torch.uint8, device=device)
+    query_scales = torch.empty(1, 8, dtype=torch.float8_e4m3fn, device=device)
+    with torch.cuda.device(0):
+        indexer_scores(
+            query.to(torch.float8_e4m3fn),
+            fp8_keys,
+            torch.zeros_like(lengths).view(1, 1),
+            lengths,
+            requests=torch.zeros_like(lengths),
+            scores=output,
+        )
+        assert torch.cuda.current_device() == 0
+        quantize_write_index_qk_nvfp4(
+            query.bfloat16(),
+            lengths.long(),
+            query.bfloat16(),
+            torch.zeros_like(lengths).long(),
+            key_cache=packed_keys,
+            key_scales=key_scales,
+            packed_query=packed_query,
+            query_scales=query_scales,
+        )
+        assert torch.cuda.current_device() == 0
+    assert output.item() == 128
+    assert (packed_query == 0x77).all().item()
+    assert torch.equal(packed_keys[0, 1], packed_query[0])

@@ -4204,6 +4204,8 @@ top_k_from_candidates.fi_trace(
     candidates=torch.empty(256, 4096, 2, dtype=torch.int32),
     ranges=torch.empty(2, 256, dtype=torch.int32),
     top_keys=torch.empty(256, 2048, dtype=torch.int32),
+    block_table=torch.arange(64, dtype=torch.int32).view(1, 64),
+    tile_requests=torch.zeros(2, dtype=torch.int32),
 )
 
 

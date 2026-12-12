@@ -222,9 +222,8 @@ thresholds_from_sample_trace = TraceTemplate(
 top_k_from_candidates_trace = TraceTemplate(
     op_type="sdsa_top_k_from_candidates",
     description=(
-        "Each query row's exact Top-K keys among the (key, score bits) candidate "
-        "and tie pairs that single-head threshold select stored in its range of "
-        "slots."
+        "Each query row's exact Top-K as key positions or paged cache slots. "
+        "A range of (-1, end) gives keys 0 through end - 1."
     ),
     axes={
         "rows": Var(description="Query rows."),
@@ -232,11 +231,16 @@ top_k_from_candidates_trace = TraceTemplate(
         "pair": Const(description="Key index and score bits."),
         "range": Const(description="A row's first and past-last Top-K slot."),
         "top_k": Var(description="Keys per row."),
+        "requests": Var(description="Block-table rows."),
+        "blocks": Var(description="64-key blocks per request."),
+        "tiles": Var(description="128-row query tiles, one request each."),
     },
     inputs={
         "candidates": Tensor(["rows", "slots", "pair"]),
         "ranges": Tensor(["range", "rows"]),
         "top_keys": Tensor(["rows", "top_k"]),
+        "block_table": Tensor(["requests", "blocks"], dtype="int32", optional=True),
+        "tile_requests": Tensor(["tiles"], dtype="int32", optional=True),
     },
     outputs={
         "top_keys": Tensor(["rows", "top_k"], dtype="int32", param="top_keys"),

@@ -55,6 +55,7 @@ from .jit.cascade import gen_cascade_module
 from .jit.cake_fmha import gen_cake_fmha_compat_module
 from .jit.cake_fmha_super_nvfp4 import gen_cake_fmha_super_nvfp4_module
 from .jit.cake_sdsa_nvfp4 import gen_cake_sdsa_nvfp4_module
+from .jit.sdsa_indexer import gen_sdsa_indexer_sm90_module
 from .jit.cake_fp4_allreduce import gen_cake_fp4_allreduce_aot_modules
 from .jit.cpp_ext import get_cuda_version
 from .jit.fp4_quantization import (
@@ -801,6 +802,9 @@ def gen_all_modules(
     # Cake FMHA super_nvfp4 routes: sm_100a only, CUDA 13.0 or newer.
     if has_sm100a_exact and get_cuda_version() >= Version("13.0"):
         jit_specs.append(gen_cake_fmha_super_nvfp4_module())
+    # SDSA indexer NVFP4 select and scorer for sm_90a (wgmma, mma.sync).
+    if has_sm90:
+        jit_specs.append(gen_sdsa_indexer_sm90_module())
     # Cake SDSA NVFP4 core attention: one module per exact target, CUDA 13.4 or newer.
     if get_cuda_version() >= Version("13.4"):
         if has_sm100a_exact:
