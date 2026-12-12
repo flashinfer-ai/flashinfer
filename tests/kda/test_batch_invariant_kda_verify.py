@@ -231,7 +231,7 @@ def call_api(p):
     return call
 
 
-def call_operator(p, packed):
+def call_operator(p, packed, hint=None):
     """``recurrent_kda(num_spec_tokens=)`` in its ``[N, 1 + S]`` or its packed ``cu_seqlens`` form."""
 
     def call(tokens, pool, slots, accepted):
@@ -245,6 +245,8 @@ def call_operator(p, packed):
             extra = dict(
                 cu_seqlens=torch.arange(N + 1, dtype=torch.int32, device="cuda") * T
             )
+            if hint is not None:
+                extra["cu_seqlens_host"] = hint
         else:
             args, extra = [tokens[key] for key in KEYS], {}
         out, st = recurrent_kda(
@@ -323,6 +325,33 @@ def test_verify_rows_do_not_depend_on_the_batch(n, T):
     out, _ = run_rounds(h, n, T, 4, p, call=call_api(p))
     alone, _ = run_rounds(h, 1, T, 4, p, call=call_api(p))
     assert same_bits(out.view(4, n, T, h, D)[:, 0], alone.view(4, 1, T, h, D)[:, 0])
+
+
+@needs_device
+@pytest.mark.parametrize(
+    "hint", [[0, 1, 2], "stale", torch.zeros(3, dtype=torch.int16)]
+)
+def test_verify_ignores_the_host_offsets_hint(hint):
+    """A verify takes its offsets as a stride: ``cu_seqlens_host`` next to ``cu_seqlens`` is neither checked nor used."""
+    h = 16
+    p = params(h)
+    out, _ = run_rounds(h, 5, 6, 4, p, call=call_operator(p, True, hint))
+    ref, _ = run_rounds(h, 5, 6, 4, p, call=call_operator(p, True))
+    assert same_bits(out, ref)
+    with pytest.raises(BatchInvariantUnsupportedError, match="without cu_seqlens"):
+        q = torch.zeros(1, 12, h, D, dtype=torch.bfloat16, device="cuda")
+        recurrent_kda(
+            q,
+            q,
+            q,
+            q,
+            q[..., 0],
+            initial_state=torch.zeros(2, h, D, D, device="cuda"),
+            num_spec_tokens=5,
+            cu_seqlens_host=[0, 6, 12],
+            batch_invariant=True,
+            **_fused(p),
+        )
 
 
 @needs_device

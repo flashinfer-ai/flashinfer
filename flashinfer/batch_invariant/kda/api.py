@@ -36,7 +36,15 @@ reset after a request shorter than 16 tokens, which never moved its boundary sta
 back): such a slot's next request must be prefilled with more than one token, since a one-token call is a decode step.
 Every slot index must be unique and in range: a prefill checks it, a decode step (which reads nothing back to the
 host) does not: its kernel returns NaN rows for a sequence whose slot is outside the pool and writes nothing else for
-it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
+it, two sequences that name one slot in a step share its state (undefined rows for both), and its ``cu_seqlens`` are taken to be ``arange(N + 1)`` without being read.
+``cu_seqlens_host`` and ``ssm_state_indices_host`` are the caller's host copies of the offsets and the slots (a 1-D
+int32 / int64 CPU tensor, or a list or tuple of Python ints; anything else is refused) for a prefill or decode call on a
+pool: the call checks them on the host and runs from them, so the device tensor of the same name is not read and the
+two cannot disagree; a prefill then reads nothing back, and its host-to-device copies do not wait for the stream while
+each is at most 64 KB (8191 sequences; a ragged prefill also copies one row index per whole-chunk token it gathers, so
+8191 such tokens per call), after the pool's first call. A verify, a stateless call and a call inside a CUDA graph
+capture read the device tensors: there ``cu_seqlens_host`` next to ``cu_seqlens`` is ignored, unchecked, and
+``ssm_state_indices_host``, or ``cu_seqlens_host`` alone, is refused. :func:`recurrent_kda_batch_invariant_reset` is the explicit reset of a recycled slot.
 
 Without ``initial_state`` the call is stateless (the form a trainer's forward pass takes): every sequence is whole and
 runs from the zero state through the pinned prefill kernel alone, also a sequence of one token, so no call shape is a
@@ -50,9 +58,11 @@ Every unsupported argument raises :class:`flashinfer.batch_invariant.BatchInvari
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 
 from ..support import check_device, unsupported
@@ -170,8 +180,30 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
         )
 
 
+_ARANGE: Dict[torch.device, torch.Tensor] = {}
+#: replaced default-slot tensors, kept: a launch still queued on another stream may read one
+_ARANGE_RETIRED: List[torch.Tensor] = []
+
+
+def _default_slots(N: int, device: torch.device) -> torch.Tensor:
+    """``arange(N)`` as a view of a tensor kept per device, complete before it is returned: no launch per call."""
+    got = _ARANGE.get(device)
+    if got is None or got.numel() < N:
+        if got is not None:
+            _ARANGE_RETIRED.append(got)
+        with torch.inference_mode(False):
+            got = torch.arange(max(2 * N, 64), dtype=torch.int32).to(device)
+        torch.cuda.current_stream(device).synchronize()
+        _ARANGE[device] = got
+    return got[:N]
+
+
 def _slot_ids(
-    indices: Optional[torch.Tensor], N: int, device: torch.device, S: int
+    indices: Optional[torch.Tensor],
+    N: int,
+    device: torch.device,
+    S: int,
+    cached: bool = False,
 ) -> torch.Tensor:
     if indices is None:
         if N > S:
@@ -180,6 +212,8 @@ def _slot_ids(
                 f"{N} sequences on a pool of {S} slots",
                 "ssm_state_indices or a pool of at least N slots",
             )
+        if cached and not torch.cuda.is_current_stream_capturing():
+            return _default_slots(N, device)
         return torch.arange(N, dtype=torch.int32, device=device)
     if indices.dtype != torch.int32 or indices.ndim != 1 or indices.numel() != N:
         raise unsupported(
@@ -194,9 +228,41 @@ def _slot_ids(
     return indices.contiguous()
 
 
-def _host_slots(slot_ids: torch.Tensor, S: int) -> List[int]:
+def _host_ints(src, name: str) -> List[int]:
+    """A caller's host copy as a list of ints: a 1-D int32 / int64 CPU tensor, or a list or tuple of Python ints."""
+    values = None
+    if isinstance(src, torch.Tensor):
+        if (
+            type(src) is torch.Tensor
+            and src.device.type == "cpu"
+            and src.ndim == 1
+            and src.dtype in (torch.int32, torch.int64)
+        ):
+            values = src.tolist()
+    elif isinstance(src, (list, tuple)):
+        taken = list(src)
+        if all(type(x) is int for x in taken):
+            values = taken
+    if values is None:
+        raise unsupported(
+            CLASS,
+            f"a {name} that is not a host copy",
+            "a 1-D int32 / int64 CPU tensor, or a list or tuple of Python ints",
+        )
+    return values
+
+
+def _from_host(values: List[int], dtype: torch.dtype, device: torch.device):
+    """The values on the device through a copy that does not wait for the stream."""
+    return torch.tensor(values, dtype=dtype).to(device, non_blocking=True)
+
+
+def _host_slots(
+    slot_ids: Optional[torch.Tensor], S: int, slot_list: Optional[List[int]] = None
+) -> List[int]:
     """The slot ids on the host, refused unless unique and in range (the decode step does not read them back)."""
-    slot_list = slot_ids.tolist()
+    if slot_list is None:
+        slot_list = slot_ids.tolist()
     if len(set(slot_list)) != len(slot_list) or any(s < 0 or s >= S for s in slot_list):
         raise unsupported(
             CLASS,
@@ -494,6 +560,8 @@ def recurrent_kda_batch_invariant(
     state_checkpoints: Optional[torch.Tensor] = None,
     checkpoint_cu_starts: Optional[torch.Tensor] = None,
     checkpoint_every_n_tokens: int = 0,
+    cu_seqlens_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
+    ssm_state_indices_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, ...]:
     if backend != "auto":
         raise unsupported(
@@ -538,13 +606,25 @@ def recurrent_kda_batch_invariant(
     B, T = q.shape[:2]
     if B == 0 or T == 0:
         raise unsupported(CLASS, "an empty call", "at least one token")
-    if cu_seqlens is not None:
+    unhosted = None
+    if cu_seqlens_host is not None or ssm_state_indices_host is not None:
+        if num_spec_tokens is not None or initial_state is None:
+            unhosted = "with a verify or without initial_state"
+        else:
+            with torch.cuda.device(dev):
+                if torch.cuda.is_current_stream_capturing():
+                    unhosted = "inside a CUDA graph capture"
+    cu_host = None
+    if cu_seqlens_host is not None and (unhosted is None or cu_seqlens is None):
+        cu_host = _host_ints(cu_seqlens_host, "cu_seqlens_host")
+    if cu_seqlens is not None or cu_host is not None:
         if B != 1:
             raise unsupported(
                 CLASS,
                 f"cu_seqlens with a batch of {B}",
                 "[1, total_tokens, ...] inputs",
             )
+    if cu_seqlens is not None:
         if (
             cu_seqlens.ndim != 1
             or cu_seqlens.numel() < 2
@@ -556,9 +636,37 @@ def recurrent_kda_batch_invariant(
             )
         N = int(cu_seqlens.numel()) - 1
         decode = T == N
+    elif cu_host is not None:
+        N = len(cu_host) - 1
+        decode = T == N
     else:
         N = B
         decode = T == 1
+    if cu_host is not None:
+        if len(cu_host) != N + 1 or len(cu_host) < 2:
+            raise unsupported(
+                CLASS,
+                "cu_seqlens and cu_seqlens_host of different lengths",
+                "the same N + 1 offsets in both",
+            )
+        if (
+            cu_host[0] != 0
+            or cu_host[-1] != T
+            or any(b <= a for a, b in zip(cu_host, cu_host[1:], strict=False))
+        ):
+            raise unsupported(
+                CLASS,
+                "cu_seqlens that are not increasing from 0 to the token count",
+                "nonempty sequences tiling the tokens",
+            )
+    if unhosted is not None and (
+        cu_host is not None or ssm_state_indices_host is not None
+    ):
+        raise unsupported(
+            CLASS,
+            f"ssm_state_indices_host, or cu_seqlens_host without cu_seqlens, {unhosted}",
+            "an eager prefill or decode call on a state pool (a replay would not see new host values)",
+        )
     if num_spec_tokens is not None:
         if (
             isinstance(num_spec_tokens, bool)
@@ -636,7 +744,18 @@ def recurrent_kda_batch_invariant(
                 "the call without initial_state (whole sequences from the zero state)",
             )
     _check_pool(initial_state, HV, dev)
-    slot_ids = _slot_ids(ssm_state_indices, N, dev, int(initial_state.shape[0]))
+    S = int(initial_state.shape[0])
+    slot_ids = _slot_ids(ssm_state_indices, N, dev, S, cached=not decode)
+    slot_list = None
+    if ssm_state_indices_host is not None:
+        slot_list = _host_ints(ssm_state_indices_host, "ssm_state_indices_host")
+        if len(slot_list) != N:
+            raise unsupported(
+                CLASS,
+                f"{len(slot_list)} entries in ssm_state_indices_host for {N} sequences",
+                "one slot per sequence",
+            )
+        _host_slots(None, S, slot_list)
     if output is not None:
         _check_output(output, v)
         lo, hi = output.data_ptr(), initial_state.data_ptr()
@@ -653,6 +772,8 @@ def recurrent_kda_batch_invariant(
         if out is None:
             out = torch.empty_like(v, memory_format=torch.contiguous_format)
         rows = out.view(N, HV, HEAD_DIM)
+        if slot_list is not None:
+            slot_ids = _from_host(slot_list, torch.int32, dev)
         try:
             ep.step(
                 initial_state,
@@ -679,8 +800,30 @@ def recurrent_kda_batch_invariant(
             ) from e
         return out, (initial_state if output_final_state else None)
 
-    if cu_seqlens is not None:
-        cu = [int(x) for x in cu_seqlens.tolist()]
+    # host-only work first: the reads below wait for the stream, and what follows them runs with the device idle
+    packed = _pack(q, k, v, g, beta, H, HV)
+    cu_dev = plan = None
+    if slot_list is not None:
+        # the call runs from the host copies: the device tensors are not read
+        slot_ids = _from_host(slot_list, torch.int32, dev)
+    if cu_host is not None:
+        cu_dev = _from_host(cu_host, torch.int64, dev)
+    elif (
+        cu_seqlens is not None
+        and cu_seqlens.dtype == torch.int64
+        and cu_seqlens.is_contiguous()
+    ):
+        # checked below, then handed to the kernel as the caller holds them
+        cu_dev = cu_seqlens
+    if cu_dev is not None and T % CHUNK == 0:
+        # likely a call of whole chunks: its launch checks, ahead of the reads
+        plan = _pinned_plan(
+            packed, cu_dev, initial_state, A_log, dt_bias, lower_bound, slot_ids
+        )
+    if cu_host is not None:
+        lens = [b - a for a, b in zip(cu_host, cu_host[1:], strict=False)]
+    elif cu_seqlens is not None:
+        cu = cu_seqlens.tolist()
         lens = [cu[i + 1] - cu[i] for i in range(N)]
         if cu[0] != 0 or cu[-1] != T or any(n <= 0 for n in lens):
             raise unsupported(
@@ -690,7 +833,11 @@ def recurrent_kda_batch_invariant(
             )
     else:
         lens = [T] * N
-    packed = _pack(q, k, v, g, beta, H, HV)
+    # the default slots are an arange inside the pool: nothing to read back
+    if slot_list is None:
+        slot_list = (
+            list(range(N)) if ssm_state_indices is None else _host_slots(slot_ids, S)
+        )
     rows = _append(
         ep,
         initial_state,
@@ -702,6 +849,9 @@ def recurrent_kda_batch_invariant(
         dt_bias,
         lower_bound,
         scale,
+        slot_list=slot_list,
+        cu_dev=cu_dev,
+        plan=plan,
     )
     if output is not None:
         output.view(-1, HV, HEAD_DIM).copy_(rows)
@@ -711,46 +861,104 @@ def recurrent_kda_batch_invariant(
     return out, (initial_state if output_final_state else None)
 
 
-def _pinned(
+@functools.cache
+def _prefill_modules():
+    from ... import kda, kda_prefill, kda_prefill_cute
+
+    return kda, kda_prefill, kda_prefill_cute
+
+
+def _pinned_plan(
     packed,
     cu: torch.Tensor,
     init: torch.Tensor,
     A_log,
     dt_bias,
     lower_bound,
-    scale,
     indices: Optional[torch.Tensor] = None,
 ):
-    """The class's term: the chunked prefill on its pinned route, from the fp32 states ``init`` (updated in place; with
-    ``indices`` they are the pool slots of the sequences)."""
-    from ... import kda_prefill_cute
-    from ...kda import recurrent_kda
+    """The arguments of the class's term (:func:`_pinned`) and whether the public operator would hand them to the
+    pinned prefill runner as they are. Host checks only: nothing is launched or read."""
+    _, kda_prefill, kda_prefill_cute = _prefill_modules()
+    q, k, v, g, beta = (t.unsqueeze(0) for t in packed)
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias.reshape(-1, HEAD_DIM),
+        initial_state=init,
+        lower_bound=lower_bound,
+        cu_seqlens=cu,
+    )
+    direct = kda_prefill._is_plain_multi_token_prefill(
+        q, cu, None
+    ) and kda_prefill_cute._is_cute_dsl_kda_prefill_eligible(
+        **args,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        seq_order=None,
+        ssm_state_indices=indices,
+        num_spec_tokens=None,
+        num_accepted_tokens=None,
+        output=None,
+        initial_state_source=None,
+        initial_state_indices=None,
+        beta_is_logit=True,
+        state_checkpoints=None,
+        checkpoint_cu_starts=None,
+        checkpoint_state_indices=None,
+        checkpoint_every_n_tokens=0,
+    )
+    return args, indices, direct
 
-    q, k, v, g, beta = packed
-    dt_bias = dt_bias.reshape(-1, HEAD_DIM)
+
+def _pinned(plan, scale):
+    """The class's term: the chunked prefill on its pinned route, from the fp32 states of the plan (updated in place;
+    with indices they are the pool slots of the sequences)."""
+    kda, _, kda_prefill_cute = _prefill_modules()
+    args, indices, direct = plan
     with kda_prefill_cute.force_route(ROUTE):
-        out, final = recurrent_kda(
-            q[None],
-            k[None],
-            v[None],
-            g[None],
-            beta[None],
-            A_log=A_log,
-            dt_bias=dt_bias,
-            scale=scale,
-            initial_state=init,
-            output_final_state=True,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            lower_bound=lower_bound,
-            cu_seqlens=cu,
-            ssm_state_indices=indices,
-            beta_is_logit=True,
-            backend="cute-dsl",
-        )[:2]
+        if direct:
+            # what recurrent_kda(backend="cute-dsl") runs for this call; any other call goes through it
+            out, final = kda_prefill_cute._run_cute_dsl_kda_prefill(
+                **args,
+                scale=scale,
+                output_final_state=True,
+                seq_order=None,
+                output=None,
+                prefill_workspace=None,
+                state_indices=indices,
+                state_checkpoints=None,
+                checkpoint_cu_starts=None,
+                checkpoint_state_indices=None,
+                checkpoint_every_n_tokens=0,
+            )[:2]
+        else:
+            out, final = kda.recurrent_kda(
+                **args,
+                scale=scale,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                ssm_state_indices=indices,
+                beta_is_logit=True,
+                backend="cute-dsl",
+            )[:2]
     if final is None or final.dtype != torch.float32:
         raise RuntimeError("the pinned KDA prefill did not return an fp32 final state")
     return out[0], final
+
+
+def _rows_index(pieces, dev: torch.device, non_blocking: bool = False) -> torch.Tensor:
+    """The packed rows of the ``[a, b)`` pieces in order, int64 on the device."""
+    if not pieces:
+        return torch.empty(0, dtype=torch.int64, device=dev)
+    return torch.from_numpy(
+        np.concatenate([np.arange(a, b, dtype=np.int64) for a, b in pieces])
+    ).to(dev, non_blocking=non_blocking)
 
 
 def _append(
@@ -764,18 +972,33 @@ def _append(
     dt_bias,
     lower_bound,
     scale,
+    *,
+    slot_list: Optional[List[int]] = None,
+    cu_dev: Optional[torch.Tensor] = None,
+    plan=None,
 ) -> torch.Tensor:
     """``lens[i]`` packed tokens appended to slot ``slot_ids[i]``, which holds ``counts[i]`` open rows (``None``: a
     prefill, every slot's state is taken as a chunk boundary and its open rows are dropped): the rows up to
     the next boundary in one launch of the step kernel, the whole chunks from it in one pinned call that writes the
     boundary state, the tail in one more launch of the step kernel (:func:`.spec.append_split`). Both kernels give
-    the full call's rows by the prefill kernel's causality, the hypothesis the class rests on."""
+    the full call's rows by the prefill kernel's causality, the hypothesis the class rests on. ``slot_list`` are the
+    slots as the caller already read them, ``cu_dev`` the checked int64 offsets on the device and ``plan`` the launch
+    checks of a call of whole chunks, when the caller has them."""
     dev = pool.device
-    slot_list = _host_slots(slot_ids, int(pool.shape[0]))
+    if slot_list is None:
+        slot_list = _host_slots(slot_ids, int(pool.shape[0]))
     offs = [0]
     for n in lens:
         offs.append(offs[-1] + n)
     fresh = counts is None
+    eager = not torch.cuda.is_current_stream_capturing()
+
+    def put(values, dtype):
+        """Host ints on the device, without waiting for the stream outside a capture."""
+        if eager:
+            return _from_host(values, dtype, dev)
+        return torch.tensor(values, dtype=dtype, device=dev)
+
     splits = [
         append_split(0 if fresh else c, n)
         for c, n in zip(counts or lens, lens, strict=True)
@@ -783,7 +1006,8 @@ def _append(
     if fresh:
         # a sequence shorter than a chunk starts with the step kernel: its slot becomes a boundary here
         short = [slot_list[i] for i, (_, w, _) in enumerate(splits) if not w]
-        ep.begin(pool, torch.tensor(short, dtype=torch.int32, device=dev))
+        if short:
+            ep.begin(pool, put(short, torch.int32))
     scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     rows = None
     if any(head or tail for head, _, tail in splits):
@@ -792,6 +1016,8 @@ def _append(
     def spans(pieces: List[Tuple[int, int]]) -> None:
         """Rows ``[start, start + n)`` of sequence ``i`` through the step kernel, written into ``rows``: one launch."""
         if any(n for _, n in pieces):
+            # starts and lens in one copy to the device
+            bounds = put(list(zip(*pieces, strict=True)), torch.int32)
             ep.span(
                 pool,
                 slot_ids,
@@ -801,12 +1027,8 @@ def _append(
                 dt_bias,
                 lower_bound,
                 scale_f,
-                starts=torch.tensor(
-                    [s for s, _ in pieces], dtype=torch.int32, device=dev
-                ),
-                lens=torch.tensor(
-                    [n for _, n in pieces], dtype=torch.int32, device=dev
-                ),
+                starts=bounds[0],
+                lens=bounds[1],
                 checked=False,
             )
 
@@ -814,16 +1036,13 @@ def _append(
     whole = [i for i, (_, w, _) in enumerate(splits) if w]
     if whole and all(head == 0 and tail == 0 for head, _, tail in splits):
         # whole chunks from boundaries only: the caller's rows and the pool's slots as they are
-        rows, _ = _pinned(
-            packed,
-            torch.tensor(offs, dtype=torch.int64, device=dev),
-            pool,
-            A_log,
-            dt_bias,
-            lower_bound,
-            scale,
-            indices=slot_ids,
-        )
+        if plan is None:
+            if cu_dev is None:
+                cu_dev = put(offs, torch.int64)
+            plan = _pinned_plan(
+                packed, cu_dev, pool, A_log, dt_bias, lower_bound, slot_ids
+            )
+        rows, _ = _pinned(plan, scale)
         ep.begin(pool, slot_ids)
     elif whole and _gathers_tokens(splits, int(pool.shape[1])):
         # the whole chunks gathered into one packed input, run on the pool's slots in place
@@ -831,24 +1050,22 @@ def _append(
             (offs[i] + splits[i][0], offs[i] + splits[i][0] + splits[i][1])
             for i in whole
         ]
-        src = torch.tensor(
-            [r for a, b in pieces for r in range(a, b)], dtype=torch.int64, device=dev
-        )
+        src = _rows_index(pieces, dev, eager)
         cu = [0]
         for a, b in pieces:
             cu.append(cu[-1] + b - a)
-        idx32 = torch.tensor(
-            [slot_list[i] for i in whole], dtype=torch.int32, device=dev
-        )
+        idx32 = put([slot_list[i] for i in whole], torch.int32)
         out, _ = _pinned(
-            tuple(x.index_select(0, src) for x in packed),
-            torch.tensor(cu, dtype=torch.int64, device=dev),
-            pool,
-            A_log,
-            dt_bias,
-            lower_bound,
+            _pinned_plan(
+                tuple(x.index_select(0, src) for x in packed),
+                put(cu, torch.int64),
+                pool,
+                A_log,
+                dt_bias,
+                lower_bound,
+                idx32,
+            ),
             scale,
-            indices=idx32,
         )
         rows.index_copy_(0, src, out)
         ep.begin(pool, idx32)
@@ -861,30 +1078,28 @@ def _append(
                     if is_whole:
                         real.append(len(cuts) - 1)
                     cuts.append(cuts[-1] + n)
-        seg = torch.tensor(real, dtype=torch.int64, device=dev)
-        idx = slot_ids.long().index_select(
-            0, torch.tensor(whole, dtype=torch.int64, device=dev)
-        )
+        seg = put(real, torch.int64)
+        idx = slot_ids.long().index_select(0, put(whole, torch.int64))
         init = torch.zeros(
             (len(cuts) - 1, *pool.shape[1:]), dtype=pool.dtype, device=dev
         )
         init.index_copy_(0, seg, pool.index_select(0, idx))
         full, final = _pinned(
-            packed,
-            torch.tensor(cuts, dtype=torch.int64, device=dev),
-            init,
-            A_log,
-            dt_bias,
-            lower_bound,
+            _pinned_plan(
+                packed,
+                put(cuts, torch.int64),
+                init,
+                A_log,
+                dt_bias,
+                lower_bound,
+            ),
             scale,
         )
         heads = [
-            r
-            for i, (head, _, _) in enumerate(splits)
-            for r in range(offs[i], offs[i] + head)
+            (offs[i], offs[i] + head) for i, (head, _, _) in enumerate(splits) if head
         ]
         if heads:
-            hsrc = torch.tensor(heads, dtype=torch.int64, device=dev)
+            hsrc = _rows_index(heads, dev)
             full.index_copy_(0, hsrc, rows.index_select(0, hsrc))
         rows = full
         pool.index_copy_(0, idx, final.index_select(0, seg))
@@ -986,6 +1201,7 @@ def recurrent_kda_batch_invariant_extend(
         dt_bias,
         lower_bound,
         scale_f,
+        slot_list=slot_list,
     )
     return rows.view(v.shape)
 

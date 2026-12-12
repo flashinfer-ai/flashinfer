@@ -387,14 +387,17 @@ class GdnPool:
             raise
 
     def extend_whole_chunks(
-        self, pool, slots, slot_list, offs, cu, packed, scale, out
+        self, pool, slots, slot_list, offs, cu, packed, scale, out, default=False
     ) -> None:
         """A prefill of whole chunks from the slots' states, over the caller's tensors as they are; it drops the
         pending tails of ``slot_list`` (None inside a graph capture, where the slots are not read)."""
         if cu is None:
             cu = self._idx(offs)
         _pinned(packed, cu, list(offs), pool, slots, slots, scale, output=out)
-        self.cnt.index_fill_(0, slots.long(), STALE)
+        if default:
+            self.cnt[: len(offs) - 1].fill_(STALE)
+        else:
+            self.cnt.index_fill_(0, slots.long(), STALE)
         if self.pending and slot_list is not None:
             for s in slot_list:
                 self.pending.pop(s, None)

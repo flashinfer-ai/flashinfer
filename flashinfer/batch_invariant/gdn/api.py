@@ -120,8 +120,30 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
         )
 
 
+_ARANGE: Dict[torch.device, torch.Tensor] = {}
+#: replaced default-slot tensors, kept: a launch still queued on another stream may read one
+_ARANGE_RETIRED: List[torch.Tensor] = []
+
+
+def _default_slots(N: int, device: torch.device) -> torch.Tensor:
+    """``arange(N)`` as a view of a tensor kept per device, complete before it is returned: no launch per call."""
+    got = _ARANGE.get(device)
+    if got is None or got.numel() < N:
+        if got is not None:
+            _ARANGE_RETIRED.append(got)
+        with torch.inference_mode(False):
+            got = torch.arange(max(2 * N, 64), dtype=torch.int32).to(device)
+        torch.cuda.current_stream(device).synchronize()
+        _ARANGE[device] = got
+    return got[:N]
+
+
 def _slot_ids(
-    indices: Optional[torch.Tensor], N: int, device: torch.device, S: int
+    indices: Optional[torch.Tensor],
+    N: int,
+    device: torch.device,
+    S: int,
+    cached: bool = False,
 ) -> torch.Tensor:
     if indices is None:
         if N > S:
@@ -130,6 +152,8 @@ def _slot_ids(
                 f"{N} sequences on a pool of {S} slots",
                 "state_indices or a pool of at least N slots",
             )
+        if cached and not capturing(device):
+            return _default_slots(N, device)
         return torch.arange(N, dtype=torch.int32, device=device)
     if indices.dtype != torch.int32 or indices.ndim != 1 or indices.numel() != N:
         raise unsupported(
@@ -375,7 +399,9 @@ def chunk_gated_delta_rule_batch_invariant(
         N = len(cu_seqlens_cpu) - 1
     else:
         N = 1
-    slots = _slot_ids(state_indices, N, dev, int(pool.shape[0]))
+    default = state_indices is None
+    decode = T == N and prefix_lens is None
+    slots = _slot_ids(state_indices, N, dev, int(pool.shape[0]), cached=not decode)
     if prefix_lens is not None and (
         prefix_lens.ndim != 1
         or prefix_lens.numel() != N
@@ -433,7 +459,11 @@ def chunk_gated_delta_rule_batch_invariant(
         (b - a) % CHUNK for a, b in zip(offs, offs[1:], strict=False)
     )
     slot_list = None
-    if not (whole and capturing(dev)):
+    if whole and capturing(dev):
+        pass
+    elif default:
+        slot_list = list(range(N))
+    else:
         slot_list = slots.tolist()
         if (
             len(set(slot_list)) != N
@@ -446,7 +476,9 @@ def chunk_gated_delta_rule_batch_invariant(
                 "one distinct in-range slot per sequence",
             )
     if whole:
-        gp.extend_whole_chunks(pool, slots, slot_list, offs, cu, rows, scale_f, out)
+        gp.extend_whole_chunks(
+            pool, slots, slot_list, offs, cu, rows, scale_f, out, default
+        )
         return (out, pool) if output_final_state else out
     if prefix_lens is None:
         counts = [0] * N

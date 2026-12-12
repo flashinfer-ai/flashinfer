@@ -209,6 +209,7 @@ def recurrent_kda(
         "cudnn",
     ] = "auto",
     batch_invariant: bool = False,
+    ssm_state_indices_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
 ) -> (
     tuple[torch.Tensor, Optional[torch.Tensor]]
     | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]
@@ -376,7 +377,10 @@ def recurrent_kda(
             int64 inference tensor per object and miss in-place refills.
             Serving frameworks that already hold the batch
             offsets on the host should pass them. The values are trusted, not
-            checked against the device tensor. Keyword-only. Default: ``None``.
+            checked against the device tensor. With ``batch_invariant=True``
+            they are checked instead, and ignored where the call reads the
+            device tensor; see ``ssm_state_indices_host``.
+            Keyword-only. Default: ``None``.
         seq_order (Optional[torch.Tensor]):
             Optional packed-prefill sequence order, as a contiguous CUDA int32
             permutation of shape ``[N]``. CuTe DSL packed engine calls generate
@@ -542,6 +546,18 @@ def recurrent_kda(
             :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
             instead of falling back. ``fingerprint("recurrent_kda")`` names the
             class; see ``flashinfer/batch_invariant/README.md``.
+        ssm_state_indices_host (Optional[Sequence[int] | torch.Tensor]):
+            ``batch_invariant=True`` only, on a state pool: the caller's host
+            copy of the slots, one per sequence (a 1-D int32 / int64 CPU
+            tensor, or a list or tuple of Python ints). The call checks it on
+            the host and runs from it; ``ssm_state_indices`` is then not
+            read. With ``batch_invariant=True`` ``cu_seqlens_host`` is taken
+            the same way (same types, checked, the call runs from it and
+            ``cu_seqlens`` may be omitted) instead of being trusted. A verify,
+            a call without ``initial_state`` and a call inside a CUDA graph
+            capture read the device tensors: ``cu_seqlens_host`` next to
+            ``cu_seqlens`` is ignored there, and ``ssm_state_indices_host``,
+            or ``cu_seqlens_host`` alone, is refused.
 
     Returns:
         Tuple of ``(output, final_state)`` where ``final_state`` is ``None``
@@ -595,6 +611,8 @@ def recurrent_kda(
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            cu_seqlens_host=cu_seqlens_host,
+            ssm_state_indices_host=ssm_state_indices_host,
             refused=dict(
                 initial_state_source=initial_state_source,
                 initial_state_indices=initial_state_indices,
@@ -606,6 +624,8 @@ def recurrent_kda(
                 kg_cache=kg_cache,
             ),
         )
+    if ssm_state_indices_host is not None:
+        raise ValueError("ssm_state_indices_host requires batch_invariant=True")
     if backend == "cute-dsl-persistent":
         from .kda_prefill_persistent import _run_persistent_kda
 
