@@ -686,5 +686,82 @@ def test_nvfp4_kv_roundtrip(shape, dtype):
     assert cos_sim > 0.8, f"Cosine similarity too low: {cos_sim:.4f}"
 
 
+def test_nvfp4_kv_dequant_int64_offset_regression():
+    """Regression test past 2^31 elements (M=524289, K=4096) for int64 row offsets."""
+    cc = get_compute_capability()
+    if cc < 80:
+        pytest.skip(f"SM{cc} does not support FP8 E4M3 (requires SM80+)")
+    free_mem, _ = torch.cuda.mem_get_info()
+    if free_mem < 6 * 1024**3:
+        pytest.skip(f"Requires >= 6 GiB free GPU memory (have {free_mem / 1024**3:.2f} GiB)")
+
+    M, K = 524289, 4096  # M * K = 2,147,487,744 > INT32_MAX
+    tail_rows = 4
+    torch.manual_seed(42)
+
+    fp4_data = torch.zeros((M, K // 2), dtype=torch.uint8, device="cuda")
+    block_scales = torch.ones((M, K // 16), dtype=torch.uint8, device="cuda")
+    fp4_data[-tail_rows:] = torch.randint(
+        0, 256, (tail_rows, K // 2), dtype=torch.uint8, device="cuda"
+    )
+    block_scales[-tail_rows:] = torch.randint(
+        1, 120, (tail_rows, K // 16), dtype=torch.uint8, device="cuda"
+    )
+
+    global_scale_val = 0.5
+    global_scale = torch.tensor([global_scale_val], dtype=torch.float32, device="cuda")
+
+    output = flashinfer.nvfp4_kv_dequantize(
+        fp4_data, block_scales, global_scale, output_dtype=torch.bfloat16
+    )
+    ref_tail = reference_dequant(
+        fp4_data[-tail_rows:], block_scales[-tail_rows:], global_scale_val, torch.bfloat16
+    )
+    torch.testing.assert_close(
+        output[-tail_rows:].float(), ref_tail.float(), atol=1e-3, rtol=1e-3
+    )
+
+
+def test_nvfp4_kv_roundtrip_int64_offset_regression():
+    """Regression test for quantize/dequantize round trip past 2^31 elements."""
+    cc = get_compute_capability()
+    if cc < 100:
+        pytest.skip(f"SM{cc} does not support NVFP4 quantization (requires SM100+)")
+    free_mem, _ = torch.cuda.mem_get_info()
+    if free_mem < 10 * 1024**3:
+        pytest.skip(f"Requires >= 10 GiB free GPU memory (have {free_mem / 1024**3:.2f} GiB)")
+
+    M, K = 524289, 4096  # M * K = 2,147,487,744 > INT32_MAX
+    tail_rows = 4
+    torch.manual_seed(42)
+
+    input_data = torch.zeros((M, K), dtype=torch.bfloat16, device="cuda")
+    input_data[-tail_rows:] = torch.randn(
+        (tail_rows, K), dtype=torch.bfloat16, device="cuda"
+    )
+    global_scale_val = 1.0
+    global_scale = torch.tensor([global_scale_val], dtype=torch.float32, device="cuda")
+
+    fp4_output, block_scales = flashinfer.nvfp4_kv_quantize(input_data, global_scale)
+    reconstructed = flashinfer.nvfp4_kv_dequantize(
+        fp4_output, block_scales, global_scale, output_dtype=torch.bfloat16
+    )
+
+    ref_tail = reference_dequant(
+        fp4_output[-tail_rows:],
+        block_scales[-tail_rows:],
+        global_scale_val,
+        torch.bfloat16,
+    )
+    torch.testing.assert_close(
+        reconstructed[-tail_rows:].float(), ref_tail.float(), atol=1e-3, rtol=1e-3
+    )
+    cos_sim = torch.nn.functional.cosine_similarity(
+        input_data[-tail_rows:].float().flatten().unsqueeze(0),
+        reconstructed[-tail_rows:].float().flatten().unsqueeze(0),
+    )
+    assert cos_sim > 0.8, f"Tail cosine similarity too low: {cos_sim:.4f}"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

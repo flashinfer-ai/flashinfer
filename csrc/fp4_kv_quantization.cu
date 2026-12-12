@@ -175,7 +175,7 @@ __global__ void nvfp4_quant_kernel(const InType* __restrict__ input,
   using traits = fp16_traits<InType>;
   using PackedType = typename traits::packed_type;
 
-  const int row = blockIdx.x;
+  const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
 
   if (row >= M) return;
