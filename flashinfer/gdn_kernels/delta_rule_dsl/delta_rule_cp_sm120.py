@@ -9,6 +9,7 @@ import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.nvgpu import warp
 from cutlass.cute.nvgpu import warpgroup
+from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
 
 from ...utils import (
     _get_cache_buf,
@@ -35,7 +36,9 @@ from .helpers import (
     load_tensor_as_b,
     round_down,
     select_tensor_10,
+    smid,
     state_dtype_to_cutlass,
+    tensormap_replace_global_dim_1,
 )
 from .varlen_helper import (
     CP_CHUNK_LEN_GRANULARITY,
@@ -187,11 +190,12 @@ class CPDeltaRuleTPrecomputeSm120(KeyedCompileMixin):
         tKKrKK: cute.Tensor,
         tKKcMkk: cute.Tensor,
         sBeta: cute.Tensor,
+        valid_len: cutlass.Int32,
     ):
         for i in cutlass.range_constexpr(cute.size(tKKrKK)):
             row, col = tKKcMkk[i]
             value = cutlass.Float32(0.0)
-            if row > col:
+            if row > col and row < valid_len:
                 beta = cutlass.Float32(sBeta[row])
                 value = cutlass.Float32(tKKrKK[i]) * beta
             tKKrKK[i] = value
@@ -464,7 +468,7 @@ class CPDeltaRuleTPrecomputeSm120(KeyedCompileMixin):
             cute.gemm(kk_tiled_mma, tKKrKK, tKKrA, tKKrB, tKKrKK)
             k_pipeline.consumer_release(k_consumer_state)
 
-            self.kk_epi(tKKrKK, tKKcMkk, sBeta)
+            self.kk_epi(tKKrKK, tKKcMkk, sBeta, valid_len)
             self.store_ikk_to_smem(tKKrKK, kk_tiled_mma, tidx, sKK_inv, tKKcMkk)
             cute.arch.barrier(barrier_id=NamedBarrier.MATH_SYNC, number_of_threads=128)
             CollectiveInverse().run(sKK_inv, NamedBarrier.MATH_SYNC)
@@ -744,6 +748,23 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
         cute.copy(tiled_copy, tCrC_cv, tCgC)
 
     @cute.jit
+    def create_single_tail_tensormap(
+        self,
+        tma_atom: cute.CopyAtom,
+        tail_ptr: cute.Pointer,
+        tok_end: cutlass.Int32,
+    ):
+        # Clip global dim 1 (token) to tok_end so TMA fills rows past the
+        # sequence end with zero, preventing 0 * NaN/Inf contamination in
+        # X = K @ T, Z = M @ K^T, and Y = gamma * S @ K^T + V.
+        with cute.arch.elect_one():
+            cpasync.copy_tensormap(tma_atom, tail_ptr)
+            tensormap_replace_global_dim_1(tail_ptr, tok_end)
+        cute.arch.sync_warp()
+        cpasync.fence_tma_desc_release()
+        cpasync.fence_tma_desc_acquire(tail_ptr)
+
+    @cute.jit
     def load_tensor_block_tma(
         self,
         tma_atom: cute.CopyAtom,
@@ -756,8 +777,11 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
         head_idx: cutlass.Int32,
         blk: cutlass.Int32,
         is_transfer: bool,
+        tok_end: cutlass.Int32 = None,
+        tail_tensormap_ptr: cute.Pointer = None,
     ):
         sTensor_stage = sTensor[None, None, tensor_producer_state.index]
+        is_tail = False
         if cutlass.const_expr(is_transfer):
             mTensor = tma_tensor[None, None, head_idx, t_block_start + blk]
             gTensor = cute.zipped_divide(mTensor, (self.BLK, self.BLK))[
@@ -765,8 +789,12 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
             ]
         else:
             block_tok = blk * self.BLK
+            blk_tok = tok_offset + block_tok
+            is_tail = cutlass.Int32(blk_tok) > tok_end - cutlass.Int32(self.BLK)
+            if is_tail:
+                self.create_single_tail_tensormap(tma_atom, tail_tensormap_ptr, tok_end)
             mTensor = cute.domain_offset(
-                (0, tok_offset + block_tok),
+                (0, blk_tok),
                 tma_tensor[None, None, head_idx],
             )
             gTensor = cute.zipped_divide(mTensor, (self.D, self.BLK))[
@@ -782,12 +810,37 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
         )
 
         tensor_pipeline.producer_acquire(tensor_producer_state)
-        cute.copy(
-            tma_atom,
-            tTgT,
-            tTsT,
-            tma_bar_ptr=tensor_pipeline.producer_get_barrier(tensor_producer_state),
-        )
+        if cutlass.const_expr(is_transfer):
+            cute.copy(
+                tma_atom,
+                tTgT,
+                tTsT,
+                tma_bar_ptr=tensor_pipeline.producer_get_barrier(tensor_producer_state),
+            )
+        else:
+            manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+            tail_desc_ptr = manager.get_tensormap_ptr(
+                tail_tensormap_ptr, cute.AddressSpace.generic
+            )
+            if is_tail:
+                cute.copy(
+                    tma_atom,
+                    tTgT,
+                    tTsT,
+                    tma_bar_ptr=tensor_pipeline.producer_get_barrier(
+                        tensor_producer_state
+                    ),
+                    tma_desc_ptr=tail_desc_ptr,
+                )
+            else:
+                cute.copy(
+                    tma_atom,
+                    tTgT,
+                    tTsT,
+                    tma_bar_ptr=tensor_pipeline.producer_get_barrier(
+                        tensor_producer_state
+                    ),
+                )
         tensor_pipeline.producer_commit(tensor_producer_state)
         tensor_producer_state.advance()
         return tensor_producer_state
@@ -1026,7 +1079,19 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
         head_idx: cutlass.Int32,
         num_blocks: cutlass.Int32,
         is_transfer: bool,
+        tok_end=None,
+        g_load_tensormaps: cute.Tensor = None,
+        slot_offset: int = 0,
     ):
+        tail_tensormap_ptr = None
+        tok_end_i32 = None
+        if cutlass.const_expr(not is_transfer):
+            manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+            slot = smid() * cutlass.Int32(256) + cutlass.Int32(slot_offset)
+            tail_tensormap_ptr = manager.get_tensormap_ptr(
+                g_load_tensormaps.iterator + slot
+            )
+            tok_end_i32 = cutlass.Int32(tok_end)
         for blk in cutlass.range(num_blocks, unroll=1):
             tensor_producer_state = self.load_tensor_block_tma(
                 tma_atom,
@@ -1039,6 +1104,8 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
                 head_idx,
                 blk,
                 is_transfer,
+                tok_end_i32,
+                tail_tensormap_ptr,
             )
         return tensor_producer_state
 
@@ -1228,6 +1295,7 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
         g_alpha: cute.Tensor,
         g_transfer_t: cute.Tensor,
         g_state_t: cute.Tensor,
+        g_load_tensormaps: cute.Tensor,
         g_cu_seqlens: cute.Tensor,
         chunk_len: cutlass.Int32,
         num_k_heads: cutlass.Int32,
@@ -1320,6 +1388,7 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
             tma_tensor_t,
             g_transfer_t,
             g_state_t,
+            g_load_tensormaps,
             g_cu_seqlens,
             chunk_len,
             num_k_heads,
@@ -1347,6 +1416,7 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
         tma_tensor_t: cute.Tensor,
         g_transfer_t: cute.Tensor,
         g_state_t: cute.Tensor,
+        g_load_tensormaps: cute.Tensor,
         g_cu_seqlens: cute.Tensor,
         chunk_len: cutlass.Int32,
         num_k_heads: cutlass.Int32,
@@ -1524,6 +1594,9 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
                         k_head_idx,
                         num_blocks,
                         False,
+                        tok_offset + valid_chunk_len,
+                        g_load_tensormaps,
+                        0,
                     )
                 elif ldst_warp_role == self.LoadWarpRole.LOAD_V:
                     v_producer_state = self.run_load_tensor_role(
@@ -1537,6 +1610,9 @@ class CPDeltaRuleMNPrecomputeSm120(KeyedCompileMixin):
                         v_head_idx,
                         num_blocks,
                         False,
+                        tok_offset + valid_chunk_len,
+                        g_load_tensormaps,
+                        128,
                     )
                 elif ldst_warp_role == self.LoadWarpRole.LOAD_T:
                     t_producer_state = self.run_load_tensor_role(
@@ -1775,6 +1851,11 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
     )
 
     compile_options = _sm120_compile_options(device)
+    load_tensormaps_t = _get_cache_buf(
+        "gdn_cp_sm120_mn_load_tensormaps",
+        2 * get_device_sm_count(device) * 128,
+        device,
+    )
     kernel = _get_mn_precompute_kernel(kernel_dtype, cu_seqlens.dtype)
     compiled = get_cached_compile(kernel, compile_options)
     if compiled is None:
@@ -1788,6 +1869,7 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
             from_dlpack(alpha.view(-1), assumed_align=16).mark_layout_dynamic(),
             from_dlpack(transfer_t.view(-1), assumed_align=16).mark_layout_dynamic(),
             from_dlpack(state_t.view(-1), assumed_align=16).mark_layout_dynamic(),
+            from_dlpack(load_tensormaps_t, assumed_align=128).mark_layout_dynamic(),
             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
             cutlass.Int32(cp_chunk_len),
             cutlass.Int32(num_k_heads),
@@ -1806,6 +1888,7 @@ def cp_delta_rule_mn_precompute_dsl_sm120(
         alpha.view(-1),
         transfer_t.view(-1),
         state_t.view(-1),
+        load_tensormaps_t,
         cu_seqlens,
         cp_chunk_len,
         num_k_heads,
@@ -3293,6 +3376,50 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
         cute.arch.fence_view_async_shared()
 
     @cute.jit
+    def create_load_tail_tensormaps(
+        self,
+        tma_atom_k: cute.CopyAtom,
+        tma_atom_v: cute.CopyAtom,
+        k_tail_ptr: cute.Pointer,
+        v_tail_ptr: cute.Pointer,
+        tok_end: cutlass.Int32,
+    ):
+        with cute.arch.elect_one():
+            cpasync.copy_tensormap(tma_atom_k, k_tail_ptr)
+            cpasync.copy_tensormap(tma_atom_v, v_tail_ptr)
+            tensormap_replace_global_dim_1(k_tail_ptr, tok_end)
+            tensormap_replace_global_dim_1(v_tail_ptr, tok_end)
+        cute.arch.sync_warp()
+        cpasync.fence_tma_desc_release()
+        cpasync.fence_tma_desc_acquire(k_tail_ptr)
+        cpasync.fence_tma_desc_acquire(v_tail_ptr)
+
+    @cute.jit
+    def tma_load_tile(
+        self,
+        tma_atom: cute.CopyAtom,
+        src: cute.Tensor,
+        dst: cute.Tensor,
+        tma_bar_ptr: cute.Pointer,
+        is_tail,
+        tail_tensormap_ptr: cute.Pointer,
+    ):
+        manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+        tail_desc_ptr = manager.get_tensormap_ptr(
+            tail_tensormap_ptr, cute.AddressSpace.generic
+        )
+        if is_tail:
+            cute.copy(
+                tma_atom,
+                src,
+                dst,
+                tma_bar_ptr=tma_bar_ptr,
+                tma_desc_ptr=tail_desc_ptr,
+            )
+        else:
+            cute.copy(tma_atom, src, dst, tma_bar_ptr=tma_bar_ptr)
+
+    @cute.jit
     def load_qkv_tma(
         self,
         sQ_SD: cute.Tensor,
@@ -3315,8 +3442,20 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
         q_head_idx: cutlass.Int32,
         k_head_idx: cutlass.Int32,
         v_head_idx: cutlass.Int32,
+        tok_end: cutlass.Int32,
+        k_tail_tensormap_ptr: cute.Pointer,
+        v_tail_tensormap_ptr: cute.Pointer,
     ):
         blk_tok = tok_start + blk * cutlass.Int32(self.BLK_KV)
+        is_tail = cutlass.Int32(blk_tok) > tok_end - cutlass.Int32(self.BLK_KV)
+        if is_tail:
+            self.create_load_tail_tensormaps(
+                tma_atom_k,
+                tma_atom_v,
+                k_tail_tensormap_ptr,
+                v_tail_tensormap_ptr,
+                tok_end,
+            )
 
         sK = sK_DS[None, None, k_producer_state.index]
         mK = cute.domain_offset(
@@ -3334,11 +3473,13 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
             cute.group_modes(gK, 0, 2),
         )
         k_pipeline.producer_acquire(k_producer_state)
-        cute.copy(
+        self.tma_load_tile(
             tma_atom_k,
             tKgK,
             tKsK,
-            tma_bar_ptr=k_pipeline.producer_get_barrier(k_producer_state),
+            k_pipeline.producer_get_barrier(k_producer_state),
+            is_tail,
+            k_tail_tensormap_ptr,
         )
         k_pipeline.producer_commit(k_producer_state)
         k_producer_state.advance()
@@ -3384,11 +3525,13 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
             cute.group_modes(gV, 0, 2),
         )
         v_pipeline.producer_acquire(v_producer_state)
-        cute.copy(
+        self.tma_load_tile(
             tma_atom_v,
             tVgV,
             tVsV,
-            tma_bar_ptr=v_pipeline.producer_get_barrier(v_producer_state),
+            v_pipeline.producer_get_barrier(v_producer_state),
+            is_tail,
+            v_tail_tensormap_ptr,
         )
         v_pipeline.producer_commit(v_producer_state)
         v_producer_state.advance()
@@ -3438,6 +3581,8 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
         q_head_idx: cutlass.Int32,
         k_head_idx: cutlass.Int32,
         v_head_idx: cutlass.Int32,
+        tok_end,
+        g_load_tensormaps: cute.Tensor,
     ):
         q_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.q_stage
@@ -3448,6 +3593,15 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
         v_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.v_stage
         )
+        manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+        slot = smid() * cutlass.Int32(256)
+        k_tail_tensormap_ptr = manager.get_tensormap_ptr(
+            g_load_tensormaps.iterator + slot
+        )
+        v_tail_tensormap_ptr = manager.get_tensormap_ptr(
+            g_load_tensormaps.iterator + (slot + cutlass.Int32(128))
+        )
+        tok_end_i32 = cutlass.Int32(tok_end)
         for blk in cutlass.range(num_blocks, unroll=1):
             (
                 q_producer_state,
@@ -3474,6 +3628,9 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
                 q_head_idx,
                 k_head_idx,
                 v_head_idx,
+                tok_end_i32,
+                k_tail_tensormap_ptr,
+                v_tail_tensormap_ptr,
             )
 
     @cute.jit
@@ -4561,6 +4718,7 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
         g_state_checkpoints: cute.Tensor,
         checkpoint_cu_starts: cute.Tensor,
         g_tensormaps: cute.Tensor,
+        g_load_tensormaps: cute.Tensor,
         g_cu_seqlens: cute.Tensor,
         scale: cutlass.Float32,
         num_q_heads: cutlass.Int32,
@@ -4721,6 +4879,7 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
             g_state_checkpoints,
             checkpoint_cu_starts,
             g_tensormaps,
+            g_load_tensormaps,
             g_cu_seqlens,
             scale,
             num_q_heads,
@@ -4761,6 +4920,7 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
         g_state_checkpoints: cute.Tensor,
         checkpoint_cu_starts: cute.Tensor,
         g_tensormaps: cute.Tensor,
+        g_load_tensormaps: cute.Tensor,
         g_cu_seqlens: cute.Tensor,
         scale: cutlass.Float32,
         num_q_heads: cutlass.Int32,
@@ -5025,6 +5185,8 @@ class CPDeltaRulePrefillSm120(KeyedCompileMixin):
                         q_head_idx,
                         k_head_idx,
                         v_head_idx,
+                        work_desc.tok_offset + work_desc.seq_len,
+                        g_load_tensormaps,
                     )
                 elif ldst_warp_role == CPPrefillLoadWarpRole.STORE_O:
                     CollectiveStoreTma(self.BLK_Q, self.D).run(
@@ -5444,6 +5606,9 @@ def cp_delta_rule_prefill_dsl_sm120(
     tensormaps_t = _get_cache_buf(
         "gdn_cp_sm120_prefill_tensormaps", workspace_size, device
     )
+    load_tensormaps_t = _get_cache_buf(
+        "gdn_cp_sm120_prefill_load_tensormaps", 2 * workspace_size, device
+    )
     stream = (
         _stream
         if _stream is not None
@@ -5528,6 +5693,7 @@ def cp_delta_rule_prefill_dsl_sm120(
             state_checkpoints_cute,
             checkpoint_cu_cute,
             from_dlpack(tensormaps_t, assumed_align=128).mark_layout_dynamic(),
+            from_dlpack(load_tensormaps_t, assumed_align=128).mark_layout_dynamic(),
             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
             cutlass.Float32(scale),
             cutlass.Int32(num_q_heads),
@@ -5557,6 +5723,7 @@ def cp_delta_rule_prefill_dsl_sm120(
         state_checkpoints.reshape(-1) if needs_checkpointing else None,
         checkpoint_cu_starts if needs_checkpointing else None,
         tensormaps_t,
+        load_tensormaps_t,
         cu_seqlens,
         scale,
         num_q_heads,
