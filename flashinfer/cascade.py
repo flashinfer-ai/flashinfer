@@ -122,8 +122,9 @@ def merge_state_in_place(
         The partial attention output to be updated in-place, shape:
         ``(seq_len, num_heads, head_dim)``.
     s : torch.Tensor
-        The partial logsumexp value to be updated in-place, expected to be a float32
-        tensor, shape: ``(seq_len, num_heads)``.
+        The partial logsumexp value to be updated in-place. Must be a float32
+        tensor; other dtypes are rejected because a cast copy cannot be updated
+        in place. Shape: ``(seq_len, num_heads)``.
     v_other : torch.Tensor
         The other attention output to be merged, shape:
         ``(seq_len, num_heads, head_dim)``.
@@ -133,7 +134,8 @@ def merge_state_in_place(
     mask : Optional[torch.Tensor]
         A boolean mask tensor indicating whether each sequence's state should be merged.
         Useful for CUDA graphs. If not specified (default), the states of all
-        sequences are merged.
+        sequences are merged. Must be a contiguous 1D ``torch.bool`` or
+        ``torch.uint8`` tensor on the same device as ``v``.
         shape: ``[seq_len]``
 
     Example
@@ -149,7 +151,19 @@ def merge_state_in_place(
     >>> s_other = torch.randn(seq_len, num_heads, dtype=torch.float32).to("cuda:0")
     >>> flashinfer.merge_state_in_place(v, s, v_other, s_other)
     """
-    s = s.to(torch.float32)
+    if s.dtype != torch.float32:
+        raise ValueError(
+            f"s must be a torch.float32 tensor for in-place updates, got {s.dtype}"
+        )
+    if mask is not None:
+        if mask.ndim != 1:
+            raise ValueError(f"mask must be a 1D tensor, got {mask.ndim}D")
+        if not mask.is_contiguous():
+            raise ValueError("mask must be contiguous")
+        if mask.dtype not in (torch.bool, torch.uint8):
+            raise ValueError(
+                f"mask must have dtype torch.bool or torch.uint8, got {mask.dtype}"
+            )
     s_other = s_other.to(torch.float32)
     get_cascade_module().merge_state_in_place(v, s, v_other, s_other, mask)
 
