@@ -13029,8 +13029,8 @@ def gemm_fp8_nt_groupwise(
 
     scale_major_mode: Literal["MN", "K"]
         The layout mode of scale tensor, `MN` for MN-major scale with shape of
-        ``(k // block_size, *)`` and `K` for K-major scale with shape of
-        ``(*, k // block_size)``
+        ``(ceil(k / k_granularity), *)`` and `K` for K-major scale with shape of
+        ``(*, ceil(k / k_granularity))``
 
     mma_sm: int
         How many SMs to use for the MMA operation, must be 1 or 2.
@@ -13618,8 +13618,8 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
 def group_gemm_fp8_nt_groupwise(
     a: torch.Tensor,  # (cum_m, k)
     b: torch.Tensor,  # (batch_size, n, k)
-    a_scale: torch.Tensor,  # (k // block_size, cum_m)
-    b_scale: torch.Tensor,  # (batch_size, k // block_size, n // block_size)
+    a_scale: torch.Tensor,  # (ceil(k / gk), ceil(cum_m / gm))
+    b_scale: torch.Tensor,  # (batch_size, ceil(k / gk), ceil(n / gn))
     m_indptr: torch.Tensor,  # (batch_size + 1, )
     scale_granularity_mnk: Tuple[int, int, int] = (1, 128, 128),
     scale_major_mode: Literal["MN", "K"] = "MN",
@@ -13642,12 +13642,14 @@ def group_gemm_fp8_nt_groupwise(
         Column-major input tensor shape ``(batch_size, n, k)``, data type is ``torch.float8_e4m3fn`` or ``torch.float8_e5m2``.
 
     a_scale: torch.Tensor
-        Column-major scale tensor for a, shape ``(cum_m, k // block_size)`` if scale_major_mode is ``K``
-        or shape ``(k // block_size, cum_m)`` if scale_major_mode is ``MN``, data type is ``torch.float32``.
+        Column-major scale tensor for a, shape ``(ceil(cum_m / m_granularity), ceil(k / k_granularity))``
+        if scale_major_mode is ``K`` or shape ``(ceil(k / k_granularity), ceil(cum_m / m_granularity))``
+        if scale_major_mode is ``MN``, data type is ``torch.float32``.
 
     b_scale: torch.Tensor
-        Row-major scale tensor for b, shape ``(batch_size, n // block_size, k // block_size)`` if scale_major_mode is ``K``,
-        or shape ``(batch_size, k // block_size, n // block_size)`` if scale_major_mode is ``MN``, with data type ``torch.float32``.
+        Row-major scale tensor for b, shape ``(batch_size, ceil(n / n_granularity), ceil(k / k_granularity))``
+        if scale_major_mode is ``K``, or shape ``(batch_size, ceil(k / k_granularity), ceil(n / n_granularity))``
+        if scale_major_mode is ``MN``, with data type ``torch.float32``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -13658,8 +13660,8 @@ def group_gemm_fp8_nt_groupwise(
 
     scale_major_mode: Literal["MN", "K"]
         The layout mode of scale tensor, `MN` for MN-major scale with shape of
-        ``(k // block_size, *)`` and `K` for K-major scale with shape of
-        ``(*, k // block_size)``
+        ``(ceil(k / k_granularity), *)`` and `K` for K-major scale with shape of
+        ``(*, ceil(k / k_granularity))``
 
     mma_sm: int
         How many SMs to use for the MMA operation, must be 1 or 2.
@@ -13736,6 +13738,35 @@ def group_gemm_fp8_nt_groupwise(
             scale_granularity_mnk=scale_granularity_mnk,
             scale_major_mode=scale_major_mode or "K",
             segment_alignment=segment_alignment,
+        )
+
+    batch_size = b.shape[0]
+    scale_granularity_m, scale_granularity_n, scale_granularity_k = (
+        scale_granularity_mnk
+    )
+    sf_m = (a.shape[0] + scale_granularity_m - 1) // scale_granularity_m
+    sf_n = (n + scale_granularity_n - 1) // scale_granularity_n
+    sf_k = (k + scale_granularity_k - 1) // scale_granularity_k
+    if scale_major_mode == "K":
+        expected_b_scale_shape = (batch_size, sf_n, sf_k)
+        if a_scale.ndim != 2 or a_scale.shape[0] < sf_m or a_scale.shape[1] != sf_k:
+            raise ValueError(
+                f"a_scale shape mismatch for K-major mode: expected (>={sf_m}, {sf_k}), "
+                f"got {tuple(a_scale.shape)}"
+            )
+    elif scale_major_mode == "MN":
+        expected_b_scale_shape = (batch_size, sf_k, sf_n)
+        if a_scale.ndim != 2 or a_scale.shape[0] != sf_k or a_scale.shape[1] < sf_m:
+            raise ValueError(
+                f"a_scale shape mismatch for MN-major mode: expected ({sf_k}, >={sf_m}), "
+                f"got {tuple(a_scale.shape)}"
+            )
+    else:
+        raise ValueError(f"Unsupported scale_major_mode: {scale_major_mode}")
+    if tuple(b_scale.shape) != expected_b_scale_shape:
+        raise ValueError(
+            f"b_scale shape mismatch for {scale_major_mode}-major mode: "
+            f"expected {expected_b_scale_shape}, got {tuple(b_scale.shape)}"
         )
 
     if is_sm12x_supported(a.device):
