@@ -2377,6 +2377,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
         The ``num_qo_heads`` must be a multiple of ``num_kv_heads``. If ``num_qo_heads``
         is not equal to ``num_kv_heads``, the function will use
         `grouped query attention <https://arxiv.org/abs/2305.13245>`_.
+        With ``backend="trtllm-gen"``, ``num_qo_heads / num_kv_heads`` is also limited by
+        the kernel's query tile, see :func:`trtllm_batch_decode_with_kv_cache`; :meth:`run`
+        raises ``RuntimeError`` above it.
 
         The :meth:`plan` method cannot be used in Cuda Graph or in ``torch.compile``.
 
@@ -4656,6 +4659,10 @@ def trtllm_batch_decode_with_kv_cache(
     ----------
     query : torch.Tensor
         query tensor with shape [num_tokens, num_heads, head_dim], num_tokens = total query tokens in the batch.
+        With the ``trtllm-gen`` backend (non-MLA head dims), one kernel CTA holds all query heads of a
+        KV head, so ``num_heads / num_kv_heads`` is at most 128, and at most 16 for an FP16 query with
+        an FP8 KV cache or for an NVFP4 KV cache with one query token per request. A larger ratio
+        raises ``RuntimeError``.
 
     kv_cache : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
         If kv_cache is a single tensor, it should be a tensor with shape [num_pages, 1 or 2, num_kv_heads, page_size, head_dim] if :attr:`kv_layout` is ``HND``,

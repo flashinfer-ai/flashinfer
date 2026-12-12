@@ -735,6 +735,15 @@ class TllmGenFmhaKernel {
       }
     }
 
+    // Non-MLA generation kernels need all query heads of a KV head in one CTA (mStepQ rows). With
+    // the group split across CTAs, kernels that do not group tokensQ return wrong heads and
+    // kernels that group tokensQ and headsQ fault. MLA generation kernels do split the group.
+    FLASHINFER_CHECK(!kernelMeta.mGroupsHeadsQ || isMlaGenKernel(params) ||
+                         params.mNumHeadsQPerKv <= kernelMeta.mStepQ,
+                     "The selected trtllm-gen generation kernel holds at most " +
+                         std::to_string(kernelMeta.mStepQ) +
+                         " query heads per KV head, got numHeadsQ / numHeadsKv = " +
+                         std::to_string(params.mNumHeadsQPerKv) + ".");
     // Compute the grid dimension Y.
     int numHeadsPerCta =
         kernelMeta.mGroupsHeadsQ ? std::min(params.mNumHeadsQPerKv, kernelMeta.mStepQ) : 1;
