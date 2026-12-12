@@ -46,17 +46,19 @@ from .cudnn import cudnn_batch_prefill_with_kv_cache
 from .cudnn.prefill import (
     CUDNN_AVAILABLE as _CUDNN_GRAPH_AVAILABLE,
     _CUDNN_NATIVE_HN_SUPPORTED,
-    _cudnn_ragged_auto_wide_head_dims,
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
     _cudnn_supports_device_split_count,
     cudnn_class_batch,
+    _cudnn_has_hopper_d256_prefill_engine,
     _cudnn_supports_paged_auto,
     _cudnn_supports_paged_auto_head_dim,
     CudnnPrefillGraph,
     _PrefillMetadata,
     _CudnnPrefillPlan,
+    _OVERRIDE_CACHE_BATCH,
+    _ragged_one_wave_declaration,
     _reuse_cudnn_prefill_preparation,
 )
 from .jit.attention._lazy import _LazyPagedKVStrideModule
@@ -3699,7 +3701,12 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 / H200 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3 or FA2.
+
+    Batches whose requests are all <= 64 tokens (planned on FA2) need a group of
+    4 or more and a longest request of 32 tokens: below either, cuDNN's
+    short-row plan loses to FA2.
+    """
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3708,12 +3715,13 @@ def _hopper_paged_auto_cudnn(
         and q_dtype in (torch.float16, torch.bfloat16)
         and head_dim_qk == head_dim_vo == 256
         and 1 <= batch <= 32
-        and 16 <= hq <= 48
+        and 8 <= hq <= 48
         and hk > 0
         and hq % hk == 0
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
-        and 65 <= max_q <= 16384
+        and 1 <= max_q <= 16384
+        and (max_q > 64 or (causal and hq // hk >= 4 and max_q >= 32))
         # Keys beyond 32768 and the H200 were qualified only for causal attention.
         and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
@@ -3741,7 +3749,7 @@ def _hopper_paged_auto_cudnn(
         q * (2 * kv - q + 1) // 2 if causal else q * kv
         for q, kv in zip(queries, lengths, strict=True)
     )
-    if paired_work < 1 << 24:
+    if paired_work < 1 << 22:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
     # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
@@ -3753,11 +3761,30 @@ def _hopper_paged_auto_cudnn(
             or (causal and get_device_name(device) == "NVIDIA H200")
         )
         and _cudnn_supports_paged_auto()
+        and _cudnn_has_hopper_d256_prefill_engine()
+    )
+
+
+def _fa2_planned_paged_auto_cudnn(*args, causal=True):
+    """FA2-planned plans: Blackwell's rule, or Hopper's for its short batches (<= 64 tokens)."""
+    return _blackwell_paged_auto_cudnn(*args) or _hopper_paged_auto_cudnn(
+        *args, causal=causal
     )
 
 
 # Upper bound on the block table `auto` lets a captured cuDNN paged plan own.
 _CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
+
+
+def _short_queries_fit_cudnn(head_dim, batch, max_q):
+    """B200 / B300 short-query classes where cuDNN measured ahead of FA2 (see ``_blackwell_paged_auto_cudnn``)."""
+    if max_q < 16:
+        return False
+    if head_dim == 256:
+        return max_q >= 32
+    if head_dim == 64:
+        return batch <= 16 or max_q >= 32
+    return batch <= 16 or max_q > 64
 
 
 def _blackwell_paged_auto_cudnn(
@@ -3779,12 +3806,15 @@ def _blackwell_paged_auto_cudnn(
     kv_lens,
     seq_lens_q=None,
 ):
-    """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
+    """Causal paged prefill on B200 / B300 / Rubin: cuDNN once the attended work amortizes its launch.
 
-    Short-query batches (every request <= 128 tokens) reach cuDNN only with an
-    HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
-    (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
-    and lose to FA2.
+    Short-query batches (every request <= 128 tokens) reach cuDNN on B200 / B300
+    only with a power-of-two group, at most 64 requests and a cache of 4K or
+    more (2K with a group of 8 or more at D >= 128; 32K at most with an NHD
+    cache, which has no short-row plan). Their longest request needs 16 tokens
+    (32 at D256, and at D64 past 16 requests); past 16 requests D128 needs more
+    than 64, where cuDNN's unsplit short-row plan loses to FA2. Rubin's
+    short-row plans do not pack or split yet, so Rubin keeps them on FA2.
     """
     if not (
         layout in ("HND", "NHD")
@@ -3830,19 +3860,21 @@ def _blackwell_paged_auto_cudnn(
         # Never read device lengths back to the host; bound the work instead.
         work = hq * total_q * max_kv
         longest = max_kv
+    cc = get_compute_capability(device)
     short = max(queries) <= 128
     group = hq // hk
     if short and not (
-        layout == "HND"
+        cc != (10, 7)
         and group & (group - 1) == 0
         and batch <= 64
-        and longest >= 2048
-        and (head_dim_qk == 128 or longest <= 32768)
+        and (longest >= 4096 or (longest >= 2048 and group >= 8 and head_dim_qk >= 128))
+        and (layout == "HND" or longest <= 32768)
+        and _short_queries_fit_cudnn(head_dim_qk, batch, max(queries))
     ):
         return False
     return (
-        work >= 4 * 1024 * 1024
-        and get_compute_capability(device) in ((10, 0), (10, 3))
+        work >= 2 * 1024 * 1024
+        and cc in ((10, 0), (10, 3), (10, 7))
         and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
     )
 
@@ -3901,8 +3933,10 @@ _RAGGED_AUTO_ORDER_ENV = "FLASHINFER_RAGGED_AUTO_BACKEND_ORDER"
 
 # (head_dim_qk, head_dim_vo) pairs validated against FA2 on the cuDNN path.
 _CUDNN_RAGGED_AUTO_HEAD_DIMS = frozenset({(128, 128), (192, 128), (256, 256)})
-# Pairs that also need cuDNN >= 9.29. SM100 / SM103 / SM107, bf16 causal: cuDNN
-# ran D64 at 0.50-0.60x FA2 and 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2.
+# SM100 / SM103 / SM107, bf16 causal: cuDNN ran D64 at 0.50-0.60x FA2 and
+# 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2. Frontend kernels serve D64, and
+# D512 on SM107 / SM120; SM100 / SM103 D512 uses a backend engine that leads FA2
+# from cuDNN 9.24 (#10755 follow-up).
 _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS = frozenset({(64, 64), (512, 512)})
 # SM120 takes only D512 (0.48x FA2); D64-D256 measure at parity with FA2.
 _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS = frozenset({(512, 512)})
@@ -4041,14 +4075,10 @@ def _blackwell_ragged_auto_upgrade(
                     is_sm100a_supported(device)
                     and (
                         dims in _CUDNN_RAGGED_AUTO_HEAD_DIMS
-                        or (
-                            dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
-                            and _cudnn_ragged_auto_wide_head_dims()
-                        )
+                        or dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
                     )
                     or get_compute_capability(device) == (12, 0)
                     and dims in _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS
-                    and _cudnn_ragged_auto_wide_head_dims()
                 )
                 # fp16 / bf16 only. cuDNN itself does fp8 (`sdpa_fp8`), and the
                 # wrapper's cuDNN branch now normalises scalar scales so an fp8
@@ -5716,7 +5746,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if auto_backend is not None:
             planned_backend = auto_backend
             cudnn_admission = (
-                _blackwell_paged_auto_cudnn
+                functools.partial(_fa2_planned_paged_auto_cudnn, causal=causal)
                 if planned_backend == "fa2"
                 else functools.partial(_hopper_paged_auto_cudnn, causal=causal)
             )
@@ -5926,9 +5956,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # Rounding whole powers of two can hide an underfilled grid.
             q_tile = 128 // (num_qo_heads // num_kv_heads)
             bounds = (
-                # Preserve the short-query occupancy class instead of declaring
-                # Q64 as Q128. Larger classes retain the existing tile buckets.
-                64
+                # Short-Q classes 16 / 32 / 64: cuDNN sizes the packed GQA grid
+                # from the declared Q, so Q64 for a 16-token chunk runs up to
+                # 3.4x slower, and a declared Q below 16 selects a far slower plan.
+                max(16, 1 << (int(self._max_q_len) - 1).bit_length())
                 if self._max_q_len <= 64
                 else max(128, ((int(self._max_q_len) + q_tile - 1) // q_tile) * q_tile),
                 1 << (int(self._max_kv_len) - 1).bit_length(),
@@ -8139,23 +8170,69 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         # cuDNN < 9.27, single-token GQA batch with zero-length requests: the
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
-        self._cudnn_cpu_indptr_buffers: list[Optional[torch.Tensor]] = [None, None]
+        self._cudnn_owned_buffers: dict[int, torch.Tensor] = {}
+        self._cudnn_retired_buffers: list[torch.Tensor] = []
+        self._cudnn_one_wave_buffers: dict[int, tuple[torch.Tensor, ...]] = {}
         self._cudnn_mask_buffers: Optional[tuple[torch.Tensor, ...]] = None
         self._cudnn_mask_buffers_flat: tuple[torch.Tensor, ...] = ()
+
+    def _cudnn_owned_buffer(self, key, numel, dtype=torch.int32):
+        """First `numel` elements of a wrapper-owned buffer. Outgrown storage is
+        retired, not freed: a capture taken before the replan still reads it.
+        Power-of-two capacity bounds the retired buffers to a few per key."""
+        buffer = self._cudnn_owned_buffers.get(key)
+        if buffer is None or buffer.numel() < numel or buffer.dtype != dtype:
+            if buffer is not None:
+                self._cudnn_retired_buffers.append(buffer)
+            buffer = torch.empty(
+                1 << (numel - 1).bit_length(), device=self.device, dtype=dtype
+            )
+            self._cudnn_owned_buffers[key] = buffer
+        return buffer[:numel]
 
     def _stage_cudnn_indptr(self, source, index, non_blocking):
         if source.device.type != "cpu":
             return source.to(self.device, non_blocking=non_blocking)
-        buffer = self._cudnn_cpu_indptr_buffers[index]
-        if (
-            buffer is None
-            or buffer.shape != source.shape
-            or buffer.dtype != source.dtype
-        ):
-            buffer = torch.empty(source.shape, device=self.device, dtype=source.dtype)
-            self._cudnn_cpu_indptr_buffers[index] = buffer
+        buffer = self._cudnn_owned_buffer(index, source.numel(), source.dtype).view(
+            source.shape
+        )
         buffer.copy_(source, non_blocking=non_blocking)
         return buffer
+
+    def _stage_cudnn_one_wave(self, create):
+        """Owned origins and per-request lengths, one set per batch size and
+        kept for the wrapper's lifetime. Every plan() rewrites the set of its
+        batch, whichever metadata or backend it selects, so a retained capture
+        reads one consistent plan and its storage is never released."""
+        batch = self._qo_indptr_buf.shape[0] - 1
+        buffers = self._cudnn_one_wave_buffers.get(batch)
+        if buffers is None:
+            if not create:
+                return None
+            buffers = tuple(
+                torch.empty(n, device=self.device, dtype=torch.int32)
+                for n in (batch + 1,) * 4 + (batch,) * 2
+            )
+            self._cudnn_one_wave_buffers[batch] = buffers
+        # O/V get their own buffers even when they alias Q/KV, so a capture
+        # bound to explicit O/V origins sees a later aliased plan too.
+        sources = (
+            self._qo_indptr_buf,
+            self._kv_indptr_buf,
+            self._o_indptr_buf,
+            self._v_indptr_buf,
+        )
+        for buffer, source in zip(buffers[:4], sources, strict=True):
+            buffer.copy_(source)
+        for buffer, explicit, offsets in (
+            (buffers[4], self._seq_lens_q, buffers[0]),
+            (buffers[5], self._seq_lens_kv, buffers[1]),
+        ):
+            if explicit is None:
+                torch.sub(offsets[1:], offsets[:-1], out=buffer)
+            else:
+                buffer.copy_(explicit.reshape(-1))
+        return buffers
 
     @property
     def is_cuda_graph_enabled(self) -> bool:
@@ -9205,6 +9282,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             if self._backend == "cudnn":
                 self._seq_lens_q, self._seq_lens_kv = self._cudnn_mask_buffers
 
+        one_wave_staged = False
         if self._backend == "cudnn":
             if not _CUDNN_GRAPH_AVAILABLE and (
                 window_left >= 0 or getattr(self, "_sinks", None) is not None
@@ -9258,23 +9336,72 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     if o_data_type in (torch.float8_e4m3fn, torch.float8_e5m2)
                     else o_data_type
                 )
-                metadata = _PrefillMetadata(
+
+                def cudnn_metadata(seq_lens_q, seq_lens_kv, max_seq_q, max_seq_kv):
+                    return _PrefillMetadata(
+                        max_seq_q,
+                        max_seq_kv,
+                        causal,
+                        True,
+                        o_data_type=cudnn_out_dtype,
+                        actual_seq_lens_q=seq_lens_q,
+                        actual_seq_lens_kv=seq_lens_kv,
+                        batch_offsets_q=self._qo_indptr_buf,
+                        batch_offsets_o=self._o_indptr_buf,
+                        batch_offsets_k=self._kv_indptr_buf,
+                        batch_offsets_v=self._v_indptr_buf,
+                        batch_offsets_stats=self._cudnn_stats_offsets,
+                        max_total_num_rows=self._max_total_num_rows,
+                    ).resolve_from_plan(
+                        q_data_type,
+                        num_qo_heads,
+                        num_kv_heads,
+                        head_dim_qk,
+                        head_dim_vo,
+                    )
+
+                metadata = cudnn_metadata(
+                    self._seq_lens_q,
+                    self._seq_lens_kv,
                     self._max_token_per_sequence,
                     self._max_sequence_kv,
-                    causal,
-                    True,
-                    o_data_type=cudnn_out_dtype,
-                    actual_seq_lens_q=self._seq_lens_q,
-                    actual_seq_lens_kv=self._seq_lens_kv,
-                    batch_offsets_q=self._qo_indptr_buf,
-                    batch_offsets_o=self._o_indptr_buf,
-                    batch_offsets_k=self._kv_indptr_buf,
-                    batch_offsets_v=self._v_indptr_buf,
-                    batch_offsets_stats=self._cudnn_stats_offsets,
-                    max_total_num_rows=self._max_total_num_rows,
-                ).resolve_from_plan(
-                    q_data_type, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
                 )
+                one_wave = (
+                    _ragged_one_wave_declaration(
+                        batch_size,
+                        num_qo_heads,
+                        self._max_token_per_sequence,
+                        self._max_sequence_kv,
+                        self.device,
+                    )
+                    if self._seq_lens_q is None
+                    and self._seq_lens_kv is None
+                    and q_data_type in (torch.float16, torch.bfloat16)
+                    else None
+                )
+                if one_wave is not None:
+                    # The broad envelope runs cuDNN's split-KV plans unsplit;
+                    # bounded envelopes keep their own split launch.
+                    envelope = metadata.override_shape_from_plan(q_data_type, True)
+                    if envelope is not None and envelope[0] < _OVERRIDE_CACHE_BATCH:
+                        one_wave = None
+                one_wave_staged = True
+                staged = self._stage_cudnn_one_wave(create=one_wave is not None)
+                if one_wave is not None:
+                    assert staged is not None
+                    (
+                        self._qo_indptr_buf,
+                        self._kv_indptr_buf,
+                        self._o_indptr_buf,
+                        self._v_indptr_buf,
+                    ) = staged[:4]
+                    self._cudnn_stats_offsets = self._qo_indptr_buf
+                    metadata = cudnn_metadata(
+                        staged[4].view(-1, 1, 1, 1),
+                        staged[5].view(-1, 1, 1, 1),
+                        one_wave[0],
+                        one_wave[1],
+                    )
                 self._cudnn_lse_unservable = not (
                     metadata.bind_single_token_stats_unragged(
                         total_num_rows, num_qo_heads, num_kv_heads
@@ -9283,6 +9410,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 self._cudnn_plan = _CudnnPrefillPlan.prepare(
                     metadata, q_data_type, self.device, previous_cudnn_plan
                 )
+        if not one_wave_staged and self._cudnn_one_wave_buffers:
+            # Not refreshed above (auto chose another backend): an earlier
+            # one-wave capture may still be live.
+            self._stage_cudnn_one_wave(create=False)
 
         if self._backend == "cutlass":
             # In CUDA-graph mode only the first plan reaches here: a re-plan is

@@ -132,6 +132,21 @@ def _cudnn_supports_paged_auto() -> bool:
 
 
 @functools.cache
+def _cudnn_has_hopper_d256_prefill_engine() -> bool:
+    """H100 / H200 D256 prefill leads FA3 on a backend engine cuDNN 9.26 added.
+
+    On 9.24 the frontend falls back to a slower engine (group 2: 0.07-0.47x FA3)
+    or its own kernel, which trails FA3 on long square prefill (#10756).
+    """
+    if not CUDNN_AVAILABLE:
+        return False
+    try:
+        return cudnn.backend_version() >= 92600
+    except Exception:
+        return False
+
+
+@functools.cache
 def _cudnn_supports_paged_auto_head_dim(head_dim: int) -> bool:
     """Paged auto at D64 / D256 also needs their native packed splits and physical origins."""
     if head_dim not in (64, 128, 256) or not _cudnn_supports_paged_auto():
@@ -180,17 +195,6 @@ def _cudnn_single_token_gqa_ragged_stats_broken() -> bool:
 
 
 @functools.cache
-def _cudnn_ragged_auto_wide_head_dims() -> bool:
-    """D64 and D512 ragged `auto` was measured against cuDNN 9.29 and 9.30 only."""
-    if not CUDNN_AVAILABLE:
-        return False
-    try:
-        return cudnn.backend_version() >= 92900
-    except Exception:
-        return False
-
-
-@functools.cache
 def _cudnn_version_supports_shape_override() -> bool:
     """The supported FE supplies shape overrides; the backend needs 9.22+."""
     if not CUDNN_AVAILABLE:
@@ -219,6 +223,36 @@ def _cudnn_supports_bounded_ragged(*, d128: bool = False) -> bool:
         )
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _ragged_one_wave_declaration(
+    batch: int, num_qo_heads: int, max_seq_q: int, max_seq_kv: int, device
+) -> Optional[tuple[int, int]]:
+    """Declared (s_q, s_kv) for a long-KV ragged step whose 128-row query
+    tiles fit in one wave, else None.
+
+    Such a step needs split-KV to fill the GPU. cuDNN offers its split-KV plans
+    only with per-request mask lengths, and runs them unsplit under a shape
+    override, so these steps get an exact-batch graph instead of the override
+    envelope. Power-of-two length classes keep graphs reusable across steps.
+    """
+    if batch < 1 or max_seq_q < 1 or max_seq_kv < max(4 * max_seq_q, 4096):
+        return None
+    if get_compute_capability(device)[0] != 10:
+        return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if batch * num_qo_heads * -(-max_seq_q // 128) > _sm_count(index):
+        return None
+
+    def pow2(n: int) -> int:
+        return 1 << (int(n) - 1).bit_length()
+
+    return (1 if max_seq_q == 1 else pow2(max_seq_q), pow2(max_seq_kv))
 
 
 def _cudnn_supports_shape_override() -> bool:

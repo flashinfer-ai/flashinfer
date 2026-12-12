@@ -310,18 +310,16 @@ def test_auto_declines_outside_cutlass_head_dims(d_qk, d_vo):
 
 @pytest.mark.parametrize("d", [64, 512])
 def test_auto_takes_cudnn_for_wide_head_dims(d):
-    """D64 / D512 ride cuDNN on SM10x (and D512 on SM120) once cuDNN is 9.29+."""
+    """D64 / D512 ride cuDNN on SM10x (and D512 on SM120)."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
-    from flashinfer.cudnn.prefill import _cudnn_ragged_auto_wide_head_dims
-
     dev = torch.device("cuda")
     eligible = _cudnn_supports_direct_seqlens(DTYPE) and (
         is_sm100a_supported(dev)
         or (d == 512 and torch.cuda.get_device_capability() == (12, 0))
     )
-    if not (eligible and _cudnn_ragged_auto_wide_head_dims()):
-        pytest.skip("needs SM10x (D512: or SM120) and cuDNN 9.29+")
+    if not eligible:
+        pytest.skip("needs SM10x (D512: or SM120)")
     assert _plan_only("auto", 4, 1024, 1024, 16, 2, d, d) == "cudnn"
 
 
@@ -364,15 +362,13 @@ def test_auto_wide_head_dims_match_reference(d, dtype, h_qo, h_kv, mask):
     reference in output and base-2 LSE over random lengths, for every admitted dtype and mask."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
-    from flashinfer.cudnn.prefill import _cudnn_ragged_auto_wide_head_dims
-
     dev = torch.device("cuda")
     eligible = _cudnn_supports_direct_seqlens(dtype) and (
         is_sm100a_supported(dev)
         or (d == 512 and torch.cuda.get_device_capability() == (12, 0))
     )
-    if not (eligible and _cudnn_ragged_auto_wide_head_dims()):
-        pytest.skip("needs SM10x (D512: or SM120) and cuDNN 9.29+")
+    if not eligible:
+        pytest.skip("needs SM10x (D512: or SM120)")
     g = torch.Generator().manual_seed(d + h_kv)
     lens = torch.randint(33, 257, (3,), generator=g)
     indptr = torch.zeros(4, dtype=torch.int32)

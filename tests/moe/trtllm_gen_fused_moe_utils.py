@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import itertools
 import math
 import pytest
 from abc import ABC, abstractmethod
@@ -21,6 +22,7 @@ from enum import Enum
 from typing import Dict, Optional, Union
 import torch
 from cuda.bindings import runtime
+from _pytest.mark.structures import ParameterSet
 from torch.nn import functional as F
 
 from flashinfer import (
@@ -61,7 +63,9 @@ from flashinfer.fused_moe.core import (
     _maybe_get_cached_w3_w1_permute_indices,
     Fp8QuantizationType,
 )
-from .utils import is_gated_activation, skip_checks, QuantMode
+from tests.infra.test_helpers.parametrize import parametrize_product
+
+from .utils import is_gated_activation, skip_checks, static_skip_reason, QuantMode
 
 
 # Max num tokens to tune for trtllm-gen fused moe
@@ -3753,6 +3757,135 @@ def cache_permute_indices():
     return _cache_permute_indices
 
 
+_STATIC_SKIP_ARGS = (
+    "moe_impl",
+    "routing_config",
+    "weight_processing",
+    "activation_type",
+    "num_tokens",
+    "hidden_size",
+    "intermediate_size",
+)
+
+
+def _runs_on_sm10x(kwargs):
+    if not all(name in kwargs for name in _STATIC_SKIP_ARGS):
+        return True
+    return (
+        static_skip_reason(
+            *(kwargs[name] for name in _STATIC_SKIP_ARGS),
+            kwargs.get("routing_logits_dtype", torch.bfloat16),
+            zero_hidden_states=kwargs.get("zero_hidden_states", False),
+            moe_gemm_backend=kwargs.get("moe_gemm_backend"),
+        )
+        is None
+    )
+
+
+def _pairwise_cover(rows):
+    """Greedy subset of ``rows`` (tuples of axis indices) covering every value pair
+    that some row covers."""
+
+    def pairs(row):
+        return {
+            (i, row[i], j, row[j])
+            for i in range(len(row))
+            for j in range(i + 1, len(row))
+        }
+
+    if rows and len(rows[0]) < 2:
+        return list(rows)
+    candidates = [(row, pairs(row)) for row in rows]
+    required = set().union(*(p for _, p in candidates))
+    selected = []
+    while required:
+        best = max(
+            range(len(candidates)), key=lambda k: len(candidates[k][1] & required)
+        )
+        row, row_pairs = candidates.pop(best)
+        selected.append(row)
+        required -= row_pairs
+    return selected
+
+
+def moe_parametrize(params, *, fixed=None, regular=None, pairwise=False, valid=None):
+    """``parametrize_product`` over the combinations of ``params`` that run on SM10x.
+
+    ``params`` maps argnames (or ``"a,b"`` groups) to values or ``pytest.param``
+    entries. Combinations that ``static_skip_reason`` (reading ``fixed`` for
+    run_moe_test arguments the test hard-codes) or ``valid`` rejects are never
+    generated. ``--full`` runs every remaining combination; the regular lane keeps
+    those ``regular`` accepts, reduced to a pairwise cover when ``pairwise`` is
+    True or a tuple of keys to cover jointly.
+    """
+    fixed = fixed or {}
+    groups = [tuple(name.strip() for name in key.split(",")) for key in params]
+    names = [name for group in groups for name in group]
+    axes = []
+    for group, entries in zip(groups, params.values(), strict=True):
+        axis = []
+        for entry in entries:
+            if isinstance(entry, ParameterSet):
+                # Rows are re-registered as plain values, so marks would be lost.
+                if entry.marks:
+                    raise ValueError(f"moe_parametrize does not support marks: {entry}")
+                values, entry_id = tuple(entry.values), entry.id
+            else:
+                values, entry_id = (entry,), None
+            assert len(values) == len(group), (group, entry)
+            axis.append((values, entry_id or "-".join(map(str, values))))
+        axes.append(axis)
+
+    cases, case_ids, rows, regular_rows = [], [], [], []
+    for row in itertools.product(*(range(len(axis)) for axis in axes)):
+        flat = tuple(v for axis, k in zip(axes, row, strict=True) for v in axis[k][0])
+        kwargs = dict(zip(names, flat, strict=True))
+        if not _runs_on_sm10x({**fixed, **kwargs}) or (valid and not valid(kwargs)):
+            continue
+        rows.append(row)
+        cases.append(flat if len(names) > 1 else flat[0])
+        case_ids.append("-".join(axis[k][1] for axis, k in zip(axes, row, strict=True)))
+        if regular is None or regular(kwargs):
+            regular_rows.append(row)
+    if pairwise:
+        # Keys named in ``pairwise`` count as one axis: all their combinations
+        # stay, each paired with every value of the other axes.
+        keys = list(params)
+        fused = [keys.index(key) for key in pairwise] if pairwise is not True else []
+        rest = [i for i in range(len(keys)) if i not in fused]
+        by_projection = {
+            (tuple(row[i] for i in fused), *(row[i] for i in rest)): row
+            for row in regular_rows
+        }
+        regular_rows = [by_projection[p] for p in _pairwise_cover(list(by_projection))]
+    regular_set = set(regular_rows)
+    regular_cases = [
+        (case,) for row, case in zip(rows, cases, strict=True) if row in regular_set
+    ]
+
+    if not cases:
+        return pytest.mark.parametrize(",".join(names), [])
+
+    def case_id(case):
+        return case_ids[cases.index(case[0])]
+
+    return parametrize_product(
+        {",".join(names): cases}, regular=regular_cases, ids=case_id
+    )
+
+
+def one_intermediate_size(preferred):
+    """Regular-lane filter: one intermediate size per routing config (``preferred``
+    when the config lists it, else its first compatible size)."""
+
+    def keep(kwargs):
+        compatible = kwargs["routing_config"]["compatible_intermediate_size"]
+        target = preferred if preferred in compatible else compatible[0]
+        return kwargs["intermediate_size"] == target
+
+    return keep
+
+
 RENORMALIZE_ZERO_HIDDEN_STATES = [
     pytest.param(True, id="ZeroHiddenStates"),
     pytest.param(False, id="RandomHiddenStates"),
@@ -3765,6 +3898,11 @@ RENORMALIZE_ZERO_HIDDEN_STATES = [
 RENORMALIZE_NUM_TOKENS = [8, 3072]
 RENORMALIZE_HIDDEN_SIZES = [1024]
 RENORMALIZE_INTERMEDIATE_SIZES = [1024, 768, 512, 384]
+# Regular lane: one size per routing config (768 = Qwen3-30B-A3B MoE), pairwise
+# over the other axes; --full runs every runnable combination.
+RENORMALIZE_REGULAR = one_intermediate_size(768)
+# Pairwise cover that keeps every (quant, layout, activation) kernel combination.
+RENORMALIZE_PAIRWISE = ("moe_impl", "weight_processing", "activation_type")
 
 RENORMALIZE_ROUTING_CONFIGS = [
     pytest.param(

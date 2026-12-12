@@ -116,10 +116,32 @@ accumulating more numerical error.
 ================================================================================
 """
 
+from itertools import product
+
 import pytest
 import torch
 
 from flashinfer.dsv3_ops import fused_topk_deepseek
+from tests.infra.test_helpers.parametrize import parametrize_product
+
+
+def _supported_routing(num_experts, n_group, topk_group, topk):
+    """The configurations the routing tests below run instead of skipping."""
+    if topk_group * n_group < topk or topk_group > n_group or topk > 8:
+        return False
+    if n_group > 1:
+        return num_experts / n_group <= 32 and num_experts / n_group * topk_group <= 128
+    return num_experts <= 384
+
+
+def _supported_replay_cases(axes):
+    """Every case of the replay tests' product that runs: the regular lane drops only skips."""
+    return [
+        case
+        for case in product(*axes)
+        if _supported_routing(case[1], case[3], case[4], case[2])
+    ]
+
 
 # from flashinfer.utils import get_compute_capability
 
@@ -703,13 +725,48 @@ def test_zero_tokens_launch_nothing(
     assert int(torch.ones(4, device="cuda").sum().item()) == 4
 
 
-@pytest.mark.parametrize("num_tokens", [1, 8, 16, 64])
-@pytest.mark.parametrize("num_experts", [256, 384])
-@pytest.mark.parametrize("topk", [1, 2, 4, 8])
-@pytest.mark.parametrize("n_group", [1, 2, 4, 8])
-@pytest.mark.parametrize("topk_group", [1, 2, 4, 8])
-@pytest.mark.parametrize("data_type", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("bias_type", [torch.float32, torch.float16, torch.bfloat16])
+_ROUTING_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def _routing_op_regular_cases(axes):
+    # Each score x bias dtype pair is its own kernel instantiation: all nine run on
+    # the DeepSeek-V3 config (256, 8 groups, 4, top-8) and the > 128-expert
+    # single-group kernel (the <= 128 one runs in the backend-correctness test).
+    # The other group/top-k values are runtime arguments of the grouped kernel:
+    # fp32 (what SGLang passes) and bf16.
+    tokens = axes[0]
+    cases = []
+    for num_experts, n_group, topk_group, topk in (
+        (256, 8, 4, 8),
+        (256, 1, 1, 1),
+        (384, 1, 1, 1),
+    ):
+        for data_type, bias_type in product(_ROUTING_DTYPES, repeat=2):
+            token = tokens[len(cases) % len(tokens)]
+            cases.append(
+                (token, num_experts, topk, n_group, topk_group, data_type, bias_type)
+            )
+    for topk_group, topk in product((1, 2, 4), (1, 2, 4, 8)):
+        if (topk_group, topk) == (4, 8):
+            continue
+        for dtype in (torch.float32, torch.bfloat16):
+            token = tokens[len(cases) % len(tokens)]
+            cases.append((token, 256, topk, 8, topk_group, dtype, dtype))
+    return cases
+
+
+@parametrize_product(
+    {
+        "num_tokens": [1, 8, 16, 64],
+        "num_experts": [256, 384],
+        "topk": [1, 2, 4, 8],
+        "n_group": [1, 2, 4, 8],
+        "topk_group": [1, 2, 4, 8],
+        "data_type": _ROUTING_DTYPES,
+        "bias_type": _ROUTING_DTYPES,
+    },
+    regular=_routing_op_regular_cases,
+)
 def test_dsv3_fused_routing_op(
     num_tokens, num_experts, topk, n_group, topk_group, data_type, bias_type
 ):
@@ -821,12 +878,17 @@ def test_single_group_topk_ignores_stale_intermediate_slots(num_experts, data_ty
     assert torch.allclose(values.float(), torch.ones(num_tokens, 1, device="cuda"))
 
 
-@pytest.mark.parametrize("num_tokens", [1, 8, 64])
-@pytest.mark.parametrize("num_experts", [256])
-@pytest.mark.parametrize("topk", [1, 4, 8])
-@pytest.mark.parametrize("n_group", [1, 8])
-@pytest.mark.parametrize("topk_group", [1, 4])
-@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.float16])
+@parametrize_product(
+    {
+        "num_tokens": [1, 8, 64],
+        "num_experts": [256],
+        "topk": [1, 4, 8],
+        "n_group": [1, 8],
+        "topk_group": [1, 4],
+        "data_type": [torch.bfloat16, torch.float16],
+    },
+    regular=_supported_replay_cases,
+)
 def test_routing_replay_out_extended(
     num_tokens, num_experts, topk, n_group, topk_group, data_type
 ):
@@ -907,12 +969,17 @@ def test_routing_replay_out_extended(
     torch.testing.assert_close(topk_indices, topk_indices_no_replay)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 7, 32])
-@pytest.mark.parametrize("num_experts", [256])
-@pytest.mark.parametrize("topk", [1, 4, 8])
-@pytest.mark.parametrize("n_group", [1, 8])
-@pytest.mark.parametrize("topk_group", [1, 4])
-@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.float16])
+@parametrize_product(
+    {
+        "num_tokens": [1, 7, 32],
+        "num_experts": [256],
+        "topk": [1, 4, 8],
+        "n_group": [1, 8],
+        "topk_group": [1, 4],
+        "data_type": [torch.bfloat16, torch.float16],
+    },
+    regular=_supported_replay_cases,
+)
 def test_routing_replay_out(
     num_tokens, num_experts, topk, n_group, topk_group, data_type
 ):
@@ -1053,31 +1120,67 @@ def _routing_inputs(profile, num_tokens, num_experts, score_dtype, bias_dtype, s
     return scores.to(score_dtype).contiguous(), bias.to(bias_dtype).contiguous()
 
 
-_ROUTING_CONFIGS = [
-    pytest.param(256, 8, 4, 8, id="grouped-k8g4"),
-    pytest.param(128, 4, 2, 4, id="grouped-general"),
-    pytest.param(96, 3, 2, 5, id="grouped-odd"),
-    pytest.param(128, 1, 1, 1, id="single128"),
-    pytest.param(256, 1, 1, 1, id="single256"),
-    pytest.param(384, 1, 1, 1, id="single384"),
-]
+_ROUTING_CONFIGS = {
+    (256, 8, 4, 8): "grouped-k8g4",
+    (128, 4, 2, 4): "grouped-general",
+    (96, 3, 2, 5): "grouped-odd",
+    (128, 1, 1, 1): "single128",
+    (256, 1, 1, 1): "single256",
+    (384, 1, 1, 1): "single384",
+}
+_DTYPE_NAMES = {torch.float32: "f32", torch.bfloat16: "bf16", torch.float16: "f16"}
 _ROUTING_DTYPE_PAIRS = [
-    pytest.param(torch.float32, torch.float32, id="f32-f32"),
-    pytest.param(torch.float32, torch.bfloat16, id="f32-bf16"),
-    pytest.param(torch.bfloat16, torch.bfloat16, id="bf16-bf16"),
-    pytest.param(torch.bfloat16, torch.float32, id="bf16-f32"),
-    pytest.param(torch.float16, torch.float16, id="f16-f16"),
-    pytest.param(torch.float16, torch.bfloat16, id="f16-bf16"),
-    pytest.param(torch.bfloat16, torch.float16, id="bf16-f16"),
-    pytest.param(torch.float32, torch.float16, id="f32-f16"),
-    pytest.param(torch.float16, torch.float32, id="f16-f32"),
+    (torch.float32, torch.float32),
+    (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.bfloat16, torch.float32),
+    (torch.float16, torch.float16),
+    (torch.float16, torch.bfloat16),
+    (torch.bfloat16, torch.float16),
+    (torch.float32, torch.float16),
+    (torch.float16, torch.float32),
 ]
+_LARGE_T_DTYPE_PAIRS = [
+    (torch.float32, torch.float32),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.float16, torch.float32),
+]
+_ROUTING_PROFILES = ["randn", "reallike", "tie", "extreme"]
 
 
-@pytest.mark.parametrize("profile", ["randn", "reallike", "tie", "extreme"])
-@pytest.mark.parametrize("num_tokens", [1, 64, 4096, 65536])
-@pytest.mark.parametrize("score_dtype,bias_dtype", _ROUTING_DTYPE_PAIRS)
-@pytest.mark.parametrize("num_experts,n_group,topk_group,topk", _ROUTING_CONFIGS)
+def _cake_vs_default_regular_cases(axes):
+    # Every (config, profile) at T=64 with the dtype pairs rotated (all nine run),
+    # T=1 (the non-PDL launch) per config, and each config once at 4096 and 65536.
+    configs, pairs, _, profiles = axes
+    cases = [
+        (config, pairs[i % len(pairs)], 64, profile)
+        for i, (config, profile) in enumerate(product(configs, profiles))
+    ]
+    for i, config in enumerate(configs):
+        cases.append((config, pairs[(i + 3) % len(pairs)], 1, profiles[i % 4]))
+        large = _LARGE_T_DTYPE_PAIRS
+        cases.append((config, large[i % 3], 65536, profiles[i % 4]))
+        cases.append((config, large[(i + 1) % 3], 4096, profiles[(i + 2) % 4]))
+    return cases
+
+
+@parametrize_product(
+    {
+        "num_experts,n_group,topk_group,topk": list(_ROUTING_CONFIGS),
+        "score_dtype,bias_dtype": _ROUTING_DTYPE_PAIRS,
+        "num_tokens": [1, 64, 4096, 65536],
+        "profile": _ROUTING_PROFILES,
+    },
+    regular=_cake_vs_default_regular_cases,
+    ids=lambda case: "-".join(
+        (
+            _ROUTING_CONFIGS[case[0]],
+            *(_DTYPE_NAMES[dtype] for dtype in case[1]),
+            str(case[2]),
+            case[3],
+        )
+    ),
+)
 def test_cake_backend_matches_default(
     num_experts, n_group, topk_group, topk, score_dtype, bias_dtype, num_tokens, profile
 ):
