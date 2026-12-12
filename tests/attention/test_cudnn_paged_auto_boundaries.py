@@ -671,51 +671,67 @@ def test_precompile_covers_later_requests():
     assert compiled_cache.stats()["misses"] == misses
 
 
-def test_shipped_bundle_seeds_an_empty_compiled_cache(tmp_path, monkeypatch):
+def test_shipped_bundle_seeds_an_empty_compiled_cache(tmp_path):
     """A cuDNN-FE bundle in a jit-cache directory serves a fresh compiled cache: the first request compiles nothing."""
     _skip_unless_blackwell_runtime()
     if not cudnn_prefill._cudnn_supports_device_split_count():
         pytest.skip("requires cuDNN-FE with SPLIT_KV_RUNTIME")
-    from cudnn.frost import compiled_cache
+    import json
+    import os
+    import subprocess
+    import sys
 
     from flashinfer.cudnn import aot_bundle
-    from flashinfer.jit import env as jit_env
 
     config = (32, 8, 128, 16)
     assert (
         aot_bundle.build_cudnn_frontend_bundle(tmp_path / "aot", configs=(config,)) > 0
     )
-    previous = compiled_cache.get_cache_dir()
-    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_DIRS", (tmp_path / "aot",))
-    aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
-    compiled_cache.set_cache_dir(tmp_path / "fresh")
-    compiled_cache.clear_memo()
-    try:
-        assert aot_bundle.seed_cudnn_frontend_bundles() > 0
-        misses = compiled_cache.stats()["misses"]
-        hq, hk, dim, page = config
-        dtype = torch.bfloat16
-        kv = torch.randn(1024, 2, hk, page, dim, device="cuda", dtype=dtype)
-        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            torch.empty(256 << 20, dtype=torch.uint8, device="cuda"),
-            "HND",
-            backend="auto",
-        )
-        w.plan(
-            torch.tensor([0, 40, 104], dtype=torch.int32),
-            torch.tensor([0, 600, 1000], dtype=torch.int32),
-            torch.arange(1000, device="cuda", dtype=torch.int32),
-            torch.tensor([7, 16], dtype=torch.int32),
-            hq,
-            hk,
-            dim,
-            page,
-            causal=True,
-            q_data_type=dtype,
-        )
-        w.run(torch.randn(104, hq, dim, device="cuda", dtype=dtype), kv)
-        assert compiled_cache.stats()["misses"] == misses
-    finally:
-        compiled_cache.set_cache_dir(previous)
-        compiled_cache.clear_memo()
-        aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
+    # A fresh process: a graph this process already built would be served from
+    # its in-process caches without reaching the compiled cache.
+    code = """
+import json, pathlib, sys, torch
+import flashinfer
+from cudnn.frost import compiled_cache
+from flashinfer.cudnn import aot_bundle
+from flashinfer.jit import env as jit_env
+
+jit_env.FLASHINFER_AOT_DIRS = (pathlib.Path(sys.argv[1]),)
+hq, hk, dim, page = json.loads(sys.argv[2])
+seeded = aot_bundle.seed_cudnn_frontend_bundles(torch.cuda.current_device())
+before = compiled_cache.stats()
+dtype = torch.bfloat16
+kv = torch.randn(1024, 2, hk, page, dim, device="cuda", dtype=dtype)
+w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+    torch.empty(256 << 20, dtype=torch.uint8, device="cuda"), "HND", backend="auto"
+)
+w.plan(
+    torch.tensor([0, 40, 104], dtype=torch.int32),
+    torch.tensor([0, 600, 1000], dtype=torch.int32),
+    torch.arange(1000, device="cuda", dtype=torch.int32),
+    torch.tensor([7, 16], dtype=torch.int32),
+    hq, hk, dim, page, causal=True, q_data_type=dtype,
+)
+w.run(torch.randn(104, hq, dim, device="cuda", dtype=dtype), kv)
+torch.cuda.synchronize()
+after = compiled_cache.stats()
+print(json.dumps(dict(
+    backend=w._backend,
+    seeded=seeded,
+    hits=after["hits"] - before["hits"],
+    misses=after["misses"] - before["misses"],
+)))
+"""
+    env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=str(tmp_path / "fresh"))
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "aot"), json.dumps(config)],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    counts = json.loads(result.stdout.strip().splitlines()[-1])
+    assert counts["backend"] == "cudnn"
+    assert counts["seeded"] > 0
+    assert counts["hits"] > 0
+    assert counts["misses"] == 0
