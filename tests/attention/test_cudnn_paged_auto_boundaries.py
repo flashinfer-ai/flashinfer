@@ -318,6 +318,35 @@ def test_owned_block_table_budget():
     wrapper.plan(*args, **kwargs)
     assert wrapper._backend == "fa2"
     assert wrapper._cudnn_block_tables is None
+    # A short-chunk class reserves every class row; admission charges them all.
+    if not cudnn_prefill._cudnn_supports_device_split_count():
+        return
+    batch, nq, nk = 2, 64, 8192
+    pages = nk // page
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = max(
+        cudnn_prefill.cudnn_class_batch(batch, q, hq, hk, sms) for q in (64, 128)
+    )
+    assert rows > 4
+    width = 2 * _CUDNN_OWNED_BLOCK_TABLE_BYTES // (4 * rows)
+    args = (
+        torch.arange(batch + 1, dtype=torch.int32) * nq,
+        torch.arange(batch + 1, dtype=torch.int32) * pages,
+        torch.arange(batch * pages, device="cuda", dtype=torch.int32),
+        torch.full((batch,), page, dtype=torch.int32),
+        hq,
+        hk,
+        dim,
+        page,
+    )
+    kwargs["seq_lens"] = torch.full((batch,), nk, dtype=torch.int32)
+    wrapper = _graph_wrapper(batch, width)
+    wrapper.plan(*args, **kwargs)
+    assert wrapper._backend == "fa2"
+    wrapper = _graph_wrapper(batch, width // 4)
+    wrapper.plan(*args, **kwargs)
+    assert wrapper._backend == "cudnn"
+    assert wrapper._cudnn_block_tables.shape[0] == rows
 
 
 @pytest.mark.parametrize(

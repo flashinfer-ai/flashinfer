@@ -4213,6 +4213,29 @@ class BatchPrefillWithPagedKVCacheWrapper:
     #: batch-invariant class names its kind here
     _BATCH_INVARIANT_KIND = "prefill"
 
+    def _cudnn_reserved_rows(
+        self,
+        batch_size: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim_qk: int,
+        head_dim_vo: int,
+    ) -> int:
+        """Rows a CUDA-graph wrapper's owned cuDNN buffers hold: every short-chunk
+        class its fixed batch can reach, so no replan moves a captured pointer."""
+        if not (
+            self.is_cuda_graph_enabled
+            and head_dim_qk == head_dim_vo == 128
+            and get_compute_capability(self.device) in ((10, 0), (10, 3))
+            and _cudnn_supports_device_split_count()
+        ):
+            return batch_size
+        sms = get_device_sm_count(self.device)
+        return max(
+            cudnn_class_batch(batch_size, q_bound, num_qo_heads, num_kv_heads, sms)
+            for q_bound in (64, 128)
+        )
+
     @flashinfer_api
     def __init__(
         self,
@@ -5722,13 +5745,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     not self.is_cuda_graph_enabled
                     or self._qo_indptr_buf.dtype == torch.int32
                 )
-                # A captured wrapper without caller block tables owns one row per
-                # request, as wide as the padded reserved-index capacity or the
-                # declared KV bucket, whichever is larger.
+                # A captured wrapper without caller block tables owns a row per
+                # reserved class row, as wide as the padded reserved-index
+                # capacity or the declared KV bucket, whichever is larger.
                 and (
                     not self.is_cuda_graph_enabled
                     or block_tables is not None
-                    or batch_size
+                    or self._cudnn_reserved_rows(
+                        batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
+                    )
                     * max(
                         1
                         << max(self._paged_kv_indices_buf.numel() - 1, 0).bit_length(),
@@ -5921,22 +5946,19 @@ class BatchPrefillWithPagedKVCacheWrapper:
             and head_dim_qk == head_dim_vo == 128
             and _cudnn_supports_device_split_count()
         ):
-
-            def class_batch(q_bound: int) -> int:
-                return cudnn_class_batch(
+            if self._cudnn_paged_bounds is not None and block_tables is None:
+                cudnn_batch = cudnn_class_batch(
                     batch_size,
-                    q_bound,
+                    self._cudnn_paged_bounds[0],
                     num_qo_heads,
                     num_kv_heads,
                     get_device_sm_count(self.device),
                 )
-
-            if self._cudnn_paged_bounds is not None and block_tables is None:
-                cudnn_batch = class_batch(self._cudnn_paged_bounds[0])
-            cudnn_rows = (
-                max(cudnn_batch, class_batch(64), class_batch(128))
-                if self.is_cuda_graph_enabled
-                else cudnn_batch
+            cudnn_rows = max(
+                cudnn_batch,
+                self._cudnn_reserved_rows(
+                    batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
+                ),
             )
 
         # Resolve auto before staging backend-specific metadata. A cuDNN call
