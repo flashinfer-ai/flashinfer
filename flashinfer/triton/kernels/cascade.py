@@ -5,20 +5,23 @@ import triton.language as tl  # type: ignore[import]
 @triton.jit
 def state_merge(o, m, d, other_o, other_m, other_d):
     m_max = tl.maximum(m, other_m)
-    d = d * tl.exp2(m - m_max) + other_d * tl.exp2(other_m - m_max)
-    o = o * tl.exp2(m - m_max) + other_o * tl.exp2(other_m - m_max)
+    # Guard (-inf) - (-inf) = NaN when merging empty states (matches CUDA state_t::merge).
+    f1 = tl.exp2(tl.where(m == float("-inf"), float("-inf"), m - m_max))
+    f2 = tl.exp2(tl.where(other_m == float("-inf"), float("-inf"), other_m - m_max))
+    d = d * f1 + other_d * f2
+    o = o * f1 + other_o * f2
     return o, m_max, d
 
 
 @triton.jit
 def state_normalize(o, m, d):
-    o = o / d
+    o = tl.where(d > 0.0, o / d, 0.0)
     return o, m, d
 
 
 @triton.jit
 def state_get_lse(o, m, d):
-    return m + tl.log2(d)
+    return tl.where(d > 0.0, m + tl.log2(d), float("-inf"))
 
 
 @triton.jit
@@ -54,7 +57,7 @@ def merge_state_kernel(
             if s_merged_ptr:
                 tl.store(
                     s_merged_ptr + pos * num_heads + head_idx,
-                    tl.log2(d) + s_max,
+                    state_get_lse(v_merged, s_max, d),
                 )
 
 
@@ -79,10 +82,13 @@ def merge_state_in_place_kernel(
         s_val = tl.load(s_ptr + pos * num_heads + head_idx)
         s_other_val = tl.load(s_other_ptr + pos * num_heads + head_idx)
         s_max = tl.maximum(s_val, s_other_val)
-        s_val = tl.exp2(s_val - s_max)
-        s_other_val = tl.exp2(s_other_val - s_max)
-        scale = s_val / (s_val + s_other_val)
-        other_scale = s_other_val / (s_val + s_other_val)
+        s_val = tl.exp2(tl.where(s_val == float("-inf"), float("-inf"), s_val - s_max))
+        s_other_val = tl.exp2(
+            tl.where(s_other_val == float("-inf"), float("-inf"), s_other_val - s_max)
+        )
+        d_sum = s_val + s_other_val
+        scale = tl.where(d_sum > 0.0, s_val / d_sum, 0.0)
+        other_scale = tl.where(d_sum > 0.0, s_other_val / d_sum, 0.0)
         for tx in tl.range(bdx):
             offset = (pos * num_heads + head_idx) * head_dim + tx
             v_vec = tl.load(v_ptr + offset)
@@ -92,7 +98,7 @@ def merge_state_in_place_kernel(
         if s_ptr:
             tl.store(
                 s_ptr + pos * num_heads + head_idx,
-                tl.log2(s_val + s_other_val) + s_max,
+                tl.where(d_sum > 0.0, tl.log2(d_sum) + s_max, float("-inf")),
             )
 
 
@@ -112,7 +118,7 @@ def merge_states_kernel(
 
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
-            o, m, d = 0.0, -5e4, 1.0
+            o, m, d = 0.0, float("-inf"), 0.0
             for iter in tl.range(num_index_sets):
                 s = tl.load(
                     s_ptr + (pos * num_index_sets + iter) * num_heads + head_idx
@@ -146,7 +152,7 @@ def variable_length_merge_states_kernel(
     pos = tl.program_id(axis=0)
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
-            o, m, d = 0.0, -5e4, 1.0
+            o, m, d = 0.0, float("-inf"), 0.0
             for iter in tl.range(tl.load(indptr + pos), tl.load(indptr + pos + 1)):
                 iter_i64 = iter.to(tl.int64)
                 s = tl.load(s_ptr + iter_i64 * num_heads + head_idx)
