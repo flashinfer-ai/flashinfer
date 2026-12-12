@@ -2,14 +2,11 @@
 """Publish a response-only internal /bot run gate without posting PR comments."""
 
 import argparse
-import ast
 import base64
-from contextlib import closing
 import copy
 from dataclasses import dataclass
 import hashlib
 import html
-import io
 import json
 import os
 from pathlib import Path
@@ -17,7 +14,6 @@ import re
 import subprocess
 import sys
 import time
-import tokenize
 
 from ai_test_scope import (
     EVIDENCE_PROMPT,
@@ -28,27 +24,15 @@ from ai_test_scope import (
     _public_prose,
     _remaining,
 )
-from gpu_impact import (
-    EXEMPT_CLASSIFICATIONS,
-    changed_paths,
-    is_documentation,
-    is_experimental,
-)
+from bot_run_rules import classify_deterministic
+from gpu_impact import EXEMPT_CLASSIFICATIONS
 
-# The required merge gate is a commit status. GitHub Actions cannot attach an
-# API-created check run to this workflow's check suite: pull_request_target and
-# issue_comment runs belong to the default-branch SHA, so GitHub files a check
-# run on the PR head under an arbitrary other workflow. A status is listed by its
-# context alone, like `API compatibility`.
+# The required merge gate is a single commit status on the PR head whose
+# Details link opens this workflow run's Actions Summary. No separate check run
+# is created.
 STATUS_CONTEXT = "Bot Run Request Check"
-# The check run keeps the full details and the cached analysis.
-CHECK_NAME = "Bot run request details"
-# Check runs published under the status name before the move. Their conclusion
-# is mirrored so a stale result cannot disagree with the status of that name.
-LEGACY_CHECK_NAME = STATUS_CONTEXT
 BOT_ID = 236526959  # Stable GitHub account ID; never rely on copied display text.
 PUBLIC_NOTE = "<!-- flashinfer-bot:ci-bot-commands-note -->"
-VERSION = "bot-run-request-v1"
 # Python source is compared locally and does not consume model context.
 MAX_PYTHON_DOC_SOURCE_BYTES = 1_000_000
 
@@ -316,7 +300,7 @@ def evaluate_impact(comments, analyze):
 
 
 class PublicationBaseError(TargetSelectionError):
-    """Base verification stopped publication before the Check API write."""
+    """Base verification stopped publication before the commit-status write."""
 
     def __init__(self, message, *, changed=False):
         super().__init__(message)
@@ -324,6 +308,12 @@ class PublicationBaseError(TargetSelectionError):
 
 
 class Client(GitHub):
+    def run_url(self):
+        run = os.getenv("GITHUB_RUN_ID")
+        if not run:
+            return None
+        return f"https://github.com/{self.repository}/actions/runs/{int(run)}"
+
     def get_pr_files_at(self, pr, base_sha):
         head_sha = pr["head"]["sha"]
         if not all(
@@ -451,72 +441,55 @@ class Client(GitHub):
             if len(batch) < 100:
                 return items
         raise TargetSelectionError(
-            "GitHub comment/check history exceeds 100 pages; evidence is incomplete"
+            "GitHub comment history exceeds 100 pages; evidence is incomplete"
         )
 
     def comments(self, number):
         return self.pages(f"repos/{self.repository}/issues/{number}/comments")
 
-    def checks(self, sha):
-        return self.pages(
-            f"repos/{self.repository}/commits/{sha}/check-runs?filter=all", "check_runs"
+    def latest_status(self, pr):
+        # Statuses are returned newest-first; stop on the first page with a match.
+        endpoint = f"repos/{self.repository}/commits/{pr['head']['sha']}/statuses"
+        for page in range(1, 101):
+            batch = self.request(f"{endpoint}?per_page=100&page={page}")
+            matching = [
+                item
+                for item in batch
+                if item.get("context") == STATUS_CONTEXT
+                and (item.get("creator") or {}).get("login") == "github-actions[bot]"
+            ]
+            if matching:
+                return max(matching, key=lambda item: item.get("id", 0))
+            if len(batch) < 100:
+                return None
+        return None
+
+    def shared_head(self, pr):
+        pulls = self.pages(f"repos/{self.repository}/pulls?state=open&base=main")
+        return any(
+            other.get("number") != pr["number"]
+            and (other.get("head") or {}).get("sha") == pr["head"]["sha"]
+            for other in pulls
         )
 
-    def begin(self, pr, check_id=None):
-        data = {
-            "name": CHECK_NAME,
-            "status": "in_progress",
-            "external_id": f"{VERSION}:{pr['number']}",
-            "output": {
-                "title": "Checking bot run request",
-                "summary": "Reading existing bot responses and exemption evidence.",
-            },
-        }
-        if check_id:
-            return self.request(
-                f"repos/{self.repository}/check-runs/{int(check_id)}", "PATCH", data
-            )["id"]
-        data["head_sha"] = pr["head"]["sha"]
-        return self.request(f"repos/{self.repository}/check-runs", "POST", data)["id"]
-
-    def publish(self, pr, result, check_id=None, base_sha=None):
-        data = {
-            "name": CHECK_NAME,
-            "status": "completed",
-            "conclusion": result.conclusion,
-            "external_id": f"{VERSION}:{pr['number']}",
-            "output": {
-                "title": result.title,
-                "summary": result.summary,
-                "text": json.dumps(
-                    {
-                        "reason": result.reason,
-                        "analysis": result.analysis,
-                        "base_sha": base_sha,
-                        "version": analysis_version(),
-                    }
-                ),
-            },
-        }
-        run = os.getenv("GITHUB_RUN_ID")
-        if run:
-            data["details_url"] = (
-                f"https://github.com/{self.repository}/actions/runs/{int(run)}"
-            )
-        method = "PATCH" if check_id else "POST"
-        endpoint = f"repos/{self.repository}/check-runs"
-        if check_id:
-            endpoint += f"/{int(check_id)}"
-        else:
-            data["head_sha"] = pr["head"]["sha"]
-
-        if base_sha is not None and result.reason not in {
-            "stale_evaluation",
-            "evidence_error",
-        }:
-            # The Checks API cannot condition a head Check write on the base
-            # ref. Recheck after preparing the payload to minimize the remaining
-            # window between the ref read and the Check write.
+    def set_status(
+        self,
+        pr,
+        state,
+        description,
+        target_url=None,
+        *,
+        base_sha=None,
+        verify_base=False,
+    ):
+        data = {"state": state, "context": STATUS_CONTEXT}
+        data["description"] = description[:140]
+        if target_url:
+            data["target_url"] = target_url
+        if verify_base and base_sha is not None:
+            # The Statuses API cannot condition a head status write on the base
+            # ref. Recheck immediately before posting to minimize the window
+            # between the ref read and the status write.
             try:
                 current_base = self.get_current_base_sha(pr)
             except TargetSelectionError as error:
@@ -525,139 +498,75 @@ class Client(GitHub):
                 raise PublicationBaseError(
                     "Base changed before publication", changed=True
                 )
-
-        return self.request(endpoint, method, data)
-
-    def set_status(self, pr, state, description, target_url=None):
-        data = {"state": state, "context": STATUS_CONTEXT}
-        data["description"] = description[:140]
-        if target_url:
-            data["target_url"] = target_url
         return self.request(
             f"repos/{self.repository}/statuses/{pr['head']['sha']}", "POST", data
         )
 
-    def mirror_legacy(self, check_id, result):
-        data = {
-            "status": "completed",
-            "conclusion": result.conclusion,
-            "output": {
-                "title": result.title,
-                "summary": f"Moved to the `{STATUS_CONTEXT}` commit status, "
-                f"with details in the `{CHECK_NAME}` check.",
-            },
-        }
-        return self.request(
-            f"repos/{self.repository}/check-runs/{int(check_id)}", "PATCH", data
-        )
-
-
-def analysis_version():
-    digest = hashlib.sha256()
-    for name in (
-        "ai_test_scope.py",
-        "gpu_impact.py",
-        "scope_evidence.py",
-        "check_bot_run_request.py",
-    ):
-        digest.update(Path(__file__).with_name(name).read_bytes())
-    digest.update(os.getenv("CI_BOT_TARGET_MODEL", "default").encode())
-    return digest.hexdigest()
-
-
-def cached_analysis(checks, pr, base_sha):
-    for item in sorted(checks, key=lambda check: check["id"], reverse=True):
-        if (
-            item.get("app", {}).get("slug") != "github-actions"
-            or item.get("external_id") != f"{VERSION}:{pr['number']}"
-        ):
-            continue
-        try:
-            stored = json.loads(item["output"]["text"])
-            if (
-                stored["base_sha"] == base_sha
-                and stored["version"] == analysis_version()
-                and isinstance(stored.get("analysis"), dict)
-                and stored["analysis"].get("classification")
-                in EXEMPT_CLASSIFICATIONS | {"gpu_required"}
-            ):
-                return stored["analysis"]
-        except (KeyError, TypeError, ValueError):
-            continue
-    return None
-
-
-def python_documentation_change(before, after):
-    def comparable(source):
-        tree = ast.parse(source, type_comments=True)
-        docstring_containers = (
-            ast.Module,
-            ast.ClassDef,
-            ast.FunctionDef,
-            ast.AsyncFunctionDef,
-        )
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, docstring_containers)
-                and ast.get_docstring(node) is not None
-            ):
-                node.body.pop(0)
-        if isinstance(source, str):
-            source = source.encode()
-        directives = [
-            token.string
-            for token in tokenize.tokenize(io.BytesIO(source).readline)
-            if token.type == tokenize.COMMENT
-            and re.match(
-                r"#\s*(?:!|///|.*coding[:=]|(?:type|noqa|ruff|fmt|pragma|cython|pyright|mypy|doctest)\b)",
-                token.string,
-                re.IGNORECASE,
-            )
-        ]
-        return ast.dump(tree), directives
-
-    try:
-        return comparable(before) == comparable(after)
-    except (SyntaxError, UnicodeError, ValueError, tokenize.TokenError):
-        return False
-
 
 def docs_only(changed, expected_count, read_python_sources=None):
-    if not changed or len(changed) != expected_count:
-        return False
-    python_paths = set()
-    for item in changed:
-        if all(is_documentation(path) for path in changed_paths(item)):
-            continue
-        path = item["filename"]
-        if (
-            not path.endswith(".py")
-            or item.get("status") != "modified"
-            or item.get("previous_filename")
-        ):
-            return False
-        python_paths.add(path)
-    if not python_paths:
-        return True
-    if read_python_sources is None:
-        return False
-    matched = set()
-    # Close the generator on an executable change so its temporary read budget is restored.
-    with closing(read_python_sources(python_paths)) as sources:
-        for path, (before, after) in sources:
-            if not python_documentation_change(before, after):
-                return False
-            matched.add(path)
-    return matched == python_paths
+    decision = classify_deterministic(changed, expected_count, read_python_sources)
+    return bool(decision and decision["classification"] == "docs_only")
 
 
-def experimental_only(changed, expected_count):
-    if not changed or len(changed) != expected_count:
-        return False
-    paths = [path for item in changed for path in changed_paths(item)]
-    return any(is_experimental(path) for path in paths) and all(
-        is_experimental(path) or is_documentation(path) for path in paths
+def shared_head_result():
+    return Result(
+        "failure",
+        "shared_head",
+        "Head commit is shared by multiple open PRs",
+        "Multiple open PRs targeting main share this head commit; push a distinct commit before retrying.",
     )
+
+
+def _comment_only_result(client, pr, comments):
+    """Handle comment events without re-running source/LLM analysis when possible.
+
+    Returns (Result, should_write) or None to fall back to full evaluation.
+    """
+    existing = client.latest_status(pr)
+    if not isinstance(existing, dict):
+        return None
+    state = existing.get("state")
+    description = existing.get("description") or ""
+    if state == "success":
+        if client.shared_head(pr):
+            return shared_head_result(), True
+        return (
+            Result(
+                "success",
+                "existing_status_preserved",
+                description or "Bot run not required",
+                "Existing passing status preserved on comment event; no source or LLM re-analysis needed.",
+            ),
+            False,
+        )
+    if state == "failure" and description in {
+        "Bot run required",
+        "Waiting for flashinfer-bot",
+        "Unable to determine GPU impact",
+    }:
+        command = next(
+            (
+                item
+                for item in reversed(comments)
+                if is_run_command(item.get("body", ""))
+            ),
+            None,
+        )
+        if command:
+            title, reason = "Waiting for flashinfer-bot", "waiting_for_bot"
+            summary = (
+                "Detected "
+                + evidence_link(command, "/bot run command")
+                + "; waiting for the bot response."
+            )
+        elif description == "Unable to determine GPU impact":
+            title, reason = "Unable to determine GPU impact", "unknown"
+            summary = "No exemption could be established. Comment `/bot run` and wait for the internal bot response."
+        else:
+            title, reason = "Bot run required", "command_missing"
+            summary = "GPU-related changes: comment `/bot run` and wait for `flashinfer-bot` to reply."
+        return Result("failure", reason, title, summary), description != title
+    return None
 
 
 def stale_result(will_retry):
@@ -683,61 +592,53 @@ def evidence_error(error):
     )
 
 
-def run_pr(client, number):
+def run_pr(
+    client,
+    number,
+    *,
+    event_name="",
+    comment_action="",
+    comment_author_id=None,
+):
+    comment_only = event_name == "issue_comment" and not (
+        comment_action in ("edited", "deleted") and comment_author_id == BOT_ID
+    )
     for attempt in range(2):
         pr = copy.deepcopy(client.get_pr_details(number))
         if pr["state"] != "open" or pr["base"]["ref"] != "main":
             return None
-        checks = client.checks(pr["head"]["sha"])
-        owned = [
-            item
-            for item in checks
-            if item.get("app", {}).get("slug") == "github-actions"
-            and item.get("external_id") == f"{VERSION}:{number}"
-            and item.get("name") == CHECK_NAME
-        ]
-        legacy = [
-            item["id"]
-            for item in checks
-            if item.get("app", {}).get("slug") == "github-actions"
-            and item.get("external_id") == f"{VERSION}:{number}"
-            and item.get("name") == LEGACY_CHECK_NAME
-        ]
-        existing_id = max((item["id"] for item in owned), default=None)
-        existing_id = client.begin(pr, existing_id)
-        client.set_status(pr, "pending", "Checking bot run request")
+        run_url = client.run_url()
+        pending_written = False
+        if not comment_only:
+            client.set_status(pr, "pending", "Checking bot run request", run_url)
+            pending_written = True
         base_sha = None
         retry = False
+        should_write = True
         try:
             comments = client.comments(number)
             result = bot_response_result(comments)
+            if result is None and comment_only:
+                fast = _comment_only_result(client, pr, comments)
+                if fast is not None:
+                    result, should_write = fast
             if result is None:
+                if not pending_written:
+                    client.set_status(
+                        pr, "pending", "Checking bot run request", run_url
+                    )
+                    pending_written = True
                 base_sha = client.get_current_base_sha(pr)
-                saved = cached_analysis(owned, pr, base_sha)
 
                 def analyze():
-                    if saved:
-                        return saved
                     changed = client.get_pr_files_at(pr, base_sha)
-                    kind = None
-                    if docs_only(
+                    deterministic = classify_deterministic(
                         changed,
                         pr.get("changed_files"),
                         lambda paths: client.python_sources_at(pr, base_sha, paths),
-                    ):
-                        kind = "docs_only"
-                        reason = "Only documentation, comments, or docstrings changed."
-                    elif experimental_only(changed, pr.get("changed_files")):
-                        kind = "experimental_only"
-                        reason = "Changes are confined to experimental paths and documentation."
-                    if kind:
-                        return {
-                            "classification": kind,
-                            "reason": reason,
-                            "evidence_paths": [item["filename"] for item in changed],
-                            "case_gap": "",
-                            "targets": [],
-                        }
+                    )
+                    if deterministic is not None:
+                        return deterministic
                     root = Path(__file__).resolve().parents[3]
                     return analyze_gpu_impact(
                         PinnedPRSource(client, pr, base_sha, changed),
@@ -746,48 +647,67 @@ def run_pr(client, number):
                     )
 
                 result = evaluate_impact(comments, analyze)
-            latest = client.get_pr_details(number)
-            fresh = (
-                latest["head"]["sha"] == pr["head"]["sha"]
-                and latest["base"]["ref"] == pr["base"]["ref"]
-                and latest["state"] == "open"
-            )
-            if not fresh:
-                retry = latest["state"] == "open" and latest["base"]["ref"] == "main"
-                result = stale_result(attempt == 0 and retry)
+            if should_write:
+                latest = client.get_pr_details(number)
+                fresh = (
+                    latest["head"]["sha"] == pr["head"]["sha"]
+                    and latest["base"]["ref"] == pr["base"]["ref"]
+                    and latest["state"] == "open"
+                )
+                if not fresh:
+                    retry = (
+                        latest["state"] == "open" and latest["base"]["ref"] == "main"
+                    )
+                    result = stale_result(attempt == 0 and retry)
+                elif result.conclusion == "success" and client.shared_head(pr):
+                    result = shared_head_result()
         except TargetSelectionError as error:
             result = evidence_error(error)
-        # A read can exhaust the evidence deadline. Give completion its own
-        # bounded budget so an already-started Check is not left in progress.
-        deadline = client.deadline
-        client.deadline = time.monotonic() + 45
-        try:
+            should_write = True
+
+        if should_write:
+            # A read can exhaust the evidence deadline. Give commit-status
+            # publication its own bounded budget so a pending status completes.
+            deadline = client.deadline
+            client.deadline = time.monotonic() + 45
+            verify_base = base_sha is not None and result.reason not in {
+                "stale_evaluation",
+                "evidence_error",
+                "shared_head",
+            }
             try:
-                published = client.publish(pr, result, existing_id, base_sha)
-            except PublicationBaseError as error:
-                retry = error.changed
-                result = stale_result(attempt == 0) if retry else evidence_error(error)
-                # Verification can consume the whole deadline. The failure
-                # result needs its own bounded write and no second base read.
-                client.deadline = time.monotonic() + 45
-                published = client.publish(pr, result, existing_id, base_sha)
-            client.set_status(
-                pr,
-                result.conclusion,
-                result.title,
-                published.get("html_url") if isinstance(published, dict) else None,
-            )
-            for check_id in legacy:
-                client.mirror_legacy(check_id, result)
-        finally:
-            client.deadline = deadline
+                try:
+                    client.set_status(
+                        pr,
+                        result.conclusion,
+                        result.title,
+                        run_url,
+                        base_sha=base_sha,
+                        verify_base=verify_base,
+                    )
+                    # Repair a success if a peer PR appeared between preflight and write.
+                    if result.conclusion == "success" and client.shared_head(pr):
+                        result = shared_head_result()
+                        client.deadline = time.monotonic() + 45
+                        client.set_status(pr, result.conclusion, result.title, run_url)
+                except PublicationBaseError as error:
+                    retry = error.changed
+                    result = (
+                        stale_result(attempt == 0) if retry else evidence_error(error)
+                    )
+                    # Verification can consume the whole deadline. The fallback
+                    # status write needs its own bounded budget and no second base read.
+                    client.deadline = time.monotonic() + 45
+                    client.set_status(pr, result.conclusion, result.title, run_url)
+            finally:
+                client.deadline = deadline
+
         summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}\n"
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(summary)
         if result.reason in {"unknown", "evidence_error"}:
-            # The details check can be overwritten by a later evaluation. Keep
-            # bounded, credential-redacted diagnostics with this run's logs.
+            # Keep bounded, credential-redacted diagnostics in job logs.
             secrets = (
                 os.getenv("GH_TOKEN"),
                 os.getenv("GITHUB_TOKEN"),
@@ -819,15 +739,33 @@ def run_pr(client, number):
             return result
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr", type=int, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--event-name", default="")
+    parser.add_argument("--comment-action", default="")
+    parser.add_argument("--comment-author-id", default="")
+    args = parser.parse_args(argv)
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo) or args.pr <= 0:
         parser.error("Invalid repository or PR")
-    result = run_pr(Client(args.repo, timeout=540), args.pr)
-    return 1 if result and result.conclusion == "failure" else 0
+    author_id = (
+        int(args.comment_author_id)
+        if args.comment_author_id and args.comment_author_id.isdigit()
+        else None
+    )
+    # Normal publication exits 0 even when the published status is failure
+    # (e.g. "/bot run" required), so the workflow job does not leave a stale
+    # red alert after a later bot reply turns the status green. Publication
+    # errors propagate and fail the job non-zero.
+    run_pr(
+        Client(args.repo, timeout=540),
+        args.pr,
+        event_name=args.event_name,
+        comment_action=args.comment_action,
+        comment_author_id=author_id,
+    )
+    return 0
 
 
 if __name__ == "__main__":

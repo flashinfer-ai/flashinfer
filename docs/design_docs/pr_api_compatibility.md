@@ -128,16 +128,28 @@ in workflow logs. Execution failures/incomplete scans cannot be waived.
 
 ## Trusted execution and gate states
 
-`pr-api-compatibility.yml` uses `pull_request_target` with a default-branch
-checkout. It fetches PR git objects and parses source; it never checks out,
-installs, imports or executes PR-head code. PR-produced artifacts are not gate
-inputs. Both trusted scans and bot command rescans fetch `refs/pull/<PR>/merge`
-as git objects and resolve the aligned target/head pair without checking out
-the merge. Missing merge snapshots or a mismatched head fail the scan; they
-never fall back to the stale event base. The bot also executes default-branch
-code. The advisory documentation producer resolves the same pair from its
-checked-out PR test merge. This integrates the baseline fix from #9338;
-the documentation producer/reporter still handles documentation only.
+API checks are split into two workflows so PR code never runs with write
+credentials:
+
+1. `.github/workflows/pr-api-compatibility.yml` is a standard `pull_request`
+   workflow with read-only permissions (`contents: read`). It emits annotations,
+   a step summary, and a display artifact for developer feedback only; it has no
+   write permissions and its artifacts are never trusted by the merge gate.
+2. `.github/workflows/pr-api-compatibility-report.yml` is a trusted
+   default-branch `workflow_run` reporter triggered after
+   `pr-api-compatibility.yml` completes. It checks out only the default branch,
+   resolves the PR from the run metadata, fetches `refs/pull/<PR>/merge` as git
+   objects without checking out or executing PR-head code, **always rescans**
+   the PR using the trusted default-branch checker (`api_gate.py scan`), and
+   publishes the `API compatibility` commit status and PR comments.
+
+Both `pr-api-compatibility-report.yml` and `ci-bot-commands.yml` fetch
+`refs/pull/<PR>/merge` as git objects and resolve the aligned target/head pair
+without checking out the merge. Missing merge snapshots or a mismatched head
+fail the scan; they never fall back to the stale event base. The advisory
+documentation producer resolves the same pair from its checked-out PR test
+merge. This integrates the baseline fix from #9338; the documentation
+producer/reporter still handles documentation only.
 
 The CLI preserves `--strict` (fail for any alert) and adds `--fail-on error`:
 
@@ -202,7 +214,7 @@ the comparison CLI, and the trusted scanner's git-object-only path.
 
 GitHub references: [commit statuses](https://docs.github.com/en/rest/commits/statuses),
 [concurrency queues](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
-and [pull_request_target](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target).
+and [workflow_run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
 
 
 ## Documentation and API check separation
@@ -213,10 +225,11 @@ omitted. These are ownership hints; accepting a break still requires a human
 with maintain/admin permission who is not the PR author. The PR head cannot
 replace the ownership hints by editing its own CODEOWNERS file.
 
-API scanning and merge gating run in `pr-api-compatibility.yml` from trusted
-code. Its `trusted-public-api-report` artifact, API sticky marker, and inline
-marker are independent of documentation reports. Evidence-upload failures warn
-without replacing a completed gate decision.
+API scanning and merge gating run in `pr-api-compatibility-report.yml` from
+trusted default-branch code (after the read-only `pr-api-compatibility.yml`
+display run completes). Its `trusted-public-api-report` artifact, API sticky
+marker, and inline marker are independent of documentation reports.
+Evidence-upload failures warn without replacing a completed gate decision.
 
 `pr-api-doc-checks.yml` runs the read-only advisory documentation producer and
 uploads only documentation evidence. `pr-api-doc-comment.yml` reads

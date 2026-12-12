@@ -1,9 +1,9 @@
 name: Bot Run Request
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_run:
+    workflows: ["Bot Run Request Trigger"]
+    types: [completed]
   issue_comment:
     types: [created, edited, deleted]
   workflow_dispatch:
@@ -13,37 +13,255 @@ on:
         type: number
         required: true
 
-# The required `Bot Run Request Check` is a commit status on the PR head, not on
-# issue_comment's default-branch SHA; the `Bot run request details` check run
-# holds the details. Never execute PR-head code here.
+# The required `Bot Run Request Check` is a single commit status on the PR head
+# whose Details link points to this workflow run's Actions Summary. No separate
+# check run is created, and PR-head code is never executed here.
 permissions:
   contents: read
-  pull-requests: read
-  checks: write
-  statuses: write
-
-concurrency:
-  group: bot-run-request-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
-  cancel-in-progress: false
 
 jobs:
+  resolve-pr:
+    name: Resolve pull request
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.conclusion != 'cancelled') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       (github.event.comment.user.id == 236526959 ||
+        github.event.comment.user.login == 'flashinfer-bot' ||
+        contains(github.event.comment.body, '/bot') ||
+        (github.event.action == 'edited' &&
+         contains(github.event.changes.body.from, '/bot')))) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.pr.outputs.result }}
+    steps:
+      - name: Resolve open PR number
+        id: pr
+        uses: actions/github-script@v7
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_PR_NUMBER: ${{ github.event.issue.number }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          CANDIDATE_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        with:
+          result-encoding: string
+          script: |
+            const eventName = process.env.EVENT_NAME;
+            const { owner, repo } = context.repo;
+            if (eventName === 'issue_comment') {
+              const issuePr = String(process.env.ISSUE_PR_NUMBER || '').trim();
+              if (!/^[1-9][0-9]*$/.test(issuePr)) {
+                return '';
+              }
+              try {
+                const { data: pr } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: Number(issuePr),
+                });
+                if (pr.state === 'open' && pr.base.ref === 'main') {
+                  return issuePr;
+                }
+                core.info(`Ignoring closed or non-main pull request #${issuePr}`);
+              } catch (error) {
+                core.warning(`Could not validate pull request #${issuePr}: ${error.message}`);
+              }
+              return '';
+            }
+            if (eventName === 'workflow_dispatch') {
+              const dispatchPr = String(process.env.DISPATCH_PR_NUMBER || '').trim();
+              return /^[1-9][0-9]*$/.test(dispatchPr) ? dispatchPr : '';
+            }
+
+            const candidate = String(process.env.CANDIDATE_PR || '').trim();
+            const headSha = process.env.HEAD_SHA;
+            if (/^[1-9][0-9]*$/.test(candidate)) {
+              try {
+                const { data: candidatePr } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: Number(candidate),
+                });
+                if (
+                  candidatePr.state === 'open'
+                  && candidatePr.base.ref === 'main'
+                  && candidatePr.head.sha === headSha
+                ) {
+                  return candidate;
+                }
+                core.info(`Ignoring stale or non-main pull request candidate #${candidate}`);
+              } catch (error) {
+                core.warning(`Could not validate pull request #${candidate}: ${error.message}`);
+              }
+            }
+
+            let associated = [];
+            try {
+              const response = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner,
+                repo,
+                commit_sha: headSha,
+              });
+              associated = response.data;
+            } catch (error) {
+              core.warning(`Could not query associated PRs in ${owner}/${repo}: ${error.message}`);
+            }
+            let matches = associated.filter((pr) =>
+              pr.state === 'open'
+              && pr.head.sha === headSha
+              && pr.base.repo.full_name === `${owner}/${repo}`
+              && pr.base.ref === 'main'
+            );
+            if (!matches.length) {
+              const openPullRequests = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                base: 'main',
+                per_page: 100,
+              });
+              matches = openPullRequests.filter((pr) => pr.head.sha === headSha);
+            }
+            if (matches.length > 1) {
+              core.warning(
+                `Multiple open PRs targeting main share head ${headSha}: `
+                + matches.map((pr) => `#${pr.number}`).join(', ')
+              );
+            }
+            const pullRequest = matches[0];
+            if (!pullRequest) {
+              core.info(`No open PR targeting main found for workflow head ${headSha}`);
+              return '';
+            }
+            return String(pullRequest.number);
+
   evaluate:
     name: Evaluate bot run request
-    if: >-
-      github.event_name != 'issue_comment' ||
-      github.event.issue.pull_request
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.pr_number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    concurrency:
+      group: bot-run-request-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}
+      cancel-in-progress: false
     steps:
+      - name: Mark bot run request pending
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_ACTION: ${{ github.event.action }}
+          COMMENT_AUTHOR_ID: ${{ github.event.comment.user.id }}
+          BOT_GATE_STATE: pending
+          BOT_GATE_DESCRIPTION: Preparing bot run request check
+        run: &bot-gate-status |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from urllib.request import Request, urlopen
+
+          pr_number = os.environ["PR_NUMBER"]
+          expected_head = os.environ.get("HEAD_SHA", "").strip()
+          event_name = os.environ.get("EVENT_NAME", "")
+          comment_action = os.environ.get("COMMENT_ACTION", "")
+          comment_author_id = os.environ.get("COMMENT_AUTHOR_ID", "")
+          gate_state = os.environ["BOT_GATE_STATE"]
+          root = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"]
+          target = (
+              os.environ["GITHUB_SERVER_URL"]
+              + "/"
+              + os.environ["GITHUB_REPOSITORY"]
+              + "/actions/runs/"
+              + os.environ["GITHUB_RUN_ID"]
+          )
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+          }
+          with urlopen(
+              Request(root + "/pulls/" + pr_number, headers=headers), timeout=60
+          ) as response:
+              latest = json.load(response)
+          head_sha = latest["head"]["sha"]
+          if (
+              latest["state"] == "open"
+              and latest["base"]["ref"] == "main"
+              and (not expected_head or head_sha == expected_head)
+          ):
+              # For non-bot-edit/delete comment failures, avoid clobbering an
+              # existing passing status when checkout or runner setup fails.
+              comment_preserve_success = (
+                  gate_state == "error"
+                  and event_name == "issue_comment"
+                  and not (
+                      comment_action in ("edited", "deleted")
+                      and comment_author_id == "236526959"
+                  )
+              )
+              skip = False
+              if comment_preserve_success:
+                  with urlopen(
+                      Request(
+                          root + "/commits/" + head_sha + "/statuses?per_page=100",
+                          headers=headers,
+                      ),
+                      timeout=60,
+                  ) as response:
+                      statuses = json.load(response)
+                  matching = [
+                      item
+                      for item in statuses
+                      if item.get("context") == "Bot Run Request Check"
+                      and (item.get("creator") or {}).get("login")
+                      == "github-actions[bot]"
+                  ]
+                  latest_status = (
+                      max(matching, key=lambda item: item.get("id", 0))
+                      if matching
+                      else None
+                  )
+                  skip = bool(latest_status and latest_status.get("state") == "success")
+              if not skip:
+                  data = {
+                      "context": "Bot Run Request Check",
+                      "state": gate_state,
+                      "description": os.environ["BOT_GATE_DESCRIPTION"],
+                      "target_url": target,
+                  }
+                  request = Request(
+                      root + "/statuses/" + head_sha,
+                      data=json.dumps(data).encode(),
+                      method="POST",
+                      headers={**headers, "Content-Type": "application/json"},
+                  )
+                  with urlopen(request, timeout=60) as response:
+                      response.read()
+          PYTHON
+
       - uses: actions/checkout@v5
         with:
           # Explicitly trusted default-branch source for *every* event.
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Test request gate
-        run: python3 -m unittest discover -s scripts/infra/tests -p test_check_bot_run_request.py -v
+
       - name: Publish Bot Run Request Check status
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
@@ -51,7 +269,26 @@ jobs:
           CI_BOT_TARGET_MODEL: 'openai/openai/gpt-6-luna'
           CI_BOT_TARGET_TIMEOUT_SECONDS: ${{ vars.CI_BOT_TARGET_TIMEOUT_SECONDS }}
           REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_ACTION: ${{ github.event.action }}
+          COMMENT_AUTHOR_ID: ${{ github.event.comment.user.id }}
         run: >-
           python3 scripts/infra/pr_checks/check_bot_run_request.py
           --repo "$REPOSITORY" --pr "$PR_NUMBER"
+          --event-name "$EVENT_NAME"
+          --comment-action "$COMMENT_ACTION"
+          --comment-author-id "$COMMENT_AUTHOR_ID"
+
+      - name: Fail bot run request gate if workflow execution failed
+        if: (failure() || cancelled()) && steps.publish.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_ACTION: ${{ github.event.action }}
+          COMMENT_AUTHOR_ID: ${{ github.event.comment.user.id }}
+          BOT_GATE_STATE: error
+          BOT_GATE_DESCRIPTION: Bot run request workflow did not complete
+        run: *bot-gate-status

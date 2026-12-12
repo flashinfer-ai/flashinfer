@@ -488,7 +488,9 @@ jobs:
   api-break-command:
     if: >-
       github.event.issue.pull_request &&
-      (github.event.action != 'created' || contains(github.event.comment.body, '@flashinfer-bot'))
+      (contains(github.event.comment.body, '@flashinfer-bot') ||
+       (github.event.action == 'edited' &&
+        contains(github.event.changes.body.from, '@flashinfer-bot')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -501,7 +503,7 @@ jobs:
       group: api-compatibility-${{ github.repository }}-${{ github.event.issue.number }}
       queue: max
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
