@@ -195,6 +195,113 @@ def ptx_mma_m16n8k32_f32(
 
 
 @cute.jit
+def ptx_mma_m16n8k32_f16(
+    a0: cutlass.Int32,
+    a1: cutlass.Int32,
+    a2: cutlass.Int32,
+    a3: cutlass.Int32,
+    b0: cutlass.Int32,
+    b1: cutlass.Int32,
+    c0: cutlass.Int32,
+    c1: cutlass.Int32,
+    ab_dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
+) -> tuple[cutlass.Int32, cutlass.Int32]:
+    """``mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`` (2x rate on SM120)."""
+    if cutlass.const_expr(ab_dtype != cutlass.Float8E4M3FN):
+        raise TypeError(f"Invalid A/B dtype: {ab_dtype}")
+    return cute.arch.inline_ptx(
+        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16"
+        " {$0,$1}, {$2,$3,$4,$5}, {$6,$7}, {$8,$9};",
+        write_only_types=[cutlass.Int32, cutlass.Int32],
+        read_only_args=[a0, a1, a2, a3, b0, b1, c0, c1],
+    )
+
+
+@cute.jit
+def fma_f16x2_to_f32x2(
+    acc0: cutlass.Float32,
+    acc1: cutlass.Float32,
+    packed_f16x2: cutlass.Int32,
+    scale: cutlass.Float32,
+) -> tuple[cutlass.Float32, cutlass.Float32]:
+    """Unpack two FP16 values from ``packed_f16x2``, scale, and accumulate into FP32."""
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 h0, h1;\n"
+        "  .reg .f32 f0, f1;\n"
+        "  mov.b32 {h0, h1}, $4;\n"
+        "  cvt.f32.f16 f0, h0;\n"
+        "  cvt.f32.f16 f1, h1;\n"
+        "  fma.rn.f32 $0, f0, $5, $2;\n"
+        "  fma.rn.f32 $1, f1, $5, $3;\n"
+        "}",
+        write_only_types=[cutlass.Float32, cutlass.Float32],
+        read_only_args=[acc0, acc1, packed_f16x2, scale],
+    )
+
+
+@cute.jit
+def compute_pow2_p_scales(
+    tile_sum_u: cutlass.Float32,
+) -> tuple[cutlass.Float32, cutlass.Float32]:
+    """Return exact power-of-two ``(p_scale, inv_p_scale)`` with ``p_scale * tile_sum_u <= 128``.
+
+    Using an exact power of two preserves the peak probability ``1.0`` with zero
+    FP8 mantissa quantization error while guaranteeing ``p_scale <= 256`` (fits
+    in E4M3FN) and ``|sum(P_fp8 * V_fp8)| <= 60984 < 65504`` (FP16-safe).
+    """
+    safe_sum = cute.arch.fmax(tile_sum_u, cutlass.Float32(0.5))
+    return cute.arch.inline_ptx(
+        (
+            "{\n"
+            "  .reg .u32 bits, b, ps_bits, inv_bits;\n"
+            "  mov.b32 bits, $2;\n"
+            "  add.u32 b, bits, 0x007fffff;\n"
+            "  and.b32 b, b, 0x7f800000;\n"
+            "  sub.u32 ps_bits, 0x82800000, b;\n"
+            "  sub.u32 inv_bits, b, 0x03800000;\n"
+            "  mov.b32 $0, ps_bits;\n"
+            "  mov.b32 $1, inv_bits;\n"
+            "}"
+        ),
+        write_only_types=[cutlass.Float32, cutlass.Float32],
+        read_only_args=[safe_sum],
+    )
+
+
+@cute.jit
+def compute_online_scales(
+    row_max_prev: cutlass.Float32,
+    cur_max: cutlass.Float32,
+    softmax_scale_log2: cutlass.Float32,
+    check_neg_inf: cutlass.Constexpr[bool],
+) -> tuple[cutlass.Float32, cutlass.Float32]:
+    """Compute ``(old_scale, tile_scale)`` relative to ``max(row_max_prev, cur_max)`` with one ``ex2``."""
+    old_scale, tile_scale = cute.arch.inline_ptx(
+        (
+            "{\n"
+            "  .reg .pred p_gt;\n"
+            "  .reg .f32 diff, ex;\n"
+            "  setp.gt.f32 p_gt, $3, $2;\n"
+            "  @p_gt sub.rn.f32 diff, $2, $3;\n"
+            "  @!p_gt sub.rn.f32 diff, $3, $2;\n"
+            "  mul.rn.f32 diff, diff, $4;\n"
+            "  ex2.approx.ftz.f32 ex, diff;\n"
+            "  selp.f32 $0, ex, 0f3f800000, p_gt;\n"
+            "  selp.f32 $1, 0f3f800000, ex, p_gt;\n"
+            "}"
+        ),
+        write_only_types=[cutlass.Float32, cutlass.Float32],
+        read_only_args=[row_max_prev, cur_max, softmax_scale_log2],
+    )
+    if cutlass.const_expr(check_neg_inf):
+        if cur_max == -cutlass.Float32.inf:
+            old_scale = cutlass.Float32(1.0)
+            tile_scale = cutlass.Float32(0.0)
+    return old_scale, tile_scale
+
+
+@cute.jit
 def get_swizzled_col(
     row: cutlass.Int32,
     col: cutlass.Int32,
@@ -289,32 +396,6 @@ fma_packed_f32x2 = partial(
 )
 
 
-@cute.jit
-def cvt_f32x2_to_f8x2(
-    a: cutlass.Float32,
-    b: cutlass.Float32,
-    dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
-) -> cutlass.Uint16:
-    """Convert and pack two FP32 values into one FP8x2 register."""
-    if cutlass.const_expr(dtype != cutlass.Float8E4M3FN):
-        raise TypeError(f"Invalid FP8 dtype: {dtype}")
-    return cute.arch.inline_ptx(
-        "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;",
-        write_only_types=[cutlass.Uint16],
-        read_only_args=[a, b],
-    )
-
-
-@cute.jit
-def pack_f8x2_pairs(pair0: cutlass.Uint16, pair1: cutlass.Uint16) -> cutlass.Int32:
-    """Pack two FP8x2 values into one 32-bit FP8x4 MMA operand."""
-    return cute.arch.inline_ptx(
-        "mov.b32 $0, {$1, $2};",
-        write_only_types=[cutlass.Int32],
-        read_only_args=[pair0, pair1],
-    )
-
-
 # ---------------------------------------------------------------------------
 # Main kernel class
 # ---------------------------------------------------------------------------
@@ -328,10 +409,6 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
     SUPPORTED_HEAD_TILES = [32, 64, 128, 256]
     SUPPORTED_PAGE_SIZES = SUPPORTED_PAGE_SIZES
     MMA_TILER = (16, 8, 32)  # mma.sync.aligned.m16n8k32
-    # FP8 P pre-scale: P * 2^offset (<= 256 < 448) keeps small weights from
-    # flushing to zero in E4M3 before the PV MMA. It cancels in O = acc / row_sum;
-    # the LSE subtracts it.
-    P_FP8_PRESCALE_LOG2 = 8.0
     # Barrier 0 is the CTA-wide initialization barrier; barrier 1 synchronizes
     # compute warps before the K/V storage is aliased for the output epilogue.
     COMPUTE_BARRIER_ID = 1
@@ -1116,7 +1193,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         :param uses_softmax_init_path: Select the cheaper update that bypasses
             merging prior state. The generic path is also correct for a first
             full tile because row state and O start at their neutral values.
-        :return: Register-resident P fragments and updated distributed state.
+        :return: Register-resident P fragments, updated distributed state, and
+            per-row-half FP32 fold scales.
         """
         o_regs = mma_params.o_regs
         softmax_scale_log2 = softmax_params.softmax_scale_log2
@@ -1127,12 +1205,11 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             row_max = softmax_params.row_max
             row_sum = softmax_params.row_sum
 
-        # Noncausal lane ownership permits direct FP8x4 packing. Masked causal
-        # rows remain FP8x2 until mma_pv reshuffles the row-local pairs.
-        if cutlass.const_expr(self.is_causal):
-            p_regs = cutlass.Array(cutlass.Uint16, self.qk_k_frags * 2, alignment=16)
-        else:
-            p_regs = cutlass.Array(cutlass.Int32, self.qk_k_frags, alignment=16)
+        # Pack four FP8 probabilities directly into one Int32 register for both
+        # causal and non-causal paths; causal uses the one-shuffle transpose
+        # paired with the bit-1/2 V-lane permutation in mma_pv.
+        p_regs = cutlass.Array(cutlass.Int32, self.qk_k_frags, alignment=16)
+        fold_scale = cutlass.Array(cutlass.Float32, 2, alignment=8)
 
         # Each lane owns four S registers split across two Q rows after Q@K^T.
         for row_half in cutlass.range_constexpr(2):
@@ -1198,40 +1275,23 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             else:
                 cur_max = nvvm_threadquad_reduction_max_full(cur_max)
 
-            # Compute the correction in the max-holder lane and broadcast it
-            # once to the other three lanes that own this logical row.
             old_scale = cutlass.Float32(1.0)
+            tile_scale = cutlass.Float32(1.0)
             if cutlass.const_expr(uses_softmax_init_path):
                 new_max = cur_max
+                if cutlass.const_expr(is_masked_frontier_tile):
+                    if cur_max == -cutlass.Float32.inf:
+                        tile_scale = cutlass.Float32(0.0)
             else:
-                if cutlass.const_expr(uses_distributed_row_state):
-                    new_max = cute.arch.fmax(row_max_prev, cur_max)
-                    old_scale_candidate = cute.math.exp2(
-                        (row_max_prev - new_max) * softmax_scale_log2,
-                        fastmath=True,
-                    )
-                    if cutlass.const_expr(is_masked_frontier_tile):
-                        if new_max == -cutlass.Float32.inf:
-                            old_scale_candidate = cutlass.Float32(1.0)
-                    old_scale = old_scale_candidate
-                else:
+                if cutlass.const_expr(not uses_distributed_row_state):
                     row_max_prev = row_max[row_half]
-                    new_max = cute.arch.fmax(row_max_prev, cur_max)
-                    old_scale = cute.arch.inline_ptx(
-                        (
-                            "{\n"
-                            "  .reg .pred p;\n"
-                            "  .reg .f32 delta;\n"
-                            "  sub.rn.f32 delta, $1, $2;\n"
-                            "  mul.rn.f32 delta, delta, $3;\n"
-                            "  setp.gt.f32 p, $2, $1;\n"
-                            "  mov.f32 $0, 0f3f800000;\n"
-                            "  @p ex2.approx.ftz.f32 $0, delta;\n"
-                            "}"
-                        ),
-                        write_only_types=[cutlass.Float32],
-                        read_only_args=[row_max_prev, new_max, softmax_scale_log2],
-                    )
+                new_max = cute.arch.fmax(row_max_prev, cur_max)
+                old_scale, tile_scale = compute_online_scales(
+                    row_max_prev,
+                    cur_max,
+                    softmax_scale_log2,
+                    is_masked_frontier_tile,
+                )
             if cutlass.const_expr(not uses_distributed_row_state):
                 row_max[row_half] = new_max
 
@@ -1251,20 +1311,19 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                                 (old_scale, old_scale),
                             )
 
-            # Compute P, accumulate the per-lane partial sum, and stage P.
-            exp_max = new_max
+            # Compute tile-local unscaled probabilities u_k = exp2((s_k - cur_max) * scale),
+            # then dynamically scale each row by 128 / ceil_pow2(max(sum(u_k), 0.5)) before
+            # FP8 quantization so E4M3FN preserves sharp/outlier distributions while guaranteeing
+            # |sum(P_fp8 * V_fp8)| <= 60984 < 65504 in FP16 PV accumulation.
+            exp_max = cur_max
             if cutlass.const_expr(is_masked_frontier_tile):
                 # A fully masked row has -inf max; use a finite subtraction
                 # anchor to avoid -inf - -inf = NaN while preserving zero P.
                 if exp_max == -cutlass.Float32.inf:
                     exp_max = cutlass.Float32(0.0)
-            neg_exp_max_scaled = (
-                -(exp_max * softmax_scale_log2) + self.P_FP8_PRESCALE_LOG2
-            )
+            neg_exp_max_scaled = -(exp_max * softmax_scale_log2)
             tile_sum0 = cutlass.Float32(0.0)
             tile_sum1 = cutlass.Float32(0.0)
-            p_even0 = cutlass.Float32(0.0)
-            p_even1 = cutlass.Float32(0.0)
             for k_frag in cutlass.range_constexpr(self.qk_k_frags):
                 s_off = k_frag * 4
                 s0 = s_regs[s_off + s_reg_idx_lo]
@@ -1276,6 +1335,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 )
                 p0 = cute.math.exp2(in0, fastmath=True)
                 p1 = cute.math.exp2(in1, fastmath=True)
+                s_regs[s_off + s_reg_idx_lo] = p0
+                s_regs[s_off + s_reg_idx_hi] = p1
                 if cutlass.const_expr(uses_distributed_row_state):
                     tile_sum0, tile_sum1 = add_packed_f32x2(
                         (tile_sum0, tile_sum1),
@@ -1284,11 +1345,26 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 else:
                     tile_sum0 = tile_sum0 + p0
                     tile_sum1 = tile_sum1 + p1
-                if cutlass.const_expr(self.is_causal):
-                    p_regs[k_frag * 2 + row_half] = cvt_f32x2_to_f8x2(
-                        p1, p0, self.in_dtype
-                    )
-                elif cutlass.const_expr(k_frag % 2 == 0):
+
+            # Reduce tile_sum_u across the four lanes that own one Q row.
+            tile_sum_u = tile_sum0 + tile_sum1
+            if cutlass.const_expr(uses_distributed_row_state):
+                tile_sum_u = nvvm_threadquad_reduction_sum(tile_sum_u)
+            else:
+                tile_sum_u = nvvm_threadquad_reduction_sum_full(tile_sum_u)
+
+            p_scale, inv_p_scale = compute_pow2_p_scales(tile_sum_u)
+            fold_scale[row_half] = tile_scale * inv_p_scale
+
+            p_even0 = cutlass.Float32(0.0)
+            p_even1 = cutlass.Float32(0.0)
+            for k_frag in cutlass.range_constexpr(self.qk_k_frags):
+                s_off = k_frag * 4
+                p0, p1 = mul_packed_f32x2(
+                    (s_regs[s_off + s_reg_idx_lo], s_regs[s_off + s_reg_idx_hi]),
+                    (p_scale, p_scale),
+                )
+                if cutlass.const_expr(k_frag % 2 == 0):
                     p_even0 = p0
                     p_even1 = p1
                 else:
@@ -1296,28 +1372,21 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                         p_even0, p_even1, p0, p1, self.in_dtype
                     )
 
-            # Reduce tile_sum across the four lanes that own one Q row.
-            tile_sum = tile_sum0 + tile_sum1
-            if cutlass.const_expr(uses_distributed_row_state):
-                if basic_params.lane_mod4 == row_half + 2:
-                    tile_sum = tile_sum + row_state * old_scale
-            if cutlass.const_expr(uses_distributed_row_state):
-                tile_sum = nvvm_threadquad_reduction_sum(tile_sum)
-            else:
-                tile_sum = nvvm_threadquad_reduction_sum_full(tile_sum)
-
-            # Correct row_sum and rescale O when row_max changes.
+            scaled_tile_sum = tile_sum_u * tile_scale
             if cutlass.const_expr(uses_distributed_row_state):
                 if basic_params.lane_mod4 == row_half:
                     row_state = new_max
                 if basic_params.lane_mod4 == row_half + 2:
-                    row_state = tile_sum
+                    if cutlass.const_expr(uses_softmax_init_path):
+                        row_state = scaled_tile_sum
+                    else:
+                        row_state = row_state * old_scale + scaled_tile_sum
             elif cutlass.const_expr(uses_softmax_init_path):
-                row_sum[row_half] = tile_sum
+                row_sum[row_half] = scaled_tile_sum
             else:
-                row_sum[row_half] = row_sum[row_half] * old_scale + tile_sum
+                row_sum[row_half] = row_sum[row_half] * old_scale + scaled_tile_sum
 
-        return p_regs, row_state
+        return p_regs, row_state, fold_scale[0], fold_scale[1]
 
     @cute.jit
     def online_softmax_single_buffer(
@@ -1338,13 +1407,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         row_max = softmax_params.row_max
         row_sum = softmax_params.row_sum
         softmax_scale_log2 = softmax_params.softmax_scale_log2
-        uses_direct_p_pack = cutlass.const_expr(
-            self.head_tile == 128 and self.q_tile == 128 and self.kv_tile == 128
-        )
-        if cutlass.const_expr(self.is_causal and not uses_direct_p_pack):
-            p_regs = cutlass.Array(cutlass.Uint16, self.qk_k_frags * 2, alignment=16)
-        else:
-            p_regs = cutlass.Array(cutlass.Int32, self.qk_k_frags, alignment=16)
+        p_regs = cutlass.Array(cutlass.Int32, self.qk_k_frags, alignment=16)
+        fold_scale = cutlass.Array(cutlass.Float32, 2, alignment=8)
         v_initial = cutlass.Array(cutlass.Int32, self.pv_d_frags * 2, alignment=16)
 
         for row_half in cutlass.range_constexpr(2):
@@ -1398,25 +1462,20 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 cur_max = nvvm_threadquad_reduction_max(cur_max)
 
             old_scale = cutlass.Float32(1.0)
+            tile_scale = cutlass.Float32(1.0)
             if cutlass.const_expr(uses_softmax_init_path):
                 new_max = cur_max
+                if cutlass.const_expr(is_masked_frontier_tile):
+                    if cur_max == -cutlass.Float32.inf:
+                        tile_scale = cutlass.Float32(0.0)
             else:
                 row_max_prev = row_max[row_half]
                 new_max = cute.arch.fmax(row_max_prev, cur_max)
-                old_scale = cute.arch.inline_ptx(
-                    (
-                        "{\n"
-                        "  .reg .pred p;\n"
-                        "  .reg .f32 delta;\n"
-                        "  sub.rn.f32 delta, $1, $2;\n"
-                        "  mul.rn.f32 delta, delta, $3;\n"
-                        "  setp.gt.f32 p, $2, $1;\n"
-                        "  mov.f32 $0, 0f3f800000;\n"
-                        "  @p ex2.approx.ftz.f32 $0, delta;\n"
-                        "}"
-                    ),
-                    write_only_types=[cutlass.Float32],
-                    read_only_args=[row_max_prev, new_max, softmax_scale_log2],
+                old_scale, tile_scale = compute_online_scales(
+                    row_max_prev,
+                    cur_max,
+                    softmax_scale_log2,
+                    is_masked_frontier_tile,
                 )
             row_max[row_half] = new_max
 
@@ -1429,17 +1488,13 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                             (old_scale, old_scale),
                         )
 
-            exp_max = new_max
+            exp_max = cur_max
             if cutlass.const_expr(is_masked_frontier_tile):
                 if exp_max == -cutlass.Float32.inf:
                     exp_max = cutlass.Float32(0.0)
-            neg_exp_max_scaled = (
-                -(exp_max * softmax_scale_log2) + self.P_FP8_PRESCALE_LOG2
-            )
+            neg_exp_max_scaled = -(exp_max * softmax_scale_log2)
             tile_sum0 = cutlass.Float32(0.0)
             tile_sum1 = cutlass.Float32(0.0)
-            p_even0 = cutlass.Float32(0.0)
-            p_even1 = cutlass.Float32(0.0)
             for k_frag in cutlass.range_constexpr(self.qk_k_frags):
                 s_off = k_frag * 4
                 s0 = s_regs[s_off + s_reg_idx_lo]
@@ -1451,13 +1506,26 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 )
                 p0 = cute.math.exp2(in0, fastmath=True)
                 p1 = cute.math.exp2(in1, fastmath=True)
+                s_regs[s_off + s_reg_idx_lo] = p0
+                s_regs[s_off + s_reg_idx_hi] = p1
                 tile_sum0 = tile_sum0 + p0
                 tile_sum1 = tile_sum1 + p1
-                if cutlass.const_expr(self.is_causal and not uses_direct_p_pack):
-                    p_regs[k_frag * 2 + row_half] = cvt_f32x2_to_f8x2(
-                        p1, p0, self.in_dtype
-                    )
-                elif cutlass.const_expr(k_frag % 2 == 0):
+
+            tile_sum_u = tile_sum0 + tile_sum1
+            tile_sum_u = nvvm_threadquad_reduction_sum(tile_sum_u)
+
+            p_scale, inv_p_scale = compute_pow2_p_scales(tile_sum_u)
+            fold_scale[row_half] = tile_scale * inv_p_scale
+
+            p_even0 = cutlass.Float32(0.0)
+            p_even1 = cutlass.Float32(0.0)
+            for k_frag in cutlass.range_constexpr(self.qk_k_frags):
+                s_off = k_frag * 4
+                p0, p1 = mul_packed_f32x2(
+                    (s_regs[s_off + s_reg_idx_lo], s_regs[s_off + s_reg_idx_hi]),
+                    (p_scale, p_scale),
+                )
+                if cutlass.const_expr(k_frag % 2 == 0):
                     p_even0 = p0
                     p_even1 = p1
                 else:
@@ -1465,12 +1533,11 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                         p_even0, p_even1, p0, p1, self.in_dtype
                     )
 
-            tile_sum = tile_sum0 + tile_sum1
-            tile_sum = nvvm_threadquad_reduction_sum(tile_sum)
+            scaled_tile_sum = tile_sum_u * tile_scale
             if cutlass.const_expr(uses_softmax_init_path):
-                row_sum[row_half] = tile_sum
+                row_sum[row_half] = scaled_tile_sum
             else:
-                row_sum[row_half] = row_sum[row_half] * old_scale + tile_sum
+                row_sum[row_half] = row_sum[row_half] * old_scale + scaled_tile_sum
 
             if cutlass.const_expr(row_half == 0):
                 # Scores for this row half are dead. Load the first V fragment
@@ -1481,7 +1548,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                     sV,
                 )
 
-        return p_regs, v_initial
+        return p_regs, v_initial, fold_scale[0], fold_scale[1]
 
     @cute.jit
     def mma_pv(
@@ -1490,6 +1557,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         mma_params: SimpleNamespace,
         p_regs: cutlass.Array,
         sV: cutlass.Pointer,
+        fold_scale_0: cutlass.Float32,
+        fold_scale_1: cutlass.Float32,
     ) -> None:
         """Compute ``O += P @ V``.
 
@@ -1500,6 +1569,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         :param mma_params: Shared K/V ring and local output accumulator state.
         :param p_regs: Register-resident FP8 P fragments from softmax.
         :param sV: Shared-memory pointer to this tile's V operand.
+        :param fold_scale_0: Per-tile FP32 fold scale for ``row_half == 0``.
+        :param fold_scale_1: Per-tile FP32 fold scale for ``row_half == 1``.
         """
         o_regs = mma_params.o_regs
 
@@ -1508,8 +1579,17 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             d_pair: cutlass.Constexpr[int],
         ):
             v_lane = basic_params.lane
-            if cutlass.const_expr(not self.is_causal):
-                v_k16_lane = v_lane % 16
+            v_k16_lane = v_lane % 16
+            if cutlass.const_expr(self.is_causal):
+                # Swap K-row bits 1 and 2 to pair with the one-shuffle causal P
+                # transpose below while keeping each 8-lane LDSM group a bijection.
+                v_lane = (
+                    (v_lane // 16) * 16
+                    + (v_k16_lane & 0x9)
+                    + ((v_k16_lane & 0x2) << 1)
+                    + ((v_k16_lane & 0x4) >> 1)
+                )
+            else:
                 v_lane = (
                     (v_lane // 16) * 16
                     + 2 * (v_k16_lane // 4)
@@ -1535,113 +1615,97 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             )
             return (v_vec[0], v_vec[2]), (v_vec[1], v_vec[3])
 
-        def pack_p_cols(
-            k_frag0: cutlass.Constexpr[int],
-            row_half: cutlass.Constexpr[int],
-        ) -> cutlass.Int32:
-            if cutlass.const_expr(not self.is_causal):
-                return p_regs[(k_frag0 // 2) * 2 + row_half]
-
-            packed_pairs = pack_f8x2_pairs(
-                p_regs[k_frag0 * 2 + row_half],
-                p_regs[(k_frag0 + 1) * 2 + row_half],
+        # For causal tiles, apply the one-shuffle P transpose in-place once before
+        # tiling over D so all D chunks reuse the transposed P registers directly.
+        if cutlass.const_expr(self.is_causal):
+            selector = (
+                cutlass.Int32(0x5410)
+                if basic_params.lane_mod4 < 2
+                else cutlass.Int32(0x3276)
             )
-            pair_lane = (basic_params.lane_mod4 % 2) * 2
-            if cutlass.const_expr(
-                self.head_tile == 256 and self.q_tile == 128 and self.kv_tile == 128
-            ):
-                src0 = pair_lane
-                src1 = src0 + 1
-                lo = prims.shfl_sync(
+            for idx in cutlass.range_constexpr(self.qk_k_frags):
+                packed = p_regs[idx]
+                partner = prims.shfl_sync(
                     thread_mask=0xFFFFFFFF,
-                    val=packed_pairs,
-                    offset=src0,
+                    val=packed,
+                    offset=2,
                     mask_and_clamp=0x1C03,
-                    kind=prims.Shfl.IDX,
+                    kind=prims.Shfl.BFLY,
                 )
-                hi = prims.shfl_sync(
-                    thread_mask=0xFFFFFFFF,
-                    val=packed_pairs,
-                    offset=src1,
-                    mask_and_clamp=0x1C03,
-                    kind=prims.Shfl.IDX,
+                p_regs[idx] = cute.arch.inline_ptx(
+                    "prmt.b32 $0, $1, $2, $3;",
+                    write_only_types=[cutlass.Int32],
+                    read_only_args=[packed, partner, selector],
                 )
-                selector = cutlass.Int32(0x5410) + (
-                    basic_params.lane_mod4 // 2
-                ) * cutlass.Int32(0x2222)
-            else:
-                src0 = basic_params.lane_div4 * 4 + pair_lane
-                src1 = src0 + 1
-                lo = prims.shfl_sync(
-                    thread_mask=0xFFFFFFFF,
-                    val=packed_pairs,
-                    offset=src0,
-                    mask_and_clamp=0x1F,
-                    kind=prims.Shfl.IDX,
-                )
-                hi = prims.shfl_sync(
-                    thread_mask=0xFFFFFFFF,
-                    val=packed_pairs,
-                    offset=src1,
-                    mask_and_clamp=0x1F,
-                    kind=prims.Shfl.IDX,
-                )
-                selector = (
-                    cutlass.Int32(0x5410)
-                    if basic_params.lane_mod4 < 2
-                    else cutlass.Int32(0x7632)
-                )
-            return cute.arch.inline_ptx(
-                "prmt.b32 $0, $1, $2, $3;",
-                write_only_types=[cutlass.Int32],
-                read_only_args=[lo, hi, selector],
-            )
 
-        v_cur = [None] * self.pv_d_frags
-        for d_pair in cutlass.range_constexpr(self.pv_d_frags // 2):
-            v_cur[d_pair * 2], v_cur[d_pair * 2 + 1] = load_v_fragment_pair(0, d_pair)
+        # Accumulate PV in FP16x2 across all K=32 fragments (2x SM120 QMMA.F16
+        # rate) and fold into FP32 o_regs once per tile. For D=256 (16 d_pairs),
+        # tile D into 2-pair (32-col) chunks (8 regs for h_chunk) with continuous
+        # 1-pair V prefetch across K fragments to balance latency hiding and register pressure.
+        num_d_pairs = self.pv_d_frags // 2
+        chunk_pairs = 2 if num_d_pairs > 4 else num_d_pairs
+        num_chunks = num_d_pairs // chunk_pairs
+        total_steps = self.pv_v_frags * chunk_pairs
+        h_chunk = cutlass.Array(cutlass.Int32, chunk_pairs * 4, alignment=16)
 
-        for v_frag in cutlass.range_constexpr(self.pv_v_frags):
-            prefetch_next = cutlass.const_expr(
-                not (
-                    self.head_tile == 256 and self.q_tile == 128 and self.kv_tile == 128
-                )
-                or v_frag + 1 < self.pv_v_frags
-            )
-            if cutlass.const_expr(prefetch_next):
-                v_seq_off_next = ((v_frag + 1) % self.pv_v_frags) * self.MMA_TILER[2]
-                v_next = [None] * self.pv_d_frags
+        for chunk_idx in cutlass.range_constexpr(num_chunks):
+            pair_base = chunk_idx * chunk_pairs
+            for i in cutlass.range_constexpr(chunk_pairs * 4):
+                h_chunk[i] = cutlass.Int32(0)
 
-            p_reg0 = pack_p_cols(v_frag * 4 + 0, 0)
-            p_reg1 = pack_p_cols(v_frag * 4 + 0, 1)
-            p_reg2 = pack_p_cols(v_frag * 4 + 2, 0)
-            p_reg3 = pack_p_cols(v_frag * 4 + 2, 1)
-            # Interleave each next-fragment x2 prefetch with the two MMAs that
-            # consume the matching current D pair. This exposes independent
-            # load and MMA work while preserving the x2 carrier pairing.
-            for d_pair in cutlass.range_constexpr(self.pv_d_frags // 2):
-                if cutlass.const_expr(prefetch_next):
-                    v_next[d_pair * 2], v_next[d_pair * 2 + 1] = load_v_fragment_pair(
-                        v_seq_off_next, d_pair
+            v_cur0, v_cur1 = load_v_fragment_pair(0, pair_base)
+            for step in cutlass.range_constexpr(total_steps):
+                v_frag = step // chunk_pairs
+                p_in_c = step % chunk_pairs
+                if cutlass.const_expr(step + 1 < total_steps):
+                    next_v_frag = (step + 1) // chunk_pairs
+                    next_p_in_c = (step + 1) % chunk_pairs
+                    v_next0, v_next1 = load_v_fragment_pair(
+                        next_v_frag * self.MMA_TILER[2], pair_base + next_p_in_c
                     )
-                for d_in_pair in cutlass.range_constexpr(2):
-                    d_frag = d_pair * 2 + d_in_pair
-                    o_off = d_frag * 4
-                    o_regs[o_off:4] = ptx_mma_m16n8k32_f32(
-                        p_reg0,
-                        p_reg1,
-                        p_reg2,
-                        p_reg3,
-                        v_cur[d_frag][0],
-                        v_cur[d_frag][1],
-                        o_regs[o_off + 0],
-                        o_regs[o_off + 1],
-                        o_regs[o_off + 2],
-                        o_regs[o_off + 3],
-                        self.in_dtype,
-                    )
-            if cutlass.const_expr(prefetch_next):
-                v_cur = v_next
+                p_base = v_frag * 4
+                h0_off = (p_in_c * 2) * 2
+                h_chunk[h0_off + 0], h_chunk[h0_off + 1] = ptx_mma_m16n8k32_f16(
+                    p_regs[p_base + 0],
+                    p_regs[p_base + 1],
+                    p_regs[p_base + 2],
+                    p_regs[p_base + 3],
+                    v_cur0[0],
+                    v_cur0[1],
+                    h_chunk[h0_off + 0],
+                    h_chunk[h0_off + 1],
+                    self.in_dtype,
+                )
+                h1_off = (p_in_c * 2 + 1) * 2
+                h_chunk[h1_off + 0], h_chunk[h1_off + 1] = ptx_mma_m16n8k32_f16(
+                    p_regs[p_base + 0],
+                    p_regs[p_base + 1],
+                    p_regs[p_base + 2],
+                    p_regs[p_base + 3],
+                    v_cur1[0],
+                    v_cur1[1],
+                    h_chunk[h1_off + 0],
+                    h_chunk[h1_off + 1],
+                    self.in_dtype,
+                )
+                if cutlass.const_expr(step + 1 < total_steps):
+                    v_cur0, v_cur1 = v_next0, v_next1
+
+            for local_d in cutlass.range_constexpr(chunk_pairs * 2):
+                o_off = (pair_base * 2 + local_d) * 4
+                h_off = local_d * 2
+                o_regs[o_off + 0], o_regs[o_off + 1] = fma_f16x2_to_f32x2(
+                    o_regs[o_off + 0],
+                    o_regs[o_off + 1],
+                    h_chunk[h_off + 0],
+                    fold_scale_0,
+                )
+                o_regs[o_off + 2], o_regs[o_off + 3] = fma_f16x2_to_f32x2(
+                    o_regs[o_off + 2],
+                    o_regs[o_off + 3],
+                    h_chunk[h_off + 1],
+                    fold_scale_1,
+                )
 
     @cute.jit
     def load_v_initial_fragments_single_buffer(
@@ -1652,23 +1716,19 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         """Load the first BMM2 V fragment set from the selected pipeline stage."""
         v_regs = cutlass.Array(cutlass.Int32, self.pv_d_frags * 2, alignment=16)
         v_lane = basic_params.lane
-        uses_direct_p_pack = cutlass.const_expr(
-            self.head_tile == 128 and self.q_tile == 128 and self.kv_tile == 128
-        )
-        if cutlass.const_expr(self.is_causal and uses_direct_p_pack):
+        v_k16_lane = v_lane % 16
+        if cutlass.const_expr(self.is_causal):
             # Swap K-row bits 1 and 2.  This is the lane permutation paired
             # with the one-shuffle P transpose below; unlike the fully direct
             # bit rotation, its low three bits remain a bijection for each
             # LDSM address group, avoiding a second shared-memory wavefront.
-            v_k16_lane = v_lane % 16
             v_lane = (
                 (v_lane // 16) * 16
                 + (v_k16_lane & 0x9)
                 + ((v_k16_lane & 0x2) << 1)
                 + ((v_k16_lane & 0x4) >> 1)
             )
-        elif cutlass.const_expr(not self.is_causal):
-            v_k16_lane = v_lane % 16
+        else:
             v_lane = (
                 (v_lane // 16) * 16
                 + 2 * (v_k16_lane // 4)
@@ -1708,6 +1768,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         sV: cutlass.Pointer,
         p_regs: cutlass.Array,
         v_initial: cutlass.Array,
+        fold_scale_0: cutlass.Float32,
+        fold_scale_1: cutlass.Float32,
     ) -> None:
         """BMM2 with its first V fragment set already resident in registers."""
         o_regs = mma_params.o_regs
@@ -1717,19 +1779,15 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             d_pair: cutlass.Constexpr[int],
         ):
             v_lane = basic_params.lane
-            uses_direct_p_pack = cutlass.const_expr(
-                self.head_tile == 128 and self.q_tile == 128 and self.kv_tile == 128
-            )
-            if cutlass.const_expr(self.is_causal and uses_direct_p_pack):
-                v_k16_lane = v_lane % 16
+            v_k16_lane = v_lane % 16
+            if cutlass.const_expr(self.is_causal):
                 v_lane = (
                     (v_lane // 16) * 16
                     + (v_k16_lane & 0x9)
                     + ((v_k16_lane & 0x2) << 1)
                     + ((v_k16_lane & 0x4) >> 1)
                 )
-            elif cutlass.const_expr(not self.is_causal):
-                v_k16_lane = v_lane % 16
+            else:
                 v_lane = (
                     (v_lane // 16) * 16
                     + 2 * (v_k16_lane // 4)
@@ -1759,62 +1817,31 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             k_frag0: cutlass.Constexpr[int],
             row_half: cutlass.Constexpr[int],
         ) -> cutlass.Int32:
-            uses_direct_p_pack = cutlass.const_expr(
-                self.head_tile == 128 and self.q_tile == 128 and self.kv_tile == 128
-            )
+            packed = p_regs[(k_frag0 // 2) * 2 + row_half]
             if cutlass.const_expr(not self.is_causal):
-                return p_regs[(k_frag0 // 2) * 2 + row_half]
-            if cutlass.const_expr(uses_direct_p_pack):
-                packed = p_regs[(k_frag0 // 2) * 2 + row_half]
-                partner = prims.shfl_sync(
-                    thread_mask=0xFFFFFFFF,
-                    val=packed,
-                    offset=2,
-                    mask_and_clamp=0x1C03,
-                    kind=prims.Shfl.BFLY,
-                )
-                selector = (
-                    cutlass.Int32(0x5410)
-                    if basic_params.lane_mod4 < 2
-                    else cutlass.Int32(0x3276)
-                )
-                return cute.arch.inline_ptx(
-                    "prmt.b32 $0, $1, $2, $3;",
-                    write_only_types=[cutlass.Int32],
-                    read_only_args=[packed, partner, selector],
-                )
-
-            packed_pairs = pack_f8x2_pairs(
-                p_regs[k_frag0 * 2 + row_half],
-                p_regs[(k_frag0 + 1) * 2 + row_half],
-            )
-            pair_lane = (basic_params.lane_mod4 % 2) * 2
-            src0 = basic_params.lane_div4 * 4 + pair_lane
-            src1 = src0 + 1
-            lo = prims.shfl_sync(
+                return packed
+            partner = prims.shfl_sync(
                 thread_mask=0xFFFFFFFF,
-                val=packed_pairs,
-                offset=src0,
-                mask_and_clamp=0x1F,
-                kind=prims.Shfl.IDX,
-            )
-            hi = prims.shfl_sync(
-                thread_mask=0xFFFFFFFF,
-                val=packed_pairs,
-                offset=src1,
-                mask_and_clamp=0x1F,
-                kind=prims.Shfl.IDX,
+                val=packed,
+                offset=2,
+                mask_and_clamp=0x1C03,
+                kind=prims.Shfl.BFLY,
             )
             selector = (
                 cutlass.Int32(0x5410)
                 if basic_params.lane_mod4 < 2
-                else cutlass.Int32(0x7632)
+                else cutlass.Int32(0x3276)
             )
             return cute.arch.inline_ptx(
                 "prmt.b32 $0, $1, $2, $3;",
                 write_only_types=[cutlass.Int32],
-                read_only_args=[lo, hi, selector],
+                read_only_args=[packed, partner, selector],
             )
+
+        zero_i32 = cutlass.Int32(0)
+        h_regs = cutlass.Array(cutlass.Int32, self.pv_d_frags * 2, alignment=16)
+        for i in cutlass.range_constexpr(self.pv_d_frags * 2):
+            h_regs[i] = zero_i32
 
         v_cur = [None] * self.pv_d_frags
         for d_frag in cutlass.range_constexpr(self.pv_d_frags):
@@ -1823,8 +1850,10 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 v_initial[d_frag * 2 + 1],
             )
         for v_frag in cutlass.range_constexpr(self.pv_v_frags):
-            v_seq_off_next = ((v_frag + 1) % self.pv_v_frags) * self.MMA_TILER[2]
-            v_next = [None] * self.pv_d_frags
+            prefetch_next = cutlass.const_expr(v_frag + 1 < self.pv_v_frags)
+            if cutlass.const_expr(prefetch_next):
+                v_seq_off_next = (v_frag + 1) * self.MMA_TILER[2]
+                v_next = [None] * self.pv_d_frags
 
             p_reg0 = pack_p_cols(v_frag * 4 + 0, 0)
             p_reg1 = pack_p_cols(v_frag * 4 + 0, 1)
@@ -1833,26 +1862,34 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             for d_block in cutlass.range_constexpr(self.pv_d_frags // 2):
                 for d_in_block in cutlass.range_constexpr(2):
                     d_frag = d_block * 2 + d_in_block
-                    o_off = d_frag * 4
-                    o_regs[o_off:4] = ptx_mma_m16n8k32_f32(
+                    h_off = d_frag * 2
+                    h_regs[h_off + 0], h_regs[h_off + 1] = ptx_mma_m16n8k32_f16(
                         p_reg0,
                         p_reg1,
                         p_reg2,
                         p_reg3,
                         v_cur[d_frag][0],
                         v_cur[d_frag][1],
-                        o_regs[o_off + 0],
-                        o_regs[o_off + 1],
-                        o_regs[o_off + 2],
-                        o_regs[o_off + 3],
+                        h_regs[h_off + 0],
+                        h_regs[h_off + 1],
                         self.in_dtype,
                     )
-                for pair_in_block in cutlass.range_constexpr(1):
-                    d_pair = d_block + pair_in_block
-                    v_next[d_pair * 2], v_next[d_pair * 2 + 1] = load_v_fragment_pair(
-                        v_seq_off_next, d_pair
+                if cutlass.const_expr(prefetch_next):
+                    v_next[d_block * 2], v_next[d_block * 2 + 1] = load_v_fragment_pair(
+                        v_seq_off_next, d_block
                     )
-            v_cur = v_next
+            if cutlass.const_expr(prefetch_next):
+                v_cur = v_next
+
+        for d_frag in cutlass.range_constexpr(self.pv_d_frags):
+            o_off = d_frag * 4
+            h_off = d_frag * 2
+            o_regs[o_off + 0], o_regs[o_off + 1] = fma_f16x2_to_f32x2(
+                o_regs[o_off + 0], o_regs[o_off + 1], h_regs[h_off + 0], fold_scale_0
+            )
+            o_regs[o_off + 2], o_regs[o_off + 3] = fma_f16x2_to_f32x2(
+                o_regs[o_off + 2], o_regs[o_off + 3], h_regs[h_off + 1], fold_scale_1
+            )
 
     @cute.jit
     def wait_pipeline_barrier(
@@ -2063,7 +2100,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         sV = self.get_kv_stage_ptr(mma_params.sKV, v_stage)
         if cutlass.const_expr(enable_skip_softmax):
             if not skip_softmax:
-                p_regs, row_state = self.online_softmax(
+                p_regs, row_state, fold_scale_0, fold_scale_1 = self.online_softmax(
                     basic_params,
                     mma_params,
                     softmax_params,
@@ -2076,12 +2113,14 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 # Softmax has no V dependency. Delay the arrival wait until
                 # the first V consumer so scalar work hides the TMA transfer.
                 self.wait_pipeline_barrier(v_arrived, v_phase)
-                self.mma_pv(basic_params, mma_params, p_regs, sV)
+                self.mma_pv(
+                    basic_params, mma_params, p_regs, sV, fold_scale_0, fold_scale_1
+                )
             else:
                 # Even a skipped tile must consume its V pipeline slot.
                 self.wait_pipeline_barrier(v_arrived, v_phase)
         else:
-            p_regs, row_state = self.online_softmax(
+            p_regs, row_state, fold_scale_0, fold_scale_1 = self.online_softmax(
                 basic_params,
                 mma_params,
                 softmax_params,
@@ -2092,7 +2131,9 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 uses_softmax_init_path,
             )
             self.wait_pipeline_barrier(v_arrived, v_phase)
-            self.mma_pv(basic_params, mma_params, p_regs, sV)
+            self.mma_pv(
+                basic_params, mma_params, p_regs, sV, fold_scale_0, fold_scale_1
+            )
         if prims.elect_sync():
             v_consumed = self.get_mbar_stage_ptr(basic_params.mbar_consumed, v_stage)
             prims.mbarrier_arrive(
@@ -2182,7 +2223,12 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
 
         if cutlass.const_expr(enable_skip_softmax):
             if not skip_softmax:
-                p_regs, v_initial = self.online_softmax_single_buffer(
+                (
+                    p_regs,
+                    v_initial,
+                    fold_scale_0,
+                    fold_scale_1,
+                ) = self.online_softmax_single_buffer(
                     basic_params,
                     mma_params,
                     softmax_params,
@@ -2200,9 +2246,16 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                     sV,
                     p_regs,
                     v_initial,
+                    fold_scale_0,
+                    fold_scale_1,
                 )
         else:
-            p_regs, v_initial = self.online_softmax_single_buffer(
+            (
+                p_regs,
+                v_initial,
+                fold_scale_0,
+                fold_scale_1,
+            ) = self.online_softmax_single_buffer(
                 basic_params,
                 mma_params,
                 softmax_params,
@@ -2220,6 +2273,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 sV,
                 p_regs,
                 v_initial,
+                fold_scale_0,
+                fold_scale_1,
             )
         if prims.elect_sync():
             prims.mbarrier_arrive(
@@ -2886,7 +2941,6 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             #
             #   log2(sum(exp(score * scale)))
             #     = row_max * scale * log2(e) + log2(row_sum).
-            # row_sum carries the P pre-scale, so the LSE subtracts it.
             if cutlass.const_expr(lse is not None):
                 if lane_mod4 == 0:
                     for row_half in cutlass.range_constexpr(2):
@@ -2906,10 +2960,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                                 + self.q_row_head_offset(
                                     lse_row_in_cta, cutlass.Int32(1)
                                 ),
-                            ] = (
-                                lse_row_max * softmax_scale_log2
-                                + cute.math.log2(lse_row_sum, fastmath=True)
-                                - self.P_FP8_PRESCALE_LOG2
+                            ] = lse_row_max * softmax_scale_log2 + cute.math.log2(
+                                lse_row_sum, fastmath=True
                             )
 
             # No compute warp may alias sKV as sO while a peer still reads the
