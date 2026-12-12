@@ -727,10 +727,11 @@ def count_fc12_tiles_from_sizes(
 
 @dataclasses.dataclass(frozen=True)
 class SharedExpertTiles:
-    """Where a shared expert's work tiles sit in the FC12 work-ID space and in the pools (all static).
+    """Where a shared expert's work tiles sit in the FC12 work-ID space and in the pools.
 
-    The shared expert runs every token of the rank's own staged input
-    (``tokens``, the capacity), so its tiles need no plan: they are one more
+    The shared expert runs every staged token of the rank's own input (at most
+    ``tokens``, the capacity; a launch's runtime token count bounds the tiles
+    actually scheduled), so its tiles need no plan: they are one more
     weight stream through the same grouped GEMMs. Its token tiles follow the
     plan's token tile N and slot layout (``tile_rows`` routes in every tile but
     the last, one slot of ``slot_rows`` pool rows each), at pool rows past the
@@ -795,11 +796,14 @@ def map_shared_expert_work_id(
     mapping_state: Fc12TaskMappingState,
     shared: SharedExpertTiles,
     blocks_per_token_block: Optional[int] = None,
+    shared_tokens: Optional[Int32] = None,
 ) -> SwapAbFc12WorkTileInfo:
     """The swap-AB work tile of the ``shared_id``-th shared tile of one phase: token tile major, output blocks inner.
 
     ``blocks_per_token_block`` (None: the claim stream's own, from
     ``mapping_state``) is the phase's output blocks per token tile.
+    ``shared_tokens`` (None: ``shared.tokens``) is the launch's live token
+    count, which bounds ``valid_tokens_in_cta_tile`` on the last active tile.
     """
     if cutlass.const_expr(blocks_per_token_block is None):
         blocks_per_token_block = mapping_state.num_fc1_intermediate_blocks
@@ -817,9 +821,12 @@ def map_shared_expert_work_id(
         cluster_output_block_idx * Int32(mapping_state.mapping_cluster_shape_mn[1])
         + cta_id_in_mapping_cluster[1]
     )
+    total_tokens = Int32(shared.tokens)
+    if cutlass.const_expr(shared_tokens is not None):
+        total_tokens = shared_tokens
     valid_tokens_in_cta_tile = cutlass.min(
         Int32(shared.tile_rows),
-        Int32(shared.tokens) - cta_token_block_idx * Int32(shared.tile_rows),
+        total_tokens - cta_token_block_idx * Int32(shared.tile_rows),
     )
     return SwapAbFc12WorkTileInfo(
         expert_idx=Int32(shared.expert_marker),

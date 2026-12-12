@@ -106,8 +106,8 @@ routing records and top-k scores use pool rows past the routed worst case; the
 records send every token's FC2 row to this rank's own combine slot ``topk`` with
 weight one, which the top-k reduce adds after the routes (or, under the
 in-kernel reduce, the FC2 epilogue adds into the output like a route's). The
-shared expert runs over the whole capacity, since the kernel never learns the
-staged token count; rows past it are never read.
+shared expert runs over only this launch's live tokens (``num_tokens``), so rows
+past ``num_tokens`` schedule no tiles and leave their combine slots untouched.
 
 With ``shared_expert_entry`` the shared tiles do not wait for the plan: its FC1
 tiles (and its FC2 tiles if they are placed early) form a head of their own work
@@ -2423,6 +2423,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             fc2_output,
             (experts, intermediate_gateup, hidden),
             scheduler_expert_num_tokens,
+            num_tokens,
             peer_rank_ptr_mapper,
             local_workspace,
             shared_workspace,
@@ -2830,6 +2831,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         # Per-expert token counts in the order the scheduler walks them, which is the
         # processing order rather than the expert order.
         scheduler_expert_num_tokens: cute.Tensor,
+        # Staged tokens of this launch, at most max_tokens_per_rank.
+        num_tokens: Int32,
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
@@ -3035,6 +3038,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 intermediate_gateup=intermediate_gateup,
                 actual_expert_shape=actual_expert_shape,
                 scheduler_expert_num_tokens=scheduler_expert_num_tokens,
+                num_tokens=num_tokens,
                 peer_rank_ptr_mapper=peer_rank_ptr_mapper,
                 token_src_metadata=token_src_metadata,
                 gather_index=gather_index,
@@ -3093,7 +3097,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 alternate_fc1_output_tma_atom,
                 alternate_fc1_output_tma_tensor,
             )
-            use_alternate = self._choose_token_tile(warp_idx, smem_base, linear_cta_idx)
+            use_alternate = self._choose_token_tile(
+                warp_idx, smem_base, linear_cta_idx, num_tokens
+            )
             if cutlass.const_expr(self._alternate is None):
                 self._run_token_tile(
                     self._primary,
@@ -3113,6 +3119,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                     intermediate_gateup=intermediate_gateup,
                     actual_expert_shape=actual_expert_shape,
                     scheduler_expert_num_tokens=scheduler_expert_num_tokens,
+                    num_tokens=num_tokens,
                     peer_rank_ptr_mapper=peer_rank_ptr_mapper,
                     token_src_metadata=token_src_metadata,
                     gather_index=gather_index,
@@ -3147,6 +3154,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                         intermediate_gateup=intermediate_gateup,
                         actual_expert_shape=actual_expert_shape,
                         scheduler_expert_num_tokens=scheduler_expert_num_tokens,
+                        num_tokens=num_tokens,
                         peer_rank_ptr_mapper=peer_rank_ptr_mapper,
                         token_src_metadata=token_src_metadata,
                         gather_index=gather_index,
@@ -3180,6 +3188,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                         intermediate_gateup=intermediate_gateup,
                         actual_expert_shape=actual_expert_shape,
                         scheduler_expert_num_tokens=scheduler_expert_num_tokens,
+                        num_tokens=num_tokens,
                         peer_rank_ptr_mapper=peer_rank_ptr_mapper,
                         token_src_metadata=token_src_metadata,
                         gather_index=gather_index,
@@ -3222,7 +3231,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
 
     @cute.jit
     def _choose_token_tile(
-        self, warp_idx: Int32, smem_base: cute.Pointer, linear_cta_idx: Int32
+        self,
+        warp_idx: Int32,
+        smem_base: cute.Pointer,
+        linear_cta_idx: Int32,
+        num_tokens: Int32,
     ) -> Boolean:
         """Whether this launch runs the alternate token tile; every CTA reaches the same answer.
 
@@ -3295,10 +3308,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                         ),
                     )
                 if cutlass.const_expr(self.shared_expert):
-                    # The shared expert's token tiles run in the same configuration.
-                    largest_tile = cutlass.max(
-                        largest_tile, Int32(self.shared_expert_tiles.tile_rows)
+                    # The shared expert's active token tiles run in the same configuration.
+                    shared_rows = cutlass.min(
+                        cutlass.max(num_tokens, Int32(0)),
+                        Int32(self.shared_expert_tiles.tile_rows),
                     )
+                    largest_tile = cutlass.max(largest_tile, shared_rows)
                 bound = self.alternate_tile_n if self.token_tile_choice == "rule" else 0
                 use_alternate = Int32(largest_tile <= Int32(bound))
                 if lane == Int32(0):
@@ -3398,6 +3413,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         intermediate_gateup,
         actual_expert_shape,
         scheduler_expert_num_tokens: cute.Tensor,
+        num_tokens: Int32,
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         token_src_metadata: cute.Tensor,
         gather_index: cute.Tensor,
@@ -3492,6 +3508,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             smem_base=smem_base,
             device_workspace=self._device_workspace,
             cache_token_counts=self.lazy_claims,
+            shared_tokens=num_tokens if self.shared_expert else None,
         )
         scheduler = self.scheduler
 
@@ -3692,6 +3709,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 claim_gate=claim_gate,
                 claim_lead_k_tiles=self.claim_lead_k_tiles,
                 shared_tma=shared_tma[:8] if self.shared_expert else None,
+                shared_token_tiles=scheduler.active_shared_token_tiles
+                if self.shared_expert
+                else None,
             )
             iket.range_pop()
 

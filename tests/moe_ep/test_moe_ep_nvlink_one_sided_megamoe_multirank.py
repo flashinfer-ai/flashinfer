@@ -2093,6 +2093,181 @@ def test_shared_expert(request, capacity, knobs, fields):
 
 
 @pytest.mark.gpu_2
+def test_shared_expert_prunes_inactive_rows():
+    """Fused shared expert and CombineTopkReduce touch only live [0, num_tokens) rows.
+
+    Verifies two invariants directly:
+    1. Under the Sentinel combine, canary words planted in rows ``[num_tokens,
+       capacity)`` of the shared combine slot remain untouched across a partial
+       (including zero-token) launch, proving neither shared FC2 nor
+       ``CombineTopkReduce`` writes, polls or resets inactive rows, and a
+       subsequent full-capacity launch remains clean.
+    2. Under a capped entry head (``shared_head_token_tiles=1``), launches whose
+       active shared token tiles fit inside the head (``active_streamed == 0``,
+       including zero tokens) and launches that spill into the claim streams
+       (``active_streamed > 0``), both routed and unrouted, match the oracles.
+    """
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+
+    # Part 1: Sentinel combine-slot canary proof.
+    capacity = CAPACITY_256
+    weights = _make_weights(EXPERTS // world, seed=7109 * rank + 1)
+    shared = _make_shared_expert(seed=7121)
+    weights.w13_bf16 = weights.w2_bf16 = None
+    layer = _layer(
+        capacity,
+        _shared_pack(weights, shared),
+        rank=rank,
+        world=world,
+        quantize_input=False,
+        sync_protocol="sentinel",
+        shared_expert="fp8_in_kernel",
+    )
+    try:
+        # Warm up and compile on a full-capacity launch.
+        full_batch = _make_batch(capacity, 7127 + rank)
+        y_full = layer.forward(_tensors(full_batch, quantize_input=False))
+        _check(
+            y_full,
+            full_batch,
+            weights,
+            capacity,
+            group,
+            label="sentinel warmup full",
+            shared=shared,
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        workspace = layer._ensure_workspace()
+        tactic = workspace._selected
+        kernel = tactic.kernel
+        region = tactic.region
+        offset = kernel._device_workspace.offset(kernel.pre_reduced_activation_region)
+        pingpong = region.pingpong_buffer_bytes
+        stride_elems = kernel.combine_slot_token_stride
+        shared_slot_bytes = TOPK * HIDDEN * 2
+
+        def _shared_slots(buf_idx: int) -> torch.Tensor:
+            base = buf_idx * pingpong + offset + shared_slot_bytes
+            raw = region.shared_workspace[base:].view(torch.int16)
+            return torch.as_strided(raw, (capacity, HIDDEN), (stride_elems, 1))
+
+        # Rank 0 runs 7 live tokens; rank >= 1 runs 0 live tokens (still at capacity=256).
+        live_count = 7 if rank == 0 else 0
+        canary = 0x1234
+        for buf_idx in (0, 1):
+            _shared_slots(buf_idx)[live_count:].fill_(canary)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        partial_batch = _make_batch(live_count, 7151 + rank)
+        t_partial = _tensors(partial_batch, quantize_input=False)
+        t_partial.runtime_max_tokens_per_rank = capacity
+        y_partial = layer.forward(t_partial)
+        torch.cuda.synchronize()
+        _check(
+            y_partial,
+            partial_batch,
+            weights,
+            capacity,
+            group,
+            label=f"sentinel canary partial count={live_count}",
+            shared=shared,
+        )
+        # Rows [live_count, capacity) of the shared combine slot must keep the canary.
+        untouched = all(
+            bool((_shared_slots(buf_idx)[live_count:] == canary).all().item())
+            for buf_idx in (0, 1)
+        )
+        _assert_all_ranks(
+            untouched,
+            group,
+            f"inactive shared combine slots [{live_count}:{capacity}) were modified",
+        )
+        # Restore sentinel (0xFFFF = -1 in int16) before running a full-capacity round.
+        for buf_idx in (0, 1):
+            _shared_slots(buf_idx)[live_count:].fill_(-1)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        full_after = _make_batch(capacity, 7177 + rank)
+        y_after = layer.forward(_tensors(full_after, quantize_input=False))
+        _check(
+            y_after,
+            full_after,
+            weights,
+            capacity,
+            group,
+            label="sentinel full after partial",
+            shared=shared,
+        )
+    finally:
+        torch.cuda.synchronize()
+        layer.destroy()
+        dist.barrier()
+
+    # Part 2: Streamed shared FC1 boundary (active_streamed == 0 vs > 0).
+    capacity = GROUPED_CAPACITY
+    weights = _make_weights(EXPERTS // world, seed=7207 * rank + 1)
+    shared = _make_shared_expert(seed=7213)
+    weights.w13_bf16 = weights.w2_bf16 = None
+    layer = _layer(
+        capacity,
+        _shared_pack(weights, shared),
+        rank=rank,
+        world=world,
+        quantize_input=False,
+        knobs={"shared_head_token_tiles": 1},
+        shared_expert="fp8_in_kernel",
+        **FENCE,
+    )
+    try:
+        workspace = layer._ensure_workspace()
+        tile_rows = workspace.kernel.shared_expert_tiles.tile_rows
+        assert workspace.kernel.shared_expert_tiles.streamed_token_tiles > 0
+        # Exercise active_streamed == 0 (0, 1, tile_rows) and > 0 (tile_rows + 1,
+        # capacity), both with normal routing and with every route masked.
+        test_specs = [
+            (0, capacity, False),
+            (1, tile_rows, False),
+            (tile_rows, tile_rows + 1, False),
+            (tile_rows + 1, 0, True),
+            (1, tile_rows, True),
+            (capacity, capacity, False),
+        ]
+        for step, (c0, c1, unrouted) in enumerate(test_specs):
+            count = c0 if rank % 2 == 0 else c1
+            batch = _make_batch(count, 7229 + 31 * step + rank, unrouted=unrouted)
+            t = _tensors(batch, quantize_input=False)
+            t.runtime_max_tokens_per_rank = capacity
+            y = layer.forward(t)
+            _check(
+                y,
+                batch,
+                weights,
+                capacity,
+                group,
+                label=f"streamed step={step} count={count} unrouted={unrouted}",
+                shared=shared,
+            )
+            again = layer.forward(t)
+            _assert_all_ranks(
+                torch.equal(again.view(torch.int16), y.view(torch.int16)),
+                group,
+                f"streamed step={step} count={count}: rerun differs",
+            )
+    finally:
+        torch.cuda.synchronize()
+        layer.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
 @pytest.mark.parametrize("shared", [False, True], ids=["routed", "shared_expert"])
 @pytest.mark.parametrize("quantize_input", [True, False], ids=["bf16", "prequantized"])
 def test_one_launch_staging(monkeypatch, quantize_input, shared):

@@ -1843,6 +1843,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         claim_gate: Optional[cute.Pointer] = None,
         claim_lead_k_tiles: int = 1,
         shared_tma: Optional[Tuple] = None,
+        shared_token_tiles: Optional[Int32] = None,
     ) -> None:
         """Run the TMA-A warp that loads weights and their scale factors.
 
@@ -1872,6 +1873,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 claim_gate=claim_gate,
                 claim_lead_k_tiles=claim_lead_k_tiles,
                 shared_tma=shared_tma,
+                shared_token_tiles=shared_token_tiles,
             )
         else:
             multicast_mask = None
@@ -2106,6 +2108,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         claim_gate: Optional[cute.Pointer] = None,
         claim_lead_k_tiles: int = 1,
         shared_tma: Optional[Tuple] = None,
+        shared_token_tiles: Optional[Int32] = None,
     ) -> None:
         """``run_tma_a`` with a shared expert: the default loop's tile loads in helpers, which a shared tile's join.
 
@@ -2149,7 +2152,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             if cutlass.const_expr(self.shared_expert_marker is not None):
                 if work_tile.expert_idx == Int32(self.shared_expert_marker):
                     ab_pipeline_state = self._load_shared_weight_tile(
-                        work_tile, is_fc1, shared_tma, ab_pipeline_state, **tile_loads
+                        work_tile,
+                        is_fc1,
+                        shared_tma,
+                        ab_pipeline_state,
+                        shared_token_tiles=shared_token_tiles,
+                        **tile_loads,
                     )
                 else:
                     ab_pipeline_state = self._load_routed_weight_tile(
@@ -2255,15 +2263,17 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         is_fc1,
         shared_tma: Tuple,
         ab_pipeline_state: pipeline.PipelineState,
+        *,
+        shared_token_tiles: Optional[Int32] = None,
         **tile_loads,
     ) -> pipeline.PipelineState:
         """One shared-expert work tile's weight and scale-factor loads; returns the advanced pipeline state.
 
         The shared weights are one expert entry and are not die-local. Every stage
         expects the producer's usual bytes plus the E4M3 tile's extra A bytes. The
-        last shared token tile reads its weight tiles for the last time, so under
-        the adaptive policy its loads are evict-first, as an expert's last token
-        tile's are.
+        last active shared token tile reads its weight tiles for the last time, so
+        under the adaptive policy its loads are evict-first, as an expert's last
+        token tile's are.
         """
         (
             fc1_tma_a_tensor,
@@ -2280,7 +2290,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         policy = Int64(_EVICT_FIRST)
         if cutlass.const_expr(self.weight_evict == "adaptive"):
             policy = Int64(_EVICT_NORMAL)
-            if work_tile.tile_n_idx == Int32(self.shared_token_tiles - 1):
+            active_tiles = Int32(self.shared_token_tiles)
+            if cutlass.const_expr(shared_token_tiles is not None):
+                active_tiles = shared_token_tiles
+            if work_tile.tile_n_idx == active_tiles - Int32(1):
                 policy = Int64(_EVICT_FIRST)
         weight_tx = (
             self.weight_pipeline_tx_count

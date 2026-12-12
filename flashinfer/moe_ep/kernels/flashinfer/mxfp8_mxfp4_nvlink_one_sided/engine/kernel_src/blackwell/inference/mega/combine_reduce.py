@@ -9,11 +9,10 @@ consecutive and padded to an odd number of 128-byte lines
 bytes of one token's row and sums every valid route's slot in FP32 in ascending
 top-k order with one BF16 rounding. Only the launch's tokens are summed
 (``num_tokens``, a runtime argument): staging gives the rows past them no valid
-route, so no peer writes their slots, and the caller reads only the launch's
-rows of the output. A shared expert's slot is the exception (see below): its FC2
-tiles fill it for every token of the capacity, so with a shared slot every row
-of the capacity is summed, and its slots are consumed (and under the Sentinel
-combine reset) in every round. Under the Sentinel combine the slots hold
+route, and a shared expert schedules tiles only for those live rows, so neither
+peers nor the local shared expert write slots past ``num_tokens`` (leaving them
+at the init sentinel under the Sentinel combine), and the caller reads only the
+launch's rows of the output. Under the Sentinel combine the slots hold
 the 0xFFFFFFFF init sentinel, which no pushed word takes: the thread issues all
 of its loads, reloads only the vectors still holding the sentinel, and resets
 the slots it consumed. Under the counter combine the CTA waits for every rank's
@@ -56,12 +55,12 @@ pushes sum every route into the output and no combine slots exist, so the grid
 is housekeeping CTAs alone, and their wait for the tail signals completes the
 output.
 
-With a shared expert (``shared_slot``) every token has one more combine slot,
-``topk``, which this rank's own shared FC2 tiles fill for every token of the
-capacity; the sum adds it after the routes, in the same FP32 order, and treats
-it as a valid route in every other respect (polled, reset and discarded
-alike). With ``shared_bf16_rounding`` the routes' FP32 sum is rounded to BF16
-before the shared slot is added.
+With a shared expert (``shared_slot``) every live token has one more combine
+slot, ``topk``, which this rank's own shared FC2 tiles fill for ``num_tokens``
+rows; the sum adds it after the routes, in the same FP32 order, and treats it
+as a valid route in every other respect (polled, reset and discarded alike).
+With ``shared_bf16_rounding`` the routes' FP32 sum is rounded to BF16 before
+the shared slot is added.
 
 With ``weight_routes`` (routing weights applied after FC2) the slots hold the
 routes' unweighted BF16 partials, and the sum multiplies each route's partial by
@@ -528,10 +527,10 @@ class CombineTopkReduce:
                 pingpong_buffer
             ) * Int64(comm.pingpong_buffer_bytes)
             item = block_idx * Int32(self.threads) + thread_idx
-            # The shared expert fills its slot for every token of the capacity.
-            workers = Int32(self.workers)
-            if cutlass.const_expr(not self.shared_slot):
-                workers = cutlass.min(num_tokens * Int32(self.hidden_tiles), workers)
+            workers = cutlass.min(
+                cutlass.max(num_tokens, Int32(0)) * Int32(self.hidden_tiles),
+                Int32(self.workers),
+            )
             if cutlass.const_expr(not self.poll_slots):
                 # Only CTAs with tokens to sum wait for the peers.
                 if block_idx * Int32(self.threads) < workers:
