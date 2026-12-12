@@ -20,7 +20,8 @@
 //   the UE4M3 scales restored to FP32 exactly.
 // - 128 threads (4 warps), CTA tile 128 weight rows x BM tokens (16, 32, 64, 128), K steps of 64
 //   in two shared-memory stages; raw words go global -> registers and are decoded into shared
-//   memory after the step's MMAs. Output tiles are split over K (stream-K) for the last wave.
+//   memory after the step's MMAs. Output tiles are split over K (stream-K) for the last wave;
+//   the last CTA to finish a split tile sums its partials.
 // - Weight (prepared, see fp4_dense_sm89.py): the [N, K / 2] NVFP4 words tiled
 //   [N / 128][K / 64][128][32 B], their UE4M3 scales [N / 128][K / 64][128][4 B].
 // - Activation: mm_fp4's a [M, K / 2] and its 128x4-swizzled scales, as fp4_quantize writes them.
@@ -91,8 +92,14 @@ __device__ __forceinline__ uint2 dec8(uint32_t u) {
   const uint32_t eH = ((u >> 2) & 0x1C1C1C1Cu) | (u & 0x80808080u);         // k1,k3,k5,k7
   return make_uint2(__byte_perm(eL, eH, 0x5140), __byte_perm(eL, eH, 0x7362));
 }
+// ue4m3 -> fp32 exact: the code's bits as an fp32 value x 2^-120, then x 2^120 by a mul without
+// .ftz, so the subnormal codes (0x01..0x07) survive the module's -use_fast_math
 __device__ __forceinline__ float sc(uint32_t w, int j) {
-  return __uint_as_float(((w >> (8 * j)) & 0x7Fu) << 20) * 0x1p120f;  // ue4m3 -> fp32 exact
+  float f;
+  asm("mul.rn.f32 %0, %1, 0f7B800000;"
+      : "=f"(f)
+      : "f"(__uint_as_float(((w >> (8 * j)) & 0x7Fu) << 20)));
+  return f;
 }
 __device__ __forceinline__ uint32_t swz(int row, int chunk) {
   return row * ROWB + ((chunk ^ ((row >> 1) & 3)) << 4);
@@ -303,6 +310,56 @@ __device__ __forceinline__ void tile(int t, int NB, int MB, int GM, int BM, int&
   m0 = (g * GM + r % gm) * BM;
 }
 
+// split tile tl (tile t at nb, m0): units [ulo, uhi) summed over the tile's CTAs clo..chi in CTA
+// order, the same sum whichever CTA runs it, then written to out. Each thread reads the partial
+// column it wrote itself.
+template <class C>
+__device__ __forceinline__ void reduce_units(const float* __restrict__ wsp,
+                                             __nv_bfloat16* __restrict__ out, float f, int ulo,
+                                             int uhi, int clo, int chi, int tl, long long I, int G,
+                                             int KT, int nb, int m0, int M, int N, int wr, int wt,
+                                             int lane, int tid) {
+  constexpr int NJ = C::NJ, ACCN = C::ACCN, JU = C::JU, UMAX = C::UMAX;
+  const int g = lane >> 2, tq = lane & 3;
+  float v[UMAX][JU][4];
+#pragma unroll
+  for (int uu = 0; uu < UMAX; ++uu)
+#pragma unroll
+    for (int jj = 0; jj < JU; ++jj)
+#pragma unroll
+      for (int q = 0; q < 4; ++q) v[uu][jj][q] = 0.f;
+  for (int cc = clo; cc <= chi; ++cc) {
+    const int tcc = (int)(((long long)cc * I / G) / KT);
+    const float* src = wsp + (size_t)(2 * cc + (tl == tcc ? 0 : 1)) * (ACCN * NT) +
+                       (size_t)ulo * JU * 4 * NT + tid;
+#pragma unroll
+    for (int uu = 0; uu < UMAX; ++uu)
+      if (ulo + uu < uhi)
+#pragma unroll
+        for (int jj = 0; jj < JU; ++jj)
+#pragma unroll
+          for (int q = 0; q < 4; ++q) v[uu][jj][q] += __ldcg(src + (uu * JU * 4 + jj * 4 + q) * NT);
+  }
+#pragma unroll
+  for (int uu = 0; uu < UMAX; ++uu) {
+    const int u = ulo + uu;
+    if (u >= uhi) break;
+    const int i = u / (NJ / JU), j0 = (u % (NJ / JU)) * JU, n0 = nb * BN + wr + i * 16 + g;
+#pragma unroll
+    for (int jj = 0; jj < JU; ++jj) {
+      const int m = m0 + wt + (j0 + jj) * 8 + 2 * tq;
+      if (m < M) {
+        out[(size_t)m * N + n0] = __float2bfloat16(v[uu][jj][0] * f);
+        out[(size_t)m * N + n0 + 8] = __float2bfloat16(v[uu][jj][2] * f);
+      }
+      if (m + 1 < M) {
+        out[(size_t)(m + 1) * N + n0] = __float2bfloat16(v[uu][jj][1] * f);
+        out[(size_t)(m + 1) * N + n0 + 8] = __float2bfloat16(v[uu][jj][3] * f);
+      }
+    }
+  }
+}
+
 template <class C>
 __global__ void __launch_bounds__(NT, C::MINB)
     kernel(const uint4* __restrict__ Wt, const uint32_t* __restrict__ WS,
@@ -330,6 +387,9 @@ __global__ void __launch_bounds__(NT, C::MINB)
   const long long I = (long long)(T - Tdp) * KT;
   if (I <= 0) return;
   const long long b0 = (long long)c * I / G, e0 = (long long)(c + 1) * I / G;
+  __shared__ int s_last;
+  // split tiles this CTA arrived at last (at most two: its first and its last K range), summed
+  // after the loop
   int pend0 = -1, pend1 = -1;
   const int tl0 = (int)(b0 / KT);
   for (long long b = b0; b < e0;) {
@@ -351,72 +411,42 @@ __global__ void __launch_bounds__(NT, C::MINB)
           for (int q = 0; q < 4; ++q) __stcg(my + ((i * NJ + j) * 4 + q) * NT + tid, acc[i][j][q]);
       __threadfence();
       __syncthreads();
-      if (tid == 0) atomicAdd(cnt + t, 1);
-      if (pend0 < 0)
-        pend0 = tl;
-      else
-        pend1 = tl;
+      // the tile's CTAs clo..chi each hold one K range; the last to arrive sums them all, so no
+      // CTA waits on another (no co-residency assumption). The arrival is an acq_rel RMW: it
+      // releases this CTA's partials (stored before the barrier) and, for the last CTA, acquires
+      // the others' (read after the next barrier).
+      const int n =
+          sk_owner((long long)tl * KT + KT - 1, I, G) - sk_owner((long long)tl * KT, I, G);
+      if (tid == 0) {
+        int prev;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(cnt + t)
+                     : "memory");
+        s_last = prev == n;
+      }
+      __syncthreads();
+      if (s_last) {
+        if (pend0 < 0)
+          pend0 = tl;
+        else
+          pend1 = tl;
+      }
     }
     b = (long long)tl * KT + ke;
   }
-  // distributed fixup (DR3): units u = (i, group of JU n8 tiles), contiguous in the partial layout
 #pragma unroll
   for (int p = 0; p < 2; ++p) {
     const int tl = p ? pend1 : pend0, t = Tdp + tl;
     if (tl < 0) continue;
     const int clo = sk_owner((long long)tl * KT, I, G),
               chi = sk_owner((long long)tl * KT + KT - 1, I, G);
-    const int n = chi - clo + 1, k = c - clo, ulo = k * UN / n, uhi = (k + 1) * UN / n;
-    if (tid == 0) {
-      int v;
-      do {
-        asm volatile("ld.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(cnt + t) : "memory");
-      } while (v < n);
-    }
-    __syncthreads();
     int nb, m0;
     tile(t, NB, MB, GM, BM, nb, m0);
-    const int g = lane >> 2, tq = lane & 3;
-    float v[UMAX][JU][4];
 #pragma unroll
-    for (int uu = 0; uu < UMAX; ++uu)
-#pragma unroll
-      for (int jj = 0; jj < JU; ++jj)
-#pragma unroll
-        for (int q = 0; q < 4; ++q) v[uu][jj][q] = 0.f;
-    for (int cc = clo; cc <= chi; ++cc) {
-      const int tcc = (int)(((long long)cc * I / G) / KT);
-      const float* src = wsp + (size_t)(2 * cc + (tl == tcc ? 0 : 1)) * (ACCN * NT) +
-                         (size_t)ulo * JU * 4 * NT + tid;
-#pragma unroll
-      for (int uu = 0; uu < UMAX; ++uu)
-        if (ulo + uu < uhi)
-#pragma unroll
-          for (int jj = 0; jj < JU; ++jj)
-#pragma unroll
-            for (int q = 0; q < 4; ++q)
-              v[uu][jj][q] += __ldcg(src + (uu * JU * 4 + jj * 4 + q) * NT);
-    }
-#pragma unroll
-    for (int uu = 0; uu < UMAX; ++uu) {
-      const int u = ulo + uu;
-      if (u >= uhi) break;
-      const int i = u / (NJ / JU), j0 = (u % (NJ / JU)) * JU, n0 = nb * BN + wr + i * 16 + g;
-#pragma unroll
-      for (int jj = 0; jj < JU; ++jj) {
-        const int m = m0 + wt + (j0 + jj) * 8 + 2 * tq;
-        if (m < M) {
-          out[(size_t)m * N + n0] = __float2bfloat16(v[uu][jj][0] * f);
-          out[(size_t)m * N + n0 + 8] = __float2bfloat16(v[uu][jj][2] * f);
-        }
-        if (m + 1 < M) {
-          out[(size_t)(m + 1) * N + n0] = __float2bfloat16(v[uu][jj][1] * f);
-          out[(size_t)(m + 1) * N + n0 + 8] = __float2bfloat16(v[uu][jj][3] * f);
-        }
-      }
-    }
-    __syncthreads();
-    if (tid == 0 && atomicAdd(cnt + t, 1) == 2 * n - 1) cnt[t] = 0;
+    for (int u0 = 0; u0 < UN; u0 += UMAX)
+      reduce_units<C>(wsp, out, f, u0, min(u0 + UMAX, UN), clo, chi, tl, I, G, KT, nb, m0, M, N, wr,
+                      wt, lane, tid);
   }
 }
 using C16 = Cfg<2, 2, 4, pd2(16) ? 3 : 4>;  // 128 x 16
@@ -459,7 +489,11 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
     s_attr[d] = r;
   });
   const int nsm = s_attr[d].nsm, l2b = s_attr[d].l2b, occ = s_attr[d].occ;
-  const int T = static_cast<int>((N / BN) * cdiv(M, C::BM)), G = nsm * occ;
+  const int T = static_cast<int>((N / BN) * cdiv(M, C::BM));
+  // with fewer tiles than resident CTAs every tile is split over K; at most one CTA per K step,
+  // so no CTA is left without a K range of its own
+  const int G =
+      T < nsm * occ ? static_cast<int>(std::min<int64_t>(nsm * occ, T * (K / BK))) : nsm * occ;
   // token-group raster: as many activation tiles as a quarter of L2 holds, 1 to 16
   const int64_t arow = static_cast<int64_t>(C::BM) * (K / 2 + K / 16);
   const int gm = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(16, l2b / 4 / arow)));
@@ -508,14 +542,15 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
 // tile: the CTA's token tile, 16, 32, 64 or 128.
 void mm_fp4_prepared(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, TensorView alpha,
                      TensorView out, int64_t tile, tvm::ffi::Optional<TensorView> workspace) {
-  const int64_t M = a.size(0), K = a.size(1) * 2, N = out.size(1);
   TVM_FFI_ICHECK(a.ndim() == 2 && a.dtype().bits * a.dtype().lanes == 8 && a.IsContiguous() &&
                  aligned(a, 16))
       << "a: contiguous [M, K / 2] bytes, 16 B aligned";
+  TVM_FFI_ICHECK(out.ndim() == 2 && out.IsContiguous() && aligned(out, 16))
+      << "out: contiguous [M, N], 16 B aligned";
+  const int64_t M = a.size(0), K = a.size(1) * 2, N = out.size(1);
+  TVM_FFI_ICHECK(out.size(0) == M) << "out: [M, N]";
   TVM_FFI_ICHECK(N > 0 && K > 0 && N % BN == 0 && K % BK == 0)
       << "positive N % 128 == 0 and K % 64 == 0";
-  TVM_FFI_ICHECK(out.ndim() == 2 && out.size(0) == M && out.IsContiguous() && aligned(out, 16))
-      << "out: contiguous [M, N], 16 B aligned";
   CHECK_INPUT_AND_TYPE(out, dl_bfloat16);
   TVM_FFI_ICHECK(w.IsContiguous() &&
                  w.numel() * (w.dtype().bits * w.dtype().lanes) / 8 == N * K / 2 && aligned(w, 16))

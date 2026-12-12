@@ -87,9 +87,9 @@ def mm_fp4_sm89_prepared(
     workspace contract), else the allocator's. ``tile``: the token tile (16, 32, 64, 128),
     by M when None."""
     _check_device(a)
-    m = int(a.shape[0])
     if a.dim() != 2 or 2 * int(a.shape[1]) != weight.k:
         raise ValueError(f"a: [M, {weight.k // 2}]; got {tuple(a.shape)}")
+    m = int(a.shape[0])
     if out is None:
         out = torch.empty((m, weight.n), dtype=torch.bfloat16, device=a.device)
     elif tuple(out.shape) != (m, weight.n) or out.dtype != torch.bfloat16:
