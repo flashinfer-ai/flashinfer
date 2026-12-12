@@ -1769,13 +1769,33 @@ class DenseGemmKernel:
         )
         return
 
+    @staticmethod
+    def _align_sf_copy_ranks(src: cute.Tensor, dst: cute.Tensor):
+        """Collapse trailing modes so SMEM and RMEM scale views match ranks."""
+        src_rank = cute.rank(src)
+        dst_rank = cute.rank(dst)
+        if src_rank > dst_rank:
+            src = cute.group_modes(src, dst_rank - 1, src_rank)
+        elif dst_rank > src_rank:
+            dst = cute.group_modes(dst, src_rank - 1, dst_rank)
+        return src, dst
+
+    @staticmethod
+    def _collapse_to_vmk(partitioned_sf: cute.Tensor):
+        """Fold the trailing K modes into the mainloop's rank-3 (V, MN, K)."""
+        rank = cute.rank(partitioned_sf)
+        if rank > 3:
+            partitioned_sf = cute.group_modes(partitioned_sf, 2, rank)
+        return partitioned_sf
+
     def _partition_fragment_SFA(
         self,
         sfa_tensor: cute.Tensor,
         thr_mma: cute.ThrMma,
         tidx: int,
     ):
-        return sm120_utils.partition_fragment_SFA(sfa_tensor, thr_mma, tidx)
+        partitioned_sfa = sm120_utils.partition_fragment_SFA(sfa_tensor, thr_mma, tidx)
+        return DenseGemmKernel._collapse_to_vmk(partitioned_sfa)
 
     def _partition_fragment_SFB(
         self,
@@ -1783,7 +1803,8 @@ class DenseGemmKernel:
         thr_mma: cute.ThrMma,
         tidx: int,
     ):
-        return sm120_utils.partition_fragment_SFB(sfb_tensor, thr_mma, tidx)
+        partitioned_sfb = sm120_utils.partition_fragment_SFB(sfb_tensor, thr_mma, tidx)
+        return DenseGemmKernel._collapse_to_vmk(partitioned_sfb)
 
     def _thrfrg_SFA(self, sfa_tensor, tiled_mma: cute.TiledMma):
         return sm120_utils.thrfrg_SFA(sfa_tensor, tiled_mma)
@@ -3531,6 +3552,18 @@ class DenseGemmKernel:
                     tCsSFB_p_filtered = cute.filter_zeros(tCsSFB_p)
                     tCrSFA_copy_view_filtered = cute.filter_zeros(tCrSFA_tile_copy_view)
                     tCrSFB_copy_view_filtered = cute.filter_zeros(tCrSFB_tile_copy_view)
+                    (
+                        tCsSFA_p_filtered,
+                        tCrSFA_copy_view_filtered,
+                    ) = self._align_sf_copy_ranks(
+                        tCsSFA_p_filtered, tCrSFA_copy_view_filtered
+                    )
+                    (
+                        tCsSFB_p_filtered,
+                        tCrSFB_copy_view_filtered,
+                    ) = self._align_sf_copy_ranks(
+                        tCsSFB_p_filtered, tCrSFB_copy_view_filtered
+                    )
 
                     # Whole-stage SF copy: scale bytes for all k blocks of the
                     # acquired stage load in one bulk copy.
@@ -3814,6 +3847,18 @@ class DenseGemmKernel:
                                 )
                                 tCrSFB_copy_view_filtered = cute.filter_zeros(
                                     tCrSFB_tile_copy_view
+                                )
+                                (
+                                    tCsSFA_p_filtered,
+                                    tCrSFA_copy_view_filtered,
+                                ) = self._align_sf_copy_ranks(
+                                    tCsSFA_p_filtered, tCrSFA_copy_view_filtered
+                                )
+                                (
+                                    tCsSFB_p_filtered,
+                                    tCrSFB_copy_view_filtered,
+                                ) = self._align_sf_copy_ranks(
+                                    tCsSFB_p_filtered, tCrSFB_copy_view_filtered
                                 )
                                 cute.copy(
                                     smem_tiled_copy_SFA,
