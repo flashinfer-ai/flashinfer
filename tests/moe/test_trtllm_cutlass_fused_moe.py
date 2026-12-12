@@ -4727,6 +4727,247 @@ def test_moe_bf16_mxfp4_hopper_activations(
     )
 
 
+def _w4a16_fp32_fixture(num_tokens=8):
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    e, n, k = 2, 1024, 128
+    w1 = torch.randint(0, 256, (e, 2 * n, k // 2), device=device, dtype=torch.uint8)
+    w2 = torch.randint(0, 256, (e, k, n // 2), device=device, dtype=torch.uint8)
+    s1 = torch.full((e, 2 * n, k // 32), 122, device=device, dtype=torch.uint8)
+    s2 = torch.full((e, k, n // 32), 122, device=device, dtype=torch.uint8)
+    x = (torch.randn(num_tokens, k, device=device) * 0.2).bfloat16()
+    ids = torch.arange(e, device=device, dtype=torch.int32)
+    ids = ids.expand(num_tokens, e).contiguous()
+    scales = torch.tensor([0.4, 0.6], device=device)
+    scales = scales.expand(num_tokens, e).contiguous()
+    limit = torch.full((e,), 0.1, device=device)
+    return x, w1, w2, s1, s2, ids, scales, limit
+
+
+def _w4a16_fp32_reference(fixture, activation_type, ep_size=1, ep_rank=0, biases=None):
+    x, w1, w2, s1, s2, ids, scales, limit = fixture
+    # Decode the original (not interleaved) packed weights independently of
+    # CUTLASS. These power-of-two scales and E2M1 values are exact in BF16.
+    w1 = _dequant_mxfp4_on_device(w1, s1).double()
+    w2 = _dequant_mxfp4_on_device(w2, s2).double()
+    result = torch.zeros_like(x, dtype=torch.float64)
+    local_experts = w1.shape[0] // ep_size
+    for expert in range(ep_rank * local_experts, (ep_rank + 1) * local_experts):
+        rows, slots = torch.where(ids == expert)
+        fc1 = x[rows].double() @ w1[expert].t()
+        if biases is not None:
+            fc1 += biases[0][expert].double()
+        up, gate = fc1.chunk(2, dim=-1)
+        act = F.silu(gate)
+        if activation_type == ActivationType.SwigluStep:
+            act = act.clamp(max=limit[expert].item())
+            up = up.clamp(-limit[expert].item(), limit[expert].item())
+        # FC1/FC2 retain FP32 outputs, but the FC2 input still rounds to BF16.
+        act = (act * up).bfloat16().double()
+        fc2 = act @ w2[expert].t()
+        if biases is not None:
+            fc2 += biases[1][expert].double()
+        result[rows] += fc2 * scales[rows, slots, None].double()
+    return result
+
+
+def _run_w4a16_fp32_fixture(
+    fixture,
+    activation_type,
+    output_dtype=torch.float32,
+    tp_size=1,
+    ep_size=1,
+    ep_rank=0,
+    use_fused_finalize=False,
+    use_workspace=False,
+    biases=None,
+):
+    x, w1, w2, s1, s2, ids, scales, limit = fixture
+    n = w2.shape[-1] * 2
+    local_experts = w1.shape[0] // ep_size
+    expert_slice = slice(ep_rank * local_experts, (ep_rank + 1) * local_experts)
+    partials = []
+    for rank in range(tp_size):
+        start, end = rank * n // tp_size, (rank + 1) * n // tp_size
+        # FC1 stores up and gate consecutively; shard both halves identically.
+        shard_w1 = torch.cat((w1[:, start:end], w1[:, n + start : n + end]), dim=1)
+        shard_s1 = torch.cat((s1[:, start:end], s1[:, n + start : n + end]), dim=1)
+        shard_w2 = w2[:, :, start // 2 : end // 2]
+        shard_s2 = s2[:, :, start // 32 : end // 32]
+        weights = [
+            fused_moe.interleave_moe_weights_for_sm90_mixed_gemm(
+                w[expert_slice].contiguous(), "fp4"
+            )
+            for w in (shard_w1, shard_w2)
+        ]
+        quant_scales = [
+            fused_moe.interleave_moe_scales_for_sm90_mixed_gemm(
+                s[expert_slice].contiguous()
+            ).view(torch.int32)
+            for s in (shard_s1, shard_s2)
+        ]
+        kwargs = dict(
+            output_dtype=output_dtype,
+            activation_type=activation_type,
+            tp_size=tp_size,
+            tp_rank=rank,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            use_w4_group_scaling=True,
+            use_fused_finalize=use_fused_finalize,
+        )
+        if biases is not None:
+            kwargs["fc1_expert_biases"] = torch.cat(
+                (biases[0][:, start:end], biases[0][:, n + start : n + end]), dim=1
+            )[expert_slice].contiguous()
+            kwargs["fc2_expert_biases"] = biases[1][expert_slice].contiguous()
+        workspace = None
+        if use_workspace:
+            ws_bytes = fused_moe.cutlass_fused_moe_workspace_size(
+                x.shape[0],
+                x.shape[1],
+                end - start,
+                w1.shape[0],
+                ids.shape[1],
+                x_dtype=x.dtype,
+                weight_dtype=weights[0].dtype,
+                device=x.device,
+                **kwargs,
+            )
+            workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=x.device)
+        out = fused_moe.cutlass_fused_moe(
+            x,
+            ids,
+            scales,
+            *weights,
+            quant_scales=quant_scales,
+            swiglu_limit=limit[expert_slice].contiguous()
+            if activation_type == ActivationType.SwigluStep
+            else None,
+            tune_max_num_tokens=x.shape[0],
+            workspace_buffer=workspace,
+            **kwargs,
+        )[0]
+        assert out.dtype == output_dtype
+        assert torch.isfinite(out).all()
+        partials.append(out.float())
+    # Simulate TP on one GPU; no cross-device collective is involved.
+    return torch.stack(partials).sum(dim=0)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+@pytest.mark.parametrize(
+    "activation_type", [ActivationType.Swiglu, ActivationType.SwigluStep]
+)
+@pytest.mark.parametrize(
+    "num_tokens,ep_size,ep_rank",
+    [(1, 1, 0), (8, 1, 0), (33, 2, 0), (33, 2, 1)],
+)
+def test_moe_bf16_mxfp4_hopper_fp32_reference(
+    activation_type, num_tokens, ep_size, ep_rank
+):
+    fixture = _w4a16_fp32_fixture(num_tokens)
+    ref = _w4a16_fp32_reference(fixture, activation_type, ep_size, ep_rank)
+    out = _run_w4a16_fp32_fixture(
+        fixture, activation_type, ep_size=ep_size, ep_rank=ep_rank, use_workspace=True
+    )
+    # FP32 activation math can straddle a BF16 rounding midpoint relative to
+    # the FP64 reference; FC2 propagates that one-ULP activation difference.
+    # The TP regression below retains a stricter check for premature GEMM rounding.
+    torch.testing.assert_close(out.double(), ref, atol=1e-4, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+def test_moe_bf16_mxfp4_hopper_fp32_tp4_tp8():
+    fixture = _w4a16_fp32_fixture()
+    activation = ActivationType.SwigluStep
+    ref = _w4a16_fp32_reference(fixture, activation)
+    outputs = {
+        tp: _run_w4a16_fp32_fixture(fixture, activation, tp_size=tp) for tp in (1, 4, 8)
+    }
+    for out in outputs.values():
+        torch.testing.assert_close(out.double(), ref, atol=1e-6, rtol=1e-4)
+    torch.testing.assert_close(outputs[4], outputs[8], atol=1e-6, rtol=1e-4)
+    bf16 = _run_w4a16_fp32_fixture(fixture, activation, output_dtype=torch.bfloat16)
+    assert not torch.allclose(bf16.double(), ref, atol=1e-6, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+def test_moe_bf16_mxfp4_hopper_fp32_bias():
+    fixture = _w4a16_fp32_fixture(33)
+    x, w1, w2, *_ = fixture
+    e, n, k = w1.shape[0], w2.shape[-1] * 2, x.shape[1]
+    # Distinct, nonzero up/gate and per-expert biases also check the FC1 layout.
+    b1 = (
+        torch.arange(e * 2 * n, device=x.device).reshape(e, 2 * n) % 17 - 8
+    ).float() / 256
+    b2 = (torch.arange(e * k, device=x.device).reshape(e, k) % 13 - 6).float() / 1024
+    biases = (b1, b2)
+    activation = ActivationType.Swiglu
+    ref = _w4a16_fp32_reference(fixture, activation, biases=biases)
+    out = _run_w4a16_fp32_fixture(fixture, activation, biases=biases)
+    torch.testing.assert_close(out.double(), ref, atol=1e-4, rtol=1e-2)
+    without_bias = _run_w4a16_fp32_fixture(fixture, activation)
+    assert not torch.allclose(out, without_bias, atol=1e-4, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+def test_moe_bf16_mxfp4_hopper_fp32_autotune():
+    fixture = _w4a16_fp32_fixture(33)
+    activation = ActivationType.Swiglu
+    ref = _w4a16_fp32_reference(fixture, activation)
+    eager = _run_w4a16_fp32_fixture(fixture, activation)
+    with autotune(True):
+        tuned = _run_w4a16_fp32_fixture(fixture, activation)
+    torch.testing.assert_close(tuned.double(), ref, atol=1e-4, rtol=1e-2)
+    torch.testing.assert_close(tuned, eager, atol=1e-6, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+def test_moe_bf16_mxfp4_hopper_bf16_output_compatibility():
+    fixture = _w4a16_fp32_fixture()
+    # The public MoE API requires output_dtype; BF16 is the existing choice.
+    bf16 = _run_w4a16_fp32_fixture(
+        fixture, ActivationType.SwigluStep, output_dtype=torch.bfloat16
+    )
+    fp32 = _run_w4a16_fp32_fixture(fixture, ActivationType.SwigluStep)
+    torch.testing.assert_close(bf16, fp32, atol=1e-3, rtol=2e-2)
+    # W4A16 always uses unfused finalize, even with the default True flag.
+    default_finalize = _run_w4a16_fp32_fixture(
+        fixture, ActivationType.SwigluStep, use_fused_finalize=True
+    )
+    torch.testing.assert_close(default_finalize, fp32, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.float64, torch.int32])
+def test_moe_bf16_mxfp4_hopper_reject_output_dtype(output_dtype):
+    with pytest.raises(RuntimeError, match="requires BF16 or FP32 output"):
+        fused_moe.cutlass_fused_moe_workspace_size(
+            8,
+            128,
+            1024,
+            2,
+            2,
+            x_dtype=torch.bfloat16,
+            weight_dtype=torch.uint8,
+            output_dtype=output_dtype,
+            use_w4_group_scaling=True,
+        )
+
+
 @pytest.mark.skipif(
     not is_sm90a_supported(torch.device("cuda")),
     reason="FP8xMXFP4 pre-MMA scale MoE (Hopper mixed-input) requires SM90",

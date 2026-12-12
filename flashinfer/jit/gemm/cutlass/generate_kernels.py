@@ -704,6 +704,13 @@ def generate_sm90_mixed_type_grouped_gemm_operations(is_arch_enabled):
             DataType.bf16,
             e2m1,
             DataType.ue8m0,
+            DataType.f32,
+            DataType.f32,
+        ),
+        (
+            DataType.bf16,
+            e2m1,
+            DataType.ue8m0,
             DataType.bf16,
             DataType.bf16,
         ),

@@ -60,6 +60,7 @@ template class CutlassMoeFCRunner<__nv_fp8_e4m3, Fp4Type, __nv_bfloat16>;
 template class CutlassMoeFCRunner<__nv_fp8_e4m3, Fp4Type, __nv_bfloat16, __nv_bfloat16,
                                   __nv_bfloat16, false, Sm90Wfp4Afp8ScaleMode::kHummingPreMmaE8M0>;
 template class CutlassMoeFCRunner<__nv_bfloat16, Fp4Type>;
+template class CutlassMoeFCRunner<__nv_bfloat16, Fp4Type, float>;
 #endif
 #endif
 
