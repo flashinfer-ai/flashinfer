@@ -1370,6 +1370,37 @@ def test_gvr2_hopper_split_budget():
     assert splits(8, 2048, 1, 18, 132, "sm100") == 18
 
 
+def test_gvr2_hopper_hint_free_main():
+    width, k = 1 << 20, 2048
+    for rows, parts, threads in (
+        (32, 4, 1024),
+        (33, 3, 1024),
+        (44, 3, 1024),
+        (45, 2, 1024),
+        (64, 2, 1024),
+        (65, 1, 1024),
+        (296, 1, 512),
+        (297, 1, 512),
+    ):
+        plan = _host.route_streaming(rows, width, width, k, force_main=True)
+        tpl, splits = plan["tpl"], plan["rt"]["R"]
+        chosen, actual = _host._hint_free_main(
+            rows, k, 1, width, tpl, splits, 132, "sm90"
+        )
+        assert actual == parts and chosen[:2] == (threads, 4)
+        assert chosen[4] * threads == k and chosen[5] == (parts > 1)
+        for arch, cr, top_k in (("sm100", 1, k), ("sm90", 4, k), ("sm90", 1, 1024)):
+            assert _host._hint_free_main(
+                rows, top_k, cr, width, tpl, splits, 132, arch
+            ) == (tpl, splits)
+    for rows, width, parts in ((57, 262143, 1), (57, 262144, 2), (58, 262144, 1)):
+        plan = _host.route_streaming(rows, width, width, k, force_main=True)
+        _, actual = _host._hint_free_main(
+            rows, k, 1, width, plan["tpl"], plan["rt"]["R"], 114, "sm90"
+        )
+        assert actual == parts
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability() != (9, 0)
@@ -1395,11 +1426,12 @@ def test_gvr2_hopper_hint_free_warmup_bands():
     or not _cute_dsl_available(),
     reason="requires Hopper and CuTe DSL",
 )
-def test_gvr2_hopper_hint_free_split_replay():
+@pytest.mark.parametrize("batch,next_n", [(2, 4), (7, 6), (8, 8)])
+def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
     """The SDSA indexer uses the host entry directly with a 1M score buffer."""
-    rows, next_n, k, width = 8, 4, 2048, 1 << 20
+    rows, k, width = batch * next_n, 2048, 1 << 20
     logits = torch.randn(rows, width, device=_DEV)
-    lengths = torch.tensor([width, 0], dtype=torch.int32, device=_DEV)
+    lengths = torch.zeros(batch, dtype=torch.int32, device=_DEV)
     indices = torch.empty(rows, k, device=_DEV, dtype=torch.int32)
     workspace = torch.zeros(
         _host.workspace_bytes() // 4, dtype=torch.int32, device=_DEV
@@ -1417,12 +1449,36 @@ def test_gvr2_hopper_hint_free_split_replay():
             max_seq_len=width,
             workspace=workspace,
         )
-    for live in ([width, 0], [k + 2, 215821], [0, width - 1]):
+    # Adjacent MTP rows can straddle the local capacity. Track actual writes, not
+    # just the arrival counters, which also return to zero after a global handoff.
+    first = _host._GVR_WS_BUF_OFF // 4
+    slab = workspace[first:].view(_host._MAXC, 2 * _host._GCAP)[:rows]
+    for pair in (
+        [width, 0],
+        [k + 2, 215821],
+        [8192, 8193],
+        [8193, _host._GCAP + 1],
+        [0, width - 1],
+    ):
+        live = (pair * batch)[:batch]
+        valid = _row_valid_lens(live, rows, next_n, 1, width)
+        if 8193 in pair:
+            for row, n in enumerate(valid):
+                logits[row, :n].zero_()
+                # Keep the oversized row all equal so the tie set overflows the slab.
+                if row % 2 and n <= _host._GCAP:
+                    logits[row, :n:3] = 1.0
+                logits[row, n:] = 3e38
+        else:
+            logits.normal_()
         lengths.copy_(torch.tensor(live, dtype=torch.int32))
+        slab.fill_(-1)
         graph.replay()
-        _check_varlen_rows(
-            logits, indices, _row_valid_lens(live, rows, next_n, 1, width), k
-        )
+        _check_varlen_rows(logits, indices, valid, k)
+        assert not workspace[:first].any()
+        if 8193 in pair and 32 < rows <= _host._sm_count() // 2:
+            published = (slab != -1).any(dim=1)
+            assert torch.equal(published, torch.tensor(valid, device=_DEV) > 8192)
 
 
 @requires_gvr2
