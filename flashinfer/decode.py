@@ -59,6 +59,7 @@ from .jit import (
 )
 from .page import get_seq_lens
 from .prefill import (
+    _build_block_tables_from_paged_kv_indices,
     get_batch_prefill_jit_module,
     get_batch_prefill_module,
     get_single_prefill_module,
@@ -3304,22 +3305,24 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     f"grow to {(batch_size, max_pages)}; pass a fixed block_tables to "
                     "plan() sized for the longest sequence the graph will see."
                 )
-            table = torch.zeros(
+            table = torch.empty(
                 (batch_size, max_pages), dtype=torch.int32, device=self.device
             )
             self._cudnn_block_tables = table
         else:
-            table.zero_()
-            max_pages = table.shape[1]
-            max_kv_len = max_pages * page_size
+            max_kv_len = table.shape[1] * page_size
 
-        indices_host = indices.to("cpu")
-        host_table = torch.zeros((batch_size, max_pages), dtype=torch.int32)
-        for i in range(batch_size):
-            begin = int(indptr_host[i])
-            end = int(indptr_host[i + 1])
-            host_table[i, : end - begin] = indices_host[begin:end]
-        table.copy_(host_table, non_blocking=non_blocking)
+        # Keep same-device indices on CUDA. Other sources retain CPU staging.
+        staging = (
+            table
+            if indices.device == self.device
+            else torch.empty_like(table, device="cpu")
+        )
+        _build_block_tables_from_paged_kv_indices(
+            indptr_host, indices, batch_size, staging.device, out=staging
+        )
+        if staging is not table:
+            table.copy_(staging, non_blocking=non_blocking)
         self._block_tables = table
         self._max_kv_len = max_kv_len
 

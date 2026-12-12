@@ -1008,6 +1008,78 @@ def test_cudnn_wrapper_cuda_graph_with_user_block_tables():
 
 
 @requires_cudnn_graph
+@pytest.mark.parametrize("indices_device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+def test_cudnn_wrapper_replays_implicit_block_table_after_replan(
+    indices_device, dtype, layout
+):
+    device = "cuda:0"
+    batch, page_size, heads, kv_heads, dim = 2, 16, 8, 2, 128
+    # Fill the initial table so the replan has old page IDs in every row tail.
+    pages_per_request = 2048 // page_size
+    num_pages = batch * pages_per_request
+    indices = torch.arange(num_pages, dtype=torch.int32, device=device)
+    last = torch.full((batch,), page_size, dtype=torch.int32)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace,
+        layout,
+        use_cuda_graph=True,
+        backend="cudnn",
+        paged_kv_indptr_buffer=torch.empty(batch + 1, dtype=torch.int32, device=device),
+        paged_kv_indices_buffer=torch.empty_like(indices),
+        paged_kv_last_page_len_buffer=torch.empty_like(last, device=device),
+    )
+
+    def plan(offsets, page_ids, last_page_len):
+        wrapper.plan(
+            torch.tensor(offsets, dtype=torch.int32),
+            page_ids.to(indices_device),
+            last_page_len,
+            heads,
+            kv_heads,
+            dim,
+            page_size,
+            q_data_type=dtype,
+        )
+
+    plan([0, pages_per_request, num_pages], indices, last)
+    assert torch.equal(wrapper._block_tables, indices.view(batch, pages_per_request))
+    captured_table = wrapper._block_tables
+    page_shape = (kv_heads, page_size) if layout == "HND" else (page_size, kv_heads)
+    kv = torch.zeros(num_pages, 2, *page_shape, dim, device=device, dtype=dtype)
+    kv[:, 1] = (indices % 8).view(num_pages, 1, 1, 1)
+    q = torch.zeros(batch, heads, dim, device=device, dtype=dtype)
+    out = torch.empty_like(q)
+    wrapper.run(q, kv, out=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(q, kv, out=out)
+
+    page_ids = torch.tensor([6, 4, 3], dtype=torch.int32, device=device)
+    plan([0, 2, 3], page_ids, torch.tensor([1, 9], dtype=torch.int32))
+    assert wrapper._block_tables.data_ptr() == captured_table.data_ptr()
+    expected_table = torch.zeros_like(wrapper._block_tables)
+    expected_table[0, :2] = page_ids[:2]
+    expected_table[1, 0] = page_ids[2]
+    assert torch.equal(wrapper._block_tables, expected_table)
+    graph.replay()
+    # Zero Q gives uniform weights over 16 tokens from page 6 and one from
+    # page 4 in the first request, and nine from page 3 in the second.
+    expected = torch.tensor([100 / 17, 3], dtype=q.dtype, device=device)
+    torch.testing.assert_close(out, expected[:, None, None].expand_as(out))
+
+    with pytest.raises(ValueError, match="cannot grow"):
+        plan(
+            [0, pages_per_request + 1, pages_per_request + 2],
+            indices[: pages_per_request + 2],
+            last,
+        )
+    assert torch.equal(captured_table, expected_table)
+
+
+@requires_cudnn_graph
 @pytest.mark.parametrize(
     "plan_kwargs",
     [
