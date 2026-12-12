@@ -68,6 +68,40 @@ are designed to co-exist, and neither supersedes the other.
     .. automethod:: __init__
     .. automethod:: __call__
 
+Backend selection
+~~~~~~~~~~~~~~~~~
+
+``MoELayer`` caches winners by token-count bucket, activation width, routing
+input mode, eligible set, and effective Prims-TS layout, bias and finalization
+modes; a CUDA graph captured afterwards keeps its winner. With several
+eligible backends, each is tuned for its best tactic and the backends are then
+timed against each other, except where a backend that prefers itself (the
+specialized backend, below) accepts the call outside
+:func:`flashinfer.autotune`: it then wins untimed. They are not timed on the first call's own
+tensors, which usually come from a framework's warm-up batch. Frameworks capture
+CUDA graphs on static placeholder buffers, often zero-filled, and warm up on
+them, so every token in that batch is identical: router logits are identical
+across tokens and every token picks the same ``top_k`` experts. Backends rank
+differently on that routing than on served traffic. The timed pack keeps the
+call's shapes, dtypes, strides, expert weights and routing bias, and draws
+serving-like values from a fixed seed: iid standard-normal logits, or each
+token's ``top_k`` distinct experts drawn uniformly for precomputed routing, with
+standard-normal activations and unit block scales. Every call, process and rank
+of the same geometry therefore times the same values, and ``bench_gpu_time``
+already gathers the timings across the default ``torch.distributed`` group, so
+ranks that select together agree.
+
+Integrations can select ahead of time with :meth:`MoELayer.warmup`, once per
+token count they will capture, before capturing; it can draw routing from a
+recorded per-expert load (``expert_load``) or time the pack's own values, such
+as logits recorded from served traffic (``use_pack_values=True``). It selects as
+a first call would, so a preferred backend that accepts the pack wins untimed
+there too, outside ``autotune(True)``. Select before capture: a first call of a
+bucket inside a capture synthesizes and times nothing; it takes an untimed
+candidate for the capture, and the next call of that bucket outside a capture
+selects again, on the serving-like pack. ``MoELayer.warmup`` raises inside a
+capture.
+
 Frost low-latency backend
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

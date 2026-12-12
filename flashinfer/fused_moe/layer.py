@@ -15,7 +15,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 Builds one runner per compatible backend, picks the cross-backend winner
-by measuring each runner's best tactic, then dispatches to the winner.
+by measuring each runner's best tactic on serving-like inputs (see
+``selection``), then dispatches to the winner.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import replace
 from statistics import median
-from typing import Any, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import torch
 
@@ -149,6 +150,11 @@ from .batch_invariant.runner import BatchInvariantMoeRunner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
 from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
+from .selection import (
+    representative_pack,
+    selects_on_call_inputs,
+    validate_expert_load,
+)
 from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
@@ -337,6 +343,7 @@ class MoELayer:
     Example
     -------
     >>> layer = MoELayer(config)
+    >>> layer.warmup(act_pack, weight_pack)  # optional: select before capture
     >>> out = layer(act_pack, weight_pack)
     """
 
@@ -499,6 +506,19 @@ class MoELayer:
         Candidate pools containing Frost low-latency use exact token counts
         because their bounded tactics need not cover every row in a bucket.
 
+        The first call of a bucket selects its winner. When several eligible
+        backends are timed, they are timed on a synthetic pack with this call's shapes,
+        dtypes, strides, weights and routing bias but serving-like values
+        (iid routing, normal activations, fixed seed), not on this call's
+        tensors: frameworks usually make that call with a warm-up batch on
+        static, often zero-filled CUDA-graph buffers, whose tokens are all
+        identical and so all pick the same experts, and backends rank
+        differently on that than on served traffic. ``warmup()`` selects
+        ahead of time, optionally on a recorded expert load or on the caller's
+        own values.
+        ``FLASHINFER_MOE_SELECT_ON_CALL_INPUTS=1`` (temporary, for A/B tests)
+        times this call's tensors again.
+
         A backend whose runner sets ``prefer_when_accepted`` (a backend of
         kernels specialized for one served configuration) is the exception
         outside ``flashinfer.autotune(True)``: when it accepts the call it wins
@@ -516,10 +536,10 @@ class MoELayer:
         (``capture_requires_eager_selection``), with the tactic the autotuner
         already has for it, else the fallback tactic. The next call of that
         bucket outside a capture selects again among every eligible candidate,
-        even when there is only one, so that it is tuned and precompiled then.
-        Select before capture (an eager call per captured token count) so that
-        a graph records the selected winner. Capture is checked on the layer's
-        device.
+        even when there is only one, so that it is tuned and precompiled then
+        (timed on the serving-like pack above). Select before capture (an eager
+        call or ``warmup()`` per captured token count) so that a graph records
+        the selected winner. Capture is checked on the layer's device.
 
         Parameters
         ----------
@@ -548,39 +568,7 @@ class MoELayer:
             If no usable backend supports this pack's ``routing_input_mode``.
         """
         eligible = self._eligible_runners(act_pack, weight_pack)
-        runners = [self.runners[index] for index in eligible]
-        ceiling = self.config.execution.tune_max_num_tokens
-        mode = act_pack.routing_input_mode
-
-        bucket = map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
-        # Frost's bounded decode tactics can require exactly T=4 or T=8.
-        # Sharing their winner with T=3 or T=5..7 is not a valid specialization.
-        # Other candidate pools retain hybrid bucketing; Frost admits at most
-        # eight token counts, so exact keys remain bounded.
-        if any(isinstance(runner, FrostLowLatencyRunner) for runner in runners):
-            bucket = act_pack.num_tokens
-        # Candidate positions distinguish different options for the same backend
-        # and prevent changing weight views or shape eligibility from reusing a winner.
-        # Prims-TS derives the layout from the current weight pack. Rubin's
-        # fused-only tactics also depend on the effective finalization mode.
-        prims_modes = tuple(
-            (
-                runner._weight_layout(view := weight_pack.get_view(runner.backend_key)),
-                runner._expert_bias_key(view),
-                runner._effective_fused_finalize(
-                    zero_rows_without_local_expert=act_pack.zero_rows_without_local_expert
-                ),
-            )
-            for runner in runners
-            if isinstance(runner, PrimsTsRunner)
-        )
-        winner_key = (
-            bucket,
-            act_pack.hidden_states_q.shape[1],
-            mode,
-            eligible,
-            prims_modes,
-        )
+        winner_key = self._winner_key(act_pack, weight_pack, eligible)
         winner = self._winners.get(winner_key)
         inputs = None
         if winner is not None and isinstance(cached_runner := winner[0], PrimsTsRunner):
@@ -605,13 +593,7 @@ class MoELayer:
                 )
                 or eligible
             )
-            winner_key = (
-                bucket,
-                act_pack.hidden_states_q.shape[1],
-                mode,
-                pool,
-                prims_modes,
-            )
+            winner_key = self._winner_key(act_pack, weight_pack, eligible, pool=pool)
             winner = self._winners.get(winner_key)
             if winner is not None and isinstance(
                 cached_runner := winner[0], PrimsTsRunner
@@ -626,11 +608,13 @@ class MoELayer:
             runners = [self.runners[index] for index in pool]
             winner = self._preferred_winner(act_pack, weight_pack, runners)
             if winner is None:
-                winner = self._select_winner(act_pack, weight_pack, runners)
-            self._winners[winner_key] = winner
-            self._winners.move_to_end(winner_key)
-            if len(self._winners) > 128:
-                self._winners.popitem(last=False)
+                selection_pack = (
+                    act_pack
+                    if selects_on_call_inputs()
+                    else self._selection_pack(act_pack, runners)
+                )
+                winner = self._select_winner(selection_pack, weight_pack, runners)
+            self._cache_winner(winner_key, winner)
         else:
             self._winners.move_to_end(winner_key)
         runner, tactic = winner
@@ -641,6 +625,173 @@ class MoELayer:
             inputs,
             tactic=tactic,
             **runner.launch_kwargs_for(inputs),
+        )
+
+    @flashinfer_api
+    def warmup(
+        self,
+        act_pack: MoEActivationPack,
+        weight_pack: MoEWeightPack,
+        *,
+        expert_load: Optional[Union[torch.Tensor, Sequence[float]]] = None,
+        use_pack_values: bool = False,
+    ) -> str:
+        """Select and cache the winner for ``act_pack``'s bucket before capture.
+
+        An optional hook for integrations: call it once per token count the
+        framework will capture, before capturing, to select on representative
+        routing rather than on what the first call happens to carry. The
+        selection replaces any winner already cached for that bucket (a
+        captured graph keeps the winner it recorded). Without the hook,
+        ``__call__`` selects on its first call of a bucket, on synthetic
+        serving-like inputs.
+
+        It selects as that first call would. Outside
+        ``flashinfer.autotune(True)``, a backend that prefers itself
+        (``prefer_when_accepted``) and accepts the pack wins untimed, and
+        ``expert_load`` and ``use_pack_values`` then have no effect; under
+        ``autotune(True)`` every eligible backend is timed, that one included.
+
+        Parameters
+        ----------
+        act_pack : MoEActivationPack
+            A pack with the geometry of the calls to serve: token count,
+            routing input mode, dtypes and strides, and the routing bias.
+            Its values are used only with ``use_pack_values=True``.
+        weight_pack : MoEWeightPack
+            The expert weights the calls will use.
+        expert_load : torch.Tensor or sequence of float, optional
+            Relative load of each global expert (``[routing.num_experts]``),
+            e.g. a histogram of the experts served traffic selected. The
+            synthetic routing then draws each token's ``top_k`` distinct
+            experts in proportion to it (Gumbel top-k) instead of uniformly;
+            for ``FromLogits`` the drawn experts get high logits, so the
+            kernel's router selects them whatever the method. Grouped
+            DeepSeekV3 routing draws ``topk_group`` groups first.
+        use_pack_values : bool
+            Time the candidates on ``act_pack``'s own activations and routing,
+            e.g. logits recorded from served traffic, instead of synthetic
+            values. Exclusive with ``expert_load``.
+
+        Both apply only when the candidates are timed (see above).
+
+        Returns
+        -------
+        str
+            The backend key of the selected winner.
+
+        Raises
+        ------
+        RuntimeError
+            Inside a CUDA-graph capture on the layer's device: selection times
+            the candidates and must run before capture.
+        ValueError
+            For a malformed ``expert_load``, both ``expert_load`` and
+            ``use_pack_values``, or a token count above the layer's ceiling.
+        NotImplementedError
+            If no usable backend supports this pack's ``routing_input_mode``.
+        """
+        if _stream_capturing(self.device):
+            raise RuntimeError(
+                "MoELayer.warmup times the candidate backends and cannot run "
+                "inside a CUDA-graph capture; call it before capturing."
+            )
+        if use_pack_values and expert_load is not None:
+            raise ValueError("Pass expert_load or use_pack_values=True, not both.")
+        validate_expert_load(expert_load, self.config.routing)
+        eligible = self._eligible_runners(act_pack, weight_pack)
+        runners = [self.runners[index] for index in eligible]
+        # As on a first call: a preferred backend that accepts the pack wins
+        # untimed outside autotune(True) (it is not timed on the synthetic pack
+        # against the others), and under autotune(True) every backend is timed.
+        winner = self._preferred_winner(act_pack, weight_pack, runners)
+        if winner is None:
+            selection_pack = (
+                act_pack
+                if use_pack_values
+                else self._selection_pack(act_pack, runners, expert_load=expert_load)
+            )
+            winner = self._select_winner(selection_pack, weight_pack, runners)
+        self._cache_winner(self._winner_key(act_pack, weight_pack, eligible), winner)
+        return winner[0].backend_key
+
+    def _winner_key(
+        self,
+        act_pack,
+        weight_pack,
+        eligible: tuple[int, ...],
+        *,
+        pool: Optional[tuple[int, ...]] = None,
+    ) -> tuple:
+        """Winner-cache key of a call: (token bucket, activation width, routing
+        mode, candidate pool, Prims-TS layout, bias and finalization modes).
+
+        The pool is ``eligible`` unless a selection inside a CUDA-graph capture
+        chose from a reduced ``pool`` (see ``__call__``); the bucket and the
+        Prims-TS modes are always those of the ``eligible`` runners."""
+        runners = [self.runners[index] for index in eligible]
+        bucket = map_to_hybrid_bucket(
+            act_pack.num_tokens, self.config.execution.tune_max_num_tokens
+        )
+        # Frost's bounded decode tactics can require exactly T=4 or T=8.
+        # Sharing their winner with T=3 or T=5..7 is not a valid specialization.
+        # Other candidate pools retain hybrid bucketing; Frost admits at most
+        # eight token counts, so exact keys remain bounded.
+        if any(isinstance(runner, FrostLowLatencyRunner) for runner in runners):
+            bucket = act_pack.num_tokens
+        # Candidate positions distinguish different options for the same backend
+        # and prevent changing weight views or shape eligibility from reusing a winner.
+        # Prims-TS derives the layout from the current weight pack. Rubin's
+        # fused-only tactics also depend on the effective finalization mode.
+        prims_modes = tuple(
+            (
+                runner._weight_layout(view := weight_pack.get_view(runner.backend_key)),
+                runner._expert_bias_key(view),
+                runner._effective_fused_finalize(
+                    zero_rows_without_local_expert=act_pack.zero_rows_without_local_expert
+                ),
+            )
+            for runner in runners
+            if isinstance(runner, PrimsTsRunner)
+        )
+        return (
+            bucket,
+            act_pack.hidden_states_q.shape[1],
+            act_pack.routing_input_mode,
+            eligible if pool is None else pool,
+            prims_modes,
+        )
+
+    def _cache_winner(self, winner_key: tuple, winner: Tuple[_RunnerT, Any]) -> None:
+        self._winners[winner_key] = winner
+        self._winners.move_to_end(winner_key)
+        if len(self._winners) > 128:
+            self._winners.popitem(last=False)
+
+    def _selection_pack(
+        self,
+        act_pack: MoEActivationPack,
+        runners: List[_RunnerT],
+        *,
+        expert_load: Optional[Union[torch.Tensor, Sequence[float]]] = None,
+    ) -> MoEActivationPack:
+        """The pack ``_select_winner`` times the candidates on.
+
+        A serving-like synthetic pack (``selection.representative_pack``),
+        except with a single candidate (no cross-backend timing; its tactic
+        choice never reads the pack's values) and inside a CUDA-graph capture
+        on the layer's device, where nothing may be generated into the caller's
+        graph (``_select_winner`` times nothing there).
+        """
+        if len(runners) < 2 or not isinstance(act_pack, MoEActivationPack):
+            return act_pack
+        if _stream_capturing(self.device):
+            return act_pack
+        return representative_pack(
+            act_pack,
+            self.config.routing,
+            self.config.quant.activation,
+            expert_load=expert_load,
         )
 
     def _eligible_runners(self, act_pack, weight_pack) -> tuple[int, ...]:
@@ -815,6 +966,12 @@ class MoELayer:
         runners: List[_RunnerT],
     ) -> Tuple[_RunnerT, Any]:
         """Tune each runner, then select by packing + forward GPU latency.
+
+        ``act_pack`` is the pack the candidates are timed on (see
+        ``_selection_pack``). ``bench_gpu_time`` gathers every timing sample
+        across the default ``torch.distributed`` group (maximum per sample)
+        when one is initialized, so ranks that select together compare the
+        same medians and pick the same winner.
 
         Inside a CUDA-graph capture nothing is timed, tuned or precompiled:
         the first candidate is returned untimed, with its tactic looked up
