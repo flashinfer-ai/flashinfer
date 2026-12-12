@@ -130,11 +130,17 @@ class CuteDslMoEInputsHelper:
         num_selected_experts = torch.zeros(num_tokens, dtype=torch.int32)
 
         # Seeded random permutations on CPU for cross-process reproducibility.
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(self.seed)
-            selection_orders = [
-                torch.randperm(num_tokens) for _ in range(self.num_local_experts)
-            ]
+        # Draw them from a private generator: ``torch.manual_seed`` would also
+        # reseed every CUDA device's default generator, which ``fork_rng``
+        # with ``devices=[]`` does not restore, so autotuning would leave the
+        # caller's CUDA random stream at this seed on every rank.
+        # ``device="cpu"`` keeps the draw on the generator's device when the
+        # caller runs under a CUDA default device (``with torch.device(...)``).
+        generator = torch.Generator(device="cpu").manual_seed(self.seed)
+        selection_orders = [
+            torch.randperm(num_tokens, generator=generator, device="cpu")
+            for _ in range(self.num_local_experts)
+        ]
 
         for j, num_tokens_j in enumerate(num_tokens_per_expert):
             selection_order_j = selection_orders[j].tolist()

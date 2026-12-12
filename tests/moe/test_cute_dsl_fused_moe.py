@@ -1556,8 +1556,8 @@ class TestInputsHelperContract:
 
         assert torch.equal(out_a[2], out_b[2]), (
             "Two helpers with the same seed produced different "
-            "token_selected_experts tensors. The seeded "
-            "torch.random.fork_rng + manual_seed pattern in "
+            "token_selected_experts tensors. The seeded private "
+            "generator in "
             "generate_token_selected_experts is broken."
         )
 
