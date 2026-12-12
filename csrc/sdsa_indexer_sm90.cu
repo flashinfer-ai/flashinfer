@@ -947,6 +947,10 @@ constexpr int kScoreBudget = 1024;  // enough CTAs for multiple waves on Hopper
 constexpr int kSingleBlocks = 640;  // roughly one wave at five CTAs per H100 SM
 constexpr int kStreamingBlocks = 512;
 constexpr int kStreamingScores = (24 << 20) / sizeof(float);
+constexpr int kScoreStepBytes = kScoreStep * sizeof(float);
+constexpr int kMinStreamingSteps = (4 << 20) / kScoreStepBytes;
+constexpr int kCheckReuseSteps = (12 << 20) / kScoreStepBytes;
+constexpr int kMaxStreamingSteps = (40 << 20) / kScoreStepBytes;
 constexpr int kTwoStepGroups = 64;
 constexpr int kFourStepGroups = 256;
 
@@ -1006,6 +1010,7 @@ __device__ __forceinline__ void score_pages(const ScoreParams& p, int group, int
                                             const int32_t* pages, int first, int last, int stride,
                                             int offset);
 
+template <bool Adaptive>
 __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScoreParams p) {
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   // The score width is a graph capacity. Share CTAs according to device lengths so one
@@ -1038,7 +1043,24 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
   const int64_t request = __shfl_sync(0xffffffff, request_id, owner);
   const int32_t* pages = p.block_table + request * p.block_table_stride;
   const int last_page = min(first_page + run, 1 + (length - 1) / kPage);
-  score_pages<kPage>(p, group, length, pages, first_page + warp, last_page, kScoreWarps, 0);
+  // Streaming keys leaves more L2 for the following Top-K. For a single
+  // panel, total covers every live group, rounded up to whole score steps.
+  // Avoid streaming when the working set is tiny or scores alone fill L2.
+  const int score_steps = total * p.rows;
+  bool stream = Adaptive && score_steps >= kMinStreamingSteps && score_steps <= kMaxStreamingSteps;
+  if (stream && score_steps >= kCheckReuseSteps) {
+    // Keep keys cached for requests sharing their first page, even if
+    // other requests in the panel are unrelated or have invalid padding IDs.
+    const int page_id =
+        n > 0 ? p.block_table[static_cast<int64_t>(request_id) * p.block_table_stride] : -1;
+    const int first = __shfl_sync(0xffffffff, page_id, owner);
+    stream = __popc(__ballot_sync(0xffffffff, n > 0 && page_id == first)) == 1;
+  }
+  if (stream) {
+    score_pages<kPage, true>(p, group, length, pages, first_page + warp, last_page, kScoreWarps, 0);
+  } else {
+    score_pages<kPage>(p, group, length, pages, first_page + warp, last_page, kScoreWarps, 0);
+  }
 }
 
 // A tensor-parallel rank often has just one request. With a single block-table row
@@ -1293,8 +1315,14 @@ void sdsa_score_nvfp4(TensorView query, TensorView query_scales, TensorView key_
   const int64_t runs = (scores.size(1) + keys - 1) / keys;
   const int64_t ctas =
       std::min<int64_t>(runs * std::min(p.groups, kScoreGroups), kScoreBudget + kScoreGroups);
-  score_kernel<<<dim3(panels, static_cast<unsigned>(ctas)), 32 * kScoreWarps, 0,
-                 get_stream(query.device())>>>(p);
+  const dim3 grid(panels, static_cast<unsigned>(ctas));
+  // Preserve the original kernel for multi-panel runs (including prefill
+  // samples) and graphs whose capacity cannot reach the streaming window.
+  if (panels == 1 && runs * p.groups * p.rows >= kMinStreamingSteps) {
+    score_kernel<true><<<grid, 32 * kScoreWarps, 0, get_stream(query.device())>>>(p);
+  } else {
+    score_kernel<false><<<grid, 32 * kScoreWarps, 0, get_stream(query.device())>>>(p);
+  }
   TVM_FFI_ICHECK_EQ(cudaGetLastError(), cudaSuccess) << "SM90 scorer launch failed";
 }
 

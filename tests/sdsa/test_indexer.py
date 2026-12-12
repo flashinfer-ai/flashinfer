@@ -1070,7 +1070,14 @@ def test_sm90_nvfp4_cuda_matches_triton(offset_scales, monkeypatch) -> None:
 @pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
 @pytest.mark.parametrize(
     "groups,capacity,rows",
-    [(1, 1 << 20, 5), (1, 1 << 20, 6), (17, 1 << 20, 3), (65, 3073, 3), (257, 3073, 3)],
+    [
+        (1, 1 << 20, 5),
+        (1, 1 << 20, 6),
+        (8, 1 << 18, 8),
+        (17, 1 << 20, 3),
+        (65, 3073, 3),
+        (257, 3073, 3),
+    ],
 )
 @torch.inference_mode()
 def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> None:
@@ -1128,7 +1135,29 @@ def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> 
             [capacity // 4 + 1] + [1] * (groups - 1),
             [min(capacity, 191 * 256 - 1)] * (groups - 1) + [1],
         ]
-    for live in cases:
+    replays = [(live, 0) for live in cases]
+    if groups == 8:
+        # Cross 4, 12 and 40 MiB of live scores without recapture. Vary
+        # the first page independently around the shared-prefix check.
+        small = capacity // 2
+        replays.extend(
+            (live, shared)
+            for live in (
+                [small - 256] + [0] * 7,
+                [small] + [0] * 7,
+                [small, small, small - 256] + [0] * 5,
+                [small] * 3 + [0] * 5,
+                [capacity] * 5 + [0] * 3,
+                [capacity] * 5 + [1, 0, 0],
+            )
+            for shared in (0, 2, groups)
+        )
+        distinct = torch.arange(groups, device="cuda", dtype=torch.int32)
+    for live, shared in replays:
+        if groups == 8:
+            table[:, 0] = distinct
+            if shared:
+                table[mapping[:shared].long(), 0] = 0
         lengths.copy_(torch.tensor(live, dtype=torch.int32))
         requests.copy_(mapping.masked_fill(lengths == 0, 2**31 - 1))
         scores.fill_(-torch.inf)
