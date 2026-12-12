@@ -145,24 +145,6 @@ struct genericMoeGemmKernelLauncher {
           typename cutlass::arch::TagOperator<typename MixedGemmArchTraits::Operator,
                                               QuantOp>::TaggedOperator;
 
-#if defined(ENABLE_FP8)
-      if constexpr ((std::is_same_v<T, __nv_fp8_e4m3> || std::is_same_v<T, __nv_fp8_e5m2>) &&
-                    std::is_same_v<EpilogueTag, cutlass_extensions::EpilogueOpDefault>) {
-        if constexpr (std::is_same_v<T, WeightType>) {
-          TLLM_CHECK_WITH_INFO(
-              inputs.scales == nullptr && inputs.biases == nullptr && inputs.alpha_scales,
-              "weight_scales and biases should be nullptr and alpha_scale_ptr_array shouldn't be "
-              "nullptr for "
-              "FP8 "
-              "Ada.");
-        } else {
-          TLLM_CHECK_WITH_INFO(inputs.alpha_scales,
-                               "alpha_scale_ptr_array shouldn't be nullptr for FP8 Ada.");
-        }
-        epilogue_op.alpha_ptr_array = inputs.alpha_scales;
-      }
-#endif
-
       // Finally, set up the kernel.
       // MSVC workaround: use MoeGemmKernelTraits helper to force MSVC to fully
       // resolve the dependent type chain before accessing nested members.
@@ -198,6 +180,23 @@ struct genericMoeGemmKernelLauncher {
         *inputs.occupancy = occupancy;
         return;
       }
+#if defined(ENABLE_FP8)
+      if constexpr ((std::is_same_v<T, __nv_fp8_e4m3> || std::is_same_v<T, __nv_fp8_e5m2>) &&
+                    std::is_same_v<EpilogueTag, cutlass_extensions::EpilogueOpDefault>) {
+        if constexpr (std::is_same_v<T, WeightType>) {
+          TLLM_CHECK_WITH_INFO(
+              inputs.scales == nullptr && inputs.biases == nullptr && inputs.alpha_scales,
+              "weight_scales and biases should be nullptr and alpha_scale_ptr_array shouldn't be "
+              "nullptr for "
+              "FP8 "
+              "Ada.");
+        } else {
+          TLLM_CHECK_WITH_INFO(inputs.alpha_scales,
+                               "alpha_scale_ptr_array shouldn't be nullptr for FP8 Ada.");
+        }
+        epilogue_op.alpha_ptr_array = inputs.alpha_scales;
+      }
+#endif
       TLLM_CHECK_WITH_INFO(occupancy > 0,
                            "GPU lacks the shared memory resources to run GroupedGEMM kernel");
       int const threadblock_count = sm_count_ * occupancy;
