@@ -27,30 +27,33 @@ logger = logging.getLogger(__name__)
 
 def _blockscaled_gemm_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk mm_fp4 kernels."""
+    from ..cute_dsl import utils as cute_dsl_utils
     from .kernels import (
         dense_blockscaled_gemm_sm100,
         dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm100_splitk,
         dense_blockscaled_gemm_sm103,
         epilogue_utils,
     )
 
+    # mm_fp4 builds the split-K kernel too; it waits on cute_dsl.utils' cluster barrier.
     return (
         __file__,
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
+        dense_blockscaled_gemm_sm100_splitk.__file__,
         dense_blockscaled_gemm_sm103.__file__,
         epilogue_utils.__file__,
+        cute_dsl_utils.__file__,
     )
 
 
 def _blockscaled_mxfp8_gemm_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk mm_mxfp8 kernels."""
     from . import gemm_base, gemm_mm_mxfp8_precompile
-    from .kernels import dense_blockscaled_gemm_sm100_splitk
 
     return (
         *_blockscaled_gemm_cache_key_files(),
-        dense_blockscaled_gemm_sm100_splitk.__file__,
         gemm_mm_mxfp8_precompile.__file__,
         gemm_base.__file__,
     )

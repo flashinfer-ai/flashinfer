@@ -926,6 +926,41 @@ def test_mm_mxfp8_source_fingerprint_covers_splitk_kernel():
     )
 
 
+@pytest.mark.cpu_only
+def test_blockscaled_source_fingerprints_cover_splitk_cluster_wait():
+    """mm_fp4 also builds the split-K kernel, which traces cute_dsl.utils' cluster wait."""
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _blockscaled_gemm_cache_key_files
+    from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100_splitk
+
+    for sources in (
+        _blockscaled_gemm_cache_key_files(),
+        _blockscaled_mxfp8_gemm_cache_key_files(),
+    ):
+        assert dense_blockscaled_gemm_sm100_splitk.__file__ in sources
+        assert cute_dsl_utils.__file__ in sources
+
+
+@pytest.mark.cpu_only
+def test_gated_residual_next_rmsnorm_source_fingerprint_covers_cluster_wait(
+    monkeypatch,
+):
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+
+    # The package re-exports a function under the module's name.
+    rmsnorm = importlib.import_module(
+        "flashinfer.norm.kernels.gated_residual_next_rmsnorm"
+    )
+    calls = []
+
+    def fake_build(module_name, kernel_name, compile_fn, extra_key_files=()):
+        calls.append(tuple(extra_key_files))
+
+    monkeypatch.setattr(rmsnorm, "build_and_load_cute_dsl_kernel", fake_build)
+    rmsnorm._get_compiled.__wrapped__(1e-6, 1e-6, 0.0, True, 0.0)
+    assert calls and cute_dsl_utils.__file__ in calls[0]
+
+
 def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
     """MXFP8 can reuse the FP4 harness without reusing its cache schema."""
     from flashinfer.cute_dsl import utils as cute_dsl_utils
