@@ -253,6 +253,7 @@ def _compile_fp8_ratchet_k2(
     tile_mult: int = 1,
     w0_dense: bool = False,
     resume_cursor: bool = False,
+    dense_gate_offset: int = 0,
 ):
     attrs = dict(
         pdl=pdl,
@@ -285,6 +286,7 @@ def _compile_fp8_ratchet_k2(
         ratchet_tile_mult=tile_mult,
         ratchet_w0_dense=w0_dense,
         ratchet_resume_cursor=resume_cursor,
+        ratchet_dense_gate_offset=dense_gate_offset,
     )
     if heads == 32:
         attrs.update(
@@ -307,6 +309,9 @@ def _compile_fp8_ratchet_k2(
         )
         if top_k == 2048 and use_relu_trick:
             attrs.update(dsv4_integer_period=32)
+            if dense_gate_offset and tile_mult == 8:
+                # The H64 fallback aliases its two KV buffers, leaving room for six stages.
+                attrs["num_kv_stages"] = 6
     if not use_relu_trick and DTYPES[signature[3][0]] == cutlass.BFloat16:
         attrs["weight_dtype"] = cutlass.BFloat16
 
@@ -425,9 +430,33 @@ class RatchetTopK:
             else torch.full((m, top_k), -1, device=dev, dtype=torch.int32)
         )
 
-        # Threshold + halved-weight contiguous storage (same layout as ThrowawayTopK)
+        smem_compact_env = (
+            os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT", "0").strip().lower()
+        )
+        self.use_smem_compact = (
+            smem_compact_env in ("1", "true", "on", "yes")
+            and (not is_mxfp4)
+            and (heads == 64 or os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_ARCH", "twopass").strip().lower() == "twopass")
+            and (nt >= 512)
+            and (m >= 16)
+            and (
+                ((nt >= 1024) if heads == 64 else (nt >= 768 if m >= 8192 else nt > 1024))
+                or int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_FORCE", "0") or "0") != 0
+            )
+        )
+        self._compact_owners = ()
+
+        # Threshold + halved-weight contiguous storage (+2 optional gate slots for SMEM-Compact W3 & W2)
         w_off = (m + 31) // 32 * 32
-        self._thresh_storage = torch.empty(w_off + m * heads, device=dev, dtype=torch.float32)
+        self._dense_gate_offset = (w_off + m * heads) if self.use_smem_compact else 0
+        self._dense_gate_w2_offset = (w_off + m * heads + 1) if self.use_smem_compact else 0
+        self._thresh_storage = torch.empty(
+            w_off + m * heads + (2 if self.use_smem_compact else 0),
+            device=dev,
+            dtype=torch.float32,
+        )
+        if self.use_smem_compact:
+            self._thresh_storage[self._dense_gate_offset : self._dense_gate_offset + 2].zero_()
         self.thresholds = self._thresh_storage[:m]
         self.prepared_w_flat = self._thresh_storage[w_off : w_off + m * heads]
         self.weights_flat = weights.contiguous().reshape(-1)
@@ -606,11 +635,18 @@ class RatchetTopK:
         # Sub-waves share the exact same threshold & self.buf via ratchet_resume_cursor=True
         # (zero extra K3 stages, +3 KiB tile tables, bit-identical candidate set).
         w3_chunks_n = 3
+        chunk_threshold = 1600
+        if self.use_smem_compact:
+            chunk_threshold = 1024
+            default_chunks = "2" if self.wave_ranges[-1][1] <= 1600 else "3"
+            w3_chunks_n = int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_W3_CHUNKS") or default_chunks)
+        self.compact_w3_chunks = w3_chunks_n if self.wave_ranges[-1][1] > chunk_threshold else 1
         if (
             (not is_mxfp4)
             and (heads == 64)
             and len(self.waves) >= 2
-            and self.wave_ranges[-1][1] > 1600
+            and w3_chunks_n >= 2
+            and self.wave_ranges[-1][1] > chunk_threshold
         ):
             last_w = self.waves[-1]
             L = last_w.shape[1]
@@ -712,6 +748,7 @@ class RatchetTopK:
             self.buf,
             self.buf_0,
             self._k4_arena,
+            self._compact_owners,
         )
 
     def _build_mxfp4_stages(
@@ -1229,11 +1266,707 @@ class RatchetTopK:
             native_bf16=False, native_fp16=False, deterministic=self.deterministic, sort=self.sort,
         )
 
+        compact_ctx = None
+        if self.use_smem_compact:
+            def compact_stage(fn, *args, **kwargs):
+                # Expose pool tensors to the wrapper's regular KernelLaunch rebinder.
+                return KernelLaunch(fn, testing.JitArguments(*args, **kwargs), self.buf)
+
+            from .fp8_compact_gather_filter import compile_fp8_compact_gather_k2
+            from .fp8_probe_filter import compile_fp8_probe_filter
+            from .fp8_smem_compact_filter import compile_fp8_smem_compact_k2
+            from .ratchet_probe_prep import (
+                build_gate_sample_row_ids,
+                prepare_retained_prefix_samples,
+                check_npos_shortcircuit,
+                compute_k_norm,
+                compute_k_scale_norm,
+                eval_w2_online_gate,
+                eval_w2_online_gate_dual_l,
+                prepare_q_probe,
+            )
+
+            compact_arch = (
+                os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_ARCH", "twopass")
+                .strip()
+                .lower()
+            )
+            q_fp8 = q.contiguous().view(torch.float8_e4m3fn)
+            k_fp8 = k.contiguous().view(torch.float8_e4m3fn)
+            w_2d = weights.contiguous().reshape(m, heads)
+            wf_compact = (
+                self.prepared_w_flat
+                if use_relu_trick
+                else (raw_w_flat if raw_w_flat.dtype == torch.float32 else raw_w_flat.float())
+            )
+            default_slots = 16 if heads == 32 else 20
+            probe_slots = int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_SLOTS") or default_slots)
+            if compact_arch == "singlepass":
+                probe_slots = 16
+            supported_slots = (8, 12, 16) if heads == 32 else (16, 20)
+            if probe_slots not in supported_slots:
+                raise ValueError(f"Unsupported FLASHINFER_RATCHET_SMEM_COMPACT_SLOTS={probe_slots}")
+            neg_dirs_raw = (
+                os.environ.get("FLASHINFER_RATCHET_NUM_NEG_DIRS", "dual")
+                .strip()
+                .lower()
+            )
+            if compact_arch == "singlepass":
+                dual_l_mode = False
+                num_neg_dirs = 2
+            elif neg_dirs_raw in ("dual", "auto"):
+                dual_l_mode = True
+                num_neg_dirs = 2
+            else:
+                dual_l_mode = False
+                num_neg_dirs = int(neg_dirs_raw)
+                if num_neg_dirs not in (0, 1, 2):
+                    raise ValueError(
+                        f"Unsupported FLASHINFER_RATCHET_NUM_NEG_DIRS={neg_dirs_raw}"
+                    )
+            compact_w2 = (
+                compact_arch == "twopass"
+                and len(self.waves) >= 4
+                and os.environ.get(
+                    "FLASHINFER_RATCHET_COMPACT_W2",
+                    "1" if heads == 64 and self.wave_ranges[-2][1] >= 512 else "0",
+                ) != "0"
+            )
+
+            k_norm_buf = torch.empty((n,), device=self.dev, dtype=torch.float32)
+            k_sn_buf = torch.empty((n, 2), device=self.dev, dtype=torch.float32)
+            q_probe_buf = torch.empty((m, probe_slots, 128), device=self.dev, dtype=torch.float8_e4m3fn)
+            w_probe_buf = torch.empty((m, probe_slots), device=self.dev, dtype=torch.float32)
+            guard_buf = torch.empty((m, 2), device=self.dev, dtype=torch.float32)
+            scratch_buf = torch.empty(
+                (m, 8 if (not dual_l_mode and num_neg_dirs == 0) else 4),
+                device=self.dev,
+                dtype=torch.float32,
+            )
+            coeff_buf = torch.empty(
+                (m, 2 if (dual_l_mode or num_neg_dirs == 0) else num_neg_dirs, heads),
+                device=self.dev,
+                dtype=torch.float32,
+            )
+            d_gate_mode = torch.ones((1,), device=self.dev, dtype=torch.int32)
+            d_gate_w2 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            d_gate_w2_l1 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            d_gate_w2_l2 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            d_gate_w3_l1 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            d_gate_w3_l2 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            d_gate_stats = torch.zeros((4,), device=self.dev, dtype=torch.int32)
+            d_gate_w2_stats = torch.zeros((4,), device=self.dev, dtype=torch.int32)
+            tmp_stats_l1 = torch.zeros((4,), device=self.dev, dtype=torch.int32)
+            tmp_stats_l2 = torch.zeros((4,), device=self.dev, dtype=torch.int32)
+            d_gate_f32 = self._thresh_storage[self._dense_gate_offset : self._dense_gate_offset + 1]
+            d_gate_w2_f32 = self._thresh_storage[self._dense_gate_w2_offset : self._dense_gate_w2_offset + 1]
+
+            # Deterministic 32 stratified key positions drawn exclusively from prefix waves
+            # (W0..W_{last-2} when compact_w2 is enabled so zero leakage from W2 or W3!)
+            pre_wave_end = len(self.waves) - (2 if compact_w2 else 1)
+            pre_tiles_256 = []
+            for p_wi in range(max(1, pre_wave_end)):
+                raw_t = self.waves[p_wi].reshape(-1).cpu().tolist()
+                if p_wi >= self.supertile_from_wave:
+                    for st_id in raw_t:
+                        pre_tiles_256.extend(st_id * 8 + off for off in range(8))
+                else:
+                    pre_tiles_256.extend(raw_t)
+            if not pre_tiles_256:
+                pre_tiles_256 = [0]
+            samp_ids_list = [
+                min(n - 1, pre_tiles_256[(j * len(pre_tiles_256)) // 32] * 256 + 127)
+                for j in range(32)
+            ]
+            samp_ids_buf = torch.tensor(samp_ids_list, device=self.dev, dtype=torch.int32)
+
+            fit_samples = samp_ids_buf
+            retained_stage = None
+            if heads == 32 and probe_slots == 16 and dual_l_mode and not compact_w2:
+                prefix = bytearray(self.nt)
+                for tile in pre_tiles_256:
+                    prefix[tile] = 1
+                prefix_mask = torch.tensor(list(prefix), dtype=torch.uint8, device=self.dev)
+                fit_samples = torch.empty((m, 32), dtype=torch.int32, device=self.dev)
+                retained_stage = compact_stage(
+                    prepare_retained_prefix_samples, self.buf, self.starts, self.ends,
+                    prefix_mask, samp_ids_buf, d_gate_mode, fit_samples,
+                    num_keys=n, top_k=top_k, banks=self.num_banks, bank_span=self.bank_span,
+                )
+
+            w2_wi = len(self.waves) - 2
+            if w2_wi >= self.supertile_from_wave:
+                w2_raw = self.waves[w2_wi].reshape(-1).cpu().tolist()
+                w2_tiles_256 = torch.tensor(
+                    [st_id * 8 + off for st_id in w2_raw for off in range(8)],
+                    device=self.dev,
+                    dtype=torch.int32,
+                )
+            else:
+                w2_tiles_256 = self.waves[w2_wi].reshape(-1).contiguous()
+
+            w1_tiles_256 = (
+                self.waves[len(self.waves) - 3].reshape(-1).contiguous()
+                if compact_w2
+                else w2_tiles_256
+            )
+
+            force_mode = int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_FORCE", "0") or "0")
+            if force_mode > 0:
+                npos_max_frac = 1.01
+                bypass_thresh = 100.0
+            elif force_mode < 0:
+                npos_max_frac = -1.0
+                bypass_thresh = -1.0
+            else:
+                npos_max_frac = 0.65
+                bypass_thresh = float(
+                    os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_BYPASS_THRESH", "0.96")
+                )
+
+            tile_mult_final = self.final_tile_mult if (len(self.waves) - 1 >= self.supertile_from_wave) else 1
+            smem_tiles_final = self.final_max_smem_tiles if tile_mult_final == 8 else max_smem_tiles
+            final_chunks = self.final_wave_chunks if len(self.final_wave_chunks) > 1 else [self.waves[-1]]
+
+            if heads == 32 and self.compact_w3_chunks >= 2:
+                # Partition only the compact arm. Dense fallback retains its original tile order and launch.
+                physical_tiles = self.waves[-1].sort(dim=1).values
+                final_chunks = [part.clone(memory_format=torch.contiguous_format) for part in physical_tiles.tensor_split(min(self.compact_w3_chunks, physical_tiles.shape[1]), dim=1)
+                                if part.shape[1]]
+            compact_smem_tiles = smem_tiles_final
+            if heads == 32:
+                longest_chunk = max(ch.shape[1] for ch in final_chunks)
+                compact_smem_tiles = ((longest_chunk + 31) // 32) * 32
+
+            k2_dense_fb_fn = _compile_fp8_ratchet_k2(
+                heads, top_k, init_c, True, smem_tiles_final, cols_filt, sms,
+                _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
+                use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
+                flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
+                tile_mult=tile_mult_final,
+                resume_cursor=False,
+                dense_gate_offset=self._dense_gate_offset,
+            )
+            k2_dense_fb_resume_fn = (
+                _compile_fp8_ratchet_k2(
+                    heads, top_k, init_c, True, smem_tiles_final, cols_filt, sms,
+                    _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
+                    use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
+                    flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
+                    tile_mult=tile_mult_final,
+                    resume_cursor=True,
+                    dense_gate_offset=self._dense_gate_offset,
+                )
+                if heads != 32 and len(final_chunks) > 1
+                else None
+            )
+
+            qp_u8_2d = q_probe_buf.view(torch.uint8).reshape(-1, 128)
+            wp_1d = w_probe_buf.reshape(-1)
+            self._compact_d_gate_mode = d_gate_mode
+            self._compact_d_gate_stats = d_gate_stats
+
+            if compact_arch == "singlepass":
+                k2_compact_fn = compile_fp8_smem_compact_k2(
+                    probe_slots=probe_slots,
+                    init_cursor=init_c,
+                    strict_gt=True,
+                    max_smem_tiles=smem_tiles_final,
+                    cand_cols=cols_filt,
+                    sms=sms,
+                    use_relu_trick=use_relu_trick,
+                    weights_prepared=use_relu_trick,
+                    pdl=self.pdl,
+                    tile_mult=tile_mult_final,
+                    resume_cursor=False,
+                )
+                k2_compact_resume_fn = (
+                    compile_fp8_smem_compact_k2(
+                        probe_slots=probe_slots,
+                        init_cursor=init_c,
+                        strict_gt=True,
+                        max_smem_tiles=smem_tiles_final,
+                        cand_cols=cols_filt,
+                        sms=sms,
+                        use_relu_trick=use_relu_trick,
+                        weights_prepared=use_relu_trick,
+                        pdl=self.pdl,
+                        tile_mult=tile_mult_final,
+                        resume_cursor=True,
+                    )
+                    if len(final_chunks) > 1
+                    else None
+                )
+                self._compact_owners = (
+                    q_fp8, k_fp8, w_2d, wf_compact, k_norm_buf, q_probe_buf, w_probe_buf,
+                    guard_buf, scratch_buf, coeff_buf, d_gate_mode, d_gate_stats,
+                    samp_ids_buf, w2_tiles_256, qp_u8_2d, wp_1d,
+                )
+                compact_ctx = dict(
+                    arch="singlepass",
+                    run_k_norm=compact_stage(compute_k_norm, k_fp8, out=k_norm_buf),
+                    run_npos=compact_stage(check_npos_shortcircuit,
+                        w_2d, d_gate_mode, d_gate_stats, max_pos_frac=npos_max_frac, heads=heads, num_slots=probe_slots
+                    ),
+                    run_prep=compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_mode,
+                        num_slots=probe_slots, num_neg_dirs=num_neg_dirs, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                    ),
+                    run_w2_gate=compact_stage(eval_w2_online_gate,
+                        q_probe_buf, w_probe_buf, guard_buf, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, w2_tiles_256, d_gate_mode, d_gate_stats,
+                        heads=heads, num_slots=probe_slots, num_neg_dirs=num_neg_dirs, group_size=4,
+                        use_relu_trick=use_relu_trick, bypass_thresh=bypass_thresh,
+                        gate_f32_out=d_gate_f32,
+                    ),
+                    compact_base=(kb, ks_f, k_norm_buf, qb_2d, wf_compact, qp_u8_2d, wp_1d, guard_buf),
+                    d_gate_mode=d_gate_mode,
+                    k2_compact_fn=k2_compact_fn,
+                    k2_compact_resume_fn=k2_compact_resume_fn,
+                    k2_dense_fb_fn=k2_dense_fb_fn,
+                    k2_dense_fb_resume_fn=k2_dense_fb_resume_fn,
+                )
+            else:
+                block_q_macro = (256 // (probe_slots * 4)) * 4
+                sg_per_macro = block_q_macro // 4
+                num_macro_pad = (m + block_q_macro - 1) // block_q_macro
+                num_sg_pad = max((m + 3) // 4, num_macro_pad * sg_per_macro)
+                small_slots = (
+                    int(os.environ.get("FLASHINFER_RATCHET_H32_SMALL_SLOTS", "8"))
+                    if heads == 32 else 0
+                )
+                choose_width = (
+                    probe_slots == 16 and dual_l_mode and force_mode == 0
+                    and small_slots in (8, 12)
+                )
+                if choose_width:
+                    small_macro = (256 // (4*small_slots))*4
+                    num_sg_pad = max(num_sg_pad, ((m + small_macro-1)//small_macro)*(small_macro//4))
+                if probe_slots == 20 and num_macro_pad >= 16:
+                    probe_splits = 3
+                elif num_macro_pad >= 4:
+                    probe_splits = 2
+                else:
+                    probe_splits = 1
+                splits_ov = int(os.environ.get("FLASHINFER_RATCHET_PROBE_SPLITS", "0") or "0")
+                if splits_ov in (1, 2, 3):
+                    probe_splits = splits_ov
+                gather_mode = (
+                    os.environ.get("FLASHINFER_RATCHET_GATHER_MODE", "cp_async")
+                    .strip()
+                    .lower()
+                )
+                num_surv_banks = 4 * probe_splits
+                w2_tm = (
+                    (self.final_tile_mult if (w2_wi >= self.supertile_from_wave) else 1)
+                    if compact_w2
+                    else 1
+                )
+                max_chunk_keys = max(
+                    max(ch.shape[1] for ch in final_chunks) * 256 * tile_mult_final,
+                    (self.waves[w2_wi].shape[1] * 256 * w2_tm) if compact_w2 else 0,
+                )
+                bank_align = num_surv_banks * 128
+                cap_max = 229376 if probe_slots == 16 else 196608
+                cap_frac = 75 if probe_slots == 16 else 65
+                surv_cap = max(
+                    bank_align,
+                    min(
+                        ((max_chunk_keys * cap_frac // 100 + bank_align - 1) // bank_align) * bank_align,
+                        (cap_max // bank_align) * bank_align,
+                    ),
+                )
+                if heads == 32:
+                    # One warp owns at most 32 keys from each 128-key tile in its split.
+                    def bank_bound(entries, tile_mult):
+                        return ((entries + probe_splits - 1) // probe_splits) * (64 * tile_mult)
+                    max_bank = bank_bound(max(ch.shape[1] for ch in final_chunks), tile_mult_final)
+                    if compact_w2:
+                        max_bank = max(max_bank, bank_bound(self.waves[w2_wi].shape[1], w2_tm))
+                    surv_cap = num_surv_banks * ((max_bank + 127) // 128 * 128)
+                surv_ids_buf = torch.empty((num_sg_pad, surv_cap), device=self.dev, dtype=torch.int32)
+                # The bank counts and work-stealing cursor reset together before each Gather.
+                gather_counters = torch.zeros((num_sg_pad + 1, 12), device=self.dev, dtype=torch.int32)
+                surv_cnt_buf = gather_counters[:-1]
+                next_qb_buf = gather_counters[-1, :1]
+
+                # Empirically calibrated SM100 two-pass cost model (v15 B200 fit):
+                # cost = s1_cost + 3.85 * p_hat + margin(0.04) < bypass_thresh(0.96)
+                gate_s1_cost = 0.32 if probe_slots == 16 else 0.41
+                if heads == 64 and probe_slots == 20 and not compact_w2 and self.nt <= 1024:
+                    # Account for the measured fixed cost before a short final wave.
+                    final_tiles = self.waves[-1].shape[1] * tile_mult_final
+                    dense_w3_ms = 1.48e-6 * m * final_tiles
+                    gate_s1_cost += 0.5 / dense_w3_ms
+                gate_s2_mult = 3.85
+                gate_margin = 0.04
+
+                slot_major = heads == 32 and probe_slots == 16 and dual_l_mode
+                if dual_l_mode:
+                    k2_probe_fn = None
+                    k2_probe_l1_fn = compile_fp8_probe_filter(
+                        num_heads=heads,
+                        slot_major=slot_major,
+                        probe_slots=probe_slots,
+                        num_neg_dirs=1,
+                        max_smem_tiles=compact_smem_tiles,
+                        sms=sms,
+                        splits=probe_splits,
+                        use_relu_trick=use_relu_trick,
+                        pdl=self.pdl,
+                        tile_mult=tile_mult_final,
+                    )
+                    k2_probe_l2_fn = compile_fp8_probe_filter(
+                        num_heads=heads,
+                        slot_major=slot_major,
+                        probe_slots=probe_slots,
+                        num_neg_dirs=2,
+                        max_smem_tiles=compact_smem_tiles,
+                        sms=sms,
+                        splits=probe_splits,
+                        use_relu_trick=use_relu_trick,
+                        pdl=self.pdl,
+                        tile_mult=tile_mult_final,
+                    )
+                else:
+                    k2_probe_fn = compile_fp8_probe_filter(
+                        num_heads=heads,
+                        probe_slots=probe_slots,
+                        num_neg_dirs=num_neg_dirs,
+                        max_smem_tiles=compact_smem_tiles,
+                        sms=sms,
+                        splits=probe_splits,
+                        use_relu_trick=use_relu_trick,
+                        pdl=self.pdl,
+                        tile_mult=tile_mult_final,
+                    )
+                    k2_probe_l1_fn = None
+                    k2_probe_l2_fn = None
+                k2_gather_fn = compile_fp8_compact_gather_k2(
+                    num_heads=heads, output_splits=splits,
+                    init_cursor=init_c,
+                    strict_gt=True,
+                    max_smem_tiles=compact_smem_tiles,
+                    cand_cols=cols_filt,
+                    sms=sms,
+                    num_surv_banks=num_surv_banks,
+                    gather_mode=gather_mode,
+                    use_relu_trick=use_relu_trick,
+                    weights_prepared=use_relu_trick,
+                    pdl=self.pdl,
+                    tile_mult=tile_mult_final,
+                    resume_cursor=False,
+                )
+                k2_gather_resume_fn = (
+                    compile_fp8_compact_gather_k2(
+                        num_heads=heads, output_splits=splits,
+                        init_cursor=init_c,
+                        strict_gt=True,
+                        max_smem_tiles=compact_smem_tiles,
+                        cand_cols=cols_filt,
+                        sms=sms,
+                        num_surv_banks=num_surv_banks,
+                        gather_mode=gather_mode,
+                        use_relu_trick=use_relu_trick,
+                        weights_prepared=use_relu_trick,
+                        pdl=self.pdl,
+                        tile_mult=tile_mult_final,
+                        resume_cursor=True,
+                    )
+                    if len(final_chunks) > 1
+                    else None
+                )
+                k2_w2_probe_fn = None
+                k2_w2_probe_l1_fn = None
+                k2_w2_probe_l2_fn = None
+                k2_w2_gather_fn = None
+                k2_w2_dense_fb_fn = None
+                if compact_w2:
+                    w2_tm = self.final_tile_mult if (w2_wi >= self.supertile_from_wave) else 1
+                    w2_smem_t = self.final_max_smem_tiles if w2_tm == 8 else max_smem_tiles
+                    if dual_l_mode:
+                        k2_w2_probe_l1_fn = compile_fp8_probe_filter(
+                            num_heads=heads,
+                            probe_slots=probe_slots,
+                            num_neg_dirs=1,
+                            max_smem_tiles=w2_smem_t,
+                            sms=sms,
+                            splits=probe_splits,
+                            use_relu_trick=use_relu_trick,
+                            pdl=self.pdl,
+                            tile_mult=w2_tm,
+                        )
+                        k2_w2_probe_l2_fn = compile_fp8_probe_filter(
+                            num_heads=heads,
+                            probe_slots=probe_slots,
+                            num_neg_dirs=2,
+                            max_smem_tiles=w2_smem_t,
+                            sms=sms,
+                            splits=probe_splits,
+                            use_relu_trick=use_relu_trick,
+                            pdl=self.pdl,
+                            tile_mult=w2_tm,
+                        )
+                    else:
+                        k2_w2_probe_fn = compile_fp8_probe_filter(
+                            num_heads=heads,
+                            probe_slots=probe_slots,
+                            num_neg_dirs=num_neg_dirs,
+                            max_smem_tiles=w2_smem_t,
+                            sms=sms,
+                            splits=probe_splits,
+                            use_relu_trick=use_relu_trick,
+                            pdl=self.pdl,
+                            tile_mult=w2_tm,
+                        )
+                    k2_w2_gather_fn = compile_fp8_compact_gather_k2(
+                        num_heads=heads, output_splits=splits,
+                        init_cursor=init_c,
+                        strict_gt=True,
+                        max_smem_tiles=w2_smem_t,
+                        cand_cols=cols_filt,
+                        sms=sms,
+                        num_surv_banks=num_surv_banks,
+                        gather_mode=gather_mode,
+                        use_relu_trick=use_relu_trick,
+                        weights_prepared=use_relu_trick,
+                        pdl=self.pdl,
+                        tile_mult=w2_tm,
+                        resume_cursor=False,
+                    )
+                    k2_w2_dense_fb_fn = _compile_fp8_ratchet_k2(
+                        heads, top_k, init_c, True, w2_smem_t, cols_filt, sms,
+                        _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[w2_wi])),
+                        use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
+                        flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
+                        tile_mult=w2_tm,
+                        resume_cursor=False,
+                        dense_gate_offset=self._dense_gate_w2_offset,
+                    )
+                gate_sample_groups = 8 if dual_l_mode and self.wave_ranges[-2][1] < 512 else 32
+                gate_row_ids_buf = build_gate_sample_row_ids(
+                    m, group_size=4, num_sample_groups=gate_sample_groups, device=self.dev
+                )
+                sampled_planes = None
+                gate_sample_tiles = 8
+                gate_partials = None
+                if dual_l_mode:
+                    gate_partials = torch.empty((2, gate_sample_groups, 2 * gate_sample_tiles, 2), device=self.dev, dtype=torch.int32)
+                    rows = gate_row_ids_buf.numel()
+                    sampled_planes = tuple(
+                        buf.new_empty((2, rows) + buf.shape[1:])
+                        for buf in (q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf)
+                    )
+                small = None
+                if choose_width:
+                    from .ratchet_probe_prep import select_h32_width
+                    small_q = q_probe_buf.view(-1)[:m*small_slots*128].view(m,small_slots,128)
+                    small_w = w_probe_buf.view(-1)[:m*small_slots].view(m,small_slots)
+                    large_only = torch.zeros_like(d_gate_mode)
+                    gather_eight = small_slots == 8 and os.environ.get("FLASHINFER_RATCHET_H32_SMALL_GATHER_Q","8") == "8"
+                    small_mode, small_l1, small_l2 = (torch.zeros_like(d_gate_mode) for _ in range(3))
+                    small_stats = torch.zeros_like(d_gate_stats)
+                    small_planes = tuple(buf.new_empty((2,rows)+buf.shape[1:])
+                                         for buf in (small_q,small_w,guard_buf,scratch_buf,coeff_buf))
+                    small_fns = tuple(compile_fp8_probe_filter(
+                        num_heads=32, probe_slots=small_slots, num_neg_dirs=l, union_eight=gather_eight,
+                        max_smem_tiles=compact_smem_tiles, sms=sms,splits=probe_splits,
+                        use_relu_trick=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final) for l in (1,2))
+                    small_gather = {}
+                    if gather_eight:
+                        for resume in ((False,True) if len(final_chunks)>1 else (False,)):
+                            small_gather[resume] = compile_fp8_compact_gather_k2(
+                                num_heads=32,output_splits=splits,paired_queries=True,init_cursor=init_c,
+                                strict_gt=True,max_smem_tiles=compact_smem_tiles,cand_cols=cols_filt,sms=sms,
+                                num_surv_banks=num_surv_banks,gather_mode=gather_mode,use_relu_trick=use_relu_trick,
+                                weights_prepared=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final,resume_cursor=resume)
+                    small = dict(
+                        eight=gather_eight, gather=small_gather, large_only=large_only, small_only=small_mode,
+                        check=compact_stage(eval_w2_online_gate_dual_l,
+                            q_fp8,w_2d,self.thresholds,self.starts,self.ends,k_fp8,ks_f,k_norm_buf,
+                            samp_ids_buf,gate_row_ids_buf,w2_tiles_256,small_q,small_w,guard_buf,scratch_buf,coeff_buf,
+                            d_gate_mode,small_l1,small_l2,small_mode,small_stats,tmp_stats_l1,tmp_stats_l2,
+                            heads=heads,num_slots=small_slots,group_size=4,num_sample_groups=gate_sample_groups,
+                            num_sample_tiles=gate_sample_tiles,count_partials=gate_partials,use_relu_trick=use_relu_trick,
+                            margin=0.04,bypass_thresh=0.96,s1_cost_l1=0.40 if small_slots==8 else 0.48,
+                            s1_cost_l2=0.40 if small_slots==8 else 0.48,s2_mult=6.5,sampled_planes=small_planes),
+                        choose=compact_stage(select_h32_width,small_mode,small_l1,small_l2,small_stats,
+                                                 d_gate_mode,d_gate_w3_l1,d_gate_w3_l2,d_gate_stats,d_gate_f32,
+                                                 d_gate_w2, large_only, small_slots),
+                        prep=compact_stage(prepare_q_probe, q_fp8,w_2d,self.thresholds,k_fp8,ks_f,samp_ids_buf,small_l1,
+                            alternate_l2_gate=small_l2,num_slots=small_slots,num_neg_dirs=1,use_relu_trick=use_relu_trick,
+                            q_probe_out=small_q,w_probe_out=small_w,guard_out=guard_buf,scratch_out=scratch_buf,coeff_out=coeff_buf),
+                        probe_base=(kb,k_sn_buf,small_q.view(torch.uint8).view(-1,128),small_w.view(-1),guard_buf),
+                        probes=tuple(zip(small_fns,(small_l1,small_l2))))
+                self._compact_surv_cnt = surv_cnt_buf
+                self._compact_bank_cap = surv_cap // num_surv_banks
+                self._compact_num_banks = num_surv_banks
+                self._compact_w2_enabled = compact_w2
+                self._compact_dual_l = dual_l_mode
+                self._compact_d_gate_w2 = d_gate_w2
+                self._compact_d_gate_w2_stats = d_gate_w2_stats
+                self._compact_d_gate_w3_l1 = d_gate_w3_l1
+                self._compact_d_gate_w3_l2 = d_gate_w3_l2
+                self._compact_owners = (
+                    q_fp8, k_fp8, w_2d, wf_compact, k_norm_buf, k_sn_buf, q_probe_buf, w_probe_buf,
+                    guard_buf, scratch_buf, coeff_buf, d_gate_mode, d_gate_w2,
+                    d_gate_w2_l1, d_gate_w2_l2, d_gate_w3_l1, d_gate_w3_l2,
+                    d_gate_stats, d_gate_w2_stats, tmp_stats_l1, tmp_stats_l2,
+                    samp_ids_buf, gate_row_ids_buf, w1_tiles_256, w2_tiles_256, qp_u8_2d, wp_1d,
+                    surv_ids_buf, surv_cnt_buf, next_qb_buf,
+                )
+
+                w3_q, w3_w = qp_u8_2d, wp_1d
+                pack_slots_stage = None
+                if slot_major:
+                    from .ratchet_probe_prep import pack_h32_probe_slots
+
+                    padded_rows = ((m + 3) // 4) * 4
+                    w3_q = qp_u8_2d.new_empty((padded_rows * probe_slots, 128))
+                    w3_w = wp_1d.new_empty((padded_rows * probe_slots,))
+                    pack_slots_stage = compact_stage(
+                        pack_h32_probe_slots, q_probe_buf, w_probe_buf, w3_q, w3_w,
+                        d_gate_w3_l1, d_gate_w3_l2,
+                    )
+                compact_ctx = dict(
+                    arch="twopass",
+                    small=small,
+                    pack_slots_stage=pack_slots_stage,
+                    w3_probe_base=(kb, k_sn_buf, w3_q, w3_w, guard_buf),
+                    compact_w2=compact_w2,
+                    dual_l_mode=dual_l_mode,
+                    run_k_norm=compact_stage(compute_k_scale_norm,
+                        k_fp8, ks_f, k_norm_out=k_norm_buf, k_sn_out=k_sn_buf,
+                        gate=d_gate_mode if heads == 32 else None
+                    ),
+                    run_npos=compact_stage(check_npos_shortcircuit,
+                        w_2d, d_gate_mode, d_gate_stats, max_pos_frac=npos_max_frac, heads=heads, num_slots=probe_slots
+                    ),
+                    run_prep_samp=compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_mode,
+                        num_slots=probe_slots, num_neg_dirs=num_neg_dirs, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        row_ids=gate_row_ids_buf,
+                    ),
+                    run_prep_w2_full=compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_w2,
+                        num_slots=probe_slots, num_neg_dirs=num_neg_dirs, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                    ),
+                    run_prep_w3_full=compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_mode,
+                        num_slots=probe_slots, num_neg_dirs=num_neg_dirs, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
+                    ),
+                    # Dual-L layer-adaptive prep & gates (~92 us on 128 rows -> 0.53 ms full prep for winner only!)
+                    run_w1_dual_gate=compact_stage(eval_w2_online_gate_dual_l,
+                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w1_tiles_256,
+                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                        d_gate_mode, d_gate_w2_l1, d_gate_w2_l2, d_gate_w2, d_gate_w2_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        heads=heads, num_slots=probe_slots, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
+                        gate_f32_out=d_gate_w2_f32, sampled_planes=sampled_planes,
+                    ),
+                    retained_stage=retained_stage,
+                    run_w2_dual_gate=compact_stage(eval_w2_online_gate_dual_l,
+                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, fit_samples, gate_row_ids_buf, w2_tiles_256,
+                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                        d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_mode, d_gate_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        heads=heads, num_slots=probe_slots, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
+                        gate_f32_out=d_gate_f32, sampled_planes=sampled_planes, reuse_samples=compact_w2,
+                        inherit_any=(d_gate_w2 if compact_w2 else None),
+                        inherit_l1=(d_gate_w2_l1 if compact_w2 else None),
+                        inherit_l2=(d_gate_w2_l2 if compact_w2 else None),
+                        inherit_stats=(d_gate_w2_stats if compact_w2 else None),
+                    ),
+                    run_prep_w2_full_dual=compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_w2_l1,
+                        alternate_l2_gate=d_gate_w2_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                    ),
+                    run_prep_w3_full_dual=compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, fit_samples, d_gate_w3_l1,
+                        alternate_l2_gate=d_gate_w3_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
+                    ),
+                    run_w1_gate=compact_stage(eval_w2_online_gate,
+                        q_probe_buf, w_probe_buf, guard_buf, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, w1_tiles_256, d_gate_mode, d_gate_w2_stats,
+                        heads=heads, num_slots=probe_slots, num_neg_dirs=num_neg_dirs, group_size=4,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        gate_f32_out=d_gate_w2_f32,
+                        s1_cost_override=gate_s1_cost,
+                        s2_mult_override=gate_s2_mult,
+                        dst_gate_mode=d_gate_w2,
+                    ),
+                    run_w2_gate=compact_stage(eval_w2_online_gate,
+                        q_probe_buf, w_probe_buf, guard_buf, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, w2_tiles_256, d_gate_mode, d_gate_stats,
+                        heads=heads, num_slots=probe_slots, num_neg_dirs=num_neg_dirs, group_size=4,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        gate_f32_out=d_gate_f32,
+                        s1_cost_override=gate_s1_cost,
+                        s2_mult_override=gate_s2_mult,
+                    ),
+                    final_chunks=final_chunks,
+                    run_zero_surv=compact_stage(torch.Tensor.zero_, gather_counters),
+                    probe_base=(kb, k_sn_buf, qp_u8_2d, wp_1d, guard_buf),
+                    gather_base=(kb, ks_f, qb_2d, wf_compact),
+                    surv_ids=surv_ids_buf,
+                    surv_cnt=surv_cnt_buf,
+                    next_qb=next_qb_buf,
+                    d_gate_mode=d_gate_mode,
+                    d_gate_w2=d_gate_w2,
+                    d_gate_w2_l1=d_gate_w2_l1,
+                    d_gate_w2_l2=d_gate_w2_l2,
+                    d_gate_w3_l1=d_gate_w3_l1,
+                    d_gate_w3_l2=d_gate_w3_l2,
+                    k2_probe_fn=k2_probe_fn,
+                    k2_probe_l1_fn=k2_probe_l1_fn,
+                    k2_probe_l2_fn=k2_probe_l2_fn,
+                    k2_gather_fn=k2_gather_fn,
+                    k2_gather_resume_fn=k2_gather_resume_fn,
+                    k2_dense_fb_fn=k2_dense_fb_fn,
+                    k2_dense_fb_resume_fn=k2_dense_fb_resume_fn,
+                    k2_w2_probe_fn=k2_w2_probe_fn,
+                    k2_w2_probe_l1_fn=k2_w2_probe_l1_fn,
+                    k2_w2_probe_l2_fn=k2_w2_probe_l2_fn,
+                    k2_w2_gather_fn=k2_w2_gather_fn,
+                    k2_w2_dense_fb_fn=k2_w2_dense_fb_fn,
+                )
+
         self.stages = [
             ("setup", KernelLaunch(setup_fn, testing.JitArguments(*setup_args), self.thresholds)),
+        ]
+        if compact_ctx is not None:
+            prep_stages = ("npos_gate", "k_norm") if heads == 32 else ("k_norm", "npos_gate")
+            for name in prep_stages:
+                runner = compact_ctx["run_npos" if name == "npos_gate" else "run_k_norm"]
+                self.stages.append((name, runner))
+        self.stages.extend([
             ("W0_K2", KernelLaunch(k2_w0_fn, testing.JitArguments(*k2_w0_args), self.buf_0)),
             ("W0_K3", KernelLaunch(k3_w0_fn, testing.JitArguments(*k3_w0_args), self.buf)),
-        ]
+        ])
         if k3_w0_fb_fn is not None:
             self.stages.append(
                 ("W0_K3_fb", KernelLaunch(k3_w0_fb_fn, testing.JitArguments(*k3_w0_fb_args), self.buf))
@@ -1243,7 +1976,223 @@ class RatchetTopK:
             wt = self.waves[wi]
             use_st_k2 = wi >= self.supertile_from_wave
             is_last = wi == len(self.waves) - 1
-            if is_last and len(self.final_wave_chunks) > 1:
+            is_prev_w2 = (
+                compact_ctx is not None
+                and compact_ctx.get("compact_w2", False)
+                and (wi == len(self.waves) - 2)
+            )
+            if is_prev_w2:
+                if compact_ctx.get("dual_l_mode", False):
+                    self.stages.append(("w1_gate", compact_ctx["run_w1_dual_gate"]))
+                    self.stages.append(("q_probe_prep_w2_full_dual", compact_ctx["run_prep_w2_full_dual"]))
+                    self.stages.append((
+                        f"W{wi}_K2_zero",
+                        compact_ctx["run_zero_surv"],
+                    ))
+                    self.stages.append((
+                        f"W{wi}_K2_probe_l1",
+                        KernelLaunch(
+                            compact_ctx["k2_w2_probe_l1_fn"],
+                            testing.JitArguments(
+                                *compact_ctx["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, wt,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                compact_ctx["d_gate_w2_l1"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                    self.stages.append((
+                        f"W{wi}_K2_probe_l2",
+                        KernelLaunch(
+                            compact_ctx["k2_w2_probe_l2_fn"],
+                            testing.JitArguments(
+                                *compact_ctx["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, wt,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                compact_ctx["d_gate_w2_l2"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                else:
+                    self.stages.append(("q_probe_prep_w1_samp", compact_ctx["run_prep_samp"]))
+                    self.stages.append(("w1_gate", compact_ctx["run_w1_gate"]))
+                    self.stages.append(("q_probe_prep_w2_full", compact_ctx["run_prep_w2_full"]))
+                    self.stages.append((
+                        f"W{wi}_K2_zero",
+                        compact_ctx["run_zero_surv"],
+                    ))
+                    self.stages.append((
+                        f"W{wi}_K2_probe",
+                        KernelLaunch(
+                            compact_ctx["k2_w2_probe_fn"],
+                            testing.JitArguments(
+                                *compact_ctx["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, wt,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                compact_ctx["d_gate_w2"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                self.stages.append((
+                    f"W{wi}_K2_gather",
+                    KernelLaunch(
+                        compact_ctx["k2_w2_gather_fn"],
+                        testing.JitArguments(
+                            *compact_ctx["gather_base"],
+                            self.starts, self.ends, self._thresh_storage, cc, self.buf,
+                            wt, compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                            compact_ctx["next_qb"], compact_ctx["d_gate_w2"], m, n,
+                        ),
+                        self.buf,
+                    ),
+                ))
+                self.stages.append((
+                    f"W{wi}_K2_dense_fb",
+                    KernelLaunch(
+                        compact_ctx["k2_w2_dense_fb_fn"],
+                        testing.JitArguments(
+                            *gemm_base, self.dummy_dense, self.starts, self.ends,
+                            self._thresh_storage, cc, self.buf, wt, m, n,
+                        ),
+                        self.buf,
+                    ),
+                ))
+            elif is_last and compact_ctx is not None:
+                if compact_ctx["arch"] == "singlepass":
+                    self.stages.append(("q_probe_prep", compact_ctx["run_prep"]))
+                    self.stages.append(("w2_gate", compact_ctx["run_w2_gate"]))
+                elif compact_ctx.get("dual_l_mode", False):
+                    small = compact_ctx.get("small")
+                    if small is not None:
+                        self.stages.append(("w2_gate_small", small["check"]))
+                    retained_stage = compact_ctx.get("retained_stage")
+                    if retained_stage is not None:
+                        self.stages.append(("w2_gate_seed_ids", retained_stage))
+                    self.stages.append(("w2_gate", compact_ctx["run_w2_dual_gate"]))
+                    if small is not None:
+                        self.stages.append(("select_probe_width", small["choose"]))
+                        self.stages.append(("q_probe_prep_small", small["prep"]))
+                    self.stages.append(("q_probe_prep_w3_full_dual", compact_ctx["run_prep_w3_full_dual"]))
+                elif compact_ctx.get("compact_w2", False):
+                    # Reuse the 128 sampled rows already prepared before W2 (w2_gate uses live tau_W2!)
+                    self.stages.append(("w2_gate", compact_ctx["run_w2_gate"]))
+                    self.stages.append(("q_probe_prep_w3_full", compact_ctx["run_prep_w3_full"]))
+                else:
+                    self.stages.append(("q_probe_prep_samp", compact_ctx["run_prep_samp"]))
+                    self.stages.append(("w2_gate", compact_ctx["run_w2_gate"]))
+                    self.stages.append(("q_probe_prep_full", compact_ctx["run_prep_w3_full"]))
+                if compact_ctx.get("pack_slots_stage") is not None:
+                    self.stages.append(("w3_pack_slots", compact_ctx["pack_slots_stage"]))
+                chunks = compact_ctx.get("final_chunks", self.final_wave_chunks)
+                for ci, ch in enumerate(chunks):
+                    sfx = chr(ord("a") + ci) if len(chunks) > 1 else ""
+                    d_fn = compact_ctx["k2_dense_fb_fn"] if ci == 0 else compact_ctx["k2_dense_fb_resume_fn"]
+                    if compact_ctx["arch"] == "singlepass":
+                        c_fn = compact_ctx["k2_compact_fn"] if ci == 0 else compact_ctx["k2_compact_resume_fn"]
+                        self.stages.append((
+                            f"W{wi}{sfx}_K2_compact",
+                            KernelLaunch(
+                                c_fn,
+                                testing.JitArguments(
+                                    *compact_ctx["compact_base"],
+                                    self.starts, self.ends, self._thresh_storage, cc, self.buf,
+                                    ch, compact_ctx["d_gate_mode"], m, n,
+                                ),
+                                self.buf,
+                            ),
+                        ))
+                    else:
+                        g_fn = compact_ctx["k2_gather_fn"] if ci == 0 else compact_ctx["k2_gather_resume_fn"]
+                        self.stages.append((
+                            f"W{wi}{sfx}_K2_zero",
+                            compact_ctx["run_zero_surv"],
+                        ))
+                        if compact_ctx.get("dual_l_mode", False):
+                            if compact_ctx.get("small") is not None:
+                                small = compact_ctx["small"]
+                                for l, (small_fn, small_gate) in enumerate(small["probes"], 1):
+                                    self.stages.append((f"W{wi}{sfx}_K2_probe_small_l{l}",KernelLaunch(
+                                        small_fn, testing.JitArguments(*small["probe_base"],self.starts,self.ends,
+                                        self._thresh_storage,ch,compact_ctx["surv_ids"],compact_ctx["surv_cnt"],
+                                        small_gate,m,n),compact_ctx["surv_cnt"])))
+                            self.stages.append((
+                                f"W{wi}{sfx}_K2_probe_l1",
+                                KernelLaunch(
+                                    compact_ctx["k2_probe_l1_fn"],
+                                    testing.JitArguments(
+                                        *compact_ctx["w3_probe_base"],
+                                        self.starts, self.ends, self._thresh_storage, ch,
+                                        compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                        compact_ctx["d_gate_w3_l1"], m, n,
+                                    ),
+                                    compact_ctx["surv_cnt"],
+                                ),
+                            ))
+                            self.stages.append((
+                                f"W{wi}{sfx}_K2_probe_l2",
+                                KernelLaunch(
+                                    compact_ctx["k2_probe_l2_fn"],
+                                    testing.JitArguments(
+                                        *compact_ctx["w3_probe_base"],
+                                        self.starts, self.ends, self._thresh_storage, ch,
+                                        compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                        compact_ctx["d_gate_w3_l2"], m, n,
+                                    ),
+                                    compact_ctx["surv_cnt"],
+                                ),
+                            ))
+                        else:
+                            self.stages.append((
+                                f"W{wi}{sfx}_K2_probe",
+                                KernelLaunch(
+                                    compact_ctx["k2_probe_fn"],
+                                    testing.JitArguments(
+                                        *compact_ctx["w3_probe_base"],
+                                        self.starts, self.ends, self._thresh_storage, ch,
+                                        compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                        compact_ctx["d_gate_mode"], m, n,
+                                    ),
+                                    compact_ctx["surv_cnt"],
+                                ),
+                            ))
+                        gather_gate = compact_ctx["d_gate_mode"]
+                        small = compact_ctx.get("small")
+                        if small is not None and small["eight"]:
+                            gather_gate = small["large_only"]
+                            self.stages.append((f"W{wi}{sfx}_K2_gather8", KernelLaunch(
+                                small["gather"][ci!=0], testing.JitArguments(*compact_ctx["gather_base"],
+                                    self.starts,self.ends,self._thresh_storage,cc,self.buf,ch,
+                                    compact_ctx["surv_ids"],compact_ctx["surv_cnt"],compact_ctx["next_qb"],
+                                    small["small_only"],m,n),self.buf)))
+                        self.stages.append((
+                            f"W{wi}{sfx}_K2_gather",
+                            KernelLaunch(
+                                g_fn,
+                                testing.JitArguments(
+                                    *compact_ctx["gather_base"],
+                                    self.starts, self.ends, self._thresh_storage, cc, self.buf,
+                                    ch, compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                    compact_ctx["next_qb"], gather_gate, m, n,
+                                ),
+                                self.buf,
+                            ),
+                        ))
+                    if heads != 32 or ci == 0:
+                        self.stages.append((
+                            f"W{wi}{sfx}_K2_dense_fb",
+                            KernelLaunch(
+                                d_fn,
+                                testing.JitArguments(
+                                    *gemm_base, self.dummy_dense, self.starts, self.ends,
+                                    self._thresh_storage, cc, self.buf, wt if heads == 32 else ch, m, n,
+                                ),
+                                self.buf,
+                            ),
+                        ))
+            elif is_last and len(self.final_wave_chunks) > 1:
                 for ci, ch in enumerate(self.final_wave_chunks):
                     sfx = chr(ord("a") + ci)
                     k2_ch_fn = (k2_final_fn if use_st_k2 else k2_filt_fn) if ci == 0 else k2_final_resume_fn
@@ -1294,6 +2243,47 @@ class RatchetTopK:
         self.stages.append(("K4", KernelLaunch(k4_fn, testing.JitArguments(*k4_tensors, m, n), self.output)))
 
     def run(self, candidate_k_block_ids=None):
+        conditional = (
+            self.use_smem_compact
+            and getattr(self, "_compact_dual_l", False)
+            and not self._compact_w2_enabled
+            and hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node")
+            and hasattr(torch.cuda.CUDAGraph, "get_currently_capturing_graph")
+        )
+        graph = None
+        if conditional and torch.cuda.is_current_stream_capturing():
+            # A caller may capture through the CUDA driver outside PyTorch.
+            try:
+                graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+            except RuntimeError:
+                pass
+        if graph is not None:
+            names = [name for name, _ in self.stages]
+            last = f"W{len(self.waves) - 1}"
+            start = min(idx for idx, name in enumerate(names) if name.startswith("w2_gate"))
+            stop = names.index(last + "_K3")
+            norm = self.stages[names.index("k_norm")][1]
+            for name, stage in self.stages[:start]:
+                if name != "k_norm":
+                    stage.run(candidate_k_block_ids)
+            # n_pos can bypass the complete group, even after an active replay.
+            self._thresh_storage[self._dense_gate_offset:self._dense_gate_offset+1].zero_()
+            self._compact_d_gate_stats[:2].zero_()
+            graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
+            try:
+                norm.run(candidate_k_block_ids)
+                for name, stage in self.stages[start:stop]:
+                    if not name.endswith("_K2_dense_fb"):
+                        stage.run(candidate_k_block_ids)
+            finally:
+                graph.end_capture_to_conditional_node()
+            # H64 may split the final wave. Resume each dense chunk in publication order.
+            for name, stage in self.stages[start:stop]:
+                if name.endswith("_K2_dense_fb"):
+                    stage.run(candidate_k_block_ids)
+            for _, stage in self.stages[stop:]:
+                stage.run(candidate_k_block_ids)
+            return self.output
         for _, stage in self.stages:
             stage.run(candidate_k_block_ids)
         return self.output

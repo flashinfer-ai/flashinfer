@@ -228,6 +228,22 @@ Read when `UlyssesCommunicator` uses the PCIe backend -- named explicitly, or se
 | `FLASHINFER_ULYSSES_PCIE_GID_INDICES` | unset (auto) | `flashinfer/comm/ulysses_topology.py` | Pick one GID table index per rank when a chosen NIC has several usable IPv4 RoCE v2 entries. |
 | `FLASHINFER_ULYSSES_PCIE_ROUTE` | `auto` | `flashinfer/comm/ulysses_topology.py` | `p2p` forces the all-P2P route; `rdma` forces all-RDMA (per-rank mlx5 to every peer) at world size 2/4/8; `hybrid` forces the eight-rank 4+4 NUMA hybrid; forced RDMA routes fall back to all-P2P with a `RuntimeWarning` when their requirements are unmet; `auto` prefers the all-RDMA route at world sizes 4 and 8. |
 
+## Experimental RatchetTopK prefill pruning
+
+Set these variables before constructing the Ratchet plan. On Blackwell,
+`FP8MQATopKWrapper` with `strategy="ratchet"` can use an FP8 upper-bound
+probe to select keys for exact scoring. The device gate selects dense scoring
+when the estimated survivor count is too high. H32 uses the final wave by
+default. MXFP4 uses dense scoring.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `FLASHINFER_RATCHET_SMEM_COMPACT` | `0` | Set to `1` to enable pruning for FP8 plans with at least 16 query rows. H64 automatic routing requires 1,024 complete 256-key tiles. H32 requires 768 tiles for 8,192 or more query rows and more than 1,024 tiles for smaller batches. Explicit forced modes are available from 512 tiles. |
+| `FLASHINFER_RATCHET_SMEM_COMPACT_SLOTS` | H32 `16`, H64 `20` | Sets the main probe width in the two-pass implementation. H32 supports 8, 12, and 16 slots. H64 supports 16 and 20. |
+| `FLASHINFER_RATCHET_NUM_NEG_DIRS` | `dual` | The device gate compares one and two negative support directions. Set to `1` or `2` to use a fixed number. |
+| `FLASHINFER_RATCHET_H32_SMALL_SLOTS` | `8` | With an H32 16-slot probe and automatic dual-direction gating, evaluate an additional 8- or 12-slot probe. Set to `0` to disable the additional width. |
+| `FLASHINFER_RATCHET_H32_SMALL_GATHER_Q` | `8` | For the additional 8-slot probe, use the union of survivors across eight query rows. Set to `4` for four-row groups. Exact scoring applies each row's own key range. |
+
 ## Experimental KDA output-only decode tuning
 
 Low-level overrides for the output-only / RecoverSSM-verify KDA decode

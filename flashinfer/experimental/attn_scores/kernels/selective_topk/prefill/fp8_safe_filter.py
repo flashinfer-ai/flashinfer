@@ -191,6 +191,8 @@ class FP8PrefillMQALogitsKernel:
         ratchet_tile_mult: int = 1,
         ratchet_w0_dense: bool = False,
         ratchet_resume_cursor: bool = False,
+        ratchet_dense_gate_offset: int = 0,
+        num_kv_stages: int = 4,
     ):
         self.pdl = bool(pdl)
         self.ratchet_max_smem_tiles = int(ratchet_max_smem_tiles)
@@ -203,6 +205,7 @@ class FP8PrefillMQALogitsKernel:
         self.ratchet_kv_mask = self.ratchet_kv_per_tile - 1
         self.ratchet_w0_dense = bool(ratchet_w0_dense)
         self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
+        self.ratchet_dense_gate_offset = int(ratchet_dense_gate_offset)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
@@ -390,7 +393,7 @@ class FP8PrefillMQALogitsKernel:
             qw_total = qw_per_stage * self.num_q_stages
             self.num_kv_stages = (SMEM_BUDGET - qw_total) // kv_scale_per_stage
         else:
-            self.num_kv_stages = 4
+            self.num_kv_stages = num_kv_stages
 
         if self.smem_subpartition_opt:
             BOUNDARY = 128 * 1024
@@ -709,6 +712,8 @@ class FP8PrefillMQALogitsKernel:
                             )
             cute.arch.barrier(barrier_id=14, number_of_threads=self.threads_per_cta)
         work = cutlass.Boolean(True)
+        if cutlass.const_expr(self.ratchet_dense_gate_offset > 0):
+            work = thresholds[self.ratchet_dense_gate_offset] == cutlass.Float32(0.0)
         if cutlass.const_expr(self.mode == "recover"):
             work = cutlass.Boolean(False)
             for offset in cutlass.range_constexpr(self.block_q):
