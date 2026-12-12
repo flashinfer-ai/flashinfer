@@ -3566,20 +3566,114 @@ def test_gdn_decode_bf16_state_mtp_split_pool(
         pool_split[:batch_size], pool_orig[:batch_size], atol=0, rtol=0
     )
 
-    if not cache_intermediate_states:
-        # Final state writeback is enabled. Split-pool's write slots must
-        # hold the same final state that single-pool wrote into the read
-        # slots. (When cache_intermediate_states=True, wide_vec skips this
-        # writeback entirely while mtp_ilp4 still performs it; the
-        # pool-vs-cache-vs-skip behavior is asserted elsewhere — here we
-        # only need to verify the split-pool routing is bit-equivalent to
-        # single-pool dispatch when both write the pool.)
+    # Final state writeback is enabled (with or without the cache). Split-pool's
+    # write slots must hold the same final state that single-pool wrote into
+    # the read slots.
+    torch.testing.assert_close(
+        pool_split[batch_size : 2 * batch_size],
+        pool_single[:batch_size],
+        atol=atol,
+        rtol=rtol,
+    )
+
+
+# ============================================================================
+# BF16 MTP with a cache: the pool update follows disable_state_update on every
+# kernel the B * HV dispatch picks (MTP ILP4 below 128, wide_vec from 128 on)
+# ============================================================================
+
+
+@pytest.mark.parametrize("disable_state_update", [False, True])
+@pytest.mark.parametrize(
+    "batch_size, num_q_heads, num_v_heads",
+    [
+        (15, 4, 8),  # B * HV = 120: MTP ILP4
+        (16, 4, 8),  # B * HV = 128: wide_vec, tile_v 32
+        (8, 16, 64),  # B * HV = 512: wide_vec, tile_v 64
+        (16, 16, 64),  # B * HV = 1024: wide_vec, tile_v 128
+    ],
+)
+def test_gdn_decode_bf16_state_mtp_cache_updates_pool_unless_disabled(
+    batch_size: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    disable_state_update: bool,
+):
+    """A bf16 pool call with an ``intermediate_states_buffer`` writes the final
+    state into the pool unless ``disable_state_update=True``, whichever kernel
+    runs; the cache and the output do not depend on the flag."""
+    _skip_if_not_sm90_or_later()
+    if not GDN_DECODE_BF16_STATE_AVAILABLE:
+        pytest.skip("BF16 state kernel not available")
+
+    torch.manual_seed(0)
+    B, T, H, HV, K = batch_size, 4, num_q_heads, num_v_heads, 128
+    with torch.device("cuda"):
+        q = torch.randn(B, T, H, K, dtype=torch.bfloat16)
+        k = torch.randn(B, T, H, K, dtype=torch.bfloat16)
+        v = torch.randn(B, T, HV, K, dtype=torch.bfloat16)
+        A_log = torch.randn(HV, dtype=torch.float32) * 0.1
+        dt_bias = torch.randn(HV, dtype=torch.float32) * 0.1
+        a = torch.randn(B, T, HV, dtype=torch.bfloat16) * 0.1
+        b = torch.randn(B, T, HV, dtype=torch.bfloat16)
+        # Slots 0, 1, B + 2 and B + 3 are neither read nor written.
+        pool = torch.randn(B + 4, HV, K, K, dtype=torch.bfloat16) * 0.1
+        indices = torch.arange(B, dtype=torch.int32) + 2
+        cache = torch.zeros(B, T, HV, K, K, dtype=torch.bfloat16)
+    pool_before = pool.clone()
+
+    out, returned_state = gated_delta_rule_decode_pretranspose(
+        q,
+        k,
+        v,
+        None,
+        A_log,
+        a,
+        dt_bias,
+        b,
+        initial_state=pool,
+        initial_state_indices=indices,
+        intermediate_states_buffer=cache,
+        disable_state_update=disable_state_update,
+        backend="flashinfer",
+    )
+    torch.cuda.synchronize()
+    assert returned_state is pool
+
+    # The reference takes a K-major [B, HV, K, V] state; the pool is [.., HV, V, K].
+    out_ref, final_ref, cache_ref = verify_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        state=pool_before[indices.long()].float().transpose(-2, -1),
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        scale_factor=1.0 / math.sqrt(K),
+        use_l2_norm=True,
+        cache_intermediate_states=True,
+    )
+    torch.testing.assert_close(out.float(), out_ref.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        cache.float(), cache_ref.transpose(-2, -1).float(), atol=2e-2, rtol=2e-2
+    )
+
+    written = pool[indices.long()]
+    if disable_state_update:
+        assert torch.equal(written, pool_before[indices.long()])
+    else:
+        # The final state, with the same bits as the last cached step.
+        assert torch.equal(written, cache[:, T - 1])
         torch.testing.assert_close(
-            pool_split[batch_size : 2 * batch_size],
-            pool_single[:batch_size],
-            atol=atol,
-            rtol=rtol,
+            written.float(),
+            final_ref.transpose(-2, -1).float(),
+            atol=2e-2,
+            rtol=2e-2,
         )
+    untouched = torch.ones(pool.shape[0], dtype=torch.bool, device=pool.device)
+    untouched[indices.long()] = False
+    assert torch.equal(pool[untouched], pool_before[untouched])
 
 
 # ============================================================================
@@ -4095,9 +4189,7 @@ def test_gdn_decode_bf16_state_fla_scatter_vs_dense(
 
     # Under split-pool, FLA mode writes h_T (the final-step state) to
     # output_state_indices[i] as the final-state writeback. Reference: the
-    # dense path's last-step intermediate buffer entry. (We cannot compare
-    # to pool_dense[out_idx] directly because the wide_vec dense path skips
-    # the final writeback when caching is on — "buffer[:, T-1] IS h_T".)
+    # dense path's last-step intermediate buffer entry.
     if split_pool:
         out_h_T_fla = pool_fla[out_idx.long()]  # [B, HV, V, K]
         out_h_T_ref = intermediate_buffer[:, T - 1]  # [B, HV, V, K]

@@ -2327,7 +2327,6 @@ def select_cake_gdn_decode_variant(
             (7, 4, 4, 8, True, True, True, 4),
             (8, 4, 4, 8, True, True, True, 4),
             (8, 2, 16, 64, True, False, False, 0),
-            (8, 4, 16, 64, True, False, True, 5),
             (1, 7, 8, 16, True, True, True, 7),
             (2, 7, 8, 16, True, True, True, 7),
             (3, 7, 8, 16, True, True, True, 7),
@@ -2419,7 +2418,10 @@ def select_cake_gdn_decode_variant(
 
         state_heads = batch_size * num_v_heads
         tile_v = 128 if state_heads >= 1024 else 64 if state_heads >= 512 else 32
-        update_state = not cache_intermediate_states
+        # The pool is updated unless disable_state_update, with or without the
+        # cache (as on every FlashInfer route); the export ships cache rows only
+        # with UPDATE_STATE=0, so a cache row that updates finds no variant.
+        update_state = not disable_state_update
         record = _variant_for(
             arch=arch,
             domain="decode",

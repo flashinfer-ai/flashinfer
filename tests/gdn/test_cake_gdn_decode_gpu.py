@@ -1408,7 +1408,6 @@ def test_nontranspose_decode_refuses_each_malformed_tensor_before_launch(
         (5, 4, 4, 8, True, True, 4, False),
         (8, 4, 4, 8, True, True, 4, False),
         (8, 2, 16, 64, True, False, 0, True),
-        (8, 4, 16, 64, True, False, 5, True),
         # Qwen3.5 per-rank T=1 serving geometries at SGLang graph batch sizes
         # (one row per grid tile of the state-head rule: 16 / 32 / 64 / 128).
         (1, 1, 16, 32, True, False, 0, False),
@@ -1626,7 +1625,6 @@ def test_exported_prefill_matches_torch_and_is_cuda_graph_safe() -> None:
         (8, 3, 16, 64, True, True, 3, True),
         (8, 4, 16, 64, True, True, 4, True),
         (8, 2, 16, 64, True, False, 0, True),
-        (8, 4, 16, 64, True, False, 5, True),
         (8, 4, 16, 32, True, True, 4, False),
         (4, 1, 4, 8, True, False, 0, False),
         (1, 4, 4, 8, True, True, 4, False),
@@ -1728,6 +1726,84 @@ def test_public_cake_gdn_bf16_rows_match_independent_recurrence_on_caller_stream
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_public_bf16_cache_call_with_state_update_writes_the_pool():
+    # B=8, T=4, H=16, HV=64 with a five-step cache and disable_state_update=False:
+    # the pool gets the final state, as without the cache.  The Cake export ships its
+    # BF16 cache rows only without the update, so backend="cake_gdn" refuses the call
+    # before any launch and backend="auto" runs the FlashInfer kernel.
+    seq_len, num_v_heads = 4, 64
+    tensors = _make_bf16_serving_inputs(
+        batch_size=8,
+        seq_len=seq_len,
+        num_q_heads=16,
+        num_v_heads=num_v_heads,
+        strided_inputs=True,
+        cache_steps=5,
+    )
+    expected_out, expected_cache, expected_final = _bf16_serving_reference(tensors)
+    state = tensors["state"]
+    backing = tensors["state_backing"]
+    out = tensors["out"]
+    cache = tensors["intermediate_state"]
+    write_indices = tensors["output_state_indices"]
+    assert isinstance(state, torch.Tensor)
+    assert isinstance(backing, torch.Tensor)
+    assert isinstance(out, torch.Tensor)
+    assert isinstance(cache, torch.Tensor)
+    assert isinstance(write_indices, torch.Tensor)
+    backing_before = backing.clone()
+    cache_before = cache.clone()
+
+    def call(backend):
+        return public_pretranspose_decode(
+            q=tensors["q"],
+            k=tensors["k"],
+            v=tensors["v"],
+            state=None,
+            A_log=tensors["A_log"],
+            a=tensors["a"],
+            dt_bias=tensors["dt_bias"],
+            b=tensors["b"],
+            output=out,
+            use_qk_l2norm=True,
+            initial_state=state,
+            initial_state_indices=tensors["initial_state_indices"],
+            output_state_indices=write_indices,
+            intermediate_states_buffer=cache,
+            disable_state_update=False,
+            backend=backend,
+        )
+
+    with pytest.raises(cake_gdn.CakeGDNUnsupportedError):
+        call("cake_gdn")
+    torch.cuda.synchronize()
+    assert torch.equal(backing, backing_before)
+    assert torch.equal(cache, cache_before)
+
+    returned_out, returned_state = call("auto")
+    torch.cuda.synchronize()
+    assert returned_out is out
+    assert returned_state is state
+    torch.testing.assert_close(out.float(), expected_out.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        cache[:, :seq_len].float(), expected_cache.float(), atol=1e-2, rtol=1e-2
+    )
+    assert torch.equal(cache[:, seq_len:], cache_before[:, seq_len:])
+    written = state.index_select(0, write_indices.long())
+    torch.testing.assert_close(
+        written.float(), expected_final.float(), atol=1e-2, rtol=1e-2
+    )
+    assert torch.equal(written, cache[:, seq_len - 1])
+    # Only the write slots' state heads change (not the read slots, the other slots
+    # or the padding head of each slot).
+    touched = torch.zeros(backing.shape[0], dtype=torch.bool, device=backing.device)
+    touched[write_indices.long()] = True
+    assert torch.equal(backing[~touched], backing_before[~touched])
+    assert torch.equal(
+        backing[touched][:, num_v_heads:], backing_before[touched][:, num_v_heads:]
+    )
 
 
 @pytest.mark.parametrize(
