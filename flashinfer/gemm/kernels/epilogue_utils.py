@@ -28,7 +28,7 @@ from typing import Optional, Tuple, Union
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Boolean, Constexpr, Int32, const_expr
+from cutlass.cutlass_dsl import Boolean, Constexpr, Int32, const_expr, dsl_user_op
 import cutlass.pipeline as pipeline
 from cutlass.utils.static_persistent_tile_scheduler import StaticPersistentTileScheduler
 from cutlass.utils.dynamic_persistent_tile_scheduler import (
@@ -36,6 +36,7 @@ from cutlass.utils.dynamic_persistent_tile_scheduler import (
 )
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.nvgpu.common import CacheEvictionPriority
+from cutlass._mlir.dialects import llvm
 from cutlass._mlir.dialects import math as mlir_math
 
 # Re-export helper functions from the original module
@@ -51,7 +52,26 @@ __all__ = [
     "epilogue_scaled",
     "epilogue_tma_store_with_alpha",
     "epilogue_with_alpha",
+    "tcgen05_fence",
 ]
+
+
+@dsl_user_op
+def tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
+    """``tcgen05.fence::{before,after}_thread_sync``: orders this thread's
+    asynchronous tcgen05 operations across a thread synchronization (PTX ISA,
+    tcgen05 memory consistency model, canonical synchronization patterns)."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.jit
@@ -547,6 +567,9 @@ def epilogue_tma_store_with_alpha(
     tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
 
     acc_pipeline.consumer_wait(acc_consumer_state)
+    # The MMA warp's tcgen05.commit published the accumulator: order this
+    # thread's tcgen05.ld after the wait.
+    tcgen05_fence(before=False)
 
     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
     bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -577,6 +600,11 @@ def epilogue_tma_store_with_alpha(
             c_pipeline.producer_acquire()
         epilog_sync_barrier.arrive_and_wait()
 
+    # Every warp's tcgen05.ld of this stage must be complete and ordered
+    # before the barrier: the elected arrive hands the stage to the MMA
+    # warp, and the kernel's TMEM dealloc follows the last tile's barrier.
+    cute.arch.fence_view_async_tmem_load()
+    tcgen05_fence(before=True)
     epilog_sync_barrier.arrive_and_wait()
 
     with cute.arch.elect_one():
@@ -786,6 +814,9 @@ def epilogue_tma_store_mxfp8(
     tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
 
     acc_pipeline.consumer_wait(acc_consumer_state)
+    # The MMA warp's tcgen05.commit published the accumulator: order this
+    # thread's tcgen05.ld after the wait.
+    tcgen05_fence(before=False)
 
     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
     bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -837,6 +868,11 @@ def epilogue_tma_store_mxfp8(
             c_pipeline.producer_acquire()
         epilog_sync_barrier.arrive_and_wait()
 
+    # Every warp's tcgen05.ld of this stage must be complete and ordered
+    # before the barrier: the elected arrive hands the stage to the MMA
+    # warp, and the kernel's TMEM dealloc follows the last tile's barrier.
+    cute.arch.fence_view_async_tmem_load()
+    tcgen05_fence(before=True)
     epilog_sync_barrier.arrive_and_wait()
 
     with cute.arch.elect_one():
