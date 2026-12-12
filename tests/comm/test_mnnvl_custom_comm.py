@@ -7,16 +7,16 @@ from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 import torch
 import torch.distributed as dist
 
-import pynvml
-
 from flashinfer.comm.mapping import Mapping
 from flashinfer.comm.mnnvl import MnnvlConfig, MnnvlMemory
 from flashinfer.comm.mnnvl import CommBackend as CommBackend
 
+from .conftest import init_nvml, mnnvl_available
+
 pytestmark = pytest.mark.gpu_resources(count=4)
 
 
-pynvml.nvmlInit()
+init_nvml()
 
 
 class CustomCommunicator(CommBackend):
@@ -143,7 +143,7 @@ def _init_mnnvl_memory(world_size, rank, dtype, init_method):
 
 
 @pytest.mark.skipif(
-    not MnnvlMemory.supports_mnnvl(),
+    not mnnvl_available(),
     reason="Mnnvl memory is not supported on this platform",
 )
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
