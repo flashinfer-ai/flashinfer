@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from ..config import BootstrapConfig, FleetParams
 from ..core.kernel.registry import create_mega_kernel
+from ..core.tuning import select_live_bucket
 from ..core.runtime import (
     bootstrap_moe_ep_runtime,
     ensure_moe_ep_cuda_device,
@@ -172,6 +173,10 @@ class MoEEpMegaLayer(nn.Module):
         # Dict insertion order gives every EP rank the same reverse-allocation
         # collective teardown order. Automatic handles own independent storage.
         self._workspaces: dict[int, MoEEpMegaWorkspace] = {}
+        # Offline live-token profiles at the default capacity, read once, and
+        # the handles that calls without a workspace selected from them.
+        self._live_buckets: tuple[int, ...] | None = None
+        self._live_profiles: dict[int, MoEEpMegaWorkspace] = {}
         self._retired_tuning_workspaces: list[Any] = []
         self._preprocessing_count = 0
         self._destroyed = False
@@ -309,6 +314,72 @@ class MoEEpMegaLayer(nn.Module):
             quantize_input=quantize_input,
             kernel_variant=kernel_variant,
         )
+
+    def _live_profile(self, t: "MoEEpTensors") -> MoEEpMegaWorkspace | None:
+        """Select the offline live-token profile of a call without a workspace.
+
+        ``t.runtime_max_tokens_per_rank`` is the call's largest live token count
+        over the EP ranks, the same on every rank. On a layer with offline
+        live-token profiles at its capacity it selects one by the cache's
+        lookup rule. ``None`` means the default workspace serves the call:
+        without a hint, without profiles, or when the default profile is the
+        selected one. A profile's first call allocates its workspace
+        collectively, so it must run eagerly before CUDA graph capture.
+        """
+        hint = t.runtime_max_tokens_per_rank
+        if hint is None:
+            return None
+        if self._live_buckets is None:
+            self._live_buckets = tuple(
+                self._kernel.live_token_buckets(
+                    dataclasses.replace(self._fleet_params, tuning_live_tokens=None)
+                )
+            )
+        buckets = self._live_buckets
+        if not buckets:
+            return None
+        capacity = self._fleet_params.max_tokens_per_rank
+        if (
+            isinstance(hint, bool)
+            or not isinstance(hint, int)
+            or not max(t.num_tokens, 1) <= hint <= capacity
+        ):
+            raise MoEEpConfigError(
+                "runtime_max_tokens_per_rank must be an int that covers this "
+                f"batch within capacity {capacity}, got {hint!r}"
+            )
+        bucket = select_live_bucket(buckets, hint)
+        default = self._fleet_params.tuning_live_tokens
+        if bucket == select_live_bucket(
+            buckets, capacity if default is None else default
+        ):
+            return None
+        handle = self._live_profiles.get(bucket)
+        if handle is None or self._workspaces.get(id(handle)) is not handle:
+            # create_workspace refuses a second fixed handle of a (capacity,
+            # live_tokens) profile, so the explicit handle of this profile
+            # serves the call, including one with its own knobs or
+            # kernel_variant.
+            handle = next(
+                (
+                    existing
+                    for existing in self._workspaces.values()
+                    if (existing.max_tokens_per_rank, existing.live_tokens)
+                    == (capacity, bucket)
+                ),
+                None,
+            )
+        if handle is None:
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise MoEEpConfigError(
+                    f"the live-token profile {bucket} selected by "
+                    f"runtime_max_tokens_per_rank={hint} has no workspace; run "
+                    "one eager forward with this hint on all EP ranks before "
+                    "CUDA graph capture"
+                )
+            handle = self.create_workspace(capacity, live_tokens=bucket)
+        self._live_profiles[bucket] = handle
+        return handle
 
     def create_workspace(
         self,
@@ -868,6 +939,8 @@ class MoEEpMegaLayer(nn.Module):
         if workspace is None:
             if self._destroyed:
                 raise MoEEpConfigError("MegaMoE layer has been destroyed")
+            workspace = self._live_profile(t)
+        if workspace is None:
             fleet_params = self._fleet_params
             if self._default_workspace_handle is None:
                 backend_workspace = self._workspace
@@ -1122,6 +1195,16 @@ class MoEEpMegaLayer(nn.Module):
         final reduction adds, with the bits of a separate BF16 add.
         ``before_reduce`` (with ``output_addend``) is called once between the
         fused kernel's launch and the first kernel that reads the addend.
+
+        Without ``workspace``, ``t.runtime_max_tokens_per_rank`` selects an
+        offline live-token profile. It is the call's largest live token count
+        over the EP ranks and must be the same on every rank. On a layer that
+        reads offline tuning (``knobs="cache"``) with profiles at its capacity
+        (:meth:`live_token_buckets`), the call runs the profile the cache lookup
+        selects for that count, instead of the default capacity profile. A
+        profile's first call collectively allocates its workspace, which equal
+        tactics share; make it eagerly on all EP ranks before graph capture.
+        Calls without the hint, and layers without profiles, keep the default.
         """
         if (
             direct_output
@@ -1273,6 +1356,7 @@ class MoEEpMegaLayer(nn.Module):
             )
         for workspace in reversed(tuple(self._workspaces.values())):
             self._destroy_workspace_handle(workspace)
+        self._live_profiles.clear()
         if self._workspace is not None:
             self._kernel.destroy(self._workspace)
             self._workspace = None

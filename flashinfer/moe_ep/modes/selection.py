@@ -130,6 +130,9 @@ class MegaPlan:
                 transformed_weights=prototype.get_transformed_weights(),
             ),
         )
+        # A plan is one selected configuration for its row bound, so the runtime
+        # token hint must not select another live-token profile in its layer.
+        self.layer._live_buckets = ()
         self.output = output
 
     def forward(self, tensors):
