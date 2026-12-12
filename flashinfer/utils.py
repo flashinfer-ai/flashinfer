@@ -330,7 +330,39 @@ def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:
 
 _stream_cache_buf: Dict[Tuple[str, torch.device, int], torch.Tensor] = {}
 # Per-device private pools keep these long-lived buffers out of CUDA graph pools.
-_stream_cache_mem_pools: Dict[int, torch.cuda.MemPool] = {}
+_stream_cache_mem_pools: Dict[int, "torch.cuda.MemPool"] = {}
+
+
+def _get_cuda_allocator_backend() -> Optional[str]:
+    """Return PyTorch's active CUDA allocator backend name, or ``None`` if unavailable."""
+    get_backend = getattr(torch.cuda, "get_allocator_backend", None)
+    if get_backend is None:
+        memory = getattr(torch.cuda, "memory", None)
+        get_backend = getattr(memory, "get_allocator_backend", None)
+    if get_backend is None:
+        return None
+    return str(get_backend())
+
+
+def _supports_private_mem_pool() -> bool:
+    """Return whether PyTorch's active CUDA allocator supports private MemPools."""
+    if (
+        getattr(torch.cuda, "MemPool", None) is None
+        or getattr(torch.cuda, "use_mem_pool", None) is None
+    ):
+        return False
+    try:
+        return _get_cuda_allocator_backend() == "native"
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _is_stream_capturing(index: int) -> bool:
+    """Return whether ``index``'s current CUDA stream is capturing a graph."""
+    if index != torch.cuda.current_device():
+        with torch.cuda.device(index):
+            return bool(torch.cuda.is_current_stream_capturing())
+    return bool(torch.cuda.is_current_stream_capturing())
 
 
 def _get_stream_cache_buf(
@@ -349,6 +381,12 @@ def _get_stream_cache_buf(
     Under CUDA graph capture the key is the capture stream, so graphs captured
     on one stream share the buffer. That is safe only for stateless scratch and
     only if those graphs never replay concurrently.
+
+    When PyTorch's active CUDA allocator does not support private
+    ``torch.cuda.MemPool`` instances (for example
+    ``PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync``), buffers are allocated
+    directly, and allocations during CUDA graph capture are returned uncached so
+    graph-owned memory nodes are not retained past graph lifetime.
     """
     index = device.index
     if index is None:
@@ -362,18 +400,34 @@ def _get_stream_cache_buf(
     key = (name, device, stream)
     buf = _stream_cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
-        if buf is not None:
-            _cache_buf_retired.append(buf)
-        pool = _stream_cache_mem_pools.get(index)
-        if pool is None:
-            with torch.cuda.device(index):
-                pool = _stream_cache_mem_pools[index] = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(pool, device=index):
+        old_buf = buf
+        if _supports_private_mem_pool():
+            pool = _stream_cache_mem_pools.get(index)
+            if pool is None:
+                with torch.cuda.device(index):
+                    pool = _stream_cache_mem_pools[index] = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool, device=index):
+                if zero_init:
+                    buf = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+                else:
+                    buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
+            if old_buf is not None:
+                _cache_buf_retired.append(old_buf)
+            _stream_cache_buf[key] = buf
+        else:
+            # Without a private MemPool (e.g. cudaMallocAsync), an allocation during
+            # CUDA graph capture is graph-owned (cudaGraphAddMemAllocNode) and its VA
+            # is not valid outside that graph. Return it uncached without retiring any
+            # pre-capture buffer so the graph pairs it with a local MemFreeNode.
+            capturing = _is_stream_capturing(index)
             if zero_init:
                 buf = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
             else:
                 buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
-        _stream_cache_buf[key] = buf
+            if not capturing:
+                if old_buf is not None:
+                    _cache_buf_retired.append(old_buf)
+                _stream_cache_buf[key] = buf
     return buf
 
 
