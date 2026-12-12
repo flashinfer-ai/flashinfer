@@ -2348,7 +2348,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
           p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
     float u = curand_uniform(&curand_state);
-    if (u * p < q) {
+    if (q > 0.0f && u * p <= q) {
       // accept the draft models output
       output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
     } else {
@@ -2366,7 +2366,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     float u = curand_uniform(&curand_state);
     // The first rejected position was already sampled by the prefix loop. Consume this
     // draw to preserve the correction-sampling RNG sequence, but do not count it twice.
-    if (i != pos && u * p < q) {
+    if (i != pos && q > 0.0f && u * p <= q) {
       ++accepted_token_num;
     }
   }
@@ -2407,17 +2407,20 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
           .Sum(threadlocal_sum_relu_q_minus_p);
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+    temp_storage.sampled_id = d;
+    temp_storage.last_valid_id = -1;
   }
-  // init the first rejected token to d
-  temp_storage.sampled_id = d;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-  float u = curand_uniform(&curand_state) * sum_relu_q_minus_p;
+  const float uniform = curand_uniform(&curand_state);
+  const float u = uniform * sum_relu_q_minus_p;
 
   float aggregate_relu_q_minus_p(0);
   int last_valid_index = -1;
+  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
+  const uint32_t residual_tiles = sum_relu_q_minus_p > 0.0f ? num_tiles : 0;
 #pragma unroll 2
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+  for (uint32_t i = 0; i < residual_tiles; ++i) {
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -2451,6 +2454,54 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     // and the sum of probabilities is smaller than u
     // In this case, we use the last valid index as the sampled id
     sampled_id = temp_storage.last_valid_id;
+  }
+  if (sum_relu_q_minus_p <= 0.0f || sampled_id == -1) {
+    // Finite-precision inputs can reject a draft without any positive residual.
+    // Reuse the correction draw over the target row's actual (possibly non-unit) mass.
+    __syncthreads();
+    const DType* target_row = target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d;
+    float threadlocal_target_sum = 0.0f;
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+      const uint32_t offset = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+      if (offset < d) {
+        q_vec.cast_load(target_row + offset);
+#pragma unroll
+        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+          threadlocal_target_sum += max(q_vec[j], 0.0f);
+        }
+      }
+    }
+    float target_sum =
+        BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+            .Sum(threadlocal_target_sum);
+    if (tx == 0) {
+      temp_storage.block_aggregate.value = target_sum;
+      temp_storage.sampled_id = d;
+      temp_storage.last_valid_id = -1;
+    }
+    __syncthreads();
+    const float target_u = uniform * temp_storage.block_aggregate.value;
+    float target_aggregate = 0.0f;
+    last_valid_index = -1;
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+      const uint32_t offset = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+      q_vec.fill(0);
+      if (offset < d) {
+        q_vec.cast_load(target_row + offset);
+      }
+      DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
+                             DETERMINISTIC>(
+          i, d, [](float x) { return x > 0.0f; }, target_u, q_vec, target_aggregate,
+          last_valid_index, &temp_storage);
+      if (target_aggregate > target_u) {
+        break;
+      }
+    }
+    sampled_id = temp_storage.sampled_id;
+    if (sampled_id == d) {
+      // Like the standalone samplers, use 0 only for an invalid, empty target row.
+      sampled_id = max(temp_storage.last_valid_id, 0);
+    }
   }
   // set the first rejected token
   output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;

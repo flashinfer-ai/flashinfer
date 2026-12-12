@@ -4300,6 +4300,118 @@ def test_chain_speculative_sampling_residual_normalizer(vocab_size, deterministi
     assert (drawn.mean() - expected_mean).abs() < 6 * standard_error
 
 
+# With cuRAND Philox (subsequence=0, offset=0), the first word for this seed
+# is 0xfffffffe, which rounds to 1.0f in curand_uniform.
+_CHAIN_BOUNDARY_UNIT_UNIFORM_SEED = 67_750_675
+_CHAIN_BOUNDARY_BONUS_ID = 7
+
+
+@pytest.fixture(params=[111, 128], ids=["scalar-loads", "vector-loads"])
+def chain_boundary_vocab_size(request):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    return request.param
+
+
+@pytest.fixture(params=[False, True], ids=["fast", "deterministic"])
+def chain_boundary_deterministic(request):
+    return request.param
+
+
+def _matching_one_hot_chain(vocab_size, num_drafts=1):
+    device = "cuda:0"
+    draft_probs = torch.zeros(
+        (1, num_drafts, vocab_size), dtype=torch.float32, device=device
+    )
+    draft_token_ids = torch.zeros((1, num_drafts), dtype=torch.int32, device=device)
+    target_probs = torch.zeros(
+        (1, num_drafts + 1, vocab_size), dtype=torch.float32, device=device
+    )
+    draft_probs[..., 0] = 1
+    target_probs[:, :-1, 0] = 1
+    target_probs[:, -1, _CHAIN_BOUNDARY_BONUS_ID] = 1
+    return draft_probs, draft_token_ids, target_probs
+
+
+def _assert_chain_result(chain, expected_ids, *, num_drafts, deterministic):
+    output, accepted, emitted = flashinfer.sampling.chain_speculative_sampling(
+        *chain,
+        deterministic=deterministic,
+        seed=_CHAIN_BOUNDARY_UNIT_UNIFORM_SEED,
+        offset=0,
+    )
+    assert output.tolist() == [expected_ids]
+    assert accepted.tolist() == emitted.tolist() == [num_drafts]
+    assert torch.equal((output != -1).sum(dim=-1), emitted.to(torch.int64) + 1)
+
+
+def test_chain_speculative_sampling_accepts_matching_one_hot_at_unit_uniform(
+    chain_boundary_vocab_size, chain_boundary_deterministic
+):
+    chain = _matching_one_hot_chain(chain_boundary_vocab_size)
+    _assert_chain_result(
+        chain,
+        [0, _CHAIN_BOUNDARY_BONUS_ID],
+        num_drafts=1,
+        deterministic=chain_boundary_deterministic,
+    )
+
+
+def test_chain_speculative_sampling_recovers_from_one_ulp_underweight(
+    chain_boundary_vocab_size, chain_boundary_deterministic
+):
+    chain = _matching_one_hot_chain(chain_boundary_vocab_size)
+    _, _, target_probs = chain
+    one = target_probs[0, 0, 0]
+    target_probs[0, 0, 0] = torch.nextafter(one, torch.zeros_like(one))
+
+    # The draw of 1 rejects, but no entry of target - draft is positive.
+    # Only padding may be -1; the correction comes from the target support.
+    _assert_chain_result(
+        chain, [0, -1], num_drafts=0, deterministic=chain_boundary_deterministic
+    )
+
+
+def test_chain_speculative_sampling_rejects_zero_mass_draft_tokens(
+    chain_boundary_vocab_size, chain_boundary_deterministic
+):
+    chain = _matching_one_hot_chain(chain_boundary_vocab_size, num_drafts=2)
+    draft_probs, _, target_probs = chain
+    # A proposal outside both supports must not be accepted on 0 == 0, either
+    # in the prefix or in the independent acceptance count for later drafts.
+    draft_probs[..., 0] = 0
+    draft_probs[..., 1] = 1
+    target_probs[:, :-1, 0] = 0
+    target_probs[:, :-1, 2] = 1
+    # The residual is positive at token 2; no malformed empty-row policy is needed.
+    _assert_chain_result(
+        chain, [2, -1, -1], num_drafts=0, deterministic=chain_boundary_deterministic
+    )
+
+
+@pytest.mark.parametrize("noise", [0.0, -(2.0**-22)], ids=["clean", "negative-tail"])
+def test_chain_speculative_sampling_fallback_ignores_negative_target_roundoff(
+    chain_boundary_vocab_size, chain_boundary_deterministic, noise
+):
+    chain = _matching_one_hot_chain(chain_boundary_vocab_size)
+    draft_probs, _, target_probs = chain
+    # After the rejection and the acceptance-count draw, the third uniform is
+    # 0x1.7d93acp-1. Place the first CDF entry just below that draw scaled by
+    # the positive target mass. Including the negative tail would select 0.
+    correction_uniform = draft_probs.new_tensor(float.fromhex("0x1.7d93acp-1"))
+    zero = torch.zeros_like(correction_uniform)
+    draft_weight = torch.nextafter(correction_uniform, zero)
+    draft_probs[0, 0, 0] = draft_weight
+    draft_probs[0, 0, 1] = 1.0 - draft_weight
+    target_probs[0, 0] = draft_probs[0, 0]
+    target_probs[0, 0, 0] = torch.nextafter(draft_weight, zero)
+    target_probs[0, 0, -1] = noise
+
+    _assert_chain_result(
+        chain, [1, -1], num_drafts=0, deterministic=chain_boundary_deterministic
+    )
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 @pytest.mark.parametrize("p", [0.05, 0.1, 0.2, 0.7, 1])
