@@ -139,9 +139,70 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
     return r;
 }
 
+constexpr int kRequestPages = 128;
+static_assert(kRequestPages * 64 == 256 * 32);
+
+// A converter lane owns half a page. The eight row bits encode the exact
+// union in 8192 bytes. A prefix sum emits keys in logical order, keeping
+// the K/V gathers local even when the page table is shuffled.
+__device__ __forceinline__ int request_slots(
+    const int* positions, const int* table, int width, int rows, int ct,
+    unsigned* bitmap, unsigned* slots, uint8_t* masks, unsigned* totals) {
+    const int lane = ct & 31;
+    const int warp = ct >> 5;
+    const unsigned page = ct / 2 < width ? table[ct / 2] : 0;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+        reinterpret_cast<uint4*>(bitmap)[ct + j * 256] = make_uint4(0, 0, 0, 0);
+    asm volatile("barrier.sync 1, 256;" ::: "memory");
+    #pragma unroll 2
+    for (int r = 0; r < rows; ++r) {
+        const int4* row = reinterpret_cast<const int4*>(positions + r * 2048);
+        const int4 a = row[ct], b = row[ct + 256];
+        const int keys[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int key = keys[j];
+            if (key >= 0) atomicOr(bitmap + (key >> 2), 1u << (8 * (key & 3) + r));
+        }
+    }
+    asm volatile("barrier.sync 1, 256;" ::: "memory");
+    unsigned words[8];
+    int count = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        words[j] = bitmap[ct * 8 + j];
+        count += __popc(__vsetne4(words[j], 0));
+    }
+    int sum = count;
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset *= 2) {
+        const int prev = __shfl_up_sync(0xffffffff, sum, offset);
+        if (lane >= offset) sum += prev;
+    }
+    if (lane == 31) totals[warp] = sum;
+    asm volatile("barrier.sync 1, 256;" ::: "memory");
+    int next = sum - count;
+    int total = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) next += totals[w];
+        total += totals[w];
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const unsigned mask = (words[j / 4] >> (8 * (j % 4))) & 255;
+        if (mask) {
+            slots[next] = page * 64 + (ct & 1) * 32 + j;
+            masks[next++] = mask;
+        }
+    }
+    return total;
+}
+
 // Wide groups use the same tensor pipeline as compact groups. Only the
 // prologue differs: the bitmap cannot directly address a million positions.
-template <bool Wide>
+template <bool Wide, bool Request = false>
 __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh, int G)
 {
     const int tid = threadIdx.x;
@@ -163,21 +224,26 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
 
     const int cta_rank = 0;
 
+    // The exact union needs eight validity bits per key. Use four raw
+    // stages instead of five to make room for the extra mask planes.
+    constexpr int stages = Request ? 4 : 5;
+    constexpr int mask_stride = Request ? 16 : 8;
+    static_assert(!Wide || !Request);
     // Kernel setup ops
     uint8_t* sCV = reinterpret_cast<uint8_t*>(smem_raw + 1024);
     const int sCV_addr = smem + 1024;
     uint8_t* sRaw = reinterpret_cast<uint8_t*>(smem_raw + 66560);
     const int sRaw_addr = smem + 66560;
-    unsigned int* sTab = reinterpret_cast<unsigned int*>(smem_raw + 189440);
-    const int sTab_addr = smem + 189440;
+    unsigned int* sTab = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 164864 : 189440));
+    const int sTab_addr = smem + (Request ? 164864 : 189440);
     uint8_t* sQ = reinterpret_cast<uint8_t*>(smem_raw + 132096);
     const int sQ_addr = smem + 132096;
-    unsigned int* sSlot = reinterpret_cast<unsigned int*>(smem_raw + 191488);
-    const int sSlot_addr = smem + 191488;
-    unsigned int* sTok = reinterpret_cast<unsigned int*>(smem_raw + 224256);
-    const int sTok_addr = smem + 224256;
-    unsigned int* sVal = reinterpret_cast<unsigned int*>(smem_raw + 226304);
-    const int sVal_addr = smem + 226304;
+    unsigned int* sSlot = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 166912 : 191488));
+    const int sSlot_addr = smem + (Request ? 166912 : 191488);
+    unsigned int* sTok = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 207872 : 224256));
+    const int sTok_addr = smem + (Request ? 207872 : 224256);
+    unsigned int* sVal = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 211968 : 226304));
+    const int sVal_addr = smem + (Request ? 211968 : 226304);
     unsigned int* sCnt = reinterpret_cast<unsigned int*>(smem_raw + 230400);
     const int sCnt_addr = smem + 230400;
     unsigned int* sBm = reinterpret_cast<unsigned int*>(smem_raw + 1024);
@@ -225,13 +291,17 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
     // Kernel post-init ops
     int grp = blockIdx.x / S;
     int jsplit = blockIdx.x - grp * S;
-    int rowA = G * grp;
-    int b = rowA / rows;
+
+    const int groups = (rows + G - 1) / G;
+    int b = Request ? grp / groups : G * grp / rows;
+    const int start = (grp % groups) * G;
+    int rowA = Request ? b * rows + start : G * grp;
+    if (Request) G = min(G, rows - start);
     int ntiles = 0;
     unsigned int lgG = (unsigned int)__popc((unsigned int)(G - 1));
     unsigned int lgS = (unsigned int)__popc((unsigned int)(S - 1));
     int lgHS = ((nh <= 8) ? 3 : ((nh <= 16) ? 4 : 5));
-    bool compact = G << lgHS <= 32;
+    bool compact = !Request && (G << lgHS) <= 32;
     float sc1u = fmaxf(((sc1 < 0.0f) ? -sc1 : sc1), 1e-30f);
     float sc2s = ((sc1 < 0.0f) ? -sc2 : sc2);
 
@@ -352,8 +422,28 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 asm volatile("" : "+f"(sacc[0]), "+f"(sacc[1]), "+f"(sacc[2]), "+f"(sacc[3]), "+f"(sacc[4]), "+f"(sacc[5]), "+f"(sacc[6]), "+f"(sacc[7]), "+f"(sacc[8]), "+f"(sacc[9]), "+f"(sacc[10]), "+f"(sacc[11]), "+f"(sacc[12]), "+f"(sacc[13]), "+f"(sacc[14]), "+f"(sacc[15]), "+f"(sacc[16]), "+f"(sacc[17]), "+f"(sacc[18]), "+f"(sacc[19]), "+f"(sacc[20]), "+f"(sacc[21]), "+f"(sacc[22]), "+f"(sacc[23]), "+f"(sacc[24]), "+f"(sacc[25]), "+f"(sacc[26]), "+f"(sacc[27]), "+f"(sacc[28]), "+f"(sacc[29]), "+f"(sacc[30]), "+f"(sacc[31]) :: "memory");
-                unsigned int vw0 = sVal[8 * i + 2 * rho];
-                unsigned int vw1 = sVal[8 * i + 2 * rho + 1];
+                unsigned int vw0 = sVal[mask_stride * i + 2 * rho];
+                unsigned int vw1 = sVal[mask_stride * i + 2 * rho + 1];
+                if constexpr (Request) {
+                    // An eight-head shard packs different rows into the
+                    // two halves of a warp's 16-row tensor fragment.
+                    if (lgHS == 3) {
+                        const unsigned next0 = sVal[mask_stride * i + 2 * rho + 2];
+                        const unsigned next1 = sVal[mask_stride * i + 2 * rho + 3];
+                        #pragma unroll
+                        for (int p = 0; p < 8; ++p) {
+                            const int shift = (p % 4) * 8 + 2 * qd;
+                            const unsigned a = (p < 4 ? vw0 : vw1) >> shift;
+                            const unsigned b = (p < 4 ? next0 : next1) >> shift;
+                            if (!(a & 1)) sacc[4*p] = -CUDART_INF_F;
+                            if (!(a & 2)) sacc[4*p+1] = -CUDART_INF_F;
+                            if (!(b & 1)) sacc[4*p+2] = -CUDART_INF_F;
+                            if (!(b & 2)) sacc[4*p+3] = -CUDART_INF_F;
+                        }
+                        // Both halves are already masked.
+                        vw0 = vw1 = (vw0 | vw1 | next0 | next1) ? ~0u : 0u;
+                    }
+                }
                 pr[0] = 0;
                 pr[1] = 0;
                 pr[2] = 0;
@@ -783,351 +873,362 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
             int ct = tid - 128;
             int cw = ct >> 5;
             int lane_1 = lane;
-            int pr8[32];
-            long long pos_row = (long long)rowA * 2048 + (long long)(8 * ct);
-            if (G > 0) {
-                {
-                    const int4* _ivptr_0 = reinterpret_cast<const int4*>(pos + pos_row);
-                    int4 _ivld_0;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_0.x), "=r"(_ivld_0.y), "=r"(_ivld_0.z), "=r"(_ivld_0.w) : "l"((const void*)(_ivptr_0)) : "memory");
-                    pr8[0 + 0] = _ivld_0.x;
-                    pr8[0 + 1] = _ivld_0.y;
-                    pr8[0 + 2] = _ivld_0.z;
-                    pr8[0 + 3] = _ivld_0.w;
+            long long bt_row = (long long)b * tw;
+            bool bt_smem = !Wide && !Request && tw <= 4096;
+            int nloc;
+            auto init_table = [&]() {
+                unsigned int sb = (unsigned int)ct;
+                unsigned int ex = sb >> 3 & 15;
+                unsigned int mt = sb & 7;
+                float mag = (float)mt * 0.001953125f;
+                if (ex != 0) {
+                    mag = __uint_as_float(ex + 120 << 23 | mt << 20);
                 }
-                {
-                    const int4* _ivptr_1 = reinterpret_cast<const int4*>(pos + pos_row + 4);
-                    int4 _ivld_1;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_1.x), "=r"(_ivld_1.y), "=r"(_ivld_1.z), "=r"(_ivld_1.w) : "l"((const void*)(_ivptr_1)) : "memory");
-                    pr8[4 + 0] = _ivld_1.x;
-                    pr8[4 + 1] = _ivld_1.y;
-                    pr8[4 + 2] = _ivld_1.z;
-                    pr8[4 + 3] = _ivld_1.w;
+                if ((sb & 127) == 127) {
+                    mag = __uint_as_float(2143289344);
                 }
-            }
-            if (G > 1) {
-                {
-                    const int4* _ivptr_2 = reinterpret_cast<const int4*>(pos + pos_row + 2048);
-                    int4 _ivld_2;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_2.x), "=r"(_ivld_2.y), "=r"(_ivld_2.z), "=r"(_ivld_2.w) : "l"((const void*)(_ivptr_2)) : "memory");
-                    pr8[8 + 0] = _ivld_2.x;
-                    pr8[8 + 1] = _ivld_2.y;
-                    pr8[8 + 2] = _ivld_2.z;
-                    pr8[8 + 3] = _ivld_2.w;
-                }
-                {
-                    const int4* _ivptr_3 = reinterpret_cast<const int4*>(pos + pos_row + 2048 + 4);
-                    int4 _ivld_3;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_3.x), "=r"(_ivld_3.y), "=r"(_ivld_3.z), "=r"(_ivld_3.w) : "l"((const void*)(_ivptr_3)) : "memory");
-                    pr8[12 + 0] = _ivld_3.x;
-                    pr8[12 + 1] = _ivld_3.y;
-                    pr8[12 + 2] = _ivld_3.z;
-                    pr8[12 + 3] = _ivld_3.w;
-                }
-            }
-            if (G > 2) {
-                {
-                    const int4* _ivptr_4 = reinterpret_cast<const int4*>(pos + pos_row + 4096);
-                    int4 _ivld_4;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_4.x), "=r"(_ivld_4.y), "=r"(_ivld_4.z), "=r"(_ivld_4.w) : "l"((const void*)(_ivptr_4)) : "memory");
-                    pr8[16 + 0] = _ivld_4.x;
-                    pr8[16 + 1] = _ivld_4.y;
-                    pr8[16 + 2] = _ivld_4.z;
-                    pr8[16 + 3] = _ivld_4.w;
-                }
-                {
-                    const int4* _ivptr_5 = reinterpret_cast<const int4*>(pos + pos_row + 4096 + 4);
-                    int4 _ivld_5;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_5.x), "=r"(_ivld_5.y), "=r"(_ivld_5.z), "=r"(_ivld_5.w) : "l"((const void*)(_ivptr_5)) : "memory");
-                    pr8[20 + 0] = _ivld_5.x;
-                    pr8[20 + 1] = _ivld_5.y;
-                    pr8[20 + 2] = _ivld_5.z;
-                    pr8[20 + 3] = _ivld_5.w;
-                }
-            }
-            if (G > 3) {
-                {
-                    const int4* _ivptr_6 = reinterpret_cast<const int4*>(pos + pos_row + 6144);
-                    int4 _ivld_6;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_6.x), "=r"(_ivld_6.y), "=r"(_ivld_6.z), "=r"(_ivld_6.w) : "l"((const void*)(_ivptr_6)) : "memory");
-                    pr8[24 + 0] = _ivld_6.x;
-                    pr8[24 + 1] = _ivld_6.y;
-                    pr8[24 + 2] = _ivld_6.z;
-                    pr8[24 + 3] = _ivld_6.w;
-                }
-                {
-                    const int4* _ivptr_7 = reinterpret_cast<const int4*>(pos + pos_row + 6144 + 4);
-                    int4 _ivld_7;
-                    asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
-                        : "=r"(_ivld_7.x), "=r"(_ivld_7.y), "=r"(_ivld_7.z), "=r"(_ivld_7.w) : "l"((const void*)(_ivptr_7)) : "memory");
-                    pr8[28 + 0] = _ivld_7.x;
-                    pr8[28 + 1] = _ivld_7.y;
-                    pr8[28 + 2] = _ivld_7.z;
-                    pr8[28 + 3] = _ivld_7.w;
-                }
-            }
-            // Until the first raw gather we can borrow [1024, 132096) below sQ.
-            int bm_chunks = Wide ? 8192 : ((2 * tw * G + S - 1 >> (int)lgS) + 3) / 4;
-            for (int c_1 = ct; c_1 < bm_chunks; c_1 += 256) {
-                asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(sBm_addr + (unsigned int)(c_1 * 16)), "r"(0), "r"(0), "r"(0), "r"(0) : "memory");
-            }
-            long long bt_row = (long long)b * (long long)tw;
-            bool bt_smem = !Wide && tw <= 4096;
-            if (bt_smem) {
-                if ((tw & 3) == 0 && (reinterpret_cast<uint64_t>(bt) & 15) == 0) {
-                    for (int c_2 = ct; c_2 < tw / 4; c_2 += 256) {
-                        asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
-                            :: "r"(sBt_addr + (unsigned int)(c_2 * 16)), "l"(bt + (bt_row + (long long)(c_2 * 4))));
-                    }
-                } else {
-                    for (int c_3 = ct; c_3 < tw; c_3 += 256) {
-                        asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 4;"
-                            :: "r"(sBt_addr + (unsigned int)(c_3 * 4)), "l"(bt + (bt_row + (long long)c_3)));
-                    }
-                }
-            }
-            asm volatile("cp.async.commit_group;");
-            unsigned int sb = (unsigned int)ct;
-            unsigned int ex = sb >> 3 & 15;
-            unsigned int mt = sb & 7;
-            float mag = (float)mt * 0.001953125f;
-            if (ex != 0) {
-                mag = __uint_as_float(ex + 120 << 23 | mt << 20);
-            }
-            if ((sb & 127) == 127) {
-                mag = __uint_as_float(2143289344);
-            }
-            float sf = ((((sb & 128) != 0) != (sc1 < 0.0f)) ? -mag : mag);
-            float sixth = __uint_as_float(1042983595);
-            float ta;
-            asm("mul.rn.f32 %0, %1, %2;" : "=f"(ta) : "f"(sf), "f"(sixth));
-            float tb;
-            asm("mul.rn.f32 %0, %1, %2;" : "=f"(tb) : "f"(mul_f32_rn_noftz(sf, 1.5f)), "f"(sixth));
-            if (ct < 256) {
-                uint16_t _cvt_satfinite_e4m3x2_f32_8;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_8) : "f"(ta * 0.5f), "f"(0.0f));
-                uint16_t _cvt_satfinite_e4m3x2_f32_9;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_9) : "f"(tb), "f"(ta));
-                unsigned int tab_lo = (unsigned int)_cvt_satfinite_e4m3x2_f32_8 | (unsigned int)_cvt_satfinite_e4m3x2_f32_9 << 16;
-                uint16_t _cvt_satfinite_e4m3x2_f32_10;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_10) : "f"(tb * 2.0f), "f"(ta * 2.0f));
-                uint16_t _cvt_satfinite_e4m3x2_f32_11;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_11) : "f"(tb * 4.0f), "f"(ta * 4.0f));
-                unsigned int tab_hi = (unsigned int)_cvt_satfinite_e4m3x2_f32_10 | (unsigned int)_cvt_satfinite_e4m3x2_f32_11 << 16;
-                #pragma unroll
-                for (int rc = 0; rc < 1; rc++) {
-                    int cpy = rc + lane_1 & 0;
-                    asm volatile("st.shared.v2.b32 [%0], {%1,%2};" :: "r"(sTab_addr + (unsigned int)((ct + cpy) * 8)), "r"(tab_lo), "r"(tab_hi) : "memory");
-                }
-            }
-            asm volatile("cp.async.wait_group 0;");
-            asm volatile("barrier.sync 1, 256;" ::: "memory");
-            unsigned int lgPW = 5 - lgG;
-            unsigned int pwm = (1 << lgPW) - 1;
-            unsigned int gmask = (1 << (unsigned int)G) - 1;
-            int selm = 2147483648 | S - 1;
-            int ncand = 0;
-            unsigned int own01 = 0, own23 = 0;
-            unsigned int masks[4] = {};
-            if constexpr (Wide) {
-                // Two 16-bit buckets per word. Within a tag the hash is a
-                // permutation of the low 16 bits. ORing unlike tags sets
-                // both a tag bit and its complement: do not share that key.
-                auto bucket = [](unsigned key) { return (key ^ ((key >> 16) * 40503u)) & 32767u; };
-                auto shift = [](unsigned key) { return (key >> 11) & 16u; };
-                auto code = [](unsigned key) {
-                    const unsigned tag = key >> 16;
-                    return (tag << 4) | ((tag ^ 15u) << 8);
-                };
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
+                float sf = ((((sb & 128) != 0) != (sc1 < 0.0f)) ? -mag : mag);
+                float sixth = __uint_as_float(1042983595);
+                float ta;
+                asm("mul.rn.f32 %0, %1, %2;" : "=f"(ta) : "f"(sf), "f"(sixth));
+                float tb;
+                asm("mul.rn.f32 %0, %1, %2;" : "=f"(tb) : "f"(mul_f32_rn_noftz(sf, 1.5f)), "f"(sixth));
+                if (ct < 256) {
+                    uint16_t _cvt_satfinite_e4m3x2_f32_8;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_8) : "f"(ta * 0.5f), "f"(0.0f));
+                    uint16_t _cvt_satfinite_e4m3x2_f32_9;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_9) : "f"(tb), "f"(ta));
+                    unsigned int tab_lo = (unsigned int)_cvt_satfinite_e4m3x2_f32_8 | (unsigned int)_cvt_satfinite_e4m3x2_f32_9 << 16;
+                    uint16_t _cvt_satfinite_e4m3x2_f32_10;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_10) : "f"(tb * 2.0f), "f"(ta * 2.0f));
+                    uint16_t _cvt_satfinite_e4m3x2_f32_11;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_11) : "f"(tb * 4.0f), "f"(ta * 4.0f));
+                    unsigned int tab_hi = (unsigned int)_cvt_satfinite_e4m3x2_f32_10 | (unsigned int)_cvt_satfinite_e4m3x2_f32_11 << 16;
                     #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int key = pr8[8 * r + j];
-                        if (key >= 0)
-                            atomicOr(sBm + bucket(key), (code(key) | (1u << r)) << shift(key));
+                    for (int rc = 0; rc < 1; rc++) {
+                        int cpy = rc + lane_1 & 0;
+                        asm volatile("st.shared.v2.b32 [%0], {%1,%2};" :: "r"(sTab_addr + (unsigned int)((ct + cpy) * 8)), "r"(tab_lo), "r"(tab_hi) : "memory");
                     }
                 }
-                asm volatile("barrier.sync 1, 256;" ::: "memory");
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    unsigned owned = 0;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int key = pr8[8 * r + j];
-                        const unsigned val = (sBm[bucket(key)] >> shift(key)) & 65535u;
-                        const unsigned mask = (val & ~15u) == code(key) ? val & 15u : 1u << r;
-                        const bool keep = key >= 0 && !(mask & ((1u << r) - 1));
-                        masks[r] |= (keep ? mask : 0u) << (4 * j);
-                        owned |= unsigned(keep) << j;
-                    }
-                    if (r < 2) own01 += __popc(owned) << (16 * (r & 1));
-                    else own23 += __popc(owned) << (16 * (r & 1));
-                }
+            };
+            if constexpr (Request) {
+                init_table();
+                nloc = request_slots(pos + (long long)rowA * 2048, bt + bt_row, tw, G,
+                                     ct, sBm, sSlot, sMask, sCnt + 8);
+                ntiles = (nloc + 63) / 64;
             } else {
+                int pr8[32];
+                long long pos_row = (long long)rowA * 2048 + (long long)(8 * ct);
                 if (G > 0) {
-                    #pragma unroll
-                    for (int k_0 = 0; k_0 < 8; k_0++) {
-                        int pv_0 = pr8[k_0];
-                        if ((pv_0 & selm) == jsplit) {
-                            unsigned int pl_0 = (unsigned int)pv_0 >> lgS;
-                            atomicOr(&sBm[(int)(pl_0 >> lgPW)], 1 << ((pl_0 & pwm) << lgG));
-                            sCand[ncand * 256 + ct] = pl_0 << 8 | 0;
-                            ncand = ncand + 1;
-                        }
+                    {
+                        const int4* _ivptr_0 = reinterpret_cast<const int4*>(pos + pos_row);
+                        int4 _ivld_0;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_0.x), "=r"(_ivld_0.y), "=r"(_ivld_0.z), "=r"(_ivld_0.w) : "l"((const void*)(_ivptr_0)) : "memory");
+                        pr8[0 + 0] = _ivld_0.x;
+                        pr8[0 + 1] = _ivld_0.y;
+                        pr8[0 + 2] = _ivld_0.z;
+                        pr8[0 + 3] = _ivld_0.w;
+                    }
+                    {
+                        const int4* _ivptr_1 = reinterpret_cast<const int4*>(pos + pos_row + 4);
+                        int4 _ivld_1;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_1.x), "=r"(_ivld_1.y), "=r"(_ivld_1.z), "=r"(_ivld_1.w) : "l"((const void*)(_ivptr_1)) : "memory");
+                        pr8[4 + 0] = _ivld_1.x;
+                        pr8[4 + 1] = _ivld_1.y;
+                        pr8[4 + 2] = _ivld_1.z;
+                        pr8[4 + 3] = _ivld_1.w;
                     }
                 }
                 if (G > 1) {
-                    #pragma unroll
-                    for (int k_1 = 0; k_1 < 8; k_1++) {
-                        int pv_1 = pr8[8 + k_1];
-                        if ((pv_1 & selm) == jsplit) {
-                            unsigned int pl_1 = (unsigned int)pv_1 >> lgS;
-                            atomicOr(&sBm[(int)(pl_1 >> lgPW)], 2 << ((pl_1 & pwm) << lgG));
-                            sCand[ncand * 256 + ct] = pl_1 << 8 | 1;
-                            ncand = ncand + 1;
-                        }
+                    {
+                        const int4* _ivptr_2 = reinterpret_cast<const int4*>(pos + pos_row + 2048);
+                        int4 _ivld_2;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_2.x), "=r"(_ivld_2.y), "=r"(_ivld_2.z), "=r"(_ivld_2.w) : "l"((const void*)(_ivptr_2)) : "memory");
+                        pr8[8 + 0] = _ivld_2.x;
+                        pr8[8 + 1] = _ivld_2.y;
+                        pr8[8 + 2] = _ivld_2.z;
+                        pr8[8 + 3] = _ivld_2.w;
+                    }
+                    {
+                        const int4* _ivptr_3 = reinterpret_cast<const int4*>(pos + pos_row + 2048 + 4);
+                        int4 _ivld_3;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_3.x), "=r"(_ivld_3.y), "=r"(_ivld_3.z), "=r"(_ivld_3.w) : "l"((const void*)(_ivptr_3)) : "memory");
+                        pr8[12 + 0] = _ivld_3.x;
+                        pr8[12 + 1] = _ivld_3.y;
+                        pr8[12 + 2] = _ivld_3.z;
+                        pr8[12 + 3] = _ivld_3.w;
                     }
                 }
                 if (G > 2) {
-                    #pragma unroll
-                    for (int k_2 = 0; k_2 < 8; k_2++) {
-                        int pv_2 = pr8[16 + k_2];
-                        if ((pv_2 & selm) == jsplit) {
-                            unsigned int pl_2 = (unsigned int)pv_2 >> lgS;
-                            atomicOr(&sBm[(int)(pl_2 >> lgPW)], 4 << ((pl_2 & pwm) << lgG));
-                            sCand[ncand * 256 + ct] = pl_2 << 8 | 2;
-                            ncand = ncand + 1;
-                        }
+                    {
+                        const int4* _ivptr_4 = reinterpret_cast<const int4*>(pos + pos_row + 4096);
+                        int4 _ivld_4;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_4.x), "=r"(_ivld_4.y), "=r"(_ivld_4.z), "=r"(_ivld_4.w) : "l"((const void*)(_ivptr_4)) : "memory");
+                        pr8[16 + 0] = _ivld_4.x;
+                        pr8[16 + 1] = _ivld_4.y;
+                        pr8[16 + 2] = _ivld_4.z;
+                        pr8[16 + 3] = _ivld_4.w;
+                    }
+                    {
+                        const int4* _ivptr_5 = reinterpret_cast<const int4*>(pos + pos_row + 4096 + 4);
+                        int4 _ivld_5;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_5.x), "=r"(_ivld_5.y), "=r"(_ivld_5.z), "=r"(_ivld_5.w) : "l"((const void*)(_ivptr_5)) : "memory");
+                        pr8[20 + 0] = _ivld_5.x;
+                        pr8[20 + 1] = _ivld_5.y;
+                        pr8[20 + 2] = _ivld_5.z;
+                        pr8[20 + 3] = _ivld_5.w;
                     }
                 }
                 if (G > 3) {
-                    #pragma unroll
-                    for (int k_3 = 0; k_3 < 8; k_3++) {
-                        int pv_3 = pr8[24 + k_3];
-                        if ((pv_3 & selm) == jsplit) {
-                            unsigned int pl_3 = (unsigned int)pv_3 >> lgS;
-                            atomicOr(&sBm[(int)(pl_3 >> lgPW)], 8 << ((pl_3 & pwm) << lgG));
-                            sCand[ncand * 256 + ct] = pl_3 << 8 | 3;
-                            ncand = ncand + 1;
+                    {
+                        const int4* _ivptr_6 = reinterpret_cast<const int4*>(pos + pos_row + 6144);
+                        int4 _ivld_6;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_6.x), "=r"(_ivld_6.y), "=r"(_ivld_6.z), "=r"(_ivld_6.w) : "l"((const void*)(_ivptr_6)) : "memory");
+                        pr8[24 + 0] = _ivld_6.x;
+                        pr8[24 + 1] = _ivld_6.y;
+                        pr8[24 + 2] = _ivld_6.z;
+                        pr8[24 + 3] = _ivld_6.w;
+                    }
+                    {
+                        const int4* _ivptr_7 = reinterpret_cast<const int4*>(pos + pos_row + 6144 + 4);
+                        int4 _ivld_7;
+                        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                            : "=r"(_ivld_7.x), "=r"(_ivld_7.y), "=r"(_ivld_7.z), "=r"(_ivld_7.w) : "l"((const void*)(_ivptr_7)) : "memory");
+                        pr8[28 + 0] = _ivld_7.x;
+                        pr8[28 + 1] = _ivld_7.y;
+                        pr8[28 + 2] = _ivld_7.z;
+                        pr8[28 + 3] = _ivld_7.w;
+                    }
+                }
+                // Until the first raw gather we can borrow [1024, 132096) below sQ.
+                int bm_chunks = Wide ? 8192 : ((2 * tw * G + S - 1 >> (int)lgS) + 3) / 4;
+                for (int c_1 = ct; c_1 < bm_chunks; c_1 += 256) {
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(sBm_addr + (unsigned int)(c_1 * 16)), "r"(0), "r"(0), "r"(0), "r"(0) : "memory");
+                }
+                if (bt_smem) {
+                    if ((tw & 3) == 0 && (reinterpret_cast<uint64_t>(bt) & 15) == 0) {
+                        for (int c_2 = ct; c_2 < tw / 4; c_2 += 256) {
+                            asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
+                                :: "r"(sBt_addr + (unsigned int)(c_2 * 16)), "l"(bt + (bt_row + (long long)(c_2 * 4))));
+                        }
+                    } else {
+                        for (int c_3 = ct; c_3 < tw; c_3 += 256) {
+                            asm volatile("cp.async.ca.shared::cta.global [%0], [%1], 4;"
+                                :: "r"(sBt_addr + (unsigned int)(c_3 * 4)), "l"(bt + (bt_row + (long long)c_3)));
                         }
                     }
+                }
+                asm volatile("cp.async.commit_group;");
+                init_table();
+                asm volatile("cp.async.wait_group 0;");
+                asm volatile("barrier.sync 1, 256;" ::: "memory");
+                unsigned int lgPW = 5 - lgG;
+                unsigned int pwm = (1 << lgPW) - 1;
+                unsigned int gmask = (1 << (unsigned int)G) - 1;
+                int selm = 2147483648 | S - 1;
+                int ncand = 0;
+                unsigned int own01 = 0, own23 = 0;
+                unsigned int masks[4] = {};
+                if constexpr (Wide) {
+                    // Two 16-bit buckets per word. Within a tag the hash is a
+                    // permutation of the low 16 bits. ORing unlike tags sets
+                    // both a tag bit and its complement: do not share that key.
+                    auto bucket = [](unsigned key) { return (key ^ ((key >> 16) * 40503u)) & 32767u; };
+                    auto shift = [](unsigned key) { return (key >> 11) & 16u; };
+                    auto code = [](unsigned key) {
+                        const unsigned tag = key >> 16;
+                        return (tag << 4) | ((tag ^ 15u) << 8);
+                    };
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int key = pr8[8 * r + j];
+                            if (key >= 0)
+                                atomicOr(sBm + bucket(key), (code(key) | (1u << r)) << shift(key));
+                        }
+                    }
+                    asm volatile("barrier.sync 1, 256;" ::: "memory");
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        unsigned owned = 0;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int key = pr8[8 * r + j];
+                            const unsigned val = (sBm[bucket(key)] >> shift(key)) & 65535u;
+                            const unsigned mask = (val & ~15u) == code(key) ? val & 15u : 1u << r;
+                            const bool keep = key >= 0 && !(mask & ((1u << r) - 1));
+                            masks[r] |= (keep ? mask : 0u) << (4 * j);
+                            owned |= unsigned(keep) << j;
+                        }
+                        if (r < 2) own01 += __popc(owned) << (16 * (r & 1));
+                        else own23 += __popc(owned) << (16 * (r & 1));
+                    }
+                } else {
+                    if (G > 0) {
+                        #pragma unroll
+                        for (int k_0 = 0; k_0 < 8; k_0++) {
+                            int pv_0 = pr8[k_0];
+                            if ((pv_0 & selm) == jsplit) {
+                                unsigned int pl_0 = (unsigned int)pv_0 >> lgS;
+                                atomicOr(&sBm[(int)(pl_0 >> lgPW)], 1 << ((pl_0 & pwm) << lgG));
+                                sCand[ncand * 256 + ct] = pl_0 << 8 | 0;
+                                ncand = ncand + 1;
+                            }
+                        }
+                    }
+                    if (G > 1) {
+                        #pragma unroll
+                        for (int k_1 = 0; k_1 < 8; k_1++) {
+                            int pv_1 = pr8[8 + k_1];
+                            if ((pv_1 & selm) == jsplit) {
+                                unsigned int pl_1 = (unsigned int)pv_1 >> lgS;
+                                atomicOr(&sBm[(int)(pl_1 >> lgPW)], 2 << ((pl_1 & pwm) << lgG));
+                                sCand[ncand * 256 + ct] = pl_1 << 8 | 1;
+                                ncand = ncand + 1;
+                            }
+                        }
+                    }
+                    if (G > 2) {
+                        #pragma unroll
+                        for (int k_2 = 0; k_2 < 8; k_2++) {
+                            int pv_2 = pr8[16 + k_2];
+                            if ((pv_2 & selm) == jsplit) {
+                                unsigned int pl_2 = (unsigned int)pv_2 >> lgS;
+                                atomicOr(&sBm[(int)(pl_2 >> lgPW)], 4 << ((pl_2 & pwm) << lgG));
+                                sCand[ncand * 256 + ct] = pl_2 << 8 | 2;
+                                ncand = ncand + 1;
+                            }
+                        }
+                    }
+                    if (G > 3) {
+                        #pragma unroll
+                        for (int k_3 = 0; k_3 < 8; k_3++) {
+                            int pv_3 = pr8[24 + k_3];
+                            if ((pv_3 & selm) == jsplit) {
+                                unsigned int pl_3 = (unsigned int)pv_3 >> lgS;
+                                atomicOr(&sBm[(int)(pl_3 >> lgPW)], 8 << ((pl_3 & pwm) << lgG));
+                                sCand[ncand * 256 + ct] = pl_3 << 8 | 3;
+                                ncand = ncand + 1;
+                            }
+                        }
+                    }
+                    asm volatile("barrier.sync 1, 256;" ::: "memory");
+                    #pragma unroll 1
+                    for (int c_4 = 0; c_4 < ncand; c_4++) {
+                        unsigned int cd = sCand[c_4 * 256 + ct];
+                        unsigned int pc = cd >> 8;
+                        unsigned int rc_1 = cd & 7;
+                        unsigned int mk = sBm[(int)(pc >> lgPW)] >> ((pc & pwm) << lgG) & gmask;
+                        unsigned int ob_1 = (((mk & (1 << rc_1) - 1) == 0) ? 16 : 0);
+                        unsigned int one = ob_1 >> 4 << ((rc_1 & 1) << 4);
+                        if (rc_1 < 2) {
+                            own01 += one;
+                        } else {
+                            own23 += one;
+                        }
+                        sCand[c_4 * 256 + ct] = pc << 8 | rc_1 << 5 | ob_1 | mk;
+                    }
+                }
+                unsigned int inc01 = own01;
+                unsigned int inc23 = own23;
+                unsigned int up01_0 = __shfl_up_sync(0xFFFFFFFF, inc01, 1, 32);
+                unsigned int up23_0 = __shfl_up_sync(0xFFFFFFFF, inc23, 1, 32);
+                if (lane_1 >= 1) {
+                    inc01 = inc01 + up01_0;
+                    inc23 = inc23 + up23_0;
+                }
+                unsigned int up01_1 = __shfl_up_sync(0xFFFFFFFF, inc01, 2, 32);
+                unsigned int up23_1 = __shfl_up_sync(0xFFFFFFFF, inc23, 2, 32);
+                if (lane_1 >= 2) {
+                    inc01 = inc01 + up01_1;
+                    inc23 = inc23 + up23_1;
+                }
+                unsigned int up01_2 = __shfl_up_sync(0xFFFFFFFF, inc01, 4, 32);
+                unsigned int up23_2 = __shfl_up_sync(0xFFFFFFFF, inc23, 4, 32);
+                if (lane_1 >= 4) {
+                    inc01 = inc01 + up01_2;
+                    inc23 = inc23 + up23_2;
+                }
+                unsigned int up01_3 = __shfl_up_sync(0xFFFFFFFF, inc01, 8, 32);
+                unsigned int up23_3 = __shfl_up_sync(0xFFFFFFFF, inc23, 8, 32);
+                if (lane_1 >= 8) {
+                    inc01 = inc01 + up01_3;
+                    inc23 = inc23 + up23_3;
+                }
+                unsigned int up01_4 = __shfl_up_sync(0xFFFFFFFF, inc01, 16, 32);
+                unsigned int up23_4 = __shfl_up_sync(0xFFFFFFFF, inc23, 16, 32);
+                if (lane_1 >= 16) {
+                    inc01 = inc01 + up01_4;
+                    inc23 = inc23 + up23_4;
+                }
+                if (lane_1 == 31) {
+                    sCnt[8 + cw] = inc01;
+                    sCnt[16 + cw] = inc23;
                 }
                 asm volatile("barrier.sync 1, 256;" ::: "memory");
-                #pragma unroll 1
-                for (int c_4 = 0; c_4 < ncand; c_4++) {
-                    unsigned int cd = sCand[c_4 * 256 + ct];
-                    unsigned int pc = cd >> 8;
-                    unsigned int rc_1 = cd & 7;
-                    unsigned int mk = sBm[(int)(pc >> lgPW)] >> ((pc & pwm) << lgG) & gmask;
-                    unsigned int ob_1 = (((mk & (1 << rc_1) - 1) == 0) ? 16 : 0);
-                    unsigned int one = ob_1 >> 4 << ((rc_1 & 1) << 4);
-                    if (rc_1 < 2) {
-                        own01 += one;
-                    } else {
-                        own23 += one;
-                    }
-                    sCand[c_4 * 256 + ct] = pc << 8 | rc_1 << 5 | ob_1 | mk;
-                }
-            }
-            unsigned int inc01 = own01;
-            unsigned int inc23 = own23;
-            unsigned int up01_0 = __shfl_up_sync(0xFFFFFFFF, inc01, 1, 32);
-            unsigned int up23_0 = __shfl_up_sync(0xFFFFFFFF, inc23, 1, 32);
-            if (lane_1 >= 1) {
-                inc01 = inc01 + up01_0;
-                inc23 = inc23 + up23_0;
-            }
-            unsigned int up01_1 = __shfl_up_sync(0xFFFFFFFF, inc01, 2, 32);
-            unsigned int up23_1 = __shfl_up_sync(0xFFFFFFFF, inc23, 2, 32);
-            if (lane_1 >= 2) {
-                inc01 = inc01 + up01_1;
-                inc23 = inc23 + up23_1;
-            }
-            unsigned int up01_2 = __shfl_up_sync(0xFFFFFFFF, inc01, 4, 32);
-            unsigned int up23_2 = __shfl_up_sync(0xFFFFFFFF, inc23, 4, 32);
-            if (lane_1 >= 4) {
-                inc01 = inc01 + up01_2;
-                inc23 = inc23 + up23_2;
-            }
-            unsigned int up01_3 = __shfl_up_sync(0xFFFFFFFF, inc01, 8, 32);
-            unsigned int up23_3 = __shfl_up_sync(0xFFFFFFFF, inc23, 8, 32);
-            if (lane_1 >= 8) {
-                inc01 = inc01 + up01_3;
-                inc23 = inc23 + up23_3;
-            }
-            unsigned int up01_4 = __shfl_up_sync(0xFFFFFFFF, inc01, 16, 32);
-            unsigned int up23_4 = __shfl_up_sync(0xFFFFFFFF, inc23, 16, 32);
-            if (lane_1 >= 16) {
-                inc01 = inc01 + up01_4;
-                inc23 = inc23 + up23_4;
-            }
-            if (lane_1 == 31) {
-                sCnt[8 + cw] = inc01;
-                sCnt[16 + cw] = inc23;
-            }
-            asm volatile("barrier.sync 1, 256;" ::: "memory");
-            unsigned int base01 = 0;
-            unsigned int base23 = 0;
-            unsigned int tot01 = 0;
-            unsigned int tot23 = 0;
-            #pragma unroll
-            for (int w8 = 0; w8 < 8; w8++) {
-                unsigned int wa = sCnt[8 + w8];
-                unsigned int wb = sCnt[16 + w8];
-                tot01 = tot01 + wa;
-                tot23 = tot23 + wb;
-                if (w8 < cw) {
-                    base01 = base01 + wa;
-                    base23 = base23 + wb;
-                }
-            }
-            unsigned int rb2 = (tot01 & 65535) + (tot01 >> 16);
-            unsigned int rb3 = rb2 + (tot23 & 65535);
-            int nloc = (int)(rb3 + (tot23 >> 16));
-            ntiles = (nloc + 64 - 1) / 64;
-            unsigned int cur01 = base01 + inc01 - own01 + ((tot01 & 65535) << 16);
-            unsigned int cur23 = base23 + inc23 - own23 + rb2 + (rb3 << 16);
-            if constexpr (Wide) {
-                // Retain logical positions and masks until all page lookups can issue together.
+                unsigned int base01 = 0;
+                unsigned int base23 = 0;
+                unsigned int tot01 = 0;
+                unsigned int tot23 = 0;
                 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    unsigned next = ((r < 2 ? cur01 : cur23) >> (16 * (r & 1))) & 65535;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const unsigned mask = (masks[r] >> (4 * j)) & 15;
-                        if (mask) sSlot[next++] = (unsigned(pr8[8 * r + j]) << 4) | mask;
+                for (int w8 = 0; w8 < 8; w8++) {
+                    unsigned int wa = sCnt[8 + w8];
+                    unsigned int wb = sCnt[16 + w8];
+                    tot01 = tot01 + wa;
+                    tot23 = tot23 + wb;
+                    if (w8 < cw) {
+                        base01 = base01 + wa;
+                        base23 = base23 + wb;
                     }
                 }
-            } else {
-                #pragma unroll 1
-                for (int c_5 = 0; c_5 < ncand; c_5++) {
-                    unsigned int cd2 = sCand[c_5 * 256 + ct];
-                    if ((cd2 & 16) != 0) {
-                        unsigned int r2 = cd2 >> 5 & 3;
-                        unsigned int sh2 = (r2 & 1) << 4;
-                        int idx_1 = (int)(((r2 < 2) ? cur01 : cur23) >> sh2 & 65535);
-                        if (r2 < 2) {
-                            cur01 += 1 << sh2;
-                        } else {
-                            cur23 += 1 << sh2;
+                unsigned int rb2 = (tot01 & 65535) + (tot01 >> 16);
+                unsigned int rb3 = rb2 + (tot23 & 65535);
+                nloc = (int)(rb3 + (tot23 >> 16));
+                ntiles = (nloc + 64 - 1) / 64;
+                unsigned int cur01 = base01 + inc01 - own01 + ((tot01 & 65535) << 16);
+                unsigned int cur23 = base23 + inc23 - own23 + rb2 + (rb3 << 16);
+                if constexpr (Wide) {
+                    // Retain logical positions and masks until all page lookups can issue together.
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        unsigned next = ((r < 2 ? cur01 : cur23) >> (16 * (r & 1))) & 65535;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const unsigned mask = (masks[r] >> (4 * j)) & 15;
+                            if (mask) sSlot[next++] = (unsigned(pr8[8 * r + j]) << 4) | mask;
                         }
-                        int p3 = (int)(cd2 >> 8 << lgS | (unsigned int)jsplit);
-                        int pg3 = 0;
-                        if (bt_smem) {
-                            pg3 = sBt[p3 >> 6];
-                        } else {
-                            pg3 = bt[bt_row + (long long)(p3 >> 6)];
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int c_5 = 0; c_5 < ncand; c_5++) {
+                        unsigned int cd2 = sCand[c_5 * 256 + ct];
+                        if ((cd2 & 16) != 0) {
+                            unsigned int r2 = cd2 >> 5 & 3;
+                            unsigned int sh2 = (r2 & 1) << 4;
+                            int idx_1 = (int)(((r2 < 2) ? cur01 : cur23) >> sh2 & 65535);
+                            if (r2 < 2) {
+                                cur01 += 1 << sh2;
+                            } else {
+                                cur23 += 1 << sh2;
+                            }
+                            int p3 = (int)(cd2 >> 8 << lgS | (unsigned int)jsplit);
+                            int pg3 = 0;
+                            if (bt_smem) {
+                                pg3 = sBt[p3 >> 6];
+                            } else {
+                                pg3 = bt[bt_row + (long long)(p3 >> 6)];
+                            }
+                            sSlot[idx_1] = (unsigned int)pg3 * 64 + (unsigned int)(p3 & 63);
+                            sMask[idx_1] = (uint8_t)(cd2 & 15);
                         }
-                        sSlot[idx_1] = (unsigned int)pg3 * 64 + (unsigned int)(p3 & 63);
-                        sMask[idx_1] = (uint8_t)(cd2 & 15);
                     }
                 }
             }
@@ -1149,21 +1250,11 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     sTok[eb >> 4] = tlo;
                     sTok[(eb >> 4) + 1] = thi;
                 }
-                unsigned int vr_0 = __ballot_sync(0xFFFFFFFF, (km & 1) != 0);
-                if (lane_1 == 0) {
-                    sVal[(eb >> 6) * 8 + (eb >> 5 & 1)] = vr_0;
-                }
-                unsigned int vr_1 = __ballot_sync(0xFFFFFFFF, (km >> 1 & 1) != 0);
-                if (lane_1 == 0) {
-                    sVal[(eb >> 6) * 8 + 2 + (eb >> 5 & 1)] = vr_1;
-                }
-                unsigned int vr_2 = __ballot_sync(0xFFFFFFFF, (km >> 2 & 1) != 0);
-                if (lane_1 == 0) {
-                    sVal[(eb >> 6) * 8 + 4 + (eb >> 5 & 1)] = vr_2;
-                }
-                unsigned int vr_3 = __ballot_sync(0xFFFFFFFF, (km >> 3 & 1) != 0);
-                if (lane_1 == 0) {
-                    sVal[(eb >> 6) * 8 + 6 + (eb >> 5 & 1)] = vr_3;
+                #pragma unroll
+                for (int row = 0; row < mask_stride / 2; ++row) {
+                    const unsigned valid = __ballot_sync(0xffffffff, km & (1u << row));
+                    if (lane_1 == 0)
+                        sVal[(eb >> 6) * mask_stride + row * 2 + ((eb >> 5) & 1)] = valid;
                 }
             };
             if constexpr (Wide) {
@@ -1214,7 +1305,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
             int schunk = ct & 3;
             int skey = ct >> 2;
             if (0 < ntiles) {
-                unsigned int rs = sRaw_addr + (unsigned int)(0 % 5 * 24576);
+                unsigned int rs = sRaw_addr + (unsigned int)(0 % stages * 24576);
                 unsigned int sk_0 = sSlot[0 * 64 + dkey];
                 unsigned int off_0 = (sk_0 >> 6) * 144 + (sk_0 & 63);
                 unsigned int dst_0 = rs + dst_lane + 0;
@@ -1244,7 +1335,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     :: "r"(raw_full_addr) : "memory");
             }
             if (1 < ntiles) {
-                unsigned int rs_1 = sRaw_addr + (unsigned int)(1 % 5 * 24576);
+                unsigned int rs_1 = sRaw_addr + (unsigned int)(1 % stages * 24576);
                 unsigned int sk_2 = sSlot[1 * 64 + dkey];
                 unsigned int off_2 = (sk_2 >> 6) * 144 + (sk_2 & 63);
                 unsigned int dst_2 = rs_1 + dst_lane + 0;
@@ -1274,7 +1365,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     :: "r"(raw_full_addr + 8) : "memory");
             }
             if (2 < ntiles) {
-                unsigned int rs_2 = sRaw_addr + (unsigned int)(2 % 5 * 24576);
+                unsigned int rs_2 = sRaw_addr + (unsigned int)(2 % stages * 24576);
                 unsigned int sk_4 = sSlot[2 * 64 + dkey];
                 unsigned int off_4 = (sk_4 >> 6) * 144 + (sk_4 & 63);
                 unsigned int dst_4 = rs_2 + dst_lane + 0;
@@ -1307,26 +1398,26 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
             unsigned int _phase_empty = 1;
             #pragma unroll 1
             for (int i_1 = 0; i_1 < ntiles; i_1++) {
-                if (i_1 + 5 - 2 < ntiles) {
-                    int _stage_raw_empty = (int)((unsigned int)(i_1 + 5 - 2) % 5);
-                    int _parity_raw_empty = (int)((unsigned int)(i_1 + 5 - 2) / 5 % 2) ^ 1;
+                if (i_1 + 3 < ntiles) {
+                    int _stage_raw_empty = (int)((unsigned int)(i_1 + 3) % stages);
+                    int _parity_raw_empty = (int)((unsigned int)(i_1 + 3) / stages % 2) ^ 1;
                     mbarrier_wait(raw_empty_addr + (_stage_raw_empty) * 8, _parity_raw_empty);
-                    unsigned int rs_3 = sRaw_addr + (unsigned int)((i_1 + 5 - 2) % 5 * 24576);
-                    unsigned int sk_6 = sSlot[(i_1 + 5 - 2) * 64 + dkey];
+                    unsigned int rs_3 = sRaw_addr + (unsigned int)((i_1 + 3) % stages * 24576);
+                    unsigned int sk_6 = sSlot[(i_1 + 3) * 64 + dkey];
                     unsigned int off_6 = (sk_6 >> 6) * 144 + (sk_6 & 63);
                     unsigned int dst_6 = rs_3 + dst_lane + 0;
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_6), "l"(kv_lane + ((long long)off_6 * 128)));
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_6 + 10240), "l"(kvv_lane + ((long long)off_6 * 128)));
-                    unsigned int sk_7 = sSlot[(i_1 + 5 - 2) * 64 + dkey + 32];
+                    unsigned int sk_7 = sSlot[(i_1 + 3) * 64 + dkey + 32];
                     unsigned int off_7 = (sk_7 >> 6) * 144 + (sk_7 & 63);
                     unsigned int dst_7 = rs_3 + dst_lane + 4608;
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_7), "l"(kv_lane + ((long long)off_7 * 128)));
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_7 + 10240), "l"(kvv_lane + ((long long)off_7 * 128)));
-                    unsigned int s2_3 = sSlot[(i_1 + 5 - 2) * 64 + skey];
+                    unsigned int s2_3 = sSlot[(i_1 + 3) * 64 + skey];
                     unsigned int qb_3 = (s2_3 >> 6) * 1152 + (s2_3 & 60);
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(rs_3 + (unsigned int)(19456 + skey * 80 + schunk * 16)), "l"(kv + ((long long)(qb_3 + (unsigned int)(1088 + schunk)) * 16)));
@@ -1338,13 +1429,13 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                         "{\n\t"
                         "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n\t"
                         "}"
-                        :: "r"(raw_full_addr + ((int)((unsigned int)(i_1 + 5 - 2) % 5)) * 8) : "memory");
+                        :: "r"(raw_full_addr + ((int)((unsigned int)(i_1 + 3) % stages)) * 8) : "memory");
                 }
-                int _stage_raw_full = (int)((unsigned int)i_1 % 5);
-                int _parity_raw_full = (int)((unsigned int)i_1 / 5 % 2);
+                int _stage_raw_full = (int)((unsigned int)i_1 % stages);
+                int _parity_raw_full = (int)((unsigned int)i_1 / stages % 2);
                 mbarrier_wait(raw_full_addr + (_stage_raw_full) * 8, _parity_raw_full);
                 mbarrier_wait(empty_addr + (stage_1) * 8, _phase_empty);
-                unsigned int rs_4 = sRaw_addr + (unsigned int)(i_1 % 5 * 24576);
+                unsigned int rs_4 = sRaw_addr + (unsigned int)(i_1 % stages * 24576);
                 unsigned int cv_1 = sCV_addr + stage_1 * 32768;
                 int hk = cw & 1;
                 int c2 = cw >> 1;
@@ -1731,7 +1822,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                         :: "r"(_stmatrix_addr_80), "r"(*reinterpret_cast<const uint32_t*>(&_prmt_76)), "r"(*reinterpret_cast<const uint32_t*>(&_prmt_77)), "r"(*reinterpret_cast<const uint32_t*>(&_prmt_78)), "r"(*reinterpret_cast<const uint32_t*>(&_prmt_79))
                         : "memory");
                 }
-                mbarrier_arrive(raw_empty_addr + ((int)((unsigned int)i_1 % 5)) * 8);
+                mbarrier_arrive(raw_empty_addr + ((int)((unsigned int)i_1 % stages)) * 8);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 mbarrier_arrive(full_addr + (stage_1) * 8);
                 stage_1 += 1;
@@ -1748,5 +1839,10 @@ __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
 kernel_kf_cake_group(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh, int G)
 {
     sdsa_group_body<false>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh, G);
+}
+__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
+kernel_kf_cake_request(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh, int G)
+{
+    sdsa_group_body<false, true>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh, G);
 }
 } // extern "C"

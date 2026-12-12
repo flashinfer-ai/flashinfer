@@ -1217,6 +1217,31 @@ def test_sm90_decode_live_tiles(batch, rows, heads):
     torch.testing.assert_close(output[:live], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("rows,heads", [(5, 4), (6, 8), (7, 16), (8, 8)])
+def test_sm90_request_union(rows, heads):
+    """Fill all 8192 bitmap positions, then replay a partial tile with an empty request."""
+    _sm90()
+    batch, length = 128, 4 * TOP_K
+    case = decode(batch, rows, length)
+    inputs = make_inputs(case, heads=heads, width=length // PAGE)
+    positions = inputs["positions"].view(batch, rows, TOP_K)
+    keys = torch.arange(length, device=positions.device, dtype=positions.dtype)
+    positions[:, -4:] = keys.view(4, TOP_K)
+    expected = _run(inputs)
+    assert_close(case, inputs, expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _run(inputs)
+    saved = positions.clone()
+    positions[:, :, 65:] = -1
+    positions[-1] = -1
+    graph.replay()
+    assert_close(decode(batch, rows, length, empty=1), inputs, out)
+    positions.copy_(saved)
+    graph.replay()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("batch,rows,heads", [(128, 4, 8), (120, 8, 16)])
 def test_sm90_wide_quad_collisions(batch, rows, heads):
     """Replay colliding, shared and short key lists in the same graph."""
