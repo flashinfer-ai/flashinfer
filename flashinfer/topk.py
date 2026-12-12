@@ -768,11 +768,12 @@ def is_cub_topk_beneficial(
     if num_rows < 128 or d <= 8192:
         return True
 
-    # On SM90, CUB also wins at 128 rows through d = 16K (fp32) and, for 16-bit
-    # dtypes, through 32K at 128 rows and 16K at 256+ rows; beyond that the radix
-    # backend wins for k <= 2048. Larger k keeps the rules below, which also send
-    # the tie-break calls the native path rejects (k > 2048) to CUB.
-    if sm90:
+    # On SM90 (calibrated for k <= 4096), CUB also wins at 128 rows through
+    # d = 16K (fp32) and, for 16-bit dtypes, through 32K at 128 rows and 16K at
+    # 256+ rows; beyond that the radix backend wins for k <= 2048. Larger k keeps
+    # the rules below, which also send the tie-break calls the native path
+    # rejects (k > 2048) to CUB.
+    if sm90 and k <= 4096:
         if dtype == torch.float32:
             if d <= 16384 and num_rows <= 128:
                 return True
@@ -1089,9 +1090,12 @@ def top_k(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
-        # Native top_k needs a contiguous input while CUB accepts padded rows, so
-        # strided inputs keep the existing thresholds
-        sm90=input.is_contiguous() and get_compute_capability(input.device)[0] == 9,
+        # Native top_k needs a contiguous input whose start is 16-byte aligned (it
+        # loads rows as 16-byte vectors), while CUB accepts padded and offset rows,
+        # so other inputs keep the existing thresholds
+        sm90=input.is_contiguous()
+        and input.data_ptr() % 16 == 0
+        and get_compute_capability(input.device)[0] == 9,
     )
     if dsa_graph_safe and not use_cub:
         use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)

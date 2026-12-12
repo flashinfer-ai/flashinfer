@@ -147,6 +147,10 @@ def test_sm90_transform_thresholds(
         (128, 524288, 2048, torch.float16, NONE, False),
         # k >= 4096 keeps the existing rules
         (128, 65536, 4096, torch.float32, NONE, True),
+        # calibrated through k = 4096; above that the existing rules decide
+        (128, 16384, 4096, torch.float32, NONE, True),
+        (128, 16384, 8192, torch.float32, NONE, False),
+        (128, 32768, 8192, torch.bfloat16, NONE, False),
     ],
 )
 def test_sm90_topk_eager_thresholds(num_rows, d, k, dtype, tie_break, expected_sm90):
@@ -262,6 +266,19 @@ def test_non_sm90_transform_thresholds(
         assert (
             fn(None, num_rows, d, dtype, tie_break, graph, False, **kwargs) == expected
         )
+
+
+def test_sm90_keeps_existing_rules_above_calibrated_k():
+    for num_rows, d, dtype, tie_break in itertools.product(
+        (1, 16, 64, 128, 256, 512, 4096),
+        (2048, 8192, 16384, 32768, 65536, 131072, 262144, 524288),
+        (torch.float32, torch.bfloat16, torch.float16),
+        (NONE, SMALL),
+    ):
+        for k in (4097, 8192):
+            assert topk(num_rows, d, k, dtype, tie_break, True) == topk(
+                num_rows, d, k, dtype, tie_break, False
+            )
 
 
 def test_sm90_keeps_cub_for_tie_break_with_large_k():
