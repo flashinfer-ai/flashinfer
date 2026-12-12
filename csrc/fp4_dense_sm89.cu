@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 
 #include "tvm_ffi_utils.h"
 
@@ -433,25 +434,31 @@ template <class C>
 void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, TensorView alpha,
             TensorView out, int64_t M, int64_t N, int64_t K,
             const tvm::ffi::Optional<TensorView>& workspace) {
-  // per-device launch attributes (a device's first call fills its slot; every thread writes the
-  // same values)
+  // per-device launch attributes, set up once per device and tile; a failed setup throws and
+  // leaves the slot to the next call
   constexpr int kMaxDev = 64;
-  static int s_nsm[kMaxDev] = {}, s_l2b[kMaxDev] = {}, s_occ[kMaxDev] = {};
+  struct Attr {
+    int nsm, l2b, occ;
+  };
+  static std::once_flag s_once[kMaxDev];
+  static Attr s_attr[kMaxDev];
   const DLDevice dev = a.device();
   TVM_FFI_ICHECK(dev.device_id >= 0 && dev.device_id < kMaxDev) << "device id out of range";
   ffi::CUDADeviceGuard device_guard(dev.device_id);
   const int d = dev.device_id;
-  if (!s_occ[d]) {
-    int nsm, l2b, occ;
-    cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, d);
-    cudaDeviceGetAttribute(&l2b, cudaDevAttrL2CacheSize, d);
-    cudaFuncSetAttribute(kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel<C>, NT, C::SMEM);
-    s_nsm[d] = nsm;
-    s_l2b[d] = l2b;
-    s_occ[d] = occ < 1 ? 1 : occ;
-  }
-  const int nsm = s_nsm[d], l2b = s_l2b[d], occ = s_occ[d];
+  std::call_once(s_once[d], [d] {
+    Attr r;
+    cudaError_t e = cudaDeviceGetAttribute(&r.nsm, cudaDevAttrMultiProcessorCount, d);
+    if (e == cudaSuccess) e = cudaDeviceGetAttribute(&r.l2b, cudaDevAttrL2CacheSize, d);
+    if (e == cudaSuccess)
+      e = cudaFuncSetAttribute(kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+    if (e == cudaSuccess)
+      e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&r.occ, kernel<C>, NT, C::SMEM);
+    TVM_FFI_ICHECK(e == cudaSuccess) << "mm_fp4 SM89 setup: " << cudaGetErrorString(e);
+    TVM_FFI_ICHECK(r.occ >= 1) << "mm_fp4 SM89: the kernel does not fit on an SM";
+    s_attr[d] = r;
+  });
+  const int nsm = s_attr[d].nsm, l2b = s_attr[d].l2b, occ = s_attr[d].occ;
   const int T = static_cast<int>((N / BN) * cdiv(M, C::BM)), G = nsm * occ;
   // token-group raster: as many activation tiles as a quarter of L2 holds, 1 to 16
   const int64_t arow = static_cast<int64_t>(C::BM) * (K / 2 + K / 16);
@@ -505,7 +512,8 @@ void mm_fp4_prepared(TensorView a, TensorView a_sf, TensorView w, TensorView w_s
   TVM_FFI_ICHECK(a.ndim() == 2 && a.dtype().bits * a.dtype().lanes == 8 && a.IsContiguous() &&
                  aligned(a, 16))
       << "a: contiguous [M, K / 2] bytes, 16 B aligned";
-  TVM_FFI_ICHECK(N % BN == 0 && K % BK == 0) << "N % 128 == 0 and K % 64 == 0";
+  TVM_FFI_ICHECK(N > 0 && K > 0 && N % BN == 0 && K % BK == 0)
+      << "positive N % 128 == 0 and K % 64 == 0";
   TVM_FFI_ICHECK(out.ndim() == 2 && out.size(0) == M && out.IsContiguous() && aligned(out, 16))
       << "out: contiguous [M, N], 16 B aligned";
   CHECK_INPUT_AND_TYPE(out, dl_bfloat16);

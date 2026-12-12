@@ -43,14 +43,15 @@ def _check_device(t: torch.Tensor) -> None:
 
 def prepare_mm_fp4_sm89(b: torch.Tensor, b_descale: torch.Tensor) -> Sm89Fp4Weight:
     """The tiled weight of ``mm_fp4``'s ``b`` ``[K/2, N]`` (uint8 or packed FP4) and its
-    128x4-swizzled ``b_descale``; NVFP4 only (16-value blocks), N % 128 == 0, K % 64 == 0."""
+    128x4-swizzled ``b_descale``; NVFP4 only (16-value blocks), positive N % 128 == 0 and
+    K % 64 == 0."""
     _check_device(b)
     if b.dim() != 2 or b.element_size() != 1:
         raise ValueError(f"b: [K/2, N] bytes; got {tuple(b.shape)} {b.dtype}")
     k, n = 2 * int(b.shape[0]), int(b.shape[1])
-    if n % _BN or k % _BK:
+    if n <= 0 or k <= 0 or n % _BN or k % _BK:
         raise ValueError(
-            f"N % {_BN} == 0 and K % {_BK} == 0 required; got N={n}, K={k}"
+            f"positive N % {_BN} == 0 and K % {_BK} == 0 required; got N={n}, K={k}"
         )
     if b_descale.device != b.device or b_descale.element_size() != 1:
         raise ValueError("b_descale: UE4M3 bytes on b's device")
