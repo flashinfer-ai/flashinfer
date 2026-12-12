@@ -130,6 +130,8 @@ def _attention_fingerprint(
     sinks: bool = False,
     kv_dtype: Union[torch.dtype, str, None] = None,
     use_token_head_sf: bool = False,
+    device=None,
+    dtype=None,
 ) -> str:
     """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
     decode wrapper's ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a
@@ -138,6 +140,29 @@ def _attention_fingerprint(
     ``sinks`` name the class's LSE and sink members: the causal and the non-causal class have both, for every cache format
     with a receipt each, the explicit-key-set class the LSE member alone. The explicit-key-set class is a bf16-KV class:
     ``custom_mask=True`` with a low-bit ``kv_dtype`` (or ``use_token_head_sf``) names no class and raises."""
+    # ``device`` selects the class as the wrappers' ``batch_invariant=True`` delegate does (``routes_to_cudnn``): a device of
+    # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
+    # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
+    # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
+    from ..attention.batch_invariant import cudnn as cudnn_class
+    from ..attention.batch_invariant.wrappers import routes_to_cudnn
+
+    if device is not None and routes_to_cudnn("auto", device):
+        return cudnn_class.fingerprint(
+            head_dim,
+            causal=causal,
+            custom_mask=custom_mask,
+            lse_base=lse_base,
+            sinks=sinks,
+            kv_dtype=kv_dtype,
+            use_token_head_sf=use_token_head_sf,
+            dtype=dtype,
+            device=device,
+        )
+    if dtype is not None and dtype not in (torch.bfloat16, "bf16", "bfloat16"):
+        raise ValueError(
+            f"fingerprint(<attention wrapper>): FlashInfer's attention classes are bf16; dtype {dtype!r} names no class"
+        )
     from ..attention.batch_invariant.spec import (
         MASK_KEY_SET,
         TH_KV_FMTS,
@@ -1013,7 +1038,15 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim",),
         _attention_fingerprint,
-        ("causal", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
+        (
+            "causal",
+            "lse_base",
+            "sinks",
+            "kv_dtype",
+            "use_token_head_sf",
+            "device",
+            "dtype",
+        ),
     ),
     # a prefill plan with a custom mask runs the explicit-key-set class (`custom_mask=True`): a token's output depends on its own
     # mask row (ANDed with the window), its head and its request's keys alone; `causal` is not a dimension of that class (the
@@ -1022,7 +1055,15 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("custom_mask", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
+        (
+            "custom_mask",
+            "lse_base",
+            "sinks",
+            "kv_dtype",
+            "use_token_head_sf",
+            "device",
+            "dtype",
+        ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
     ),
@@ -1030,7 +1071,15 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("custom_mask", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
+        (
+            "custom_mask",
+            "lse_base",
+            "sinks",
+            "kv_dtype",
+            "use_token_head_sf",
+            "device",
+            "dtype",
+        ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
     ),

@@ -1,0 +1,33 @@
+name: cuDNN batch-invariant attention qualification
+
+# The PR lanes (A10G / T4 / H100) install cuDNN-FE from PyPI, where its newest batch-invariant members are not released
+# yet, and have no SM100 / SM103 / SM107 runner. This runs tests/attention/test_batch_invariant_attention_cudnn.py on a
+# provisioned runner against a cuDNN-FE preview wheel (the newest v*.dev* pre-release unless a tag is given).
+on:
+  workflow_dispatch:
+    inputs:
+      runner_labels:
+        description: 'JSON labels for a provisioned H100, B200, GB300 or SM107 runner'
+        required: true
+        type: string
+      python:
+        description: 'Python executable in the provisioned CUDA environment'
+        default: python3
+        required: true
+        type: string
+      cudnn_frontend_tag:
+        description: 'cuDNN-FE release tag (empty: the newest v*.dev* pre-release)'
+        default: ''
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    uses: flashinfer-ai/flashinfer/.github/workflows/cudnn-batch-invariant-test.yml@main
+    with:
+      runner_labels: ${{ inputs.runner_labels }}
+      python: ${{ inputs.python }}
+      cudnn_frontend_tag: ${{ inputs.cudnn_frontend_tag }}
