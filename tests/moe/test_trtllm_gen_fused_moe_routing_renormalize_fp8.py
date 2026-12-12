@@ -32,12 +32,15 @@ from tests.moe.trtllm_gen_fused_moe_utils import (
     RENORMALIZE_HIDDEN_SIZES,
     RENORMALIZE_INTERMEDIATE_SIZES,
     RENORMALIZE_NUM_TOKENS,
+    RENORMALIZE_PAIRWISE,
+    RENORMALIZE_REGULAR,
     RENORMALIZE_ROUTING_CONFIGS,
     RENORMALIZE_ROUTING_LOGITS_DTYPES,
     RENORMALIZE_WEIGHT_PROCESSING,
     RENORMALIZE_ZERO_HIDDEN_STATES,
     RoutingMethodType,
     WeightLayout,
+    moe_parametrize,
     run_moe_test,
 )
 
@@ -62,15 +65,21 @@ MOE_IMPLS = [
 ]
 
 
-@pytest.mark.parametrize("zero_hidden_states", RENORMALIZE_ZERO_HIDDEN_STATES)
-@pytest.mark.parametrize("num_tokens", RENORMALIZE_NUM_TOKENS)
-@pytest.mark.parametrize("hidden_size", RENORMALIZE_HIDDEN_SIZES)
-@pytest.mark.parametrize("intermediate_size", RENORMALIZE_INTERMEDIATE_SIZES)
-@pytest.mark.parametrize("moe_impl", MOE_IMPLS)
-@pytest.mark.parametrize("routing_config", RENORMALIZE_ROUTING_CONFIGS)
-@pytest.mark.parametrize("weight_processing", RENORMALIZE_WEIGHT_PROCESSING)
-@pytest.mark.parametrize("activation_type", RENORMALIZE_ACTIVATION_TYPES)
-@pytest.mark.parametrize("routing_logits_dtype", RENORMALIZE_ROUTING_LOGITS_DTYPES)
+@moe_parametrize(
+    {
+        "zero_hidden_states": RENORMALIZE_ZERO_HIDDEN_STATES,
+        "num_tokens": RENORMALIZE_NUM_TOKENS,
+        "hidden_size": RENORMALIZE_HIDDEN_SIZES,
+        "intermediate_size": RENORMALIZE_INTERMEDIATE_SIZES,
+        "moe_impl": MOE_IMPLS,
+        "routing_config": RENORMALIZE_ROUTING_CONFIGS,
+        "weight_processing": RENORMALIZE_WEIGHT_PROCESSING,
+        "activation_type": RENORMALIZE_ACTIVATION_TYPES,
+        "routing_logits_dtype": RENORMALIZE_ROUTING_LOGITS_DTYPES,
+    },
+    regular=RENORMALIZE_REGULAR,
+    pairwise=RENORMALIZE_PAIRWISE,
+)
 def test_renormalize_routing(
     num_tokens,
     hidden_size,
@@ -98,36 +107,35 @@ def test_renormalize_routing(
     )
 
 
-@pytest.mark.parametrize("num_tokens", [8, 768, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [384, 512, 768, 1024])
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize,
-                "compatible_moe_impls": [FP8PerChannelMoe],
-                "compatible_intermediate_size": [384, 512, 768, 1024],
-                "enable_autotune": True,
-            },
-            id="Renorm_128e",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation_type",
-    [
-        pytest.param(ActivationType.Swiglu, id="Swiglu"),
-        pytest.param(ActivationType.Relu2, id="Relu2"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [8, 768, 3072],
+        "hidden_size": [1024],
+        "intermediate_size": [384, 512, 768, 1024],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.Renormalize,
+                    "compatible_moe_impls": [FP8PerChannelMoe],
+                    "compatible_intermediate_size": [384, 512, 768, 1024],
+                    "enable_autotune": True,
+                },
+                id="Renorm_128e",
+            ),
+        ],
+        "activation_type": [
+            pytest.param(ActivationType.Swiglu, id="Swiglu"),
+            pytest.param(ActivationType.Relu2, id="Relu2"),
+        ],
+    },
+    regular=lambda kw: kw["num_tokens"] != 768 and kw["intermediate_size"] == 768,
 )
 def test_fp8_per_channel_renormalize(
     num_tokens,
