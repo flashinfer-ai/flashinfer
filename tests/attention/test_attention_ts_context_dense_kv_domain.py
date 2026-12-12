@@ -225,3 +225,110 @@ def test_runtime_dense_kv_domain_graph_replay() -> None:
     finally:
         torch.backends.cuda.matmul.allow_tf32 = original_tf32
         graph.reset()
+
+
+@_REQUIRES_CONTEXT_GPU
+def test_dense_nvfp4_fp8_fallback_nibble_order_rounding_and_saturation() -> None:
+    """Check both fallback output words exactly, not just final attention error.
+
+    Requires SM107 and a native SM107-capable CuTe DSL (CUTLASS >= 4.8).
+    Unlike the existing D256 attention cases with scales near 0.05--0.55,
+    exercise every positive finite E4M3 scale, including subnormal rounding
+    and saturation, with every byte value at each packed payload position.
+    """
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("SM107 selects the production f16x2 multiply fallback")
+    pytest.importorskip("cutlass", minversion="4.8.0")
+    import cutlass.cute as cute
+    from cutlass import Int32
+    from cutlass.cute.runtime import from_dlpack
+    from cuda.bindings import driver as cuda
+
+    from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+
+    if not is_rubin_cute_dsl_available():
+        pytest.skip("A native SM107-capable CuTe DSL is required")
+
+    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.tmem_transformed_kv import (
+        _has_packed_e4m3_e2m1_mul,
+        _scale_e2m1x8_to_e4m3x8,
+    )
+
+    byte_values = torch.arange(256, device="cuda", dtype=torch.int64)
+    payload_bytes = torch.stack(
+        (
+            byte_values,
+            (byte_values * 17 + 29) & 255,
+            (byte_values * 37 + 71) & 255,
+            (byte_values * 73 + 113) & 255,
+        ),
+        dim=-1,
+    )
+    scale_codes = torch.arange(127, device="cuda", dtype=torch.int64)
+    expanded_bytes = (
+        payload_bytes.unsqueeze(0).expand(scale_codes.numel(), -1, -1).reshape(-1, 4)
+    )
+    byte_shifts = torch.arange(4, device="cuda", dtype=torch.int64) * 8
+    packed_payload = (expanded_bytes << byte_shifts).sum(-1).to(torch.int32)
+    per_word_scale_codes = scale_codes.repeat_interleave(byte_values.numel())
+    packed_scales = (per_word_scale_codes * 0x01010101).to(torch.int32)
+    output_words = torch.full(
+        (packed_payload.numel(), 2),
+        0x7F7F7F7F,
+        device="cuda",
+        dtype=torch.int32,
+    )
+
+    @cute.kernel
+    def scale_dense_words(
+        payload: cute.Tensor, scales: cute.Tensor, output: cute.Tensor
+    ):
+        word_index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        if word_index < payload.shape[0]:
+            lower, upper = _scale_e2m1x8_to_e4m3x8(
+                Int32(payload[word_index]), Int32(scales[word_index])
+            )
+            output[word_index, 0] = lower
+            output[word_index, 1] = upper
+
+    @cute.jit
+    def launch_dense_scaling(
+        payload: cute.Tensor,
+        scales: cute.Tensor,
+        output: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        assert not _has_packed_e4m3_e2m1_mul()
+        scale_dense_words(payload, scales, output).launch(
+            grid=((payload.shape[0] + 127) // 128, 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    arguments = tuple(
+        from_dlpack(tensor)
+        for tensor in (packed_payload, packed_scales, output_words)
+    )
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled = cute.compile(launch_dense_scaling, *arguments, stream)
+    compiled(*arguments, stream)
+
+    fp4_values = torch.tensor(
+        (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+        + (-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    nibbles = torch.stack(
+        (expanded_bytes & 15, expanded_bytes >> 4), dim=-1
+    ).reshape(-1, 8)
+    scale_values = (
+        per_word_scale_codes.to(torch.uint8).view(torch.float8_e4m3fn).float()
+    )
+    expected = (
+        (fp4_values[nibbles] * scale_values[:, None])
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    _same_bytes(output_words.view(torch.float8_e4m3fn), expected)
+
