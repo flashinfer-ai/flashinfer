@@ -883,6 +883,26 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te
     return input_tensor.view(M, K // blockK, blockK).permute(1, 0, 2).contiguous()
 
 
+@functools.lru_cache(maxsize=None)
+def make_cutlass_fused_moe_tuning_config(tune_max_num_tokens: int) -> TuningConfig:
+    """Build the autotuning config for ``cutlass_fused_moe``.
+
+    Kept at module scope so it can be unit-tested without building the CUTLASS
+    module. The result is cached per ``tune_max_num_tokens`` so repeated calls
+    return the same object, which the autotuner relies on for stable cache keys.
+    """
+    return TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                (0,),
+                (0,),
+                get_hybrid_num_tokens_buckets(tune_max_num_tokens),
+                make_hybrid_bucket_mapper(tune_max_num_tokens),
+            ),
+        )
+    )
+
+
 @functools.cache
 def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = False):
     if backend in ("120", "121"):
@@ -1204,18 +1224,8 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             )
 
         @classmethod
-        @functools.lru_cache(maxsize=None)
-        def refine_tuning_config(cls, tune_max_num_tokens: int):
-            cls.tuning_config = TuningConfig(
-                dynamic_tensor_specs=(
-                    DynamicTensorSpec(
-                        (0,),
-                        (0,),
-                        get_hybrid_num_tokens_buckets(tune_max_num_tokens),
-                        make_hybrid_bucket_mapper(tune_max_num_tokens),
-                    ),
-                )
-            )
+        def refine_tuning_config(cls, tune_max_num_tokens: int) -> TuningConfig:
+            return make_cutlass_fused_moe_tuning_config(tune_max_num_tokens)
 
     @register_custom_op(
         "flashinfer::cutlass_fused_moe",
@@ -1291,14 +1301,15 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
 
         if profile_ids is None:
             tuner = AutoTuner.get()
-            MoERunner.refine_tuning_config(tune_max_num_tokens)
+            tuning_config = MoERunner.refine_tuning_config(tune_max_num_tokens)
+            MoERunner.tuning_config = tuning_config
 
             # Limit tactics to GEMM1 during tuning
             moe_runner.gemm_idx_for_tuning = 1
             _, gemm_tactic_1 = tuner.choose_one(
                 "trtllm::fused_moe::gemm1",
                 [moe_runner],
-                MoERunner.tuning_config,
+                tuning_config,
                 [
                     input,
                     fc1_expert_weights,
@@ -1314,7 +1325,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             _, gemm_tactic_2 = tuner.choose_one(
                 "trtllm::fused_moe::gemm2",
                 [moe_runner],
-                MoERunner.tuning_config,
+                tuning_config,
                 [
                     input,
                     fc1_expert_weights,
