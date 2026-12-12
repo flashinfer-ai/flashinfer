@@ -581,7 +581,8 @@ def _run_cake_gdn_prefill(
                 f"GDN non-CP prefill requires contiguous FP32 {name} [tokens,heads]"
             )
 
-    if output_final_state and output_state is None:
+    allocated_output_state = output_final_state and output_state is None
+    if allocated_output_state:
         output_state = torch.empty(
             (num_seqs, num_o_heads, 128, 128),
             dtype=torch.float32,
@@ -806,6 +807,15 @@ def _run_cake_gdn_prefill(
         1,
         1,
     )
+    if allocated_output_state and initial_state is None and state_indices is None:
+        # The variants without an initial state never store the final state
+        # of a zero-length sequence (their store is gated on a positive chunk
+        # count), so a buffer allocated by this call would hand the caller
+        # allocator leftovers in those rows.  Zero them from the device
+        # offsets: the comparison reads ``cu_seqlens`` on the device, so the
+        # route stays host-free.  A caller-provided ``output_state`` keeps
+        # its rows untouched, matching the CuTe-DSL route's contract.
+        output_state[cu_seqlens[1:] == cu_seqlens[:-1]] = 0
     if output_final_state:
         assert output_state is not None
         return output, output_state
