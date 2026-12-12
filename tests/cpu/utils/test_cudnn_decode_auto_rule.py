@@ -472,6 +472,11 @@ def test_auto_takes_cudnn_for_small_page_single_token_d128(
         {"num_qo_heads": 128},  # group 16
         {"window_left": 128},
         {"page_size": 1},
+        {
+            "q_data_type": torch.float16,
+            "kv_data_type": torch.float16,
+            "o_data_type": torch.float16,
+        },
         {"page_size": 3},
         {"compute_capability": (9, 0)},
         {"frost_runtime_available": False},

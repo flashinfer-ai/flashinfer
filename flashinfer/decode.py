@@ -765,7 +765,7 @@ def _auto_decode_prefers_cudnn(
     stay on fa2; groups of 1, 2 and 32 and the non-dividing groups are
     unmeasured or run the prefill tile and stay on fa2 as well.
 
-    Single-token decode of fp16 / bf16 head_dim-128 GQA models (groups 4 and
+    Single-token decode of bf16 head_dim-128 GQA models (groups 4 and
     8) at pages of 2 or 4 keys also goes to cuDNN, outside a band of
     ``batch_size * num_kv_heads`` units strictly between 64 and 256: fa2's
     page gather slows it there while cuDNN's decode engine holds its page-16
@@ -844,6 +844,7 @@ def _auto_decode_prefers_cudnn(
     if page_size in _AUTO_CUDNN_SMALL_PAGES:
         if (
             head_dim != 128
+            or q_data_type != torch.bfloat16
             or q_len_per_req != 1
             or window_left >= 0
             or group not in _AUTO_CUDNN_SMALL_PAGE_GROUPS
@@ -2728,25 +2729,25 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "disable_split_kv is not supported by CUDA-core decode; "
                 "use use_tensor_cores=True with backend='fa2'."
             )
-        # A rejected split option must leave the previous plan's route intact.
-        self._cudnn_auto = cudnn_auto
         if self.is_cuda_graph_enabled:
             # The resolved backend is part of the frozen CUDA-graph shape: a
             # captured graph replays the kernels it was captured with, and
             # those read the metadata buffers of one path only.
             if (
                 self._cudnn_auto_frozen is not None
-                and self._cudnn_auto_frozen != self._cudnn_auto
+                and self._cudnn_auto_frozen != cudnn_auto
             ):
                 raise ValueError(
                     "backend='auto' is part of the frozen cudagraph shape: this "
                     "wrapper was first planned on "
                     f"{'cudnn' if self._cudnn_auto_frozen else 'the fa2 path'} and "
-                    f"this plan resolves to {'cudnn' if self._cudnn_auto else 'the fa2 path'}; "
+                    f"this plan resolves to {'cudnn' if cudnn_auto else 'the fa2 path'}; "
                     "keep block_tables, dtypes, window and q_len_per_req the same "
                     "across plans, or use a separate wrapper."
                 )
-            self._cudnn_auto_frozen = self._cudnn_auto
+            self._cudnn_auto_frozen = cudnn_auto
+        # Commit only after the checks above: a rejected plan keeps the live route.
+        self._cudnn_auto = cudnn_auto
         if window_right != 0 and self._backend != "cute-dsl":
             raise NotImplementedError(
                 "BatchDecodeWithPagedKVCacheWrapper only supports window_right != 0 "
