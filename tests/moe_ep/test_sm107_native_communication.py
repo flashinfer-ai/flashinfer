@@ -137,6 +137,7 @@ def test_dedup_order_chunk_respects_token_back_cap(chunk_bytes):
         ("nvfp4", 2048, (1, 3), "reuse_dispatch_warps", False),
         ("mxfp8_e4m3", 3072, (1, 2), "reuse_dispatch_warps", False),
         ("nvfp4", 512, (1, 2), "standalone_warps", False),
+        ("nvfp4", 2048, (2, 2), "reuse_dispatch_warps", False),
         ("nvfp4", 2048, (4, 2), "reuse_dispatch_warps", False),
         ("nvfp4", 2048, (4, 1), "reuse_dispatch_warps", True),
     ],
@@ -165,6 +166,8 @@ def test_native_multistage_copies_graph(
         return kernel
 
     monkeypatch.setattr(src, "RubinInferenceMegaMoE", staged)
+    # Every token routes to all four experts on the next rank. Expert row 64 reuses a stage.
+    experts, capacity, num_tokens = (8, 96, 65) if depths[0] == 2 else (32, 32, None)
     shared.test_public_shared_and_dedup_graph(
         ep_runtime,
         kind,
@@ -175,6 +178,7 @@ def test_native_multistage_copies_graph(
         False,
         "mxfp8_e4m3",
         "swiglu",
-        geometry=(hidden, 256, 32, 32, 4, 128),
+        geometry=(hidden, 256, experts, capacity, 4, 128),
         return_mode=mode,
+        num_tokens=num_tokens,
     )
