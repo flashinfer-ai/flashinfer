@@ -473,12 +473,18 @@ partition, topology, or relevant runtime configuration.
 Set `kernel_variant="genphase"`, `cluster_shape_mn=(4, 1)`, and
 `fc2_use_bulk=True` on a Rubin backend config. GenPhase's token exchange
 bounds the capacity. A rank sends at most 65536 routes, padded capacity times
-top-k: the range of the route word's 16-bit offset. The exchange also stages
-the whole top-k plane in shared memory (4 bytes per route, 8 when routing
-weights are applied before FC2), and kernel construction rejects a capacity
-whose plan does not fit before any allocation: at top-k 6 the limit is 4838
-tokens per rank with early routing weights and 9678 with late ones. GenPhase
-uses BF16 combine. It supports separate reduction with
+top-k: the range of the route word's 16-bit offset. Kernel construction also
+rejects, before any allocation, a capacity whose shared-memory plan cannot
+stage the whole top-k plane (4 bytes per route, 8 when routing weights are
+applied before FC2): at top-k 6 the limit is 4838 tokens per rank with early
+routing weights and 9678 with late ones. That plan is a capacity check, not
+the staging every accepted capacity gets. The exchange stages the plane next
+to its per-expert count table; where the two do not fit together, it reads
+the scores, and then also the indices, from global memory instead. At EP 4
+with 256 experts and top-k 6 this happens only near the limit: capacities
+4835 to 4838 stage the indices and read the scores from global memory (early
+weights), and 9669 to 9678 read the indices from global memory (late
+weights). GenPhase uses BF16 combine. It supports separate reduction with
 either routing-weight position; in-kernel reduction requires early weights.
 Separate reduction uses the self-validating BF16 plane for top-k up to 31 and
 the static reducer for larger top-k counts.
