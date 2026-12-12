@@ -217,17 +217,20 @@ def test_cudnn_decode_fp8_scalar_scale_is_ordered_across_streams():
     kv8, kv_scale = _quantize(kv)
     tables = torch.arange(32, dtype=torch.int32, device="cuda").view(2, 16)
     lens = torch.full((2, 1, 1, 1), 256, dtype=torch.int32, device="cuda")
-    workspace = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    # One workspace per stream: the two executions may overlap on the device.
+    workspace, stalled_workspace = (
+        torch.empty(64 << 20, dtype=torch.uint8, device="cuda") for _ in range(2)
+    )
     # Distinct from every other test's scale, so the cache has no entry yet.
     fresh_q_scale = q_scale * 1.0009765625
 
-    def run(scale):
+    def run(scale, ws=workspace):
         return cudnn_decode.cudnn_batch_decode_with_kv_cache(
             q8,
             kv8[:, 0],
             kv8[:, 1],
             0.1,
-            workspace,
+            ws,
             max_sequence_kv=256,
             actual_seq_lens_kv=lens,
             block_tables=tables,
@@ -245,7 +248,7 @@ def test_cudnn_decode_fp8_scalar_scale_is_ordered_across_streams():
         poison = [torch.full((1,), float("nan"), device="cuda") for _ in range(64)]
         del poison
         torch.cuda._sleep(200_000_000)
-        run(fresh_q_scale)
+        run(fresh_q_scale, stalled_workspace)
     with torch.cuda.stream(ahead):
         out = run(fresh_q_scale)
     torch.cuda.synchronize()

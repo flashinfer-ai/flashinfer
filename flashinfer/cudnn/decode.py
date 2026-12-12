@@ -91,10 +91,9 @@ def _device_scalar(value: float, device: torch.device) -> torch.Tensor:
         return t
     t = torch.full((1,), value, device=device, dtype=torch.float32)
     # A fill issued during capture only runs on replay; keep it out of the cache.
-    if (
-        not torch.cuda.is_current_stream_capturing()
-        and len(_scalar_scales) < _SCALAR_SCALES_MAX
-    ):
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and len(_scalar_scales) < _SCALAR_SCALES_MAX:
         # Wait for the fill once, so every stream (and a graph captured on a
         # side stream) can read the entry without ordering against this one.
         torch.cuda.current_stream(device).synchronize()
