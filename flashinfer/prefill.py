@@ -1662,7 +1662,7 @@ def single_prefill_with_kv_cache(
             head_dim_qk=q.shape[-1],
             head_dim_vo=out_head_dim,
         )
-    _check_head_dim(q.shape[-1], out_head_dim, backend)
+    _check_head_dim(q.shape[-1], out_head_dim, backend, dtype_kv=k.dtype)
 
     # Unpack NVFP4 scale factors
     k_sf, v_sf = None, None
@@ -4944,7 +4944,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             logits_soft_cap = 0.0
         if head_dim_vo is None:
             head_dim_vo = head_dim_qk
-        _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
+        _check_head_dim(head_dim_qk, head_dim_vo, self._backend, dtype_kv=kv_data_type)
         if fixed_split_size is None:
             fixed_split_size = -1
 
@@ -5101,7 +5101,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             # Re-check once "auto" has resolved to a concrete backend, before the
             # module build.
-            _check_head_dim(head_dim_qk, head_dim_vo, backend)
+            _check_head_dim(head_dim_qk, head_dim_vo, backend, dtype_kv=kv_data_type)
             if backend == "cudnn":
                 raise NotImplementedError(
                     "workspace_size is not available for cudnn prefill backend"
@@ -6224,7 +6224,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     head_dim_vo=head_dim_vo,
                 )
             # Before the module build, which fails first for some invalid head dims.
-            _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
+            _check_head_dim(head_dim_qk, head_dim_vo, self._backend, dtype_kv=kv_data_type)
             if self._backend != "cudnn":
                 get_module_args = (
                     q_data_type,
@@ -6247,7 +6247,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 # A previous FA2 plan must not execute after auto selects cuDNN.
                 self._cached_module = None
 
-        _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
+        _check_head_dim(head_dim_qk, head_dim_vo, self._backend, dtype_kv=kv_data_type)
 
         self._block_tables = block_tables
         if self._backend == "trtllm-gen":
@@ -9029,7 +9029,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                         self._backend = upgraded
 
             # Before the module build, which fails first for some invalid head dims.
-            _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
+            _check_head_dim(head_dim_qk, head_dim_vo, self._backend, dtype_kv=kv_data_type)
             get_module_args = (
                 q_data_type,
                 kv_data_type,
@@ -9267,7 +9267,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
             self._pin_buffer_idx += 1
 
-        _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
+        _check_head_dim(head_dim_qk, head_dim_vo, self._backend, dtype_kv=kv_data_type)
 
         self._causal = causal
         self._pos_encoding_mode = pos_encoding_mode

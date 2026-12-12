@@ -210,7 +210,12 @@ def _check_kv_layout(kv_layout: str) -> None:
         raise KeyError("Invalid kv_layout {}".format(kv_layout))
 
 
-def _check_head_dim(head_dim_qk: int, head_dim_vo: int, backend: str) -> None:
+def _check_head_dim(
+    head_dim_qk: int,
+    head_dim_vo: int,
+    backend: str,
+    dtype_kv: Optional[torch.dtype] = None,
+) -> None:
     """Validate the FA2 prefill head-dimension safety requirements."""
     if head_dim_qk <= 0 or head_dim_vo <= 0:
         raise ValueError(
@@ -228,6 +233,22 @@ def _check_head_dim(head_dim_qk: int, head_dim_vo: int, backend: str) -> None:
                 head_dim_qk, head_dim_vo
             )
         )
+    # For 1-byte KV dtypes (FP8 / packed NVFP4), a 128B swizzle row holds 128
+    # elements (8 b128 slots). Only (64, 64) uses SwizzleMode::k64B; k128B
+    # requires both head_dim_qk and head_dim_vo to be multiples of 128.
+    if dtype_kv is not None and dtype_kv.itemsize == 1:
+        if not (
+            (head_dim_qk == 64 and head_dim_vo == 64)
+            or (head_dim_qk % 128 == 0 and head_dim_vo % 128 == 0)
+        ):
+            raise ValueError(
+                "FA2 prefill with 1-byte KV dtype ({}) requires (head_dim_qk, "
+                "head_dim_vo) to be (64, 64) or both multiples of 128, got "
+                "({}, {}). Other dims break k128B swizzle bijectivity and "
+                "produce_kv stride stepping.".format(
+                    dtype_kv, head_dim_qk, head_dim_vo
+                )
+            )
     # KernelTraits tiles the output in chunks of at most 256 dims, and a chunk
     # must divide head_dim_vo; other sizes fail to compile.
     if head_dim_vo > 256 and head_dim_vo % 256 != 0:
