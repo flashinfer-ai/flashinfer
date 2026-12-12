@@ -1659,15 +1659,17 @@ def test_trtllm_gen_sparse_mla_swa_topk_lens_dispatch(
         with pytest.raises(ValueError, match=r"swa_topk_lens.*\[1, 128\]"):
             run(swa_topk_lens=torch.full_like(swa, value))
     if not padded and backend == "trtllm-gen":
-        # The mock never reads Q or writes output, so broadcast one row of each.
+        # The mock never reads Q or writes output. Broadcast Q and keep the
+        # preallocated output uninitialized and contiguous.
         counters = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
             65536, 8, 1, query.device
         )
+        boundary_out = query.new_empty((65536, *query.shape[-2:]))
 
         def run_rows(rows):
             run(
                 query=query[:1].expand(rows, -1, -1),
-                out=query[1:2].expand(rows, -1, -1),
+                out=boundary_out[:rows],
                 cum_seq_lens_q=seq.new_tensor([0, rows]),
                 max_q_len=rows,
                 sparse_indices=seq.new_empty((rows, 128)),
@@ -1686,6 +1688,39 @@ def test_trtllm_gen_sparse_mla_swa_topk_lens_dispatch(
     unchecked = torch.zeros_like(swa)
     run(swa_topk_lens=unchecked)
     assert ffi.call_args.args[9].data_ptr() == unchecked.data_ptr()
+
+
+def test_trtllm_gen_sparse_mla_swa_topk_lens_partial_dense_out(monkeypatch):
+    op = Mock()
+    monkeypatch.setattr(mla_core, "get_compute_capability", lambda _: (10, 3))
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda _: 1)
+    monkeypatch.setattr(mla_core, "get_trtllm_gen_fmha_module", lambda: op)
+    monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "0")
+    query = torch.empty((2, 2, 8, 512), dtype=torch.bfloat16)
+    kwargs = _row_swa_inputs(query, 3)
+    kwargs["swa_topk_lens"] = torch.tensor([1, 2, 128], dtype=torch.int32)
+
+    def write_output(out, *_):
+        out.fill_(7)
+
+    ffi = op.trtllm_paged_attention_decode_sparse_mla_dsv4
+    ffi.side_effect = write_output
+    out = torch.full_like(query, -99)
+    result = trtllm_batch_decode_sparse_mla_dsv4(**kwargs, out=out)
+    assert result.shape == (3, 8, 512)
+    assert result.data_ptr() == out.data_ptr()
+    assert (out.flatten(0, 1)[:3] == 7).all()
+    assert (out[1, 1] == -99).all()
+    ffi.assert_called_once()
+
+    ffi.reset_mock()
+    for strided_out in (
+        torch.empty((2, 3, 8, 512), dtype=query.dtype)[:, :2],
+        torch.empty((2, 2, 8, 1024), dtype=query.dtype)[..., ::2],
+    ):
+        with pytest.raises(ValueError, match="out must be contiguous"):
+            trtllm_batch_decode_sparse_mla_dsv4(**kwargs, out=strided_out)
+    ffi.assert_not_called()
 
 
 @pytest.mark.parametrize("num_heads", (8, 64, 128))

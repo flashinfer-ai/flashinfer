@@ -2186,6 +2186,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         ``ValueError`` only with ``FLASHINFER_VALIDATE_INPUTS=1`` outside
         CUDA graph capture.
         Optional ``seq_lens`` is checked against the original request batch.
+        A preallocated ``out`` must be contiguous in this mode.
         With trailing query padding, only the metadata prefix is dispatched
         and returned as a flattened view.
     extra_sparse_indices : Optional[torch.Tensor]
@@ -2850,6 +2851,9 @@ def trtllm_batch_decode_sparse_mla_dsv4(
             out_shape=tuple(expected_out_shape),
             enable_pdl=bool(enable_pdl),
         )
+
+    if swa_topk_lens is not None and not out.is_contiguous():
+        raise ValueError("out must be contiguous for TRTLLM-GEN with swa_topk_lens")
 
     primary_kv_cache = compressed_kv_cache
     # Padded DP/MTP batches: ``query``/``out`` may carry more rows than the
