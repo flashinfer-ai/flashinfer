@@ -643,7 +643,8 @@ def test_eager_batch_grows_past_its_class():
     )
     for qs, ks in (
         ([48, 64, 17], [9000, 8600, 8200]),
-        ([64] * 17, [8192 + 29 * i for i in range(17)]),
+        # Past 16 requests, D128 auto needs a query longer than 64 to stay on cuDNN.
+        ([64] * 16 + [80], [8192 + 29 * i for i in range(17)]),
     ):
         args, kwargs, q, _ = _short_chunk_step(
             qs, ks, page, hq, hk, dim, dtype, indices
