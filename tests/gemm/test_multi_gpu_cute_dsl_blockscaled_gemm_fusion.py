@@ -343,3 +343,186 @@ if __name__ == "__main__":
         _run_blockscaled_gemm_case(batch_size)
     # WAR for https://github.com/pytorch/pytorch/issues/162429
     os._exit(0)
+
+
+def test_scalar_clamped_relu2_runtime_limit_with_and_without_scale_folding():
+    """Check the scalar MoE epilogue for FP32 and scale-folded MXFP8 output.
+
+    Requires nvidia-cutlass-dsl and one SM100 GPU per torchrun rank; the
+    module's dist_setup fixture initializes NCCL. Both specializations reuse
+    a compiled launch while the runtime clamp limit changes.
+    """
+    if not is_cute_dsl_available():
+        pytest.skip("Requires nvidia-cutlass-dsl")
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    if torch.cuda.get_device_capability(device) != (10, 0):
+        pytest.skip("Requires an SM100 GPU")
+
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.runtime import make_ptr
+
+    from flashinfer.fused_moe.cute_dsl.blackwell.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
+        BlockScaledContiguousGatherGroupedGemmKernel,
+    )
+    from flashinfer.tllm_enums import ActivationType
+
+    original_m, tile_m, n, k = 128, 128, 128, 256
+    num_experts, top_k, sf_vec_size = 2, 2, 32
+    permuted_m = num_experts * tile_m
+    input_levels = torch.tensor(
+        [-2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0], device=device
+    )
+    weight_levels = torch.tensor(
+        [-2.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0, 4.0], device=device
+    )
+    activations = (
+        input_levels.repeat(original_m // input_levels.numel())
+        .reshape(original_m, 1)
+        .expand(original_m, k)
+        .contiguous()
+        .to(torch.float8_e4m3fn)
+    )
+    weights = (
+        weight_levels.repeat(n // weight_levels.numel())
+        .reshape(1, n, 1)
+        .expand(num_experts, n, k)
+        .contiguous()
+        .to(torch.float8_e4m3fn)
+    )
+    activation_scales = torch.full(
+        (original_m, k // sf_vec_size), 127, dtype=torch.uint8, device=device
+    )
+    weight_scales = torch.full(
+        (num_experts, n, k // sf_vec_size),
+        127,
+        dtype=torch.uint8,
+        device=device,
+    )
+    alpha = torch.tensor([1.0 / k, 0.5 / k], dtype=torch.float32, device=device)
+    expert_ids = torch.arange(num_experts, dtype=torch.int32, device=device)
+    row_limits = torch.tensor([tile_m, permuted_m], dtype=torch.int32, device=device)
+    token_ids = torch.arange(original_m, dtype=torch.int32, device=device)
+    token_mapping = torch.cat(
+        (token_ids.flip(0) * top_k, token_ids.roll(17) * top_k + 1)
+    )
+    tile_count = torch.tensor([num_experts], dtype=torch.int32, device=device)
+    clamp_limit = torch.ones(1, dtype=torch.float32, device=device)
+    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+
+    projected_rows = []
+    for expert_idx in range(num_experts):
+        expanded_ids = token_mapping[expert_idx * tile_m : (expert_idx + 1) * tile_m]
+        gathered_ids = (expanded_ids // top_k).long()
+        projected_rows.append(
+            (activations[gathered_ids].float() @ weights[expert_idx].float().T)
+            * alpha[expert_idx]
+        )
+    reference_logits = torch.cat(projected_rows, dim=0)
+
+    def pointer(tensor, element_type):
+        return make_ptr(
+            element_type,
+            tensor.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+
+    for output_dtype, output_element_type, quantized in (
+        (torch.float32, cutlass.Float32, False),
+        (torch.float8_e4m3fn, cutlass.Float8E4M3FN, True),
+    ):
+        output = torch.empty((permuted_m, n), dtype=output_dtype, device=device)
+        output_scales = (
+            torch.empty(
+                permuted_m * n // sf_vec_size * num_experts,
+                dtype=torch.uint8,
+                device=device,
+            )
+            if quantized
+            else None
+        )
+        gemm = BlockScaledContiguousGatherGroupedGemmKernel(
+            sf_vec_size=sf_vec_size,
+            mma_tiler_mn=(tile_m, n),
+            cluster_shape_mn=(1, 1),
+            vectorized_f32=False,
+            topk=top_k,
+            enable_pdl=False,
+            activation_type=ActivationType.ClampedRelu2.value,
+            gated=False,
+        )
+        arguments = (
+            pointer(activations, cutlass.Float8E4M3FN),
+            pointer(weights, cutlass.Float8E4M3FN),
+            pointer(activation_scales, cutlass.Float8E8M0FNU),
+            pointer(weight_scales, cutlass.Float8E8M0FNU),
+            pointer(output, output_element_type),
+            pointer(output_scales, cutlass.Float8E8M0FNU) if quantized else None,
+            pointer(alpha, cutlass.Float32),
+            pointer(expert_ids, cutlass.Int32),
+            pointer(row_limits, cutlass.Int32),
+            pointer(token_mapping, cutlass.Int32),
+            pointer(tile_count, cutlass.Int32),
+            None,
+            None,
+            pointer(clamp_limit, cutlass.Float32),
+            None,
+            cutlass.Int64(original_m),
+            cutlass.Int64(permuted_m),
+            cutlass.Int64(n),
+            cutlass.Int64(k),
+            cutlass.Int64(num_experts),
+            tile_m,
+            sf_vec_size,
+            1,
+            stream,
+        )
+        launch = cute.compile(gemm.wrapper, *arguments)
+
+        for limit_value in (1.0, 4.0):
+            clamp_limit.fill_(limit_value)
+            output.view(torch.uint8).fill_(255)
+            if quantized:
+                output_scales.fill_(255)
+            launch(*arguments)
+            torch.cuda.synchronize(device)
+
+            expected = (
+                (limit_value * torch.tanh(reference_logits / limit_value))
+                .clamp_min(0.0)
+                .square()
+            )
+            actual = output.float()
+            if quantized:
+                scale_count = permuted_m * n // sf_vec_size
+                actual_codes = (
+                    output_scales[:scale_count]
+                    .reshape(permuted_m // 128, n // (4 * sf_vec_size), 32, 4, 4)
+                    .permute(0, 3, 2, 1, 4)
+                    .reshape(permuted_m, n // sf_vec_size)
+                )
+                block_amax = expected.reshape(
+                    permuted_m, n // sf_vec_size, sf_vec_size
+                ).amax(dim=-1)
+                expected_codes = torch.where(
+                    block_amax > 0,
+                    (torch.ceil(torch.log2(block_amax / 448.0)) + 127).clamp(0, 254),
+                    0,
+                ).to(torch.uint8)
+                torch.testing.assert_close(
+                    actual_codes, expected_codes, atol=0, rtol=0
+                )
+                actual = (
+                    actual.reshape(permuted_m, n // sf_vec_size, sf_vec_size)
+                    * torch.exp2(actual_codes.float() - 127).unsqueeze(-1)
+                ).reshape(permuted_m, n)
+                torch.testing.assert_close(actual, expected, atol=2e-6, rtol=7e-2)
+            else:
+                torch.testing.assert_close(actual, expected, atol=1e-6, rtol=2e-3)
+
+            assert torch.isfinite(actual).all()
+            assert (actual >= 0).all()
+            assert torch.count_nonzero(actual[expected == 0]).item() == 0
+
