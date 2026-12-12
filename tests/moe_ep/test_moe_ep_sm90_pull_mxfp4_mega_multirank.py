@@ -489,6 +489,8 @@ def _run_raw_oracle(
     capture_graph=False,
     fc2_act_scale_k=K64,
     expected_row_store=None,
+    expected_fc1_pipeline=None,
+    expected_split_fc2_n128=None,
     activation="swiglu",
     unfinalized=False,
     weights_before_fc2=False,
@@ -695,6 +697,13 @@ def _run_raw_oracle(
             kernel = workspace._frontend._mega.kernel
             if expected_row_store is not None:
                 assert kernel.epilogue._fc2_row_stores is expected_row_store
+            if expected_split_fc2_n128 is not None:
+                if expected_split_fc2_n128 and expected_row_store is False:
+                    # The split depends on layout eligibility even with row stores off.
+                    assert kernel.fc2_row_store_blocker() is None
+                assert kernel._split_fc2_n128 is expected_split_fc2_n128
+            if expected_fc1_pipeline is not None:
+                assert kernel._fc1_two_group_pipeline is expected_fc1_pipeline
             token_comm = kernel.token_comm
             assert token_comm.pull_batch == tactic.get("dispatch_pull_batch", 1)
             assert token_comm.pull_rotate == tactic.get("dispatch_pull_rotate", False)
@@ -1244,6 +1253,7 @@ def test_moe_ep_sm90_pull_mxfp4_local_optimizations_independent_oracle(
         (128, (2, 1, 1), False, 129, 64, True),
         (128, (1, 2, 1), True, 383, 64, True),
         (128, (2, 1, 1), False, 129, 128, True),
+        (128, (2, 1, 1), False, 129, 128, False),
         (128, (1, 2, 1), True, 383, 128, True),
     ],
 )
@@ -1271,6 +1281,8 @@ def test_mxfp4_folded_k256_row_store(
         tactic=tactic,
         fc2_act_scale_k=scale_k,
         expected_row_store=row_store,
+        expected_fc1_pipeline=True,
+        expected_split_fc2_n128=width == 128,
     )
 
 
@@ -1299,7 +1311,13 @@ def test_mxfp4_decode_k256_fc1_pipeline(monkeypatch, width, hidden, rows):
         dispatch_choose_unroll=0,
         dispatch_count_loop=True,
     )
-    _run_raw_oracle("cross_rank", tactic=tactic, fc2_act_scale_k=128)
+    _run_raw_oracle(
+        "cross_rank",
+        tactic=tactic,
+        fc2_act_scale_k=128,
+        expected_fc1_pipeline=True,
+        expected_split_fc2_n128=False,
+    )
 
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
