@@ -2144,3 +2144,94 @@ def test_cute_dsl_decode_paged_wrapper_multi_token_long_context(reduction, dtype
     for _ in range(10):
         out = wrapper.run(q, k_cache, v_cache)
         torch.testing.assert_close(out, ref, rtol=5e-3, atol=5e-3)
+
+
+def test_batch_invariant_cute_f32_rcp_signed_ftz_boundaries():
+    """Check reciprocal FTZ semantics; requires Blackwell CUDA and CuTe DSL.
+
+    Inherits this module's SM100a-compatible GPU and compiler guards.
+    """
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    from flashinfer.batch_invariant.fp_interface.cute import CuteF32
+
+    cuda = pytest.importorskip("cuda.bindings.driver")
+
+    @cute.kernel
+    def reciprocal_kernel(source: cute.Tensor, destination: cute.Tensor):
+        thread_index, _, _ = cute.arch.thread_idx()
+        if thread_index < cute.size(source):
+            destination[thread_index] = CuteF32.rcp(source[thread_index])
+
+    @cute.jit
+    def launch_reciprocal(
+        source: cute.Tensor, destination: cute.Tensor, stream: cuda.CUstream
+    ):
+        reciprocal_kernel(source, destination).launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+        )
+
+    smallest_subnormal = 2.0**-149
+    smallest_normal = 2.0**-126
+    largest_subnormal = smallest_normal - smallest_subnormal
+    source_values = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            float("inf"),
+            -float("inf"),
+            smallest_subnormal,
+            -smallest_subnormal,
+            largest_subnormal,
+            -largest_subnormal,
+            2.0**127,
+            -(2.0**127),
+            smallest_normal,
+            -smallest_normal,
+            2.0**126,
+            -(2.0**126),
+            3.0,
+            -3.0,
+            0.5,
+            -0.5,
+            2.0,
+            -2.0,
+        ],
+        dtype=torch.float32,
+        device="cpu",
+    )
+    source_device = source_values.to(DEVICE)
+    destination_device = torch.full_like(source_device, float("nan"))
+    source_cute = from_dlpack(source_device, assumed_align=16)
+    destination_cute = from_dlpack(destination_device, assumed_align=16)
+    stream = cuda.CUstream(torch.cuda.current_stream(DEVICE).cuda_stream)
+    compiled = cute.compile(
+        launch_reciprocal, source_cute, destination_cute, stream
+    )
+    compiled(source_cute, destination_cute, stream)
+    actual = destination_device.cpu()
+
+    expected_special = torch.tensor(
+        [
+            float("inf"),
+            -float("inf"),
+            0.0,
+            -0.0,
+            float("inf"),
+            -float("inf"),
+            float("inf"),
+            -float("inf"),
+            0.0,
+            -0.0,
+        ],
+        dtype=torch.float32,
+        device="cpu",
+    )
+    assert torch.equal(
+        actual[:10].view(torch.int32), expected_special.view(torch.int32)
+    )
+    torch.testing.assert_close(
+        actual[10:], source_values[10:].reciprocal(), rtol=2.0**-22, atol=0
+    )
+
