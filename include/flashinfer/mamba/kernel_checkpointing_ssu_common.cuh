@@ -49,6 +49,21 @@ constexpr unsigned int MASK_ALL_LANES = 0xFFFFFFFFu;
 constexpr unsigned int num_bits_uint32 = 32u;
 }  // namespace constants
 
+// Programmatic dependent launch. griddepcontrol needs sm_90+; on older targets
+// the launch attribute has no effect and stream order already serializes the
+// kernels, so both helpers compile to nothing there.
+__device__ __forceinline__ void gdc_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+}
+
+__device__ __forceinline__ void gdc_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 // Element offset of a slot's ring_start / prev_num_accepted: 32-bit operands,
 // 64-bit product (slot * stride can exceed 2^31).  The host checks that the
 // stride fits in int32; cache slots are << 2^31.  The tracker loads sit on the
@@ -534,13 +549,92 @@ template <typename T>
 struct has_decay<T, std::void_t<decltype(std::declval<T&>().decay[0])>> : std::true_type {};
 }  // namespace detail
 
-template <int NPREDICTED, typename SmemT>
-__device__ __forceinline__ void compute_cumAdt(SmemT& smem, int lane, float A_val) {
+// Draft-tree ancestor mask of new row `lane` (0 for lanes past seq_len): bit c
+// is set iff new row c is row `lane` or one of its ancestors.  Bits above `lane`
+// are dropped and bit `lane` is set, so a stray high bit or a missing own bit
+// cannot reach the output.  Only TREE_MASK modules call this (the host refuses
+// tree masks under varlen, so seq indexes the (batch, NPREDICTED) mask
+// directly).  Like dt, the mask is read before the PDL wait: it must not be
+// produced by the immediately preceding kernel.
+template <int NPREDICTED>
+__device__ __forceinline__ uint32_t load_tree_mask_row(CheckpointingSsuParams const& params,
+                                                       int seq, int lane, int seq_len) {
+  if (lane >= seq_len) return 0u;
+  auto const* __restrict__ tree_mask = reinterpret_cast<uint32_t const*>(params.tree_mask);
+  uint32_t const own = 1u << lane;
+  return (__ldg(&tree_mask[(int64_t)seq * NPREDICTED + lane]) & (own - 1u)) | own;
+}
+
+// Steps of an inclusive scan over n lanes: ceil(log2(n)).
+constexpr int scan_steps(int n) {
+  int steps = 0;
+  for (int offset = 1; offset < n; offset *= 2) ++steps;
+  return steps;
+}
+
+// Pointer-jumping plan of the draft-tree cumAdt scan.  It depends on the tree
+// only, not on the head, so the two-kernel precompute builds it once for all its
+// heads.  src[k] is the lane whose partial sum this lane adds in step k (its
+// 2^k-th ancestor), or the lane itself (nothing to add) once the root is passed.
+// A row's parent is its highest ancestor bit below its own bit; a lane without a
+// row (mask 0) has no parent.
+template <int NPREDICTED>
+struct TreeScanPlan {
+  static_assert(NPREDICTED <= 32, "a tree mask holds one bit per new row in 32 bits");
+  static constexpr int STEPS = scan_steps(NPREDICTED);
+  int src[STEPS > 0 ? STEPS : 1];
+};
+
+template <int NPREDICTED>
+__device__ __forceinline__ TreeScanPlan<NPREDICTED> make_tree_scan_plan(uint32_t tree_mask_row,
+                                                                        int lane) {
+  constexpr int STEPS = TreeScanPlan<NPREDICTED>::STEPS;
+  TreeScanPlan<NPREDICTED> plan{};
+  uint32_t const ancestors = tree_mask_row & ((1u << lane) - 1u);
+  int parent = ancestors ? 31 - __clz(static_cast<int>(ancestors)) : -1;
+#pragma unroll
+  for (int k = 0; k < STEPS; ++k) {
+    int const src = parent < 0 ? lane : parent;
+    plan.src[k] = src;
+    if (k + 1 < STEPS) {  // the last step's jump is never used
+      int const src_parent = __shfl_sync(constants::MASK_ALL_LANES, parent, src);
+      if (parent >= 0) parent = src_parent;
+    }
+  }
+  return plan;
+}
+
+// Tree form of the cumAdt scan: returns the sum of `val` over row `lane` and its
+// ancestors, one shuffle per step like the chain scan.  For a chain (parent =
+// row - 1) every step adds the same operands in the same order as the
+// Hillis-Steele scan, so a chain mask reproduces it bit for bit.  All 32 lanes
+// join the shuffles.
+template <int NPREDICTED>
+__device__ __forceinline__ float tree_path_scan(float val, TreeScanPlan<NPREDICTED> const& plan,
+                                                int lane) {
+#pragma unroll
+  for (int k = 0; k < TreeScanPlan<NPREDICTED>::STEPS; ++k) {
+    float const other = __shfl_sync(constants::MASK_ALL_LANES, val, plan.src[k]);
+    if (plan.src[k] != lane) val += other;  // src < lane iff an ancestor is left
+  }
+  return val;
+}
+
+// TREE_MASK (default false = chain): scan along each row's root path in the draft
+// tree instead; `tree_mask_row` is this lane's row mask (load_tree_mask_row).
+template <int NPREDICTED, bool TREE_MASK = false, typename SmemT>
+__device__ __forceinline__ void compute_cumAdt(SmemT& smem, int lane, float A_val,
+                                               uint32_t tree_mask_row = 0) {
   float val = (lane < NPREDICTED) ? A_val * smem.dt_proc[lane] : 0.f;
-  // Inclusive prefix sum (Hillis-Steele)
-  for (int offset = 1; offset < NPREDICTED; offset *= 2) {
-    float other = __shfl_up_sync(constants::MASK_ALL_LANES, val, offset);
-    if (lane >= offset) val += other;
+  if constexpr (TREE_MASK) {
+    val =
+        tree_path_scan<NPREDICTED>(val, make_tree_scan_plan<NPREDICTED>(tree_mask_row, lane), lane);
+  } else {
+    // Inclusive prefix sum (Hillis-Steele)
+    for (int offset = 1; offset < NPREDICTED; offset *= 2) {
+      float other = __shfl_up_sync(constants::MASK_ALL_LANES, val, offset);
+      if (lane >= offset) val += other;
+    }
   }
   if (lane < NPREDICTED) {
     smem.cumAdt[lane] = val;
@@ -560,7 +654,7 @@ __device__ __forceinline__ void compute_cumAdt(SmemT& smem, int lane, float A_va
 // two-kernel main runs its own in-register recompute (warp_scan_old_cumAdt).
 __device__ __forceinline__ void load_old_dt_cumAdt(CheckpointingSsuParams const& params, int lane,
                                                    int64_t cache_slot, int ring_start, int head,
-                                                   int count, float A_val,
+                                                   int count, int live_count, float A_val,
                                                    float* __restrict__ dt_dst,
                                                    float* __restrict__ ca_dst) {
   auto const* __restrict__ dt_cache_ptr = reinterpret_cast<float const*>(params.dt_cache);
@@ -570,7 +664,7 @@ __device__ __forceinline__ void load_old_dt_cumAdt(CheckpointingSsuParams const&
       cache_slot * params.dt_cache_stride_seq + (int64_t)(head * (int)params.dt_cache_stride_head);
   int ring_row = ring_start + lane;
   if (ring_row >= params.ring_buffer_len) ring_row -= params.ring_buffer_len;
-  float dt_v = (lane < count) ? dt_cache_ptr[dt_base + ring_row] : 0.f;
+  float dt_v = (lane < count && lane < live_count) ? dt_cache_ptr[dt_base + ring_row] : 0.f;
   // Inclusive scan over the first 16 lanes (count ≤ MAX_WINDOW ≤ 16).
   float scan = dt_v;
 #pragma unroll
@@ -622,11 +716,11 @@ __device__ __forceinline__ void load_old_dt_cumAdt(CheckpointingSsuParams const&
 // and the dt/scalar lane predicate so trailing rows past `seq_len` ZFILL to
 // zero in smem.
 template <typename input_t, typename dt_t, typename state_t, int NPREDICTED, int MAX_WINDOW,
-          int DIM, int D_PER_CTA, int DSTATE, int NUM_WARPS, typename SmemT>
+          int DIM, int D_PER_CTA, int DSTATE, int NUM_WARPS, bool TREE_MASK = false, typename SmemT>
 __device__ __forceinline__ void load_pre_pdl_wait_data(
     SmemT& smem, CheckpointingSsuParams const& params, int lane, int warp, int d_tile, int head,
-    int group_idx, int64_t cache_slot, int ring_start, float A_val, float dt_bias_val,
-    int64_t dt_seq_base, int64_t z_seq_base, int seq_len) {
+    int group_idx, int64_t cache_slot, int ring_start, int prev_k, float A_val, float dt_bias_val,
+    int64_t dt_seq_base, int64_t z_seq_base, int seq_len, uint32_t tree_mask_row = 0) {
   constexpr int INPUT_PACK = 16 / sizeof(input_t);  // 8 for bf16
   static_assert(DSTATE % INPUT_PACK == 0, "DSTATE must be divisible by input pack size");
   static_assert(D_PER_CTA % INPUT_PACK == 0, "D_PER_CTA must be divisible by input pack size");
@@ -677,13 +771,13 @@ __device__ __forceinline__ void load_pre_pdl_wait_data(
   // deterministic.  VALID_ROWS = MAX_WINDOW (cache rows). ──
   load_ring_tile_async<OldBShape, MAX_WINDOW>(smem.old_B, old_B_ptr + oB_base,
                                               (int)params.B_cache_stride_pos, lane, ring_start,
-                                              params.ring_buffer_len);
+                                              params.ring_buffer_len, prev_k);
 
   // ── old_x: redundant on all 4 warps (small, simpler than partitioning).
   // VALID_ROWS = MAX_WINDOW (cache rows). ──
   load_ring_tile_async<OxShape, MAX_WINDOW>(smem.old_x, old_x_ptr + ox_base,
                                             (int)params.x_cache_stride_pos, lane, ring_start,
-                                            params.ring_buffer_len);
+                                            params.ring_buffer_len, prev_k);
 
   // ── z: W3 only (Phase-2 read, final __syncthreads makes it visible).
   // Sourced from in_proj — not from conv1d — so safe to issue pre-wait. ──
@@ -708,8 +802,8 @@ __device__ __forceinline__ void load_pre_pdl_wait_data(
   // dt_proc: load up to NPREDICTED lanes (new-token scalars from in_proj).
   // Synchronous LDG + plain smem stores — no cp.async.  Writes from 4
   // warps to the same slots are idempotent (same payloads). ──
-  load_old_dt_cumAdt(params, lane, cache_slot, ring_start, head, MAX_WINDOW, A_val, smem.old_dt,
-                     smem.old_cumAdt);
+  load_old_dt_cumAdt(params, lane, cache_slot, ring_start, head, MAX_WINDOW, prev_k, A_val,
+                     smem.old_dt, smem.old_cumAdt);
   // dt → softplus → smem.dt_proc.  Under varlen the active lane range is
   // `[0, seq_len)`; lanes `[seq_len, NPREDICTED)` are left uninitialized —
   // `compute_cumAdt` will scan over them and produce garbage in the
@@ -731,7 +825,7 @@ __device__ __forceinline__ void load_pre_pdl_wait_data(
   // cumAdt = cumsum(A * dt_proc) — warp-local Hillis-Steele shuffle.  Each
   // of the 4 warps runs the same reduction on identical inputs (dt_proc
   // just written above) and writes the same smem.cumAdt slots.
-  compute_cumAdt<NPREDICTED>(smem, lane, A_val);
+  compute_cumAdt<NPREDICTED, TREE_MASK>(smem, lane, A_val, tree_mask_row);
 }
 
 // Post-wait half.  Issues cp.async for conv1d outputs (x, B, C) and drains
@@ -813,11 +907,12 @@ __device__ __forceinline__ void load_post_pdl_wait_data(SmemT& smem,
 // cache-load-during-wait overlap dominates; when not paired, the split is
 // pure overhead (gdc_wait is a no-op, but the cp.async are delayed).
 template <typename input_t, typename dt_t, typename state_t, int NPREDICTED, int MAX_WINDOW,
-          int DIM, int D_PER_CTA, int DSTATE, int NUM_WARPS, typename SmemT>
+          int DIM, int D_PER_CTA, int DSTATE, int NUM_WARPS, bool TREE_MASK = false, typename SmemT>
 __device__ __forceinline__ void load_data(SmemT& smem, CheckpointingSsuParams const& params,
                                           int lane, int warp, int d_tile, int head, int group_idx,
-                                          int64_t cache_slot, int ring_start, float A_val,
-                                          float dt_bias_val, int64_t outer, int seq_len) {
+                                          int64_t cache_slot, int ring_start, int prev_k,
+                                          float A_val, float dt_bias_val, int64_t outer,
+                                          int seq_len, uint32_t tree_mask_row = 0) {
   constexpr int INPUT_PACK = 16 / sizeof(input_t);  // 8 for bf16
   static_assert(DSTATE % INPUT_PACK == 0, "DSTATE must be divisible by input pack size");
   static_assert(D_PER_CTA % INPUT_PACK == 0, "D_PER_CTA must be divisible by input pack size");
@@ -872,10 +967,10 @@ __device__ __forceinline__ void load_data(SmemT& smem, CheckpointingSsuParams co
 
   load_ring_tile_async<OldBShape, MAX_WINDOW>(smem.old_B, old_B_ptr + oB_base,
                                               (int)params.B_cache_stride_pos, lane, ring_start,
-                                              params.ring_buffer_len);
+                                              params.ring_buffer_len, prev_k);
   load_ring_tile_async<OxShape, MAX_WINDOW>(smem.old_x, old_x_ptr + ox_base,
                                             (int)params.x_cache_stride_pos, lane, ring_start,
-                                            params.ring_buffer_len);
+                                            params.ring_buffer_len, prev_k);
 
   if (warp == 2) {
     load_tile_async<XShape, NPREDICTED>(smem.x, x_ptr + x_base, params.x_stride_token, lane,
@@ -888,8 +983,8 @@ __device__ __forceinline__ void load_data(SmemT& smem, CheckpointingSsuParams co
   }
 
   // ── Scalar loads (overlap with cp.async) + cumAdt cumsum ──
-  load_old_dt_cumAdt(params, lane, cache_slot, ring_start, head, MAX_WINDOW, A_val, smem.old_dt,
-                     smem.old_cumAdt);
+  load_old_dt_cumAdt(params, lane, cache_slot, ring_start, head, MAX_WINDOW, prev_k, A_val,
+                     smem.old_dt, smem.old_cumAdt);
   int64_t const dt_seq_base_local = outer * params.dt_stride_seq + head;
   if (lane < seq_len) {
     float dt_val = toFloat(dt_ptr[dt_seq_base_local + (int64_t)lane * params.dt_stride_token]);
@@ -897,7 +992,7 @@ __device__ __forceinline__ void load_data(SmemT& smem, CheckpointingSsuParams co
     if (params.dt_softplus) dt_val = thresholded_softplus(dt_val);
     smem.dt_proc[lane] = dt_val;
   }
-  compute_cumAdt<NPREDICTED>(smem, lane, A_val);
+  compute_cumAdt<NPREDICTED, TREE_MASK>(smem, lane, A_val, tree_mask_row);
 
   __pipeline_commit();
   __pipeline_wait_prior(0);
@@ -915,9 +1010,11 @@ __device__ __forceinline__ void load_data(SmemT& smem, CheckpointingSsuParams co
 // `j <= t && t < seq_len && j < seq_len` then folds to today's SASS.
 // Varlen passes the per-sequence `seq_len ≤ NPREDICTED`; rows/cols past it
 // get zeroed so downstream matmul-4 / chain matmul-3 see zeros there.
-template <typename input_t, int NPREDICTED, int DSTATE, typename SmemT>
+// TREE_MASK: row t keeps column j iff j is t or an ancestor of t (bit j of row
+// t's mask, read from lane t's `tree_mask_row`) instead of iff j <= t.
+template <typename input_t, int NPREDICTED, int DSTATE, bool TREE_MASK = false, typename SmemT>
 __device__ __forceinline__ void compute_CB_scaled_2warp(SmemT& smem, int warp, int lane,
-                                                        int seq_len) {
+                                                        int seq_len, uint32_t tree_mask_row = 0) {
   using namespace cute;
 
   constexpr int NPREDICTED_PAD_MMA_M = SmemT::NPREDICTED_PAD_MMA_M;
@@ -1027,12 +1124,26 @@ __device__ __forceinline__ void compute_CB_scaled_2warp(SmemT& smem, int warp, i
                                    make_coord(_0{}, warp));
   Tensor smem_CB_part = thr_mma.partition_C(smem_CB_half);
 
+  // TREE_MASK: the m16n8 C-fragment holds two rows per thread — elements {0,1} on
+  // row id_part(0), {2,3} on row id_part(2) (8 below) — so fetch those two row
+  // masks once, outside the store loop.
+  static_assert(size(decltype(frag_acc){}) == 4, "one m16n8 C-fragment per thread");
+  [[maybe_unused]] uint32_t row_mask_lo = 0, row_mask_hi = 0;
+  if constexpr (TREE_MASK) {
+    row_mask_lo = __shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, get<0>(id_part(0)));
+    row_mask_hi = __shfl_sync(constants::MASK_ALL_LANES, tree_mask_row, get<0>(id_part(2)));
+  }
+
 #pragma unroll
   for (int i = 0; i < size(frag_acc); ++i) {
     int t = get<0>(id_part(i));
     int j = warp * N_HALF + get<1>(id_part(i));
+    bool on_path = j <= t;
+    if constexpr (TREE_MASK) {
+      on_path = (((i & 2) ? row_mask_hi : row_mask_lo) >> j) & 1u;
+    }
     float val;
-    if (j <= t && t < seq_len && j < seq_len) {
+    if (on_path && t < seq_len && j < seq_len) {
       val = frag_acc(i) * __expf(smem.cumAdt[t] - smem.cumAdt[j]) * smem.dt_proc[j];
     } else {
       val = 0.f;

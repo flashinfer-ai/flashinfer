@@ -39,6 +39,7 @@ def route(
     sms=132,
     name="NVIDIA H100 80GB HBM3",
     available=True,
+    engine=True,
     dtype=torch.bfloat16,
     **changes,
 ):
@@ -46,6 +47,7 @@ def route(
     monkeypatch.setattr(fp, "get_device_sm_count", lambda device: sms)
     monkeypatch.setattr(fp, "get_device_name", lambda device: name)
     monkeypatch.setattr(fp, "_cudnn_supports_paged_auto", lambda: available)
+    monkeypatch.setattr(fp, "_cudnn_has_hopper_d256_prefill_engine", lambda: engine)
     args = dict(
         device=torch.device("cpu"),
         layout="HND",
@@ -101,17 +103,12 @@ def test_noncausal_keeps_its_qualified_storage_domain(
 @pytest.mark.parametrize("batch", [1, 4, 32])
 @pytest.mark.parametrize("group", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("hq", [16, 32, 48])
-@pytest.mark.parametrize(
-    "q,expected", [(63, False), (64, False), (65, True), (129, True)]
-)
-def test_provider_boundary_and_group_transfer(
-    dtype, monkeypatch, batch, group, hq, q, expected
-):
+@pytest.mark.parametrize("q", [16, 31, 32, 64, 65, 129])
+def test_short_batches_need_a_group_of_four(dtype, monkeypatch, batch, group, hq, q):
     qs = [q] + [1] * (batch - 1)
-    assert (
-        route(monkeypatch, qs, [16384] * batch, hq=hq, hk=hq // group, dtype=dtype)
-        is expected
-    )
+    assert route(
+        monkeypatch, qs, [16384] * batch, hq=hq, hk=hq // group, dtype=dtype
+    ) is (q > 64 or (group >= 4 and q >= 32))
 
 
 @pytest.mark.parametrize(
@@ -152,7 +149,7 @@ def test_full_prefill_and_mixed_lengths_are_included(
         dict(head_dim_vo=128),
         dict(page_size=8),
         dict(page_size=256),
-        dict(hq=8, hk=2),
+        dict(hq=4, hk=1),
         dict(hq=64, hk=8),
         dict(hk=0),
         dict(hq=32, hk=3),
@@ -202,6 +199,7 @@ def test_no_admission_readback(dtype, monkeypatch, field):
         dict(name="NVIDIA H200 NVL"),
         dict(name="NVIDIA H100 PCIe"),
         dict(available=False),
+        dict(engine=False),
     ],
 )
 def test_h100_evidence_does_not_enable_other_devices(dtype, monkeypatch, hardware):
@@ -291,7 +289,7 @@ def planned_route(
 def test_real_planner_preserves_native_capture_schedules(
     dtype, monkeypatch, captured, q
 ):
-    expected = captured or ("fa2" if q == 64 else "cudnn")
+    expected = captured or "cudnn"
     assert planned_route(monkeypatch, captured=captured, q=q, dtype=dtype) == expected
 
 
@@ -322,15 +320,15 @@ def test_no_cuda_initialization(
     assert not torch.cuda.is_initialized()
 
 
-@pytest.mark.parametrize("kv,expected", [(8097, False), (8098, True)])
+@pytest.mark.parametrize("kv,expected", [(2048, False), (2049, True)])
 def test_actual_work_crossing(dtype, monkeypatch, kv, expected):
     assert route(monkeypatch, [65], [kv], dtype=dtype) is expected
 
 
 def test_actual_work_uses_paired_lengths_not_declared_maxima(dtype, monkeypatch):
-    # Both graphs declare B2/Q129/KV4096, but only one has enough actual work.
-    assert route(monkeypatch, [129, 129], [4096, 4096], dtype=dtype)
-    assert not route(monkeypatch, [129, 1], [4096, 1], dtype=dtype)
+    # Both graphs declare B2/Q129/KV1024, but only one has enough actual work.
+    assert route(monkeypatch, [129, 129], [1024, 1024], dtype=dtype)
+    assert not route(monkeypatch, [129, 1], [1024, 1], dtype=dtype)
 
 
 @pytest.mark.parametrize("field", ["q_dtype", "kv_dtype", "o_dtype"])
@@ -349,19 +347,19 @@ def test_real_planner_mask_transfer_preserves_native_capture(
     ) == (captured or "cudnn")
 
 
-@pytest.mark.parametrize("kv,expected", [(8065, False), (8066, True)])
+@pytest.mark.parametrize("kv,expected", [(2016, False), (2017, True)])
 def test_noncausal_actual_work_crossing(dtype, monkeypatch, kv, expected):
     assert route(monkeypatch, [65], [kv], dtype=dtype, causal=False) is expected
 
 
 def test_noncausal_actual_work_does_not_use_triangular_estimate(dtype, monkeypatch):
-    assert route(monkeypatch, [65], [8066], dtype=dtype, causal=False)
-    assert not route(monkeypatch, [65], [8066], dtype=dtype, causal=True)
+    assert route(monkeypatch, [65], [2017], dtype=dtype, causal=False)
+    assert not route(monkeypatch, [65], [2017], dtype=dtype, causal=True)
 
 
 def test_noncausal_work_uses_paired_lengths(dtype, monkeypatch):
     assert route(monkeypatch, [129, 129], [4096, 4096], dtype=dtype, causal=False)
-    assert not route(monkeypatch, [129, 65], [129, 4096], dtype=dtype, causal=False)
+    assert not route(monkeypatch, [129, 65], [129, 1024], dtype=dtype, causal=False)
 
 
 def test_noncausal_blackwell_does_not_inherit_hopper_admission(dtype, monkeypatch):

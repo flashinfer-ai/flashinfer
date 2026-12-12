@@ -7,6 +7,8 @@ validation unit tests stay in the b12x repo.
 """
 
 from __future__ import annotations
+from types import SimpleNamespace
+
 import torch
 
 from b12x.moe import ep_moe
@@ -189,3 +191,76 @@ def test_binding_replays_with_changed_routes_under_cuda_graph() -> None:
     torch.cuda.synchronize()
 
     torch.testing.assert_close(replayed, binding.output, rtol=0, atol=0)
+
+
+def test_bound_ep_run_narrows_int64_route_ids_with_a_range_check(monkeypatch) -> None:
+    """Prepared EP decode (int64 ids, <= 8 tokens) narrows the ids into its int32
+    workspace. An id outside [0, global experts), such as 1 << 32, is clamped to
+    -1 or the global expert count (both rejected) instead of wrapping to global
+    expert 0 (owned by this rank)."""
+    require_b12x()
+    import b12x.moe.ep_moe._impl as ep_impl
+    import b12x.moe._shared.kernels.w4a16.kernel as w4a16_kernel
+
+    seen = {}
+
+    def fake_run_w4a16_moe(a, prepared, topk_weights, topk_ids, **kwargs):
+        seen["ids"] = topk_ids
+        return kwargs["output"]
+
+    # Only the route-id handling of the bound runner is under test.
+    monkeypatch.setattr(ep_impl, "_prepared_payload_for_runtime", lambda *a, **k: 1)
+    monkeypatch.setattr(w4a16_kernel, "run_w4a16_moe", fake_run_w4a16_moe)
+    expert_map = ep_moe.prepare_expert_map(
+        torch.tensor([0, -1, 1, -1], dtype=torch.int32, device="cuda"),
+        local_num_experts=2,
+        global_num_experts=4,
+    )
+    m, topk, hidden = 4, 2, 128
+    topk_ids = torch.tensor(
+        [[2, 1 << 32], [0, -3], [(1 << 40) + 1, 4], [3, 1]],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    empty = torch.empty(0, device="cuda")
+    binding = ep_impl.EPMoEFP4Binding(
+        a=torch.zeros(m, hidden, dtype=torch.bfloat16, device="cuda"),
+        experts=SimpleNamespace(
+            source_format="modelopt_nvfp4", activation="silu", w13_layout="w13"
+        ),
+        topk_weights=torch.full((m, topk), 0.5, device="cuda"),
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        output=torch.zeros(m, hidden, dtype=torch.bfloat16, device="cuda"),
+        max_tokens=m,
+        num_topk=topk,
+        apply_router_weight_on_input=False,
+        fast_math=True,
+        swiglu_limit=None,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        intermediate_cache13=empty,
+        intermediate_cache2=empty,
+        fc1_c_tmp=empty,
+        fc2_c_tmp=empty,
+        packed_route_indices=empty,
+        block_expert_ids=empty,
+        packed_route_count=empty,
+        expert_offsets=empty,
+        expert_counts=empty,
+        route_ids_i32=torch.full((16,), 7, dtype=torch.int32, device="cuda"),
+        route_ids_i64=torch.full((16,), 7, dtype=torch.int64, device="cuda"),
+        fused_launch=object(),
+        plan=object(),
+    )
+    ep_impl._run_bound_ep_moe(binding)
+    torch.cuda.synchronize()
+    # The narrowing uses only the prepared scratch views: no allocation per run.
+    allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
+    ep_impl._run_bound_ep_moe(binding)
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations
+
+    assert seen["ids"].dtype == torch.int32
+    assert seen["ids"].data_ptr() == binding.route_ids_i32.data_ptr()
+    assert seen["ids"].tolist() == [[2, 4], [0, -1], [4, 4], [3, 1]]

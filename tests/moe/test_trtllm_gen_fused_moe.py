@@ -46,6 +46,8 @@ from tests.moe.trtllm_gen_fused_moe_utils import (
     WeightLayout,
     check_accuracy,
     moe_args,
+    moe_parametrize,
+    one_intermediate_size,
     pack_topk_for_routed_moe,
     routing_reference_renormalize,
     run_moe_test,
@@ -56,7 +58,21 @@ from tests.moe.trtllm_gen_fused_moe_utils import (
     trtllm_fp8_block_scale_routed_moe,
 )
 
-pytestmark = [pytest.mark.long_running, pytest.mark.host_memory_heavy]
+# Peak host RSS 11.6-17.7 GiB on B200/GB200/GB300 (flashinfer-ci nightlies,
+# 2026-12), so this file does not take the host-heavy slot. It runs for
+# 1.5-2.5 h; holding that slot made other host-heavy files wait behind it and
+# left the remaining GPUs idle at the end of the shard.
+pytestmark = pytest.mark.long_running
+
+
+# Regular-lane pairwise covers keep every (quant, weight layout, activation) kernel
+# combination intact and pair it with each routing config and token count.
+_KERNEL_KEYS = ("moe_impl", "weight_processing", "activation_type")
+_KERNEL_KEYS_OA = (
+    "moe_impl",
+    "weight_processing",
+    "activation_type,alpha_value,beta_value,clamp_value",
+)
 
 
 @pytest.fixture(scope="module")
@@ -69,121 +85,121 @@ def cache_permute_indices():
 # Shape fan-out kept minimal (boundary tokens/intermediate only): the quant x
 # weight-layout x activation matrix is the coverage; shape breadth lives in
 # tests/moe/test_unified_moe_fuzz.py.
-@pytest.mark.parametrize("num_tokens", [8, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [1024, 768, 384])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(BF16Moe(), id="BF16xBF16"),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
-            id="FP8_Block_DeepSeek",
-        ),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
-            id="FP8_Block_MxFp8",
-        ),
-        pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
-        pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Sigmoid,
-                "compatible_moe_impls": [
-                    FP8PerTensorMoe,
-                    FP8BlockScaleMoe,
-                    FP4Moe,
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                ],
-                "compatible_intermediate_size": [384, 768, 1024],
-                "enable_autotune": True,
-            },
-            id="Sigmoid_128e_top8",
-        ),
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.TopKSigmoid,
-                "compatible_moe_impls": [
-                    FP8PerTensorMoe,
-                    FP8BlockScaleMoe,
-                    FP4Moe,
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                ],
-                "compatible_intermediate_size": [384, 768, 1024],
-                "enable_autotune": True,
-            },
-            id="TopKSigmoid_128e_top8",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": False,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP8BlockScaleMoe],
-            },
-            id="NoShuffle_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
-                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
-            },
-            id="Shuffled_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.BlockMajorK,
-                "compatible_moe_impls": [
-                    FP8BlockScaleMoe,
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                ],
-                "compatible_gemm_backends": [
-                    MoeGemmBackend.TRTLLM,
-                    MoeGemmBackend.PRIMS_TS,
-                ],
-            },
-            id="Shuffled_BlockMajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation_type",
-    [
-        pytest.param(ActivationType.Swiglu, id="Swiglu"),
-        pytest.param(ActivationType.Geglu, id="Geglu"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [8, 3072],
+        "hidden_size": [1024],
+        "intermediate_size": [1024, 768, 384],
+        "moe_impl": [
+            pytest.param(BF16Moe(), id="BF16xBF16"),
+            pytest.param(
+                FP8BlockScaleMoe(
+                    fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+                ),
+                id="FP8_Block_DeepSeek",
+            ),
+            pytest.param(
+                FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
+                id="FP8_Block_MxFp8",
+            ),
+            pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"
+            ),
+            pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
+            pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.Sigmoid,
+                    "compatible_moe_impls": [
+                        FP8PerTensorMoe,
+                        FP8BlockScaleMoe,
+                        FP4Moe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_intermediate_size": [384, 768, 1024],
+                    "enable_autotune": True,
+                },
+                id="Sigmoid_128e_top8",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.TopKSigmoid,
+                    "compatible_moe_impls": [
+                        FP8PerTensorMoe,
+                        FP8BlockScaleMoe,
+                        FP4Moe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_intermediate_size": [384, 768, 1024],
+                    "enable_autotune": True,
+                },
+                id="TopKSigmoid_128e_top8",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": False,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP8BlockScaleMoe],
+                },
+                id="NoShuffle_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
+                    "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+                },
+                id="Shuffled_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.BlockMajorK,
+                    "compatible_moe_impls": [
+                        FP8BlockScaleMoe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_gemm_backends": [
+                        MoeGemmBackend.TRTLLM,
+                        MoeGemmBackend.PRIMS_TS,
+                    ],
+                },
+                id="Shuffled_BlockMajorK",
+            ),
+        ],
+        "activation_type": [
+            pytest.param(ActivationType.Swiglu, id="Swiglu"),
+            pytest.param(ActivationType.Geglu, id="Geglu"),
+        ],
+    },
+    regular=one_intermediate_size(768),
+    pairwise=_KERNEL_KEYS,
 )
 def test_sigmoid_routing(
     num_tokens,
@@ -214,109 +230,108 @@ def test_sigmoid_routing(
 # Test: logit-space bias routing (TopK(logits + bias) -> Sigmoid(logits)), with and
 # without renormalization. One routing config per method across the quant matrix;
 # kernel-path and shape breadth live in tests/moe/test_trtllm_gen_routing.py.
-@pytest.mark.parametrize("num_tokens", [8, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [768])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(BF16Moe(), id="BF16xBF16"),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
-            id="FP8_Block_DeepSeek",
-        ),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
-            id="FP8_Block_MxFp8",
-        ),
-        pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
-        pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.LogitBiasSigmoidRenorm,
-                "compatible_moe_impls": [
-                    FP8PerTensorMoe,
-                    FP8BlockScaleMoe,
-                    FP4Moe,
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                ],
-                "compatible_intermediate_size": [768],
-                "enable_autotune": True,
-            },
-            id="LogitBiasSigmoidRenorm_128e_top8",
-        ),
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 6,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
-                "compatible_moe_impls": [
-                    FP8PerTensorMoe,
-                    FP8BlockScaleMoe,
-                    FP4Moe,
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                ],
-                "compatible_intermediate_size": [768],
-                "enable_autotune": True,
-            },
-            id="LogitBiasSigmoid_128e_top6",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
-                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
-            },
-            id="Shuffled_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.BlockMajorK,
-                "compatible_moe_impls": [
-                    FP8BlockScaleMoe,
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                ],
-                "compatible_gemm_backends": [
-                    MoeGemmBackend.TRTLLM,
-                    MoeGemmBackend.PRIMS_TS,
-                ],
-            },
-            id="Shuffled_BlockMajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation_type", [pytest.param(ActivationType.Swiglu, id="Swiglu")]
+@moe_parametrize(
+    {
+        "num_tokens": [8, 3072],
+        "hidden_size": [1024],
+        "intermediate_size": [768],
+        "moe_impl": [
+            pytest.param(BF16Moe(), id="BF16xBF16"),
+            pytest.param(
+                FP8BlockScaleMoe(
+                    fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+                ),
+                id="FP8_Block_DeepSeek",
+            ),
+            pytest.param(
+                FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
+                id="FP8_Block_MxFp8",
+            ),
+            pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"
+            ),
+            pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
+            pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.LogitBiasSigmoidRenorm,
+                    "compatible_moe_impls": [
+                        FP8PerTensorMoe,
+                        FP8BlockScaleMoe,
+                        FP4Moe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_intermediate_size": [768],
+                    "enable_autotune": True,
+                },
+                id="LogitBiasSigmoidRenorm_128e_top8",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 6,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
+                    "compatible_moe_impls": [
+                        FP8PerTensorMoe,
+                        FP8BlockScaleMoe,
+                        FP4Moe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_intermediate_size": [768],
+                    "enable_autotune": True,
+                },
+                id="LogitBiasSigmoid_128e_top6",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
+                    "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+                },
+                id="Shuffled_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.BlockMajorK,
+                    "compatible_moe_impls": [
+                        FP8BlockScaleMoe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_gemm_backends": [
+                        MoeGemmBackend.TRTLLM,
+                        MoeGemmBackend.PRIMS_TS,
+                    ],
+                },
+                id="Shuffled_BlockMajorK",
+            ),
+        ],
+        "activation_type": [pytest.param(ActivationType.Swiglu, id="Swiglu")],
+    },
 )
 def test_logit_bias_sigmoid_routing(
     num_tokens,
@@ -350,210 +365,205 @@ def test_logit_bias_sigmoid_routing(
 # token counts are the boundary pair. Shape breadth lives in
 # tests/moe/test_unified_moe_fuzz.py; the impl x routing x layout matrix is the
 # coverage this grid exists for.
-@pytest.mark.parametrize("num_tokens", [8, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-# 768/384 belonged to the removed DSLite config; keep only sizes some
-# remaining routing_config lists as compatible.
-@pytest.mark.parametrize("intermediate_size", [2688, 2048, 1024, 512])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(FP8PerTensorMoe(), id="FP8_PerTensor"),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
-            id="FP8_Block_DeepSeek",
-        ),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
-            id="FP8_Block_MxFp8",
-        ),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
-        pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
-        pytest.param(BF16Moe(), id="Bf16xBf16"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 512,
-                "top_k": 22,
-                "padding": 8,
-                "n_groups": 1,
-                "top_k_groups": 1,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "compatible_moe_impls": [BF16Moe, FP8PerTensorMoe, FP4Moe],
-                "compatible_intermediate_size": [2688],
-                "compatible_activation_types": [ActivationType.Relu2],
-                "enable_autotune": True,
-            },
-            id="nemotron_3_super",
-        ),
-        # Routing-shape variety (kimi_k2 384/8, DSLite 72/6, GLM4_MoE 160/8 —
-        # all n_groups=1) moved to tests/moe/test_trtllm_gen_routing.py::
-        # test_deepseekv3_routing; multiplying those configs against the full
-        # quant x layout x activation grid added no GEMM coverage beyond the
-        # DSv3 and nemotron_3_super representatives kept here. See
-        # docs/design_docs/moe_routing_test_decomposition.md.
-        pytest.param(
-            {
-                "num_experts": 256,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": 8,
-                "top_k_groups": 4,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "compatible_moe_impls": [
-                    FP4Moe,
-                    FP8BlockScaleMoe,
-                    MxInt4BlockScaleMoe,
-                    BF16Moe,
-                ],
-                "compatible_intermediate_size": [512, 1024, 2048],
-                "compatible_activation_types": [
-                    ActivationType.Swiglu,
-                    ActivationType.Geglu,
-                ],
-                "enable_autotune": True,
-            },
-            id="DSv3",
-        ),
-        pytest.param(
-            {
-                "num_experts": 256,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": 8,
-                "top_k_groups": 4,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "compatible_moe_impls": [
-                    FP4Moe,
-                    FP8BlockScaleMoe,
-                    MxInt4BlockScaleMoe,
-                    BF16Moe,
-                ],
-                "compatible_intermediate_size": [512, 1024, 2048],
-                "compatible_activation_types": [
-                    ActivationType.Swiglu,
-                    ActivationType.Geglu,
-                ],
-                "enable_autotune": True,
-                "enable_da_moe": True,
-            },
-            id="DSv3_DA",
-        ),
-        pytest.param(
-            {
-                "num_experts": 256,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": 8,
-                "top_k_groups": 4,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "num_fused_shared_experts": 1,
-                "compatible_moe_impls": [FP4Moe, FP8BlockScaleMoe],
-                "compatible_intermediate_size": [512],
-                "compatible_activation_types": [ActivationType.Swiglu],
-                "enable_autotune": False,
-            },
-            id="DSv3_fused_shared_1",
-        ),
-        pytest.param(
-            {
-                "num_experts": 256,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": 8,
-                "top_k_groups": 4,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "num_fused_shared_experts": 2,
-                "compatible_moe_impls": [FP4Moe, FP8BlockScaleMoe],
-                "compatible_intermediate_size": [512],
-                "compatible_activation_types": [ActivationType.Swiglu],
-                "enable_autotune": False,
-            },
-            id="DSv3_fused_shared_2",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": False,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP8BlockScaleMoe],
-            },
-            id="NoShuffle_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
-                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
-            },
-            id="Shuffled_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.BlockMajorK,
-                "compatible_moe_impls": [
-                    FP8BlockScaleMoe,
-                    MxInt4BlockScaleMoe,
-                    BF16Moe,
-                ],
-                "compatible_gemm_backends": [
-                    MoeGemmBackend.TRTLLM,
-                    MoeGemmBackend.PRIMS_TS,
-                ],
-            },
-            id="Shuffled_BlockMajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    ("activation_type", "alpha_value", "beta_value", "clamp_value"),
-    [
-        pytest.param(ActivationType.Swiglu, None, None, None, id="Swiglu"),
-        pytest.param(ActivationType.Geglu, None, None, None, id="Geglu"),
-        pytest.param(ActivationType.Relu2, None, None, None, id="Relu2"),
-        pytest.param(
-            ActivationType.Situ,
-            None,
-            None,
-            None,
-            id="Situ_Defaults",
-        ),
-        pytest.param(
-            ActivationType.Situ,
-            4.0,
-            25.0,
-            None,
-            id="Situ_kimi-k3",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_logits_dtype",
-    [
-        pytest.param(torch.float32, id="FP32_logits"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [8, 3072],
+        "hidden_size": [1024],
+        "intermediate_size": [2688, 2048, 1024, 512],
+        "moe_impl": [
+            pytest.param(FP8PerTensorMoe(), id="FP8_PerTensor"),
+            pytest.param(
+                FP8BlockScaleMoe(
+                    fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+                ),
+                id="FP8_Block_DeepSeek",
+            ),
+            pytest.param(
+                FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
+                id="FP8_Block_MxFp8",
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"
+            ),
+            pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16), id="MxFP4xBf16"),
+            pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
+            pytest.param(BF16Moe(), id="Bf16xBf16"),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 512,
+                    "top_k": 22,
+                    "padding": 8,
+                    "n_groups": 1,
+                    "top_k_groups": 1,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "compatible_moe_impls": [BF16Moe, FP8PerTensorMoe, FP4Moe],
+                    "compatible_intermediate_size": [2688],
+                    "compatible_activation_types": [ActivationType.Relu2],
+                    "enable_autotune": True,
+                },
+                id="nemotron_3_super",
+            ),
+            # Routing-shape variety (kimi_k2 384/8, DSLite 72/6, GLM4_MoE 160/8 —
+            # all n_groups=1) moved to tests/moe/test_trtllm_gen_routing.py::
+            # test_deepseekv3_routing; multiplying those configs against the full
+            # quant x layout x activation grid added no GEMM coverage beyond the
+            # DSv3 and nemotron_3_super representatives kept here. See
+            # docs/design_docs/moe_routing_test_decomposition.md.
+            pytest.param(
+                {
+                    "num_experts": 256,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": 8,
+                    "top_k_groups": 4,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "compatible_moe_impls": [
+                        FP4Moe,
+                        FP8BlockScaleMoe,
+                        MxInt4BlockScaleMoe,
+                        BF16Moe,
+                    ],
+                    "compatible_intermediate_size": [512, 1024, 2048],
+                    "compatible_activation_types": [
+                        ActivationType.Swiglu,
+                        ActivationType.Geglu,
+                    ],
+                    "enable_autotune": True,
+                },
+                id="DSv3",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 256,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": 8,
+                    "top_k_groups": 4,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "compatible_moe_impls": [
+                        FP4Moe,
+                        FP8BlockScaleMoe,
+                        MxInt4BlockScaleMoe,
+                        BF16Moe,
+                    ],
+                    "compatible_intermediate_size": [512, 1024, 2048],
+                    "compatible_activation_types": [
+                        ActivationType.Swiglu,
+                        ActivationType.Geglu,
+                    ],
+                    "enable_autotune": True,
+                    "enable_da_moe": True,
+                },
+                id="DSv3_DA",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 256,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": 8,
+                    "top_k_groups": 4,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "num_fused_shared_experts": 1,
+                    "compatible_moe_impls": [FP4Moe, FP8BlockScaleMoe],
+                    "compatible_intermediate_size": [512],
+                    "compatible_activation_types": [ActivationType.Swiglu],
+                    "enable_autotune": False,
+                },
+                id="DSv3_fused_shared_1",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 256,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": 8,
+                    "top_k_groups": 4,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "num_fused_shared_experts": 2,
+                    "compatible_moe_impls": [FP4Moe, FP8BlockScaleMoe],
+                    "compatible_intermediate_size": [512],
+                    "compatible_activation_types": [ActivationType.Swiglu],
+                    "enable_autotune": False,
+                },
+                id="DSv3_fused_shared_2",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": False,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP8BlockScaleMoe],
+                },
+                id="NoShuffle_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
+                    "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+                },
+                id="Shuffled_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.BlockMajorK,
+                    "compatible_moe_impls": [
+                        FP8BlockScaleMoe,
+                        MxInt4BlockScaleMoe,
+                        BF16Moe,
+                    ],
+                    "compatible_gemm_backends": [
+                        MoeGemmBackend.TRTLLM,
+                        MoeGemmBackend.PRIMS_TS,
+                    ],
+                },
+                id="Shuffled_BlockMajorK",
+            ),
+        ],
+        "activation_type,alpha_value,beta_value,clamp_value": [
+            pytest.param(ActivationType.Swiglu, None, None, None, id="Swiglu"),
+            pytest.param(ActivationType.Geglu, None, None, None, id="Geglu"),
+            pytest.param(ActivationType.Relu2, None, None, None, id="Relu2"),
+            pytest.param(
+                ActivationType.Situ,
+                None,
+                None,
+                None,
+                id="Situ_Defaults",
+            ),
+            pytest.param(
+                ActivationType.Situ,
+                4.0,
+                25.0,
+                None,
+                id="Situ_kimi-k3",
+            ),
+        ],
+        "routing_logits_dtype": [
+            pytest.param(torch.float32, id="FP32_logits"),
+        ],
+    },
+    regular=one_intermediate_size(1024),
+    pairwise=_KERNEL_KEYS_OA,
 )
 def test_deepseekv3_routing(
     num_tokens,
@@ -622,95 +632,90 @@ def test_deepseekv3_routing(
 
 
 # Test: TopK routing
-@pytest.mark.parametrize("num_tokens", [8, 128])  # Limited for GeGlu
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [384, 512, 768, 1024])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 16,
-                "top_k": 2,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.TopK,
-                "compatible_moe_impls": [FP4Moe],
-                "compatible_intermediate_size": [512, 768, 1024],
-                "enable_autotune": True,
-            },
-            id="TopK",
-        ),
-        pytest.param(
-            {
-                "num_experts": 16,
-                "top_k": 2,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.TopK,
-                "compatible_moe_impls": [FP4Moe],
-                "compatible_intermediate_size": [512, 768, 1024],
-                "enable_autotune": True,
-                "enable_da_moe": True,
-            },
-            id="TopK_DA",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
-                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
-            },
-            id="Shuffled_MajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    ("activation_type", "alpha_value", "beta_value", "clamp_value"),
-    [
-        pytest.param(ActivationType.Swiglu, None, None, None, id="Swiglu"),
-        pytest.param(ActivationType.Geglu, None, None, None, id="Geglu"),
-        pytest.param(
-            ActivationType.Situ,
-            None,
-            None,
-            None,
-            id="Situ_Defaults",
-        ),
-        pytest.param(
-            ActivationType.Situ,
-            4.0,
-            25.0,
-            None,
-            id="Situ_kimi-k3",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_logits_dtype",
-    [
-        pytest.param(torch.float32, id="FP32_logits"),
-        pytest.param(torch.bfloat16, id="BF16_logits"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [8, 128],
+        "hidden_size": [1024],
+        "intermediate_size": [384, 512, 768, 1024],
+        "moe_impl": [
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="NvFP4xNvFP4"
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8), id="MxFP4xMxFP8"
+            ),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 16,
+                    "top_k": 2,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.TopK,
+                    "compatible_moe_impls": [FP4Moe],
+                    "compatible_intermediate_size": [512, 768, 1024],
+                    "enable_autotune": True,
+                },
+                id="TopK",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 16,
+                    "top_k": 2,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.TopK,
+                    "compatible_moe_impls": [FP4Moe],
+                    "compatible_intermediate_size": [512, 768, 1024],
+                    "enable_autotune": True,
+                    "enable_da_moe": True,
+                },
+                id="TopK_DA",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
+                    "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+                },
+                id="Shuffled_MajorK",
+            ),
+        ],
+        "activation_type,alpha_value,beta_value,clamp_value": [
+            pytest.param(ActivationType.Swiglu, None, None, None, id="Swiglu"),
+            pytest.param(ActivationType.Geglu, None, None, None, id="Geglu"),
+            pytest.param(
+                ActivationType.Situ,
+                None,
+                None,
+                None,
+                id="Situ_Defaults",
+            ),
+            pytest.param(
+                ActivationType.Situ,
+                4.0,
+                25.0,
+                None,
+                id="Situ_kimi-k3",
+            ),
+        ],
+        "routing_logits_dtype": [
+            pytest.param(torch.float32, id="FP32_logits"),
+            pytest.param(torch.bfloat16, id="BF16_logits"),
+        ],
+    },
+    regular=one_intermediate_size(768),
+    pairwise=_KERNEL_KEYS_OA,
 )
 def test_topk_routing(
     num_tokens,
@@ -779,62 +784,52 @@ def test_topk_routing(
 
 
 # Test: Llama4 routing
-@pytest.mark.parametrize("num_tokens", [8, 768, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [1024, 2048])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
-        pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="FP4_MoE"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 1,
-                "padding": 8,
-                "n_groups": 0,
-                "top_k_groups": 0,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.Llama4,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe],
-                "compatible_intermediate_size": [1024, 2048],
-                "enable_autotune": True,
-            },
-            id="Llama4",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe],
-                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
-            },
-            id="Shuffled_MajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation_type",
-    [
-        pytest.param(ActivationType.Swiglu, id="Swiglu"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_logits_dtype",
-    [
-        pytest.param(torch.bfloat16, id="BF16_logits"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [8, 768, 3072],
+        "hidden_size": [1024],
+        "intermediate_size": [1024, 2048],
+        "moe_impl": [
+            pytest.param(FP8PerTensorMoe(), id="FP8_Tensor"),
+            pytest.param(FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4), id="FP4_MoE"),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 1,
+                    "padding": 8,
+                    "n_groups": 0,
+                    "top_k_groups": 0,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.Llama4,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe],
+                    "compatible_intermediate_size": [1024, 2048],
+                    "enable_autotune": True,
+                },
+                id="Llama4",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe],
+                    "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+                },
+                id="Shuffled_MajorK",
+            ),
+        ],
+        "activation_type": [
+            pytest.param(ActivationType.Swiglu, id="Swiglu"),
+        ],
+        "routing_logits_dtype": [
+            pytest.param(torch.bfloat16, id="BF16_logits"),
+        ],
+    },
+    regular=lambda kw: kw["num_tokens"] != 768 and kw["intermediate_size"] == 1024,
 )
 def test_llama4_routing(
     num_tokens,
@@ -863,10 +858,16 @@ def test_llama4_routing(
     )
 
 
-@pytest.mark.parametrize("num_tokens", [32, 768, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [2048, 1024, 768, 512])
-@pytest.mark.parametrize("bias", ["gemm2", "gemm1", "gemm1_and_gemm2"])
+@moe_parametrize(
+    {
+        "num_tokens": [32, 768, 3072],
+        "hidden_size": [1024],
+        # Swiglu skips intermediate_size > 1024.
+        "intermediate_size": [1024, 768, 512],
+        "bias": ["gemm2", "gemm1", "gemm1_and_gemm2"],
+    },
+    pairwise=True,
+)
 def test_mxfp4_moe_gemm_bias(
     num_tokens, hidden_size, intermediate_size, bias, cache_permute_indices
 ):
@@ -1391,16 +1392,19 @@ def test_fp4_moe_gemm_bias_changes_output(
     )
 
 
-@pytest.mark.parametrize("num_tokens", [32, 768, 3072])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [2048, 1024, 768, 512])
-@pytest.mark.parametrize("bias", ["gemm2", "gemm1", "gemm1_and_gemm2"])
-@pytest.mark.parametrize(
-    "quant_mode",
-    [
-        pytest.param(QuantMode.FP4_MXFP4_MXFP8, id="MxFP4xMxFP8"),
-        pytest.param(QuantMode.FP4_NVFP4_NVFP4, id="NvFP4xNvFP4"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [32, 768, 3072],
+        "hidden_size": [1024],
+        # Swiglu skips intermediate_size > 1024.
+        "intermediate_size": [1024, 768, 512],
+        "bias": ["gemm2", "gemm1", "gemm1_and_gemm2"],
+        "quant_mode": [
+            pytest.param(QuantMode.FP4_MXFP4_MXFP8, id="MxFP4xMxFP8"),
+            pytest.param(QuantMode.FP4_NVFP4_NVFP4, id="NvFP4xNvFP4"),
+        ],
+    },
+    pairwise=True,
 )
 def test_fp4_moe_gemm_bias(
     num_tokens, hidden_size, intermediate_size, bias, quant_mode, cache_permute_indices
@@ -1474,67 +1478,63 @@ def test_fp4_moe_gemm_bias(
     )
 
 
-@pytest.mark.parametrize("num_tokens", [1, 16, 64, 256, 1000, 4000])
-@pytest.mark.parametrize("hidden_size", [512, 1024])
-@pytest.mark.parametrize("intermediate_size", [512, 1024])
-@pytest.mark.parametrize(
-    "zero_hidden_states",
-    [
-        pytest.param(True, id="ZeroHiddenStates"),
-        pytest.param(False, id="RandomHiddenStates"),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 32,
-                "top_k": 4,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize,
-                "compatible_moe_impls": [FP8BlockScaleMoe],
-                "compatible_intermediate_size": [512, 1024],
-                "compatible_activation_types": [ActivationType.Relu2],
-                "enable_autotune": False,
-            },
-            id="E32_K4",
-        ),
-        pytest.param(
-            {
-                "num_experts": 64,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize,
-                "compatible_moe_impls": [FP8BlockScaleMoe],
-                "compatible_intermediate_size": [512, 1024],
-                "compatible_activation_types": [ActivationType.Relu2],
-                "enable_autotune": False,
-            },
-            id="E64_K8",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP8BlockScaleMoe],
-            },
-            id="Shuffled_MajorK",
-        ),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [1, 16, 64, 256, 1000, 4000],
+        "hidden_size": [512, 1024],
+        "intermediate_size": [512, 1024],
+        "zero_hidden_states": [
+            pytest.param(True, id="ZeroHiddenStates"),
+            pytest.param(False, id="RandomHiddenStates"),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 32,
+                    "top_k": 4,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.Renormalize,
+                    "compatible_moe_impls": [FP8BlockScaleMoe],
+                    "compatible_intermediate_size": [512, 1024],
+                    "compatible_activation_types": [ActivationType.Relu2],
+                    "enable_autotune": False,
+                },
+                id="E32_K4",
+            ),
+            pytest.param(
+                {
+                    "num_experts": 64,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.Renormalize,
+                    "compatible_moe_impls": [FP8BlockScaleMoe],
+                    "compatible_intermediate_size": [512, 1024],
+                    "compatible_activation_types": [ActivationType.Relu2],
+                    "enable_autotune": False,
+                },
+                id="E64_K8",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP8BlockScaleMoe],
+                },
+                id="Shuffled_MajorK",
+            ),
+        ],
+    },
+    pairwise=True,
 )
 def test_mxfp8_block_scale_moe_relu2_non_gated(
     num_tokens,
@@ -2012,119 +2012,113 @@ def test_tier_1024_experts_routing(
 #                    (17 <= tokens <= 256, numExperts >= 160, policy pair opts into
 #                    PolicyPairSupportsBlockPerToken) — exercises the
 #                    routingIndicesBlockScoresKernel path added for this feature.
-@pytest.mark.parametrize("num_tokens", [8, 32])
-@pytest.mark.parametrize("hidden_size", [512])
-@pytest.mark.parametrize("intermediate_size", [512])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
-            id="FP8_Block_DeepSeek",
-        ),
-        pytest.param(BF16Moe(), id="BF16xBF16"),
-        pytest.param(FP8PerTensorMoe(), id="FP8_PerTensor"),
-        pytest.param(
-            FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
-            id="NvFP4xNvFP4",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        # DeepSeekV3 + nGroup == 1 routes through routingCustom with
-        # (SigmoidBiasPreprocess, ScaledSumNormalizePostprocess) — the policy pair
-        # that opts into the block-per-token BlockScores kernel.
-        pytest.param(
-            {
-                "num_experts": 384,
-                "top_k": 6,
-                "padding": 8,
-                "n_groups": 1,
-                "top_k_groups": 1,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "compatible_moe_impls": [
-                    FP8BlockScaleMoe,
-                    BF16Moe,
-                    FP8PerTensorMoe,
-                    FP4Moe,
-                ],
-                "compatible_intermediate_size": [512],
-                "enable_autotune": False,
-            },
-            id="DeepSeekV3_ngroup1_384e_top6",
-        ),
-        pytest.param(
-            {
-                # top_k=22 requires num_experts > NumKimiK2Experts (384).
-                "num_experts": 512,
-                "top_k": 22,
-                "padding": 8,
-                "n_groups": 1,
-                "top_k_groups": 1,
-                "routed_scaling": 2.5,
-                "has_routing_bias": True,
-                "routing_method_type": RoutingMethodType.DeepSeekV3,
-                "compatible_moe_impls": [
-                    FP8BlockScaleMoe,
-                    BF16Moe,
-                    FP8PerTensorMoe,
-                    FP4Moe,
-                ],
-                "compatible_intermediate_size": [512],
-                "enable_autotune": False,
-            },
-            id="DeepSeekV3_ngroup1_512e_top22",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": False,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP8BlockScaleMoe],
-            },
-            id="NoShuffle_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
-                "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
-            },
-            id="Shuffled_MajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.BlockMajorK,
-                "compatible_moe_impls": [
-                    FP8BlockScaleMoe,
-                    MxInt4BlockScaleMoe,
-                    BF16Moe,
-                ],
-                "compatible_gemm_backends": [
-                    MoeGemmBackend.TRTLLM,
-                    MoeGemmBackend.PRIMS_TS,
-                ],
-            },
-            id="Shuffled_BlockMajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation_type",
-    [
-        pytest.param(ActivationType.Swiglu, id="Swiglu"),
-        pytest.param(ActivationType.Relu2, id="Relu2"),
-    ],
+@moe_parametrize(
+    {
+        "num_tokens": [8, 32],
+        "hidden_size": [512],
+        "intermediate_size": [512],
+        "moe_impl": [
+            pytest.param(
+                FP8BlockScaleMoe(
+                    fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+                ),
+                id="FP8_Block_DeepSeek",
+            ),
+            pytest.param(BF16Moe(), id="BF16xBF16"),
+            pytest.param(FP8PerTensorMoe(), id="FP8_PerTensor"),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
+                id="NvFP4xNvFP4",
+            ),
+        ],
+        "routing_config": [
+            # DeepSeekV3 + nGroup == 1 routes through routingCustom with
+            # (SigmoidBiasPreprocess, ScaledSumNormalizePostprocess) — the policy pair
+            # that opts into the block-per-token BlockScores kernel.
+            pytest.param(
+                {
+                    "num_experts": 384,
+                    "top_k": 6,
+                    "padding": 8,
+                    "n_groups": 1,
+                    "top_k_groups": 1,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "compatible_moe_impls": [
+                        FP8BlockScaleMoe,
+                        BF16Moe,
+                        FP8PerTensorMoe,
+                        FP4Moe,
+                    ],
+                    "compatible_intermediate_size": [512],
+                    "enable_autotune": False,
+                },
+                id="DeepSeekV3_ngroup1_384e_top6",
+            ),
+            pytest.param(
+                {
+                    # top_k=22 requires num_experts > NumKimiK2Experts (384).
+                    "num_experts": 512,
+                    "top_k": 22,
+                    "padding": 8,
+                    "n_groups": 1,
+                    "top_k_groups": 1,
+                    "routed_scaling": 2.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.DeepSeekV3,
+                    "compatible_moe_impls": [
+                        FP8BlockScaleMoe,
+                        BF16Moe,
+                        FP8PerTensorMoe,
+                        FP4Moe,
+                    ],
+                    "compatible_intermediate_size": [512],
+                    "enable_autotune": False,
+                },
+                id="DeepSeekV3_ngroup1_512e_top22",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": False,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP8BlockScaleMoe],
+                },
+                id="NoShuffle_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP4Moe, FP8PerTensorMoe, FP8BlockScaleMoe],
+                    "compatible_gemm_backends": [MoeGemmBackend.TRTLLM],
+                },
+                id="Shuffled_MajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.BlockMajorK,
+                    "compatible_moe_impls": [
+                        FP8BlockScaleMoe,
+                        MxInt4BlockScaleMoe,
+                        BF16Moe,
+                    ],
+                    "compatible_gemm_backends": [
+                        MoeGemmBackend.TRTLLM,
+                        MoeGemmBackend.PRIMS_TS,
+                    ],
+                },
+                id="Shuffled_BlockMajorK",
+            ),
+        ],
+        "activation_type": [
+            pytest.param(ActivationType.Swiglu, id="Swiglu"),
+            pytest.param(ActivationType.Relu2, id="Relu2"),
+        ],
+    },
 )
 def test_deepseek_ngroup1_block_per_token_routing(
     num_tokens,
@@ -4264,110 +4258,132 @@ def _build_w_ptr_table(weights, num_experts):
     return w_ptr, stride
 
 
-@pytest.mark.parametrize("num_tokens", [8, 128])
-@pytest.mark.parametrize("hidden_size", [1024])
-@pytest.mark.parametrize("intermediate_size", [1024])
-@pytest.mark.parametrize(
-    "moe_impl",
-    [
-        pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
-        pytest.param(BF16Moe(), id="BF16xBF16"),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
-            id="MxFp8",
-        ),
-        pytest.param(
-            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
-            id="DSFp8",
-        ),
-        pytest.param(
-            FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
-            id="NvFp4",
-        ),
-        pytest.param(
-            FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8),
-            id="MxFp4xMxFp8",
-        ),
-        pytest.param(
-            FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16),
-            id="MxFp4xBf16",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "routing_config",
-    [
-        pytest.param(
-            {
-                "num_experts": 128,
-                "top_k": 8,
-                "padding": 8,
-                "n_groups": None,
-                "top_k_groups": None,
-                "routed_scaling": None,
-                "has_routing_bias": False,
-                "routing_method_type": RoutingMethodType.Renormalize,
-                "compatible_moe_impls": [
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                    FP8BlockScaleMoe,
-                    FP4Moe,
-                ],
-                "compatible_intermediate_size": [1024],
-                "enable_autotune": False,
-            },
-            id="Renorm",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "weight_processing",
-    [
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.BlockMajorK,
-                "compatible_moe_impls": [
-                    BF16Moe,
-                    MxInt4BlockScaleMoe,
-                    FP8BlockScaleMoe,
-                ],
-                "compatible_gemm_backends": [
-                    MoeGemmBackend.TRTLLM,
-                    MoeGemmBackend.PRIMS_TS,
-                ],
-            },
-            id="Shuffled_BlockMajorK",
-        ),
-        pytest.param(
-            {
-                "use_shuffled_weight": True,
-                "layout": WeightLayout.MajorK,
-                "compatible_moe_impls": [FP8BlockScaleMoe, FP4Moe],
-                "compatible_gemm_backends": [
-                    MoeGemmBackend.TRTLLM,
-                    MoeGemmBackend.PRIMS_TS,
-                ],
-            },
-            id="Shuffled_MajorK",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "activation_type,alpha_value,beta_value",
-    [
-        pytest.param(ActivationType.Swiglu, None, None, id="Swiglu"),
-        pytest.param(ActivationType.Situ, None, None, id="Situ"),
-        pytest.param(ActivationType.Situ, 4.0, 25.0, id="Situ_kimi-k3"),
-    ],
-)
-@pytest.mark.parametrize(
-    "delta_mode",
-    [
-        pytest.param("fake", id="fake_delta"),
-        pytest.param("real", id="real_delta"),
-        pytest.param("performant", id="performant_delta"),
-    ],
+def _lora_skip_reason(
+    moe_impl, activation_type, delta_mode, num_tokens, weight_processing
+):
+    if activation_type == ActivationType.Situ and (
+        not isinstance(moe_impl, FP4Moe)
+        or moe_impl.quant_mode != QuantMode.FP4_MXFP4_MXFP8
+    ):
+        return "SiTU LoRA coverage targets MXFP4 x MXFP8"
+    if delta_mode == "performant" and not (
+        num_tokens == 128
+        and weight_processing["layout"] == WeightLayout.BlockMajorK
+        and isinstance(moe_impl, (BF16Moe, FP8BlockScaleMoe))
+    ):
+        return "performant LoRA is covered on a reduced matrix"
+    return None
+
+
+def _lora_case_runs(kw):
+    return (
+        _lora_skip_reason(
+            kw["moe_impl"],
+            kw["activation_type"],
+            kw["delta_mode"],
+            kw["num_tokens"],
+            kw["weight_processing"],
+        )
+        is None
+    )
+
+
+@moe_parametrize(
+    {
+        "num_tokens": [8, 128],
+        "hidden_size": [1024],
+        "intermediate_size": [1024],
+        "moe_impl": [
+            pytest.param(MxInt4BlockScaleMoe(), id="MxInt4xBf16"),
+            pytest.param(BF16Moe(), id="BF16xBF16"),
+            pytest.param(
+                FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8),
+                id="MxFp8",
+            ),
+            pytest.param(
+                FP8BlockScaleMoe(
+                    fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+                ),
+                id="DSFp8",
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
+                id="NvFp4",
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_MXFP4_MXFP8),
+                id="MxFp4xMxFp8",
+            ),
+            pytest.param(
+                FP4Moe(quant_mode=QuantMode.FP4_MXFP4_Bf16),
+                id="MxFp4xBf16",
+            ),
+        ],
+        "routing_config": [
+            pytest.param(
+                {
+                    "num_experts": 128,
+                    "top_k": 8,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": None,
+                    "has_routing_bias": False,
+                    "routing_method_type": RoutingMethodType.Renormalize,
+                    "compatible_moe_impls": [
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                        FP8BlockScaleMoe,
+                        FP4Moe,
+                    ],
+                    "compatible_intermediate_size": [1024],
+                    "enable_autotune": False,
+                },
+                id="Renorm",
+            ),
+        ],
+        "weight_processing": [
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.BlockMajorK,
+                    "compatible_moe_impls": [
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                        FP8BlockScaleMoe,
+                    ],
+                    "compatible_gemm_backends": [
+                        MoeGemmBackend.TRTLLM,
+                        MoeGemmBackend.PRIMS_TS,
+                    ],
+                },
+                id="Shuffled_BlockMajorK",
+            ),
+            pytest.param(
+                {
+                    "use_shuffled_weight": True,
+                    "layout": WeightLayout.MajorK,
+                    "compatible_moe_impls": [FP8BlockScaleMoe, FP4Moe],
+                    "compatible_gemm_backends": [
+                        MoeGemmBackend.TRTLLM,
+                        MoeGemmBackend.PRIMS_TS,
+                    ],
+                },
+                id="Shuffled_MajorK",
+            ),
+        ],
+        "activation_type,alpha_value,beta_value": [
+            pytest.param(ActivationType.Swiglu, None, None, id="Swiglu"),
+            pytest.param(ActivationType.Situ, None, None, id="Situ"),
+            pytest.param(ActivationType.Situ, 4.0, 25.0, id="Situ_kimi-k3"),
+        ],
+        "delta_mode": [
+            pytest.param("fake", id="fake_delta"),
+            pytest.param("real", id="real_delta"),
+            pytest.param("performant", id="performant_delta"),
+        ],
+    },
+    valid=_lora_case_runs,
 )
 def test_moe_lora_delta(
     num_tokens,
@@ -4388,17 +4404,12 @@ def test_moe_lora_delta(
       * "fake": zero vs constant delta, so the test fails if LoRA is silently dropped;
       * "real": regular 2-slice delta built by bgmv_moe_gemm1_lora_delta inside run_moe_test;
       * "performant": shared-A + horizontally-fused-B delta via 1D [E] w_ptr tables."""
-    if activation_type == ActivationType.Situ and (
-        not isinstance(moe_impl, FP4Moe)
-        or moe_impl.quant_mode != QuantMode.FP4_MXFP4_MXFP8
-    ):
-        pytest.skip("SiTU LoRA coverage targets MXFP4 x MXFP8")
-    if delta_mode == "performant" and not (
-        num_tokens == 128
-        and weight_processing["layout"] == WeightLayout.BlockMajorK
-        and isinstance(moe_impl, (BF16Moe, FP8BlockScaleMoe))
-    ):
-        pytest.skip("performant LoRA is covered on a reduced matrix")
+    # Kept at runtime: test_moe_situ_lora_large_token_bucket calls this directly.
+    reason = _lora_skip_reason(
+        moe_impl, activation_type, delta_mode, num_tokens, weight_processing
+    )
+    if reason:
+        pytest.skip(reason)
 
     top_k = routing_config["top_k"]
     activation_kwargs = {

@@ -9,12 +9,14 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
 
 from scripts.infra import unit_test_runner
 from scripts.infra.test_sharding import runner
+from scripts.infra.test_sharding.gpu_resources import GpuResources
 from scripts.infra.test_sharding.models import (
     Batch,
     CollectedNode,
@@ -721,33 +723,76 @@ def test_final_status_reports_elapsed_against_deadline(
     assert "deadline_elapsed=35.5s deadline=120s" in output
 
 
-@pytest.mark.parametrize("timeout_policy", ["skip", "fail"])
-def test_worker_exception_is_reported_as_infrastructure_error(
+@pytest.mark.parametrize("devices", [("GPU-second", "4"), ("GPU-second", "4", "bad")])
+def test_device_architecture_probe_preserves_cuda_mask_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, devices: tuple[str, ...]
+) -> None:
+    (tmp_path / "torch.py").write_text(
+        """
+import os
+
+class cuda:
+    @staticmethod
+    def device_count():
+        return 2
+
+    @staticmethod
+    def get_device_capability(index):
+        device = os.environ["CUDA_VISIBLE_DEVICES"].split(",")[index]
+        return {"GPU-second": (10, 7), "4": (9, 0)}[device]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    expected = {"GPU-second": 107, "4": 90} if len(devices) == 2 else {}
+    assert runner._device_architectures(devices) == expected
+
+
+@pytest.mark.parametrize(
+    "timeout_policy,error",
+    [
+        ("skip", "exception"),
+        ("fail", "exception"),
+        ("fail", "cleanup"),
+        ("fail", "cleanup_concurrent"),
+    ],
+)
+def test_worker_infrastructure_errors_leave_pending_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     timeout_policy: str,
+    error: str,
 ) -> None:
-    node = CollectedNode.from_nodeid("tests/test_sample.py::test_case", 0)
-    batch = Batch(
-        id="batch-1",
-        source_file=node.source_file,
-        nodeids=(node.nodeid,),
-        estimated_ms=1000,
-        overhead_ms=0,
-        oversized=False,
+    packed = error.startswith("cleanup")
+    concurrent = error == "cleanup_concurrent"
+    resources = GpuResources(2) if packed else None
+    nodes = tuple(
+        CollectedNode.from_nodeid(
+            f"tests/test_sample_{index}.py::test_case", index, gpu_resources=resources
+        )
+        for index in range(2 if packed else 1)
     )
-    unit = Unit(
-        id="unit-1",
-        batches=(batch,),
-        estimated_ms=1000,
-        oversized=False,
-        shard_index=0,
-    )
-    plan = Plan(
-        options=PlanningOptions(),
-        nodes=(node,),
-        units=(unit,),
-    )
+    units = []
+    for index, node in enumerate(nodes):
+        batch = Batch(
+            id=f"batch-{index}",
+            source_file=node.source_file,
+            nodeids=(node.nodeid,),
+            estimated_ms=1000,
+            overhead_ms=0,
+            oversized=False,
+            gpu_resources=resources,
+        )
+        units.append(
+            Unit(
+                id=f"unit-{index}",
+                batches=(batch,),
+                estimated_ms=1000,
+                oversized=False,
+                shard_index=0,
+            )
+        )
+    plan = Plan(options=PlanningOptions(), nodes=nodes, units=tuple(units))
     execution = runner.ExecutionSettings(
         workers=1,
         shard_index=0,
@@ -758,11 +803,47 @@ def test_worker_exception_is_reported_as_infrastructure_error(
             timeout_policy=timeout_policy,
         ),
         monitor_memory=False,
+        pack_gpu_groups=packed,
     )
-    monkeypatch.setattr(runner, "visible_devices", lambda: [None])
+    devices = list("4567" if concurrent else "45") if packed else [None]
+    monkeypatch.setattr(runner, "visible_devices", lambda: devices)
+    if packed:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(devices))
+        monkeypatch.delenv("TORCHRUN_PREFIX", raising=False)
+    if concurrent:
+        monkeypatch.delenv("MASTER_PORT", raising=False)
+        monkeypatch.setattr(
+            runner, "reserve_master_port_block", lambda: nullcontext(29500)
+        )
+        second_reserved = threading.Event()
+        reserve = runner.GPUGroupQueue.reserve
 
-    def fail_batch(_request):
-        raise OSError("cannot start pytest")
+        @contextmanager
+        def reserve_until_stop(queue, index):
+            with reserve(queue, index) as reservation:
+                if reservation is not None and reservation[0].id == "unit-1":
+                    second_reserved.set()
+                    assert queue.stop.wait(5), "the first group did not stop the queue"
+                yield reservation
+
+        monkeypatch.setattr(runner.GPUGroupQueue, "reserve", reserve_until_stop)
+    elif packed:
+        monkeypatch.setenv("MASTER_PORT", "29500")
+    attempted = []
+    diagnostic = (
+        "cannot clean residual pytest process group"
+        if packed
+        else "cannot start pytest"
+    )
+
+    def fail_batch(request):
+        attempted.append(request.unit.id)
+        if packed:
+            if concurrent and request.unit.id == "unit-0":
+                assert second_reserved.wait(5), "the second group did not reserve GPUs"
+            assert request.device == "4,5" and request.gpu_capacity == 2
+            return BatchExecution("infrastructure", diagnostic)
+        raise OSError(diagnostic)
 
     monkeypatch.setattr(runner, "execute_batch", fail_batch)
 
@@ -786,14 +867,15 @@ def test_worker_exception_is_reported_as_infrastructure_error(
             / "shard-0000.done.json"
         ).read_text(encoding="utf-8")
     )
-    assert any(
-        "cannot start pytest" in error for error in done["infrastructure_errors"]
-    )
+    assert any(diagnostic in message for message in done["infrastructure_errors"])
     assert not list((tmp_path / "junit").glob("shards/*/units/*/batches/*.xml"))
     summary = json.loads(
         (tmp_path / "junit" / "run-summary.json").read_text(encoding="utf-8")
     )
     assert summary["complete"] is False
+    if packed:
+        assert attempted == ["unit-0"], "uncertain cleanup must prevent device reuse"
+        assert nodes[1].nodeid in summary["pending_nodes"]
     closure = summary["attempts"][0]["closure"]
     assert closure["infrastructure_error"] is True
     assert closure["infrastructure_errors"]
@@ -2039,6 +2121,29 @@ def test_collapse_drops_nested_file(tmp_path: Path) -> None:
 
     assert runner.collapse_test_paths([parent, child]) == (parent.resolve(),)
     assert runner.collapse_test_paths([child, parent]) == (parent.resolve(),)
+
+
+def test_collapse_accepts_a_shard_sized_file_list(tmp_path: Path) -> None:
+    files = []
+    for index in range(runner.MAX_TEST_PATHS):
+        path = tmp_path / f"test_{index}.py"
+        path.write_text("def test_case(): pass\n", encoding="utf-8")
+        files.append(path)
+
+    assert len(runner.collapse_test_paths(files)) == runner.MAX_TEST_PATHS
+
+
+def test_collapse_rejects_more_than_the_cap(tmp_path: Path) -> None:
+    files = [
+        tmp_path / f"test_{index}.py" for index in range(runner.MAX_TEST_PATHS + 1)
+    ]
+
+    with pytest.raises(runner.RunnerStateError, match="too many test paths"):
+        runner.collapse_test_paths(files)
+
+
+def test_cap_covers_a_declared_multi_gpu_partition() -> None:
+    assert runner.MAX_TEST_PATHS >= 64
 
 
 def test_missing_test_path_fails_closed(tmp_path: Path) -> None:

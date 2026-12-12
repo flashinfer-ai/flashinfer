@@ -762,19 +762,31 @@ def test_localized_runner_uses_shard_shapes_and_separate_cache_key():
     )
 
 
-def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
-    from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoERunner
+@pytest.mark.parametrize(
+    "runner_name",
+    ["CuteDslFusedMoERunner", "CuteDslFusedMoEW4A16Runner"],
+)
+def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning(runner_name: str):
+    from flashinfer.fused_moe.cute_dsl.tuner import (
+        CuteDslFusedMoERunner,
+        CuteDslFusedMoEW4A16Runner,
+    )
 
     kwargs = dict(
-        forward_impl=lambda **kwargs: None,
         num_experts=8,
         top_k=2,
         num_local_experts=8,
     )
-    default_runner = CuteDslFusedMoERunner(**kwargs)
-    swap_ab_runner = CuteDslFusedMoERunner(**kwargs, swap_ab=True)
-    swap_ab_eager = CuteDslFusedMoERunner(**kwargs, swap_ab=True, use_cuda_graph=False)
-    explicit_cg = CuteDslFusedMoERunner(**kwargs, swap_ab=False, use_cuda_graph=True)
+    if runner_name == "CuteDslFusedMoERunner":
+        runner_cls = CuteDslFusedMoERunner
+        kwargs["forward_impl"] = lambda **kwargs: None
+    else:
+        runner_cls = CuteDslFusedMoEW4A16Runner
+
+    default_runner = runner_cls(**kwargs)
+    swap_ab_runner = runner_cls(**kwargs, swap_ab=True)
+    swap_ab_eager = runner_cls(**kwargs, swap_ab=True, use_cuda_graph=False)
+    explicit_cg = runner_cls(**kwargs, swap_ab=False, use_cuda_graph=True)
 
     assert not default_runner.use_cuda_graph
     assert not default_runner.tuning_config.use_cuda_graph
@@ -793,6 +805,82 @@ def test_swap_ab_defaults_to_cuda_graph_cold_l2_autotuning():
 
     assert explicit_cg.use_cuda_graph
     assert explicit_cg.tuning_config.use_cuda_graph
+    assert explicit_cg.get_cache_key_extras([]) != default_runner.get_cache_key_extras(
+        []
+    )
+    assert hash(explicit_cg) != hash(default_runner)
+
+
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("autotune_use_cuda_graph", [False, True])
+def test_w4a16_cuda_graph_autotune_forwarding(
+    monkeypatch, swap_ab: bool, autotune_use_cuda_graph: bool
+):
+    from flashinfer.fused_moe.cute_dsl import fused_moe as fused_moe_module
+    from flashinfer.fused_moe import prepare as prepare_module
+
+    monkeypatch.setattr(
+        fused_moe_module, "_require_cute_dsl_arch_for", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        prepare_module, "_cute_dsl_gated_weight_group_size", lambda *a, **k: 16
+    )
+
+    created = []
+
+    class RecordingW4A16Runner:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            self.tuning_config = object()
+
+        def __call__(self, inputs, **kwargs):
+            return inputs[-1]
+
+    class StubTuner:
+        is_tuning_mode = False
+
+        def choose_one(self, op_name, runners, tuning_config, inputs, **kwargs):
+            return runners[0], ("selected",)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fused_moe_module, "CuteDslFusedMoEW4A16Runner", RecordingW4A16Runner)
+        mp.setattr(fused_moe_module.AutoTuner, "get", staticmethod(lambda: StubTuner()))
+
+        fused_moe_module.cute_dsl_fused_moe(
+            x=torch.empty((2, 16), dtype=torch.bfloat16),
+            x_sf=None,
+            token_selected_experts=torch.zeros((2, 1), dtype=torch.int32),
+            token_final_scales=torch.ones((2, 1), dtype=torch.float32),
+            w1_weight=torch.empty((1, 32, 8), dtype=torch.uint8),
+            w1_weight_sf=torch.empty((1, 32, 1), dtype=torch.uint8),
+            w1_alpha=torch.ones(1, dtype=torch.float32),
+            fc2_input_scale=None,
+            w2_weight=torch.empty((1, 16, 8), dtype=torch.uint8),
+            w2_weight_sf=torch.empty((1, 16, 1), dtype=torch.uint8),
+            w2_alpha=torch.ones(1, dtype=torch.float32),
+            num_experts=1,
+            top_k=1,
+            quant_mode="w4a16",
+            swap_ab=swap_ab,
+            autotune_use_cuda_graph=autotune_use_cuda_graph,
+        )
+
+    assert len(created) == 1
+    assert created[0]["use_cuda_graph"] is (autotune_use_cuda_graph or swap_ab)
+
+    wrapper = fused_moe_module.CuteDslMoEWrapper(
+        num_experts=8,
+        top_k=2,
+        hidden_size=16,
+        intermediate_size=16,
+        use_cuda_graph=False,
+        quant_mode="w4a16",
+        swap_ab=swap_ab,
+        device="cpu",
+    )
+    assert wrapper._w4a16_runner is not None
+    assert wrapper._w4a16_runner.use_cuda_graph is swap_ab
+    assert wrapper._w4a16_runner.tuning_config.use_cuda_graph is swap_ab
 
 
 def test_localized_runner_injects_localized_execution_resources():
@@ -2423,13 +2511,19 @@ class TestCuteDslMoeW4A16:
         assert _uses_dynamic_scheduler(
             m=intermediate_size,
             n=route_slots,
-            activation_type=ActivationType.Relu2,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+        )
+        assert _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
         )
         # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
         # which must fit in a single wave so graph replay tests both branches.
         gemm1_m_clusters = intermediate_size // gemm_tactic[0][0]
+        gemm2_m_clusters = hidden_size // gemm_tactic[0][0]
         assert gemm1_m_clusters <= max_active_clusters
 
         def make_batch(seed: int, *, sparse: bool = False):
@@ -2472,7 +2566,19 @@ class TestCuteDslMoeW4A16:
                     ids[local_mask] - local_expert_offset, minlength=num_local_experts
                 )
                 active_route_tiles = int(((local_counts + 31) // 32).sum().item())
-                assert gemm1_m_clusters * active_route_tiles > max_active_clusters
+                # Both GEMM1 (k_tiles=8) and GEMM2 (k_tiles=20) use 2 tile-info
+                # stages on this low-latency tile (route_tile=32), so the kernel
+                # enters dynamic atomic claiming strictly above
+                # (num_tile_info_stage + 1) == 3 waves.
+                min_dynamic_waves = 3
+                assert (
+                    gemm1_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
+                assert (
+                    gemm2_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
             scales = torch.rand(
                 (num_tokens, top_k),
                 dtype=torch.float32,
@@ -2727,6 +2833,125 @@ class TestCuteDslMoeW4A16:
             torch.cuda.synchronize()
             gc.collect()
             moe_w4a16._acquire_sched_counter(device)
+
+    def test_dynamic_counter_capture_pool_ready_and_fallback(self):
+        """First eager acquisition populates ready slots for immediate capture,
+        in-flight pending refills never query CUDA events during capture, and
+        fallback allocations stay distinct within one graph and release afterward."""
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_scheduler
+
+        device = torch.device("cuda")
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        # Ensure pool exists and reset to verify cold initial fill makes slots
+        # immediately ready on the very first eager call without user sync.
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            pool = moe_scheduler._sched_capture_pools[dev_idx]
+            saved_state = (
+                pool.active_chunk,
+                pool.next_idx,
+                list(pool.ready_chunks),
+                list(pool.pending_chunks),
+                pool.remaining,
+                pool.pending_slots,
+            )
+            pool.active_chunk = None
+            pool.next_idx = 0
+            pool.ready_chunks.clear()
+            pool.pending_chunks.clear()
+            pool.remaining = 0
+            pool.pending_slots = 0
+
+        capture_stream = torch.cuda.Stream(device=device)
+        try:
+            # 1) Single eager call synchronously readies the first chunk.
+            moe_scheduler.acquire_sched_counter(device)
+            with moe_scheduler._sched_counter_lock:
+                assert pool.remaining >= moe_scheduler._SCHED_CAPTURE_POOL_CHUNK
+
+            g = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g, stream=capture_stream):
+                    c0, e0 = moe_scheduler.acquire_sched_counter(device)
+                assert e0 is None
+                with moe_scheduler._sched_counter_lock:
+                    assert len(pool.capture_fallbacks) == 0
+                    assert pool.active_chunk is not None
+                    base = pool.active_chunk.data_ptr()
+                    end = (
+                        base
+                        + pool.active_chunk.numel() * pool.active_chunk.element_size()
+                    )
+                    assert base <= c0.data_ptr() < end
+            finally:
+                g.reset()
+
+            # 2) Empty ready pool with a pending refill event must NOT call
+            # event.query() during capture (which would invalidate the stream)
+            # and must keep fallback addresses distinct within one graph.
+            pending_chunk = torch.zeros((4, 2), dtype=torch.int32, device=device)
+            pending_ev = torch.cuda.Event()
+            pending_ev.record(torch.cuda.current_stream(device))
+            with moe_scheduler._sched_counter_lock:
+                pool.active_chunk = None
+                pool.next_idx = 0
+                pool.ready_chunks.clear()
+                pool.pending_chunks = [(pending_chunk, pending_ev)]
+                pool.remaining = 0
+                pool.pending_slots = pending_chunk.size(0)
+
+            g_fb1 = torch.cuda.CUDAGraph()
+            g_fb2 = torch.cuda.CUDAGraph()
+            ptrs1 = []
+            ptrs2 = []
+            try:
+                with torch.cuda.graph(g_fb1, stream=capture_stream):
+                    for _ in range(4):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs1.append(c.data_ptr())
+                assert len(set(ptrs1)) == 4
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 4
+
+                # Capturing a second graph without any eager call must replace
+                # the previous capture's fallback entries rather than growing
+                # unboundedly, while leaving both captured graphs replayable.
+                with torch.cuda.graph(g_fb2, stream=capture_stream):
+                    for _ in range(2):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs2.append(c.data_ptr())
+                assert len(set(ptrs2)) == 2
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 2
+
+                g_fb1.replay()
+                g_fb2.replay()
+                torch.cuda.synchronize()
+            finally:
+                g_fb1.reset()
+                g_fb2.reset()
+        finally:
+            with moe_scheduler._sched_counter_lock:
+                (
+                    pool.active_chunk,
+                    pool.next_idx,
+                    pool.ready_chunks,
+                    pool.pending_chunks,
+                    pool.remaining,
+                    pool.pending_slots,
+                ) = saved_state
+
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            assert len(pool.capture_fallbacks) == 0
 
 
 # =============================================================================
@@ -4115,6 +4340,88 @@ class TestCuteDslMoEWrapper:
         )
 
         _assert_moe_quant_mode_reference(result, ref_output, quant_mode)
+
+    @pytest.mark.parametrize("quant_mode", ["w4a4", "w4a16"])
+    def test_wrapper_swap_ab_with_autotune(self, quant_mode: str):
+        """Test SwapAB wrapper API with autotune (CUDA-graph cold-L2 replay)."""
+        if is_sm107():
+            pytest.skip("swap_ab requires Blackwell SM100 or SM103")
+        from flashinfer import CuteDslMoEWrapper, autotune
+        from flashinfer.autotuner import AutoTuner
+
+        num_tokens, hidden_size, intermediate_size = 256, 256, 512
+        num_experts, top_k = 256, 2
+
+        tensors = create_moe_tensors(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_local_experts=num_experts,
+            top_k=top_k,
+            swap_ab=True,
+        )
+        api_inputs, reference_inputs = _prepare_moe_quant_mode_inputs(
+            tensors, quant_mode
+        )
+
+        moe = CuteDslMoEWrapper(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            use_cuda_graph=False,
+            activation_type=ActivationType.Swiglu,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            use_fused_finalize=_use_fused_finalize_for_quant_mode(
+                quant_mode, swap_ab=True
+            ),
+            quant_mode=quant_mode,
+            swap_ab=True,
+        )
+        runner = moe._w4a16_runner if quant_mode == "w4a16" else moe._runner
+        assert runner is not None
+        assert runner.use_cuda_graph
+        assert runner.tuning_config.use_cuda_graph
+
+        AutoTuner.get().clear_cache()
+        with autotune(True):
+            result = moe.run(
+                token_selected_experts=tensors["token_selected_experts"],
+                token_final_scales=tensors["token_final_scales"],
+                w1_weight=tensors["w1_weight"],
+                w1_weight_sf=tensors["w1_weight_sf"],
+                w1_alpha=tensors["w1_alpha"],
+                w2_weight=tensors["w2_weight"],
+                w2_weight_sf=tensors["w2_weight_sf"],
+                w2_alpha=tensors["w2_alpha"],
+                **api_inputs,
+            )
+
+        assert result.shape == (num_tokens, hidden_size)
+        assert not torch.isnan(result).any()
+
+        ref_output = _compute_moe_quant_mode_reference(
+            tensors,
+            quant_mode,
+            swap_ab=True,
+            token_selected_experts=tensors["token_selected_experts"],
+            token_final_scales=tensors["token_final_scales"],
+            num_tokens=num_tokens,
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation_type=ActivationType.Swiglu,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+            **reference_inputs,
+        )
+
+        _assert_moe_quant_mode_reference(result, ref_output, quant_mode, swap_ab=True)
 
     def test_cuda_graph_wrapper_lifetime_before_autotune(self):
         """Dropped CUDA graph wrappers should not wait for cyclic GC."""

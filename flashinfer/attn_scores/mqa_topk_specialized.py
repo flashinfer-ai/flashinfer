@@ -162,10 +162,12 @@ class SpecializedTopKPlan:
         logits_dtype,
         weights_dtype,
         model_config,
+        acc_dtype=torch.float32,
         publish_candidate_blocks=False,
         candidate_capacity=0,
         deterministic=False,
         sort=False,
+        return_topk_scores=False,
     ):
         # Environment gates mirror the functional entry's dispatch guards,
         # applied at construction so an unservable environment fails here --
@@ -201,6 +203,10 @@ class SpecializedTopKPlan:
             "backend='specialized' supports math_mode None or 'relu_strict'",
         )
         _require(
+            acc_dtype == torch.float32,
+            "backend='specialized' supports acc_dtype=torch.float32",
+        )
+        _require(
             logits_dtype == torch.float32 and weights_dtype == torch.float32,
             "backend='specialized' supports fp32 logits and weights",
         )
@@ -214,6 +220,12 @@ class SpecializedTopKPlan:
         _require(
             not deterministic and not sort,
             "backend='specialized' supports deterministic=False and sort=False",
+        )
+        if type(return_topk_scores) is not bool:
+            raise TypeError("return_topk_scores must be bool")
+        _require(
+            not return_topk_scores,
+            "backend='specialized' supports return_topk_scores=False",
         )
         self.top_k = _TOPK
         self._device = (
@@ -230,6 +242,7 @@ class SpecializedTopKPlan:
             else self._max_context_length // _RATIO
         )
         self.math_mode = "relu_strict"
+        self.acc_dtype = torch.float32
         # device-backed error words, matching the cutedsl backend's API
         # (read with .item() outside capture). repair_error bit 16 is the
         # numerical-contract-violation bit: captured replays set it on

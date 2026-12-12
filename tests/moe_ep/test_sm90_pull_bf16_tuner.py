@@ -351,3 +351,72 @@ class TestShimAndBackendWiring:
                 dataclasses.replace(base, knobs="auto")
             )
         assert backend._autotune_pending
+
+    def test_narrow_high_expert_bf16_pull_uses_m256_n8_and_direct_output_supported(
+        self,
+    ):
+        from flashinfer.moe_ep.backends.mega.kernel.sm90.bf16_bf16_bf16_pull_cutedsl.backend import (  # noqa: E501
+            Sm90PullBf16MegaKernelBackend,
+        )
+        from flashinfer.moe_ep.backends.mega.kernel.sm90.fp8_fp8_bf16_pull_cutedsl.backend import (  # noqa: E501
+            Sm90PullFp8MegaKernelBackend,
+        )
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            HopperMoeWorkload,
+            select_bf16_forward_geometry,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+            _input_tensors,
+        )
+
+        # Pure synthetic high-expert-count narrow shape -> (256, 8, 64) on low-density Pull.
+        geo = select_bf16_forward_geometry(HopperMoeWorkload(8, 8, 8, 512, 2304, 512))
+        assert geo.swap_ab is True
+        assert geo.mma_tiler_mnk == (256, 8, 64)
+
+        # Wide shape keeps (128, 16, 64).
+        geo_wide = select_bf16_forward_geometry(
+            HopperMoeWorkload(4, 6, 8, 256, 6144, 2048)
+        )
+        assert geo_wide.mma_tiler_mnk == (128, 16, 64)
+
+        # Training N8 geometry is scoped to verified deterministic EP8 short FFNs.
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+            resolve_hopper_bf16_config,
+        )
+
+        tr_args = dict(
+            num_total_experts=512,
+            num_topk=8,
+            world_size=8,
+            hidden=2304,
+            intermediate=1024,
+        )
+        assert resolve_hopper_bf16_config(
+            8, generate_c=True, deterministic=True, **tr_args
+        ).config.mma_tiler_mnk == (256, 8, 64)
+        for override in (
+            dict(deterministic=False),
+            dict(world_size=4),
+            dict(intermediate=1536),
+        ):
+            kw = {**tr_args, "generate_c": True, "deterministic": True, **override}
+            assert resolve_hopper_bf16_config(8, **kw).config.mma_tiler_mnk == (
+                128,
+                16,
+                64,
+            )
+
+        # Both FP8 and BF16 Mega backends advertise direct_output support.
+        assert Sm90PullFp8MegaKernelBackend.supports_direct_output is True
+        assert Sm90PullBf16MegaKernelBackend.supports_direct_output is True
+
+        # Generalized launch-cache key supports 5-slot BF16 inputs.
+        class _DummyBf16Inputs:
+            activation = object()
+            topk_idx = object()
+            topk_weights = object()
+            fc1_weight = object()
+            fc2_weight = object()
+
+        assert len(_input_tensors(_DummyBf16Inputs())) == 5

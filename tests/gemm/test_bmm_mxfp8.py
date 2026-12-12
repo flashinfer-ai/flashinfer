@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer import autotune, autotune_v2, bmm_mxfp8
+from flashinfer.autotuner import AutoTuner
 from flashinfer.fp8_quantization import mxfp8_quantize
 from flashinfer.gemm import gemm_base
 from flashinfer.utils import get_compute_capability
@@ -330,6 +331,84 @@ def test_bmm_mxfp8_cute_dsl_tuning_buckets_cover_kernel_reads():
         for mb in buckets:
             # the SM107 kernel reads each batch's scales as whole 128-row blocks
             assert a_scale.infer_shape(((b, mb, k),)) >= b * mb * ((k + 127) // 128 * 4)
+
+
+def test_bmm_mxfp8_cudnn_tuning_buckets_cover_graph_reads(monkeypatch):
+    configs = []
+
+    def choose_one(self, custom_op, runners, tuning_config, inputs, *args, **kwargs):
+        configs.append(tuning_config)
+        return (lambda inputs, tactic: None), -1
+
+    monkeypatch.setattr(AutoTuner, "choose_one", choose_one)
+    t = torch.empty(0)
+    gemm_base.mxfp8_gemm_sm100(t, t, t, t, t, t, ["cudnn"])
+    (config,) = configs
+    (spec,) = config.dynamic_tensor_specs
+    specs = {c.input_idx: c for c in config.constraint_specs}
+    assert 2 in specs  # A_scale grows with the profiled M
+    for b, m, k in [(1, 1, 256), (1, 127, 256), (2, 129, 1024), (4, 1000, 160)]:
+        # autotune(tuning_buckets=...) may profile an M above the caller's
+        for mb in (*spec.gen_tuning_buckets(m), 128, 129, 2048):
+            # the cuDNN graph reads A_scale as [b, pad128(M), pad4(k / 32)]
+            reads = b * ((mb + 127) // 128 * 128) * ((k // 32 + 3) // 4 * 4)
+            assert specs[2].infer_shape(((b, mb, k),)) >= reads
+
+
+def test_bmm_mxfp8_cudnn_autotune_a_scale_covers_profiled_m(monkeypatch):
+    # Autotuning profiles M buckets above the caller's M; each profiling launch
+    # must get an A_scale as long as the cuDNN graph reads for the bucket's M.
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("bmm_mxfp8 cudnn backend requires SM10x.")
+    if not gemm_base.CUDNN_AVAILABLE:
+        pytest.skip("cuDNN is not available.")
+    launches = []
+    caller_calls = []
+    make_runner = gemm_base._cudnn_gemm_mxfp8_runner  # pyright: ignore[reportPrivateUsage]
+
+    def make_recording_runner():
+        runner = make_runner()
+        forward = runner.forward
+
+        def record(inputs, *args, **kwargs):
+            launches.append((tuple(inputs[0].shape), inputs[2].numel()))
+            # On the call made with the caller's tensors, input 2 is the caller's A_scale.
+            if inputs[0] is a:
+                assert inputs[2] is a_scale
+                caller_calls.append(inputs[0].shape)
+            return forward(inputs, *args, **kwargs)
+
+        runner.forward = record
+        return runner
+
+    monkeypatch.setattr(gemm_base, "_cudnn_gemm_mxfp8_runner", make_recording_runner)
+
+    b, m, n, k = 1, 1, 256, 256
+    a = torch.randn(b, m, k, device="cuda").to(torch.float8_e4m3fn)
+    weight = torch.randn(b, n, k, device="cuda").to(torch.float8_e4m3fn)
+    a_scale = torch.full((128 * k // 32,), 127, dtype=torch.uint8, device="cuda")
+    b_scale = torch.full((b * n * k // 32,), 127, dtype=torch.uint8, device="cuda")
+    gemm_base.AutoTuner.get().clear_cache()  # tune afresh, not from an earlier test's entry
+    with autotune(True, tuning_buckets=(1, 1000)):
+        bmm_mxfp8(
+            a,
+            weight.transpose(-2, -1),
+            a_scale,
+            b_scale,
+            torch.bfloat16,
+            backend="cudnn",
+        )
+    # With b == 1, mxfp8_quantize's swizzled scale for an A of the profiled shape
+    # is as long as the A_scale the cuDNN graph reads for that M.
+    needs = {
+        shape: mxfp8_quantize(
+            torch.zeros(shape, device="cuda", dtype=torch.bfloat16), True
+        )[1].numel()
+        for shape, _ in launches
+    }
+    assert caller_calls
+    assert any(shape[1] == 1000 for shape, _ in launches)
+    assert all(have >= needs[shape] for shape, have in launches), (launches, needs)
 
 
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float8_e4m3fn])

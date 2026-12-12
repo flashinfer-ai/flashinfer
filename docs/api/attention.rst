@@ -14,25 +14,44 @@ reduction are automatic implementation details; there are no public tuning
 knobs.
 
 See the `PrimTS guide index <https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/attention/prims_ts/README.md>`_
-for the public entry points, supported contracts, and examples. Current accuracy
-and performance signoff is on SM100a/B200; SM103a/B300 is architecture-gated
-but not yet signoff-qualified.
+for the public entry points, supported contracts, and examples. For the
+remaining experimental PrimTS families, current accuracy and performance
+signoff is on SM100a/B200; SM103a/B300 is architecture-gated but not yet
+signoff-qualified.
 
-Calling these APIs is an explicit opt-in and emits an
-``ExperimentalWarning`` once per decorated function. They provide no API
+Calling the remaining experimental PrimTS APIs is an explicit opt-in and emits
+an ``ExperimentalWarning`` once per decorated function. They provide no API
 compatibility guarantee; generated stable API reference entries are deferred
 until graduation. Logging and existing ``fi_trace`` bindings remain available.
 
 QToken-KvBlock-Sparse-Attention
---------------------------------
+===============================
 
-QToken-KvBlock-Sparse-Attention consumes per-query
-``indexer_block_ids[total_q, block_topk]`` and a dense physical
-``block_table``. Packed prefill uses ``[total_q, Hq, D]`` with
-``qo_indptr``; fixed MTP decode uses ``[B, Nq, G, Hq, D]``.
-``kv_block_size`` is the semantic sparse K/V atom and currently supports
-only four tokens. The wrapper plans capacity outside CUDA Graph capture and
-runs live route metadata on the hot path.
+QToken-KvBlock-Sparse-Attention (graduated from experimental PrimTS on SM100,
+SM103, and SM107) consumes per-query ``indexer_block_ids[total_q, block_topk]``
+and a dense physical ``block_table``. Packed prefill/decode uses
+``[total_q, Hq, D]`` with ``qo_indptr``; fixed MTP decode uses
+``[B, Nq, G, Hq, D]``. ``kv_block_size`` is the semantic sparse K/V atom
+(4, 8, 16, 32, 64, or 128 tokens). The wrapper plans capacity outside CUDA
+Graph capture, reuses one plan across layers with per-run K/V caches, and ships
+its C++ metadata kernel precompiled in ``flashinfer-jit-cache``.
+
+.. currentmodule:: flashinfer.attention.prims_ts
+
+.. autoclass:: QTokenKvBlockSparsePagedTSWrapper
+    :members:
+
+    .. automethod:: __init__
+
+.. autosummary::
+    :toctree: ../generated
+
+    q_token_kv_block_sparse_attention_with_paged_kv_cache
+    get_q_token_kv_block_sparse_workspace_size
+    get_q_token_kv_block_sparse_max_workspace_size
+    suggest_q_token_kv_block_sparse_group_size
+    validate_q_token_kv_block_sparse_group_size
+    make_q_token_kv_block_sparse_qo_indptr
 
 
 flashinfer.decode

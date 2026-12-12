@@ -865,8 +865,8 @@ class FmhaDecodeConfig:
     # Enable persistent scheduling: one physical worker may consume multiple
     # logical work tiles. Mutually exclusive with split-KV mode.
     use_persistent_scheduler: bool = False
-    # Balanced persistent scheduling: CLC hands out work tiles longest first
-    # (QToken routes: the metadata kernel writes their order after seq_lens).
+    # CLC hands out work longest first. Dense causal context reverses the Q
+    # tiles; QToken routes read a length-sorted order from prepared metadata.
     # Resolved by the plan; part of the compile signature.
     balanced_scheduler: bool = False
     # Split-KV: split the K-sequence across several CTAs that produce partial
@@ -3225,6 +3225,7 @@ class FmhaDecodeConfig:
             and self.groups_tokens_heads_q
             and (
                 not self.use_variable_seqlens_q
+                or self.uses_descending_causal_q_tiles
                 or (self.uniform_query_offsets and not self.use_sage_attention)
             )
             and not self.use_block_sparse
@@ -3279,6 +3280,18 @@ class FmhaDecodeConfig:
             not self.use_keeps_mma_ab
             and self.tile_size_q >= 48
             and self.num_insts_kv == 1
+        )
+
+    @property
+    def uses_descending_causal_q_tiles(self) -> bool:
+        """Dense causal work gets longer with Q position, so reverse the CLC grid."""
+        return (
+            self.balanced_scheduler
+            and self.use_persistent_scheduler
+            and self.mask_type == CAUSAL
+            and not self.use_split_kv
+            and not self.use_block_sparse
+            and not self.use_q_token_kv_block_sparse_route
         )
 
     @property
@@ -5564,11 +5577,20 @@ def validate_profile_support(
         # by every recipe; the QToken NVFP4 transforms (Swaps or Keeps) only
         # rewrite K/V.
         if cfg.use_transform_kv and not (
-            cfg.use_nvfp4_kv and cfg.use_q_token_kv_block_sparse_route
+            cfg.use_nvfp4_kv
+            and (
+                cfg.use_q_token_kv_block_sparse_route
+                or (
+                    cfg.store_transformed_kv_in_tmem
+                    and cfg.headdim in (128, 256)
+                    and cfg.use_paged_kv
+                    and not cfg.use_split_kv
+                )
+            )
         ):
             raise ValueError(
                 "packed variable-Q supports transformed K/V only for NVFP4 K/V "
-                "on the QToken sparse route"
+                "on the QToken sparse or direct D128/D256 paged TMEM route"
             )
         # Packed Q supports the broad grouped Swaps matrix plus the narrow
         # grouped Keeps direct profile validated above.
@@ -5940,12 +5962,25 @@ def validate_profile_support(
             "SwapsMmaAb tile_size_q >= 48 O stages cannot wrap TMEM rows; "
             "headDim=512 requires tile_size_q <= 64"
         )
+    packed_context_q64 = (
+        cfg.uses_descending_causal_q_tiles
+        and cfg.use_variable_seqlens_q
+        and cfg.store_transformed_kv_in_tmem
+        and cfg.headdim == 128
+        and tile_size_q == 64
+        and num_heads_q == 8
+        and num_heads_kv == 1
+        and cfg.num_tokens_per_page == 32
+        and cfg.out_dtype == BFloat16
+    )
     if tile_size_q >= 48 and not (
         cfg.headdim in (128, 256, 512)
         and cfg.groups_tokens_heads_q
         and cfg.use_paged_kv
-        and not cfg.use_variable_seqlens_q
-        and not cfg.use_persistent_scheduler
+        and (
+            packed_context_q64
+            or (not cfg.use_variable_seqlens_q and not cfg.use_persistent_scheduler)
+        )
         and not cfg.use_block_sparse
         and not cfg.use_q_token_kv_block_sparse_route
         and not cfg.use_cluster_smem_reduction
@@ -5957,8 +5992,9 @@ def validate_profile_support(
         and cfg.tmem_total_cols <= TMEM_MAX_ALLOCATION_COLUMNS
     ):
         raise ValueError(
-            "SwapsMmaAb tile_size_q >= 48 requires fixed grouped dense paged Q, one KV "
-            "instance, static launch, 16-bit output, D128/D256/D512, and sufficient TMEM; "
+            "SwapsMmaAb tile_size_q >= 48 requires static fixed grouped Q or the "
+            "D128/Q64 packed causal NVFP4 context profile, one paged KV instance, "
+            "16-bit output, D128/D256/D512, and sufficient TMEM; "
             "sparse routes, windows, sinks, "
             "and cluster reduction are not supported"
         )

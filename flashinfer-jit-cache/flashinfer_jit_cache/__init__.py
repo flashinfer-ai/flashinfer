@@ -84,7 +84,8 @@ def _provider_from_mapping(
     modules = frozenset(str(module) for module in manifest["modules"])
     if not cuda_architectures:
         raise ValueError(f"Provider {provider_id!r} has no CUDA architectures")
-    if not modules:
+    if not modules and not manifest.get("cudnn_frontend"):
+        # A provider may carry only cuDNN-FE kernels (jit_cache/cudnn_frontend/).
         raise ValueError(f"Provider {provider_id!r} has no modules")
 
     return JitCacheProvider(

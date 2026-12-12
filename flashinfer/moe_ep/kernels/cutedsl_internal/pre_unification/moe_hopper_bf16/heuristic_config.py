@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Token-bucket launch heuristics for Hopper BF16 MegaMoE.
+"""Workload-based Hopper BF16 launch selection.
 
-The four-rank defaults select a tile shape and schedule for each token-count
-bucket.
+Automatic selection requires complete shape/EP context. Explicit manual
+geometry remains supported; there is no token-only table or fallback path.
 """
 
 from __future__ import annotations
@@ -12,16 +12,15 @@ import os
 from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
-TOKEN_BUCKETS = tuple(1 << power for power in range(3, 16))
+from ..hopper.workload import select_bf16_forward_geometry, workload_from_forward_context
+
 DEFAULT_MMA_TILER_MNK = (64, 128, 64)
 DEFAULT_CLUSTER_SHAPE_MNK = (1, 1, 1)
 
 
 DEFAULT_TOKEN_BACK_MODE = "epi_warps"
-# group_hint that puts every expert into one scheduler group.
-ALL_EXPERTS_GROUP = 1 << 20
 # BF16_TAIL_SPLIT=1 turns tail-split pair tasks on for every selected config
-# with a 2-CTA token cluster; other geometries keep the table value.
+# with a 2-CTA token cluster; other geometries keep the workload policy value.
 TAIL_SPLIT_ENV = "BF16_TAIL_SPLIT"
 
 
@@ -40,6 +39,9 @@ class HopperBf16Config:
     # Tail-split pair tasks (see fc1_fc2_fuse_sched); legal only with a 2-CTA
     # token cluster: swap-AB cga (1,2,1) or non-swap cga (2,1,1).
     tail_split_pairs: bool = False
+    epi_flag_batch: Tuple[int, int] = (2, 4)
+    cluster_scale: float = 1.0
+    inference_dispatch_stripe_rows: int = 0
 
     @property
     def token_cluster(self) -> int:
@@ -75,70 +77,7 @@ class HopperBf16ConfigSelection:
     config: HopperBf16Config
     source: str
     token_bucket: Optional[int]
-
-
-def _config(
-    *,
-    swap_ab: bool,
-    pingpong: bool,
-    tile: Tuple[int, int, int],
-    cga: Tuple[int, int, int],
-    token_back: str = DEFAULT_TOKEN_BACK_MODE,
-    group_hint: Optional[int] = None,
-    tail_split_pairs: bool = False,
-) -> HopperBf16Config:
-    return HopperBf16Config(
-        swap_ab=swap_ab,
-        pingpong=pingpong,
-        mma_tiler_mnk=tile,
-        cluster_shape_mnk=cga,
-        token_back_mode=token_back,
-        group_hint=group_hint,
-        tail_split_pairs=tail_split_pairs,
-    )
-
-
-HEURISTIC_CONFIGS = {
-    # A K=64 tile reduces shared-memory use per stage for two-byte
-    # operands. Larger FC1 groups leave room for FC2 to start after
-    # the tiles it depends on are ready.
-    8: _config(swap_ab=True, pingpong=False, tile=(128, 16, 64), cga=(2, 1, 1),
-               group_hint=264),
-    16: _config(swap_ab=True, pingpong=False, tile=(128, 16, 64), cga=(1, 2, 1),
-                group_hint=264),
-    # Small N tiles reduce padding when experts receive few tokens.
-    32: _config(swap_ab=True, pingpong=False, tile=(128, 8, 64), cga=(1, 1, 1),
-                group_hint=ALL_EXPERTS_GROUP),
-    64: _config(swap_ab=True, pingpong=False, tile=(128, 8, 64), cga=(1, 1, 1),
-                group_hint=ALL_EXPERTS_GROUP),
-    128: _config(swap_ab=True, pingpong=False, tile=(128, 8, 64), cga=(1, 2, 1),
-                 group_hint=264),
-    256: _config(swap_ab=True, pingpong=False, tile=(128, 32, 64), cga=(2, 1, 1),
-                 group_hint=264),
-    # The larger swap-AB tile leaves only one AB stage with BF16 operands.
-    512: _config(swap_ab=True, pingpong=False, tile=(128, 64, 64), cga=(1, 1, 1),
-                 group_hint=ALL_EXPERTS_GROUP),
-    # Split short expert tails to keep both CTAs of the pair working.
-    1024: _config(swap_ab=True, pingpong=True, tile=(128, 64, 64), cga=(1, 2, 1),
-                  group_hint=264, tail_split_pairs=True),
-    # Split ragged expert tails so the second CTA can work on another
-    # tail instead of processing an all-padding tile.
-    2048: _config(swap_ab=True, pingpong=True, tile=(128, 128, 64), cga=(1, 2, 1), group_hint=264, tail_split_pairs=True),
-    4096: _config(swap_ab=True, pingpong=True, tile=(128, 128, 64), cga=(1, 2, 1), group_hint=264, tail_split_pairs=True),
-    8192: _config(swap_ab=True, pingpong=True, tile=(128, 128, 64), cga=(1, 2, 1), group_hint=264, tail_split_pairs=True),
-    16384: _config(swap_ab=True, pingpong=True, tile=(128, 128, 64), cga=(1, 2, 1), tail_split_pairs=True),
-    32768: _config(swap_ab=True, pingpong=True, tile=(128, 128, 64), cga=(1, 2, 1), tail_split_pairs=True),
-}
-
-
-def token_bucket(tokens_per_rank: int) -> int:
-    """Map a positive token count to the next measured power-of-two bucket."""
-    if tokens_per_rank <= 0:
-        raise ValueError("tokens_per_rank must be positive")
-    for bucket in TOKEN_BUCKETS:
-        if tokens_per_rank <= bucket:
-            return bucket
-    return TOKEN_BUCKETS[-1]
+    tokens_per_expert: Optional[float] = None
 
 
 def tail_split_env_enabled() -> bool:
@@ -166,12 +105,40 @@ def _apply_tail_split_env_override(config: HopperBf16Config) -> HopperBf16Config
     return replace(config, tail_split_pairs=True)
 
 
-def select_heuristic_config(tokens_per_rank: int) -> HopperBf16ConfigSelection:
-    bucket = token_bucket(tokens_per_rank)
+def select_heuristic_config(
+    tokens_per_rank: int, *, hidden: Optional[int] = None,
+    intermediate: Optional[int] = None, world_size: Optional[int] = None,
+    num_total_experts: Optional[int] = None, num_topk: Optional[int] = None,
+    generate_c: bool = False, deterministic: bool = False,
+) -> HopperBf16ConfigSelection:
+    """Select a launch; intermediate is the forward gate/up width."""
+    workload = workload_from_forward_context(
+        tokens_per_rank, num_topk=num_topk, world_size=world_size,
+        num_total_experts=num_total_experts, hidden=hidden,
+        intermediate_gateup=intermediate,
+    )
+    if workload is None:
+        raise ValueError(
+            "Automatic Hopper BF16 selection requires hidden, intermediate "
+            "(gate/up width), world_size, num_total_experts and num_topk. "
+            "Provide the full workload or explicitly select a manual geometry."
+        )
+    config = HopperBf16Config(**select_bf16_forward_geometry(workload).config_kwargs())
+    # Interleave balanced source segments for narrow-intermediate H100 inference.
+    # The runner enables this candidate only for opt-in automatic rank dedup.
+    if (
+        not generate_c and not deterministic and workload.world_size in (4, 8)
+        and workload.world_size <= workload.num_topk <= 2 * workload.world_size
+        and 2560 <= workload.hidden <= 3072
+        and 2 * workload.intermediate <= workload.hidden <= 3 * workload.intermediate
+        and 128 * workload.num_total_experts <= workload.routed_tokens_per_rank <= 512 * workload.num_total_experts
+    ):
+        config = replace(config, inference_dispatch_stripe_rows=1)
+
     return HopperBf16ConfigSelection(
-        config=_apply_tail_split_env_override(HEURISTIC_CONFIGS[bucket]),
-        source="heuristic",
-        token_bucket=bucket,
+        config=_apply_tail_split_env_override(config),
+        source="workload_heuristic", token_bucket=None,
+        tokens_per_expert=workload.mean_tokens_per_expert,
     )
 
 
@@ -182,6 +149,10 @@ def resolve_hopper_bf16_config(
     pingpong: Optional[bool] = None,
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None,
     cluster_shape_mnk: Optional[Tuple[int, int, int]] = None,
+    hidden: Optional[int] = None, intermediate: Optional[int] = None,
+    world_size: Optional[int] = None, num_total_experts: Optional[int] = None,
+    num_topk: Optional[int] = None, generate_c: bool = False,
+    deterministic: bool = False,
 ) -> HopperBf16ConfigSelection:
     """Select the heuristic unless geometry or scheduling was set manually."""
     manual = any(
@@ -189,7 +160,11 @@ def resolve_hopper_bf16_config(
         for value in (swap_ab, pingpong, mma_tiler_mnk, cluster_shape_mnk)
     )
     if not manual:
-        return select_heuristic_config(tokens_per_rank)
+        return select_heuristic_config(
+            tokens_per_rank, hidden=hidden, intermediate=intermediate,
+            world_size=world_size, num_total_experts=num_total_experts,
+            num_topk=num_topk, generate_c=generate_c, deterministic=deterministic,
+        )
 
     resolved_swap_ab = bool(swap_ab)
     resolved_pingpong = bool(pingpong)
@@ -213,13 +188,10 @@ def resolve_hopper_bf16_config(
 
 
 __all__ = [
-    "HEURISTIC_CONFIGS",
     "HopperBf16Config",
     "HopperBf16ConfigSelection",
     "TAIL_SPLIT_ENV",
-    "TOKEN_BUCKETS",
     "resolve_hopper_bf16_config",
     "select_heuristic_config",
     "tail_split_env_enabled",
-    "token_bucket",
 ]
