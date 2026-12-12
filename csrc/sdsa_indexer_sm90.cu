@@ -951,6 +951,7 @@ constexpr int kScoreStepBytes = kScoreStep * sizeof(float);
 constexpr int kMinStreamingSteps = (4 << 20) / kScoreStepBytes;
 constexpr int kCheckReuseSteps = (12 << 20) / kScoreStepBytes;
 constexpr int kMaxStreamingSteps = (40 << 20) / kScoreStepBytes;
+constexpr int kReuseProbePage = 256;
 constexpr int kTwoStepGroups = 64;
 constexpr int kFourStepGroups = 256;
 
@@ -1049,12 +1050,15 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
   const int score_steps = total * p.rows;
   bool stream = Adaptive && score_steps >= kMinStreamingSteps && score_steps <= kMaxStreamingSteps;
   if (stream && score_steps >= kCheckReuseSteps) {
-    // Keep keys cached for requests sharing their first page, even if
-    // other requests in the panel are unrelated or have invalid padding IDs.
-    const int page_id =
-        n > 0 ? p.block_table[static_cast<int64_t>(request_id) * p.block_table_stride] : -1;
-    const int first = __shfl_sync(0xffffffff, page_id, owner);
-    stream = __popc(__ballot_sync(0xffffffff, n > 0 && page_id == first)) == 1;
+    // A shared first page alone need not imply substantial key reuse.
+    // Probe 16K tokens into each request, clamped to its last live page.
+    int page_id = -1;
+    if (n > 0) {
+      const int probe = min(kReuseProbePage, (n - 1) / kPage);
+      page_id = p.block_table[static_cast<int64_t>(request_id) * p.block_table_stride + probe];
+    }
+    const int owner_page = __shfl_sync(0xffffffff, page_id, owner);
+    stream = __popc(__ballot_sync(0xffffffff, n > 0 && page_id == owner_page)) == 1;
   }
   if (stream) {
     score_pages<kPage, true>(p, group, length, pages, first_page + warp, last_page, kScoreWarps, 0);
