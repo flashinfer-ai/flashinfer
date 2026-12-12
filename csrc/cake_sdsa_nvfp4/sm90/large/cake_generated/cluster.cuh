@@ -245,16 +245,16 @@ kernel_kf_cake_cluster(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
 
     // Kernel post-init ops
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-    __syncthreads();
-    int split_count = ((1) ? 8 : S);
+    // Each CTA covers 256 consecutive positions. Vote once per 64-key
+    // tile at the existing barrier. Empty CTAs still join the DSMEM merge.
+    constexpr int split_count = 8, n = 2048 / split_count, tile_keys = 64;
+    const bool live = warp == 1 && lane < n / tile_keys &&
+                      pos[(long long)blockIdx.x * n + lane * tile_keys] >= 0;
+    const int ntiles = make_warp_uniform(__syncthreads_count(live));
     int row = blockIdx.x / split_count;
     int jsplit = blockIdx.x - row * split_count;
     int b = row / rows;
-    int per = ((1) ? 256 : (2048 + S - 1) / S + 3 & -4);
-    int lo = ((2048) < (jsplit * per) ? (2048) : (jsplit * per));
-    int hi = ((2048) < (lo + per) ? (2048) : (lo + per));
-    int n = ((1) ? 256 : hi - lo);
-    int ntiles = ((1) ? 4 : (n + 64 - 1) / 64);
+    int lo = jsplit * n;
     int rper = (nh + 8 - 1) / 8;
     int r_lo = ((nh) < (jsplit * rper) ? (nh) : (jsplit * rper));
     int r_hi = ((nh) < (r_lo + rper) ? (nh) : (r_lo + rper));
