@@ -676,6 +676,56 @@ def can_use_clusters_topk(algo, device, deterministic, tie_break, dsa_graph_safe
     return (algo is None or algo == "clusters") and not deterministic and cap[0] == 10
 
 
+# The SM90 sampled-threshold kernel serves only k == 512; below this many rows
+# the native radix backend's per-row launch latency is lower (H200, 32k-long rows).
+_SAMPLED_TOPK_K = 512
+_SAMPLED_TOPK_MIN_ROWS = 16
+
+
+def _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts):
+    """The per-row tensors of ``top_k_ragged_transform``: int32 ``[num_rows]``,
+    contiguous, on the input's device (the kernel reads one entry per row)."""
+    for name, t in (
+        ("offsets", offsets),
+        ("lengths", lengths),
+        ("row_starts", row_starts),
+    ):
+        if t is None:
+            continue
+        if (
+            t.dim() != 1
+            or t.size(0) != num_rows
+            or t.dtype != torch.int32
+            or not t.is_contiguous()
+            or t.device != device
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous int32 tensor of shape ({num_rows},) "
+                f"on {device}, got {tuple(t.shape)} {t.dtype} on {t.device}"
+            )
+
+
+def can_use_sampled_topk_sm90(algo, input_tensor, k, deterministic, tie_break):
+    """Whether the SM90 sampled-threshold top-512 kernel can serve a
+    ``top_k_ragged_transform`` call (``FLASHINFER_TOPK_ALGO="sampled"`` forces it
+    where it applies)."""
+    if algo is not None and algo != "sampled":
+        return False
+    if k != _SAMPLED_TOPK_K or deterministic or tie_break != TopKTieBreak.NONE:
+        return False
+    if get_compute_capability(input_tensor.device)[0] != 9:
+        return False
+    if algo is None and input_tensor.size(0) < _SAMPLED_TOPK_MIN_ROWS:
+        return False
+    from .cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        return False
+    from .topk_varlen.kernels import sampled_topk_sm90
+
+    return sampled_topk_sm90.supports(input_tensor)
+
+
 def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output=False):
     """Whether the CUB (DeviceBatchedTopK) backend can serve this call."""
 
@@ -1359,10 +1409,12 @@ def top_k_ragged_transform(
     selected indices by adding an offset in a single fused kernel.
     Used in sparse attention's second stage with ragged/variable-length KV cache.
     It automatically dispatches between several backends — the native
-    radix-based kernels, the clusters kernel (SM100), and CUB's
-    ``DeviceBatchedTopK`` — based on shape, dtype, and the requested modes. Set
-    ``FLASHINFER_TOPK_ALGO`` (``"default"``, ``"clusters"``, ``"cub"``) to
-    force a specific backend.
+    radix-based kernels, the clusters kernel (SM100), CUB's
+    ``DeviceBatchedTopK``, and a sampled-threshold kernel for ``k == 512`` on
+    float32 inputs on SM90 (16-byte aligned rows, at least 16 rows, neither
+    ``deterministic`` nor a ``tie_break``) — based on shape, dtype, and the
+    requested modes. Set ``FLASHINFER_TOPK_ALGO`` (``"default"``,
+    ``"clusters"``, ``"cub"``, ``"sampled"``) to force a specific backend.
 
     For each row i:
         output_indices[i, j] = topk_indices[j] + offsets[i]
@@ -1438,6 +1490,20 @@ def top_k_ragged_transform(
     num_rows = input.size(0)
 
     algo = os.environ.get("FLASHINFER_TOPK_ALGO")
+    if can_use_sampled_topk_sm90(algo, input, k, deterministic, tie_break):
+        from .topk_varlen.kernels import sampled_topk_sm90
+
+        _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts)
+        output_indices = torch.empty(num_rows, k, dtype=torch.int32, device=device)
+        sampled_topk_sm90.run(
+            input,
+            torch.zeros_like(lengths) if row_starts is None else row_starts,
+            lengths,
+            offsets,
+            output_indices,
+        )
+        return output_indices
+
     clusters_eligible = (
         can_use_clusters_topk(
             algo, input.device, deterministic, tie_break, dsa_graph_safe
