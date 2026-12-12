@@ -229,6 +229,8 @@ def load_tokens(
             )
         cute.arch.sync_warp()
         cute.arch.cp_async_mbarrier_arrive_noinc(full + stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         if stage == stages - 1:
             phase ^= 1
     return phase
@@ -712,6 +714,8 @@ def mma(
                         [tCrG[None, None, k_block], tCrSFG_frg[None, None, k_block, 0]],
                         acc_g,
                     )
+                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(a_empty + s)
                 cute.arch.mbarrier_arrive(b_empty + s)
                 if cutlass.const_expr(s == ab_stages - 1):
@@ -839,6 +843,8 @@ def mma_swap(
                         ],
                         acc_g,
                     )
+                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(a_empty + s)
                 cute.arch.mbarrier_arrive(b_empty + s)
                 if cutlass.const_expr(s == ab_stages - 1):
@@ -1372,6 +1378,10 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1:
                             a_phase,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             if warp_idx == cfg.load_warp_1:
                 if cutlass.const_expr(cfg.enable_pdl and swap):
@@ -1449,6 +1459,10 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1:
                             b_phase,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
         else:
             cute.arch.setmaxregister_increase(cfg.reg_math)
