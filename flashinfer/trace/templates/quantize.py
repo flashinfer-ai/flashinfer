@@ -14,7 +14,7 @@
 
 """TraceTemplates for FP4 / FP8 quantization APIs."""
 
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union, cast
 
 import torch
 
@@ -113,7 +113,8 @@ def _quantize_fp4_block_scale(
             torch.tensor(2.0, device=x.device), (exp - 127).to(torch.float32)
         )
     else:
-        scales_raw = block_scale.to(torch.float8_e4m3fn)
+        # Match the CUDA kernel's saturating E4M3 conversion.
+        scales_raw = block_scale.clamp(max=448.0).to(torch.float8_e4m3fn)
         actual_scale = scales_raw.to(torch.float32)
     # Avoid division by zero for all-zero blocks.
     actual_scale = torch.where(
@@ -624,15 +625,27 @@ def _nvfp4_kv_quantize_reference(
     global_scale: torch.Tensor,
     **_unused,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Reference for nvfp4_kv_quantize. NVFP4 (block_size=16) quantize
-    with linear (un-swizzled) scale layout.
-    """
-    return _fp4_quantize_reference(
+    """Quantize NVFP4 KV blocks and return packed values and raw E4M3 bytes."""
+    # KV quantization divides by global_scale; _fp4_quantize_reference multiplies by it.
+    packed, scales = _fp4_quantize_reference(
         input,
-        global_scale=global_scale,
+        global_scale=global_scale.float().reciprocal(),
         sf_vec_size=16,
         sf_use_ue8m0=False,
     )
+    # Preserve -0.0 sign bits dropped by _fp4_quantize_reference.
+    negative_zero = (input == 0) & torch.signbit(input)
+    packed = packed | _pack_fp4_pairs(negative_zero.to(torch.uint8) << 3)
+    return packed, scales.view(torch.uint8)
+
+
+_bind_trace_reference_dependencies(
+    _nvfp4_kv_quantize_reference,
+    _fp4_e2m1_quantize_block,
+    _pack_fp4_pairs,
+    _quantize_fp4_block_scale,
+    _fp4_quantize_reference,
+)
 
 
 def _nvfp4_kv_quantize_init(
@@ -647,17 +660,8 @@ def _nvfp4_kv_quantize_init(
 ):
     """Build inputs for ``flashinfer.nvfp4_kv_quantize``.
 
-    Default ``K=128`` matches a typical KV head dim. ``global_scale`` is
-    computed from input absmax (``448 * 6 / amax``) — same principled
-    formula used by ``fp4_quantize`` / ``nvfp4_quantize``.
-
-    Note: ``tests/utils/test_fp4_kv_quantization.py`` parametrizes over
-    multiple ``global_scale`` values (0.5, 1.0) — the 1.0 case
-    specifically guards against FP8 E4M3 block-scale underflow at very
-    small KV head_dim. The amax-derived scale here matches the
-    activation/weight quantize pipeline; callers who want the underflow
-    guard can override with ``global_scale=torch.tensor([1.0])`` after
-    calling ``init``.
+    The KV quantizer divides by ``global_scale``. Using
+    ``amax / (448 * 6)`` maps the largest block scale to 448.
     """
     del K_div_2, K_div_16, scalar
     torch.manual_seed(seed)
@@ -665,8 +669,11 @@ def _nvfp4_kv_quantize_init(
     amax = inp.float().abs().nan_to_num().max().clamp(min=1e-12)
     return {
         "input": inp,
-        "global_scale": (448.0 * 6.0 / amax).reshape(1).contiguous(),
+        "global_scale": (amax / (448.0 * 6.0)).reshape(1),
     }
+
+
+cast(Any, _nvfp4_kv_quantize_init)._trace_init_const_axes = ("K",)
 
 
 def _nvfp4_kv_dequantize_paged_init(
@@ -1000,11 +1007,15 @@ nvfp4_kv_quantize_trace = TraceTemplate(
     },
     inputs={
         "input": Tensor(["M", "K"]),
-        "global_scale": Tensor(["scalar"], dtype="float32"),
+        "global_scale": Tensor(
+            ["scalar"], dtype="float32", description="Global scale divisor."
+        ),
     },
     outputs={
         "x_q": Tensor(["M", "K_div_2"], dtype="uint8"),
-        "sf": Tensor(["M", "K_div_16"], dtype="float8_e4m3fn"),
+        "sf": Tensor(
+            ["M", "K_div_16"], dtype="uint8", description="Raw E4M3 block scale bytes."
+        ),
     },
     tags=["status:verified", "quantization:fp4"],
     reference=_nvfp4_kv_quantize_reference,

@@ -2803,8 +2803,9 @@ def nvfp4_kv_quantize(
         Input tensor of shape ``[M, K]`` with dtype bf16 or fp16; ``K``
         must be divisible by 16.
     global_scale : torch.Tensor
-        Global scale factor of shape ``[1]`` with dtype ``float32``, on the
-        same CUDA device as ``input``.
+        Global scale divisor of shape ``[1]`` with dtype ``float32``, on the
+        same CUDA device as ``input``. The same value is a multiplier during
+        dequantization.
 
     Returns
     -------
