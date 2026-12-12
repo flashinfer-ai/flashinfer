@@ -18,7 +18,8 @@
 // - group (from 128 rows, at most 16 heads): 4 rows (else 2) of a request share their keys;
 //   group_split also splits a group's keys over a cooperative grid;
 // - pair: 2 rows share keys from 256 rows on short tables. On wide tables
-//   a mixed grid can run pairs and single rows together beyond the first wave;
+//   a mixed grid runs pairs and single rows; quad can fold two waves of pairs
+//   into one wave of four-row groups for up to 16 heads;
 // - one_tile (1 row): 64 CTAs of one 64-key tile each, merged by the cooperative grid;
 // - csplit16 (up to 8 rows), cluster (8-15 rows), csplit2 (2, 4, 5 or 6 CTAs): a row's keys
 //   split over the CTAs of a thread block cluster, merged through distributed shared memory;
@@ -104,6 +105,7 @@ const Limits& LoadLimits(int device) {
       {reinterpret_cast<const void*>(SDSA_KERNEL(split)), kSmemSplit},
       {reinterpret_cast<const void*>(SDSA_KERNEL(split_lean)), kSmemSplitLean},
       {reinterpret_cast<const void*>(SDSA_KERNEL(pair)), std::max(kSmemPlain, kSmemPair)},
+      {reinterpret_cast<const void*>(cake_pair::device::kernel_kf_cake_quad), kSmemPlain},
       {reinterpret_cast<const void*>(SDSA_KERNEL(one_tile)), kSmemOneTile},
       {reinterpret_cast<const void*>(SDSA_KERNEL(swap)), kSmemSwap},
       {reinterpret_cast<const void*>(SDSA_KERNEL(cluster)), kSmemCluster},
@@ -296,6 +298,15 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     return;
   }
   if (WidePair(query, kv_cache, positions, block_table)) {
+    // Four rows fit the 64-head tile. Fold two or four waves of pairs
+    // into one or two waves of groups; leave partial waves on the mixed grid.
+    const bool even_waves =
+        (R > cake_pair::device::kSecondWave && R <= 4 * cake_pair::device::kPairSms) ||
+        R > cake_pair::device::kFourthWave;
+    if (nh <= 16 && rows % 4 == 0 && even_waves) {
+      launch(cake_pair::device::kernel_kf_cake_quad, R, kThreads, kSmemPlain, 0, 1);
+      return;
+    }
     launch(SDSA_KERNEL(pair), R, kThreads, std::max(kSmemPlain, kSmemPair), 0, 1);
     return;
   }
