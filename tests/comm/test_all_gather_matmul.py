@@ -17,18 +17,30 @@ Other options:
 
 import argparse
 import pytest
-import random
+import socket
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 import torch.multiprocessing as mp
 
 from flashinfer.comm import all_gather_matmul
+from flashinfer.cutile import is_cuda_tile_available
 from flashinfer.utils import get_compute_capability
 from tests.comm.test_helpers.distributed import gpu_cases
 
 HID = 8192
 OUT_HID = 2048
+
+
+def get_open_port() -> int:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+    except OSError:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            return s.getsockname()[1]
 
 
 # Reference gather then matmul implementation
@@ -88,7 +100,11 @@ def unit_test(rank: int, world_size: int, port: int, dtype: torch.dtype):
 def test_all_gather_matmul(world_size, dtype: torch.dtype):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} GPUs")
-    port = random.randint(30000, 60000)
+    if get_compute_capability(torch.device("cuda:0"))[0] >= 10 and not (
+        is_cuda_tile_available(torch.device("cuda:0"))
+    ):
+        pytest.skip("cuTile toolchain is not available")
+    port = get_open_port()
     mp.spawn(unit_test, args=(world_size, port, dtype), nprocs=world_size, join=True)
 
 
@@ -274,7 +290,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     # IP port number for multi-process rendezvous
-    port = random.randint(30000, 60000)
+    port = get_open_port()
     world_size = torch.cuda.device_count()
     dtype = getattr(torch, args.dtype)
     spawn_kwargs = dict(args=(world_size, port, dtype), nprocs=world_size, join=True)
