@@ -1882,11 +1882,350 @@ def test_auto_backend_cuda_graph_resolution_is_frozen(monkeypatch):
         block_tables=table,
     )
     assert wrapper.resolved_backend == "cudnn"
-    wrapper.run(q, cache)
+    out_first = wrapper.run(q, cache).clone()
     with pytest.raises(ValueError, match="frozen cudagraph shape"):
         wrapper.plan(
             indptr, indices, last, h, hk, d, page, q_data_type=q.dtype, q_len_per_req=4
         )
+    # The rejected plan leaves the live route and its plan in place; reruns
+    # of a cuDNN decode plan are not guaranteed bitwise identical.
+    assert wrapper.resolved_backend == "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+
+
+@requires_cudnn_graph
+def test_auto_backend_rejected_small_page_replan_keeps_the_route(monkeypatch):
+    """A CUDA-graph auto wrapper planned on cudnn at page 2 (caller-owned
+    table) rejects a page-1 replan, which resolves to fa2, and keeps serving
+    the page-2 plan on cudnn."""
+    if not _sm100_class():
+        pytest.skip("auto -> cudnn is an SM100 / SM103 rule")
+    monkeypatch.setenv(_DECODE_AUTO_CUDNN_ENV, "1")
+    torch.manual_seed(0)
+    device = "cuda:0"
+    b, h, hk, d, kv = 8, 64, 8, 128, 512
+    ws = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+
+    def inputs(page):
+        q, cache, indptr, indices, last = _wrapper_inputs(
+            b, kv, page, hk, h, d, torch.bfloat16, "HND", device
+        )
+        offsets = indptr.tolist()
+        table = torch.zeros((b, kv // page), dtype=torch.int32, device=device)
+        for i in range(b):
+            table[i, : offsets[i + 1] - offsets[i]] = indices[
+                offsets[i] : offsets[i + 1]
+            ]
+        return q, cache, indptr, indices, last, table
+
+    q, cache, indptr, indices, last, table = inputs(2)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws,
+        "HND",
+        backend="auto",
+        use_tensor_cores=True,
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros_like(indptr),
+        paged_kv_indices_buffer=torch.zeros(b * kv, dtype=torch.int32, device=device),
+        paged_kv_last_page_len_buffer=torch.zeros_like(last),
+    )
+    wrapper.plan(
+        indptr, indices, last, h, hk, d, 2, q_data_type=q.dtype, block_tables=table
+    )
+    assert wrapper.resolved_backend == "cudnn"
+    out_first = wrapper.run(q, cache).clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        wrapper.run(q, cache)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph = wrapper.run(q, cache)
+    graph.replay()
+    torch.testing.assert_close(out_graph, out_first)
+    _, _, indptr1, indices1, last1, table1 = inputs(1)
+    with pytest.raises(ValueError, match="frozen cudagraph shape"):
+        wrapper.plan(
+            indptr1,
+            indices1,
+            last1,
+            h,
+            hk,
+            d,
+            1,
+            q_data_type=q.dtype,
+            block_tables=table1,
+        )
+    # An fp8 KV cache with token-head scales resolves to fa2: rejected too,
+    # and the rejection must not leave the token-head flag behind.
+    with pytest.raises(ValueError, match="frozen cudagraph shape"):
+        wrapper.plan(
+            indptr,
+            indices,
+            last,
+            h,
+            hk,
+            d,
+            2,
+            q_data_type=q.dtype,
+            kv_data_type=torch.float8_e4m3fn,
+            block_tables=table,
+            use_token_head_sf=True,
+        )
+    assert wrapper.resolved_backend == "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+    out_graph.fill_(torch.nan)
+    graph.replay()
+    torch.testing.assert_close(out_graph, out_first)
+
+
+@requires_cudnn_graph
+def test_auto_backend_failed_replan_keeps_the_previous_route(monkeypatch):
+    """A replan that resolves to cudnn and then fails validation leaves the
+    wrapper on its previous fa2 plan."""
+    if not _sm100_class():
+        pytest.skip("auto -> cudnn is an SM100 / SM103 rule")
+    monkeypatch.setenv(_DECODE_AUTO_CUDNN_ENV, "1")
+    torch.manual_seed(0)
+    device = "cuda:0"
+    b, h, hk, d, kv, page = 8, 64, 8, 128, 512, 2
+    ws = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    q, cache, indptr, indices, last = _wrapper_inputs(
+        b, kv, page, hk, h, d, torch.bfloat16, "HND", device
+    )
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws, "HND", backend="auto", use_tensor_cores=True
+    )
+    args = (indptr, indices, last, h, hk, d, page)
+    wrapper.plan(*args, q_data_type=q.dtype, fixed_split_size=1)
+    assert wrapper.resolved_backend != "cudnn"
+    out_first = wrapper.run(q, cache).clone()
+    with pytest.raises(NotImplementedError, match="window_right"):
+        wrapper.plan(*args, q_data_type=q.dtype, window_right=1)
+    assert wrapper.resolved_backend != "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+
+
+@requires_cudnn_graph
+def test_auto_backend_rejected_same_route_replan_keeps_the_live_plan(monkeypatch):
+    """A cudnn replan whose caller table is too narrow is rejected before it
+    touches the live plan: the KV lengths and table a captured graph reads
+    stay those of the previous plan."""
+    if not _sm100_class():
+        pytest.skip("auto -> cudnn is an SM100 / SM103 rule")
+    monkeypatch.setenv(_DECODE_AUTO_CUDNN_ENV, "1")
+    torch.manual_seed(0)
+    device = "cuda:0"
+    b, h, hk, d, page = 8, 64, 8, 128, 2
+    ws = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+
+    def inputs(kv):
+        q, cache, indptr, indices, last = _wrapper_inputs(
+            b, kv, page, hk, h, d, torch.bfloat16, "HND", device
+        )
+        offsets = indptr.tolist()
+        # One column: enough for kv <= page, too narrow for longer caches.
+        table = indices[offsets[:-1]].reshape(b, 1).clone()
+        return q, cache, indptr, indices, last, table
+
+    q, cache, indptr, indices, last, table = inputs(page)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws,
+        "HND",
+        backend="auto",
+        use_tensor_cores=True,
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros_like(indptr),
+        paged_kv_indices_buffer=torch.zeros(b * 8, dtype=torch.int32, device=device),
+        paged_kv_last_page_len_buffer=torch.zeros_like(last),
+    )
+    wrapper.plan(
+        indptr, indices, last, h, hk, d, page, q_data_type=q.dtype, block_tables=table
+    )
+    assert wrapper.resolved_backend == "cudnn"
+    out_first = wrapper.run(q, cache).clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        wrapper.run(q, cache)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph = wrapper.run(q, cache)
+
+    _, _, indptr3, indices3, last3, table3 = inputs(3 * page)
+    with pytest.raises(ValueError, match="block_tables"):
+        wrapper.plan(
+            indptr3,
+            indices3,
+            last3,
+            h,
+            hk,
+            d,
+            page,
+            q_data_type=q.dtype,
+            block_tables=table3,
+        )
+    assert wrapper.resolved_backend == "cudnn"
+    assert wrapper._block_tables is table
+    out_graph.fill_(torch.nan)
+    graph.replay()
+    torch.testing.assert_close(out_graph, out_first)
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+
+
+@requires_cudnn_graph
+def test_auto_backend_rejected_fast_plan_keeps_the_route(monkeypatch):
+    """fast_decode_plan (the serving entry point) shares plan()'s recovery: a
+    rejected call leaves the wrapper on its previous cudnn plan."""
+    if not _sm100_class():
+        pytest.skip("auto -> cudnn is an SM100 / SM103 rule")
+    monkeypatch.setenv(_DECODE_AUTO_CUDNN_ENV, "1")
+    torch.manual_seed(0)
+    device = "cuda:0"
+    b, h, hk, d, kv, page = 8, 64, 8, 128, 512, 2
+    ws = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    q, cache, indptr, indices, last = _wrapper_inputs(
+        b, kv, page, hk, h, d, torch.bfloat16, "HND", device
+    )
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws, "HND", backend="auto", use_tensor_cores=True
+    )
+    args = (indptr, indices, last, h, hk, d, page)
+    wrapper.plan(*args, q_data_type=q.dtype)
+    assert wrapper.resolved_backend == "cudnn"
+    out_first = wrapper.run(q, cache).clone()
+    with pytest.raises(ValueError, match="q_len_per_req"):
+        flashinfer.fast_decode_plan(
+            wrapper, *args, q_data_type=q.dtype, q_len_per_req=0
+        )
+    assert wrapper.resolved_backend == "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+    # indptr promises one more page than indices holds: the owned table fill
+    # fails before the live table or KV lengths change.
+    with pytest.raises(RuntimeError):
+        wrapper.plan(indptr, indices[:-1], last, h, hk, d, page, q_data_type=q.dtype)
+    assert wrapper.resolved_backend == "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+
+
+@requires_cudnn_graph
+def test_auto_backend_rejected_cudnn_candidate_keeps_the_fa2_plan(monkeypatch):
+    """An eager fp16 fa2 plan survives a rejected bf16 cudnn candidate with
+    other page IDs: the fa2 run keeps its pages and its dtype."""
+    if not _sm100_class():
+        pytest.skip("auto -> cudnn is an SM100 / SM103 rule")
+    monkeypatch.setenv(_DECODE_AUTO_CUDNN_ENV, "1")
+    torch.manual_seed(0)
+    device = "cuda:0"
+    b, h, hk, d, page = 8, 64, 8, 128, 2
+    ws = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    q, cache, indptr, indices, last = _wrapper_inputs(
+        b, page, page, hk, h, d, torch.float16, "HND", device
+    )
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws, "HND", backend="auto", use_tensor_cores=True
+    )
+    wrapper.plan(indptr, indices, last, h, hk, d, page, q_data_type=q.dtype)
+    assert wrapper.resolved_backend != "cudnn"
+    out_first = wrapper.run(q, cache).clone()
+
+    _, _, indptr3, indices3, last3 = _wrapper_inputs(
+        b, 3 * page, page, hk, h, d, torch.bfloat16, "HND", device
+    )
+    narrow = indices3[indptr3[:-1]].reshape(b, 1).clone()
+    with pytest.raises(ValueError, match="block_tables"):
+        wrapper.plan(
+            indptr3,
+            indices3,
+            last3,
+            h,
+            hk,
+            d,
+            page,
+            q_data_type=torch.bfloat16,
+            block_tables=narrow,
+        )
+    assert wrapper.resolved_backend != "cudnn"
+    torch.testing.assert_close(wrapper.run(q, cache), out_first)
+
+
+@requires_cudnn_graph
+def test_auto_backend_failed_first_plan_does_not_freeze_the_route(monkeypatch):
+    """A first CUDA-graph plan that resolves to cudnn and then fails
+    validation must not freeze the route: a corrected fp16 plan, which
+    resolves to fa2, succeeds on the same wrapper."""
+    if not _sm100_class():
+        pytest.skip("auto -> cudnn is an SM100 / SM103 rule")
+    monkeypatch.setenv(_DECODE_AUTO_CUDNN_ENV, "1")
+    torch.manual_seed(0)
+    device = "cuda:0"
+    b, h, hk, d, kv, page = 8, 64, 8, 128, 512, 2
+    ws = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    q, cache, indptr, indices, last = _wrapper_inputs(
+        b, kv, page, hk, h, d, torch.bfloat16, "HND", device
+    )
+    offsets = indptr.tolist()
+    table = torch.zeros((b, kv // page), dtype=torch.int32, device=device)
+    for i in range(b):
+        table[i, : offsets[i + 1] - offsets[i]] = indices[offsets[i] : offsets[i + 1]]
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws,
+        "HND",
+        backend="auto",
+        use_tensor_cores=True,
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros_like(indptr),
+        paged_kv_indices_buffer=torch.zeros(b * kv, dtype=torch.int32, device=device),
+        paged_kv_last_page_len_buffer=torch.zeros_like(last),
+    )
+    with pytest.raises(NotImplementedError, match="window_right"):
+        wrapper.plan(
+            indptr,
+            indices,
+            last,
+            h,
+            hk,
+            d,
+            page,
+            q_data_type=q.dtype,
+            block_tables=table,
+            window_right=1,
+        )
+    assert wrapper.resolved_backend == "auto"  # still unplanned
+
+    q16, cache16 = q.half(), cache.half()
+    wrapper.plan(
+        indptr,
+        indices,
+        last,
+        h,
+        hk,
+        d,
+        page,
+        q_data_type=torch.float16,
+        kv_data_type=torch.float16,
+        block_tables=table,
+    )
+    assert wrapper.resolved_backend != "cudnn"
+    ref = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.zeros_like(ws), "HND", backend="fa2", use_tensor_cores=True
+    )
+    ref.plan(
+        indptr,
+        indices,
+        last,
+        h,
+        hk,
+        d,
+        page,
+        q_data_type=torch.float16,
+        kv_data_type=torch.float16,
+    )
+    torch.testing.assert_close(
+        wrapper.run(q16, cache16), ref.run(q16, cache16), rtol=1e-2, atol=1e-2
+    )
 
 
 @requires_cudnn_graph
