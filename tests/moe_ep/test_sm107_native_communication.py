@@ -131,17 +131,18 @@ def test_dedup_order_chunk_respects_token_back_cap(chunk_bytes):
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.parametrize(
-    "kind,hidden,depths,mode",
+    "kind,hidden,depths,mode,dedup",
     [
-        ("nvfp4", 512, (1, 2), "reuse_dispatch_warps"),
-        ("nvfp4", 2048, (1, 3), "reuse_dispatch_warps"),
-        ("mxfp8_e4m3", 3072, (1, 2), "reuse_dispatch_warps"),
-        ("nvfp4", 512, (1, 2), "standalone_warps"),
-        ("nvfp4", 2048, (4, 2), "reuse_dispatch_warps"),
+        ("nvfp4", 512, (1, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 2048, (1, 3), "reuse_dispatch_warps", False),
+        ("mxfp8_e4m3", 3072, (1, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 512, (1, 2), "standalone_warps", False),
+        ("nvfp4", 2048, (4, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 2048, (4, 1), "reuse_dispatch_warps", True),
     ],
 )
 def test_native_multistage_copies_graph(
-    ep_runtime, monkeypatch, kind, hidden, depths, mode
+    ep_runtime, monkeypatch, kind, hidden, depths, mode, dedup
 ):
     from flashinfer.moe_ep.kernels import cutedsl_megamoe as src
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import ImplDesc
@@ -160,6 +161,7 @@ def test_native_multistage_copies_graph(
             ),
         )
         assert kernel.token_comm.comm_stage_depths == depths
+        assert kernel.token_comm.ll_route_exchange == (depths[0] == 1)
         return kernel
 
     monkeypatch.setattr(src, "RubinInferenceMegaMoE", staged)
@@ -168,7 +170,7 @@ def test_native_multistage_copies_graph(
         kind,
         "inference",
         False,
-        False,
+        dedup,
         False,
         False,
         "mxfp8_e4m3",
