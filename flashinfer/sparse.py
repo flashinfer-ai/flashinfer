@@ -27,6 +27,7 @@ from .api_logging import (
     require_experimental_auto_backends,
     warn_experimental_backend_once,
 )
+from ._pinned_plan_buffer import _PinnedPlanBufferPool
 from .trace.templates.attention import (
     block_sparse_attention_run_trace,
     variable_block_sparse_attention_run_trace,
@@ -436,7 +437,8 @@ class BlockSparseAttentionWrapper:
             float_workspace_buffer.numel() * float_workspace_buffer.element_size()
         )
         self._backend = _BACKEND_ALIASES.get(backend, backend)
-        if self._backend == "cake":
+        is_cake = self._backend == "cake"
+        if is_cake:
             # Cake consumes the caller's direct VSA metadata and never invokes
             # the generic sparse planner. Avoid allocating its per-wrapper 8 MiB
             # device/host workspaces: video diffusion creates one wrapper per
@@ -447,9 +449,6 @@ class BlockSparseAttentionWrapper:
             self._kv_lens_buffer = torch.empty(
                 (0,), dtype=torch.int32, device=self.device
             )
-            self._pin_memory_int_workspace_buffer = torch.empty(
-                (0,), dtype=torch.uint8, device="cpu"
-            )
         else:
             self._int_workspace_buffer = torch.empty(
                 (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
@@ -457,12 +456,14 @@ class BlockSparseAttentionWrapper:
             self._kv_lens_buffer = torch.empty(
                 (32768,), dtype=torch.int32, device=self.device
             )
-            self._pin_memory_int_workspace_buffer = torch.empty(
-                self._int_workspace_buffer.shape,
-                dtype=torch.uint8,
-                pin_memory=True,
-                device="cpu",
-            )
+        self._pin_plan_pool = _PinnedPlanBufferPool(
+            self.device,
+            self._int_workspace_buffer.shape,
+            self._int_workspace_buffer.dtype,
+            lazy_events=is_cake,
+            alloc_pinned=not is_cake,
+        )
+        self._pin_memory_int_workspace_buffer = self._pin_plan_pool.active_buffer
         self._use_cuda_graph = False
         self._kv_layout = "NHD"
         self._qo_indptr: Optional[torch.Tensor] = None
@@ -499,11 +500,16 @@ class BlockSparseAttentionWrapper:
         self._workspace_size = (
             float_workspace_buffer.numel() * float_workspace_buffer.element_size()
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
+        self._pin_memory_int_workspace_buffer = self._pin_plan_pool.reset(
             self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            pin_memory=True,
+            self._int_workspace_buffer.dtype,
+            alloc_pinned=(self._backend != "cake"),
         )
+
+    def __del__(self) -> None:
+        pool = getattr(self, "_pin_plan_pool", None)
+        if pool is not None:
+            pool.cleanup_for_del()
 
     @flashinfer_api
     def plan(
@@ -1242,23 +1248,28 @@ class BlockSparseAttentionWrapper:
                 logits_soft_cap > 0,  # use_logits_soft_cap
             )
 
-            self._plan_info = self._cached_module.plan(
-                self._float_workspace_buffer,
-                self._int_workspace_buffer,
-                self._pin_memory_int_workspace_buffer,
-                kv_indptr_host,
-                num_blocks_row,
-                num_qo_heads,
-                num_kv_heads,
-                C,
-                False,  # is_cuda_graph_enabled
-                -1,  # window_left
-                logits_soft_cap,  # logits_soft_cap
-                head_dim,
-                head_dim,
-                torch.empty(0, dtype=q_data_type),
-                torch.empty(0, dtype=kv_data_type),
-            )
+            slot, pin_buf = self._pin_plan_pool.acquire()
+            self._pin_memory_int_workspace_buffer = pin_buf
+            try:
+                self._plan_info = self._cached_module.plan(
+                    self._float_workspace_buffer,
+                    self._int_workspace_buffer,
+                    pin_buf,
+                    kv_indptr_host,
+                    num_blocks_row,
+                    num_qo_heads,
+                    num_kv_heads,
+                    C,
+                    False,  # is_cuda_graph_enabled
+                    -1,  # window_left
+                    logits_soft_cap,  # logits_soft_cap
+                    head_dim,
+                    head_dim,
+                    torch.empty(0, dtype=q_data_type),
+                    torch.empty(0, dtype=kv_data_type),
+                )
+            finally:
+                self._pin_plan_pool.record(slot)
         else:
             # if the operation is compute-bound, we use the tensor-core implementation
             self._use_tensor_cores = True
@@ -1301,10 +1312,12 @@ class BlockSparseAttentionWrapper:
                 kv_lens_arr_host,
             )
 
+            slot, pin_buf = self._pin_plan_pool.acquire()
+            self._pin_memory_int_workspace_buffer = pin_buf
             args = [
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
-                self._pin_memory_int_workspace_buffer,
+                pin_buf,
                 qo_indptr_host,
                 kv_indptr_host,
                 kv_lens_arr_host,
@@ -1325,9 +1338,12 @@ class BlockSparseAttentionWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(0)  # uniform_q_len
                 args.append(False)  # fixed_uniform_q_len
-            self._plan_info = self._cached_module.plan(
-                *args,
-            )
+            try:
+                self._plan_info = self._cached_module.plan(
+                    *args,
+                )
+            finally:
+                self._pin_plan_pool.record(slot)
 
         self._pos_encoding_mode = pos_encoding_mode
         self._use_fp16_qk_reduction = use_fp16_qk_reduction
@@ -1731,6 +1747,7 @@ class VariableBlockSparseAttentionWrapper:
             # Alias kept for callers of the removed CuTe DSL build of the same
             # kernels.
             backend = "cake"
+        self._pin_plan_pool: Optional[_PinnedPlanBufferPool] = None
         if backend == "cake":
             # The Cake SM90 route consumes the caller's block mask directly and
             # never invokes the generic sparse planner: skip its per-wrapper
@@ -1744,12 +1761,12 @@ class VariableBlockSparseAttentionWrapper:
         self._kv_lens_buffer = torch.empty(
             (32768,), dtype=torch.int32, device=self.device
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
+        self._pin_plan_pool = _PinnedPlanBufferPool(
+            self.device,
             self._int_workspace_buffer.shape,
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
+            self._int_workspace_buffer.dtype,
         )
+        self._pin_memory_int_workspace_buffer = self._pin_plan_pool.active_buffer
         self._use_cuda_graph = False
         self._kv_layout = "NHD"
         self._qo_indptr: Optional[torch.Tensor] = None
@@ -1780,11 +1797,25 @@ class VariableBlockSparseAttentionWrapper:
         self._workspace_size = (
             float_workspace_buffer.numel() * float_workspace_buffer.element_size()
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            pin_memory=True,
-        )
+        pool = getattr(self, "_pin_plan_pool", None)
+        if pool is not None:
+            self._pin_memory_int_workspace_buffer = pool.reset(
+                self._int_workspace_buffer.shape,
+                self._int_workspace_buffer.dtype,
+                alloc_pinned=(self._backend != "cake"),
+            )
+        elif self._backend != "cake":
+            self._pin_plan_pool = _PinnedPlanBufferPool(
+                self.device,
+                self._int_workspace_buffer.shape,
+                self._int_workspace_buffer.dtype,
+            )
+            self._pin_memory_int_workspace_buffer = self._pin_plan_pool.active_buffer
+
+    def __del__(self) -> None:
+        pool = getattr(self, "_pin_plan_pool", None)
+        if pool is not None:
+            pool.cleanup_for_del()
 
     @flashinfer_api
     def plan(
@@ -2075,10 +2106,12 @@ class VariableBlockSparseAttentionWrapper:
             kv_lens_arr_host,
         )
 
+        slot, pin_buf = self._pin_plan_pool.acquire()
+        self._pin_memory_int_workspace_buffer = pin_buf
         args = [
             self._float_workspace_buffer,
             self._int_workspace_buffer,
-            self._pin_memory_int_workspace_buffer,
+            pin_buf,
             qo_indptr_host,
             kv_indptr_host,
             kv_lens_arr_host,
@@ -2099,9 +2132,12 @@ class VariableBlockSparseAttentionWrapper:
             args.append(0)  # num_colocated_ctas
             args.append(0)  # uniform_q_len
             args.append(False)  # fixed_uniform_q_len
-        self._plan_info = self._cached_module.plan(
-            *args,
-        )
+        try:
+            self._plan_info = self._cached_module.plan(
+                *args,
+            )
+        finally:
+            self._pin_plan_pool.record(slot)
 
         self._pos_encoding_mode = pos_encoding_mode
         self._use_fp16_qk_reduction = use_fp16_qk_reduction
