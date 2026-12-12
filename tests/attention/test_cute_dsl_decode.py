@@ -2144,3 +2144,55 @@ def test_cute_dsl_decode_paged_wrapper_multi_token_long_context(reduction, dtype
     for _ in range(10):
         out = wrapper.run(q, k_cache, v_cache)
         torch.testing.assert_close(out, ref, rtol=5e-3, atol=5e-3)
+
+
+def test_cute_dsl_compile_lock_reset_while_previous_lock_is_owned(monkeypatch):
+    """Reset an inherited compiler lock without waiting for its previous owner.
+
+    Host-only assertions; this module's existing guards require CuTe DSL and
+    an SM100a-supported GPU. No CUDA work or actual fork occurs in this test.
+    """
+    from threading import Event, RLock, Thread
+
+    from flashinfer.jit import cute_dsl_core
+
+    inherited_lock = RLock()
+    monkeypatch.setattr(cute_dsl_core, "_compile_lock", inherited_lock)
+    owner_entered = Event()
+    release_owner = Event()
+    compiled_kernel = object()
+
+    def hold_previous_compilation():
+        owner_entered.set()
+        release_owner.wait()
+
+    owner = Thread(
+        target=cute_dsl_core._compile_in_process,
+        args=(hold_previous_compilation,),
+        daemon=True,
+    )
+    owner.start()
+    try:
+        assert owner_entered.wait(timeout=10), "Compiler lock owner did not start"
+
+        cute_dsl_core._reset_compile_lock()
+        reset_lock = cute_dsl_core._compile_lock
+        assert reset_lock is not inherited_lock
+        assert reset_lock.acquire(timeout=1), "Reset lock retains the previous owner"
+        try:
+            assert reset_lock.acquire(timeout=1), "Reset compiler lock is not reentrant"
+            reset_lock.release()
+            assert (
+                cute_dsl_core._compile_in_process(lambda: compiled_kernel)
+                is compiled_kernel
+            )
+        finally:
+            reset_lock.release()
+
+        assert owner.is_alive()
+        assert not release_owner.is_set()
+    finally:
+        release_owner.set()
+        owner.join(timeout=10)
+    assert not owner.is_alive(), "Previous compilation did not finish"
+
