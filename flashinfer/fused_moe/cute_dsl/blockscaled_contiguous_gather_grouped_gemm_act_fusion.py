@@ -698,6 +698,11 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     b_k = b.shape[2] * (2 if b_dtype == "float4_e2m1fn" else 1)
     if b_k != k:
         raise ValueError(f"A and B logical K dimensions must match, got {k} and {b_k}")
+    # The kernel reads a and a_scale through their base pointers as compact
+    # buffers, so a strided view would be read past its rows.
+    for name, tensor in (("a", a), ("a_scale", a_scale)):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
 
     intermediate_size = n // (2 if gated else 1)
     permuted_m = token_id_mapping.shape[0]

@@ -513,6 +513,11 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
             f"A and B logical K dimensions must match, got A K={k} and B K={b_k}"
         )
 
+    # Unless unit_token_scales, the kernel reads token_final_scales through its
+    # base pointer as a compact (seq_len, topk) matrix, so a strided view would
+    # be read past its rows.
+    if not unit_token_scales and not token_final_scales.is_contiguous():
+        raise ValueError("token_final_scales must be contiguous")
     seq_len = token_final_scales.shape[0]
     topk = token_final_scales.shape[1]
 

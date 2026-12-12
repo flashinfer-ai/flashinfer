@@ -511,6 +511,11 @@ def launch_w4a16_moe(
             f"w1_weight dim 1 must be {gemm1_output_size} for "
             f"{activation_type.name}, got {w1_weight.size(1)}"
         )
+    # The kernels read x and token_final_scales through their base pointers as
+    # compact matrices, so a strided view would be read past its rows.
+    for name, tensor in (("x", x), ("token_final_scales", token_final_scales)):
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
     if tactic is None:
         tactic = DEFAULT_W4A16_MOE_TACTIC
     gemm1_tactic, gemm2_tactic = tactic
