@@ -53,15 +53,26 @@ def _make_inputs(T, seed=0):
     return residual, fn, hc_scale, hc_base
 
 
-def _reference(residual, fn, hc_scale, hc_base):
-    """fp32 reference: verbatim serve math (vLLM mhc_pre_torch)."""
+def _reference(
+    residual,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps=EPS,
+    post_mult=1.0,
+    norm_weight=None,
+    norm_eps=EPS,
+):
+    """fp32 reference: verbatim serve math (vLLM mhc_pre_torch), plus the
+    optional output RMSNorm of the bf16 layer_input."""
     T, hc, Hd = residual.shape
     x = residual.reshape(T, hc * Hd).to(torch.float32)
     mixes = x @ fn.t()
     sqrsum = x.square().sum(-1, keepdim=True)
-    mixes = mixes * torch.rsqrt(sqrsum / (hc * Hd) + EPS)
+    mixes = mixes * torch.rsqrt(sqrsum / (hc * Hd) + rms_eps)
     pre = torch.sigmoid(mixes[:, :hc] * hc_scale[0] + hc_base[:hc]) + EPS
     post = torch.sigmoid(mixes[:, hc : 2 * hc] * hc_scale[1] + hc_base[hc : 2 * hc])
+    post = post * post_mult
     comb = mixes[:, 2 * hc :].reshape(T, hc, hc) * hc_scale[2] + hc_base[
         2 * hc :
     ].reshape(1, hc, hc)
@@ -71,19 +82,47 @@ def _reference(residual, fn, hc_scale, hc_base):
         comb = comb / (comb.sum(-1, keepdim=True) + EPS)
         comb = comb / (comb.sum(-2, keepdim=True) + EPS)
     layer_input = (pre.unsqueeze(-1) * residual.float()).sum(1).to(torch.bfloat16)
+    if norm_weight is not None:
+        layer_input = _rms_norm(layer_input, norm_weight, norm_eps)
     return post.reshape(T, hc, 1), comb, layer_input
 
 
-def _assert_tol(got, want):
-    for g, w in zip(got, want, strict=True):
+def _rms_norm(x, weight, eps):
+    xf = x.float()
+    scale = torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return (xf * scale * weight.float()).to(torch.bfloat16)
+
+
+def _make_norm_weight(seed=0):
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(1000 + seed)
+    w = 1.0 + 0.1 * torch.randn((H,), generator=g, device=dev, dtype=torch.float32)
+    return w.to(torch.bfloat16)
+
+
+# Scalars a serving stack passes for this geometry, off the entry defaults.
+SERVE_RMS_EPS, SERVE_POST_MULT, SERVE_NORM_EPS = 1e-5, 2.0, 1e-5
+
+
+def _assert_tol(got, want, layer_input_gain=None):
+    """``layer_input_gain``: per-element gain of the output norm. The audited
+    absolute terms are stated for the unnormalized layer_input, so with the
+    norm fused they scale by the gain the norm applies to that error."""
+    for i, (g, w) in enumerate(zip(got, want, strict=True)):
         gf, wf = g.float(), w.float()
         assert torch.isfinite(gf).all()
+        gain = layer_input_gain if (i == 2 and layer_input_gain is not None) else 1.0
         err = (gf - wf).abs()
-        lim = ATOL + RTOL * wf.abs()
+        lim = ATOL * gain + RTOL * wf.abs()
         frac = float((err <= lim).float().mean())
-        mx = float(err.max())
         assert frac >= MATCHED, f"matched ratio {frac} < {MATCHED}"
-        assert mx <= CAP, f"max error {mx} > {CAP}"
+        assert bool((err <= CAP * gain).all()), f"max error {float(err.max())}"
+
+
+def _norm_gain(layer_input, weight, eps):
+    """|d(normed)/d(layer_input)| to first order, floored at 1."""
+    scale = torch.rsqrt(layer_input.float().square().mean(-1, keepdim=True) + eps)
+    return (scale * weight.float().abs()).clamp_min(1.0)
 
 
 @requires_sm103
@@ -266,3 +305,139 @@ def test_unaligned_base_falls_back():
     assert "fn_not_16B_aligned" in reasons
     out = mhc_pre(residual, fn_unaligned, hc_scale, hc_base, backend="auto")
     _assert_tol(out, _reference(residual, fn_unaligned, hc_scale, hc_base))
+
+
+@requires_sm103
+@pytest.mark.parametrize(
+    "T", [1, 2, 8, 16, 37, 64, 128, 256, 333, 512, 1024, 2048, 4096]
+)
+def test_specialized_serving_scalars_match_reference(T):
+    """Non-default rms_eps / post multiplier and the fused output norm, as one
+    call, against the fp32 reference at the same values."""
+    inputs = _make_inputs(T, seed=200 + T)
+    w = _make_norm_weight(T)
+    kwargs = dict(
+        rms_eps=SERVE_RMS_EPS,
+        mhc_post_mult_value=SERVE_POST_MULT,
+        norm_weight=w,
+        norm_eps=SERVE_NORM_EPS,
+    )
+    out = mhc_pre(*inputs, backend="specialized", **kwargs)
+    assert spec_mod.LAST_FALLBACK_REASONS == []
+    assert out[2].shape == (T, H) and out[2].dtype == torch.bfloat16
+    ref = _reference(*inputs, SERVE_RMS_EPS, SERVE_POST_MULT, w, SERVE_NORM_EPS)
+    unnormed = _reference(*inputs, SERVE_RMS_EPS, SERVE_POST_MULT)[2]
+    _assert_tol(out, ref, _norm_gain(unnormed, w, SERVE_NORM_EPS))
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [4, 128, 512])
+@pytest.mark.parametrize("rms_eps", [1e-6, 1e-5])
+@pytest.mark.parametrize("post_mult", [1.0, 2.0])
+@pytest.mark.parametrize("with_norm", [False, True])
+def test_specialized_scalar_cross_product(T, rms_eps, post_mult, with_norm):
+    """Every allowlisted (rms_eps, post multiplier, norm) combination, one
+    token count per kernel arm."""
+    inputs = _make_inputs(T, seed=300 + T)
+    w = _make_norm_weight(T) if with_norm else None
+    out = mhc_pre(
+        *inputs,
+        rms_eps=rms_eps,
+        mhc_post_mult_value=post_mult,
+        backend="specialized",
+        norm_weight=w,
+        norm_eps=SERVE_NORM_EPS,
+    )
+    gain = None
+    if with_norm:
+        unnormed = _reference(*inputs, rms_eps, post_mult)[2]
+        gain = _norm_gain(unnormed, w, SERVE_NORM_EPS)
+    _assert_tol(out, _reference(*inputs, rms_eps, post_mult, w, SERVE_NORM_EPS), gain)
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [1, 64, 128, 256, 1024])
+def test_new_arguments_leave_other_outputs_bitwise(T):
+    """The post multiplier only scales post_mix (x2 is exact), and the output
+    norm only rewrites layer_input, as the RMSNorm of the unnormalized one."""
+    inputs = _make_inputs(T, seed=400 + T)
+    w = _make_norm_weight(T)
+    base = mhc_pre(*inputs, backend="specialized")
+    scaled = mhc_pre(*inputs, mhc_post_mult_value=2.0, backend="specialized")
+    assert torch.equal(scaled[0], base[0] * 2.0)
+    assert torch.equal(scaled[1], base[1]) and torch.equal(scaled[2], base[2])
+    normed = mhc_pre(
+        *inputs, backend="specialized", norm_weight=w, norm_eps=SERVE_NORM_EPS
+    )
+    assert torch.equal(normed[0], base[0]) and torch.equal(normed[1], base[1])
+    want = _rms_norm(base[2], w, SERVE_NORM_EPS).float()
+    # same formula on the same bf16 input: at most one bf16 ulp apart
+    err = (normed[2].float() - want).abs()
+    assert float((err <= 2.0**-7 * want.abs() + 1e-6).float().mean()) == 1.0
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [1, 128, 1024])
+def test_graph_replay_serving_scalars(T):
+    inputs = _make_inputs(T, seed=500 + T)
+    w = _make_norm_weight(T)
+    kwargs = dict(
+        rms_eps=SERVE_RMS_EPS,
+        mhc_post_mult_value=SERVE_POST_MULT,
+        backend="specialized",
+        norm_weight=w,
+        norm_eps=SERVE_NORM_EPS,
+    )
+    eager = mhc_pre(*inputs, **kwargs)  # eager build before capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mhc_pre(*inputs, **kwargs)
+    for _ in range(10):
+        graph.replay()
+        torch.cuda.synchronize()
+        for a, b in zip(eager, captured, strict=True):
+            assert torch.equal(a, b)
+
+
+@requires_sm103
+def test_new_argument_allowlist_and_fallback():
+    residual, fn, hc_scale, hc_base = _make_inputs(8, seed=9)
+    w = _make_norm_weight(9)
+    args = (residual, fn, hc_scale, hc_base)
+
+    def reasons(rms_eps=EPS, post_mult=1.0, norm_weight=None, norm_eps=EPS):
+        return spec_mod.supported_with_reasons(
+            *args,
+            rms_eps,
+            EPS,
+            EPS,
+            post_mult,
+            SINK,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+
+    assert reasons(SERVE_RMS_EPS, SERVE_POST_MULT, w, SERVE_NORM_EPS) == []
+    assert "rms_eps_pinned" in reasons(rms_eps=2e-6)
+    assert "post_mult_pinned" in reasons(post_mult=1.5)
+    assert "norm_eps_pinned" in reasons(norm_weight=w, norm_eps=3e-6)
+    assert reasons(norm_eps=3e-6) == []  # norm_eps is unused without a weight
+    assert "norm_weight_geometry" in reasons(norm_weight=w.float())
+    assert "norm_weight_geometry" in reasons(norm_weight=w[: H // 2])
+    with pytest.raises(ValueError, match="never"):
+        mhc_pre(*args, backend="specialized", norm_weight=w.float())
+    # "auto" serves an fp32 norm weight on the big-fuse path, norm included.
+    before = dict(spec_mod.DISPATCH_STATS)
+    out = mhc_pre(
+        *args,
+        rms_eps=SERVE_RMS_EPS,
+        mhc_post_mult_value=SERVE_POST_MULT,
+        norm_weight=w.float(),
+        norm_eps=SERVE_NORM_EPS,
+    )
+    assert spec_mod.DISPATCH_STATS["fallback"] == before["fallback"] + 1
+    ref = _reference(*args, SERVE_RMS_EPS, SERVE_POST_MULT, w, SERVE_NORM_EPS)
+    _assert_tol(out, ref)
+    with pytest.raises(ValueError, match="norm_weight"):
+        mhc_pre(*args, backend="big-fuse", norm_weight=w[: H // 2])

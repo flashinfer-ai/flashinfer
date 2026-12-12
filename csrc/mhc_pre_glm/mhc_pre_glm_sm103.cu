@@ -1,6 +1,8 @@
 // Three-candidate row dispatcher for GLM mHC PRE on GB300.
 // Candidate bodies are unchanged except for removed includes/export,
-// namespace isolation, and the one-time-configuration hardening below:
+// namespace isolation, the RMS epsilon and post multiplier passed to the
+// routed kernels as launch arguments (they were compile-time constants),
+// and the one-time-configuration hardening below:
 // every cudaFuncSetAttribute/occupancy cache is per-device and published
 // only after the CUDA calls succeed, with the lock held through the calls.
 #include <cooperative_groups.h>
@@ -1994,7 +1996,7 @@ template <int kMaxThreads, int kSplitK, int kScratchPitch = kNF + 1, bool kEvict
 __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_tf32_epilogue_kernel(
     const __nv_bfloat16* __restrict__ residual, const float* __restrict__ hc_scale,
     const float* __restrict__ hc_base, float* __restrict__ post_mix, float* __restrict__ comb,
-    __nv_bfloat16* __restrict__ layer_input, int tokens) {
+    __nv_bfloat16* __restrict__ layer_input, int tokens, float rms_eps, float post_mult) {
   static_assert(!kWideEvict || kEvictFirst);
   const int token = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -2195,7 +2197,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
   if (warp == 0) {
     constexpr unsigned kMask = 0xffffffffu;
     const float sqsum = __shfl_sync(kMask, reduced, kNF);
-    const float inv_rms = rsqrtf(sqsum * (1.0f / static_cast<float>(kK)) + kEps);
+    const float inv_rms = rsqrtf(sqsum * (1.0f / static_cast<float>(kK)) + rms_eps);
     const float logit = lane < kNF ? reduced * inv_rms : 0.0f;
     const float sc0 = __shfl_sync(kMask, sc_reg, 0);
     const float sc1 = __shfl_sync(kMask, sc_reg, 1);
@@ -2207,7 +2209,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
                     kMaxThreads == 288)
         pre_packed[lane] = pack_bf16x2(gate, gate);
     } else if (lane < 8) {
-      post_mix[token * 4 + lane - 4] = sigmoidf_fast(fmaf(logit, sc1, ba_reg));
+      post_mix[token * 4 + lane - 4] = sigmoidf_fast(fmaf(logit, sc1, ba_reg)) * post_mult;
     }
     const int source_lane = lane < 16 ? lane + 8 : 0;
     const float comb_logit = __shfl_sync(kMask, logit, source_lane);
@@ -3030,7 +3032,7 @@ template <int kMaxThreads, int kSplitK, int kScratchPitch = kNF + 1, bool kEvict
           bool kWideEvict = false, bool kScalarSink = false>
 static void launch_epilogue_pdl(int tokens, const __nv_bfloat16* residual, const float* scale,
                                 const float* base, float* post, float* comb, __nv_bfloat16* layer,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, float rms_eps, float post_mult) {
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(tokens, 1, 1);
   config.blockDim = dim3(kMaxThreads, 1, 1);
@@ -3044,12 +3046,13 @@ static void launch_epilogue_pdl(int tokens, const __nv_bfloat16* residual, const
   cudaLaunchKernelEx(&config,
                      mhc_tf32_epilogue_kernel<kMaxThreads, kSplitK, kScratchPitch, kEvictFirst,
                                               kWideEvict, kScalarSink, true>,
-                     residual, scale, base, post, comb, layer, tokens);
+                     residual, scale, base, post, comb, layer, tokens, rms_eps, post_mult);
 }
 
 static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float* fn_p,
                         const float* scale_p, const float* base_p, float* post_p, float* comb_p,
-                        __nv_bfloat16* layer_p, cudaStream_t stream) {
+                        __nv_bfloat16* layer_p, cudaStream_t stream, float rms_eps,
+                        float post_mult) {
   if (tokens == 256) {
     constexpr int kTcgenSmemBytes = 4 * (64 + 24) * 128;
     mhc_attr_once((const void*)mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false,
@@ -3058,8 +3061,8 @@ static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float
     mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false, false, true, true, 25,
                              true><<<dim3(tokens / 64, 64), 256, kTcgenSmemBytes, stream>>>(
         residual_p, fn_p, layer_p, tokens);
-    launch_epilogue_pdl<160, 64, 25, false, false, true>(tokens, residual_p, scale_p, base_p,
-                                                         post_p, comb_p, layer_p, stream);
+    launch_epilogue_pdl<160, 64, 25, false, false, true>(
+        tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 512) {
     constexpr int kTcgenSmemBytes = 4 * (64 + 24) * 128;
     mhc_attr_once((const void*)mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false,
@@ -3068,30 +3071,30 @@ static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float
     mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false, false, false, true, 24,
                              true><<<dim3(tokens / 64, 64), 256, kTcgenSmemBytes, stream>>>(
         residual_p, fn_p, layer_p, tokens);
-    launch_epilogue_pdl<160, 64, 24, false, false, true>(tokens, residual_p, scale_p, base_p,
-                                                         post_p, comb_p, layer_p, stream);
+    launch_epilogue_pdl<160, 64, 24, false, false, true>(
+        tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 1024) {
     launch_proj_pipe<64, 128, 2, 64, 128, 24, true, true, true, true>(tokens, residual_p, fn_p,
                                                                       layer_p, stream);
-    launch_epilogue_pdl<160, 64, 24, false, false, true>(tokens, residual_p, scale_p, base_p,
-                                                         post_p, comb_p, layer_p, stream);
+    launch_epilogue_pdl<160, 64, 24, false, false, true>(
+        tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 2048) {
     launch_proj_pipe<32, 128, 2, 64, 128, 24, true, true, true, true>(tokens, residual_p, fn_p,
                                                                       layer_p, stream);
     launch_epilogue_pdl<128, 32, 24>(tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p,
-                                     stream);
+                                     stream, rms_eps, post_mult);
   } else if (tokens == 4096) {
     launch_proj_tma<16, 128, 2, 128, 24, true, true>(tokens, residual_p, fn_p, layer_p, stream);
     launch_epilogue_pdl<128, 16, 24, true>(tokens, residual_p, scale_p, base_p, post_p, comb_p,
-                                           layer_p, stream);
+                                           layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 8192) {
     launch_proj_tma<8, 128, 2, 128, 24, true, true>(tokens, residual_p, fn_p, layer_p, stream);
     launch_epilogue_pdl<128, 8, 24, true, true>(tokens, residual_p, scale_p, base_p, post_p, comb_p,
-                                                layer_p, stream);
+                                                layer_p, stream, rms_eps, post_mult);
   } else {
     launch_proj_tma<4, 128, 2, 256, 25, false, true>(tokens, residual_p, fn_p, layer_p, stream);
     launch_epilogue_pdl<128, 4, 25, true, true>(tokens, residual_p, scale_p, base_p, post_p, comb_p,
-                                                layer_p, stream);
+                                                layer_p, stream, rms_eps, post_mult);
   }
 }
 
@@ -3099,7 +3102,7 @@ static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float
 
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input) {
+         ffi::TensorView layer_input, float rms_eps, float post_mult) {
   const int tokens = static_cast<int>(residual.size(0));
   cudaStream_t stream =
       static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, residual.device().device_id));
@@ -3112,33 +3115,34 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   auto* layer_p = static_cast<__nv_bfloat16*>(layer_input.data_ptr());
   if (tokens == 256 || tokens == 512 || tokens == 1024 || tokens == 2048 || tokens == 4096 ||
       tokens == 8192 || tokens == 16384) {
-    launch_pipe(tokens, residual_p, fn_p, scale_p, base_p, post_p, comb_p, layer_p, stream);
+    launch_pipe(tokens, residual_p, fn_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps,
+                post_mult);
   } else {
     if (tokens <= 256) {
       mhc_project_bf16_m64_kernel<64>
           <<<dim3((tokens + 63) / 64, 64), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
       mhc_tf32_epilogue_kernel<128, 64><<<tokens, 128, 0, stream>>>(
-          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens);
+          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens, rms_eps, post_mult);
     } else if (tokens <= 512) {
       mhc_project_bf16_m64_kernel<32>
           <<<dim3((tokens + 63) / 64, 32), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
       mhc_tf32_epilogue_kernel<128, 32><<<tokens, 128, 0, stream>>>(
-          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens);
+          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens, rms_eps, post_mult);
     } else if (tokens <= 1024) {
       mhc_project_bf16_m64_kernel<16>
           <<<dim3((tokens + 63) / 64, 16), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
       mhc_tf32_epilogue_kernel<128, 16><<<tokens, 128, 0, stream>>>(
-          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens);
+          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens, rms_eps, post_mult);
     } else if (tokens <= 2048) {
       mhc_project_bf16_m64_kernel<8>
           <<<dim3((tokens + 63) / 64, 8), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 8><<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p,
-                                                                   post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 8><<<tokens, 128, 0, stream>>>(
+          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens, rms_eps, post_mult);
     } else {
       mhc_project_bf16_m64_kernel<4>
           <<<dim3((tokens + 63) / 64, 4), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 4><<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p,
-                                                                   post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 4><<<tokens, 128, 0, stream>>>(
+          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens, rms_eps, post_mult);
     }
   }
 }
@@ -3147,20 +3151,81 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
 
 namespace ffi = tvm::ffi;
 
+// Optional output RMSNorm of the collapsed stream, applied in place as one
+// trailing launch on the same stream (one CTA per token):
+//   layer_input[t] = bf16(float(layer_input[t]) * rsqrt(mean_sq + norm_eps) * weight)
+// The candidate kernels above reuse the layer_input storage as inter-phase
+// scratch and split a token's row across CTAs, so the norm is not folded
+// into their epilogues.
+__global__ __launch_bounds__(128) void mhc_out_norm_kernel(__nv_bfloat16* __restrict__ layer_input,
+                                                           const __nv_bfloat16* __restrict__ weight,
+                                                           float norm_eps) {
+  constexpr int kHidden = 4096;
+  constexpr int kChunks = kHidden / (128 * 8);  // 16-byte chunks per thread
+  const int tid = static_cast<int>(threadIdx.x);
+  __nv_bfloat16* row = layer_input + static_cast<size_t>(blockIdx.x) * kHidden;
+  float2 x[kChunks * 4];
+  float sq = 0.0f;
+#pragma unroll
+  for (int c = 0; c < kChunks; ++c) {
+    const uint4 v = *reinterpret_cast<const uint4*>(row + (c * 128 + tid) * 8);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      x[c * 4 + e] = __bfloat1622float2(h[e]);
+      sq = fmaf(x[c * 4 + e].x, x[c * 4 + e].x, sq);
+      sq = fmaf(x[c * 4 + e].y, x[c * 4 + e].y, sq);
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+  __shared__ float warp_sq[4];
+  if ((tid & 31) == 0) warp_sq[tid >> 5] = sq;
+  __syncthreads();
+  const float scale =
+      rsqrtf(((warp_sq[0] + warp_sq[1]) + (warp_sq[2] + warp_sq[3])) * (1.0f / kHidden) + norm_eps);
+#pragma unroll
+  for (int c = 0; c < kChunks; ++c) {
+    const uint4 wv = *reinterpret_cast<const uint4*>(weight + (c * 128 + tid) * 8);
+    const __nv_bfloat162* wh = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 out;
+    __nv_bfloat162* oh = reinterpret_cast<__nv_bfloat162*>(&out);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float2 w = __bfloat1622float2(wh[e]);
+      oh[e] = __floats2bfloat162_rn(x[c * 4 + e].x * scale * w.x, x[c * 4 + e].y * scale * w.y);
+    }
+    *reinterpret_cast<uint4*>(row + (c * 128 + tid) * 8) = out;
+  }
+}
+
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input) {
+         ffi::TensorView layer_input, double rms_eps_arg, double post_mult_arg,
+         ffi::Optional<ffi::TensorView> norm_weight, double norm_eps) {
   ffi::CUDADeviceGuard device_guard(residual.device().device_id);
   (void)cudaGetLastError();  // clear stale state; launch status checked below
   const int T = static_cast<int>(residual.shape()[0]);
+  const float rms_eps = static_cast<float>(rms_eps_arg);
+  const float post_mult = static_cast<float>(post_mult_arg);
   if (T == 256) {
-    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
+    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps, post_mult);
   } else if (T <= 64) {
-    persistent_compact::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
+    persistent_compact::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
+                            post_mult);
   } else if (T == 128) {
-    persistent_split::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
+    persistent_split::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
+                          post_mult);
   } else {
-    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
+    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps, post_mult);
+  }
+  if (norm_weight.has_value() && T > 0) {
+    cudaStream_t stream =
+        static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, residual.device().device_id));
+    mhc_out_norm_kernel<<<T, 128, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(layer_input.data_ptr()),
+        static_cast<const __nv_bfloat16*>(norm_weight.value().data_ptr()),
+        static_cast<float>(norm_eps));
   }
   const cudaError_t launch_rc = cudaGetLastError();
   if (launch_rc != cudaSuccess) {
