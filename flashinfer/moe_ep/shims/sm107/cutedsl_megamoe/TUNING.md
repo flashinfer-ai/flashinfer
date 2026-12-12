@@ -539,6 +539,63 @@ including 8 for scales. The default search does not vary these counts.
 An override must fit the entire communication grid on the device in one
 resident wave, including one CTA per rank, the helper CTA, and cluster padding.
 
+### Die-aware decode (`die_aware`)
+
+A Rubin GPU has two dies (locality domains), each reading its own memory at
+about twice the bandwidth of the other's; ordinary allocations interleave both.
+The decode schedule has two die-aware forms, selected with `die_aware` on the
+NVFP4 backend config:
+
+- `"on"` halves every expert's weight rows between the dies' memory (die-major:
+  entry `half * E + e` holds expert `e`'s half) and has each die's clusters claim
+  their own half first; each half must be a whole number of 128-row scale blocks
+  and of cluster tiles (512 rows at cluster `(4, 1)`, 256 at `(2, 1)`; tuning
+  tries both clusters, `(4, 1)` first).
+- `"expert_half"` homes the first and the second half of the local experts on
+  one die each; it needs an even local expert count, and when few experts are
+  routed the two dies get unequal work.
+
+Pass standard-layout weights as usual: the backend copies them into the
+placement when it prepares them. Weights it already placed for the mode, in
+the mode's layout, such as another layer's `get_transformed_weights()`, are used
+as they are (one copy shared by the layers). The layer then runs GenPhase with
+`schedule_policy=('decode', lead)` (a cached or explicit non-decode schedule is
+replaced by `('decode', None)`, and under `"on"` a `(4, 1)` cluster whose tiles
+do not fit the dies' halves by `(2, 1)`), so `kernel_variant="genphase"`, no shared expert
+and `batch_invariant=False` are required, and automatic tuning searches the
+decode tiles (workspace tuning searches GenPhase only, for
+`kernel_variant="auto"` too). Each CTA's die comes from
+`cute.arch.locality_domain_id`; where the CuTe DSL lacks it, from `%smid` and
+the SM-to-die table probed once per device. Outputs are bit-identical to the
+die-blind decode schedule's.
+
+Both forms launch more CTAs than the larger die has SMs, so an SM budget
+(`max_sm_count`) must leave that many; the kernel refuses a smaller one.
+`"on"` needs a resident cluster on each die, because a die never takes the
+other's FC1 work: it refuses a launching stream that cannot use every SM (a
+green context, an MPS share) or whose SM count the driver cannot report; work
+running concurrently on one die delays its launch until that work ends. The ranks agree on each launching stream at
+their first eager launch on it (a collective check, so they must take up their
+launch streams in the same order): if any rank's stream falls short, every rank
+raises before any launches. A first launch under CUDA graph capture checks the
+rank's own stream (nothing executes during capture). `"expert_half"` has no such
+requirement.
+
+The placed weights are driver memory (`flashinfer.locality_domain`), outside
+PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the
+layer's own copy, after a device synchronize, so call it while no CUDA graph
+capture is underway on the device on any stream; memory that other references kept alive (aliases from
+`get_transformed_weights()`) returns at the next placement on the device, or
+with `flashinfer.locality_domain.release_deferred(device)` once those
+references are gone and the CUDA graphs reading them have retired.
+
+On DeepSeek-V3-sized experts at EP4, `"on"` ran 5-14% faster than the tuned
+GenPhase configuration from 1 to 512 tokens per rank. Placed weights slow the
+die-blind schedules by about 5% (each tile's weights then sit in one die's
+memory), and the standard kernel does not read the die-major layout, so the
+option suits layers that run GenPhase decode only, such as dedicated decode
+instances.
+
 ## Quantized combine selection
 
 Set `combine_dtype="nvfp4"` or `combine_dtype="mxfp8"` on a Rubin backend

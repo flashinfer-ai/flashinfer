@@ -21,6 +21,25 @@ def make_workspace_config(
     tuning = {name: getattr(k, name) for name in KNOB_KEYS if hasattr(k, name)}
     tuning["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
     tuning.update(overrides)
+    die_aware = getattr(k, "die_aware", "off")  # an NVFP4 option
+    if die_aware != "off":
+        # The die-aware forms run on GenPhase's decode scheduler only.
+        policy = tuning.get("schedule_policy")
+        if not policy or policy[0] != "decode":
+            tuning["schedule_policy"] = ("decode", None)
+        tuning["work_id_mode"] = "atomic_counter"
+        # "on" halves every expert's weight rows, each die's half a whole number
+        # of cluster tiles: where (4, 1)'s 512-row tiles do not fit, (2, 1)'s
+        # 256-row tiles may (e.g. hidden 3584).
+        if (
+            die_aware == "on"
+            and tuning.get("cluster_shape_mn") == (4, 1)
+            and (
+                (2 * k.intermediate_size) % 1024
+                or fleet_params.token_hidden_size % 1024
+            )
+        ):
+            tuning["cluster_shape_mn"] = (2, 1)
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
         # side stream) needs a uniform cluster launch: the mixed-CGA fallback
@@ -64,6 +83,7 @@ def make_workspace_config(
             epilogue_warpgroups=k.epilogue_warpgroups,
             shared_expert=k.shared_expert,
             combine_dedup=k.combine_dedup,
+            die_aware=die_aware,
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
             max_sm_count=k.max_sm_count,
             **block_scaled_batch_invariant_metadata(k),

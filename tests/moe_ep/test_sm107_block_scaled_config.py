@@ -291,3 +291,18 @@ def test_fc1_activation_layout():
     assert fc1_rows_per_intermediate("clamped_relu2") == 1
     with pytest.raises(ValueError, match="unsupported SM107 activation"):
         fc1_rows_per_intermediate("unknown")
+
+
+def test_nvfp4_die_aware_requires_genphase():
+    base = dict(intermediate_size=2048, top_k=8)
+    cfg = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+        kernel_variant="genphase", die_aware="on", **base
+    )
+    assert cfg.die_aware == "on"
+    assert Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(**base).die_aware == "off"
+    with pytest.raises(ValueError, match="die_aware requires"):
+        Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(die_aware="expert_half", **base)
+    with pytest.raises(ValueError, match="unknown die_aware"):
+        Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            kernel_variant="genphase", die_aware="both", **base
+        )

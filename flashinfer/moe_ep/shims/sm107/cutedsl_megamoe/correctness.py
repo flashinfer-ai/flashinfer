@@ -22,6 +22,30 @@ def _launch_scalar(symm_buffer, name):
     return getattr(symm_buffer, name, None)
 
 
+class _DieMajorExperts:
+    """The tensor of ``die_aware="on"`` (entry ``half * E + e``: expert ``e``'s
+    half of the weight rows, or of its 128-row scale blocks) as the reference
+    reads it: ``shape``, and one expert at a time in the standard layout (a
+    weight as ``(N, K/2)``, its scales as ``(S,)``), built from its two halves
+    when read. The reference reads only the experts its sampled rows route to,
+    so this never copies every expert."""
+
+    def __init__(self, t: torch.Tensor, *, weight: bool) -> None:
+        self.t, self.weight, self.experts = t, weight, t.shape[0] // 2
+        self.shape: tuple[int, ...]
+        if weight:  # (2E, K/2, N/2) -> (E, N, K/2), as a standard weight permuted
+            self.shape = (self.experts, 2 * t.shape[2], t.shape[1])
+        else:  # (2E, S/2) -> (E, S)
+            self.shape = (self.experts, 2 * t.shape[1])
+
+    def __getitem__(self, e: int) -> torch.Tensor:
+        halves = (self.t[e], self.t[self.experts + e])
+        if self.weight:
+            halves = tuple(h.permute(1, 0) for h in halves)
+        joined = torch.cat([h.contiguous().view(torch.uint8) for h in halves])
+        return joined.view(self.t.dtype)
+
+
 def sampled_reference(
     symm_buffer, l1, l2, num_tokens: int, *, process_group=None, sample_size=64
 ):
@@ -32,6 +56,11 @@ def sampled_reference(
     one expert, independent of the session's token capacity and expert count.
     """
     cfg = symm_buffer.config
+    if cfg.die_aware == "on":
+        w1, w2 = (_DieMajorExperts(leg[0], weight=True) for leg in (l1, l2))
+        s1, s2 = (_DieMajorExperts(leg[1], weight=False) for leg in (l1, l2))
+    else:
+        w1, s1, w2, s2 = l1[0].permute(0, 2, 1), l1[1], l2[0].permute(0, 2, 1), l2[1]
     count = min(sample_size, num_tokens)
     indices = torch.linspace(
         0, max(num_tokens - 1, 0), count, device="cuda", dtype=torch.float32
@@ -82,10 +111,10 @@ def sampled_reference(
             payload[1],
             payload[2],
             payload[3],
-            l1[0].permute(0, 2, 1),
-            l1[1],
-            l2[0].permute(0, 2, 1),
-            l2[1],
+            w1,
+            s1,
+            w2,
+            s2,
             quant_kind=cfg.quant_kind,
             combine_dtype=cfg.combine_dtype,
             local_expert_offset=cfg.rank * cfg.experts_per_rank,

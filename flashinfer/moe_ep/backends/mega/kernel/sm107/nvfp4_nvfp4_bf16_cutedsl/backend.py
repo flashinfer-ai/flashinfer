@@ -6,6 +6,7 @@ CUDA and CuTe DSL imports are deferred until the backend is used.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -62,6 +63,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         super().__init__(config)
         self._kernel_config = config
         self._arithmetic_arch = "sm_107"
+        # die_aware: the devices of the placed weights, whose release queues
+        # hold their memory once freed (the device numbers, not the tensors)
+        self._placed_devices: set[int] = set()
 
     def ep_weight_pack(self, weights):
         from ..automatic import ep_weight_pack
@@ -94,6 +98,17 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
 
             return RubinVariantBackend(config, cls)
         return cls(config)
+
+    def workspace_tuning_backend(self, config, kernel_variant):
+        """A die-aware layer runs GenPhase only (its config requires it): its
+        selector searches GenPhase's knobs, for kernel_variant "auto" too."""
+        if config.die_aware == "off":
+            return super().workspace_tuning_backend(config, kernel_variant)
+        from ..variant_selection import RubinVariantBackend
+
+        return RubinVariantBackend(
+            dataclasses.replace(config, knobs="auto"), type(self)
+        )
 
     def coordinate_workspace_replacement(
         self,
@@ -159,15 +174,69 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
         )
-        return prepare_shared_weights(
-            self._kernel_config, weights, routed, fleet_params
+        return self._place_by_die(
+            prepare_shared_weights(self._kernel_config, weights, routed, fleet_params)
         )
+
+    def prepare_transformed_weights(
+        self,
+        transformed_weights: TransformedMegaWeights,
+        bootstrap: BootstrapConfig,
+        fleet_params: FleetParams,
+    ) -> TransformedMegaWeights:
+        """Validate the weights. With ``die_aware``, weights already placed for
+        the mode, in its layout (:func:`.weights.placed_by_die`, e.g. another
+        layer's ``get_transformed_weights()``), are used as they are; other
+        standard-layout weights, wherever they reside, are copied into the
+        placement."""
+        mode = self._kernel_config.die_aware
+        if mode != "off":
+            from .weights import placed_by_die
+
+            experts = fleet_params.num_experts // self.ep_world_size
+            if placed_by_die(transformed_weights, mode, experts):
+                self.validate_transformed_weights(
+                    transformed_weights, bootstrap, fleet_params, die_major=mode == "on"
+                )
+                self._note_placed(transformed_weights)
+                return transformed_weights
+        self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
+        return self._place_by_die(transformed_weights)
+
+    def release_weights(self) -> None:
+        """Weights placed by die are driver memory: release the mappings whose
+        tensors are gone on the devices the weights were placed on
+        (``flashinfer.locality_domain``), whatever the current device."""
+        if not self._placed_devices:
+            return
+        from flashinfer.locality_domain import release_deferred
+
+        for index in sorted(self._placed_devices):
+            release_deferred(index)
+
+    def _note_placed(self, transformed: TransformedMegaWeights) -> None:
+        self._placed_devices.update(
+            t.device.index for pair in transformed for t in pair if t.is_cuda
+        )
+
+    def _place_by_die(
+        self, transformed: TransformedMegaWeights
+    ) -> TransformedMegaWeights:
+        if self._kernel_config.die_aware == "off":
+            return transformed
+        from .weights import place_weights_by_die
+
+        placed = place_weights_by_die(transformed, self._kernel_config.die_aware)
+        self._note_placed(placed)
+        return placed
 
     def validate_transformed_weights(
         self,
         transformed_weights: TransformedMegaWeights,
         bootstrap: BootstrapConfig,
         fleet_params: FleetParams,
+        *,
+        die_major: bool = False,
     ) -> None:
         transformed_weights = validate_shared_weights(
             self._kernel_config, transformed_weights, fleet_params
@@ -178,6 +247,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             hidden_size=fleet_params.token_hidden_size,
             world_size=self.ep_world_size,
             num_experts=fleet_params.num_experts,
+            die_major=die_major,
         )
 
     def _resolved_config(self, fleet_params: FleetParams):
@@ -222,6 +292,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             epilogue_warpgroups=k.epilogue_warpgroups,
             shared_expert=k.shared_expert,
             combine_dedup=k.combine_dedup,
+            die_aware=k.die_aware,
             gate_up_clamp=k.gate_up_clamp,
             batch_invariant=k.batch_invariant,
             batch_invariant_version=NVFP4_BATCH_INVARIANT_VERSION
@@ -568,8 +639,16 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             k.epilogue_warpgroups,
             k.shared_expert,
             k.combine_dedup,
+            k.die_aware,
             knobs_pool_key(self._knob_overrides(fleet_params)),
         )
+
+    def _forget_local_workspace_state(self, workspace: Any) -> None:
+        # A pooled workspace keeps the last launch's bindings, which reference
+        # that layer's weights: dropped at every owner's release, so that the
+        # layers still sharing the workspace do not keep a released layer's
+        # weights (die_aware: its placed memory). The next launch rebinds.
+        workspace.forget_launch_binding()
 
     def _forget_workspace_state(self, workspace: Any) -> None:
         workspace.note_staged_tokens(0)

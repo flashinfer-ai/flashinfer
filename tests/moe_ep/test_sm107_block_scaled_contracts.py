@@ -968,3 +968,378 @@ def test_genphase_ll_halves_have_disjoint_storage(monkeypatch, world, early):
     assert done.reset == "zero_on_first_allocate"
     assert workspace.offset(done.name) >= workspace.tail_reset_bytes("local")
     assert "_llparity" in kernel.name()
+
+
+@pytest.mark.parametrize("die_aware", ["on", "expert_half"])
+def test_die_aware_candidates_are_genphase_decode(die_aware):
+    """Decode candidates the workspace accepts: cluster (4, 1) first, then
+    (2, 1), whose cluster tiles fit dies' halves of 256-row multiples."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
+        is_valid_sm107,
+    )
+
+    candidates = sm107_candidates(
+        "nvfp4", kernel_variant="genphase", die_aware=die_aware
+    )
+    assert all(
+        c["schedule_policy"] == ("decode", None)
+        and c["work_id_mode"] == "atomic_counter"
+        for c in candidates
+    )
+    assert [c["cluster_shape_mn"] for c in candidates] == [(4, 1)] * 4 + [(2, 1)] * 4
+    workspace = _die_aware_workspace_config(die_aware)
+    assert all(is_valid_sm107(c, workspace) for c in candidates)
+    with pytest.raises(ValueError, match="die-aware candidates"):
+        sm107_candidates("nvfp4", die_aware=die_aware)
+
+
+def test_die_aware_workspace_runs_the_decode_schedule():
+    from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
+        make_workspace_config,
+    )
+
+    fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=1024)
+    for die_aware, schedule in (("off", "phase_interleave"), ("on", "decode")):
+        k = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=512,
+            top_k=4,
+            kernel_variant="genphase",
+            cluster_shape_mn=(4, 1),
+            fc2_use_bulk=True,
+            die_aware=die_aware,
+        )
+        cfg = make_workspace_config(
+            k,
+            fleet,
+            rank=0,
+            world_size=1,
+            quant_kind="nvfp4",
+            gate_up_clamp=None,
+            overrides={
+                "schedule_policy": ("phase_interleave", None),
+                "work_id_mode": "atomic_counter",
+            },
+        )
+        assert cfg.schedule_policy[0] == schedule
+        assert cfg.die_aware == die_aware
+    with pytest.raises(ValueError, match="die_aware requires GenPhase"):
+        dataclasses.replace(cfg, schedule_policy=("phase_interleave", None))
+
+
+def _die_aware_backend_config(die_aware):
+    from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+
+    return Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+        intermediate_size=512,
+        top_k=4,
+        kernel_variant="genphase",
+        cluster_shape_mn=(4, 1),
+        fc2_use_bulk=True,
+        die_aware=die_aware,
+    )
+
+
+def _die_aware_workspace_config(die_aware, hidden=1024):
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
+        make_workspace_config,
+    )
+
+    fleet = FleetParams(
+        num_experts=8, max_tokens_per_rank=128, token_hidden_size=hidden
+    )
+    return make_workspace_config(
+        _die_aware_backend_config(die_aware),
+        fleet,
+        rank=0,
+        world_size=1,
+        quant_kind="nvfp4",
+        gate_up_clamp=None,
+        overrides={},
+    )
+
+
+def test_die_aware_on_fits_the_cluster_tiles_to_the_dies_halves():
+    """ "on" halves every expert's rows: at hidden 1536 the dies' halves (768
+    rows) are no whole number of (4, 1)'s 512-row cluster tiles, so the
+    workspace takes (2, 1)'s 256-row tiles; where (4, 1) fits, and for
+    "expert_half" (whole experts per die), the cluster stays."""
+    for die_aware, hidden, cluster in (
+        ("on", 1024, (4, 1)),
+        ("on", 1536, (2, 1)),
+        ("expert_half", 1536, (4, 1)),
+    ):
+        cfg = _die_aware_workspace_config(die_aware, hidden)
+        assert cfg.cluster_shape_mn == cluster, (die_aware, hidden)
+
+
+def test_die_aware_checks_the_schedule_tuple_first():
+    """A malformed schedule_policy reports its shape, not an IndexError."""
+    cfg = _die_aware_workspace_config("on")
+    with pytest.raises(ValueError, match="schedule_policy requires"):
+        dataclasses.replace(cfg, schedule_policy=())
+
+
+@pytest.mark.parametrize("die_aware", ["on", "expert_half"])
+def test_die_aware_needs_more_ctas_than_a_die_has_sms(monkeypatch, die_aware):
+    """An SM budget that launches no more CTAs than the larger die has SMs could
+    leave the other die without a cluster: the kernel refuses it (both forms);
+    a larger budget, or none, builds."""
+    monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda size: 212 // size)
+    cfg = _die_aware_workspace_config(die_aware)
+    build = block_scaled.Sm107BlockScaledSymmBuffer._build_kernel
+    with pytest.raises(ValueError, match="more than 112 resident CTAs"):
+        build(dataclasses.replace(cfg, max_sm_count=112))
+    for budget in (116, None):
+        build(dataclasses.replace(cfg, max_sm_count=budget))
+
+
+def test_die_aware_workspace_tuning_searches_genphase():
+    """A die-aware layer's workspace tuning selects among GenPhase's knobs (its
+    config admits no other variant), whatever variant the caller names; an
+    off-mode layer keeps the selector over both variants."""
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.variant_selection import (
+        RubinVariantBackend,
+    )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
+
+    for mode, selected in (("on", "genphase"), ("off", "auto")):
+        config = _die_aware_backend_config(mode)
+        for requested in ("auto", "genphase"):
+            selector = create_mega_kernel(config).workspace_tuning_backend(
+                config, requested
+            )
+            assert isinstance(selector, RubinVariantBackend)
+            assert selector._config.kernel_variant == selected
+            assert selector._config.die_aware == mode
+            assert selector._config.knobs == "auto"
+
+
+def test_die_aware_candidates_check_the_mode_and_the_reduce_opt_in():
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+
+    with pytest.raises(ValueError, match="unknown die_aware"):
+        sm107_candidates("nvfp4", kernel_variant="genphase", die_aware="expert-half")
+    plain = sm107_candidates("nvfp4", kernel_variant="genphase", die_aware="on")
+    both = sm107_candidates(
+        "nvfp4",
+        kernel_variant="genphase",
+        die_aware="on",
+        allow_in_kernel_fc2_reduce=True,
+    )
+    assert not any(c["reduce_topk_in_kernel"] for c in plain)
+    assert len(both) == 2 * len(plain)
+    assert {c["reduce_topk_in_kernel"] for c in both} == {False, True}
+
+
+def test_die_aware_knob_cache_records_by_mode(tmp_path, monkeypatch):
+    """Each die_aware mode has its own records of a bucket, and records made
+    before the field existed still serve "off" (and only "off")."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
+
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
+    key = dict(
+        dtype="nvfp4",
+        world_size=4,
+        hidden=1024,
+        intermediate=512,
+        num_experts=8,
+        topk=4,
+        max_tokens=128,
+        kernel_variant="genphase",
+        device="test-gpu",
+    )
+    old = knob_cache.make_record({"epi_flag_batches": (4, 2)}, **key)
+    del old["die_aware"]
+    path = knob_cache.write_record(old)
+    modes = {"off": (1, 4), "on": (2, 4), "expert_half": (1, 2)}
+    for mode in ("on", "expert_half"):
+        knob_cache.write_record(
+            knob_cache.make_record(
+                {"epi_flag_batches": modes[mode]}, **key, die_aware=mode
+            )
+        )
+    entries = json.loads((tmp_path / "knobs.json").read_text())["entries"]
+    assert path and len(entries) == 3
+
+    def epi(mode):
+        record = knob_cache.lookup_record(**key, die_aware=mode)
+        return None if record is None else tuple(record["knobs"]["epi_flag_batches"])
+
+    assert epi("off") == (4, 2)  # the old record
+    assert epi("on") == (2, 4) and epi("expert_half") == (1, 2)
+    # a new "off" record replaces the old one, not the die-aware ones
+    knob_cache.write_record(
+        knob_cache.make_record({"epi_flag_batches": modes["off"]}, **key)
+    )
+    entries = json.loads((tmp_path / "knobs.json").read_text())["entries"]
+    assert len(entries) == 3
+    assert [epi(m) for m in modes] == list(modes.values())
+
+
+def test_die_aware_tuning_contract_omits_off():
+    """Off-mode contracts stay those of records made before die_aware existed;
+    the die-aware modes are distinct."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
+        RubinTuningProtocol,
+    )
+
+    contracts = {}
+    for mode in ("off", "on", "expert_half"):
+        protocol = RubinTuningProtocol.__new__(RubinTuningProtocol)
+        protocol.cfg = _die_aware_workspace_config(mode)
+        protocol.make_trial = protocol.execution_contract = None
+        contracts[mode] = protocol._contract()["config"]
+    assert "die_aware" not in contracts["off"]
+    assert contracts["on"]["die_aware"] == "on"
+    assert contracts["expert_half"]["die_aware"] == "expert_half"
+
+
+def _two_locality_domains() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from flashinfer.locality_domain import _domain_count
+
+    return _domain_count(torch.cuda.current_device()) == 2
+
+
+@pytest.mark.skipif(
+    not _two_locality_domains(), reason="needs a GPU with two locality domains"
+)
+def test_die_aware_placement_layouts():
+    """ "on" places any expert count (each expert's rows halved; three here)
+    whose rows are whole 128-row scale blocks per die, "expert_half" needs an
+    even one; placed weights are recognized as placed for their own mode's
+    layout only (ordinary ones not at all), and the reference reads die-major
+    experts back in the standard layout one at a time."""
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.weights import (
+        place_weights_by_die,
+        placed_by_die,
+    )
+    from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.correctness import (
+        _DieMajorExperts,
+    )
+
+    e, k2, rows, sf = 3, 64, 1024, 4096
+    gen = torch.Generator(device="cuda").manual_seed(0)
+
+    def weight(r):  # (E, K/2, N), K-major
+        return torch.randint(
+            0, 256, (e, r, k2), dtype=torch.uint8, device="cuda", generator=gen
+        ).permute(0, 2, 1)
+
+    def scale():
+        return torch.randint(
+            0, 256, (e, sf), dtype=torch.uint8, device="cuda", generator=gen
+        )
+
+    standard = ((weight(rows), scale()), (weight(rows // 2), scale()))
+    assert not placed_by_die(standard, "on", e)
+    placed = place_weights_by_die(standard, "on")
+    assert placed_by_die(placed, "on", e)
+    assert not placed_by_die(placed, "expert_half", e)
+    for (w, s), (pw, ps) in zip(standard, placed, strict=True):
+        n = w.shape[2]
+        assert pw.shape == (2 * e, k2, n // 2) and ps.shape == (2 * e, sf // 2)
+        for i in range(e):
+            for h in range(2):
+                assert torch.equal(
+                    pw[h * e + i], w[i][:, h * n // 2 : (h + 1) * n // 2]
+                )
+                assert torch.equal(ps[h * e + i], s[i][h * sf // 2 : (h + 1) * sf // 2])
+            assert torch.equal(
+                _DieMajorExperts(pw, weight=True)[i], w.permute(0, 2, 1)[i]
+            )
+            assert torch.equal(_DieMajorExperts(ps, weight=False)[i], s[i])
+        assert _DieMajorExperts(pw, weight=True).shape == w.permute(0, 2, 1).shape
+    with pytest.raises(MoEEpConfigError, match="even number of local experts"):
+        place_weights_by_die(standard, "expert_half")
+    # "expert_half" keeps the standard layout: placed, but not as "on" places
+    two = tuple((w[:2], s[:2]) for w, s in standard)
+    halves = place_weights_by_die(two, "expert_half")
+    assert placed_by_die(halves, "expert_half", 2)
+    assert not placed_by_die(halves, "on", 2)
+    with pytest.raises(MoEEpConfigError, match="multiple of 256, got 640"):
+        place_weights_by_die(((weight(640), scale()), standard[1]), "on")
+
+
+def test_die_aware_release_drains_the_placement_devices(monkeypatch):
+    """destroy()'s release_weights() drains the queues of the devices the
+    weights were placed on, whatever device is current."""
+    from flashinfer import locality_domain
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.backend import (
+        Sm107Nvfp4BlockScaledMegaKernelBackend,
+    )
+
+    drained = []
+    monkeypatch.setattr(locality_domain, "release_deferred", drained.append)
+    backend = Sm107Nvfp4BlockScaledMegaKernelBackend(_die_aware_backend_config("on"))
+    backend.release_weights()  # nothing placed: nothing drained
+    assert drained == []
+    weights = tuple(
+        (SimpleNamespace(is_cuda=True, device=torch.device("cuda", 3)),) * 2
+        for _ in range(2)
+    )
+    backend._note_placed(weights)
+    backend.release_weights()
+    assert drained == [3]
+
+
+@pytest.mark.parametrize(
+    "usable,refused",
+    [(212, None), (106, "106 of 212"), (None, "cannot report")],
+    ids=["whole-device", "green-context", "unknown"],
+)
+def test_die_aware_on_requires_a_stream_known_to_reach_every_sm(
+    monkeypatch, usable, refused
+):
+    """die_aware "on" launches only from a stream known to reach every SM: a
+    smaller SM count (green context, MPS share) and an SM count the driver
+    cannot report are both refused."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import die_id
+
+    monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: usable)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=212),
+    )
+    stream = SimpleNamespace(device=torch.device("cuda", 0), cuda_stream=1)
+    check = block_scaled.Sm107BlockScaledSymmBuffer._require_whole_device
+    if refused is None:
+        check(stream)
+    else:
+        with pytest.raises(RuntimeError, match=refused):
+            check(stream)
+
+
+def test_die_aware_capture_checks_record_no_agreement(monkeypatch):
+    """Only an eager launch stream the ranks agreed on is remembered: a check
+    under capture is the rank's own, so it is repeated at each capture, and the
+    first eager launch on that stream still enters the collective check (on
+    every rank, whichever streams each captured on)."""
+    checked, agreed = [], []
+    capturing = [True]
+    ws = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
+    ws._agreed_streams = set()
+    ws.config = SimpleNamespace(world_size=2)
+    ws._process_group = None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    monkeypatch.setattr(
+        block_scaled.Sm107BlockScaledSymmBuffer,
+        "_require_whole_device",
+        staticmethod(checked.append),
+    )
+    monkeypatch.setattr(
+        comm, "prepare_local", lambda fn, *args, **kwargs: agreed.append(fn())
+    )
+    stream = SimpleNamespace(cuda_stream=7)
+    ws._check_launch_stream(stream)
+    ws._check_launch_stream(stream)
+    assert checked == [stream, stream] and not agreed
+    capturing[0] = False
+    ws._check_launch_stream(stream)
+    ws._check_launch_stream(stream)
+    assert checked == [stream] * 3 and agreed == [None]

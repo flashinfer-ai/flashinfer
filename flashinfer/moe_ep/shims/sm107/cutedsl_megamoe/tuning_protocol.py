@@ -83,6 +83,9 @@ def tuning_contract(cfg, execution):
         config.pop("shared_expert", None)
     if not cfg.combine_dedup:
         config.pop("combine_dedup", None)
+    if cfg.die_aware == "off":
+        # absent in records made before the field existed
+        config.pop("die_aware", None)
     for key in (*KNOB_KEYS, "rank", "max_tokens_per_rank"):
         config.pop(key, None)
     if getattr(cfg, "batch_invariant", False):
@@ -146,6 +149,7 @@ class RubinTuningProtocol:
                 batch_invariant=getattr(self.cfg, "batch_invariant", False),
                 combine_dedup=self.cfg.combine_dedup,
                 token_back_mode=self.cfg.token_back_mode,
+                die_aware=self.cfg.die_aware,
             )
             if candidates is None
             else candidates
@@ -195,6 +199,7 @@ class RubinTuningProtocol:
             epilogue_warpgroups=cfg.epilogue_warpgroups,
             shared_expert=cfg.shared_expert,
             combine_dedup=cfg.combine_dedup,
+            die_aware=cfg.die_aware,
             gate_up_clamp=cfg.gate_up_clamp,
             batch_invariant=getattr(cfg, "batch_invariant", False),
             input_norm_const=getattr(cfg, "input_norm_const", 1.0),

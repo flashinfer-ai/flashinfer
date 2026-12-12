@@ -160,6 +160,7 @@ def prepare_auto_configuration(
         and cfg.combine_dtype == "bf16",
         combine_dedup=cfg.combine_dedup,
         token_back_mode=cfg.token_back_mode,
+        die_aware=cfg.die_aware,
     )
     from .forward_tuning import ForwardExecution
 
@@ -300,6 +301,7 @@ def ep_force_tune(backend, workspace, tensors, weights, output):
                 and cfg.combine_dtype == "bf16",
                 combine_dedup=cfg.combine_dedup,
                 token_back_mode=cfg.token_back_mode,
+                die_aware=cfg.die_aware,
             ),
             process_group=backend.ep_comm_group if backend.ep_world_size > 1 else None,
             install_winner=True,
