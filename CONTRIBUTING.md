@@ -1,18 +1,73 @@
-# Installation
+# Setting Up a Development Environment
 
-For development, the easiest way to install flashinfer is through editable installation:
+This section gets you to the point where you can build FlashInfer, run the CPU
+tests, and run tests that fit on a single consumer GPU (for example an RTX 30,
+40 or 50 series card). Most of the test suite needs datacenter or multi-GPU
+hardware and runs in [CI](#continuous-integration-ci); you do not need to
+reproduce it locally.
 
+## Build from source
+
+Follow [Install from Source](https://docs.flashinfer.ai/installation.html#install-from-source)
+([source](docs/installation.rst)), including the **For development** steps.
+Supported operating systems and Python and CUDA versions are listed under its
+Prerequisites, and GPU architectures under [GPU support](README.md#gpu-support).
+
+In short: install system packages and a CUDA Toolkit with `nvcc`, create a
+Python virtual environment, clone the repository with submodules, install
+PyTorch for your CUDA version and the development dependencies, then run
+`pip install --no-build-isolation -e .`.
+
+## Run tests locally
+
+Before opening a PR, run the tests that do not need datacenter hardware. Run
+pytest as `python -m pytest` from the repository root: the test configuration
+imports helpers from the repository's `scripts` package, which a bare `pytest`
+command cannot find.
+
+```bash
+# Tests that can run without a GPU. Public CI runs these on every test run.
+python -m pytest tests/cpu -q
 ```
-git clone git@github.com:flashinfer-ai/flashinfer.git --recursive
-pip install --no-build-isolation -e . -v
+
+Do not collect the entire `tests` tree on a host without a GPU: some modules
+query CUDA during import, before marker filtering takes effect.
+
+If you have a GPU, also run the tests for the code you changed, skipping the
+ones that need hardware you do not have:
+
+```bash
+python -m pytest tests/<area-you-changed> -q --gpu-resources-mode single \
+    -m "not (arch_hopper or arch_blackwell or arch_rubin)"
 ```
 
-We recommend using the `--no-build-isolation` flag to ensure compatibility with your existing environment. Without it, `pip` may attempt to resolve dependencies (e.g., `torch`) from PyPI, which could pull in packages built with older CUDA versions and lead to incompatibility issues.
+Tests marked `arch_sm120` run on RTX 50 series cards. Request targeted CI with
+`@flashinfer-bot run tests/<paths>`
+(see [Continuous Integration](#continuous-integration-ci)). Multi-GPU coverage
+depends on the available CI lanes and their hardware; a requested path alone
+does not guarantee it ran. For local distributed tests, use the launcher
+declared by the test (for example `torchrun`) on suitable hardware. See
+[testing and resource scheduling](docs/development/testing.md) for details.
 
-> **Note:** When using `--no-build-isolation`, pip does not automatically install build dependencies. FlashInfer requires `setuptools>=77`. If you encounter an error like `AttributeError: module 'setuptools.build_meta' has no attribute 'prepare_metadata_for_build_editable'`, upgrade pip and setuptools first:
-> ```bash
-> python -m pip install --upgrade pip setuptools
-> ```
+## Pre-commit checks
+
+Pre-commit checks must pass before merging. Running the hooks locally lets you
+catch formatting and lint issues before you push; CI also runs the checks on
+pull requests.
+
+```bash
+python -m pip install pre-commit
+pre-commit install           # run the hooks on every commit
+pre-commit run --all-files   # or run them once by hand
+```
+
+The hooks run ruff (lint and format), mypy, clang-format and some file-hygiene
+checks, as configured in [`.pre-commit-config.yaml`](.pre-commit-config.yaml).
+Each hook installs its own pinned tool version, so you do not need ruff or
+clang-format on your system. The first run downloads these environments and
+can take several minutes. If your editor formats C++/CUDA on save, use
+clang-format 19 (`sudo apt-get install -y clang-format-19`) so its output
+matches the hook.
 
 # Code Structure
 
