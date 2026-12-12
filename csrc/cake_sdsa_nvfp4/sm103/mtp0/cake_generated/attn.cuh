@@ -260,10 +260,12 @@ __device__ __forceinline__ void tcgen05_commit_leader(
 }
 
 
+__device__ __forceinline__ float safe_div(float a, float b) { return b > 0.0f ? a / b : 0.0f; }
+
 extern "C" {
 
 __global__ __launch_bounds__(256, LAUNCH_MIN_BLOCKS) void
-kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_cache, int* __restrict__ positions, int* __restrict__ block_table, __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out, int rows, int table_width, int num_splits, int keys_per_split, float qk_scale_log2, float out_scale)
+kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_cache, int* __restrict__ positions, int* __restrict__ block_table, __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out, int rows, int table_width, int num_splits, int keys_per_split, float qk_scale_log2, float out_scale, float* __restrict__ lse, int* __restrict__ lengths)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -358,6 +360,11 @@ kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_c
     int req = row / rows;
     int key_begin = split * keys_per_split;
     int key_count = ((keys_per_split) < (2048 - key_begin) ? (keys_per_split) : (2048 - key_begin));
+    if (lengths != nullptr) {  // valid keys come first in positions: skip the all-masked tail tiles
+        int avail = lengths[row] - key_begin;
+        avail = avail < 1 ? 1 : avail;
+        key_count = key_count < avail ? key_count : avail;
+    }
     int num_tiles = (key_count + 127) / 128;
     int t = tid;
     int w = warp;
@@ -928,6 +935,7 @@ kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_c
     float lsum = smem_red[rbe] + smem_red[rbe + 16] + (smem_red[rbe + 32] + smem_red[rbe + 48]);
     if (quarter == 0 && l < 16) {
         smem_lsum[half * 16 + l] = lsum;
+        if (lse != nullptr && num_splits == 1) lse[(long long)row * 32 + half * 16 + l] = (lsum > 0.0f) ? m_run + __log2f(lsum) : -CUDART_INF_F;
         if (num_splits > 1) {
             part_ml[(long long)unit * 64 + (long long)(half * 16 + l)] = m_run;
             part_ml[(long long)unit * 64 + (long long)(32 + half * 16 + l)] = lsum;
@@ -946,59 +954,59 @@ kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_c
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[0])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(0) + 3]))
             : "r"(smem_lsum_addr + 0));
-        out[(long long)row * 8192 + 0 + (long long)d] = (__nv_bfloat16)(ob[0] * (out_scale / mu[0]));
-        out[(long long)row * 8192 + 256 + (long long)d] = (__nv_bfloat16)(ob[1] * (out_scale / mu[1]));
-        out[(long long)row * 8192 + 512 + (long long)d] = (__nv_bfloat16)(ob[2] * (out_scale / mu[2]));
-        out[(long long)row * 8192 + 768 + (long long)d] = (__nv_bfloat16)(ob[3] * (out_scale / mu[3]));
+        out[(long long)row * 8192 + 0 + (long long)d] = (__nv_bfloat16)(ob[0] * safe_div(out_scale, mu[0]));
+        out[(long long)row * 8192 + 256 + (long long)d] = (__nv_bfloat16)(ob[1] * safe_div(out_scale, mu[1]));
+        out[(long long)row * 8192 + 512 + (long long)d] = (__nv_bfloat16)(ob[2] * safe_div(out_scale, mu[2]));
+        out[(long long)row * 8192 + 768 + (long long)d] = (__nv_bfloat16)(ob[3] * safe_div(out_scale, mu[3]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[4])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(4) + 3]))
             : "r"(smem_lsum_addr + 16));
-        out[(long long)row * 8192 + 1024 + (long long)d] = (__nv_bfloat16)(ob[4] * (out_scale / mu[4]));
-        out[(long long)row * 8192 + 1280 + (long long)d] = (__nv_bfloat16)(ob[5] * (out_scale / mu[5]));
-        out[(long long)row * 8192 + 1536 + (long long)d] = (__nv_bfloat16)(ob[6] * (out_scale / mu[6]));
-        out[(long long)row * 8192 + 1792 + (long long)d] = (__nv_bfloat16)(ob[7] * (out_scale / mu[7]));
+        out[(long long)row * 8192 + 1024 + (long long)d] = (__nv_bfloat16)(ob[4] * safe_div(out_scale, mu[4]));
+        out[(long long)row * 8192 + 1280 + (long long)d] = (__nv_bfloat16)(ob[5] * safe_div(out_scale, mu[5]));
+        out[(long long)row * 8192 + 1536 + (long long)d] = (__nv_bfloat16)(ob[6] * safe_div(out_scale, mu[6]));
+        out[(long long)row * 8192 + 1792 + (long long)d] = (__nv_bfloat16)(ob[7] * safe_div(out_scale, mu[7]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[8])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(8) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(8) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(8) + 3]))
             : "r"(smem_lsum_addr + 32));
-        out[(long long)row * 8192 + 2048 + (long long)d] = (__nv_bfloat16)(ob[8] * (out_scale / mu[8]));
-        out[(long long)row * 8192 + 2304 + (long long)d] = (__nv_bfloat16)(ob[9] * (out_scale / mu[9]));
-        out[(long long)row * 8192 + 2560 + (long long)d] = (__nv_bfloat16)(ob[10] * (out_scale / mu[10]));
-        out[(long long)row * 8192 + 2816 + (long long)d] = (__nv_bfloat16)(ob[11] * (out_scale / mu[11]));
+        out[(long long)row * 8192 + 2048 + (long long)d] = (__nv_bfloat16)(ob[8] * safe_div(out_scale, mu[8]));
+        out[(long long)row * 8192 + 2304 + (long long)d] = (__nv_bfloat16)(ob[9] * safe_div(out_scale, mu[9]));
+        out[(long long)row * 8192 + 2560 + (long long)d] = (__nv_bfloat16)(ob[10] * safe_div(out_scale, mu[10]));
+        out[(long long)row * 8192 + 2816 + (long long)d] = (__nv_bfloat16)(ob[11] * safe_div(out_scale, mu[11]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[12])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(12) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(12) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(12) + 3]))
             : "r"(smem_lsum_addr + 48));
-        out[(long long)row * 8192 + 3072 + (long long)d] = (__nv_bfloat16)(ob[12] * (out_scale / mu[12]));
-        out[(long long)row * 8192 + 3328 + (long long)d] = (__nv_bfloat16)(ob[13] * (out_scale / mu[13]));
-        out[(long long)row * 8192 + 3584 + (long long)d] = (__nv_bfloat16)(ob[14] * (out_scale / mu[14]));
-        out[(long long)row * 8192 + 3840 + (long long)d] = (__nv_bfloat16)(ob[15] * (out_scale / mu[15]));
+        out[(long long)row * 8192 + 3072 + (long long)d] = (__nv_bfloat16)(ob[12] * safe_div(out_scale, mu[12]));
+        out[(long long)row * 8192 + 3328 + (long long)d] = (__nv_bfloat16)(ob[13] * safe_div(out_scale, mu[13]));
+        out[(long long)row * 8192 + 3584 + (long long)d] = (__nv_bfloat16)(ob[14] * safe_div(out_scale, mu[14]));
+        out[(long long)row * 8192 + 3840 + (long long)d] = (__nv_bfloat16)(ob[15] * safe_div(out_scale, mu[15]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[0])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(0) + 3]))
             : "r"(smem_lsum_addr + 64));
-        out[(long long)row * 8192 + 4096 + (long long)d] = (__nv_bfloat16)(ob[16] * (out_scale / mu[0]));
-        out[(long long)row * 8192 + 4352 + (long long)d] = (__nv_bfloat16)(ob[17] * (out_scale / mu[1]));
-        out[(long long)row * 8192 + 4608 + (long long)d] = (__nv_bfloat16)(ob[18] * (out_scale / mu[2]));
-        out[(long long)row * 8192 + 4864 + (long long)d] = (__nv_bfloat16)(ob[19] * (out_scale / mu[3]));
+        out[(long long)row * 8192 + 4096 + (long long)d] = (__nv_bfloat16)(ob[16] * safe_div(out_scale, mu[0]));
+        out[(long long)row * 8192 + 4352 + (long long)d] = (__nv_bfloat16)(ob[17] * safe_div(out_scale, mu[1]));
+        out[(long long)row * 8192 + 4608 + (long long)d] = (__nv_bfloat16)(ob[18] * safe_div(out_scale, mu[2]));
+        out[(long long)row * 8192 + 4864 + (long long)d] = (__nv_bfloat16)(ob[19] * safe_div(out_scale, mu[3]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[4])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(4) + 3]))
             : "r"(smem_lsum_addr + 80));
-        out[(long long)row * 8192 + 5120 + (long long)d] = (__nv_bfloat16)(ob[20] * (out_scale / mu[4]));
-        out[(long long)row * 8192 + 5376 + (long long)d] = (__nv_bfloat16)(ob[21] * (out_scale / mu[5]));
-        out[(long long)row * 8192 + 5632 + (long long)d] = (__nv_bfloat16)(ob[22] * (out_scale / mu[6]));
-        out[(long long)row * 8192 + 5888 + (long long)d] = (__nv_bfloat16)(ob[23] * (out_scale / mu[7]));
+        out[(long long)row * 8192 + 5120 + (long long)d] = (__nv_bfloat16)(ob[20] * safe_div(out_scale, mu[4]));
+        out[(long long)row * 8192 + 5376 + (long long)d] = (__nv_bfloat16)(ob[21] * safe_div(out_scale, mu[5]));
+        out[(long long)row * 8192 + 5632 + (long long)d] = (__nv_bfloat16)(ob[22] * safe_div(out_scale, mu[6]));
+        out[(long long)row * 8192 + 5888 + (long long)d] = (__nv_bfloat16)(ob[23] * safe_div(out_scale, mu[7]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[8])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(8) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(8) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(8) + 3]))
             : "r"(smem_lsum_addr + 96));
-        out[(long long)row * 8192 + 6144 + (long long)d] = (__nv_bfloat16)(ob[24] * (out_scale / mu[8]));
-        out[(long long)row * 8192 + 6400 + (long long)d] = (__nv_bfloat16)(ob[25] * (out_scale / mu[9]));
-        out[(long long)row * 8192 + 6656 + (long long)d] = (__nv_bfloat16)(ob[26] * (out_scale / mu[10]));
-        out[(long long)row * 8192 + 6912 + (long long)d] = (__nv_bfloat16)(ob[27] * (out_scale / mu[11]));
+        out[(long long)row * 8192 + 6144 + (long long)d] = (__nv_bfloat16)(ob[24] * safe_div(out_scale, mu[8]));
+        out[(long long)row * 8192 + 6400 + (long long)d] = (__nv_bfloat16)(ob[25] * safe_div(out_scale, mu[9]));
+        out[(long long)row * 8192 + 6656 + (long long)d] = (__nv_bfloat16)(ob[26] * safe_div(out_scale, mu[10]));
+        out[(long long)row * 8192 + 6912 + (long long)d] = (__nv_bfloat16)(ob[27] * safe_div(out_scale, mu[11]));
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mu[12])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(12) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(12) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu[(12) + 3]))
             : "r"(smem_lsum_addr + 112));
-        out[(long long)row * 8192 + 7168 + (long long)d] = (__nv_bfloat16)(ob[28] * (out_scale / mu[12]));
-        out[(long long)row * 8192 + 7424 + (long long)d] = (__nv_bfloat16)(ob[29] * (out_scale / mu[13]));
-        out[(long long)row * 8192 + 7680 + (long long)d] = (__nv_bfloat16)(ob[30] * (out_scale / mu[14]));
-        out[(long long)row * 8192 + 7936 + (long long)d] = (__nv_bfloat16)(ob[31] * (out_scale / mu[15]));
+        out[(long long)row * 8192 + 7168 + (long long)d] = (__nv_bfloat16)(ob[28] * safe_div(out_scale, mu[12]));
+        out[(long long)row * 8192 + 7424 + (long long)d] = (__nv_bfloat16)(ob[29] * safe_div(out_scale, mu[13]));
+        out[(long long)row * 8192 + 7680 + (long long)d] = (__nv_bfloat16)(ob[30] * safe_div(out_scale, mu[14]));
+        out[(long long)row * 8192 + 7936 + (long long)d] = (__nv_bfloat16)(ob[31] * safe_div(out_scale, mu[15]));
     } else {
         long long p_base = (long long)unit * 8192 + (long long)d;
         #pragma unroll

@@ -208,3 +208,65 @@ def run(
         float(bmm2_scale),
         out,
     )
+
+
+def run_lse(
+    target: str,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace: torch.Tensor,
+    bmm1_scale: float,
+    bmm2_scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    lengths: Optional[torch.Tensor] = None,
+) -> None:
+    """``mtp0`` (sm103 only) with the base-2 LSE of every (row, head) written to ``lse``
+    (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero), the
+    quantity decode context parallelism combines ranks with. ``lengths`` (int32 ``[rows]``,
+    optional) is each row's count of valid keys (they come first in ``positions``): the
+    kernel skips the key tiles past it, so a row of 512 keys costs about a quarter of 2048."""
+    empty = torch.empty(0, dtype=torch.int32, device=query.device)
+    module(target).run_lse(
+        query,
+        kv_cache,
+        positions,
+        block_table,
+        workspace,
+        float(bmm1_scale),
+        float(bmm2_scale),
+        out,
+        lse,
+        empty if lengths is None else lengths,
+    )
+
+
+def run_prefill_lse(
+    target: str,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace: torch.Tensor,
+    bmm1_scale: float,
+    bmm2_scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+) -> bool:
+    """sm103 ``prefill`` with the base-2 LSE of every (row, head) written to ``lse``
+    (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero).
+    Returns ``False`` without running when the block table is wider than the workspace's
+    key capacity (the caller runs another route)."""
+    return module(target).run_prefill_lse(
+        query,
+        kv_cache,
+        positions,
+        block_table,
+        workspace,
+        float(bmm1_scale),
+        float(bmm2_scale),
+        out,
+        lse,
+    )

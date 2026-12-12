@@ -67,7 +67,7 @@ __device__ __forceinline__ float max_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(64) void
-kernel_kf_mtp0_cake_combine(__nv_bfloat16* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out, int num_splits, float out_scale)
+kernel_kf_mtp0_cake_combine(__nv_bfloat16* __restrict__ part_o, float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out, int num_splits, float out_scale, float* __restrict__ lse)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -441,7 +441,8 @@ kernel_kf_mtp0_cake_combine(__nv_bfloat16* __restrict__ part_o, float* __restric
             acc[k_15] = acc[k_15] + ws_15 * val[k_15];
         }
     }
-    float inv = out_scale / lsum;
+    float inv = lsum > 0.0f ? out_scale / lsum : 0.0f;
+    if (lse != nullptr && l == 0) lse[(long long)row * 32 + h] = (lsum > 0.0f) ? mref + __log2f(lsum) : -CUDART_INF_F;
     unsigned int ob[4];
     #pragma unroll
     for (int k = 0; k < 8; k++) {
