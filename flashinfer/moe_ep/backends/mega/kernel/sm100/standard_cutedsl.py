@@ -11,6 +11,7 @@ import torch
 from .....config import FinalizeMode
 from .....core.kernel.base import MegaKernelBackend
 from .....core.kernel.registry import register_mega_kernel
+from .....shims.cutedsl_provider import provider_from_kernel_name
 from .....core.runtime import (
     mxfp8_cutedsl_runtime_requirements,
     nvfp4_cutedsl_runtime_requirements,
@@ -176,6 +177,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         contract = super().ep_tuning_contract(fleet_params)
         if self._config.knobs == "auto" and self._config.enable_in_kernel_fc2_reduce:
             contract["revision"] = "blackwell-complete-ep-ikr-v2"
+        if provider_from_kernel_name(self._config.kernel_name) == "cutedsl_internal":
+            contract["revision"] += "-internal"
         return contract
 
     def runtime_requirements(self, bootstrap):
@@ -333,6 +336,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 rank=self.ep_rank,
                 world_size=self.ep_world_size,
                 quant_kind=self._kind(),
+                provider=provider_from_kernel_name(k.kernel_name),
                 gate_up_clamp=k.gate_up_clamp
                 if k.gate_up_clamp is not None
                 else k.activation_clamp,
@@ -435,6 +439,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             rank=self.ep_rank,
             world_size=self.ep_world_size,
             quant_kind=kind,
+            provider=provider_from_kernel_name(k.kernel_name),
             mma_tiler_mnk=tile,
             cluster_shape_mn=cluster[:2],
             schedule_policy=(schedule, knobs.get("group_hint")),
@@ -981,6 +986,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return rows, weights, route_map
 
 
+@register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl")
 class StandardNvfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "nvfp4"
@@ -1006,6 +1012,7 @@ class StandardNvfp4Backend(_StandardBlockScaledBackend):
         return "sm100_nvfp4_nvfp4_bf16_cutedsl"
 
 
+@register_mega_kernel("sm100_mxfp8_mxfp8_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_mxfp8_mxfp8_bf16_cutedsl")
 class StandardMxfp8Backend(_StandardBlockScaledBackend):
     @classmethod
@@ -1013,6 +1020,7 @@ class StandardMxfp8Backend(_StandardBlockScaledBackend):
         return "sm100_mxfp8_mxfp8_bf16_cutedsl"
 
 
+@register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl")
 class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "mxfp4_mxfp8"

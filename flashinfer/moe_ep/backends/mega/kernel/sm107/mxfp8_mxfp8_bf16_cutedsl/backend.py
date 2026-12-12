@@ -14,6 +14,7 @@ from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm107_block_scaled_runtime_requirements
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ......core.validation.common import (
     MoEEpConfigError,
     validate_mega_arch_sm107,
@@ -222,6 +223,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
         return dict(
+            provider=provider_from_kernel_name(k.kernel_name),
             dtype=k.kind,
             world_size=self.ep_world_size,
             hidden=fleet_params.token_hidden_size,
@@ -324,6 +326,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 quant_kind=k.kind,
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
+                provider=provider_from_kernel_name(k.kernel_name),
             )
             if k.combine_dedup:
                 selected.update(

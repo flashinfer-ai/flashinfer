@@ -25,7 +25,7 @@ class Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(
     to compare both variants during collective ``autotune_v2()`` warmup.
     """
 
-    kernel_name: str = field(default="sm100_mxfp8_mxfp4_bf16_cutedsl", init=False)
+    kernel_name: str = field(default="sm100_mxfp8_mxfp4_bf16_cutedsl", kw_only=True)
     kind: Literal["mxfp4_mxfp8"] = field(default="mxfp4_mxfp8", init=False)
     kernel_variant: Literal["inference", "genphase", "auto"] = field(
         default="inference", kw_only=True

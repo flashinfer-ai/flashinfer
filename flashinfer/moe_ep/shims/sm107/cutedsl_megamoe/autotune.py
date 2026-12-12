@@ -122,6 +122,7 @@ def sm107_candidates(
     batch_invariant: bool = False,
     combine_dedup: bool = False,
     token_back_mode: str = "reuse_dispatch_warps",
+    provider: str = "cutedsl_megamoe",
 ) -> List[Dict[str, Any]]:
     """Default SM107 candidate knob dicts (tile x launch x epi x fc2-bulk).
 
@@ -258,9 +259,9 @@ def sm107_candidates(
                                 "reduce_topk_in_kernel": ikr,
                             }
                         )
-    if kernel_variant == "genphase" and quant_kind in (
-        "mxfp8_e4m3",
-        "mxfp4_mxfp8",
+    if kernel_variant == "genphase" and (
+        quant_kind in ("mxfp8_e4m3", "mxfp4_mxfp8")
+        or (provider == "cutedsl_internal" and quant_kind == "nvfp4")
     ):
         # These are additional candidates, not a replacement for wider tiles:
         # routing, cache residency and token count change the best pipeline.
@@ -271,7 +272,7 @@ def sm107_candidates(
         ):
             out.append(
                 {
-                    "mma_tiler_mnk": (256, 64, 128),
+                    "mma_tiler_mnk": (256, 64, tile_k),
                     "cluster_shape_mn": (4, 1),
                     "fallback_cluster_shape_mn": None,
                     "schedule_policy": schedule,
@@ -304,6 +305,22 @@ def sm107_candidates(
             if index < len(groups)
             for candidate in groups[index]
         ]
+        if provider == "cutedsl_internal":
+            return [
+                dict(
+                    candidate,
+                    schedule_policy=("decode", lead),
+                    cluster_shape_mn=cluster,
+                )
+                for candidate in out
+                if candidate["schedule_policy"][0] == "phase_interleave"
+                for lead in (None, 2)
+                for cluster in (
+                    ((4, 1),)
+                    if candidate["mma_tiler_mnk"][1] == 64
+                    else ((4, 1), (2, 1))
+                )
+            ]
         out += [
             dict(candidate, schedule_policy=("decode", None))
             for candidate in out
@@ -320,10 +337,18 @@ def sm107_candidates(
 
 
 def sm107_schedule_candidates(
-    base: Dict[str, Any], *, kernel_variant: str = "inference"
+    base: Dict[str, Any],
+    *,
+    kernel_variant: str = "inference",
+    provider: str = "cutedsl_megamoe",
 ) -> List[Dict[str, Any]]:
     """Expand a base knob dict into the skew-sensitive schedule grid
-    (phase-interleave hint x token-in flag batch)."""
+    (phase-interleave hint x token-in flag batch, or Decode FC1 lead)."""
+    if kernel_variant == "genphase" and provider == "cutedsl_internal":
+        return [
+            dict(base, schedule_policy=("decode", lead), work_id_mode="atomic_counter")
+            for lead in (None, 0, 2, 4)
+        ]
     out: List[Dict[str, Any]] = []
     for hint in (None, 3, 4, 6):
         for tif in (1,) if kernel_variant == "genphase" else (1, 4):

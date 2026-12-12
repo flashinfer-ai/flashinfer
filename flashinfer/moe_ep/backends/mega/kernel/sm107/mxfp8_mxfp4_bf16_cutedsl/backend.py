@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     )
 
 from ......core.kernel.registry import register_mega_kernel
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ..mxfp8_mxfp8_bf16_cutedsl.backend import Sm107Mxfp8BlockScaledMegaKernelBackend
 from ..shared_expert import (
     prepare_shared_weights,
@@ -40,7 +41,10 @@ class Sm107Mxfp8Mxfp4MegaKernelBackend(Sm107Mxfp8BlockScaledMegaKernelBackend):
     def _knob_overrides(self, fleet_params):
         config = self._kernel_config
         overrides = super()._knob_overrides(fleet_params)
-        if not isinstance(config, Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig):
+        if not isinstance(config, Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig) or (
+            config.kernel_variant == "genphase"
+            and provider_from_kernel_name(config.kernel_name) == "cutedsl_internal"
+        ):
             return overrides
 
         manual_defaults = {

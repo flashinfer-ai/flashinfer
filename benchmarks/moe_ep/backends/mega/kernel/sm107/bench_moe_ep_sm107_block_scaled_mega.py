@@ -314,12 +314,21 @@ def _selected_knobs(
     quant_kind,
     world,
     kernel_variant="inference",
+    *,
+    provider="cutedsl_megamoe",
 ):
     if policy == "default":
         return None
     if policy == "heuristic":
+        # CI uses the same driver with the baseline FlashInfer source.
+        provider_kwargs = (
+            {"provider": provider} if provider != "cutedsl_megamoe" else {}
+        )
         return pkg.default_knobs(
-            capacity, quant_kind=quant_kind, kernel_variant=kernel_variant
+            capacity,
+            quant_kind=quant_kind,
+            kernel_variant=kernel_variant,
+            **provider_kwargs,
         )
     if policy == "cache":
         return "cache"
@@ -357,12 +366,20 @@ def _selected_knobs(
 
 
 def _make_backend_config(args, selection, quant_kind):
-    from flashinfer.moe_ep import (
-        Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
-        Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
-        Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
-        Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
-    )
+    if getattr(args, "implementation", "default") == "internal":
+        from flashinfer.moe_ep import (
+            Sm107_Mxfp4_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig as Mxfp4Config,
+            Sm107_Mxfp8_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig as MixedConfig,
+            Sm107_Mxfp8_Mxfp8_Bf16_CutedslInternal_MegaMoeConfig as Mxfp8Config,
+            Sm107_Nvfp4_Nvfp4_Bf16_CutedslInternal_MegaMoeConfig as Nvfp4Config,
+        )
+    else:
+        from flashinfer.moe_ep import (
+            Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig as Mxfp4Config,
+            Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig as MixedConfig,
+            Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig as Mxfp8Config,
+            Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig as Nvfp4Config,
+        )
 
     common = dict(
         intermediate_size=INTERMEDIATE,
@@ -390,13 +407,13 @@ def _make_backend_config(args, selection, quant_kind):
     if args.epilogue_warpgroups != 1:
         common["epilogue_warpgroups"] = args.epilogue_warpgroups
     return (
-        Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
+        Nvfp4Config(**common)
         if quant_kind == "nvfp4"
-        else Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
+        else Mxfp4Config(**common)
         if quant_kind == "mxfp4"
-        else Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
+        else MixedConfig(**common)
         if quant_kind == "mxfp4_mxfp8"
-        else Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(kind=quant_kind, **common)
+        else Mxfp8Config(kind=quant_kind, **common)
     )
 
 
@@ -412,6 +429,11 @@ def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_
         MoEEpTensors,
     )
 
+    provider = (
+        "cutedsl_internal"
+        if getattr(args, "implementation", "default") == "internal"
+        else "cutedsl_megamoe"
+    )
     selection = _selected_knobs(
         pkg,
         args.knobs,
@@ -421,6 +443,7 @@ def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_
         quant_kind,
         world,
         args.kernel_variant,
+        provider=provider,
     )
     if args.variant is not None and isinstance(selection, dict):
         selection = dict(selection, reduce_topk_in_kernel=args.variant == "ikr")
@@ -557,6 +580,7 @@ def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_
         result = dict(
             schema_version=3,
             case_id=args.case_id,
+            implementation=getattr(args, "implementation", "default"),
             kernel_variant=workspace.config.kernel_variant,
             prequantized=args.prequantized,
             rank=rank,
@@ -754,6 +778,9 @@ def _parse_args(argv=None):
         "--testlist", help="JSON testlist; select rows matching WORLD_SIZE"
     )
     parser.add_argument("--case-id", default="standalone")
+    parser.add_argument(
+        "--implementation", choices=["default", "internal"], default="default"
+    )
     parser.add_argument(
         "--kernel-variant", choices=["inference", "genphase"], default="inference"
     )

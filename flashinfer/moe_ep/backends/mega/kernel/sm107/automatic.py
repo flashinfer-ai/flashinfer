@@ -154,6 +154,7 @@ def prepare_auto_configuration(
         state.initial_knobs = {name: getattr(cfg, name) for name in KNOB_KEYS}
     candidates = sm107_candidates(
         cfg.quant_kind,
+        provider=cfg.provider,
         batch_invariant=getattr(cfg, "batch_invariant", False),
         kernel_variant=cfg.kernel_variant,
         allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce
@@ -216,7 +217,7 @@ def ep_tuning_contract(backend, fleet_params):
 
     cfg = backend._resolved_config(fleet_params)
     return {
-        "revision": knob_cache.BACKEND_REVISION,
+        "revision": knob_cache.backend_revision(cfg.provider),
         "quantization": cfg.quant_kind,
         "intermediate": cfg.intermediate,
         "top_k": cfg.num_topk,
@@ -294,6 +295,7 @@ def ep_force_tune(backend, workspace, tensors, weights, output):
             num_tokens=tensors.num_tokens,
             candidates=sm107_candidates(
                 cfg.quant_kind,
+                provider=cfg.provider,
                 kernel_variant=cfg.kernel_variant,
                 batch_invariant=getattr(cfg, "batch_invariant", False),
                 allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce

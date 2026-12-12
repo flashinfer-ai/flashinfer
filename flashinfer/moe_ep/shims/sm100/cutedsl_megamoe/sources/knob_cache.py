@@ -74,6 +74,8 @@ def _key(config, device: str | None = None) -> dict:
     spec = dataclasses.asdict(config)
     for name in ("rank", *knob_keys(config)):
         spec.pop(name)
+    if spec.get("provider") == "cutedsl_megamoe":
+        spec.pop("provider")
     if getattr(config, "batch_invariant", False):
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             block_scaled_batch_invariant_version,

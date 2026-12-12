@@ -291,3 +291,53 @@ def test_fc1_activation_layout():
     assert fc1_rows_per_intermediate("clamped_relu2") == 1
     with pytest.raises(ValueError, match="unsupported SM107 activation"):
         fc1_rows_per_intermediate("unknown")
+
+
+@pytest.mark.parametrize("config_cls, backend_cls, name", _BACKENDS)
+def test_internal_provider_resolves_its_own_decode_plan(config_cls, backend_cls, name):
+    import flashinfer.moe_ep as moe_ep
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+
+    internal_cls = getattr(
+        moe_ep, config_cls.__name__.replace("Cutedsl_", "CutedslInternal_")
+    )
+    config = _config(internal_cls, kernel_variant="genphase")
+    backend = create_mega_kernel(config)
+    assert isinstance(backend, backend_cls)
+    assert backend.kernel_name() == config.kernel_name == f"{name}_internal"
+    backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=2))
+    resolved = backend._resolved_config(FleetParams(16, 128, 1024))
+    assert resolved.provider == "cutedsl_internal"
+    assert resolved.schedule_policy == ("decode", None)
+    assert resolved.cluster_shape_mn == (4, 1)
+    assert resolved.work_id_mode == "atomic_counter"
+    assert resolved.fc2_use_bulk
+    assert all(
+        candidate["schedule_policy"][0] == "decode"
+        for candidate in sm107_candidates(
+            resolved.quant_kind, kernel_variant="genphase", provider=resolved.provider
+        )
+    )
+
+
+def test_internal_provider_cannot_reuse_public_knob_record():
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
+
+    query = dict(
+        dtype="mxfp8_e4m3",
+        world_size=2,
+        hidden=1024,
+        intermediate=512,
+        num_experts=16,
+        topk=4,
+        max_tokens=128,
+        device="test",
+    )
+    public = knob_cache.make_record({}, **query)
+    internal = knob_cache.make_record({}, provider="cutedsl_internal", **query)
+    entries = [public, internal]
+    assert knob_cache.lookup_record(entries=entries, **query) == public
+    assert (
+        knob_cache.lookup_record(entries=entries, provider="cutedsl_internal", **query)
+        == internal
+    )
