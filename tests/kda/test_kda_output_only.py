@@ -737,7 +737,9 @@ def _skip_if_free_mem_below(gib):
 @pytest.fixture
 def wide_addr_spy(monkeypatch):
     """Record each 64-bit-address build decision (``wide_addr``) of the WY
-    kernel wrappers: True selects the Int64 build, False the 32-bit one."""
+    kernel wrappers: True selects the Int64 build, False the 32-bit one.
+    Tests using it pin ``backend="wy"`` so the experimental auto opt-in
+    cannot route them to the UMMA kernel."""
     import flashinfer.kda_kernels.kda_decode_wy_output_only as oo_mod
 
     calls = []
@@ -803,12 +805,40 @@ def test_recoverssm_dropin_cache_offsets_past_int32(T, wide_addr_spy):
     assert kg.storage_offset() == 0 and 2 * blk >= 1 << 31
 
     out = kda_recoverssm_verify(
-        q, k, v, g, beta, A_log, dt, -5.0, state, corr, kg, qsl, sidx, T
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt,
+        -5.0,
+        state,
+        corr,
+        kg,
+        qsl,
+        sidx,
+        T,
+        backend="wy",
     )
     kg_ref = torch.full((nblk, H, T, 256), 7.0, dtype=torch.bfloat16, device=dev)
     corr_ref = torch.full((nblk, H, T, 128), 7.0, dtype=torch.float32, device=dev)
     out_ref = kda_recoverssm_verify(
-        q, k, v, g, beta, A_log, dt, -5.0, state, corr_ref, kg_ref, qsl, sidx, T
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt,
+        -5.0,
+        state,
+        corr_ref,
+        kg_ref,
+        qsl,
+        sidx,
+        T,
+        backend="wy",
     )
     torch.cuda.synchronize()
     assert torch.equal(out, out_ref)
@@ -939,6 +969,7 @@ def test_recoverssm_dropin_token_stride_validation(name, wide_addr_spy):
             sidx,
             T,
             acts["out"],
+            backend="wy",
         )
         torch.cuda.synchronize()
         return o.clone(), corr, kg
@@ -1015,6 +1046,7 @@ def test_recoverssm_dropin_token_offsets_past_int32(name, wide_addr_spy):
             sidx,
             T,
             a["out"],
+            backend="wy",
         )
         torch.cuda.synchronize()
         return o, corr, kg
