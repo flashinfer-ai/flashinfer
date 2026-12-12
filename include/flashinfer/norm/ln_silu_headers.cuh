@@ -306,13 +306,19 @@ __device__ __inline__ uint8_t float_to_e8m0(float val) {
   // Use explicit round-up mode to match the SM_100+ hardware instruction
   return __nv_cvt_float_to_e8m0(val, __NV_SATFINITE, cudaRoundPosInf);
 #else
-  if (isnan(val) || isinf(val)) {
+  // Match __nv_cvt_float_to_e8m0(..., __NV_SATFINITE, cudaRoundPosInf):
+  // NaN maps to 0xFF, infinities saturate to 0xFE, and subnormals at or
+  // below 2^-127 round to 0x00 instead of 2^-126.
+  if (isnan(val)) {
     return 0xFF;
+  }
+  if (isinf(val)) {
+    return 0xFE;
   }
   uint32_t val_u32 = __float_as_uint(val);
   uint8_t exponent = (val_u32 >> 23) & 0xFF;
   uint32_t mantissa = val_u32 & 0x7FFFFF;
-  if ((mantissa > 0) && (exponent != 0xFE)) {  // exp can only be < 0xFE here
+  if ((mantissa > 0) && (exponent != 0xFE) && !(exponent == 0 && mantissa <= 0x400000)) {
     exponent++;
   }
   return exponent;
@@ -326,6 +332,13 @@ __device__ __inline__ float e8m0_to_float(uint8_t val) {
   e8m0.__x = val;
   return static_cast<float>(e8m0);
 #else
+  // Match __nv_fp8_e8m0: 0x00 encodes 2^-127 (not 0.0f) and 0xFF encodes NaN.
+  if (val == 0x00) {
+    return __uint_as_float(0x00400000u);
+  }
+  if (val == 0xFF) {
+    return __uint_as_float(0x7fff0000u);
+  }
   return __uint_as_float(static_cast<uint32_t>(val) << 23);
 #endif
 }
