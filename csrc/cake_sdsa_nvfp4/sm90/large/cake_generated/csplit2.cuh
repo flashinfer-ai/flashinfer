@@ -245,18 +245,20 @@ kernel_kf_cake_csplit2(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
 
     // Kernel post-init ops
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-    __syncthreads();
     int row = blockIdx.x / 2;
     int jsplit = cta_rank;
     int rper = (nh + 2 - 1) / 2;
     int r_lo = ((nh) < (jsplit * rper) ? (nh) : (jsplit * rper));
     int r_hi = ((nh) < (r_lo + rper) ? (nh) : (r_lo + rper));
     int b = row / rows;
-    int per = 1024;
-    int lo = ((2048) < (jsplit * per) ? (2048) : (jsplit * per));
-    int hi = ((2048) < (lo + per) ? (2048) : (lo + per));
-    int n = hi - lo;
-    int ntiles = (n + 64 - 1) / 64;
+    // Count the nonempty tiles in this split at the initialization barrier.
+    // Empty splits still participate in the cluster merge.
+    constexpr int top_k = 2048, per = top_k / 2, tile_keys = 64;
+    int lo = jsplit * per;
+    const bool live = warp == 1 && lane < per / tile_keys &&
+                      pos[(long long)row * top_k + lo + lane * tile_keys] >= 0;
+    const int ntiles = make_warp_uniform(__syncthreads_count(live));
+    constexpr int n = per;
 
     // ---- Role: cons ----
     if (warp <= 3) {
@@ -353,7 +355,7 @@ kernel_kf_cake_csplit2(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
                 asm volatile("" : "+f"(sacc[0]), "+f"(sacc[1]), "+f"(sacc[2]), "+f"(sacc[3]), "+f"(sacc[4]), "+f"(sacc[5]), "+f"(sacc[6]), "+f"(sacc[7]), "+f"(sacc[8]), "+f"(sacc[9]), "+f"(sacc[10]), "+f"(sacc[11]), "+f"(sacc[12]), "+f"(sacc[13]), "+f"(sacc[14]), "+f"(sacc[15]), "+f"(sacc[16]), "+f"(sacc[17]), "+f"(sacc[18]), "+f"(sacc[19]), "+f"(sacc[20]), "+f"(sacc[21]), "+f"(sacc[22]), "+f"(sacc[23]), "+f"(sacc[24]), "+f"(sacc[25]), "+f"(sacc[26]), "+f"(sacc[27]), "+f"(sacc[28]), "+f"(sacc[29]), "+f"(sacc[30]), "+f"(sacc[31]) :: "memory");
                 unsigned int vb0 = sVb[2 * (int)stage] >> (unsigned int)(2 * qd);
                 unsigned int vb1 = sVb[2 * (int)stage + 1] >> (unsigned int)(2 * qd);
-                float tmax = -CUDART_INF_F;
+                float maxima[4] = {-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F};
                 #pragma unroll
                 for (int j = 0; j < 8; j++) {
                     #pragma unroll
@@ -362,9 +364,10 @@ kernel_kf_cake_csplit2(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
                         bool valid = (vbits >> (unsigned int)(8 * (j & 3) + ee) & 1) != 0;
                         float sv = ((valid) ? sacc[4 * j + ee] * sc1 : -CUDART_INF_F);
                         sacc[4 * j + ee] = sv;
-                        tmax = fmaxf(tmax, sv);
+                        maxima[j & 3] = fmaxf(maxima[j & 3], sv);
                     }
                 }
+                float tmax = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
                 float _shfl_xor_sync_0 = __shfl_xor_sync(0xFFFFFFFF, tmax, 1);
                 tmax = fmaxf(tmax, _shfl_xor_sync_0);
                 float _shfl_xor_sync_1 = __shfl_xor_sync(0xFFFFFFFF, tmax, 2);
@@ -490,10 +493,11 @@ kernel_kf_cake_csplit2(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
             int cw = ct >> 5;
             int lane_1 = lane;
             long long pos_row = (long long)row * 2048 + (long long)lo;
-            for (int c_1 = ct; c_1 < n / 4; c_1 += 256) {
-                asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(sList_addr + (unsigned int)(c_1 * 16)), "l"(pos + (pos_row + (long long)(c_1 * 4))));
-            }
+            constexpr int entries = n / 256;
+            int selected[entries], pg[entries];
+            #pragma unroll
+            for (int k = 0; k < entries; ++k)
+                selected[k] = pos[pos_row + ct + k * 256];
             long long bt_row = (long long)b * (long long)tw;
             bool bt_smem = tw <= 4096;
             if (bt_smem) {
@@ -508,6 +512,11 @@ kernel_kf_cake_csplit2(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
                             :: "r"(sBt_addr + (unsigned int)(c_3 * 4)), "l"(bt + (bt_row + (long long)c_3)));
                     }
                 }
+            }
+            else {
+                #pragma unroll
+                for (int k = 0; k < entries; ++k)
+                    pg[k] = selected[k] < 0 ? 0 : bt[bt_row + (selected[k] >> 6)];
             }
             asm volatile("cp.async.commit_group;");
             unsigned int sb = (unsigned int)ct;
@@ -545,31 +554,16 @@ kernel_kf_cake_csplit2(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* _
             }
             asm volatile("cp.async.wait_group 0;");
             asm volatile("barrier.sync 1, 256;" ::: "memory");
-            int pg[8];
-            #pragma unroll
-            for (int k_1 = 0; k_1 < 8; k_1++) {
-                int e = ct + k_1 * 256;
-                int pv_1 = -1;
-                if (e < n) {
-                    pv_1 = sList[e];
-                }
-                pg[k_1] = 0;
-                if (pv_1 >= 0) {
-                    if (bt_smem) {
-                        pg[k_1] = sBt[pv_1 >> 6];
-                    } else {
-                        pg[k_1] = bt[bt_row + (long long)(pv_1 >> 6)];
-                    }
-                }
+            if (bt_smem) {
+                #pragma unroll
+                for (int k = 0; k < entries; ++k)
+                    pg[k] = selected[k] < 0 ? 0 : sBt[selected[k] >> 6];
             }
             #pragma unroll
-            for (int k_2 = 0; k_2 < 8; k_2++) {
+            for (int k_2 = 0; k_2 < entries; k_2++) {
                 int e_1 = ct + k_2 * 256;
                 if (e_1 < ntiles * 64) {
-                    int pv_2 = -1;
-                    if (e_1 < n) {
-                        pv_2 = sList[e_1];
-                    }
+                    int pv_2 = selected[k_2];
                     sList[e_1] = ((pv_2 >= 0) ? pg[k_2] * 64 + (pv_2 & 63) : -1);
                     sOff[e_1] = ((pv_2 >= 0) ? (unsigned int)pg[k_2] * 1152 + (unsigned int)(pv_2 & 63) * 8 : 1);
                 }

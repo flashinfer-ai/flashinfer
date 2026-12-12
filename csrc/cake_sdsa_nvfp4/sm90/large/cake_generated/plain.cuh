@@ -205,17 +205,16 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
         }
     }
 
-    __syncthreads();
-
-    // Kernel post-init ops
-    int row = blockIdx.x / S;
-    int jsplit = blockIdx.x - row * S;
+    // Plain runs one CTA per row (S == 1). Valid positions precede -1 padding.
+    // Fold the live-tile count into the initialization barrier so converters
+    // and consumers take identical pipeline trips, including for empty rows.
+    constexpr int top_k = 2048, tile_keys = 64;
+    int row = blockIdx.x;
+    const bool live = warp == 1 && pos[(long long)row * top_k + lane * tile_keys] >= 0;
+    const int ntiles = make_warp_uniform(__syncthreads_count(live));
     int b = row / rows;
-    int per = (2048 + S - 1) / S + 3 & -4;
-    int lo = ((2048) < (jsplit * per) ? (2048) : (jsplit * per));
-    int hi = ((2048) < (lo + per) ? (2048) : (lo + per));
-    int n = hi - lo;
-    int ntiles = (n + 64 - 1) / 64;
+    int lo = 0;
+    constexpr int n = top_k;
     float sc1u = fmaxf(((sc1 < 0.0f) ? -sc1 : sc1), 1e-30f);
     float sc2s = ((sc1 < 0.0f) ? -sc2 : sc2);
 
@@ -309,20 +308,10 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 asm volatile("" : "+f"(sacc[0]), "+f"(sacc[1]), "+f"(sacc[2]), "+f"(sacc[3]), "+f"(sacc[4]), "+f"(sacc[5]), "+f"(sacc[6]), "+f"(sacc[7]), "+f"(sacc[8]), "+f"(sacc[9]), "+f"(sacc[10]), "+f"(sacc[11]), "+f"(sacc[12]), "+f"(sacc[13]), "+f"(sacc[14]), "+f"(sacc[15]), "+f"(sacc[16]), "+f"(sacc[17]), "+f"(sacc[18]), "+f"(sacc[19]), "+f"(sacc[20]), "+f"(sacc[21]), "+f"(sacc[22]), "+f"(sacc[23]), "+f"(sacc[24]), "+f"(sacc[25]), "+f"(sacc[26]), "+f"(sacc[27]), "+f"(sacc[28]), "+f"(sacc[29]), "+f"(sacc[30]), "+f"(sacc[31]) :: "memory");
-                unsigned int vw0 = sVal[2 * i];
-                unsigned int vw1 = sVal[2 * i + 1];
-                float tmax = -CUDART_INF_F;
-                if ((vw0 & vw1) == 4294967295u) {
-                    #pragma unroll
-                    for (int j = 0; j < 8; j++) {
-                        #pragma unroll
-                        for (int ee = 0; ee < 2; ee++) {
-                            tmax = fmaxf(tmax, sacc[4 * j + ee]);
-                        }
-                    }
-                } else {
-                    unsigned int vb0 = vw0 >> (unsigned int)(2 * qd);
-                    unsigned int vb1 = vw1 >> (unsigned int)(2 * qd);
+                // Only the last live tile can be partially padded.
+                if (i + 1 == ntiles) {
+                    unsigned int vb0 = sVal[2 * i] >> (unsigned int)(2 * qd);
+                    unsigned int vb1 = sVal[2 * i + 1] >> (unsigned int)(2 * qd);
                     #pragma unroll
                     for (int j_1 = 0; j_1 < 8; j_1++) {
                         #pragma unroll
@@ -331,10 +320,18 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                             bool valid = (vbits >> (unsigned int)(8 * (j_1 & 3) + ee_1) & 1) != 0;
                             float sv = ((valid) ? sacc[4 * j_1 + ee_1] : -CUDART_INF_F);
                             sacc[4 * j_1 + ee_1] = sv;
-                            tmax = fmaxf(tmax, sv);
                         }
                     }
                 }
+                // Reduce four independent maxima before the warp shuffles.
+                float maxima[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int k = 8 * j;
+                    maxima[j] = fmaxf(fmaxf(sacc[k], sacc[k + 1]),
+                                      fmaxf(sacc[k + 4], sacc[k + 5]));
+                }
+                float tmax = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
                 float _shfl_xor_sync_0 = __shfl_xor_sync(0xFFFFFFFF, tmax, 1);
                 tmax = fmaxf(tmax, _shfl_xor_sync_0);
                 float _shfl_xor_sync_1 = __shfl_xor_sync(0xFFFFFFFF, tmax, 2);
@@ -434,10 +431,13 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
             int cw = ct >> 5;
             int lane_1 = lane;
             long long pos_row = (long long)row * 2048 + (long long)lo;
-            for (int c_1 = ct; c_1 < n / 4; c_1 += 256) {
-                asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
-                    :: "r"(sList_addr + (unsigned int)(c_1 * 16)), "l"(pos + (pos_row + (long long)(c_1 * 4))));
-            }
+            // Each converter resolves its own positions. Keep them in registers
+            // and overlap the direct page lookups with the conversion LUT.
+            constexpr int entries = n / 256;
+            int selected[entries], pg[entries];
+            #pragma unroll
+            for (int k = 0; k < entries; ++k)
+                selected[k] = pos[pos_row + ct + k * 256];
             long long bt_row = (long long)b * (long long)tw;
             bool bt_smem = tw <= 4096;
             if (bt_smem) {
@@ -452,6 +452,11 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
                             :: "r"(sBt_addr + (unsigned int)(c_3 * 4)), "l"(bt + (bt_row + (long long)c_3)));
                     }
                 }
+            }
+            else {
+                #pragma unroll
+                for (int k = 0; k < entries; ++k)
+                    pg[k] = selected[k] < 0 ? 0 : bt[bt_row + (selected[k] >> 6)];
             }
             asm volatile("cp.async.commit_group;");
             unsigned int sb = (unsigned int)ct;
@@ -489,31 +494,15 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
             }
             asm volatile("cp.async.wait_group 0;");
             asm volatile("barrier.sync 1, 256;" ::: "memory");
-            int dpage = 0;
-            int pg[8];
-            #pragma unroll
-            for (int k_1 = 0; k_1 < 8; k_1++) {
-                int e = ct + k_1 * 256;
-                int pv_1 = -1;
-                if (e < n) {
-                    pv_1 = sList[e];
-                }
-                pg[k_1] = dpage;
-                if (pv_1 >= 0) {
-                    if (bt_smem) {
-                        pg[k_1] = sBt[pv_1 >> 6];
-                    } else {
-                        pg[k_1] = bt[bt_row + (long long)(pv_1 >> 6)];
-                    }
-                }
+            if (bt_smem) {
+                #pragma unroll
+                for (int k = 0; k < entries; ++k)
+                    pg[k] = selected[k] < 0 ? 0 : sBt[selected[k] >> 6];
             }
             #pragma unroll
-            for (int k_2 = 0; k_2 < 8; k_2++) {
+            for (int k_2 = 0; k_2 < entries; k_2++) {
                 int e_1 = ct + k_2 * 256;
-                int pv_2 = -1;
-                if (e_1 < n) {
-                    pv_2 = sList[e_1];
-                }
+                int pv_2 = selected[k_2];
                 unsigned int tok = ((pv_2 >= 0) ? (unsigned int)(pv_2 & 63) : 0);
                 unsigned int miss = ((pv_2 >= 0) ? 0 : 2147483648u);
                 if (e_1 < ntiles * 64) {
