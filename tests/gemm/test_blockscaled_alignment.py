@@ -27,6 +27,7 @@ from flashinfer.utils import BackendSupportedError, is_sm12x_supported
 def _offset(tensor, nbytes):
     offset = nbytes // tensor.element_size()
     storage = tensor.new_zeros(tensor.numel() + offset)
+    assert storage.data_ptr() % 32 == 0
     return storage.as_strided(tensor.shape, tensor.stride(), offset).copy_(tensor)
 
 
@@ -40,7 +41,8 @@ def gemm(request):
     if fmt == "mxfp8" and not _b12x_mxfp8_dsl_supported():
         pytest.skip("requires nvidia-cutlass-dsl >= 4.6.0")
 
-    # All ones, including scales, so swizzling is immaterial and every dot is 128.
+    # E4M3 0x38 and E8M0 127 both encode 1.0. With unit inputs and scales,
+    # swizzling is immaterial and every dot product is exactly 128.
     out = torch.empty(128, 128, device="cuda", dtype=torch.bfloat16)
     if fmt == "mxfp8":
         a = torch.ones_like(out).to(torch.float8_e4m3fn)
@@ -76,7 +78,7 @@ def test_b12x_offset_views(gemm):
     assert (shifted["out"] == 128).all()
 
 
-def test_auto_16_byte_payload(gemm):
+def test_auto_alignment_fallback(gemm):
     op, args = gemm
     args.pop("out")
     args["a"] = _offset(args["a"], 16)
@@ -92,17 +94,19 @@ def test_auto_16_byte_payload(gemm):
 
 
 @pytest.mark.parametrize("gemm", ["nvfp4"], indirect=True)
-def test_cutlass_first_omitted_alpha_during_capture(gemm, monkeypatch):
+def test_cutlass_fallback_cuda_graph(gemm, monkeypatch):
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     op, args = gemm
     args["a"] = _offset(args["a"], 16)
-    # Warm up CUTLASS without priming the unit-alpha cache.
+    # The offset excludes b12x. Leave CUTLASS as the only fallback.
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
+    # Warm up with explicit alpha so capture is the first call that needs the default.
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
-    op(**args, backend="cutlass", alpha=torch.ones(1, device="cuda"))
+    op(**args, backend="auto", alpha=torch.ones(1, device="cuda"))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        op(**args, backend="cutlass")
+        op(**args, backend="auto")
     args["out"].zero_()
     graph.replay()
     assert (args["out"] == 128).all()
