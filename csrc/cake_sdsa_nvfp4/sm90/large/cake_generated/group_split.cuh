@@ -898,7 +898,7 @@ kernel_kf_cake_group_split(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, in
             long long bt_row = (long long)b * (long long)tw;
             bool bt_smem = tw <= 4096;
             if (bt_smem) {
-                if ((tw & 3) == 0) {
+                if ((tw & 3) == 0 && (reinterpret_cast<uint64_t>(bt) & 15) == 0) {
                     for (int c_2 = ct; c_2 < tw / 4; c_2 += 256) {
                         asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                             :: "r"(sBt_addr + (unsigned int)(c_2 * 16)), "l"(bt + (bt_row + (long long)(c_2 * 4))));

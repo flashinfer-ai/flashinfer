@@ -987,6 +987,25 @@ def _sm90():
     return target
 
 
+@pytest.mark.parametrize("offset", [1, 2, 3])
+def test_sm90_sliced_block_table(offset):
+    """A short prefill uses the decode kernel with one row of a wider table."""
+    _sm90()
+    width = 64
+    case = prefill(1, 7, width * PAGE - 7)
+    inputs = make_inputs(case, heads=4, width=width)
+    expected = _run(inputs)
+    # A one-row slice stays contiguous even when its address is not 16-byte aligned.
+    table = inputs["block_table"]
+    parent = table.new_empty((2, width + offset))
+    row = parent[1:, :width]
+    assert row.is_contiguous() and row.data_ptr() % 16 == offset * table.element_size()
+    inputs["block_table"] = row.copy_(table)
+    actual = _run(inputs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert_close(case, inputs, actual)
+
+
 @pytest.mark.parametrize(
     "kernel, heads, case",
     [(k, h, c) for k in ("small", "large") for h in (1, 4, 8) for c in DECODE_CASES],
