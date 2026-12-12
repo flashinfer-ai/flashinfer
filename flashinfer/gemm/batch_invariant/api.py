@@ -53,6 +53,7 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 import torch
 
 from ...batch_invariant.support import check_device, register_self_served, unsupported
+from ..gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 from .generator import Knobs
 from .heuristic import on_rank_cache_clear
 from .schedule import chunks_for, default_config, fp4_class_for, mx_class_for
@@ -117,9 +118,6 @@ CLASS_FP8BS = "gemm.e4m3.kblock128"
 GEMM_FP8BS_ARCHS = MM_BF16_ARCHS
 GEMM_FP8BS_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
 GEMM_FP8BS_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
-_ONES: Dict[
-    int, torch.Tensor
-] = {}  # a 1-element fp32 1.0 per device: the alpha of an ``mm_fp4`` call without one
 
 
 def _layout_of_b(b: torch.Tensor, K: int, N: int, cls: str = CLASS) -> str:
@@ -1491,24 +1489,10 @@ def prepare_fp4_operands(
 def _alpha_tensor(
     alpha: Optional[torch.Tensor], device: torch.device, cls: str
 ) -> torch.Tensor:
-    """The chain's ``alpha`` as a 1-element fp32 tensor on the operands' device: the caller's (checked), or the cached 1.0 of
-    the device when none is given (filled and synchronised once, so a reader on another stream never precedes the fill; a
-    fresh one under graph capture, where a cached fill would read 0 eagerly)."""
+    """The chain's ``alpha`` as a 1-element fp32 tensor on the operands' device: the caller's (checked), or, when none is
+    given, the 1.0 of ``_prepare_alpha_for_launch``, which the other FP4 and MXFP8 GEMMs share."""
     if alpha is None:
-        key = device.index if device.index is not None else torch.cuda.current_device()
-        if key in _ONES:
-            return _ONES[key]
-        # a capture is seen on the operands' device: the current device may be another one
-        with torch.cuda.device(key):
-            capturing = torch.cuda.is_current_stream_capturing()
-        if capturing:
-            # under graph capture the fill runs only on replay: a cached copy made here would read 0 eagerly
-            return torch.ones(1, dtype=torch.float32, device=device)
-        alpha = torch.ones(1, dtype=torch.float32, device=device)
-        # later calls on any stream read the cached scalar: its fill completes before the cache publishes it
-        torch.cuda.current_stream(device).synchronize()
-        _ONES[key] = alpha
-        return alpha
+        return _prepare_alpha_for_launch(None, device)
     if not isinstance(alpha, torch.Tensor) or alpha.dtype != torch.float32:
         raise unsupported(
             cls,
