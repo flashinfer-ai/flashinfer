@@ -277,7 +277,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_bf16_tma.py",
-            "sha256": "cba166175a543d15e919bdf522bc90f300ece12caa9ef3274ee4725117ff7d14"
+            "sha256": "09e442f6c96dcb384f3129ca0442bc4449c7b0de784fa37cef3e18ad346ca355"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -848,7 +848,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma.py",
-            "sha256": "8444c1916381f51719bc38353147c425147d78a0f78ea88885a0d64c89eb96c8"
+            "sha256": "5855ecb38ae8347c417747793d0134bca57485bd3f818f0436e0a215065fa169"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -971,7 +971,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma.py",
-            "sha256": "8444c1916381f51719bc38353147c425147d78a0f78ea88885a0d64c89eb96c8"
+            "sha256": "5855ecb38ae8347c417747793d0134bca57485bd3f818f0436e0a215065fa169"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -1207,7 +1207,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma.py",
-            "sha256": "8444c1916381f51719bc38353147c425147d78a0f78ea88885a0d64c89eb96c8"
+            "sha256": "5855ecb38ae8347c417747793d0134bca57485bd3f818f0436e0a215065fa169"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -1757,7 +1757,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_bf16_tma_gather.py",
-            "sha256": "167c3e881379461a9d68958f8263b5b62623f046ab098e9079f2d6e413e6d6b3"
+            "sha256": "89a16e6a7594e34c33ac4c1f5816d167d5b82315d37f4b91b4d75dbe6fb0e24d"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -2285,7 +2285,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma_gather.py",
-            "sha256": "43bc50fb2d76974f5bfb1c8a270da21ed439034f7b7a34cc272c5b54ad1b9aa2"
+            "sha256": "809bcc6469f767cff36fbf81969896f3ff308f1245b9117b2e8b9a543b78c312"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -2405,7 +2405,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma_gather.py",
-            "sha256": "43bc50fb2d76974f5bfb1c8a270da21ed439034f7b7a34cc272c5b54ad1b9aa2"
+            "sha256": "809bcc6469f767cff36fbf81969896f3ff308f1245b9117b2e8b9a543b78c312"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -2621,7 +2621,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma_gather.py",
-            "sha256": "43bc50fb2d76974f5bfb1c8a270da21ed439034f7b7a34cc272c5b54ad1b9aa2"
+            "sha256": "809bcc6469f767cff36fbf81969896f3ff308f1245b9117b2e8b9a543b78c312"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -2965,7 +2965,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_bf16_tma.py",
-            "sha256": "c0a4fcfeeb9f74ac2cc0f6c6961b743ab35e9e3da5e5ee1c2e3ca1d23b772853"
+            "sha256": "b7b616f14adb3300cc05b86ab799d0ec6689ad12cf7c36bb3f1212d14a9fd9c3"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -3230,7 +3230,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma.py",
-            "sha256": "4975cf76802d545e59b3c2ff2944b11d2371bc9ee7643e4e5370b472d14d3865"
+            "sha256": "ece6e934574fa0778b8442b097dff5eff914ae59f6b6ff29d9bc6137e9a7de60"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -3310,7 +3310,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma.py",
-            "sha256": "4975cf76802d545e59b3c2ff2944b11d2371bc9ee7643e4e5370b472d14d3865"
+            "sha256": "ece6e934574fa0778b8442b097dff5eff914ae59f6b6ff29d9bc6137e9a7de60"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -3406,7 +3406,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma.py",
-            "sha256": "4975cf76802d545e59b3c2ff2944b11d2371bc9ee7643e4e5370b472d14d3865"
+            "sha256": "ece6e934574fa0778b8442b097dff5eff914ae59f6b6ff29d9bc6137e9a7de60"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -3739,7 +3739,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_bf16_tma_gather.py",
-            "sha256": "fdd722cade1401d0fc5bb645aeb0747afa5d24d4ff9fcb54bd21955d1475ee1a"
+            "sha256": "7f318d2cc21abc96059450a26bb5770307f8350622523e10e794c6470c3614a7"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4053,7 +4053,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma_gather.py",
-            "sha256": "a028c95c78c1c41b22679d9042ce04433f0e90962fac26ed1b018cd1b3987494"
+            "sha256": "293af9eb044bc0cbfd139a0925eb28e09295ff3f894f65fb208388842011d21f"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4142,7 +4142,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma_gather.py",
-            "sha256": "a028c95c78c1c41b22679d9042ce04433f0e90962fac26ed1b018cd1b3987494"
+            "sha256": "293af9eb044bc0cbfd139a0925eb28e09295ff3f894f65fb208388842011d21f"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4250,7 +4250,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma_gather.py",
-            "sha256": "a028c95c78c1c41b22679d9042ce04433f0e90962fac26ed1b018cd1b3987494"
+            "sha256": "293af9eb044bc0cbfd139a0925eb28e09295ff3f894f65fb208388842011d21f"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4553,7 +4553,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_normal_bf16_tma.py",
-            "sha256": "430fabeb17d45168ad6ff6be690d477c37294ddc5651e7f19b391dcf6973e0ac"
+            "sha256": "3ddb815f89f145515837cd86039ba309e7bfc5eee68a8ede185a437bc37242a2"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4798,7 +4798,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "36d180e58cf73016608b8fb2d6003b7912fabb253ae2fb33afa05185fe2fc737"
+            "sha256": "e48a545e3387ffe2b7f37df65e57b66317141c63944051ba6ff7c0d2ab40fad0"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4864,7 +4864,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "36d180e58cf73016608b8fb2d6003b7912fabb253ae2fb33afa05185fe2fc737"
+            "sha256": "e48a545e3387ffe2b7f37df65e57b66317141c63944051ba6ff7c0d2ab40fad0"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4971,7 +4971,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "36d180e58cf73016608b8fb2d6003b7912fabb253ae2fb33afa05185fe2fc737"
+            "sha256": "e48a545e3387ffe2b7f37df65e57b66317141c63944051ba6ff7c0d2ab40fad0"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -5138,7 +5138,7 @@
           "producer_template": "sm100_moe_grouped_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "36d180e58cf73016608b8fb2d6003b7912fabb253ae2fb33afa05185fe2fc737"
+            "sha256": "e48a545e3387ffe2b7f37df65e57b66317141c63944051ba6ff7c0d2ab40fad0"
           },
           "store_policy": "tma",
           "tile_parameters": {
