@@ -302,9 +302,9 @@ def test_mm_bf16_tgv_tactic_rejects():
 
     a = torch.randn(8, 1024, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(256, 1024, device="cuda", dtype=torch.bfloat16).T
-    with pytest.raises(ValueError, match="TGV backend only"):
+    with pytest.raises(ValueError, match="backend='tgv' or backend='cute-dsl'"):
         mm_bf16(a, b, backend="cudnn", tactic=1)
-    with pytest.raises(ValueError, match="TGV backend only"):
+    with pytest.raises(ValueError, match="backend='tgv' or backend='cute-dsl'"):
         mm_bf16(a, b, backend="auto", tactic=1)
     num_tactics = tgv_gemm_cute_ext.get_tgv_cute_ext_tactic_num()
     with pytest.raises(ValueError, match="not valid"):
@@ -652,9 +652,151 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
     (runners,) = runner_lists
     names = [type(runner).__name__ for runner in runners]
     assert sum("Cublaslt" in name for name in names) == 1, names
-    assert any(isinstance(r, gemm_base._CuteDSLBf16Runner) for r in runners), names
+    cute_runners = [r for r in runners if isinstance(r, gemm_base._CuteDSLBf16Runner)]
+    assert cute_runners, names
     assert "CuteDSLSm107PersistentBf16Runner" not in names, names
+    # Under backend="auto" at M = 64, only cluster split-K offers pruned tactics
+    # (<= 8); direct and warp split-K remain capped at M <= 32.
+    auto_inputs = [a, b, None, pdl, torch.empty_like(out)]
+    for runner in cute_runners:
+        tactics = runner.get_valid_tactics(auto_inputs, None)
+        if type(runner).__name__ == "CuteDSLSplitKBf16Runner":
+            assert 1 <= len(tactics) <= 8, tactics
+        else:
+            assert tactics == [], type(runner).__name__
     torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+
+
+def test_mm_bf16_cute_dsl_explicit_tactic(monkeypatch):
+    """mm_bf16(..., backend="cute-dsl", tactic=...) runs cluster split-K, warp
+    split-K, or direct directly and bypasses AutoTuner (even inside autotune())."""
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("CuTeDSL backend requires SM100/SM103/SM107.")
+
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_available,
+        is_cute_dsl_experimental_available,
+    )
+    from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import SplitKTactic
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    def fail_choose_one(*args, **kwargs):
+        raise AssertionError("explicit cute-dsl tactic must bypass AutoTuner")
+
+    monkeypatch.setattr(AutoTuner, "choose_one", fail_choose_one)
+
+    w = torch.randn(1024, 2048, device="cuda", dtype=torch.bfloat16) / (2048**0.5)
+    bias = torch.randn(1024, device="cuda", dtype=torch.bfloat16)
+
+    # Cluster split-K (4-tuple and SplitKTactic) at M = 64 and M = 128.
+    for m, tactic, use_bias in (
+        (64, (64, 64, 2, 4), False),
+        (128, SplitKTactic(128, 128, 2, 2), True),
+    ):
+        a = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
+        b_vec = bias if use_bias else None
+        with autotune(True):
+            out = mm_bf16(a, w.T, b_vec, True, backend="cute-dsl", tactic=tactic)
+        ref = a.float() @ w.float().T + (b_vec.float() if use_bias else 0.0)
+        torch.testing.assert_close(out, ref.bfloat16(), rtol=2e-2, atol=2e-2)
+
+    # Warp split-K (5-tuple) at M = 16 (serves M <= 32 only).
+    if is_cute_dsl_experimental_available():
+        a16 = torch.randn(16, 2048, device="cuda", dtype=torch.bfloat16)
+        with autotune(True):
+            out16 = mm_bf16(
+                a16, w.T, bias, True, backend="cute-dsl", tactic=(16, 16, 256, 4, 2)
+            )
+        ref16 = (a16.float() @ w.float().T + bias.float()).bfloat16()
+        torch.testing.assert_close(out16, ref16, rtol=2e-2, atol=2e-2)
+        a33 = torch.randn(33, 2048, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="unsupported shape"):
+            mm_bf16(
+                a33, w.T, bias, True, backend="cute-dsl", tactic=(16, 16, 256, 4, 2)
+            )
+
+    # Direct (3-tuple) at M = 8, no bias.
+    a8 = torch.randn(8, 2048, device="cuda", dtype=torch.bfloat16)
+    with autotune(True):
+        out8 = mm_bf16(a8, w.T, None, True, backend="cute-dsl", tactic=(64, 4, 8))
+    ref8 = (a8.float() @ w.float().T).bfloat16()
+    torch.testing.assert_close(out8, ref8, rtol=2e-2, atol=2e-2)
+
+    # Invalid tactics and wrong backends raise ValueError.
+    with pytest.raises(ValueError):
+        mm_bf16(a8, w.T, bias, False, backend="cute-dsl", tactic=(64, 4, 8))
+    with pytest.raises(ValueError):
+        mm_bf16(a8, w.T, None, False, backend="cute-dsl", tactic=(64, 32))
+    with pytest.raises(ValueError):
+        mm_bf16(a8, w.T, None, False, backend="cute-dsl", tactic=1)
+    with pytest.raises(ValueError):
+        mm_bf16(
+            a8, w.T, None, False, backend="cute-dsl", tactic=(64, 32), skip_check=True
+        )
+    a257 = torch.randn(257, 2048, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="M <= 256"):
+        mm_bf16(a257, w.T, None, False, backend="cute-dsl", tactic=(64, 64, 2, 4))
+
+
+def test_is_mm_bf16_tactic_supported(monkeypatch):
+    """is_mm_bf16_tactic_supported matches explicit-tactic validation for tgv and cute-dsl."""
+    from flashinfer.gemm import gemm_base, is_mm_bf16_tactic_supported
+
+    assert not is_mm_bf16_tactic_supported("cudnn", 0, 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("auto", 0, 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("tgv", 0, 0, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("tgv", 0, 8, 1024, 2048, device="cpu")
+
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("TGV and CuTeDSL BF16 backends require SM100/SM103/SM107.")
+
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_available,
+        is_cute_dsl_experimental_available,
+    )
+    from flashinfer.gemm.kernels import tgv_gemm_cute_ext
+    from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import SplitKTactic
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    # TGV tactics.
+    valid_tgv = tgv_gemm_cute_ext.get_tgv_cute_ext_valid_tactics(torch.device("cuda"))
+    assert is_mm_bf16_tactic_supported("tgv", valid_tgv[0], 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("tgv", max(valid_tgv) + 1, 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("tgv", True, 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("tgv", valid_tgv[0], 8, 1024, 2044)
+
+    # CuTe-DSL cluster split-K (M <= 256), warp split-K (M <= 32), and direct (M <= 32).
+    assert is_mm_bf16_tactic_supported("cute-dsl", (64, 64, 2, 4), 64, 1024, 2048)
+    assert is_mm_bf16_tactic_supported(
+        "cute-dsl", SplitKTactic(128, 128, 2, 2), 128, 1024, 2048, has_bias=True
+    )
+    assert is_mm_bf16_tactic_supported("cute-dsl", (64, 64, 2, 4), 256, 1024, 2048)
+    assert (
+        is_mm_bf16_tactic_supported(
+            "cute-dsl", (16, 16, 256, 4, 2), 16, 1024, 2048, has_bias=True
+        )
+        == is_cute_dsl_experimental_available()
+    )
+    assert not is_mm_bf16_tactic_supported(
+        "cute-dsl", (16, 16, 256, 4, 2), 33, 1024, 2048, has_bias=True
+    )
+    assert is_mm_bf16_tactic_supported("cute-dsl", (64, 4, 8), 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported(
+        "cute-dsl", (64, 4, 8), 8, 1024, 2048, has_bias=True
+    )
+    assert not is_mm_bf16_tactic_supported("cute-dsl", (64, 64, 2, 4), 257, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("cute-dsl", (64, 64, 2, 4), 64, 1024, 2000)
+    assert not is_mm_bf16_tactic_supported("cute-dsl", (64, 32), 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("cute-dsl", 1, 8, 1024, 2048)
+
+    # Missing cutlass.cute.experimental disables cluster split-K and direct tactics.
+    monkeypatch.setattr(gemm_base, "_has_cute_ext_experimental", lambda: False)
+    assert not is_mm_bf16_tactic_supported("cute-dsl", (64, 64, 2, 4), 64, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported("cute-dsl", (64, 4, 8), 8, 1024, 2048)
 
 
 # What pdl=True does with a backend the caller names explicitly: "pdl" launches
