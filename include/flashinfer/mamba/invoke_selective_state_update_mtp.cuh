@@ -143,6 +143,24 @@ void invokeSelectiveStateUpdateMTP(SelectiveStateMTPParams& params, SSUAlgorithm
                 input_t, weight_t, matrixA_t, state_t, stateIndex_t, NTOKENS_MTP, DIM, DSTATE,
                 HEADS_PER_GROUP, PHILOX_ROUNDS, NUM_IN_STAGES>;
 
+            // Each compute group keeps a full DIM x DSTATE state tile in shared memory, sized for
+            // SM100 (227 KB per block), so larger shapes do not fit on SM12x (99 KB). Check here:
+            // a failed cudaFuncSetAttribute leaves a pending error for the next CUDA call.
+            int device = 0;
+            int max_smem_per_block = 0;
+            cudaFuncAttributes func_attr;
+            FLASHINFER_CUDA_CHECK(cudaGetDevice(&device));
+            FLASHINFER_CUDA_CHECK(cudaDeviceGetAttribute(
+                &max_smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+            FLASHINFER_CUDA_CHECK(cudaFuncGetAttributes(&func_attr, func));
+            size_t const total_smem = smem_size + func_attr.sharedSizeBytes;
+            FLASHINFER_CHECK(
+                total_smem <= static_cast<size_t>(max_smem_per_block), "vertical algorithm needs",
+                total_smem, "bytes of shared memory per block, but this device allows at most",
+                max_smem_per_block,
+                "bytes; use algorithm='horizontal' or 'auto' instead. Shape: DIM", DIM, "DSTATE",
+                DSTATE, "NTOKENS_MTP", NTOKENS_MTP, "state bytes/element", sizeof(state_t));
+
             int const total_heads = params.nheads;
             int const num_chunks = (total_heads + NUM_COMPUTE_GROUPS - 1) / NUM_COMPUTE_GROUPS;
             dim3 grid(params.batch, num_chunks);
