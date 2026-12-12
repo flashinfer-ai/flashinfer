@@ -160,6 +160,16 @@ The hybrid FP4 stage-release fences in
 in-tree change made after the export (manifest hash updated); preserve them
 across future snapshot refreshes.
 
+The folded Hopper MXFP4 SwiGLU pull kernel issues two independent
+register-A groups per K256 stage on M256 N64/N80 and eligible N128 tiles.
+FC1 reads the thread index at the epilogue to limit address lifetimes.
+On N128 with K64 or K128 activation scales, FC1 accumulates in place and FC2
+reuses each decoded M64 fragment across two N64 slices. The folded K256
+row-store allowlist includes these layouts and supported split pairs.
+Unfolded M256 N16 and N32 K256 tiles with two dispatch warps, a store
+server and K128 h scales use the same FC1 issue groups.
+Preserve these changes and their manifest hashes on future exports.
+
 The hybrid FP4 FC2 row-store changes in
 `pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8}.py`
 are further in-tree changes made after the export (manifest hashes updated);
