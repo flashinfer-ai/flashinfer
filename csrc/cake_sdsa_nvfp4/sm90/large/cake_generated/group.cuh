@@ -200,9 +200,88 @@ __device__ __forceinline__ int request_slots(
     return total;
 }
 
-// Wide groups use the same tensor pipeline as compact groups. Only the
-// prologue differs: the bitmap cannot directly address a million positions.
-template <bool Wide, bool Request = false>
+
+// Two 16-bit fields per word: an 8-bit row mask, the four high position
+// bits, and their complement. Each field has an unambiguous owner unless
+// two tags collide, in which case we keep a separate slot for each row.
+__device__ __forceinline__ int full_request_slots(
+    const int* positions, int rows, int ct, unsigned* bitmap, unsigned* slots, unsigned* totals) {
+    const unsigned lane = ct & 31;
+    const unsigned warp = ct >> 5;
+    auto bucket = [](unsigned key) { return (key ^ ((key >> 16) * 40503u)) & 32767u; };
+    auto shift = [](unsigned key) { return (key >> 11) & 16u; };
+    auto code = [](unsigned key) {
+        unsigned tag = key >> 16;
+        return (tag << 8) | ((tag ^ 15u) << 12);
+    };
+    int selected[8][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int4 keys = r < rows ? reinterpret_cast<const int4*>(positions)[r * 512 + ct + k * 256]
+                                      : make_int4(-1, -1, -1, -1);
+            selected[r][4 * k] = keys.x;
+            selected[r][4 * k + 1] = keys.y;
+            selected[r][4 * k + 2] = keys.z;
+            selected[r][4 * k + 3] = keys.w;
+        }
+    }
+    #pragma unroll
+    for (int i = ct; i < 8192; i += 256)
+        reinterpret_cast<uint4*>(bitmap)[i] = make_uint4(0, 0, 0, 0);
+    asm volatile("barrier.sync 1, 256;" ::: "memory");
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int key = selected[r][j];
+            if (key >= 0)
+                atomicOr(bitmap + bucket(key), (code(key) | (1u << r)) << shift(key));
+        }
+    }
+    asm volatile("barrier.sync 1, 256;" ::: "memory");
+    int count = 0;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int key = selected[r][j];
+            const unsigned field = (bitmap[bucket(key)] >> shift(key)) & 65535u;
+            const unsigned mask = (field & ~255u) == code(key) ? field & 255u : 1u << r;
+            const bool keep = key >= 0 && !(mask & ((1u << r) - 1));
+            count += keep;
+            selected[r][j] = keep ? (unsigned(key) << 8) | mask : 0;
+        }
+    }
+    int sum = count;
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        const int prev = __shfl_up_sync(0xffffffff, sum, d);
+        if (lane >= d) sum += prev;
+    }
+    if (lane == 31) totals[warp] = sum;
+    // The first 8 KiB of the slot array overlap the tail of sQ.
+    asm volatile("barrier.sync 4, 384;" ::: "memory");
+    int total = 0, next = sum - count;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) next += totals[w];
+        total += totals[w];
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (selected[r][j]) slots[next++] = selected[r][j];
+        }
+    }
+    return total;
+}
+
+// Wide tables use tagged membership instead of a direct bitmap. Request
+// groups have eight mask planes. A partial quad can end with three rows.
+template <bool Wide, bool Request = false, bool Partial = false>
 __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh, int G)
 {
     const int tid = threadIdx.x;
@@ -224,22 +303,30 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
 
     const int cta_rank = 0;
 
-    // The exact union needs eight validity bits per key. Use four raw
-    // stages instead of five to make room for the extra mask planes.
-    constexpr int stages = Request ? 4 : 5;
+    // A full request needs space for 8 * 2048 slots even if no keys
+    // overlap. The three-stage raw ring leaves bytes [140288,205824)
+    // for these slots. Start with two gathers to leave one stage free.
+    static_assert(!Partial || (Wide && !Request));
+    constexpr bool Full = Request && Wide;
+    constexpr int stages = Full ? 3 : (Request ? 4 : 5);
+    constexpr int ahead = Full ? 2 : 3;
     constexpr int mask_stride = Request ? 16 : 8;
-    static_assert(!Wide || !Request);
+    constexpr int slot_offset = Full ? 140288 : (Request ? 166912 : 191488);
+    constexpr int table_offset = Full ? 205824 : (Request ? 164864 : 189440);
+    static_assert(ahead < stages);
+    static_assert(!Full || 66560 + stages * 24576 == slot_offset);
+    static_assert(!Full || slot_offset + 8 * 2048 * sizeof(unsigned) == table_offset);
     // Kernel setup ops
     uint8_t* sCV = reinterpret_cast<uint8_t*>(smem_raw + 1024);
     const int sCV_addr = smem + 1024;
     uint8_t* sRaw = reinterpret_cast<uint8_t*>(smem_raw + 66560);
     const int sRaw_addr = smem + 66560;
-    unsigned int* sTab = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 164864 : 189440));
-    const int sTab_addr = smem + (Request ? 164864 : 189440);
+    unsigned int* sTab = reinterpret_cast<unsigned int*>(smem_raw + table_offset);
+    const int sTab_addr = smem + table_offset;
     uint8_t* sQ = reinterpret_cast<uint8_t*>(smem_raw + 132096);
     const int sQ_addr = smem + 132096;
-    unsigned int* sSlot = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 166912 : 191488));
-    const int sSlot_addr = smem + (Request ? 166912 : 191488);
+    unsigned int* sSlot = reinterpret_cast<unsigned int*>(smem_raw + slot_offset);
+    const int sSlot_addr = smem + slot_offset;
     unsigned int* sTok = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 207872 : 224256));
     const int sTok_addr = smem + (Request ? 207872 : 224256);
     unsigned int* sVal = reinterpret_cast<unsigned int*>(smem_raw + (Request ? 211968 : 226304));
@@ -291,16 +378,27 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
     // Kernel post-init ops
     int grp = blockIdx.x / S;
     int jsplit = blockIdx.x - grp * S;
+    // Keep both groups of a request in the same 128-CTA band for cache
+    // reuse, but issue four-row groups before the shorter three-row tails.
+    if constexpr (Partial) {
+        constexpr int band = 64;
+        const int batch = gridDim.x / rows;
+        const int first = blockIdx.x / (2 * band) * band;
+        const int count = min(band, batch - first);
+        const int within = blockIdx.x - 2 * first;
+        const int tail = within >= count;
+        grp = (first + within - tail * count) * 2 + tail;
+    }
 
     const int groups = (rows + G - 1) / G;
-    int b = Request ? grp / groups : G * grp / rows;
+    int b = (Request || Partial) ? grp / groups : G * grp / rows;
     const int start = (grp % groups) * G;
-    int rowA = Request ? b * rows + start : G * grp;
-    if (Request) G = min(G, rows - start);
+    int rowA = (Request || Partial) ? b * rows + start : G * grp;
+    if (Request || Partial) G = min(G, rows - start);
     int ntiles = 0;
     unsigned int lgG = (unsigned int)__popc((unsigned int)(G - 1));
     unsigned int lgS = (unsigned int)__popc((unsigned int)(S - 1));
-    int lgHS = ((nh <= 8) ? 3 : ((nh <= 16) ? 4 : 5));
+    int lgHS = (Full || nh <= 8) ? 3 : (nh <= 16 ? 4 : 5);
     bool compact = !Request && (G << lgHS) <= 32;
     float sc1u = fmaxf(((sc1 < 0.0f) ? -sc1 : sc1), 1e-30f);
     float sc2s = ((sc1 < 0.0f) ? -sc2 : sc2);
@@ -363,6 +461,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&qa[29])) : "r"(sQ_addr + (unsigned int)(14336 + (16 * wq + 8 + g) * 16 + 4 * qd)));
             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&qa[30])) : "r"(sQ_addr + (unsigned int)(15360 + (16 * wq + g) * 16 + 4 * qd)));
             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&qa[31])) : "r"(sQ_addr + (unsigned int)(15360 + (16 * wq + 8 + g) * 16 + 4 * qd)));
+            if constexpr (Full) asm volatile("barrier.sync 4, 384;" ::: "memory");
             asm volatile("barrier.sync 3, 384;" ::: "memory");
             ntiles = (int)sCnt[0];
             float o[128] = {0};
@@ -911,7 +1010,11 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     }
                 }
             };
-            if constexpr (Request) {
+            if constexpr (Full) {
+                init_table();
+                nloc = full_request_slots(pos + (long long)rowA * 2048, G, ct, sBm, sSlot, sCnt + 8);
+                ntiles = (nloc + 63) / 64;
+            } else if constexpr (Request) {
                 init_table();
                 nloc = request_slots(pos + (long long)rowA * 2048, bt + bt_row, tw, G,
                                      ct, sBm, sSlot, sMask, sCnt + 8);
@@ -1048,6 +1151,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     };
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
+                        if (Partial && r >= G) continue;
                         #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             const int key = pr8[8 * r + j];
@@ -1058,6 +1162,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     asm volatile("barrier.sync 1, 256;" ::: "memory");
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
+                        if (Partial && r >= G) continue;
                         unsigned owned = 0;
                         #pragma unroll
                         for (int j = 0; j < 8; ++j) {
@@ -1199,6 +1304,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     // Retain logical positions and masks until all page lookups can issue together.
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
+                        if (Partial && r >= G) continue;
                         unsigned next = ((r < 2 ? cur01 : cur23) >> (16 * (r & 1))) & 65535;
                         #pragma unroll
                         for (int j = 0; j < 8; ++j) {
@@ -1259,9 +1365,11 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
             };
             if constexpr (Wide) {
                 // All warps must finish reading the padding key before sSlot is overwritten.
-                slot0 &= ~15u;
+                constexpr unsigned bits = Full ? 8 : 4;
+                constexpr unsigned mask = (1u << bits) - 1;
+                slot0 &= ~mask;
                 asm volatile("barrier.sync 1, 256;" ::: "memory");
-                constexpr int degree = 8;
+                constexpr int degree = Full ? 4 : 8;
                 for (int base = 0; base < ntiles * 64; base += degree * 256) {
                     unsigned entry[degree], page[degree];
                     #pragma unroll
@@ -1271,14 +1379,14 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     }
                     #pragma unroll
                     for (int j = 0; j < degree; ++j)
-                        page[j] = bt[bt_row + (entry[j] >> 10)];
+                        page[j] = bt[bt_row + (entry[j] >> (bits + 6))];
                     #pragma unroll
                     for (int j = 0; j < degree; ++j) {
                         const int i = base + j * 256 + ct;
                         if (i - lane_1 >= ntiles * 64) continue;
-                        const unsigned slot = page[j] * 64 + ((entry[j] >> 4) & 63);
+                        const unsigned slot = page[j] * 64 + ((entry[j] >> bits) & 63);
                         sSlot[i] = slot;
-                        store_mask(i - lane_1, slot, entry[j] & 15);
+                        store_mask(i - lane_1, slot, entry[j] & mask);
                     }
                 }
             } else {
@@ -1364,7 +1472,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                     "}"
                     :: "r"(raw_full_addr + 8) : "memory");
             }
-            if (2 < ntiles) {
+            if (2 < ahead && 2 < ntiles) {
                 unsigned int rs_2 = sRaw_addr + (unsigned int)(2 % stages * 24576);
                 unsigned int sk_4 = sSlot[2 * 64 + dkey];
                 unsigned int off_4 = (sk_4 >> 6) * 144 + (sk_4 & 63);
@@ -1398,26 +1506,26 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
             unsigned int _phase_empty = 1;
             #pragma unroll 1
             for (int i_1 = 0; i_1 < ntiles; i_1++) {
-                if (i_1 + 3 < ntiles) {
-                    int _stage_raw_empty = (int)((unsigned int)(i_1 + 3) % stages);
-                    int _parity_raw_empty = (int)((unsigned int)(i_1 + 3) / stages % 2) ^ 1;
+                if (i_1 + ahead < ntiles) {
+                    int _stage_raw_empty = (int)((unsigned int)(i_1 + ahead) % stages);
+                    int _parity_raw_empty = (int)((unsigned int)(i_1 + ahead) / stages % 2) ^ 1;
                     mbarrier_wait(raw_empty_addr + (_stage_raw_empty) * 8, _parity_raw_empty);
-                    unsigned int rs_3 = sRaw_addr + (unsigned int)((i_1 + 3) % stages * 24576);
-                    unsigned int sk_6 = sSlot[(i_1 + 3) * 64 + dkey];
+                    unsigned int rs_3 = sRaw_addr + (unsigned int)((i_1 + ahead) % stages * 24576);
+                    unsigned int sk_6 = sSlot[(i_1 + ahead) * 64 + dkey];
                     unsigned int off_6 = (sk_6 >> 6) * 144 + (sk_6 & 63);
                     unsigned int dst_6 = rs_3 + dst_lane + 0;
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_6), "l"(kv_lane + ((long long)off_6 * 128)));
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_6 + 10240), "l"(kvv_lane + ((long long)off_6 * 128)));
-                    unsigned int sk_7 = sSlot[(i_1 + 3) * 64 + dkey + 32];
+                    unsigned int sk_7 = sSlot[(i_1 + ahead) * 64 + dkey + 32];
                     unsigned int off_7 = (sk_7 >> 6) * 144 + (sk_7 & 63);
                     unsigned int dst_7 = rs_3 + dst_lane + 4608;
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_7), "l"(kv_lane + ((long long)off_7 * 128)));
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(dst_7 + 10240), "l"(kvv_lane + ((long long)off_7 * 128)));
-                    unsigned int s2_3 = sSlot[(i_1 + 3) * 64 + skey];
+                    unsigned int s2_3 = sSlot[(i_1 + ahead) * 64 + skey];
                     unsigned int qb_3 = (s2_3 >> 6) * 1152 + (s2_3 & 60);
                     asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16;"
                         :: "r"(rs_3 + (unsigned int)(19456 + skey * 80 + schunk * 16)), "l"(kv + ((long long)(qb_3 + (unsigned int)(1088 + schunk)) * 16)));
@@ -1429,7 +1537,7 @@ __device__ __forceinline__ void sdsa_group_body(uint8_t* __restrict__ q, uint8_t
                         "{\n\t"
                         "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n\t"
                         "}"
-                        :: "r"(raw_full_addr + ((int)((unsigned int)(i_1 + 3) % stages)) * 8) : "memory");
+                        :: "r"(raw_full_addr + ((int)((unsigned int)(i_1 + ahead) % stages)) * 8) : "memory");
                 }
                 int _stage_raw_full = (int)((unsigned int)i_1 % stages);
                 int _parity_raw_full = (int)((unsigned int)i_1 / stages % 2);

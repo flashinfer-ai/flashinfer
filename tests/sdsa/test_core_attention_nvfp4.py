@@ -1284,25 +1284,35 @@ def test_sm90_compact_odd_pairs(batch):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("batch,rows,heads", [(128, 4, 8), (120, 8, 16)])
+@pytest.mark.parametrize(
+    "batch,rows,heads",
+    [
+        (128, 4, 8),
+        (120, 8, 16),
+        (120, 7, 16),
+        (110, 5, 32),
+        (110, 5, 4),
+        (128, 6, 4),
+        (128, 7, 8),
+        (128, 8, 8),
+    ],
+)
 def test_sm90_wide_quad_collisions(batch, rows, heads):
     """Replay colliding, shared and short key lists in the same graph."""
     _sm90()
-    case = decode(batch, rows, 4 * TOP_K)
-    compact = make_inputs(case, heads=heads, width=4 * TOP_K // PAGE)
+    case = decode(batch, rows, rows * TOP_K)
+    compact = make_inputs(case, heads=heads, width=rows * TOP_K // PAGE)
     positions = compact["positions"]
     # Each tag maps a different 2048-key range onto the same buckets.
     # Preserve the within-page offsets in the compact FP32 reference.
-    tags = positions.new_tensor([0, 5, 10, 15])[:, None]
+    tags = positions.new_tensor([r * 15 // (rows - 1) for r in range(rows)])[:, None]
     keys = torch.arange(TOP_K, dtype=positions.dtype, device=positions.device)
     keys = (keys % 1024) | ((keys // 1024) << 15)  # both packed buckets
     logical = (tags << 16) | (keys ^ ((tags * 40503) & 32767))
     pages = torch.unique(logical // PAGE, sorted=True)
     table = positions.new_zeros(batch, (1 << 20) // PAGE)
     table[:, pages.long()] = compact["block_table"]
-    wide = dict(
-        compact, positions=logical.repeat(batch * rows // 4, 1), block_table=table
-    )
+    wide = dict(compact, positions=logical.repeat(batch, 1), block_table=table)
     _run(wide)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -1313,6 +1323,11 @@ def test_sm90_wide_quad_collisions(batch, rows, heads):
         (logical, TOP_K, 0),
         (logical[:1], TOP_K, 0),
         (logical, 1025, 1),
+        (logical, TOP_K, batch - 110),
+        (logical, TOP_K, batch - 109),
+        (logical, TOP_K, batch - 88),
+        (logical, TOP_K, batch - 87),
+        (logical, TOP_K, batch - 32),
         (logical, 65, 0),
         (logical, TOP_K, 0),
     ):
@@ -1324,7 +1339,7 @@ def test_sm90_wide_quad_collisions(batch, rows, heads):
         wide["positions"][(batch - empty) * rows :] = -1
         positions[(batch - empty) * rows :] = -1
         graph.replay()
-        assert_close(decode(batch, rows, 4 * TOP_K, empty=empty), compact, out)
+        assert_close(decode(batch, rows, rows * TOP_K, empty=empty), compact, out)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 

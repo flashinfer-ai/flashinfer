@@ -142,6 +142,11 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 constexpr int kPairSms = 132;
 constexpr int kCompactOddRows = 7;
 constexpr int kCompactOddMinBatch = 64;
+// A request CTA needs most of a wave. Splitting seven rows into 4+3
+// has a longer critical path and needs a fuller wave than 8-head shards.
+constexpr int kFullMinBatch = 5 * kPairSms / 6;
+constexpr int kPartialQuadMinBatch = 120;
+constexpr int kFullMaxBatch = 128;
 constexpr int kTailMargin = 32;
 constexpr int kSecondWave = 3 * kPairSms + kTailMargin;
 constexpr int kFourthWave = 7 * kPairSms + kTailMargin;
@@ -177,15 +182,22 @@ __device__ __forceinline__ int paired_requests(const int* pos, int total, int ro
     return pairs / per_request;
 }
 
-template <bool Quad>
+template <bool Quad, bool Sparse = false>
 __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     int first_row = 2 * int(blockIdx.x);
     if (tw > 4096 || rows == kCompactOddRows) {
         // One CTA per pair in a prefix of whole requests. Next come the odd
         // rows of that prefix, then the remaining requests, one CTA per row.
-        const int prefix = tw > 4096 ? paired_requests(pos, gridDim.x, rows)
-                                     : compact_paired_requests(pos, gridDim.x);
+        // Odd verification widths can fill the pair waves and absorb
+        // the singleton tails when the graph is nearly full.
+        const bool full_odd = !Quad && tw > 4096 && (nh == 16 || nh == 32) &&
+            (rows == 5 || rows == 7) && gridDim.x <= kFullMaxBatch * rows &&
+            gridDim.x >= kFullMinBatch * rows &&
+            pos[(kFullMinBatch - 1) * rows * 2048] >= 0;
+        const int prefix = full_odd ? gridDim.x / rows
+            : tw > 4096 ? paired_requests(pos, gridDim.x, rows)
+                        : compact_paired_requests(pos, gridDim.x);
         const int pairs = prefix * (rows / 2);
         const int id = blockIdx.x;
         if (id >= gridDim.x - pairs) return;
@@ -206,6 +218,11 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
         if (id >= pairs) {
             const int single = id - pairs;
             const int row = (rows % 2 && single < prefix) ? single * rows + rows - 1 : id + pairs;
+            if (Sparse && pos[row * 2048] < 0) {
+                for (int j = threadIdx.x; j < nh * 32; j += blockDim.x)
+                    reinterpret_cast<uint4*>(out)[row * nh * 32 + j] = make_uint4(0, 0, 0, 0);
+                return;
+            }
             cake_plain::device::sdsa_plain_body(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh, row);
             return;
         }
@@ -1552,5 +1569,33 @@ __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
 kernel_kf_cake_quad(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     sdsa_pair_body<true>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+}
+
+__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
+kernel_kf_cake_quad_tail(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
+{
+    // Seven rows on a 16-head shard occupy two CTAs: four rows and three.
+    if (pos[(kPartialQuadMinBatch - 1) * rows * 2048] < 0) {
+        sdsa_pair_body<false>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+        return;
+    }
+    if (blockIdx.x < 2 * (gridDim.x / rows))
+        cake_group::device::sdsa_group_body<true, false, true>(
+            q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, 1, nh, 4);
+}
+
+__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
+kernel_kf_cake_full_request(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
+{
+    // The host keeps a full row grid so a padded replay can still use
+    // the mixed pair schedule. Every CTA makes the same decision.
+    constexpr int min_live = 2 * kPairSms / 3;
+    if (pos[(min_live - 1) * rows * 2048] < 0) {
+        sdsa_pair_body<false, true>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+        return;
+    }
+    if (blockIdx.x < gridDim.x / rows)
+        cake_group::device::sdsa_group_body<true, true>(
+            q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, 1, nh, 8);
 }
 } // extern "C"
