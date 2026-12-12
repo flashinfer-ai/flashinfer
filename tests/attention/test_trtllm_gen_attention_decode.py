@@ -1580,6 +1580,84 @@ def test_trtllm_batch_decode_rejects_host_scale_tensor(name):
         flashinfer.decode.trtllm_batch_decode_with_kv_cache(**inputs)
 
 
+def _fp8_paged_wrapper_inputs(prefill: bool):
+    """A trtllm-gen paged wrapper planned for fp8 q / KV / output, with its q and KV cache:
+    4 requests over 37 / 100 / 1 / 64 KV tokens on shuffled HND pages, 32 / 8 heads,
+    head dim 128; one query token per request for decode, 5 / 1 / 1 / 17 for prefill."""
+    torch.manual_seed(0)
+    fp8, num_kv_heads, head_dim, page_size = torch.float8_e4m3fn, 8, 128, 16
+    kv_lens = [37, 100, 1, 64]
+    q_lens = [5, 1, 1, 17] if prefill else [1] * len(kv_lens)
+    pages = [ceil_div(n, page_size) for n in kv_lens]
+
+    def indptr(lengths):
+        return torch.tensor(
+            [sum(lengths[:i]) for i in range(len(lengths) + 1)],
+            dtype=torch.int32,
+            device=GPU_DEVICE,
+        )
+
+    kv_indices = torch.randperm(sum(pages), dtype=torch.int32, device=GPU_DEVICE)
+    last_page_len = torch.tensor(
+        [n - (p - 1) * page_size for n, p in zip(kv_lens, pages, strict=True)],
+        dtype=torch.int32,
+        device=GPU_DEVICE,
+    )
+    kv_cache = torch.randn(
+        sum(pages), 2, num_kv_heads, page_size, head_dim, device=GPU_DEVICE
+    )
+    q = torch.randn(sum(q_lens), 32, head_dim, device=GPU_DEVICE)
+    workspace_buffer = create_workspace_buffers(GPU_DEVICE)[0]
+    plan_args = (kv_indices, last_page_len, 32, num_kv_heads, head_dim, page_size)
+    dtypes = dict(q_data_type=fp8, kv_data_type=fp8, o_data_type=fp8)
+    if prefill:
+        wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+            workspace_buffer, "HND", backend="trtllm-gen"
+        )
+        wrapper.plan(indptr(q_lens), indptr(pages), *plan_args, causal=True, **dtypes)
+    else:
+        wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
+            workspace_buffer, "HND", use_tensor_cores=True, backend="trtllm-gen"
+        )
+        wrapper.plan(indptr(pages), *plan_args, **dtypes)
+    return wrapper, (4 * q).to(fp8), (4 * kv_cache).to(fp8)
+
+
+def _check_fp8_out_holds_v_scaled_result(prefill: bool, v_scale_form: str):
+    wrapper, q, kv_cache = _fp8_paged_wrapper_inputs(prefill)
+    k_scale, v_scale = 0.05, 0.5
+    unscaled = wrapper.run(q, kv_cache, k_scale=k_scale).float()
+    v_scale_arg = {
+        "float": v_scale,
+        "cuda_float32": torch.tensor(v_scale, device=GPU_DEVICE),
+        "cuda_float64": torch.tensor(v_scale, dtype=torch.float64, device=GPU_DEVICE),
+        "cpu_float32": torch.tensor(v_scale),
+    }[v_scale_form]
+    out = torch.zeros_like(q)
+    result = wrapper.run(q, kv_cache, k_scale=k_scale, v_scale=v_scale_arg, out=out)
+    assert result.data_ptr() == out.data_ptr()
+    # A power-of-two v_scale moves an fp8 value by at most one unit in the last place.
+    torch.testing.assert_close(out.float(), unscaled * v_scale, rtol=2**-3, atol=2**-9)
+
+
+# These v_scale forms are not taken as the kernel's bmm2 scale: run() applies them
+# to the output after the kernel.
+@pytest.mark.parametrize("v_scale_form", ["cpu_float32", "cuda_float64"])
+def test_trtllm_batch_decode_wrapper_fp8_out_holds_v_scaled_result(v_scale_form):
+    _skip_if_not_blackwell()
+    _check_fp8_out_holds_v_scaled_result(False, v_scale_form)
+
+
+@pytest.mark.parametrize("name", ["q_scale", "k_scale"])
+def test_trtllm_batch_decode_wrapper_rejects_host_scale_tensor(name):
+    # run() folds q_scale and k_scale into the bmm1 scale, which the kernels read
+    # through its data pointer on the device.
+    _skip_if_not_blackwell()
+    wrapper, q, kv_cache = _fp8_paged_wrapper_inputs(prefill=False)
+    with pytest.raises(ValueError, match=f"{name} must be on the same device as query"):
+        wrapper.run(q, kv_cache, **{name: torch.tensor(0.05)})
+
+
 def test_bf16q_fp8kv_transform_mode_kwarg_exists():
     signature = inspect.signature(flashinfer.decode.trtllm_batch_decode_with_kv_cache)
     parameter = signature.parameters["bf16q_fp8kv_transform_mode"]
