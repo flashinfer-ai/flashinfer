@@ -2515,9 +2515,26 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
         assert not workspace[:first].any()
         if 8193 in pair and 32 < rows <= _host._sm_count() // 2:
             published = (slab != -1).any(dim=1)
-            assert torch.equal(published, torch.tensor(valid, device=_DEV) > 8192)
+            # Once the slab overflows, publication depends on arrival order.
+            sizes = torch.tensor(valid, device=_DEV)
+            fits = sizes <= _host._GCAP
+            assert torch.equal(published[fits], sizes[fits] > 8192)
 
     if rows <= _host._sm_count() // 2:
+        # Every part alone overflows the global slab. No reservation can
+        # contribute, but the final CTA still has to find the unique winner.
+        lengths.zero_()
+        lengths[0] = width
+        logits[:next_n].zero_()
+        logits[next_n - 1, -1] = 1
+        slab.fill_(-1)
+        indices.fill_(-2)
+        graph.replay()
+        valid = _row_valid_lens([width] + [0] * (batch - 1), rows, next_n, 1, width)
+        _check_varlen_rows(logits, indices, valid, k)
+        assert not workspace[:first].any()
+        assert (slab == -1).all()
+
         # A high plateau fixes the candidate count. Scatter mandatory winners
         # through the input and exercise partial second and third merge tiles.
         n = 16385

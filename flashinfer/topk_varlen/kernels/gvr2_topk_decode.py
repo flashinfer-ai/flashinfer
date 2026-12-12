@@ -2792,7 +2792,10 @@ class GvrMainKernel:
                                 if p < cutlass.Int32(GCAP__main):
                                     _st_g_u64(gbuf_row + cutlass.Int64(p) * cutlass.Int64(8), s_cbuf2[i])
                                 i = i + cutlass.Int32(BLK)
-                        else:  # overflow re-sweep
+                        elif cutlass.const_expr(not self.hopper_split) or base + myn <= cutlass.Int32(GCAP__main):
+                            # Re-scan a local overflow only if its reservation fits.
+                            # Once the global slab overflows the last CTA reads the
+                            # row instead. Every CTA still publishes its full count.
                             if tidx == cutlass.Int32(0):
                                 s_scal[0] = cutlass.Int32(0)
                             cute.arch.barrier()  # ---- barrier (overflow reset) ----
