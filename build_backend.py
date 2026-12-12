@@ -1249,8 +1249,8 @@ def build_sdist(sdist_directory, config_settings=None):
 # With FLASHINFER_WHEEL_EXCLUDE_EXPERIMENTAL_SOURCES=1 (set by the release
 # workflow for the wheel published to PyPI, not by nightlies or source
 # installs) generated sources under flashinfer/experimental/<pkg>/csrc/** and
-# flashinfer/data/csrc/experimental/** are dropped, except the exact paths in
-# _EXPERIMENTAL_SOURCES_KEEP.
+# flashinfer/data/csrc/experimental/** are dropped, except the HC sum-state
+# files and the CAKE QSA sources used by sparse paged attention.
 # Experimental features are JIT-only and intended for main-branch users
 # (flashinfer/experimental/README.md), and PyPI caps flashinfer-python files at
 # 100 MB. Python modules, build.json manifests and route catalogs stay,
@@ -1286,9 +1286,9 @@ _EXPERIMENTAL_SOURCES_MARKER_TEXT = """\
 This wheel was built with FLASHINFER_WHEEL_EXCLUDE_EXPERIMENTAL_SOURCES=1: most
 generated kernel sources under flashinfer/experimental/*/csrc and csrc/experimental
 are omitted so that the release wheel stays under PyPI's per-file size limit.
-The HC sum-state JIT sources are exempt from this filter. APIs whose required
-sources are omitted raise when they first try to compile a kernel. To use those
-backends, install a nightly wheel from
+The HC sum-state and CAKE QSA JIT sources are exempt from this filter. APIs whose
+required sources are omitted raise when they first try to compile a kernel. To use
+those backends, install a nightly wheel from
 https://flashinfer.ai/whl or install from source:
     pip install git+https://github.com/flashinfer-ai/flashinfer.git@<tag>
 See flashinfer/experimental/README.md and flashinfer-ai/flashinfer#7977.
@@ -1299,7 +1299,9 @@ def _wheel_entry_dropped(name: str, exclude_experimental: bool) -> bool:
     if name.startswith(_THIRD_PARTY_ROOTS):
         return not name.startswith(_THIRD_PARTY_KEEP)
     if exclude_experimental and _EXPERIMENTAL_SOURCES_RE.match(name):
-        return name not in _EXPERIMENTAL_SOURCES_KEEP
+        return name not in _EXPERIMENTAL_SOURCES_KEEP and not name.startswith(
+            "flashinfer/experimental/cake_qsa_nvfp4/csrc/"
+        )
     return False
 
 
