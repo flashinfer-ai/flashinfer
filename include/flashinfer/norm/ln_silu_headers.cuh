@@ -1496,9 +1496,10 @@ class BlockScaleHelperBase<Cvec, Ovec, 16> {
 
   static __device__ compute_t scale(const compute_t value) {
     constexpr compute_t nvfp4_max = 6.0f;
+    constexpr compute_t e4m3_min_positive = 0.001953125f;  // 2^-9, the smallest positive E4M3 value
     compute_t result = value / nvfp4_max;
-    // Clamp to LN_FLT_MIN to match reference implementation and avoid 0 scaling factors
-    return fmaxf(result, LN_FLT_MIN);
+    // Clamp to the smallest positive E4M3 value so the stored scale is never 0
+    return fmaxf(result, e4m3_min_positive);
   }
 
   static __device__ scale_t fp32ToE4M3(float value) { return scale_t(value); }
@@ -1905,7 +1906,8 @@ class BlockScaleRowHelper<Cvec, Ovec, 16> : private BlockScaleHelperBase<Cvec, O
     // };
     // Base::vecDivideAndCast returns Vec<UintContainer<NUM_ELTS / 2>, 2>
     // 3. scale and store output
-    auto z_row_scaled = Base::vecDivideAndCast(z_math, sf);
+    // Divide by the stored E4M3 scale: it is the one the consumer decodes with
+    auto z_row_scaled = Base::vecDivideAndCast(z_math, static_cast<float>(Base::fp32ToE4M3(sf)));
 #pragma unroll
     // Consturct z_row_scaled by combining the adjacent thread's z_row_scaled
     // Vec<uint8_t, NUM_ELTS> z_row_scaled
