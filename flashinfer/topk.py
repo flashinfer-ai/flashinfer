@@ -538,6 +538,12 @@ def can_implement_filtered_topk() -> bool:
     return get_topk_module().can_implement_filtered_topk()
 
 
+@functools.cache
+def _can_implement_filtered_topk(device: torch.device) -> bool:
+    with torch.cuda.device(device):
+        return can_implement_filtered_topk()
+
+
 def roundup_kbyte(x):
     return (x + 1023) // 1024 * 1024
 
@@ -699,18 +705,35 @@ def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output
     return True
 
 
-def _resolve_graph_safe_backend(api_name, k, algo, cub_supported, device):
-    """Return whether CUB is required when the preferred path is native."""
+def _resolve_topk_fallback(
+    api_name, k, algo, cub_supported, device, tie_break, dsa_graph_safe
+):
+    """Return whether a native-preferring call needs CUB to provide the requested mode."""
+    if not dsa_graph_safe and tie_break == TopKTieBreak.NONE:
+        return False
+
     # Capability takes precedence over performance: FilteredTopK needs
     # 128 KiB of shared memory, which does not fit on SM120/SM121.
-    with torch.cuda.device(device):
-        # Keep the k limit in sync with FILTERED_TOPK_MAX_K in topk.cuh.
-        native_supported = k <= 2048 and can_implement_filtered_topk()
-    if native_supported:
-        return False
+    # Keep the k limit in sync with FILTERED_TOPK_MAX_K in topk.cuh.
+    if k <= 2048:
+        # Resolve an implicit CUDA index before caching, as the current device can change.
+        if device.index is None and device.type == "cuda":
+            device = torch.device("cuda", torch.cuda.current_device())
+        if _can_implement_filtered_topk(device):
+            return False
     if not cub_supported:
+        modes = []
+        if dsa_graph_safe:
+            modes.append("dsa_graph_safe=True")
+        if tie_break != TopKTieBreak.NONE:
+            tie_mode = (
+                repr(TopKTieBreak(tie_break))
+                if tie_break in (TopKTieBreak.SMALL, TopKTieBreak.LARGE)
+                else repr(tie_break)
+            )
+            modes.append(f"tie_break={tie_mode}")
         raise NotImplementedError(
-            f"{api_name} with dsa_graph_safe=True requires "
+            f"{api_name} with {' and '.join(modes)} requires "
             "native FilteredTopK (k <= 2048 and 128 KiB shared memory) "
             "or a supported CUB call. Native FilteredTopK cannot serve "
             f"this call (k={k}, device={device}), and CUB is unavailable "
@@ -1021,8 +1044,10 @@ def top_k(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k", k, algo, cub_supported, device, tie_break, dsa_graph_safe
+        )
 
     if use_cub:
         topk_module = get_topk_module()
@@ -1276,9 +1301,15 @@ def top_k_page_table_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend(
-            "top_k_page_table_transform", k, algo, cub_supported, device
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_page_table_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
         )
 
     if use_cub:
@@ -1455,9 +1486,15 @@ def top_k_ragged_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend(
-            "top_k_ragged_transform", k, algo, cub_supported, device
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_ragged_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
         )
 
     if use_cub:
