@@ -26,3 +26,11 @@ def gen_rope_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "flashinfer_rope_binding.cu",
         ],
     )
+
+
+def gen_qk_norm_rope_module() -> JitSpec:
+    return gen_jit_spec(
+        "qk_norm_rope",
+        [jit_env.FLASHINFER_CSRC_DIR / "qk_norm_rope.cu"],
+        use_fast_math=False,
+    )

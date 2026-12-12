@@ -1293,3 +1293,130 @@ rope_quantize_fp8_append_paged_kv_cache_trace = TraceTemplate(
     reference=_rope_quantize_fp8_append_paged_kv_cache_reference,
     init=_rope_quantize_fp8_append_paged_kv_cache_init,
 )
+
+
+@torch.no_grad()
+def _qk_rmsnorm_rope_append_reference(
+    qkv,
+    q_weight,
+    k_weight,
+    cos_sin_cache,
+    positions,
+    slot_mapping,
+    key_cache,
+    value_cache,
+    *,
+    num_q_heads,
+    eps=1e-6,
+    out_q=None,
+):
+    """Standalone reference; preserve untouched cache slots."""
+    n = qkv.shape[0]
+    hk = key_cache.shape[2]
+    q, k, v = qkv.split((num_q_heads * 128, hk * 128, hk * 128), dim=-1)
+    outputs = []
+    for x, w, heads in ((q, q_weight, num_q_heads), (k, k_weight, hk)):
+        x = x.reshape(n, heads, 128).float()
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * w.float()
+        x = x.to(torch.bfloat16).float()
+        a, b = x.chunk(2, dim=-1)
+        cos, sin = cos_sin_cache[positions.long()].chunk(2, dim=-1)
+        outputs.append(
+            torch.cat(
+                (
+                    a * cos[:, None] - b * sin[:, None],
+                    b * cos[:, None] + a * sin[:, None],
+                ),
+                dim=-1,
+            ).to(torch.bfloat16)
+        )
+    valid = slot_mapping >= 0
+    slots = slot_mapping[valid].long()
+    key_cache.view(-1, hk, 128)[slots] = outputs[1][valid]
+    value_cache.view(-1, hk, 128)[slots] = v.reshape(n, hk, 128)[valid]
+    if out_q is not None:
+        out_q.copy_(outputs[0])
+        return out_q
+    return outputs[0]
+
+
+def _qk_rmsnorm_rope_append_init(
+    *,
+    nnz=8,
+    num_q_heads=32,
+    num_kv_heads=8,
+    num_pages=8,
+    page_size=16,
+    max_position=2048,
+    device="cuda",
+    seed=0,
+    **_,
+):
+    torch.manual_seed(seed)
+    if nnz > num_pages * page_size:
+        raise ValueError("trace initialization requires enough unique cache slots")
+    angles = torch.randn(max_position, 64, device=device)
+    shape = (num_pages, page_size, num_kv_heads, 128)
+    return {
+        "qkv": torch.randn(
+            nnz,
+            (num_q_heads + 2 * num_kv_heads) * 128,
+            dtype=torch.bfloat16,
+            device=device,
+        ),
+        "q_weight": torch.randn(128, dtype=torch.bfloat16, device=device),
+        "k_weight": torch.randn(128, dtype=torch.bfloat16, device=device),
+        "cos_sin_cache": torch.cat((angles.cos(), angles.sin()), dim=-1),
+        "positions": torch.randint(max_position, (nnz,), device=device),
+        "slot_mapping": torch.randperm(num_pages * page_size, device=device)[
+            :nnz
+        ].contiguous(),
+        "key_cache": torch.randn(shape, dtype=torch.bfloat16, device=device),
+        "value_cache": torch.randn(shape, dtype=torch.bfloat16, device=device),
+        "num_q_heads": num_q_heads,
+        "eps": 1e-6,
+    }
+
+
+_qk_rmsnorm_rope_append_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "num_q_heads",
+    "num_kv_heads",
+    "page_size",
+)
+
+
+qk_rmsnorm_rope_append_paged_kv_cache_trace = TraceTemplate(
+    op_type="rope",
+    name_prefix="qk_rmsnorm_rope_append_paged_kv_cache",
+    description="Weighted BF16 QK RMSNorm, NeoX RoPE and slot-mapped BF16 KV append; returns Q and mutates only mapped cache slots.",
+    axes={
+        "nnz": Var(),
+        "packed_width": Const(abbrev=""),
+        "max_position": Var(),
+        "num_pages": Var(),
+        "page_size": Const(abbrev="ps"),
+        "num_q_heads": Const(abbrev="h"),
+        "num_kv_heads": Const(abbrev="kv"),
+        "head_dim": Const(abbrev="d"),
+    },
+    inputs={
+        "qkv": Tensor(["nnz", "packed_width"], dtype="bfloat16"),
+        "q_weight": Tensor(["head_dim"], dtype="bfloat16"),
+        "k_weight": Tensor(["head_dim"], dtype="bfloat16"),
+        "cos_sin_cache": Tensor(["max_position", "head_dim"], dtype="float32"),
+        "positions": Tensor(["nnz"]),
+        "slot_mapping": Tensor(["nnz"]),
+        "key_cache": Tensor(
+            ["num_pages", "page_size", "num_kv_heads", "head_dim"], dtype="bfloat16"
+        ),
+        "value_cache": Tensor(
+            ["num_pages", "page_size", "num_kv_heads", "head_dim"], dtype="bfloat16"
+        ),
+        "num_q_heads": Scalar("int32"),
+        "eps": Scalar("float32", optional=True),
+    },
+    outputs={"out_q": Tensor(["nnz", "num_q_heads", "head_dim"], dtype_from="qkv")},
+    tags=["status:verified", "fused"],
+    reference=_qk_rmsnorm_rope_append_reference,
+    init=_qk_rmsnorm_rope_append_init,
+)

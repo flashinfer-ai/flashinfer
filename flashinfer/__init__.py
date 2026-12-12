@@ -560,3 +560,7 @@ from .kda_prefill import (
     kda_prefill_supports_fp32_checkpoints as kda_prefill_supports_fp32_checkpoints,
 )
 from . import megamoe as megamoe
+
+from .rope import (
+    qk_rmsnorm_rope_append_paged_kv_cache as qk_rmsnorm_rope_append_paged_kv_cache,
+)

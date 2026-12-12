@@ -544,6 +544,13 @@ flashinfer.apply_llama31_rope_pos_ids_inplace(
     rope_q.clone(), rope_k.clone(), rope_pos_ids
 )
 
+# Slot-mapped weighted QK norm + RoPE + BF16 KV append (32Q/8KV).
+from flashinfer.trace.templates.rope import _qk_rmsnorm_rope_append_init
+
+flashinfer.qk_rmsnorm_rope_append_paged_kv_cache(
+    **_qk_rmsnorm_rope_append_init(nnz=8, device=device)
+)
+
 # ── RoPE with cos/sin cache (SGL/vLLM-compatible) ─────────────────────────────
 rope_query = torch.randn(
     rope_nnz, rope_Hq * rope_D, dtype=torch.bfloat16, device=device
