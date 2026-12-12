@@ -23,6 +23,11 @@ def rms_norm_kernel(
     HAS_OUT_SCALE: tl.constexpr,
     HAS_OUTPUT: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
+    x_col_stride=1,
+    r_col_stride=1,
+    w_stride=1,
+    o_col_stride=1,
+    IS_LAST_DIM_CONTIGUOUS: tl.constexpr = True,
 ) -> None:
     i = tl.program_id(axis=0).to(tl.int64)
 
@@ -39,15 +44,22 @@ def rms_norm_kernel(
     for off in range(0, n, BLOCK_SIZE):
         offsets = off + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n
+        if IS_LAST_DIM_CONTIGUOUS:
+            x_offsets = offsets
+            r_offsets = offsets
+        else:
+            offsets_i64 = offsets.to(tl.int64)
+            x_offsets = offsets_i64 * x_col_stride
+            r_offsets = offsets_i64 * r_col_stride
 
-        x = tl.load(x_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_row + x_offsets, mask=mask, other=0.0).to(tl.float32)
         if HAS_IN_SCALE:
             x *= x_scale
 
         if HAS_RESIDUAL:
-            r = tl.load(r_row + offsets, mask=mask, other=0.0).to(tl.float32)
+            r = tl.load(r_row + r_offsets, mask=mask, other=0.0).to(tl.float32)
             x += r
-            tl.store(r_row + offsets, x, mask=mask)
+            tl.store(r_row + r_offsets, x, mask=mask)
 
         square_sum += x * x
 
@@ -59,19 +71,30 @@ def rms_norm_kernel(
     for off in range(0, n, BLOCK_SIZE):
         offsets = off + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n
+        if IS_LAST_DIM_CONTIGUOUS:
+            x_offsets = offsets
+            r_offsets = offsets
+            w_offsets = offsets
+            o_offsets = offsets
+        else:
+            offsets_i64 = offsets.to(tl.int64)
+            x_offsets = offsets_i64 * x_col_stride
+            r_offsets = offsets_i64 * r_col_stride
+            w_offsets = offsets_i64 * w_stride
+            o_offsets = offsets_i64 * o_col_stride
 
         if HAS_RESIDUAL:
-            x = tl.load(r_row + offsets, mask=mask).to(tl.float32)
+            x = tl.load(r_row + r_offsets, mask=mask).to(tl.float32)
         else:
-            x = tl.load(x_row + offsets, mask=mask).to(tl.float32)
+            x = tl.load(x_row + x_offsets, mask=mask).to(tl.float32)
             if HAS_IN_SCALE:
                 x *= x_scale
 
-        w = tl.load(w_ptr + offsets, mask=mask).to(tl.float32)
+        w = tl.load(w_ptr + w_offsets, mask=mask).to(tl.float32)
 
         # Multiply x with RMS on float32, but cast to the narrower type before
         # multiplying with the weights to replicate the HF behaviour precisely.
         result = w * (x * rms)
         if HAS_OUT_SCALE:
             result = scale_and_clamp(result, o_scale, output_dtype)
-        tl.store(o_row + offsets, result, mask=mask)
+        tl.store(o_row + o_offsets, result, mask=mask)

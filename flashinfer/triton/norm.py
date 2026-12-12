@@ -23,6 +23,9 @@ def rms_norm(
 
     block_size = triton.next_power_of_2(n)
     num_warps = max(8, min(32, block_size // 256))
+    is_last_dim_contiguous = (
+        x.stride(1) == 1 and weight.stride(0) == 1 and out.stride(1) == 1
+    )
 
     rms_norm_kernel[(b,)](
         n=n,
@@ -42,6 +45,11 @@ def rms_norm(
         HAS_OUT_SCALE=out_scale is not None,
         HAS_OUTPUT=True,
         HAS_RESIDUAL=False,
+        x_col_stride=x.stride(1),
+        r_col_stride=1,
+        w_stride=weight.stride(0),
+        o_col_stride=out.stride(1),
+        IS_LAST_DIM_CONTIGUOUS=is_last_dim_contiguous,
         num_warps=num_warps,
     )
 
@@ -67,6 +75,13 @@ def rms_norm_add_residual(
 
     block_size = triton.next_power_of_2(n)
     num_warps = min(32, triton.cdiv(block_size, 32))
+    o_col_stride = x_out.stride(1) if x_out is not None else x.stride(1)
+    is_last_dim_contiguous = (
+        x.stride(1) == 1
+        and residual.stride(1) == 1
+        and weight.stride(0) == 1
+        and o_col_stride == 1
+    )
 
     rms_norm_kernel[(b,)](
         n=n,
@@ -86,5 +101,10 @@ def rms_norm_add_residual(
         HAS_OUT_SCALE=x_out_scale is not None,
         HAS_OUTPUT=x_out is not None,
         HAS_RESIDUAL=True,
+        x_col_stride=x.stride(1),
+        r_col_stride=residual.stride(1),
+        w_stride=weight.stride(0),
+        o_col_stride=o_col_stride,
+        IS_LAST_DIM_CONTIGUOUS=is_last_dim_contiguous,
         num_warps=num_warps,
     )
