@@ -2745,8 +2745,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     "keep block_tables, dtypes, window and q_len_per_req the same "
                     "across plans, or use a separate wrapper."
                 )
-            self._cudnn_auto_frozen = cudnn_auto
         # Commit only after the checks above: a rejected plan keeps the live route.
+        # The graph route freezes at the end of the first plan that succeeds.
         self._cudnn_auto = cudnn_auto
         if window_right != 0 and self._backend != "cute-dsl":
             raise NotImplementedError(
@@ -2991,6 +2991,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._sm_scale = sm_scale
             self._rope_scale = rope_scale
             self._rope_theta = rope_theta
+            self._freeze_auto_route()
             return
         if self._uses_cudnn:
             self._plan_cudnn(
@@ -3018,6 +3019,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._rope_theta = rope_theta
             self._q_len_per_req = q_len_per_req
             self._is_causal = is_causal
+            self._freeze_auto_route()
             return
         if self._backend == "cute-dsl":
             if logits_soft_cap is not None and logits_soft_cap > 0:
@@ -3235,6 +3237,11 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._rope_theta = rope_theta
         self._q_len_per_req = q_len_per_req
         self._is_causal = is_causal
+        self._freeze_auto_route()
+
+    def _freeze_auto_route(self) -> None:
+        if self.is_cuda_graph_enabled and self._cudnn_auto_frozen is None:
+            self._cudnn_auto_frozen = self._cudnn_auto
 
     def _plan_cudnn(
         self,
