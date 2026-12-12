@@ -26,6 +26,8 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
 from ...cute_dsl.utils import get_max_active_clusters, make_ptr
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from ... import tllm_enums
 from ...tllm_enums import (
     DEFAULT_SWIGLU_ALPHA,
     DEFAULT_SWIGLU_BETA,
@@ -33,10 +35,16 @@ from ...tllm_enums import (
     ActivationType,
 )
 from ...utils import get_compute_capability
+from ._cache_utils import cached_source_sha256, canonical_cache_digest
+from .hopper import (
+    contiguous_gather_grouped_gemm_act_fusion as _hopper_gather_module,
+    utils as _hopper_utils_module,
+)
 from .hopper.contiguous_gather_grouped_gemm_act_fusion import (
     Sm90ContiguousGatherGroupedGemmActFusionKernel,
 )
 from .hopper.utils import TORCH_TO_CUTLASS_DTYPE
+from . import moe_utils as _moe_utils_module
 from .moe_utils import (
     SM90_CUTE_DSL_MOE_ACTIVATION_TYPES,
     normalize_cute_dsl_moe_activation_type,
@@ -44,7 +52,68 @@ from .moe_utils import (
     validate_cute_dsl_moe_swiglu_config,
 )
 
+_DISK_MODULE_NAME = "sm90_moe_gather_act"
 _gather_kernel_cache: Dict[Tuple, Any] = {}
+
+
+def _sm90_gather_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted SM90 gather-act kernels."""
+    from .common import kernel_utils
+
+    return (
+        __file__,
+        _hopper_gather_module.__file__,
+        _hopper_utils_module.__file__,
+        kernel_utils.__file__,
+        tllm_enums.__file__,
+        _moe_utils_module.__file__,
+    )
+
+
+def _sm90_gather_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    ab_dtype: type,
+    c_dtype: type,
+    tile_shape_mn: Tuple[int, int],
+    cluster_shape_mn: Tuple[int, int],
+    topk: int,
+    swizzle_size: int,
+    raster_along_m: bool,
+    max_active_clusters: int,
+    enable_pdl: bool,
+    activation_type: int,
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every SM90 gather-act codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "ab_dtype": ab_dtype,
+            "c_dtype": c_dtype,
+            "tile_shape_mn": tile_shape_mn,
+            "cluster_shape_mn": cluster_shape_mn,
+            "topk": topk,
+            "swizzle_size": swizzle_size,
+            "raster_along_m": raster_along_m,
+            "max_active_clusters": max_active_clusters,
+            "enable_pdl": enable_pdl,
+            "activation_type": activation_type,
+            "swiglu_alpha": swiglu_alpha,
+            "swiglu_beta": swiglu_beta,
+            "swiglu_limit": swiglu_limit,
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+        }
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}"
+        f"_t{tile_shape_mn[0]}x{tile_shape_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
 
 
 def _get_compiled_gather_kernel(
@@ -90,7 +159,9 @@ def _get_compiled_gather_kernel(
     few microseconds of host time); pointer objects are built only here, as
     compile-time examples of the pointer types.
     """
+    device_index = torch.cuda.current_device()
     cache_key = (
+        device_index,
         ab_dtype,
         c_dtype,
         tile_shape_mn,
@@ -111,6 +182,7 @@ def _get_compiled_gather_kernel(
     if compiled is not None:
         return compiled
 
+    arch_cap = get_compute_capability(torch.device("cuda", device_index))
     gemm = Sm90ContiguousGatherGroupedGemmActFusionKernel(
         acc_dtype=cutlass.Float32,
         tile_shape_mn=tile_shape_mn,
@@ -130,23 +202,48 @@ def _get_compiled_gather_kernel(
     def ptr(dtype: type, address: int, align: int):
         return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
-    compiled = cute.compile(
-        gemm.wrapper,
-        ptr(ab_dtype, a_ptr, 16),
-        ptr(ab_dtype, b_ptr, 16),
-        ptr(c_dtype, c_ptr, 16),
-        ptr(cutlass.Int32, tile_idx_ptr, 4),
-        ptr(cutlass.Int32, mn_limit_ptr, 4),
-        ptr(cutlass.Int32, token_id_ptr, 4),
-        ptr(cutlass.Int32, num_tiles_ptr, 4),
-        orig_m,
-        permuted_m,
-        n,
-        k,
-        num_experts,
+    disk_name = _sm90_gather_disk_kernel_name(
+        arch_cap=arch_cap,
+        ab_dtype=ab_dtype,
+        c_dtype=c_dtype,
+        tile_shape_mn=tile_shape_mn,
+        cluster_shape_mn=cluster_shape_mn,
+        topk=topk,
+        swizzle_size=swizzle_size,
+        raster_along_m=raster_along_m,
         max_active_clusters=max_active_clusters,
-        stream=cuda.CUstream(stream),
-        options="--enable-tvm-ffi",
+        enable_pdl=enable_pdl,
+        activation_type=activation_type,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        swiglu_limit=swiglu_limit,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+    )
+    key_files = _sm90_gather_cache_key_files()
+    compiled = build_and_load_cute_dsl_kernel(
+        _DISK_MODULE_NAME,
+        disk_name,
+        lambda: cute.compile(
+            gemm.wrapper,
+            ptr(ab_dtype, a_ptr, 16),
+            ptr(ab_dtype, b_ptr, 16),
+            ptr(c_dtype, c_ptr, 16),
+            ptr(cutlass.Int32, tile_idx_ptr, 4),
+            ptr(cutlass.Int32, mn_limit_ptr, 4),
+            ptr(cutlass.Int32, token_id_ptr, 4),
+            ptr(cutlass.Int32, num_tiles_ptr, 4),
+            orig_m,
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            max_active_clusters=max_active_clusters,
+            stream=cuda.CUstream(stream),
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=key_files,
+        source_sha256=cached_source_sha256(key_files),
     )
     _gather_kernel_cache[cache_key] = compiled
     return compiled
@@ -325,7 +422,7 @@ def sm90_contiguous_gather_grouped_gemm_act_fusion(
             f"{x.dtype} -> {out.dtype}"
         )
     max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+        cluster_shape_mn[0] * cluster_shape_mn[1], x.device
     )
 
     a_ptr = x.data_ptr()
@@ -337,52 +434,53 @@ def sm90_contiguous_gather_grouped_gemm_act_fusion(
     num_tiles_ptr = num_non_exiting_tiles.data_ptr()
     if (a_ptr | b_ptr | c_ptr) % 16:
         raise ValueError("x, w1_weight and out must be 16-byte aligned")
-    stream = torch.cuda.current_stream(x.device).cuda_stream
+    with torch.cuda.device(x.device):
+        stream = torch.cuda.current_stream(x.device).cuda_stream
 
-    compiled = _get_compiled_gather_kernel(
-        orig_m=orig_m,
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_local_experts,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        c_ptr=c_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        token_id_ptr=token_id_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        ab_dtype=ab_dtype,
-        c_dtype=c_dtype,
-        tile_shape_mn=tile_shape_mn,
-        cluster_shape_mn=cluster_shape_mn,
-        topk=topk,
-        swizzle_size=swizzle_size,
-        raster_along_m=raster_along_m,
-        enable_pdl=enable_pdl,
-        activation_type=int(activation),
-        swiglu_alpha=float(swiglu_alpha),
-        swiglu_beta=float(swiglu_beta),
-        swiglu_limit=float(swiglu_limit),
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
-    )
+        compiled = _get_compiled_gather_kernel(
+            orig_m=orig_m,
+            permuted_m=permuted_m,
+            n=n,
+            k=k,
+            num_experts=num_local_experts,
+            a_ptr=a_ptr,
+            b_ptr=b_ptr,
+            c_ptr=c_ptr,
+            tile_idx_ptr=tile_idx_ptr,
+            mn_limit_ptr=mn_limit_ptr,
+            token_id_ptr=token_id_ptr,
+            num_tiles_ptr=num_tiles_ptr,
+            max_active_clusters=max_active_clusters,
+            stream=stream,
+            ab_dtype=ab_dtype,
+            c_dtype=c_dtype,
+            tile_shape_mn=tile_shape_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            topk=topk,
+            swizzle_size=swizzle_size,
+            raster_along_m=raster_along_m,
+            enable_pdl=enable_pdl,
+            activation_type=int(activation),
+            swiglu_alpha=float(swiglu_alpha),
+            swiglu_beta=float(swiglu_beta),
+            swiglu_limit=float(swiglu_limit),
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
 
-    compiled(
-        a_ptr,
-        b_ptr,
-        c_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        token_id_ptr,
-        num_tiles_ptr,
-        orig_m,
-        permuted_m,
-        n,
-        k,
-        num_local_experts,
-        stream,
-    )
+        compiled(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            token_id_ptr,
+            num_tiles_ptr,
+            orig_m,
+            permuted_m,
+            n,
+            k,
+            num_local_experts,
+            stream,
+        )
     return out

@@ -5,12 +5,19 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Literal, Optional, Tuple
 
 import torch
 
+from flashinfer.fused_moe.cute_dsl._cache_utils import (
+    cached_source_sha256,
+    canonical_cache_digest,
+)
 from flashinfer.moe_ep._compat import deprecated_aliases
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
     _CompiledMega,
@@ -21,6 +28,190 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
     resolve_gate_up_clamp,
     sym_zeros,
 )
+
+_MEGAMOE_DISK_MODULE_NAME = "blackwell_w4a16_megamoe"
+_REDUCE_DISK_MODULE_NAME = "blackwell_w4a16_megamoe_reduce"
+_MEGAMOE_KERNEL_CACHE: dict[tuple[int, str, str], Callable] = {}
+_REDUCE_KERNEL_CACHE: dict[tuple[int, str, str], Callable] = {}
+
+
+@functools.cache
+def _w4a16_megamoe_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted W4A16 MegaMoE kernels."""
+    pkg_dir = Path(__file__).resolve().parent
+    flashinfer_root = pkg_dir.parents[3]
+    pre_unif_dir = (
+        flashinfer_root / "moe_ep" / "kernels" / "cutedsl_megamoe" / "pre_unification"
+    )
+    blackwell_dir = flashinfer_root / "fused_moe" / "cute_dsl" / "blackwell"
+    files = (
+        pkg_dir / "frontend.py",
+        pkg_dir / "megamoe_kernel.py",
+        pkg_dir / "epilogue.py",
+        pkg_dir / "tmem_epilogue.py",
+        pkg_dir / "fc1_fc2_fuse_sched.py",
+        pkg_dir / "custom_ext.py",
+        pkg_dir / "dynamic_mainloop.py",
+        pkg_dir / "token_comm.py",
+        pkg_dir / "topk_reduce.py",
+        pkg_dir / "workspace.py",
+        blackwell_dir / "moe_w4a16_kernel.py",
+        blackwell_dir / "moe_w4a16_utils.py",
+        blackwell_dir / "moe_finalize.py",
+        blackwell_dir / "utils.py",
+        flashinfer_root / "fused_moe" / "cute_dsl" / "common" / "kernel_utils.py",
+        flashinfer_root / "moe_ep" / "batch_invariant" / "activation_variants.py",
+        flashinfer_root / "moe_ep" / "batch_invariant" / "device.py",
+        pre_unif_dir / "comm" / "sym_buffer.py",
+        pre_unif_dir / "comm" / "token_comm.py",
+        pre_unif_dir / "comm" / "flag_batch.py",
+        pre_unif_dir / "comm" / "ptx_helpers.py",
+        pre_unif_dir / "comm" / "iket_compat.py",
+        pre_unif_dir / "common" / "host_utils.py",
+        pre_unif_dir / "common" / "moe_utils.py",
+        pre_unif_dir / "common" / "megamoe_constants.py",
+        pre_unif_dir / "moe_nvfp4_swapab" / "contract.py",
+        pre_unif_dir / "moe_nvfp4_swapab" / "moe_persistent_scheduler.py",
+        pre_unif_dir / "moe_nvfp4_swapab" / "moe_utils.py",
+        pre_unif_dir / "moe_nvfp4_swapab" / "topk_reduce.py",
+    )
+    return tuple(str(path) for path in files)
+
+
+@functools.cache
+def _w4a16_megamoe_reduce_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted W4A16 MegaMoE reduce kernels."""
+    pkg_dir = Path(__file__).resolve().parent
+    flashinfer_root = pkg_dir.parents[3]
+    pre_unif_dir = (
+        flashinfer_root / "moe_ep" / "kernels" / "cutedsl_megamoe" / "pre_unification"
+    )
+    files = (
+        pkg_dir / "frontend.py",
+        pre_unif_dir / "moe_nvfp4_swapab" / "topk_reduce.py",
+        pre_unif_dir / "comm" / "token_comm.py",
+        pre_unif_dir / "common" / "megamoe_constants.py",
+        pre_unif_dir / "common" / "host_utils.py",
+    )
+    return tuple(str(path) for path in files)
+
+
+def _w4a16_megamoe_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    world_size: int,
+    num_tokens_per_rank: int,
+    num_topk: int,
+    num_total_experts: int,
+    hidden: int,
+    intermediate: int,
+    mma_tiler_mnk: Tuple[int, int, int],
+    cluster_shape_mnk: Tuple[int, int, int],
+    use_2cta_instrs: bool,
+    load_balance_mode: str,
+    group_hint: int,
+    force_static_sched: bool,
+    num_sched_stages: Optional[int],
+    flag_batch: int,
+    epi_flag_batch: Tuple[int, int],
+    in_kernel_fc2_reduce: bool,
+    token_back_mode: str,
+    gate_up_clamp: Optional[float],
+    apply_routing_weights_before_fc2: bool,
+    activation: str,
+    swiglu_alpha: Optional[float],
+    swiglu_beta: Optional[float],
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    batch_invariant: bool,
+    max_active_clusters: int,
+    has_reduced_output: bool,
+    has_fc1_norm_const: bool,
+    staging_spec: Optional[Tuple[torch.dtype, bool]],
+    fc1_weight_dtype: torch.dtype,
+    fc1_weight_sf_dtype: torch.dtype,
+    fc2_weight_dtype: torch.dtype,
+    fc2_weight_sf_dtype: torch.dtype,
+    compile_options: str,
+    use_ncu: bool,
+    has_direct_fp4_to_bf16_cvt: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every W4A16 MegaMoE codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "world_size": world_size,
+            "num_tokens_per_rank": num_tokens_per_rank,
+            "num_topk": num_topk,
+            "num_total_experts": num_total_experts,
+            "hidden": hidden,
+            "intermediate": intermediate,
+            "mma_tiler_mnk": mma_tiler_mnk,
+            "cluster_shape_mnk": cluster_shape_mnk,
+            "use_2cta_instrs": use_2cta_instrs,
+            "load_balance_mode": load_balance_mode,
+            "group_hint": group_hint,
+            "force_static_sched": force_static_sched,
+            "num_sched_stages": num_sched_stages,
+            "flag_batch": flag_batch,
+            "epi_flag_batch": epi_flag_batch,
+            "in_kernel_fc2_reduce": in_kernel_fc2_reduce,
+            "token_back_mode": token_back_mode,
+            "gate_up_clamp": gate_up_clamp,
+            "apply_routing_weights_before_fc2": apply_routing_weights_before_fc2,
+            "activation": activation,
+            "swiglu_alpha": swiglu_alpha,
+            "swiglu_beta": swiglu_beta,
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+            "batch_invariant": batch_invariant,
+            "max_active_clusters": max_active_clusters,
+            "has_reduced_output": has_reduced_output,
+            "has_fc1_norm_const": has_fc1_norm_const,
+            "staging_spec": staging_spec,
+            "fc1_weight_dtype": fc1_weight_dtype,
+            "fc1_weight_sf_dtype": fc1_weight_sf_dtype,
+            "fc2_weight_dtype": fc2_weight_dtype,
+            "fc2_weight_sf_dtype": fc2_weight_sf_dtype,
+            "compile_options": compile_options,
+            "use_ncu": use_ncu,
+            "has_direct_fp4_to_bf16_cvt": has_direct_fp4_to_bf16_cvt,
+        }
+    )
+    m, n, k = mma_tiler_mnk
+    cm, cn, _ = cluster_shape_mnk
+    return f"sm{arch_cap[0]}{arch_cap[1]}_t{m}x{n}x{k}_c{cm}x{cn}_{digest}"
+
+
+def _w4a16_megamoe_reduce_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    sm_arch: str,
+    hidden: int,
+    num_topk: int,
+    num_total_experts: int,
+    apply_routing_weights_before_fc2: bool,
+    batch_invariant: bool,
+    combined_dtype: torch.dtype,
+    output_dtype: torch.dtype,
+    scores_dtype: Optional[torch.dtype],
+    topk_idx_dtype: Optional[torch.dtype],
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every W4A16 MegaMoE reduce codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "sm_arch": sm_arch,
+            "hidden": hidden,
+            "num_topk": num_topk,
+            "num_total_experts": num_total_experts,
+            "apply_routing_weights_before_fc2": apply_routing_weights_before_fc2,
+            "batch_invariant": batch_invariant,
+            "combined_dtype": combined_dtype,
+            "output_dtype": output_dtype,
+            "scores_dtype": scores_dtype,
+            "topk_idx_dtype": topk_idx_dtype,
+        }
+    )
+    return f"sm{arch_cap[0]}{arch_cap[1]}_h{hidden}_k{num_topk}_{digest}"
 
 
 @deprecated_aliases(
@@ -435,22 +626,96 @@ class MegaMoEBf16Nvfp4Frontend:
         ensure_not_capturing("MegaMoE input specialization cute.compile")
         import cutlass.cute as cute
 
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16_utils import (
+            _HAS_DIRECT_FP4_TO_BF16_CVT,
+        )
+        from flashinfer.jit.cute_dsl_core import (
+            _get_compile_arch,
+            build_and_load_cute_dsl_kernel,
+        )
+        from flashinfer.utils import get_compute_capability
+
         c = self.config
-        sm_count = torch.cuda.get_device_properties(
-            torch.cuda.current_device()
-        ).multi_processor_count
-        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        kwargs = self._runtime_kwargs(inputs, mega)
-        if staging_key is not None:
-            # Typed null pointers are compile descriptors, never launch inputs.
-            kwargs["staging_inputs"] = self._staging_args(None, staging_key[:2])
-        kwargs["max_active_clusters"] = max(1, sm_count // cluster_size)
-        # Start with 61440 registers per CTA; the kernel redistributes this
-        # pool among the five warpgroup roles.
-        kwargs["options"] = "--ptxas-options='-maxrregcount=96'"
-        if c.enable_iket:
-            kwargs["options"] += " iket"
-        return cute.compile(mega.kernel, **kwargs)
+        device = inputs.activation.device
+        device_index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        with torch.cuda.device(device):
+            sm_count = torch.cuda.get_device_properties(
+                device_index
+            ).multi_processor_count
+            cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+            max_active_clusters = max(1, sm_count // cluster_size)
+            # Start with 61440 registers per CTA; the kernel redistributes this
+            # pool among the five warpgroup roles.
+            options = "--ptxas-options='-maxrregcount=96'"
+            if c.enable_iket:
+                options += " iket"
+            disk_name = _w4a16_megamoe_disk_kernel_name(
+                arch_cap=get_compute_capability(device),
+                world_size=c.world_size,
+                num_tokens_per_rank=c.num_tokens_per_rank,
+                num_topk=c.num_topk,
+                num_total_experts=c.num_total_experts,
+                hidden=c.hidden,
+                intermediate=c.intermediate,
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                load_balance_mode=c.load_balance_mode,
+                group_hint=c.group_hint or max_active_clusters,
+                force_static_sched=c.force_static_sched,
+                num_sched_stages=c.num_sched_stages,
+                flag_batch=c.flag_batch,
+                epi_flag_batch=c.epi_flag_batch,
+                in_kernel_fc2_reduce=c.in_kernel_fc2_reduce,
+                token_back_mode=c.token_back_mode,
+                gate_up_clamp=c.gate_up_clamp,
+                apply_routing_weights_before_fc2=c.apply_routing_weights_before_fc2,
+                activation=c.activation,
+                swiglu_alpha=c.swiglu_alpha,
+                swiglu_beta=c.swiglu_beta,
+                situ_beta=c.situ_beta,
+                situ_linear_beta=c.situ_linear_beta,
+                batch_invariant=c.batch_invariant,
+                max_active_clusters=max_active_clusters,
+                has_reduced_output=inputs.reduced_output is not None,
+                has_fc1_norm_const=inputs.fc1_norm_const is not None,
+                staging_spec=None if staging_key is None else staging_key[:2],
+                fc1_weight_dtype=inputs.fc1_weight.dtype,
+                fc1_weight_sf_dtype=inputs.fc1_weight_sf.dtype,
+                fc2_weight_dtype=inputs.fc2_weight.dtype,
+                fc2_weight_sf_dtype=inputs.fc2_weight_sf.dtype,
+                compile_options=options,
+                use_ncu=os.environ.get("MEGA_USE_NCU", "0") == "1",
+                has_direct_fp4_to_bf16_cvt=_HAS_DIRECT_FP4_TO_BF16_CVT,
+            )
+            mem_key = (device_index, _get_compile_arch(), disk_name)
+            compiled = _MEGAMOE_KERNEL_CACHE.get(mem_key)
+            if compiled is None:
+
+                def _compile_fn():
+                    kwargs = self._runtime_kwargs(inputs, mega)
+                    if staging_key is not None:
+                        # Typed null pointers are compile descriptors, never launch inputs.
+                        kwargs["staging_inputs"] = self._staging_args(
+                            None, staging_key[:2]
+                        )
+                    kwargs["max_active_clusters"] = max_active_clusters
+                    kwargs["options"] = options
+                    return cute.compile(mega.kernel, **kwargs)
+
+                key_files = _w4a16_megamoe_cache_key_files()
+                compiled = build_and_load_cute_dsl_kernel(
+                    _MEGAMOE_DISK_MODULE_NAME,
+                    disk_name,
+                    _compile_fn,
+                    extra_key_files=key_files,
+                    enable_tvm_ffi=False,
+                    source_sha256=cached_source_sha256(key_files),
+                )
+                _MEGAMOE_KERNEL_CACHE[mem_key] = compiled
+            return compiled
 
     def _staging_key(self, sources) -> tuple[torch.dtype, bool]:
         hidden, ids, _ = sources
@@ -782,19 +1047,68 @@ class MegaMoEBf16Nvfp4Frontend:
         )
         if self._reduce is None:
             ensure_not_capturing("top-k reducer cute.compile")
-            reducer = TopkReduce(
-                self.config.hidden,
-                self.config.num_topk,
-                CombineFormat.parse("bf16"),
-                sm_arch=get_cutedsl_target_arch(),
-                num_experts=self.config.num_total_experts,
-                batch_invariant=self.config.batch_invariant,
+            from flashinfer.jit.cute_dsl_core import (
+                _get_compile_arch,
+                build_and_load_cute_dsl_kernel,
             )
-            self._reduce = cute.compile(
-                reducer,
-                *args,
-                topk_indices=compact(topk_idx) if self.config.batch_invariant else None,
+            from flashinfer.utils import get_compute_capability
+
+            device = output.device
+            device_index = (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
             )
+            with torch.cuda.device(device):
+                sm_arch = get_cutedsl_target_arch()
+                disk_name = _w4a16_megamoe_reduce_disk_kernel_name(
+                    arch_cap=get_compute_capability(device),
+                    sm_arch=sm_arch,
+                    hidden=self.config.hidden,
+                    num_topk=self.config.num_topk,
+                    num_total_experts=self.config.num_total_experts,
+                    apply_routing_weights_before_fc2=(
+                        self.config.apply_routing_weights_before_fc2
+                    ),
+                    batch_invariant=self.config.batch_invariant,
+                    combined_dtype=combined.dtype,
+                    output_dtype=output.dtype,
+                    scores_dtype=(
+                        None
+                        if self.config.apply_routing_weights_before_fc2
+                        else scores.dtype
+                    ),
+                    topk_idx_dtype=(
+                        topk_idx.dtype if self.config.batch_invariant else None
+                    ),
+                )
+                mem_key = (device_index, _get_compile_arch(), disk_name)
+                compiled = _REDUCE_KERNEL_CACHE.get(mem_key)
+                if compiled is None:
+                    reducer = TopkReduce(
+                        self.config.hidden,
+                        self.config.num_topk,
+                        CombineFormat.parse("bf16"),
+                        sm_arch=sm_arch,
+                        num_experts=self.config.num_total_experts,
+                        batch_invariant=self.config.batch_invariant,
+                    )
+                    topk_indices_arg = (
+                        compact(topk_idx) if self.config.batch_invariant else None
+                    )
+                    key_files = _w4a16_megamoe_reduce_cache_key_files()
+                    compiled = build_and_load_cute_dsl_kernel(
+                        _REDUCE_DISK_MODULE_NAME,
+                        disk_name,
+                        lambda: cute.compile(
+                            reducer, *args, topk_indices=topk_indices_arg
+                        ),
+                        extra_key_files=key_files,
+                        enable_tvm_ffi=False,
+                        source_sha256=cached_source_sha256(key_files),
+                    )
+                    _REDUCE_KERNEL_CACHE[mem_key] = compiled
+                self._reduce = compiled
         self._reduce(
             *args,
             topk_indices=compact(topk_idx) if self.config.batch_invariant else None,
