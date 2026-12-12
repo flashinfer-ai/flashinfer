@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import platform
+import shutil
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -107,6 +109,13 @@ class FlashInferJITLogger(logging.Logger):
 
 
 logger = FlashInferJITLogger("flashinfer.jit")
+
+# Windows cannot remove or replace a DLL that is loaded, so the shared .so is
+# never swapped under a loader there and pinning is not needed.
+_CAN_PIN_LOADED_LIBRARIES = platform.system() != "Windows"
+# Pins of an older build are removed after this long. A process only needs its
+# pin between releasing the build lock and loading, which takes seconds.
+_STALE_PIN_SECONDS = 3600
 
 
 def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
@@ -312,7 +321,15 @@ class JitSpec(abc.ABC):
       not re-acquire that lock.
     - `load` loads the artifact that `build` produced. It may
       return an object retained in memory by `build` instead of
-      re-reading from disk.
+      re-reading from disk. It runs after the lock is released: loading
+      CUDA code can wait on queued GPU work, which may in turn wait on
+      another process that is blocked on the lock. For the same reason,
+      an artifact another process built while we waited for the lock is
+      detected under the lock with `is_compiled` and loaded with
+      `try_load` only after release.
+    - Another process may rebuild the artifact once the lock is released.
+      A spec whose `build` does not publish atomically must override
+      `_prepare_load` so that `load` still reads this process's build.
     """
 
     name: str
@@ -386,12 +403,40 @@ class JitSpec(abc.ABC):
 
         with FileLock(self.lock_path, thread_local=False):
             # Another process may have built the artifact while we waited.
+            # Only check for it here: loading it waits until after release.
+            if self._built_while_waiting():
+                loader = self._load_built_while_waiting
+            else:
+                self._timed_build()
+                loader = self._prepare_load()
+                if loader is None:
+                    return self.load()
+        return loader()
+
+    def _built_while_waiting(self) -> bool:
+        """Called under the lock: whether a valid artifact now exists. Must not load it."""
+        return self.is_compiled
+
+    def _load_built_while_waiting(self) -> Any:
+        cached = self.try_load()
+        if cached is not None:
+            return cached
+        # Invalidated or unloadable after the lock was released. This is rare,
+        # so rebuild and load under the lock rather than retry.
+        with FileLock(self.lock_path, thread_local=False):
             cached = self.try_load()
             if cached is not None:
                 return cached
-
             self._timed_build()
             return self.load()
+
+    def _prepare_load(self) -> Optional[Callable[[], Any]]:
+        """Called under the lock after build(); returns what to call after it.
+
+        Returning None loads while the lock is still held. The default loads
+        after release, which is safe when build() publishes atomically.
+        """
+        return self.load
 
     def _timed_build(self) -> None:
         started = time.perf_counter()
@@ -613,10 +658,63 @@ class JitSpecNvcc(JitSpec):
             )
         return None
 
+    def _built_while_waiting(self) -> bool:
+        # The .so existing does not make it fresh: ninja decides that in build().
+        return False
+
     def _build_and_load_jit_fallback(self) -> Any:
         with FileLock(self.lock_path, thread_local=False):
             self._timed_build()
-            return self.load()
+            loader = self._prepare_load()
+            if loader is None:
+                return self.load()
+        return loader()
+
+    def _prepare_load(self) -> Optional[Callable[[], Any]]:
+        # The linker writes the .so in place (GNU ld and gold unlink and
+        # recreate it), so after the lock is released another process can
+        # relink it while we load (#1467). Hard-link this build's inode to a
+        # private path and load that instead. The pin keeps the basename, so
+        # debuggers and profilers still show <name>.so, and it is not removed
+        # after loading, so the mapping is never shown as "(deleted)".
+        if not _CAN_PIN_LOADED_LIBRARIES:
+            return None
+        try:
+            pin = self._pin_library()
+        except OSError as e:
+            # e.g. EXDEV, or EPERM from fs.protected_hardlinks on a shared cache.
+            logger.debug(
+                "Cannot pin %s for loading (%s); loading it under the build lock.",
+                self.jit_library_path,
+                e,
+            )
+            return None
+        return functools.partial(self.load, pin)
+
+    def _pin_library(self) -> Path:
+        so = self.jit_library_path
+        st = os.stat(so)
+        pins = get_tmpdir() / "loaded" / self.name
+        key = f"{st.st_ino}-{st.st_mtime_ns}"
+        pin_dir = pins / key
+        pin = pin_dir / so.name
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        if not (pin.exists() and os.path.samefile(pin, so)):
+            tmp = pin_dir / f".{so.name}.{uuid.uuid4().hex}.tmp"
+            os.link(so, tmp)
+            os.replace(tmp, pin)
+        # Mark the pin as in use, so a process that rebuilds does not sweep it.
+        os.utime(pin_dir)
+        now = time.time()
+        for entry in pins.iterdir():
+            if entry.name == key:
+                continue
+            try:
+                if now - entry.stat().st_mtime > _STALE_PIN_SECONDS:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+        return pin
 
     def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
