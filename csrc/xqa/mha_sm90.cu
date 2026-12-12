@@ -454,7 +454,8 @@ __device__ void rescaleGemm1AccForNewRowMax_sync(uint32_t warpRank, ShmQWiseVec 
 template <typename DstHead>
 __device__ void finalizeAndWriteOut_sync(
     uint32_t warpRank, DstHead* dst, SharedMem::OutSwizzleBuf& swizzleBuf, Gemm1Acc& acc,
-    float xvoScale, ShmQWiseVec const& accColSum,
+    float xvoScale, ShmQWiseVec const& accColSum, ShmQWiseVec const& accColMax,
+    ShmQWiseVec const* attentionSinksVec,
     uint32_t nbKHeads /* only for final result in spec dec. set to 1 for workspace*/,
     uint32_t ctaNbValidTokens);
 #endif
@@ -1203,7 +1204,8 @@ __launch_bounds__(128 * 3)
                                    smem.gemm1AccColMax, nullptr);
 #else
           finalizeAndWriteOut_sync(warpRank, dst, smem.outSwizzleBuf(idxXBuf), acc, xvoScale,
-                                   smem.gemm1AccColSum, 1, ctaNbValidTokens);
+                                   smem.gemm1AccColSum, smem.gemm1AccColMax, nullptr, 1,
+                                   ctaNbValidTokens);
 #endif
         } else {
           uint32_t const outOffset =
@@ -1221,7 +1223,8 @@ __launch_bounds__(128 * 3)
                                              smem.gemm1AccColMax, attentionSinksVec, nbKHeads);
 #else
           finalizeAndWriteOut_sync(warpRank, dst, smem.outSwizzleBuf(idxXBuf), acc, xvoScale,
-                                   smem.gemm1AccColSum, nbKHeads, ctaNbValidTokens);
+                                   smem.gemm1AccColSum, smem.gemm1AccColMax, attentionSinksVec,
+                                   nbKHeads, ctaNbValidTokens);
 #endif
         }
       }
@@ -1500,9 +1503,13 @@ __launch_bounds__(128 * 3)
       if (attentionSinks != nullptr) {
         for (uint32_t i = 0; i < headsPerWarp; i++) {
           uint32_t const idxHead = wid + nbMathWarps * i;
-          float sink =
-              expf(attentionSinks[mha::min(idxHead, headGrpSize - 1) + idxHeadGrp * headGrpSize] -
-                   states[i].max);
+#if SPEC_DEC
+          // Rows are (q token, head) pairs: row idxHead belongs to head idxHead % headGrpSize.
+          uint32_t const idxSinkHead = idxHead % headGrpSize;
+#else
+          uint32_t const idxSinkHead = mha::min(idxHead, headGrpSize - 1);
+#endif
+          float sink = expf(attentionSinks[idxSinkHead + idxHeadGrp * headGrpSize] - states[i].max);
           states[i].sum += sink;
         }
       }
@@ -1758,41 +1765,119 @@ __device__ inline void warpGrpApplyMask(Gemm0Acc& acc, SpecDec const& specDec,
 #endif
                                         uint32_t cacheSeqLen, uint32_t idxTile, uint32_t warpRank) {
   constexpr uint32_t tileSize = gemm0CtaTileNbTokens;
-  static_assert(SPEC_Q_SEQ_LEN <= sizeof(MaskType) * 8, "not implemented");
-
-  assert(cacheSeqLen >= SPEC_Q_SEQ_LEN);
-  uint32_t const maskStartRow = cacheSeqLen - SPEC_Q_SEQ_LEN;
-  uint32_t const tileStartRow = tileSize * idxTile;
-  if (tileStartRow + tileSize < maskStartRow) {
-    return;
-  }
+  constexpr uint64_t fullMask = ~uint64_t{0};
+  static_assert(tileSize == sizeof(fullMask) * 8, "not implemented");
 
   uint32_t const idxInQuad = laneId() % 4;
   uint32_t const idxQuad = laneId() / 4;
+  uint32_t const tileStartRow = tileSize * idxTile;
 
+  if (specDec.params.mask == nullptr) {
+    // Fallback: no device-side mask available; synthesize a causal draft mask
+    // (legacy behavior).
+    static_assert(SPEC_Q_SEQ_LEN <= sizeof(MaskType) * 8, "not implemented");
+    // cacheSeqLen < SPEC_Q_SEQ_LEN is reachable via direct C++ callers; clamp
+    // instead of letting the uint32 subtraction underflow, which would make
+    // the early-exit below skip masking entirely in release builds.
+    uint32_t const maskStartRow = cacheSeqLen >= SPEC_Q_SEQ_LEN ? cacheSeqLen - SPEC_Q_SEQ_LEN : 0;
+    if (tileStartRow + tileSize < maskStartRow) {
+      return;
+    }
+#pragma unroll
+    for (uint32_t n = 0; n < acc.cols; n++) {
+#pragma unroll
+      for (uint32_t j = 0; j < GmmaAccCoreMat::cols; j++) {
+        uint32_t const col = GmmaAccCoreMat::cols * (4 * n + idxInQuad) + j;
+        uint32_t const maskCol = col / headGrpSize;
+        MaskType const bit_mask = (1ULL << (maskCol + 1)) - 1;
+
+#pragma unroll
+        for (uint32_t m = 0; m < acc.rows; m++) {
+#pragma unroll
+          for (uint32_t i = 0; i < GmmaAccCoreMat::rows; i++) {
+            uint32_t const row = gmma::instM * m + gmma::instM / 4 * warpRank + 8 * i + idxQuad;
+            uint32_t const globalRow = tileStartRow + row;
+            if (globalRow >= cacheSeqLen) {
+              acc(m, n)(i, j) = safeInitRowMax;
+              continue;
+            }
+            if (globalRow >= maskStartRow) {
+              uint32_t const maskRow = globalRow - maskStartRow;
+              if ((bit_mask >> maskRow) == 0) {
+                acc(m, n)(i, j) = safeInitRowMax;
+              }
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Runtime draft mask. SWAP_AB transposes gemm0: acc rows are KV positions
+  // inside the tile and acc columns are q heads, so the mask lookup direction
+  // is the opposite of the non-SWAP_AB version: each q token (column group)
+  // selects one TileMaskRow and the bit index is the KV row.
+  uint32_t const nbValidRows =
+      mha::min(tileStartRow < cacheSeqLen ? cacheSeqLen - tileStartRow : 0U, tileSize);
+  bool const ctaNeedEndMask = (nbValidRows < tileSize);
+  bool const ctaNeedSpecDecMask = specDec.needMask(idxTile, 0);
+#if SLIDING_WINDOW && !IS_SPEC_DEC_TREE
+  // The last q token in the CTA has the largest window begin: tok0WinBeg +
+  // (inputTokensPerCta - 1). tok0WinBeg is int32 and may be deeply negative.
+  bool const ctaNeedBegMask =
+      int64_t(tileStartRow) < int64_t(mha::max(0, tok0WinBeg)) + int64_t(inputTokensPerCta - 1);
+#else
+  constexpr bool ctaNeedBegMask = false;
+#endif
+  if (!(ctaNeedBegMask || ctaNeedEndMask || ctaNeedSpecDecMask)) {
+    return;
+  }
+  uint64_t const endMask =
+      ctaNeedEndMask ? (nbValidRows == 0 ? uint64_t{0} : fullMask >> (tileSize - nbValidRows))
+                     : fullMask;
+
+  uint32_t prevMaskCol = ~0U;
+  uint64_t colMask = fullMask;
 #pragma unroll
   for (uint32_t n = 0; n < acc.cols; n++) {
 #pragma unroll
     for (uint32_t j = 0; j < GmmaAccCoreMat::cols; j++) {
       uint32_t const col = GmmaAccCoreMat::cols * (4 * n + idxInQuad) + j;
-      uint32_t const maskCol = col / headGrpSize;
-      MaskType const bit_mask = (1ULL << (maskCol + 1)) - 1;
-
+      uint32_t const maskCol = col / headGrpSize;  // q token index inside the CTA
+      if (maskCol != prevMaskCol) {
+        prevMaskCol = maskCol;
+        bool const isQTokValid =
+            (headGrpSize * inputTokensPerCta == ctaNbQHeads) || (maskCol < inputTokensPerCta);
+        uint64_t specDecMask = fullMask;
+        if (isQTokValid && specDec.needMask(idxTile, maskCol)) {
+          auto const tileMaskRow = specDec.loadTileMaskRow(idxTile, maskCol);
+          specDecMask = reinterpret_cast<uint64_t const&>(tileMaskRow);
+        }
+#if SLIDING_WINDOW && !IS_SPEC_DEC_TREE
+        // KV rows before this q token's window begin (tok0WinBeg + maskCol)
+        // are masked out. Guard the 64-bit shift explicitly: the shift count
+        // may reach or exceed 64 and tok0WinBeg may be deeply negative.
+        int32_t const begNbMaskOut = int32_t(tok0WinBeg) - int32_t(tileStartRow) + int32_t(maskCol);
+        uint64_t const begMask =
+            begNbMaskOut <= 0
+                ? fullMask
+                : (begNbMaskOut >= int32_t(tileSize) ? uint64_t{0} : fullMask << begNbMaskOut);
+#else
+        uint64_t const begMask = fullMask;
+#endif
+        colMask = specDecMask & begMask & endMask;
+      }
+      if (colMask == fullMask) {
+        continue;
+      }
 #pragma unroll
       for (uint32_t m = 0; m < acc.rows; m++) {
 #pragma unroll
         for (uint32_t i = 0; i < GmmaAccCoreMat::rows; i++) {
           uint32_t const row = gmma::instM * m + gmma::instM / 4 * warpRank + 8 * i + idxQuad;
-          uint32_t const globalRow = tileStartRow + row;
-          if (globalRow >= cacheSeqLen) {
+          if ((colMask & (uint64_t{1} << row)) == 0) {
             acc(m, n)(i, j) = safeInitRowMax;
-            continue;
-          }
-          if (globalRow >= maskStartRow) {
-            uint32_t const maskRow = globalRow - maskStartRow;
-            if ((bit_mask >> maskRow) == 0) {
-              acc(m, n)(i, j) = safeInitRowMax;
-            }
           }
         }
       }
@@ -1883,9 +1968,14 @@ __device__ inline RegColWiseVec loadGmemColWiseVecWithDup(ShmQWiseVec const& gme
     uint32_t const baseOffset = (i * nbThrdsPerInstNBase + idx) * GmmaAccCoreMat::cols;
 #pragma unroll
     for (uint32_t j = 0; j < GmmaAccCoreMat::cols; j++) {
+#if SPEC_DEC
+      // Spec-dec columns are (q token, head) pairs: column c holds head c % (bound + 1).
+      ret[i][j] = gmemVec[(baseOffset + j) % (bound + 1)];
+#else
       // Clamp per element: `bound` is the max valid element index and the gmem vector holds only
       // bound+1 floats (< ShmQWiseVec::size). Padding lanes duplicate the last valid element.
       ret[i][j] = gmemVec[mha::min(baseOffset + j, bound)];
+#endif
     }
   }
   return ret;
@@ -2126,7 +2216,8 @@ __device__ inline void warpGrpApplyMask(Gemm0Acc& acc, SpecDec const& specDec,
     return;
   }
   static_assert(tileSize == 64, "not implemented");
-  auto const endMask = fullMask >> (tileSize - nbValidCols);
+  // Guard the 64-bit shift: nbValidCols may be 0.
+  uint64_t const endMask = nbValidCols == 0 ? uint64_t{0} : fullMask >> (tileSize - nbValidCols);
 
   uint32_t const idxInQuad = laneId() % 4;
   uint32_t const idxQuad = laneId() / 4;
@@ -2143,7 +2234,11 @@ __device__ inline void warpGrpApplyMask(Gemm0Acc& acc, SpecDec const& specDec,
                                    : SpecDec::TileMaskRow{~0U, ~0U};
 #if SLIDING_WINDOW && !IS_SPEC_DEC_TREE
       int32_t const begNbMaskOut = tok0NbMaskOut + int32_t(idxQTokInCta);
-      uint64_t const begMask = (begNbMaskOut > 0 ? fullMask << begNbMaskOut : fullMask);
+      // Guard the 64-bit shift as in the SWAP_AB path: the count may reach or exceed 64.
+      uint64_t const begMask =
+          begNbMaskOut <= 0
+              ? fullMask
+              : (begNbMaskOut >= int32_t(tileSize) ? uint64_t{0} : fullMask << begNbMaskOut);
 #else
       uint64_t const begMask = fullMask;
 #endif
@@ -2670,9 +2765,23 @@ __device__ inline void finalizeAndWriteOut_sync(
 template <typename DstHead>
 __device__ inline void finalizeAndWriteOut_sync(
     uint32_t warpRank, DstHead* dst, SharedMem::OutSwizzleBuf& swizzleBuf, Gemm1Acc& acc,
-    float xvoScale, ShmQWiseVec const& accRowSum,
+    float xvoScale, ShmQWiseVec const& accRowSum, ShmQWiseVec const& accRowMax,
+    ShmQWiseVec const* attentionSinksVec,
     uint32_t nbKHeads /* for spec dec. set to 1 for workspace*/, uint32_t ctaNbValidTokens) {
-  auto const regRowSum = loadShmRowWiseVecWithDup(warpRank, accRowSum);
+  auto regRowSum = loadShmRowWiseVecWithDup(warpRank, accRowSum);
+  if (attentionSinksVec != nullptr) {
+    // Rows are (q token, head) pairs: row r uses the sink of head r % headGrpSize.
+    auto const regRowMax = loadShmRowWiseVecWithDup(warpRank, accRowMax);
+    uint32_t const idxQuad = laneId() / 4;
+#pragma unroll
+    for (uint32_t m = 0; m < RegRowWiseVec::size; m++) {
+#pragma unroll
+      for (uint32_t i = 0; i < RegRowWiseVec::Elem::size; i++) {
+        uint32_t const r = gmma::instM * m + gmma::instM / 4 * warpRank + 8 * i + idxQuad;
+        regRowSum[m][i] += expf((*attentionSinksVec)[r % headGrpSize] - regRowMax[m][i]);
+      }
+    }
+  }
   auto const regOutScale = __frcp_rn(regRowSum) * xvoScale;
   rescaleAcc(acc, regOutScale);
 
