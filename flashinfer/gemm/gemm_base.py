@@ -843,16 +843,20 @@ def _check_cute_dsl_bf16_sm120_shape(a, b, out, bias) -> None:
     if bias is None:
         from .kernels.dense_bf16_gemm_direct import (
             default_tactic as direct_default_tactic,
+            is_direct_bf16_gemm_candidate_sm100,
         )
 
-        try:
-            direct_default_tactic(m, n, k)
-            return
-        except ValueError:
-            pass
+        # The same region the direct runner accepts in supports_inputs.
+        if is_direct_bf16_gemm_candidate_sm100(m, n):
+            try:
+                direct_default_tactic(m, n, k)
+                return
+            except ValueError:
+                pass
     raise ValueError(
         "The CuTeDSL low-M backend on SM120 needs N % 16 == 0 and K <= 16384 "
-        f"(warp Split-K, CuTe DSL >= 4.7) or no bias (direct); got N={n}, K={k}."
+        "(warp Split-K, CuTe DSL >= 4.7), or no bias with M <= 3 or M * N <= 4096 "
+        f"(direct); got M={m}, N={n}, K={k}."
     )
 
 
@@ -1137,7 +1141,8 @@ def mm_bf16(
         with at most 64 K tiles; requires CuTe DSL >= 4.7), and
         cluster Split-K otherwise. SM120 has no cluster Split-K (it needs
         tcgen05), so there it serves only the shapes direct or warp Split-K
-        accept. With autotuning, one call profiles the
+        accept, and needs 32-byte aligned A, B and out; shapes that only
+        direct serves (M <= 3 or M * N <= 4096) take no bias. With autotuning, one call profiles the
         available low-M kernels on every M <= 32 bucket; under ``"auto"`` a
         single large-M warm-up also tunes these buckets. The direct kernel is
         profiled only for M <= 3 or M * N <= 4096, and never with bias. The
@@ -9123,9 +9128,14 @@ def _cute_dsl_warp_splitk_mxfp8_gemm_runner(enable_pdl: bool):
                 return False
             a, b, *_ = inputs
             try:
-                validate_tactic(
-                    MxFp8WarpSplitKTactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
-                )
+                # The SMEM bound is the device's.
+                with torch.cuda.device(a.device):
+                    validate_tactic(
+                        MxFp8WarpSplitKTactic(*tactic),
+                        a.shape[0],
+                        b.shape[1],
+                        a.shape[1],
+                    )
             except (TypeError, ValueError):
                 return False
             return True

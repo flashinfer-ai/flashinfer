@@ -740,6 +740,19 @@ def _skip_unless_runnable(backend: str) -> None:
         )
 
 
+def test_mm_bf16_cute_dsl_sm120_rejects_unserved_shape():
+    """On SM120 a shape beyond the warp Split-K K bound and outside the direct
+    M x N region fails the requirement instead of reaching dispatch."""
+    _skip_unless_runnable("cute-dsl")
+    if not is_sm120a_supported(torch.device("cuda")):
+        pytest.skip("SM120 has its own cute-dsl shape check.")
+    # K = 32768 is 256 K tiles (warp Split-K takes at most 64); M * N > 4096.
+    a = torch.randn(32, 32768, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(256, 32768, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="on SM120"):
+        mm_bf16(a, b.T, backend="cute-dsl")
+
+
 def _record_pdl_launches(monkeypatch, backend: str) -> list:
     """Record the pdl flag of every kernel launch of a backend with PDL."""
     from flashinfer.gemm import gemm_base
