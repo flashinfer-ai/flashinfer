@@ -488,6 +488,7 @@ def _run_raw_oracle(
     tactic=None,
     capture_graph=False,
     fc2_act_scale_k=K64,
+    expected_row_store=None,
     activation="swiglu",
     unfinalized=False,
     weights_before_fc2=False,
@@ -691,7 +692,10 @@ def _run_raw_oracle(
             # forward_unfinalized() leaves no staged workspace; it runs on the
             # layer default.
             workspace = layer._staged_workspace or layer._workspace
-            token_comm = workspace._frontend._mega.kernel.token_comm
+            kernel = workspace._frontend._mega.kernel
+            if expected_row_store is not None:
+                assert kernel.epilogue._fc2_row_stores is expected_row_store
+            token_comm = kernel.token_comm
             assert token_comm.pull_batch == tactic.get("dispatch_pull_batch", 1)
             assert token_comm.pull_rotate == tactic.get("dispatch_pull_rotate", False)
             assert token_comm.compact_pull_buffer == tactic.get(
@@ -1190,6 +1194,10 @@ def test_moe_ep_sm90_pull_mxfp4_offset_m_boundary(
     [
         (256, (128, 32, 256), False, False, "cross_rank", 8, False),
         (256, (256, 64, 256), True, False, "sparse_owner", 8, False),
+        # Exercise the single-stage scale read and release, then a stage
+        # wrap with a full token tile and a partial second tile.
+        (256, (256, 80, 256), False, False, "cross_rank", 81, True),
+        (1280, (256, 64, 256), False, False, "cross_rank", 65, True),
         (7168, (256, 64, 256), False, False, "cross_rank", 8, False),
         (7168, (256, 64, 256), False, True, "cross_rank", 8, False),
         # K256 N72/N80 token tiles: 100 rows per expert fill one tile and part of
@@ -1222,6 +1230,76 @@ def test_moe_ep_sm90_pull_mxfp4_local_optimizations_independent_oracle(
         routing_pattern,
         tactic=tactic,
     )
+
+
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize(
+    "width,cluster,pairs,rows,scale_k,row_store",
+    [
+        (64, (2, 1, 1), False, 65, 128, True),
+        (64, (1, 2, 1), True, 129, 64, True),
+        (80, (1, 2, 1), True, 161, 128, True),
+        (80, (1, 2, 1), True, 161, 128, False),
+        (128, (2, 1, 1), False, 129, 64, True),
+        (128, (1, 2, 1), True, 383, 64, True),
+        (128, (2, 1, 1), False, 129, 128, True),
+        (128, (1, 2, 1), True, 383, 128, True),
+    ],
+)
+def test_mxfp4_folded_k256_row_store(
+    monkeypatch, width, cluster, pairs, rows, scale_k, row_store
+):
+    """Cover full and partial FC2 passes, split pairs, and explicit opt-out."""
+    import sys
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "HIDDEN", 1536)
+    monkeypatch.setattr(module, "INTERMEDIATE", 512)
+    monkeypatch.setattr(module, "TOKENS_PER_RANK", rows)
+    tactic = dict(
+        _fused_tactic(),
+        mma_tiler_mnk=(256, width, 256),
+        cluster_shape_mnk=cluster,
+        fc1_store_offload=False,
+        fc1_early_done_publish=True,
+        tail_split_pairs=pairs,
+        fc2_row_store=row_store,
+    )
+    _run_raw_oracle(
+        "cross_rank",
+        tactic=tactic,
+        fc2_act_scale_k=scale_k,
+        expected_row_store=row_store,
+    )
+
+
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("width", (16, 32))
+@pytest.mark.parametrize("hidden,rows", [(256, 1), (1536, 65)])
+def test_mxfp4_decode_k256_fc1_pipeline(monkeypatch, width, hidden, rows):
+    """Cover a single K stage and reuse after the AB stage ring wraps."""
+    import sys
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "HIDDEN", hidden)
+    monkeypatch.setattr(module, "INTERMEDIATE", 512)
+    monkeypatch.setattr(module, "TOKENS_PER_RANK", rows)
+    tactic = dict(
+        _fused_tactic(),
+        mma_tiler_mnk=(256, width, 256),
+        active_dispatch_warps=2,
+        fold_producer_warps=False,
+        group_hint=1 << 20,
+        num_sched_stages=1,
+        load_balance_mode="atomic_counter",
+        warpgroup_reg_budget=(184, 96, 48),
+        early_cta_exit=True,
+        dispatch_choose_unroll=0,
+        dispatch_count_loop=True,
+    )
+    _run_raw_oracle("cross_rank", tactic=tactic, fc2_act_scale_k=128)
 
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
