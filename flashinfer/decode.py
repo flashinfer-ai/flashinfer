@@ -5827,7 +5827,12 @@ def xqa_batch_decode_with_kv_cache(
         output scale factor for fp8 output.
 
     mask : Optional[torch.Tensor] = None
-        draft-block attention mask for xqa speculative decoding.
+        draft-block attention mask for xqa speculative decoding, required when
+        ``q_len_per_req > 1``: a contiguous ``torch.uint16`` tensor with one packed
+        row per query token, ``[batch_size, q_len_per_req, mask_size_per_row]``
+        (``[total_q_tokens, mask_size_per_row]`` with ragged Q), where
+        ``mask_size_per_row = ((q_len_per_req + 31) // 32) * 2``. See
+        :func:`flashinfer.xqa.xqa` for the bit layout.
 
     kv_cache_sf : Optional[torch.Tensor] = None
         KV cache scaling factors. Must be provided when an NVFP4 KV cache is used.
