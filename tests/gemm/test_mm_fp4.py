@@ -697,6 +697,92 @@ def test_mm_fp4_per_token_alpha_auto_misaligned_n_raises():
         )
 
 
+def _at_byte_offset(x, offset):
+    """x's bytes placed `offset` bytes past a 256-byte boundary inside a larger
+    buffer: contiguous, with x's shape, dtype and values."""
+    raw = x.contiguous().view(torch.uint8).reshape(-1)
+    buf = torch.zeros(raw.numel() + 512, dtype=torch.uint8, device=x.device)
+    start = -buf.data_ptr() % 256 + offset
+    placed = buf[start : start + raw.numel()]
+    placed.copy_(raw)
+    return placed.view(x.dtype).view(x.shape)
+
+
+@pytest.mark.parametrize("fp4_type", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+@pytest.mark.parametrize("offset", [4, 8])
+def test_mm_fp4_cute_dsl_rejects_misaligned_block_scales(fp4_type, scale, offset):
+    """A block-scale tensor that does not start on a 16-byte boundary is refused
+    under backend="cute-dsl": its kernels read the scales from the address
+    rounded down to 16 bytes and returned a wrong output. The same bytes at a
+    16-byte aligned offset give the same output as the quantizer's tensor."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    m, n, k = 64, 256, 512
+    torch.manual_seed(0)
+    use_nvfp4 = fp4_type == "nvfp4"
+    if use_nvfp4:
+        _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    else:
+        a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+        b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+        a_fp4, a_s = mxfp4_quantize(a)
+        b_fp4, b_s = mxfp4_quantize(b)
+        alpha = None
+
+    def run(a_scale, b_scale):
+        return mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_scale,
+            b_scale.T,
+            alpha,
+            torch.bfloat16,
+            None,
+            block_size=16 if use_nvfp4 else 32,
+            backend="cute-dsl",
+            use_nvfp4=use_nvfp4,
+        )
+
+    def placed(off):
+        if scale == "a_descale":
+            return _at_byte_offset(a_s, off), b_s
+        return a_s, _at_byte_offset(b_s, off)
+
+    with pytest.raises(ValueError, match="16-byte aligned a_descale and b_descale"):
+        run(*placed(offset))
+    torch.testing.assert_close(run(*placed(16)), run(a_s, b_s), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+def test_mm_fp4_auto_per_token_alpha_rejects_misaligned_block_scales(scale):
+    """Only cute-dsl serves a per-token alpha, so backend="auto" has no backend
+    for a block-scale tensor off a 16-byte boundary and raises instead of
+    misreading it."""
+    _skip_unless_per_token_alpha_gpu()
+    m, n, k = 64, 256, 512
+    torch.manual_seed(0)
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if scale == "a_descale":
+        a_s = _at_byte_offset(a_s, 8)
+    else:
+        b_s = _at_byte_offset(b_s, 8)
+    per_token_alpha = alpha.float().reshape(1).expand(m).contiguous()
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            per_token_alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            backend="auto",
+            use_nvfp4=True,
+        )
+
+
 # The untuned low-M selector routes these shapes through the cluster split-K
 # kernel (<= 20 weight tiles with an 8/16-wide token tile -> 4 K slices; long K
 # -> 2 slices). Its epilogue applies the per-token alpha after the FP32
