@@ -74,8 +74,8 @@ GEMM2_RASTER_ALONG_MS: Tuple[bool, ...] = (False, True)
 
 DEFAULT_SM90_MOE_TACTIC = (
     128,
-    ((128, 64), 1),
-    ((128, 64), (1, 1), False),
+    ((128, 128), 1),
+    ((128, 128), (1, 1), False),
 )
 
 
