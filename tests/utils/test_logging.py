@@ -16,6 +16,7 @@ limitations under the License.
 
 import os
 import sys
+import logging
 import tempfile
 import json
 from enum import Enum
@@ -122,7 +123,7 @@ class TestAPILogging:
     """Test suite for FlashInfer API logging infrastructure."""
 
     @pytest.fixture(autouse=True)
-    def setup_and_teardown(self):
+    def setup_and_teardown(self, monkeypatch):
         """Reset environment and reimport logging module for each test."""
         env_keys = [
             "FLASHINFER_LOGLEVEL",
@@ -130,6 +131,17 @@ class TestAPILogging:
             "FLASHINFER_DUMP_DIR",
         ]
         original_env = {key: os.environ.get(key) for key in env_keys}
+        if sys.platform == "win32":
+            # Windows refuses to delete an open file: close the API logger's
+            # file handler before a test deletes its log file.
+            unlink = Path.unlink
+
+            def close_then_unlink(path, missing_ok=False):
+                for handler in logging.getLogger("flashinfer.api").handlers:
+                    handler.close()
+                unlink(path, missing_ok=missing_ok)
+
+            monkeypatch.setattr(Path, "unlink", close_then_unlink)
 
         yield
 
