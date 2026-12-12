@@ -85,7 +85,7 @@ void softmax(TensorView workspace_buffer, TensorView logits, TensorView output,
 void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorView> maybe_indices,
                           bool deterministic, Optional<TensorView> maybe_seed_arr,
                           uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
-                          uint64_t offset_val) {
+                          uint64_t offset_val, Optional<TensorView> maybe_logprobs) {
   CHECK_INPUT(logits);
   CHECK_DIM(2, logits);  // logits: (batch_size, vocab_size)
   CHECK_MAYBE_INPUT_TYPES(maybe_indices, dl_int32, dl_int64);
@@ -93,6 +93,14 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
   const auto rng_strides =
       validate_seed_offset_tensors(maybe_seed_arr, maybe_offset_arr, logits, output.size(0));
 
+  if (maybe_logprobs.has_value()) {
+    const auto& logprobs = maybe_logprobs.value();
+    CHECK_INPUT(logprobs);
+    CHECK_DIM(1, logprobs);
+    CHECK_DEVICE(logprobs, logits);
+    TVM_FFI_ICHECK_EQ(logprobs.dtype(), dl_float32);
+    TVM_FFI_ICHECK_EQ(logprobs.size(0), output.size(0));
+  }
   unsigned int batch_size = output.size(0);
   unsigned int vocab_size = logits.size(1);
 
@@ -100,19 +108,24 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
   auto stream = get_stream(logits.device());
 
   DISPATCH_DLPACK_IDTYPE_TO_CTYPE(output.dtype(), IdType, [&] {
-    cudaError_t status = sampling::SamplingFromLogits<float, IdType>(
-        static_cast<float*>(logits.data_ptr()), static_cast<IdType*>(output.data_ptr()),
-        maybe_indices.has_value() ? static_cast<IdType*>(maybe_indices.value().data_ptr())
-                                  : nullptr,
-        batch_size, vocab_size, deterministic,
-        maybe_seed_arr.has_value() ? static_cast<uint64_t*>(maybe_seed_arr.value().data_ptr())
-                                   : nullptr,
-        seed_val,
-        maybe_offset_arr.has_value() ? static_cast<uint64_t*>(maybe_offset_arr.value().data_ptr())
+    DISPATCH_BOOL(maybe_logprobs.has_value(), RETURN_LOGPROB, [&] {
+      cudaError_t status = sampling::SamplingFromLogits<float, IdType, RETURN_LOGPROB>(
+          static_cast<float*>(logits.data_ptr()), static_cast<IdType*>(output.data_ptr()),
+          maybe_indices.has_value() ? static_cast<IdType*>(maybe_indices.value().data_ptr())
+                                    : nullptr,
+          batch_size, vocab_size, deterministic,
+          maybe_seed_arr.has_value() ? static_cast<uint64_t*>(maybe_seed_arr.value().data_ptr())
                                      : nullptr,
-        offset_val, stream, rng_strides.seed, rng_strides.offset);
-    TVM_FFI_ICHECK(status == cudaSuccess)
-        << "SamplingFromLogits failed with error code " << cudaGetErrorString(status);
+          seed_val,
+          maybe_offset_arr.has_value() ? static_cast<uint64_t*>(maybe_offset_arr.value().data_ptr())
+                                       : nullptr,
+          offset_val, stream, rng_strides.seed, rng_strides.offset,
+          maybe_logprobs.has_value() ? static_cast<float*>(maybe_logprobs.value().data_ptr())
+                                     : nullptr);
+      TVM_FFI_ICHECK(status == cudaSuccess)
+          << "SamplingFromLogits failed with error code " << cudaGetErrorString(status);
+      return true;
+    });
     return true;
   });
 }

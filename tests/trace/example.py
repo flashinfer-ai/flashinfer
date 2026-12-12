@@ -2823,6 +2823,7 @@ with contextlib.suppress(Exception):
     flashinfer.sampling_from_probs(_sp_probs)
 with contextlib.suppress(Exception):
     flashinfer.sampling_from_logits(_sp_logits)
+    flashinfer.sampling_from_logits(_sp_logits, return_logprob=True)
 with contextlib.suppress(Exception):
     flashinfer.min_p_sampling_from_probs(_sp_probs, 0.1)
 with contextlib.suppress(Exception):
