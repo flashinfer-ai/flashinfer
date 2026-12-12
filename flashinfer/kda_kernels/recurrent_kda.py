@@ -100,6 +100,11 @@ _T1_FAST_PATH_HEADS = 12
 _T1_FAST_PATH_HEAD_DIM = 128
 _T1_FAST_PATH_LOWER_BOUND = -5.0
 
+# Base alignment (bytes) the compiled one-warp and grouped kernels assume for
+# their tensors; the launch refuses a less aligned data pointer.
+_ONE_WARP_ASSUMED_ALIGN = 32
+_GROUPED_ASSUMED_ALIGN = 16
+
 
 @functools.cache
 def _t1_fast_path_dummy_params(device_index: int):
@@ -134,11 +139,12 @@ def _t1_fast_path_mode(
     ssm_state_indices,
     num_spec_tokens,
     num_accepted_tokens,
-    output,
     initial_state_source,
     beta_is_logit,
 ):
-    """Return "raw", "precomputed", or None when not eligible."""
+    """Return "raw", "precomputed", or None when not eligible. A caller output
+    does not decide eligibility: the dispatch writes it in place or through a
+    compact buffer (``_launch_output``)."""
     H = _T1_FAST_PATH_HEADS
     K = _T1_FAST_PATH_HEAD_DIM
     if os.environ.get("FLASHINFER_KDA_T1_FAST_PATH", "1") != "1":
@@ -206,12 +212,6 @@ def _t1_fast_path_mode(
             return None
         if dt_bias.numel() != H * K or not dt_bias.is_contiguous():
             return None
-    if output is not None and (
-        output.dtype != torch.bfloat16
-        or output.shape != (B, 1, H, K)
-        or not output.is_contiguous()
-    ):
-        return None
     if get_compute_capability(q.device) not in ((10, 0), (10, 3), (10, 7)):
         return None
     if not is_cuda_version_at_least("12.8"):
@@ -1002,7 +1002,7 @@ def _get_grouped_compiled(
 
         def dyn(t, ld):
             return from_dlpack(
-                t, assumed_align=16, enable_tvm_ffi=True
+                t, assumed_align=_GROUPED_ASSUMED_ALIGN, enable_tvm_ffi=True
             ).mark_layout_dynamic(leading_dim=ld)
 
         def compile_fn():
@@ -1183,7 +1183,7 @@ def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS, state_dtype=cute.BFloat16):
         return cute.runtime.make_fake_compact_tensor(
             dtype,
             shape,
-            assumed_align=32,
+            assumed_align=_ONE_WARP_ASSUMED_ALIGN,
             stride_order=tuple(reversed(range(len(shape)))),
         )
 
@@ -1922,6 +1922,76 @@ def _run_flash_kda_decode(
     module.run(*common_args, int(beta_is_logit), _current_raw_stream(q.device))
 
 
+def _caller_output_refusal(
+    output: torch.Tensor,
+    shapes: tuple,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> ValueError:
+    """The error for a caller ``output`` of another shape (``shapes`` lists the
+    accepted ones), dtype or device: it is refused, never silently replaced by
+    a new tensor."""
+    return ValueError(
+        f"output must be a {dtype} tensor of shape "
+        f"{' or '.join(str(list(shape)) for shape in shapes)} on {device}, "
+        f"got a {output.dtype} tensor of shape {list(output.shape)} on "
+        f"{output.device}"
+    )
+
+
+def _one_warp_writes(out: torch.Tensor) -> bool:
+    """The one-warp kernel declares its output compact (``_make_compile_inputs``)
+    with symbolic batch and head counts: it writes ``out`` in place when the
+    (head, value) strides are ``(V, 1)``, the stride of every other dimension
+    longer than 1 is a multiple of V (not necessarily the compact one), and the
+    base is aligned."""
+    V = out.shape[-1]
+    return (
+        tuple(out.stride()[-2:]) == (V, 1)
+        and all(
+            stride % V == 0
+            for size, stride in zip(out.shape[:-2], out.stride()[:-2], strict=True)
+            if size > 1
+        )
+        and out.data_ptr() % _ONE_WARP_ASSUMED_ALIGN == 0
+    )
+
+
+def _grouped_writes(out: torch.Tensor) -> bool:
+    """The grouped kernel addresses its packed ``[1, tokens, HV, V]`` output as
+    compact from an aligned base."""
+    return out.is_contiguous() and out.data_ptr() % _GROUPED_ASSUMED_ALIGN == 0
+
+
+def _launch_output(out: torch.Tensor, writes_in_place: bool, zero: bool = False):
+    """The buffer a kernel launch writes for ``out``, and the tensor to copy it
+    into after the launch: ``(out, None)`` when the kernel addresses ``out``'s
+    layout, else a compact buffer of its shape (zeroed when the kernel leaves
+    rows unwritten) and ``out``."""
+    if writes_in_place:
+        return out, None
+    make = torch.zeros if zero else torch.empty
+    return make(out.shape, dtype=out.dtype, device=out.device), out
+
+
+def _finish_caller_output(
+    out_buf: torch.Tensor,
+    caller_output: Optional[torch.Tensor],
+    copy_back: bool,
+    batched_shape: Optional[tuple],
+) -> torch.Tensor:
+    """The batched spec-decode result: the caller's batched ``output`` itself
+    (with the packed result copied into it when it had no packed view), or
+    else the packed result in the batched shape."""
+    if caller_output is not None:
+        if copy_back:
+            caller_output.copy_(out_buf.view(caller_output.shape))
+        return caller_output
+    if batched_shape is not None:
+        return out_buf.reshape(*batched_shape)  # varargs parse faster than a tuple
+    return out_buf
+
+
 def run_recurrent_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2028,6 +2098,11 @@ def run_recurrent_kda(
             ``cu_seqlens``, or ``[B, 1+S, HV, V]`` for batched spec decode
             (``num_spec_tokens=S`` without ``cu_seqlens``). Must be
             pre-allocated for CUDA graph capture; auto-allocated if ``None``.
+            The dtype is that of ``q``; another shape, dtype or device raises
+            ``ValueError``. The result always lands in it, from the kernel a
+            contiguous output would get: a layout that kernel cannot address
+            (e.g. a token window ``buf[:, :T]``) is written through a compact
+            buffer that is then copied into it.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded directly from this pool instead of from
@@ -2111,6 +2186,26 @@ def run_recurrent_kda(
         if lower_bound >= 0.0:
             raise ValueError("lower_bound must be negative")
 
+    # One acceptance rule for a caller output on every route, the T=1 fast
+    # path included, checked before any kernel runs; the route's kernel then
+    # writes it in place or through a compact buffer copied into it.
+    if output is not None:
+        out_shapes: tuple[tuple[int, ...], ...]
+        if num_spec_tokens is None:
+            out_shapes = ((B, T, HV, V),)
+        elif cu_seqlens is not None:
+            num_seqs = cu_seqlens.shape[0] - 1
+            out_shapes = ((1, num_seqs * (1 + num_spec_tokens), HV, V),)
+        else:  # batched [B, 1+S, ...], or its packed [1, B*(1+S), ...] form
+            T_spec = 1 + num_spec_tokens
+            out_shapes = ((B, T_spec, HV, V), (1, B * T_spec, HV, V))
+        if (
+            output.shape not in out_shapes
+            or output.dtype != q.dtype
+            or output.device != device
+        ):
+            raise _caller_output_refusal(output, out_shapes, q.dtype, device)
+
     if (
         T == 1
         and H == HV == _T1_FAST_PATH_HEADS
@@ -2136,14 +2231,17 @@ def run_recurrent_kda(
                 ssm_state_indices,
                 num_spec_tokens,
                 num_accepted_tokens,
-                output,
                 initial_state_source,
                 beta_is_logit,
             )
         )
         is not None
     ):
-        o = output if output is not None else q.new_empty((B, 1, H, V))
+        # The T=1 kernel writes compact [B, H, V] rows.
+        if output is None:
+            o, o_into = q.new_empty((B, 1, H, V)), None
+        else:
+            o, o_into = _launch_output(output, output.is_contiguous())
         if fast_path_mode == "raw":
             fp_a_log, fp_dt_bias = A_log, dt_bias.view(-1)
         else:
@@ -2161,6 +2259,8 @@ def run_recurrent_kda(
             o.view(B, H, V),
             precomputed_gate=(fast_path_mode == "precomputed"),
         )
+        if o_into is not None:
+            o = o_into.copy_(o)
         return o, None
 
     if (initial_state_source is None) != (initial_state_indices is None):
@@ -2197,7 +2297,11 @@ def run_recurrent_kda(
         )
 
     # Batched spec-decode shim: auto-converts [B,T,...] to packed [1,B*T,...] format.
-    _batched_spec_B = None
+    batched_out_shape = None
+    # The caller's batched output, returned as given; copy_back when it has no
+    # packed view and the kernels write a packed buffer instead.
+    caller_output = None
+    copy_back = False
     if num_spec_tokens is not None and cu_seqlens is None:
         T_spec = 1 + num_spec_tokens
         if T_spec != T:
@@ -2214,8 +2318,9 @@ def run_recurrent_kda(
                 "initial_state must have at least B*(1+num_spec_tokens) slots "
                 "when batched spec decode auto-generates ssm_state_indices"
             )
-        _batched_spec_B = B  # save original B for output reshape
-        # Reshape [B, T, ...] -> [1, B*T, ...] -- pure view, no copy
+        batched_out_shape = (B, T_spec, HV, V)  # restored on the output
+        # Reshape [B, T, ...] -> [1, B*T, ...]: a view of contiguous inputs
+        # (a copy of these read-only inputs otherwise)
         q = q.reshape(1, B * T_spec, H, K)
         k = k.reshape(1, B * T_spec, H, K)
         v = v.reshape(1, B * T_spec, HV, V)
@@ -2230,9 +2335,17 @@ def run_recurrent_kda(
             ssm_state_indices = torch.arange(
                 B * T_spec, dtype=torch.int32, device=device
             ).reshape(B, T_spec)
-        # Output pre-allocation: reshape caller-provided output if shape matches
-        if output is not None and output.shape == (B, T_spec, HV, V):
-            output = output.reshape(1, B * T_spec, HV, V)
+        # The kernels write the packed output with one token stride. A batched
+        # caller output whose batch stride is not 1+S token strides (e.g. a
+        # token window buf[:, :1+S]) has no packed view: it is written through
+        # a packed buffer and copied back at return.
+        if output is not None and output.shape != (1, B * T_spec, HV, V):
+            caller_output = output
+            try:
+                output = output.view(1, B * T_spec, HV, V)
+            except RuntimeError:
+                copy_back = True
+                output = torch.empty(1, B * T_spec, HV, V, device=device, dtype=q.dtype)
         # Update B, T to reflect packed format
         B, T = 1, B * T_spec
 
@@ -2304,12 +2417,7 @@ def run_recurrent_kda(
         if num_spec_tokens is not None:
             # The grouped-CTA kernel defines padded and orphan output positions,
             # so reuse the caller buffer without a separate zero-fill launch.
-            if (
-                output is not None
-                and output.shape == (1, N * NUM_TOKENS, HV, V)
-                and output.dtype == q.dtype
-                and output.device == device
-            ):
+            if output is not None:
                 out_buf = output
             else:
                 out_buf = torch.empty(
@@ -2317,12 +2425,7 @@ def run_recurrent_kda(
                 )
         else:
             zero_padded_output = use_one_warp and K == 128 and v.shape[1] == N
-            if (
-                output is not None
-                and output.shape == v.shape
-                and output.dtype == q.dtype
-                and output.device == device
-            ):
+            if output is not None:
                 # D128 one-warp writes inactive rows itself. D64 one-warp still
                 # needs the fill; the grouped path defines every output slot.
                 if use_one_warp and not zero_padded_output:
@@ -2380,12 +2483,7 @@ def run_recurrent_kda(
             state = initial_state
         else:
             state = initial_state.contiguous()
-        if (
-            output is not None
-            and output.shape == (B, 1, HV, V)
-            and output.dtype == q.dtype
-            and output.device == device
-        ):
+        if output is not None:
             out_buf = output
         else:
             out_buf = torch.empty(B, 1, HV, V, device=device, dtype=q.dtype)
@@ -2442,11 +2540,17 @@ def run_recurrent_kda(
     frozen_v = v
     frozen_g = g
     frozen_beta = beta
-    frozen_out = out_buf
     frozen_cu_seqlens = cu_seqlens_i32
     frozen_ssi = ssi
     frozen_num_accepted_tokens = num_accepted_tokens_i32
     auto_unbounded_softplus = auto_unbounded_softplus_candidate and NUM_TOKENS == 1
+    # The Cake kernels write a contiguous output. A caller output of another
+    # layout is written through a compact buffer when a Cake variant runs, so
+    # its layout does not move the call to the CuTe kernels.
+    cake_out, cake_into = out_buf, None
+    if backend == "cake" or auto_unbounded_softplus:
+        cake_out, cake_into = _launch_output(out_buf, out_buf.is_contiguous())
+    frozen_out = cake_out
     if (
         (backend == "cake" or auto_unbounded_softplus)
         and NUM_TOKENS == 1
@@ -2498,9 +2602,9 @@ def run_recurrent_kda(
                 (grid_seqs * beta_strides[0], beta_strides[0], beta_strides[2]),
                 storage_offset=beta.storage_offset(),
             )
-            out_strides = out_buf.stride()
+            out_strides = cake_out.stride()
             frozen_out = torch.as_strided(
-                out_buf,
+                cake_out,
                 (1, grid_seqs, HV, V),
                 (
                     grid_seqs * out_strides[0],
@@ -2508,7 +2612,7 @@ def run_recurrent_kda(
                     out_strides[2],
                     out_strides[3],
                 ),
-                storage_offset=out_buf.storage_offset(),
+                storage_offset=cake_out.storage_offset(),
             )
             g_strides = g.stride()
             frozen_g = g.as_strided(
@@ -2623,8 +2727,11 @@ def run_recurrent_kda(
             lower_bound=lower_bound if lower_bound is not None else 0.0,
             beta_is_logit=beta_is_logit,
         )
-        if _batched_spec_B is not None:
-            out_buf = out_buf.reshape(_batched_spec_B, 1 + num_spec_tokens, HV, V)
+        if cake_into is not None:
+            cake_into.copy_(cake_out)
+        out_buf = _finish_caller_output(
+            out_buf, caller_output, copy_back, batched_out_shape
+        )
         return (out_buf, state if output_final_state else None)
 
     if dt_bias is not None and dt_bias.ndim != 1:
@@ -2657,6 +2764,12 @@ def run_recurrent_kda(
             HAS_NAT,
             1 if state.dtype == torch.float32 else 0,
         )
+        # Rows the kernel does not write were zero-filled above (D64 packed).
+        out_one_warp, out_into = _launch_output(
+            out_buf,
+            _one_warp_writes(out_buf),
+            zero=cu_seqlens_i32 is not None and not zero_padded_output,
+        )
         compiled(
             q,
             k,
@@ -2668,7 +2781,7 @@ def run_recurrent_kda(
             initial_state_indices.to(torch.int32).contiguous()
             if initial_state_indices is not None
             else dc["i32_1"],
-            out_buf,
+            out_one_warp,
             A_log if A_log is not None else dc["f32_1"],
             dt_bias if dt_bias is not None else dc["f32_1"],
             cu_seqlens_i32 if cu_seqlens_i32 is not None else dc["i32_1"],
@@ -2678,6 +2791,8 @@ def run_recurrent_kda(
             1e-6,
             lower_bound if lower_bound is not None else 0.0,
         )
+        if out_into is not None:
+            out_into.copy_(out_one_warp)
     else:
         # Normalize both dense and indexed calls to the grouped kernel's packed
         # token axis. Only a non-contiguous gate requires materialization.
@@ -2688,7 +2803,12 @@ def run_recurrent_kda(
         if not g_grouped.is_contiguous():
             g_grouped = g_grouped.contiguous()
         beta_grouped = beta.reshape(1, -1, HV)
+        # A caller output of another layout (a token or head window) is
+        # written through a compact buffer and copied into it after the launch.
         out_grouped = out_buf.reshape(1, -1, HV, V)
+        out_grouped, out_into = _launch_output(
+            out_grouped, _grouped_writes(out_grouped)
+        )
 
         # The grouped kernel always uses packed sequence metadata. Cache the
         # identity forms needed by dense standard decode and optional sources.
@@ -2788,13 +2908,15 @@ def run_recurrent_kda(
             float(lower_bound if lower_bound is not None else 0.0),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
+        if out_into is not None:
+            out_into.copy_(out_grouped)
 
     if cu_seqlens_i32 is None and copy_back_indices is not None:
         initial_state[copy_back_indices] = state
 
-    # Reshape output back to [B, T, HV, V] for batched spec decode
-    if _batched_spec_B is not None:
-        T_spec = 1 + num_spec_tokens
-        out_buf = out_buf.reshape(_batched_spec_B, T_spec, HV, V)
+    # Batched spec decode: back to [B, T, HV, V], into the caller's output
+    out_buf = _finish_caller_output(
+        out_buf, caller_output, copy_back, batched_out_shape
+    )
 
     return (out_buf, state if output_final_state else None)
