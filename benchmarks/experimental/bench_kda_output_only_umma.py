@@ -129,6 +129,8 @@ def main():
     )
     p.add_argument("--json", default=None)
     a = p.parse_args()
+    if a.iters < 1 or a.rounds < 1:
+        p.error("--iters and --rounds must be positive")
     arms = ["wy", "recurrent", "auto", "umma"] if a.mode == "dense" else ["wy", "umma"]
     points = []
     print(f"mode={a.mode} H={a.heads} emit={a.emit}  CUPTI cold-L2 median us")
@@ -156,12 +158,15 @@ def main():
                 assert err <= max(tol, 2e-2 * ref_max), (T, B, err)
             raw = {be: [] for be in arms}
             orders = []
-            per_round = max(1, a.iters // a.rounds)
             for rnd in range(a.rounds):
+                # split --iters exactly: the first iters % rounds rounds take one extra
+                n = a.iters // a.rounds + (1 if rnd < a.iters % a.rounds else 0)
+                if n == 0:
+                    continue
                 order = arms if rnd % 2 == 0 else arms[::-1]
                 orders.append(list(order))
                 for be in order:
-                    raw[be] += t_samples(lambda be=be: run(be), per_round)
+                    raw[be] += t_samples(lambda be=be: run(be), n)
             row = {}
             for be in arms:
                 row[be] = float(np.median(raw[be]))
