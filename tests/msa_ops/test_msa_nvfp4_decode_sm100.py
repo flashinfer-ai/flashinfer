@@ -205,8 +205,15 @@ def _build_inputs(
     topk=TOPK,
     num_kv_heads=NUM_KV_HEADS,
     num_qo_heads=NUM_QO_HEADS,
+    recipe_scales=(),
 ):
-    """One decode step against a planar NVFP4 page pool, vLLM's layout."""
+    """One decode step against a planar NVFP4 page pool, vLLM's layout.
+
+    ``recipe_scales`` names the operands (``"k"``, ``"v"``) quantized with the
+    standard NVFP4 recipe, ``global_scale = amax / (6 * 448)``, which puts the
+    largest block scale at the top of the e4m3 range; the others use the fixed
+    global scales, whose block scales stay near 1.
+    """
     generator = torch.Generator(device=device).manual_seed(seed)
     seqused_k = torch.tensor(seq_lengths, dtype=torch.int32, device=device)
     assert int(seqused_k.numel()) == batch
@@ -247,8 +254,16 @@ def _build_inputs(
         device=device,
         dtype=torch.float32,
     )
-    packed_k, sf_k = _quantize_nvfp4(keys.to(torch.bfloat16), K_GLOBAL_SCALE)
-    packed_v, sf_v = _quantize_nvfp4(values.to(torch.bfloat16), V_GLOBAL_SCALE)
+
+    def global_scale(x, operand, fixed):
+        if operand not in recipe_scales:
+            return fixed
+        return float(x.to(torch.bfloat16).float().abs().max()) / (6.0 * 448.0)
+
+    k_global_scale = global_scale(keys, "k", K_GLOBAL_SCALE)
+    v_global_scale = global_scale(values, "v", V_GLOBAL_SCALE)
+    packed_k, sf_k = _quantize_nvfp4(keys.to(torch.bfloat16), k_global_scale)
+    packed_v, sf_v = _quantize_nvfp4(values.to(torch.bfloat16), v_global_scale)
     k_data.copy_(packed_k)
     v_data.copy_(packed_v)
     k_scale.copy_(sf_k)  # linear
@@ -302,8 +317,8 @@ def _build_inputs(
         seqlen_q=1,
         causal=True,
         softmax_scale=HEAD_DIM**-0.5,
-        k_global_scale=K_GLOBAL_SCALE,
-        v_global_scale=V_GLOBAL_SCALE,
+        k_global_scale=k_global_scale,
+        v_global_scale=v_global_scale,
     )
 
 
@@ -1515,6 +1530,131 @@ def test_a_non_causal_decode_step(rows, backend, route, monkeypatch):
     _assert_peer(
         _call_on(backend, inputs, monkeypatch, route=route), _reference(inputs)
     )
+
+
+def _recipe_scale_params():
+    params = []
+    for tp, qo, kv in TP_GEOMETRIES:
+        for rows in (_NON_CAUSAL_ROWS, _NON_CAUSAL_ROWS * 6):
+            for causal in (True, False):
+                for backend, route in bodies_for(
+                    rows, causal=causal, num_qo_heads=qo, num_kv_heads=kv
+                ):
+                    for operand in ("k", "v"):
+                        params.append(
+                            pytest.param(
+                                qo,
+                                kv,
+                                rows,
+                                causal,
+                                backend,
+                                route,
+                                operand,
+                                id=f"tp{tp}-b{len(rows)}-causal{int(causal)}"
+                                f"-{backend}-{operand}",
+                            )
+                        )
+    return params
+
+
+@sm100_only
+@pytest.mark.parametrize(
+    "num_qo_heads, num_kv_heads, rows, causal, backend, route, operand",
+    _recipe_scale_params(),
+)
+def test_block_scales_up_to_the_e4m3_maximum(
+    num_qo_heads, num_kv_heads, rows, causal, backend, route, operand, monkeypatch
+):
+    """Regression: an e2m1 code times a block scale must not clip at 448.
+
+    With the standard NVFP4 recipe the largest block scale is 448, so a
+    dequantized element reaches 6 * 448 = 2688. The C++ bodies stage K and V
+    as e4m3 MMA operands, and converting with ``satfinite`` clipped every
+    element of a block whose scale exceeds 448 / 6 (rel_fro ~0.6 against the
+    reference). The fixed global scales of the other tests keep every block
+    scale near 1 and never reach that range.
+    """
+    inputs = _build_inputs(
+        len(rows),
+        rows,
+        torch.device("cuda"),
+        seed=31,
+        num_kv_heads=num_kv_heads,
+        num_qo_heads=num_qo_heads,
+        recipe_scales=(operand,),
+    )
+    inputs["causal"] = causal
+    scales = inputs[f"{operand}_scale"].view(torch.float8_e4m3fn).float()
+    assert float(scales.max()) > 448.0 / 6.0
+    _assert_peer(
+        _call_on(backend, inputs, monkeypatch, route=route), _reference(inputs)
+    )
+
+
+@sm100_only
+@pytest.mark.parametrize(
+    "num_qo_heads, num_kv_heads",
+    [pytest.param(qo, kv, id=f"tp{tp}") for tp, qo, kv in TP_GEOMETRIES],
+)
+def test_a_masked_future_token_cannot_move_an_earlier_query(
+    num_qo_heads, num_kv_heads, monkeypatch
+):
+    """Regression: the e4m3 headroom shift is chosen from visible tokens only.
+
+    With ``seqlen_q > 1`` and causal masking, the last KV token of a request is
+    past the causal limit of every query row but the last. Raising that token's
+    block scales to 448 must leave those rows bit-for-bit unchanged. When the
+    scale scan read every token up to the request's length, it raised the shift
+    of their CTAs to 3, and visible elements that fall below e4m3's normal range
+    after the shift were staged on its coarser subnormal grid. The block scales
+    are divided by 16 (the global scales multiplied by 16) so that most visible
+    elements are in that range.
+    """
+    seqlen_q = 4
+    # At most 16 blocks per request, so every block -- including the one that
+    # holds the last token -- is selected for every query row.
+    rows = [2048, 1500, 300, 129, 5]
+    inputs = _build_inputs(
+        len(rows),
+        rows,
+        torch.device("cuda"),
+        seed=37,
+        num_kv_heads=num_kv_heads,
+        num_qo_heads=num_qo_heads,
+    )
+    inputs["q"] = inputs["q"].repeat_interleave(seqlen_q, dim=0).contiguous()
+    inputs["q2k_indices"] = (
+        inputs["q2k_indices"].repeat_interleave(seqlen_q, dim=1).contiguous()
+    )
+    inputs["seqlen_q"] = seqlen_q
+    inputs["causal"] = True
+    for operand in ("k", "v"):
+        scale = inputs[f"{operand}_scale"]
+        small = scale.view(torch.float8_e4m3fn).float() / 16.0
+        scale.copy_(small.to(torch.float8_e4m3fn).view(torch.uint8))
+        inputs[f"{operand}_global_scale"] *= 16.0
+
+    # seqlen_q 4 is outside the CuTe-DSL geometry and the pinned envelope, so
+    # the production route reaches the parametric family.
+    before = _call_on(PARAMETRIC, inputs, monkeypatch, route="auto")
+
+    e4m3_max = 0x7E  # 448
+    tokens = torch.arange(SCALE_DIM, device=inputs["q"].device)
+    for request, seq in enumerate(rows):
+        page = int(inputs["page_table"][request, (seq - 1) // PAGE_SIZE])
+        token = (seq - 1) % PAGE_SIZE
+        inputs["k_scale"][page, :, token, :] = e4m3_max
+        row, col = _swizzled_scale_position(torch.full_like(tokens, token), tokens)
+        inputs["v_scale"][page, :, row, col] = e4m3_max
+    after = _call_on(PARAMETRIC, inputs, monkeypatch, route="auto")
+
+    earlier = torch.arange(after.shape[0], device=after.device) % seqlen_q
+    earlier = earlier < seqlen_q - 1
+    # The last row of each request sees the token, so the edit did land ...
+    assert not torch.equal(after[~earlier], before[~earlier])
+    # ... and the rows it is masked for did not move.
+    mismatched = int((after[earlier] != before[earlier]).sum())
+    assert mismatched == 0, f"{mismatched} elements of the earlier rows moved"
 
 
 _MIXED_ROWS = [9000, 130, 8500, 256, 9000, 300, 8192, 1]
