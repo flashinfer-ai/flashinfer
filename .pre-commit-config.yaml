@@ -15,7 +15,7 @@
 # For linting consider using CI.
 # These manifest-authenticated generated sources must remain byte-exact.
 # Keep imported selective TopK CuTe DSL kernels byte-faithful to their source.
-files: ^(?!(?:flashinfer/moe_ep/kernels/flashinfer/bf16_rank_major/src/|csrc/cake_fmha/|flashinfer/experimental/attn_scores/kernels/selective_topk/))
+files: ^(?!(?:flashinfer/experimental/qsa_ptx/ptx/|flashinfer/moe_ep/kernels/flashinfer/bf16_rank_major/src/|csrc/cake_fmha/|flashinfer/experimental/attn_scores/kernels/selective_topk/))
 
 # Provider exports and manifest-sealed generated kernels keep their source bytes.
 # Maintained adapters under moe_ep/shims/ remain checked.
