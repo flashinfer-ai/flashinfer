@@ -16,6 +16,8 @@
 // sm_90a "large" (Cake): CTAs of 384 threads, one per SM, over one query row, or over the union
 // of the keys of up to eight rows of a request. By shape:
 // - request: up to eight rows share an exact key bitmap for tables of up to 128 pages;
+// - full_request: on wide tables, up to eight heads can share an entire request's
+//   keys. At 16 heads, quad_tail can split seven rows into four and three;
 // - group (from 128 rows, at most 16 heads): 4 rows (else 2) of a request share their keys;
 //   group_split also splits a group's keys over a cooperative grid;
 // - pair: 2 rows share keys on short tables. Seven-row verification can
@@ -113,6 +115,8 @@ const Limits& LoadLimits(int device) {
       {reinterpret_cast<const void*>(SDSA_KERNEL(cluster)), kSmemCluster},
       {reinterpret_cast<const void*>(SDSA_KERNEL(csplit16)), kSmemCsplit},
       {reinterpret_cast<const void*>(cake_group::device::kernel_kf_cake_request), kSmemGroup},
+      {reinterpret_cast<const void*>(cake_pair::device::kernel_kf_cake_full_request), kSmemPlain},
+      {reinterpret_cast<const void*>(cake_pair::device::kernel_kf_cake_quad_tail), kSmemPlain},
       {reinterpret_cast<const void*>(SDSA_KERNEL(group)), kSmemGroup},
       {reinterpret_cast<const void*>(SDSA_KERNEL(group_split)), kSmemGroup},
   };
@@ -322,11 +326,22 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     return;
   }
   if (WidePair(query, kv_cache, positions, block_table)) {
+    // A single 64-head tile covers every row on the small shards.
+    if (nh <= 8 && rows >= 5 && B >= cake_pair::device::kFullMinBatch &&
+        B <= cake_pair::device::kFullMaxBatch) {
+      launch(cake_pair::device::kernel_kf_cake_full_request, R, kThreads, kSmemPlain, 0, 1);
+      return;
+    }
     // Four rows fit the 64-head tile. Fold two or four waves of pairs
     // into one or two waves of groups; leave partial waves on the mixed grid.
     const bool even_waves =
         (R > cake_pair::device::kSecondWave && R <= 4 * cake_pair::device::kPairSms) ||
         R > cake_pair::device::kFourthWave;
+    if (nh == 16 && rows == 7 && B >= cake_pair::device::kPartialQuadMinBatch &&
+        B <= cake_pair::device::kFullMaxBatch) {
+      launch(cake_pair::device::kernel_kf_cake_quad_tail, R, kThreads, kSmemPlain, 0, 1);
+      return;
+    }
     if (nh <= 16 && rows % 4 == 0 && even_waves) {
       launch(cake_pair::device::kernel_kf_cake_quad, R, kThreads, kSmemPlain, 0, 1);
       return;
