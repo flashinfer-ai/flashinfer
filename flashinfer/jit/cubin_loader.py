@@ -112,6 +112,16 @@ def download_file(
 
     import requests  # type: ignore[import-untyped]
 
+    # Fast-path before acquiring the cross-process file lock when URL downloads are disabled.
+    if not os.path.exists(source) and os.getenv("FLASHINFER_NO_DOWNLOAD"):
+        if (
+            expected_sha256 is not None
+            and load_cubin(destination, expected_sha256) is not None
+        ):
+            return True
+        logger.info(f"FLASHINFER_NO_DOWNLOAD is set — skipping download of {source}")
+        return False
+
     if session is None:
         session = requests.Session()
 

@@ -25,7 +25,7 @@ import functools
 import logging
 import math
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from cutlass.cute.typing import Float32, Int32
 
@@ -149,6 +149,68 @@ def get_cute_dsl_fmha_blockscaled_kernel(
     return _load_from_artifact(variant_name, gpu_arch, enable_tvm_ffi=enable_tvm_ffi)
 
 
+@functools.cache
+def _resolve_cute_dsl_fmha_blockscaled_kernel(
+    gpu_arch: str,
+    qk_mode: str,
+    v_dtype: torch.dtype,
+    o_dtype: torch.dtype,
+    H_q: int,
+    H_k: int,
+    D: int,
+    is_causal: bool,
+    with_lse: bool,
+    use_skip_softmax: bool,
+    enable_pdl: bool,
+    device: torch.device,
+    p_exp_mode: str,
+    has_window_left: bool,
+    has_window_right: bool,
+    has_window: bool,
+) -> Any:
+    try:
+        if has_window:
+            # The artifact name has no window axis, so only its traced
+            # no-window/causal-right-bound signatures are safe to load.
+            raise RuntimeError(
+                "windowed block-scaled DSL FMHA variants are not exported"
+            )
+        return get_cute_dsl_fmha_blockscaled_kernel(
+            gpu_arch,
+            qk_mode,
+            v_dtype,
+            o_dtype,
+            D,
+            is_causal,
+            is_persistent=False,
+            enable_tvm_ffi=True,
+            with_lse=with_lse,
+            enable_skip_softmax=use_skip_softmax,
+            use_pdl=enable_pdl,
+            p_exp_mode=p_exp_mode,
+        )
+    except (RuntimeError, FileNotFoundError) as e:
+        logger.info(
+            f"Block-scaled DSL FMHA cubin unavailable ({e}); JIT-compiling the kernel."
+        )
+        return compile_cute_dsl_fmha_blockscaled_kernel(
+            qk_mode,
+            v_dtype,
+            o_dtype,
+            H_q,
+            H_k,
+            D,
+            is_causal,
+            with_lse,
+            use_skip_softmax,
+            enable_pdl,
+            device,
+            p_exp_mode=p_exp_mode,
+            has_window_left=has_window_left,
+            has_window_right=has_window_right,
+        )
+
+
 def cute_dsl_fmha_blockscaled_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -208,50 +270,24 @@ def cute_dsl_fmha_blockscaled_prefill(
         skip_softmax_threshold_scale_factor is not None
         and skip_softmax_threshold_scale_factor > 0
     )
-    kernel_fn = None
-    try:
-        if window_left != -1 or window_right != -1:
-            # The artifact name has no window axis, so only its traced
-            # no-window/causal-right-bound signatures are safe to load.
-            raise RuntimeError(
-                "windowed block-scaled DSL FMHA variants are not exported"
-            )
-        kernel_fn = get_cute_dsl_fmha_blockscaled_kernel(
-            _get_gpu_arch(q.device),
-            qk_mode,
-            v.dtype,
-            o.dtype,
-            D,
-            is_causal,
-            is_persistent=False,
-            enable_tvm_ffi=True,
-            with_lse=lse is not None,
-            enable_skip_softmax=use_skip_softmax,
-            use_pdl=enable_pdl,
-            p_exp_mode=p_exp_mode,
-        )
-    except (RuntimeError, FileNotFoundError) as e:
-        logger.info(
-            f"Block-scaled DSL FMHA cubin unavailable ({e}); JIT-compiling the kernel."
-        )
-        kernel_fn = None
-    if kernel_fn is None:
-        kernel_fn = compile_cute_dsl_fmha_blockscaled_kernel(
-            qk_mode,
-            v.dtype,
-            o.dtype,
-            H_q,
-            H_k,
-            D,
-            is_causal,
-            lse is not None,
-            use_skip_softmax,
-            enable_pdl,
-            q.device,
-            p_exp_mode=p_exp_mode,
-            has_window_left=window_left != -1,
-            has_window_right=is_causal or window_right != -1,
-        )
+    kernel_fn = _resolve_cute_dsl_fmha_blockscaled_kernel(
+        _get_gpu_arch(q.device),
+        qk_mode,
+        v.dtype,
+        o.dtype,
+        H_q,
+        H_k,
+        D,
+        is_causal,
+        lse is not None,
+        use_skip_softmax,
+        enable_pdl,
+        q.device,
+        p_exp_mode,
+        window_left != -1,
+        is_causal or window_right != -1,
+        window_left != -1 or window_right != -1,
+    )
 
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(D)
