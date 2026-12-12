@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 import torch
+
+# p2p_split: join the cross-NUMA forwarder after the K2 finalizer instead of
+# before it (MEGA_SPLIT_LATE_FORWARDER_JOIN=0 restores the old order).
+_LATE_FORWARDER_JOIN = os.environ.get("MEGA_SPLIT_LATE_FORWARDER_JOIN", "1") != "0"
 
 
 def _check_cuda(result: tuple[Any, ...], operation: str) -> tuple[Any, ...]:
@@ -106,6 +111,18 @@ class NativeGreenContextResources:
         num_comm_streams: int = 4,
         device: Optional[int] = None,
     ) -> "NativeGreenContextResources":
+        from .driver_caps import driver_cuda_version, hybrid_sm_split_available
+
+        if not hybrid_sm_split_available():
+            version = driver_cuda_version()
+            raise RuntimeError(
+                "the GIN-ring hybrid (nvshmem_hybrid) needs four Green "
+                "Contexts from the CUDA 13.1 structured SM split "
+                "(cuDevSmResourceSplit); this driver reports CUDA "
+                f"{version // 1000}.{version % 1000 // 10}. Use p2p_split "
+                "(the cross-NUMA default without --comm_backend) or a driver "
+                ">= 13.1."
+            )
         from cuda.bindings import driver as cuda
         from cuda.core import Device, SMResourceOptions
 
@@ -265,6 +282,84 @@ class NativeGreenContextResources:
         self._closed = True
 
 
+def pdl_toggle(env_name: str, default: bool) -> bool:
+    """Parse a boolean PDL env override (auto/empty -> default, 0/false/off -> False, 1/true/on -> True)."""
+    raw = os.environ.get(env_name, "").strip().lower()
+    if not raw or raw == "auto":
+        return default
+    if raw in ("0", "false", "off"):
+        return False
+    if raw in ("1", "true", "on"):
+        return True
+    raise ValueError(f"{env_name}={raw!r}: expected auto, 0/1, false/true, or off/on")
+
+
+def has_pdl_graph_api() -> bool:
+    from cuda.bindings import driver as cuda
+
+    return (
+        hasattr(cuda, "CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC")
+        and hasattr(cuda.CUgraphDependencyType, "CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC")
+    )
+
+
+def upgrade_graph_edges_to_pdl(
+    graph: Any,
+    nodes: Any,
+    node_funcs: dict[int, int],
+    src_funcs: set[int],
+    dst_funcs: Optional[set[int]],
+    tag: str,
+    upgraded_pairs: Optional[set[tuple[int, int]]] = None,
+) -> int:
+    """Upgrade direct KernelNode -> KernelNode graph edges matching src_funcs -> dst_funcs to PDL."""
+    if not src_funcs or not has_pdl_graph_api():
+        return 0
+    from cuda.bindings import driver as cuda
+
+    if upgraded_pairs is None:
+        upgraded_pairs = set()
+    edge = cuda.CUgraphEdgeData()
+    edge.type = cuda.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+    edge.from_port = cuda.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+    edge.to_port = 0
+    upgraded = 0
+    for dst_node in nodes:
+        df = node_funcs.get(int(dst_node))
+        if df is None:
+            continue
+        if dst_funcs is not None and df not in dst_funcs:
+            continue
+        _, _, dn = _check_cuda(
+            cuda.cuGraphNodeGetDependencies(dst_node, 0),
+            f"pdl dep count ({tag})",
+        )
+        if dn == 0:
+            continue
+        parents, _, _ = _check_cuda(
+            cuda.cuGraphNodeGetDependencies(dst_node, dn),
+            f"pdl deps ({tag})",
+        )
+        for parent in parents:
+            pf = node_funcs.get(int(parent))
+            if pf is None or pf not in src_funcs:
+                continue
+            pair = (int(parent), int(dst_node))
+            if pair in upgraded_pairs:
+                continue
+            _check_cuda(
+                cuda.cuGraphRemoveDependencies(graph, [parent], [dst_node], None, 1),
+                f"pdl remove ({tag})",
+            )
+            _check_cuda(
+                cuda.cuGraphAddDependencies(graph, [parent], [dst_node], [edge], 1),
+                f"pdl add ({tag})",
+            )
+            upgraded_pairs.add(pair)
+            upgraded += 1
+    return upgraded
+
+
 @dataclass
 class NativeGreenContextGraph:
     """A native CUDA Graph with K1/K2 nodes bound to disjoint contexts."""
@@ -278,7 +373,69 @@ class NativeGreenContextGraph:
     _owns_green_contexts: bool
     _launch_ready: torch.cuda.Event
     _launch_done: torch.cuda.Event
+    _compiled_kernels: tuple[Any, ...]
+    _post_graph_k3: Optional[Callable[[], None]]
+    _binding_receipts: tuple[dict, ...] = ()
     _closed: bool = False
+    # p2p_split cross-NUMA transport (transport.xnuma.XnumaTransport) or None.
+    _xnuma: Optional[Any] = None
+    _xnuma_t0_pf: Optional[tuple[int, int]] = None
+    _xnuma_fused_k3_out_addr: int = 0
+    _overlap_sender: bool = False
+
+    @staticmethod
+    def _library_kernels(compiled_kernels: tuple[Any, ...]) -> dict[int, Any]:
+        """Map captured CUfunctions to context-independent CUkernels.
+
+        Keep the compiled owners on the graph: a CUkernel is valid only while
+        its CUlibrary remains loaded. CUDA-dialect executors alone do not
+        retain/expose all of this information through kernel_functions.
+        """
+        from cuda.bindings import driver as cuda
+
+        kernels = {}
+        libraries = set()
+        for compiled in compiled_kernels:
+            library = cuda.CUlibrary(int(compiled.library))
+            if int(library) in libraries:
+                continue
+            libraries.add(int(library))
+            (count,) = _check_cuda(
+                cuda.cuLibraryGetKernelCount(library), "cuLibraryGetKernelCount"
+            )
+            (handles,) = _check_cuda(
+                cuda.cuLibraryEnumerateKernels(count, library),
+                "cuLibraryEnumerateKernels",
+            )
+            for kernel in handles:
+                (function,) = _check_cuda(
+                    cuda.cuKernelGetFunction(kernel), "cuKernelGetFunction"
+                )
+                kernels[int(function)] = kernel
+        return kernels
+
+    @staticmethod
+    def _bind_kernel(params, function, kernel, context, device) -> None:
+        from cuda.bindings import driver as cuda
+
+        # The original function's launch attributes are not graph parameters.
+        # Preserve them when selecting a CUkernel in another context.
+        for name in (
+            "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES",
+            "CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT",
+        ):
+            attribute = getattr(cuda.CUfunction_attribute, name)
+            (value,) = _check_cuda(
+                cuda.cuFuncGetAttribute(attribute, function), "cuFuncGetAttribute"
+            )
+            _check_cuda(
+                cuda.cuKernelSetAttribute(attribute, value, kernel, device),
+                "cuKernelSetAttribute",
+            )
+        # With a non-null func, CUDA ignores ctx and uses func's context.
+        params.func = cuda.CUfunction(0)
+        params.kern = kernel
+        params.ctx = context
 
     @staticmethod
     def _function_handles(executor: Any) -> set[int]:
@@ -301,6 +458,8 @@ class NativeGreenContextGraph:
         k2_executor: Any,
         k2_drain_executor: Optional[Any],
         k3_executor: Optional[Any],
+        compiled_kernels: tuple[Any, ...],
+        compiled_role_owners: dict,
         launch_k1: Callable[[], None],
         launch_k2: Callable[[], None],
         launch_k2_drain: Optional[Callable[[], None]],
@@ -314,6 +473,13 @@ class NativeGreenContextGraph:
         k2_grid_blocks: Optional[int] = None,
         green_resources: Optional[NativeGreenContextResources] = None,
         device: Optional[int] = None,
+        xnuma: Optional[Any] = None,
+        early_forwarder: bool = False,
+        overlap_sender: bool = False,
+        pack_fwd_sm: bool = False,
+        xnuma_t0_pf: Optional[tuple[int, int]] = None,
+        xnuma_fused_k3_out_addr: int = 0,
+        skip_green_binding: bool = False,
     ) -> "NativeGreenContextGraph":
         """Capture on ordinary streams, then rebind K1/K2 graph nodes."""
         from cuda.bindings import driver as cuda
@@ -336,7 +502,12 @@ class NativeGreenContextGraph:
             ),
             "cudaStreamBeginCapture",
         )
+        overlap_sender_active = bool(
+            overlap_sender and xnuma is not None and not skip_green_binding
+        )
         try:
+            if overlap_sender_active:
+                xnuma.launch_bump(root_stream)
             if launch_reset is not None:
                 # Reset belongs to the same replay DAG as queue publication
                 # and the two worker grids. Capturing it on the root stream
@@ -348,11 +519,64 @@ class NativeGreenContextGraph:
             k1_stream.wait_event(capture_ready)
             k2_stream.wait_event(capture_ready)
             launch_k1()
-            launch_k2()
+            sender_done = None
+            split_sender_active = bool(
+                overlap_sender_active
+                and pack_fwd_sm
+                and early_forwarder
+                and getattr(xnuma, "has_split_sender", False)
+            )
+            if overlap_sender_active:
+                if split_sender_active:
+                    # Stage records + chunks on k2_stream (~50-80 us), then launch K2
+                    # immediately while 1-CTA sender_pace -> forwarder runs on
+                    # forward_stream on the reserved forwarder SMs.
+                    xnuma.launch_sender_stage(k2_stream, t0_pf=xnuma_t0_pf)
+                else:
+                    # Overlap chunked cross-domain sender on K2's stream concurrently
+                    # with K1 (isolated GC1 in green mode, or free SMs in seq_full_gpu).
+                    xnuma.launch_sender(k2_stream, t0_pf=xnuma_t0_pf)
+                    if early_forwarder:
+                        sender_done = torch.cuda.Event()
+                        sender_done.record(k2_stream)
+            forwarder_done = None
+            if pack_fwd_sm and xnuma is not None and early_forwarder:
+                # Launch K2 FIRST (with k2_sms - reserve_fwd_sms CTAs) so K2 claims
+                # those SMs and all N*fsplit lightweight forwarder CTAs co-reside
+                # on the reserved SMs (3 CTAs/SM on SM120) without starving behind K2.
+                if launch_k2 is not None:
+                    launch_k2()
+                if split_sender_active:
+                    forwarder_done = xnuma.launch_sender_pace_and_forwarder_from(
+                        capture_ready
+                    )
+                else:
+                    forwarder_done = xnuma.launch_forwarder_from(
+                        sender_done if sender_done is not None else capture_ready
+                    )
+            else:
+                if xnuma is not None and early_forwarder:
+                    # Early forwarder (p2p_split with K2 tail reclaim, see
+                    # heuristic.select_xnuma_early_forwarder): forked at graph
+                    # start (or after overlapped sender); the caller lists it with
+                    # K2's role, so it runs on K2's Green Context beside the K2
+                    # workers and returns each expert while K1 still runs.
+                    forwarder_done = xnuma.launch_forwarder_from(
+                        sender_done if sender_done is not None else capture_ready
+                    )
+                elif xnuma is not None:
+                    # Forked once K1 retired: K1's SMs are free and K2 is fully
+                    # resident, so the polling forwarder never blocks persistent
+                    # residency. K1-stream completion includes it.
+                    forwarder_done = xnuma.launch_forwarder_after(k1_stream)
+                if launch_k2 is not None:
+                    launch_k2()
             if launch_k2_drain is not None:
                 # Same G1 stream: the drain worker begins only after K1 has
                 # released its SM partition.
                 launch_k2_drain()
+            if forwarder_done is not None and not _LATE_FORWARDER_JOIN:
+                k1_stream.wait_event(forwarder_done)
             if streaming_k3 and launch_k3 is not None:
                 # Per-row ready flags allow K3 to consume completed source
                 # tokens without a rank-global K2 tail rendezvous.
@@ -372,8 +596,14 @@ class NativeGreenContextGraph:
                 # This one-CTA node reuses the original rank barrier/reset
                 # after both shared-queue consumers have drained.
                 launch_k2_finalizer()
-            if not streaming_k3 and launch_k3 is not None:
-                launch_k3()
+            if forwarder_done is not None and _LATE_FORWARDER_JOIN:
+                # p2p_split: the forwarder only reads K2 progress, the K1
+                # totals snapshot and the shadow rows, none of which the
+                # finalizer resets, so the finalizer's same-NUMA barrier does
+                # not wait for the slowest rank's last cross-NUMA return.
+                root_stream.wait_event(forwarder_done)
+            # Non-streaming K3 joins after the mixed-context graph.
+            # Completion below includes it, preserving caller reset ordering.
             (graph,) = _check_cuda(
                 cudart.cudaStreamEndCapture(raw_root),
                 "cudaStreamEndCapture",
@@ -389,7 +619,7 @@ class NativeGreenContextGraph:
             k1_handles.update(cls._function_handles(k2_drain_executor))
         if streaming_k3 and k3_executor is not None:
             k1_handles.update(cls._function_handles(k3_executor))
-        k2_handles = cls._function_handles(k2_executor)
+        k2_handles = cls._function_handles(k2_executor) if k2_executor is not None else set()
         if k1_handles and k2_handles and k1_handles & k2_handles:
             _check_cuda(cuda.cuGraphDestroy(graph), "cuGraphDestroy")
             raise RuntimeError("K1 and K2 CUfunction handle sets overlap.")
@@ -397,7 +627,13 @@ class NativeGreenContextGraph:
         _check_cuda(cuda.cuInit(0), "cuInit")
         (cuda_device,) = _check_cuda(cuda.cuDeviceGet(device), "cuDeviceGet")
         owns_green_contexts = green_resources is None
-        if green_resources is None:
+        if skip_green_binding:
+            resources = None
+            k2_sm_count = 0
+            green_contexts = []
+            execution_contexts = []
+            owns_green_contexts = False
+        elif green_resources is None:
             (sm_resource,) = _check_cuda(
                 cuda.cuDeviceGetDevResource(
                     cuda_device,
@@ -443,10 +679,18 @@ class NativeGreenContextGraph:
             raise ValueError("k1_grid_blocks must contain positive grid sizes")
         if k2_grid_blocks is None:
             k2_grid_blocks = k2_sm_count
-        if k2_grid_blocks <= 0:
+        if not skip_green_binding and launch_k2 is not None and k2_grid_blocks <= 0:
             raise ValueError("k2_grid_blocks must be positive")
         try:
-            if green_resources is None:
+            library_kernels = cls._library_kernels(compiled_kernels)
+            role_functions = {}
+            for role, owners in compiled_role_owners.items():
+                for function in cls._library_kernels(tuple(x for x in owners if x is not None)):
+                    if function in role_functions and role_functions[function] != role:
+                        raise RuntimeError("Compiled K1/K2 role identities overlap")
+                    role_functions[function] = role
+            binding_receipts = []
+            if not skip_green_binding and green_resources is None:
                 for index, resource in enumerate(resources):
                     (descriptor,) = _check_cuda(
                         cuda.cuDevResourceGenerateDesc([resource], 1),
@@ -467,16 +711,62 @@ class NativeGreenContextGraph:
                     )
                     execution_contexts.append(execution_context)
 
-            nodes, num_nodes = _check_cuda(
-                cuda.cuGraphGetNodes(graph, 0),
-                "cuGraphGetNodes(count)",
+            r0_owners = compiled_role_owners.get(0, ())
+            k1_comp = r0_owners[0] if len(r0_owners) > 0 else None
+            k2_drain_comp = r0_owners[1] if len(r0_owners) > 1 else None
+            pdl_api = has_pdl_graph_api()
+            pdl_k1_drain = (
+                pdl_api
+                and k1_comp is not None
+                and k2_drain_comp is not None
+                and pdl_toggle("MEGAMOE_PDL_K1_DRAIN", default=True)
             )
-            nodes, num_nodes = _check_cuda(
-                cuda.cuGraphGetNodes(graph, num_nodes),
-                "cuGraphGetNodes",
+            _xnuma_tokens = (
+                int(xnuma.layout.tokens_per_rank)
+                if xnuma is not None and hasattr(xnuma, "layout")
+                else 0
             )
+            _pdl_k1_fwd_default = bool(
+                k1_comp is not None
+                and k2_drain_comp is not None
+                and xnuma is not None
+                and not early_forwarder
+                and _xnuma_tokens >= 128
+            )
+            pdl_k1_fwd = (
+                pdl_api
+                and k1_comp is not None
+                and xnuma is not None
+                and not early_forwarder
+                and pdl_toggle("MEGAMOE_PDL_K1_FWD", default=_pdl_k1_fwd_default)
+            )
+            any_pdl = pdl_k1_drain or pdl_k1_fwd
+
+            nodes = ()
+            num_nodes = 0
+            if (not skip_green_binding) or any_pdl:
+                nodes, num_nodes = _check_cuda(
+                    cuda.cuGraphGetNodes(graph, 0),
+                    "cuGraphGetNodes(count)",
+                )
+                nodes, num_nodes = _check_cuda(
+                    cuda.cuGraphGetNodes(graph, num_nodes),
+                    "cuGraphGetNodes",
+                )
+            orig_node_funcs: dict[int, int] = {}
+            if any_pdl:
+                for node in nodes:
+                    (nt,) = _check_cuda(
+                        cuda.cuGraphNodeGetType(node), "cuGraphNodeGetType"
+                    )
+                    if nt == cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+                        (kp,) = _check_cuda(
+                            cuda.cuGraphKernelNodeGetParams(node),
+                            "cuGraphKernelNodeGetParams",
+                        )
+                        orig_node_funcs[int(node)] = int(kp.func)
             rebound = [0, 0]
-            for node in nodes:
+            for node in (() if skip_green_binding else nodes):
                 (node_type,) = _check_cuda(
                     cuda.cuGraphNodeGetType(node),
                     "cuGraphNodeGetType",
@@ -496,24 +786,7 @@ class NativeGreenContextGraph:
                     * int(params.gridDimY)
                     * int(params.gridDimZ)
                 )
-                if k1_handles or k2_handles:
-                    context_index = (
-                        0 if function in k1_handles
-                        else 1 if function in k2_handles
-                        else None
-                    )
-                else:
-                    # Public CuTeDSL 4.6 uses a CUDA-dialect host shim whose
-                    # executor does not expose CUfunction handles. K1/K2 are
-                    # persistent cluster=1 kernels. Explicit grid sets cover
-                    # auxiliary workers such as a 2-CTA/SM K2 drain launched
-                    # on the released K1 Green Context.
-                    context_index = (
-                        0 if grid_blocks in k1_grid_blocks
-                        else 1
-                        if grid_blocks == k2_grid_blocks
-                        else None
-                    )
+                context_index = role_functions.get(function)
                 if context_index is None:
                     continue
 
@@ -521,7 +794,11 @@ class NativeGreenContextGraph:
                 updated.type = (
                     cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
                 )
-                updated.kernel.func = params.func
+                kernel = library_kernels.get(function)
+                if kernel is None:
+                    raise RuntimeError(f"Missing retained CUkernel for {function}")
+                cls._bind_kernel(updated.kernel, params.func, kernel,
+                                 execution_contexts[context_index], cuda_device)
                 updated.kernel.gridDimX = params.gridDimX
                 updated.kernel.gridDimY = params.gridDimY
                 updated.kernel.gridDimZ = params.gridDimZ
@@ -531,18 +808,60 @@ class NativeGreenContextGraph:
                 updated.kernel.sharedMemBytes = params.sharedMemBytes
                 updated.kernel.kernelParams = params.kernelParams
                 updated.kernel.extra = params.extra
-                updated.kernel.ctx = execution_contexts[context_index]
                 _check_cuda(
                     cuda.cuGraphNodeSetParams(node, updated),
                     f"cuGraphNodeSetParams(K{context_index + 1})",
                 )
+                # Driver readback may resolve CUkernel to a CUfunction; preserve
+                # both requested and returned values rather than assume identity.
+                (checked,) = _check_cuda(cuda.cuGraphKernelNodeGetParams(node), "read bound node")
+                if int(checked.ctx) != int(execution_contexts[context_index]):
+                    raise RuntimeError("Green context readback differs from requested context")
+                binding_receipts.append(dict(role=context_index, func=int(updated.kernel.func),
+                    kernel=int(updated.kernel.kern), context=int(updated.kernel.ctx),
+                    returned_func=int(checked.func), returned_context=int(checked.ctx), grid=grid_blocks))
                 rebound[context_index] += 1
 
-            if min(rebound) <= 0:
+            if not skip_green_binding and min(rebound) <= 0:
                 raise RuntimeError(
                     "Failed to identify both CuTeDSL K1/K2 graph nodes: "
                     f"rebound={tuple(rebound)}."
                 )
+
+            if any_pdl:
+                k1_funcs = set(cls._library_kernels((k1_comp,)).keys())
+                upgraded_pairs: set[tuple[int, int]] = set()
+                pdl_counts: dict[str, int] = {}
+                if pdl_k1_drain:
+                    drain_funcs = set(cls._library_kernels((k2_drain_comp,)).keys())
+                    pdl_counts["k1->k2_drain"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        k1_funcs,
+                        drain_funcs,
+                        "k1->k2_drain",
+                        upgraded_pairs,
+                    )
+                if pdl_k1_fwd:
+                    fwd_funcs = set(cls._library_kernels((xnuma._forwarder,)).keys())
+                    pdl_counts["k1->fwd"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        k1_funcs,
+                        fwd_funcs,
+                        "k1->fwd",
+                        upgraded_pairs,
+                    )
+                if os.environ.get("MEGAMOE_PDL_VERBOSE", "0") == "1":
+                    import torch.distributed as _dist
+
+                    if (not _dist.is_initialized()) or _dist.get_rank() == 0:
+                        print(
+                            f"[PDL green_context] upgraded edges: {pdl_counts}",
+                            flush=True,
+                        )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
             (graph_exec,) = _check_cuda(
@@ -564,10 +883,17 @@ class NativeGreenContextGraph:
             k2_sm_count=k2_sm_count,
             _graph=graph,
             _graph_exec=graph_exec,
-            _green_contexts=(green_contexts[0], green_contexts[1]),
+            _green_contexts=tuple(green_contexts),
             _owns_green_contexts=owns_green_contexts,
             _launch_ready=torch.cuda.Event(),
             _launch_done=torch.cuda.Event(),
+            _compiled_kernels=compiled_kernels,
+            _post_graph_k3=launch_k3 if not streaming_k3 else None,
+            _binding_receipts=tuple(binding_receipts),
+            _xnuma=xnuma,
+            _xnuma_t0_pf=xnuma_t0_pf,
+            _xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
+            _overlap_sender=overlap_sender_active,
         )
 
     def launch(self, caller_stream: torch.cuda.Stream) -> None:
@@ -576,6 +902,10 @@ class NativeGreenContextGraph:
 
         caller_cuda = cuda.CUstream(caller_stream.cuda_stream)
         if torch.cuda.is_current_stream_capturing():
+            if self._xnuma is not None and not self._overlap_sender:
+                # Epoch bump + sender precede the child graph in capture order;
+                # the capture info below then includes them as dependencies.
+                self._xnuma.before_compute(caller_stream, t0_pf=self._xnuma_t0_pf)
             (
                 capture_status,
                 _capture_id,
@@ -614,10 +944,17 @@ class NativeGreenContextGraph:
                 ),
                 "cuStreamUpdateCaptureDependencies",
             )
+            # K3 stays on the primary context after the mixed-context child.
+            # Post-graph callbacks launch on the current stream, so the outer
+            # capture records them after the child node.
+            with torch.cuda.stream(caller_stream):
+                self._launch_post_graph(caller_stream)
             return
 
         self._launch_ready.record(caller_stream)
         self.root_stream.wait_event(self._launch_ready)
+        if self._xnuma is not None and not self._overlap_sender:
+            self._xnuma.before_compute(self.root_stream, t0_pf=self._xnuma_t0_pf)
         _check_cuda(
             cuda.cuGraphLaunch(
                 self._graph_exec,
@@ -625,8 +962,20 @@ class NativeGreenContextGraph:
             ),
             "cuGraphLaunch",
         )
+        with torch.cuda.stream(self.root_stream):
+            self._launch_post_graph(self.root_stream)
         self._launch_done.record(self.root_stream)
         caller_stream.wait_event(self._launch_done)
+
+    def _launch_post_graph(self, stream: torch.cuda.Stream) -> None:
+        if self._xnuma is not None:
+            # p2p_split: copy the returned cross-NUMA rows (or run zero-copy
+            # scatter_index + fused K3) before/in place of K3.
+            self._xnuma.before_k3(
+                stream, fused_k3_out_addr=self._xnuma_fused_k3_out_addr
+            )
+        if self._post_graph_k3 is not None:
+            self._post_graph_k3()
 
     def close(self) -> None:
         if self._closed:
@@ -648,4 +997,7 @@ class NativeGreenContextGraph:
                     cuda.cuGreenCtxDestroy(green_context),
                     f"cuGreenCtxDestroy(K{index + 1})",
                 )
+        self._compiled_kernels = ()
+        self._post_graph_k3 = None
+        self._xnuma = None
         self._closed = True

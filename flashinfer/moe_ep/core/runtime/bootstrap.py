@@ -382,11 +382,29 @@ def sm107_block_scaled_runtime_requirements(
 def sm120_mxfp8_cutedsl_runtime_requirements(
     bootstrap: BootstrapConfig,
 ) -> FrozenSet[str]:
-    """Runtime needs for the SM120 swap-AB MXFP8 mega kernel.
+    """Runtime needs for the SM120 MXFP8 x MXFP8 split mega kernel.
 
-    Same NVSHMEM symmetric-heap model as the SM100 cutedsl kernels.
+    Each workspace creates its own NCCL 2.30.7 symmetric-memory session from
+    the EP process group; NVSHMEM is not used.
     """
-    return nvfp4_cutedsl_runtime_requirements(bootstrap)
+    del bootstrap
+    if _mega_no_dist():
+        return frozenset()
+    return frozenset({TORCH_DIST})
+
+
+def sm120_w4a8_cutedsl_runtime_requirements(
+    bootstrap: BootstrapConfig,
+) -> FrozenSet[str]:
+    """Runtime needs for the SM120 MXFP4 x MXFP8 split mega kernel.
+
+    Each workspace creates its own NCCL 2.30.7 symmetric-memory session from
+    the EP process group; NVSHMEM is not used.
+    """
+    del bootstrap
+    if _mega_no_dist():
+        return frozenset()
+    return frozenset({TORCH_DIST})
 
 
 __all__ = [
@@ -403,5 +421,6 @@ __all__ = [
     "sm90_pull_bf16_runtime_requirements",
     "sm90_pull_fp8_runtime_requirements",
     "sm120_mxfp8_cutedsl_runtime_requirements",
+    "sm120_w4a8_cutedsl_runtime_requirements",
     "split_comm_runtime_requirements",
 ]

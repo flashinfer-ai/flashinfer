@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
+from functools import lru_cache, cached_property
 import json
 from typing import Any, Dict, Literal, Optional, Tuple
 
@@ -18,7 +19,13 @@ from .heuristic import (
     MegaMoEHeuristicInput,
     MegaMoEHeuristicOverrides,
     MegaMoEKernelConfig,
+    select_mainloop_opt,
+    RESET_BARRIER_ELISION_MAX_K1_CTAS,
+    RESET_BARRIER_ELISION_SPLIT_MAX_K1_CTAS,
+    FUSED_SINGLE_KERNEL_CO_RESERVE_SMS,
+    RESET_BARRIER_ELISION_SPLIT_MAX_TOKENS,
     select_megamoe_config,
+    select_config_and_dispatch,
 )
 from .jit_config import Sm120JitConfig
 
@@ -35,7 +42,38 @@ from .jit_config import Sm120JitConfig
 # loading the selected N64 scale tile into the packed compact fragment.
 # Revision 34 orders the raw compact-fragment load after its TMA/mbarrier
 # producer so cached v34 CUBINs cannot retain the weaker load semantics.
-KERNEL_CACHE_ABI = 35
+# Revision 36 integrates the upstream active-dispatch-warp transport contract.
+# ABI38: whole-warp LC specialization and workload-based midrange tuning.
+# ABI40: optional FC1 utility postprocessing, its shared handoff budget,
+# scheduler participation and bounded default selection. The utility flag is
+# included in the immutable kernel configuration and therefore the cache key.
+# ABI41: explicit joint FC1/FC2 weight TMA cache policy, including tail drain.
+# ABI42: widen FC2 workspace row indices after direct-stage mapping.
+# ABI44: push dispatch (same-NUMA input shadows, MegaMoEKernelConfig.push_dispatch)
+# and one fence per published K1 ready tile.
+# ABI45: t=0 FC1 weight prefetch with static K1 ready-queue positions
+# (MegaMoEKernelConfig.k1_t0_prefetch).
+# ABI46: proxy fence before every K2 consumer A/B stage release.
+# ABI48: expert-grouped K1 publish (mainloop_opt bit 64) for any K1 tile, on
+# by default for p2p_direct EP4 decode; K1 reset-barrier elision under the
+# K2 finalizer (token_comm.reset_barrier_elided).
+# ABI49: p2p_split chunked cross-NUMA dispatch (record-first commit, per-chunk
+# commits waited in the K1 pull; XnumaLayout.chunks).
+# ABI50: rank-local combine at EP > top-k (owner partial at the token's first
+# top-k slot routed to that owner), p2p_split K2-side RLC return queue and
+# forwarder-side owner combine (XnumaLayout.rlc / ocomb).
+# ABI51: p2p_split flagged records (XnumaLayout.rflags: record put without
+# commit, epoch-tagged 8 B words polled by K1 CTA 0 and the pull).
+# ABI52: flagged records on the span dispatch too (span put carries the
+# dispatch commit, compact offs | lists record without one).
+# ABI53: decode K2 staged 16-byte stores (mainloop_opt bit 32 for N in 16/32/64)
+# and p2p_split EP8 decode mainloop_opt defaults (bit 64 T64, bit 96 T128-256).
+# ABI54: decode K1 A-stage deepening (mainloop_opt bit 16 on N16/32/64),
+# w12_n16 xnuma epilogue support, and p2p_split T<=16 160-CTA reset-barrier elision.
+# ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
+# and pure-ratio L2 prefetch scaling.
+# ABI59: EP8/EP4 large-T prefill optimizations + VRAM P0/P1 & opt-in direct RDMA return.
+KERNEL_CACHE_ABI = 59
 
 
 @dataclass(frozen=True)
@@ -109,6 +147,7 @@ class SplitKernelBuildOptions:
     concurrent_k1_k2: bool = True
     k1_active_clusters: Optional[int] = None
     k2_active_clusters: Optional[int] = None
+    ep_numa_split: bool = False
 
     def validate(self) -> None:
         cm, cn, ck = self.cluster_shape_mnk
@@ -156,7 +195,7 @@ class MegaMoECompileSpec:
             "build": asdict(self.build),
         }
 
-    @property
+    @cached_property
     def cache_key(self) -> str:
         payload = json.dumps(
             self.canonical_dict(),
@@ -172,15 +211,16 @@ class MegaMoECompileSpec:
 
 @dataclass(frozen=True)
 class SplitKernelBundle:
-    """Constructed K1/K2 objects and their shared opaque-workspace contract."""
+    """Constructed K1/K2 (or fused single-kernel) objects and workspace contract."""
 
     k1: Any
-    k2: Any
+    k2: Optional[Any]
     k2_drain: Optional[Any]
     k2_finalizer: Optional[Any]
     local_workspace_bytes: int
     shared_workspace_bytes: int
     cache_key: str
+    fused_launch_ctas: Optional[int] = None
 
 
 _ONE_DISPATCH_WARP_ROWS_PER_EXPERT_MAX = 192.0
@@ -201,6 +241,17 @@ def _select_dispatch_warp_count(
         or kernel.token_back_mode != "epi_warps"
     ):
         return 4
+    # Wide activation rows benefit from fewer dispatch participants even
+    # before the local-combine crossover. Preserve explicit JIT overrides.
+    if (
+        not kernel.rank_local_combine
+        and kernel.total_sms == 110
+        and problem.expert_parallel_size == 4
+        and problem.tensor_parallel_size == 1
+        and problem.hidden >= 6144
+        and 192.0 < kernel.expected_rows_per_expert <= 256.0
+    ):
+        return 1
     tuning_min_tokens = _rank_local_combine_tuning_min_tokens(
         problem.hidden, problem.intermediate, problem.num_topk,
         problem.num_total_experts,
@@ -226,15 +277,25 @@ def _resolve_jit_config(
     problem: MegaMoEProblemSpec,
     kernel: MegaMoEKernelConfig,
     jit: Sm120JitConfig,
+    ep_numa_split: bool = False,
 ) -> Sm120JitConfig:
+    if jit.mainloop_opt is None:
+        jit = replace(jit, mainloop_opt=select_mainloop_opt(
+            problem.expert_parallel_size, kernel, ep_numa_split,
+            tokens_per_rank=problem.tokens_per_rank))
     if jit.dispatch_warp_count is not None:
         return jit
+    if kernel.k1_ctas_per_sm == 2:
+        # Two resident K1 CTAs only fit half-SM shared memory with one
+        # dispatch warp.
+        return replace(jit, dispatch_warp_count=1)
     return replace(
         jit,
         dispatch_warp_count=_select_dispatch_warp_count(problem, kernel),
     )
 
 
+@lru_cache(maxsize=256)
 def select_compile_spec(
     *,
     problem: MegaMoEProblemSpec,
@@ -246,8 +307,18 @@ def select_compile_spec(
     overrides: Optional[MegaMoEHeuristicOverrides] = None,
     jit: Optional[Sm120JitConfig] = None,
     build: Optional[SplitKernelBuildOptions] = None,
+    use_tuned_defaults: bool = True,
+    ep_numa_split: bool = False,
+    ep_split_domain_size: int = 4,
 ) -> MegaMoECompileSpec:
-    """Resolve the production heuristic into a cacheable compile spec."""
+    """Resolve the production heuristic into a cacheable compile spec.
+
+    ``ep_numa_split`` selects the p2p_split view of a NUMA-split EP world:
+    callers fold the cross-NUMA peers into ``ep_same_numa_peer_count`` and
+    pass the real P2P-domain size (4: a NUMA node of a 2 x 4 host) in
+    ``ep_split_domain_size``. Unfolded cross-NUMA peers require an explicit
+    ``overrides.comm_backend`` (the GIN-ring transport is opt-in only).
+    """
 
     problem.validate()
     heuristic_input = MegaMoEHeuristicInput(
@@ -264,9 +335,26 @@ def select_compile_spec(
         num_sms=num_sms,
         sm_min_partition=sm_min_partition,
         sm_partition_alignment=sm_partition_alignment,
+        ep_numa_split=ep_numa_split,
+        ep_split_domain_size=ep_split_domain_size,
     )
-    kernel = select_megamoe_config(heuristic_input, overrides)
-    jit_config = _resolve_jit_config(problem, kernel, jit or Sm120JitConfig())
+    kernel, dispatch = select_config_and_dispatch(heuristic_input, overrides,
+        use_tuned_defaults=use_tuned_defaults)
+    jit_config = jit or Sm120JitConfig()
+    if kernel.k1_ctas_per_sm == 2 and dispatch is not None:
+        dispatch = 1  # dual K1 residency needs one dispatch warp
+    if dispatch is not None and jit_config.dispatch_warp_count is None:
+        jit_config = replace(jit_config, dispatch_warp_count=dispatch)
+    jit_config = _resolve_jit_config(problem, kernel, jit_config, ep_numa_split)
+    # Automatic hints require the measured default code generation; explicit
+    # weight and activation overrides are independently honored.
+    reference_jit = _resolve_jit_config(
+        problem, kernel, Sm120JitConfig(dispatch_warp_count=dispatch), ep_numa_split)
+    if jit_config != reference_jit:
+        updates = {name: "default" for name in
+                   ("weight_eviction_policy", "activation_eviction_policy")
+                   if overrides is None or getattr(overrides, name) is None}
+        kernel = replace(kernel, **updates)
     return MegaMoECompileSpec(
         problem=problem,
         kernel=kernel,
@@ -278,7 +366,7 @@ def select_compile_spec(
 def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     """Construct K1/K2/K2-tail objects without benchmark-runner dependencies."""
 
-    if spec.jit.dispatch_warp_count is None:
+    if spec.jit.dispatch_warp_count is None or spec.jit.mainloop_opt is None:
         spec = replace(
             spec,
             jit=_resolve_jit_config(spec.problem, spec.kernel, spec.jit),
@@ -293,11 +381,114 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         Sm120Fc2CombineN16DualGroupKernel,
     )
     from .kernel_k2_finalizer import Sm120K2TailFinalizerKernel
+    from .megamoe_kernel import ready_queue_done_sentinels
     from .sm120_mma import CTA_TOKEN_TILE
 
     problem = spec.problem
     config = spec.kernel
     options = spec.build
+
+    if config.fused_single_kernel:
+        from .megamoe_kernel import Sm120MegaMoEMxfp8SwapABKernel
+
+        fused_tile_n = 16
+        fused_stages = 5
+        fused_ctas_per_sm = 1
+        fused_dw = 4
+        fused_launch_ctas = (
+            config.total_sms * fused_ctas_per_sm
+            - FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+        )
+        fused_group_hint = options.group_hint or fused_launch_ctas
+        token_padding_block = min(CTA_TOKEN_TILE, fused_tile_n)
+        fused_jit = replace(
+            spec.jit,
+            fc2_ready_bundle_k_tiles=36,
+            dispatch_warp_count=fused_dw,
+        )
+        k_fused = Sm120MegaMoEMxfp8SwapABKernel(
+            mma_tiler_mnk=(64, fused_tile_n, 128),
+            cluster_shape_mnk=options.cluster_shape_mnk,
+            use_2cta_instrs=False,
+            group_hint=fused_group_hint,
+            token_padding_block=token_padding_block,
+            sf_padding_block=SfPaddingBlock,
+            load_balance_mode="atomic_counter",
+            static_expert_shape=(
+                problem.num_experts_per_rank,
+                problem.intermediate,
+                problem.hidden,
+            ),
+            force_static_sched=options.force_static_sched,
+            clc_bundle_size=options.clc_bundle_size,
+            num_sched_stages=options.num_sched_stages,
+            num_ab_stages_override=fused_stages,
+            world_size=problem.expert_parallel_size,
+            local_rank=problem.expert_parallel_rank,
+            num_topk=problem.num_topk,
+            max_tokens_per_rank=problem.tokens_per_rank,
+            hidden=problem.hidden,
+            comm_backend=config.kernel_comm_backend,
+            ibgda_dispatch_chunk_tokens=config.dispatch_chunk_tokens,
+            fc2_output_dtype=cutlass.BFloat16,
+            non_ubulk_fc2_store=options.non_ubulk_fc2_store,
+            in_kernel_fc2_reduce=options.in_kernel_fc2_reduce,
+            token_back_mode="epi_warps",
+            apply_topk_in_fc1=False,
+            gate_up_clamp=problem.gate_up_clamp,
+            epi_flag_batch=options.epi_flag_batch,
+            flag_batch=options.flag_batch,
+            dispatch_pull_mode="token_strided",
+            dispatch_warps_per_tile=config.dispatch_warps_per_tile,
+            dispatch_compute_overlap=config.dispatch_compute_overlap,
+            dispatch_rank_cache=False,
+            dispatch_rank_cache_debug=False,
+            rank_local_combine=False,
+            fc1_ready_tile_tokens=fused_tile_n,
+            fc1_producer_tile_tokens=fused_tile_n,
+            k2_token_tile_tokens=fused_tile_n,
+            split_role="fused",
+            k1_ready_queue_workspace=True,
+            k2_ready_queue=False,
+            k2_ready_queue_bundle=1,
+            k2_tail_reclaim=False,
+            skip_global_tail=False,
+            dispatch_warp_count=fused_dw,
+            jit_config=fused_jit,
+            green_trace_role=0,
+            ready_queue_done_sentinels=ready_queue_done_sentinels(config.total_sms),
+        )
+        k_fused.fc1_utility_postprocess = True
+        k_fused.fused_single_barrier_tail = True
+        k_fused.k1_t0_prefetch = config.k1_t0_prefetch if config.k1_t0_prefetch > 0 else 64
+        k_fused.fused_active_t0_pf = False
+        k_fused.fused_interleaved_fc2 = False
+        k_fused.token_comm.fused_interleaved_fc2 = False
+        k_fused.token_comm.k2_done_sentinels = ready_queue_done_sentinels(config.total_sms)
+        k_fused.token_comm.k1_static_order = k_fused.k1_t0_prefetch > 0
+        k_fused.weight_eviction_policy = (
+            config.weight_eviction_policy
+            if config.weight_eviction_policy != "default"
+            else "evict_first"
+        )
+        k_fused.activation_eviction_policy = (
+            config.activation_eviction_policy
+            if config.activation_eviction_policy != "default"
+            else "evict_last"
+        )
+        k_fused.weight_prefetch_ahead = config.weight_prefetch_ahead
+        k_fused.token_comm.call_end_barrier = True
+        local_bytes, shared_bytes = k_fused.get_workspace_sizes()
+        return SplitKernelBundle(
+            k1=k_fused,
+            k2=None,
+            k2_drain=None,
+            k2_finalizer=None,
+            local_workspace_bytes=local_bytes,
+            shared_workspace_bytes=shared_bytes,
+            cache_key=spec.cache_key,
+            fused_launch_ctas=fused_launch_ctas,
+        )
     cluster_size = options.cluster_shape_mnk[0] * options.cluster_shape_mnk[1]
     k1_clusters = options.k1_active_clusters or config.k1_sms // cluster_size
     k2_clusters = options.k2_active_clusters or config.k2_sms // cluster_size
@@ -362,6 +553,7 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         k1_ready_queue_m_rotation=config.k1_ready_queue_m_rotation,
         dispatch_warp_count=spec.jit.dispatch_warp_count,
         jit_config=spec.jit,
+        ready_queue_done_sentinels=ready_queue_done_sentinels(config.total_sms),
     )
 
     k1 = build_sm120_dispatch_fc1_kernel(
@@ -372,6 +564,29 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         green_trace_role=0,
         **common_kwargs,
     )
+    # The flag is part of the immutable compile spec/cache key. Only K1
+    # consumes the extra descriptor and handoff barriers; K2 stays unchanged.
+    k1.fc1_utility_postprocess = config.fc1_utility_postprocess
+    if config.k1_ctas_per_sm == 2 and getattr(k1, "k1_dual_n64", False):
+        raise ValueError(
+            "mainloop_opt bit 4 (K1 dual-N64, 13+ warps) requires k1_ctas_per_sm=1"
+        )
+    if config.k1_ctas_per_sm == 2:
+        # Dual residency: natural register allocation (no warpgroup
+        # realloc) so two CTAs fit per SM; callers double the K1 grid.
+        k1.occupancy = 2
+        k1.use_warpgroup_reg_realloc = False
+        if config.k1_stages is None:
+            # Two stages where SMEM allows (validated decode default); larger
+            # K1 tiles at two CTAs/SM may only fit one.
+            k1.num_ab_stages_soft_cap = 2
+    if config.k1_stages is not None:
+        k1.num_ab_stages_override = config.k1_stages
+    # t=0 FC1 weight prefetch: the K1 sched warp prefetches the weight tile of
+    # its first queue claim; the dispatch publishes at static queue positions.
+    k1.k1_t0_prefetch = config.k1_t0_prefetch
+    k1.token_comm.k1_static_order = config.k1_t0_prefetch > 0
+
     k2_load_balance = (
         "atomic_counter" if config.k2_tail_reclaim
         else options.load_balance_mode
@@ -437,10 +652,37 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     # The dual-N8 policy reserves the twelfth role in the config/cache key but
     # physically omits the idle aux warp at launch.
     expected_threads = 32 * (11 if config.k2_warps == 12 else config.k2_warps)
+    if getattr(k2, "k2_dual_n64", False):
+        # mainloop_opt bit 8: eight compute warps plus four producer roles.
+        expected_threads = 32 * 12
     if k2.threads_per_cta != expected_threads:
         raise RuntimeError(
             f"K2 requested {expected_threads} threads, got {k2.threads_per_cta}"
         )
+    # All weight readers must use the same policy, including tail reclaim.
+    # The immutable kernel config participates in the compile/cache key.
+    for kernel in (k1, k2, k2_drain, k2_finalizer):
+        if kernel is not None:
+            kernel.weight_eviction_policy = config.weight_eviction_policy
+            kernel.activation_eviction_policy = config.activation_eviction_policy
+            kernel.weight_prefetch_ahead = config.weight_prefetch_ahead
+    # Every call then ends with the finalizer's peer barriers after K1/K2
+    # drained; K1 may elide its replay-entry barrier
+    # (token_comm.reset_barrier_elided, MEGA_SPLIT_ELIDE_RESET_BARRIER).
+    # Scoped to K1 grids of at most RESET_BARRIER_ELISION_MAX_K1_CTAS
+    # resident CTAs (see heuristic).
+    _elide_cap = (
+        RESET_BARRIER_ELISION_SPLIT_MAX_K1_CTAS
+        if (
+            options.ep_numa_split
+            and spec.problem.tokens_per_rank <= RESET_BARRIER_ELISION_SPLIT_MAX_TOKENS
+        )
+        else RESET_BARRIER_ELISION_MAX_K1_CTAS
+    )
+    k1.token_comm.call_end_barrier = (
+        k2_finalizer is not None
+        and config.k1_sms * config.k1_ctas_per_sm <= _elide_cap
+    )
     workspace_sizes = k1.get_workspace_sizes()
     peers = [k2]
     if k2_drain is not None:

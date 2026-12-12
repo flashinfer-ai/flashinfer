@@ -345,12 +345,12 @@ def _problem(
     capacity: int = 64,
     skewed_routing: bool = False,
     seed_offset: int = 0,
+    experts: int = 8,
 ):
     from flashinfer.moe_ep import MoEWeightPack, MoEEpTensors
 
     hidden = 1024
     intermediate = 1024
-    experts = 8
     topk = 4
     assert experts % world_size == 0
     local_experts = experts // world_size
@@ -712,6 +712,266 @@ def test_sm120_w4a8_four_rank_tail_wave_and_cuda_graph_replay(
             replays.append(captured.clone())
         torch.cuda.synchronize()
         dist.barrier()
+        for replay in replays:
+            torch.testing.assert_close(replays[0], replay, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(eager0, replays[0], atol=0.0, rtol=0.0)
+    finally:
+        layer.destroy()
+
+
+def _power_law_problem(
+    rank: int, world_size: int, *, tokens: int, capacity: int, seed: int
+) -> dict:
+    """DSv4.1-Flash geometry with Zipf(1.2) routing whose hot experts are the
+    same on every source rank: an owner receives hundreds of rows (several
+    64-row K1 ready blocks) for a few experts."""
+    from flashinfer.moe_ep import MoEWeightPack, MoEEpTensors
+
+    hidden, intermediate, experts, topk = 5120, 2304, 384, 6
+    local_experts = experts // world_size
+    weight_generator = torch.Generator(device="cuda").manual_seed(777 + rank)
+    w13 = _packed_e2m1((local_experts, 2 * intermediate, hidden // 2), weight_generator)
+    w2 = _packed_e2m1((local_experts, hidden, intermediate // 2), weight_generator)
+    scale_dtype = torch.float8_e8m0fnu
+    w13_scale = torch.full(
+        (local_experts, 2 * intermediate, hidden // 32),
+        127,
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(scale_dtype)
+    w2_scale = torch.full(
+        (local_experts, hidden, intermediate // 32),
+        127,
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(scale_dtype)
+    generator = torch.Generator(device="cuda").manual_seed(seed * 100 + rank)
+    hidden_states = (
+        torch.randn(
+            tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        * 0.125
+    )
+    probability = (
+        1.0 / torch.arange(1, experts + 1, device="cuda", dtype=torch.float32) ** 1.2
+    )
+    permutation = torch.randperm(
+        experts,
+        device="cuda",
+        generator=torch.Generator(device="cuda").manual_seed(seed),
+    )
+    probability = probability[permutation.argsort()]
+    topk_ids = torch.multinomial(
+        probability.expand(tokens, experts),
+        topk,
+        replacement=False,
+        generator=generator,
+    )
+    topk_weights = torch.softmax(
+        torch.randn(tokens, topk, device="cuda", generator=generator), dim=1
+    )
+    return {
+        "hidden": hidden,
+        "intermediate": intermediate,
+        "experts": experts,
+        "topk": topk,
+        "capacity": capacity,
+        "weights": MoEWeightPack(w13, w2, w13_scale, w2_scale),
+        "inputs": MoEEpTensors(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights.float(),
+        ),
+    }
+
+
+@pytest.mark.usefixtures("require_sm120_w4a8_green_context")
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.arch_sm120
+def test_sm120_w4a8_four_rank_hot_expert_k2_n32_under_k1_n64() -> None:
+    """8-warp K2 N32 token tiles under 64-row K1 ready blocks (the DSv4.1 EP4
+    T320..512 selection) with hot multi-block experts.
+
+    Each K2 token tile must wait on the FC2-K bundle counters of its own K1
+    ready block. A tile index scaled by ``32 // 64 == 0`` made every tile of
+    an expert wait on the expert's first block, so tiles in later blocks
+    could load FC1 output before K1 wrote it: whole 32/64-row groups of a
+    hot expert differed between calls."""
+    import torch.distributed as dist
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size != 4:
+        pytest.skip("requires exactly four ranks")
+    rank = int(os.environ["RANK"])
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    tokens = 384
+    problem = _power_law_problem(
+        rank, world_size, tokens=tokens, capacity=512, seed=11 + tokens
+    )
+    knobs = {
+        "k1_tile": (64, 64, 128),
+        "k2_tile": (64, 32, 128),
+        "k2_warps": 8,
+        "k2_tail_reclaim": False,
+        "rank_local_combine": False,
+    }
+    layer = _make_layer(rank, world_size, problem, knobs=knobs)
+    try:
+        eager_outputs = []
+        for _ in range(4):
+            layer.stage_inputs(problem["inputs"], compile_tokens_per_rank=tokens)
+            eager_outputs.append(layer.compute_staged(output=None).clone())
+        torch.cuda.synchronize()
+        dist.barrier()
+        execution = layer._workspace._executions[tokens]
+        assert execution.spec.kernel.k1_tile[1] == 64
+        assert execution.spec.kernel.k2_tile[1] == 32
+        for output in eager_outputs[1:]:
+            torch.testing.assert_close(eager_outputs[0], output, atol=0.0, rtol=0.0)
+
+        reference = _torch_reference(_global_weight_problem(problem))
+        rel_l2 = (eager_outputs[0].float() - reference).norm() / reference.norm()
+        assert rel_l2.item() < 0.03, f"rank {rank} rel_l2={rel_l2.item():.5f}"
+        del reference
+
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            layer.stage_inputs(problem["inputs"], compile_tokens_per_rank=tokens)
+            captured = layer.compute_staged(output=None)
+        dist.barrier()
+        replay_count = int(os.environ.get("FLASHINFER_MEGAMOE_REPLAY_ITERS", "16"))
+        replays = []
+        for _ in range(replay_count):
+            graph.replay()
+            replays.append(captured.clone())
+        torch.cuda.synchronize()
+        dist.barrier()
+        for replay in replays:
+            torch.testing.assert_close(eager_outputs[0], replay, atol=0.0, rtol=0.0)
+    finally:
+        layer.destroy()
+
+
+@pytest.mark.usefixtures("require_sm120_w4a8_green_context")
+@pytest.mark.gpu_resources(count=8, launcher="torchrun", ranks=8)
+@pytest.mark.arch_sm120
+@pytest.mark.parametrize(
+    "tokens_by_rank,skewed_routing,knobs,owner_combine",
+    (
+        ((67, 64, 19, 1, 0, 7, 33, 64), False, None, None),
+        ((16, 16, 16, 16, 16, 16, 16, 16), True, None, None),
+        ((383, 192, 7, 0, 255, 1, 64, 300), True, None, None),
+        ((67, 64, 19, 1, 0, 7, 33, 64), False, None, True),
+        ((383, 192, 7, 0, 255, 1, 64, 300), True, {"k2_tail_reclaim": True}, True),
+    ),
+    ids=(
+        "decode-uneven",
+        "decode-skewed",
+        "bucket384-skewed",
+        "decode-uneven-owner-combine",
+        "bucket384-owner-combine-early-forwarder",
+    ),
+)
+def test_sm120_w4a8_eight_rank_p2p_split_and_cuda_graph_replay(
+    tokens_by_rank: tuple[int, ...],
+    skewed_routing: bool,
+    knobs: dict | None,
+    owner_combine: bool | None,
+    monkeypatch,
+) -> None:
+    """EP8 on two NUMA nodes runs p2p_split (same-NUMA P2P + NCCL GIN).
+
+    Buckets from 128 rows use the chunked cross-NUMA dispatch, smaller ones
+    the span dispatch; both share one control region. ``owner_combine``
+    forces the forwarder-side owner combine (owner-grouped BF16 output); with
+    K2 tail reclaim the N128 bucket forks the forwarder early on K2's Green
+    Context."""
+
+    import torch.distributed as dist
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size != 8:
+        pytest.skip("requires exactly eight ranks")
+    if owner_combine is not None:
+        monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "1" if owner_combine else "0")
+    rank = int(os.environ["RANK"])
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    # Skewed routing sends every route to experts 0-7, owned by ranks 0-3
+    # (one NUMA node); the other node's owners receive zero-count records.
+    problem = _problem(
+        rank,
+        world_size,
+        tokens=tokens_by_rank[rank],
+        capacity=4096,
+        skewed_routing=skewed_routing,
+        experts=16,
+    )
+    small = _problem(
+        rank, world_size, tokens=7, capacity=4096, experts=16, seed_offset=23
+    )["inputs"]
+    layer = _make_layer(rank, world_size, problem, knobs=knobs)
+    bucket = max(tokens_by_rank)
+    try:
+        eager_outputs = []
+        for _ in range(2):
+            layer.stage_inputs(problem["inputs"], compile_tokens_per_rank=bucket)
+            eager_outputs.append(layer.compute_staged(output=None).clone())
+        eager0, eager1 = eager_outputs
+        torch.cuda.synchronize()
+        dist.barrier()
+        workspace = layer._workspace
+        compiled_bucket = workspace._compile_bucket
+        topology = workspace._topology
+        expected_backend = (
+            "p2p_split" if topology.cross_numa_peer_count else "p2p_direct"
+        )
+        assert workspace._comm_backend == expected_backend
+        if expected_backend == "p2p_split":
+            from moe_sm120_mxfp4mxfp8_split.heuristic import select_xnuma_chunks
+
+            execution = workspace._executions[compiled_bucket]
+            layout = execution.xnuma.layout
+            assert layout.chunks == select_xnuma_chunks(
+                compiled_bucket,
+                world_size,
+                layout.n_cross,
+                layout.experts_per_rank,
+            )
+            if owner_combine is not None:
+                assert layout.ocomb == owner_combine
+            if knobs and knobs.get("k2_tail_reclaim"):
+                assert execution.spec.kernel.k2_tail_reclaim
+        torch.testing.assert_close(eager0, eager1, atol=0.0, rtol=0.0)
+
+        global_problem = _global_weight_problem(problem)
+        reference = (
+            _torch_reference(global_problem)
+            if tokens_by_rank[rank]
+            else torch.empty_like(problem["inputs"].hidden_states, dtype=torch.float32)
+        )
+        rel_l2 = (eager0.float() - reference).norm() / reference.norm().clamp_min(1e-6)
+        assert rel_l2.item() < 0.03, f"rank {rank} rel_l2={rel_l2.item():.5f}"
+
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            layer.stage_inputs(problem["inputs"], compile_tokens_per_rank=bucket)
+            captured = layer.compute_staged(output=None)
+        dist.barrier()
+        replays = []
+        replay_count = int(os.environ.get("FLASHINFER_MEGAMOE_REPLAY_ITERS", "16"))
+        for index in range(replay_count):
+            if index == replay_count // 2:
+                # Another bucket shares the cross-NUMA control region and
+                # epoch; graph replay must continue from its epoch.
+                layer.stage_inputs(small, compile_tokens_per_rank=7)
+                layer.compute_staged(output=None)
+            graph.replay()
+            replays.append(captured.clone())
+        torch.cuda.synchronize()
+        dist.barrier()
+        assert set(workspace._storages) == {7, compiled_bucket}
         for replay in replays:
             torch.testing.assert_close(replays[0], replay, atol=0.0, rtol=0.0)
         torch.testing.assert_close(eager0, replays[0], atol=0.0, rtol=0.0)

@@ -41,9 +41,26 @@ class Sm120JitConfig:
     k2_token_stripe: int = 2
     fc2_ready_bundle_k_tiles: int = 12
     fc2_packed_store: Optional[bool] = None
+    # False retains the half-warp path for controlled comparisons.
+    rank_local_combine_vectorized: bool = True
     num_ab_stages_override: Optional[int] = None
     enable_globaltimer: bool = False
     enable_k2_tile_trace: bool = False
+    # Prefill N128 main-loop options (bitmask, 0 = off):
+    #   1: N32/N64 main-loop variants that skip the ldmatrix/QMMA work of the
+    #      empty 32-token chunks of a partial token tile (K1 and K2);
+    #   2: K1 without setmaxnreg (ptxas register cap 224 instead of 168);
+    #   4: K1 dual-N64 compute groups (8 compute warps, two per SMSP);
+    #   8: K2 dual-N64 compute groups (8 compute warps, two per SMSP);
+    #  16: K1 deeper weight (A) pipeline than token (B) pipeline;
+    #  32: K2 SMEM-staged output tile written as 128-byte token rows;
+    #  64: K1 expert-gated ready queue: the dispatch publishes an expert's
+    #      FC1 tiles only once all its N128 token tiles are ready, ordered
+    #      M-tile major / token-tile minor, so concurrent CTAs share each
+    #      weight tile through L2 (one DRAM stream per expert).
+    # None lets the production heuristic choose
+    # (``heuristic.select_mainloop_opt``); an explicit value always wins.
+    mainloop_opt: Optional[int] = None
 
     def __post_init__(self) -> None:
         if (
@@ -54,6 +71,8 @@ class Sm120JitConfig:
                 "dispatch_warp_count must be 1, 2, or 4, got "
                 f"{self.dispatch_warp_count}"
             )
+        if self.mainloop_opt is not None and not 0 <= self.mainloop_opt <= 127:
+            raise ValueError("mainloop_opt must be a bitmask in [0, 127]")
         if self.fc12_stream_tiles < 0:
             raise ValueError("fc12_stream_tiles must be non-negative")
         if self.k2_token_stripe <= 0:
@@ -94,6 +113,7 @@ class Sm120JitConfig:
                 or enable_k2_tile_trace
             ),
             enable_k2_tile_trace=enable_k2_tile_trace,
+            mainloop_opt=_read_optional_int("MEGA_SPLIT_MAINLOOP_OPT"),
         )
 
     def canonical_dict(self) -> Dict[str, Any]:

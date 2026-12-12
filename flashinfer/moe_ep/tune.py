@@ -23,6 +23,16 @@ Hopper Humming MXFP4 fused (the scale ABI is selected automatically)::
 ``--intermediate`` is the width after activation. Use ``MEGA_NO_DIST=1`` for
 single-rank tuning.
 
+``--dtype sm120_mxfp4_mxfp8_cutedsl`` and ``--dtype sm120_mxfp8_mxfp8_cutedsl``
+tune the SM120 CuTeDSL split MegaMoE backends (W4A8 MXFP4xMXFP8 and W8A8
+MXFP8xMXFP8) on the launched topology and record the winning knobs into
+``FLASHINFER_MOE_EP_KNOB_CACHE``::
+
+    torchrun --nproc_per_node=8 -m flashinfer.moe_ep.tune \
+        --dtype sm120_mxfp8_mxfp8_cutedsl \
+        --hidden 2944 --intermediate 14592 --num-experts 128 --topk 4 \
+        --max-tokens 16 64 128 256 512 1024 2048 4096
+
 ``--dtype sm120_mxfp4_mxfp8`` tunes the transport table of the SM120 Cake MegaMoE
 backend (``transport_table="tuned"``) on the launched topology::
 
@@ -63,6 +73,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "mxfp4",
             "mxfp4_mxfp8",
             "sm120_mxfp4_mxfp8",
+            "sm120_mxfp4_mxfp8_cutedsl",
+            "sm120_mxfp8_mxfp8_cutedsl",
             "sm90_fp8_e4m3",
             "sm90_fp8_e5m2",
             "sm90_bf16",
@@ -93,7 +105,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--arch",
-        choices=("auto", "sm90", "sm100", "sm107"),
+        choices=("auto", "sm90", "sm100", "sm107", "sm120"),
         default="auto",
         help="backend family; auto selects sm107 on Rubin, sm100 otherwise; "
         "sm90_fp8_* / sm90_mxfp4 / sm90_int4 / sm90_bf16 dtypes select sm90",
@@ -245,6 +257,24 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--warmup-iters", type=int, default=3)
     parser.add_argument("--timed-iters", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--routes",
+        type=str,
+        default="balanced,power_law",
+        help="SM120 CuTeDSL route distributions to measure (comma list of balanced,power_law)",
+    )
+    parser.add_argument(
+        "--cold-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="SM120 CuTeDSL: flush L2 cache between timed iterations (default: on)",
+    )
+    parser.add_argument(
+        "--export-tuned-table",
+        type=str,
+        default=None,
+        help="SM120 CuTeDSL: optional path to also export a tuned_table.json-compatible entry file",
+    )
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(raw_argv)
     args._routing_profile_specified = args.routing_profile is not None
@@ -362,6 +392,44 @@ def main(argv: Optional[List[str]] = None) -> int:
             ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_tuner", __package__
         )
         return tuner.run_tuning(args)
+    if args.dtype in ("sm120_mxfp4_mxfp8_cutedsl", "sm120_mxfp8_mxfp8_cutedsl"):
+        if args.implementation != "default":
+            print(
+                f"--implementation {args.implementation} requires SM100",
+                file=sys.stderr,
+            )
+            return 2
+        if args.arch not in ("auto", "sm120"):
+            print(
+                f"{args.dtype} requires --arch auto or sm120",
+                file=sys.stderr,
+            )
+            return 2
+        if args.shared_expert:
+            print(
+                "--shared-expert requires --dtype sm120_mxfp4_mxfp8",
+                file=sys.stderr,
+            )
+            return 2
+        if args.kernel_variant != "inference":
+            print(
+                f"{args.dtype} requires --kernel-variant inference",
+                file=sys.stderr,
+            )
+            return 2
+        if args.warmup_iters < 1 or args.timed_iters < 1:
+            print("--warmup-iters and --timed-iters must be positive", file=sys.stderr)
+            return 2
+        if args.max_candidates is not None and args.max_candidates < 1:
+            print("--max-candidates must be positive", file=sys.stderr)
+            return 2
+        pkg_name = (
+            ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.tuner"
+            if args.dtype == "sm120_mxfp4_mxfp8_cutedsl"
+            else ".backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.tuner"
+        )
+        tuner = importlib.import_module(pkg_name, __package__)
+        return tuner.run_tuning(args)
     if args.shared_expert:
         print("--shared-expert requires --dtype sm120_mxfp4_mxfp8", file=sys.stderr)
         return 2
@@ -383,7 +451,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     else:
         family = _resolve_arch(args.arch)
-        if family == "sm90" or (family == "sm107" and args.dtype.startswith("bf16")):
+        if family in ("sm90", "sm120") or (
+            family == "sm107" and args.dtype.startswith("bf16")
+        ):
             print(f"--dtype {args.dtype} is unsupported on {family}", file=sys.stderr)
             return 2
         if args.dtype == "mxfp4":
