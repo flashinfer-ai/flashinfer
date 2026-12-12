@@ -170,7 +170,9 @@ __device__ __noinline__ void longsel_rounds(LongShared& sh, const LongCtx c, uin
       ties = true;
       break;
     }
-    const int sh_bits = max(0, 32 - __clz(span) - 12);
+    // __clz returns unsigned int on aarch64 hosts (CUDA's crt/host_defines.h):
+    // without the cast the difference wraps there instead of going negative.
+    const int sh_bits = max(0, 32 - static_cast<int>(__clz(span)) - 12);
     __syncthreads();
     for (int i = tid; i < 4096; i += kSelThreads) sh.hist[i] = 0u;
     __syncthreads();
