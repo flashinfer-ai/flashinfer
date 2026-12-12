@@ -132,8 +132,8 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 
 extern "C" {
 
-__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
+__device__ __forceinline__ void
+sdsa_plain_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -1095,6 +1095,11 @@ kernel_kf_cake_plain(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __r
     }
 
     // Cleanup
+}
+
+__global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
+kernel_kf_cake_plain(uint8_t* q, uint8_t* kv, int* pos, int* bt, unsigned int* out, float* ws, unsigned int* cnt, float sc1, float sc2, int rows, int tw, int S, int nh) {
+    sdsa_plain_body(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
 }
 
 } // extern "C"
