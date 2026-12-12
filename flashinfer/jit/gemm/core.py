@@ -81,6 +81,31 @@ def gen_fp4_dense_sm89_module() -> JitSpec:
     )
 
 
+def gen_fp4_dense_sm89_q46_module(recipe) -> JitSpec:
+    """The SM89 FP4 GEMM with mm_fp4_prepared_bf16a: a BF16 activation quantized in the GEMM's
+    prologue under the resolved 4over6 ``recipe``, as fp4_quantize's SM8x module does (its
+    flags: FLASHINFER_FP4_SW_CVT, fast math)."""
+    from ...quantization.nvfp4_quantization_utils import nvfp4_4over6_cache_key
+
+    defines = [
+        "FP4_DENSE_SM89_Q46",
+        f"Q46_E4M3_MAX={recipe.e4m3_max}",
+        f"Q46_ERR_MODE={int(recipe.err_mode)}",
+        f"Q46_ERR_FAST={int(recipe.err_use_fast_math)}",
+        "FLASHINFER_FP4_SW_CVT",
+        "ENABLE_BF16",
+        "ENABLE_FP8",
+        "ENABLE_FP4",
+    ]
+    nv_internal = jit_env.FLASHINFER_CSRC_DIR / "nv_internal"
+    return gen_jit_spec(
+        "fp4_dense_sm89_" + nvfp4_4over6_cache_key(recipe),
+        [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm89.cu"],
+        extra_cuda_cflags=sm89_nvcc_flags + [f"-D{d}" for d in defines],
+        extra_include_paths=[nv_internal, nv_internal / "include"],
+    )
+
+
 def gen_mm_bf16_cublaslt_module() -> JitSpec:
     nvcc_flags = current_compilation_context.get_nvcc_flags_list(
         supported_major_versions=[8, 9, 10, 11, 12]

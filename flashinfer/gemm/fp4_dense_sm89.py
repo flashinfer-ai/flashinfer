@@ -14,7 +14,8 @@ from typing import NamedTuple, Optional
 
 import torch
 
-from ..jit.gemm.core import gen_fp4_dense_sm89_module
+from ..jit.gemm.core import gen_fp4_dense_sm89_module, gen_fp4_dense_sm89_q46_module
+from ..quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from ..utils import get_compute_capability
 from .fp4_dense_sm8x import _bytes, _unswizzle
 
@@ -34,6 +35,11 @@ class Sm89Fp4Weight(NamedTuple):
 @functools.cache
 def _module():
     return gen_fp4_dense_sm89_module().build_and_load()
+
+
+@functools.cache
+def _q46_module(recipe: NVFP44Over6Config):
+    return gen_fp4_dense_sm89_q46_module(recipe).build_and_load()
 
 
 def _check_device(t: torch.Tensor) -> None:
@@ -107,5 +113,38 @@ def mm_fp4_sm89_prepared(
         out,
         _tile(m) if tile is None else tile,
         workspace,
+    )
+    return out
+
+
+def mm_fp4_sm89_bf16a(
+    x: torch.Tensor,
+    global_scale: torch.Tensor,
+    weight: Sm89Fp4Weight,
+    alpha: torch.Tensor,
+    recipe: NVFP44Over6Config,
+    out: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``mm_fp4_sm89_prepared(*fp4_quantize(x, global_scale, 16, False, True,
+    nvfp4_4over6=recipe), weight, alpha)`` with the quantization in the GEMM's prologue (the
+    16-token tile): ``x`` BF16 ``[M, K]`` contiguous, ``global_scale`` one float32 (not
+    inversed), ``recipe`` a 4over6 recipe."""
+    _check_device(x)
+    if not isinstance(recipe, NVFP44Over6Config):
+        raise TypeError(f"recipe: an NVFP44Over6Config; got {recipe!r}")
+    if x.dim() != 2 or int(x.shape[1]) != weight.k or x.dtype != torch.bfloat16:
+        raise ValueError(f"x: bfloat16 [M, {weight.k}]; got {x.dtype} {tuple(x.shape)}")
+    m = int(x.shape[0])
+    if out is None:
+        out = torch.empty((m, weight.n), dtype=torch.bfloat16, device=x.device)
+    elif tuple(out.shape) != (m, weight.n) or out.dtype != torch.bfloat16:
+        raise ValueError(
+            f"out: bfloat16 {(m, weight.n)}; got {out.dtype} {tuple(out.shape)}"
+        )
+    if m == 0:
+        return out
+    _q46_module(recipe).mm_fp4_prepared_bf16a(
+        x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
     )
     return out

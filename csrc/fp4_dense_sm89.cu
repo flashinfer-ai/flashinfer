@@ -25,23 +25,34 @@
 // - Weight (prepared, see fp4_dense_sm89.py): the [N, K / 2] NVFP4 words tiled
 //   [N / 128][K / 64][128][32 B], their UE4M3 scales [N / 128][K / 64][128][4 B].
 // - Activation: mm_fp4's a [M, K / 2] and its 128x4-swizzled scales, as fp4_quantize writes them.
+// - With FP4_DENSE_SM89_Q46 (a module of its own): mm_fp4_prepared_bf16a takes the BF16
+//   activation instead and quantizes it in the 16-token tile's prologue, each K step's 16 x 64
+//   values by cvt_warp_fp16_to_fp4 under the 4over6 recipe Q46_E4M3_MAX (Q46_ERR_MODE,
+//   Q46_ERR_FAST), the codes and scales fp4_quantize's SM8x kernel writes for that recipe.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 
 #include "tvm_ffi_utils.h"
+#ifdef FP4_DENSE_SM89_Q46
+#include "tensorrt_llm/kernels/quantization_utils.cuh"
+#endif
 
 namespace flashinfer::fp4_dense_sm89 {
 constexpr int BN = 128, BK = 64, NT = 128, PB = 2, ROWB = BK;  // 64 B per decoded e4m3 row
 // warp grid WN (weights) x WM (tokens), warp tile MI*16 weight rows x NJ*8 tokens; CTA = 128 weight
 // rows x BM tokens
-template <int MI_, int NJ_, int WN_, int MINB_>
+// Q: the activation is BF16, quantized in the prologue (FP4_DENSE_SM89_Q46)
+template <int MI_, int NJ_, int WN_, int MINB_, bool Q_ = false>
 struct Cfg {
   static constexpr int MI = MI_, NJ = NJ_, WN = WN_, WM = 4 / WN_, MINB = MINB_;
+  static constexpr bool Q = Q_;
   static constexpr int BM = WM * NJ * 8;
   static constexpr int ACCN = MI * NJ * 4;
   static constexpr int SWS = 2 * MI + (2 * MI == 8 ? 4 : 0), SAS = 2 * NJ + (2 * NJ == 16 ? 4 : 0);
@@ -59,6 +70,9 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
 __device__ __forceinline__ void sts128(uint32_t a, uint4 v) {
   asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" ::"r"(a), "r"(v.x), "r"(v.y), "r"(v.z),
                "r"(v.w));
+}
+__device__ __forceinline__ void sts64(uint32_t a, uint2 v) {
+  asm volatile("st.shared.v2.b32 [%0], {%1,%2};" ::"r"(a), "r"(v.x), "r"(v.y));
 }
 __device__ __forceinline__ void sts32f(uint32_t a, float v) {
   asm volatile("st.shared.f32 [%0], %1;" ::"r"(a), "f"(v));
@@ -108,7 +122,15 @@ __device__ __forceinline__ uint32_t swz(int row, int chunk) {
 struct Raw {
   uint4 w0, w1, a0, a1;
   uint32_t wsw, asw;
+  uint4 xq;  // Q: 8 BF16 values
+  float qs;  // Q: the encode (global) scale
+  bool qz;   // Q: the warp's 4 token rows all past M
 };
+#ifdef FP4_DENSE_SM89_Q46
+using Q46 = tensorrt_llm::common::NVFP44Over6Config<
+    Q46_E4M3_MAX, static_cast<tensorrt_llm::common::NVFP44Over6ErrMode>(Q46_ERR_MODE),
+    Q46_ERR_FAST != 0>;
+#endif
 template <class C>
 __device__ __forceinline__ void prefetch(Raw& r, const uint4* __restrict__ Wt,
                                          const uint32_t* __restrict__ WS,
@@ -120,7 +142,14 @@ __device__ __forceinline__ void prefetch(Raw& r, const uint4* __restrict__ Wt,
   r.w0 = __ldg(Wt + 2 * wi);
   r.w1 = __ldg(Wt + 2 * wi + 1);
   r.wsw = __ldg(WS + wi);
-  if (C::BM == NT || t < C::BM) {
+  if constexpr (C::Q) {
+    // X4: the BF16 [M, K] rows; thread t loads token m0 + t / 8's values 8 (t % 8).. of the step
+    static_assert(C::BM * 8 == NT, "Q: 8 threads a token row");
+    const int m = m0 + (t >> 3);
+    r.xq = m < M ? __ldg(X4 + (size_t)m * (K >> 3) + kt * 8 + (t & 7)) : make_uint4(0, 0, 0, 0);
+    r.qs = __ldg(reinterpret_cast<const float*>(XS4));
+    r.qz = m0 + ((t >> 5) << 2) >= M;
+  } else if (C::BM == NT || t < C::BM) {
     const int m = m0 + t;
     if (m < M) {
       const uint4* xp = X4 + (size_t)m * (K >> 5) + kt * 2;
@@ -150,7 +179,30 @@ __device__ __forceinline__ void commit(const Raw& r, uint32_t s) {
   const int pw = wn * 8 * C::SWS + (rr & 7) * C::SWS + (rr >> 4) * 2 + ((rr >> 3) & 1);
 #pragma unroll
   for (int j = 0; j < 4; ++j) sts32f(sW + (j * C::SWN + pw) * 4, sc(r.wsw, j));
-  if (C::BM == NT || t < C::BM) {
+  if constexpr (C::Q) {
+#ifdef FP4_DENSE_SM89_Q46
+    // token row t / 8, values 8p..8p+7 of the step (p = t % 8): K block p / 2, its lane pair
+    // (t, t ^ 1) sharing the block maximum and the 4-or-6 choice
+    const int row = t >> 3, p = t & 7;
+    uint32_t q = 0, sf = 0;
+    if (!r.qz) {  // warp uniform, so every lane pair reaches the shuffles together
+      tensorrt_llm::kernels::PackedVec<__nv_bfloat16, 8> v;
+      static_assert(sizeof(v) == sizeof(r.xq), "8 BF16 values");
+      memcpy(&v, &r.xq, sizeof(v));
+      uint8_t s8;
+      q = tensorrt_llm::kernels::cvt_warp_fp16_to_fp4<__nv_bfloat16, 16, 8, false, false, Q46>(
+          v, r.qs, &s8);
+      sf = s8;
+    }
+    const uint2 e = dec8(q);
+    sts64(sB + swz(row, p >> 1) + (p & 1) * 8, e);
+    if ((p & 1) == 0) {
+      const int wm = row / (C::NJ * 8), cc = row % (C::NJ * 8);
+      const int pa = wm * 4 * C::SAS + ((cc & 7) >> 1) * C::SAS + (cc >> 3) * 2 + (cc & 1);
+      sts32f(sS + ((p >> 1) * C::SAN + pa) * 4, sc(sf, 0));
+    }
+#endif
+  } else if (C::BM == NT || t < C::BM) {
     const uint32_t a[8] = {r.a0.x, r.a0.y, r.a0.z, r.a0.w, r.a1.x, r.a1.y, r.a1.z, r.a1.w};
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -582,6 +634,48 @@ void mm_fp4_prepared(TensorView a, TensorView a_sf, TensorView w, TensorView w_s
       TVM_FFI_ICHECK(false) << "tile: 16, 32, 64 or 128; got " << tile;
   }
 }
+
+#ifdef FP4_DENSE_SM89_Q46
+using C16Q = Cfg<2, 2, 4, 4, true>;  // C16 on a BF16 activation
+
+// out [M, N] BF16 = mm_fp4_prepared(fp4_quantize(x, global_scale) under the recipe Q46, ...): x
+// [M, K] BF16, quantized in the GEMM's prologue (16-token tile); global_scale one FP32 value
+// (fp4_quantize's global_scale, not inversed); w, w_sf, alpha, workspace as mm_fp4_prepared.
+void mm_fp4_prepared_bf16a(TensorView x, TensorView global_scale, TensorView w, TensorView w_sf,
+                           TensorView alpha, TensorView out,
+                           tvm::ffi::Optional<TensorView> workspace) {
+  CHECK_INPUT_AND_TYPE(x, dl_bfloat16);
+  TVM_FFI_ICHECK(x.ndim() == 2 && aligned(x, 16)) << "x: contiguous [M, K] BF16, 16 B aligned";
+  TVM_FFI_ICHECK(out.ndim() == 2 && out.IsContiguous() && aligned(out, 16))
+      << "out: contiguous [M, N], 16 B aligned";
+  const int64_t M = x.size(0), K = x.size(1), N = out.size(1);
+  TVM_FFI_ICHECK(out.size(0) == M) << "out: [M, N]";
+  TVM_FFI_ICHECK(N > 0 && K > 0 && N % BN == 0 && K % BK == 0)
+      << "positive N % 128 == 0 and K % 64 == 0";
+  CHECK_INPUT_AND_TYPE(out, dl_bfloat16);
+  TVM_FFI_ICHECK(w.IsContiguous() &&
+                 w.numel() * (w.dtype().bits * w.dtype().lanes) / 8 == N * K / 2 && aligned(w, 16))
+      << "w: the prepared [N / 128, K / 64, 128, 32 B] weight";
+  TVM_FFI_ICHECK(w_sf.IsContiguous() &&
+                 w_sf.numel() * (w_sf.dtype().bits * w_sf.dtype().lanes) / 8 == N * K / 16 &&
+                 aligned(w_sf, 4))
+      << "w_sf: the prepared [N / 128, K / 64, 128, 4] scales";
+  TVM_FFI_ICHECK(global_scale.numel() == 1) << "global_scale: one value";
+  CHECK_INPUT_AND_TYPE(global_scale, dl_float32);
+  TVM_FFI_ICHECK(alpha.numel() == 1) << "alpha: one value";
+  CHECK_INPUT_AND_TYPE(alpha, dl_float32);
+  for (const TensorView* t : {&global_scale, &w, &w_sf, &alpha, &out})
+    TVM_FFI_ICHECK(t->device().device_type == x.device().device_type &&
+                   t->device().device_id == x.device().device_id)
+        << "operands on one device";
+  if (M == 0) return;
+  launch<C16Q>(x, global_scale, w, w_sf, alpha, out, M, N, K, workspace);
+}
+#endif
 }  // namespace flashinfer::fp4_dense_sm89
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4_prepared, flashinfer::fp4_dense_sm89::mm_fp4_prepared);
+#ifdef FP4_DENSE_SM89_Q46
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4_prepared_bf16a,
+                              flashinfer::fp4_dense_sm89::mm_fp4_prepared_bf16a);
+#endif
