@@ -1534,11 +1534,12 @@ class GvrMainKernel:
         self.cmpb = (4096 if self.kbig else 2048) if blk >= 1024 else 1024
         # Hopper K=2048 hint-free decode can split a row across two or three
         # CTAs. A short live row fits entirely in the first CTA's candidate buffer.
-        self.local_split = (
+        self.hopper_split = (
             self.varlen and self.split and self.hint_free and not self.paged
-            and self.cr_shift == 0 and self.r_const in (2, 3) and self.kbig
+            and self.cr_shift == 0 and self.kbig
             and C._compile_arch_token() in ("sm90", "sm90a", "sm_90", "sm_90a")
         )
+        self.local_split = self.hopper_split and self.r_const in (2, 3)
         self.shd = not split
         self.vstg = split or blk >= 512
         self.pfd = (u if u < 4 else 4) if minb <= 2 else 0
@@ -2543,14 +2544,20 @@ class GvrMainKernel:
                                     if jc >= c1:
                                         jc = lim4
                                     C.ld_g_f32x4(atom128, x_addr, jc, pf[uu])
-                    # warp-aggregated reservation
                     cnt = cutlass.Int32(C.popc(M))
-                    inc = C.warp_incl_scan_add(cnt, lane)
-                    bpos = cutlass.Int32(0)
-                    if lane == cutlass.Int32(31):
-                        if inc != cutlass.Int32(0):
-                            bpos = C.atomic_add_cta(s_scal.iterator + 0, inc)
-                    pos = cute.arch.shuffle_sync(bpos, cutlass.Int32(31)) + (inc - cnt)
+                    if cutlass.const_expr(self.hopper_split):
+                        # Sparse survivors: reserve a contiguous span per nonempty
+                        # lane instead of making every warp scan every tile.
+                        pos = cutlass.Int32(0)
+                        if cnt != cutlass.Int32(0):
+                            pos = C.atomic_add_cta(s_scal.iterator + 0, cnt)
+                    else:
+                        inc = C.warp_incl_scan_add(cnt, lane)
+                        bpos = cutlass.Int32(0)
+                        if lane == cutlass.Int32(31):
+                            if inc != cutlass.Int32(0):
+                                bpos = C.atomic_add_cta(s_scal.iterator + 0, inc)
+                        pos = cute.arch.shuffle_sync(bpos, cutlass.Int32(31)) + (inc - cnt)
                     # survivor bit-walk, software-pipelined ONE deep;
                     # reload X[idx] — do NOT hold the U float4s (spills)
                     if M != cutlass.Int32(0):
@@ -3277,6 +3284,21 @@ class GvrMainKernel:
                                     sh2 = cutlass.Int32(0)
                                 sh2u = cutlass.Uint32(sh2)
                                 i = tidx + lead_db  # prefill: skip lead lanes
+                                if cutlass.const_expr(self.hopper_split):
+                                    # Only the last CTA remains. Read four keys per
+                                    # lane and leave 0-3 scores for the scalar loop.
+                                    word = cute.make_rmem_tensor((4,), cutlass.Float32)
+                                    vec = tidx
+                                    while vec < n4:
+                                        C.ld_g_f32x4(atom128, x_addr, vec, word)
+                                        for j in cutlass.range_constexpr(4):
+                                            uq = C.fkey(word[j])
+                                            if uq >= cutlass.Uint32(rlo) and uq <= cutlass.Uint32(rhi):
+                                                # sh2 leaves at most log2(NBS) bits.
+                                                du = (uq - cutlass.Uint32(rlo)) >> sh2u
+                                                _red_shared_add1(hb_pin + (cutlass.Int32(du) << cutlass.Int32(2)))
+                                        vec = vec + cutlass.Int32(BLK)
+                                    i = tail0 + tidx
                                 while i < n:  # whole row (window [lead, n))
                                     uq = C.fkey(C.ldg_f32(x_addr, i))
                                     if uq >= cutlass.Uint32(rlo):
