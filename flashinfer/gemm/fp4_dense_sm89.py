@@ -15,7 +15,7 @@ from typing import NamedTuple, Optional
 import torch
 
 from ..jit.gemm.core import gen_fp4_dense_sm89_module, gen_fp4_dense_sm89_q46_module
-from ..quantization.nvfp4_quantization_utils import NVFP44Over6Config
+from ..quantization.nvfp4_quantization_utils import NVFP44Over6Config, env_flag_enabled
 from ..utils import get_compute_capability
 from .fp4_dense_sm8x import _bytes, _unswizzle
 
@@ -117,6 +117,13 @@ def mm_fp4_sm89_prepared(
     return out
 
 
+def _bytes_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    a0, b0 = a.data_ptr(), b.data_ptr()
+    a1 = a0 + a.numel() * a.element_size()
+    b1 = b0 + b.numel() * b.element_size()
+    return a0 < b1 and b0 < a1
+
+
 def mm_fp4_sm89_bf16a(
     x: torch.Tensor,
     global_scale: torch.Tensor,
@@ -129,10 +136,27 @@ def mm_fp4_sm89_bf16a(
     """``mm_fp4_sm89_prepared(*fp4_quantize(x, global_scale, 16, False, True,
     nvfp4_4over6=recipe), weight, alpha)`` with the quantization in the GEMM's prologue (the
     16-token tile): ``x`` BF16 ``[M, K]`` contiguous, ``global_scale`` one float32 (not
-    inversed), ``recipe`` a 4over6 recipe."""
+    inversed), ``recipe`` a 4over6 recipe. Only the default fast-math quantization is built in:
+    with ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`` (or its ``TRTLLM_`` alias), which
+    fp4_quantize honors, this raises. ``out`` must not overlap ``x``: other CTAs still read
+    ``x`` while one writes its output tile."""
     _check_device(x)
     if not isinstance(recipe, NVFP44Over6Config):
         raise TypeError(f"recipe: an NVFP44Over6Config; got {recipe!r}")
+    enabled = [
+        name
+        for name in (
+            "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
+            "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
+        )
+        if env_flag_enabled(name)
+    ]
+    if enabled:
+        raise ValueError(
+            "mm_fp4_sm89_bf16a only implements the default fast-math NVFP4 quantization, "
+            f"but {', '.join(enabled)} is set; quantize with fp4_quantize and call "
+            "mm_fp4_sm89_prepared instead"
+        )
     if x.dim() != 2 or int(x.shape[1]) != weight.k or x.dtype != torch.bfloat16:
         raise ValueError(f"x: bfloat16 [M, {weight.k}]; got {x.dtype} {tuple(x.shape)}")
     m = int(x.shape[0])
@@ -142,6 +166,8 @@ def mm_fp4_sm89_bf16a(
         raise ValueError(
             f"out: bfloat16 {(m, weight.n)}; got {out.dtype} {tuple(out.shape)}"
         )
+    elif _bytes_overlap(out, x):
+        raise ValueError("out: must not overlap x")
     if m == 0:
         return out
     _q46_module(recipe).mm_fp4_prepared_bf16a(

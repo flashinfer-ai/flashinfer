@@ -190,6 +190,8 @@ __device__ __forceinline__ void commit(const Raw& r, uint32_t s) {
       static_assert(sizeof(v) == sizeof(r.xq), "8 BF16 values");
       memcpy(&v, &r.xq, sizeof(v));
       uint8_t s8;
+      // fast math only (DISABLE_FAST_MATH = false): mm_fp4_sm89_bf16a refuses the
+      // FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH setting fp4_quantize would honor
       q = tensorrt_llm::kernels::cvt_warp_fp16_to_fp4<__nv_bfloat16, 16, 8, false, false, Q46>(
           v, r.qs, &s8);
       sf = s8;
@@ -546,8 +548,9 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
   // so no CTA is left without a K range of its own
   const int G =
       T < nsm * occ ? static_cast<int>(std::min<int64_t>(nsm * occ, T * (K / BK))) : nsm * occ;
-  // token-group raster: as many activation tiles as a quarter of L2 holds, 1 to 16
-  const int64_t arow = static_cast<int64_t>(C::BM) * (K / 2 + K / 16);
+  // token-group raster: as many activation tiles (NVFP4 codes and scales, or BF16 under Q) as a
+  // quarter of L2 holds, 1 to 16
+  const int64_t arow = static_cast<int64_t>(C::BM) * (C::Q ? K * 2 : K / 2 + K / 16);
   const int gm = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(16, l2b / 4 / arow)));
   const int full = T / G;
   const int Tdp = (T % G == 0) ? T : (full >= 1 ? (full - 1) * G : 0);
