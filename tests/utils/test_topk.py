@@ -647,6 +647,30 @@ def test_top_k_large_k(k):
     assert accuracy >= 0.98, f"Accuracy {accuracy:.4f} < 0.98"
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_top_k_padded_rows_sm90(dtype):
+    """Padded rows (a slice of a wider buffer) stay on CUB under the SM90 thresholds.
+
+    The native top_k path needs a contiguous input; the existing thresholds send
+    this shape to CUB, which accepts padded rows.
+    """
+    if get_compute_capability(torch.device("cuda"))[0] != 9:
+        pytest.skip("SM90 dispatch thresholds")
+
+    batch_size, vocab_size, k = 128, 131072, 256
+    torch.manual_seed(42)
+    storage = torch.randn(batch_size, vocab_size + 1, device="cuda", dtype=dtype)
+    logits = storage[:, :vocab_size]
+    assert not logits.is_contiguous()
+
+    values, indices = flashinfer.top_k(logits, k)
+
+    ref_values, ref_indices = torch.topk(logits, k, dim=-1)
+    torch.testing.assert_close(values, torch.gather(logits, dim=-1, index=indices))
+    accuracy = compute_topk_accuracy(indices.int(), ref_indices.int(), batch_size, k)
+    assert accuracy >= 0.98, f"Accuracy {accuracy:.4f} < 0.98"
+
+
 def test_top_k_vs_torch_topk_compatibility():
     """Test that flashinfer.top_k can be used as a drop-in replacement for torch.topk."""
     batch_size = 4

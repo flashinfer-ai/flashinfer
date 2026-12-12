@@ -721,12 +721,22 @@ def _resolve_graph_safe_backend(api_name, k, algo, cub_supported, device):
 
 
 def is_cub_topk_beneficial(
-    algo, num_rows, d, k, dtype, tie_break, dsa_graph_safe, clusters_eligible
+    algo,
+    num_rows,
+    d,
+    k,
+    dtype,
+    tie_break,
+    dsa_graph_safe,
+    clusters_eligible,
+    sm90=False,
 ):
     """Whether the CUB backend is expected to outperform the native backends for a
     plain top_k call. Based on benchmarks collected from `bench_topk.py` on a
     B200. See https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for the benchmark results.
+    for the benchmark results. ``sm90`` selects the eager thresholds recalibrated
+    on an H200 with the same benchmark, see
+    https://gist.github.com/Rockyeast/c90a9fb1be5f18d77c7fed6ca414438f.
 
     ``clusters_eligible`` states whether the clusters backend could serve this
     call (``can_use_clusters_topk``); the eager calls it can serve always defer
@@ -758,6 +768,19 @@ def is_cub_topk_beneficial(
     if num_rows < 128 or d <= 8192:
         return True
 
+    # On SM90, CUB also wins at 128 rows through d = 16K (fp32) and, for 16-bit
+    # dtypes, through 32K at 128 rows and 16K at 256+ rows; beyond that the radix
+    # backend wins for k <= 2048. Larger k keeps the rules below, which also send
+    # the tie-break calls the native path rejects (k > 2048) to CUB.
+    if sm90:
+        if dtype == torch.float32:
+            if d <= 16384 and num_rows <= 128:
+                return True
+        elif d <= (32768 if num_rows <= 128 else 16384):
+            return True
+        if k <= 2048:
+            return False
+
     # CUB wins for 16 bit dtypes and larger values of `d` only under certain
     # conditions
     if dtype != torch.float32 and d >= 131072:
@@ -778,13 +801,15 @@ def is_cub_topk_beneficial(
 
 
 def is_cub_page_table_transform_beneficial(
-    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible
+    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible, sm90=False
 ):
     """Whether the CUB backend is expected to outperform the native backends for a
     fused page-table transform call. Based on benchmarks collected from
     `bench_topk.py` on a B200. See
     https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for benchmark results.
+    for benchmark results. ``sm90`` selects the graphed thresholds recalibrated
+    on an H200 with the same benchmark, see
+    https://gist.github.com/Rockyeast/c90a9fb1be5f18d77c7fed6ca414438f.
     """
     if algo == "cub":
         return True
@@ -793,6 +818,33 @@ def is_cub_page_table_transform_beneficial(
     tie = tie_break != TopKTieBreak.NONE
 
     if dsa_graph_safe or torch.cuda.is_current_stream_capturing():
+        if sm90:
+            if tie:
+                # fp32 as on B200, except that 256+ rows also win at d <= 4096.
+                # 16-bit: below 128 rows CUB wins at d <= 256 and from 16K; at
+                # 128+ rows only from 128K
+                if fp32:
+                    if num_rows == 1:
+                        return d <= 512 or d >= 16384
+                    if num_rows < 128:
+                        return d <= 4096 or d >= 16384
+                    return d <= 4096 or d >= 262144
+                if num_rows < 128:
+                    return d <= 256 or d >= 16384
+                return d >= 131072
+            # Up to 16 rows CUB wins from 16K (32K for 16-bit), below 128 rows from
+            # 32K (64K); at 128+ rows the native backend keeps the lead except
+            # 16-bit at 512K
+            if fp32:
+                return (num_rows <= 16 and d >= 16384) or (
+                    num_rows < 128 and d >= 32768
+                )
+            return (
+                (num_rows <= 16 and d >= 32768)
+                or (num_rows < 128 and d >= 65536)
+                or d >= 524288
+            )
+
         if tie:
             # Tie-break wins at both ends of the d range with a losing pocket in
             # the middle; larger batches enter the pocket earlier and leave later
@@ -848,13 +900,15 @@ def is_cub_page_table_transform_beneficial(
 
 
 def is_cub_ragged_transform_beneficial(
-    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible
+    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible, sm90=False
 ):
     """Whether the CUB backend is expected to outperform the native backends for a
     fused ragged transform call. Based on benchmarks collected from
     `bench_topk.py` on a B200. See
     https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for the benchmark results.
+    for the benchmark results. ``sm90`` selects the graphed thresholds
+    recalibrated on an H200 with the same benchmark, see
+    https://gist.github.com/Rockyeast/c90a9fb1be5f18d77c7fed6ca414438f.
     """
     if algo == "cub":
         return True
@@ -863,6 +917,21 @@ def is_cub_ragged_transform_beneficial(
     tie = tie_break != TopKTieBreak.NONE
 
     if dsa_graph_safe or torch.cuda.is_current_stream_capturing():
+        if sm90:
+            # No upper bound on the row count: prefill-sized batches (2048-4096
+            # rows) keep CUB's lead at long d as well
+            if tie:
+                # CUB wins or ties at every measured shape below 128 rows; above,
+                # the native backend keeps only the 16K pocket (16K-32K for fp32)
+                if num_rows < 128:
+                    return True
+                return d <= 8192 or d >= (65536 if fp32 else 32768)
+            # Without tie-break CUB wins from 8K (16K for 16-bit) below 128 rows,
+            # and from 64K (plus fp32 at d <= 8K) at 128+ rows
+            if num_rows < 128:
+                return d >= (8192 if fp32 else 16384)
+            return (fp32 and d <= 8192) or d >= 65536
+
         if tie:
             if fp32:
                 if num_rows == 1:
@@ -1020,6 +1089,9 @@ def top_k(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
+        # Native top_k needs a contiguous input while CUB accepts padded rows, so
+        # strided inputs keep the existing thresholds
+        sm90=input.is_contiguous() and get_compute_capability(input.device)[0] == 9,
     )
     if dsa_graph_safe and not use_cub:
         use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)
@@ -1275,6 +1347,7 @@ def top_k_page_table_transform(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
+        sm90=get_compute_capability(input.device)[0] == 9,
     )
     if dsa_graph_safe and not use_cub:
         use_cub = _resolve_graph_safe_backend(
@@ -1454,6 +1527,7 @@ def top_k_ragged_transform(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
+        sm90=get_compute_capability(input.device)[0] == 9,
     )
     if dsa_graph_safe and not use_cub:
         use_cub = _resolve_graph_safe_backend(
