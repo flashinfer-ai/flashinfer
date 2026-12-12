@@ -2630,14 +2630,25 @@ def _moe_expert_param(value, expert_idx, default, device):
     return float(value)
 
 
-def _step_decode_precomputed_routing(topk_ids):
+def _step_decode_precomputed_routing(topk_ids, topk_weights=None):
+    """Routing ids and weights from either form the callers pass.
+
+    ``topk_ids`` is one packed int32 tensor, ``(expert_id << 16) | weight
+    bits``, or the ``topk_ids`` half of an ``(ids, weights)`` tuple. The trace
+    template splits the tuple into ``topk_ids`` and ``topk_weights``, so a
+    replayed call arrives with the second half in ``topk_weights``; a caller
+    that passes the tuple itself still works, and a packed call derives the
+    weight from its low 16 bits.
+    """
+    if topk_weights is not None:
+        return topk_ids.to(torch.int64), topk_weights.to(torch.float32)
     if isinstance(topk_ids, (tuple, list)):
         ids, weights = topk_ids
         return ids.to(torch.int64), weights.to(torch.float32)
     packed = topk_ids.to(torch.int32)
     ids = torch.bitwise_right_shift(packed, 16).to(torch.int64)
-    weights = packed.to(torch.int16).view(torch.bfloat16).to(torch.float32)
-    return ids, weights
+    weights = torch.bitwise_and(packed, 0xFFFF).to(torch.int16)
+    return ids, weights.view(torch.bfloat16).to(torch.float32)
 
 
 @torch.no_grad()
@@ -2838,11 +2849,16 @@ def _trtllm_bf16_routed_moe_reference(
     gemm1_beta=None,
     gemm1_clamp_limit=None,
     activation_type=3,
+    topk_weights=None,
     **_unused,
 ):
-    """Reference for TRT-LLM BF16 MoE with precomputed topk_ids."""
+    """Reference for TRT-LLM BF16 MoE with precomputed topk_ids.
+
+    ``topk_weights`` is the second half of the ``(ids, weights)`` call form,
+    split out by the trace template.
+    """
     if int(activation_type) == 7:
-        topk_idx, w_topk = _step_decode_precomputed_routing(topk_ids)
+        topk_idx, w_topk = _step_decode_precomputed_routing(topk_ids, topk_weights)
         return _moe_bf16_run_experts(
             hidden_states,
             gemm1_weights,
@@ -2857,15 +2873,18 @@ def _trtllm_bf16_routed_moe_reference(
             activation_type=activation_type,
             use_shuffled_weight=_unused.get("use_shuffled_weight", True),
         )
-    T = topk_ids.shape[0]
     scale = float(routed_scaling_factor or 1.0)
-    # Uniform weight per selected expert (real routing scales not available).
-    w_topk = torch.full(
-        (T, int(top_k)),
-        scale / float(top_k),
-        dtype=torch.float32,
-        device=hidden_states.device,
-    )
+    if topk_weights is not None:
+        w_topk = topk_weights.to(torch.float32)
+    else:
+        # Uniform weight per selected expert: the packed form carries the
+        # weight in its low 16 bits, which this path does not read.
+        w_topk = torch.full(
+            (topk_ids.shape[0], int(top_k)),
+            scale / float(top_k),
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
     return _moe_bf16_run_experts(
         hidden_states,
         gemm1_weights,
@@ -3004,12 +3023,16 @@ def _trtllm_fp8_per_tensor_scale_routed_moe_reference(
     local_expert_offset,
     activation_type=3,
     gemm1_clamp_limit=None,
+    topk_weights=None,
     **_unused,
 ):
-    """Reference for routed TRT-LLM FP8 per-tensor scale MoE."""
-    packed_topk = topk_ids.to(torch.int32)
-    topk_idx = torch.bitwise_right_shift(packed_topk, 16).to(torch.int64)
-    topk_weights = packed_topk.to(torch.int16).view(torch.bfloat16).to(torch.float32)
+    """Reference for routed TRT-LLM FP8 per-tensor scale MoE.
+
+    ``topk_weights`` is the second half of the ``(ids, weights)`` call form,
+    split out by the trace template; when absent the weight is read from the
+    packed tensor's low 16 bits.
+    """
+    topk_idx, topk_weights = _step_decode_precomputed_routing(topk_ids, topk_weights)
     if int(activation_type) == 7:
         return _trtllm_fp8_per_tensor_step_run_experts(
             hidden_states,
@@ -3080,6 +3103,7 @@ cast(
 )._trace_reference_dependencies = (
     _trtllm_unshuffle_weight,
     _trtllm_fp8_per_tensor_step_run_experts,
+    _step_decode_precomputed_routing,
 )
 
 
@@ -3101,27 +3125,32 @@ def _trtllm_fp8_block_scale_routed_moe_reference(
     gemm1_clamp_limit=None,
     activation_type=3,
     fp8_quantization_type=1,
+    topk_weights=None,
     **_unused,
 ):
     """Reference for TRT-LLM FP8 block-scale routed MoE (precomputed topk_ids).
 
-    Reuses ``_fp8_moe_run_experts`` for the dequant + SwiGLU path, and builds
-    a uniform per-token weight tensor (real routing scales are not available
-    from topk_ids alone).
+    Reuses ``_fp8_moe_run_experts`` for the dequant + SwiGLU path.
+    ``topk_weights`` is the second half of the ``(ids, weights)`` call form,
+    split out by the trace template; when absent the call passed one packed
+    tensor and a uniform weight is the only reading available from it.
     """
-    topk_idx = topk_ids
-    if int(activation_type) == 7:
-        topk_idx, w_topk = _step_decode_precomputed_routing(topk_ids)
-    T = topk_idx.shape[0]
     TOP_K = int(top_k)
     scale = float(routed_scaling_factor or 1.0)
-    if int(activation_type) != 7:
-        w_topk = torch.full(
-            (T, TOP_K),
-            scale / TOP_K,
-            dtype=torch.float32,
-            device=hidden_states.device,
-        )
+    if int(activation_type) == 7:
+        topk_idx, w_topk = _step_decode_precomputed_routing(topk_ids, topk_weights)
+    else:
+        topk_idx = topk_ids.to(torch.int64)
+        if topk_weights is not None:
+            w_topk = topk_weights.to(torch.float32)
+        else:
+            T = topk_idx.shape[0]
+            w_topk = torch.full(
+                (T, TOP_K),
+                scale / TOP_K,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
     return _fp8_moe_run_experts(
         hidden_states,
         hidden_states_scale,
@@ -3161,22 +3190,32 @@ def _trtllm_fp4_block_scale_routed_moe_reference(
     gemm1_alpha=None,
     gemm1_beta=None,
     gemm1_clamp_limit=None,
+    topk_weights=None,
     **activation_kwargs,
 ):
-    """Reference for TRT-LLM FP4 block-scale routed MoE (precomputed topk_ids)."""
-    topk_idx = topk_ids
-    if int(activation_type) == 7:
-        topk_idx, w_topk = _step_decode_precomputed_routing(topk_ids)
-    T = topk_idx.shape[0]
+    """Reference for TRT-LLM FP4 block-scale routed MoE (precomputed topk_ids).
+
+    ``topk_weights`` is the second half of the ``(ids, weights)`` call form,
+    split out by the trace template. When it is given those are the served
+    weights and are used as they are; otherwise the call passed one packed
+    tensor and its low 16 bits carry the weight.
+    """
     TOP_K = int(top_k)
     scale = float(routed_scaling_factor or 1.0)
-    if int(activation_type) != 7:
-        w_topk = torch.full(
-            (T, TOP_K),
-            scale / TOP_K,
-            dtype=torch.float32,
-            device=hidden_states.device,
-        )
+    if int(activation_type) == 7:
+        topk_idx, w_topk = _step_decode_precomputed_routing(topk_ids, topk_weights)
+    else:
+        topk_idx = topk_ids.to(torch.int64)
+        if topk_weights is not None:
+            w_topk = topk_weights.to(torch.float32)
+        else:
+            T = topk_idx.shape[0]
+            w_topk = torch.full(
+                (T, TOP_K),
+                scale / TOP_K,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
     return _fp4_moe_run_experts(
         hidden_states,
         hidden_states_scale,
@@ -3624,7 +3663,25 @@ trtllm_bf16_routed_moe_trace = TraceTemplate(
         "topk_ids": Tensor(
             ["seq_len", "top_k"],
             dtype="int32",
-            description="Precomputed top-k expert ids per token.",
+            param="topk_ids",
+            tuple_idx=0,
+            tensor_ok=True,
+            description=(
+                "Precomputed top-k expert ids per token. Callers pass either "
+                "this packed tensor or an (ids, weights) tuple; the tuple is "
+                "split into topk_ids and topk_weights."
+            ),
+        ),
+        "topk_weights": Tensor(
+            ["seq_len", "top_k"],
+            dtype="bfloat16",
+            param="topk_ids",
+            tuple_idx=1,
+            optional=True,
+            description=(
+                "Routing weight per token and expert, from the (ids, weights) "
+                "tuple form. Absent when the caller passes the packed tensor."
+            ),
         ),
         "hidden_states": _TRTLLM_MOE_COMMON_INPUTS["hidden_states"],
         "gemm1_weights": _TRTLLM_MOE_COMMON_INPUTS["gemm1_weights"],
@@ -3698,7 +3755,25 @@ trtllm_fp8_per_tensor_scale_routed_moe_trace = TraceTemplate(
         "topk_ids": Tensor(
             ["seq_len", "top_k"],
             dtype="int32",
-            description="Packed BF16 routing weight and global expert id.",
+            param="topk_ids",
+            tuple_idx=0,
+            tensor_ok=True,
+            description=(
+                "Packed BF16 routing weight and global expert id. Callers pass "
+                "either this tensor or an (ids, weights) tuple; the tuple is "
+                "split into topk_ids and topk_weights."
+            ),
+        ),
+        "topk_weights": Tensor(
+            ["seq_len", "top_k"],
+            dtype="bfloat16",
+            param="topk_ids",
+            tuple_idx=1,
+            optional=True,
+            description=(
+                "Routing weight per token and expert, from the (ids, weights) "
+                "tuple form. Absent when the caller passes the packed tensor."
+            ),
         ),
         "routing_bias": Tensor(
             ["num_experts"], optional=True, description="Optional routing bias."
@@ -3757,7 +3832,29 @@ trtllm_fp8_block_scale_routed_moe_trace = TraceTemplate(
     },
     inputs={
         "topk_ids": Tensor(
-            ["seq_len", "top_k"], dtype="int32", description="Precomputed top-k."
+            ["seq_len", "top_k"],
+            dtype="int32",
+            param="topk_ids",
+            tuple_idx=0,
+            tensor_ok=True,
+            description=(
+                "Precomputed top-k. Callers pass either this packed int32 tensor "
+                "((expert_id << 16) | weight bits) or an (ids, weights) tuple; "
+                "the tuple is split into topk_ids and topk_weights."
+            ),
+        ),
+        "topk_weights": Tensor(
+            ["seq_len", "top_k"],
+            dtype="bfloat16",
+            param="topk_ids",
+            tuple_idx=1,
+            optional=True,
+            description=(
+                "Routing weight per token and expert, from the (ids, weights) "
+                "tuple form; bfloat16 or float32 as the caller passed it. Absent "
+                "when the caller passes the packed tensor, which carries the "
+                "weight in its low 16 bits."
+            ),
         ),
         "routing_bias": Tensor(
             ["num_experts"], optional=True, description="Optional routing bias."
@@ -3842,7 +3939,29 @@ trtllm_fp4_block_scale_routed_moe_trace = TraceTemplate(
         "output2_scale_scalar": _FP4_STANDARD_INPUTS["output2_scale_scalar"],
         "per_token_scale": _FP4_STANDARD_INPUTS["per_token_scale"],
         "topk_ids": Tensor(
-            ["seq_len", "top_k"], dtype="int32", description="Precomputed top-k."
+            ["seq_len", "top_k"],
+            dtype="int32",
+            param="topk_ids",
+            tuple_idx=0,
+            tensor_ok=True,
+            description=(
+                "Precomputed top-k. Callers pass either this packed int32 tensor "
+                "((expert_id << 16) | weight bits) or an (ids, weights) tuple; "
+                "the tuple is split into topk_ids and topk_weights."
+            ),
+        ),
+        "topk_weights": Tensor(
+            ["seq_len", "top_k"],
+            dtype="bfloat16",
+            param="topk_ids",
+            tuple_idx=1,
+            optional=True,
+            description=(
+                "Routing weight per token and expert, from the (ids, weights) "
+                "tuple form; bfloat16 or float32 as the caller passed it. Absent "
+                "when the caller passes the packed tensor, which carries the "
+                "weight in its low 16 bits."
+            ),
         ),
         "routing_bias": Tensor(
             ["num_experts"], optional=True, description="Optional routing bias."
