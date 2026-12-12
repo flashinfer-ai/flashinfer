@@ -130,7 +130,24 @@ except (ImportError, RuntimeError) as _kda_sm120_error:  # pragma: no cover
     clear_kda_prefill_sm120_caches = None  # type: ignore
     run_kda_prefill_sm120 = None  # type: ignore
 
+try:
+    from .kda_cluster_verify import (
+        KdaClusterSplit,
+        PreparedKdaClusterDecode,
+        PreparedKdaClusterVerify,
+        fused_kda_cluster_verify_sm103,
+    )
+except (ImportError, RuntimeError):
+    KdaClusterSplit = None  # type: ignore
+    PreparedKdaClusterDecode = None  # type: ignore
+    PreparedKdaClusterVerify = None  # type: ignore
+    fused_kda_cluster_verify_sm103 = None  # type: ignore
+
 __all__ = [
+    "KdaClusterSplit",
+    "PreparedKdaClusterDecode",
+    "PreparedKdaClusterVerify",
+    "fused_kda_cluster_verify_sm103",
     "run_fused_kda_decode",
     "run_fused_kda_decode_multitoken",
     "run_packed_kda_decode",
