@@ -531,15 +531,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError(
                 "Multistage token-in needs dispatch_sf_group=4 and a depth that divides four or is a multiple of it."
             )
-        # Other token-back warps stage in the token-in overlay; only the dedup combine is validated on that path.
-        if (
-            self.token_comm.token_back_enabled
-            and self.token_back_mode != "standalone_warps"
-            and not self.combine_dedup
-        ):
-            raise ValueError(
-                "Fused multistage token-in with a token-back push requires token_back_mode='standalone_warps'."
-            )
 
     def _transfer_impl_desc_fields(self) -> dict:
         return {

@@ -1057,6 +1057,8 @@ class _DedupMetadataPushRouter(KernelComponent):
             if self._router_thread_idx == Int32(0):
                 while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.world_size):
                     nanosleep(150)
+                # The size rows published by the flag are read through the TMA proxy.
+                cute.arch.fence_proxy("async.global")
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
             iket.range_pop()
@@ -1842,10 +1844,7 @@ class TokenCommDedup(TokenCommNonDeterministic):
 
     @cute.jit
     def _poll_and_land_record(self, record_address: Int64, pool_token_idx: Int32) -> TokenSrcMetadata:
-        """ll_route_exchange: wait for this pool slot's record and score word, then land both locally (the score
-        as fp32 in fc1_topk_scores, the record back into token_src_metadata), so the epilogues read stores of this
-        warp, ordered by its fc1_ready release. TokenCommNonDeterministic._poll_and_land_record has the payload
-        argument."""
+        """Land the route and its score before FC1 readiness. Dedup also needs scores for late weighting."""
         if cutlass.const_expr(self._router.carry_topk_scores):
             record, score_bits = poll_ll_record_and_score(
                 record_address,
@@ -1871,6 +1870,7 @@ class TokenCommDedup(TokenCommNonDeterministic):
         cute.arch.fence_proxy("async.global")
         return TokenSrcMetadata.unpack(record)
 
+    @cute.jit
     def token_back(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
         """Combine warps: walk the pool metadata in expert order, wait for the ``fc2_done`` prefix up to the current
         expert, and for every last copy (``order == cnt - 1``) reduce the block's copies in fp32 (order 0..cnt-1),
