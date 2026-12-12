@@ -20,12 +20,13 @@
 // - pair: 2 rows share keys from 256 rows on short tables. On wide tables
 //   a mixed grid can run pairs and single rows together beyond the first wave;
 // - one_tile (1 row): 64 CTAs of one 64-key tile each, merged by the cooperative grid;
-// - csplit16 (up to 8 rows), cluster (8-15 rows), csplit2 (up to 66 rows): a row's keys
+// - csplit16 (up to 8 rows), cluster (8-15 rows), csplit2 (2, 4, 5 or 6 CTAs): a row's keys
 //   split over the CTAs of a thread block cluster, merged through distributed shared memory;
 // - split, split_lean (few rows): a row's keys split over up to 32 CTAs of a cooperative grid;
 // - swap (from 128 requests of 1 row of at most 8 heads), else plain: one CTA per row.
 // The cooperative kernels write their partials to the workspace and merge them after a grid sync.
 #include <algorithm>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 
@@ -72,16 +73,27 @@ constexpr int64_t kMaxPages = 3728270;
 
 #define SDSA_KERNEL(name) cake_##name::device::kernel_kf_cake_##name
 
+// Indexed by cluster width. Each specialization has a static cluster dimension.
+using cake_csplit2::device::kernel_kf_cake_csplit2;
+using SplitKernel = decltype(&kernel_kf_cake_csplit2<2>);
+const SplitKernel kSplitKernels[] = {nullptr,
+                                     nullptr,
+                                     kernel_kf_cake_csplit2<2>,
+                                     nullptr,
+                                     kernel_kf_cake_csplit2<4>,
+                                     kernel_kf_cake_csplit2<5>,
+                                     kernel_kf_cake_csplit2<6>};
+
 // Per device: the kernels' shared memory set up, and how many CTAs or clusters run at once.
 struct Limits {
   int max_coop;      // CTAs of a cooperative grid
   int max_csplit16;  // csplit16 clusters
-  int max_csplit2;   // csplit2 clusters
   bool cluster8;     // an 8-CTA cluster of `cluster` fits
   int max_cluster8;  // concurrent clusters for the portable split
+  int max_clusters[std::size(kSplitKernels)] = {};
 };
 
-const Limits& LimitsOf(int device) {
+const Limits& LoadLimits(int device) {
   static std::mutex mutex;
   static std::unordered_map<int, Limits> limits;
   std::lock_guard<std::mutex> lock(mutex);
@@ -96,7 +108,6 @@ const Limits& LimitsOf(int device) {
       {reinterpret_cast<const void*>(SDSA_KERNEL(swap)), kSmemSwap},
       {reinterpret_cast<const void*>(SDSA_KERNEL(cluster)), kSmemCluster},
       {reinterpret_cast<const void*>(SDSA_KERNEL(csplit16)), kSmemCsplit},
-      {reinterpret_cast<const void*>(SDSA_KERNEL(csplit2)), kSmemCsplit},
       {reinterpret_cast<const void*>(SDSA_KERNEL(group)), kSmemGroup},
       {reinterpret_cast<const void*>(SDSA_KERNEL(group_split)), kSmemGroup},
   };
@@ -107,7 +118,7 @@ const Limits& LimitsOf(int device) {
   CheckCuda(cudaFuncSetAttribute(SDSA_KERNEL(csplit16),
                                  cudaFuncAttributeNonPortableClusterSizeAllowed, 1),
             "cudaFuncSetAttribute");
-  Limits l{std::min(kMaxCoop, SmCount(device)), 0, 0, false, 0};
+  Limits l{std::min(kMaxCoop, SmCount(device)), 0, false, 0};
   cudaLaunchAttribute cluster[1];
   cluster[0].id = cudaLaunchAttributeClusterDimension;
   cluster[0].val.clusterDim = {kCsplit, 1, 1};
@@ -120,10 +131,17 @@ const Limits& LimitsOf(int device) {
   // A query that fails leaves the count 0: its path is not taken.
   if (cudaOccupancyMaxActiveClusters(&l.max_csplit16, SDSA_KERNEL(csplit16), &cfg) != cudaSuccess)
     l.max_csplit16 = 0;
-  cluster[0].val.clusterDim = {2, 1, 1};
-  cfg.gridDim = dim3(2 * 64);
-  if (cudaOccupancyMaxActiveClusters(&l.max_csplit2, SDSA_KERNEL(csplit2), &cfg) != cudaSuccess)
-    l.max_csplit2 = 0;
+  for (unsigned width = 2; width < std::size(kSplitKernels); ++width) {
+    const auto kernel = kSplitKernels[width];
+    if (!kernel) continue;
+    CheckCuda(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemCsplit),
+        "cudaFuncSetAttribute");
+    cluster[0].val.clusterDim = {width, 1, 1};
+    cfg.gridDim = dim3(width * (kMaxCoop / width));
+    if (cudaOccupancyMaxActiveClusters(&l.max_clusters[width], kernel, &cfg) != cudaSuccess)
+      l.max_clusters[width] = 0;
+  }
   int cluster_size = 0;
   cfg.gridDim = dim3(kClusterSize * (kMaxCoop / kClusterSize));
   cfg.dynamicSmemBytes = kSmemCluster;
@@ -138,10 +156,32 @@ const Limits& LimitsOf(int device) {
   return limits.emplace(device, l).first->second;
 }
 
+// The per-device entries are immutable and never erased. Avoid locking twice
+// when small_run_sized checks residency and then forwards to large_run.
+const Limits& LimitsOf(int device) {
+  static thread_local int cached_device = -1;
+  static thread_local const Limits* cached = nullptr;
+  if (!cached || device != cached_device) {
+    cached = &LoadLimits(device);
+    cached_device = device;
+  }
+  return *cached;
+}
+
 // MTP verification: the eight-way split avoids a second merge launch. A
 // second wave costs more than it saves, even for one excess row.
 bool Cluster8Shape(int64_t total, int64_t rows) {
   return rows > 1 && rows <= 8 && total >= kClusterSize && total < 2 * kClusterSize;
+}
+
+// With up to 16 heads, the shorter distributed merge pays for itself if
+// every row fits in one wave. Leave headroom for cluster placement within GPCs.
+int VerificationSplit(int64_t total, int64_t rows, int64_t heads, int64_t table_width) {
+  // Keep the same reduction for native and padded heads on dense-only tables.
+  if (table_width <= 2048 / 64) return 0;
+  if (rows <= 1 || rows > 8 || heads > 16 || total < 16 || total > 30) return 0;
+  if (total == 16) return 6;
+  return total <= 22 ? 5 : 4;
 }
 }  // namespace
 
@@ -171,7 +211,13 @@ static bool WidePair(TensorView query, TensorView kv_cache, TensorView positions
 bool sm90_prefer_large(TensorView query, TensorView kv_cache, TensorView positions,
                        TensorView block_table) {
   const int64_t total = query.size(0);
-  if (Cluster8Shape(total, total / block_table.size(0))) {
+  const int64_t rows = total / block_table.size(0);
+  const int width = VerificationSplit(total, rows, query.size(1), block_table.size(1));
+  if (width) {
+    return kv_cache.size(0) <= kMaxPages &&
+           total <= LimitsOf(query.device().device_id).max_clusters[width];
+  }
+  if (Cluster8Shape(total, rows)) {
     return kv_cache.size(0) <= kMaxPages &&
            total <= LimitsOf(query.device().device_id).max_cluster8;
   }
@@ -262,14 +308,19 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     launch(SDSA_KERNEL(cluster), R * kClusterSize, kThreads, kSmemCluster, 0, kClusterSize);
     return;
   }
+  const int width = VerificationSplit(R, rows, nh, tw);
+  if (width && R <= limits.max_clusters[width]) {
+    launch(kSplitKernels[width], R * width, kThreads, kSmemCsplit, width, width);
+    return;
+  }
   // Up to 8 rows: a cluster of 16 CTAs per row, when every cluster runs at once.
   if (R * kCsplit <= kMaxCoop && R <= limits.max_csplit16 && !(rows == 1 && R == 8)) {
     launch(SDSA_KERNEL(csplit16), R * kCsplit, kThreads, kSmemCsplit, kCsplit, kCsplit);
     return;
   }
   // Rows that would take two cooperative splits: 2-CTA clusters.
-  if (R * 2 <= kMaxCoop && R * 4 > kMaxCoop && R <= limits.max_csplit2) {
-    launch(SDSA_KERNEL(csplit2), R * 2, kThreads, kSmemCsplit, 2, 2);
+  if (R * 2 <= kMaxCoop && R * 4 > kMaxCoop && R <= limits.max_clusters[2]) {
+    launch(kSplitKernels[2], R * 2, kThreads, kSmemCsplit, 2, 2);
     return;
   }
   int splits = 1;

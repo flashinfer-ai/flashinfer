@@ -1156,14 +1156,27 @@ def test_kernel_prefill_sm90_workspace(case, requests_per_pass, heads):
 
 
 @pytest.mark.parametrize(
-    "batch,rows",
-    [(3, 2), (2, 4), (3, 3), (3, 5), (4, 4), (8, 4), (36, 4), (16, 3), (32, 5)],
+    "batch,rows,heads",
+    [
+        (3, 2, HEADS),
+        (2, 4, HEADS),
+        (3, 3, HEADS),
+        (3, 5, HEADS),
+        (4, 4, HEADS),
+        (4, 4, 8),  # six ranks, two with no output heads
+        (3, 7, 13),  # five ranks, uneven key and head partitions
+        (5, 6, 16),  # four ranks
+        (8, 4, HEADS),
+        (36, 4, HEADS),
+        (16, 3, HEADS),
+        (32, 5, HEADS),
+    ],
 )
-def test_sm90_decode_live_tiles(batch, rows):
+def test_sm90_decode_live_tiles(batch, rows, heads):
     """Replay the small, cluster and plain paths with changing padding."""
     _sm90()
     case = decode(batch, rows, TOP_K + rows)
-    inputs = make_inputs(case, width=(1 << 20) // PAGE)
+    inputs = make_inputs(case, heads=heads, width=(1 << 20) // PAGE)
     output = torch.empty_like(inputs["query"], dtype=torch.bfloat16)
     workspace = _workspace(torch.cuda.current_device())
 
