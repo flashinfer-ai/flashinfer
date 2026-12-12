@@ -1051,19 +1051,19 @@ def gated_delta_rule_decode_pretranspose(
     disable_state_update: bool = False,
     backend: Literal["auto", "flashinfer", "cake_gdn", "rubin"] = "auto",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    r"""Gated Delta Rule Decode kernel for single-token generation.
+    r"""Gated Delta Rule Decode kernel.
 
     Implements the decode phase of gated delta rule linear attention,
-    processing one token at a time and updating the recurrent state.
+    processing ``T`` tokens and updating the recurrent state.
 
     Parameters
     ----------
     q : torch.Tensor
-        Current query of shape ``[B, 1, H, K]``.  Must be float16/bfloat16.
+        Current query of shape ``[B, T, H, K]``.  Must be float16/bfloat16.
     k : torch.Tensor
-        Current key of shape ``[B, 1, H, K]``.  Must be float16/bfloat16.
+        Current key of shape ``[B, T, H, K]``.  Must be float16/bfloat16.
     v : torch.Tensor
-        Current value of shape ``[B, 1, HV, V]``.  Must be float16/bfloat16.
+        Current value of shape ``[B, T, HV, V]``.  Must be float16/bfloat16.
     state : torch.Tensor, optional
         Current state of shape ``[B, HV, V, K]`` (v-major / K-last layout).
         Float32: legacy kernel (T=1 only).  Bfloat16: BF16 state backend
@@ -1072,18 +1072,18 @@ def gated_delta_rule_decode_pretranspose(
     A_log : torch.Tensor
         Log decay parameter of shape ``[HV]``.  Must be float32.
     a : torch.Tensor
-        Input-dependent decay of shape ``[B, 1, HV]``.  Must be
+        Input-dependent decay of shape ``[B, T, HV]``.  Must be
         float16/bfloat16.
     dt_bias : torch.Tensor
         Decay bias of shape ``[HV]``.  Must be bfloat16 or float32.
     b : torch.Tensor
-        Update gate (beta) input of shape ``[B, 1, HV]``.  Must be
+        Update gate (beta) input of shape ``[B, T, HV]``.  Must be
         float16/bfloat16.
     scale : float, optional
         Scale factor for queries.  If ``None``, defaults to
         ``1 / sqrt(K)``.
     output : torch.Tensor, optional
-        Pre-allocated output tensor of shape ``[B, 1, HV, V]``.  Allocated
+        Pre-allocated output tensor of shape ``[B, T, HV, V]``.  Allocated
         automatically when ``None``.
     use_qk_l2norm : bool
         Whether to apply L2 normalization to q and k.  Default: ``True``.
@@ -1095,12 +1095,28 @@ def gated_delta_rule_decode_pretranspose(
         every state that lives in its own memory, on its own SMs.
         When provided, the kernel gathers directly from the pool using
         ``initial_state_indices`` and writes updates back in-place,
-        eliminating the caller-side gather/scatter overhead.  Requires
-        bfloat16 state with K=V=128 (bf16 fast path).
+        eliminating the caller-side gather/scatter overhead.
     initial_state_indices : torch.Tensor, optional
         Per-batch indices of shape ``[B]`` (int32 or int64) mapping each
         batch entry to its slot in ``initial_state``.  Required when
         ``initial_state`` is provided.
+
+        **Padding / inactive sequences**: set the index to ``-1`` for any
+        batch entry that should be treated as padding:
+
+        - **bf16 fast path** (bfloat16 state, K=V=128): ``-1`` is redirected
+          to ``initial_state[0]``, which acts as a sacrificial *null
+          buffer*.  The kernel reads from and writes back to slot 0; the
+          output for that batch entry is computed but **undefined** (caller
+          should not use it).  The caller must therefore allocate the pool
+          with an extra leading slot (``pool_size = num_real_slots + 1``)
+          and keep real slots at indices ``1..pool_size-1``.
+        - **float32 legacy path** (T=1): ``-1`` entries are skipped
+          entirely; the state pool is not touched for
+          that batch entry; the output slot is written as **zero**.
+        - **FlashInfer float32 MTP path** (T>1): the kernel skips padded rows.
+          Internally allocated output is zero on those rows. With a
+          caller-provided ``output``, initialize padding rows if zeros are needed.
     output_state_indices : torch.Tensor, optional
         Per-batch indices of shape ``[B]`` (int32 or int64) specifying
         where to write the updated state for each batch entry in the pool.
@@ -1127,26 +1143,11 @@ def gated_delta_rule_decode_pretranspose(
         Rubin-tuned T=1 kernel and raises ``ValueError`` on other GPUs or
         outside T=1, bfloat16 state and K=V=128.
 
-        **Padding / inactive sequences**: set the index to ``-1`` for any
-        batch entry that should be treated as padding.  The two backends
-        handle ``-1`` differently:
-
-        - **bf16 fast path** (bfloat16 state, K=V=128): ``-1`` is redirected
-          to ``initial_state[0]``, which acts as a sacrificial *null
-          buffer*.  The kernel reads from and writes back to slot 0; the
-          output for that batch entry is computed but **undefined** (caller
-          should not use it).  The caller must therefore allocate the pool
-          with an extra leading slot (``pool_size = num_real_slots + 1``)
-          and keep real slots at indices ``1..pool_size-1``.
-        - **float32 legacy path** (T=1): ``-1`` entries are skipped
-          entirely; the state pool is not touched for
-          that batch entry; the output slot is written as **zero**.
-
     Returns
     -------
     Tuple[torch.Tensor, torch.Tensor]
         ``(output, state_or_initial_state)`` where ``output`` has shape
-        ``[B, 1, HV, V]`` and the second element is the updated state
+        ``[B, T, HV, V]`` and the second element is the updated state
         (mutated in place).
 
     Notes
@@ -1156,7 +1157,7 @@ def gated_delta_rule_decode_pretranspose(
       ``initial_state`` memory (no separate scatter step needed).
     - State layout is v-major (K-last): ``[B, HV, V, K]``.  When state is
       bfloat16 and ``K = V = 128``, the BF16 state kernel is used (T=1 or
-      MTP for T>1); the pool+indices path routes through the MTP kernel.
+      MTP for T>1).
       On SM107 (Rubin), T=1 with ``B * HV >= 512`` uses the Rubin-tuned
       kernel (``gdn_kernels/gdn_decode_bf16_state_rubin.py``) under
       ``backend="auto"`` when the state's slot, head and row strides are
@@ -1168,9 +1169,9 @@ def gated_delta_rule_decode_pretranspose(
       ``B * HV < 8192`` are host-bound and run the two halves back to back
       on the current stream instead.
     - Pool+indices (``initial_state`` / ``initial_state_indices``) are
-      supported on both the bf16 fast path (K=V=128) and the float32 legacy
-      path (T=1).  Both paths support ``-1`` padding indices (see
-      ``initial_state_indices`` above for per-backend semantics).
+      supported with bfloat16 (K=V=128) and float32. Float32 pools use the
+      legacy kernel for T=1 and MTP for T>1. See
+      ``initial_state_indices`` above for ``-1`` padding semantics.
     - Legacy path (float32 state, T=1): ``K`` and ``V`` must each be
       ``>= 128``, and ``V`` must be a multiple of 8 (the pretranspose tile
       size ``TILE_V``).
