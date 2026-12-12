@@ -13,26 +13,30 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Cake kernels of SDSA core attention over an NVFP4 KV cache
-(:func:`flashinfer.sdsa.core_attention_nvfp4`).
+Cake kernels for SDSA core attention over an NVFP4 KV cache
+(:func:`flashinfer.sdsa.core_attention_nvfp4`) or an FP8 KV cache on SM90
+(:func:`flashinfer.sdsa.core_attention_fp8`).
 
 They serve the geometry of nemotron-shortcut: an FP8 E4M3 query of 32 heads,
 head dimension 256, one NVFP4 KV head in 64-token pages, Top-K 2048 keys per
 query row, BF16 output. Each target has the kernels tuned on one GPU:
 
+* ``sm90`` (compute capability 9.0, tuned on H100): ``small`` (CUDA), ``large``
+  and ``prefill`` for NVFP4, plus ``small_fp8`` and ``prefill_fp8`` for FP8;
 * ``sm100`` (compute capability 10.0, tuned on GB200): ``mtp0``, ``small`` and
   ``large``;
 * ``sm103`` (compute capability 10.3, tuned on GB300): ``mtp0``, ``large`` and
   ``prefill``.
 
-Every kernel takes exactly 32 query heads; calls with another head count are
-the caller's to run on trtllm-gen.
+The SM90 kernels take 1 to 32 query heads. The SM100 and SM103 kernels
+take exactly 32 heads.
 
 A call's choice is a function of its rows per request and requests
 (:func:`select_kernel`, tables in :data:`ROUTING`): a kernel, or trtllm-gen
-for GB200 prefill chunks. GB300 prefill chunks run on ``prefill``. The kernels need
-the CUDA 13.4 assembler; without it, and when a module fails to build,
-:func:`module` returns ``None`` and the caller runs trtllm-gen instead.
+for GB200 prefill chunks. Hopper and GB300 prefill chunks run on ``prefill``.
+The sm100 and sm103 kernels need the CUDA 13.4 assembler; without it, and when a
+module fails to build, :func:`module` returns ``None`` and the caller runs
+trtllm-gen instead (which Hopper does not have).
 """
 
 import functools
@@ -46,15 +50,18 @@ from .utils import get_compute_capability
 
 logger = logging.getLogger(__name__)
 
-# The kernels dequantize NVFP4 with mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4, which
-# older assemblers reject.
-REQUIRED_CUDA_TOOLKIT = "13.4"
+# The sm100 and sm103 kernels dequantize NVFP4 with
+# mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4, which older assemblers reject.
+REQUIRED_CUDA_TOOLKIT = {"sm100": "13.4", "sm103": "13.4"}
 
 MTP0 = "mtp0"
 SMALL = "small"
 LARGE = "large"
 PREFILL = "prefill"
-KERNEL_IDS = {MTP0: 0, SMALL: 1, LARGE: 2, PREFILL: 3}
+# The sm90 kernels over an FP8 E4M3 KV cache (flashinfer.sdsa.core_attention_fp8).
+SMALL_FP8 = "small_fp8"
+PREFILL_FP8 = "prefill_fp8"
+KERNEL_IDS = {MTP0: 0, SMALL: 1, LARGE: 2, PREFILL: 3, SMALL_FP8: 4, PREFILL_FP8: 5}
 # A routing choice that is not a Cake kernel: the call runs on trtllm-gen.
 TRTLLM_GEN = "trtllm-gen"
 
@@ -100,6 +107,30 @@ class Routing:
 # whole waves. On GB200 that alternates mtp0 and small up to 160 rows; large
 # (4 rows per CTA) fills one wave up to 592 rows.
 ROUTING: Dict[str, Routing] = {
+    # On H100 the decode choice alternates where each kernel's grid stops
+    # filling the 132 SMs in whole waves. large wins up to 8 query rows (a
+    # thread block cluster per row), from 34 rows (2-CTA clusters, then row
+    # pairs from 256 rows); small wins between, as its key splits fill the SMs.
+    # Measured on H100 SXM.
+    "sm90": Routing(
+        decode={
+            1: ((1, LARGE), (17, SMALL), (36, LARGE)),
+            2: ((1, LARGE), (10, SMALL), (34, LARGE), (144, SMALL), (256, LARGE)),
+            4: (
+                (1, LARGE),
+                (8, SMALL),
+                (36, LARGE),
+                (136, SMALL),
+                (256, LARGE),
+                (272, SMALL),
+                (544, LARGE),
+                (800, SMALL),
+            ),
+            8: ((1, LARGE), (16, SMALL), (40, LARGE)),
+        },
+        # Prefill chunks run on the prefill kernel.
+        chunk=((1, PREFILL),),
+    ),
     "sm100": Routing(
         decode={
             8: (
@@ -126,11 +157,18 @@ ROUTING: Dict[str, Routing] = {
 }
 
 
-def select_kernel(target: str, rows_per_request: int, batch_size: int) -> str:
+# The sm90 large kernel forms gather offsets in 32 bits: caches of more pages run
+# on small.
+SM90_LARGE_MAX_PAGES = 3728270
+
+
+def select_kernel(
+    target: str, rows_per_request: int, batch_size: int, pages: int = 0
+) -> str:
     """The choice for a 32-head call with ``batch_size`` requests of
-    ``rows_per_request`` query rows each on ``target`` (``"sm100"`` or
-    ``"sm103"``): a kernel, or :data:`TRTLLM_GEN` for a call that runs on
-    trtllm-gen."""
+    ``rows_per_request`` query rows each over a cache of ``pages`` pages on
+    ``target`` (``"sm90"``, ``"sm100"`` or ``"sm103"``): a kernel, or
+    :data:`TRTLLM_GEN` for a call that runs on trtllm-gen."""
     if rows_per_request < 1 or batch_size < 1:
         raise ValueError(
             f"a call needs rows and requests, got {rows_per_request} rows per request "
@@ -140,14 +178,28 @@ def select_kernel(target: str, rows_per_request: int, batch_size: int) -> str:
     if rows_per_request > MAX_DECODE_ROWS:
         return _tier(routing.chunk, rows_per_request)
     rows = min(r for r in routing.decode if r >= rows_per_request)
-    return _tier(routing.decode[rows], rows_per_request * batch_size)
+    kernel = _tier(routing.decode[rows], rows_per_request * batch_size)
+    if target == "sm90" and kernel == LARGE and pages > SM90_LARGE_MAX_PAGES:
+        return SMALL
+    return kernel
+
+
+def select_fp8_kernel(rows_per_request: int) -> str:
+    """The sm90 kernel of a call over an FP8 KV cache: decode rows (up to
+    :data:`MAX_DECODE_ROWS` per request) on ``small_fp8``, prefill chunks on
+    ``prefill_fp8``."""
+    if rows_per_request < 1:
+        raise ValueError(f"a call needs rows, got {rows_per_request} rows per request")
+    return SMALL_FP8 if rows_per_request <= MAX_DECODE_ROWS else PREFILL_FP8
 
 
 def target_of(device: torch.device) -> Optional[str]:
     """The kernels' target for a device, or ``None`` when no kernels serve it."""
     if device.type != "cuda":
         return None
-    return {(10, 0): "sm100", (10, 3): "sm103"}.get(get_compute_capability(device))
+    return {(9, 0): "sm90", (10, 0): "sm100", (10, 3): "sm103"}.get(
+        get_compute_capability(device)
+    )
 
 
 @functools.cache
@@ -156,11 +208,13 @@ def module(target: str):
     from .jit.cake_sdsa_nvfp4 import load_cake_sdsa_nvfp4_module
     from .jit.cpp_ext import get_cuda_version, is_cuda_version_at_least
 
-    if not is_cuda_version_at_least(REQUIRED_CUDA_TOOLKIT):
+    required = REQUIRED_CUDA_TOOLKIT.get(target)
+    if required is not None and not is_cuda_version_at_least(required):
         logger.warning(
-            "The Cake SDSA NVFP4 kernels need CUDA %s or newer, found %s: "
+            "The Cake SDSA NVFP4 kernels for %s need CUDA %s or newer, found %s: "
             "core_attention_nvfp4 runs every call on trtllm-gen.",
-            REQUIRED_CUDA_TOOLKIT,
+            target,
+            required,
             get_cuda_version(),
         )
         return None
@@ -168,8 +222,7 @@ def module(target: str):
         return load_cake_sdsa_nvfp4_module(target)
     except (RuntimeError, OSError) as error:  # a failed JIT build
         logger.error(
-            "The Cake SDSA NVFP4 kernels for %s failed to build, so core_attention_nvfp4 "
-            "runs every call on trtllm-gen: %s",
+            "The Cake SDSA kernels for %s failed to build: %s",
             target,
             error,
         )
@@ -189,9 +242,10 @@ def run(
     out: torch.Tensor,
 ) -> None:
     """Launch one kernel on the current stream. ``query`` and ``out`` have 32
-    heads; ``workspace`` holds at
-    least the kernel's ``workspace_bytes`` (sm103 ``prefill`` uses more of it
-    when it is larger). ``query``, ``kv_cache``, ``workspace`` and ``out`` start
+    heads (1 to 32 for the sm90 kernels); ``kv_cache`` is NVFP4, or FP8 for the
+    ``*_fp8`` kernels; ``workspace`` holds at
+    least the kernel's ``workspace_bytes`` (sm103 and sm90 ``prefill`` use more
+    of it when it is larger). ``query``, ``kv_cache``, ``workspace`` and ``out`` start
     at 32-byte aligned addresses (the kernels' widest vector accesses)."""
     if any(t.data_ptr() % 32 for t in (query, kv_cache, workspace, out)):
         raise ValueError(

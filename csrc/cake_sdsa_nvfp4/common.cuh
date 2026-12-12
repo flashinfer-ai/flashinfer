@@ -18,7 +18,8 @@
 //
 // Every kernel takes the same arguments: query FP8 E4M3 [R, 32, 256]; the NVFP4 cache uint8
 // [pages, 2, 64, 144]; key positions int32 [R, 2048] (positions in the request, -1 padded);
-// block table int32 [B, width]; BF16 output [R, 32, 256]. Every request has R / B rows. Scratch
+// block table int32 [B, width]; BF16 output [R, 32, 256] (the sm90 small and large kernels take 1
+// to 32 heads in query and output). Every request has R / B rows. Scratch
 // comes from the caller's workspace, so a call allocates nothing and is CUDA-graph safe.
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -31,13 +32,6 @@
 #include <set>
 #include <unordered_map>
 #include <utility>
-
-#if !defined(__CUDACC_VER_MAJOR__) || \
-    (__CUDACC_VER_MAJOR__ < 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ < 4))
-// The kernels dequantize NVFP4 with mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4, which needs the
-// CUDA 13.4 assembler. flashinfer.cake_sdsa_nvfp4 runs every call on trtllm-gen without it.
-#error "The SDSA NVFP4 core-attention kernels need CUDA 13.4 or newer"
-#endif
 
 namespace flashinfer {
 namespace sdsa_nvfp4 {

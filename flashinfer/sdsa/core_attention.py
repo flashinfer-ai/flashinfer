@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 by FlashInfer team.
 
-"""SDSA core attention over an NVFP4 KV cache: each query row attends to its
-own Top-K keys, which an indexer selected (MQA, one KV head)."""
+"""SDSA core attention over an NVFP4 or FP8 KV cache: each query row attends to
+its own Top-K keys, which an indexer selected (MQA, one KV head)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import torch
 
 from .. import cake_sdsa_nvfp4 as _cake
 from ..api_logging import flashinfer_api
+from ..trace.templates.sdsa import core_attention_fp8_trace
 
 HEAD_DIM = 256
 PAGE_SIZE = 64
@@ -74,13 +75,18 @@ def core_attention_nvfp4(
     ``block_table[b]``. Decode rows (1 + MTP drafts per request) and prefill
     chunks take the same call.
 
-    Calls of 32 heads with ``top_k`` 2048 on compute capability 10.0 or 10.3,
-    with the kernels built (CUDA 13.4 or newer), run Cake kernels tuned for
-    nemotron-shortcut (:mod:`flashinfer.cake_sdsa_nvfp4`), except prefill chunks
-    on compute capability 10.0 (:func:`flashinfer.cake_sdsa_nvfp4.select_kernel`).
-    Every other call runs on trtllm-gen: the selected keys are converted to FP8
-    once per request (:func:`flashinfer.sdsa.token_sparse.compact_nvfp4_kv_cache`),
-    then trtllm-gen token-sparse attention runs each row over its keys.
+    Calls of 32 heads with ``top_k`` 2048 on compute capability 9.0, 10.0 or
+    10.3, with the kernels built (CUDA 13.4 or newer on 10.x), run Cake kernels
+    tuned for nemotron-shortcut (:mod:`flashinfer.cake_sdsa_nvfp4`), except
+    prefill chunks on compute capability 10.0
+    (:func:`flashinfer.cake_sdsa_nvfp4.select_kernel`). Every other call runs on
+    trtllm-gen: the selected keys are converted to FP8 once per request
+    (:func:`flashinfer.sdsa.token_sparse.compact_nvfp4_kv_cache`), then
+    trtllm-gen token-sparse attention runs each row over its keys. Compute
+    capability 9.0 has no trtllm-gen: its kernels take fewer heads as they
+    are (prefill packs 2, 4 or 8 rows of 32, 16 or 8 heads in each 64-row
+    MMA); calls of a smaller ``top_k`` run on its kernels padded to 32 heads
+    and 2048 keys, and calls of more raise ``ValueError``.
 
     Parameters
     ----------
@@ -104,7 +110,10 @@ def core_attention_nvfp4(
         uint8, at least :data:`MIN_WORKSPACE_BYTES` (:data:`DEFAULT_WORKSPACE_BYTES`
         recommended), zero-filled before its first use and reserved for this
         function: its first :data:`ZEROED_WORKSPACE_BYTES` must stay zero, and
-        every call leaves them zero.
+        every call leaves them zero. On compute capability 9.0 the prefill kernel
+        converts each request's whole block-table row to FP8 (32 KB per page), so
+        a request of ``max_pages`` pages needs ``max_pages * 32 KB`` of it; padded
+        calls (``top_k`` below 2048) use the last 64 MB for the padded rows.
     bmm1_scale : float
         The score scale: softmax scale times the query, K and NVFP4 global
         scales; positive.
@@ -140,19 +149,47 @@ def core_attention_nvfp4(
         return out
     target = _cake.target_of(query.device)
     kernel = _cake.TRTLLM_GEN
-    # The cake kernels take 32 heads and Top-K 2048; other calls run on trtllm-gen.
+    # The cake kernels take 32 heads and Top-K 2048 (the sm90 kernels also
+    # fewer heads, tensor parallel shards, unpadded); other calls run on
+    # trtllm-gen.
     if (
         target is not None
-        and num_heads == _CAKE_HEADS
         and positions.shape[1] == _CAKE_TOP_K
+        and (num_heads == _CAKE_HEADS or (target == "sm90" and num_heads < _CAKE_HEADS))
     ):
         batch = block_table.shape[0]
-        kernel = _cake.select_kernel(target, rows // batch, batch)
+        kernel = _cake.select_kernel(target, rows // batch, batch, kv_cache.shape[0])
     # The kernels' module is loaded (built on first use) only for a call routed to one.
     if kernel != _cake.TRTLLM_GEN and _cake.module(target) is not None:
         _run_cake(
             target,
             kernel,
+            query,
+            kv_cache,
+            positions,
+            block_table,
+            workspace_buffer,
+            bmm1_scale,
+            bmm2_scale,
+            out,
+        )
+        return out
+    if target == "sm90":
+        # No trtllm-gen on Hopper: fewer heads or keys run padded on the kernels.
+        if (
+            num_heads > _CAKE_HEADS
+            or positions.shape[1] > _CAKE_TOP_K
+            or kernel != _cake.TRTLLM_GEN
+            or _cake.module(target) is None
+        ):
+            raise ValueError(
+                "core_attention_nvfp4 on compute capability 9.0 takes calls of at most "
+                f"{_CAKE_HEADS} heads and top_k {_CAKE_TOP_K} on its kernels, which "
+                "must build (see the error flashinfer.cake_sdsa_nvfp4 logged): got "
+                f"{num_heads} heads and top_k {positions.shape[1]}"
+            )
+        _run_cake_padded(
+            target,
             query,
             kv_cache,
             positions,
@@ -176,7 +213,159 @@ def core_attention_nvfp4(
     return out
 
 
-def _check(query, kv_cache, positions, block_table, workspace, out) -> tuple[int, int]:
+@flashinfer_api(trace=core_attention_fp8_trace)
+def core_attention_fp8(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace_buffer: torch.Tensor,
+    *,
+    bmm1_scale: float,
+    bmm2_scale: float = 1.0,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    r"""SDSA core attention over an FP8 E4M3 KV cache, on compute capability 9.0.
+
+    The same call as :func:`core_attention_nvfp4`, with the request's one K/V
+    head in FP8 E4M3 (a per-tensor K and V scale folded into ``bmm1_scale``
+    and ``bmm2_scale``): ``out[i, h] = softmax(bmm1_scale * q[i, h] K^T) V *
+    bmm2_scale`` over the keys at ``positions[i]``. The Hopper kernels read
+    the selected K/V rows as they are (no conversion): decode rows (up to 8
+    per request) run on ``small_fp8``, prefill chunks on ``prefill_fp8``
+    (:mod:`flashinfer.cake_sdsa_nvfp4`), with 1 to 32 query heads. P is
+    rounded to E4M3 as ``RN(448 p)`` against the running max, with FP32
+    accumulation. Other compute capabilities raise ``ValueError``.
+
+    Parameters
+    ----------
+    query : torch.Tensor
+        FP8 E4M3 ``[rows, num_heads, 256]``, ``num_heads`` 1 to 32.
+    kv_cache : torch.Tensor
+        FP8 E4M3 ``[pages, 64, 512]``: per page, 64 token rows of K (256
+        values) then V (256 values), vLLM's FlashAttention layout of one KV
+        head.
+    positions : torch.Tensor
+        int32 ``[rows, top_k]``, ``top_k`` a power of two of at most 2048:
+        each row's key positions within its request, distinct, valid ones
+        first, then -1.
+    block_table : torch.Tensor
+        int32 ``[batch_size, max_pages]``: each request's pages.
+        For prefill, the first entry must name a valid page for each request
+        with selected keys. The kernel uses that page to fill unused slots.
+    workspace_buffer : torch.Tensor
+        uint8, at least :data:`MIN_WORKSPACE_BYTES`, zero-filled before its
+        first use. You can reuse the buffer of :func:`core_attention_nvfp4`.
+        Its first :data:`ZEROED_WORKSPACE_BYTES` stay zero. Decode supports
+        at most 2**22 cache pages. Large decode batches need extra workspace.
+    bmm1_scale : float
+        The score scale: softmax scale times the query and K scales; positive.
+    bmm2_scale : float
+        The output scale (the V scale).
+    out : Optional[torch.Tensor]
+        BF16 ``[rows, num_heads, 256]``; allocated when ``None``.
+
+    Returns
+    -------
+    torch.Tensor
+        ``out``. With ``out`` given and ``top_k`` 2048, a call allocates
+        nothing and can be captured in a CUDA graph once a first call has
+        loaded the kernels.
+    """
+    rows, num_heads = _check(
+        query, kv_cache, positions, block_table, workspace_buffer, out, fp8_kv=True
+    )
+    if not bmm1_scale > 0:
+        raise ValueError(f"bmm1_scale must be positive, got {bmm1_scale}")
+    top_k = positions.shape[1]
+    target = _cake.target_of(query.device)
+    if (
+        target != "sm90"
+        or num_heads > _CAKE_HEADS
+        or top_k > _CAKE_TOP_K
+        or _cake.module(target) is None
+    ):
+        raise ValueError(
+            "core_attention_fp8 runs on compute capability 9.0, with at most "
+            f"{_CAKE_HEADS} heads and top_k {_CAKE_TOP_K}, on kernels that must build "
+            f"(see the error flashinfer.cake_sdsa_nvfp4 logged): got target {target}, "
+            f"{num_heads} heads and top_k {top_k}"
+        )
+    if out is None:
+        out = torch.empty(
+            rows, num_heads, HEAD_DIM, dtype=torch.bfloat16, device=query.device
+        )
+    if rows == 0:
+        return out
+    batch = block_table.shape[0]
+    kernel = _cake.select_fp8_kernel(rows // batch)
+    if top_k == _CAKE_TOP_K:
+        _run_cake(
+            target,
+            kernel,
+            query,
+            kv_cache,
+            positions,
+            block_table,
+            workspace_buffer,
+            bmm1_scale,
+            bmm2_scale,
+            out,
+        )
+        return out
+    # The kernels read 2048 positions per row: smaller top_k padded with -1 in
+    # the end of the workspace, in pieces of whole requests or of one
+    # request's rows.
+    per_request = rows // batch
+    piece_rows = _PAD_BYTES // (_CAKE_TOP_K * 4)
+    pad_start = (workspace_buffer.numel() - _PAD_BYTES) // _ALIGN * _ALIGN
+    positions_pad = (
+        workspace_buffer[pad_start : pad_start + _PAD_BYTES]
+        .view(torch.int32)
+        .view(piece_rows, _CAKE_TOP_K)
+    )
+    positions_pad[: min(rows, piece_rows)].fill_(-1)
+    scratch = workspace_buffer[ZEROED_WORKSPACE_BYTES:pad_start]
+    for first_request, requests, first_row, request_rows in _pieces(
+        batch, per_request, piece_rows
+    ):
+        start = first_request * per_request + first_row
+        n = requests * request_rows
+        positions_pad[:n, :top_k].copy_(positions[start : start + n])
+        _cake.run(
+            target,
+            _cake.select_fp8_kernel(request_rows),
+            query[start : start + n],
+            kv_cache,
+            positions_pad[:n],
+            block_table[first_request : first_request + requests],
+            scratch,
+            bmm1_scale,
+            bmm2_scale,
+            out[start : start + n],
+        )
+    return out
+
+
+def _pieces(batch: int, per_request: int, piece_rows: int):
+    """(first request, requests, first row in the request, rows per request) of
+    each piece of at most ``piece_rows`` rows: whole requests, or one request's
+    rows."""
+    if per_request <= piece_rows:
+        step = piece_rows // per_request
+        return [
+            (b, min(step, batch - b), 0, per_request) for b in range(0, batch, step)
+        ]
+    return [
+        (b, 1, r, min(piece_rows, per_request - r))
+        for b in range(batch)
+        for r in range(0, per_request, piece_rows)
+    ]
+
+
+def _check(
+    query, kv_cache, positions, block_table, workspace, out, fp8_kv=False
+) -> tuple[int, int]:
     if (
         query.dtype != torch.float8_e4m3fn
         or query.dim() != 3
@@ -187,16 +376,17 @@ def _check(query, kv_cache, positions, block_table, workspace, out) -> tuple[int
             f"{query.dtype} {list(query.shape)}"
         )
     rows, num_heads = query.shape[0], query.shape[1]
-    page_shape = (2, PAGE_SIZE, PAGE_ROW_BYTES)
+    page_shape = (PAGE_SIZE, 2 * HEAD_DIM) if fp8_kv else (2, PAGE_SIZE, PAGE_ROW_BYTES)
+    cache_dtype = torch.float8_e4m3fn if fp8_kv else torch.uint8
     if (
-        kv_cache.dtype != torch.uint8
-        or kv_cache.dim() != 4
+        kv_cache.dtype != cache_dtype
+        or kv_cache.dim() != 1 + len(page_shape)
         or kv_cache.shape[0] == 0
         or tuple(kv_cache.shape[1:]) != page_shape
     ):
         raise ValueError(
-            f"kv_cache must be uint8 [pages >= 1, 2, {PAGE_SIZE}, {PAGE_ROW_BYTES}], got "
-            f"{kv_cache.dtype} {list(kv_cache.shape)}"
+            f"kv_cache must be {cache_dtype} [pages >= 1, {', '.join(map(str, page_shape))}], "
+            f"got {kv_cache.dtype} {list(kv_cache.shape)}"
         )
     top_k = positions.shape[-1]
     if (
@@ -287,6 +477,75 @@ def _run_cake(
         bmm2_scale,
         out,
     )
+
+
+# The end of the workspace that holds the padded calls of _run_cake_padded.
+_PAD_BYTES = 64 << 20
+# Bytes per padded row: the FP8 query, the BF16 output and the positions.
+_PAD_ROW_BYTES = _CAKE_HEADS * HEAD_DIM * 3 + _CAKE_TOP_K * 4
+
+
+def _run_cake_padded(
+    target,
+    query,
+    kv_cache,
+    positions,
+    block_table,
+    workspace,
+    bmm1_scale,
+    bmm2_scale,
+    out,
+):
+    """A call of fewer than 32 heads or top_k below 2048 on the kernels: query
+    rows padded to 32 heads (the pad heads' output is dropped) and positions
+    with -1, in the end of the workspace, in pieces of whole requests or of one
+    request's rows."""
+    rows, num_heads = query.shape[0], query.shape[1]
+    top_k = positions.shape[1]
+    batch = block_table.shape[0]
+    per_request = rows // batch
+    piece_rows = _PAD_BYTES // _PAD_ROW_BYTES
+    # 256-byte aligned whatever the workspace's size (the kernels take aligned rows).
+    pad_start = (workspace.numel() - _PAD_BYTES) // _ALIGN * _ALIGN
+    pad = workspace[pad_start : pad_start + _PAD_BYTES]
+    q_bytes = piece_rows * _CAKE_HEADS * HEAD_DIM
+    q_pad = pad[:q_bytes].view(piece_rows, _CAKE_HEADS, HEAD_DIM)
+    out_pad = (
+        pad[q_bytes : 3 * q_bytes]
+        .view(torch.bfloat16)
+        .view(piece_rows, _CAKE_HEADS, HEAD_DIM)
+    )
+    positions_pad = (
+        pad[3 * q_bytes : 3 * q_bytes + piece_rows * _CAKE_TOP_K * 4]
+        .view(torch.int32)
+        .view(piece_rows, _CAKE_TOP_K)
+    )
+    # Heads are independent, so whatever the pad heads hold only reaches their
+    # dropped output. The pad keys must be -1.
+    if top_k < _CAKE_TOP_K:
+        positions_pad[: min(rows, piece_rows)].fill_(-1)
+    scratch = workspace[ZEROED_WORKSPACE_BYTES:pad_start]
+    for first_request, requests, first_row, request_rows in _pieces(
+        batch, per_request, piece_rows
+    ):
+        start = first_request * per_request + first_row
+        n = requests * request_rows
+        q_pad[:n, :num_heads].copy_(query[start : start + n].view(torch.uint8))
+        positions_pad[:n, :top_k].copy_(positions[start : start + n])
+        kernel = _cake.select_kernel(target, request_rows, requests, kv_cache.shape[0])
+        _cake.run(
+            target,
+            kernel,
+            q_pad[:n].view(torch.float8_e4m3fn),
+            kv_cache,
+            positions_pad[:n],
+            block_table[first_request : first_request + requests],
+            scratch,
+            bmm1_scale,
+            bmm2_scale,
+            out_pad[:n],
+        )
+        out[start : start + n].copy_(out_pad[:n, :num_heads])
 
 
 # ---------------------------------------------------------------------------
