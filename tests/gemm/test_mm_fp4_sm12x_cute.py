@@ -656,3 +656,45 @@ def test_independent_launch_beyond_65535_tiles(m, n, tactic):
     get_runner()(inputs, tactic=tactic)
     torch.cuda.synchronize()
     _assert_bits(out, block.repeat(rep_m, rep_n)[:m, :n])
+
+
+_two_sm12x = (
+    torch.cuda.is_available()
+    and torch.cuda.device_count() >= 2
+    and all(
+        get_compute_capability(torch.device("cuda", i)) in ((12, 0), (12, 1))
+        for i in (0, 1)
+    )
+)
+
+
+@pytest.mark.skipif(not _two_sm12x, reason="needs two SM120 or SM121 GPUs")
+def test_first_call_captured_on_a_non_current_device_raises(monkeypatch):
+    """A first call captured on a device 1 stream while device 0 is current: the
+    capture is seen on device 1, so the runner refuses before compiling instead of
+    compiling inside the capture."""
+    from flashinfer.gemm.kernels.sm12x_cute import runner
+
+    compiled = []
+
+    def no_compile(*args, **kwargs):
+        compiled.append(args)
+        raise AssertionError("compiled inside the capture")
+
+    monkeypatch.setattr(runner, "_COMPILED", {})
+    monkeypatch.setattr(runner, "_compile", no_compile)
+    device = torch.device("cuda", 1)
+    with torch.cuda.device(device):
+        _, operands = make_inputs(128, 256, 256, 7)
+        alpha = torch.tensor(1.0, dtype=torch.float32, device=device)
+        out = torch.empty(128, 256, dtype=torch.bfloat16, device=device)
+    stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph()
+    # the graph context makes device 1 current; the device context after it makes device 0 current, as for a caller there
+    with torch.cuda.graph(graph, stream=stream), torch.cuda.device(0):
+        assert torch.cuda.current_device() == 0
+        with pytest.raises(
+            RuntimeError, match="needs eager preparation before capture"
+        ):
+            mm_fp4(*operands, alpha, torch.bfloat16, out, backend="cute-dsl")
+    assert compiled == []

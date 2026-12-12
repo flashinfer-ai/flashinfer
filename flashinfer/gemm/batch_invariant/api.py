@@ -1506,7 +1506,10 @@ def _alpha_tensor(
         key = device.index if device.index is not None else torch.cuda.current_device()
         if key in _ONES:
             return _ONES[key]
-        if torch.cuda.is_current_stream_capturing():
+        # a capture is seen on the operands' device: the current device may be another one
+        with torch.cuda.device(key):
+            capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
             # under graph capture the fill runs only on replay: a cached copy made here would read 0 eagerly
             return torch.ones(1, dtype=torch.float32, device=device)
         alpha = torch.ones(1, dtype=torch.float32, device=device)

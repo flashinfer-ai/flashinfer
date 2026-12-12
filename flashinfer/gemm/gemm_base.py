@@ -7488,10 +7488,11 @@ def _heuristic_func_mm_fp8(
     )
 
 
-@functools.cache
 def _fp8_unit_scale(device: torch.device) -> torch.Tensor:
-    # Device-resident 1.0 for the per-tensor FP8 runners' second scale.
-    return torch.ones(1, dtype=torch.float32, device=device)
+    # Device-resident 1.0 for the per-tensor FP8 runners' second scale, from
+    # _prepare_alpha_for_launch. Callers must not write it, and call it on the
+    # stream the runners launch on.
+    return _prepare_alpha_for_launch(None, device)
 
 
 @supported_compute_capability([100, 103, 107])

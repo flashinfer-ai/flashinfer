@@ -646,6 +646,52 @@ def test_determinism_and_graph_replay(M, N, K, nv):
         api._ONES.update(saved)
 
 
+_two_devices = (
+    torch.cuda.is_available()
+    and torch.cuda.device_count() >= 2
+    and all(
+        bi.is_supported_device(torch.device("cuda", i), MM_FP4_ARCHS) for i in (0, 1)
+    )
+)
+
+
+@pytest.mark.skipif(
+    not _two_devices,
+    reason="needs two CUDA devices of SM100 / SM103 / SM107 with the CuTe DSL",
+)
+def test_default_alpha_capture_on_a_non_current_device(monkeypatch):
+    """alpha = None captured on a device 1 stream while device 0 is current: the capture is seen on device 1, so nothing
+    is cached, and the replay equals the eager result bit for bit."""
+    from flashinfer.gemm.batch_invariant import api
+
+    monkeypatch.setattr(api, "_ONES", {})
+    M, N, K = 64, 256, 512
+    device = torch.device("cuda", 1)
+    with torch.cuda.device(device):
+        a, sfa, _ = adv_fp4(M, K, 21, True)
+        b, sfb, _ = weight(N, K, 22, True)
+        # the eager reference with an explicit 1.0; it also compiles the kernel outside the capture
+        ref = bits(bi_mm(a, b, sfa, sfb, alpha_of(1.0))).clone()
+        torch.cuda.synchronize(device)
+    assert api._ONES == {}
+    out = torch.zeros(M, N, dtype=torch.bfloat16, device=device)
+    stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph()
+    # the graph context makes device 1 current; the device context after it makes device 0 current, as for a caller there
+    with torch.cuda.graph(graph, stream=stream), torch.cuda.device(0):
+        assert torch.cuda.current_device() == 0
+        bi_mm(a, b, sfa, sfb, None, out=out)
+    assert api._ONES == {}
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(bits(out), ref)
+    # Positive control: an eager call does use the cache, so the empty cache
+    # above means the capture skipped it.
+    with torch.cuda.device(device):
+        bi_mm(a, b, sfa, sfb, None)
+    assert len(api._ONES) == 1
+
+
 @needs_device
 @both_formats
 def test_batch_invariance_along_rows(nv):
