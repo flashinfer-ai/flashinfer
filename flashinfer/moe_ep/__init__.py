@@ -380,6 +380,7 @@ __all__ = [
     "finalize_moe_ep_runtime",
     "have_nccl_ep",
     "have_nixl_ep",
+    "join_nvlink_one_sided_pending",
     "kernel_requires_weights",
     "preprocess_mega_weights",
     "preprocess_bf16_cutedsl_mega_weights",
@@ -538,6 +539,7 @@ from .backends.split.comm.nccl_ep import fleet as _nccl_ep_fleet  # noqa: E402,F
 from .backends.split.comm.nixl_ep import fleet as _nixl_ep_fleet  # noqa: E402,F401
 from .backends.split.comm.nvlink_one_sided.communication import (  # noqa: E402
     NVLinkOneSidedAlltoAll,
+    join_nvlink_one_sided_pending,
 )
 from .backends.split.comm.cake.communication import (  # noqa: E402
     CakeAlltoAll,

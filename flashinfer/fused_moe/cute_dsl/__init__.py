@@ -21,6 +21,8 @@ if is_cute_dsl_available():
     from .fused_moe import (
         cute_dsl_fused_moe,
         CuteDslMoEWrapper,
+        CuteDslPrecomputedRouting,
+        CuteDslUnfinalizedMoEOutput,
     )
     from .fused_moe import (
         cute_dsl_fused_moe_nvfp4,
@@ -60,6 +62,8 @@ if is_cute_dsl_available():
     __all__ += [
         "cute_dsl_fused_moe",
         "CuteDslMoEWrapper",
+        "CuteDslPrecomputedRouting",
+        "CuteDslUnfinalizedMoEOutput",
         "cute_dsl_fused_moe_nvfp4",
         "cute_dsl_fused_moe_mxfp8_mxfp4",
         "CuteDslMxfp8Mxfp4MoEWrapper",

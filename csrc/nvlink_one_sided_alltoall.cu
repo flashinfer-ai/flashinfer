@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "flashinfer/comm/moe_alltoall_sentinel.cuh"
+#include "flashinfer/comm/moe_alltoall_sentinel_fused.cuh"
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllCftManager.h"
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllKernels.h"
@@ -1326,6 +1327,271 @@ void moeA2ASanitizeExpertIdsOp(TensorView expertIds, TensorView workspace, Tenso
       << "moe_a2a_sanitize_expert_ids launch failed: " << cudaGetErrorString(err);
 }
 
+// ============================================================================
+// Sentinel protocol: fused direct-land NVFP4 dispatch + fused finalize/combine
+// ============================================================================
+
+int64_t tensorNumel(TensorView t) {
+  int64_t n = 1;
+  for (int i = 0; i < t.ndim(); ++i) n *= t.size(i);
+  return n;
+}
+
+int64_t moeA2ASentinelFusedDispatchOp(
+    TensorView hs, TensorView hsScale, TensorView idsIn, TensorView wIn, TensorView workspace,
+    TensorView metainfo, TensorView landingWorkspace, int64_t payOffset, int64_t scaleOffset,
+    TensorView recvIds, TensorView recvW, TensorView rearmMask, TensorView scratch,
+    Optional<TensorView> sTotal, Optional<TensorView> sE2p, Optional<TensorView> sP2t,
+    Optional<TensorView> sW, Optional<TensorView> sNtpe, Optional<TensorView> sCtaBatch,
+    Optional<TensorView> sCtaMn, Optional<TensorView> sNne, Optional<TensorView> sList,
+    int64_t tileN, int64_t epRank, int64_t tokensPerRank, int64_t numExperts, int64_t localOffset,
+    int64_t numLocal, int64_t invalidId, int64_t timeoutSec, bool enablePdl, int64_t routeCtas,
+    int64_t threads) {
+  using namespace meta;
+  auto const layout = readWorkspaceLayout(metainfo);
+  TVM_FFI_ICHECK(layout[SENTINEL_MAX_NUM_TOKENS_INDEX] > 0)
+      << "Workspace was allocated without sentinel regions";
+  TVM_FFI_ICHECK_EQ(layout[SENTINEL_PAYLOAD_FORMAT_INDEX], sentinel::kNvfp4)
+      << "Fused NVFP4 sentinel dispatch requires NVFP4 sentinel workspace format";
+  TVM_FFI_ICHECK(tokensPerRank > 0 && tokensPerRank <= layout[SENTINEL_MAX_NUM_TOKENS_INDEX])
+      << "tokens_per_rank out of sentinel workspace range: " << tokensPerRank;
+  TVM_FFI_ICHECK(workspace.ndim() == 2 && landingWorkspace.ndim() == 2 &&
+                 workspace.size(0) == landingWorkspace.size(0))
+      << "workspace and landing_workspace must be 2D with matching ep_size";
+  int64_t const ep = workspace.size(0);
+  int64_t const n = idsIn.size(0);
+  int64_t const topk = idsIn.size(1);
+  int const thr = (threads == 256) ? 256 : 128;
+  TVM_FFI_ICHECK(ep == layout[EP_SIZE_INDEX] && topk == layout[TOP_K_INDEX])
+      << "Fused dispatch ep_size/top_k differs from workspace layout";
+  TVM_FFI_ICHECK(ep > 0 && ep <= sentinel::kMaxRanks && epRank >= 0 && epRank < ep);
+  TVM_FFI_ICHECK(topk == 8 || topk == 6 || topk == 4)
+      << "Fused NVFP4 sentinel dispatch supports top_k in {4, 6, 8}, got " << topk;
+  TVM_FFI_ICHECK(ep * sentinel::topk_row_vectors(static_cast<int>(topk)) <= thr)
+      << "ep_size * topk_row_vectors exceeds threads per CTA";
+  TVM_FFI_ICHECK(n <= tokensPerRank);
+  TVM_FFI_ICHECK(numLocal > 0 && numLocal <= sentinel::kFusedMaxLocalExperts)
+      << "num_local_experts=" << numLocal << " exceeds max " << sentinel::kFusedMaxLocalExperts;
+  TVM_FFI_ICHECK(tensorNumel(scratch) >= sentinel::kFusedScratchWords &&
+                 scratch.dtype() == dl_int32);
+  TVM_FFI_ICHECK(routeCtas >= 1 && ep % routeCtas == 0)
+      << "route_ctas=" << routeCtas << " must divide ep_size=" << ep;
+
+  uint8_t* const rankWorkspace = rankWorkspacePtr(workspace, epRank);
+  TVM_FFI_ICHECK(!isSentinelRoundOpen(rankWorkspace))
+      << "A sentinel dispatch must be followed by its combine before the next dispatch";
+
+  int64_t const payloadRowBytes = hs.size(1);
+  int64_t const scaleRowBytes = hsScale.size(1);
+  TVM_FFI_ICHECK(payloadRowBytes % 16 == 0 && scaleRowBytes % 16 == 0);
+
+  auto const landing = sentinelLandingLayout(layout);
+  int64_t const stateOffset = layout[SENTINEL_STATE_OFFSET_INDEX];
+
+  sentinel::FusedDispatchParams p{};
+  p.fi_ws0 = static_cast<uint8_t*>(workspace.data_ptr());
+  p.fi_stride = workspace.stride(0);
+  p.ids_offset = landing.ids_offset;
+  p.ids_set_bytes = landing.ids_set_bytes;
+  p.weights_offset = landing.weights_offset;
+  p.round_state = reinterpret_cast<int32_t*>(rankWorkspace + stateOffset);
+  p.recv_source_mask =
+      reinterpret_cast<uint64_t*>(rankWorkspace + stateOffset + kSentinelSourceMaskOffset);
+  p.topk_target_ranks =
+      reinterpret_cast<int32_t*>(rankWorkspace + layout[TOPK_TARGET_RANKS_OFFSET_INDEX]);
+  p.fr_ws0 = static_cast<uint8_t*>(landingWorkspace.data_ptr());
+  p.fr_stride = landingWorkspace.stride(0);
+  p.pay_offset = payOffset;
+  p.scale_offset = scaleOffset;
+  p.hs = static_cast<uint8_t const*>(hs.data_ptr());
+  p.hs_scale = static_cast<uint8_t const*>(hsScale.data_ptr());
+  p.ids_in = static_cast<int32_t const*>(idsIn.data_ptr());
+  p.w_in = static_cast<uint32_t const*>(wIn.data_ptr());
+  p.recv_ids = static_cast<int32_t*>(recvIds.data_ptr());
+  p.recv_w = static_cast<uint32_t*>(recvW.data_ptr());
+  p.rearm_mask = static_cast<uint64_t*>(rearmMask.data_ptr());
+  p.scratch = static_cast<int32_t*>(scratch.data_ptr());
+
+  bool const hasSlot = sTotal.has_value();
+  p.has_slot = hasSlot ? 1 : 0;
+  p.route_ctas = hasSlot ? static_cast<int>(routeCtas) : 0;
+  if (hasSlot) {
+    TVM_FFI_ICHECK(sE2p.has_value() && sP2t.has_value() && sW.has_value() && sNtpe.has_value() &&
+                   sCtaBatch.has_value() && sCtaMn.has_value() && sNne.has_value() &&
+                   sList.has_value());
+    TVM_FFI_ICHECK(tileN > 0 && (tileN & (tileN - 1)) == 0)
+        << "tile_size must be a power of two, got " << tileN;
+    TVM_FFI_ICHECK(tensorNumel(sList.value()) >= 2 * ep * tokensPerRank * topk);
+    p.s_total = static_cast<int32_t*>(sTotal.value().data_ptr());
+    p.s_e2p = static_cast<int32_t*>(sE2p.value().data_ptr());
+    p.s_p2t = static_cast<int32_t*>(sP2t.value().data_ptr());
+    p.s_w = static_cast<uint32_t*>(sW.value().data_ptr());
+    p.s_ntpe = static_cast<int32_t*>(sNtpe.value().data_ptr());
+    p.s_cta_batch = static_cast<int32_t*>(sCtaBatch.value().data_ptr());
+    p.s_cta_mn = static_cast<int32_t*>(sCtaMn.value().data_ptr());
+    p.s_nne = static_cast<int32_t*>(sNne.value().data_ptr());
+    p.s_list = static_cast<int32_t*>(sList.value().data_ptr());
+    p.s_p2t_cap = tensorNumel(sP2t.value());
+    p.s_cta_cap = std::min(tensorNumel(sCtaBatch.value()), tensorNumel(sCtaMn.value()));
+    int tileLog2 = 0;
+    while ((int64_t{1} << tileLog2) < tileN) ++tileLog2;
+    p.tile_log2 = tileLog2;
+    p.p2_expanded = 1;
+  }
+
+  p.ep_size = static_cast<int>(ep);
+  p.ep_rank = static_cast<int>(epRank);
+  p.T = static_cast<int>(tokensPerRank);
+  p.n_local_tokens = static_cast<int>(n);
+  p.num_experts = static_cast<int>(numExperts);
+  p.experts_per_rank = static_cast<int>(numExperts / ep);
+  p.local_offset = static_cast<int>(localOffset);
+  p.num_local = static_cast<int>(numLocal);
+  p.invalid_id = static_cast<int32_t>(invalidId);
+  p.payload_row_bytes = static_cast<int>(payloadRowBytes);
+  p.scale_row_bytes = static_cast<int>(scaleRowBytes);
+  p.payload_vectors = static_cast<int>(payloadRowBytes / 16);
+  p.scale_vectors = static_cast<int>(scaleRowBytes / 16);
+  p.blocks_per_token = (p.payload_vectors + p.scale_vectors + thr - 1) / thr;
+  p.timeout_cycles = timeoutCycles(timeoutSec);
+
+  sentinel::moe_a2a_sentinel_fused_dispatch_launch(p, static_cast<int>(topk), thr, enablePdl,
+                                                   get_current_stream());
+  setSentinelRoundOpen(rankWorkspace, true);
+  return static_cast<int64_t>(layout[COMBINE_INPUT_OFFSET_INDEX]);
+}
+
+void moeA2ASentinelFusedDispatchCloseOp(TensorView workspace, TensorView metainfo,
+                                        TensorView landingWorkspace, int64_t payOffset,
+                                        int64_t scaleOffset, TensorView rearmMask, int64_t epRank,
+                                        int64_t tokensPerRank, int64_t topK,
+                                        int64_t payloadRowBytes, int64_t scaleRowBytes,
+                                        bool rearmOnly, bool enablePdl, int64_t threads) {
+  using namespace meta;
+  auto const layout = readWorkspaceLayout(metainfo);
+  TVM_FFI_ICHECK(layout[SENTINEL_MAX_NUM_TOKENS_INDEX] > 0)
+      << "Workspace was allocated without sentinel regions";
+  uint8_t* const rankWorkspace = rankWorkspacePtr(workspace, epRank);
+  if (!rearmOnly) {
+    TVM_FFI_ICHECK(isSentinelRoundOpen(rankWorkspace))
+        << "Fused dispatch close requires an open sentinel round";
+  }
+  auto const landing = sentinelLandingLayout(layout);
+  int const thr = (threads == 256) ? 256 : 128;
+
+  sentinel::FusedDispatchCloseParams p{};
+  p.fi_ws0 = static_cast<uint8_t*>(workspace.data_ptr());
+  p.fi_stride = workspace.stride(0);
+  p.ids_offset = landing.ids_offset;
+  p.ids_set_bytes = landing.ids_set_bytes;
+  p.round_state = reinterpret_cast<int32_t*>(rankWorkspace + layout[SENTINEL_STATE_OFFSET_INDEX]);
+  p.fr_ws0 = static_cast<uint8_t*>(landingWorkspace.data_ptr());
+  p.fr_stride = landingWorkspace.stride(0);
+  p.pay_offset = payOffset;
+  p.scale_offset = scaleOffset;
+  p.rearm_mask = static_cast<uint64_t const*>(rearmMask.data_ptr());
+  p.ep_size = static_cast<int>(workspace.size(0));
+  p.ep_rank = static_cast<int>(epRank);
+  p.T = static_cast<int>(tokensPerRank);
+  p.payload_row_bytes = static_cast<int>(payloadRowBytes);
+  p.scale_row_bytes = static_cast<int>(scaleRowBytes);
+  p.payload_vectors = static_cast<int>(payloadRowBytes / 16);
+  p.scale_vectors = static_cast<int>(scaleRowBytes / 16);
+
+  sentinel::moe_a2a_sentinel_fused_dispatch_close_launch(p, static_cast<int>(topK), thr, rearmOnly,
+                                                         enablePdl, get_current_stream());
+  if (!rearmOnly) {
+    setSentinelRoundOpen(rankWorkspace, false);
+  }
+}
+
+void moeA2ASentinelFusedFinalizeCombineOp(TensorView rows, TensorView weights, TensorView idx,
+                                          TensorView ownOut, TensorView workspace,
+                                          TensorView metainfo, TensorView counters,
+                                          TensorView output, Optional<TensorView> residual,
+                                          int64_t epRank, int64_t epSize, int64_t tokensPerRank,
+                                          int64_t localNumTokens, int64_t timeoutSec,
+                                          bool enablePdl, int64_t sourceLanes) {
+  using namespace meta;
+  CHECK_CUDA(rows);
+  CHECK_INPUT(idx);
+  CHECK_INPUT(weights);
+  CHECK_INPUT(ownOut);
+  CHECK_INPUT(counters);
+  CHECK_INPUT(output);
+  TVM_FFI_ICHECK(rows.dtype() == dl_bfloat16 && ownOut.dtype() == dl_bfloat16);
+  TVM_FFI_ICHECK(idx.dtype() == dl_int32 && counters.dtype() == dl_int32);
+  TVM_FFI_ICHECK(weights.dtype() == dl_float32 || weights.dtype() == dl_bfloat16);
+  TVM_FFI_ICHECK(rows.stride(1) == 1) << "permuted_input must be row-major";
+  TVM_FFI_ICHECK(sourceLanes == 1 || sourceLanes == 2 || sourceLanes == 4)
+      << "source_lanes must be 1, 2, or 4";
+
+  auto const layout = readWorkspaceLayout(metainfo);
+  TVM_FFI_ICHECK(layout[SENTINEL_MAX_NUM_TOKENS_INDEX] > 0)
+      << "Workspace was allocated without sentinel regions";
+  TVM_FFI_ICHECK(workspace.ndim() == 2 && workspace.size(0) == epSize);
+  uint8_t* const rankWorkspace = rankWorkspacePtr(workspace, epRank);
+  TVM_FFI_ICHECK(isSentinelRoundOpen(rankWorkspace))
+      << "Fused sentinel finalize+combine requires an open sentinel round";
+
+  int64_t const H = ownOut.size(1);
+  int64_t const topk = idx.size(1);
+  TVM_FFI_ICHECK(H == layout[SENTINEL_HIDDEN_SIZE_INDEX] && H % 1024 == 0 && rows.size(1) >= H);
+  TVM_FFI_ICHECK(epSize == layout[EP_SIZE_INDEX] && topk == layout[TOP_K_INDEX]);
+  TVM_FFI_ICHECK(epSize > 0 && epSize <= sentinel::kMaxRanks && epRank >= 0 && epRank < epSize);
+  TVM_FFI_ICHECK(tokensPerRank > 0 && tokensPerRank <= layout[SENTINEL_MAX_NUM_TOKENS_INDEX]);
+  TVM_FFI_ICHECK(idx.size(0) == epSize * tokensPerRank && ownOut.size(0) == idx.size(0));
+  TVM_FFI_ICHECK(counters.size(0) >= tokensPerRank);
+  TVM_FFI_ICHECK(output.dtype() == dl_bfloat16 && output.ndim() == 2 &&
+                 output.size(0) == localNumTokens && output.size(1) == H && output.stride(1) == 1 &&
+                 output.stride(0) == H)
+      << "output must be contiguous [local_num_tokens, hidden_size] bf16";
+  TVM_FFI_ICHECK(localNumTokens >= 0 && localNumTokens <= tokensPerRank);
+
+  auto const landing = sentinelLandingLayout(layout);
+  int64_t const stateOffset = layout[SENTINEL_STATE_OFFSET_INDEX];
+
+  sentinel::FusedFinalizeCombineParams p{};
+  p.rows = static_cast<uint8_t const*>(rows.data_ptr());
+  p.row_stride_bytes = rows.stride(0) * 2;
+  p.weights = weights.data_ptr();
+  p.weights_fp32 = weights.dtype() == dl_float32 ? 1 : 0;
+  p.idx = static_cast<int32_t const*>(idx.data_ptr());
+  p.own_out = static_cast<uint8_t*>(ownOut.data_ptr());
+  p.ws0 = static_cast<uint8_t*>(workspace.data_ptr());
+  p.ws_stride = workspace.stride(0);
+  p.combine_offset = landing.combine_offset;
+  p.recv_source_mask =
+      reinterpret_cast<uint64_t*>(rankWorkspace + stateOffset + kSentinelSourceMaskOffset);
+  p.counters = static_cast<int32_t*>(counters.data_ptr());
+  p.output = static_cast<uint8_t*>(output.data_ptr());
+  p.residual = nullptr;
+  p.residual_stride_bytes = 0;
+  if (residual.has_value()) {
+    TensorView const& res = residual.value();
+    TVM_FFI_ICHECK(res.dtype() == dl_bfloat16 && res.ndim() == 2 && res.size(0) >= localNumTokens &&
+                   res.size(1) == H && res.stride(1) == 1)
+        << "residual must be [>= local_num_tokens, hidden_size] bf16 row-major";
+    p.residual = static_cast<uint8_t const*>(res.data_ptr());
+    p.residual_stride_bytes = res.stride(0) * 2;
+  }
+  p.my_combine_landing = rankWorkspace + landing.combine_offset;
+  p.topk_target_ranks =
+      reinterpret_cast<int32_t const*>(rankWorkspace + layout[TOPK_TARGET_RANKS_OFFSET_INDEX]);
+  p.round_state = reinterpret_cast<int32_t*>(rankWorkspace + stateOffset);
+  p.ep_size = static_cast<int>(epSize);
+  p.ep_rank = static_cast<int>(epRank);
+  p.T = static_cast<int>(tokensPerRank);
+  p.local_num_tokens = static_cast<int>(localNumTokens);
+  p.H = static_cast<int>(H);
+  p.topk = static_cast<int>(topk);
+  p.blocks_per_token = static_cast<int>(H / 1024);
+  p.timeout_cycles = timeoutCycles(timeoutSec);
+
+  sentinel::moe_a2a_sentinel_fused_finalize_combine_launch(p, static_cast<int>(sourceLanes),
+                                                           enablePdl, get_current_stream());
+}
+
 // Expose metainfo indices and kernel limits as (names, values).
 Tuple<Array<String>, Array<int64_t>> getMoeA2AMetaInfoIndexPairsOp() {
   Array<String> names;
@@ -1343,6 +1609,8 @@ Tuple<Array<String>, Array<int64_t>> getMoeA2AMetaInfoIndexPairsOp() {
       {"MOE_A2A_SENTINEL_FORMAT_MXFP8", sentinel::kMxfp8},
       {"MOE_A2A_SENTINEL_FORMAT_FP8_BLOCK128", sentinel::kFp8Block128},
       {"MOE_A2A_SENTINEL_FORMAT_NVFP4", sentinel::kNvfp4},
+      {"MOE_A2A_SENTINEL_FUSED_MAX_LOCAL_EXPERTS", sentinel::kFusedMaxLocalExperts},
+      {"MOE_A2A_SENTINEL_FUSED_SCRATCH_WORDS", sentinel::kFusedScratchWords},
   };
   for (auto const& pair : sentinelConstants) {
     names.push_back(pair.first);
@@ -1368,4 +1636,9 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_cft_endpoint_ids, moeA2ACftEndpointIdsOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_dispatch, moeA2ADispatchOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_combine, moeA2ACombineOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sanitize_expert_ids, moeA2ASanitizeExpertIdsOp);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sentinel_fused_dispatch, moeA2ASentinelFusedDispatchOp);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sentinel_fused_dispatch_close,
+                              moeA2ASentinelFusedDispatchCloseOp);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sentinel_fused_finalize_combine,
+                              moeA2ASentinelFusedFinalizeCombineOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_get_metainfo_index_pairs, getMoeA2AMetaInfoIndexPairsOp);
