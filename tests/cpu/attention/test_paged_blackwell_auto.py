@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Contract of the B200 / B300 paged-prefill auto rule (host metadata only)."""
+"""Contract of the B200 / B300 / Rubin paged-prefill auto rule (host metadata only)."""
 
 from itertools import accumulate
 from types import SimpleNamespace
@@ -12,7 +12,7 @@ import flashinfer.prefill as prefill
 
 pytestmark = pytest.mark.cpu_only
 
-FLOOR = 4 * 1024 * 1024
+FLOOR = 2 * 1024 * 1024
 
 
 def route(monkeypatch, qs, ks, *, cc=(10, 0), available=True, **changes):
@@ -47,7 +47,7 @@ def causal_work(hq, qs, ks):
     return hq * sum(q * k - q * (q - 1) // 2 for q, k in zip(qs, ks, strict=True))
 
 
-@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize("dim", [64, 128, 256])
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
 @pytest.mark.parametrize("page", [16, 32, 64])
@@ -85,9 +85,9 @@ def test_work_floor_is_monotone_in_cache_length(monkeypatch, q, hq):
 
 @pytest.mark.parametrize(
     "change",
-    [dict(layout="NHD"), dict(hq=40, hk=8), dict(hq=24, hk=8)],
+    [dict(hq=40, hk=8), dict(hq=24, hk=8), dict(cc=(10, 7))],
 )
-def test_short_queries_need_hnd_and_power_of_two_groups(monkeypatch, change):
+def test_short_queries_need_power_of_two_groups_off_rubin(monkeypatch, change):
     assert route(monkeypatch, [64] * 4, [32768] * 4)
     assert not route(monkeypatch, [64] * 4, [32768] * 4, **change)
     # One longer request in the batch lifts the short-query guard.
@@ -97,19 +97,46 @@ def test_short_queries_need_hnd_and_power_of_two_groups(monkeypatch, change):
 def test_short_queries_need_a_cache_and_a_bounded_batch(monkeypatch):
     assert route(monkeypatch, [128] * 64, [4224] * 64)
     assert not route(monkeypatch, [128] * 65, [4224] * 65)
-    assert not route(monkeypatch, [128] * 32, [2047] * 32)
-    assert route(monkeypatch, [128] * 32, [2048] * 32)
+    assert not route(monkeypatch, [128] * 32, [4095] * 32)
+    assert route(monkeypatch, [128] * 32, [4096] * 32)
+    # Caches from 2K need a group of 8 and D >= 128.
+    g8 = dict(hq=32, hk=4)
+    assert route(monkeypatch, [32] * 16, [2048] * 16, **g8)
+    assert not route(monkeypatch, [32] * 16, [2047] * 16, **g8)
+    assert not route(
+        monkeypatch, [32] * 16, [2048] * 16, head_dim_qk=64, head_dim_vo=64, **g8
+    )
     # Longer requests are not bounded by either.
     assert route(monkeypatch, [129] * 128, [129] * 128)
 
 
-@pytest.mark.parametrize("dim", [64, 256])
-def test_short_queries_over_long_caches_need_d128(monkeypatch, dim):
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_short_queries_need_sixteen_tokens(monkeypatch, dim):
     dims = dict(head_dim_qk=dim, head_dim_vo=dim)
-    assert route(monkeypatch, [64] * 4, [32768] * 4, **dims)
-    assert not route(monkeypatch, [64] * 4, [32769] * 4, **dims)
-    assert route(monkeypatch, [64] * 4, [32769] * 4)
-    assert route(monkeypatch, [129] * 4, [131072] * 4, **dims)
+    assert not route(monkeypatch, [15] * 4, [8192] * 4, **dims)
+    assert route(monkeypatch, [32] * 4, [8192] * 4, **dims)
+    # A single longer request lifts it.
+    assert route(monkeypatch, [1, 1, 129], [8192] * 3, **dims)
+
+
+def test_wide_short_batches_need_longer_queries(monkeypatch):
+    d64 = dict(head_dim_qk=64, head_dim_vo=64)
+    d256 = dict(head_dim_qk=256, head_dim_vo=256)
+    assert not route(monkeypatch, [16] * 4, [8192] * 4, **d256)
+    assert route(monkeypatch, [16] * 16, [8192] * 16, **d64)
+    assert not route(monkeypatch, [16] * 17, [8192] * 17, **d64)
+    assert route(monkeypatch, [64] * 16, [8192] * 16)
+    assert not route(monkeypatch, [64] * 17, [8192] * 17)
+    assert route(monkeypatch, [65] * 17, [8192] * 17)
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_short_queries_over_long_caches_need_hnd(monkeypatch, dim):
+    dims = dict(head_dim_qk=dim, head_dim_vo=dim)
+    assert route(monkeypatch, [64] * 4, [65536] * 4, **dims)
+    assert route(monkeypatch, [64] * 4, [32768] * 4, layout="NHD", **dims)
+    assert not route(monkeypatch, [64] * 4, [32769] * 4, layout="NHD", **dims)
+    assert route(monkeypatch, [129] * 4, [131072] * 4, layout="NHD", **dims)
 
 
 @pytest.mark.parametrize(
@@ -126,7 +153,7 @@ def test_short_queries_over_long_caches_need_d128(monkeypatch, dim):
         dict(hq=128, hk=8),
         dict(hk=3),
         dict(cc=(9, 0)),
-        dict(cc=(10, 7)),
+        dict(cc=(11, 0)),
         dict(cc=(12, 0)),
         dict(available=False),
     ],
@@ -168,9 +195,9 @@ def test_device_lengths_use_the_declared_bound(monkeypatch):
     # Device query lengths are bounded by the host capacities.
     assert route(monkeypatch, [256], [32768], seq_lens_q=DeviceOnly())
     assert not route(
-        monkeypatch, [64] * 4, [32768] * 4, seq_lens_q=DeviceOnly(), layout="NHD"
+        monkeypatch, [64] * 4, [65536] * 4, seq_lens_q=DeviceOnly(), layout="NHD"
     )
     # Short queries are classified from the host offsets, not the declaration.
-    short = dict(layout="NHD", max_q=256, kv_lens=DeviceOnly())
+    short = dict(layout="NHD", max_q=256, max_kv=65536, kv_lens=DeviceOnly())
     assert not route(monkeypatch, [64] * 4, [32768] * 4, **short)
     assert route(monkeypatch, [64, 64, 64, 256], [32768] * 4, **short)
