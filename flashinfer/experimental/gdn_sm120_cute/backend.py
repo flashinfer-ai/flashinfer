@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Public-call adapter; unsupported calls retain the official implementation.
 
-Fast calls use native finite FP32 log gates and matching immutable CPU sequence
-metadata. Linear/raw gates, checkpoints and non-FP32 state use the official path.
+Fast calls use native finite FP32 log gates, matching immutable CPU sequence
+metadata, and optional internal prefill checkpoints (multiples of 64 tokens).
+Linear/raw gates, state pools and non-FP32 recurrent state use the official path.
 """
 
 from typing import Any
@@ -35,6 +36,9 @@ def run(q, k, v, **kwargs):
     g, beta = kwargs["g"], kwargs["beta"]
     cu = kwargs["cu_seqlens"]
     initial, final = kwargs["initial_state"], kwargs["output_state"]
+    ckpt_every = kwargs["checkpoint_every_n_tokens"]
+    ckpts = kwargs["state_checkpoints"]
+    ckpt_starts = kwargs["checkpoint_cu_starts"]
     if (
         q.ndim != 3
         or k.shape != q.shape
@@ -69,14 +73,36 @@ def run(q, k, v, **kwargs):
         or not cu.is_contiguous()
         or kwargs["cu_seqlens_cpu"] is None
         or kwargs["state_indices"] is not None
-        or kwargs["checkpoint_every_n_tokens"] != 0
-        or kwargs["state_checkpoints"] is not None
-        or kwargs["checkpoint_cu_starts"] is not None
+        or type(ckpt_every) is not int
+        or ckpt_every < 0
+        or (ckpt_every == 0 and (ckpts is not None or ckpt_starts is not None))
+        or (
+            ckpt_every > 0
+            and (
+                ckpt_every % 64 != 0
+                or ckpts is None
+                or ckpt_starts is None
+                or not ckpts.is_cuda
+                or ckpts.device != q.device
+                or not ckpts.is_contiguous()
+                or ckpts.ndim != 4
+                or ckpts.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+                or tuple(ckpts.shape[1:]) != (v.shape[1], 128, 128)
+                or ckpts.numel() >= 2**31
+                or not ckpt_starts.is_cuda
+                or ckpt_starts.device != q.device
+                or not ckpt_starts.is_contiguous()
+                or ckpt_starts.ndim != 1
+                or ckpt_starts.dtype not in (torch.int32, torch.int64)
+            )
+        )
         or kwargs["_cp_chunk_len"] is not None
         or any(x is not None and x.dtype != torch.float32 for x in (initial, final))
     ):
         return fallback()
-    if any(x is not None and x.requires_grad for x in (q, k, v, g, beta, initial)):
+    if any(
+        x is not None and x.requires_grad for x in (q, k, v, g, beta, initial, ckpts)
+    ):
         return fallback()
     props = torch.cuda.get_device_properties(q.device)
     if (props.major, props.minor, props.multi_processor_count) != (12, 0, 156):
@@ -105,6 +131,11 @@ def run(q, k, v, **kwargs):
         raise ValueError("cu_seqlens_cpu must match packed sequence offsets")
     lengths = tuple(b - a for a, b in zip(values, values[1:], strict=False))
     if not lengths or min(lengths) <= 0:
+        return fallback()
+    if ckpt_every > 0 and (
+        ckpt_starts.numel() != len(lengths) + 1
+        or ckpts.shape[0] != sum(n // ckpt_every for n in lengths)
+    ):
         return fallback()
     expected_state = (len(lengths), v.shape[1], 128, 128)
     if any(
@@ -150,6 +181,9 @@ def run(q, k, v, **kwargs):
         cu_seqlens=cu,
         state_v_first=True,
         plan=_plans[key],
+        state_checkpoints=ckpts,
+        checkpoint_cu_starts=ckpt_starts,
+        checkpoint_every_n_tokens=ckpt_every,
     )
     out = out.squeeze(0)
     if output is not None:

@@ -27,6 +27,7 @@ class Plan:
     index_dtype: torch.dtype
     # Derived from CPU segment metadata; no device-to-host read at launch.
     full_chunks: bool = False
+    seq_starts: torch.Tensor | None = None
 
 
 _plans: dict[tuple, tuple] = {}
@@ -59,9 +60,11 @@ def build_plan(
     indices = []
     segments = []
     ranges = []
+    raw_starts = []
     start = 0
     cp_cu = []
     for raw, n in enumerate(lengths):
+        raw_starts.append(start)
         end = start + n
         indices.extend((t, end) for t in range(start, end, 32))
         part_start = len(segments)
@@ -82,6 +85,7 @@ def build_plan(
         tuple(cp_cu),
         index_dtype,
         all((right - left) % 32 == 0 for left, right, _, _ in segments),
+        torch.tensor(raw_starts, device=device, dtype=index_dtype),
     )
 
 
@@ -187,6 +191,9 @@ def chunk_gated_delta_rule(
     plan=None,
     warmup_threshold=-10.0,
     consumer_v_tile: int | None = None,
+    state_checkpoints=None,
+    checkpoint_cu_starts=None,
+    checkpoint_every_n_tokens: int = 0,
 ):
     if consumer_v_tile not in (None, 64, 128):
         raise ValueError("consumer_v_tile must be None, 64 or 128")
@@ -255,6 +262,59 @@ def chunk_gated_delta_rule(
             or initial_state.dtype not in (torch.float32, torch.bfloat16, torch.float16)
         ):
             raise ValueError("invalid initial state shape/dtype")
+        if checkpoint_every_n_tokens < 0:
+            raise ValueError("checkpoint_every_n_tokens must be non-negative")
+        if checkpoint_every_n_tokens == 0:
+            if state_checkpoints is not None or checkpoint_cu_starts is not None:
+                raise ValueError(
+                    "state_checkpoints and checkpoint_cu_starts must be None "
+                    "when checkpoint_every_n_tokens == 0"
+                )
+        else:
+            if checkpoint_every_n_tokens % 32 != 0:
+                raise ValueError(
+                    "checkpoint_every_n_tokens must be a multiple of 32 for SM120 CuTe"
+                )
+            if state_checkpoints is None or checkpoint_cu_starts is None:
+                raise ValueError(
+                    "state_checkpoints and checkpoint_cu_starts are required "
+                    "when checkpoint_every_n_tokens > 0"
+                )
+            if (
+                state_checkpoints.ndim != 4
+                or state_checkpoints.shape[1:] != (v.shape[2], 128, 128)
+                or state_checkpoints.dtype
+                not in (torch.float32, torch.bfloat16, torch.float16)
+                or not state_checkpoints.is_contiguous()
+                or state_checkpoints.device != q.device
+            ):
+                raise ValueError(
+                    "state_checkpoints must be contiguous [C, Hv, 128, 128] "
+                    "FP32/BF16/FP16 on the input device"
+                )
+            if (
+                checkpoint_cu_starts.ndim != 1
+                or checkpoint_cu_starts.numel() != len(plan.lengths) + 1
+                or checkpoint_cu_starts.dtype not in (torch.int32, torch.int64)
+                or not checkpoint_cu_starts.is_contiguous()
+                or checkpoint_cu_starts.device != q.device
+            ):
+                raise ValueError(
+                    "checkpoint_cu_starts must be contiguous 1D int32/int64 "
+                    "with num_seqs + 1 entries on the input device"
+                )
+            if state_checkpoints.numel() >= 2**31:
+                raise ValueError(
+                    "CuTe SM120 checkpoints currently require int32-addressable tensors"
+                )
+        seq_starts = plan.seq_starts
+        if checkpoint_every_n_tokens > 0 and seq_starts is None:
+            raw_starts = [0]
+            for n in plan.lengths[:-1]:
+                raw_starts.append(raw_starts[-1] + int(n))
+            seq_starts = torch.tensor(
+                raw_starts, device=q.device, dtype=plan.index_dtype
+            )
         if consumer_v_tile is None:
             consumer_v_tile = _default_consumer_v_tile(
                 plan,
@@ -307,6 +367,10 @@ def chunk_gated_delta_rule(
             initial_v_first=initial_v_first,
             output_final_state=output_final_state,
             num_raw_sequences=len(plan.lengths),
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            seq_starts=seq_starts,
             **forward_kwargs,
         )
         # Input batch is known from plan. Varlen input always uses batch1.
