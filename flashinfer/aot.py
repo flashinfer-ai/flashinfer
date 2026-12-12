@@ -222,6 +222,9 @@ from .jit.cake_deco_fp8_attention import (
 from .jit.cake_bf16_bmm_swap_ab import (
     aot_specs as gen_cake_bf16_bmm_swap_ab_aot_modules,
 )
+from .jit.cake_ddtree_round import (
+    aot_specs as gen_cake_ddtree_round_aot_modules,
+)
 from .jit.cake_vsa_sm120 import (
     aot_specs as gen_cake_vsa_sm120_aot_modules,
 )
@@ -842,6 +845,15 @@ def gen_all_modules(
         jit_specs.extend(gen_cake_vsa_sm120_aot_modules("sm_120a"))
     if has_sm121:
         jit_specs.extend(gen_cake_vsa_sm120_aot_modules("sm_121a"))
+    # Cake DDTree speculative-decoding round (flashinfer.cake_ddtree_round):
+    # its programs, one library each per exact target.
+    for ddtree_target, enabled in (
+        ("sm_110a", sm_capabilities.get("sm110a_exact", False)),
+        ("sm_120a", sm_capabilities.get("sm120a_exact", False)),
+        ("sm_121a", sm_capabilities.get("sm121a_exact", False)),
+    ):
+        if enabled:
+            jit_specs.extend(gen_cake_ddtree_round_aot_modules(ddtree_target))
     blackwell_msa_targets: tuple[tuple[BlackwellMSATarget, bool], ...] = (
         ("sm100a", has_blackwell_msa_sm100a),
         ("sm103a", has_blackwell_msa_sm103a),
@@ -1829,9 +1841,15 @@ def detect_sm_capabilities():
         and cuda_version >= Version("13.0"),
         "sm107": has_sm("compute_107", "12.9"),
         "sm110": has_sm("compute_110", "13.0"),
+        "sm110a_exact": (11, "0a") in compilation_context.TARGET_CUDA_ARCHS
+        and cuda_version >= Version("13.0"),
         "sm120": has_sm("compute_120", "12.8"),
+        "sm120a_exact": (12, "0a") in compilation_context.TARGET_CUDA_ARCHS
+        and cuda_version >= Version("12.8"),
         "sm120f": has_sm("compute_120f", "12.9"),
         "sm121": has_sm("compute_121", "12.9"),
+        "sm121a_exact": (12, "1a") in compilation_context.TARGET_CUDA_ARCHS
+        and cuda_version >= Version("12.9"),
     }
 
 
