@@ -45,23 +45,26 @@ def make_random_topk_ids(num_experts, num_tokens, top_k, device="cuda"):
 @cute_dsl_available
 @sm90_required
 @pytest.mark.parametrize(
-    "n2,k,tile_shape_mn",
+    "n2,k,tile_shape_mn,row_padding",
     [
         # Qwen3-30B-A3B GEMM1: N2 = 2*768/tp interleaved up/gate, K = 2048
-        (1536, 2048, (128, 128)),  # tp=1
-        (1536, 2048, (128, 256)),  # tp=1, 2 MMA warpgroups (reg-budget fixed)
-        (768, 2048, (64, 128)),  # tp=2, tile_m=64
-        (1536, 2048, (64, 256)),  # tp=1, tile_m=64 with a 256-wide N tile
-        (192, 2048, (128, 192)),  # tp=8, 2-WG small-N tile
-        (192, 2048, (128, 64)),  # tp=8 (tile N=64)
-        (384, 2048, (128, 128)),  # tp=4
-        (1536, 2072, (128, 128)),  # K % 64 != 0: partial last K tile
-        (768, 1032, (64, 64)),  # partial last K tile, 64-row tile
+        (1536, 2048, (128, 128), 0),  # tp=1
+        (1536, 2048, (128, 256), 0),  # tp=1, 2 MMA warpgroups (reg-budget fixed)
+        (768, 2048, (64, 128), 0),  # tp=2, tile_m=64
+        (1536, 2048, (64, 256), 0),  # tp=1, tile_m=64 with a 256-wide N tile
+        (192, 2048, (128, 192), 0),  # tp=8, 2-WG small-N tile
+        (192, 2048, (128, 64), 0),  # tp=8 (tile N=64)
+        (384, 2048, (128, 128), 0),  # tp=4
+        (1536, 2072, (128, 128), 0),  # K % 64 != 0: partial last K tile
+        (768, 1032, (64, 64), 0),  # partial last K tile, 64-row tile
+        pytest.param(1536, 2072, (128, 128), 64, id="strided-k-tail"),
     ],
 )
 @pytest.mark.parametrize("num_tokens", [3, 777])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
-def test_cute_dsl_bf16_gather_grouped_gemm(n2, k, tile_shape_mn, num_tokens, dtype):
+def test_cute_dsl_bf16_gather_grouped_gemm(
+    n2, k, tile_shape_mn, row_padding, num_tokens, dtype
+):
     from flashinfer.fused_moe.cute_dsl.moe_utils import moe_sort
     from flashinfer.fused_moe.cute_dsl.sm90_contiguous_gather_grouped_gemm_act_fusion import (
         interleave_up_gate_sm90,
@@ -88,6 +91,13 @@ def test_cute_dsl_bf16_gather_grouped_gemm(n2, k, tile_shape_mn, num_tokens, dty
     permuted_m = tile_idx_to_expert_idx.numel() * tile_m
 
     x = torch.randn(num_tokens, k, device="cuda", dtype=dtype) / (k**0.25)
+    if row_padding:
+        storage = torch.full(
+            (num_tokens, k + row_padding), float("nan"), device="cuda", dtype=dtype
+        )
+        strided_x = storage[:, 8 : 8 + k]
+        strided_x.copy_(x)
+        x = strided_x
     # vLLM-style [gate; up] concatenated weights -> 32-col interleave.
     w_gate_up = torch.randn(num_experts, n2, k, device="cuda", dtype=dtype) / (k**0.25)
     w1 = interleave_up_gate_sm90(w_gate_up)
