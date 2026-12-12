@@ -79,6 +79,12 @@ rewrites cached entries must respect that:
   to the original path; writer B's entry must survive. See
   `TestBlocklistCacheFiles` in `tests/autotuner/test_tactics_blocklist.py`.
   These tests run on CPU with a stubbed `_profile_single_kernel`.
+- That regression covers the v1 file between one process's load and its save.
+  For an operation on the managed store, add it to a scenario in
+  `tests/cpu/autotuner/test_managed_store_interleavings.py`. Each process is a
+  thread with its own store. The test runs every order of the processes' steps
+  on an entry file or its writer lock and checks that each order is
+  linearizable.
 
 ## Attention plan and CUDA Graph lifetime
 
