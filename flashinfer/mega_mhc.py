@@ -48,7 +48,9 @@ def prepare_mega_mhc(
     its weight-staging twin up to 16 splits over five or more waves, the BF16
     program at 32 and 64; bitwise the same output); all read fn through the BF16 pieces
     fnp[3,32,4H], built here from fn or taken from the caller's fnp, and
-    plan.update_fn() re-splits a changed fn. The quantized layouts of hidden 4096 emit the BF16 output and its
+    plan.update_fn() re-splits a changed fn. On SM120a (RTX PRO Blackwell),
+    sf_layout 'bf16' serves hidden in {4096, 5120, 7168} in both normal and
+    shifted modes and reads fn directly (fnp is not used). The quantized layouts of hidden 4096 emit the BF16 output and its
     quantization, bitwise what vLLM computes from y_bf16: 'fp8_group128' adds
     y_fp8 (float8_e4m3fn [T,H]) and y_fp8_sf (float32 [T,H//128]), equal to
     per_token_group_quant_fp8(y_bf16, 128, use_ue8m0=fp8_sf_ue8m0) (True keeps
