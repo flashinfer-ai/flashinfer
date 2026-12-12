@@ -939,11 +939,14 @@ __global__ void __launch_bounds__(kThreads, 1) repair_kernel(const Params p) {
 // operands (kWidth 8). k-step 4b + s (b, s < 4) holds, in lane c's slots 2c and 2c + 1, the two
 // values of byte 32b + 4c + s, and in slots 2c + 8 and 2c + 9 those of byte 32b + 16 + 4c + s. So
 // lane c needs words c, c + 4, c + 8 and c + 12 of a row, and byte s of each feeds k-step s.
-// A warp scores a 64-key page per iteration.
+// A warp scores a page per iteration, or a quarter page for a short single request.
 constexpr int kScoreWarps = 4;
 constexpr int kScoreStep = kScoreWarps * kPage;
 constexpr int kScoreGroups = 16;    // groups sharing a CTA budget
 constexpr int kScoreBudget = 1024;  // enough CTAs for multiple waves on Hopper
+constexpr int kSingleBlocks = 640;  // roughly one wave at five CTAs per H100 SM
+constexpr int kStreamingBlocks = 512;
+constexpr int kStreamingScores = (24 << 20) / sizeof(float);
 constexpr int kTwoStepGroups = 64;
 constexpr int kFourStepGroups = 256;
 
@@ -998,6 +1001,11 @@ __device__ __forceinline__ void mma_m16n8k16(float (&d)[4], uint32_t a0, uint32_
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+template <int KeysPerWarp, bool Streaming = false>
+__device__ __forceinline__ void score_pages(const ScoreParams& p, int group, int length,
+                                            const int32_t* pages, int first, int last, int stride,
+                                            int offset);
+
 __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScoreParams p) {
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   // The score width is a graph capacity. Share CTAs according to device lengths so one
@@ -1027,10 +1035,40 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
   const int length = __shfl_sync(0xffffffff, n, owner);
   const int run = kScoreWarps * chunk;
   const int first_page = (blockIdx.y - __shfl_sync(0xffffffff, end - count, owner)) * run;
-  const int g = lane / 4, c = lane % 4;
   const int64_t request = __shfl_sync(0xffffffff, request_id, owner);
   const int32_t* pages = p.block_table + request * p.block_table_stride;
+  const int last_page = min(first_page + run, 1 + (length - 1) / kPage);
+  score_pages<kPage>(p, group, length, pages, first_page + warp, last_page, kScoreWarps, 0);
+}
 
+// A tensor-parallel rank often has just one request. With a single block-table row
+// there is no mapping to look up. Choose the warp tile from the live length on replay.
+template <bool Streaming>
+__global__ void __launch_bounds__(32 * kScoreWarps) score_one_kernel(const ScoreParams p) {
+  constexpr int kShortKeys = 48 * 1024;
+  constexpr int kQuarter = kPage / kScoreWarps;
+  const int length = p.lengths[0];
+  if (length <= 0) return;
+  const int last = 1 + (length - 1) / kPage;
+  const int warp = threadIdx.x / 32;
+  if (length <= kShortKeys) {
+    if (blockIdx.x >= last) return;
+    score_pages<kQuarter>(p, 0, length, p.block_table, blockIdx.x, last, gridDim.x,
+                          warp * kQuarter);
+  } else {
+    const int first = blockIdx.x * kScoreWarps;
+    if (first >= last) return;
+    score_pages<kPage, Streaming>(p, 0, length, p.block_table, first + warp, last,
+                                  gridDim.x * kScoreWarps, 0);
+  }
+}
+
+template <int KeysPerWarp, bool Streaming>
+__device__ __forceinline__ void score_pages(const ScoreParams& p, int group, int length,
+                                            const int32_t* pages, int first, int last, int stride,
+                                            int offset) {
+  static_assert(KeysPerWarp % 16 == 0);
+  const int lane = threadIdx.x % 32, g = lane / 4, c = lane % 4;
   uint32_t q_low[8] = {}, q_high[8] = {};  // query row g
   if (g < p.rows) {
     const int64_t row = static_cast<int64_t>(group) * p.rows + g;
@@ -1039,22 +1077,25 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
     decode_operand(words, *reinterpret_cast<const uint2*>(p.query_scales + row * kScales), c, q_low,
                    q_high);
   }
-  const int last_page = min(first_page + run, 1 + (length - 1) / kPage);
-  for (int page = first_page + warp; page < last_page; page += kScoreWarps) {
+  for (int page = first; page < last; page += stride) {
     const int64_t block = pages[page];
-    const uint8_t* values = p.keys + block * p.key_page_stride + g * p.key_row_stride;
-    const uint8_t* scale_bytes = p.key_scales + block * p.scale_page_stride + g * kScales;
-    uint32_t words[8][4];  // rows 8r + g: words c, c + 4, c + 8, c + 12
-    uint2 scales[8];
+    const uint8_t* values = p.keys + block * p.key_page_stride + (offset + g) * p.key_row_stride;
+    const uint8_t* scale_bytes =
+        p.key_scales + block * p.scale_page_stride + (offset + g) * kScales;
+    uint32_t words[KeysPerWarp / 8][4];
+    uint2 scales[KeysPerWarp / 8];
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
+    for (int r = 0; r < KeysPerWarp / 8; ++r) {
       const uint32_t* v = reinterpret_cast<const uint32_t*>(values + 8 * r * p.key_row_stride);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) words[r][i] = __ldg(v + c + 4 * i);
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t* word = v + c + 4 * i;
+        words[r][i] = Streaming ? __ldcs(word) : __ldg(word);
+      }
       scales[r] = __ldg(reinterpret_cast<const uint2*>(scale_bytes + 8 * r * kScales));
     }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {  // keys 16j to 16j + 15 of the page
+    for (int j = 0; j < KeysPerWarp / 16; ++j) {
       uint32_t low[2][8], high[2][8];
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -1071,7 +1112,7 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
         if (2 * c + q >= p.rows) continue;
         const int64_t row = static_cast<int64_t>(group) * p.rows + 2 * c + q;
         float* out = p.scores + row * p.scores_stride;
-        const int key = page * kPage + 16 * j + g;
+        const int key = page * kPage + offset + 16 * j + g;
         if (key < length) out[key] = d[q];
         if (key + 8 < length) out[key + 8] = d[q + 2];
       }
@@ -1214,7 +1255,7 @@ void sdsa_score_nvfp4(TensorView query, TensorView query_scales, TensorView key_
                       TensorView key_scales, TensorView block_table, TensorView lengths,
                       TensorView requests, TensorView scores) {
   ffi::CUDADeviceGuard device_guard(query.device().device_id);
-  ScoreParams p;
+  ScoreParams p{};
   p.query = static_cast<const uint8_t*>(query.data_ptr());
   p.query_scales = static_cast<const uint8_t*>(query_scales.data_ptr());
   p.keys = static_cast<const uint8_t*>(key_cache.data_ptr());
@@ -1230,6 +1271,20 @@ void sdsa_score_nvfp4(TensorView query, TensorView query_scales, TensorView key_
   p.scores_stride = scores.stride(0);
   p.groups = static_cast<int32_t>(requests.size(0));
   p.rows = static_cast<int32_t>(scores.size(0) / p.groups);
+  if (p.groups == 1 && block_table.size(0) == 1) {
+    const int64_t pages = (scores.size(1) + kPage - 1) / kPage;
+    // Streaming key loads favor reuse of the scores by Top-K. Keep ordinary
+    // loads for score buffers that can occupy half the H100 L2 or more.
+    if (scores.size(1) * p.rows < kStreamingScores) {
+      const auto blocks = std::min<int64_t>(pages, kStreamingBlocks);
+      score_one_kernel<true><<<blocks, 32 * kScoreWarps, 0, get_stream(query.device())>>>(p);
+    } else {
+      const auto blocks = std::min<int64_t>(pages, kSingleBlocks);
+      score_one_kernel<false><<<blocks, 32 * kScoreWarps, 0, get_stream(query.device())>>>(p);
+    }
+    TVM_FFI_ICHECK_EQ(cudaGetLastError(), cudaSuccess) << "SM90 single scorer launch failed";
+    return;
+  }
   const int panels = (p.groups + kScoreGroups - 1) / kScoreGroups;
   // Many groups (notably prefill samples) provide enough parallelism to amortize
   // each query load across more pages. The host bound must round up per group.

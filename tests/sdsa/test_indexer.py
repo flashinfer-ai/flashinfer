@@ -1017,12 +1017,15 @@ def test_sm90_nvfp4_cuda_matches_triton(offset_scales, monkeypatch) -> None:
 
 
 @pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
-@pytest.mark.parametrize("groups,capacity", [(17, 1 << 20), (65, 3073), (257, 3073)])
+@pytest.mark.parametrize(
+    "groups,capacity,rows",
+    [(1, 1 << 20, 5), (1, 1 << 20, 6), (17, 1 << 20, 3), (65, 3073, 3), (257, 3073, 3)],
+)
 @torch.inference_mode()
-def test_sm90_nvfp4_ragged_score_replay(groups, capacity, monkeypatch) -> None:
-    """Exercise partial panels and rounded CTA runs at all three minimum run sizes."""
+def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> None:
+    """Exercise partial panels, rounded CTA runs and live single-group tile changes."""
     torch.manual_seed(42)
-    rows, pages = 3, 128
+    pages = 128
     query, query_scales = rows_of("nvfp4", groups * rows)
     keys, scales = rows_of("nvfp4", pages * 64)
     table = torch.randint(
@@ -1060,12 +1063,21 @@ def test_sm90_nvfp4_ragged_score_replay(groups, capacity, monkeypatch) -> None:
             run(scores)
         assert calls == ["cuda"]
     monkeypatch.setattr(indexer, "_sm90_cuda_fits", lambda *_: False)
-    for live in (
-        [0] * (groups - 1) + [capacity],
-        [capacity - 1, 0, 1, 63, 64, 65, 257] + [0] * (groups - 7),
-        [capacity // 4 + 1] + [1] * (groups - 1),
-        [min(capacity, 191 * 256 - 1)] * (groups - 1) + [1],
-    ):
+    if groups == 1:
+        # Cross the warp-tile boundary in both cache policies without recapture.
+        boundary = 48 * 1024
+        cases = [
+            [n]
+            for n in (0, 1, 17, 63, 65, boundary - 1, boundary, boundary + 1, capacity)
+        ]
+    else:
+        cases = [
+            [0] * (groups - 1) + [capacity],
+            [capacity - 1, 0, 1, 63, 64, 65, 257] + [0] * (groups - 7),
+            [capacity // 4 + 1] + [1] * (groups - 1),
+            [min(capacity, 191 * 256 - 1)] * (groups - 1) + [1],
+        ]
+    for live in cases:
         lengths.copy_(torch.tensor(live, dtype=torch.int32))
         requests.copy_(mapping.masked_fill(lengths == 0, 2**31 - 1))
         scores.fill_(-torch.inf)
