@@ -880,7 +880,7 @@ def mxfp4_mega_moe(
     b = symm_buffer
     m = int(num_tokens if num_tokens is not None else y.shape[-2])
     weight_tile_bytes = _mxfp4_weight_tile_bytes(l1_weights, l2_weights)
-    if not hpc_blockwise and getattr(b, "hpc_logical_hidden", 0):
+    if not hpc_blockwise and getattr(b, "hpc_logical_hidden", 0) != 0:
         raise ValueError("logical-H weights require HPC block-FP8 mode")
     if not hpc_blockwise and getattr(b, "hpc_canonical_arithmetic", False):
         raise ValueError("HPC canonical arithmetic requires HPC block-FP8 mode")
