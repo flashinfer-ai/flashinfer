@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Public D128/D256 paged-auto admission and captured execution on Blackwell."""
+"""Public D64/D128/D256 paged-auto admission and captured execution on B200 / B300 / Rubin."""
 
 import pytest
 import torch
@@ -8,21 +8,72 @@ from flashinfer.cudnn import prefill as cudnn_prefill
 import flashinfer
 
 # name, dim, paired Q/KV lengths, Hq/Hkv, layout, page, metadata location, causal admission.
-# Both sides of each guard of the Blackwell paged-auto rule: the 4 Mi causal-work
-# floor; short-query batches (every request <= 128 tokens) on NHD, with a group
-# that is not a power of two, with more than 64 requests, over caches shorter
-# than 2K, or at D64 / D256 over caches longer than 32K; and device-only lengths
-# (declared bound).
+# Both sides of each guard of the Blackwell paged-auto rule: the 2 Mi causal-work
+# floor; short-query batches (every request <= 128 tokens) with a group that is
+# not a power of two, with more than 64 requests, below 16 tokens (D256: 32; D128
+# past 16 requests: more than 64), over caches shorter than 4K
+# (2K at a group of 8 and D >= 128), or on NHD over caches longer than 32K; and
+# device-only lengths (declared bound).
 _CASES = [
-    ("d128_short_batch64", 128, [32] * 64, [4128] * 64, 32, 8, "HND", 16, "cpu", True),
-    ("d128_short_batch65", 128, [32] * 65, [4128] * 65, 32, 8, "HND", 16, "cpu", False),
+    ("d128_short_batch64", 128, [128] * 64, [4224] * 64, 32, 8, "HND", 16, "cpu", True),
+    (
+        "d128_short_batch65",
+        128,
+        [128] * 65,
+        [4224] * 65,
+        32,
+        8,
+        "HND",
+        16,
+        "cpu",
+        False,
+    ),
     ("d128_short_fresh", 128, [128] * 32, [128] * 32, 32, 8, "HND", 16, "cpu", False),
-    ("d128_work_floor", 128, [256], [2176], 8, 1, "HND", 16, "cpu", True),
-    ("d128_work_below", 128, [256], [2172], 8, 1, "HND", 16, "cpu", False),
+    ("d128_g8_short_cache", 128, [32] * 16, [2080] * 16, 32, 4, "HND", 16, "cpu", True),
+    (
+        "d128_g4_short_cache",
+        128,
+        [32] * 16,
+        [2080] * 16,
+        32,
+        8,
+        "HND",
+        16,
+        "cpu",
+        False,
+    ),
+    ("d128_work_floor", 128, [256], [1152], 8, 1, "HND", 16, "cpu", True),
+    ("d128_work_below", 128, [256], [1151], 8, 1, "HND", 16, "cpu", False),
     ("d128_short_hnd", 128, [64] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", True),
-    ("d128_short_nhd", 128, [64] * 4, [8192] * 4, 32, 8, "NHD", 16, "cpu", False),
+    ("d128_short_nhd", 128, [64] * 4, [8192] * 4, 32, 8, "NHD", 16, "cpu", True),
+    (
+        "d128_short_nhd_long_cache",
+        128,
+        [64] * 4,
+        [32769] * 4,
+        32,
+        8,
+        "NHD",
+        16,
+        "cpu",
+        False,
+    ),
     ("d128_long_nhd", 128, [256] * 2, [8192] * 2, 32, 8, "NHD", 64, "cpu", True),
     ("d128_short_group5", 128, [64] * 4, [8192] * 4, 40, 8, "HND", 16, "cpu", False),
+    ("d128_short_decode", 128, [8] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", False),
+    (
+        "d128_short_wide_batch",
+        128,
+        [64] * 32,
+        [8192] * 32,
+        32,
+        8,
+        "HND",
+        16,
+        "cpu",
+        False,
+    ),
+    ("d256_short_q16", 256, [16] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", False),
     ("d128_long_group5", 128, [512], [8192], 40, 8, "HND", 32, "cpu", True),
     (
         "d128_mixed",
@@ -40,18 +91,18 @@ _CASES = [
     ("d128_device_lengths", 128, [128], [131072], 8, 1, "HND", 16, "cuda", True),
     ("d64_short", 64, [128] * 2, [32768] * 2, 32, 8, "HND", 16, "cpu", True),
     (
-        "d64_short_long_cache",
+        "d64_short_nhd_long_cache",
         64,
         [128] * 2,
         [32769] * 2,
         32,
         8,
-        "HND",
+        "NHD",
         16,
         "cpu",
         False,
     ),
-    ("d256_short_long_cache", 256, [64], [65536], 32, 2, "HND", 16, "cpu", False),
+    ("d256_short_long_cache", 256, [64], [65536], 32, 2, "HND", 16, "cpu", True),
     ("d64_long_nhd", 64, [1024], [9216], 32, 8, "NHD", 16, "cpu", True),
     ("d256_long", 256, [512], [8704], 16, 8, "HND", 64, "cpu", True),
     ("d256_long_nhd", 256, [256] * 2, [16384] * 2, 32, 2, "NHD", 16, "cpu", True),
@@ -68,10 +119,13 @@ def test_paged_auto_boundary_replay(case, causal):
     name, dim, qs, ks, hq, hk, layout, page, metadata_device, admitted = case
     if (
         not cudnn_prefill.CUDNN_AVAILABLE
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
         or not _cudnn_supports_paged_auto_head_dim(dim)
     ):
-        pytest.skip("requires SM100/SM103 and the cuDNN paged-auto runtime")
+        pytest.skip("requires SM100/SM103/SM107 and the cuDNN paged-auto runtime")
+    # Rubin keeps short-query batches (every request <= 128 tokens) on FA2.
+    if torch.cuda.get_device_capability() == (10, 7) and max(qs) <= 128:
+        admitted = False
     torch.manual_seed(1781)
     dtype = torch.bfloat16
     qptr = torch.tensor(
@@ -265,7 +319,7 @@ def test_captured_replan_across_kv_bucket():
     torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
     # Below the work floor FA2 runs; the retained cuDNN capture must still see the
     # updated lengths and mappings.
-    expected = plan(512, backend="fa2")
+    expected = plan(256, backend="fa2")
     wrapper.run(q, kv, out=out)
     torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
     out.fill_(torch.nan)

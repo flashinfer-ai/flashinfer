@@ -78,6 +78,13 @@ split-KV rules are in the [runtime contract](../../docs/runtime_contract.md).
 - Dense one-shot is capture-safe only with `workspace_buffer`, `max_kv_len`, `out` and
   `validate=False` (plus `max_q_len` for packed Q); plan the sparse wrapper before capture.
 - `FLASHINFER_PRIMS_TS_DEBUG_CHECKS=1` before a cold build shows task-builder advisories.
+- Startup: `precompile_prims_ts_sparse_mla_decode(device, heads, batch_sizes, **plan_kwargs)`
+  compiles the distinct kernels of those batch sizes in parallel GPU-less workers (only the
+  split schedule chosen from the row count is specialized, so many sizes share one). Call it on
+  every rank before planning; ranks sharing a cache compile each kernel once. Disk entries are
+  keyed by a digest of all PrimsTS sources, so after upgrading FlashInfer none of the old ones
+  match. Before a `FLASHINFER_DISABLE_JIT=1` startup, refill the cache with JIT enabled (this
+  helper, or one `plan()` per kernel).
 
 **Context parallelism (dense).** `plan(cp_world=C, cp_interleave_size=I)` compiles the CP
 geometry; `run(cp_rank=r)` passes the rank as a runtime scalar (captured by value in a graph).

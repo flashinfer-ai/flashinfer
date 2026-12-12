@@ -126,7 +126,7 @@ void Run(TensorView a_Q, TensorView a_K, TensorView a_mean_k, TensorView a_B_rot
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y), static_cast<unsigned>(grid_z));
   config.blockDim = dim3(256, 1, 1);
-  config.dynamicSmemBytes = 33024;
+  config.dynamicSmemBytes = 35072;
   config.stream = stream;
   cudaLaunchAttribute attrs[1] = {};
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;

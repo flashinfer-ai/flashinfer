@@ -44,8 +44,10 @@ def require_h100():
     p = torch.cuda.get_device_properties(0)
     if p.name != "NVIDIA H100 80GB HBM3" or p.multi_processor_count != 132:
         pytest.skip("requires the qualified H100 80GB HBM3 target")
-    if not fp._cudnn_supports_paged_auto():
-        pytest.skip("requires the qualified cuDNN paged runtime")
+    if not (
+        fp._cudnn_supports_paged_auto() and fp._cudnn_has_hopper_d256_prefill_engine()
+    ):
+        pytest.skip("requires the qualified cuDNN paged runtime and its D256 engine")
 
 
 def require_long_key_target():
@@ -57,8 +59,10 @@ def require_long_key_target():
         or p.multi_processor_count != 132
     ):
         pytest.skip("requires the qualified H100 80GB HBM3 or H200 target")
-    if not fp._cudnn_supports_paged_auto():
-        pytest.skip("requires the qualified cuDNN paged runtime")
+    if not (
+        fp._cudnn_supports_paged_auto() and fp._cudnn_has_hopper_d256_prefill_engine()
+    ):
+        pytest.skip("requires the qualified cuDNN paged runtime and its D256 engine")
 
 
 @pytest.mark.parametrize("first", ["fa2", "fa3", "cudnn"])
@@ -72,7 +76,8 @@ def test_hopper_paged_auto_retained_capture(
     layout, page, causal = storage_mask
     shapes = [[64, 64, 64, 64], [65, 63, 64, 64]]
     start = 0 if first == "fa2" else 1
-    b, hq, hk, d, nk = 4, 32, 4, 256, 4096
+    # Group 2 keeps the all-<=64 batch on FA2.
+    b, hq, hk, d, nk = 4, 32, 16, 256, 4096
     pageptr = torch.arange(b + 1, dtype=torch.int32) * (nk // page)
     indices = torch.arange(b * nk // page, dtype=torch.int32, device="cuda")
     table = indices.reshape(b, nk // page).clone()
@@ -377,7 +382,10 @@ def test_hopper_paged_auto_runtime_scales(storage_mask, dtype, nq, nk, tensor_sc
         causal=causal,
         q_data_type=q.dtype,
     )
-    assert w._backend == ("fa2" if nq <= 64 else "cudnn" if nk == 16384 else "fa3")
+    if nq <= 64:
+        assert w._backend == ("cudnn" if causal and nk == 16384 else "fa2")
+    else:
+        assert w._backend == ("cudnn" if nk == 16384 else "fa3")
     keys = (
         k_hnd[ix.long()]
         .permute(0, 2, 1, 3)
@@ -457,8 +465,8 @@ def test_hopper_work_boundary_preserves_captures(
 ):
     require_h100()
     layout, page, causal = storage_mask
-    nq, hq, hk, d, capacity = 65, 32, 8, 256, 8192
-    lengths = [8065, 8192]
+    nq, hq, hk, d, capacity = 65, 32, 8, 256, 2176
+    lengths = [2016, 2176]
     start = int(first != "fa3")
     qptr = torch.tensor([0, nq], dtype=torch.int32)
     indices = torch.arange(capacity // page, dtype=torch.int32, device="cuda")
@@ -519,7 +527,7 @@ def test_hopper_work_boundary_preserves_captures(
             if causal
             else torch.full((nq,), nk, dtype=torch.float64, device=q.device)
         )
-        expected = (scale * (count - 8000).clamp_min(0) / count).float()
+        expected = (scale * (count - 1900).clamp_min(0) / count).float()
         torch.testing.assert_close(
             out.float(),
             expected[:, None, None].expand_as(out),
@@ -535,11 +543,11 @@ def test_hopper_work_boundary_preserves_captures(
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
-        v_hnd.copy_((positions >= 8000)[:, None, :, None] * 8)
+        v_hnd.copy_((positions >= 1900)[:, None, :, None] * 8)
         if first == "cudnn_grow":
             # Both plans select cuDNN. A partial last page must not prevent
             # the later plan from using every reserved page and token.
-            plan(8112)
+            plan(2112)
             assert w._backend == "cudnn" and w._cudnn_paged_bounds is None
             table_ptr = w._cudnn_block_tables.data_ptr()
         plan(lengths[start])
@@ -556,7 +564,7 @@ def test_hopper_work_boundary_preserves_captures(
             run()
         for phase, nk in enumerate([lengths[1 - start], lengths[start]]):
             scale = 16 * (phase + 1)
-            v_hnd.copy_((positions >= 8000)[:, None, :, None] * scale)
+            v_hnd.copy_((positions >= 1900)[:, None, :, None] * scale)
             plan(nk)
             assert w._backend == "fa3"
             out.fill_(float("nan"))

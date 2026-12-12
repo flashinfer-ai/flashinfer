@@ -773,6 +773,32 @@ from .jit.env import (
 )
 
 
+@functools.cache
+def _configure_cudnn_compiled_cache() -> Optional[str]:
+    """Once per process, before the first cuDNN handle: keep cuDNN-FE's persistent
+    cache of compiled kernels under ``FLASHINFER_CACHE_DIR``, unless the application
+    already chose a location (``CUDNN_FRONTEND_COMPILED_CACHE`` or cuDNN-FE's
+    ``compiled_cache.set_cache_dir()``).
+
+    Returns the directory FlashInfer chose, or None when the caller's setting stands or
+    the installed frontend has no such cache.
+    """
+    if os.environ.get("CUDNN_FRONTEND_COMPILED_CACHE"):
+        return None
+    try:
+        from cudnn.frost import compiled_cache
+    except ImportError:
+        return None
+    # cuDNN-FE has no public query for a set_cache_dir() choice; this is its storage.
+    if getattr(compiled_cache, "_dir_override", None) is not None:
+        return None
+    from .jit.env import FLASHINFER_CACHE_DIR
+
+    path = FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"
+    compiled_cache.set_cache_dir(path)
+    return str(path)
+
+
 def get_cuda_python_version() -> str:
     import cuda
 

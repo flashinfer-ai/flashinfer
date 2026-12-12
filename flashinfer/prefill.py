@@ -46,9 +46,11 @@ from .cudnn import cudnn_batch_prefill_with_kv_cache
 from .cudnn.prefill import (
     CUDNN_AVAILABLE as _CUDNN_GRAPH_AVAILABLE,
     _CUDNN_NATIVE_HN_SUPPORTED,
+    _cudnn_ragged_auto_wide_head_dims,
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
+    _cudnn_has_hopper_d256_prefill_engine,
     _cudnn_supports_paged_auto,
     _cudnn_supports_paged_auto_head_dim,
     CudnnPrefillGraph,
@@ -3696,7 +3698,12 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 / H200 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3 or FA2.
+
+    Batches whose requests are all <= 64 tokens (planned on FA2) need a group of
+    4 or more and a longest request of 32 tokens: below either, cuDNN's
+    short-row plan loses to FA2.
+    """
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3705,12 +3712,13 @@ def _hopper_paged_auto_cudnn(
         and q_dtype in (torch.float16, torch.bfloat16)
         and head_dim_qk == head_dim_vo == 256
         and 1 <= batch <= 32
-        and 16 <= hq <= 48
+        and 8 <= hq <= 48
         and hk > 0
         and hq % hk == 0
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
-        and 65 <= max_q <= 16384
+        and 1 <= max_q <= 16384
+        and (max_q > 64 or (causal and hq // hk >= 4 and max_q >= 32))
         # Keys beyond 32768 and the H200 were qualified only for causal attention.
         and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
@@ -3738,7 +3746,7 @@ def _hopper_paged_auto_cudnn(
         q * (2 * kv - q + 1) // 2 if causal else q * kv
         for q, kv in zip(queries, lengths, strict=True)
     )
-    if paired_work < 1 << 24:
+    if paired_work < 1 << 22:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
     # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
@@ -3750,11 +3758,30 @@ def _hopper_paged_auto_cudnn(
             or (causal and get_device_name(device) == "NVIDIA H200")
         )
         and _cudnn_supports_paged_auto()
+        and _cudnn_has_hopper_d256_prefill_engine()
+    )
+
+
+def _fa2_planned_paged_auto_cudnn(*args, causal=True):
+    """FA2-planned plans: Blackwell's rule, or Hopper's for its short batches (<= 64 tokens)."""
+    return _blackwell_paged_auto_cudnn(*args) or _hopper_paged_auto_cudnn(
+        *args, causal=causal
     )
 
 
 # Upper bound on the block table `auto` lets a captured cuDNN paged plan own.
 _CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
+
+
+def _short_queries_fit_cudnn(head_dim, batch, max_q):
+    """B200 / B300 short-query classes where cuDNN measured ahead of FA2 (see ``_blackwell_paged_auto_cudnn``)."""
+    if max_q < 16:
+        return False
+    if head_dim == 256:
+        return max_q >= 32
+    if head_dim == 64:
+        return batch <= 16 or max_q >= 32
+    return batch <= 16 or max_q > 64
 
 
 def _blackwell_paged_auto_cudnn(
@@ -3776,12 +3803,15 @@ def _blackwell_paged_auto_cudnn(
     kv_lens,
     seq_lens_q=None,
 ):
-    """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
+    """Causal paged prefill on B200 / B300 / Rubin: cuDNN once the attended work amortizes its launch.
 
-    Short-query batches (every request <= 128 tokens) reach cuDNN only with an
-    HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
-    (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
-    and lose to FA2.
+    Short-query batches (every request <= 128 tokens) reach cuDNN on B200 / B300
+    only with a power-of-two group, at most 64 requests and a cache of 4K or
+    more (2K with a group of 8 or more at D >= 128; 32K at most with an NHD
+    cache, which has no short-row plan). Their longest request needs 16 tokens
+    (32 at D256, and at D64 past 16 requests); past 16 requests D128 needs more
+    than 64, where cuDNN's unsplit short-row plan loses to FA2. Rubin's
+    short-row plans do not pack or split yet, so Rubin keeps them on FA2.
 
     Pages of 1 / 2 / 4 / 8 keys reach cuDNN on B200 / B300 for bf16 D128 chunks
     longer than 128 tokens with 4Mi or more attended pairs: FA2 gathers such
@@ -3832,6 +3862,7 @@ def _blackwell_paged_auto_cudnn(
         # Never read device lengths back to the host; bound the work instead.
         work = hq * total_q * max_kv
         longest = max_kv
+    cc = get_compute_capability(device)
     short = max(queries) <= 128
     if page_size < 16:
         # Measured guards only: the shared floor and arch list below may widen.
@@ -3840,21 +3871,22 @@ def _blackwell_paged_auto_cudnn(
             and head_dim_qk == 128
             and q_dtype == torch.bfloat16
             and work >= 4 * 1024 * 1024
-            and get_compute_capability(device) in ((10, 0), (10, 3))
+            and cc in ((10, 0), (10, 3))
             and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
         )
     group = hq // hk
     if short and not (
-        layout == "HND"
+        cc != (10, 7)
         and group & (group - 1) == 0
         and batch <= 64
-        and longest >= 2048
-        and (head_dim_qk == 128 or longest <= 32768)
+        and (longest >= 4096 or (longest >= 2048 and group >= 8 and head_dim_qk >= 128))
+        and (layout == "HND" or longest <= 32768)
+        and _short_queries_fit_cudnn(head_dim_qk, batch, max(queries))
     ):
         return False
     return (
-        work >= 4 * 1024 * 1024
-        and get_compute_capability(device) in ((10, 0), (10, 3))
+        work >= 2 * 1024 * 1024
+        and cc in ((10, 0), (10, 3), (10, 7))
         and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
     )
 
@@ -3913,6 +3945,11 @@ _RAGGED_AUTO_ORDER_ENV = "FLASHINFER_RAGGED_AUTO_BACKEND_ORDER"
 
 # (head_dim_qk, head_dim_vo) pairs validated against FA2 on the cuDNN path.
 _CUDNN_RAGGED_AUTO_HEAD_DIMS = frozenset({(128, 128), (192, 128), (256, 256)})
+# Pairs that also need cuDNN >= 9.29. SM100 / SM103 / SM107, bf16 causal: cuDNN
+# ran D64 at 0.50-0.60x FA2 and 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2.
+_CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS = frozenset({(64, 64), (512, 512)})
+# SM120 takes only D512 (0.48x FA2); D64-D256 measure at parity with FA2.
+_CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS = frozenset({(512, 512)})
 
 # (head_dim_qk, head_dim_vo) pairs `auto` may route to CUTLASS. `DISPATCH_head_dim`
 # in csrc/fmha_cutlass_sm100.cu accepts exactly (192,128), (128,128) and (64,64);
@@ -4042,8 +4079,21 @@ def _blackwell_ragged_auto_upgrade(
     needs_window_or_sinks = window_left >= 0 or has_sinks
     for backend in _blackwell_ragged_auto_order(head_dim_qk, head_dim_vo):
         if backend == "cudnn":
+            dims = (head_dim_qk, head_dim_vo)
             if (
-                is_sm100a_supported(device)
+                (
+                    is_sm100a_supported(device)
+                    and (
+                        dims in _CUDNN_RAGGED_AUTO_HEAD_DIMS
+                        or (
+                            dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
+                            and _cudnn_ragged_auto_wide_head_dims()
+                        )
+                    )
+                    or get_compute_capability(device) == (12, 0)
+                    and dims in _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS
+                    and _cudnn_ragged_auto_wide_head_dims()
+                )
                 # fp16 / bf16 only. cuDNN itself does fp8 (`sdpa_fp8`), and the
                 # wrapper's cuDNN branch now normalises scalar scales so an fp8
                 # call reaches it intact -- but `auto` still stays away: the fp8
@@ -4053,7 +4103,6 @@ def _blackwell_ragged_auto_upgrade(
                 # only asked for "auto". Explicit `backend="cudnn"` works.
                 and q_data_type in (torch.float16, torch.bfloat16)
                 and _cudnn_supports_direct_seqlens(q_data_type)
-                and (head_dim_qk, head_dim_vo) in _CUDNN_RAGGED_AUTO_HEAD_DIMS
                 # cuDNN reads the indptrs as int32. plan() can re-dtype them
                 # eagerly, but not buffers already registered with a captured
                 # graph, where it raises instead -- so in that case cuDNN
@@ -5686,7 +5735,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if auto_backend is not None:
             planned_backend = auto_backend
             cudnn_admission = (
-                _blackwell_paged_auto_cudnn
+                functools.partial(_fa2_planned_paged_auto_cudnn, causal=causal)
                 if planned_backend == "fa2"
                 else functools.partial(_hopper_paged_auto_cudnn, causal=causal)
             )
@@ -5893,9 +5942,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # Rounding whole powers of two can hide an underfilled grid.
             q_tile = 128 // (num_qo_heads // num_kv_heads)
             bounds = (
-                # Preserve the short-query occupancy class instead of declaring
-                # Q64 as Q128. Larger classes retain the existing tile buckets.
-                64
+                # Short-Q classes 16 / 32 / 64: cuDNN sizes the packed GQA grid
+                # from the declared Q, so Q64 for a 16-token chunk runs up to
+                # 3.4x slower, and a declared Q below 16 selects a far slower plan.
+                max(16, 1 << (int(self._max_q_len) - 1).bit_length())
                 if self._max_q_len <= 64
                 else max(128, ((int(self._max_q_len) + q_tile - 1) // q_tile) * q_tile),
                 1 << (int(self._max_kv_len) - 1).bit_length(),
@@ -13212,6 +13262,7 @@ def deco_fp8_attention(
     max_seqlen_kv: Optional[int] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    b_rot: Optional[torch.Tensor] = None,
     backend: Literal["auto", "cake"] = "auto",
 ) -> torch.Tensor:
     """Single-pass block-scaled FP8 DeCo-Attention forward pass.
@@ -13239,7 +13290,7 @@ def deco_fp8_attention(
         (default ``16``); ``0`` or ``32`` on SM107 (default ``32``).
     v_smooth : str
         Value smoothing granularity: ``"head"`` (all targets) or ``"block"``
-        (SM90 with ``rank in (16, 32)``).
+        (all targets with ``rank in (16, 32)``).
     cu_seqlens_q, cu_seqlens_kv : Optional[torch.Tensor]
         Int32 ``[B + 1]`` cumulative sequence lengths for ragged varlen inputs.
     max_seqlen_q, max_seqlen_kv : Optional[int]
@@ -13249,6 +13300,13 @@ def deco_fp8_attention(
         :func:`flashinfer.deco_fp8_attention_workspace_bytes`.
     out : Optional[torch.Tensor]
         Optional caller-owned BF16 output tensor matching ``q``.
+    b_rot : Optional[torch.Tensor]
+        Optional precomputed contiguous FP32 CUDA basis tensor of shape
+        ``[B * H_kv, head_dim, rank]`` on the same device as ``q`` (requires
+        ``rank > 0``). When supplied, Stage 3 basis estimation is skipped.
+        Note that :attr:`DecoFP8AttentionRunner.b_rot` is a view into the
+        runner's workspace; clone it before reusing the workspace across
+        uncached runs or different shapes.
     backend : str
         ``"auto"`` or ``"cake"``.
 
@@ -13278,4 +13336,5 @@ def deco_fp8_attention(
         max_seqlen_kv=max_seqlen_kv,
         workspace_buffer=workspace_buffer,
         out=out,
+        b_rot=b_rot,
     )
