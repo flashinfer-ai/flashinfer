@@ -30,10 +30,9 @@ jobs:
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request != null &&
        (github.event.comment.user.id == 236526959 ||
-        github.event.comment.user.login == 'flashinfer-bot' ||
-        contains(github.event.comment.body, '/bot') ||
-        (github.event.action == 'edited' &&
-         contains(github.event.changes.body.from, '/bot')))) ||
+        github.event.comment.user.login == 'flashinfer-bot') &&
+       !(github.event.action == 'created' &&
+         contains(github.event.comment.body, '<!-- flashinfer-bot:ci-bot-commands-note -->'))) ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -166,7 +165,6 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           EVENT_NAME: ${{ github.event_name }}
           COMMENT_ACTION: ${{ github.event.action }}
-          COMMENT_AUTHOR_ID: ${{ github.event.comment.user.id }}
           BOT_GATE_STATE: pending
           BOT_GATE_DESCRIPTION: Preparing bot run request check
         run: &bot-gate-status |
@@ -179,7 +177,6 @@ jobs:
           expected_head = os.environ.get("HEAD_SHA", "").strip()
           event_name = os.environ.get("EVENT_NAME", "")
           comment_action = os.environ.get("COMMENT_ACTION", "")
-          comment_author_id = os.environ.get("COMMENT_AUTHOR_ID", "")
           gate_state = os.environ["BOT_GATE_STATE"]
           root = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"]
           target = (
@@ -203,38 +200,38 @@ jobs:
               and latest["base"]["ref"] == "main"
               and (not expected_head or head_sha == expected_head)
           ):
-              # For non-bot-edit/delete comment failures, avoid clobbering an
-              # existing passing status when checkout or runner setup fails.
+              # A newly created flashinfer-bot comment can never revoke a prior pass,
+              # so avoid clobbering an existing success if checkout or setup fails.
+              # Edits, deletions, workflow_run, and workflow_dispatch fail closed.
               comment_preserve_success = (
                   gate_state == "error"
                   and event_name == "issue_comment"
-                  and not (
-                      comment_action in ("edited", "deleted")
-                      and comment_author_id == "236526959"
-                  )
+                  and comment_action == "created"
               )
               skip = False
               if comment_preserve_success:
-                  with urlopen(
-                      Request(
-                          root + "/commits/" + head_sha + "/statuses?per_page=100",
-                          headers=headers,
-                      ),
-                      timeout=60,
-                  ) as response:
-                      statuses = json.load(response)
-                  matching = [
-                      item
-                      for item in statuses
-                      if item.get("context") == "Bot Run Request Check"
-                      and (item.get("creator") or {}).get("login")
-                      == "github-actions[bot]"
-                  ]
-                  latest_status = (
-                      max(matching, key=lambda item: item.get("id", 0))
-                      if matching
-                      else None
-                  )
+                  latest_status = None
+                  for page in range(1, 101):
+                      with urlopen(
+                          Request(
+                              f"{root}/commits/{head_sha}/statuses?per_page=100&page={page}",
+                              headers=headers,
+                          ),
+                          timeout=60,
+                      ) as response:
+                          statuses = json.load(response)
+                      matching = [
+                          item
+                          for item in statuses
+                          if item.get("context") == "Bot Run Request Check"
+                          and (item.get("creator") or {}).get("login")
+                          == "github-actions[bot]"
+                      ]
+                      if matching:
+                          latest_status = max(matching, key=lambda item: item.get("id", 0))
+                          break
+                      if len(statuses) < 100:
+                          break
                   skip = bool(latest_status and latest_status.get("state") == "success")
               if not skip:
                   data = {
@@ -270,15 +267,11 @@ jobs:
           CI_BOT_TARGET_TIMEOUT_SECONDS: ${{ vars.CI_BOT_TARGET_TIMEOUT_SECONDS }}
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          EVENT_NAME: ${{ github.event_name }}
-          COMMENT_ACTION: ${{ github.event.action }}
-          COMMENT_AUTHOR_ID: ${{ github.event.comment.user.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: >-
           python3 scripts/infra/pr_checks/check_bot_run_request.py
           --repo "$REPOSITORY" --pr "$PR_NUMBER"
-          --event-name "$EVENT_NAME"
-          --comment-action "$COMMENT_ACTION"
-          --comment-author-id "$COMMENT_AUTHOR_ID"
+          --head-sha "$HEAD_SHA"
 
       - name: Fail bot run request gate if workflow execution failed
         if: (failure() || cancelled()) && steps.publish.outcome != 'success'
@@ -288,7 +281,6 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           EVENT_NAME: ${{ github.event_name }}
           COMMENT_ACTION: ${{ github.event.action }}
-          COMMENT_AUTHOR_ID: ${{ github.event.comment.user.id }}
           BOT_GATE_STATE: error
           BOT_GATE_DESCRIPTION: Bot run request workflow did not complete
         run: *bot-gate-status

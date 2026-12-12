@@ -1238,6 +1238,7 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
             "statuses": [],
             "comments": {},
             "runs": {},
+            "reactions": [],
             "roles": {"maintainer": ("maintain", "User"), "author": ("admin", "User")},
             "next_status_id": 100,
         }
@@ -1270,6 +1271,8 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
                     state["statuses"].append(record)
                     return record
                 if method == "POST" and "/reactions" in path:
+                    cid = int(path.split("/issues/comments/", 1)[1].split("/", 1)[0])
+                    state["reactions"].append((cid, data["content"]))
                     return {"content": data["content"]}
                 raise AssertionError(f"Unexpected API call: {method} {path}")
 
@@ -1439,11 +1442,14 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
 
         self.assertIn("pull_request:", pr_wf)
         self.assertNotIn("pull_request_target:", pr_wf)
-        self.assertIn("contents: read", pr_wf)
+        self.assertIn("permissions: {}", pr_wf)
+        self.assertNotIn("actions/checkout@", pr_wf)
+        self.assertNotIn("check_pr_api_diff.py", pr_wf)
         self.assertNotIn("statuses: write", pr_wf)
         self.assertNotIn("pull-requests: write", pr_wf)
 
         self.assertIn("workflow_run:", report_wf)
+        self.assertIn("workflow_dispatch:", report_wf)
         self.assertIn('workflows: ["PR API Compatibility"]', report_wf)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", report_wf)
         self.assertIn("api_gate.py scan", report_wf)
@@ -1720,9 +1726,82 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
                 pr_state["base"]["ref"] = "release"
                 run_inline("error", "Trusted API workflow did not complete")
                 self.assertEqual(len(statuses), before)
+
+                # workflow_dispatch has empty HEAD_SHA and targets the PR's current head.
+                pr_state["base"]["ref"] = "main"
+                base_env["HEAD_SHA"] = ""
+                run_inline("pending", "Preparing trusted API scan")
+                self.assertEqual(latest_pair(), ("pending", "pending"))
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_evaluate_safely_base_advance_and_provenance_transitions(self) -> None:
+        head = "a" * 40
+        state, gate_for, _, run_command, latest_gate = self._make_harness(head_sha=head)
+        report = self._breaking_report(head)
+
+        # 1. evaluate_safely writes error even if main advances before the exception handler runs.
+        gate = gate_for("50", "workflow_run", "pr-api-compatibility-report.yml", {})
+        pr = gate.bind(gate.pull(42))
+
+        def failing_evaluate(p: dict, r: dict) -> bool:
+            state["pr"]["base"]["sha"] = "d" * 40
+            raise RuntimeError("transient github 502")
+
+        gate.evaluate = failing_evaluate
+        self.assertFalse(gate.evaluate_safely(pr, report))
+        self.assertEqual(latest_gate(head), "error")
+
+        # 2. workflow_dispatch and legacy pull_request_target scans satisfy trusted_scan.
+        for run_id, base_sha, event, workflow, comment_id in (
+            (
+                "51",
+                "b" * 40,
+                "workflow_dispatch",
+                "pr-api-compatibility-report.yml",
+                801,
+            ),
+            ("52", "f" * 40, "pull_request_target", "pr-api-compatibility.yml", 802),
+        ):
+            state["pr"]["base"]["sha"] = base_sha
+            scan_gate = gate_for(run_id, event, workflow, {})
+            scan_gate.scan = lambda p, rep=report: dict(rep)
+            scan_gate.run_scan(42, expected_head=head)
+            self.assertEqual(latest_gate(head), "failure")
+            run_command(
+                f"{run_id}1",
+                comment_id,
+                "@flashinfer-bot API BREAK expected",
+                "2026-12-10T00:05:00Z",
+                report,
+            )
+            self.assertEqual(latest_gate(head), "success")
+
+        # 3. Stale approval after main advances warns and reacts confused with rerun guidance.
+        state["pr"]["base"]["sha"] = "e" * 40
+        warnings: list[str] = []
+        comment = {
+            "id": 803,
+            "body": "@flashinfer-bot API BREAK expected",
+            "user": {"login": "maintainer", "type": "User"},
+            "created_at": "2026-12-10T00:06:00Z",
+            "updated_at": "2026-12-10T00:06:00Z",
+            "html_url": "https://github.com/org/repo/pull/42#issuecomment-803",
+        }
+        state["comments"][803] = comment
+        cmd_gate = gate_for(
+            "53",
+            "issue_comment",
+            "ci-bot-commands.yml",
+            {"action": "created", "issue": {"number": 42}, "comment": comment},
+        )
+        cmd_gate.warning = warnings.append
+        cmd_gate.handle_command(
+            scan=lambda p: (_ for _ in ()).throw(AssertionError("should not rescan"))
+        )
+        self.assertTrue(any("workflow_dispatch" in w for w in warnings), warnings)
+        self.assertIn((803, "confused"), state["reactions"])
 
 
 if __name__ == "__main__":

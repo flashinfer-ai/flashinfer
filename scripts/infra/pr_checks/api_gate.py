@@ -147,10 +147,19 @@ class Gate:
     def statuses(self, pr: dict) -> list[dict]:
         return self.api.paginate(f"{self.root}/commits/{pr['head']['sha']}/statuses")
 
+    def same_open_main_head(self, pr: dict) -> bool:
+        latest = self.pull(pr["number"])
+        return (
+            latest["state"] == "open"
+            and latest.get("base", {}).get("ref") == "main"
+            and latest["head"]["sha"] == pr["head"]["sha"]
+        )
+
     def current_head(self, pr: dict) -> bool:
         latest = self.pull(pr["number"])
         return (
             latest["state"] == "open"
+            and latest.get("base", {}).get("ref") == "main"
             and latest["head"]["sha"] == pr["head"]["sha"]
             and latest["base"]["sha"] == pr["base"]["sha"]
             and (
@@ -217,9 +226,17 @@ class Gate:
         )
 
     def trusted_scan(self, record: dict) -> bool:
-        return self.provenance(
-            record, "workflow_run", "pr-api-compatibility-report.yml"
-        ) or self.provenance(record, "issue_comment", "ci-bot-commands.yml")
+        return (
+            self.provenance(record, "workflow_run", "pr-api-compatibility-report.yml")
+            or self.provenance(
+                record, "workflow_dispatch", "pr-api-compatibility-report.yml"
+            )
+            or self.provenance(record, "issue_comment", "ci-bot-commands.yml")
+            # Accept pre-rollout scans from the retired pull_request_target workflow.
+            or self.provenance(
+                record, "pull_request_target", "pr-api-compatibility.yml"
+            )
+        )
 
     def command_permission(self, pr: dict, comment: dict) -> bool:
         user = comment["user"]
@@ -375,12 +392,7 @@ class Gate:
             state = "failure"
             blocked_reason = "Head commit is shared by multiple open PRs; push a distinct commit before retrying."
         if not self.current_head(pr):
-            latest = self.pull(pr["number"])
-            if (
-                latest["state"] == "open"
-                and latest["head"]["sha"] == pr["head"]["sha"]
-                and latest.get("base", {}).get("ref") == "main"
-            ):
+            if self.same_open_main_head(pr):
                 self.status(
                     pr,
                     GATE,
@@ -405,14 +417,9 @@ class Gate:
             blocked_reason = "Head commit is shared by multiple open PRs; push a distinct commit before retrying."
             self.status(pr, GATE, state, blocked_reason)
         if state == "success" and not self.current_head(pr):
-            latest = self.pull(pr["number"])
-            if (
-                latest["state"] != "open"
-                or latest.get("base", {}).get("ref") != "main"
-                or latest["head"]["sha"] != pr["head"]["sha"]
-            ):
+            if not self.same_open_main_head(pr):
                 return False
-            state = "failure"
+            state = "error"
             blocked_reason = "PR revision changed during gate publication; a fresh API scan is required."
             self.status(pr, GATE, state, blocked_reason)
         maintainers = []
@@ -456,7 +463,7 @@ class Gate:
         except Exception as error:
             self.warning(f"API gate evaluation failed: {error}")
             # A reporting/API failure does not erase completed scan evidence.
-            if self.current_head(pr):
+            if self.same_open_main_head(pr):
                 self.status(
                     pr, GATE, "error", "API gate evaluation failed; retry the workflow"
                 )
@@ -471,12 +478,7 @@ class Gate:
         except Exception as error:
             self.warning(str(error))
             if not self.current_head(pr):
-                latest = self.pull(pr["number"])
-                if (
-                    latest["state"] == "open"
-                    and latest.get("base", {}).get("ref") == "main"
-                    and latest["head"]["sha"] == pr["head"]["sha"]
-                ):
+                if self.same_open_main_head(pr):
                     self.status(
                         pr, self.scan_context(pr), "error", "Trusted API rescan failed"
                     )
@@ -502,12 +504,7 @@ class Gate:
                 )
             return None
         if not self.current_head(pr):
-            latest = self.pull(pr["number"])
-            if (
-                latest["state"] == "open"
-                and latest.get("base", {}).get("ref") == "main"
-                and latest["head"]["sha"] == pr["head"]["sha"]
-            ):
+            if self.same_open_main_head(pr):
                 self.status(
                     pr,
                     GATE,
@@ -533,12 +530,7 @@ class Gate:
             if expected_head and pr["head"]["sha"] != expected_head:
                 return
             if not self.current_head(pr):
-                latest = self.pull(number)
-                if (
-                    latest["state"] != "open"
-                    or latest.get("base", {}).get("ref") != "main"
-                    or latest["head"]["sha"] != pr["head"]["sha"]
-                ):
+                if not self.same_open_main_head(pr):
                     return
                 if attempt == 0:
                     continue
@@ -565,12 +557,7 @@ class Gate:
             try:
                 report = self.scan(pr)
                 if not self.current_head(pr):
-                    latest = self.pull(number)
-                    if (
-                        latest["state"] != "open"
-                        or latest.get("base", {}).get("ref") != "main"
-                        or latest["head"]["sha"] != pr["head"]["sha"]
-                    ):
+                    if not self.same_open_main_head(pr):
                         return
                     if attempt == 0:
                         continue
@@ -598,12 +585,7 @@ class Gate:
                 )
             except Exception as error:
                 self.warning(str(error))
-                latest = self.pull(number)
-                if (
-                    latest["state"] == "open"
-                    and latest.get("base", {}).get("ref") == "main"
-                    and latest["head"]["sha"] == pr["head"]["sha"]
-                ):
+                if self.same_open_main_head(pr):
                     self.status(
                         pr, self.scan_context(pr), "error", "Trusted API scan failed"
                     )
@@ -710,6 +692,12 @@ class Gate:
                 )
             )
         ):
+            self.warning(
+                f"PR #{pr['number']} has no current trusted API scan for this head/base "
+                "(for example after main advanced). Trigger 'PR API Compatibility Gate' "
+                "via workflow_dispatch or rerun 'PR API Compatibility', then retry approval."
+            )
+            react("confused")
             return
         live = self.api.request("GET", f"{self.root}/issues/comments/{comment['id']}")
         if (

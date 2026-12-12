@@ -5,56 +5,20 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   api:
     if: github.event.action != 'edited' || github.event.changes.base.ref != null
-    name: Public API compatibility scan (read-only)
+    name: Trigger API compatibility scan
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     concurrency:
       group: pr-api-compatibility-scan-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
-      # Read-only pull_request preview only. The authoritative `API compatibility`
-      # gate is rescanned from PR git objects by the default-branch workflow_run
-      # reporter (pr-api-compatibility-report.yml).
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Resolve PR comparison commits
-        id: comparison
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          python3 scripts/infra/pr_checks/git_compare.py \
-            --head "$PR_HEAD_SHA" \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Run read-only API compatibility scan
-        id: scan
-        env:
-          BASE_SHA: ${{ steps.comparison.outputs.base }}
-          HEAD_SHA: ${{ steps.comparison.outputs.head }}
-        run: |
-          set -o pipefail
-          python3 scripts/infra/check_pr_api_diff.py \
-            --base "$BASE_SHA" \
-            --head "$HEAD_SHA" \
-            --github-actions \
-            --report-json reports/public-api.json | tee public-api-check.txt
-          sed '/^::\(error\|warning\|notice\) /d' public-api-check.txt >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload display-only API report
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr-public-api-report
-          path: reports/public-api.json
-          retention-days: 1
-          if-no-files-found: warn
+      # Unprivileged pull_request trigger for the trusted default-branch
+      # workflow_run reporter (pr-api-compatibility-report.yml). Requires no
+      # write permissions, secrets, or PR checkout.
+      - name: Notify trusted API compatibility gate
+        run: echo "Triggering API compatibility scan"

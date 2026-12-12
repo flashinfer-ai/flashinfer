@@ -4,6 +4,12 @@ on:
   workflow_run:
     workflows: ["PR API Compatibility"]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number to rescan'
+        type: number
+        required: true
 
 permissions:
   contents: read
@@ -12,9 +18,11 @@ jobs:
   resolve-pr:
     name: Resolve pull request
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion != 'skipped' &&
-      github.event.workflow_run.conclusion != 'cancelled'
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.conclusion != 'cancelled') ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -27,13 +35,35 @@ jobs:
         id: pr
         uses: actions/github-script@v7
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
           CANDIDATE_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         with:
           result-encoding: string
           script: |
-            const candidate = String(process.env.CANDIDATE_PR || '').trim();
             const { owner, repo } = context.repo;
+            if (process.env.EVENT_NAME === 'workflow_dispatch') {
+              const dispatchPr = String(process.env.DISPATCH_PR_NUMBER || '').trim();
+              if (!/^[1-9][0-9]*$/.test(dispatchPr)) {
+                return '';
+              }
+              try {
+                const { data: pr } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: Number(dispatchPr),
+                });
+                if (pr.state === 'open' && pr.base.ref === 'main') {
+                  return dispatchPr;
+                }
+                core.info(`Ignoring closed or non-main pull request #${dispatchPr}`);
+              } catch (error) {
+                core.warning(`Could not validate pull request #${dispatchPr}: ${error.message}`);
+              }
+              return '';
+            }
+            const candidate = String(process.env.CANDIDATE_PR || '').trim();
             const headSha = process.env.HEAD_SHA;
             if (/^[1-9][0-9]*$/.test(candidate)) {
               try {
@@ -127,7 +157,7 @@ jobs:
           from urllib.request import Request, urlopen
 
           pr_number = os.environ["PR_NUMBER"]
-          head_sha = os.environ["HEAD_SHA"]
+          expected_head = os.environ.get("HEAD_SHA", "").strip()
           root = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"]
           target = (
               os.environ["GITHUB_SERVER_URL"]
@@ -145,10 +175,11 @@ jobs:
                   Request(root + "/pulls/" + pr_number, headers=headers), timeout=60
               ) as response:
                   latest = json.load(response)
+              head_sha = latest["head"]["sha"]
               if (
                   latest["state"] != "open"
                   or latest["base"]["ref"] != "main"
-                  or latest["head"]["sha"] != head_sha
+                  or (expected_head and head_sha != expected_head)
               ):
                   break
               data = {
@@ -168,7 +199,7 @@ jobs:
           PYTHON
 
       # Never checkout or execute the PR head in this privileged workflow.
-      # Untrusted pull_request artifacts are display-only; rescan PR git objects here.
+      # Always scan PR git objects using the trusted default-branch code.
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.repository.default_branch }}

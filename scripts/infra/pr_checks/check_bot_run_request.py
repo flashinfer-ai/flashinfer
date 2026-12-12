@@ -447,23 +447,6 @@ class Client(GitHub):
     def comments(self, number):
         return self.pages(f"repos/{self.repository}/issues/{number}/comments")
 
-    def latest_status(self, pr):
-        # Statuses are returned newest-first; stop on the first page with a match.
-        endpoint = f"repos/{self.repository}/commits/{pr['head']['sha']}/statuses"
-        for page in range(1, 101):
-            batch = self.request(f"{endpoint}?per_page=100&page={page}")
-            matching = [
-                item
-                for item in batch
-                if item.get("context") == STATUS_CONTEXT
-                and (item.get("creator") or {}).get("login") == "github-actions[bot]"
-            ]
-            if matching:
-                return max(matching, key=lambda item: item.get("id", 0))
-            if len(batch) < 100:
-                return None
-        return None
-
     def shared_head(self, pr):
         pulls = self.pages(f"repos/{self.repository}/pulls?state=open&base=main")
         return any(
@@ -517,58 +500,6 @@ def shared_head_result():
     )
 
 
-def _comment_only_result(client, pr, comments):
-    """Handle comment events without re-running source/LLM analysis when possible.
-
-    Returns (Result, should_write) or None to fall back to full evaluation.
-    """
-    existing = client.latest_status(pr)
-    if not isinstance(existing, dict):
-        return None
-    state = existing.get("state")
-    description = existing.get("description") or ""
-    if state == "success":
-        if client.shared_head(pr):
-            return shared_head_result(), True
-        return (
-            Result(
-                "success",
-                "existing_status_preserved",
-                description or "Bot run not required",
-                "Existing passing status preserved on comment event; no source or LLM re-analysis needed.",
-            ),
-            False,
-        )
-    if state == "failure" and description in {
-        "Bot run required",
-        "Waiting for flashinfer-bot",
-        "Unable to determine GPU impact",
-    }:
-        command = next(
-            (
-                item
-                for item in reversed(comments)
-                if is_run_command(item.get("body", ""))
-            ),
-            None,
-        )
-        if command:
-            title, reason = "Waiting for flashinfer-bot", "waiting_for_bot"
-            summary = (
-                "Detected "
-                + evidence_link(command, "/bot run command")
-                + "; waiting for the bot response."
-            )
-        elif description == "Unable to determine GPU impact":
-            title, reason = "Unable to determine GPU impact", "unknown"
-            summary = "No exemption could be established. Comment `/bot run` and wait for the internal bot response."
-        else:
-            title, reason = "Bot run required", "command_missing"
-            summary = "GPU-related changes: comment `/bot run` and wait for `flashinfer-bot` to reply."
-        return Result("failure", reason, title, summary), description != title
-    return None
-
-
 def stale_result(will_retry):
     return Result(
         "failure",
@@ -592,42 +523,26 @@ def evidence_error(error):
     )
 
 
-def run_pr(
-    client,
-    number,
-    *,
-    event_name="",
-    comment_action="",
-    comment_author_id=None,
-):
-    comment_only = event_name == "issue_comment" and not (
-        comment_action in ("edited", "deleted") and comment_author_id == BOT_ID
-    )
+def run_pr(client, number, *, expected_head=None):
     for attempt in range(2):
         pr = copy.deepcopy(client.get_pr_details(number))
         if pr["state"] != "open" or pr["base"]["ref"] != "main":
             return None
+        if expected_head and pr["head"]["sha"] != expected_head:
+            return None
         run_url = client.run_url()
-        pending_written = False
-        if not comment_only:
-            client.set_status(pr, "pending", "Checking bot run request", run_url)
-            pending_written = True
         base_sha = None
         retry = False
-        should_write = True
+        result = None
         try:
             comments = client.comments(number)
             result = bot_response_result(comments)
-            if result is None and comment_only:
-                fast = _comment_only_result(client, pr, comments)
-                if fast is not None:
-                    result, should_write = fast
-            if result is None:
-                if not pending_written:
-                    client.set_status(
-                        pr, "pending", "Checking bot run request", run_url
-                    )
-                    pending_written = True
+        except TargetSelectionError as error:
+            result = evidence_error(error)
+
+        if result is None:
+            client.set_status(pr, "pending", "Checking bot run request", run_url)
+            try:
                 base_sha = client.get_current_base_sha(pr)
 
                 def analyze():
@@ -647,7 +562,11 @@ def run_pr(
                     )
 
                 result = evaluate_impact(comments, analyze)
-            if should_write:
+            except TargetSelectionError as error:
+                result = evidence_error(error)
+
+        if result.reason != "evidence_error":
+            try:
                 latest = client.get_pr_details(number)
                 fresh = (
                     latest["head"]["sha"] == pr["head"]["sha"]
@@ -661,46 +580,42 @@ def run_pr(
                     result = stale_result(attempt == 0 and retry)
                 elif result.conclusion == "success" and client.shared_head(pr):
                     result = shared_head_result()
-        except TargetSelectionError as error:
-            result = evidence_error(error)
-            should_write = True
+            except TargetSelectionError as error:
+                result = evidence_error(error)
 
-        if should_write:
-            # A read can exhaust the evidence deadline. Give commit-status
-            # publication its own bounded budget so a pending status completes.
-            deadline = client.deadline
-            client.deadline = time.monotonic() + 45
-            verify_base = base_sha is not None and result.reason not in {
-                "stale_evaluation",
-                "evidence_error",
-                "shared_head",
-            }
+        # A read can exhaust the evidence deadline. Give commit-status
+        # publication its own bounded budget so a pending status completes.
+        deadline = client.deadline
+        client.deadline = time.monotonic() + 45
+        verify_base = base_sha is not None and result.reason not in {
+            "stale_evaluation",
+            "evidence_error",
+            "shared_head",
+        }
+        try:
             try:
-                try:
-                    client.set_status(
-                        pr,
-                        result.conclusion,
-                        result.title,
-                        run_url,
-                        base_sha=base_sha,
-                        verify_base=verify_base,
-                    )
-                    # Repair a success if a peer PR appeared between preflight and write.
-                    if result.conclusion == "success" and client.shared_head(pr):
-                        result = shared_head_result()
-                        client.deadline = time.monotonic() + 45
-                        client.set_status(pr, result.conclusion, result.title, run_url)
-                except PublicationBaseError as error:
-                    retry = error.changed
-                    result = (
-                        stale_result(attempt == 0) if retry else evidence_error(error)
-                    )
-                    # Verification can consume the whole deadline. The fallback
-                    # status write needs its own bounded budget and no second base read.
+                client.set_status(
+                    pr,
+                    result.conclusion,
+                    result.title,
+                    run_url,
+                    base_sha=base_sha,
+                    verify_base=verify_base,
+                )
+                # Repair a success if a peer PR appeared between preflight and write.
+                if result.conclusion == "success" and client.shared_head(pr):
+                    result = shared_head_result()
                     client.deadline = time.monotonic() + 45
                     client.set_status(pr, result.conclusion, result.title, run_url)
-            finally:
-                client.deadline = deadline
+            except PublicationBaseError as error:
+                retry = error.changed
+                result = stale_result(attempt == 0) if retry else evidence_error(error)
+                # Verification can consume the whole deadline. The fallback
+                # status write needs its own bounded budget and no second base read.
+                client.deadline = time.monotonic() + 45
+                client.set_status(pr, result.conclusion, result.title, run_url)
+        finally:
+            client.deadline = deadline
 
         summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}\n"
         if os.getenv("GITHUB_STEP_SUMMARY"):
@@ -743,17 +658,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--event-name", default="")
-    parser.add_argument("--comment-action", default="")
-    parser.add_argument("--comment-author-id", default="")
+    parser.add_argument("--head-sha", default="")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo) or args.pr <= 0:
         parser.error("Invalid repository or PR")
-    author_id = (
-        int(args.comment_author_id)
-        if args.comment_author_id and args.comment_author_id.isdigit()
-        else None
-    )
+    head_sha = args.head_sha.strip()
+    if head_sha and not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        parser.error("Invalid head SHA")
     # Normal publication exits 0 even when the published status is failure
     # (e.g. "/bot run" required), so the workflow job does not leave a stale
     # red alert after a later bot reply turns the status green. Publication
@@ -761,9 +672,7 @@ def main(argv=None):
     run_pr(
         Client(args.repo, timeout=540),
         args.pr,
-        event_name=args.event_name,
-        comment_action=args.comment_action,
-        comment_author_id=author_id,
+        expected_head=head_sha or None,
     )
     return 0
 

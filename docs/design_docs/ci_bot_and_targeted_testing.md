@@ -440,14 +440,15 @@ PR open/synchronize/reopen/ready and base-edit events are handled without
 trigger workflow (`.github/workflows/bot-run-request-trigger.yml`,
 `permissions: {}`, no secrets, no checkout) emits a `workflow_run` event for the
 trusted default-branch evaluator (`.github/workflows/bot-run-request-check.yml`),
-which also listens to PR comment creation/edit/deletion (`issue_comment`) and
-manual `workflow_dispatch` with `pr_number`. Ordinary PR conversation comments
-are filtered out before evaluation: `issue_comment` only evaluates comments
-authored by `flashinfer-bot` or mentioning `/bot` on open `main`-targeted PRs,
-and non-bot-edit/delete comment events reuse an existing passing or waiting
-head status without resetting it to `pending` or re-running the LLM (falling
-back to full evaluation only when no completed status exists on that head or
-when a `flashinfer-bot` reply is edited/deleted). Before publishing `success`,
+which also listens to `flashinfer-bot` PR comment creation/edit/deletion
+(`issue_comment`) and manual `workflow_dispatch` with `pr_number`. Ordinary PR
+conversation comments (including contributor `/bot` comments and public
+`@flashinfer-bot` note creations) are filtered out before evaluation: a new
+`flashinfer-bot` reply immediately turns the status green without writing
+`pending` or reading diffs/LLM, while bot comment edits/deletions re-evaluate
+from scratch. On `workflow_run`, the pending step, evaluator (`--head-sha`), and
+error fallback all bind to the same event `head_sha` so a stale run never writes
+to a newer commit. Before publishing `success`,
 the gate also verifies no other open `main`-targeted PR shares the same head
 SHA (fail-closed `shared_head`, matching `API compatibility`). A minimal
 `resolve-pr` job (`contents: read`, `pull-requests: read`) resolves fork and
@@ -456,7 +457,9 @@ serialized `evaluate` job (`contents: read`, `pull-requests: read`,
 `statuses: write`) runs default-branch code and publishes the
 `Bot Run Request Check` commit status on the PR head (not on
 `issue_comment`'s default branch SHA), with a checkout-independent error
-fallback if the job fails or is cancelled. PR source is evidence only: no
+fallback (paginated status lookup preserving an existing pass only on a newly
+created bot comment, and failing closed otherwise) if the job fails or is
+cancelled. PR source is evidence only: no
 imports, installs or test collection are allowed in the credential-bearing job.
 A separate read-only PR workflow runs CPU tests of this implementation before
 its default-branch handler is deployed.

@@ -131,17 +131,19 @@ in workflow logs. Execution failures/incomplete scans cannot be waived.
 API checks are split into two workflows so PR code never runs with write
 credentials:
 
-1. `.github/workflows/pr-api-compatibility.yml` is a standard `pull_request`
-   workflow with read-only permissions (`contents: read`). It emits annotations,
-   a step summary, and a display artifact for developer feedback only; it has no
-   write permissions and its artifacts are never trusted by the merge gate.
+1. `.github/workflows/pr-api-compatibility.yml` is a minimal unprivileged
+   `pull_request` trigger (`permissions: {}`, no checkout, no secrets) that
+   emits a `workflow_run` event on PR open/synchronize/reopen/ready/base-edit.
 2. `.github/workflows/pr-api-compatibility-report.yml` is a trusted
-   default-branch `workflow_run` reporter triggered after
-   `pr-api-compatibility.yml` completes. It checks out only the default branch,
-   resolves the PR from the run metadata, fetches `refs/pull/<PR>/merge` as git
-   objects without checking out or executing PR-head code, **always rescans**
-   the PR using the trusted default-branch checker (`api_gate.py scan`), and
-   publishes the `API compatibility` commit status and PR comments.
+   default-branch `workflow_run` / `workflow_dispatch` reporter. It checks out
+   only the default branch, resolves the PR from the run metadata (or manual
+   `pr_number` input), fetches `refs/pull/<PR>/merge` as git objects without
+   checking out or executing PR-head code, scans the PR using the trusted
+   default-branch checker (`api_gate.py scan`), and publishes the
+   `API compatibility` commit status and PR comments. If `main` advances after
+   a scan and a maintainer approval command needs a fresh baseline, trigger
+   `PR API Compatibility Gate` via `workflow_dispatch` (or rerun
+   `PR API Compatibility`) before retrying `@flashinfer-bot API BREAK expected`.
 
 Both `pr-api-compatibility-report.yml` and `ci-bot-commands.yml` fetch
 `refs/pull/<PR>/merge` as git objects and resolve the aligned target/head pair
@@ -226,8 +228,8 @@ with maintain/admin permission who is not the PR author. The PR head cannot
 replace the ownership hints by editing its own CODEOWNERS file.
 
 API scanning and merge gating run in `pr-api-compatibility-report.yml` from
-trusted default-branch code (after the read-only `pr-api-compatibility.yml`
-display run completes). Its `trusted-public-api-report` artifact, API sticky
+trusted default-branch code (triggered by `pr-api-compatibility.yml` or manual
+`workflow_dispatch`). Its `trusted-public-api-report` artifact, API sticky
 marker, and inline marker are independent of documentation reports.
 Evidence-upload failures warn without replacing a completed gate decision.
 

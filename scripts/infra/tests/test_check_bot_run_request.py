@@ -645,7 +645,6 @@ class TransportTests(unittest.TestCase):
         self.client.get_pr_details.side_effect = lambda number: copy.deepcopy(self.pr)
         self.client.get_current_base_sha.return_value = "b" * 40
         self.client.comments.return_value = []
-        self.client.latest_status.return_value = None
         self.client.shared_head.return_value = False
         self.client.run_url.return_value = self.run_url
         self.client.get_pr_files.return_value = [
@@ -1053,7 +1052,8 @@ class TransportTests(unittest.TestCase):
             git("commit", "-q", "-m", "head")
             head_sha = git("rev-parse", "HEAD")
 
-            # Verify -M100% works on a blobless repository (no blob objects needed).
+            # Verify -M100% works on a truly blobless repository (zero blob objects).
+            git("config", "uploadpack.allowFilter", "true")
             blobless = Path(tmp) / "blobless"
             subprocess.run(
                 [
@@ -1077,6 +1077,21 @@ class TransportTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
+            blobless_objects = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(blobless),
+                    "cat-file",
+                    "--batch-check=%(objecttype)",
+                    "--batch-all-objects",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            self.assertNotIn("blob", blobless_objects)
 
             source = MergedSource.__new__(MergedSource)
             source.root = blobless
@@ -1284,13 +1299,15 @@ class TransportTests(unittest.TestCase):
             source,
         )
         self.assertNotIn("owner: headOwner", source)
-        # issue_comment filtering and event forwarding.
+        # issue_comment listens only to flashinfer-bot (skipping public bot notes on created).
         self.assertIn("github.event.comment.user.id == 236526959", source)
-        self.assertIn("contains(github.event.comment.body, '/bot')", source)
-        self.assertIn("contains(github.event.changes.body.from, '/bot')", source)
-        self.assertIn("--event-name", source)
-        self.assertIn("--comment-action", source)
-        self.assertIn("--comment-author-id", source)
+        self.assertNotIn("contains(github.event.comment.body, '/bot')", source)
+        self.assertNotIn("contains(github.event.changes.body.from, '/bot')", source)
+        self.assertIn("<!-- flashinfer-bot:ci-bot-commands-note -->", source)
+        self.assertIn('--head-sha "$HEAD_SHA"', source)
+        self.assertNotIn("--event-name", source)
+        self.assertNotIn("--comment-action", source)
+        self.assertNotIn("--comment-author-id", source)
         # Pre-checkout pending only for workflow_run; checkout-independent error fallback.
         pending_pos = source.index("Mark bot run request pending")
         checkout_pos = source.index("actions/checkout@")
@@ -1306,7 +1323,10 @@ class TransportTests(unittest.TestCase):
             source[fallback_pos:],
         )
         self.assertIn("comment_preserve_success", source[pending_pos:checkout_pos])
-        self.assertIn("/statuses?per_page=100", source[pending_pos:checkout_pos])
+        self.assertIn(
+            "/commits/{head_sha}/statuses?per_page=100&page={page}",
+            source[pending_pos:checkout_pos],
+        )
         self.assertNotIn("Test request gate", source)
 
     def test_inline_fallback_preserves_success_on_comment_but_fails_closed_otherwise(
@@ -1319,6 +1339,7 @@ class TransportTests(unittest.TestCase):
         import tempfile as _tempfile
         import textwrap as _textwrap
         import threading as _threading
+        from urllib.parse import parse_qs as _parse_qs, urlparse as _urlparse
 
         source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
         pending_pos = source.index("Mark bot run request pending")
@@ -1338,6 +1359,7 @@ class TransportTests(unittest.TestCase):
             "head": {"sha": head_sha},
             "base": {"ref": "main", "sha": "b" * 40},
         }
+        # Put 105 unrelated statuses after the passing gate status so it sits on page 2.
         statuses = [
             {
                 "id": 10,
@@ -1345,8 +1367,16 @@ class TransportTests(unittest.TestCase):
                 "state": "success",
                 "creator": {"login": "github-actions[bot]"},
             }
+        ] + [
+            {
+                "id": 11 + i,
+                "context": f"ci/other-{i}",
+                "state": "success",
+                "creator": {"login": "github-actions[bot]"},
+            }
+            for i in range(105)
         ]
-        next_id = [11]
+        next_id = [200]
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -1361,13 +1391,16 @@ class TransportTests(unittest.TestCase):
                 self.wfile.write(body)
 
             def do_GET(self):
-                if self.path == "/repos/org/repo/pulls/42":
+                parsed = _urlparse(self.path)
+                if parsed.path == "/repos/org/repo/pulls/42":
                     self._send(200, pr_state)
-                elif (
-                    self.path
-                    == f"/repos/org/repo/commits/{head_sha}/statuses?per_page=100"
-                ):
-                    self._send(200, list(reversed(statuses)))
+                elif parsed.path == f"/repos/org/repo/commits/{head_sha}/statuses":
+                    params = _parse_qs(parsed.query)
+                    page = int(params.get("page", ["1"])[0])
+                    per_page = int(params.get("per_page", ["100"])[0])
+                    ordered = list(reversed(statuses))
+                    start = (page - 1) * per_page
+                    self._send(200, ordered[start : start + per_page])
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -1424,28 +1457,34 @@ class TransportTests(unittest.TestCase):
                         check=True,
                     )
 
-                # 1. Ordinary /bot comment failure must NOT overwrite existing success.
+                def latest_gate_state():
+                    return [
+                        s
+                        for s in statuses
+                        if s.get("context") == "Bot Run Request Check"
+                    ][-1]["state"]
+
+                # 1. Newly created bot comment failure must paginate and preserve existing success.
+                before = len(statuses)
                 run_inline(
                     {
                         "HEAD_SHA": "",
                         "EVENT_NAME": "issue_comment",
                         "COMMENT_ACTION": "created",
-                        "COMMENT_AUTHOR_ID": "12",
                     }
                 )
-                self.assertEqual("success", statuses[-1]["state"])
-                self.assertEqual(1, len(statuses))
+                self.assertEqual("success", latest_gate_state())
+                self.assertEqual(before, len(statuses))
 
-                # 2. Bot deleting its reply and failing checkout MUST overwrite success with error.
+                # 2. Bot deleting or editing its reply and failing checkout MUST overwrite success with error.
                 run_inline(
                     {
                         "HEAD_SHA": "",
                         "EVENT_NAME": "issue_comment",
                         "COMMENT_ACTION": "deleted",
-                        "COMMENT_AUTHOR_ID": str(gate.BOT_ID),
                     }
                 )
-                self.assertEqual("error", statuses[-1]["state"])
+                self.assertEqual("error", latest_gate_state())
 
                 # 3. Historical success followed by newer pending must still converge to error on comment failure.
                 statuses.append(
@@ -1462,10 +1501,9 @@ class TransportTests(unittest.TestCase):
                         "HEAD_SHA": "",
                         "EVENT_NAME": "issue_comment",
                         "COMMENT_ACTION": "created",
-                        "COMMENT_AUTHOR_ID": "12",
                     }
                 )
-                self.assertEqual("error", statuses[-1]["state"])
+                self.assertEqual("error", latest_gate_state())
 
                 # 4. workflow_run failure overwrites existing success with error.
                 statuses.append(
@@ -1482,203 +1520,75 @@ class TransportTests(unittest.TestCase):
                         "HEAD_SHA": head_sha,
                         "EVENT_NAME": "workflow_run",
                         "COMMENT_ACTION": "",
-                        "COMMENT_AUTHOR_ID": "",
                     }
                 )
-                self.assertEqual("error", statuses[-1]["state"])
+                self.assertEqual("error", latest_gate_state())
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_issue_comment_fast_path_skips_pending_and_llm(self):
-        # 1. Existing passing status is preserved with zero status writes and zero file/LLM reads.
-        self.client.latest_status.return_value = {
-            "id": 100,
-            "state": "success",
-            "description": "Bot run not required",
-        }
-        self.client.get_pr_files.side_effect = AssertionError(
-            "Should not read diff on comment event with existing pass"
-        )
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="created",
-            comment_author_id=12,
-        )
-        self.assertEqual(
-            ("success", "existing_status_preserved"), (result.conclusion, result.reason)
-        )
+    def test_expected_head_mismatch_skips_stale_workflow_run(self):
+        result = gate.run_pr(self.client, 42, expected_head="c" * 40)
+        self.assertIsNone(result)
+        self.assertEqual(0, self.publisher.request.call_count)
+        self.client.comments.assert_not_called()
+
+        with patch.object(gate, "Client", return_value=self.client):
+            self.assertEqual(
+                0,
+                gate.main(
+                    [
+                        "--repo",
+                        "upstream/flashinfer",
+                        "--pr",
+                        "42",
+                        "--head-sha",
+                        "c" * 40,
+                    ]
+                ),
+            )
         self.assertEqual(0, self.publisher.request.call_count)
 
-        # 2. Contributor posts /bot run on a Bot run required head -> flips to Waiting without pending/LLM.
-        self.client.latest_status.return_value = {
-            "id": 101,
-            "state": "failure",
-            "description": "Bot run required",
-        }
-        self.client.comments.return_value = [comment("/bot run", False, 10)]
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="created",
-            comment_author_id=12,
-        )
-        self.assertEqual(
-            ("failure", "waiting_for_bot"), (result.conclusion, result.reason)
-        )
-        self.assertEqual(1, self.publisher.request.call_count)
-        self.assertEqual(
-            "Waiting for flashinfer-bot",
-            self.publisher.request.call_args.args[2]["description"],
-        )
+        with self.assertRaises(SystemExit):
+            gate.main(
+                [
+                    "--repo",
+                    "upstream/flashinfer",
+                    "--pr",
+                    "42",
+                    "--head-sha",
+                    "not-a-sha",
+                ]
+            )
 
-        # 3. Contributor deletes /bot run -> flips back to Bot run required without pending/LLM.
-        self.publisher.request.reset_mock()
-        self.client.latest_status.return_value = {
-            "id": 102,
-            "state": "failure",
-            "description": "Waiting for flashinfer-bot",
-        }
-        self.client.comments.return_value = []
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="deleted",
-            comment_author_id=12,
-        )
-        self.assertEqual(
-            ("failure", "command_missing"), (result.conclusion, result.reason)
-        )
-        self.assertEqual(1, self.publisher.request.call_count)
-        self.assertEqual(
-            "Bot run required", self.publisher.request.call_args.args[2]["description"]
-        )
-
-        # 4. flashinfer-bot replies -> flips directly to success without pending flicker.
-        self.publisher.request.reset_mock()
+    def test_bot_reply_publishes_success_without_pending_and_deletion_recomputes(self):
+        # 1. flashinfer-bot replies -> flips directly to success without pending flicker or diff reads.
         self.client.comments.return_value = [comment(ACK, True, 11)]
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="created",
-            comment_author_id=gate.BOT_ID,
+        self.client.get_pr_files.side_effect = AssertionError(
+            "Should not read diff when bot reply already exists"
         )
+        result = gate.run_pr(self.client, 42)
         self.assertEqual(
             ("success", "bot_response_found"), (result.conclusion, result.reason)
         )
         self.assertEqual(1, self.publisher.request.call_count)
         self.assertEqual("success", self.publisher.request.call_args.args[2]["state"])
 
-        # 5. Contributor posts /bot run on an Unable to determine GPU impact head ->
-        # flips directly to Waiting without pending or LLM re-run.
+        # 2. Bot deletes its reply -> recomputes full evaluation and fails closed on CUDA edit.
         self.publisher.request.reset_mock()
-        self.client.latest_status.return_value = {
-            "id": 103,
-            "state": "failure",
-            "description": "Unable to determine GPU impact",
-        }
-        self.client.comments.return_value = [comment("/bot run", False, 12)]
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="created",
-            comment_author_id=12,
-        )
-        self.assertEqual(
-            ("failure", "waiting_for_bot"), (result.conclusion, result.reason)
-        )
-        self.assertEqual(1, self.publisher.request.call_count)
-        self.assertEqual(
-            "Waiting for flashinfer-bot",
-            self.publisher.request.call_args.args[2]["description"],
-        )
-
-        # 6. Existing success on a shared head must still fail closed on comment events.
-        self.publisher.request.reset_mock()
-        self.client.latest_status.return_value = {
-            "id": 104,
-            "state": "success",
-            "description": "Bot response found",
-        }
-        self.client.comments.return_value = [comment("/bot run", False, 13)]
-        self.client.shared_head.return_value = True
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="created",
-            comment_author_id=12,
-        )
-        self.assertEqual(("failure", "shared_head"), (result.conclusion, result.reason))
-        self.assertEqual(1, self.publisher.request.call_count)
-        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
-        self.client.shared_head.return_value = False
-
-    def test_latest_status_stops_on_first_matching_page(self):
-        client = gate.Client("upstream/flashinfer")
-        page1 = [
-            {
-                "id": 50,
-                "context": gate.STATUS_CONTEXT,
-                "state": "success",
-                "description": "Bot run not required",
-                "creator": {"login": "github-actions[bot]"},
-            }
-        ] + [
-            {"id": i, "context": "other", "creator": {"login": "x"}} for i in range(99)
-        ]
-        client.request = Mock(
-            side_effect=[page1, AssertionError("Should not request page 2")]
-        )
-        found = client.latest_status(self.pr)
-        self.assertEqual(50, found["id"])
-        self.assertEqual(1, client.request.call_count)
-
-    def test_issue_comment_recomputes_when_bot_deletes_reply_or_status_missing(self):
-        # Bot deleting its reply must NOT preserve the old success status.
-        self.client.latest_status.return_value = {
-            "id": 200,
-            "state": "success",
-            "description": "Bot run requested",
-        }
+        self.client.get_pr_files.side_effect = None
         self.client.comments.return_value = [comment("/bot run", False, 10)]
         self.client.get_pr_files.return_value = [
             {"filename": "csrc/tvm_ffi_utils.h", "status": "modified"}
         ]
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="deleted",
-            comment_author_id=gate.BOT_ID,
-        )
+        result = gate.run_pr(self.client, 42)
         self.assertEqual(
             ("failure", "waiting_for_bot"), (result.conclusion, result.reason)
         )
-        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
-
-        # Missing prior status on a comment event falls back to full evaluation.
-        self.publisher.request.reset_mock()
-        self.client.latest_status.return_value = None
-        self.client.comments.return_value = []
-        self.client.get_pr_files.return_value = [
-            {"filename": "README.md", "status": "modified"}
+        states = [
+            call.args[2]["state"] for call in self.publisher.request.call_args_list
         ]
-        result = gate.run_pr(
-            self.client,
-            42,
-            event_name="issue_comment",
-            comment_action="created",
-            comment_author_id=12,
-        )
-        self.assertEqual(("success", "docs_only"), (result.conclusion, result.reason))
-        self.assertEqual(2, self.publisher.request.call_count)
+        self.assertEqual(["pending", "failure"], states)
 
     def test_shared_head_fails_closed_pre_and_post_write(self):
         # Pre-write shared head blocks success.
