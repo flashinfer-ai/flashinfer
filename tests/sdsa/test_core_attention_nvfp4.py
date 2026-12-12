@@ -1156,10 +1156,11 @@ def test_kernel_prefill_sm90_workspace(case, requests_per_pass, heads):
 
 
 @pytest.mark.parametrize(
-    "batch,rows", [(2, 4), (3, 3), (3, 5), (4, 4), (8, 4), (36, 4), (16, 3), (32, 5)]
+    "batch,rows",
+    [(3, 2), (2, 4), (3, 3), (3, 5), (4, 4), (8, 4), (36, 4), (16, 3), (32, 5)],
 )
 def test_sm90_decode_live_tiles(batch, rows):
-    """Replay the small, eight-CTA, two-CTA and plain paths with changing padding."""
+    """Replay the small, cluster and plain paths with changing padding."""
     _sm90()
     case = decode(batch, rows, TOP_K + rows)
     inputs = make_inputs(case, width=(1 << 20) // PAGE)
@@ -1184,7 +1185,7 @@ def test_sm90_decode_live_tiles(batch, rows):
         call()
     positions = inputs["positions"]
     full = positions.clone()
-    for length in (65, 257, 1025, TOP_K):
+    for length in (65, 129, 257, 1025, TOP_K):
         positions.copy_(full)
         for row in range(rows):
             positions[row::rows, length - (rows - 1 - row) :] = -1
