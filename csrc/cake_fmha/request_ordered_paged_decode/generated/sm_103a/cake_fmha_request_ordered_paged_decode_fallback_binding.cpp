@@ -153,7 +153,9 @@ inline void CheckDenseLeadingFold(const TensorView& t, int trailing, const char*
   }
 }
 
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 // CUDA 13.4 adds an oversized shared-memory mode (function/launch attribute
 // SHARED_MEMORY_MODE = 3) that lets a kernel exceed the standard
@@ -227,8 +229,20 @@ inline bool CakeConfigureDynamicSmem(tvm::ffi::CubinKernel& kernel, int device_i
   // device ordinal is the CUdevice, and libcuda.so.1 is already loaded.
   {
     using CakeCuKernelSetAttributeFn = int (*)(int attrib, int val, void* kernel, int dev);
+#ifdef _WIN32
+    // Windows has no dlsym: the driver returns the same entry point by name.
+    static const auto cake_cu_kernel_set_attribute = []() -> CakeCuKernelSetAttributeFn {
+      void* address = nullptr;
+      CUdriverProcAddressQueryResult status{};
+      CUresult result = cuGetProcAddress("cuKernelSetAttribute", &address, 13040,
+                                         CU_GET_PROC_ADDRESS_DEFAULT, &status);
+      bool found = result == CUDA_SUCCESS && status == CU_GET_PROC_ADDRESS_SUCCESS;
+      return found ? reinterpret_cast<CakeCuKernelSetAttributeFn>(address) : nullptr;
+    }();
+#else
     static const auto cake_cu_kernel_set_attribute =
         reinterpret_cast<CakeCuKernelSetAttributeFn>(dlsym(RTLD_DEFAULT, "cuKernelSetAttribute"));
+#endif
     TVM_FFI_CHECK(cake_cu_kernel_set_attribute != nullptr, RuntimeError)
         << "cuKernelSetAttribute not resolvable while enabling the oversized shared-memory mode";
     int drv_err = cake_cu_kernel_set_attribute(
