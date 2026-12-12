@@ -893,6 +893,9 @@ __device__ __forceinline__ void write_o(typename KTraits::SharedStorage* smem_st
 #endif
   }
 
+  // Order warp-level SMEM writes before cross-lane store_128b reads below.
+  __syncwarp();
+
   if (partial_o != nullptr) {
     // write to partial_o
 #pragma unroll

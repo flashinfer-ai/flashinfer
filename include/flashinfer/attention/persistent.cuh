@@ -110,6 +110,9 @@ __device__ __forceinline__ void write_o_(float (*o_frag)[KTraits::NUM_MMA_D_VO][
       }
     }
 
+    // Order warp-level SMEM writes before cross-lane store_128b reads below.
+    __syncwarp();
+
     uint32_t o_smem_offset_w = o_smem->get_permuted_offset<UPCAST_STRIDE_O>(
         warp_idx_x * KTraits::NUM_MMA_Q * 16 + lane_idx / 8, lane_idx % 8);
 
