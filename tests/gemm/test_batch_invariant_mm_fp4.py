@@ -597,7 +597,7 @@ def test_partial_last_step_reads_finite_scale_padding(K, nv):
 @both_formats
 @pytest.mark.parametrize("M,N,K", [(300, 4096, 4096), (37, 128, 8192), (8, 4096, 4096)])
 def test_determinism_and_graph_replay(M, N, K, nv):
-    from flashinfer.gemm.batch_invariant import api
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     a, sfa, _ = adv_fp4(M, K, 21, nv)
     b, sfb, _ = weight(N, K, 22, nv)
@@ -624,8 +624,9 @@ def test_determinism_and_graph_replay(M, N, K, nv):
     # alpha = None (1.0) captured first: the ones-tensor made under capture is not the cached one (its fill would only
     # run on replay), so an eager call before the first replay is right, and the replay is too
     ref1 = bits(bi_mm(a, b, sfa, sfb, alpha_of(1.0), nv)).clone()
-    saved = dict(api._ONES)
-    api._ONES.clear()
+    ones = gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE
+    saved = dict(ones)
+    ones.clear()
     try:
         out1 = torch.empty(M, N, dtype=torch.bfloat16, device="cuda")
         s.wait_stream(torch.cuda.current_stream())
@@ -642,8 +643,54 @@ def test_determinism_and_graph_replay(M, N, K, nv):
         torch.cuda.synchronize()
         assert torch.equal(bits(out1), ref1)
     finally:
-        api._ONES.clear()
-        api._ONES.update(saved)
+        ones.clear()
+        ones.update(saved)
+
+
+_two_devices = (
+    torch.cuda.is_available()
+    and torch.cuda.device_count() >= 2
+    and all(
+        bi.is_supported_device(torch.device("cuda", i), MM_FP4_ARCHS) for i in (0, 1)
+    )
+)
+
+
+@pytest.mark.skipif(
+    not _two_devices,
+    reason="needs two CUDA devices of SM100 / SM103 / SM107 with the CuTe DSL",
+)
+def test_default_alpha_capture_on_a_non_current_device(monkeypatch):
+    """alpha = None captured on a device 1 stream while device 0 is current: the capture is seen on device 1, so nothing
+    is cached, and the replay equals the eager result bit for bit."""
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    M, N, K = 64, 256, 512
+    device = torch.device("cuda", 1)
+    with torch.cuda.device(device):
+        a, sfa, _ = adv_fp4(M, K, 21, True)
+        b, sfb, _ = weight(N, K, 22, True)
+        # the eager reference with an explicit 1.0; it also compiles the kernel outside the capture
+        ref = bits(bi_mm(a, b, sfa, sfb, alpha_of(1.0))).clone()
+        torch.cuda.synchronize(device)
+    assert gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE == {}
+    out = torch.zeros(M, N, dtype=torch.bfloat16, device=device)
+    stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph()
+    # the graph context makes device 1 current; the device context after it makes device 0 current, as for a caller there
+    with torch.cuda.graph(graph, stream=stream), torch.cuda.device(0):
+        assert torch.cuda.current_device() == 0
+        bi_mm(a, b, sfa, sfb, None, out=out)
+    assert gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE == {}
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(bits(out), ref)
+    # Positive control: an eager call does use the cache, so the empty cache
+    # above means the capture skipped it.
+    with torch.cuda.device(device):
+        bi_mm(a, b, sfa, sfb, None)
+    assert len(gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE) == 1
 
 
 @needs_device
