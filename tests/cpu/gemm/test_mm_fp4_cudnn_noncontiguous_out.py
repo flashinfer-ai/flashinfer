@@ -76,12 +76,20 @@ def test_cudnn_fp4_rejects_noncontiguous_out_before_cudnn_9_23_1(monkeypatch):
         )
 
 
+def _reject_cute_dsl_arch(*args, **kwargs):
+    # The CPU CI lane installs CuTe DSL; its arch check would query
+    # torch.cuda on a GPU-free runner. ValueError is the signal the auto
+    # loop treats as backend not suitable.
+    raise ValueError("CuTe DSL arch check disabled in this CPU test")
+
+
 def test_auto_fp4_skips_cudnn_for_noncontiguous_out_before_cudnn_9_23_1(monkeypatch):
     a, b, a_descale, b_descale, alpha = _nvfp4_cpu_operands()
     buf = torch.zeros((16, 64), dtype=torch.bfloat16)
     strided_out = buf[:, :32]
 
     _mock_sm100_cudnn(monkeypatch, override_shape_available=False)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_arch", _reject_cute_dsl_arch)
 
     assert not _cudnn_gemm_fp4_requirement(
         a,
