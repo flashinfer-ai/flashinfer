@@ -475,8 +475,14 @@ class GluMxfp8Epilogue(_BaseGluMxfp8Epilogue):
                     token_comm_args.token_src_metadata,
                     cutlass.Uint32,
                 )
+                combine_output = token_comm_args.combine_output
+                if cutlass.const_expr(cute.size(combine_output.shape) > 2**31 - 1):
+                    # The final row offset fits in int32 BF16 elements but not bytes.
+                    combine_output = cute.recast_tensor(
+                        combine_output, cutlass.BFloat16
+                    )
                 fc2_output_dest = Fc2OutputDest(
-                    tensor=token_comm_args.combine_output,
+                    tensor=combine_output,
                     metadata=metadata_u32,
                     peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
                     reduce_topk_in_kernel=False,

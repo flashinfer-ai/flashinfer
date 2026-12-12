@@ -27,7 +27,6 @@ class ContractTest(unittest.TestCase):
             {"max_tokens": 0},
             {"max_tokens": -1},
             {"max_tokens": 2**31},
-            {"local_expert_offset": 1},
             {"workers": 0},
             {"group_hint": -1},
             {"group_hint": 2**31},
@@ -50,8 +49,16 @@ class ContractTest(unittest.TestCase):
             ((128, 4096, 768), (768, 4096)),
             ((128, 7168, 1536), (1536, 7168)),
         ):
-            self.assertEqual(plan_module._expert_shape(shape), expected)
-        for shape in ((64, 4096, 768), (128, 4096, 1536), (128, 7168), ()):
+            for count in (16, 64, 128):
+                self.assertEqual(
+                    plan_module._expert_shape((count, *shape[1:])), expected
+                )
+                fc1 = torch.empty((count, *expected), device="meta")
+                weights = plan_module.PackedWeights(fc1, None, None, None)
+                for offset in (-count, 1, 512):
+                    with self.assertRaisesRegex(ValueError, "expert offset"):
+                        plan_module.LocalExpertPlan(weights, 9, offset, 152, 1024, True)
+        for shape in ((32, 4096, 768), (128, 4096, 1536), (128, 7168), ()):
             with self.assertRaises(ValueError):
                 plan_module._expert_shape(shape)
 
@@ -91,6 +98,7 @@ class ContractTest(unittest.TestCase):
         plan.max_tokens = 2
         plan.hidden = 768
         plan.local_expert_offset = 256
+        plan.local_experts = 16
         plan._local_ids, plan._local_probs = object(), object()
         plan._terms = object()
         plan._stage_tail = ("stage buffers",)
@@ -140,7 +148,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(
             [c[0] for c in calls], ["mask", "stage", "compute_and_tail", "assemble"]
         )
-        self.assertEqual(calls[0][1][-1], 2)
+        self.assertEqual(calls[0][1][-2:], (256, 16))
         self.assertEqual(calls[1][1][-1], 17)
         self.assertEqual(calls[2][1]["stream"], 17)
         self.assertIs(calls[3][1][-1], out)
