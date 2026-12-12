@@ -249,10 +249,10 @@ __device__ __forceinline__ void set_neg_zero(T* addr) {
 
 static inline __device__ void st_flag_release(uint32_t const& flag, uint32_t* flag_addr) {
 #if __CUDA_ARCH__ >= 700
-  asm volatile("st.global.release.sys.b32 [%1], %0;" ::"r"(flag), "l"(flag_addr));
+  asm volatile("st.global.release.sys.b32 [%1], %0;" ::"r"(flag), "l"(flag_addr) : "memory");
 #else
   __threadfence_system();
-  asm volatile("st.global.volatile.b32 [%1], %0;" ::"r"(flag), "l"(flag_addr));
+  asm volatile("st.global.volatile.b32 [%1], %0;" ::"r"(flag), "l"(flag_addr) : "memory");
 #endif
 }
 
@@ -261,9 +261,9 @@ static inline __device__ void st_flag_release(uint32_t const& flag, uint32_t* fl
 static inline __device__ uint32_t ld_flag_acquire(uint32_t* flag_addr) {
   uint32_t flag;
 #if __CUDA_ARCH__ >= 700
-  asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(flag) : "l"(flag_addr));
+  asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(flag) : "l"(flag_addr) : "memory");
 #else
-  asm volatile("ld.global.volatile.b32 %0, [%1];" : "=r"(flag) : "l"(flag_addr));
+  asm volatile("ld.global.volatile.b32 %0, [%1];" : "=r"(flag) : "l"(flag_addr) : "memory");
 #endif
   return flag;
 }
@@ -310,6 +310,10 @@ __inline__ __device__ void block_barrier(uint32_t** signals, uint32_t const flag
                                          size_t const local_rank, size_t const world_size,
                                          int const tidx, int const bidx, int const grid_size) {
   // After this function, the block of id == bidx of each GPU has reached the barrier
+  // The release store below orders only the storing thread's own writes, so first sync the block:
+  // callers copy into the shared buffer with the whole block, and without this a peer that sees the
+  // flag can still read another thread's not yet visible copy.
+  __syncthreads();
   if (tidx < world_size) {
     // we can think of signals having the shape [world_size, 2, num_blocks, world_size]
     // (+ an offset on dim 2 to account for flags used in multi_gpu_barrier)
