@@ -426,20 +426,20 @@ def test_auto_keeps_fa2_outside_the_envelope(changes):
 
 
 def _small_page(**changes):
-    # 32/8 single-token rows at page 1, b=1: 8 units.
+    # 32/8 single-token rows at page 2, b=1: 8 units.
     return {
         **_base(),
         "num_qo_heads": 32,
         "num_kv_heads": 8,
         "batch_size": 1,
         "q_len_per_req": 1,
-        "page_size": 1,
+        "page_size": 2,
         **changes,
     }
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("page_size", [1, 2, 4])
+@pytest.mark.parametrize("page_size", [2, 4])
 @pytest.mark.parametrize("num_qo_heads", [32, 64])
 @pytest.mark.parametrize("batch_size", [1, 8, 32, 128])
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
@@ -471,6 +471,7 @@ def test_auto_takes_cudnn_for_small_page_single_token_d128(
         {"num_qo_heads": 16},  # group 2
         {"num_qo_heads": 128},  # group 16
         {"window_left": 128},
+        {"page_size": 1},
         {"page_size": 3},
         {"compute_capability": (9, 0)},
         {"frost_runtime_available": False},

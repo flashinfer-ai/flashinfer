@@ -682,10 +682,13 @@ _AUTO_CUDNN_D256_MIN_UNITS_REPLAY = 64
 _AUTO_CUDNN_D256_MAX_UNITS = 256
 _AUTO_CUDNN_D256_GROUPS = (4, 8, 16)
 
-# Single-token d128 at pages of 1 / 2 / 4 keys (B200 / B300 grids in
+# Single-token d128 at pages of 2 / 4 keys (B200 / B300 grids in
 # _auto_decode_prefers_cudnn): cuDNN beats fa2's tensor-core decode except in a
 # band of (batch, KV head) units around one wave, where long caches lose.
-_AUTO_CUDNN_SMALL_PAGES = (1, 2, 4)
+# Page 1 stays on fa2: some backend decode engines return wrong output at a
+# one-key page, and the first plan can be one of them until the frontend
+# declines it.
+_AUTO_CUDNN_SMALL_PAGES = (2, 4)
 _AUTO_CUDNN_SMALL_PAGE_GROUPS = (4, 8)
 _AUTO_CUDNN_SMALL_PAGE_UNIT_GAP = (64, 256)
 
@@ -763,7 +766,7 @@ def _auto_decode_prefers_cudnn(
     unmeasured or run the prefill tile and stay on fa2 as well.
 
     Single-token decode of fp16 / bf16 head_dim-128 GQA models (groups 4 and
-    8) at pages of 1, 2 or 4 keys also goes to cuDNN, outside a band of
+    8) at pages of 2 or 4 keys also goes to cuDNN, outside a band of
     ``batch_size * num_kv_heads`` units strictly between 64 and 256: fa2's
     page gather slows it there while cuDNN's decode engine holds its page-16
     speed. Measured on B200 (1000 W) and B300 (1100 W), cuDNN 9.27, bf16,
@@ -774,7 +777,9 @@ def _auto_decode_prefers_cudnn(
     CUDA-core decode (``use_tensor_cores=False``) cuDNN is 1.4-5.4x faster in
     every measured cell. Page 2 was measured at one point (b16, 8k, 0.98x,
     inside the band). Multi-token rows, windows and other head dims and
-    groups at these pages stay on fa2.
+    groups at these pages stay on fa2. Page 1 measured the same, but stays on
+    fa2 until the installed frontend declines the backend decode plans that
+    are wrong at one-key pages.
 
     ``fa2_available=False`` says the plan has no fa2 kernel at all (multi-token
     rows without tensor cores: the CUDA-core decode kernel is single-token);
