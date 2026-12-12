@@ -638,6 +638,57 @@ def test_quantize_write_index_qk_nvfp4_matches_reference(
         assert bool((written[untouched] == 7).all())
 
 
+@pytest.mark.skipif(MAJOR != 9, reason="the SM90 Triton quantizer")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rows", [1, 1024, 1025])
+@torch.inference_mode()
+def test_sm90_nvfp4_rounding_boundaries(dtype, rows):
+    """An amax of six gives unit scale. Check the packed bits, including -0."""
+    block = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            0.25,
+            0.75,
+            1.25,
+            1.75,
+            2.5,
+            3.5,
+            5,
+            6,
+            -0.25,
+            -0.75,
+            -1.25,
+            -1.75,
+            -2.5,
+            -5,
+        ],
+        device="cuda",
+        dtype=dtype,
+    )
+    expected = torch.tensor(
+        [0x80, 0x20, 0x42, 0x64, 0x76, 0xA8, 0xCA, 0xEC],
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    query = block.repeat(rows, 8)
+    indices = torch.arange(rows, device="cuda")
+    packed = torch.empty(rows, 64, dtype=torch.uint8, device="cuda")
+    scales = torch.empty(rows, 8, dtype=torch.float8_e4m3fn, device="cuda")
+    quantize_write_index_qk_nvfp4(
+        query[:0],
+        indices[:0],
+        query,
+        indices,
+        key_cache=torch.empty(1, 64, 64, dtype=torch.uint8, device="cuda"),
+        key_scales=torch.empty(1, 64, 8, dtype=torch.float8_e4m3fn, device="cuda"),
+        packed_query=packed,
+        query_scales=scales,
+    )
+    assert torch.equal(packed, expected.repeat(rows, 8))
+    assert (scales.float() == 1).all()
+
+
 @sm90_or_sm10x
 @torch.inference_mode()
 def test_quantize_write_index_qk_nvfp4_rejects_bad_inputs(monkeypatch) -> None:

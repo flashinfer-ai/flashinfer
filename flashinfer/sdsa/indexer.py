@@ -798,7 +798,9 @@ def quantize_write_index_qk_nvfp4(
             or not query_scales.is_contiguous()
         ):
             raise ValueError("Keys, queries and their outputs must be contiguous rows")
-        block = 16
+        # One row per warp shortens the decode critical path. Keep the larger
+        # tiles for throughput once there are enough rows to fill the GPU.
+        block = 4 if rows <= 1024 else 16
         with torch.cuda.device(key.device):
             sdsa_quantize_kernel[(-(-rows // block),)](
                 key,
