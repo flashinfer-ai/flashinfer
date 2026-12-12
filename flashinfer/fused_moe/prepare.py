@@ -1458,11 +1458,11 @@ def _prepare_cutile_fp4_scales(
 ) -> torch.Tensor:
     """Select the FP4 scale layout for the target architecture.
 
-    SM89/SM90 only run the W4A16 path, so retaining logical row-major scales
-    avoids undoing the W4A4 scaled-MMA swizzle in every GEMM tile. SM12x keeps
-    the swizzle so one prepared view remains usable by both W4A4 and W4A16.
-    Both layouts retain the checkpoint scale dtype and element count (apart
-    from the padding required by the W4A4 layout).
+    SM89/SM90 retain logical row-major scales (used by W4A16 and SM90 MXFP4 x
+    FP8PerTensor), avoiding undoing the scaled-MMA swizzle in every GEMM tile.
+    SM12x keeps the swizzle so one prepared view remains usable by W4A4, W4A8,
+    and W4A16. Both layouts retain the checkpoint scale dtype and element count
+    (apart from the padding required by the swizzled layout).
     """
     if device.type == "cuda":
         major, _ = torch.cuda.get_device_capability(device)
@@ -1615,8 +1615,8 @@ def prepare_cutile_mxfp4_weights(
 
     Packed values remain checkpoint-native E2M1 pairs. Logical UE8M0 scales
     use 32-element K groups. SM12x converts them once to the scaled-MMA layout
-    shared by W4A4 and W4A16; SM89/SM90 retain a compact row-major layout for
-    W4A16.
+    shared by W4A4, W4A8, and W4A16; SM89/SM90 retain a compact row-major
+    layout shared by W4A16 and SM90 MXFP4 x FP8PerTensor.
     """
     from .api import _CUTILE_SUPPORTED_ACTIVATIONS
 

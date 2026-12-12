@@ -381,6 +381,8 @@ cuTile Fused MoE
     CuTileMxfp4Bf16Config
     CuTileMxfp4Bf16Runner
     CuTileMxfp4Config
+    CuTileMxfp4Fp8PerTensorConfig
+    CuTileMxfp4Fp8PerTensorRunner
     CuTileMxfp4Runner
     CuTileMxfp4Mxfp8Config
     CuTileMxfp4Mxfp8Runner

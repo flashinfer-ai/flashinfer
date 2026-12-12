@@ -1956,6 +1956,24 @@ class CuTileMxfp4Mxfp8Config(CuTileMxfp4Config):
 
 
 @dataclass(frozen=True)
+class CuTileMxfp4Fp8PerTensorConfig(CuTileMxfp4Config):
+    """cuTile MXFP4 weights with per-tensor E4M3 inputs to both GEMMs.
+
+    BF16 API inputs are dynamically quantized per tensor. Shares packed weights
+    and scales with :class:`CuTileMxfp4Config`, :class:`CuTileMxfp4Bf16Config`,
+    and :class:`CuTileMxfp4Mxfp8Config` via the ``cutile_mxfp4`` view.
+    Expert parallelism and fused shared experts are not supported.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch in _CUTILE_FP8_ARCHS
+
+    def __repr__(self) -> str:
+        return "CuTileMxfp4Fp8PerTensorConfig()"
+
+
+@dataclass(frozen=True)
 class CudnnGroupedGemmBf16Config:
     """cuDNN grouped-GEMM BF16 backend (``grouped_mm_bf16``).
 
@@ -4870,6 +4888,7 @@ BackendConfigType = Union[
     CuTileFp8PerTensorConfig,
     CuTileMxfp4Bf16Config,
     CuTileMxfp4Config,
+    CuTileMxfp4Fp8PerTensorConfig,
     CuTileMxfp4Mxfp8Config,
     CuTileMxfp8Bf16Config,
     CuTileMxfp8Config,
@@ -4927,6 +4946,7 @@ ALL_BACKEND_CONFIGS = (
     CuTileFp8PerTensorConfig,
     CuTileMxfp4Bf16Config,
     CuTileMxfp4Config,
+    CuTileMxfp4Fp8PerTensorConfig,
     CuTileMxfp4Mxfp8Config,
     CuTileMxfp8Bf16Config,
     CuTileMxfp8Config,
@@ -5043,6 +5063,7 @@ _DEFAULT_BACKEND = BackendOptions(
         CuTileMxfp4Bf16Config(),
         CuTileFp8PerTensorBf16Config(),
         CuTileFp8PerTensorConfig(),
+        CuTileMxfp4Fp8PerTensorConfig(),
         CuTileMxfp4Mxfp8Config(),
         CuTileMxfp8Bf16Config(),
         CuTileMxfp8Config(),

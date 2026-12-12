@@ -154,9 +154,10 @@ and weight inputs; backends without a config for the requested `--quant-variant`
 without support for the GPU, or failing a first eager call are skipped.
 Supported cuTile quantization modes are `bf16`, `nvfp4`,
 `nvfp4_w4a16`, `mxfp4`, `mxfp4_w4a16`, `fp8`, `fp8_w8a16`, `mxfp8`,
-`mxfp8_w8a16`, and `mxfp4_w4a8`. `fp8` uses per-tensor E4M3 scaling;
+`mxfp8_w8a16`, `mxfp4_fp8`, and `mxfp4_w4a8`. `fp8` uses per-tensor E4M3 scaling;
 `mxfp8` uses E8M0 block scales. The W8A16 modes retain BF16 activations;
-`mxfp4_w4a8` uses MXFP4 weights with MXFP8 activations. A8 modes include
+`mxfp4_fp8` uses MXFP4 weights with per-tensor E4M3 FP8 activations, whereas
+`mxfp4_w4a8` uses MXFP4 weights with E8M0 block-scaled MXFP8 activations. A8 modes include
 BF16-to-FP8 quantization before both GEMMs in the timed region. The cuDNN
 grouped-GEMM backend (`cudnn`) supports `bf16`, `fp8`, `mxfp8` and `nvfp4`. This example uses the
 Nemotron-3.5-Lightning MoE shape:

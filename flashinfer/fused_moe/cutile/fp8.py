@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FP8-weight and MXFP4 x MXFP8 cuTile MoE kernels.
+"""FP8-weight and MXFP4 x FP8/MXFP8 cuTile MoE kernels.
 
 Activation precision is identical for both GEMMs. A8 accepts BF16 at the API
 boundary and quantizes each GEMM input dynamically: one E4M3 scale per tensor,
@@ -37,7 +37,11 @@ from .activation import (
     _apply_ungated_activation,
     launch_activation,
 )
-from .fp4 import _decode_e4m3_bytes, _load_w4a4_weight_tile
+from .fp4 import (
+    _decode_e2m1_bytes_to_e4m3,
+    _decode_e4m3_bytes,
+    _load_w4a4_weight_tile,
+)
 from .indexing import needs_int64_indexing
 from .moe import (
     GemmConfig,
@@ -641,6 +645,91 @@ def _e8m0_to_float32(scale):
 
 
 @ct.function
+def _w4_e8m0_u8_to_float32(raw):
+    exponent = ct.astype(raw, ct.uint32)
+    bits = ct.where(
+        exponent == 0,
+        1 << 22,
+        ct.where(exponent == 255, 0x7FC00000, exponent << 23),
+    )
+    return ct.bitcast(bits, ct.float32)
+
+
+@ct.function
+def _split_per_tensor_scale(XS):
+    xs_tile = ct.load(XS, (0,), (1,))
+    xs_bits = ct.bitcast(xs_tile, ct.uint32)
+    raw_exp = ct.astype((xs_bits >> 23) & 0xFF, ct.int32)
+    # Clamp biased exponent to [1, 254] so 2^(e - 127) is both a normal FP32
+    # and a finite non-NaN E8M0 byte (2^-126 .. 2^127).
+    e8m0_i32 = ct.minimum(ct.maximum(raw_exp, 1), 254)
+    inv_bits = ct.where(
+        e8m0_i32 == 254,
+        1 << 22,
+        ct.astype(254 - e8m0_i32, ct.uint32) << 23,
+    )
+    inv_pow2 = ct.bitcast(inv_bits, ct.float32)
+    residual = (xs_tile * inv_pow2).item()
+    return ct.astype(e8m0_i32, ct.uint8), residual
+
+
+@ct.function
+def _split_sm90_per_tensor_scale(XS):
+    xs_tile = ct.load(XS, (0,), (1,))
+    xs_bits = ct.bitcast(xs_tile, ct.uint32)
+    raw_exp = ct.astype((xs_bits >> 23) & 0xFF, ct.int32)
+    # Fold only negative powers of two (XS < 1, biased exp in [1, 127]) into
+    # the FP32 weight scales so Aq * ws cannot overflow before XS is applied,
+    # while keeping pre_scale <= 1.0 so ws * pre_scale can never overflow to
+    # +inf (avoiding 0 * inf = NaN).
+    pre_biased = ct.minimum(ct.maximum(raw_exp, 1), 127)
+    pre_scale = ct.bitcast(ct.astype(pre_biased, ct.uint32) << 23, ct.float32).item()
+    inv_pre = ct.bitcast(ct.astype(254 - pre_biased, ct.uint32) << 23, ct.float32)
+    post_scale = (xs_tile * inv_pre).item()
+    return pre_scale, post_scale
+
+
+@ct.function
+def _load_w4_sm90_weight_tile(
+    weights,
+    weight_scale,
+    expert,
+    n_block,
+    k_tile,
+    tile_n: ConstInt,
+    tile_k: ConstInt,
+    pre_scale,
+):
+    groups_per_tile = tile_k // 32
+    weight_bytes = ct.reshape(
+        ct.load(
+            weights,
+            index=(expert, n_block, k_tile),
+            shape=(1, tile_n, tile_k // 2),
+            padding_mode=ct.PaddingMode.ZERO,
+            latency=3,
+            allow_tma=True,
+        ),
+        (tile_n, tile_k // 2),
+    )
+    weight = _decode_e2m1_bytes_to_e4m3(weight_bytes, tile_n, tile_k)
+    weight_scale_linear = ct.reshape(
+        ct.load(
+            weight_scale,
+            index=(expert, n_block, k_tile),
+            shape=(1, tile_n, groups_per_tile),
+            padding_mode=ct.PaddingMode.ZERO,
+            latency=3,
+        ),
+        (tile_n, groups_per_tile),
+    )
+    decoded_scale = (
+        _w4_e8m0_u8_to_float32(ct.transpose(weight_scale_linear)) * pre_scale
+    )
+    return weight, decoded_scale
+
+
+@ct.function
 def _sorted_gemm_tile(
     X,
     XS,
@@ -659,7 +748,7 @@ def _sorted_gemm_tile(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
-    BF16_DEQUANT: ConstBool,
+    PRE_SM100: ConstBool,
     GATED: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
@@ -677,6 +766,15 @@ def _sorted_gemm_tile(
         accumulator = ct.full((TM, TN), 0, ct.float32)
         up_accumulator = ct.full((TM, TN), 0, ct.float32)
         num_output_blocks = ct.cdiv(OUT.shape[1], TN)
+        if A8 and W4 and not MX:
+            if PRE_SM100:
+                w4_pre_scale, xs_residual = _split_sm90_per_tensor_scale(XS)
+            else:
+                xs_e8m0_u8, xs_residual = _split_per_tensor_scale(XS)
+                w4_activation_scale = ct.bitcast(
+                    ct.broadcast_to(ct.reshape(xs_e8m0_u8, (1, 1)), (TM, TK // 32)),
+                    ct.float8_e8m0fnu,
+                )
         # Preserve the existing normal-index schedule. Wide-index entry points
         # pass model K explicitly to avoid an int64 tensor-shape loop bound.
         if K == 0:
@@ -692,20 +790,27 @@ def _sorted_gemm_tile(
                 latency=3,
             )
             if W4:
-                w, ws = _load_w4a4_weight_tile(W, WS, expert, nblock, ktile, TN, TK, 32)
-                w = ct.astype(w, ct.float8_e4m3fn)
-                if GATED:
-                    up_w, up_ws = _load_w4a4_weight_tile(
-                        W,
-                        WS,
-                        expert,
-                        nblock + num_output_blocks,
-                        ktile,
-                        TN,
-                        TK,
-                        32,
+                if PRE_SM100:
+                    w, ws = _load_w4_sm90_weight_tile(
+                        W, WS, expert, nblock, ktile, TN, TK, w4_pre_scale
                     )
-                    up_w = ct.astype(up_w, ct.float8_e4m3fn)
+                else:
+                    w, ws = _load_w4a4_weight_tile(
+                        W, WS, expert, nblock, ktile, TN, TK, 32
+                    )
+                    w = ct.astype(w, ct.float8_e4m3fn)
+                    if GATED:
+                        up_w, up_ws = _load_w4a4_weight_tile(
+                            W,
+                            WS,
+                            expert,
+                            nblock + num_output_blocks,
+                            ktile,
+                            TN,
+                            TK,
+                            32,
+                        )
+                        up_w = ct.astype(up_w, ct.float8_e4m3fn)
             else:
                 w = ct.reshape(
                     ct.load(
@@ -747,7 +852,7 @@ def _sorted_gemm_tile(
                             (TN, TK // 32),
                         )
                     )
-                    if not A8 and not BF16_DEQUANT:
+                    if not A8 and not PRE_SM100:
                         ws = _e8m0_to_float32(ws)
                     if GATED:
                         up_ws = ct.transpose(
@@ -766,7 +871,7 @@ def _sorted_gemm_tile(
                                 (TN, TK // 32),
                             )
                         )
-                        if not A8 and not BF16_DEQUANT:
+                        if not A8 and not PRE_SM100:
                             up_ws = _e8m0_to_float32(up_ws)
             if A8:
                 if MX:
@@ -792,13 +897,41 @@ def _sorted_gemm_tile(
                             up_ws,
                             up_accumulator,
                         )
+                elif W4:
+                    if PRE_SM100:
+                        for g in range(TK // 32):
+                            a_g = ct.extract(a, index=(0, g), shape=(TM, 32))
+                            w_g = ct.extract(w, index=(0, g), shape=(TN, 32))
+                            ws_g = ct.extract(ws, index=(g, 0), shape=(1, TN))
+                            dot = ct.mma(
+                                a_g,
+                                ct.transpose(w_g),
+                                ct.zeros((TM, TN), dtype=ct.float32),
+                            )
+                            accumulator = accumulator + dot * ws_g
+                    else:
+                        accumulator = ct.mma_scaled(
+                            a,
+                            w4_activation_scale,
+                            ct.transpose(w),
+                            ws,
+                            accumulator,
+                        )
+                        if GATED:
+                            up_accumulator = ct.mma_scaled(
+                                a,
+                                w4_activation_scale,
+                                ct.transpose(up_w),
+                                up_ws,
+                                up_accumulator,
+                            )
                 else:
                     accumulator = ct.mma(a, ct.transpose(w), accumulator)
                     if GATED:
                         up_accumulator = ct.mma(a, ct.transpose(up_w), up_accumulator)
             else:
                 if MX:
-                    if BF16_DEQUANT:
+                    if PRE_SM100:
                         groups = ct.reshape(
                             ct.astype(w, ct.bfloat16), (TN, TK // 32, 32)
                         )
@@ -812,7 +945,7 @@ def _sorted_gemm_tile(
                         groups * ct.expand_dims(ct.transpose(scales), 2), (TN, TK)
                     )
                     if GATED:
-                        if BF16_DEQUANT:
+                        if PRE_SM100:
                             up_groups = ct.reshape(
                                 ct.astype(up_w, ct.bfloat16), (TN, TK // 32, 32)
                             )
@@ -836,9 +969,12 @@ def _sorted_gemm_tile(
                         up_accumulator,
                     )
         if not MX:
-            scale = ct.load(WS, (expert,), (1,)).item()
-            if A8:
-                scale = scale * ct.load(XS, (0,), (1,)).item()
+            if A8 and W4:
+                scale = xs_residual
+            else:
+                scale = ct.load(WS, (expert,), (1,)).item()
+                if A8:
+                    scale = scale * ct.load(XS, (0,), (1,)).item()
             accumulator = accumulator * scale
             if GATED:
                 up_accumulator = up_accumulator * scale
@@ -901,7 +1037,7 @@ def _sorted_grouped_impl(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
-    BF16_DEQUANT: ConstBool,
+    PRE_SM100: ConstBool,
     GATED: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
@@ -931,7 +1067,7 @@ def _sorted_grouped_impl(
         A8,
         MX,
         W4,
-        BF16_DEQUANT,
+        PRE_SM100,
         GATED,
         ACT,
         P1,
@@ -962,7 +1098,7 @@ def _sorted_grouped(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
-    BF16_DEQUANT: ConstBool,
+    PRE_SM100: ConstBool,
     GATED: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
@@ -990,7 +1126,7 @@ def _sorted_grouped(
         A8,
         MX,
         W4,
-        BF16_DEQUANT,
+        PRE_SM100,
         GATED,
         ACT,
         P1,
@@ -1021,7 +1157,7 @@ def _sorted_grouped_i64(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
-    BF16_DEQUANT: ConstBool,
+    PRE_SM100: ConstBool,
     GATED: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
@@ -1049,7 +1185,7 @@ def _sorted_grouped_i64(
         A8,
         MX,
         W4,
-        BF16_DEQUANT,
+        PRE_SM100,
         GATED,
         ACT,
         P1,
@@ -1081,7 +1217,7 @@ def _sorted_grouped_persistent(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
-    BF16_DEQUANT: ConstBool,
+    PRE_SM100: ConstBool,
     GATED: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
@@ -1114,7 +1250,7 @@ def _sorted_grouped_persistent(
             A8,
             MX,
             W4,
-            BF16_DEQUANT,
+            PRE_SM100,
             GATED,
             ACT,
             P1,
@@ -1387,6 +1523,7 @@ def _grouped_impl(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
+    PRE_SM100: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
     P2: ConstFloat,
@@ -1396,6 +1533,15 @@ def _grouped_impl(
     padded = ct.load(POST_PAD, (0,), (1,)).item()
     nblock = ct.bid(1)
     ns = ct.reshape(nblock * TN + ct.arange(TN, dtype=ct.int32), (1, TN))
+    if A8 and W4 and not MX:
+        if PRE_SM100:
+            w4_pre_scale, xs_residual = _split_sm90_per_tensor_scale(XS)
+        else:
+            xs_e8m0_u8, xs_residual = _split_per_tensor_scale(XS)
+            w4_activation_scale = ct.bitcast(
+                ct.broadcast_to(ct.reshape(xs_e8m0_u8, (1, 1)), (TM, TK // 32)),
+                ct.float8_e8m0fnu,
+            )
     iterations = (ct.cdiv(padded, TM) - ct.bid(0) + grid_m - 1) // grid_m
     for iteration in range(iterations):
         mblock = ct.bid(0) + iteration * grid_m
@@ -1417,12 +1563,17 @@ def _grouped_impl(
                     latency=3,
                 )
                 if W4:
-                    w, ws = _load_w4a4_weight_tile(
-                        W, WS, expert, nblock, ktile, TN, TK, 32
-                    )
-                    # cuTile requires equal MMA operand dtypes. E2M1 -> E4M3 is
-                    # exact; do NOT apply the E8M0 scale before this conversion.
-                    w = ct.astype(w, ct.float8_e4m3fn)
+                    if PRE_SM100:
+                        w, ws = _load_w4_sm90_weight_tile(
+                            W, WS, expert, nblock, ktile, TN, TK, w4_pre_scale
+                        )
+                    else:
+                        w, ws = _load_w4a4_weight_tile(
+                            W, WS, expert, nblock, ktile, TN, TK, 32
+                        )
+                        # cuTile requires equal MMA operand dtypes. E2M1 -> E4M3 is
+                        # exact; do NOT apply the E8M0 scale before this conversion.
+                        w = ct.astype(w, ct.float8_e4m3fn)
                 else:
                     w = ct.reshape(
                         ct.load(
@@ -1467,6 +1618,22 @@ def _grouped_impl(
                             latency=3,
                         )
                         acc = ct.mma_scaled(a, ass, ct.transpose(w), ws, acc)
+                    elif W4:
+                        if PRE_SM100:
+                            for g in range(TK // 32):
+                                a_g = ct.extract(a, index=(0, g), shape=(TM, 32))
+                                w_g = ct.extract(w, index=(0, g), shape=(TN, 32))
+                                ws_g = ct.extract(ws, index=(g, 0), shape=(1, TN))
+                                dot = ct.mma(
+                                    a_g,
+                                    ct.transpose(w_g),
+                                    ct.zeros((TM, TN), dtype=ct.float32),
+                                )
+                                acc = acc + dot * ws_g
+                        else:
+                            acc = ct.mma_scaled(
+                                a, w4_activation_scale, ct.transpose(w), ws, acc
+                            )
                     else:
                         acc = ct.mma(a, ct.transpose(w), acc)
                 else:
@@ -1483,9 +1650,12 @@ def _grouped_impl(
                         )
                     acc = ct.mma(a, ct.transpose(ct.astype(w, ct.bfloat16)), acc)
             if not MX:
-                scale = ct.load(WS, (expert,), (1,)).item()
-                if A8:
-                    scale = scale * ct.load(XS, (0,), (1,)).item()
+                if A8 and W4:
+                    scale = xs_residual
+                else:
+                    scale = ct.load(WS, (expert,), (1,)).item()
+                    if A8:
+                        scale = scale * ct.load(XS, (0,), (1,)).item()
                 acc = acc * scale
             # Match the explicit BF16 GEMM-output boundary used by gated paths.
             values = ct.astype(acc, OUT.dtype)
@@ -1521,6 +1691,7 @@ def _grouped(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
+    PRE_SM100: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
     P2: ConstFloat,
@@ -1544,6 +1715,7 @@ def _grouped(
         A8,
         MX,
         W4,
+        PRE_SM100,
         ACT,
         P1,
         P2,
@@ -1571,6 +1743,7 @@ def _grouped_i64(
     A8: ConstBool,
     MX: ConstBool,
     W4: ConstBool,
+    PRE_SM100: ConstBool,
     ACT: ConstInt,
     P1: ConstFloat,
     P2: ConstFloat,
@@ -1594,6 +1767,7 @@ def _grouped_i64(
         A8,
         MX,
         W4,
+        PRE_SM100,
         ACT,
         P1,
         P2,
@@ -1620,12 +1794,14 @@ def grouped_gemm(
     weight_fp4,
     activation=None,
 ):
-    if not activation_fp8:
-        if torch.cuda.get_device_capability(x.device)[0] < 9:
-            w = w.view(torch.uint8)
-        if block_scaled:
-            # E8M0 is not a cuTile dtype on SM89/90; bytes retain exact scales.
-            ws = ws.view(torch.uint8)
+    if weight_fp4 and not activation_fp8:
+        raise ValueError("MXFP4 x BF16 uses the fp4 kernel module, not fp8")
+    major = torch.cuda.get_device_capability(x.device)[0]
+    if not activation_fp8 and major < 9:
+        w = w.view(torch.uint8)
+    if (block_scaled or weight_fp4) and (not activation_fp8 or major < 10):
+        # E8M0 is not a cuTile dtype on SM89/90; bytes retain exact scales.
+        ws = ws.view(torch.uint8)
     grid_m = max(1, min((slots.numel() + block_size - 1) // block_size, out.shape[0]))
     kernel = _grouped_i64 if needs_int64_indexing(x, xs, w, ws, out) else _grouped
     kernel = cached_replace_hints(kernel, occupancy=config.occupancy)
@@ -1651,6 +1827,7 @@ def grouped_gemm(
             activation_fp8,
             block_scaled,
             weight_fp4,
+            major < 10,
             *(
                 (-1, 0.0, 0.0, 0.0)
                 if activation is None
@@ -1781,11 +1958,16 @@ def sorted_grouped_gemm(
     amax_partials=None,
     amax_scale=None,
 ):
-    if not activation_fp8:
-        if torch.cuda.get_device_capability(x.device)[0] < 9:
-            w = w.view(torch.uint8)
-        if block_scaled:
-            ws = ws.view(torch.uint8)
+    if weight_fp4 and not activation_fp8:
+        raise ValueError("MXFP4 x BF16 uses the fp4 kernel module, not fp8")
+    major = torch.cuda.get_device_capability(x.device)[0]
+    if weight_fp4 and gated_activation and major < 10:
+        raise ValueError("SM90 MXFP4 x FP8 does not fuse gated GEMM1")
+    if not activation_fp8 and major < 9:
+        w = w.view(torch.uint8)
+    if (block_scaled or weight_fp4) and (not activation_fp8 or major < 10):
+        # E8M0 is not a cuTile dtype on SM89/90; bytes retain exact scales.
+        ws = ws.view(torch.uint8)
     full_grid_m = (slots.numel() + block_size - 1) // block_size
     grid_n = (out.shape[1] + config.tile_n - 1) // config.tile_n
     write_amax = amax_partials is not None
@@ -1831,7 +2013,7 @@ def sorted_grouped_gemm(
             activation_fp8,
             block_scaled,
             weight_fp4,
-            torch.cuda.get_device_capability(x.device)[0] < 10,
+            major < 10,
             gated_activation,
             *(
                 (-1, 0.0, 0.0, 0.0)
@@ -1927,6 +2109,8 @@ def run_moe(
     persistent_factors: tuple[int, int] = (0, 0),
     fuse_gemm1_quant: bool = False,
 ):
+    if weight_fp4 and not activation_fp8:
+        raise ValueError("MXFP4 x BF16 uses the fp4 kernel module, not fp8")
     tokens, hidden = hidden_states.shape
     top_k = topk_ids.shape[1]
     assignments = tokens * top_k

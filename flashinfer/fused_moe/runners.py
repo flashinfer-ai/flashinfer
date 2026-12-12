@@ -4309,11 +4309,21 @@ class _CuTileFp8Runner(CuTileBf16Runner):
         rows_per_expert = (
             num_assignments + self.config.routing.num_experts - 1
         ) // self.config.routing.num_experts
+        # Persistent execution remains valid when requested via an explicit
+        # tactic, but is excluded from autotuning for ct.mma_scaled paths
+        # (block-scaled activations or SM12x swizzled MXFP4 weights) where wider
+        # 128-column tiles increase register pressure and double tuning cost.
         persistent = (
             (False, True)
             if self._device_arch in (90, 120, 121)
             and rows_per_expert >= 64
-            and not (self._activation_fp8 and self._block_scaled)
+            and not (
+                self._activation_fp8
+                and (
+                    self._block_scaled
+                    or (self._weight_fp4 and self._device_arch >= 100)
+                )
+            )
             else (False,)
         )
         modes = tuple(
@@ -4446,13 +4456,14 @@ class _CuTileFp8Runner(CuTileBf16Runner):
         tile_k_alignment = 64 if allow_k64 else 128
         if allow_k64 and k == 64 and n != 128:
             return "64-wide K tiles are supported only with tile_n=128"
-        if k % tile_k_alignment or (self._weight_fp4 and n % 128):
+        swizzled_w4_scales = self._weight_fp4 and self._device_arch >= 100
+        if k % tile_k_alignment or (swizzled_w4_scales and n % 128):
             return (
                 f"FP8 requires tile_k divisible by {tile_k_alignment}; "
-                "MXFP4 requires tile_n divisible by 128"
+                "swizzled MXFP4 scales require tile_n divisible by 128"
             )
         # Retain at least the smallest legal padded tile for tiny dimensions.
-        if n > max(128 if self._weight_fp4 else 64, 2 * problem.n) or k > max(
+        if n > max(128 if swizzled_w4_scales else 64, 2 * problem.n) or k > max(
             128, 2 * problem.k
         ):
             return f"tile {config} is oversized for N={problem.n}, K={problem.k}"
@@ -4610,14 +4621,22 @@ class _CuTileFp8Runner(CuTileBf16Runner):
                 raise TypeError(f"{name} must use {dtype}.")
             scale_shape: tuple[int, ...]
             if self._weight_fp4:
-                scale_shape = (experts, (n + 127) // 128, (k // 32 + 3) // 4, 32, 16)
+                scale_shape = (
+                    (experts, n, k // 32)
+                    if self._device_arch < 100
+                    else (experts, (n + 127) // 128, (k // 32 + 3) // 4, 32, 16)
+                )
             else:
                 scale_shape = (
                     (experts, n, k // 32) if self._block_scaled else (experts,)
                 )
             if tuple(s.shape) != scale_shape:
                 raise ValueError(f"{name}_scale must have shape {scale_shape}.")
-            scale_dtype = torch.float8_e8m0fnu if self._block_scaled else torch.float32
+            scale_dtype = (
+                torch.float8_e8m0fnu
+                if (self._block_scaled or self._weight_fp4)
+                else torch.float32
+            )
             if s.dtype != scale_dtype:
                 raise TypeError(f"{name}_scale must use {scale_dtype}.")
         if any(t.device != self.device or not t.is_contiguous() for t in tensors):
@@ -4737,6 +4756,21 @@ class CuTileMxfp4Mxfp8Runner(CuTileMxfp8Runner):
     supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.MXFP8),)
     _weight_fp4 = True
     _precision_name = "MXFP4 x MXFP8"
+
+
+class CuTileMxfp4Fp8PerTensorRunner(CuTileFp8PerTensorRunner):
+    backend_key = "cutile_mxfp4"
+    supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.FP8PerTensor),)
+    _weight_fp4 = True
+    _precision_name = "MXFP4 x FP8"
+
+    def _check_support(self) -> None:
+        super()._check_support()
+        if self.config.quant.swizzled_scale_factors is True:
+            raise NotImplementedError(
+                f"{type(self).__name__} takes BF16 inputs and quantizes in-kernel; "
+                "swizzled_scale_factors=True is supported by the CUTLASS MXFP8 runners only."
+            )
 
 
 class _CuTileFp4Runner(CuTileBf16Runner):

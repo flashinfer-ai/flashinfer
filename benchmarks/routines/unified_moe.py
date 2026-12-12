@@ -47,6 +47,7 @@ from flashinfer.fused_moe import (
     CuTileFp8PerTensorConfig,
     CuTileMxfp4Bf16Config,
     CuTileMxfp4Config,
+    CuTileMxfp4Fp8PerTensorConfig,
     CuTileMxfp4Mxfp8Config,
     CuTileMxfp8Bf16Config,
     CuTileMxfp8Config,
@@ -140,6 +141,7 @@ _BACKEND_CONFIGS = {
     ("mxfp8", "trtllm"): TrtllmFp8BlockConfig,
     ("mxfp8", "cute_dsl"): CuteDslConfig,
     ("mxfp8_w8a16", "cutile"): CuTileMxfp8Bf16Config,
+    ("mxfp4_fp8", "cutile"): CuTileMxfp4Fp8PerTensorConfig,
     ("mxfp4_w4a8", "cutile"): CuTileMxfp4Mxfp8Config,
     ("mxfp4_w4a8", "cutlass"): CutlassMxfp8Mxfp4Config,
 }
@@ -780,6 +782,7 @@ def _quant_config(args) -> QuantConfig:
         "fp8_w8a16": (QuantFormat.FP8PerTensor, QuantFormat.BF16),
         "mxfp8": (QuantFormat.MXFP8, QuantFormat.MXFP8),
         "mxfp8_w8a16": (QuantFormat.MXFP8, QuantFormat.BF16),
+        "mxfp4_fp8": (QuantFormat.MXFP4, QuantFormat.FP8PerTensor),
         "mxfp4_w4a8": (QuantFormat.MXFP4, QuantFormat.MXFP8),
         "mxint4_w4a16": (QuantFormat.MXINT4, QuantFormat.BF16),
     }[args.quant_variant]
