@@ -2011,6 +2011,12 @@ def is_confidential_compute() -> bool:
         try:
             cc_state = pynvml.nvmlSystemGetConfComputeState()
             cc_enabled = cc_state.ccFeature == pynvml.NVML_CC_SYSTEM_FEATURE_ENABLED
+        except pynvml.NVMLError_NotSupported:
+            # Neither query is supported: the GPU or driver has no Confidential
+            # Computing (e.g. consumer GPUs, WSL2), so CC is off. Not an error.
+            logger.debug(
+                "[Flashinfer]: Confidential Computing not supported; it is off"
+            )
         except pynvml.NVMLError as error:
             logger.warning(f"[Flashinfer]: Error querying CC state: {error!s}")
     except pynvml.NVMLError as error:
