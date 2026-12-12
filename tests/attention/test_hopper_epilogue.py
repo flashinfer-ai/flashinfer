@@ -164,3 +164,91 @@ def test_epilogue_waits_for_shared_writers(tmp_path):
 if __name__ == "__main__":
     assert len(sys.argv) == 3 and sys.argv[1] == "--worker"
     _worker(Path(sys.argv[2]))
+
+
+@pytest.fixture
+def _batch_invariant_epilogue_contract_module():
+    """Load host-side epilogue contracts; requires CUTLASS DSL, no GPU."""
+    pytest.importorskip("cutlass.cute", reason="Requires nvidia-cutlass-dsl")
+    from flashinfer.fused_moe.batch_invariant.blocks import epilogue
+
+    return epilogue
+
+
+@pytest.mark.parametrize(
+    "chain_kwargs, expected_operands",
+    [
+        pytest.param(
+            {"scale": "none", "out_fmt": "f32"},
+            (),
+            id="raw-accumulator-oracle",
+        ),
+        pytest.param(
+            {"kind": "glu"},
+            ("alpha", "pts"),
+            id="per-row-scaled-glu",
+        ),
+        pytest.param(
+            {"kind": "act", "act": "relu2", "out_fmt": "nvfp4"},
+            ("alpha", "pts", "aux", "out_sf"),
+            id="static-intermediate-quantization",
+        ),
+        pytest.param(
+            {"scale": "w4a4s"},
+            ("alpha", "aux"),
+            id="static-intermediate-gemm2",
+        ),
+    ],
+)
+def test_batch_invariant_w4a4_epilogue_operand_requirements(
+    _batch_invariant_epilogue_contract_module, chain_kwargs, expected_operands
+):
+    """Check kernel operand declarations on the host; CUTLASS DSL, no GPU required."""
+    chain = _batch_invariant_epilogue_contract_module.W4A4Chain(**chain_kwargs)
+
+    assert chain.operands == expected_operands
+    assert chain.per_row_scale == ("pts" in expected_operands)
+    assert chain.needs_aux == ("aux" in expected_operands)
+    assert chain.static_quant == ("out_sf" in expected_operands)
+
+
+def test_batch_invariant_mxfp4_epilogue_unscaled_defaults(
+    _batch_invariant_epilogue_contract_module,
+):
+    """Check inherited unscaled behavior on the host; CUTLASS DSL, no GPU required."""
+    chain = _batch_invariant_epilogue_contract_module.Mxfp4Chain()
+    tile_scale_value = object()
+
+    assert chain.operands == ()
+    assert chain.static_quant is False
+    assert chain.row_scale(None, tile_scale_value, None, 17) is tile_scale_value
+    assert chain.inv(None) is None
+    with pytest.raises(NotImplementedError):
+        chain.static_consts(None, None, 2)
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["ungated", "gated"])
+def test_batch_invariant_static_block_plan_rejects_fifteen_outputs(
+    _batch_invariant_epilogue_contract_module, pair
+):
+    """Check the 16-output fragment boundary; CUTLASS DSL, no GPU required."""
+    static_block_plan = _batch_invariant_epilogue_contract_module.static_block_plan
+    if pair:
+        full_offsets = [(5, column) for column in range(32, 64)]
+        expected_registers = list(range(8)) + list(range(16, 24))
+        removed_columns = (55, 63)
+    else:
+        full_offsets = [(5, column) for column in range(16, 32)]
+        expected_registers = list(range(16))
+        removed_columns = (31,)
+
+    assert static_block_plan(full_offsets, pair) == [expected_registers]
+
+    partial_offsets = [
+        offset for offset in full_offsets if offset[1] not in removed_columns
+    ]
+    with pytest.raises(
+        ValueError, match=r"partial 16-output block at row 5, block 1:"
+    ):
+        static_block_plan(partial_offsets, pair)
+
