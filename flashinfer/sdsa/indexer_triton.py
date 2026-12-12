@@ -430,16 +430,16 @@ def sdsa_quantize_kernel(
     )
     scaled = (blocks * inverse[:, :, None]).reshape(BLOCK, DIM)
     size = tl.abs(scaled)
-    # Codes 0..7 hold 0, 0.5, 1, 1.5, 2, 3, 4, 6; a tie goes to the even code.
-    code = (
-        (size > 0.25).to(tl.int32)
-        + (size >= 0.75).to(tl.int32)
-        + (size > 1.25).to(tl.int32)
-        + (size >= 1.75).to(tl.int32)
-        + (size > 2.5).to(tl.int32)
-        + (size >= 3.5).to(tl.int32)
-        + (size > 5.0).to(tl.int32)
-    )
+    # For |x| >= 1, keep one mantissa bit, round away the lower 22 bits
+    # (a halfway case rounds up only for an odd retained bit), then rebias
+    # the exponent from 127 to 1. Saturate at the largest E2M1 code.
+    bits = size.to(tl.uint32, bitcast=True)
+    rounded = (bits + 0x1FFFFF + ((bits >> 22) & 1)) >> 22
+    normal = tl.minimum(rounded.to(tl.int32) - 2 * (127 - 1), 7)
+    # Below 1 the grid spacing is 0.5, the FP32 ulp at 2**22. The addition
+    # rounds to this grid, including the carry to 1. Keep NaN magnitude zero.
+    half_steps = (size + 4194304.0).to(tl.int32, bitcast=True) - 0x4A800000
+    code = tl.where(size >= 1.0, normal, tl.where(size < 1.0, half_steps, 0))
     code |= ((scaled.to(tl.uint32, bitcast=True) >> 31) << 3).to(tl.int32)
     low, high = code.reshape(BLOCK, DIM // 2, 2).split()
     packed = (low | high << 4).to(tl.uint8)
