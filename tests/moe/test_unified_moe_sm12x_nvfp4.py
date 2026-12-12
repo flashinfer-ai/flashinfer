@@ -141,6 +141,7 @@ def test_nvfp4_fc2_tuning_reuses_public_entry(monkeypatch, explicit_tactic):
     ]
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(not is_cute_dsl_available(), reason="cute_dsl not available")
 @pytest.mark.parametrize("tokens", [8, 257])
 def test_sm12x_nvfp4_native_chain_on_noncurrent_device(monkeypatch, tokens):

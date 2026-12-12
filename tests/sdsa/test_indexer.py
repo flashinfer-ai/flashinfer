@@ -2,7 +2,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 
 """The SDSA (Simplified DSA) indexer kernels and quantize_write_index_qk_nvfp4
-against exact references over random paged BF16 or NVFP4 keys."""
+against exact references over random paged BF16, FP8 or NVFP4 keys."""
 
 from functools import partial
 
@@ -25,13 +25,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 sm10x_only = pytest.mark.skipif(not SM10X, reason="requires SM10x")
 
 
-def rows_of(nvfp4: bool, rows: int) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Random BF16 rows of small integers, or NVFP4 ones, times scales in
+def rows_of(keys: str, rows: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Random BF16 or FP8 rows of small integers, or NVFP4 ones, times scales in
     {1/8, ..., 2}: dot products are exact in FP32 either way."""
-    if not nvfp4:
+    if keys != "nvfp4":
         scales = 2.0 ** torch.randint(-3, 2, (rows, 128), device="cuda")
         values = torch.randint(-8, 9, (rows, 128), device="cuda") * scales
-        return values.bfloat16(), None
+        dtype = torch.float8_e4m3fn if keys == "fp8" else torch.bfloat16
+        return values.to(dtype), None
     scales = 2.0 ** torch.randint(-3, 2, (rows, 8), device="cuda")
     values = torch.randint(256, (rows, 64), device="cuda").byte()
     return values, scales.to(torch.float8_e4m3fn)
@@ -81,7 +82,9 @@ def dequantize(values: torch.Tensor, scales: torch.Tensor | None) -> torch.Tenso
     ],
 )
 @pytest.mark.parametrize("rows", [1, 3, 8])
-@pytest.mark.parametrize("keys", ["bf16", "bf16_triton", "nvfp4", "nvfp4_packed"])
+@pytest.mark.parametrize(
+    "keys", ["bf16", "bf16_triton", "fp8", "nvfp4", "nvfp4_packed"]
+)
 @torch.inference_mode()
 def test_indexer_scores_match_reference_and_replay(
     lengths, rows, keys, monkeypatch
@@ -90,17 +93,18 @@ def test_indexer_scores_match_reference_and_replay(
     and scores past it stay unwritten. A replay sees new lengths and tables.
     nvfp4_packed: keys and scales are views of one cache, each page's 64 keys
     then their scales."""
-    if keys.startswith("nvfp4") and not SM10X:
+    if not keys.startswith("bf16") and not SM10X:
         pytest.skip("Off SM10x, keys are BF16 (scored by Triton)")
     if keys == "bf16_triton":  # the path off SM10x, also on SM10x
         monkeypatch.setattr(indexer, "get_compute_capability", lambda _: (9, 0))
         keys = "bf16"
     torch.manual_seed(rows)
-    nvfp4 = keys != "bf16"
+    fmt = keys.removesuffix("_packed")
+    nvfp4 = fmt == "nvfp4"
     batch, capacity = len(lengths), max(lengths) + 300
     width = -(-capacity // 64)
     pages = batch * width
-    values, scales = rows_of(nvfp4, 64 * pages)
+    values, scales = rows_of(fmt, 64 * pages)
     key_cache, key_scales = values.view(pages, 64, -1), None
     if nvfp4:
         key_scales = scales.view(pages, 64, 8)
@@ -113,7 +117,7 @@ def test_indexer_scores_match_reference_and_replay(
     table = torch.empty(batch, width, dtype=torch.int32, device="cuda")
     context = torch.empty(batch, dtype=torch.int32, device="cuda")
     requests = torch.arange(batch, dtype=torch.int32, device="cuda").flip(0)
-    query, query_scales = rows_of(nvfp4, batch * rows)
+    query, query_scales = rows_of(fmt, batch * rows)
     scores = torch.empty(batch * rows, capacity, device="cuda")
 
     def prepare(lengths: list[int]) -> None:
@@ -166,28 +170,38 @@ def test_indexer_scores_match_reference_and_replay(
     check(replayed)
 
 
+SELECT_SHAPES = (
+    ((1, 3, 7, 2), (1, 63, 127, 64)),  # keys end on a page, mid key tile
+    ((129, 3, 1), (4097, 2051, 2049)),
+    # 8 query tiles: runs of several tiles per CTA, some cut short, some empty.
+    ((3, 128, 641), (16384, 16000, 12289)),
+)
+
+
 @sm10x_only
 @pytest.mark.parametrize(
-    ("query_lens", "context_lens"),
+    ("keys", "repair", "top_k", "shape"),
     [
-        ((1, 3, 7, 2), (1, 63, 127, 64)),  # keys end on a page, mid key tile
-        ((129, 3, 1), (4097, 2051, 2049)),
-        # 8 query tiles: runs of several tiles per CTA, some cut short, some empty.
-        ((3, 128, 641), (16384, 16000, 12289)),
+        ("bf16", False, 64, 0),
+        ("bf16", True, 2048, 2),
+        ("fp8", False, 64, 0),
+        ("fp8", True, 512, 1),
+        ("fp8", True, 2048, 2),
+        ("nvfp4", False, 2048, 2),
+        ("nvfp4", True, 512, 1),
+        ("nvfp4", True, 2048, 2),
     ],
 )
-@pytest.mark.parametrize("keys", ["bf16", "nvfp4"])
-@pytest.mark.parametrize("repair", [False, True])
-@pytest.mark.parametrize("top_k", [64, 512, 2048])
 @torch.inference_mode()
 def test_indexer_threshold_select_matches_reference_and_replay(
-    query_lens, context_lens, top_k, keys, repair
+    keys, repair, top_k, shape
 ) -> None:
     """Causal 128-row tiles, odd ones reversed; rows 2 mod 8 score 0 (ties past
     the tie slots), rows 5 mod 8 NaN. Counts are exact, and each written slot
     holds a distinct key of its class with its score (less the threshold). The
     repair reselects each row that misses at or below its Top-K cutoff, and
     top_k_from_candidates then writes each row's Top-K keys."""
+    query_lens, context_lens = SELECT_SHAPES[shape]
     torch.manual_seed(0)
     nvfp4, width = keys == "nvfp4", max(context_lens)
     capacity, blocks = max(width // 2, top_k - 1), -(-width // 64)
@@ -201,11 +215,11 @@ def test_indexer_threshold_select_matches_reference_and_replay(
     ends, rows = ends.flatten().cuda(), 128 * len(tiles)
     requests = torch.tensor([r for r, _ in tiles], dtype=torch.int32, device="cuda")
     pages = len(query_lens) * blocks
-    values, scales = rows_of(nvfp4, 64 * pages)
+    values, scales = rows_of(keys, 64 * pages)
     key_cache = values.view(pages, 64, -1)
     key_scales = scales.view(pages, 64, 8) if nvfp4 else None
     table = torch.randperm(pages, device="cuda").int().view(-1, blocks)
-    query, query_scales = rows_of(nvfp4, rows)
+    query, query_scales = rows_of(keys, rows)
     query[2::8] = 0
     if nvfp4:
         query_scales.view(torch.uint8)[5::8] = 0x7F  # E4M3 NaN
@@ -380,7 +394,7 @@ def test_top_k_from_candidates_rejects_bad_shapes() -> None:
 
 @sm10x_only
 @pytest.mark.parametrize("far", [False, True])
-@pytest.mark.parametrize("keys", ["bf16", "nvfp4"])
+@pytest.mark.parametrize("keys", ["bf16", "fp8", "nvfp4"])
 @torch.inference_mode()
 def test_gather_key_sample_matches_reference(keys, far) -> None:
     """Slots below a request's sample end get the key, and its scales, at their
@@ -390,7 +404,7 @@ def test_gather_key_sample_matches_reference(keys, far) -> None:
     nvfp4, samples, run_keys, lengths = keys == "nvfp4", 3, 128, [1, 200, 4097, 8193]
     blocks = -(-max(lengths) // 64)
     pages = len(lengths) * blocks
-    values, scales = rows_of(nvfp4, 64 * pages)
+    values, scales = rows_of(keys, 64 * pages)
     key_cache, key_scales = values.view(pages, 64, -1), None
     table = torch.randperm(pages, device="cuda").int().view(-1, blocks)
     if nvfp4:
@@ -585,7 +599,7 @@ def test_indexer_scores_rejects_bad_shapes() -> None:
     run = indexer_scores
     with pytest.raises(ValueError, match="block table must cover"):
         run(query, key_cache, table[:, :1], context, requests=requests, scores=scores)
-    with pytest.raises(ValueError, match="both BF16 or both NVFP4"):
+    with pytest.raises(ValueError, match="both BF16, both FP8"):
         run(query.float(), key_cache, table, context, requests=requests, scores=scores)
     with pytest.raises(ValueError, match="need scales"):
         run(

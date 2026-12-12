@@ -27,6 +27,7 @@ from __future__ import annotations
 import inspect
 import itertools
 import re
+from typing import Any
 
 import pytest
 
@@ -46,18 +47,18 @@ PERF_HEADS = (80, 10, 24)
 PERF_NL = ((1, 1024), (1, 8192), (1, 32768), (4, 4096), (16, 1024), (64, 256))
 MERGED_ROWS = {(10, 1, 8192), (10, 1, 32768), (24, 1, 8192), (24, 1, 32768)}
 HEADS = (1, 2, 3, 6, 10, 12, 20, 24, 40, 80)
-# The logical names only the Blackwell body's records take (its item table, workspace, flags word and counts; the
-# write slot table and the rounding seed and rounds of its pool forms).
+# The logical names only the Blackwell body's records take (its item table, workspace, flags word and counts).
 BLACKWELL_ONLY_LOGICAL = {
     "items",
     "split_workspace",
     "state_stride_slot",
     "num_items",
     "flags",
-    "output_state_indices",
-    "rand_seed",
-    "philox_rounds",
 }
+# The logical names the pool programs with the write slot table append (the Blackwell pool forms and the SM90 V6 pool
+# programs): the write slot table, and for a BF16 / FP16 pool the rounding seed and rounds.
+POOL_LOGICAL = ("output_state_indices",)
+ROUNDING_LOGICAL = ("rand_seed", "philox_rounds")
 SM_COUNTS = (132, 114, 148, 152)
 # The sm_90a prefill route: the three V6 programs (plain, initial state, initial state + slot pool), the two unit
 # programs and the three split programs of the merged body, in route order.
@@ -77,6 +78,34 @@ V6_SPLIT_NAMES = (
     "cake_gdp_5acbda2bd1002fd68a95",
     "cake_gdp_edfb71d95c7a9c2a133d",
     "cake_gdp_446ecf26f72f95aacf84",
+)
+# The V6 pool programs with the write slot table (ABI v2.3: P-C with ``use_output_state_indices`` for an FP32, a BF16
+# and an FP16 pool), then their warm-up split twins, in route order.
+V6_POOL_DTYPES = ("f32", "bf16", "f16")
+V6_POOL_NAMES = (
+    "cake_gdp_6108f3bb9a5231a2ccab",
+    "cake_gdp_31952c28b9b7f7594e32",
+    "cake_gdp_90c40c9a853e217d9464",
+)
+V6_SPLIT_POOL_NAMES = (
+    "cake_gdp_d8969198c1f1eb037c80",
+    "cake_gdp_334cfa42025043287dfa",
+    "cake_gdp_1e2a7c403e001992a9ab",
+)
+# The ``long_seq`` twin of each V6 program above (V6, V6 split, V6 pool, V6 split pool), in route order after them.
+V6_LONG_NAMES = (
+    "cake_gdp_211b8da4524ef7521831",
+    "cake_gdp_ed0fe549c29bfea0e630",
+    "cake_gdp_71f8debab3ae18406d42",
+    "cake_gdp_37c6028c95caba45b1b7",
+    "cake_gdp_049e6951574f25e23970",
+    "cake_gdp_7958bd9bd60ebbb84526",
+    "cake_gdp_476a8a776a1aee990a17",
+    "cake_gdp_62174fddd803bf9242d3",
+    "cake_gdp_560933fb0b3a7443d5f7",
+    "cake_gdp_96833a5d77fc47949c3f",
+    "cake_gdp_81b7da5769816dc00860",
+    "cake_gdp_d0e6f84f8cc635c32632",
 )
 # (use_initial_state, use_state_indices, store_final_state, unit_gates, unit_beta) per program group.
 V6_FLAGS = (
@@ -109,7 +138,7 @@ def _classes(
     return loader.prefill_body_classes(_offsets(lens), n, H, sm_count, **flags)
 
 
-def _select(body: str, flags: tuple[bool, ...], **extra: bool) -> str:
+def _select(body: str, flags: tuple[bool, ...], **extra: Any) -> str:
     use_initial, use_indices, store, unit_g, unit_beta = flags
     return loader.selected_prefill_module(
         ARCH,
@@ -565,9 +594,17 @@ def test_v6_split_plan_rules() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sm90_prefill_route_lists_the_eleven_programs() -> None:
+def test_sm90_prefill_route_lists_the_twenty_nine_programs() -> None:
     route = loader.ROUTES[ARCH][loader.PREFILL_ROUTE]
-    assert route == [*V6_NAMES, *UNIT_NAMES, *SPLIT_NAMES, *V6_SPLIT_NAMES]
+    assert route == [
+        *V6_NAMES,
+        *UNIT_NAMES,
+        *SPLIT_NAMES,
+        *V6_SPLIT_NAMES,
+        *V6_POOL_NAMES,
+        *V6_SPLIT_POOL_NAMES,
+        *V6_LONG_NAMES,
+    ]
     assert loader.prefill_route_modules(ARCH) == tuple(route)
     for name in V6_NAMES:
         assert loader.MODULES[name]["body"] == V6
@@ -586,12 +623,105 @@ def test_sm90_prefill_route_lists_the_eleven_programs() -> None:
         assert record["body"] == V6
         assert record["build"][loader.PREFILL_SPLIT_FLAG] is True
         assert record["build"]["csr"] is True and record["build"]["plan_guard"] is True
+    for names, split in ((V6_POOL_NAMES, False), (V6_SPLIT_POOL_NAMES, True)):
+        for dtype, name in zip(V6_POOL_DTYPES, names, strict=True):
+            record = loader.MODULES[name]
+            assert (
+                record["body"] == V6
+                and record["select_rule"]["use_output_state_indices"] is True
+            )
+            assert record["build"].get("state_dtype", "f32") == dtype
+            assert bool(record["build"].get(loader.PREFILL_SPLIT_FLAG)) is split
+    shipped = (*V6_NAMES, *V6_SPLIT_NAMES, *V6_POOL_NAMES, *V6_SPLIT_POOL_NAMES)
+    for name, twin in zip(shipped, V6_LONG_NAMES, strict=True):
+        record = loader.MODULES[name]
+        assert loader.MODULES[twin]["build"] == {**record["build"], "long_seq": True}
+        assert loader.MODULES[twin]["select_rule"] == {
+            **record["select_rule"],
+            "long_seq": True,
+        }
+    assert loader.PREFILL_LONG_FLAG == "long_seq"
     # no other record of the prefill role is delivered for sm_90a
     assert {
         name
         for name, record in loader.MODULES.items()
         if record["role"] == "prefill" and ARCH in record["arches"]
     } == set(route)
+
+
+def _scanned_prefill_module(
+    arch: str, body: str | None, state_dtype: str, wanted: dict[str, bool]
+) -> list[str]:
+    """The programs a walk of the whole ``prefill`` route selects (the rule before the static index): a rule matches
+    when each wanted flag equals what it spells (a flag it does not spell is off) and it spells no other flag on."""
+    found = []
+    for name in loader.prefill_route_modules(arch):
+        record = loader.MODULES[name]
+        rule = record["select_rule"]
+        if rule.get("kind") != "prefill_flags" or (
+            body is not None and record["body"] != body
+        ):
+            continue
+        if str(record["build"].get("state_dtype", "f32")) != state_dtype:
+            continue
+        spelled = {flag: bool(value) for flag, value in rule.items() if flag != "kind"}
+        if all(spelled.get(f, False) == v for f, v in wanted.items()) and not any(
+            v for f, v in spelled.items() if f not in wanted
+        ):
+            found.append(name)
+    return found
+
+
+def test_selected_prefill_module_equals_a_walk_of_the_route() -> None:
+    """On every architecture with a ``prefill`` route, for every body filter, state dtype and combination of the
+    six flags and the further flags the records spell (``split_items``, ``use_output_state_indices``, ``long_seq``,
+    each asked on, asked off or not asked), the indexed selection returns the one program a walk of the route
+    finds, and refuses where the walk finds none or several."""
+    further = ("split_items", "use_output_state_indices", loader.PREFILL_LONG_FLAG)
+    checked = 0
+    for arch, routes in loader.ROUTES.items():
+        if not routes.get(loader.PREFILL_ROUTE):
+            continue
+        names = loader.prefill_route_modules(arch)
+        bodies = (None, *sorted({loader.MODULES[n]["body"] for n in names}))
+        for body, dtype, base, extra in itertools.product(
+            bodies,
+            ("f32", "bf16", "f16"),
+            itertools.product((False, True), repeat=5),
+            itertools.product((None, False, True), repeat=len(further)),
+        ):
+            flags = dict(
+                zip(
+                    (
+                        "use_initial_state",
+                        "use_state_indices",
+                        "store_final_state",
+                        "unit_gates",
+                        "unit_beta",
+                    ),
+                    base,
+                    strict=True,
+                )
+            )
+            flags.update(
+                {f: v for f, v in zip(further, extra, strict=True) if v is not None}
+            )
+            wanted = {**flags, "segment_pass": False}
+            expected = _scanned_prefill_module(arch, body, dtype, wanted)
+            if len(expected) == 1:
+                assert (
+                    loader.selected_prefill_module(
+                        arch, body=body, state_dtype=dtype, **flags
+                    )
+                    == expected[0]
+                )
+                checked += 1
+            else:
+                with pytest.raises(ValueError, match=f"{len(expected)} programs of"):
+                    loader.selected_prefill_module(
+                        arch, body=body, state_dtype=dtype, **flags
+                    )
+    assert checked >= len(loader.ROUTES[ARCH][loader.PREFILL_ROUTE])
 
 
 def test_selected_prefill_module_filters_by_body() -> None:
@@ -609,6 +739,23 @@ def test_selected_prefill_module_filters_by_body() -> None:
     for flags in REMOVED_FLAGS:
         with pytest.raises(ValueError, match="0 programs of the 'prefill' route"):
             _select(P3, flags)
+    # the pool programs: the write slot table flag and the state dtype select them (P-C and the f32 pool program
+    # spell one flag set)
+    for split, names in ((False, V6_POOL_NAMES), (True, V6_SPLIT_POOL_NAMES)):
+        extra = {loader.PREFILL_SPLIT_FLAG: True} if split else {}
+        for dtype, name in zip(V6_POOL_DTYPES, names, strict=True):
+            assert (
+                _select(
+                    V6,
+                    V6_FLAGS[2],
+                    use_output_state_indices=True,
+                    state_dtype=dtype,
+                    **extra,
+                )
+                == name
+            )
+        with pytest.raises(ValueError, match="0 programs of the 'prefill' route"):
+            _select(V6, V6_FLAGS[2], state_dtype="bf16", **extra)
     # no body (None) searches every body of the route: the plain flags resolve to the V6 plain program alone
     assert (
         loader.selected_prefill_module(
@@ -631,7 +778,7 @@ def test_v6_record_names_are_the_kernel_digests() -> None:
     library and symbol carry that name, the three names differ, and the build manifest lists each library for
     sm_90a."""
     libraries = cake_build.libraries_by_name()
-    names = (*V6_NAMES, *V6_SPLIT_NAMES)
+    names = (*V6_NAMES, *V6_SPLIT_NAMES, *V6_POOL_NAMES, *V6_SPLIT_POOL_NAMES)
     assert len(set(names)) == len(names)
     for name in names:
         record = loader.MODULES[name]
@@ -643,29 +790,40 @@ def test_v6_record_names_are_the_kernel_digests() -> None:
 
 def test_v6_records_share_the_merged_launch_contract() -> None:
     """A V6 record launches 384 threads per CTA under the ``tiles`` grid rule and takes the merged body's 23
-    formals in the merged body's order, so the backend binds one ``values`` dict for every launch."""
+    formals in the merged body's order, so the backend binds one ``values`` dict for every launch; a pool program
+    with the write slot table appends ``output_state_indices`` (and a BF16 / FP16 pool ``rand_seed`` and
+    ``philox_rounds``) after them, each under its own name."""
     merged = loader.MODULES[UNIT_NAMES[0]]
-    for name in (*V6_NAMES, *V6_SPLIT_NAMES):
-        split = name in V6_SPLIT_NAMES
+    for name in (*V6_NAMES, *V6_SPLIT_NAMES, *V6_POOL_NAMES, *V6_SPLIT_POOL_NAMES):
+        split = name in (*V6_SPLIT_NAMES, *V6_SPLIT_POOL_NAMES)
         record = loader.MODULES[name]
+        # a pool program appends the write slot table (and a BF16 / FP16 pool the seed and rounds) to the formals
+        appended: tuple[str, ...] = ()
+        if name in (*V6_POOL_NAMES, *V6_SPLIT_POOL_NAMES):
+            appended = POOL_LOGICAL
+            if record["build"].get("state_dtype", "f32") != "f32":
+                appended += ROUNDING_LOGICAL
         assert record["body"] == V6 and record["arches"] == [ARCH]
         assert record["launch"]["block"] == (384, 1, 1)
         assert record["grid_rule"] == {"kind": "tiles"}
-        assert record["arg_plan"] == merged["arg_plan"]
-        assert record["logical"] == merged["logical"]
-        assert (
-            set(record["logical"].values())
-            == (
-                set(loader.PREFILL_LOGICAL_TENSORS)
-                | set(loader.PREFILL_LOGICAL_SCALARS)
-            )
-            - BLACKWELL_ONLY_LOGICAL
+        assert [
+            pair for pair in record["arg_plan"] if pair[1] not in appended
+        ] == merged["arg_plan"]
+        assert [
+            pair[1] for pair in record["arg_plan"][-3 - len(appended) : -3]
+        ] == list(appended)
+        assert record["logical"] == {**merged["logical"], **{n: n for n in appended}}
+        assert set(record["logical"].values()) == (
+            set(loader.PREFILL_LOGICAL_TENSORS) | set(loader.PREFILL_LOGICAL_SCALARS)
+        ) - BLACKWELL_ONLY_LOGICAL - (
+            set(POOL_LOGICAL + ROUNDING_LOGICAL) - set(appended)
         )
         assert record["select_rule"]["kind"] == "prefill_flags"
         assert set(record["select_rule"]) == {
             "kind",
             *loader.PREFILL_FLAGS,
             *((loader.PREFILL_SPLIT_FLAG,) if split else ()),
+            *(("use_output_state_indices",) if appended else ()),
         }
         assert record["select_rule"]["store_final_state"] is True
         assert {flag: record["build"][flag] for flag in loader.PREFILL_FLAGS} == {

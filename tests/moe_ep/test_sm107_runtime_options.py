@@ -64,9 +64,9 @@ def test_genphase_grid_order_and_fixed_geometry(kind):
     )
     defaults = pkg.sm107_candidates(kind, kernel_variant="genphase")
     has_n64 = kind in ("mxfp8_e4m3", "mxfp4_mxfp8")
-    assert len(defaults) == (11 if has_n64 else 8)
+    assert len(defaults) == (15 if has_n64 else 12)
     assert len({tuple(sorted(c.items())) for c in defaults}) == len(defaults)
-    assert len(candidates) == (19 if has_n64 else 16)
+    assert len(candidates) == (27 if has_n64 else 24)
     assert [c for c in candidates if not c["reduce_topk_in_kernel"]] == defaults
     assert [
         dict(c, reduce_topk_in_kernel=False)
@@ -134,19 +134,26 @@ def test_genphase_tuner_exposes_only_admitted_n64_candidates(kind):
 @pytest.mark.parametrize("world", [1, 2, 4, 8])
 @pytest.mark.parametrize(
     "kind, cluster",
-    [("mxfp8_e4m3", (2, 1)), ("mxfp8_e4m3", (4, 1)), ("mxfp4_mxfp8", (4, 1))],
+    [
+        ("mxfp8_e4m3", (2, 1)),
+        ("mxfp8_e4m3", (4, 1)),
+        ("mxfp4_mxfp8", (4, 1)),
+        ("nvfp4", (4, 1)),
+    ],
 )
 def test_genphase_n64_multirank_schedule_admission(world, kind, cluster):
     cfg = _config(
         world_size=world,
         quant_kind=kind,
-        mma_tiler_mnk=(256, 64, 128),
+        mma_tiler_mnk=(256, 64, 256 if kind == "nvfp4" else 128),
         cluster_shape_mn=cluster,
         fc2_tma_stages=1,
         epi_flag_batches=(1, 4),
         work_id_mode="atomic_counter",
     )
     assert pkg.is_valid_sm107({"schedule_policy": ("grouped", None)}, cfg)
+    decode = {"schedule_policy": ("decode", None)}
+    assert pkg.is_valid_sm107(decode, cfg) is (world == 1 or cluster == (4, 1))
     for hint in (None, 1):
         phase = {"schedule_policy": ("phase_interleave", hint)}
         if world == 1:
@@ -157,8 +164,33 @@ def test_genphase_n64_multirank_schedule_admission(world, kind, cluster):
             )
         else:
             assert not pkg.is_valid_sm107(phase, cfg)
-            with pytest.raises(ValueError, match="N64 .* requires grouped scheduling"):
+            with pytest.raises(ValueError, match="N64 requires grouped scheduling"):
                 dataclasses.replace(cfg, **phase)
+
+
+@pytest.mark.parametrize("kind", ["mxfp4", "mxfp8_e5m2"])
+def test_genphase_n64_extra_formats_require_uniform_decode(kind):
+    cfg = _config(world_size=2, quant_kind=kind)
+    tiler = (256, 64, 2 * cfg.instruction_k)
+    knobs = dict(mma_tiler_mnk=tiler, fc2_tma_stages=1, work_id_mode="atomic_counter")
+    decode = dict(knobs, schedule_policy=("decode", None))
+    assert pkg.is_valid_sm107(decode, cfg)
+    assert not pkg.is_valid_sm107(knobs, cfg)
+    assert not pkg.is_valid_sm107(dict(decode, cluster_shape_mn=(2, 1)), cfg)
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_genphase_n64_decode_rejects_shared_fusion(world):
+    with pytest.raises(ValueError, match="shared experts requires tile N128 or N256"):
+        _config(
+            world_size=world,
+            quant_kind="mxfp8_e4m3",
+            mma_tiler_mnk=(256, 64, 128),
+            fc2_tma_stages=1,
+            work_id_mode="atomic_counter",
+            schedule_policy=("decode", None),
+            shared_expert=pkg.Sm107SharedExpertConfig(256),
+        )
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])

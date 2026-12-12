@@ -119,3 +119,8 @@ def main : IO Unit := do
     IO.println s!"attnsink {name} {(Attn.outputSink P).sexpr}"
     IO.println s!"attnsinklse2 {name} {Attn.lse2Sink P}"
     IO.println s!"attnsinklseE {name} {Attn.lseESink P}"
+  -- the explicit-key-set attention class (custom masks)
+  for (name, P) in attnMaskCases do
+    IO.println s!"attnmask {name} {(Attn.maskOutput P).sexpr}"
+  for (name, P) in attnRangesCases do
+    IO.println s!"attnr {name} {(AttnR.output P).sexpr}"

@@ -16,6 +16,7 @@ in the record spaces, the device check.
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import pytest
 import torch
@@ -39,7 +40,12 @@ from flashinfer.fused_moe import (
     SwiGLU,
 )
 from flashinfer.fused_moe.api import ALL_BACKEND_CONFIGS, _DEFAULT_BACKEND
-from flashinfer.fused_moe.batch_invariant.api_fp4 import MXFP4, NVFP4, MoEWeightsFp4
+from flashinfer.fused_moe.batch_invariant.api_fp4 import (
+    MXFP4,
+    MXFP4W8A,
+    NVFP4,
+    MoEWeightsFp4,
+)
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import (
     MOE_FP4_ARCHS,
     PAIRS,
@@ -70,10 +76,15 @@ _MX = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)
 _NVFP4_PTS = QuantConfig(
     weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4, per_token_scale=True
 )
-_QUANT = {NVFP4: _NVFP4, MXFP4: _MX}
+#: the mixed pair: MXFP4 experts, the canonical MXFP8 activation pack (quantized by the config's prepare_activations)
+_MIXED = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+_QUANT = {NVFP4: _NVFP4, MXFP4: _MX, MXFP4W8A: _MIXED}
 KEY = BatchInvariantFp4Runner.backend_key
-#: the twin tests run once per pair
+#: the twin tests of the fp4 pairs' bodies run once per fp4 pair; the backend's tests once per served pair
 each_pair = pytest.mark.parametrize("pair", (NVFP4, MXFP4), ids=("nvfp4", "mxfp4"))
+all_pairs = pytest.mark.parametrize(
+    "pair", (NVFP4, MXFP4, MXFP4W8A), ids=("nvfp4", "mxfp4", "mxfp4w8a")
+)
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
@@ -127,6 +138,38 @@ def _logits_pack(x, logits, bias=None, sf=None, pts=None) -> MoEActivationPack:
         routing_logits=logits,
         routing_bias=bias,
         per_token_scale=pts,
+    )
+
+
+def _act(pair, x):
+    """The pair's activation form of bf16 rows: the rows as given (the fp4 pairs: the class quantizes them in the op), or
+    the canonical MXFP8 pack of the mixed pair (``prepare_activations``, per token: slicing and quantizing commute)."""
+    if pair.mixed and not isinstance(x, tuple):
+        return BatchInvariantFp4Config.prepare_activations(x, quant=_QUANT[pair])
+    return (x, None) if not isinstance(x, tuple) else x
+
+
+def _lp(pair, x, logits, bias=None) -> MoEActivationPack:
+    xq, sf = _act(pair, x)
+    return _logits_pack(xq, logits, bias, sf)
+
+
+def _rp(pair, x, ids, weights, packed: bool = False) -> MoEActivationPack:
+    xq, sf = _act(pair, x)
+    if packed:
+        return MoEActivationPack(
+            xq,
+            sf,
+            topk_ids=ids.contiguous(),
+            topk_weights=weights.float().contiguous(),
+            routing_input_mode=RoutingInputMode.PackedPrecomputed,
+        )
+    return MoEActivationPack(
+        xq,
+        sf,
+        topk_ids=ids.contiguous(),
+        topk_weights=weights.contiguous(),
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
     )
 
 
@@ -228,8 +271,9 @@ def _unswizzle(pair, sf_flat, M, K):
 
 def test_backend_is_registered_and_never_a_default_candidate():
     """The fp4 config is a known backend of the layer, mapped to the fp4 runner, absent from the default candidates; the
-    runner serves the two pairs under one key (NVFP4 x NVFP4 with the per-tensor alphas and the per-token scale, MXFP4 x MXFP4
-    with the block scales alone), the three routing modes and every activation class of the layer for either pair."""
+    runner serves the three pairs under one key (NVFP4 x NVFP4 with the per-tensor alphas and the per-token scale, MXFP4 x
+    MXFP4 with the block scales alone, MXFP4 x MXFP8 with the MXFP8 activation pack), the three routing modes and every
+    activation class of the layer for every pair."""
     assert BatchInvariantFp4Config in ALL_BACKEND_CONFIGS
     assert _BACKEND_RUNNERS[BatchInvariantFp4Config] is BatchInvariantFp4Runner
     assert not any(
@@ -241,10 +285,17 @@ def test_backend_is_registered_and_never_a_default_candidate():
         if BatchInvariantFp4Config.supported(a)
     ] == [100, 103, 107]
     assert KEY == "batch_invariant_fp4" == BatchInvariantFp4Runner.backend_key
-    assert BatchInvariantFp4Runner.supported_quant_variants == (_NVFP4.pair, _MX.pair)
-    assert {_NVFP4.pair: NVFP4, _MX.pair: MXFP4} == PAIRS
-    assert NVFP4.scaled and not MXFP4.scaled and (NVFP4.block, MXFP4.block) == (16, 32)
-    for q in (_NVFP4, _MX):
+    assert BatchInvariantFp4Runner.supported_quant_variants == (
+        _NVFP4.pair,
+        _MX.pair,
+        _MIXED.pair,
+    )
+    assert {_NVFP4.pair: NVFP4, _MX.pair: MXFP4, _MIXED.pair: MXFP4W8A} == PAIRS
+    assert NVFP4.scaled and not MXFP4.scaled and not MXFP4W8A.scaled
+    assert (NVFP4.block, MXFP4.block, MXFP4W8A.block) == (16, 32, 32)
+    assert (NVFP4.act_fmt, MXFP4.act_fmt, MXFP4W8A.act_fmt) == ("fp4", "fp4", "mxfp8")
+    assert MXFP4W8A.mixed and not NVFP4.mixed and not MXFP4.mixed
+    for q in (_NVFP4, _MX, _MIXED):
         assert BatchInvariantFp4Runner.supports_quant(q)
         assert set(
             BatchInvariantFp4Runner.supported_activation_classes_by_quant[q.pair]
@@ -261,24 +312,148 @@ def test_backend_is_registered_and_never_a_default_candidate():
     assert repr(BatchInvariantFp4Config()) == "BatchInvariantFp4Config()"
 
 
+def test_grouped_gemm_fp4_refuses_the_mixed_pairs_chain():
+    """The fp4 grouped GEMM entry runs the fp4 pairs (packed fp4 activations): the mixed pair's chain is refused at the entry
+    with the pair's own entry named, as the fused entry refuses the pair's weights, before any operand is read."""
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import grouped_gemm_fp4
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue_mx import MxChain
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    z = torch.zeros(1, dtype=torch.uint8)
+    with pytest.raises(TypeError, match="api_mxfp4w8a.grouped_gemm_mxfp4w8a"):
+        grouped_gemm_fp4(
+            z, z, z, z, torch.zeros(1, dtype=torch.int32),
+            Knobs((128, 128), (1, 1), False, True, "m", 1),
+            MxChain("plain", "silu", "bf16", (), "mxfp4w8a"), "mxfp4w8a",
+        )  # fmt: skip
+
+
+def test_ranking_memo_is_forgotten_with_the_rankings():
+    """The fp4 dispatcher's ranking memo (`schedule_fp4._rank_grouped_fp4`) is built on the part's registered numbers: the
+    dense dispatcher's rank-cache clear (`register_capacity`'s) forgets it with the rankings."""
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import Mxfp4Chain
+    from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
+        _rank_grouped_fp4,
+        rank_grouped_fp4,
+    )
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    chain = Mxfp4Chain("glu", "silu", "bf16", ())
+    assert rank_grouped_fp4(
+        1, 1536, 2048, 128, chain, "mxfp4", 212, "sm_107", 3, n_active=8
+    )
+    assert _rank_grouped_fp4.cache_info().currsize
+    rank.cache_clear()
+    assert _rank_grouped_fp4.cache_info().currsize == 0
+
+
+#: The records per GEMM the fp4 runner ranked for the autotuner before it took the backends' shared cap: the longer list the
+#: tests rank to show what the cap leaves out.
+FORMER_HEAD = 6
+
+
+def test_fp4_pairs_take_the_shared_record_cap_and_keep_the_pick(monkeypatch):
+    """The fp4 runner hands the autotuner the backends' shared number of ranked records per GEMM (``schedule.TOP_K``, read
+    through the runner's names: no second number, for either pair). The cap never moves the dispatcher's pick: over a spread
+    of shapes, token counts and both parts, for both pairs and both GEMMs' chains (the NVFP4 pair's per-token and static
+    intermediates), the first ranked record is the same at one record, at the shared cap and at the runner's former longer
+    head, and every record of the capped list is a record of the longer one (so every tactic of the capped product is a
+    tactic of the longer product)."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4, schedule, schedule_fp4
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import MoEWeightsFp4
+    from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
+        active_experts,
+        rank_grouped_fp4,
+        rows_per_expert,
+    )
+
+    class _Runner:
+        def __init__(self, pair):
+            self.pair = pair
+
+    per_gemm = BatchInvariantFp4Runner._records_per_gemm
+    assert per_gemm(_Runner(NVFP4)) == per_gemm(_Runner(MXFP4)) == schedule.TOP_K
+    assert schedule.TOP_K == runner_fp4._names.TOP_K < FORMER_HEAD
+    assert not hasattr(schedule_fp4, "TOP_K_FP4")
+    # the cap is the runtime binding of the shared constant: it follows the name the runner reads, for both pairs
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_fp4._names, "TOP_K", schedule.TOP_K + 2)
+        assert (
+            per_gemm(_Runner(NVFP4)) == per_gemm(_Runner(MXFP4)) == schedule.TOP_K + 2
+        )
+    assert per_gemm(_Runner(NVFP4)) == per_gemm(_Runner(MXFP4)) == schedule.TOP_K
+
+    checked = 0
+    for family, sms in (("sm_107", 212), ("sm_100", 148)):
+        for H, I, E, k in (
+            (256, 128, 16, 4),
+            (1024, 512, 64, 6),
+            (2048, 768, 128, 8),
+            (4096, 1536, 32, 2),
+            (7168, 2048, 256, 8),
+        ):
+            for pair, gated, act, intermediate in (
+                (NVFP4, True, "silu", "per_token"),
+                (NVFP4, False, "relu2", "per_token"),
+                (NVFP4, True, "silu", "static"),
+                (MXFP4, True, "silu", "per_token"),
+                (MXFP4, False, "relu2", "per_token"),
+            ):
+                w = MoEWeightsFp4(
+                    pair, None, None, None, None, H, I, gated, act, (), intermediate=intermediate
+                )  # fmt: skip
+                in1, in2 = pair.classes(H, I, family, gated)
+                n1 = 2 * I if gated else I
+                for T in (1, 2, 8, 64, 300, 512, 4096, 16384):
+                    rows, n_act = rows_per_expert(T, k, E), active_experts(T, k, E)
+                    for N, K, chain, in_fmt in (
+                        (n1, H, w.chain1, in1),
+                        (H, I, w.chain2, in2),
+                    ):
+                        lists = [
+                            rank_grouped_fp4(
+                                rows, N, K, E, chain, in_fmt, sms, family, cap, n_active=n_act
+                            )
+                            for cap in (1, schedule.TOP_K, FORMER_HEAD)
+                        ]  # fmt: skip
+                        one, capped, longer = lists
+                        where = (
+                            family,
+                            pair.name,
+                            H,
+                            I,
+                            E,
+                            k,
+                            gated,
+                            intermediate,
+                            T,
+                            N,
+                        )
+                        assert one and capped[0] == longer[0] == one[0], where
+                        assert len(capped) <= schedule.TOP_K, where
+                        assert set(capped) <= set(longer), where
+                        checked += 1
+    assert checked == 2 * 5 * 5 * 8 * 2
+
+
 def test_unserved_quant_pair_is_refused_and_names_the_served_pairs():
     """A quantization pair the fp4 backend does not serve: the layer's candidate filter skips the runner
     (``supports_quant``), and ``prepare_weights`` / ``prepare_activations`` / the runner's ``check_support`` raise the
-    mode's error naming the served pairs (no other pair, no sequencing note); both served pairs take bf16 rows as given."""
+    mode's error naming the served pairs (no other pair, no sequencing note); the fp4 pairs take bf16 rows as given."""
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
-    mixed = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
-    assert not BatchInvariantFp4Runner.supports_quant(mixed)
+    w4a16 = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16)
+    assert not BatchInvariantFp4Runner.supports_quant(w4a16)
     assert not BatchInvariantFp4Runner.supports_quant(QuantConfig())
     w1 = torch.zeros(2, 64, 64, dtype=torch.bfloat16)
     w2 = torch.zeros(2, 64, 32, dtype=torch.bfloat16)
     for call in (
-        lambda: BatchInvariantFp4Config.prepare_weights(w1, w2, quant=mixed),
-        lambda: BatchInvariantFp4Config.prepare_activations(w1[0], quant=mixed),
+        lambda: BatchInvariantFp4Config.prepare_weights(w1, w2, quant=w4a16),
+        lambda: BatchInvariantFp4Config.prepare_activations(w1[0], quant=w4a16),
         lambda: BatchInvariantFp4Runner(
             MoEConfig(
                 routing=RoutingConfig(num_experts=2, top_k=1),
-                quant=mixed,
+                quant=w4a16,
                 experts=ExpertConfig(intermediate_size=32),
                 backend=BackendOptions((BatchInvariantFp4Config(),)),
             ),
@@ -288,10 +463,11 @@ def test_unserved_quant_pair_is_refused_and_names_the_served_pairs():
         with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
             call()
         msg = str(excinfo.value)
-        assert "weight=MXFP4, activation=MXFP8" in msg
+        assert "weight=MXFP4, activation=BF16" in msg
         assert "NVFP4 x NVFP4" in msg and "MXFP4 x MXFP4" in msg
-        assert "and no other pair" in msg and KEY in msg and "PR" not in msg
-    # the default pair is NVFP4 x NVFP4; either pair takes the bf16 rows as given, no scale
+        assert "MXFP4 x MXFP8" in msg and "and no other pair" in msg
+        assert KEY in msg and "PR" not in msg
+    # the default pair is NVFP4 x NVFP4; either fp4 pair takes the bf16 rows as given, no scale
     x, sf = BatchInvariantFp4Config.prepare_activations(w1[0].float())
     assert x.dtype == torch.bfloat16 and sf is None
     x, sf = BatchInvariantFp4Config.prepare_activations(torch.zeros(2, 64), quant=_MX)
@@ -348,7 +524,7 @@ def test_prepare_weights_rejects_dimensions_that_disagree_with_the_weights(pair)
     assert not view_u["gated"] and view_u["gemm1_weights"].shape == (E, I, H // 2)
 
 
-@each_pair
+@all_pairs
 def test_fingerprint_dimensions_and_classes(pair):
     """``fingerprint("fused_moe_<pair>", ...)`` takes the geometry, the routing method, the activation and the architecture
     (the instruction class); the classes differ from the bf16 ones and the other pair's, between activations, between the
@@ -478,7 +654,7 @@ def test_fp4_chains_take_the_sfu_steps_where_the_chain_has_them():
     assert MoENvfp4Spec(64, 32, 2, 8).name == "moe.nvfp4.silu"
 
 
-@each_pair
+@all_pairs
 def test_shape_rules_accept_the_model_grid_and_raise_elsewhere(pair):
     """The complete acceptance rule of a pair's classes: the real-model geometries pass; shapes outside it raise the mode's
     error at weight preparation and at the op's entry, naming the limit; the class never routes a shape elsewhere."""
@@ -510,7 +686,7 @@ def test_shape_rules_accept_the_model_grid_and_raise_elsewhere(pair):
         ((2048, 768, 8, 9), "top_k"),
         ((2048, 768, 128, 17), "top_k"),
         ((2048, 768, 128, 0), "top_k"),
-        ((4096, 64, 8), "unsplit"),
+        ((65536, 32, 1), "unsplit"),
     ):
         with pytest.raises(BatchInvariantUnsupportedError, match=why):
             check_shape_fp4(pair, *args)
@@ -813,7 +989,7 @@ def test_dispatcher_picks_are_members_of_the_space(pair, family, sm_count):
                     assert all(c.tile_m == 128 for c in ranked)
 
 
-@each_pair
+@all_pairs
 def test_unsupported_device_raises_before_any_kernel(pair):
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
@@ -825,8 +1001,9 @@ def test_unsupported_device_raises_before_any_kernel(pair):
     assert pair.cls in str(excinfo.value) and "cpu" in str(excinfo.value)
 
 
-def test_mx_pair_refuses_the_per_token_flag_and_the_static_class():
-    """The MX pair carries no per-token scale and no static-intermediate class (both are the NVFP4 pair's): the flag and the
+@pytest.mark.parametrize("_MX", (_MX, _MIXED), ids=("mxfp4", "mxfp4w8a"))
+def test_mx_pair_refuses_the_per_token_flag_and_the_static_class(_MX):
+    """The MX pairs carry no per-token scale and no static-intermediate class (both are the NVFP4 pair's): the flag and the
     static config are refused at support, the static weights at preparation."""
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
@@ -836,9 +1013,7 @@ def test_mx_pair_refuses_the_per_token_flag_and_the_static_class():
             64,
             256,
             quant=QuantConfig(
-                weight=QuantFormat.MXFP4,
-                activation=QuantFormat.MXFP4,
-                per_token_scale=True,
+                weight=_MX.weight, activation=_MX.activation, per_token_scale=True
             ),
         ),
         torch.device("cpu"),
@@ -867,6 +1042,25 @@ def test_mx_pair_refuses_the_per_token_flag_and_the_static_class():
         BatchInvariantFp4Config.prepare_weights(
             w1, w2, quant=_MX, intermediate_scales=torch.ones(2)
         )
+    if _MX.pair == _MIXED.pair:
+        # the MXFP8 pack has one layout: the swizzled flag names a layout the pair does not take (refused at support)
+        runner = BatchInvariantFp4Runner(
+            _config(
+                8,
+                64,
+                256,
+                quant=QuantConfig(
+                    weight=_MX.weight,
+                    activation=_MX.activation,
+                    swizzled_scale_factors=True,
+                ),
+            ),
+            torch.device("cpu"),
+        )
+        with pytest.raises(
+            BatchInvariantUnsupportedError, match="swizzled_scale_factors=True"
+        ):
+            runner._check_support()
 
 
 # ----------------------------------------------------------------------------- GPU
@@ -1607,18 +1801,20 @@ def test_pdl_chain_alternating_inputs_give_each_call_its_own_bits(pair, body):
 
 
 @needs_device
-@pytest.mark.parametrize("which", ["nvfp4", "nvfp4_static", "mxfp4"])
+@pytest.mark.parametrize("which", ["nvfp4", "nvfp4_static", "mxfp4", "mxfp4w8a"])
 def test_op_constants_first_made_under_graph_capture_are_not_cached(which):
     """The op's cached constants (the recipe's inverse base scale, the unread scale-byte and per-token placeholders) first
     materialised while a CUDA graph is being captured are graph-pool allocations whose fill runs only at replay: they serve
     that capture alone and are never cached, so an eager call after the capture and before any replay gives the bits of an
     eager call before it, and the replay gives them too; through the layer, both pairs and the static class."""
-    from flashinfer.fused_moe.batch_invariant import api_fp4
+    from flashinfer.fused_moe.batch_invariant import api_fp4, runner_fp4
 
     T, k, H, I, E = 48, 4, 256, 128, 8
     x, logits, w1, w2 = _problem(T, k, H, I, E, seed=61)
     if which == "mxfp4":
         layer, W = _layer(k, E, I, quant=_MX), _weights(w1, w2, quant=_MX)
+    elif which == "mxfp4w8a":
+        layer, W = _layer(k, E, I, quant=_MIXED), _weights(w1, w2, quant=_MIXED)
     elif which == "nvfp4":
         layer, W = _layer(k, E, I), _weights(w1, w2)
     else:
@@ -1630,10 +1826,16 @@ def test_op_constants_first_made_under_graph_capture_are_not_cached(which):
                 w1, w2, activation=_SWIGLU, intermediate="static"
             ),
         )
-    act = _logits_pack(x, logits)
+    act = _lp(MXFP4W8A if which == "mxfp4w8a" else NVFP4, x, logits)
     ref = bits(layer(act, W))  # eager: the compile, the winner, the constants cached
     torch.cuda.synchronize()
-    caches = (api_fp4._GS_INV, api_fp4._DUMMY_SF, api_fp4._UNIT)
+    caches = (
+        api_fp4._GS_INV,
+        api_fp4._DUMMY_SF,
+        api_fp4._UNIT,
+        runner_fp4._NO_SF,
+        runner_fp4._NO_PTS,
+    )
     for c in caches:
         c.clear()
     stream = torch.cuda.Stream()
@@ -1653,7 +1855,7 @@ def test_op_constants_first_made_under_graph_capture_are_not_cached(which):
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_packed_f32_weights_are_rounded_by_the_combine(pair):
     """The packed pre-routed form takes f32 weights that are not bf16 values and rounds them in the combine (the packed word's
     convention, no host pass): the output equals the same pack given the caller-rounded weights, and the unpacked form given
@@ -1667,17 +1869,17 @@ def test_packed_f32_weights_are_rounded_by_the_combine(pair):
         weights.float() * (1.0 + 2.0**-12)
     ).cuda()  # not bf16 values: the rounding is real work
     assert not torch.equal(raw.to(torch.bfloat16).float(), raw)
-    out_raw = layer(_routed_pack(x, ids.cuda(), raw, packed=True), W)
+    out_raw = layer(_rp(pair, x, ids.cuda(), raw, packed=True), W)
     out_rounded = layer(
-        _routed_pack(x, ids.cuda(), raw.to(torch.bfloat16), packed=True), W
+        _rp(pair, x, ids.cuda(), raw.to(torch.bfloat16), packed=True), W
     )
-    out_unpacked = layer(_routed_pack(x, ids.cuda(), raw.to(torch.bfloat16)), W)
+    out_unpacked = layer(_rp(pair, x, ids.cuda(), raw.to(torch.bfloat16)), W)
     assert torch.equal(bits(out_raw), bits(out_rounded))
     assert torch.equal(bits(out_raw), bits(out_unpacked))
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_rounding_flag_is_bound_to_the_pack_not_the_runner(pair):
     """The packed form's weight rounding is a property of the packed inputs (the bf16 runner's rule): two packs of different
     forms packed in turn -- the packed form with f32 weights that are not bf16 values, then the unpacked form with the same
@@ -1690,8 +1892,8 @@ def test_rounding_flag_is_bound_to_the_pack_not_the_runner(pair):
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     raw = (weights.float() * (1.0 + 2.0**-12)).cuda()
     assert not torch.equal(raw.to(torch.bfloat16).float(), raw)
-    packed_act = _routed_pack(x, ids.cuda(), raw, packed=True)
-    unpacked_act = _routed_pack(x, ids.cuda(), raw)
+    packed_act = _rp(pair, x, ids.cuda(), raw, packed=True)
+    unpacked_act = _rp(pair, x, ids.cuda(), raw)
     ref_packed = bits(layer(packed_act, W))
     ref_unpacked = bits(layer(unpacked_act, W))
     assert not torch.equal(ref_packed, ref_unpacked)  # the rounding is real work
@@ -1712,24 +1914,27 @@ def test_rounding_flag_is_bound_to_the_pack_not_the_runner(pair):
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_three_routing_modes_agree_and_runs_are_deterministic(pair):
     T, k, H, I, E = 257, 8, 1024, 512, 128
     x, logits, w1, w2 = _problem(T, k, H, I, E, seed=3)
     layer = _layer(k, E, I, quant=_QUANT[pair])
     W = _weights(w1, w2, quant=_QUANT[pair])
-    out_l = layer(_logits_pack(x, logits), W)
+    out_l = layer(_lp(pair, x, logits), W)
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
-    out_u = layer(_routed_pack(x, ids.cuda(), weights.cuda()), W)
+    out_u = layer(_rp(pair, x, ids.cuda(), weights.cuda()), W)
     assert torch.equal(bits(out_l), bits(out_u))
     w16 = weights.to(torch.bfloat16)
-    out_u16 = layer(_routed_pack(x, ids.cuda(), w16.cuda()), W)
-    out_p = layer(_routed_pack(x, ids.cuda(), w16.cuda(), packed=True), W)
+    out_u16 = layer(_rp(pair, x, ids.cuda(), w16.cuda()), W)
+    out_p = layer(_rp(pair, x, ids.cuda(), w16.cuda(), packed=True), W)
     assert torch.equal(bits(out_u16), bits(out_p))
     for _ in range(3):
-        assert torch.equal(bits(layer(_logits_pack(x, logits), W)), bits(out_l))
+        assert torch.equal(bits(layer(_lp(pair, x, logits), W)), bits(out_l))
     stream = torch.cuda.Stream()
-    pack = _logits_pack(x, logits)
+    pack = _lp(pair, x, logits)
+    stream.wait_stream(
+        torch.cuda.current_stream()
+    )  # the pack's quantization ran on the current stream
     with torch.cuda.stream(stream):
         layer(pack, W)
         graph = torch.cuda.CUDAGraph()
@@ -1744,7 +1949,7 @@ def test_three_routing_modes_agree_and_runs_are_deterministic(pair):
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_graphs_captured_at_two_token_counts_and_two_routing_modes_replay_interleaved(
     pair,
 ):
@@ -1760,8 +1965,8 @@ def test_graphs_captured_at_two_token_counts_and_two_routing_modes_replay_interl
         if W is None:
             W = _weights(w1, w2, quant=_QUANT[pair])
         ids, wts = _reference_route(logits, k, RoutingMethodType.Renormalize)
-        cases[(name, "logits")] = _logits_pack(x, logits)
-        cases[(name, "routed")] = _routed_pack(x, ids.cuda(), wts.cuda())
+        cases[(name, "logits")] = _lp(pair, x, logits)
+        cases[(name, "routed")] = _rp(pair, x, ids.cuda(), wts.cuda())
     ref = {
         key: bits(layer(act, W)) for key, act in cases.items()
     }  # eager: the compile, the winners, the constants
@@ -1809,7 +2014,7 @@ def test_graphs_captured_at_two_token_counts_and_two_routing_modes_replay_interl
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_layer_fused_routing_at_small_t_matches_prerouted_routing(pair):
     """From logits at a small token count the runner routes and plans in one launch; the output equals the pre-routed modes'
     (the same ids and weights from ``route``) bit for bit, and the op given the fused plan equals the op planning itself."""
@@ -1823,21 +2028,31 @@ def test_layer_fused_routing_at_small_t_matches_prerouted_routing(pair):
         _layer(k, E, I, quant=_QUANT[pair]),
         _weights(w1, w2, quant=_QUANT[pair]),
     )
-    out = layer(_logits_pack(x, logits), W_pack)
+    out = layer(_lp(pair, x, logits), W_pack)
     ids, wts = api.route(logits, k, S.SOFTMAX_RENORM)
-    out2 = layer(_routed_pack(x, ids, wts), W_pack)
+    out2 = layer(_rp(pair, x, ids, wts), W_pack)
     assert torch.equal(bits(out), bits(out2))
     W = _weights_of(W_pack)
     ids3, wts3, *plan = A.route_plan_dual(logits, k, S.SOFTMAX_RENORM)
-    out3 = A.fused_moe_fp4(x, ids3, wts3, W, plan=tuple(plan))
-    out4 = A.fused_moe_fp4(x, ids, wts, W)
-    assert torch.equal(bits(out3), bits(out)) and torch.equal(bits(out4), bits(out))
-    with pytest.raises(ValueError):
-        A.fused_moe_fp4(x, ids3, wts3, W, path="padded", plan=tuple(plan))
+    if pair.mixed:
+        from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import fused_moe_mxfp4w8a
+
+        xin = _act(pair, x)
+        out3 = fused_moe_mxfp4w8a(xin, ids3, wts3, W, plan=tuple(plan), path="dense")
+        out4 = fused_moe_mxfp4w8a(xin, ids, wts, W)
+        assert torch.equal(bits(out3), bits(out)) and torch.equal(bits(out4), bits(out))
+        with pytest.raises(ValueError):
+            fused_moe_mxfp4w8a(xin, ids3, wts3, W, path="padded", plan=tuple(plan))
+    else:
+        out3 = A.fused_moe_fp4(x, ids3, wts3, W, plan=tuple(plan))
+        out4 = A.fused_moe_fp4(x, ids, wts, W)
+        assert torch.equal(bits(out3), bits(out)) and torch.equal(bits(out4), bits(out))
+        with pytest.raises(ValueError):
+            A.fused_moe_fp4(x, ids3, wts3, W, path="padded", plan=tuple(plan))
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_batch_permutation_and_subbatch_invariance(pair):
     """A token's bits do not depend on the batch size, its position, its neighbours or the expert loads the other tokens
     create: prefixes, permutations, sub-batches, one token alone, and a hot expert group around a probe token (groups spanning
@@ -1846,30 +2061,31 @@ def test_batch_permutation_and_subbatch_invariance(pair):
     x, logits, w1, w2 = _problem(T, k, H, I, E, seed=4)
     layer = _layer(k, E, I, quant=_QUANT[pair])
     W = _weights(w1, w2, quant=_QUANT[pair])
-    full = bits(layer(_logits_pack(x, logits), W))
+    full = bits(layer(_lp(pair, x, logits), W))
     for n in (1, 2, 7, 64, 200, 333):
-        assert torch.equal(bits(layer(_logits_pack(x[:n], logits[:n]), W)), full[:n]), n
+        assert torch.equal(bits(layer(_lp(pair, x[:n], logits[:n]), W)), full[:n]), n
     perm = torch.randperm(T, generator=torch.Generator().manual_seed(5)).cuda()
     assert torch.equal(
-        bits(layer(_logits_pack(x[perm].contiguous(), logits[perm].contiguous()), W)),
+        bits(layer(_lp(pair, x[perm].contiguous(), logits[perm].contiguous()), W)),
         full[perm],
     )
     for n in (1, 7, 64, 200):
         idx = torch.randperm(T, generator=torch.Generator().manual_seed(n))[:n].cuda()
         assert torch.equal(
-            bits(layer(_logits_pack(x[idx].contiguous(), logits[idx].contiguous()), W)),
+            bits(layer(_lp(pair, x[idx].contiguous(), logits[idx].contiguous()), W)),
             full[idx],
         ), n
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     ids, weights = ids.cuda(), weights.cuda()
-    base = bits(layer(_routed_pack(x, ids, weights), W))
+    base = bits(layer(_rp(pair, x, ids, weights), W))
     g = torch.Generator().manual_seed(6)
     x_extra = (torch.randn(556, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     w_extra = torch.rand(556, k, generator=g).cuda()
     for t in (0, T // 2, T - 1):
         hot = ids[t : t + 1].expand(556, k).contiguous()
         out = layer(
-            _routed_pack(
+            _rp(
+                pair,
                 torch.cat([x[t : t + 1], x_extra]),
                 torch.cat([ids[t : t + 1], hot]),
                 torch.cat([weights[t : t + 1], w_extra]),
@@ -1889,7 +2105,8 @@ def test_batch_permutation_and_subbatch_invariance(pair):
             .contiguous()
         )
         out = layer(
-            _routed_pack(
+            _rp(
+                pair,
                 torch.cat([x[t : t + 1], x_extra]),
                 torch.cat([ids[t : t + 1], others]),
                 torch.cat([weights[t : t + 1], w_extra]),
@@ -1908,13 +2125,14 @@ def test_every_tactic_computes_the_class_and_autotuning_keeps_the_bits(pair, T):
     list is the ranking's product in rank order, the tactic round-trips its record (the swapped-record and gather flags
     included: at decode the ranking leads with the swapped body's records), and autotuning keeps the bits."""
     from flashinfer.autotuner import autotune
+    from flashinfer.fused_moe.batch_invariant import runner_fp4
     from flashinfer.fused_moe.batch_invariant.runner_fp4 import (
         _configs_from_tactic_fp4,
         _tactic_fp4,
     )
+    from flashinfer.fused_moe.batch_invariant.schedule import TOP_K, tuned_head
     from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
         GATHER_TILE_N,
-        TOP_K_FP4,
         rows_per_expert,
         token_tile_default,
     )
@@ -1929,12 +2147,17 @@ def test_every_tactic_computes_the_class_and_autotuning_keeps_the_bits(pair, T):
     ref = bits(layer(pack, W))
     inputs = runner.pack_inputs(pack, W)
     tactics = runner.get_valid_tactics(inputs, None)
-    # GEMM1's list carries the structural rule's gather twin beside its box record (one more than the ranking's head)
-    assert 1 <= len(tactics) <= TOP_K_FP4 * (TOP_K_FP4 + 1) and len(
-        set(tactics)
-    ) == len(tactics)
+    # GEMM1's list carries the structural rule's gather twin beside its box record (one more than the ranking's head); the
+    # head is the backends' shared cap, for either pair
+    cap = runner._records_per_gemm()
+    assert cap == TOP_K
+    assert 1 <= len(tactics) <= cap * (cap + 1) and len(set(tactics)) == len(tactics)
     r1, r2 = runner._ranked(T, H, runner._scatter_launch(x))
-    assert tactics == [_tactic_fp4(c1, c2) for c1 in r1 for c2 in r2]
+    assert len([c for c in r1 if not c.gather_a]) <= cap and len(r2) <= cap
+    # the list: GEMM1's ranked records x GEMM2's tuned ones (the records of its best-ranked compiled objects)
+    t1, t2 = runner._tuned_records(T, H, runner._scatter_launch(x))
+    assert t1 == r1 and t2 == tuned_head(r2)
+    assert tactics == [_tactic_fp4(c1, c2) for c1 in t1 for c2 in t2]
     c1, c2 = _configs_from_tactic_fp4(tactics[0])
     assert _tactic_fp4(c1, c2) == tactics[0] and (c1, c2) == (r1[0], r2[0])
     # the box head, then the structural rule's gather twin of the narrow swapped tile (a pre-quantized input; every MX input)
@@ -1949,15 +2172,78 @@ def test_every_tactic_computes_the_class_and_autotuning_keeps_the_bits(pair, T):
     assert runner._scatter_launch(x) == (not pair.scaled)
     g1 = dataclasses.replace(box[0], gather_a=True)
     assert _configs_from_tactic_fp4(_tactic_fp4(g1, c2)) == (g1, c2)
-    assert len(tactics[0]) == 16
+    assert len(tactics[0]) == 2 * runner_fp4.TACTIC_FIELDS
     if token_tile_default(rows_per_expert(T, k, E)) is not None:
         assert c1.swap_ab and c2.swap_ab, (T, c1.describe(), c2.describe())
     for t in tactics:
         out = runner.forward(runner.pack_inputs(pack, W), tactic=t)
         assert torch.equal(bits(out), ref), t
+    layer.reset_winner()
     with autotune(True):
         assert torch.equal(bits(layer(pack, W)), ref)
     assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+@each_pair
+@pytest.mark.parametrize("T", [300, 8], ids=["mid", "decode"])
+def test_tactics_beyond_the_record_cap_still_replay(pair, T):
+    """A tactic of the runner's former longer head that the capped list no longer hands the autotuner (a winner tuned or
+    written down under the longer list) keeps its meaning: it decodes to its records and replays with the class's bits
+    through ``runner.forward`` and as the layer's cached winner; the capped list's box-form tactics are a part of the
+    longer product."""
+    from flashinfer.autotuner import autotune
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import MoEWeightsFp4
+    from flashinfer.fused_moe.batch_invariant.runner_fp4 import (
+        _configs_from_tactic_fp4,
+        _tactic_fp4,
+    )
+    from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
+        active_experts,
+        rank_grouped_fp4,
+        rows_per_expert,
+    )
+
+    k, H, I, E = 6, 1024, 512, 64
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=7)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    runner = layer.runners[0]
+    pack = _logits_pack(x, logits)
+    ref = bits(layer(pack, W))
+    listed = runner.get_valid_tactics(runner.pack_inputs(pack, W), None)
+    a = runner._activation()
+    sm_count, family = runner._part
+    w = MoEWeightsFp4(
+        pair, None, None, None, None, H, I, a.gated, a.act, a.params, intermediate=runner._intermediate
+    )  # fmt: skip
+    in1, in2 = pair.classes(H, I, family, a.gated)
+    rows, n_act = rows_per_expert(T, k, E), active_experts(T, k, E)
+    n1 = 2 * I if a.gated else I
+    long1 = rank_grouped_fp4(
+        rows, n1, H, E, w.chain1, in1, sm_count, family, FORMER_HEAD, n_active=n_act
+    )
+    long2 = rank_grouped_fp4(
+        rows, H, I, E, w.chain2, in2, sm_count, family, FORMER_HEAD, n_active=n_act
+    )
+    longer = [_tactic_fp4(c1, c2) for c1 in long1 for c2 in long2]
+    box = [t for t in listed if not t[7]]  # the capped list's box-form tactics
+    assert box and set(box) <= set(longer) and box[0] == longer[0]
+    beyond = [t for t in longer if t not in listed]
+    assert beyond, "the longer head holds records past the cap at this shape"
+    for t in beyond:
+        c1, c2 = _configs_from_tactic_fp4(t)
+        assert _tactic_fp4(c1, c2) == t
+        out = runner.forward(runner.pack_inputs(pack, W), tactic=t)
+        assert torch.equal(bits(out), ref), t
+    layer.reset_winner()
+    with autotune(True):
+        assert torch.equal(bits(layer(pack, W)), ref)
+    (key, (winner, tactic)), *rest = layer._winners.items()
+    assert winner is runner and not rest and tuple(tactic) in set(listed)
+    for t in (beyond[0], beyond[-1]):
+        layer._winners[key] = (runner, t)
+        assert torch.equal(bits(layer(pack, W)), ref), t
 
 
 @needs_device
@@ -2461,7 +2747,8 @@ def test_instruction_classes_on_the_part(pair):
 
 
 @needs_device
-def test_routing_methods_from_logits_match_the_cpu_model():
+@all_pairs
+def test_routing_methods_from_logits_match_the_cpu_model(pair):
     from flashinfer.fused_moe.batch_invariant import reference as R
     from flashinfer.fused_moe.batch_invariant import spec as S
 
@@ -2482,7 +2769,7 @@ def test_routing_methods_from_logits_match_the_cpu_model():
         layer = MoELayer(
             MoEConfig(
                 routing=RoutingConfig(num_experts=E, top_k=k, method=method, **kwargs),
-                quant=_NVFP4,
+                quant=_QUANT[pair],
                 experts=ExpertConfig(intermediate_size=I),
                 activation=SwiGLU(),
                 backend=BackendOptions((BatchInvariantFp4Config(),)),
@@ -2490,9 +2777,9 @@ def test_routing_methods_from_logits_match_the_cpu_model():
             ),
             device=torch.device("cuda"),
         )
-        W = _weights(w1, w2)
+        W = _weights(w1, w2, quant=_QUANT[pair])
         b = bias if rm.bias else None
-        out = layer(_logits_pack(x, logits, b), W)
+        out = layer(_lp(pair, x, logits, b), W)
         ex, w = R.route_cpu(
             logits.cpu(),
             k,
@@ -2501,7 +2788,7 @@ def test_routing_methods_from_logits_match_the_cpu_model():
             1.75 if rm.scaled else None,
         )
         assert torch.equal(
-            bits(out), bits(layer(_routed_pack(x, ex.cuda(), w.cuda()), W))
+            bits(out), bits(layer(_rp(pair, x, ex.cuda(), w.cuda()), W))
         ), method
 
 
@@ -3014,6 +3301,7 @@ def test_static_class_through_the_layer_batch_invariance_graph_replay_and_pack_c
     perm = torch.randperm(T, generator=torch.Generator().manual_seed(44)).cuda()
     out_p = layer(_logits_pack(x[perm].contiguous(), logits[perm].contiguous()), pack)
     assert torch.equal(bits(out_p), bits(full[perm]))
+    layer.reset_winner()
     with autotune(True):
         assert torch.equal(bits(layer(_logits_pack(x, logits), pack)), bits(full))
     assert torch.equal(bits(layer(_logits_pack(x, logits), pack)), bits(full))
@@ -3380,7 +3668,7 @@ def test_misaligned_inputs_are_refused_with_the_alignment_named(pair):
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_prerouted_layer_builds_under_a_routing_term_the_logits_mode_refuses(pair):
     """Llama4 with ``top_k = 4`` (the from-logits method is the top-1 rule) and a DeepSeekV3 group shape outside the rule
     build on the fp4 backend as on the bf16 one: the pre-routed modes never consult the term, so both pre-routed forms give
@@ -3395,7 +3683,7 @@ def test_prerouted_layer_builds_under_a_routing_term_the_logits_mode_refuses(pai
     W = _weights(w1, w2, quant=quant)
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     ids, wb = ids.cuda(), weights.cuda().to(torch.bfloat16)
-    ref = bits(_layer(k, E, I, quant=quant)(_routed_pack(x, ids, wb), W))
+    ref = bits(_layer(k, E, I, quant=quant)(_rp(pair, x, ids, wb), W))
     for method, kw, what in (
         (RoutingMethodType.Llama4, {}, "top_k"),
         (RoutingMethodType.DeepSeekV3, dict(n_group=3, topk_group=2), "n_group"),
@@ -3411,13 +3699,13 @@ def test_prerouted_layer_builds_under_a_routing_term_the_logits_mode_refuses(pai
             device=torch.device("cuda"),
         )
         for packed in (False, True):
-            out = layer(_routed_pack(x, ids, wb, packed=packed), W)
+            out = layer(_rp(pair, x, ids, wb, packed=packed), W)
             assert torch.equal(bits(out), ref), (method, packed)
         with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
-            layer(_logits_pack(x, logits), W)
+            layer(_lp(pair, x, logits), W)
         assert what in str(excinfo.value) and pair.cls in str(excinfo.value)
         with pytest.raises(BatchInvariantUnsupportedError) as again:
-            layer(_logits_pack(x, logits), W)
+            layer(_lp(pair, x, logits), W)
         assert again.value is not excinfo.value
         assert str(again.value) == str(excinfo.value)
         kept = layer.runners[0]._logits_refusal
@@ -3949,7 +4237,7 @@ def test_linear_scale_source_names_the_gather_objects_and_is_refused_for_the_box
             get_compiled_swapped(box, chain, sf_src="linear")
 
 
-@each_pair
+@all_pairs
 def test_fingerprint_refuses_the_shapes_the_layer_refuses(pair):
     """``fingerprint("fused_moe_<pair>", ...)`` applies the class's complete shape rule after the alignment check: an expert
     weight shape the dense class would K-split (the layer refuses it) has no fingerprint, on either family; the bounds on
@@ -3960,15 +4248,24 @@ def test_fingerprint_refuses_the_shapes_the_layer_refuses(pair):
     for H, I, k, E in ((65536, 32, 1, 1), (8192, 64, 1, 4)):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="unsplit"):
             check_shape_fp4(pair, H, I, E, k)
-        for arch in ("sm_100", "sm_107"):
+        # the mixed pair's SM100 / SM103 class refuses these intermediate sizes at its 128-element granule first
+        archs = ("sm_107",) if pair.mixed else ("sm_100", "sm_107")
+        for arch in archs:
             with pytest.raises(bi.BatchInvariantUnsupportedError, match="unsplit") as e:
                 bi.fingerprint(op, H=H, I=I, top_k=k, num_experts=E, arch=arch)
             assert pair.cls in str(e.value)
+        if pair.mixed:
+            with pytest.raises(ValueError, match="multiple of 128"):
+                bi.fingerprint(op, H=H, I=I, top_k=k, num_experts=E, arch="sm_100")
     with pytest.raises(ValueError, match="top_k"):
         bi.fingerprint(op, H=2048, I=768, top_k=17, num_experts=128, arch="sm_107")
     with pytest.raises(ValueError, match="num_experts"):
         bi.fingerprint(op, H=2048, I=768, top_k=1, num_experts=1025, arch="sm_107")
-    pins = {"nvfp4": "moe-597946a0417ed788", "mxfp4": "moe-e69167a89fd7e380"}
+    pins = {
+        "nvfp4": "moe-597946a0417ed788",
+        "mxfp4": "moe-e69167a89fd7e380",
+        "mxfp4w8a": "moe-d052e19078f8166f",
+    }
     assert (
         bi.fingerprint(op, H=2048, I=768, top_k=8, num_experts=128, arch="sm_107")
         == pins[pair.name]
@@ -4003,7 +4300,7 @@ def test_fingerprint_applies_the_runners_llama4_top1_rule():
 
 def test_tactic_and_plan_lengths_follow_the_record_and_plan_builders():
     """``TACTIC_FIELDS`` is the scalar count ``_tactic_fp4`` writes per record (its inverse round-trips both records, the
-    swapped and gather flags included) and ``_PLAN_LEN`` the number of plan tensors ``permute_plan_dual`` returns --
+    swapped and gather flags and the k-block included) and ``_PLAN_LEN`` the number of plan tensors ``permute_plan_dual`` returns --
     ``route_plan_dual``'s outputs after the ids and weights, which ``pack_inputs`` appends by construction and ``forward``
     slices off."""
     import typing
@@ -4015,9 +4312,15 @@ def test_tactic_and_plan_lengths_follow_the_record_and_plan_builders():
         swapped_knobs_blockscaled,
     )
 
+    from flashinfer.fused_moe.batch_invariant.schedule_mxfp8 import swapped_knobs_mx
+
     dense, box = grouped_knobs_blockscaled()[0], swapped_knobs_blockscaled()[0]
     gather = gather_twins([box])[0]
-    for c1, c2 in ((dense, dense), (box, dense), (gather, box)):
+    staged = swapped_knobs_mx("mxfp4w8a_k64")[
+        0
+    ]  # the mixed pair's record carries its stage width
+    assert staged.k_block == 256
+    for c1, c2 in ((dense, dense), (box, dense), (gather, box), (staged, dense)):
         t = runner_fp4._tactic_fp4(c1, c2)
         assert len(t) == 2 * runner_fp4.TACTIC_FIELDS
         assert all(isinstance(v, (int, str)) for v in t)
@@ -4027,6 +4330,28 @@ def test_tactic_and_plan_lengths_follow_the_record_and_plan_builders():
     both = typing.get_args(typing.get_type_hints(api_fp4.route_plan_dual)["return"])
     assert len(both) == 2 + runner_fp4._PLAN_LEN
     assert api_fp4.route is api_fp4.__dict__["route"] and "route" in api_fp4.__all__
+
+
+def test_tactic_cache_key_carries_the_tag_and_an_older_tuple_is_refused():
+    """The fp4 runner's autotuner cache key ends with the tactic's versioned tag (``TACTIC_TAG``, as the shared runner
+    base's keys do), so a tactic persisted under an earlier tag is never read back; a tuple of another length (an earlier
+    tag's eight scalars per record) is refused by the decoder naming the expected length, never split at the wrong field."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4
+
+    r = _runner(_NVFP4)
+    extras = r._cache_key_extras()
+    assert extras[-1] == runner_fp4.BatchInvariantFp4Runner.TACTIC_TAG == "moe.fp4-v2"
+    assert extras[-4:-1] == (NVFP4.name, "per_token", "")
+    assert _runner(_MIXED)._cache_key_extras()[-4:-1] == (
+        MXFP4W8A.name,
+        "per_token",
+        "",
+    )
+    older = tuple(range(16))
+    with pytest.raises(ValueError, match="18 scalars"):
+        runner_fp4._configs_from_tactic_fp4(older)
+    with pytest.raises(ValueError, match="got 17"):
+        runner_fp4._configs_from_tactic_fp4(tuple(range(17)))
 
 
 def test_prepare_activations_follows_the_served_pairs_table(monkeypatch):
@@ -4042,6 +4367,13 @@ def test_prepare_activations_follows_the_served_pairs_table(monkeypatch):
         ref, ref_sf = pair.prepare_activations(x)
         assert out.dtype == torch.bfloat16 and sf is None and ref_sf is None
         assert torch.equal(out, ref)
+    if _supported:
+        # the mixed pair's form: the canonical MXFP8 pack (e4m3 rows, token-major UE8M0 scales), the pair's own
+        xq, sf = BatchInvariantFp4Config.prepare_activations(x.cuda(), quant=_MIXED)
+        ref, ref_sf = MXFP4W8A.prepare_activations(x.cuda())
+        assert xq.dtype == torch.float8_e4m3fn and tuple(sf.shape) == (3, 2)
+        assert torch.equal(xq.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(sf, ref_sf) and sf.dtype == torch.uint8
 
     class Fake:
         def prepare_activations(self, hidden_states):
@@ -4049,9 +4381,12 @@ def test_prepare_activations_follows_the_served_pairs_table(monkeypatch):
 
     monkeypatch.setitem(runner_fp4.PAIRS, _MX.pair, Fake())
     assert BatchInvariantFp4Config.prepare_activations(x, quant=_MX)[0] == "fake"
-    with pytest.raises(bi.BatchInvariantUnsupportedError):
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError,
+        match="serves NVFP4 x NVFP4, MXFP4 x MXFP4, MXFP4 x MXFP8",
+    ):
         BatchInvariantFp4Config.prepare_activations(
-            x, quant=QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+            x, quant=QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16)
         )
 
 
@@ -4067,7 +4402,7 @@ def _runner(quant, **experts) -> BatchInvariantFp4Runner:
     )
 
 
-@each_pair
+@all_pairs
 def test_shard_refusal_names_the_configured_pairs_class(pair):
     """An expert-parallel shard is refused by the runner's support check in the configured pair's class (the pair is known
     at that point; no fallback name); an unserved pair is refused as such, before the shard rule."""
@@ -4078,9 +4413,9 @@ def test_shard_refusal_names_the_configured_pairs_class(pair):
     msg = str(e.value)
     assert pair.cls in msg and "expert-parallel" in msg
     assert ("moe.mxfp4" if pair.scaled else "moe.nvfp4") not in msg
-    mixed = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+    w4a16 = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16)
     with pytest.raises(bi.BatchInvariantUnsupportedError) as e:
-        _runner(mixed, local_expert_offset=4, local_num_experts=4).check_support()
+        _runner(w4a16, local_expert_offset=4, local_num_experts=4).check_support()
     assert "does not serve" in str(e.value) and "expert-parallel" not in str(e.value)
 
 
@@ -4214,13 +4549,13 @@ def test_weight_view_names_its_intermediate_class_and_a_view_without_it_is_decli
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_weight_view_names_its_pair_and_a_view_without_it_is_declined(pair):
     """``prepare_weights`` writes the pair into the view (``quant``) for both pairs; the runner's candidate filter requires
     the key -- a view without it is declined, never read as the NVFP4 pair -- the runner driven directly refuses it with the
     mode's error naming the key, and the view reader takes no default; the other pair's view stays a refusal naming the
     pair (accepted by the filter, since no candidate of the layer serves it)."""
-    T, k, H, I, E = 8, 2, 128, 64, 4
+    T, k, H, I, E = 8, 2, 128, 128, 4
     x, logits, w1, w2 = _problem(T, k, H, I, E, seed=73)
     view = BatchInvariantFp4Config.prepare_weights(
         w1, w2, quant=_QUANT[pair], activation=_SWIGLU
@@ -4229,7 +4564,7 @@ def test_weight_view_names_its_pair_and_a_view_without_it_is_declined(pair):
     assert MoEWeightsFp4.prepare(pair, w1, w2).view()["quant"] == pair.name
     layer = _layer(k, E, I, quant=_QUANT[pair])
     runner = layer.runners[0]
-    act = _logits_pack(x, logits)
+    act = _lp(pair, x, logits)
     pack = MoEWeightPack({})
     pack.prepare_for(KEY, view)
     assert runner.accepts(act, pack)
@@ -4254,12 +4589,12 @@ def test_weight_view_names_its_pair_and_a_view_without_it_is_declined(pair):
     assert runner.accepts(act, other_pack)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="another pair") as e:
         runner.pack_inputs(act, other_pack)
-    assert pair.cls in str(e.value) and pair.name.upper() in str(e.value)
+    assert pair.cls in str(e.value) and _QUANT[pair].weight.name in str(e.value)
     assert torch.equal(bits(layer(act, pack)), ref)
 
 
 @needs_device
-@each_pair
+@all_pairs
 def test_prepare_weights_quantizes_one_expert_at_a_time_into_the_pack(pair):
     """The pack is preallocated and filled one expert at a time: the bits of the whole-tensor path (the interleave of every
     expert, each quantized into its own buffers, stacked), and a peak memory beyond the inputs bounded by the pack plus a
@@ -4466,6 +4801,7 @@ def test_gather_static_class_refuses_an_undersized_out_sf_before_any_launch(
     bound, and a caller's larger ``rows_sf`` without the larger buffer are refused before the kernel is fetched or
     launched; the exactly sized buffer runs and holds the fused op's scale bytes and codes, as does the fused op's own
     count with its buffer."""
+    from flashinfer.fused_moe.batch_invariant import api as bi_api
     from flashinfer.fused_moe.batch_invariant import api_fp4 as A
     from flashinfer.fused_moe.batch_invariant.blocks import compile as C
     from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
@@ -4504,6 +4840,7 @@ def test_gather_static_class_refuses_an_undersized_out_sf_before_any_launch(
         "get_compiled_swapped",
         lambda *a, **kw: fetched.append(a) or real(*a, **kw),
     )
+    bi_api.clear_kernel_cache()  # the launch handles keep a fetched kernel: the fetch is counted from a cleared cache
 
     def run(out_sf, **kw):
         return A.grouped_gemm_fp4(
@@ -4737,13 +5074,15 @@ def test_tuned_gather_winner_replayed_on_a_linear_pack_takes_the_box_form(pair):
         if can_implement_swapped_blockscaled(c, 2 * I, H, E, W.chain1, in1)
     )
     independent = _tactic_fp4(twin, runner._ranked(T, H)[1][0])
-    assert independent[7] and not independent[15]
+    c1_ind, c2_ind = _configs_from_tactic_fp4(independent)
+    assert c1_ind.gather_a and not c2_ind.gather_a
     replayed = gather + [independent]
     for t in replayed:
         out = runner.forward(runner.pack_inputs(actlin, W_pack), tactic=t)
         assert torch.equal(bits(out), ref), t
     # tuned on the 128x4 pack: the cached winner pinned to each gather record (the autotuner's own pick is timing's)
     # replays on the linear pack of the same layer
+    layer.reset_winner()
     with autotune(True):
         assert torch.equal(bits(layer(act128, W_pack)), ref)
     (key, (winner, tactic)), *rest = layer._winners.items()
@@ -4907,7 +5246,10 @@ def test_prequantized_128x4_buffers_carry_zero_pad_columns(pair):
         for line in readme.splitlines()
         if line.startswith("| `MoELayer` with `BatchInvariantFp4Config`")
     ]
-    assert len(rows) == 2 and all("pad columns" in r and "are zero" in r for r in rows)
+    # the fp4 pairs' rows state the caller's 128x4 buffer's zero pad columns; the mixed pair's row the quantizers' buffers'
+    assert len(rows) == 3 and all("pad columns" in r for r in rows)
+    assert all("are zero" in r for r in rows if "MXFP8 pair" not in r)
+    assert any("MXFP8 pair" in r and "zero pad columns" in r for r in rows)
     assert "pad columns are zero" in fused_moe_fp4.__doc__
     assert "pad columns zero" in BatchInvariantFp4Config.__doc__
     T, k, I, E = 37, 2, 64, 8
@@ -5058,7 +5400,7 @@ def test_op_constants_are_cached_per_indexed_device():
 
 
 @needs_device
-@pytest.mark.parametrize("which", ["nvfp4", "mxfp4", "static"])
+@pytest.mark.parametrize("which", ["nvfp4", "mxfp4", "static", "mxfp4w8a"])
 def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monkeypatch):
     """A layer whose first forward runs under CUDA-graph capture with the op's and the runner's constant caches empty
     (isolated from the eager reference's warm caches, so every constant of that capture is a device fill of its own:
@@ -5078,7 +5420,7 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
         .float()
         .cuda()
     )
-    quant = _MX if which == "mxfp4" else _NVFP4
+    quant = {"mxfp4": _MX, "mxfp4w8a": _MIXED}.get(which, _NVFP4)
 
     def make():
         backend = (
@@ -5110,7 +5452,7 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
         )
     else:
         W = _weights(w1, w2, quant=quant)
-    act = _logits_pack(x, logits, bias)
+    act = _lp(MXFP4W8A if which == "mxfp4w8a" else NVFP4, x, logits, bias)
     ref = bits(
         make()(act, W)
     )  # eager, never captured: the compile, the bits; the module caches warm
@@ -5118,7 +5460,8 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
     nan = float("nan")
     s = torch.cuda.Stream()
     # the op's constant caches and the runner's placeholder caches, warm from the reference; the constants an eager call of
-    # this class caches (the unread scale-byte atom is the static class's GEMM2's alone)
+    # this class caches (the unread scale-byte atom is the static class's GEMM2's alone; the mixed pair's op keeps no
+    # constant of its own, the runner's placeholders alone)
     caches = (
         (api_fp4, "_GS_INV"),
         (api_fp4, "_DUMMY_SF"),
@@ -5127,9 +5470,12 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
         (runner_fp4, "_NO_PTS"),
     )
     warm = {name: getattr(mod, name) for mod, name in caches}
-    filled = {"_GS_INV", "_UNIT", "_NO_SF", "_NO_PTS"} | (
-        {"_DUMMY_SF"} if which == "static" else set()
-    )
+    if which == "mxfp4w8a":
+        filled = {"_NO_SF", "_NO_PTS"}
+    else:
+        filled = {"_GS_INV", "_UNIT", "_NO_SF", "_NO_PTS"} | (
+            {"_DUMMY_SF"} if which == "static" else set()
+        )
     assert all(warm[name] for name in filled)
 
     def isolate():
@@ -5195,3 +5541,854 @@ def test_runner_first_used_under_graph_capture_gives_the_eager_bits(which, monke
     torch.cuda.synchronize()
     assert torch.equal(bits(out), ref)
     assert torch.equal(bits(warm_layer(act, W)), ref)
+
+
+def _finalize_cupti_between_sessions() -> None:
+    """With a CUDA 12 toolkit, a CUDA graph launch crashes in the driver once a process has opened several profiler
+    sessions that leave CUPTI attached between them (a plain torch graph does it too); a session that finalizes CUPTI when
+    it stops does not. The sessions of this file are short and many, so they ask the profiler for the teardown."""
+    cuda = torch.version.cuda
+    if cuda and int(cuda.split(".")[0]) == 12:
+        os.environ.setdefault("TEARDOWN_CUPTI", "1")
+
+
+def _fills(fn) -> int:
+    """The fill launches among the CUDA kernels of ``fn()`` (the profiler's view): a zero-fill or a host copy a form takes."""
+    from torch.profiler import ProfilerActivity, profile
+
+    _finalize_cupti_between_sessions()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    names = [
+        e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    return sum(1 for n in names if "Fill" in n or "fill" in n or "Memcpy" in n)
+
+
+def _capture(layer, act, W):
+    """The layer's forward captured in a CUDA graph on a side stream after one warm call there: ``(graph, out)``."""
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        layer(act, W)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        out = layer(act, W)
+    torch.cuda.synchronize()
+    return g, out
+
+
+@needs_device
+@all_pairs
+def test_layer_forward_captured_in_every_dispatcher_form(pair):
+    """The whole layer forward under CUDA-graph capture, from logits and pre-routed, at a decode and a mid token count: every
+    form the dispatcher picks there (the fp4 pairs: the swapped decode records with the gather form where the pair's input
+    scatters in a launch of its own, the grouped records at mid; the mixed pair: the dense packing of the swapped records at
+    decode, the padded packing of the grouped records at mid, the fused requantization on both) captures (no host sync, no
+    host-side read), replays the eager bits, two replays agree, and the replay's fill launches are the eager call's (the
+    constants host-built outside the capture: no fill of a constant, no host copy inside the graph; the forms' own
+    zero-fills are counted and pinned)."""
+    from flashinfer.fused_moe.batch_invariant.schedule_fp4 import gather_form_rule
+
+    # the fp4 pairs' ranking leads with the swapped records at a small decode shape; the mixed pair's does at a large
+    # model's decode shape (its swapped body's prologue term keeps the grouped records at the small one)
+    k, H, I, E = (8, 2048, 768, 128) if pair.mixed else (4, 256, 128, 16)
+    cases = (
+        (("decode", 16, 31), ("mid", 512, 32))
+        if pair.mixed
+        else (("decode", 4, 31), ("mid", 200, 32))
+    )
+    quant = _QUANT[pair]
+    layer = _layer(k, E, I, quant=quant)
+    W = None
+    forms = set()
+    for name, T, seed in cases:
+        x, logits, w1, w2 = _problem(T, k, H, I, E, seed=seed)
+        if W is None:
+            W = _weights(w1, w2, quant=quant)
+        ids, wts = _reference_route(logits, k, RoutingMethodType.Renormalize)
+        runner = layer.runners[0]
+        for mode, act in (
+            ("logits", _lp(pair, x, logits)),
+            ("routed", _rp(pair, x, ids.cuda(), wts.cuda())),
+        ):
+            ref = bits(layer(act, W))
+            inputs = runner.pack_inputs(act, W)
+            xq, sf = inputs[0], inputs[1]
+            if pair.mixed:
+                r1, r2 = runner._ranked(T, H)
+                form = runner._packing(T, H) + ("+swapped" if r1[0].swap_ab else "")
+            else:
+                gf = runner._gather_form(xq, sf)
+                r1, r2 = runner._ranked(T, H, gf)
+                c1 = gather_form_rule(r1[0], gf)
+                form = ("gather" if c1.gather_a else "box") + (
+                    "+swapped" if c1.swap_ab else ""
+                )
+            forms.add((name, form))
+            eager_fills = _fills(lambda: layer(act, W))
+            g, out = _capture(layer, act, W)
+            nan = float("nan")
+            try:
+                for _ in range(2):
+                    out.fill_(nan)
+                    g.replay()
+                    torch.cuda.synchronize()
+                    assert torch.equal(bits(out), ref), (pair.name, name, mode, form)
+                assert _fills(g.replay) == eager_fills, (pair.name, name, mode, form)
+            finally:
+                # End this case's captured-resource lifetime before another
+                # eager profile/capture cycle starts. Keep the replay assertions.
+                try:
+                    torch.cuda.synchronize()
+                finally:
+                    g.reset()
+            assert torch.equal(bits(layer(act, W)), ref)
+    # the forms the dispatcher picks at these shapes where the sm_107 ranking places them: the decode records swapped,
+    # the mid records grouped (another part's ranking is recorded, not asserted)
+    if _family() == "sm_107":
+        assert any(n == "decode" and "swapped" in f for n, f in forms), forms
+        assert any(n == "mid" and "swapped" not in f for n, f in forms), forms
+        if pair.mixed:
+            assert ("decode", "dense+swapped") in forms and (
+                "mid",
+                "padded",
+            ) in forms, forms
+
+
+@needs_device
+@all_pairs
+def test_tuned_tactic_captured_in_a_graph_replays_while_another_form_runs_eagerly(pair):
+    """A layer autotuned at a decode token count (``reset_winner`` first), its forward captured in a CUDA graph with the tuned
+    tactic: the same layer then serves another form eagerly -- the fp4 pairs a pre-quantized pack of the other scale layout
+    (the tuned gather winner replayed in its box form), the mixed pair a token count whose first picks run the other packing
+    -- and the graph replays unchanged (the tuned records, the eager bits) before, between and after those calls."""
+    from flashinfer.autotuner import autotune
+
+    k, H, I, E = 4, 256, 128, 16
+    quant = _QUANT[pair]
+    layer = _layer(k, E, I, quant=quant, tune_max=256)
+    T = 4
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=41)
+    W = _weights(w1, w2, quant=quant)
+    act = _lp(pair, x, logits)
+    layer.reset_winner()
+    with autotune(True):
+        layer(act, W)
+    ref = bits(layer(act, W))
+    g, out = _capture(layer, act, W)
+    out.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(out), ref)
+    if pair.mixed:
+        x2, logits2, _, _ = _problem(200, k, H, I, E, seed=42)
+        other = _lp(pair, x2, logits2)
+    else:
+        x4, sf, pts = _quantized(x, pair=pair)
+        rows = _unswizzle(
+            pair, sf, T, H
+        )  # the linear scale layout: the other pack form
+        other = MoEActivationPack(
+            x4, rows.contiguous(), routing_input_mode=RoutingInputMode.FromLogits,
+            routing_logits=logits, per_token_scale=pts if pair.scaled else None,
+        )  # fmt: skip
+        if pair.scaled:
+            layer = _layer(k, E, I, quant=_NVFP4_PTS, tune_max=256)
+            layer.reset_winner()
+            with autotune(True):
+                layer(act, W)
+            assert torch.equal(bits(layer(act, W)), ref)
+            g, out = _capture(layer, act, W)
+    ref_other = bits(layer(other, W))
+    with autotune(True):
+        assert torch.equal(bits(layer(other, W)), ref_other)
+    for _ in range(2):
+        out.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(out), ref)
+        assert torch.equal(bits(layer(other, W)), ref_other)
+    assert torch.equal(bits(layer(act, W)), ref)
+
+
+@needs_device
+@pytest.mark.parametrize("quant", [_NVFP4, _MIXED], ids=["nvfp4", "mxfp4w8a"])
+def test_forward_memoises_the_ranking_and_the_launch_handles(quant, monkeypatch):
+    """A forward after the first at a shape ranks nothing (the ranked lists are memoised per token count, hidden size and
+    gather form) and fetches no compiled object (the cached launch handles of the fp4 bodies); the activation term is
+    derived once; the bits are the same throughout."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as RF
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=77)
+    layer = _layer(k, E, I, quant=quant)
+    W = _weights(w1, w2, quant=quant)
+    runner = layer.runners[0]
+    pack = _lp(PAIRS[quant.pair], x, logits)
+    ref = bits(layer(pack, W))
+    assert runner._act is not None and runner._activation() is runner._act
+    api.clear_kernel_cache()
+    runner._picks.clear()
+    calls = []
+    name = "ranked_mx" if PAIRS[quant.pair].mixed else "rank_grouped_fp4"
+    real = getattr(RF._names, name)  # the dispatcher's ranking the runner's memo guards
+
+    def counted(*args, **kw):
+        calls.append(1)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(RF._names, name, counted)
+    assert torch.equal(bits(layer(pack, W)), ref)
+    handles = dict(api._HANDLES)
+    n = len(calls)
+    assert n >= 1 and len(handles) >= 2
+    assert torch.equal(bits(layer(pack, W)), ref)
+    assert len(calls) == n and handles == api._HANDLES
+
+
+@needs_device
+@pytest.mark.parametrize("quant", [_NVFP4, _MIXED], ids=["nvfp4", "mxfp4w8a"])
+def test_a_malformed_weight_view_is_refused_where_it_enters(quant):
+    """The launch runs on operands the pack validated, the weight view's tensors among them (the grouped entries' rules on
+    the weights; nothing else reads a view's tensors before the kernels do): a view with a scale buffer shorter than the weight's 128x4 layouts (the kernels would read past it), a weight of another dtype or (NVFP4) an alpha vector that is too short is refused by the layer
+    with a host error naming the view, and the well-formed view still gives its bits."""
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=79)
+    layer = _layer(k, E, I, quant=quant)
+    W = _weights(w1, w2, quant=quant)
+    pack = _lp(PAIRS[quant.pair], x, logits)
+    ref = bits(layer(pack, W))
+    view = W.get_view(KEY)
+    sf2 = view["gemm2_weights_scale"]
+    cases = [
+        (
+            "gemm2_weights_scale",
+            sf2.reshape(-1)[: sf2.numel() // 2].clone(),
+            ValueError,
+        ),
+        ("gemm1_weights", view["gemm1_weights"].view(torch.int8), TypeError),
+    ]
+    if quant is _NVFP4:
+        cases.append(
+            (
+                "gemm1_alpha",
+                view["gemm1_alpha"].reshape(-1)[: E - 1].contiguous(),
+                ValueError,
+            )
+        )
+    for name, bad, err in cases:
+        malformed = dict(view)
+        malformed[name] = bad
+        Wb = MoEWeightPack({})
+        Wb.prepare_for(KEY, malformed)
+        with pytest.raises(err, match="weight view"):
+            layer(pack, Wb)
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+@pytest.mark.parametrize("quant", [_NVFP4, _MIXED], ids=["nvfp4", "mxfp4w8a"])
+def test_a_weight_view_is_read_and_checked_once_until_it_changes(quant, monkeypatch):
+    """The view ``prepare_weights`` hands out keeps the weights object the runner built and checked from it: it is read
+    and checked at the first call and not at the next ones; an item replaced or a tensor changed in place is noticed (a
+    malformed one is refused, the restored view gives its bits); a copy of the view is a plain mapping, read at every
+    call; and what is kept lives in the view: the layer holds nothing of a weight pack that was dropped."""
+    import gc
+    import weakref
+
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import MoEWeightsFp4
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=83)
+    layer = _layer(k, E, I, quant=quant)
+    W = _weights(w1, w2, quant=quant)
+    pack = _lp(PAIRS[quant.pair], x, logits)
+    runner = layer.runners[0]
+    ref = bits(layer(pack, W))
+    view = W.get_view(KEY)
+    reads = []
+    from_view = MoEWeightsFp4.from_view
+    monkeypatch.setattr(
+        MoEWeightsFp4,
+        "from_view",
+        staticmethod(lambda v: (reads.append(1), from_view(v))[1]),
+    )
+    kept = runner.pack_inputs(pack, W).weights
+    assert runner.pack_inputs(pack, W).weights is kept and not reads
+    assert torch.equal(bits(layer(pack, W)), ref) and not reads
+    # an item replaced: read and checked again
+    good = view["gemm1_weights"]
+    view["gemm1_weights"] = good.view(torch.int8)
+    with pytest.raises(TypeError, match="weight view"):
+        layer(pack, W)
+    view["gemm1_weights"] = good
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    # a tensor changed in place: read and checked again
+    view["gemm2_weights"].transpose_(1, 2)
+    with pytest.raises(ValueError, match="weight view"):
+        layer(pack, W)
+    view["gemm2_weights"].transpose_(1, 2)
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 4
+    # a copy is a plain mapping: read at every call
+    Wc = MoEWeightPack({})
+    Wc.prepare_for(KEY, dict(view))
+    assert torch.equal(bits(layer(pack, Wc)), ref)
+    assert torch.equal(bits(layer(pack, Wc)), ref) and len(reads) == 6
+    # a well-formed weight in its place, by replacement and by an in-place write: the launch reads the view as it is
+    # now (the bits of a plain copy of it), nothing derived from the weight it held before
+    good, other = (
+        view["gemm2_weights"],
+        _weights(*_problem(T, k, H, I, E, seed=89)[2:], quant=quant).get_view(KEY)[
+            "gemm2_weights"
+        ],
+    )
+    assert other.shape == good.shape and not torch.equal(other, good)
+
+    def as_a_copy():
+        Wd = MoEWeightPack({})
+        Wd.prepare_for(KEY, dict(view))
+        return bits(layer(pack, Wd))
+
+    view["gemm2_weights"] = other
+    replaced = bits(layer(pack, W))
+    assert torch.equal(replaced, as_a_copy()) and not torch.equal(replaced, ref)
+    view["gemm2_weights"] = good
+    assert torch.equal(bits(layer(pack, W)), ref)
+    saved = good.clone()
+    good.copy_(other)
+    assert torch.equal(bits(layer(pack, W)), replaced)
+    good.copy_(saved)
+    assert torch.equal(bits(layer(pack, W)), ref)
+    # a pack prepared and called under inference mode (its tensors track no version) is kept as well
+    with torch.inference_mode():
+        Wi = _weights(w1, w2, quant=quant)
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+        assert (
+            runner.pack_inputs(pack, Wi).weights is runner.pack_inputs(pack, Wi).weights
+        )
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+    # the kept object lives in the view: a dropped pack is released
+    W2 = _weights(w1, w2, quant=quant)
+    assert torch.equal(bits(layer(pack, W2)), ref)
+    alive = weakref.ref(W2.get_view(KEY)["gemm1_weights"])
+    del W2
+    gc.collect()
+    assert alive() is None
+
+
+@needs_device
+def test_the_second_pass_quantizer_launches_on_the_ops_own_buffers(monkeypatch):
+    """The NVFP4 op's second pass quantizes the intermediate into buffers the op allocated itself, whose rules hold by
+    construction: it launches the mapped row quantizer on them directly, and the entry's rules run for a caller's tensors
+    alone."""
+    from flashinfer.fused_moe.batch_invariant import api_fp4
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=97)
+    layer = _layer(k, E, I, quant=_NVFP4)
+    W = _weights(w1, w2, quant=_NVFP4)
+    pack = _lp(PAIRS[_NVFP4.pair], x, logits)
+    ref = bits(layer(pack, W))
+    entries, launches = [], []
+    entry, launch = api_fp4.quantize_rows_mapped, api_fp4._quantize_rows_mapped_launch
+    monkeypatch.setattr(
+        api_fp4,
+        "quantize_rows_mapped",
+        lambda *a: (entries.append(1), entry(*a))[1],
+    )
+    monkeypatch.setattr(
+        api_fp4,
+        "_quantize_rows_mapped_launch",
+        lambda *a: (launches.append(1), launch(*a))[1],
+    )
+    assert torch.equal(bits(layer(pack, W)), ref)
+    assert len(launches) == 1 and not entries
+
+
+@needs_device
+def test_the_shape_rule_gemm1s_form_and_the_classes_are_derived_once_per_shape(
+    monkeypatch,
+):
+    """What a call derives from the configuration and the shape alone -- the pair's shape rule, GEMM1's form at the first
+    picks, the two GEMMs' instruction classes -- is derived at the first call at a shape and kept with the runner's
+    picks; a clear of the rankings retires it with them; the bits are the same throughout."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as RF
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import MoEWeightsFp4
+    from flashinfer.fused_moe.batch_invariant.pair_fp4 import Fp4Pair
+    from flashinfer.gemm.batch_invariant.heuristic import clear_rank_cache
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=101)
+    layer = _layer(k, E, I, quant=_NVFP4)
+    W = _weights(w1, w2, quant=_NVFP4)
+    runner = layer.runners[0]
+    pack = _lp(PAIRS[_NVFP4.pair], x, logits)
+    ref = bits(layer(pack, W))
+    calls = {"shape": 0, "form": 0, "classes": 0}
+
+    def counted(name, real):
+        def call(*args, **kw):
+            calls[name] += 1
+            return real(*args, **kw)
+
+        return call
+
+    monkeypatch.setattr(Fp4Pair, "check_shape", counted("shape", Fp4Pair.check_shape))
+    monkeypatch.setattr(
+        MoEWeightsFp4, "classes", counted("classes", MoEWeightsFp4.classes)
+    )
+    monkeypatch.setattr(
+        RF._names, "gather_form_rule", counted("form", RF._names.gather_form_rule)
+    )
+    runner._picks.clear()
+    assert torch.equal(bits(layer(pack, W)), ref)
+    first = dict(calls)
+    assert first["shape"] == 1 and first["classes"] == 1 and first["form"] >= 1
+    for _ in range(2):
+        assert torch.equal(bits(layer(pack, W)), ref)
+    assert calls == first
+    clear_rank_cache()
+    assert torch.equal(bits(layer(pack, W)), ref)
+    assert all(calls[n] > first[n] for n in calls)
+
+
+@needs_device
+@pytest.mark.parametrize("quant", [_NVFP4, _MIXED], ids=["nvfp4", "mxfp4w8a"])
+def test_the_placeholder_operands_are_looked_up_per_device_not_rebuilt(
+    quant, monkeypatch
+):
+    """The runner's placeholder scale operands and the constant caches' device key are looked up per call, not rebuilt:
+    an indexed device's key is kept (an unindexed ``cuda`` names the current device and is asked at every call), a warm
+    pack takes its placeholders from the caches without the builder, and emptied caches are filled again."""
+    from flashinfer.fused_moe.batch_invariant import api_fp4, runner_fp4
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=103)
+    layer = _layer(k, E, I, quant=quant)
+    W = _weights(w1, w2, quant=quant)
+    pack = _lp(PAIRS[quant.pair], x, logits)
+    ref = bits(layer(pack, W))
+    index = torch.cuda.current_device()
+    indexed = torch.device("cuda", index)
+    key = api_fp4._device_key(indexed)
+    assert key == f"cuda:{index}" and api_fp4._device_key(indexed) is key
+    assert (
+        api_fp4._device_key("cuda") == key
+        and api_fp4._device_key(torch.device("cuda")) == key
+    )
+    assert (
+        "cuda" not in api_fp4._DEVICE_KEYS
+        and torch.device("cuda") not in api_fp4._DEVICE_KEYS
+    )
+    builds = []
+    const = runner_fp4._names.const
+    monkeypatch.setattr(
+        runner_fp4._names, "const", lambda *a: (builds.append(1), const(*a))[1]
+    )
+    kept = runner_fp4._no_scales(indexed)
+    for _ in range(2):
+        assert torch.equal(bits(layer(pack, W)), ref)
+    again = runner_fp4._no_scales(indexed)
+    assert not builds and again[0] is kept[0] and again[1] is kept[1]
+    monkeypatch.setattr(runner_fp4, "_NO_SF", {})
+    monkeypatch.setattr(runner_fp4, "_NO_PTS", {})
+    assert torch.equal(bits(layer(pack, W)), ref) and len(builds) >= 2
+
+
+@all_pairs
+def test_the_memo_of_picks_is_bounded(pair):
+    """The fp4 runner's memo (the ranked lists per token count, hidden size and gather form) does not grow with the token
+    counts seen: it starts over at ``runner.PICKS_MAX`` entries, and a ranking taken again afterwards is the same."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = _runner(_QUANT[pair])
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    if pair.mixed:
+        r._in_fmt = "mxfp4w8a_k64"
+    H = 256
+    forms = (False,) if pair.mixed else (False, True)
+    seen = {}
+    for T in range(1, 1025):
+        for gf in forms:
+            seen[(T, gf)] = r._ranked(T, H, gf)
+        assert len(r._picks) <= R.PICKS_MAX
+    assert r._picks
+    for T in range(1, 1025, 97):
+        for gf in forms:
+            assert r._ranked(T, H, gf) == seen[(T, gf)]
+
+
+@all_pairs
+def test_a_ranking_computed_across_a_clear_of_the_rankings_is_not_kept(
+    pair, monkeypatch
+):
+    """A ranking read before another thread cleared the rankings (``clear_rank_cache()``; that thread's own call then
+    takes the runner's memo at the new generation) is returned but not kept: the generation is read before the rankings
+    and the result is stored only when it is unchanged, in a memo that belongs to one generation."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    r = _runner(_QUANT[pair])
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    if pair.mixed:
+        r._in_fmt = "mxfp4w8a_k64"
+    H, T = 256, 7
+    calls = []
+
+    def then_cleared(orig):
+        def ranked(*args, **kw):
+            out = orig(*args, **kw)
+            calls.append(1)
+            if len(calls) == 1:
+                rank.cache_clear()  # another thread clears the rankings ...
+                r._memo()  # ... and takes the memo for its own call
+            return out
+
+        return ranked
+
+    for name in ("ranked_mx",) if pair.mixed else ("rank_grouped_fp4",):
+        monkeypatch.setattr(M._names, name, then_cleared(getattr(M._names, name)))
+    g = pick_generation()
+    first = r._ranked(T, H, False)
+    n = len(calls)
+    assert (
+        pick_generation() == g + 1 and not r._picks
+    )  # nothing derived from the cleared rankings is kept
+    assert r._ranked(T, H, False) == first and len(calls) == 2 * n and r._picks
+    assert r._ranked(T, H, False) == first and len(calls) == 2 * n
+
+
+@needs_device
+@all_pairs
+def test_kept_launch_operands_alias_the_weights_and_copies_are_made_per_launch(pair):
+    """What a kept weights object keeps for the launches aliases the view's tensors (the kernel views of the weights,
+    their flat scale bytes): the prepared view's operands are all kept. A scale buffer that is not contiguous flattens
+    to a copy: that set of operands is built at every launch instead, so a write that moves neither the tensor's version
+    nor its pointer (here through ``.data``) is in the next call's output, as it is for a plain mapping."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=141)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    w = view._kept[2]
+    assert w._ops and all(ops is not api._PER_LAUNCH for ops in w._ops.values())
+    for ops in w._ops.values():
+        assert api._storages(api._tensors_in(ops)) <= w._own
+    scales = ("gemm1_weights_scale", "gemm2_weights_scale")
+    if not scales:
+        return  # this class keeps no flattened scale bytes
+    for name in scales:
+        sf = view[name]
+        wide = torch.zeros(sf.shape[0], 2 * sf.shape[1], dtype=sf.dtype, device="cuda")
+        gapped = wide[
+            :, : sf.shape[1]
+        ]  # each expert's bytes with a gap after them: not contiguous
+        gapped.copy_(sf)
+        assert not gapped.is_contiguous()
+        view[name] = gapped
+    assert torch.equal(bits(layer(pack, W)), ref)
+    w = view._kept[2]
+    assert api._PER_LAUNCH in w._ops.values()
+    # a graph captured after the eager call records the launch's own copy: its replay follows the write too
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = layer(pack, W)
+    for name in scales:
+        view[name].data.copy_(
+            view[name].flip(0)
+        )  # the experts' scales exchanged: no version, no pointer moves
+    plain = MoEWeightPack({})
+    plain.prepare_for(
+        runner.backend_key,
+        {
+            n: (t.contiguous().clone() if isinstance(t, torch.Tensor) else t)
+            for n, t in view.items()
+        },
+    )
+    want = bits(_layer(k, E, I, quant=_QUANT[pair])(pack, plain))
+    got = bits(layer(pack, W))
+    assert (
+        view._kept[2] is w
+    )  # the view was not read again: the operands were built for this launch
+    assert torch.equal(got, want) and not torch.equal(got, ref)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(replayed), want)
+
+
+@needs_device
+@all_pairs
+def test_a_mutable_item_of_the_weight_view_changed_in_place_is_seen(pair):
+    """A non-tensor item of the view that can change in place (the activation's parameters given as a list) is compared
+    by value with what it was when the weights were kept: a change made in place, which moves neither the view's token nor
+    any tensor, has the view read and checked again, as every call does for a plain mapping. The prepared view's items
+    are immutable, so its kept weights compare nothing per call."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=141)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    assert view._kept[6] == ()
+    params = list(view["params"])
+    view["params"] = params  # the same parameters as a list
+    assert torch.equal(bits(layer(pack, W)), ref)
+    kept = view._kept[2]
+    assert view._kept[6] and view._kept[6][0][0] is params
+    assert torch.equal(bits(layer(pack, W)), ref) and view._kept[2] is kept
+    params.append(2.0)  # in place: other parameters than the layer's activation
+    with pytest.raises(BatchInvariantUnsupportedError):
+        layer(pack, W)
+    params.pop()
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+@all_pairs
+def test_a_tactic_outside_the_record_space_is_refused_once(pair, monkeypatch):
+    """``runner.forward(tactic=...)`` with a record outside the class's space (a hand-made tactic: a weight tile no
+    record has) is a host error, not an assertion or a compile, as the op's public entry refuses a caller's record. The
+    question is asked once per tactic and shape, so a replayed winner pays for it at its first call only, and never for
+    the dispatcher's pick."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=137)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    runner = layer.runners[0]
+
+    ref = bits(layer(pack, W))
+    tactics = runner.get_valid_tactics(runner.pack_inputs(pack, W), None)
+    good = tuple(tactics[-1])
+    outside = (96,) + good[1:]  # a 96-row weight tile
+    with pytest.raises(ValueError, match="does not implement"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=outside)
+    calls = []
+    name = "check_records_mixed" if pair.mixed else "check_records"
+    orig = getattr(M._names, name)
+    monkeypatch.setattr(
+        M._names, name, lambda *a, **kw: (calls.append(1), orig(*a, **kw))[1]
+    )
+    runner._picks.clear()
+    for _ in range(3):
+        out = runner.forward(runner.pack_inputs(pack, W), tactic=good)
+        assert torch.equal(bits(out), ref)
+    assert len(calls) == 1
+    assert torch.equal(bits(runner.forward(runner.pack_inputs(pack, W))), ref)
+    assert len(calls) == 1  # the dispatcher's pick is not asked
+    with pytest.raises(ValueError, match="does not implement"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=outside)
+    assert len(calls) == 2
+
+
+@needs_device
+@all_pairs
+def test_a_tactic_with_a_gather_record_for_gemm2_is_refused(pair, monkeypatch):
+    """The gather form is GEMM1's: a hand-made tactic whose GEMM2 record carries the gather flag -- on a swapped record,
+    which the record space otherwise holds -- is a host error before anything is compiled or launched (the runner's own
+    quantizer of bf16 rows included), as the op's public entry refuses such a record."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
+    from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=139)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    runner = layer.runners[0]
+
+    ref = bits(layer(pack, W))
+    r1 = runner._ranked(T, H)[0]
+    good = None
+    for c2 in (c for c in swapped_knobs() if c.swap_ab):
+        try:  # the first swapped record the pair's space holds for GEMM2 at this shape
+            tactic = M._tactic_fp4(r1[0], c2)
+            out = runner.forward(runner.pack_inputs(pack, W), tactic=tactic)
+        except ValueError:
+            continue
+        assert torch.equal(bits(out), ref)
+        good = tactic
+        break
+    assert good is not None, "the space holds a swapped record for GEMM2 at this shape"
+    n = M.TACTIC_FIELDS
+    assert good[n + 6] == 1 and good[n + 7] == 0  # GEMM2: swapped, not a gather record
+    gathered = good[: n + 7] + (1,) + good[n + 8 :]
+    inputs = runner.pack_inputs(pack, W)
+    with monkeypatch.context() as m:
+        m.setattr(
+            type(pair),
+            "quantize",
+            lambda *a, **kw: pytest.fail("quantized before the tactic was checked"),
+        )
+        with pytest.raises(ValueError, match="GEMM1's"):
+            runner.forward(inputs, tactic=gathered)
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+@all_pairs
+def test_the_public_op_checks_a_callers_plan_on_the_host(pair, monkeypatch):
+    """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
+    ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the
+    plan of no slot over one expert and a plan of another length are refused) -- and a well-formed one gives the op's own
+    plan's bits (a map given flat or by slots is the same entries); the layer's plan is the op's own and is not checked again."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant import api_fp4 as A
+    from flashinfer.fused_moe.batch_invariant import api_mxfp8 as P
+    from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import fused_moe_mxfp4w8a
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=3)
+    layer, W = _layer(k, E, I, quant=_QUANT[pair]), _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    ids, wts = api.route(logits, k)
+    w = _weights_of(W)
+    every = slice(None)
+    if pair.mixed:
+        xq, xsf = _act(pair, x)
+        call = lambda plan, rows=every, **form: fused_moe_mxfp4w8a(  # noqa: E731
+            (xq[rows], xsf[rows]),
+            ids[rows],
+            wts[rows],
+            w,
+            plan=plan,
+            path="dense",
+            **form,
+        )
+        forms = ({},)
+    else:
+        call = lambda plan, rows=every, **form: A.fused_moe_fp4(  # noqa: E731
+            x[rows], ids[rows], wts[rows], w, plan=plan, **form
+        )
+        forms = ({}, {"gather": False})
+    plan, empty, none = (
+        A.permute_plan_dual(*a) for a in ((ids, E), (ids[:0], E), (ids[:0], 1))
+    )
+    if pair.mixed:
+        empty = None  # the mixed op's empty batch returns the empty output before a plan is read
+    cases = tuple((form, plan, empty, none) for form in forms)
+    for form, plan, empty, none in cases:
+        ref = bits(call(None, **form))
+        assert torch.equal(bits(call(plan, **form)), ref), form
+        for at in range(1, len(plan)):
+            # a flat map given by slots, a slots' map given flat: the same entries, read in the launch's shape
+            t = plan[at]
+            other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
+            shaped = plan[:at] + (other,) + plan[at + 1 :]
+            assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
+        for at, t in enumerate(plan):
+            flat = t.reshape(-1)
+            strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
+            for bad in (t.long(), flat[:-1], strided):
+                with pytest.raises(ValueError, match="the plan's"):
+                    call(plan[:at] + (bad,) + plan[at + 1 :], **form)
+        with pytest.raises(ValueError, match="the plan's counts"):
+            call(none, **form)
+        with pytest.raises(ValueError, match="plan"):
+            call(plan[:-1], **form)
+        if empty is not None:
+            # an empty batch: its own empty plan gives the empty output, the empty plan of one expert is refused
+            with pytest.raises(ValueError, match="the plan's counts"):
+                call(none, rows=slice(0), **form)
+            assert call(empty, rows=slice(0), **form).shape == (0, H)
+    for mod in (A, P):
+        monkeypatch.setattr(
+            mod,
+            "check_plan",
+            lambda *a, **kw: pytest.fail("the layer's plan is its own"),
+        )
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_the_layer_follows_the_live_input_scatter_switch(monkeypatch):
+    """A bf16 NVFP4 input through the layer takes the spelling ``api_fp4.INPUT_SCATTER`` names at the call: the quantizer
+    storing into the grouped layout (one launch, the default) or the quantizer and the fp4 scatter, the same bits."""
+    from flashinfer.fused_moe.batch_invariant import api_fp4 as A
+
+    T, k, H, I, E = 133, 4, 512, 256, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=80)
+    layer = _layer(k, E, I, quant=_QUANT[NVFP4])
+    W, pack = _weights(w1, w2, quant=_QUANT[NVFP4]), _lp(NVFP4, x, logits)
+    one_launch = []
+    stored = A.quantize_scatter_rows
+    monkeypatch.setattr(
+        A,
+        "quantize_scatter_rows",
+        lambda *a, **kw: (one_launch.append(1), stored(*a, **kw))[1],
+    )
+    assert A.INPUT_SCATTER == "fused"
+    ref = bits(layer(pack, W))
+    assert len(one_launch) == 1
+    monkeypatch.setattr(A, "INPUT_SCATTER", "scatter")
+    assert torch.equal(bits(layer(pack, W)), ref) and len(one_launch) == 1
+    monkeypatch.setattr(A, "INPUT_SCATTER", "fused")
+    assert torch.equal(bits(layer(pack, W)), ref) and len(one_launch) == 2
+
+
+@needs_device
+def test_a_packed_weight_off_the_unpacking_formats_alignment_is_refused():
+    """The SM100 / SM103 class's TMA reads the packed e2m1 weight through its unpacking format, which takes a 32-byte-aligned
+    address: a view whose weight sits 16 bytes off one is refused by the class's weight check with the typed error naming
+    the alignment (the view enters no launch); the SM107 class reads the packed weight and takes it, with the same bits."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    from flashinfer.fused_moe.batch_invariant import api_mxfp8 as P
+    from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import mx_class_of
+
+    T, k, H, I, E = 5, 2, 512, 256, 64
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=23)
+    quant = _QUANT[MXFP4W8A]
+    layer, W = _layer(k, E, I, quant=quant), _weights(w1, w2, quant=quant)
+    pack, key = _lp(MXFP4W8A, x, logits), KEY
+    view = W.get_view(key)
+    ref = bits(layer(pack, W))
+    here = mx_class_of(torch.device("cuda"))
+    for name in ("gemm1_weights", "gemm2_weights"):
+        for off in (16, 48, 32):
+            t = view[name]
+            buf = torch.empty(t.numel() + 64, dtype=t.dtype, device=t.device)
+            moved = buf[off : off + t.numel()].view(t.shape)
+            moved.copy_(t)
+            assert moved.data_ptr() % 32 == off % 32
+            other = type(view)(view)
+            other[name] = moved
+            w = MoEWeightsFp4.from_view(other)
+            P.check_weights(w, "mxfp4w8a_k64")
+            refused = pytest.raises(
+                BatchInvariantUnsupportedError, match="not 32-byte aligned"
+            )
+            if off % 32:
+                with refused:
+                    P.check_weights(w, "mxfp4w8a")
+            else:
+                P.check_weights(w, "mxfp4w8a")
+            W_off = MoEWeightPack({})
+            W_off.prepare_for(key, other)
+            if off % 32 and here == "mxfp4w8a":
+                with refused:
+                    layer(pack, W_off)
+            else:
+                assert torch.equal(bits(layer(pack, W_off)), ref)

@@ -63,6 +63,7 @@ from flashinfer.comm.cake_fp4_allreduce import (
 from flashinfer.jit import cake_fp4_allreduce as loader
 from flashinfer.jit.cake_fp4_allreduce_programs import LIMITS, PROGRAMS, WINDOWS
 from tests.comm import cake_fp4_allreduce_reference as ref
+from tests.comm.test_helpers.distributed import gpu_cases
 
 HIDDEN = ref.HIDDEN
 RECORD_BYTES = ref.RECORD_BYTES
@@ -1355,7 +1356,7 @@ def _run_workers(family: str, input_format: str, world_size: int) -> None:
 
 @pytest.mark.parametrize(
     ("family", "input_format", "world_size"),
-    CASES,
+    gpu_cases(CASES, index=2),
     ids=[f"{family}-{fmt}-tp{world}" for family, fmt, world in CASES],
 )
 def test_cake_fp4_allreduce(family: str, input_format: str, world_size: int) -> None:

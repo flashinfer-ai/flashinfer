@@ -5,6 +5,9 @@
 --routine BatchPrefillWithPagedKVCacheWrapper --backends prims-ts trtllm-native --page_size 32 --batch_size 1 --s_qo 1024 --s_kv 1024 --num_qo_heads 32 --num_kv_heads 4 --head_dim_qk 128 --head_dim_vo 128 -vv --refcheck --causal --q_dtype fp8_e4m3 --kv_dtype fp8_e4m3 --case_tag "PrimTS-context-paged"
 --routine BatchPrefillWithRaggedKVCacheWrapper --backends prims-ts --batch_size 1 --s_qo 1024 --s_kv 1024 --num_qo_heads 32 --num_kv_heads 4 --head_dim_qk 256 --head_dim_vo 256 -vv --refcheck --causal --q_dtype fp8_e4m3 --kv_dtype fp8_e4m3 --case_tag "PrimTS-context-ragged"
 
+# Nemotron 3.5 Super, NVFP4 KV cache (SM100)
+--routine BatchPrefillWithPagedKVCacheWrapper --backends trtllm-gen trtllm-native cake --page_size 128 --batch_size 1 --s_qo 16384 --s_kv 17408 --num_qo_heads 32 --num_kv_heads 2 --head_dim_qk 128 --head_dim_vo 128 -vv --refcheck --q_dtype fp8_e4m3 --kv_dtype nvfp4 --out_dtype fp8_e4m3 --generate_repro_command --causal --case_tag "CAKE-SUPER-NVFP4-prefill-KV17K"
+
 # Ragged prefill for DeepSeep-R1
 --routine BatchPrefillWithRaggedKVCacheWrapper --backends fa2 fa3 cutlass cudnn --batch_size 16 --s_qo 1024 --s_kv 1024 --num_qo_heads 128 --num_kv_heads 128 --head_dim_qk 192 --head_dim_vo 128 --random_actual_seq_len -vv --refcheck --causal --q_dtype bfloat16 --kv_dtype bfloat16 --allow_output_mismatch --generate_repro_command --case_tag "DeepSeek-R1"
 
@@ -13,6 +16,9 @@
 
 # PrimTS speculative FMHA decode
 --routine BatchDecodeWithPagedKVCacheWrapper --backends prims-ts trtllm-native --page_size 32 --batch_size 4 --s_qo 4 --s_kv 4096 --num_qo_heads 32 --num_kv_heads 4 --head_dim_qk 128 --head_dim_vo 128 -vv --refcheck --q_dtype bfloat16 --kv_dtype bfloat16 --case_tag "PrimTS-FMHA-decode-SQ4"
+
+# Nemotron 3.5 Super, NVFP4 KV cache (SM100)
+--routine BatchDecodeWithPagedKVCacheWrapper --backends trtllm-gen trtllm-native cake --page_size 128 --batch_size 32 --s_qo 2 --s_kv 32768 --num_qo_heads 32 --num_kv_heads 2 --head_dim_qk 128 --head_dim_vo 128 -vv --refcheck --q_dtype fp8_e4m3 --kv_dtype nvfp4 --out_dtype fp8_e4m3 --generate_repro_command --case_tag "CAKE-SUPER-NVFP4-decode-mtp-SQ2"
 
 ## Attention MLA
 # DeepSeek-R1
@@ -47,8 +53,21 @@
 --routine bmm_fp8 --batch_size 1 --m 64 --n 4096 --k 4096 --input_dtype fp8_e4m3 --mat2_dtype fp8_e4m3 --out_dtype bfloat16 --backends cudnn cublas cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "bmm_fp8_batch_invariant"
 --routine gemm_fp8_nt_groupwise --m 64 --n 4096 --k 7168 --mma_sm 1 --scale_major_mode MN --backends cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "gemm_fp8_nt_groupwise_batch_invariant"
 --routine mm_mxfp8 --m 512 --n 4096 --k 4096 --out_dtype bfloat16 --backends cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "mm_mxfp8_batch_invariant"
+--routine mm_mxfp8_mxfp4 --m 512 --n 4096 --k 4096 --out_dtype bfloat16 --refcheck -vv --generate_repro_command --case_tag "mm_mxfp8_mxfp4_batch_invariant"
 --routine mm_fp4 --m 512 --n 4096 --k 4096 --out_dtype bfloat16 --backends cudnn cutlass batch_invariant --use_128x4_sf_layout --use_nvfp4 --refcheck -vv --generate_repro_command --case_tag "mm_fp4_nvfp4_batch_invariant"
 --routine mm_fp4 --m 512 --n 4096 --k 4096 --out_dtype bfloat16 --backends cudnn batch_invariant --use_128x4_sf_layout --refcheck -vv --generate_repro_command --case_tag "mm_fp4_mxfp4_batch_invariant"
+
+## TF32, router, grouped, masked, SVDQuant and fused-epilogue GEMMs (SM100 / SM103 / SM107 unless the backend table says otherwise)
+--routine mm_tf32 --m 512 --n 4096 --k 4096 --backends cute-dsl cublas auto --refcheck -vv --generate_repro_command
+--routine router_gemm --m 8 --n 256 --k 7168 --out_dtype bfloat16 --refcheck -vv --generate_repro_command
+--routine gemm_fp8_nt_groupwise --m 128 --n 4096 --k 7168 --input_dtype fp8_e5m2 --mat2_dtype fp8_e5m2 --scale_granularity_m 128 --backends cutlass --refcheck -vv --generate_repro_command
+--routine group_gemm_fp8_nt_groupwise --m 128 --n 4096 --k 7168 --group_size 4 --scale_major_mode K --backends cutlass cutile deepgemm cute-dsl --refcheck -vv --generate_repro_command
+--routine group_gemm_mxfp4_nt_groupwise --m 128 --n 4096 --k 7168 --group_size 4 --refcheck -vv --generate_repro_command
+--routine masked_grouped_gemm --group_size 8 --m 256 --n 4096 --k 7168 --expected_m 100 --input_dtype nvfp4 --backends deepgemm cute-dsl cutile --refcheck -vv --generate_repro_command
+--routine grouped_mm --group_size 4 --m 128 --n 4096 --k 4096 --input_dtype bfloat16 --backends cudnn cutile --refcheck -vv --generate_repro_command
+--routine mm_nvfp4_svdquant --m 512 --n 4096 --k 4096 --rank 64 --bias --refcheck -vv --generate_repro_command
+--routine fused_linear --m 512 --n 4096 --k 4096 --input_dtype fp8_e4m3 --epilogue swiglu --bias --refcheck -vv --generate_repro_command
+--routine fused_linear --m 512 --n 3072 --k 4096 --input_dtype nvfp4 --epilogue qkv_qknorm_rope --refcheck -vv --generate_repro_command
 
 ## MoE
 --routine trtllm_fp4_block_scale_moe --num_tokens 1024 --hidden_size 1024 --intermediate_size 1024 --num_experts 256 --top_k 8 --n_group 8 --topk_group 4 --routed_scaling_factor 2.5 --use_routing_bias --routing_method deepseek_v3 --use_shuffled_weight -vv --generate_repro_command --case_tag "trtllm_moe_sample"

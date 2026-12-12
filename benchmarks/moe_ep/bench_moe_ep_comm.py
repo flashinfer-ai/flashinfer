@@ -414,7 +414,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--perfect_router",
         action="store_true",
-        help="Deterministic balanced routing, removing load imbalance across ranks.",
+        help="Deterministic balanced routing, removing load imbalance across "
+        "ranks and experts (see make_routing).",
     )
     parser.add_argument(
         "--use_low_precision_combine",

@@ -1,7 +1,7 @@
 """Bitwise conformance for the SM100/SM103/SM107 BF16 MegaMoE modes.
 
 The single-rank tests run with plain pytest. Multi-rank coverage is opt-in:
-    torchrun --nproc_per_node=2 -m pytest tests/moe_ep/test_bf16_megamoe_batch_invariant.py -m gpu_2
+    torchrun --nproc_per_node=2 -m pytest tests/moe_ep/test_bf16_megamoe_batch_invariant.py -m gpu_resources
 Use --full to exercise all three token-back carriers and additional capacities.
 """
 
@@ -12,8 +12,10 @@ import os
 
 import pytest
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 _TOP_K = 3
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.megamoe_bi]
 
 
 def _require_cuda():
@@ -536,6 +538,7 @@ def test_bf16_batch_invariant_public_layer_autotune_and_reload(monkeypatch):
     _require_cuda()
     import torch
 
+    from flashinfer import autotune_v2
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
@@ -588,7 +591,8 @@ def test_bf16_batch_invariant_public_layer_autotune_and_reload(monkeypatch):
     )
     try:
         assert automatic.batch_invariant_fingerprint == receipt
-        automatic.warmup(tensors(torch.arange(31, device="cuda")))
+        with autotune_v2(persistent_cache=False):
+            automatic.warmup(tensors(torch.arange(31, device="cuda")))
         selected = automatic.get_tuned_config()
         assert selected.batch_invariant is True
         assert selected.enable_in_kernel_fc2_reduce is False
@@ -615,9 +619,11 @@ def test_bf16_batch_invariant_public_layer_autotune_and_reload(monkeypatch):
         fixed.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("weight_before_fc2", (False, True))
-def test_bf16_batch_invariant_expert_parallel(weight_before_fc2, monkeypatch, request):
+def test_bf16_batch_invariant_expert_parallel(
+    ep_world_size, weight_before_fc2, monkeypatch, request
+):
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size < 2:
         pytest.skip("requires torchrun with at least two SM100/SM103/SM107 GPUs")

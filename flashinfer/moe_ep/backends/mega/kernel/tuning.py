@@ -119,7 +119,7 @@ def finish_sweep(
     )
     if rank == 0:
         print(
-            f"[moe_ep-tune] recorded winner for max_tokens={max_tokens}: "
+            f"[moe_ep-tune] selected winner for max_tokens={max_tokens}: "
             f"{json.dumps(winner, default=list)}",
             flush=True,
         )
@@ -147,12 +147,37 @@ def run_tuning(
 
     rank, world_size = pkg.init_dist()
     try:
-        for max_tokens in args.max_tokens:
-            tune_one(args, rank, world_size, max_tokens)
+        from contextlib import nullcontext
+        from flashinfer import autotune_v2
+
+        managed = getattr(pkg, "__name__", "").endswith(
+            ".sm100.cutedsl_megamoe.pre_unification"
+        )
+        with (
+            autotune_v2(persistent_cache=args.max_candidates is None)
+            if managed
+            else nullcontext()
+        ):
+            for max_tokens in args.max_tokens:
+                tune_one(args, rank, world_size, max_tokens)
         torch.cuda.synchronize()
     finally:
         pkg.finalize_dist()
     if rank == 0:
-        path = pkg.knob_cache_path()
-        print(f"[moe_ep-tune] done; cache: {path or 'DISABLED'}", flush=True)
+        if managed and args.max_candidates is not None:
+            print(
+                "[moe_ep-tune] done; candidate-limited sweep results were not saved",
+                flush=True,
+            )
+        elif managed:
+            from flashinfer.autotuner import AutoTuner
+
+            print(
+                f"[moe_ep-tune] done; MegaMoE cache: {pkg.knob_cache_path() or 'DISABLED'}; "
+                f"FlashInfer cache: {AutoTuner.get()._active_managed_store.env_dir}",
+                flush=True,
+            )
+        else:
+            path = pkg.knob_cache_path()
+            print(f"[moe_ep-tune] done; cache: {path or 'DISABLED'}", flush=True)
     return 0

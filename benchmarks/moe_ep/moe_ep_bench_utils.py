@@ -283,19 +283,26 @@ def make_routing(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return int32 ``topk_ids`` and float32 ``topk_weights``, ``[tokens, top_k]``.
 
-    ``perfect_router``: flattened (token, k) slot ``s`` of rank ``r`` goes to
-    rank ``(s + r) % ep_size``, local expert ``((s + r) // ep_size) %
-    experts_per_rank``. Every token reaches ``top_k`` consecutive ranks
-    (distinct while ``top_k <= ep_size``), and every expert receives the same
-    number of routes once ``local_num_tokens * top_k`` is a multiple of
-    ``num_experts``. Without it, each token takes ``top_k`` distinct experts
-    uniformly at random.
+    ``perfect_router`` deals the routes of all ranks out in one global sequence:
+    target ranks ``0 .. ep_size - 1`` at local expert 0, then every rank at
+    local expert 1, and so on, wrapping at ``experts_per_rank``. Route ``k`` of
+    token ``t`` on source rank ``r`` is item ``g = (r * T + t) * top_k + k`` of
+    the sequence, with ``T = local_num_tokens``: it goes to rank ``g % ep_size``,
+    local expert ``(g // ep_size) % experts_per_rank``. This numbering assumes
+    every rank passes the same ``local_num_tokens``. Each target rank then
+    receives ``T * top_k`` routes, spread over ``min(T * top_k,
+    experts_per_rank)`` local experts whose loads differ by at most one. A
+    token's ``top_k`` routes reach ``top_k`` distinct ranks while ``top_k <=
+    ep_size``, and ``top_k`` distinct experts always. Without
+    ``perfect_router``, each token takes ``top_k`` distinct experts uniformly at
+    random.
     """
     experts_per_rank = num_experts // ep_size
     if perfect_router:
-        slots = torch.arange(local_num_tokens * top_k, device=device) + rank()
-        target_rank = slots % ep_size
-        local_expert = (slots // ep_size) % experts_per_rank
+        num_routes = local_num_tokens * top_k
+        g = torch.arange(num_routes, device=device) + rank() * num_routes
+        target_rank = g % ep_size
+        local_expert = (g // ep_size) % experts_per_rank
         topk_ids = (target_rank * experts_per_rank + local_expert).view(
             local_num_tokens, top_k
         )

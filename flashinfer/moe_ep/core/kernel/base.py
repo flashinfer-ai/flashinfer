@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ....fused_moe.api import QuantFormat
 
     from ...config import BootstrapConfig, FleetParams
-    from ...tensors import MoEEpTensors
+    from ...tensors import EplbRouting, MoEEpTensors
     from ...weights import MoEWeightPack
 
 
@@ -138,9 +138,16 @@ class MegaKernelBackend(ABC):
     # existing backends retain the materializing output path.
     supports_output_view: bool = False
     supports_staging_buffers: bool = False
+    # The final reduction can write a caller-owned ``t.output`` itself
+    # (``forward(direct_output=True)``) and add ``output_addend`` to it.
+    supports_direct_output: bool = False
+    supports_output_addend: bool = False
     supports_unfinalized_output: bool = False
     supports_live_token_tuning: bool = False
+    # Opt-out adapters must support use_cache=False in their knob resolver.
+    _default_knobs_from_cache: bool = True
     supports_auto_workspaces: bool = False
+    supports_variant_tuning: bool = False
     _knob_cache_module: str
 
     def __init__(self, config: object) -> None:
@@ -157,6 +164,18 @@ class MegaKernelBackend(ABC):
     def create(cls, config: Any) -> MegaKernelBackend:
         """Construct a backend, including an opt-in variant selector."""
         return cls(config)
+
+    def workspace_tuning_backend(
+        self, config: Any, kernel_variant: str
+    ) -> MegaKernelBackend:
+        """Build the selector used to prepare a workspace plan."""
+        import dataclasses
+
+        from .registry import create_mega_kernel
+
+        return create_mega_kernel(
+            dataclasses.replace(config, kernel_variant="auto", knobs="auto")
+        )
 
     def ep_weight_pack(self, weights):
         """Convert the selector's [up, gate] FC1 rows to the backend's input order."""
@@ -348,11 +367,18 @@ class MegaKernelBackend(ABC):
     def _tuning_key(self, fleet_params: "FleetParams") -> dict[str, Any]:
         raise NotImplementedError
 
-    def coordinate_workspace_replacement(self, workspace: Any) -> bool:
+    def coordinate_workspace_replacement(
+        self,
+        workspace: Any,
+        *,
+        num_tokens: int | None = None,
+        output_mode: str | None = None,
+    ) -> bool:
         """Agree whether later selection needs new storage for captured graphs.
 
         Called on every EP rank before input staging. Backends may perform a
         collective here; no rank may allocate replacement storage until it returns.
+        The workload describes the upcoming call when it is already known.
         """
         return False
 
@@ -366,6 +392,8 @@ class MegaKernelBackend(ABC):
         knobs = getattr(self._config, "knobs", None)
         if isinstance(knobs, dict) or knobs == "auto":
             return []
+        if knobs is None and not self._default_knobs_from_cache:
+            return []
         return self._tuning_cache().live_token_buckets(**self._tuning_key(fleet_params))
 
     def _workspace_knobs(self, fleet_params: "FleetParams") -> dict | None:
@@ -376,9 +404,13 @@ class MegaKernelBackend(ABC):
             return None
         key = (fleet_params.max_tokens_per_rank, fleet_params.tuning_live_tokens)
         if key not in self._profile_knobs:
+            options = {}
+            if knobs is None and not self._default_knobs_from_cache:
+                options["use_cache"] = False
             self._profile_knobs[key] = self._tuning_cache().resolve_knobs(
                 **self._tuning_key(fleet_params),
                 live_tokens=fleet_params.tuning_live_tokens,
+                **options,
             )[0]
         return self._profile_knobs[key]
 
@@ -488,6 +520,30 @@ class MegaKernelBackend(ABC):
             f"{type(self).__name__} does not expose workspace staging buffers"
         )
 
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        from ..validation.common import MoEEpConfigError
+
+        raise MoEEpConfigError(
+            "This MegaMoE backend does not support logical EPLB routes"
+        )
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        raise NotImplementedError
+
     def workspace_output(self, workspace: Any) -> "torch.Tensor":
         """Return the stable output tensor owned by ``workspace``.
 
@@ -517,13 +573,49 @@ class MegaKernelBackend(ABC):
         transformed_weights: Any,
         *,
         output: "torch.Tensor | None",
+        direct_output: bool = False,
+        output_addend: "torch.Tensor | None" = None,
+        before_reduce: "Callable[[], None] | None" = None,
     ) -> "torch.Tensor":
         """Execute immediately after the layer validates and stages a forward.
 
         Backends may omit checks already covered by that path. Public staged
-        execution continues through ``compute``.
+        execution continues through ``compute``. The three optional keywords
+        are passed on only when set, to backends that support them.
         """
-        return self.compute(workspace, transformed_weights, output=output)
+        if not direct_output:
+            return self.compute(workspace, transformed_weights, output=output)
+        options: dict[str, Any] = {
+            "direct_output": True,
+            "output_addend": output_addend,
+            "before_reduce": before_reduce,
+        }
+        return self.compute(workspace, transformed_weights, output=output, **options)
+
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> "tuple[int, ...] | None":
+        """Per-rank token capacities the default tactics of this model shape
+        and world size were measured at, ascending; None without such a table."""
+        return None
+
+    def eager_flat_plan(self, workspace: Any, transformed_weights: Any) -> Any:
+        """Backend state for the layer's flat path behind a completed direct
+        forward on ``workspace``, or None (not supported)."""
+        return None
+
+    def _compute_eager_flat(
+        self,
+        plan: Any,
+        workspace: Any,
+        transformed_weights: Any,
+        output: "torch.Tensor",
+        output_addend: "torch.Tensor | None" = None,
+        before_reduce: "Callable[[], None] | None" = None,
+    ) -> "torch.Tensor | None":
+        """``_compute_prepared(direct_output=True)`` for a launch ``plan`` covers;
+        None = nothing was launched and ``before_reduce`` was not called."""
+        return None
 
     def compute_unfinalized(
         self,

@@ -510,7 +510,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
             #pragma unroll 1
             for (int tile = 0; tile < my_n_tiles; tile++) {
                 int phase = tile % 2;
-                float sv[32];
+                alignas(8) float sv[32];
                 float local_max = -CUDART_INF_F;
                 {
                     int _stage_s_full = (int)((unsigned int)tile % 2);
@@ -773,7 +773,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                         }
                         row_sum_val = __fmaf_rn(row_sum_val, acc_scale, local_sum);
                     }
-                    unsigned int p_pack[8];
+                    alignas(8) unsigned int p_pack[8];
                     {
                         uint32_t _packed;
                         asm volatile("{\n\t"
@@ -938,7 +938,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                 int o_base_epi = taddr + 256 + (unsigned int)(vs * 128) + (unsigned int)corr_row;
                 #pragma unroll
                 for (int c2 = 0; c2 < 128; c2 += 128) {
-                    float _tmem_load_0[64];
+                    alignas(8) float _tmem_load_0[64];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -949,7 +949,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                         : "=f"(_tmem_load_0[32]), "=f"(_tmem_load_0[33]), "=f"(_tmem_load_0[34]), "=f"(_tmem_load_0[35]), "=f"(_tmem_load_0[36]), "=f"(_tmem_load_0[37]), "=f"(_tmem_load_0[38]), "=f"(_tmem_load_0[39]), "=f"(_tmem_load_0[40]), "=f"(_tmem_load_0[41]), "=f"(_tmem_load_0[42]), "=f"(_tmem_load_0[43]), "=f"(_tmem_load_0[44]), "=f"(_tmem_load_0[45]), "=f"(_tmem_load_0[46]), "=f"(_tmem_load_0[47]), "=f"(_tmem_load_0[48]), "=f"(_tmem_load_0[49]), "=f"(_tmem_load_0[50]), "=f"(_tmem_load_0[51]), "=f"(_tmem_load_0[52]), "=f"(_tmem_load_0[53]), "=f"(_tmem_load_0[54]), "=f"(_tmem_load_0[55]), "=f"(_tmem_load_0[56]), "=f"(_tmem_load_0[57]), "=f"(_tmem_load_0[58]), "=f"(_tmem_load_0[59]), "=f"(_tmem_load_0[60]), "=f"(_tmem_load_0[61]), "=f"(_tmem_load_0[62]), "=f"(_tmem_load_0[63])
                         : "r"(o_base_epi + c2 + 32));
-                    float _tmem_load_1[64];
+                    alignas(8) float _tmem_load_1[64];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -961,7 +961,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                         : "=f"(_tmem_load_1[32]), "=f"(_tmem_load_1[33]), "=f"(_tmem_load_1[34]), "=f"(_tmem_load_1[35]), "=f"(_tmem_load_1[36]), "=f"(_tmem_load_1[37]), "=f"(_tmem_load_1[38]), "=f"(_tmem_load_1[39]), "=f"(_tmem_load_1[40]), "=f"(_tmem_load_1[41]), "=f"(_tmem_load_1[42]), "=f"(_tmem_load_1[43]), "=f"(_tmem_load_1[44]), "=f"(_tmem_load_1[45]), "=f"(_tmem_load_1[46]), "=f"(_tmem_load_1[47]), "=f"(_tmem_load_1[48]), "=f"(_tmem_load_1[49]), "=f"(_tmem_load_1[50]), "=f"(_tmem_load_1[51]), "=f"(_tmem_load_1[52]), "=f"(_tmem_load_1[53]), "=f"(_tmem_load_1[54]), "=f"(_tmem_load_1[55]), "=f"(_tmem_load_1[56]), "=f"(_tmem_load_1[57]), "=f"(_tmem_load_1[58]), "=f"(_tmem_load_1[59]), "=f"(_tmem_load_1[60]), "=f"(_tmem_load_1[61]), "=f"(_tmem_load_1[62]), "=f"(_tmem_load_1[63])
                         : "r"(o_base_epi + c2 + 64 + 32));
                     int gmem_base = po_offset + vs * 256 + c2;
-                    unsigned int packed_epi[16];
+                    alignas(8) unsigned int packed_epi[16];
                     if (num_split == 1) {
                         const float2 _scale2_40 = {output_scale * bmm2_scale, output_scale * bmm2_scale};
                         #pragma unroll
@@ -987,7 +987,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i = 0; i < 4; i++) {
                         int epi_r = i * 8 + epi_rq;
-                        unsigned int smem_regs[4];
+                        alignas(8) unsigned int smem_regs[4];
                         #pragma unroll
                         for (int _lr = 0; _lr < 4; _lr++) {
                             smem_regs[_lr] = smem_epi[epi_base_w + epi_r * 16 + (epi_s ^ epi_r >> 1 & 3) * 4 + _lr];
@@ -1025,7 +1025,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_1 = 0; i_1 < 4; i_1++) {
                         int epi_r_1 = i_1 * 8 + epi_rq;
-                        unsigned int smem_regs_1[4];
+                        alignas(8) unsigned int smem_regs_1[4];
                         #pragma unroll
                         for (int _lr_1 = 0; _lr_1 < 4; _lr_1++) {
                             smem_regs_1[_lr_1] = smem_epi[epi_base_w + epi_r_1 * 16 + (epi_s ^ epi_r_1 >> 1 & 3) * 4 + _lr_1];
@@ -1040,7 +1040,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     }
                     __syncwarp();
                     int gmem_base_0 = po_offset + vs * 256 + c2 + 64;
-                    unsigned int packed_epi_1[16];
+                    alignas(8) unsigned int packed_epi_1[16];
                     if (num_split == 1) {
                         const float2 _scale2_44 = {output_scale * bmm2_scale, output_scale * bmm2_scale};
                         #pragma unroll
@@ -1065,7 +1065,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_2 = 0; i_2 < 4; i_2++) {
                         int epi_r_2 = i_2 * 8 + epi_rq;
-                        unsigned int smem_regs_2[4];
+                        alignas(8) unsigned int smem_regs_2[4];
                         #pragma unroll
                         for (int _lr_2 = 0; _lr_2 < 4; _lr_2++) {
                             smem_regs_2[_lr_2] = smem_epi[epi_base_w + epi_r_2 * 16 + (epi_s ^ epi_r_2 >> 1 & 3) * 4 + _lr_2];
@@ -1103,7 +1103,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_3 = 0; i_3 < 4; i_3++) {
                         int epi_r_3 = i_3 * 8 + epi_rq;
-                        unsigned int smem_regs_3[4];
+                        alignas(8) unsigned int smem_regs_3[4];
                         #pragma unroll
                         for (int _lr_3 = 0; _lr_3 < 4; _lr_3++) {
                             smem_regs_3[_lr_3] = smem_epi[epi_base_w + epi_r_3 * 16 + (epi_s ^ epi_r_3 >> 1 & 3) * 4 + _lr_3];
@@ -1138,7 +1138,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
             const int n_half_1 = warp % 4 / 2;
             const int my_row_1 = tmem_row_base_1 + lane;
             const int corr_row_1 = o_tmem_row_base_1 << 16;
-            float scrub_zero[128];
+            alignas(8) float scrub_zero[128];
             #pragma unroll
             for (int scrub_i = 0; scrub_i < 128; scrub_i++) {
                 scrub_zero[scrub_i] = 0.0f;
@@ -1189,7 +1189,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
             for (int tile_1 = 0; tile_1 < my_n_tiles_1; tile_1++) {
                 int phase_1 = tile_1 % 2;
                 float acc_scale_1 = 1.0f;
-                float sv_1[32];
+                alignas(8) float sv_1[32];
                 int _stage_s_full_2 = (int)((unsigned int)tile_1 % 2);
                 int _parity_s_full_2 = (int)((unsigned int)tile_1 / 2 % 2);
                 mbarrier_wait(s_full_addr + (_stage_s_full_2) * 8, _parity_s_full_2);
@@ -1373,13 +1373,13 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                             int o_base = taddr + 256 + (unsigned int)(vs_1 * 128) + (unsigned int)corr_row_1;
                             #pragma unroll
                             for (int oc = 0; oc < 2; oc++) {
-                                float _tmem_load_2[32];
+                                alignas(8) float _tmem_load_2[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                                     : "=f"(_tmem_load_2[0]), "=f"(_tmem_load_2[1]), "=f"(_tmem_load_2[2]), "=f"(_tmem_load_2[3]), "=f"(_tmem_load_2[4]), "=f"(_tmem_load_2[5]), "=f"(_tmem_load_2[6]), "=f"(_tmem_load_2[7]), "=f"(_tmem_load_2[8]), "=f"(_tmem_load_2[9]), "=f"(_tmem_load_2[10]), "=f"(_tmem_load_2[11]), "=f"(_tmem_load_2[12]), "=f"(_tmem_load_2[13]), "=f"(_tmem_load_2[14]), "=f"(_tmem_load_2[15]), "=f"(_tmem_load_2[16]), "=f"(_tmem_load_2[17]), "=f"(_tmem_load_2[18]), "=f"(_tmem_load_2[19]), "=f"(_tmem_load_2[20]), "=f"(_tmem_load_2[21]), "=f"(_tmem_load_2[22]), "=f"(_tmem_load_2[23]), "=f"(_tmem_load_2[24]), "=f"(_tmem_load_2[25]), "=f"(_tmem_load_2[26]), "=f"(_tmem_load_2[27]), "=f"(_tmem_load_2[28]), "=f"(_tmem_load_2[29]), "=f"(_tmem_load_2[30]), "=f"(_tmem_load_2[31])
                                     : "r"(o_base + oc * 64));
-                                float _tmem_load_3[32];
+                                alignas(8) float _tmem_load_3[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1478,7 +1478,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                 }
                 float local_sum_1 = sv_1[0] + sv_1[4] + sv_1[8] + sv_1[12] + sv_1[16] + sv_1[20] + sv_1[24] + sv_1[28] + (sv_1[1] + sv_1[5] + sv_1[9] + sv_1[13] + sv_1[17] + sv_1[21] + sv_1[25] + sv_1[29]) + (sv_1[2] + sv_1[6] + sv_1[10] + sv_1[14] + sv_1[18] + sv_1[22] + sv_1[26] + sv_1[30] + (sv_1[3] + sv_1[7] + sv_1[11] + sv_1[15] + sv_1[19] + sv_1[23] + sv_1[27] + sv_1[31]));
                 row_sum_val_1 = __fmaf_rn(row_sum_val_1, acc_scale_1, local_sum_1);
-                unsigned int p_pack_1[8];
+                alignas(8) unsigned int p_pack_1[8];
                 {
                     uint32_t _packed;
                     asm volatile("{\n\t"
@@ -1626,7 +1626,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                 int stat_off = ((batch_idx_1 * num_split + split_idx_1) * 128 + head_idx_1) * 2;
                 float row_max_scaled = final_row_max * softmax_scale_log2;
                 float stored_max = ((final_row_max == -CUDART_INF_F) ? -CUDART_INF_F : row_max_scaled);
-                float packed_stats[2];
+                alignas(8) float packed_stats[2];
                 packed_stats[0] = stored_max;
                 packed_stats[1] = total_sum_1;
                 {
@@ -1653,7 +1653,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                 int o_base_epi_1 = taddr + 256 + (unsigned int)(vs_2 * 128) + (unsigned int)corr_row_1;
                 #pragma unroll
                 for (int c2_1 = 0; c2_1 < 128; c2_1 += 128) {
-                    float _tmem_load_4[64];
+                    alignas(8) float _tmem_load_4[64];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1664,7 +1664,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                         : "=f"(_tmem_load_4[32]), "=f"(_tmem_load_4[33]), "=f"(_tmem_load_4[34]), "=f"(_tmem_load_4[35]), "=f"(_tmem_load_4[36]), "=f"(_tmem_load_4[37]), "=f"(_tmem_load_4[38]), "=f"(_tmem_load_4[39]), "=f"(_tmem_load_4[40]), "=f"(_tmem_load_4[41]), "=f"(_tmem_load_4[42]), "=f"(_tmem_load_4[43]), "=f"(_tmem_load_4[44]), "=f"(_tmem_load_4[45]), "=f"(_tmem_load_4[46]), "=f"(_tmem_load_4[47]), "=f"(_tmem_load_4[48]), "=f"(_tmem_load_4[49]), "=f"(_tmem_load_4[50]), "=f"(_tmem_load_4[51]), "=f"(_tmem_load_4[52]), "=f"(_tmem_load_4[53]), "=f"(_tmem_load_4[54]), "=f"(_tmem_load_4[55]), "=f"(_tmem_load_4[56]), "=f"(_tmem_load_4[57]), "=f"(_tmem_load_4[58]), "=f"(_tmem_load_4[59]), "=f"(_tmem_load_4[60]), "=f"(_tmem_load_4[61]), "=f"(_tmem_load_4[62]), "=f"(_tmem_load_4[63])
                         : "r"(o_base_epi_1 + c2_1 + 32));
-                    float _tmem_load_5[64];
+                    alignas(8) float _tmem_load_5[64];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1676,7 +1676,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                         : "=f"(_tmem_load_5[32]), "=f"(_tmem_load_5[33]), "=f"(_tmem_load_5[34]), "=f"(_tmem_load_5[35]), "=f"(_tmem_load_5[36]), "=f"(_tmem_load_5[37]), "=f"(_tmem_load_5[38]), "=f"(_tmem_load_5[39]), "=f"(_tmem_load_5[40]), "=f"(_tmem_load_5[41]), "=f"(_tmem_load_5[42]), "=f"(_tmem_load_5[43]), "=f"(_tmem_load_5[44]), "=f"(_tmem_load_5[45]), "=f"(_tmem_load_5[46]), "=f"(_tmem_load_5[47]), "=f"(_tmem_load_5[48]), "=f"(_tmem_load_5[49]), "=f"(_tmem_load_5[50]), "=f"(_tmem_load_5[51]), "=f"(_tmem_load_5[52]), "=f"(_tmem_load_5[53]), "=f"(_tmem_load_5[54]), "=f"(_tmem_load_5[55]), "=f"(_tmem_load_5[56]), "=f"(_tmem_load_5[57]), "=f"(_tmem_load_5[58]), "=f"(_tmem_load_5[59]), "=f"(_tmem_load_5[60]), "=f"(_tmem_load_5[61]), "=f"(_tmem_load_5[62]), "=f"(_tmem_load_5[63])
                         : "r"(o_base_epi_1 + c2_1 + 64 + 32));
                     int gmem_base_1 = po_offset_1 + vs_2 * 256 + c2_1;
-                    unsigned int packed_epi_2[16];
+                    alignas(8) unsigned int packed_epi_2[16];
                     if (num_split == 1) {
                         const float2 _scale2_42 = {output_scale_1 * bmm2_scale, output_scale_1 * bmm2_scale};
                         #pragma unroll
@@ -1702,7 +1702,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_4 = 0; i_4 < 4; i_4++) {
                         int epi_r_4 = i_4 * 8 + epi_rq_1;
-                        unsigned int smem_regs_4[4];
+                        alignas(8) unsigned int smem_regs_4[4];
                         #pragma unroll
                         for (int _lr_4 = 0; _lr_4 < 4; _lr_4++) {
                             smem_regs_4[_lr_4] = smem_epi[epi_base_w_1 + epi_r_4 * 16 + (epi_s_1 ^ epi_r_4 >> 1 & 3) * 4 + _lr_4];
@@ -1740,7 +1740,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_5 = 0; i_5 < 4; i_5++) {
                         int epi_r_5 = i_5 * 8 + epi_rq_1;
-                        unsigned int smem_regs_5[4];
+                        alignas(8) unsigned int smem_regs_5[4];
                         #pragma unroll
                         for (int _lr_5 = 0; _lr_5 < 4; _lr_5++) {
                             smem_regs_5[_lr_5] = smem_epi[epi_base_w_1 + epi_r_5 * 16 + (epi_s_1 ^ epi_r_5 >> 1 & 3) * 4 + _lr_5];
@@ -1755,7 +1755,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     }
                     __syncwarp();
                     int gmem_base_0_1 = po_offset_1 + vs_2 * 256 + c2_1 + 64;
-                    unsigned int packed_epi_1_1[16];
+                    alignas(8) unsigned int packed_epi_1_1[16];
                     if (num_split == 1) {
                         const float2 _scale2_46 = {output_scale_1 * bmm2_scale, output_scale_1 * bmm2_scale};
                         #pragma unroll
@@ -1780,7 +1780,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_6 = 0; i_6 < 4; i_6++) {
                         int epi_r_6 = i_6 * 8 + epi_rq_1;
-                        unsigned int smem_regs_6[4];
+                        alignas(8) unsigned int smem_regs_6[4];
                         #pragma unroll
                         for (int _lr_6 = 0; _lr_6 < 4; _lr_6++) {
                             smem_regs_6[_lr_6] = smem_epi[epi_base_w_1 + epi_r_6 * 16 + (epi_s_1 ^ epi_r_6 >> 1 & 3) * 4 + _lr_6];
@@ -1818,7 +1818,7 @@ kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e(const __grid_constant__ CU
                     #pragma unroll
                     for (int i_7 = 0; i_7 < 4; i_7++) {
                         int epi_r_7 = i_7 * 8 + epi_rq_1;
-                        unsigned int smem_regs_7[4];
+                        alignas(8) unsigned int smem_regs_7[4];
                         #pragma unroll
                         for (int _lr_7 = 0; _lr_7 < 4; _lr_7++) {
                             smem_regs_7[_lr_7] = smem_epi[epi_base_w_1 + epi_r_7 * 16 + (epi_s_1 ^ epi_r_7 >> 1 & 3) * 4 + _lr_7];
