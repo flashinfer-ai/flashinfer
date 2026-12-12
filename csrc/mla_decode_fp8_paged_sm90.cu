@@ -51,8 +51,8 @@
 // launch with cudaErrorInvalidValue), so each launch class needs one eager
 // warm-up call per device before CUDA-graph capture — the same documented
 // contract as the dispatcher enforces. The dual TMA
-// descriptors are host-encoded and cached per thread by (base, rows,
-// promotion); steady-state calls re-encode nothing.
+// descriptors are host-encoded and cached per thread by (base, total_pages,
+// page_stride, promotion); steady-state calls re-encode nothing.
 
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -63,6 +63,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -201,7 +202,7 @@ __device__ __noinline__ void repair_split(
     const int* __restrict__ slen, const float* __restrict__ dqp, const float* __restrict__ dkp,
     float sm_scale, __nv_bfloat16* __restrict__ outp, uint8_t* __restrict__ Op,
     float* __restrict__ Mp, float* __restrict__ Lp, int QL, int pps, int ns, int pps_split, int b,
-    int sp, int qbase, char* smraw) {
+    int sp, int qbase, char* smraw, int64_t page_stride) {
   constexpr int NTHR = 128;
   constexpr int ROWS = 16;
   constexpr int NLD = (PAGE * 36) / NTHR;
@@ -278,7 +279,7 @@ __device__ __noinline__ void repair_split(
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       int pgh = min(pg + h, pg1 - 1);
-      const uint8_t* kb = kvg + (size_t)btab[b * pps + pgh] * PAGE * DIMQ;
+      const uint8_t* kb = kvg + (size_t)btab[b * pps + pgh] * (size_t)page_stride;
       uint8_t* d2 = dst + h * PAGE * KSTR;
 #pragma unroll
       for (int i = 0; i < NLD; ++i) {
@@ -521,7 +522,7 @@ __global__ __launch_bounds__(128 * MT, 1) void mla_kernel(
     const int* __restrict__ slen, const float* __restrict__ dqp, const float* __restrict__ dkp,
     float sm_scale, __nv_bfloat16* __restrict__ outp, uint8_t* __restrict__ Op,
     float* __restrict__ Mp, float* __restrict__ Lp, int B, int QL, int pps, int ns, int pps_split,
-    int QPC) {
+    int QPC, int64_t page_stride) {
   constexpr int NTHR = 128 * MT;
   constexpr int ROWS = 16 * MT;
   constexpr int NLD = (PAGE * 36) / NTHR;
@@ -597,7 +598,7 @@ __global__ __launch_bounds__(128 * MT, 1) void mla_kernel(
     for (int h = 0; h < 2; ++h) {
       int pgh = pg + h;
       if (pgh >= pg1) pgh = pg1 - 1;  // clamp: duplicate data is masked out
-      const uint8_t* kb = kvg + (size_t)btab[b * pps + pgh] * PAGE * DIMQ;
+      const uint8_t* kb = kvg + (size_t)btab[b * pps + pgh] * (size_t)page_stride;
       uint8_t* d2 = dst + h * PAGE * KSTR;
 #pragma unroll
       for (int i = 0; i < NLD; ++i) {
@@ -977,11 +978,11 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void tma_load_slab(uint8_t* dst, const CUtensorMap* map, int col,
-                                              int row, uint64_t* bar) {
+                                              int row, int page, uint64_t* bar) {
   asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
-      "[%0], [%1, {%2, %3}], [%4];" ::"r"(sptr(dst)),
-      "l"(map), "r"(col), "r"(row), "r"(sptr(bar))
+      "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes "
+      "[%0], [%1, {%2, %3, %4}], [%5];" ::"r"(sptr(dst)),
+      "l"(map), "r"(col), "r"(row), "r"(page), "r"(sptr(bar))
       : "memory");
 }
 
@@ -995,11 +996,11 @@ __device__ __forceinline__ uint64_t evict_first_policy() {
 }
 
 __device__ __forceinline__ void tma_load_slab_ef(uint8_t* dst, const CUtensorMap* map, int col,
-                                                 int row, uint64_t* bar, uint64_t pol) {
+                                                 int row, int page, uint64_t* bar, uint64_t pol) {
   asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-      ".L2::cache_hint [%0], [%1, {%2, %3}], [%4], %5;" ::"r"(sptr(dst)),
-      "l"(map), "r"(col), "r"(row), "r"(sptr(bar)), "l"(pol)
+      "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes"
+      ".L2::cache_hint [%0], [%1, {%2, %3, %4}], [%5], %6;" ::"r"(sptr(dst)),
+      "l"(map), "r"(col), "r"(row), "r"(page), "r"(sptr(bar)), "l"(pol)
       : "memory");
 }
 
@@ -1089,9 +1090,10 @@ __device__ __forceinline__ void dual_compute_sync() {
 
 // L2-only tile prefetch: costs no shared memory, so the producer can run far
 // further ahead in the KV stream than the two-slot smem queue allows.
-__device__ __forceinline__ void tma_prefetch_slab(const CUtensorMap* map, int col, int row) {
-  asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global [%0, {%1, %2}];" ::"l"(map), "r"(col),
-               "r"(row)
+__device__ __forceinline__ void tma_prefetch_slab(const CUtensorMap* map, int col, int row,
+                                                  int page) {
+  asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global [%0, {%1, %2, %3}];" ::"l"(map),
+               "r"(col), "r"(row), "r"(page)
                : "memory");
 }
 
@@ -1103,7 +1105,7 @@ __global__ __launch_bounds__(288, 1) void mla_kernel_tmaproducer(
     float sm_scale, __nv_bfloat16* __restrict__ outp, uint8_t* __restrict__ Op,
     float* __restrict__ Mp, float* __restrict__ Lp, const __grid_constant__ CUtensorMap kv_map,
     const __grid_constant__ CUtensorMap pe_map, int B, int QL, int pps, int ns, int pps_split,
-    int QPC, int rect_hint) {
+    int QPC, int rect_hint, int64_t page_stride) {
   constexpr int NTHR = 288;
   constexpr int ROWS = 48;
 
@@ -1229,9 +1231,8 @@ __global__ __launch_bounds__(288, 1) void mla_kernel_tmaproducer(
         uint8_t* dst = Ks + ps * PAGE_SZ;
 #pragma unroll
         for (int slab = 0; slab < 4; ++slab)
-          tma_load_slab_ef(dst + slab * SW_LBO, &kv_map, slab * 128, phys * PAGE, &tma_full[ps],
-                           pol);
-        tma_load_slab_ef(dst + KPE_OFS, &pe_map, 0, phys * PAGE, &tma_full[ps], pol);
+          tma_load_slab_ef(dst + slab * SW_LBO, &kv_map, slab * 128, 0, phys, &tma_full[ps], pol);
+        tma_load_slab_ef(dst + KPE_OFS, &pe_map, 0, 0, phys, &tma_full[ps], pol);
         if (++ps == SLOTS) {
           ps = 0;
           ++kcnt;
@@ -1601,7 +1602,7 @@ __global__ __launch_bounds__(288, 1) void mla_kernel_tmaproducer(
       if (tid < 128)
         for (int j = 0; j < 3 && q0 + 2 * j < qlen; ++j)
           repair_split(qg, kvg, btab, slen, dqp, dkp, sm_scale, outp, Op, Mp, Lp, qlen, pps, ns,
-                       pps_split, b, sp, q0 + 2 * j, smraw);
+                       pps_split, b, sp, q0 + 2 * j, smraw, page_stride);
       return;
     }
   }
@@ -1675,7 +1676,7 @@ __global__ __launch_bounds__(160, 2) void mla_kernel_dual(
     float sm_scale, __nv_bfloat16* __restrict__ outp, uint8_t* __restrict__ Op,
     float* __restrict__ Mp, float* __restrict__ Lp, const __grid_constant__ CUtensorMap kv_map,
     const __grid_constant__ CUtensorMap pe_map, int B, int QL, int pps, int ns, int pps_split,
-    int QPC) {
+    int QPC, int64_t page_stride) {
   constexpr int NTHR = 160;
   constexpr int ROWS = 48;
 
@@ -1776,8 +1777,8 @@ __global__ __launch_bounds__(160, 2) void mla_kernel_dual(
         uint8_t* dst = Ks + ps * PAGE_SZ;
 #pragma unroll
         for (int slab = 0; slab < 4; ++slab)
-          tma_load_slab(dst + slab * SW_LBO, &kv_map, slab * 128, phys * PAGE, &tma_full[ps]);
-        tma_load_slab(dst + KPE_OFS, &pe_map, 0, phys * PAGE, &tma_full[ps]);
+          tma_load_slab(dst + slab * SW_LBO, &kv_map, slab * 128, 0, phys, &tma_full[ps]);
+        tma_load_slab(dst + KPE_OFS, &pe_map, 0, 0, phys, &tma_full[ps]);
         if (++ps == D_NSLOT) {
           ps = 0;
           ++cycle;
@@ -2081,7 +2082,7 @@ __global__ __launch_bounds__(160, 2) void mla_kernel_dual(
     if (repair_needed_cta) {
       for (int j = 0; j < 3 && q0 + 2 * j < qlen; ++j)
         repair_split(qg, kvg, btab, slen, dqp, dkp, sm_scale, outp, Op, Mp, Lp, qlen, pps, ns,
-                     pps_split, b, sp, q0 + 2 * j, smraw);
+                     pps_split, b, sp, q0 + 2 * j, smraw, page_stride);
       return;
     }
   }
@@ -2318,7 +2319,8 @@ struct TmapCache {
   alignas(64) CUtensorMap kv{};
   alignas(64) CUtensorMap pe{};
   const void* base = nullptr;
-  unsigned long long rows = 0;
+  int total_pages = 0;
+  int64_t page_stride = 0;
   bool no_promote = false;
   bool valid = false;
 };
@@ -2510,8 +2512,8 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
   TVM_FFI_ICHECK_GE(seq_lens.numel(), B);
   TVM_FFI_ICHECK_GE(q_descale.numel(), 1);
   TVM_FFI_ICHECK_GE(k_descale.numel(), 1);
-  // packed paged cache: (num_pages, 64, 576) or (num_pages, 64, 1, 576),
-  // 576-byte contiguous rows, page-contiguous
+  // packed or page-local strided paged cache: (num_pages, 64, [1,] 576),
+  // 576-byte contiguous rows, page stride >= 64*576, 16-byte aligned, < 2^40
   const int kv_dim = kv_cache.dim();
   TVM_FFI_ICHECK(kv_dim == 3 || kv_dim == 4) << "kv_cache must be (pages, 64, [1,] 576)";
   TVM_FFI_ICHECK_EQ(kv_cache.size(1), PAGE);
@@ -2519,8 +2521,13 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
   if (kv_dim == 4) TVM_FFI_ICHECK_EQ(kv_cache.size(2), 1);
   TVM_FFI_ICHECK_EQ(kv_cache.stride(kv_dim - 1), 1);
   TVM_FFI_ICHECK_EQ(kv_cache.stride(1), DIMQ);
-  TVM_FFI_ICHECK_EQ(kv_cache.stride(0), (int64_t)PAGE * DIMQ)
-      << "kv pages must be 64x576 contiguous bytes";
+  const int64_t page_stride = kv_cache.stride(0);
+  TVM_FFI_ICHECK_GE(page_stride, (int64_t)PAGE * DIMQ) << "kv page stride must be >= 64*576 bytes";
+  TVM_FFI_ICHECK_EQ(page_stride % 16, 0) << "kv page stride must be 16-byte aligned";
+  TVM_FFI_ICHECK_LT(page_stride, (1LL << 40)) << "kv page stride must be < 2^40 bytes for TMA";
+  TVM_FFI_ICHECK_GT(kv_cache.size(0), 0) << "kv_cache must have >= 1 page";
+  TVM_FFI_ICHECK_LE(kv_cache.size(0), (int64_t)std::numeric_limits<int>::max())
+      << "kv_cache total_pages exceeds int32 range";
   const int total_pages = static_cast<int>(kv_cache.size(0));
 
   const int device_id = q.device().device_id;
@@ -2581,22 +2588,24 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
 
   const uint8_t* qp = reinterpret_cast<const uint8_t*>(q.data_ptr());
   const uint8_t* kp = reinterpret_cast<const uint8_t*>(kv_cache.data_ptr());
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(kp) % 16, 0u)
+      << "kv_cache base pointer must be 16-byte aligned";
   __nv_bfloat16* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
 
-  const uint64_t map_rows = static_cast<uint64_t>(total_pages) * PAGE;
   const bool no_promote = total_pages <= g_sm;
   if (MT == 3 && (!g_tmap.valid || g_tmap.base != static_cast<const void*>(kp) ||
-                  g_tmap.rows != map_rows || g_tmap.no_promote != no_promote)) {
+                  g_tmap.total_pages != total_pages || g_tmap.page_stride != page_stride ||
+                  g_tmap.no_promote != no_promote)) {
     CUtensorMap& kv_map = g_tmap.kv;
     CUtensorMap& pe_map = g_tmap.pe;
-    const uint64_t rows = map_rows;
-    const uint64_t strides[1] = {DIMQ};
-    const uint32_t elem_strides[2] = {1, 1};
+    const uint64_t tp = static_cast<uint64_t>(total_pages);
+    const uint64_t strides[2] = {DIMQ, static_cast<uint64_t>(page_stride)};
+    const uint32_t elem_strides[3] = {1, 1, 1};
     {
-      const uint64_t dims[2] = {CKV, rows};
-      const uint32_t box[2] = {128, PAGE};
+      const uint64_t dims[3] = {CKV, PAGE, tp};
+      const uint32_t box[3] = {128, PAGE, 1};
       CUresult result = get_tmap_encoder()(
-          &kv_map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(kp), dims, strides, box,
+          &kv_map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, const_cast<uint8_t*>(kp), dims, strides, box,
           elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
           no_promote ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
@@ -2604,10 +2613,10 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
           << "cuTensorMapEncodeTiled(ckv) failed: " << static_cast<int>(result);
     }
     {
-      const uint64_t dims[2] = {DIMQ - CKV, rows};
-      const uint32_t box[2] = {64, PAGE};
+      const uint64_t dims[3] = {DIMQ - CKV, PAGE, tp};
+      const uint32_t box[3] = {64, PAGE, 1};
       CUresult result = get_tmap_encoder()(
-          &pe_map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(kp) + CKV, dims, strides,
+          &pe_map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, const_cast<uint8_t*>(kp) + CKV, dims, strides,
           box, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
           no_promote ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_64B,
           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
@@ -2615,7 +2624,8 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
           << "cuTensorMapEncodeTiled(kpe) failed: " << static_cast<int>(result);
     }
     g_tmap.base = static_cast<const void*>(kp);
-    g_tmap.rows = map_rows;
+    g_tmap.total_pages = total_pages;
+    g_tmap.page_stride = page_stride;
     g_tmap.no_promote = no_promote;
     g_tmap.valid = true;
   }
@@ -2642,7 +2652,8 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
     static std::once_flag init_##TAG[kMaxDevices];                                              \
     ARM_SMEM(init_##TAG, (mla_kernel<M, H>), smem);                                             \
     mla_kernel<M, H><<<grid, nthr, smem, st>>>(qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, \
-                                               Opp, Mpp, Lpp, B, QL, pps, ns, pps_split, QPC);  \
+                                               Opp, Mpp, Lpp, B, QL, pps, ns, pps_split, QPC,   \
+                                               page_stride);                                    \
   } while (0)
 
   // Unit-max probability quantization on long splits keeps packed-FP16 PV
@@ -2652,45 +2663,45 @@ void mla_decode_fp8_paged_sm90_run(TensorView q, TensorView kv_cache, TensorView
   const size_t smw4 = (size_t)(4 + 1) * PAGE_SZ + (size_t)PSZ + 1280 + (size_t)MAXPG * 4;
   const size_t smw_dual =
       (size_t)Q_STORAGE_SZ + (size_t)D_NSLOT * PAGE_SZ + (size_t)PSZ + 512 + (size_t)MAXPG * 4;
-#define LAUNCHW(H, F, O, Q6, R, TAG)                                                             \
-  do {                                                                                           \
-    static std::once_flag initw_##TAG[kMaxDevices];                                              \
-    ARM_SMEM(initw_##TAG, (mla_kernel_tmaproducer<H, F, O, Q6, R>), smw);                        \
-    mla_kernel_tmaproducer<H, F, O, Q6, R>                                                       \
-        <<<grid, 288, smw, st>>>(qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, \
-                                 kv_map, pe_map, B, QL, pps, ns, pps_split, QPC, rect_hint);     \
+#define LAUNCHW(H, F, O, Q6, R, TAG)                                                           \
+  do {                                                                                         \
+    static std::once_flag initw_##TAG[kMaxDevices];                                            \
+    ARM_SMEM(initw_##TAG, (mla_kernel_tmaproducer<H, F, O, Q6, R>), smw);                      \
+    mla_kernel_tmaproducer<H, F, O, Q6, R><<<grid, 288, smw, st>>>(                            \
+        qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, kv_map, pe_map, B, QL, \
+        pps, ns, pps_split, QPC, rect_hint, page_stride);                                      \
   } while (0)
-#define LAUNCHD(H, Q6, TAG)                                                                      \
-  do {                                                                                           \
-    static std::once_flag initd_##TAG[kMaxDevices];                                              \
-    ARM_SMEM(initd_##TAG, (mla_kernel_dual<H, Q6>), smw_dual);                                   \
-    mla_kernel_dual<H, Q6>                                                                       \
-        <<<grid, 160, smw_dual, st>>>(qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, \
-                                      Lpp, kv_map, pe_map, B, QL, pps, ns, pps_split, QPC);      \
+#define LAUNCHD(H, Q6, TAG)                                                                    \
+  do {                                                                                         \
+    static std::once_flag initd_##TAG[kMaxDevices];                                            \
+    ARM_SMEM(initd_##TAG, (mla_kernel_dual<H, Q6>), smw_dual);                                 \
+    mla_kernel_dual<H, Q6><<<grid, 160, smw_dual, st>>>(                                       \
+        qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, kv_map, pe_map, B, QL, \
+        pps, ns, pps_split, QPC, page_stride);                                                 \
   } while (0)
-#define LAUNCHW_NOCAP(H, F, O, Q6, R, TAG)                                                       \
-  do {                                                                                           \
-    static std::once_flag initw_##TAG[kMaxDevices];                                              \
-    ARM_SMEM(initw_##TAG, (mla_kernel_tmaproducer<H, F, O, Q6, R, false>), smw);                 \
-    mla_kernel_tmaproducer<H, F, O, Q6, R, false>                                                \
-        <<<grid, 288, smw, st>>>(qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, \
-                                 kv_map, pe_map, B, QL, pps, ns, pps_split, QPC, rect_hint);     \
+#define LAUNCHW_NOCAP(H, F, O, Q6, R, TAG)                                                     \
+  do {                                                                                         \
+    static std::once_flag initw_##TAG[kMaxDevices];                                            \
+    ARM_SMEM(initw_##TAG, (mla_kernel_tmaproducer<H, F, O, Q6, R, false>), smw);               \
+    mla_kernel_tmaproducer<H, F, O, Q6, R, false><<<grid, 288, smw, st>>>(                     \
+        qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, kv_map, pe_map, B, QL, \
+        pps, ns, pps_split, QPC, rect_hint, page_stride);                                      \
   } while (0)
-#define LAUNCHW4_NOCAP(H, F, O, Q6, R, TAG)                                                       \
-  do {                                                                                            \
-    static std::once_flag initw_##TAG[kMaxDevices];                                               \
-    ARM_SMEM(initw_##TAG, (mla_kernel_tmaproducer<H, F, O, Q6, R, false, true, 4>), smw4);        \
-    mla_kernel_tmaproducer<H, F, O, Q6, R, false, true, 4>                                        \
-        <<<grid, 288, smw4, st>>>(qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, \
-                                  kv_map, pe_map, B, QL, pps, ns, pps_split, QPC, rect_hint);     \
+#define LAUNCHW4_NOCAP(H, F, O, Q6, R, TAG)                                                    \
+  do {                                                                                         \
+    static std::once_flag initw_##TAG[kMaxDevices];                                            \
+    ARM_SMEM(initw_##TAG, (mla_kernel_tmaproducer<H, F, O, Q6, R, false, true, 4>), smw4);     \
+    mla_kernel_tmaproducer<H, F, O, Q6, R, false, true, 4><<<grid, 288, smw4, st>>>(           \
+        qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, kv_map, pe_map, B, QL, \
+        pps, ns, pps_split, QPC, rect_hint, page_stride);                                      \
   } while (0)
-#define LAUNCHD_NOCAP(H, Q6, TAG)                                                                \
-  do {                                                                                           \
-    static std::once_flag initd_##TAG[kMaxDevices];                                              \
-    ARM_SMEM(initd_##TAG, (mla_kernel_dual<H, Q6, false>), smw_dual);                            \
-    mla_kernel_dual<H, Q6, false>                                                                \
-        <<<grid, 160, smw_dual, st>>>(qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, \
-                                      Lpp, kv_map, pe_map, B, QL, pps, ns, pps_split, QPC);      \
+#define LAUNCHD_NOCAP(H, Q6, TAG)                                                              \
+  do {                                                                                         \
+    static std::once_flag initd_##TAG[kMaxDevices];                                            \
+    ARM_SMEM(initd_##TAG, (mla_kernel_dual<H, Q6, false>), smw_dual);                          \
+    mla_kernel_dual<H, Q6, false><<<grid, 160, smw_dual, st>>>(                                \
+        qp, kp, btp, slp, dqp, dkp, (float)sm_scale, op, Opp, Mpp, Lpp, kv_map, pe_map, B, QL, \
+        pps, ns, pps_split, QPC, page_stride);                                                 \
   } while (0)
   // A split can increase L by at most 64*pps_split.  The guard cannot fire
   // below 2^25 tokens, so use a specialization with those instructions
