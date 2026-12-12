@@ -77,11 +77,12 @@ def prepare_mm_fp4_sm89(b: torch.Tensor, b_descale: torch.Tensor) -> Sm89Fp4Weig
 def mm_fp4_sm89_counters(device: torch.device) -> torch.Tensor:
     """Zeroed int32 arrival counts for ``counters=`` of ``mm_fp4_sm89_prepared`` and
     ``mm_fp4_sm89_bf16a``, enough for any shape and tile on ``device`` (two per resident CTA
-    slot). The caller owns them for one execution context: one eager stream whose calls run in
-    order, or one CUDA graph instance (allocated before the capture and kept for the graph's
-    lifetime); never two streams or graph instances at once, never overlapping the operands or
-    the workspace. Each call leaves them zero; after a failed call zero them again (``zero_()``)
-    before reuse."""
+    slot). The caller owns them for one execution context: calls that run strictly one after
+    another on one stream, eager or replayed from CUDA graphs captured on that stream (allocate
+    before the first capture and keep them for every graph's lifetime). Never share them between
+    launches that can overlap (two streams, or graphs replayed on different streams), and never
+    overlap the operands or the workspace. Each call leaves them zero; after a failed call zero
+    them again (``zero_()``) before reuse."""
     _check_device(torch.empty(0, device=device))
     p = torch.cuda.get_device_properties(device)
     return torch.zeros(
