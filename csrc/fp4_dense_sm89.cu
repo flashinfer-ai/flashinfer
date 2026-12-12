@@ -471,13 +471,17 @@ __global__ void __launch_bounds__(NT, C::MINB)
       // the others' (read after the next barrier).
       const int n =
           sk_owner((long long)tl * KT + KT - 1, I, G) - sk_owner((long long)tl * KT, I, G);
+      // The last arrival also returns the count to zero (an atomic store, after which no CTA of
+      // this launch touches it), so a caller-owned counter is ready for the next launch ordered
+      // after this one.
       if (tid == 0) {
         int prev;
         asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
                      : "=r"(prev)
-                     : "l"(cnt + t)
+                     : "l"(cnt + tl)
                      : "memory");
         s_last = prev == n;
+        if (prev == n) asm volatile("st.relaxed.gpu.global.s32 [%0], 0;" ::"l"(cnt + tl) : "memory");
       }
       __syncthreads();
       if (s_last) {
@@ -517,7 +521,8 @@ bool aligned(const TensorView& t, uintptr_t a) {
 template <class C>
 void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, TensorView alpha,
             TensorView out, int64_t M, int64_t N, int64_t K,
-            const tvm::ffi::Optional<TensorView>& workspace) {
+            const tvm::ffi::Optional<TensorView>& workspace,
+            const tvm::ffi::Optional<TensorView>& counters) {
   // per-device launch attributes, set up once per device and tile; a failed setup throws and
   // leaves the slot to the next call
   constexpr int kMaxDev = 64;
@@ -554,12 +559,27 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
   const int gm = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(16, l2b / 4 / arow)));
   const int full = T / G;
   const int Tdp = (T % G == 0) ? T : (full >= 1 ? (full - 1) * G : 0);
-  // per-call scratch (stream-K partial sums, arrival counts), ordered on the current stream:
-  // `workspace` when it is a contiguous byte buffer of a's device, 16 B aligned and large enough,
-  // outside a capture (mm_fp4's workspace contract: it belongs to the current stream, no other
-  // stream or graph uses it while the call runs, it does not overlap the operands); else the
-  // allocator's. The counts are zeroed every call.
-  const int64_t ws_bytes = int64_t{2} * G * C::ACCN * NT * 4, cnt_bytes = int64_t{T} * 4;
+  // the split tiles' arrival counts, one per split tile (fewer than 2 G): `counters` when given
+  // (contiguous int32 of a's device, zero on entry, left zero by the kernel; the caller's
+  // contract), else zeroed in the scratch every call
+  const int64_t nsplit = T - Tdp;
+  int* cnt = nullptr;
+  if (counters.has_value()) {
+    const TensorView c = counters.value();
+    TVM_FFI_ICHECK(c.device().device_type == dev.device_type &&
+                   c.device().device_id == dev.device_id && c.IsContiguous() &&
+                   c.dtype().code == kDLInt && c.dtype().bits == 32 && c.dtype().lanes == 1 &&
+                   aligned(c, 4) && c.numel() >= nsplit)
+        << "counters: contiguous int32 on a's device, at least " << nsplit << " elements";
+    cnt = static_cast<int*>(c.data_ptr());
+  }
+  // per-call scratch (stream-K partial sums, and the counts without `counters`), ordered on the
+  // current stream: `workspace` when it is a contiguous byte buffer of a's device, 16 B aligned
+  // and large enough, outside a capture (mm_fp4's workspace contract: it belongs to the current
+  // stream, no other stream or graph uses it while the call runs, it does not overlap the
+  // operands); else the allocator's.
+  const int64_t ws_bytes = int64_t{2} * G * C::ACCN * NT * 4;
+  const int64_t cnt_bytes = cnt ? 0 : nsplit * 4;
   const int64_t need = ws_bytes + cnt_bytes;
   const cudaStream_t st = get_stream(dev);
   cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
@@ -579,9 +599,12 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
     own = alloc_tensor({need}, dl_uint8, dev);
     base = static_cast<uint8_t*>(own.data_ptr());
   }
-  int* cnt = reinterpret_cast<int*>(base + ws_bytes);
-  cudaError_t err = cudaMemsetAsync(cnt, 0, cnt_bytes, st);
-  TVM_FFI_ICHECK(err == cudaSuccess) << "mm_fp4 SM89: " << cudaGetErrorString(err);
+  cudaError_t err = cudaSuccess;
+  if (cnt == nullptr && cnt_bytes > 0) {
+    cnt = reinterpret_cast<int*>(base + ws_bytes);
+    err = cudaMemsetAsync(cnt, 0, cnt_bytes, st);
+    TVM_FFI_ICHECK(err == cudaSuccess) << "mm_fp4 SM89: " << cudaGetErrorString(err);
+  }
   kernel<C><<<G, NT, C::SMEM, st>>>(
       static_cast<const uint4*>(w.data_ptr()), static_cast<const uint32_t*>(w_sf.data_ptr()),
       static_cast<const uint4*>(a.data_ptr()), static_cast<const uint32_t*>(a_sf.data_ptr()),
@@ -594,9 +617,13 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
 
 // out [M, N] BF16 = (a @ W^T) x alpha. a [M, K / 2] NVFP4 (bytes) and a_sf its 128x4-swizzled
 // UE4M3 scales (rows padded to 128); w and w_sf the prepared weight; alpha one FP32 value.
-// tile: the CTA's token tile, 16, 32, 64 or 128.
+// tile: the CTA's token tile, 16, 32, 64 or 128. counters: optional int32 arrival counts the
+// caller keeps for one execution context (zero before the first call, left zero by each call,
+// not shared with another stream or graph instance and not overlapping the operands or the
+// workspace), which spares the per-call zeroing; mm_fp4_sm89_counters sizes them.
 void mm_fp4_prepared(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, TensorView alpha,
-                     TensorView out, int64_t tile, tvm::ffi::Optional<TensorView> workspace) {
+                     TensorView out, int64_t tile, tvm::ffi::Optional<TensorView> workspace,
+                     tvm::ffi::Optional<TensorView> counters) {
   TVM_FFI_ICHECK(a.ndim() == 2 && a.dtype().bits * a.dtype().lanes == 8 && a.IsContiguous() &&
                  aligned(a, 16))
       << "a: contiguous [M, K / 2] bytes, 16 B aligned";
@@ -626,13 +653,13 @@ void mm_fp4_prepared(TensorView a, TensorView a_sf, TensorView w, TensorView w_s
   if (M == 0) return;
   switch (tile) {
     case 16:
-      return launch<C16>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace);
+      return launch<C16>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace, counters);
     case 32:
-      return launch<C32>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace);
+      return launch<C32>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace, counters);
     case 64:
-      return launch<C64>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace);
+      return launch<C64>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace, counters);
     case 128:
-      return launch<C128>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace);
+      return launch<C128>(a, a_sf, w, w_sf, alpha, out, M, N, K, workspace, counters);
     default:
       TVM_FFI_ICHECK(false) << "tile: 16, 32, 64 or 128; got " << tile;
   }
@@ -643,12 +670,14 @@ using C16Q = Cfg<2, 2, 4, 4, true>;  // C16 on a BF16 activation
 
 // out [M, N] BF16 = mm_fp4_prepared(fp4_quantize(x, global_scale) under the recipe Q46, ...): x
 // [M, K] BF16, quantized in the GEMM's prologue (16-token tile); global_scale one FP32 value
-// (fp4_quantize's global_scale, not inversed); w, w_sf, alpha, workspace as mm_fp4_prepared.
+// (fp4_quantize's global_scale, not inversed); w, w_sf, alpha, workspace, counters as
+// mm_fp4_prepared.
 // out must not overlap x (other CTAs still read x while one writes its tile); default fast-math
 // quantization only. The Python wrapper checks both.
 void mm_fp4_prepared_bf16a(TensorView x, TensorView global_scale, TensorView w, TensorView w_sf,
                            TensorView alpha, TensorView out,
-                           tvm::ffi::Optional<TensorView> workspace) {
+                           tvm::ffi::Optional<TensorView> workspace,
+                           tvm::ffi::Optional<TensorView> counters) {
   CHECK_INPUT_AND_TYPE(x, dl_bfloat16);
   TVM_FFI_ICHECK(x.ndim() == 2 && aligned(x, 16)) << "x: contiguous [M, K] BF16, 16 B aligned";
   TVM_FFI_ICHECK(out.ndim() == 2 && out.IsContiguous() && aligned(out, 16))
@@ -674,7 +703,7 @@ void mm_fp4_prepared_bf16a(TensorView x, TensorView global_scale, TensorView w, 
                    t->device().device_id == x.device().device_id)
         << "operands on one device";
   if (M == 0) return;
-  launch<C16Q>(x, global_scale, w, w_sf, alpha, out, M, N, K, workspace);
+  launch<C16Q>(x, global_scale, w, w_sf, alpha, out, M, N, K, workspace, counters);
 }
 #endif
 }  // namespace flashinfer::fp4_dense_sm89

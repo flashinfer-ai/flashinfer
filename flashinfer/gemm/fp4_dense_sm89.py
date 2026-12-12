@@ -74,6 +74,33 @@ def prepare_mm_fp4_sm89(b: torch.Tensor, b_descale: torch.Tensor) -> Sm89Fp4Weig
     return Sm89Fp4Weight(w, w_sf, n, k)
 
 
+def mm_fp4_sm89_counters(device: torch.device) -> torch.Tensor:
+    """Zeroed int32 arrival counts for ``counters=`` of ``mm_fp4_sm89_prepared`` and
+    ``mm_fp4_sm89_bf16a``, enough for any shape and tile on ``device`` (two per resident CTA
+    slot). The caller owns them for one execution context: one eager stream whose calls run in
+    order, or one CUDA graph instance (allocated before the capture and kept for the graph's
+    lifetime); never two streams or graph instances at once, never overlapping the operands or
+    the workspace. Each call leaves them zero; after a failed call zero them again (``zero_()``)
+    before reuse."""
+    _check_device(torch.empty(0, device=device))
+    p = torch.cuda.get_device_properties(device)
+    return torch.zeros(
+        2 * p.multi_processor_count * (p.max_threads_per_multi_processor // 128),
+        dtype=torch.int32,
+        device=device,
+    )
+
+
+def _check_counters(counters: Optional[torch.Tensor], *others: Optional[torch.Tensor]) -> None:
+    if counters is None:
+        return
+    if counters.dtype != torch.int32 or not counters.is_contiguous():
+        raise ValueError(f"counters: contiguous int32; got {counters.dtype}")
+    for t in others:
+        if t is not None and _bytes_overlap(counters, t):
+            raise ValueError("counters: must not overlap the operands or the workspace")
+
+
 def _tile(m: int) -> int:
     return 16 if m <= 16 else 32 if m <= 32 else 64 if m <= 64 else 128
 
@@ -86,12 +113,15 @@ def mm_fp4_sm89_prepared(
     out: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     tile: Optional[int] = None,
+    counters: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``out`` BF16 ``[M, N]`` = ``(a @ W^T) * alpha``: ``a`` ``[M, K/2]`` NVFP4 (uint8 or packed
     FP4), ``a_descale`` its 128x4-swizzled scales (rows padded to 128), ``alpha`` one float32.
     ``workspace``: the current stream's byte buffer for the call's scratch (``mm_fp4``'s
     workspace contract), else the allocator's. ``tile``: the token tile (16, 32, 64, 128),
-    by M when None."""
+    by M when None. ``counters``: the execution context's arrival counts
+    (``mm_fp4_sm89_counters``), which spare the per-call zeroing; zeroed in the scratch when
+    None."""
     _check_device(a)
     if a.dim() != 2 or 2 * int(a.shape[1]) != weight.k:
         raise ValueError(f"a: [M, {weight.k // 2}]; got {tuple(a.shape)}")
@@ -104,6 +134,7 @@ def mm_fp4_sm89_prepared(
         )
     if m == 0:
         return out
+    _check_counters(counters, a, a_descale, weight.w, weight.w_sf, alpha, out, workspace)
     _module().mm_fp4_prepared(
         _bytes(a),
         _bytes(a_descale),
@@ -113,6 +144,7 @@ def mm_fp4_sm89_prepared(
         out,
         _tile(m) if tile is None else tile,
         workspace,
+        counters,
     )
     return out
 
@@ -132,6 +164,7 @@ def mm_fp4_sm89_bf16a(
     recipe: NVFP44Over6Config,
     out: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
+    counters: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``mm_fp4_sm89_prepared(*fp4_quantize(x, global_scale, 16, False, True,
     nvfp4_4over6=recipe), weight, alpha)`` with the quantization in the GEMM's prologue (the
@@ -139,7 +172,8 @@ def mm_fp4_sm89_bf16a(
     inversed), ``recipe`` a 4over6 recipe. Only the default fast-math quantization is built in:
     with ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`` (or its ``TRTLLM_`` alias), which
     fp4_quantize honors, this raises. ``out`` must not overlap ``x``: other CTAs still read
-    ``x`` while one writes its output tile."""
+    ``x`` while one writes its output tile. ``workspace``, ``counters`` as
+    ``mm_fp4_sm89_prepared``."""
     _check_device(x)
     if not isinstance(recipe, NVFP44Over6Config):
         raise TypeError(f"recipe: an NVFP44Over6Config; got {recipe!r}")
@@ -170,7 +204,10 @@ def mm_fp4_sm89_bf16a(
         raise ValueError("out: must not overlap x")
     if m == 0:
         return out
+    _check_counters(
+        counters, x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
+    )
     _q46_module(recipe).mm_fp4_prepared_bf16a(
-        x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
+        x, global_scale, weight.w, weight.w_sf, alpha, out, workspace, counters
     )
     return out
