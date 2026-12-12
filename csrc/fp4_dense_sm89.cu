@@ -441,6 +441,63 @@ __device__ __forceinline__ void reduce_units(const float* __restrict__ wsp,
     }
   }
 }
+// a narrow tile: one warp row (WM 1) and at most 8 tokens past m0, so only token block j = 0 has
+// outputs; its CTAs store just that block's partials
+template <class C>
+__device__ __forceinline__ bool narrow(int m0, int M) {
+  return C::WM == 1 && M - m0 <= 8;
+}
+// reduce_units for a narrow tile: the j = 0 partials of all MI units summed in one pass over the
+// CTAs clo..chi, in CTA order as there
+template <class C>
+__device__ __forceinline__ void reduce_narrow(const float* __restrict__ wsp,
+                                              __nv_bfloat16* __restrict__ out, float f, int clo,
+                                              int chi, int tl, long long I, int G, int KT, int nb,
+                                              int m0, int M, int N, int wr, int lane, int tid) {
+  constexpr int MI = C::MI, NJ = C::NJ, ACCN = C::ACCN;
+  constexpr int CB = 64 / (MI * 4) > 1 ? 64 / (MI * 4) : 1;
+  const int g = lane >> 2, tq = lane & 3;
+  float v[MI][4];
+#pragma unroll
+  for (int i = 0; i < MI; ++i)
+#pragma unroll
+    for (int q = 0; q < 4; ++q) v[i][q] = 0.f;
+  for (int c0 = clo; c0 <= chi; c0 += CB) {
+    float p[CB][MI][4];
+#pragma unroll
+    for (int b = 0; b < CB; ++b) {
+      const int cc = c0 + b;
+      if (cc > chi) break;
+      const int tcc = (int)(((long long)cc * I / G) / KT);
+      const float* src = wsp + (size_t)(2 * cc + (tl == tcc ? 0 : 1)) * (ACCN * NT) + tid;
+#pragma unroll
+      for (int i = 0; i < MI; ++i)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) p[b][i][q] = __ldcg(src + (i * NJ * 4 + q) * NT);
+    }
+#pragma unroll
+    for (int b = 0; b < CB; ++b) {
+      if (c0 + b > chi) break;
+#pragma unroll
+      for (int i = 0; i < MI; ++i)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) v[i][q] += p[b][i][q];
+    }
+  }
+  const int m = m0 + 2 * tq;
+#pragma unroll
+  for (int i = 0; i < MI; ++i) {
+    const int n0 = nb * BN + wr + i * 16 + g;
+    if (m < M) {
+      out[(size_t)m * N + n0] = __float2bfloat16(v[i][0] * f);
+      out[(size_t)m * N + n0 + 8] = __float2bfloat16(v[i][2] * f);
+    }
+    if (m + 1 < M) {
+      out[(size_t)(m + 1) * N + n0] = __float2bfloat16(v[i][1] * f);
+      out[(size_t)(m + 1) * N + n0 + 8] = __float2bfloat16(v[i][3] * f);
+    }
+  }
+}
 
 template <class C>
 __global__ void __launch_bounds__(NT, C::MINB)
@@ -484,12 +541,15 @@ __global__ void __launch_bounds__(NT, C::MINB)
       store<C>(acc, out, out_scale(alpha), nb * BN, m0, wr, wt, lane, M, N);
     } else {
       float* my = wsp + (size_t)(2 * c + (tl == tl0 ? 0 : 1)) * (ACCN * NT);
+      const bool nar = narrow<C>(m0, M);
 #pragma unroll
       for (int i = 0; i < MI; ++i)
 #pragma unroll
         for (int j = 0; j < NJ; ++j)
+          if (j == 0 || !nar)
 #pragma unroll
-          for (int q = 0; q < 4; ++q) __stcg(my + ((i * NJ + j) * 4 + q) * NT + tid, acc[i][j][q]);
+            for (int q = 0; q < 4; ++q)
+              __stcg(my + ((i * NJ + j) * 4 + q) * NT + tid, acc[i][j][q]);
       __threadfence();
       __syncthreads();
       // the tile's CTAs clo..chi each hold one K range; the last to arrive sums them all, so no
@@ -530,6 +590,10 @@ __global__ void __launch_bounds__(NT, C::MINB)
     int nb, m0;
     tile(t, NB, MB, GM, BM, nb, m0);
     const float f = out_scale(alpha);
+    if (narrow<C>(m0, M)) {
+      reduce_narrow<C>(wsp, out, f, clo, chi, tl, I, G, KT, nb, m0, M, N, wr, lane, tid);
+      continue;
+    }
 #pragma unroll
     for (int u0 = 0; u0 < UN; u0 += UMAX)
       reduce_units<C>(wsp, out, f, u0, min(u0 + UMAX, UN), clo, chi, tl, I, G, KT, nb, m0, M, N, wr,
