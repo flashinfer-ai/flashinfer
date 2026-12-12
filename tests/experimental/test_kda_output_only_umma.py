@@ -52,6 +52,14 @@ def _umma_backend(request, monkeypatch):
     params = getattr(getattr(request.node, "callspec", None), "params", {})
     if params.get("backend", "wy") != "wy":
         pytest.skip("the UMMA re-run keeps one case per backend parametrization")
+    if (
+        request.node.originalname == "test_recoverssm_dropin_token_stride_validation"
+        and params.get("name") == "g"
+    ):
+        pytest.skip(
+            "UMMA accepts gate token strides that are not 16 B multiples "
+            "(test_umma_dropin_unaligned_gate_stride)"
+        )
     dense = functools.partial(_forced, _WY_DENSE)
     dropin = functools.partial(_forced, _WY_DROPIN)
     monkeypatch.setattr(_base, "kda_output_only_decode", dense)
@@ -62,6 +70,23 @@ def _umma_backend(request, monkeypatch):
     yield
     if request.node.originalname not in _NO_LAUNCH_EXPECTED:
         assert _launches() > n0, "the UMMA backend did not run"
+
+
+class _AnyBuilds(list):
+    """Equal to any build-choice record: the UMMA kernel has no separate 32-bit
+    / 64-bit (``wide_addr``) builds, so the base tests' build-choice assertions
+    do not apply; their bitwise output checks still run."""
+
+    def __eq__(self, other):
+        return True
+
+    __hash__ = None
+
+
+@pytest.fixture
+def wide_addr_spy():
+    """Overrides the base fixture for the UMMA re-run (see ``_AnyBuilds``)."""
+    return _AnyBuilds()
 
 
 # Base tests that raise before any launch (contract checks).

@@ -2788,8 +2788,9 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM output heads must be contiguous")
     if out.dtype != v.dtype:
         raise ValueError("KDA RecoverSSM output must match the activation dtype")
-    # q/k/v/gate rows are loaded and output rows stored as 16 B vectors.
-    for name, t_ in (("q", q), ("k", k), ("v", v), ("gate", raw_g), ("out", out)):
+    # q/k/v rows are loaded and output rows stored as 16 B vectors (both
+    # kernels); the gate is checked below for WY only (UMMA has a 2-byte path).
+    for name, t_ in (("q", q), ("k", k), ("v", v), ("out", out)):
         if t_.data_ptr() % 16 != 0:
             raise ValueError(f"KDA RecoverSSM {name} must be 16B-aligned")
         if total_tokens > 1 and t_.stride(1) % 8 != 0:
@@ -2924,6 +2925,14 @@ def kda_recoverssm_verify(
             kg_cache=kg_cache,
         )
         return out
+    # the WY kernel loads gate rows with 16 B cp.async
+    if raw_g.data_ptr() % 16 != 0:
+        raise ValueError("KDA RecoverSSM gate must be 16B-aligned")
+    if total_tokens > 1 and raw_g.stride(1) % 8 != 0:
+        raise ValueError(
+            "KDA RecoverSSM gate token stride must be a multiple of 8 "
+            f"elements (16B); got {raw_g.stride(1)}"
+        )
     t_disc = 4 if spec_query_len <= 4 else (8 if spec_query_len <= 8 else 16)
     _num_sms = torch.cuda.get_device_properties(device).multi_processor_count
     cc = torch.cuda.get_device_capability(device)
