@@ -1954,8 +1954,7 @@ inline void expandPrequantizedFp4RowsKernelLauncher(
     Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
     float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_rows,
     int64_t const hidden_size, int const k, int const num_experts_per_node,
-    QuantParams const& quant_params, bool const use_per_expert_act_scale,
-    int64_t* expert_first_token_offset,
+    QuantParams const& quant_params, int64_t* expert_first_token_offset,
     TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
     TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
     bool enable_pdl, cudaStream_t stream) {
@@ -1964,13 +1963,11 @@ inline void expandPrequantizedFp4RowsKernelLauncher(
     return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
   };
   size_t const sf_group_bytes = kSfsPerGroup * sizeof(ElementSF);
+  // Pre-quantized NVFP4 expansion only gathers FP4 rows and input_sf without reading
+  // fc1.act_global_scale. Do not reject 1-D fc1.act_global_scale (use_per_expert_act_scale):
+  // callers may pass a broadcast [num_experts_per_node] tensor, and checking values would sync.
   TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
                        "NVFP4 block scaling is expected for FP4xFP4");
-  // The rows were quantized before routing, so they cannot follow a per-expert scale. With one
-  // local expert, the per-expert scale is the same as a scalar one.
-  TLLM_CHECK_WITH_INFO(
-      !use_per_expert_act_scale || num_experts_per_node == 1,
-      "Pre-quantized NVFP4 MoE input cannot use a per-expert FC1 activation scale");
   TLLM_CHECK_WITH_INFO(
       hidden_size % kFp4ElemsPerVec == 0,
       "Pre-quantized NVFP4 MoE input needs hidden_size to be a multiple of %d, got %lld",
@@ -4662,8 +4659,6 @@ void CutlassMoeFCRunner<
       TLLM_CUDA_CHECK(cudaEventRecord(*(lora_params.memcpy_event_ptr), stream));
     }
 
-    // Only NVFP4xNVFP4 supports FC1 per-expert act scale
-    bool use_per_expert_act_scale = use_fp4 ? quant_params.fp4.fc1.use_per_expert_act_scale : false;
     T* gemm1_input_expand =
         use_w4afp8 ? reinterpret_cast<T*>(smoothed_act_) : reinterpret_cast<T*>(permuted_data_);
     float* fp8_token_dequant_scale = nullptr;
@@ -4684,12 +4679,14 @@ void CutlassMoeFCRunner<
       expandPrequantizedFp4RowsKernelLauncher(
           input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
           permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows, hidden_size,
-          experts_per_token, num_experts_per_node, quant_params, use_per_expert_act_scale,
-          expert_first_token_offset_, fc1_fp4_act_scale_, input_sf, swizzled_input_sf, enable_pdl,
-          stream);
+          experts_per_token, num_experts_per_node, quant_params, expert_first_token_offset_,
+          fc1_fp4_act_scale_, input_sf, swizzled_input_sf, enable_pdl, stream);
     } else
 #endif
     {
+      // Only NVFP4xNVFP4 supports FC1 per-expert act scale
+      bool use_per_expert_act_scale =
+          use_fp4 ? quant_params.fp4.fc1.use_per_expert_act_scale : false;
       expandInputRowsKernelLauncher(
           input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
           permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
