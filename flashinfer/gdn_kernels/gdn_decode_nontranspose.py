@@ -757,7 +757,13 @@ def run_nontranspose_decode(
         scale: Query scale factor.
         use_qk_l2norm: Whether to apply L2 normalization.
     """
-    use_small_batch = B < SMALL_BATCH_THRESHOLD_NT
+    # The small-batch kernel splits a state's V tiles evenly over
+    # NUM_BLOCKS_PER_STATE_SMALL_NT CTAs and skips the remainder, so a V whose
+    # tiles do not split runs the large-batch kernel, which walks every V tile.
+    use_small_batch = (
+        B < SMALL_BATCH_THRESHOLD_NT
+        and (V // TILE_V_SMALL_NT) % NUM_BLOCKS_PER_STATE_SMALL_NT == 0
+    )
     target = gdn_device_target(q.device)
     # from_dlpack bakes every operand dtype into the compiled signature, and the key
     # also names the on-disk artifact, so an omission collides across processes too
