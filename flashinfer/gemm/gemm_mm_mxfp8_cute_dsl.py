@@ -64,6 +64,7 @@ def _b12x_gemm_mxfp8_requirement(
     use_8x4_sf_layout: bool = True,
     backend: Literal["cutlass", "cute-dsl", "trtllm", "cudnn", "b12x", "auto"] = "auto",
     batch_invariant: bool = False,
+    pdl_wait_for_weight: bool = False,  # unused
 ):
     if get_cuda_version().major < 13:
         if backend != "b12x":
