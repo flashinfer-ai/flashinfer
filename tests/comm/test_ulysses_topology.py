@@ -2,11 +2,13 @@
 # The decision function is pure (probe results injected), so most of this file
 # runs without any GPU; the last test probes the real machine when it can.
 
+import fnmatch
 import importlib
 import multiprocessing as std_mp
 import os
 import queue as queue_mod
 import socket
+import sys
 import time
 
 import pytest
@@ -144,6 +146,89 @@ def test_gid_probe_override_cannot_force_invalid_entry(tmp_path, requested_index
 # ---- PCIe NIC routing (FLASHINFER_ULYSSES_PCIE_NICS) ------------------------
 
 
+class _SysfsPath:
+    """In-memory stand-in for the pathlib.Path calls of the PCIe route probe.
+
+    PCI addresses hold colons, which Windows rejects in file names, so the
+    device tree below cannot be built under tmp_path there; this class keeps
+    it in a dict instead.
+    """
+
+    def __init__(self, nodes=None, parts=()):
+        # parts -> None (directory), str (file text) or _SysfsPath (symlink target)
+        self._nodes = {} if nodes is None else nodes
+        self.parts = parts
+
+    @property
+    def name(self):
+        return self.parts[-1]
+
+    def __truediv__(self, child):
+        return _SysfsPath(self._nodes, (*self.parts, child))
+
+    def resolve(self, strict=False):
+        parts = ()
+        for part in self.parts:
+            parts = (*parts, part)
+            target = self._nodes.get(parts)
+            if isinstance(target, _SysfsPath):
+                parts = target.resolve().parts
+        if strict and parts not in self._nodes:
+            raise FileNotFoundError("/".join(parts))
+        return _SysfsPath(self._nodes, parts)
+
+    def exists(self):
+        return self.resolve().parts in self._nodes
+
+    def glob(self, pattern):
+        parent = self.resolve().parts
+        return [
+            _SysfsPath(self._nodes, parts)
+            for parts in sorted(self._nodes)
+            if parts[:-1] == parent and fnmatch.fnmatchcase(parts[-1], pattern)
+        ]
+
+    def mkdir(self, parents=False):
+        first = 1 if parents else max(len(self.parts), 1)
+        for depth in range(first, len(self.parts) + 1):
+            self._nodes.setdefault(self.parts[:depth], None)
+
+    def read_text(self):
+        return self._nodes[self.resolve(strict=True).parts]
+
+    def write_text(self, text):
+        self._nodes[self.resolve().parts] = text
+
+    def symlink_to(self, target):
+        self._nodes[self.parts] = target
+
+    def unlink(self):
+        del self._nodes[self.parts]
+
+    rmdir = unlink
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(
+            "disk",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason="PCI addresses are not valid Windows file names",
+            ),
+        ),
+        "memory",
+    ]
+)
+def pcie_sysfs(request, tmp_path):
+    """Root of an empty fake sysfs tree, on disk or in memory.
+
+    Every platform but Windows runs each case on both roots, which checks the
+    stand-in against the real file system.
+    """
+    return tmp_path if request.param == "disk" else _SysfsPath()
+
+
 def _write_pcie_device_tree(sysfs_root):
     """GPU and mlx5_0 behind one switch; mlx5_1 behind another.
 
@@ -165,60 +250,60 @@ def _write_pcie_device_tree(sysfs_root):
     return "0000:06:00.0"
 
 
-def test_pcie_nics_unset_or_empty_routes_by_distance(tmp_path, monkeypatch):
-    bus = _write_pcie_device_tree(tmp_path)
+def test_pcie_nics_unset_or_empty_routes_by_distance(pcie_sysfs, monkeypatch):
+    bus = _write_pcie_device_tree(pcie_sysfs)
     monkeypatch.delenv("FLASHINFER_ULYSSES_PCIE_NICS", raising=False)
-    assert _probe_pcie_route(bus, 0, sysfs_root=tmp_path) == (0, "mlx5_0")
+    assert _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs) == (0, "mlx5_0")
     monkeypatch.setenv("FLASHINFER_ULYSSES_PCIE_NICS", "")
-    assert _probe_pcie_route(bus, 0, sysfs_root=tmp_path) == (0, "mlx5_0")
+    assert _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs) == (0, "mlx5_0")
 
 
-def test_pcie_nics_override_is_rank_ordered_and_stripped(tmp_path, monkeypatch):
-    bus = _write_pcie_device_tree(tmp_path)
+def test_pcie_nics_override_is_rank_ordered_and_stripped(pcie_sysfs, monkeypatch):
+    bus = _write_pcie_device_tree(pcie_sysfs)
     monkeypatch.setenv("FLASHINFER_ULYSSES_PCIE_NICS", " mlx5_1 , mlx5_0 ")
-    assert _probe_pcie_route(bus, 0, sysfs_root=tmp_path)[1] == "mlx5_1"
-    assert _probe_pcie_route(bus, 1, sysfs_root=tmp_path)[1] == "mlx5_0"
+    assert _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs)[1] == "mlx5_1"
+    assert _probe_pcie_route(bus, 1, sysfs_root=pcie_sysfs)[1] == "mlx5_0"
 
 
 @pytest.mark.parametrize("value", ["mlx5_0,,mlx5_1", ",", "   "])
-def test_pcie_nics_override_rejects_empty_entries(tmp_path, monkeypatch, value):
-    bus = _write_pcie_device_tree(tmp_path)
+def test_pcie_nics_override_rejects_empty_entries(pcie_sysfs, monkeypatch, value):
+    bus = _write_pcie_device_tree(pcie_sysfs)
     monkeypatch.setenv("FLASHINFER_ULYSSES_PCIE_NICS", value)
     with pytest.raises(ValueError, match="FLASHINFER_ULYSSES_PCIE_NICS"):
-        _probe_pcie_route(bus, 0, sysfs_root=tmp_path)
+        _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs)
 
 
-def test_pcie_nics_override_rejects_rank_past_entries(tmp_path, monkeypatch):
-    bus = _write_pcie_device_tree(tmp_path)
+def test_pcie_nics_override_rejects_rank_past_entries(pcie_sysfs, monkeypatch):
+    bus = _write_pcie_device_tree(pcie_sysfs)
     monkeypatch.setenv("FLASHINFER_ULYSSES_PCIE_NICS", "mlx5_0,mlx5_1")
     with pytest.raises(ValueError, match="2 entries but this is rank 2"):
-        _probe_pcie_route(bus, 2, sysfs_root=tmp_path)
+        _probe_pcie_route(bus, 2, sysfs_root=pcie_sysfs)
 
 
-def test_pcie_nics_override_rejects_unknown_device(tmp_path, monkeypatch):
-    bus = _write_pcie_device_tree(tmp_path)
+def test_pcie_nics_override_rejects_unknown_device(pcie_sysfs, monkeypatch):
+    bus = _write_pcie_device_tree(pcie_sysfs)
     monkeypatch.setenv("FLASHINFER_ULYSSES_PCIE_NICS", "mlx5_99")
     with pytest.raises(RuntimeError, match="'mlx5_99' does not exist"):
-        _probe_pcie_route(bus, 0, sysfs_root=tmp_path)
+        _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs)
 
 
-def test_pcie_nics_probe_raises_without_any_mlx5(tmp_path, monkeypatch):
-    bus = _write_pcie_device_tree(tmp_path)
+def test_pcie_nics_probe_raises_without_any_mlx5(pcie_sysfs, monkeypatch):
+    bus = _write_pcie_device_tree(pcie_sysfs)
     monkeypatch.delenv("FLASHINFER_ULYSSES_PCIE_NICS", raising=False)
     for name in ("mlx5_0", "mlx5_1"):
-        (tmp_path / "class" / "infiniband" / name / "device").unlink()
-        (tmp_path / "class" / "infiniband" / name).rmdir()
+        (pcie_sysfs / "class" / "infiniband" / name / "device").unlink()
+        (pcie_sysfs / "class" / "infiniband" / name).rmdir()
     with pytest.raises(RuntimeError, match="no mlx5 RDMA devices found"):
-        _probe_pcie_route(bus, 0, sysfs_root=tmp_path)
+        _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs)
 
 
-def test_pcie_probe_rejects_unknown_numa_node(tmp_path, monkeypatch):
-    bus = _write_pcie_device_tree(tmp_path)
-    gpu = (tmp_path / "bus" / "pci" / "devices" / bus).resolve()
+def test_pcie_probe_rejects_unknown_numa_node(pcie_sysfs, monkeypatch):
+    bus = _write_pcie_device_tree(pcie_sysfs)
+    gpu = (pcie_sysfs / "bus" / "pci" / "devices" / bus).resolve()
     (gpu / "numa_node").write_text("-1\n")
     monkeypatch.delenv("FLASHINFER_ULYSSES_PCIE_NICS", raising=False)
     with pytest.raises(RuntimeError, match="NUMA node is unknown"):
-        _probe_pcie_route(bus, 0, sysfs_root=tmp_path)
+        _probe_pcie_route(bus, 0, sysfs_root=pcie_sysfs)
 
 
 # ---- pure decision layer ---------------------------------------------------
