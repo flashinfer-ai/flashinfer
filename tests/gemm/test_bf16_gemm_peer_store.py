@@ -60,6 +60,11 @@ def _expected(ref, destination, world_size, slot_bytes):
         ("warp", "gather"),
         ("cluster", "broadcast"),
         ("cluster", "gather"),
+        ("cluster-split1", "gather"),
+        ("cluster-split4", "gather"),
+        ("cluster-uneven", "gather"),
+        ("cluster-m128", "gather"),
+        ("cluster-n128", "gather"),
         ("tgv", "broadcast"),
         ("tgv", "gather"),
     ],
@@ -81,8 +86,18 @@ def test_peer_store(m, n, k, kernel, layout, world_size):
         tactic = warp.default_tactic(m, n, k)
         warp.run_warp_splitk_dense(a, w.T, ref, True, tactic)
         run = warp.run_warp_splitk_dense_peer_store
-    elif kernel == "cluster":
+    elif kernel.startswith("cluster"):
         tactic = cluster.default_tactic(m, n, k)
+        if kernel == "cluster-split1":  # no DSMEM reduction
+            tactic = cluster.SplitKTactic(64, 32, 1, 4)
+        if kernel == "cluster-split4":  # four ranks own a token range each
+            tactic = cluster.SplitKTactic(64, 32, 4, 4)
+        if kernel == "cluster-uneven":  # 5 chunks over 4 owners
+            tactic = cluster.SplitKTactic(64, 40, 4, 4)
+        if kernel == "cluster-m128":  # 128-row weight tile, 8 chunks over 4 owners
+            tactic = cluster.SplitKTactic(128, 32, 4, 4)
+        if kernel == "cluster-n128":  # 128x128 tile, 32 chunks over 4 owners
+            tactic = cluster.SplitKTactic(128, 128, 4, 2)
         cluster.run_splitk_dense(a, w.T, None, ref, True, tactic)
         run = cluster.run_splitk_dense_peer_store
     else:
