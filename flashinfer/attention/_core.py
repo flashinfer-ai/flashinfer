@@ -108,7 +108,7 @@ class BatchAttention:
             device=torch.device(device),
         )
         self._pin_plan_pool = _PinnedPlanBufferPool(
-            torch.device(device),
+            self.int_workspace_buffer.device,
             self.int_workspace_buffer.shape,
             self.int_workspace_buffer.dtype,
         )

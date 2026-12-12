@@ -140,6 +140,27 @@ def test_pool_lazy_allocation_pending_wait_reset_and_capture_safe_del(monkeypatc
     pool.cleanup_for_del()
     assert spies[0].sync_calls == prev_syncs + 1
 
+    # Failed reset() leaves existing pool shape, dtype, indices, and buffers intact.
+    prev_shape = pool._shape
+    prev_dtype = pool._dtype
+    prev_idx = pool._idx
+    prev_active_slot = pool._active_slot
+    prev_active_buf = pool.active_buffer
+    prev_buffers = list(pool._buffers)
+    monkeypatch.setattr(
+        pool,
+        "_alloc",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("alloc failed")),
+    )
+    with pytest.raises(RuntimeError, match="alloc failed"):
+        pool.reset((64,), torch.int32)
+    assert pool._shape == prev_shape
+    assert pool._dtype == prev_dtype
+    assert pool._idx == prev_idx
+    assert pool._active_slot == prev_active_slot
+    assert pool.active_buffer is prev_active_buf
+    assert pool._buffers == prev_buffers
+
 
 def test_pod_wrapper_cpu_event_spy_and_exception_cleanup(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: "stream")
@@ -467,6 +488,33 @@ def test_batch_attention_cpu_event_spy_and_exception_cleanup(monkeypatch):
     assert spies[1].sync_calls == 1
 
 
+def test_batch_attention_pool_binds_workspace_device(monkeypatch):
+    import flashinfer.attention._core as core_mod
+
+    seen_devices = []
+    sentinel_buf = torch.empty(0, dtype=torch.uint8)
+
+    class _FakeWorkspace:
+        device = torch.device("cuda", 0)
+        shape = (16,)
+        dtype = torch.uint8
+
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeWorkspace())
+
+    class _SpyPool:
+        def __init__(self, device, shape, dtype):
+            seen_devices.append(device)
+            self.active_buffer = sentinel_buf
+
+        def cleanup_for_del(self):
+            pass
+
+    monkeypatch.setattr(core_mod, "_PinnedPlanBufferPool", _SpyPool)
+    ba = BatchAttention(kv_layout="NHD", device="cuda")
+    assert seen_devices == [torch.device("cuda", 0)]
+    assert ba.page_locked_int_workspace_buffer is sentinel_buf
+
+
 def test_mla_fa_mechanics_modern_no_alloc_and_legacy_event_spy(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: "stream")
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
@@ -612,6 +660,8 @@ def test_pod_async_double_buffer_overlap_and_cuda_graph_capture():
             q_data_type=torch.float16,
         )
         out_p, out_d = pod.run(q_p, k_p, v_p, q_d_a, kv_data, causal_p=True)
+        slot_a = (pod._pin_plan_pool._idx - 1) % 2
+        assert not pod._pin_plan_pool._events[slot_a].query()
         pod.plan(
             indptr_b,
             indices_b,
@@ -685,7 +735,7 @@ def test_pod_async_double_buffer_overlap_and_cuda_graph_capture():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("block_sz", [1, 16])
-def test_block_sparse_async_double_buffer_overlap(block_sz):
+def test_block_sparse_async_double_buffer_overlap(block_sz, monkeypatch):
     dev = torch.device("cuda:0")
     num_qo_heads, num_kv_heads, head_dim = 8, 4, 128
     M = 256
@@ -693,13 +743,17 @@ def test_block_sparse_async_double_buffer_overlap(block_sz):
     num_rows = M // block_sz
     num_cols = N // block_sz
 
-    # Plan A: dense first half of columns
-    indptr_a = torch.arange(num_rows + 1, dtype=torch.int32) * (num_cols // 2)
-    indices_a = torch.arange(num_cols // 2, dtype=torch.int32).repeat(num_rows).to(dev)
+    # Plan A: dense first half of columns (pinned host metadata avoids GPU sync in plan())
+    indptr_a = (
+        torch.arange(num_rows + 1, dtype=torch.int32) * (num_cols // 2)
+    ).pin_memory()
+    indices_a = (
+        torch.arange(num_cols // 2, dtype=torch.int32).repeat(num_rows).pin_memory()
+    )
 
     # Plan B: single column per row (different metadata)
-    indptr_b = torch.arange(num_rows + 1, dtype=torch.int32)
-    indices_b = torch.full((num_rows,), num_cols - 1, dtype=torch.int32, device=dev)
+    indptr_b = torch.arange(num_rows + 1, dtype=torch.int32).pin_memory()
+    indices_b = torch.full((num_rows,), num_cols - 1, dtype=torch.int32).pin_memory()
 
     q = torch.randn(M, num_qo_heads, head_dim, dtype=torch.float16, device=dev)
     k = torch.randn(N, num_kv_heads, head_dim, dtype=torch.float16, device=dev)
@@ -708,7 +762,7 @@ def test_block_sparse_async_double_buffer_overlap(block_sz):
     ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=dev)
     bsa = BlockSparseAttentionWrapper(ws, backend="auto")
     bsa.plan(
-        indptr_a.to(dev),
+        indptr_a,
         indices_a,
         M,
         N,
@@ -722,50 +776,62 @@ def test_block_sparse_async_double_buffer_overlap(block_sz):
     torch.cuda.synchronize()
 
     for _ in range(3):
-        torch.cuda._sleep(200_000_000)
-        bsa.plan(
-            indptr_a.to(dev),
-            indices_a,
-            M,
-            N,
-            block_sz,
-            block_sz,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-        )
-        out = bsa.run(q, k, v)
-        bsa.plan(
-            indptr_b.to(dev),
-            indices_b,
-            M,
-            N,
-            block_sz,
-            block_sz,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-        )
+        # The tensor-core branch copies kv_lens_arr_host into the write-only
+        # CUDA _kv_lens_buffer without non_blocking=True, which would drain the
+        # stream before plan B writes the host slot. Redirect to a CPU tensor
+        # during the overlap window so plan A's H2D copy stays pending.
+        with monkeypatch.context() as m:
+            m.setattr(
+                bsa,
+                "_kv_lens_buffer",
+                torch.empty(
+                    bsa._kv_lens_buffer.shape,
+                    dtype=bsa._kv_lens_buffer.dtype,
+                    device="cpu",
+                ),
+            )
+            torch.cuda._sleep(200_000_000)
+            bsa.plan(
+                indptr_a,
+                indices_a,
+                M,
+                N,
+                block_sz,
+                block_sz,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+            )
+            out = bsa.run(q, k, v)
+            slot_a = (bsa._pin_plan_pool._idx - 1) % 2
+            assert not bsa._pin_plan_pool._events[slot_a].query()
+            bsa.plan(
+                indptr_b,
+                indices_b,
+                M,
+                N,
+                block_sz,
+                block_sz,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+            )
         torch.cuda.synchronize()
         assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_variable_block_sparse_async_double_buffer_overlap():
+def test_variable_block_sparse_async_double_buffer_overlap(monkeypatch):
     dev = torch.device("cuda:0")
     num_qo_heads, num_kv_heads, head_dim = 4, 2, 128
 
-    mask_a = torch.ones((num_kv_heads, 4, 4), dtype=torch.bool, device=dev)
-    row_a = torch.full((num_kv_heads, 4), 16, dtype=torch.int32, device=dev)
-    col_a = torch.full((num_kv_heads, 4), 16, dtype=torch.int32, device=dev)
+    mask_a = torch.ones((num_kv_heads, 4, 4), dtype=torch.bool)
+    row_a = torch.full((num_kv_heads, 4), 16, dtype=torch.int32)
+    col_a = torch.full((num_kv_heads, 4), 16, dtype=torch.int32)
 
-    mask_b = (
-        torch.eye(4, dtype=torch.bool, device=dev)
-        .unsqueeze(0)
-        .expand(num_kv_heads, 4, 4)
-    )
-    row_b = torch.full((num_kv_heads, 4), 16, dtype=torch.int32, device=dev)
-    col_b = torch.full((num_kv_heads, 4), 16, dtype=torch.int32, device=dev)
+    mask_b = torch.eye(4, dtype=torch.bool).unsqueeze(0).expand(num_kv_heads, 4, 4)
+    row_b = torch.full((num_kv_heads, 4), 16, dtype=torch.int32)
+    col_b = torch.full((num_kv_heads, 4), 16, dtype=torch.int32)
 
     q = torch.randn(num_qo_heads, 64, head_dim, dtype=torch.float16, device=dev)
     k = torch.randn(num_kv_heads, 64, head_dim, dtype=torch.float16, device=dev)
@@ -778,16 +844,33 @@ def test_variable_block_sparse_async_double_buffer_overlap():
     torch.cuda.synchronize()
 
     for _ in range(3):
-        torch.cuda._sleep(200_000_000)
-        vbsa.plan(mask_a, row_a, col_a, num_qo_heads, num_kv_heads, head_dim)
-        out = vbsa.run(q, k, v)
-        vbsa.plan(mask_b, row_b, col_b, num_qo_heads, num_kv_heads, head_dim)
+        # Metadata is already on CPU, so the unconditional torch.cuda.synchronize()
+        # and the synchronous copy into the write-only _kv_lens_buffer in
+        # VariableBlockSparseAttentionWrapper.plan() (sparse.py:2056, 2105) can be
+        # bypassed in this window so plan A's H2D copy stays pending when plan B runs.
+        with monkeypatch.context() as m:
+            m.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+            m.setattr(
+                vbsa,
+                "_kv_lens_buffer",
+                torch.empty(
+                    vbsa._kv_lens_buffer.shape,
+                    dtype=vbsa._kv_lens_buffer.dtype,
+                    device="cpu",
+                ),
+            )
+            torch.cuda._sleep(200_000_000)
+            vbsa.plan(mask_a, row_a, col_a, num_qo_heads, num_kv_heads, head_dim)
+            out = vbsa.run(q, k, v)
+            slot_a = (vbsa._pin_plan_pool._idx - 1) % 2
+            assert not vbsa._pin_plan_pool._events[slot_a].query()
+            vbsa.plan(mask_b, row_b, col_b, num_qo_heads, num_kv_heads, head_dim)
         torch.cuda.synchronize()
         assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_batch_attention_async_double_buffer_overlap_and_dealloc():
+def test_batch_attention_async_double_buffer_overlap_and_dealloc(monkeypatch):
     dev = torch.device("cuda:0")
     num_qo_heads, num_kv_heads, head_dim, page_size = 8, 2, 64, 16
     num_pages = 256
@@ -797,18 +880,18 @@ def test_batch_attention_async_double_buffer_overlap_and_dealloc():
 
     batch_a, q_len_a, kv_len_a = 8, 16, 256
     pages_per_a = kv_len_a // page_size
-    qo_a = torch.arange(batch_a + 1, dtype=torch.int32, device=dev) * q_len_a
-    kv_a = torch.arange(batch_a + 1, dtype=torch.int32, device=dev) * pages_per_a
+    qo_a = (torch.arange(batch_a + 1, dtype=torch.int32) * q_len_a).pin_memory()
+    kv_a = (torch.arange(batch_a + 1, dtype=torch.int32) * pages_per_a).pin_memory()
     idx_a = (torch.arange(batch_a * pages_per_a, dtype=torch.int32) % num_pages).to(dev)
-    len_a = torch.full((batch_a,), kv_len_a, dtype=torch.int32, device=dev)
+    len_a = torch.full((batch_a,), kv_len_a, dtype=torch.int32).pin_memory()
     q_a = torch.randn(
         batch_a * q_len_a, num_qo_heads, head_dim, dtype=torch.float16, device=dev
     )
 
-    qo_b = torch.tensor([0, 1], dtype=torch.int32, device=dev)
-    kv_b = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    qo_b = torch.tensor([0, 1], dtype=torch.int32).pin_memory()
+    kv_b = torch.tensor([0, 1], dtype=torch.int32).pin_memory()
     idx_b = torch.tensor([3], dtype=torch.int32, device=dev)
-    len_b = torch.tensor([4], dtype=torch.int32, device=dev)
+    len_b = torch.tensor([4], dtype=torch.int32).pin_memory()
 
     ba = BatchAttention(kv_layout="NHD", device="cuda:0")
     ba.plan(
@@ -829,8 +912,52 @@ def test_batch_attention_async_double_buffer_overlap_and_dealloc():
     torch.cuda.synchronize()
 
     for _ in range(3):
+        # Metadata is already on CPU, so the unconditional torch.cuda.synchronize()
+        # in BatchAttention.plan() can be skipped in this window to overlap plan B
+        # while plan A's H2D copy is still pending.
+        with monkeypatch.context() as m:
+            m.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+            torch.cuda._sleep(200_000_000)
+            ba.plan(
+                qo_a,
+                kv_a,
+                idx_a,
+                len_a,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                head_dim,
+                page_size,
+                causal=True,
+                q_data_type=torch.float16,
+                kv_data_type=torch.float16,
+            )
+            out, _ = ba.run(q_a, kv_data)
+            slot_a = (ba._pin_plan_pool._idx - 1) % 2
+            assert not ba._pin_plan_pool._events[slot_a].query()
+            ba.plan(
+                qo_b,
+                kv_b,
+                idx_b,
+                len_b,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                head_dim,
+                page_size,
+                causal=True,
+                q_data_type=torch.float16,
+                kv_data_type=torch.float16,
+            )
+        torch.cuda.synchronize()
+        assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+    # Wrapper deallocation overlap
+    ba_del = BatchAttention(kv_layout="NHD", device="cuda:0")
+    with monkeypatch.context() as m:
+        m.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
         torch.cuda._sleep(200_000_000)
-        ba.plan(
+        ba_del.plan(
             qo_a,
             kv_a,
             idx_a,
@@ -844,43 +971,10 @@ def test_batch_attention_async_double_buffer_overlap_and_dealloc():
             q_data_type=torch.float16,
             kv_data_type=torch.float16,
         )
-        out, _ = ba.run(q_a, kv_data)
-        ba.plan(
-            qo_b,
-            kv_b,
-            idx_b,
-            len_b,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-            head_dim,
-            page_size,
-            causal=True,
-            q_data_type=torch.float16,
-            kv_data_type=torch.float16,
-        )
-        torch.cuda.synchronize()
-        assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
-
-    # Wrapper deallocation overlap
-    ba_del = BatchAttention(kv_layout="NHD", device="cuda:0")
-    torch.cuda._sleep(200_000_000)
-    ba_del.plan(
-        qo_a,
-        kv_a,
-        idx_a,
-        len_a,
-        num_qo_heads,
-        num_kv_heads,
-        head_dim,
-        head_dim,
-        page_size,
-        causal=True,
-        q_data_type=torch.float16,
-        kv_data_type=torch.float16,
-    )
-    out_del, _ = ba_del.run(q_a, kv_data)
-    del ba_del
-    gc.collect()
+        out_del, _ = ba_del.run(q_a, kv_data)
+        slot_del = (ba_del._pin_plan_pool._idx - 1) % 2
+        assert not ba_del._pin_plan_pool._events[slot_del].query()
+        del ba_del
+        gc.collect()
     torch.cuda.synchronize()
     assert torch.allclose(out_del, ref, atol=1e-3, rtol=1e-3)

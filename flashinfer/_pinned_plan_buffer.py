@@ -59,10 +59,14 @@ class _PinnedPlanBufferPool:
         if not lazy_events and self._device.type == "cuda":
             self._events = self._create_events()
 
-    def _alloc(self) -> torch.Tensor:
+    def _alloc(
+        self,
+        shape: Optional[Tuple[int, ...]] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
         return torch.empty(
-            self._shape,
-            dtype=self._dtype,
+            self._shape if shape is None else shape,
+            dtype=self._dtype if dtype is None else dtype,
             device="cpu",
             pin_memory=(self._device.type == "cuda"),
         )
@@ -116,15 +120,16 @@ class _PinnedPlanBufferPool:
     ) -> torch.Tensor:
         """Drain pending copies, reallocate slot 0 for the new workspace, and return it."""
         self.wait_all()
-        self._shape = tuple(shape)
+        new_shape = tuple(shape)
+        slot0 = (
+            self._alloc(new_shape, dtype)
+            if alloc_pinned
+            else torch.empty((0,), dtype=dtype, device="cpu")
+        )
+        self._shape = new_shape
         self._dtype = dtype
         self._idx = 0
         self._active_slot = 0
-        slot0 = (
-            self._alloc()
-            if alloc_pinned
-            else torch.empty((0,), dtype=self._dtype, device="cpu")
-        )
         self._buffers = [slot0, None]
         return slot0
 
