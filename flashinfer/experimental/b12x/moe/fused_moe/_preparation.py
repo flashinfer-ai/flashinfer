@@ -1196,8 +1196,47 @@ class _FusedMoeState:
         )
 
     def run_sparse(self, binding):
-        from ._impl import b12x_sparse_moe_fp4
+        """Prepared routing plus this state's dense prepared expert bind."""
+        import torch
 
+        from ._impl import (
+            TPMoEWorkspacePool,
+            _normalize_quant_mode_requested,
+            _normalize_swiglu_params,
+            _select_sparse_routing,
+        )
+
+        caps = self.scratch.caps
+        if binding.decode_config is not None and binding.decode_config != self.config:
+            raise ValueError("decode_config differs from the prepared plan's config")
+        fast_math = caps.w4a16_fast_math
+        if binding.fast_math is not None and bool(binding.fast_math) != fast_math:
+            raise ValueError("fast_math differs from the prepared numerical contract")
+        if (
+            binding.quant_mode is not None
+            and _normalize_quant_mode_requested(binding.quant_mode) != caps.quant_mode
+        ):
+            raise ValueError("quant_mode differs from the prepared plan")
+        # The sparse binding stores swiglu parameters already normalized, so a
+        # caller default is the normalized default; only a non-default value
+        # that conflicts with the plan is rejected.
+        default_swiglu = _normalize_swiglu_params(
+            self.experts._impl.activation, None, None, None
+        )
+        plan_swiglu = _normalize_swiglu_params(
+            self.experts._impl.activation,
+            caps.swiglu_limit,
+            caps.swiglu_alpha,
+            caps.swiglu_beta,
+        )
+        for name, got, default, planned in zip(
+            ("swiglu_limit", "swiglu_alpha", "swiglu_beta"),
+            (binding.swiglu_limit, binding.swiglu_alpha, binding.swiglu_beta),
+            default_swiglu,
+            plan_swiglu,
+        ):
+            if got is not None and got != default and got != planned:
+                raise ValueError(f"{name} differs from the prepared plan")
         if binding.routing is None:
             route = type(
                 "_Route",
@@ -1212,9 +1251,72 @@ class _FusedMoeState:
                 },
             )()
             self._check_route(route)
-        return b12x_sparse_moe_fp4(
-            binding=binding, route_topk_launcher=self.route_launcher
+        if (
+            binding.routing is not None
+            and binding.routed_scaling_factor != 1.0
+            and caps.apply_router_weight_on_input
+        ):
+            raise ValueError(
+                "routed_scaling_factor with caller routing is not supported when "
+                "the plan applies router weights on input"
+            )
+        # Resolve every failure before the route kernel launches.
+        pool = binding.scratch
+        if not isinstance(pool, TPMoEWorkspacePool):
+            raise TypeError(
+                "run_sparse requires a TPMoEWorkspacePool scratch; it caches the "
+                "prepared scratch buffers on the pool"
+            )
+        specs = self.scratch.scratch_specs()
+        device = binding.hidden_states.device
+        # Keyed by layout, so layers and variants with identical scratch share
+        # one buffer set (callers run one pool lane in stream order).
+        key = (
+            "prepared_sparse",
+            device,
+            tuple((tuple(spec.shape), spec.dtype) for spec in specs),
         )
+        buffers = pool.workspaces.get(key)
+        if buffers is None:
+            if pool.frozen:
+                raise RuntimeError(
+                    "prepared sparse needs a non-frozen TPMoEWorkspacePool for its "
+                    "first call per scratch layout (pools with a shared arena are "
+                    "frozen at creation and are not supported by prepared sparse)"
+                )
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "prepared sparse scratch buffers are not allocated for CUDA "
+                    "graph capture; make one call with this pool before capture"
+                )
+            # The kernels own their per-call state, as on the dense prepared
+            # path. The buffers are zeroed once at allocation, outside capture.
+            buffers = tuple(
+                torch.zeros(spec.shape, dtype=spec.dtype, device=device)
+                for spec in specs
+            )
+            pool.workspaces[key] = buffers
+        selected = _select_sparse_routing(binding, self.route_launcher)
+        output = binding.output
+        if output is None:
+            output = torch.empty_like(binding.hidden_states)
+        dense = self.bind(
+            a=binding.hidden_states,
+            topk_ids=selected.topk_ids,
+            topk_weights=selected.topk_weights,
+            output=output,
+            scratch=buffers,
+            input_scales_static=binding.input_scales_static,
+            fast_math=fast_math,
+            activation_amax=binding.activation_amax,
+            layer_idx=binding.layer_idx,
+        )
+        result = self.run(dense)
+        if binding.routing is not None and binding.routed_scaling_factor != 1.0:
+            result.mul_(binding.routed_scaling_factor)
+        if binding.return_routing:
+            return result, selected
+        return result
 
 
 def variant_for(variants: Mapping[int, object], tokens: int):
@@ -1233,14 +1335,18 @@ class _FusedMoeCapacityState:
     variants: MappingProxyType
     a16_max_tokens: int = 0
 
+    def variant(self, tokens: int):
+        """Select the planned variant for a token count (dense and sparse)."""
+        tokens = int(tokens)
+        if 0 < tokens <= self.a16_max_tokens and tokens not in self.variants:
+            return self.variants[self.a16_max_tokens]
+        return variant_for(self.variants, tokens)
+
     def bind(self, **kwargs):
         activations = kwargs.get("a")
         if not isinstance(activations, torch.Tensor) or activations.ndim != 2:
             raise TypeError("fused MoE binding requires a rank-two activation tensor")
-        tokens = activations.shape[0]
-        if 0 < tokens <= self.a16_max_tokens and tokens not in self.variants:
-            return self.variants[self.a16_max_tokens].bind(**kwargs)
-        return variant_for(self.variants, tokens).bind(**kwargs)
+        return self.variant(activations.shape[0]).bind(**kwargs)
 
     def run(self, binding):
         return binding.run()

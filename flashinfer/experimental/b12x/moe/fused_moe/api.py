@@ -25,11 +25,11 @@ from ._impl import (
 from .config import TrellisConfig
 from ._tuning import MoeDecodeConfig, MoeDecodeQuery
 from ._preparation import (
+    variant_for,
     FC2Invocation,
     RouteTopKInvocation,
     plan_fc2 as _plan_fc2,
     plan_route_topk as _plan_route_topk,
-    variant_for,
 )
 from .execution import ExecutionCapacity, RoutingSpec, plan_execution as _plan_execution
 from .planning import (
@@ -218,6 +218,8 @@ def expand_scales(experts: PreparedExperts) -> bool:
 
 def _state_for(plan: Plan, hidden_states: torch.Tensor):
     root = require_prepared(plan, "moe.decode", hidden_states.device)
+    if hasattr(root, "variant"):
+        return root.variant(hidden_states.shape[0])
     if hasattr(root, "variants"):
         return variant_for(root.variants, hidden_states.shape[0])
     return root
@@ -265,6 +267,11 @@ def bind_sparse(
     """Bind sparse MoE math to an exact prepared native plan."""
     state = _state_for(plan, hidden_states)
     scratch = kwargs.pop("scratch")
+    lowered = state.scratch.caps.quant_mode
+    requested = kwargs.get("quant_mode")
+    if requested is not None and str(requested).lower() != lowered:
+        raise ValueError("quant_mode differs from the prepared plan")
+    kwargs["quant_mode"] = lowered
     return replace(
         build_tp_moe_sparse_fp4_binding(
             scratch=scratch,
