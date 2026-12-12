@@ -24,9 +24,12 @@
 #include <utility>
 
 #include "flashinfer/exception.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/quantization.h"
 
-namespace tensorrt_llm::common {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace common {
 // Useful when you want to inject some debug code controllable with env var.
 std::optional<int32_t> getIntEnv(char const* name);
 
@@ -138,4 +141,6 @@ inline void launchWithPdlWhenEnabled(char const* name, bool enable_pdl, KernelFn
                    ") failed: ", cudaGetErrorString(e));
 }
 
-}  // namespace tensorrt_llm::common
+}  // namespace common
+
+TRTLLM_NAMESPACE_END

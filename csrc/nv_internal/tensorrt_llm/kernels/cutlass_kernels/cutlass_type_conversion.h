@@ -25,12 +25,13 @@
 #include "cutlass/float8.h"
 #include "cutlass/float_subbyte.h"
 #include "cutlass/half.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/NvInferRuntime.h"
 #if defined(ENABLE_FP4)
 #include "tensorrt_llm/kernels/cutlass_kernels/fp4_compat.h"
 #endif
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 namespace cutlass_kernels {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -145,4 +146,4 @@ struct CutlassToTllmTypeAdapter<cutlass::float_e2m1_t> {
 
 }  // namespace cutlass_kernels
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

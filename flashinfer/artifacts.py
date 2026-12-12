@@ -140,12 +140,12 @@ class ArtifactPath:
 
     # The trtllm-gen packages below are single-package, multi-architecture: one
     # publish carries the Blackwell (sm100f/sm103a) and Rubin (sm107a) cubins.
-    TRTLLM_GEN_FMHA: str = "f50085594b9adcf9cbde7b8ea108c8587fa99b4c/fmha/trtllm-gen/"
+    TRTLLM_GEN_FMHA: str = "7cf1436ea1671b3e1dafb1a8f8db275d67a16efd/fmha/trtllm-gen/"
     TRTLLM_GEN_BMM: str = (
-        "4a17a7ff1cb57434a98c9979c5528c271e252fa1/batched_gemm-389ee97-4d954ad/"
+        "7cf1436ea1671b3e1dafb1a8f8db275d67a16efd/batched_gemm-533ed87-4d954ad/"
     )
     TRTLLM_GEN_GEMM: str = (
-        "7b1fc253cd6237950e76310873f4acf4d97a3904/gemm-b738138-25754e6/"
+        "7cf1436ea1671b3e1dafb1a8f8db275d67a16efd/gemm-533ed87-25754e6/"
     )
     CUDNN_SDPA: str = "a72d85b019dc125b9f711300cb989430f762f5a6/fmha/cudnn/"
     # For DEEPGEMM, we also need to update KernelMap.KERNEL_MAP_HASH in flashinfer/deep_gemm.py
@@ -167,14 +167,14 @@ class CheckSumHash:
     """
 
     TRTLLM_GEN_FMHA: str = (
-        "f53552f4c10c58b222162cd56f62eda24ae967aed88a955ea6b07be7416cbddc"
+        "9aa23fd33a133ac5accbe44164174c4f5c632844ba7675673930f128ff906639"
     )
     TRTLLM_GEN_BMM: str = (
-        "f00c6aa3a29da7c4235425697bf5920059aec1326de932c5dc41dce548e620ef"
+        "22686666be2fb6e8aa681e460bee0b0626b6b77f1d26f50e4c67113418c8d0c4"
     )
     DEEPGEMM: str = "09e961d4e3852a6cf81b3482d0604c09dcb1f69c1b7936f535c9ee2f53335184"
     TRTLLM_GEN_GEMM: str = (
-        "ca9d4f956f3fb63bff3066db88fa7ccf08b00f4b0b2751cc14ba72454fd01638"
+        "03bfdc9bbf87c5b9fe616b1b9f7b2bc7ed137af3e1073aadd883e8d8e75f68bc"
     )
     # SHA256 of the checksums.txt manifest file per cpu-arch/sm-arch,
     # NOT hashes of individual kernel .so files.

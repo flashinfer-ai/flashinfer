@@ -123,6 +123,13 @@ repos:
         language: system
         pass_filenames: false
         files: ^scripts/infra/pr_checks/experimental_test_scope\.py$
+      - id: forbid-raw-trtllm-namespace
+        name: forbid raw namespace tensorrt_llm
+        description: Use TRTLLM_NAMESPACE_BEGIN / TRTLLM_NAMESPACE_END from flashinfer/trtllm/common/config.h instead of opening namespace tensorrt_llm directly.
+        entry: ^\s*namespace\s+tensorrt_llm\b
+        language: pygrep
+        files: ^(csrc|include)/
+        exclude: ^include/flashinfer/trtllm/common/config\.h$
       # Does nothing outside NVIDIA. For NVIDIA contributors it scans staged
       # changes for guardwords, and installs the guardword pre-push hook; see
       # "Guardword Hooks" in CONTRIBUTING.md. Its output shows even when it

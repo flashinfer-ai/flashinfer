@@ -19,7 +19,9 @@
 
 #include <cstdint>
 
-namespace tensorrt_llm {
+#include "flashinfer/trtllm/common/config.h"
+
+TRTLLM_NAMESPACE_BEGIN
 namespace common {
 
 // Tensor element types, numbered as in TensorRT-LLM's tensorrt_llm::DataType.
@@ -42,4 +44,4 @@ enum class DataType : int32_t {
 
 using common::DataType;
 
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

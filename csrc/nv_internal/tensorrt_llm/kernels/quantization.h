@@ -19,10 +19,11 @@
 #include <cuda_runtime.h>
 
 #include "flashinfer/fp4_layout.cuh"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/quantization.h"
 #include "tensorrt_llm/kernels/nvfp4Recipe.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 using flashinfer::QuantizationSFLayout;
 
 // This denotes the input and output data types of the block scale quantization.
@@ -118,4 +119,4 @@ void invokeSiluAndMulMxFP8Quantization(int numExperts, int m, int n, int padded_
                                        bool enable_pdl = false, cudaStream_t stream = 0);
 
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END
