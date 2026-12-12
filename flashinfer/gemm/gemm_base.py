@@ -10322,7 +10322,7 @@ def _cute_dsl_gemm_fp4_requirement(
     b_descale: torch.Tensor,  # unused
     alpha: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,  # unused
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
@@ -10356,6 +10356,12 @@ def _cute_dsl_gemm_fp4_requirement(
     # preparation for 128x4 layout.
     if use_8x4_sf_layout:
         raise ValueError("cute_dsl FP4 GEMM only supports 128x4 scale factor layout.")
+    # The kernels write out through its base pointer as a compact (m, n)
+    # matrix, so a strided view would be written past its rows.
+    if out is not None and not out.is_contiguous():
+        if backend != "cute-dsl":
+            return False
+        raise ValueError("CuTe-DSL FP4 GEMM requires a contiguous output tensor.")
     if b.shape[1] % 8 != 0:
         if backend != "cute-dsl":
             return False
