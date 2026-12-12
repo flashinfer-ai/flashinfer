@@ -116,6 +116,9 @@ __global__ void MergeStateInPlaceKernel(DType* __restrict__ v, float* __restrict
     v_vec[i] = scale * v_vec[i] + other_scale * v_other_vec[i];
   }
   v_vec.cast_store(v + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+  // Every lane of the head loaded s above; order those reads before the
+  // tx == 0 store below overwrites them (a read/write race otherwise).
+  __syncwarp();
   if (tx == 0 && s != nullptr) {
     s[pos * num_heads + head_idx] = math::ptx_log2(d_sum) + s_max;
   }
