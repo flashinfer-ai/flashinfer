@@ -141,10 +141,25 @@ __device__ __forceinline__ float mul_f32_rn_noftz(float a, float b) {
 
 constexpr int kPairSms = 132;
 
-// Minimum live rows for a 7/8-full final wave of row pairs.
-__host__ __device__ constexpr int pair_threshold(int rows) {
-    constexpr int min_pairs = (7 * kPairSms + 7) / 8;
-    return 2 * ((rows / 2 - 1) / kPairSms * kPairSms + min_pairs);
+// Prefer full waves of pairs. A partial wave is useful if it also absorbs
+// the remaining single rows. Every CTA probes the same immutable positions.
+__device__ __forceinline__ int paired_requests(const int* pos, int total, int rows) {
+    constexpr int max_waves = 4;  // at most 1024 rows
+    constexpr int tail_margin = 32;  // avoid thin later waves with little key reuse
+    const int per_request = rows / 2;
+    const int available = total / rows * per_request;
+    int pairs = 0;
+    #pragma unroll
+    for (int w = 0; w < max_waves; ++w) {
+        const int probe = (2 * w + 1) * kPairSms + (w ? tail_margin : 0);
+        const int capacity = (w + 1) * kPairSms;
+        const int count = min(available, capacity);
+        if (probe < total && (count == capacity || total - count <= capacity) &&
+            pos[probe * 2048] >= 0) {
+            pairs = count;
+        }
+    }
+    return pairs / per_request;
 }
 
 extern "C" {
@@ -152,15 +167,21 @@ extern "C" {
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
 kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
-    // Graph padding can empty the last wave. Probe one row at the occupancy
-    // threshold. All CTAs read the same immutable key; non-trailing padding
-    // can affect the choice, but neither path assumes that all rows are live.
+    int first_row = 2 * int(blockIdx.x);
     if (tw > 4096) {
-        if (pos[(pair_threshold(gridDim.x) - 1) * 2048] < 0) {
-            cake_plain::device::sdsa_plain_body(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+        // One CTA per pair in a prefix of whole requests. Next come the odd
+        // rows of that prefix, then the remaining requests, one CTA per row.
+        const int prefix = paired_requests(pos, gridDim.x, rows);
+        const int pairs = prefix * (rows / 2);
+        const int id = blockIdx.x;
+        if (id >= gridDim.x - pairs) return;
+        if (id >= pairs) {
+            const int single = id - pairs;
+            const int row = (rows % 2 && single < prefix) ? single * rows + rows - 1 : id + pairs;
+            cake_plain::device::sdsa_plain_body(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh, row);
             return;
         }
-        if (blockIdx.x >= gridDim.x / 2) return;
+        first_row += (rows % 2) * (id / (rows / 2));
     }
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -241,7 +262,7 @@ kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __re
     // Kernel post-init ops
     int grp = blockIdx.x / S;
     int jsplit = blockIdx.x - grp * S;
-    int rowA = 2 * grp;
+    int rowA = first_row;
     int b = rowA / rows;
     int n = 0;
     int ntiles = 0;

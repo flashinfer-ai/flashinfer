@@ -91,7 +91,7 @@ void small_run_sized(TensorView query, TensorView kv_cache, TensorView positions
                      TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
                      char* workspace, int64_t workspace_bytes) {
   // The decode tiers do not know the table width. The small bitmap cannot
-  // share keys on wide tables, but a full wave of large pairs can.
+  // share keys on wide tables, but the mixed pair and single-row grid can.
   if (sm90_wide_pair(query, kv_cache, positions, block_table)) {
     large_run(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out, workspace);
     return;
