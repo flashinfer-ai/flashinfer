@@ -20,7 +20,7 @@
 // - pair: 2 rows share keys from 256 rows on short tables. On wide tables
 //   a mixed grid can run pairs and single rows together beyond the first wave;
 // - one_tile (1 row): 64 CTAs of one 64-key tile each, merged by the cooperative grid;
-// - csplit16 (up to 8 rows), cluster (8 requests of 1 row), csplit2 (up to 66 rows): a row's keys
+// - csplit16 (up to 8 rows), cluster (8-15 rows), csplit2 (up to 66 rows): a row's keys
 //   split over the CTAs of a thread block cluster, merged through distributed shared memory;
 // - split, split_lean (few rows): a row's keys split over up to 32 CTAs of a cooperative grid;
 // - swap (from 128 requests of 1 row of at most 8 heads), else plain: one CTA per row.
@@ -57,6 +57,7 @@ constexpr int kSmemPair = 228480;
 constexpr int kSmemCsplit = 224384;
 constexpr int kSmemGroup = 230528;
 constexpr int kCsplit = 16;          // CTAs of a csplit16 cluster (a non-portable size)
+constexpr int kClusterSize = 8;      // portable split, four 64-key tiles per CTA
 constexpr int kGroup4MinRows = 128;  // query rows from which groups of 4 rows share their keys
 constexpr int kGroup2MinRows = 256;  // query rows from which groups of 2 rows share their keys
 constexpr int kGroupMaxSplits = 16;  // key splits of a row group
@@ -77,6 +78,7 @@ struct Limits {
   int max_csplit16;  // csplit16 clusters
   int max_csplit2;   // csplit2 clusters
   bool cluster8;     // an 8-CTA cluster of `cluster` fits
+  int max_cluster8;  // concurrent clusters for the portable split
 };
 
 const Limits& LimitsOf(int device) {
@@ -105,7 +107,7 @@ const Limits& LimitsOf(int device) {
   CheckCuda(cudaFuncSetAttribute(SDSA_KERNEL(csplit16),
                                  cudaFuncAttributeNonPortableClusterSizeAllowed, 1),
             "cudaFuncSetAttribute");
-  Limits l{std::min(kMaxCoop, SmCount(device)), 0, 0, false};
+  Limits l{std::min(kMaxCoop, SmCount(device)), 0, 0, false, 0};
   cudaLaunchAttribute cluster[1];
   cluster[0].id = cudaLaunchAttributeClusterDimension;
   cluster[0].val.clusterDim = {kCsplit, 1, 1};
@@ -123,14 +125,23 @@ const Limits& LimitsOf(int device) {
   if (cudaOccupancyMaxActiveClusters(&l.max_csplit2, SDSA_KERNEL(csplit2), &cfg) != cudaSuccess)
     l.max_csplit2 = 0;
   int cluster_size = 0;
-  cfg.gridDim = dim3(8 * 8);
+  cfg.gridDim = dim3(kClusterSize * (kMaxCoop / kClusterSize));
   cfg.dynamicSmemBytes = kSmemCluster;
   cfg.numAttrs = 0;
   l.cluster8 = cudaOccupancyMaxPotentialClusterSize(&cluster_size, SDSA_KERNEL(cluster), &cfg) ==
                    cudaSuccess &&
-               cluster_size >= 8;
+               cluster_size >= kClusterSize;
+  if (l.cluster8 &&
+      cudaOccupancyMaxActiveClusters(&l.max_cluster8, SDSA_KERNEL(cluster), &cfg) != cudaSuccess)
+    l.max_cluster8 = 0;
   cudaGetLastError();
   return limits.emplace(device, l).first->second;
+}
+
+// MTP verification: the eight-way split avoids a second merge launch. A
+// second wave costs more than it saves, even for one excess row.
+bool Cluster8Shape(int64_t total, int64_t rows) {
+  return rows > 1 && rows <= 8 && total >= kClusterSize && total < 2 * kClusterSize;
 }
 }  // namespace
 
@@ -138,8 +149,8 @@ int64_t large_workspace_bytes() { return kPartialBytes; }
 
 // Wide tables need a dictionary instead of the union bitmaps. The device
 // chooses a prefix to pair at replay time and runs other rows independently.
-bool sm90_wide_pair(TensorView query, TensorView kv_cache, TensorView positions,
-                    TensorView block_table) {
+static bool WidePair(TensorView query, TensorView kv_cache, TensorView positions,
+                     TensorView block_table) {
   constexpr int kMaxTableWidth = (1 << 20) / 64;
   constexpr int kMaxDecodeRows = 8;
   constexpr int kMaxTotalRows = 128 * kMaxDecodeRows;
@@ -155,6 +166,16 @@ bool sm90_wide_pair(TensorView query, TensorView kv_cache, TensorView positions,
   const auto pairs = block_table.size(0) * (rows / 2);
   if (pairs < kSms && total - pairs > kSms) return false;
   return SmCount(query.device().device_id) == kSms;
+}
+
+bool sm90_prefer_large(TensorView query, TensorView kv_cache, TensorView positions,
+                       TensorView block_table) {
+  const int64_t total = query.size(0);
+  if (Cluster8Shape(total, total / block_table.size(0))) {
+    return kv_cache.size(0) <= kMaxPages &&
+           total <= LimitsOf(query.device().device_id).max_cluster8;
+  }
+  return WidePair(query, kv_cache, positions, block_table);
 }
 
 void large_run(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,
@@ -228,7 +249,7 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     launch(SDSA_KERNEL(pair), R / 2, kThreads, kSmemPair, 0, 1);
     return;
   }
-  if (sm90_wide_pair(query, kv_cache, positions, block_table)) {
+  if (WidePair(query, kv_cache, positions, block_table)) {
     launch(SDSA_KERNEL(pair), R, kThreads, std::max(kSmemPlain, kSmemPair), 0, 1);
     return;
   }
@@ -236,14 +257,14 @@ void large_run(TensorView query, TensorView kv_cache, TensorView positions, Tens
     launch(SDSA_KERNEL(one_tile), kOneTileCtas, 256, kSmemOneTile, 1, kOneTileCtas);
     return;
   }
-  // Up to 8 rows: a cluster of 16 CTAs per row, when every cluster runs at once. Eight requests
-  // of one row take 8-CTA clusters.
-  if (R * kCsplit <= kMaxCoop && R <= limits.max_csplit16 && !(rows == 1 && R == 8)) {
-    launch(SDSA_KERNEL(csplit16), R * kCsplit, kThreads, kSmemCsplit, kCsplit, kCsplit);
+  if ((rows == 1 && R == kClusterSize && limits.cluster8) ||
+      (Cluster8Shape(R, rows) && R <= limits.max_cluster8)) {
+    launch(SDSA_KERNEL(cluster), R * kClusterSize, kThreads, kSmemCluster, 0, kClusterSize);
     return;
   }
-  if (rows == 1 && R == 8 && limits.cluster8) {
-    launch(SDSA_KERNEL(cluster), R * 8, kThreads, kSmemCluster, 0, 8);
+  // Up to 8 rows: a cluster of 16 CTAs per row, when every cluster runs at once.
+  if (R * kCsplit <= kMaxCoop && R <= limits.max_csplit16 && !(rows == 1 && R == 8)) {
+    launch(SDSA_KERNEL(csplit16), R * kCsplit, kThreads, kSmemCsplit, kCsplit, kCsplit);
     return;
   }
   // Rows that would take two cooperative splits: 2-CTA clusters.

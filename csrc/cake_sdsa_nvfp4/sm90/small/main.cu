@@ -26,8 +26,8 @@
 using namespace flashinfer::sdsa_nvfp4;
 
 SDSA_NVFP4_DECLARE_KERNEL(large)
-bool sm90_wide_pair(TensorView query, TensorView kv_cache, TensorView positions,
-                    TensorView block_table);
+bool sm90_prefer_large(TensorView query, TensorView kv_cache, TensorView positions,
+                       TensorView block_table);
 
 size_t sdsa1_scratch_floats(int R);
 void sdsa1_launch(const void* q, const void* kv, const int* pos, const int* bt, void* out,
@@ -90,9 +90,8 @@ void RunSmall(TensorView query, TensorView kv_cache, TensorView positions, Tenso
 void small_run_sized(TensorView query, TensorView kv_cache, TensorView positions,
                      TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
                      char* workspace, int64_t workspace_bytes) {
-  // The decode tiers do not know the table width. The small bitmap cannot
-  // share keys on wide tables, but the mixed pair and single-row grid can.
-  if (sm90_wide_pair(query, kv_cache, positions, block_table)) {
+  // The Python tiers do not know the table width or cluster residency.
+  if (sm90_prefer_large(query, kv_cache, positions, block_table)) {
     large_run(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out, workspace);
     return;
   }
