@@ -743,6 +743,52 @@ def test_kernel_prefill_sm90_workspace(case, requests_per_pass, heads):
     torch.testing.assert_close(again, large, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("batch,rows", [(8, 4), (36, 4), (16, 3), (32, 5)])
+def test_sm90_decode_live_tiles(batch, rows):
+    """Replay the small, two-CTA and plain paths with changing padding."""
+    _sm90()
+    case = decode(batch, rows, TOP_K + rows)
+    inputs = make_inputs(case, width=(1 << 20) // PAGE)
+    output = torch.empty_like(inputs["query"], dtype=torch.bfloat16)
+    workspace = _workspace(torch.cuda.current_device())
+
+    def call():
+        core_attention_nvfp4(
+            inputs["query"],
+            inputs["kv_cache"],
+            inputs["positions"],
+            inputs["block_table"],
+            workspace,
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            out=output,
+        )
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    positions = inputs["positions"]
+    full = positions.clone()
+    for length in (65, 1025, TOP_K):
+        positions.copy_(full)
+        for row in range(rows):
+            positions[row::rows, length - (rows - 1 - row) :] = -1
+        positions[-rows:] = -1
+        graph.replay()
+        assert_close(decode(batch, rows, TOP_K + rows, empty=1), inputs, output)
+
+    # Move the same selections to the end of a 1M context without changing KV.
+    live = (batch - 1) * rows
+    expected = output[:live].clone()
+    table = inputs["block_table"]
+    shift = table.shape[1] - (TOP_K + rows + PAGE - 1) // PAGE
+    table.copy_(table.roll(shift, dims=1))
+    positions.add_((positions >= 0).int() * (shift * PAGE))
+    graph.replay()
+    torch.testing.assert_close(output[:live], expected, rtol=0, atol=0)
+
+
 def test_sm90_padded_cuda_graph():
     """A call of 8 heads after calls of other head counts and top_k on one
     workspace, captured and replayed with new inputs, gives the eager bits."""
