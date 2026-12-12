@@ -954,6 +954,57 @@ def _reference_route(logits: torch.Tensor, k: int, method):
     return R.route_cpu(logits.cpu(), k, S.METHOD_OF_FLASHINFER[method])
 
 
+def _block_partials(a: torch.Tensor, w: torch.Tensor, block: int) -> torch.Tensor:
+    """Compute each K block's unscaled tensor-core fold with FP32 output and unit scales."""
+    M, K = a.shape
+    N = w.shape[0]
+    N16 = -(-N // 16) * 16
+    if N16 != N:
+        w = torch.cat([w, torch.zeros(N16 - N, K, dtype=w.dtype, device=w.device)], 0)
+    one = torch.ones(1, dtype=torch.float32, device=a.device)
+    partials = torch.empty(K // block, M, N16, dtype=torch.float32, device=a.device)
+    for kb in range(K // block):
+        k = slice(kb * block, (kb + 1) * block)
+        partials[kb] = torch._scaled_mm(
+            a[:, k].contiguous(),
+            w[:, k].contiguous().t(),
+            one,
+            one,
+            out_dtype=torch.float32,
+            use_fast_accum=True,
+        )
+    return partials[:, :, :N]
+
+
+def _exact_promotion(P, sa, sb, block: int):
+    """Promote each block with correctly rounded FP32 scale multiplication and fused multiply-add."""
+    from flashinfer.batch_invariant.fp_interface import exact
+
+    P, sa, sb = P.cpu(), sa.cpu().float(), sb.cpu().float()
+    KB, M, N = P.shape
+    col_blk = torch.arange(N) // block
+    acc = torch.zeros(M, N, dtype=torch.float32)
+    tiny = 2 * 2.0**-126
+    for kb in range(KB):
+        scale = (sa[:, kb].double()[:, None] * sb[col_blk, kb].double()[None, :]).to(
+            torch.float32
+        )
+        t = scale.double() * P[kb].double()
+        acc64 = acc.double()
+        s = t + acc64
+        bb = s - t
+        err = (t - (s - bb)) + (acc64 - bb)
+        out = s.to(torch.float32)
+        midpoint = (s.view(torch.int64) & ((1 << 29) - 1)) == (1 << 28)
+        risky = (err != 0) & torch.isfinite(s) & (midpoint | (s.abs() < tiny))
+        for m, n in risky.nonzero(as_tuple=False).tolist():
+            out[m, n] = exact.fma(
+                float(scale[m, n]), float(P[kb, m, n]), float(acc[m, n])
+            )
+        acc = out
+    return acc
+
+
 def _exact_acc(
     a: torch.Tensor,
     sa_mn: torch.Tensor,
@@ -962,16 +1013,9 @@ def _exact_acc(
     counts,
     canon_rows,
     sel,
+    block: int = BLOCK,
 ) -> torch.Tensor:
-    """The dense block-scale class, exactly, on every selected expert's rows of the dense packing: the device block partials
-    (the per-tensor fp8 class at K = 128 with an fp32 output: ``tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py``)
-    promoted in exact fp32 arithmetic with the row's and the weight block's scales. ``canon_rows``: the canonical weight row
-    of every output column (the gated weight's interleave), or None."""
-    from tests.gemm.test_batch_invariant_gemm_fp8_blockscale import (
-        block_partials,
-        exact_promotion,
-    )
-
+    """Fold each selected expert's K blocks in order, using its canonical weight scale rows."""
     Tk = a.shape[0]
     N = w.shape[1]
     acc = torch.zeros(Tk, N, dtype=torch.float32)
@@ -980,17 +1024,21 @@ def _exact_acc(
     for e, c in enumerate(counts):
         if c and e in sel:
             rows = a[off : off + c].contiguous()
-            if (
-                canon_rows is not None
-            ):  # the exact fold on the canonical rows, its columns permuted to the interleaved order
+            if canon_rows is not None:
                 w_canon = torch.empty_like(w[e])
                 w_canon[canon_rows] = w[e]
-                acc[off : off + c] = exact_promotion(
-                    block_partials(rows, w_canon), sa[off : off + c], w_sf[e]
+                acc[off : off + c] = _exact_promotion(
+                    _block_partials(rows, w_canon, block),
+                    sa[off : off + c],
+                    w_sf[e],
+                    block,
                 )[:, canon_rows]
             else:
-                acc[off : off + c] = exact_promotion(
-                    block_partials(rows, w[e]), sa[off : off + c], w_sf[e]
+                acc[off : off + c] = _exact_promotion(
+                    _block_partials(rows, w[e], block),
+                    sa[off : off + c],
+                    w_sf[e],
+                    block,
                 )
         off += c
     return acc
@@ -2113,94 +2161,6 @@ def _xq32(x: torch.Tensor):
     return xq, sx
 
 
-def _block_partials32(a: torch.Tensor, w: torch.Tensor, block: int) -> torch.Tensor:
-    """``P[kb, m, n]`` of the per-tensor fp8 class's fold of each ``block``-wide K slice from +0 (the dense kernel's zero-filled tail
-    steps are identities: at 32 the slice is one instruction step), through ``mm_fp8_batch_invariant`` at the pinned record."""
-    from tests.gemm.test_batch_invariant_gemm_fp8_blockscale import PARTIAL_RECORD
-
-    from flashinfer.gemm.batch_invariant.api import mm_fp8_batch_invariant
-
-    M, K = a.shape
-    N = w.shape[0]
-    N16 = -(-N // 16) * 16
-    if N16 != N:
-        w = torch.cat([w, torch.zeros(N16 - N, K, dtype=w.dtype, device=w.device)], 0)
-    one = torch.ones(1, dtype=torch.float32, device=a.device)
-    P = torch.empty(K // block, M, N16, dtype=torch.float32, device=a.device)
-    for kb in range(K // block):
-        mm_fp8_batch_invariant(
-            a[:, kb * block : (kb + 1) * block].contiguous(),
-            w[:, kb * block : (kb + 1) * block].contiguous().t(),
-            one,
-            one,
-            out=P[kb],
-            out_dtype=torch.float32,
-            config=PARTIAL_RECORD,
-            chunks=1,
-        )
-    return P[:, :, :N] if N16 != N else P
-
-
-def _exact_promotion32(P, sa, sb, block: int):
-    """The class's fp32 fold over the block partials with ``block``-column weight scale blocks (the 128-wide helper with the block as
-    a parameter)."""
-    from flashinfer.batch_invariant.fp_interface import exact
-
-    P, sa, sb = P.cpu(), sa.cpu().float(), sb.cpu().float()
-    KB, M, N = P.shape
-    col_blk = torch.arange(N) // block
-    acc = torch.zeros(M, N, dtype=torch.float32)
-    tiny = 2 * 2.0**-126
-    for kb in range(KB):
-        scale = (sa[:, kb].double()[:, None] * sb[col_blk, kb].double()[None, :]).to(
-            torch.float32
-        )
-        t = scale.double() * P[kb].double()
-        acc64 = acc.double()
-        s = t + acc64
-        bb = s - t
-        err = (t - (s - bb)) + (acc64 - bb)
-        out = s.to(torch.float32)
-        midpoint = (s.view(torch.int64) & ((1 << 29) - 1)) == (1 << 28)
-        risky = (err != 0) & torch.isfinite(s) & (midpoint | (s.abs() < tiny))
-        for m, n in risky.nonzero(as_tuple=False).tolist():
-            out[m, n] = exact.fma(
-                float(scale[m, n]), float(P[kb, m, n]), float(acc[m, n])
-            )
-        acc = out
-    return acc
-
-
-def _exact_acc32(a, sa_mn, w, w_sf, counts, canon_rows, sel, block: int):
-    """The 32-wide core, exactly, on every selected expert's rows of the dense packing."""
-    Tk = a.shape[0]
-    N = w.shape[1]
-    acc = torch.zeros(Tk, N, dtype=torch.float32)
-    sa = sa_mn.t().cpu()
-    off = 0
-    for e, c in enumerate(counts):
-        if c and e in sel:
-            rows = a[off : off + c].contiguous()
-            if canon_rows is not None:
-                w_canon = torch.empty_like(w[e])
-                w_canon[canon_rows] = w[e]
-                acc[off : off + c] = _exact_promotion32(
-                    _block_partials32(rows, w_canon, block),
-                    sa[off : off + c],
-                    w_sf[e],
-                    block,
-                )[:, canon_rows]
-            else:
-                acc[off : off + c] = _exact_promotion32(
-                    _block_partials32(rows, w[e], block),
-                    sa[off : off + c],
-                    w_sf[e],
-                    block,
-                )
-        off += c
-    return acc
-
-
 def test_block32_is_its_own_class_with_the_same_chains_and_spaces():
     """``deepseek_fp8_block_size`` is a dimension of the class: the fingerprint, the class name (``moe.e4m3bs32.<act>``), the GEMM
     core (``gemm.e4m3.kblock32``: one step per block, a different term from the 128-wide core at the same K) and the quantizer's
@@ -2482,7 +2442,7 @@ def test_block32_layer_matches_the_class_composition(act):
             mask[off : off + c] = True
         off += c
     N1 = W.w1.shape[1]
-    acc1 = _exact_acc32(
+    acc1 = _exact_acc(
         im["x_perm"],
         im["sx_perm"],
         W.w1,
@@ -2502,7 +2462,7 @@ def test_block32_layer_matches_the_class_composition(act):
     assert torch.equal(im["aq"].view(torch.uint8).cpu(), aq_ref) and torch.equal(
         bits(im["sa"].cpu()), bits(sa_ref)
     )
-    acc2 = _exact_acc32(im["aq"], im["sa"], W.w2, W.w2_sf, counts, None, sel, 32)
+    acc2 = _exact_acc(im["aq"], im["sa"], W.w2, W.w2_sf, counts, None, sel, 32)
     y = im["y"].cpu()
     assert torch.equal(bits(y[mask]), bits(R.TorchF32.cvt_out(acc2, "bf16")[mask])), (
         "gemm2"

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant GEMM modules' JIT disk-cache keys and build path, without a device.
+"""The batch-invariant GEMM module's JIT disk-cache keys (the block-scale fp8 class; the other GEMM classes run cuDNN plans) and build path, without a device.
 
 The key closure of every GEMM module is its kernel sources and nothing of the mode's other surfaces (an edit to the
 sampling, GDN, KDA, quantization or attention classes, or to the GEMM dispatcher, must keep every compiled GEMM object
@@ -16,37 +16,10 @@ pytestmark = pytest.mark.cpu_only
 #: Every GEMM cache module with the kernel sources its objects are built from (the compile roots, the bodies they import,
 #: the specification and generator): all of them must be in the module's key.
 GEMM_MODULES = {
-    "batch_invariant_gemm": {
-        "gemm/batch_invariant/blocks/compile.py",
-        "gemm/batch_invariant/blocks/kernel.py",
-        "gemm/batch_invariant/blocks/mainloop.py",
-        "gemm/batch_invariant/blocks/producer.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
-        "gemm/batch_invariant/blocks/operands.py",
-        "gemm/batch_invariant/blocks/scheduler.py",
-        "gemm/batch_invariant/fixup.py",
-    },
-    "batch_invariant_gemm_blockscaled": {
-        "gemm/batch_invariant/blocks/compile_blockscaled.py",
-        "gemm/batch_invariant/blocks/blockscaled.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
-        "gemm/batch_invariant/blocks/operands.py",
-        "gemm/batch_invariant/blocks/scheduler.py",
-    },
-    "batch_invariant_gemm_blockscaled_mixed": {
-        "gemm/batch_invariant/blocks/compile_blockscaled_mixed.py",
-        "gemm/batch_invariant/blocks/blockscaled_mx_mixed.py",
-        "gemm/batch_invariant/blocks/compile_blockscaled.py",
-        "gemm/batch_invariant/blocks/blockscaled.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
-        "gemm/batch_invariant/blocks/operands.py",
-        "gemm/batch_invariant/blocks/scheduler.py",
-    },
     "batch_invariant_gemm_fp8_blockscale": {
         "gemm/batch_invariant/blocks/compile_fp8bs.py",
         "gemm/batch_invariant/blocks/blockscale_fp8.py",
         "gemm/batch_invariant/blocks/mainloop.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
         "gemm/batch_invariant/blocks/operands.py",
         "gemm/batch_invariant/blocks/scheduler.py",
     },
@@ -101,7 +74,7 @@ def test_key_closure_is_the_kernel_sources(module):
 def test_package_inits_enter_the_key_unfollowed():
     """``from ....batch_invariant import jit`` names ``jit.py``; the package's ``__init__`` (which imports the mode's
     other surfaces) is in the key as a file on the way, and nothing it imports is."""
-    srcs = set(J.relative_sources("batch_invariant_gemm"))
+    srcs = set(J.relative_sources("batch_invariant_gemm_fp8_blockscale"))
     assert {"batch_invariant/__init__.py", "batch_invariant/jit.py"} <= srcs
     assert "batch_invariant/support.py" not in srcs  # imported by the __init__ only
 
@@ -160,15 +133,23 @@ def test_build_and_load_compiles_the_exported_object_without_the_engine(monkeypa
         seen.append(compile_options)
         return "compiled"
 
-    assert J.build_and_load("batch_invariant_gemm", "k", compile_fn) == "loaded"
-    assert got["files"] == tuple(
-        str(p) for p in J.module_sources("batch_invariant_gemm")
+    assert (
+        J.build_and_load("batch_invariant_gemm_fp8_blockscale", "k", compile_fn)
+        == "loaded"
     )
-    assert got["source_sha256"] == J.module_source_sha256("batch_invariant_gemm")
+    assert got["files"] == tuple(
+        str(p) for p in J.module_sources("batch_invariant_gemm_fp8_blockscale")
+    )
+    assert got["source_sha256"] == J.module_source_sha256(
+        "batch_invariant_gemm_fp8_blockscale"
+    )
     assert got["export_compile_fn"]() == "compiled" and seen == [
         {"no_jit_engine": True}
     ]
-    assert J.build_and_load("batch_invariant_gemm", "k", lambda: "compiled") == "loaded"
+    assert (
+        J.build_and_load("batch_invariant_gemm_fp8_blockscale", "k", lambda: "compiled")
+        == "loaded"
+    )
     assert got["export_compile_fn"] is None
 
 
@@ -185,9 +166,12 @@ def test_key_hash_is_computed_once_per_process(monkeypatch):
     monkeypatch.setattr(J, "_hash_source_files", counting)
     J.module_source_sha256.cache_clear()
     try:
-        hashes = {J.module_source_sha256("batch_invariant_gemm") for _ in range(8)}
+        hashes = {
+            J.module_source_sha256("batch_invariant_gemm_fp8_blockscale")
+            for _ in range(8)
+        }
         assert len(hashes) == 1 and len(calls) == 1
-        assert J.module_source_sha256("batch_invariant_gemm_blockscaled") not in hashes
+        assert J.module_source_sha256("batch_invariant_moe") not in hashes
         assert len(calls) == 2
     finally:
         J.module_source_sha256.cache_clear()

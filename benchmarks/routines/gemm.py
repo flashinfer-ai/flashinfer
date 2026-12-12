@@ -211,8 +211,10 @@ def parse_gemm_args(line, parser):
         action="store_true",
         default=False,
         help=(
-            "Enable autotuner warmup for supported routines (mm_fp4, bmm_fp8, mm_fp8, bmm_mxfp8, mm_mxfp8, mm_bf16, mm_tf32, bmm_bf16; "
-            "the batch_invariant backend of those and of gemm_fp8_nt_groupwise, which profiles the class's top configurations)."
+            "Enable autotuner warmup for supported backends of mm_fp4, bmm_fp8, mm_fp8, "
+            "bmm_mxfp8, mm_mxfp8, mm_bf16, mm_tf32, and bmm_bf16, and for the batch_invariant backend of "
+            "gemm_fp8_nt_groupwise, which profiles the class's top configurations. The other batch_invariant "
+            "GEMMs use cuDNN plan selection."
         ),
     )
     parser.add_argument(
@@ -999,7 +1001,6 @@ def testBmmFp8(args):
         "cudnn",
         "cublas",
         "auto",
-        "batch_invariant",
     ]
     res = []
 
@@ -1069,6 +1070,7 @@ def testBmmFp8(args):
     for backend in backends:
         if (
             getattr(args, "autotune", False)
+            and backend != "batch_invariant"
             and backend not in autotune_supported_backends
         ):
             print(f"[INFO] {backend} backend does not support autotune")
@@ -1767,7 +1769,6 @@ def testMmFp4(args):
         "b12x",
         "prims-ts",
         "auto",
-        "batch_invariant",
     ]
     res = []
 
@@ -1918,9 +1919,9 @@ def testMmFp4(args):
         )
 
     for backend in backends:
-        # Skip autotune check for now (handled separately below)
         if (
             getattr(args, "autotune", False)
+            and backend != "batch_invariant"
             and backend not in autotune_supported_backends
         ):
             print(f"[INFO] {backend} backend does not support autotune")
@@ -1964,6 +1965,8 @@ def testMmFp4(args):
             args.dry_run_iters if args.dry_run_iters and args.dry_run_iters > 0 else 10
         )
         for cur_backend in backends:
+            if cur_backend not in autotune_supported_backends:
+                continue
             if args.verbose >= 1:
                 print(f"[INFO] Autotune warmup for mm_fp4: {warmup_iters} iters")
             with autotune(True, cache=cache_path):
@@ -2374,7 +2377,6 @@ def testMmMxfp8(args):
         "cudnn",
         "b12x",
         "auto",
-        "batch_invariant",
     ]
     res = []
 
@@ -2393,7 +2395,10 @@ def testMmMxfp8(args):
     if getattr(args, "autotune", False):
         backends_to_remove = []
         for cur_backend in backends:
-            if cur_backend not in autotune_supported_backends:
+            if (
+                cur_backend != "batch_invariant"
+                and cur_backend not in autotune_supported_backends
+            ):
                 print(f"[INFO] {cur_backend} backend does not support autotune")
                 backends_to_remove.append(cur_backend)
         for cur_backend in backends_to_remove:
@@ -2658,7 +2663,6 @@ def testMmBf16(args):
         "tinygemm",
         "cute-dsl",
         "auto",
-        "batch_invariant",
     ]
     res = []
 
@@ -2726,9 +2730,9 @@ def testMmBf16(args):
     # Programmatically filter backends
     backends_to_remove = []
     for backend in backends:
-        # Skip autotune check for now (handled separately below)
         if (
             getattr(args, "autotune", False)
+            and backend != "batch_invariant"
             and backend not in autotune_supported_backends
         ):
             print(f"[INFO] {backend} backend does not support autotune")
@@ -4495,9 +4499,8 @@ def testMmMxfp8Mxfp4(args):
     Test mm_mxfp8_mxfp4: MXFP8 activations (e4m3, one UE8M0 scale per 32
     elements) times packed MXFP4 weights, a dense (m, k) x (n, k) GEMM.
 
-    The batch-invariant class is this operand pair's only dense kernel, so the
-    one backend is ``batch_invariant`` (the call passes batch_invariant=True;
-    the API has no backend argument). Operands come from the public
+    The benchmark selects the cuDNN batch-invariant GEMM plan through
+    ``batch_invariant=True``. Operands come from the public
     mxfp8_quantize / mxfp4_quantize in the 128x4 swizzled scale layout.
     Refcheck: cosine similarity against the unquantized bf16 product, then the
     bit-for-bit batch-invariance checks (sub-batch, one row, permutation).
@@ -4585,7 +4588,6 @@ def testMmMxfp8Mxfp4(args):
             "enable_pdl": args.enable_pdl,
         },
         cos_sim_min=0.97,
-        autotune_backends=("batch_invariant",),
     )
 
 
