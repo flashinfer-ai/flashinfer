@@ -413,6 +413,53 @@ def test_mm_mxfp8_b12x_decode_m(m, n, k):
     )
 
 
+def _strided_out(layout, m, n, fill):
+    """A non-contiguous (m, n) bf16 view of a larger buffer, and the buffer."""
+    if layout == "col_window":  # buf[:, :n]: row stride n + 64
+        buf = torch.full((m, n + 64), fill, device="cuda", dtype=torch.bfloat16)
+        return buf, buf[:, :n]
+    buf = torch.full((n + 64, m), fill, device="cuda", dtype=torch.bfloat16)
+    return buf, buf[:n].T  # column-major: strides (1, m)
+
+
+@pytest.mark.parametrize("layout", ["col_window", "col_major"])
+@pytest.mark.parametrize(
+    "backend",
+    ["cutlass", "cute-dsl", "b12x", "cutedsl_low_latency", "cudnn", "auto"],
+)
+def test_mm_mxfp8_non_contiguous_out(backend, layout):
+    """A strided out is either computed into correctly (cudnn and
+    cutedsl_low_latency honor its strides; auto picks one of them) or refused;
+    the cells of the buffer outside the view are never written. CUTLASS,
+    CuTe-DSL and b12x write out as a packed (m, n) matrix, so they refuse it."""
+    _skip_if_unsupported(backend)
+    if backend in ("cudnn", "auto") and not gemm_base.CUDNN_AVAILABLE:
+        pytest.skip("cuDNN is not available")
+    m = 8 if backend == "cutedsl_low_latency" else 256
+    n, k = 1536, 1024
+    a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    w = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+    a_mx, w_mx, a_sf, w_sf = _prepare_mxfp8_tensors(
+        a, w, SfLayout.layout_128x4, SfLayout.layout_128x4, backend
+    )
+    fill = -1234.0
+    buf, out = _strided_out(layout, m, n, fill)
+    assert not out.is_contiguous()
+    args = (a_mx, w_mx.T, a_sf, w_sf)
+    kwargs = dict(out=out, out_dtype=torch.bfloat16, backend=backend)
+    if backend in ("cudnn", "cutedsl_low_latency", "auto"):
+        mm_mxfp8(*args, **kwargs)
+        torch.cuda.synchronize()
+        _assert_cosine_similarity(torch.mm(a, w.T), out, use_float=True)
+        outside = buf[:, n:] if layout == "col_window" else buf[n:]
+        assert torch.all(outside == fill)
+    else:
+        with pytest.raises(ValueError, match="requires a contiguous out tensor"):
+            mm_mxfp8(*args, **kwargs)
+        torch.cuda.synchronize()
+        assert torch.all(buf == fill)
+
+
 @pytest.mark.parametrize("auto_tuning", [False, True])
 @pytest.mark.parametrize(
     "m,k",

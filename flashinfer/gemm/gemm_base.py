@@ -7891,6 +7891,24 @@ def _check_mm_mxfp8_tensor_devices(a, b, a_descale, b_descale, out):
         )
 
 
+def _mxfp8_out_is_packed(out: Optional[torch.Tensor], backend: str, name: str) -> bool:
+    """Whether ``out`` can go to a backend that writes it as a packed (m, n) matrix.
+
+    These backends hand the kernel only ``out``'s base pointer, so a strided view
+    would get wrong values and writes past its rows. Under ``"auto"`` the backend
+    is skipped; an explicit request raises.
+    """
+    if out is None or out.is_contiguous():
+        return True
+    if backend != name:
+        return False
+    raise ValueError(
+        f"{name} mm_mxfp8 requires a contiguous out tensor, got strides "
+        f"{tuple(out.stride())} for shape {tuple(out.shape)}. Pass a contiguous "
+        'out, or use backend="cudnn", which honors the strides of out.'
+    )
+
+
 def _check_mm_mxfp8_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -8034,7 +8052,7 @@ def _cutlass_gemm_mxfp8_requirement(
             "provided scale layout (8x4 or 2D linear) is not supported. "
             "Use mxfp8_quantize(..., is_sf_swizzled_layout=True)."
         )
-    return True
+    return _mxfp8_out_is_packed(out, backend, "cutlass")
 
 
 @supported_compute_capability([100, 103, 107])
@@ -8072,10 +8090,10 @@ def _cute_dsl_gemm_mxfp8_requirement(
     b: torch.Tensor,  # unused
     a_descale: torch.Tensor,
     b_descale: torch.Tensor,
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     use_8x4_sf_layout: bool = True,  # unused
-    backend: Literal["cutlass", "cute-dsl", "auto"] = "auto",  # unused
+    backend: Literal["cutlass", "cute-dsl", "auto"] = "auto",
     batch_invariant: bool = False,
 ):
     # CuTe DSL MXFP8 path currently expects swizzled 1D block scales
@@ -8086,7 +8104,7 @@ def _cute_dsl_gemm_mxfp8_requirement(
         )
     _check_cute_dsl_availability()
     _check_cute_dsl_arch(a.device)
-    return True
+    return _mxfp8_out_is_packed(out, backend, "cute-dsl")
 
 
 @supported_compute_capability([100, 103, 107])
@@ -9567,7 +9585,10 @@ def mm_mxfp8(
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16. If provided, the result is written
         into it (supported by the CUTLASS, cuDNN, b12x, and cutedsl_low_latency backends).
-        Defaults to ``None``.
+        A non-contiguous ``out`` (for example a column window ``buf[:, :n]`` of
+        a wider buffer) is honored by the cuDNN and cutedsl_low_latency backends;
+        the CUTLASS, CuTe-DSL and b12x backends raise ``ValueError`` for one and
+        ``"auto"`` skips them. Defaults to ``None``.
 
     out_dtype: torch.dtype
         Output dtype, bf16 or fp16. Defaults to ``torch.bfloat16``.
