@@ -2132,11 +2132,23 @@ def fused_rmsnorm_silu(
         raise ValueError(f"weight must be 1D [hidden_size], got ndim={weight.ndim}")
     if weight.device != input.device:
         raise ValueError("weight must be on the same device as input")
+    if input.stride(-1) != 1:
+        raise ValueError(
+            f"input must be contiguous along the last dimension (stride(-1) == 1), got stride {tuple(input.stride())}"
+        )
+    if weight.stride(-1) != 1:
+        raise ValueError(
+            f"weight must be contiguous (stride(-1) == 1), got stride {tuple(weight.stride())}"
+        )
 
     if out is None:
-        out = torch.empty_like(input)
+        out = torch.empty(input.shape, dtype=input.dtype, device=input.device)
     if out.device != input.device:
         raise ValueError("out must be on the same device as input")
+    if out.stride(-1) != 1:
+        raise ValueError(
+            f"out must be contiguous along the last dimension (stride(-1) == 1), got stride {tuple(out.stride())}"
+        )
 
     num_tokens = input.size(0)
     C = input.size(1)
@@ -2218,6 +2230,12 @@ def fused_rmsnorm_silu(
             if block_scale.dtype != torch.float8_e4m3fn:
                 raise ValueError(
                     f"block_scale must be float8_e4m3fn, got {block_scale.dtype}"
+                )
+            if block_scale.device != input.device:
+                raise ValueError("block_scale must be on the same device as input")
+            if block_scale.stride(-1) != 1:
+                raise ValueError(
+                    f"block_scale must be contiguous along the last dimension (stride(-1) == 1), got stride {tuple(block_scale.stride())}"
                 )
         scale_row_out = block_scale
     else:
