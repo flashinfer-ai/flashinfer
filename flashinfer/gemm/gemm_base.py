@@ -10260,17 +10260,16 @@ def _cudnn_gemm_fp4_requirement(
             raise
         return False
 
-    if not _match_sm_version(a.device, ["120", "121"]):
-        return True
-    if not use_nvfp4 and cudnn.backend_version() < 91400:
-        if backend != "cudnn":
-            return False
-        raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
-
-    # Flat b12x scales cannot be expanded into cuDNN's batched descriptor.
+    # cuDNN builds a batched descriptor with _expand_block_scale_tensor_shape.
     if a_descale.ndim not in (2, 3) or b_descale.ndim not in (2, 3):
         raise ValueError("cuDNN mm_fp4 requires 2D or 3D block scales.")
-    _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
+
+    if _match_sm_version(a.device, ["120", "121"]):
+        if not use_nvfp4 and cudnn.backend_version() < 91400:
+            if backend != "cudnn":
+                return False
+            raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
+        _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -12099,13 +12098,14 @@ def mm_fp4(
         Whether to use 8x4 scale factor layout or 128x4 scale factor layout, defaults to False.
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
-        Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
-        ``"b12x"``, then ``"cutlass"`` (NVFP4 only), then ``"cudnn"``.
-        On SM120/SM121 these backends require nonempty, 16-byte aligned inputs,
-        scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
-        Auto skips incompatible backends. On other architectures, ``"auto"``
-        selects between ``"cudnn"`` and ``"cutlass"``
-        based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
+        Defaults to ``"auto"``, which skips incompatible backends. On SM120,
+        ``"auto"`` prefers ``"b12x"`` (CUDA 12.9+ for NVFP4, CUDA 13+ for MXFP4),
+        followed by ``"cutlass"`` (NVFP4 only) and ``"cudnn"``. On SM120 and
+        SM121, all three require nonempty, 16-byte aligned operands, block
+        scales and output. ``"b12x"`` requires 32-byte alignment for ``a`` and ``b``.
+
+        On other architectures, ``"auto"`` chooses between ``"cudnn"`` and
+        ``"cutlass"`` based on the CUDA and cuDNN versions. The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
         heuristic candidate for eligible SM100/SM103 problems and requires
@@ -12155,7 +12155,15 @@ def mm_fp4(
 
     Notes
     -----
-    When the cudnn/cutlass backend is used, both a and b should use the 128x4 scale factor layout: nvfp4_quantize(..., do_shuffle=False) when use_nvfp4=True, or mxfp4_quantize(...) when use_nvfp4=False.
+    For NVFP4 with cuDNN or CUTLASS, use the 128x4 scale layout for both
+    operands with ``nvfp4_quantize(..., do_shuffle=False)``. For MXFP4 with
+    cuDNN, use ``mxfp4_quantize(...)``.
+
+    On all supported architectures, cuDNN requires ``a_descale`` and
+    ``b_descale`` to each be 2D or 3D.
+    A flat scale tensor raises ``ValueError`` with ``backend="cudnn"`` and
+    excludes cuDNN from ``backend="auto"``.
+
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
