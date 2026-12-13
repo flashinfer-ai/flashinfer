@@ -182,6 +182,12 @@ __device__ __forceinline__ u64 ld_acquire_u64(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ u64 ld_relaxed_u64(const void* p) {
+    u64 v;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+
 __device__ __forceinline__ u64 ld_u64(const void* p) {
     u64 v;
     asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
@@ -192,8 +198,20 @@ __device__ __forceinline__ void st_release_u64(void* p, u64 v) {
     asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
 }
 
+__device__ __forceinline__ void st_relaxed_u64(void* p, u64 v) {
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+
+__device__ __forceinline__ void fence_acq_rel_gpu() {
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+}
+
 __device__ __forceinline__ void red_release_add_u64(void* p, u64 v) {
     asm volatile("red.release.gpu.global.add.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+
+__device__ __forceinline__ void red_relaxed_add_u64(void* p, u64 v) {
+    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
 }
 
 __device__ __forceinline__ u32 atom_relaxed_add_u32(void* p, u32 v) {
@@ -389,10 +407,29 @@ struct MegaMhc {
     __device__ __forceinline__ void arrive(int barrier_idx, int m_block) const {
         char* l = line(barrier_idx, m_block);
         const u64 base = state(0);
-        u64 cur = ld_acquire_u64(l);
+        u64 cur = ld_relaxed_u64(l);
         while (cur - base >= static_cast<u64>(a.num_splits))
-            cur = ld_acquire_u64(l);
+            cur = ld_relaxed_u64(l);
         red_release_add_u64(l, 1);
+    }
+
+    // Shifted mode: overlap both barrier-line checks (no CCTL.IVALL), flush stores once, and wake MIX_BARRIER first.
+    __device__ __forceinline__ void arrive_shifted(int m_block) const {
+        char* lm = line(MIX_BARRIER, m_block);
+        char* ln = line(NORM_BARRIER, m_block);
+        const u64 base = state(0);
+        const u64 limit = static_cast<u64>(a.num_splits);
+        u64 cm = ld_relaxed_u64(lm);
+        u64 cn = ld_relaxed_u64(ln);
+        while (cm - base >= limit || cn - base >= limit) {
+            if (cm - base >= limit)
+                cm = ld_relaxed_u64(lm);
+            if (cn - base >= limit)
+                cn = ld_relaxed_u64(ln);
+        }
+        fence_acq_rel_gpu();
+        red_relaxed_add_u64(lm, 1);
+        red_relaxed_add_u64(ln, 1);
     }
 
     __device__ __forceinline__ void wait_all_splits(int barrier_idx, int m_block) const {
@@ -474,11 +511,26 @@ struct MegaMhc {
         const int q4 = lane % 8;
         const float* src = a.fn + static_cast<i64>(sub) * (HC * H) + h + q4 * 4;
         float* dst = stage + sub * FN_ROW + q4 * 4;
+        const float* p[6];
 #pragma unroll
-        for (int k = 0; k < HC * NOUT / 4; ++k) {
-            const int r = (4 * k) / NOUT;
-            const int n0 = (4 * k) % NOUT;
-            cp_async_16(dst + 4 * k * FN_ROW, src + (static_cast<i64>(n0) * HC * H + r * H));
+        for (int m = 0; m < 6; ++m)
+            p[m] = src + static_cast<i64>(4 * m) * (HC * H);
+#pragma unroll 1
+        for (int r = 0; r < HC; r += 2) {
+            const float* q[6];
+#pragma unroll
+            for (int m = 0; m < 6; ++m)
+                q[m] = p[m] + H;
+#pragma unroll
+            for (int m = 0; m < 6; ++m)
+                cp_async_16(dst + 4 * m * FN_ROW, p[m]);
+#pragma unroll
+            for (int m = 0; m < 6; ++m)
+                cp_async_16(dst + (NOUT + 4 * m) * FN_ROW, q[m]);
+#pragma unroll
+            for (int m = 0; m < 6; ++m)
+                p[m] = q[m] + H;
+            dst += 2 * NOUT * FN_ROW;
         }
         cp_async_commit();
     }
@@ -869,8 +921,9 @@ struct MegaMhc {
                 __syncwarp();
                 if (lane == 0) {
                     if constexpr (SHIFTED)
-                        arrive(NORM_BARRIER, m_block);
-                    arrive(MIX_BARRIER, m_block);
+                        arrive_shifted(m_block);
+                    else
+                        arrive(MIX_BARRIER, m_block);
                 }
             }
         }
@@ -956,7 +1009,7 @@ struct MegaMhc {
                 comb[4 * r + j] = fma_rn(comb[4 * r + j], inv, eps);
         }
         normalize_cols(comb, eps);
-#pragma unroll 4
+#pragma unroll 1
         for (int it = 1; it < a.num_sinkhorn_iters; ++it) {
             normalize_rows(comb, eps);
             normalize_cols(comb, eps);
@@ -1235,10 +1288,12 @@ struct MegaMhc {
         griddepcontrol_wait();
         epoch = ld_acquire_u64(a.launch_epochs + bidx);
         if (tidx == INIT_THREAD) {
+            const u64 init_val = state(0);
+            fence_acq_rel_gpu();
             for (int mb = bidx; mb < num_m_blocks; mb += num_sms) {
-                st_release_u64(line(MIX_BARRIER, mb), state(0));
+                st_relaxed_u64(line(MIX_BARRIER, mb), init_val);
                 if constexpr (SHIFTED)
-                    st_release_u64(line(NORM_BARRIER, mb), state(0));
+                    st_relaxed_u64(line(NORM_BARRIER, mb), init_val);
             }
         }
 
