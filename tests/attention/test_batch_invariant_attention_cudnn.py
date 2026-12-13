@@ -177,9 +177,14 @@ def _run(
             causal=causal,
             kv_data_type=kv_dtype,
             **common,
+            **fmt,
         )
         if sinks is not None:
             w._sinks = sinks
+        if scaled:  # per-(token, KV head) scales, token-major like K / V
+            scales["kv_cache_sf"] = tuple(
+                torch.cat([reqs[r][i][:kv] for r, _, kv in segments]) for i in (3, 4)
+            )
         out, lse = w.run(q, k, v, return_lse=True, lse_base=lse_base, **scales)
         return _rows(segments, out, lse)
     pools, indptr, indices, last = _paged(
@@ -550,7 +555,13 @@ def test_token_head_scales_phases_agree_and_match_reference(d, kv_dtype):
     reqs, deq = _th_problem(d, dtype, kv_dtype)
     reference = _run("prefill", reqs, _full(LENGTHS), d, dtype)
     _assert_close_to_reference(deq, reference, d)
-    for label, rows in _low_bit_phases(reqs, d, dtype).items():
+    phases = _low_bit_phases(reqs, d, dtype)
+    if cudnn_class.sm100_ragged_token_head_kv(torch.cuda.get_device_capability()):
+        phases["ragged prefill"] = _run("ragged", reqs, _full(LENGTHS), d, dtype)
+        phases["ragged prefill, batch reversed"] = _run(
+            "ragged", reqs, _full(LENGTHS)[::-1], d, dtype
+        )
+    for label, rows in phases.items():
         _assert_same(reference, rows, label)
     unit, _ = _th_problem(d, dtype, kv_dtype, unit=True)
     plain = [r[:3] for r in unit]
@@ -593,6 +604,10 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
     if case.endswith("older_frontend"):
         name = "sm100_nvfp4_kv" if case.startswith("nvfp4") else "sm100_token_head_kv"
         monkeypatch.setattr(cudnn_class, name, lambda *cc: False)
+    if case == "th_ragged":  # a cuDNN-FE without per-key scales over ragged K / V
+        monkeypatch.setattr(
+            cudnn_class, "sm100_ragged_token_head_kv", lambda *cc: False
+        )
     nv = case.startswith("nvfp4") or "swizzle" in case
     if nv:
         reqs, _ = _nvfp4_problem(d, dtype, lengths=(40, 24))
