@@ -263,10 +263,11 @@ def gen_w4a16_moe_sm80_module(
     recipe=None,
     exact: bool = False,
     act: Optional[int] = None,
-    f16: bool = False,
+    f16: Union[bool, str] = False,
     out: Optional[str] = None,
 ) -> JitSpec:
-    """NVFP4 MoE records kernels (BF16, or FP16 if ``f16``, or NVFP4 activations): sm_80 code for SM80 to SM89,
+    """NVFP4 MoE records kernels (BF16, or FP16 if ``f16``, or NVFP4 activations; ``f16="acc"``:
+    FP16 with the dense GEMM's k128 sums in FP16): sm_80 code for SM80 to SM89,
     plus sm_87 for SM87, and sm_90 for SM90. The NVFP4 activation quantizer runs in software (FLASHINFER_FP4_SW_CVT),
     with the 4over6 ``recipe`` (an ``NVFP44Over6Config``) and without fast math if ``exact``
     (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH), a module each; with ``act`` (an
@@ -293,6 +294,8 @@ def gen_w4a16_moe_sm80_module(
         defines, name = defines + f" RECORDS_ACT={int(act)}", name + f"_act{int(act)}"
     if f16:
         defines, name = defines + " RECORDS_F16", name + "_f16"
+        if f16 == "acc":  # the dense OW GEMM sums each k128 in FP16 (SM89's mm_fp4)
+            defines, name = defines + " RECORDS_F16ACC", name + "acc"
     if out is not None:
         if f16 or out not in ("f16", "f32"):
             raise ValueError(f"out={out!r}: 'f16' or 'f32', a BF16 module's")

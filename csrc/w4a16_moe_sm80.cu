@@ -118,8 +118,17 @@ __device__ __forceinline__ float silu_div(float n, float d) {
 constexpr bool kF16 = true;
 #define RECORDS_FMA_X2 "fma.rn.f16x2"
 #define RECORDS_X(bf16, f16) f16
+#ifdef RECORDS_F16ACC
+// RECORDS_F16ACC (with RECORDS_F16): the dense OW NVFP4 GEMM sums each k128 in FP16 (the HMMA
+// at its FP16-accumulate rate) and adds it to the FP32 sums; its weights are c s 2^-14, exact,
+// so a k128 of products of at most 6 x 448 x 2^-14 x 2688 stays under 65504.
+constexpr bool kF16Acc = true;
+#else
+constexpr bool kF16Acc = false;
+#endif
 #else
 constexpr bool kF16 = false;
+constexpr bool kF16Acc = false;
 #define RECORDS_FMA_X2 "fma.rn.bf16x2"
 #define RECORDS_X(bf16, f16) bf16
 #endif
@@ -187,6 +196,14 @@ __device__ __forceinline__ void mma_x(float* d, uint32_t const* a, uint32_t cons
   using Mma = std::conditional_t<kF16, cute::SM80_16x8x16_F32F16F16F32_TN,
                                  cute::SM80_16x8x16_F32BF16BF16F32_TN>;
   Mma::fma(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]);
+}
+// FP16 m16n8k16 with FP16 sums: d[0] the f16x2 of rows g (float d[0], d[1]), d[1] rows g + 8
+__device__ __forceinline__ void mma_h(uint32_t* d, uint32_t const* a, uint32_t const* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, "
+      "{%0, %1};\n"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 // a x {lo(s2), lo(s2)} and a x {hi(s2), hi(s2)}, exact (FP16: for U5 f >= 6); the broadcast
 // is built inside the asm so ptxas can fold it into HFMA2's operand swizzle.
@@ -268,6 +285,9 @@ __device__ __forceinline__ uint32_t nib2(uint32_t w, uint32_t w4) {
 template <int A>
 __device__ __forceinline__ uint32_t nib_pair(uint32_t w) {
   static_assert(A == 0 || A == 1, "nib_pair: nibbles 0, 4 or 1, 5");
+  if constexpr (kF16) {  // f16x2 of e2m1 x 2^-14: magnitude bits to 9..11, the sign to 15
+    return ((w << (9 - 4 * A)) & 0x0E000E00u) | ((w << (12 - 4 * A)) & 0x80008000u);
+  }
   constexpr uint32_t SM = 0x000F000Fu << (4 * A), k = 0x1040u >> (4 * A);
   return ((w & SM) * k) & 0x81C081C0u;
 }
@@ -290,6 +310,15 @@ __device__ __forceinline__ float mx_slow(float acc, float d, uint32_t ea, uint32
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t a, uint32_t b, uint32_t sel) {
   uint32_t y, r;
   asm("prmt.b32 %0, %1, %2, %3;" : "=r"(y) : "r"(a), "r"(b), "r"(sel));
+  if constexpr (kF16) {
+    // kF16: f16x2 of s x 2^7 (the FP16 bits of s x 2^-8, exact, then times 2^15); E4M3 NaN
+    // is not kept (a finite 1.875 x 2^7)
+    // (kF16Acc: s x 2^0, times 2^8)
+    const uint32_t x = (y << 7) & 0x3F803F80u;
+    constexpr uint32_t kUp = kF16Acc ? 0x5C005C00u : 0x78007800u;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(kUp), "r"(0x80008000u));
+    return r;
+  }
   const uint32_t x = (y << 4) & 0x87F087F0u;  // the sign at 15 (from byte 1), magnitude at 4..10
   // x is s x 2^-120 (E4M3 subnormals too): times 2^120, then 2^119
   asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(0x7B807B80u), "r"(0x80008000u));
@@ -834,8 +863,8 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
   static_assert(!PT || (NC == 1 && SC < 4 && !G1E && !Q12F && !VS && (!FQ || !ACT)),
                 "PT: the kBase GEMM1 or GEMM2");
   static_assert(!OW || (ACT == 0 && NC == 1 && SC < 4 && !G1E && !Q12F && !VS && !FQ && !PT &&
-                        (!kF16 || F8 == 3) && !kExt),
-                "OW: the kBase GEMM2 on BF16 (F8 3: or FP16)");
+                        (!kF16 || F8 == 3 || (F8 == 0 && !MX && !SH)) && !kExt),
+                "OW: the kBase GEMM2 on BF16 (FP16: F8 3, or NVFP4 unshuffled)");
   constexpr int RP = NT / 16;  // activation rows per pass: 16 threads x 16 B per 256 B row
   constexpr int WP = kWBytes / (NT * 16);  // weight cp16 per thread and record
   static_assert((WC == 4 || WC == 8) && NW % WC == 0 && (R % RP == 0 || RP % R == 0) && TW % 8 == 0,
@@ -1365,7 +1394,11 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
                   reinterpret_cast<OT*>(p.out)[f * Nout + n + 8] =
                       to_o(mul_ftz(v[s][gi][2 + h] * 128.f, r));
               } else if constexpr (OW) {  // the sum (times 2^7, exact; F8: 2^8 E4M3, 1) times alpha
-                constexpr float kSum = MX || GW ? 1.f : F8 == 1 ? 256.f : F8 ? 1.f : 128.f;
+                constexpr float kSum = MX || GW  ? 1.f
+                                       : F8 == 1 ? 256.f
+                                       : F8      ? 1.f
+                                       : kF16Acc ? 16384.f
+                                                 : 128.f;
                 const float r = p.alpha_rows ? p.alpha[f] : a;
                 const auto fin = [&](int c, float x) {  // F8 3: the bias in FP32, one rounding
                   if constexpr (F8 == 3) {
@@ -1839,6 +1872,13 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
 #pragma unroll
         for (int i = 0; i < 4; ++i) lds32v(sq[s] + i, ss + (i & 1) * 128 + (i >> 1) * 512);
       }
+      uint32_t hacc[SC][NG][2];  // kF16Acc: the k128's FP16 sums
+      if constexpr (kF16Acc) {
+#pragma unroll
+        for (int s = 0; s < SC; ++s)
+#pragma unroll
+          for (int gi = 0; gi < NG; ++gi) hacc[s][gi][0] = hacc[s][gi][1] = 0u;
+      }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (KT && j == 2 && hf) break;  // a tail of at most 64: k 0..63 only
@@ -1857,14 +1897,36 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
           uint32_t a[4] = {mul_lo(nib_pair<0>(wg), s2), mul_hi(nib_pair<0>(wg8), s2),
                            mul_lo(nib_pair<1>(wg), s2), mul_hi(nib_pair<1>(wg8), s2)};
 #pragma unroll
-          for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi]);
+          for (int gi = 0; gi < NG; ++gi) {
+            if constexpr (kF16Acc)
+              mma_h(hacc[s][gi], a, bf[gi]);
+            else
+              mma_x(acc[s][gi], a, bf[gi]);
+          }
           a[0] = mul_lo(nib_pair<0>(wh), s2);
           a[1] = mul_hi(nib_pair<0>(wh8), s2);
           a[2] = mul_lo(nib_pair<1>(wh), s2);
           a[3] = mul_hi(nib_pair<1>(wh8), s2);
 #pragma unroll
-          for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi] + 2);
+          for (int gi = 0; gi < NG; ++gi) {
+            if constexpr (kF16Acc)
+              mma_h(hacc[s][gi], a, bf[gi] + 2);
+            else
+              mma_x(acc[s][gi], a, bf[gi] + 2);
+          }
         }
+      }
+      if constexpr (kF16Acc) {  // the k128's FP16 sums into the FP32 sums
+#pragma unroll
+        for (int s = 0; s < SC; ++s)
+#pragma unroll
+          for (int gi = 0; gi < NG; ++gi)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hacc[s][gi][h]));
+              acc[s][gi][2 * h] += f.x;
+              acc[s][gi][2 * h + 1] += f.y;
+            }
       }
     } else if constexpr (SC == 4) {
       // Four 16-column slots per warp (128 fp32 accumulators): a slot's weights
@@ -2136,11 +2198,10 @@ __global__ void __launch_bounds__(NW * 32) gemm_pt(GemmParamsT<FQ> p) {
 // OW (gemm_fp4, the dense mm_fp4; F8: gemm_f8, the dense mm_fp8 / bmm_fp8): the BF16 modules of
 // the default recipe without epilogue extensions (w4a16_moe_sm80 and its out_f16 module);
 // RECORDS_F8 (gemm_f8, prep_f8): those and the FP16 module, which runs F8 3 (mm_fp16_fp8) only
-#if !defined(RECORDS_ACT) && !defined(RECORDS_EXACT) && !defined(RECORDS_E4M3_MAX)
+// the recipe modules too: mm_fp4 on a 16-bit a quantizes it in the dense prep
+#if !defined(RECORDS_ACT)
 #define RECORDS_F8
-#ifndef RECORDS_F16
 #define RECORDS_OW
-#endif
 template <int R, int WC, int NW, int STAGES, bool KT, bool MX = false, bool SH = false, int F8 = 0,
           bool GW = false>
 __global__ void __launch_bounds__(NW * 32) gemm_ow(GemmParamsT<false, true, MX, F8> p) {
@@ -2879,10 +2940,12 @@ template <int DQ>
 __global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
     prep_dense(int M, int R, int max_blocks, int* __restrict__ meta, int* __restrict__ rowmap,
                DqArgs dq) {
-  static_assert(DQ == 1 || DQ == 9 || DQ == 10, "prep_dense restores NVFP4 or MXFP4");
+  static_assert(DQ == 1 || DQ == 2 || DQ == 9 || DQ == 10, "prep_dense restores NVFP4 or MXFP4");
   if (blockIdx.x) {
     if constexpr (DQ == 9)
       dequant_mx<3, true>(dq);
+    else if constexpr (DQ == 2)  // 16-bit x quantized under dq.gs (the input quantizer's recipe)
+      dequant_input<true, false, false, false, true>(dq);
     else
       dequant_input<false, false, false, DQ == 10, true>(dq);
     return;
@@ -3233,6 +3296,7 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
                  (!x_fmt || (dq && !(kF16 && x_fmt == 3) && x_ts.has_value() == (x_fmt == 4))))
       << "x_fmt: 0, 1 to 3 (FP16 x_out: 1, 2) with no x_ts, or 4 with x_ts";
 #elif defined(RECORDS_OW)
+  TVM_FFI_ICHECK(x_fmt == 0 || !kF16) << "the FP16 module's dense prep takes NVFP4 (x_fmt 0)";
   TVM_FFI_ICHECK(x_fmt == 0 || ((x_fmt == 5 || (x_fmt == 6 && sf_swizzled)) && dq &&
                                 !slot_experts.has_value() && !x_ts.has_value()))
       << "x_fmt: 0, or with x 5 (MXFP4 for gemm_fp4) or 6 (NVFP4, 8x4 swizzled x_sf)";
@@ -3339,7 +3403,8 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
 
 #ifdef RECORDS_OW
   if (dense) {
-    TVM_FFI_ICHECK(dq && !d.gs && !d.lut && !al.al) << "dense prep: an FP4 x, no alphas";
+    TVM_FFI_ICHECK(dq && !d.ids && !d.lut && !al.al && !d.ts)
+        << "dense prep: an FP4 x or a 16-bit x under x_sf [1], no alphas";
     // a thread a restored block, 256 a CTA: a decode row's few hundred blocks spread over SMs
     const int nt = std::min(256, std::max(32, (d.blocks + 31) / 32 * 32));
     d.cta0 = 1;
@@ -3348,7 +3413,10 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
     auto run = [&](auto kern) {
       kern<<<1 + (d.blocks + nt - 1) / nt, nt, 0, st>>>(M, R, nb, m, rm, d);
     };
-    x_fmt == 5 ? run(prep_dense<9>) : x_fmt == 6 ? run(prep_dense<10>) : run(prep_dense<1>);
+    d.gs         ? run(prep_dense<2>)
+    : x_fmt == 5 ? run(prep_dense<9>)
+    : x_fmt == 6 ? run(prep_dense<10>)
+                 : run(prep_dense<1>);
     return;
   }
 #else
@@ -3772,6 +3840,8 @@ static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorV
   // act_sf_off (int32 [groups]): w, sf (NVFP4 too, group e's at e [pad(N, 128)][4 nka]) and
   // act_sf as GemmParamsMx's groups, act block-ordered, alpha [groups]. act_shift: MXFP4's sh.
   const bool mx = act_sf.has_value();
+  TVM_FFI_ICHECK(!kF16 || (!mx && !shuffled))
+      << "the FP16 module's gemm_fp4 takes unshuffled NVFP4 weights only";
   const int64_t groups = act_sf_off.has_value() ? act_sf_off.value().numel() : 1;
   TVM_FFI_ICHECK(act_shift == 0 || (mx && act_shift == 7)) << "act_shift: 0, or MXFP4's 7";
   TVM_FFI_ICHECK(!shuffled || (!mx && N % 32 == 0 && groups == 1))
@@ -3843,9 +3913,13 @@ static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorV
   const int spl = static_cast<int>(split > 1 ? split : 1);
   auto tile = [&](auto kt) {
     constexpr bool T = decltype(kt)::value;
-    mx         ? launch_tile_ow<T, true, false>(rt, p, grid, st, spl)
-    : shuffled ? launch_tile_ow<T, false, true>(rt, p, grid, st, spl)
-               : launch_tile_ow<T, false, false>(rt, p, grid, st, spl);
+    if constexpr (kF16) {
+      launch_tile_ow<T, false, false>(rt, p, grid, st, spl);
+    } else {
+      mx         ? launch_tile_ow<T, true, false>(rt, p, grid, st, spl)
+      : shuffled ? launch_tile_ow<T, false, true>(rt, p, grid, st, spl)
+                 : launch_tile_ow<T, false, false>(rt, p, grid, st, spl);
+    }
   };
   K % kTileK != 0 ? tile(std::true_type{}) : tile(std::false_type{});
 }
@@ -3938,9 +4012,13 @@ char* mm_fp4_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice d
 bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
                            TensorView alpha, TensorView out, int64_t row_tile, int64_t x_fmt,
                            bool shuffled, int64_t split, tvm::ffi::Optional<TensorView> scratch) {
-  TVM_FFI_ICHECK(a.ndim() == 2 && b.ndim() == 2 && out.ndim() == 2 && a.size(1) == b.size(0))
-      << "mm_fp4: a [M, K / 2], b [K / 2, N], out [M, Nout]";
-  const int64_t M = a.size(0), kh = a.size(1), N = b.size(1), K = 2 * kh, Nout = out.size(1);
+  // a16: a [M, K] of the module's 16-bit type, quantized by prep under a_sf, FP32 [1] the global
+  // scale (fp4_quantize's), with the input quantizer's recipe (x_fmt 0)
+  const bool a16 = a.dtype() == kXdl && x_fmt == 0;
+  TVM_FFI_ICHECK(a.ndim() == 2 && b.ndim() == 2 && out.ndim() == 2 &&
+                 a.size(1) == (a16 ? 2 : 1) * b.size(0))
+      << "mm_fp4: a [M, K / 2] (16-bit: [M, K]), b [K / 2, N], out [M, Nout]";
+  const int64_t M = a.size(0), kh = b.size(0), N = b.size(1), K = 2 * kh, Nout = out.size(1);
   TVM_FFI_ICHECK(M > 0 && out.size(0) == M && Nout >= N && Nout <= (N + 7) / 8 * 8)
       << "mm_fp4: out [M, Nout], N <= Nout <= pad(N, 8)";
   TVM_FFI_ICHECK(row_tile > 0 && split > 0) << "mm_fp4: row_tile and split must be positive";
@@ -3953,11 +4031,12 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   const int64_t R = row_tile, nb = (M + R - 1) / R, nmeta = 1 + 2 * nb, nrow = nb * R,
                 tiles = split > 1 ? nb * ((N + kTileN - 1) / kTileN) : 0,
                 nsum = tiles * split * R * kTileN;
-  if (!byte_elems(a) || !a.IsContiguous() || !aligned(a, 16) || !byte_elems(b) ||
+  if (!(a16 || byte_elems(a)) || !a.IsContiguous() || !aligned(a, 16) || !byte_elems(b) ||
       !(kh == 1 || b.stride(0) == 1) || !(N == 1 || b.stride(1) == kh) || !aligned(b, 16) ||
       !byte_elems(b_sf) || !(b_sf.IsContiguous() || transposed(b_sf)) || !aligned(b_sf, 16) ||
-      !byte_elems(a_sf) || !(a_sf.IsContiguous() || transposed(a_sf)) || !aligned(a_sf, 4) ||
-      Nout % 8 != 0 || !out.IsContiguous() || !aligned(out, 16))
+      !(a16 ? a_sf.dtype() == dl_float32 && a_sf.numel() == 1
+            : byte_elems(a_sf) && (a_sf.IsContiguous() || transposed(a_sf))) ||
+      !aligned(a_sf, 4) || Nout % 8 != 0 || !out.IsContiguous() || !aligned(out, 16))
     return false;
   const DLDevice dev = a.device();
   ffi::CUDADeviceGuard device_guard(dev.device_id);
@@ -3972,7 +4051,7 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
                 band = x_fmt == 6 ? 8 : 128;
   const cudaStream_t st = get_stream(dev);
   PaPlan pa_pl{0, 0};  // stages 0: the call takes the dense prep + GEMM path below
-  if (pa_on && R == 8 && (x_fmt == 0 || x_fmt == 6) && !shuffled && K % kTileK == 0 &&
+  if (pa_on && !a16 && R == 8 && (x_fmt == 0 || x_fmt == 6) && !shuffled && K % kTileK == 0 &&
       reinterpret_cast<uintptr_t>(a.data_ptr()) % 4 == 0 &&
       reinterpret_cast<uintptr_t>(a_sf.data_ptr()) % 4 == 0) {
     TVM_FFI_ICHECK(b_sf.numel() >= n_pad * nka * 4 &&
@@ -4022,15 +4101,16 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   DenseView ids(nullptr, dl_int32, dev, M, 1), cnt(ip + nmeta + nrow, dl_int32, dev, tiles),
       meta(ip, dl_int32, dev, nmeta), rowmap(ip + nmeta, dl_int32, dev, nrow),
       workspace(ip, dl_int32, dev, 0), act(base + act_at, kXdl, dev, M, K),
-      sums(base + sum_at, dl_float32, dev, nsum), x(a.data_ptr(), dl_uint8, dev, M, kh),
-      x_sf(a_sf.data_ptr(), dl_uint8, dev, a_sf.numel()), w(b.data_ptr(), dl_uint8, dev, N, kh),
-      sf(b_sf.data_ptr(), dl_uint8, dev, b_sf.numel());
+      sums(base + sum_at, dl_float32, dev, nsum),
+      x(a.data_ptr(), a16 ? kXdl : dl_uint8, dev, M, a16 ? K : kh),
+      x_sf(a_sf.data_ptr(), a16 ? dl_float32 : dl_uint8, dev, a_sf.numel()),
+      w(b.data_ptr(), dl_uint8, dev, N, kh), sf(b_sf.data_ptr(), dl_uint8, dev, b_sf.numel());
   using Opt = tvm::ffi::Optional<TensorView>;
   const Opt none, sums_o = split > 1 ? Opt(TensorView(sums)) : none,
                   cnt_o = split > 1 ? Opt(TensorView(cnt)) : none,
                   asf_o = x_fmt == 5 ? Opt(TensorView(x_sf)) : none;
   prep_host(ids, meta, rowmap, workspace, 1, R, nb, TensorView(x), TensorView(x_sf),
-            TensorView(act), true, none, none, x_fmt, none, none, none, none, none,
+            TensorView(act), !a16, none, none, x_fmt, none, none, none, none, none,
             tiles ? ip + nmeta + nrow : nullptr, tiles, true);
   gemm_fp4_sk_on(st, w, sf, alpha, act, meta, rowmap, out, R, N, K, nb, alpha.numel() > 1, asf_o,
                  shuffled, none, 0, split, sums_o, cnt_o);

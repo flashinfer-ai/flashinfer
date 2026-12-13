@@ -44,6 +44,11 @@ from ..fused_moe.records_prepare_sm8x import (
     _w4a16_records_geometry,
 )
 from ..jit.fused_moe import gen_w4a16_moe_sm80_module
+from ..quantization.nvfp4_quantization_utils import (
+    _UNSET,
+    NVFP44Over6Config,
+    resolve_nvfp4_4over6,
+)
 from ..utils import get_compute_capability, get_device_sm_count
 
 # (row tile, GEMM2 variant) of the MoE tactics, GEMM1's variant dropped
@@ -499,10 +504,19 @@ def sm8x_mm_bf16_fp4(
 
 
 @functools.cache
-def _mm_module(dtype: torch.dtype):
-    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both)."""
+def _f16acc_module(recipe=None):
+    """The FP16 module whose dense GEMM sums each k128 in FP16 (FP16 output; SM89's NVFP4
+    ``mm_fp4``, where the FP16-accumulate HMMA runs at twice the FP32-accumulate rate)."""
+    return gen_w4a16_moe_sm80_module(recipe, False, None, "acc").build_and_load()
+
+
+def _mm_module(dtype: torch.dtype, device: torch.device, nvfp4: bool):
+    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both); on SM89 an FP16
+    output of unshuffled NVFP4 operands with 128x4 scales (``nvfp4``), the FP16-accumulate one."""
     if dtype == torch.bfloat16:
         return _w4a16_moe_sm80_module(None, False, None, False)
+    if dtype == torch.float16 and nvfp4 and get_compute_capability(device) == (8, 9):
+        return _f16acc_module()
     return _out_module(dtype)
 
 
@@ -533,7 +547,7 @@ def _run_fp4(
         return
     if alpha is None:
         alpha = _ones(a.device)
-    module = _mm_module(out.dtype)
+    module = _mm_module(out.dtype, out.device, not (mx or shuffled or sf_8x4))
     # the dense prep (split > 1's arrival counts are in the call's scratch, zeroed by the prep)
     args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split, workspace)
     if module.mm_fp4(a, b, a_descale, b_descale, alpha, out, *args):
@@ -716,3 +730,98 @@ def sm8x_mm_nvfp4_svdquant(
     if bias is not None:
         acc += bias.float()
     out.copy_(acc)
+
+
+# mm_fp4 with the activation quantize in the dense prep ---------------------------------------
+@functools.cache
+def _quantize_a_module(dtype: torch.dtype, device: torch.device, recipe):
+    """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``recipe``
+    (fp4_quantize's software converter) and restores it: FP16, the FP16 module (FP16 output;
+    SM89: the FP16-accumulate one); BF16, the BF16 module."""
+    if dtype == torch.float16:
+        if get_compute_capability(device) == (8, 9):
+            return _f16acc_module(recipe)
+        return gen_w4a16_moe_sm80_module(recipe, False, None, True).build_and_load()
+    return gen_w4a16_moe_sm80_module(recipe).build_and_load()
+
+
+class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
+    """``Sm8xMmFp4Runner`` on ``[a, b, a_global_scale, b_descale, alpha, out_dtype, out]`` with
+    ``a`` 16-bit ``[M, K]`` (the output's type), quantized by the prep."""
+
+    def __init__(self, recipe):
+        super().__init__(False, False)
+        self.recipe = recipe
+
+    def __hash__(self) -> int:
+        return hash(self.recipe)
+
+    def get_cache_key_extras(self, inputs) -> tuple:
+        return (inputs[5], inputs[4].numel() > 1, self.recipe)
+
+    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
+        tactics: List = [8, 16, 32, 64]
+        a, b = inputs[0], inputs[1]
+        m, k, n = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
+        if k % 128 or m == 0:
+            return tactics
+        ctas = 8 * get_device_sm_count(a.device)
+        for r in (8, 16, 32, 64):
+            tiles = -(-m // r) * -(-n // 128)
+            tactics += [
+                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= ctas
+            ]
+        return tactics
+
+    def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+        a, b, gs, b_descale, alpha, _, out = inputs[:7]
+        if tactic is None or tactic == -1:
+            tactic = 64
+        r, split = (tactic, 1) if isinstance(tactic, int) else tuple(tactic)
+        module = _quantize_a_module(out.dtype, out.device, self.recipe)
+        if not module.mm_fp4(a, b, gs, b_descale, alpha, out, r, 0, False, split, None):
+            raise RuntimeError("sm8x_mm_fp4_quantize_a: operands not taken")
+        return out
+
+    __call__ = forward
+
+
+@functools.cache
+def _quantize_a_tuning() -> TuningConfig:
+    from dataclasses import replace
+
+    from .gemm_base import _MM_FP4_TUNING_CONFIG_128x4
+
+    return replace(
+        _MM_FP4_TUNING_CONFIG_128x4,
+        constraint_specs=(ConstraintSpec(6, 0, lambda shapes: shapes[0][0]),),
+    )
+
+
+def sm8x_mm_fp4_quantize_a(
+    a: torch.Tensor,
+    a_global_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_descale: torch.Tensor,
+    alpha: torch.Tensor,
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+) -> torch.Tensor:
+    """``mm_fp4(*fp4_quantize(a, a_global_scale, nvfp4_4over6=nvfp4_4over6), b, b_descale,
+    alpha, a.dtype)`` on SM8x with the quantize in the dense prep (no separate node): ``a``
+    FP16 or BF16 ``[M, K]`` contiguous, ``a_global_scale`` FP32 [1], ``b`` ``[K/2, N]`` uint8
+    (the transposed weight), ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as
+    ``fp4_quantize`` resolves it."""
+    recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+    m, n = int(a.shape[0]), int(b.shape[1])
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    if m == 0:
+        return out
+    inputs = [a, b, a_global_scale, _flat_bytes(b_descale), alpha, a.dtype, out]
+    runner, tactic = AutoTuner.get().choose_one(
+        "mm_fp4_quantize_a_sm8x",
+        [Sm8xMmFp4QuantizeARunner(recipe)],
+        _quantize_a_tuning(),
+        inputs,
+    )
+    runner(inputs=inputs, tactic=tactic)
+    return out
