@@ -454,7 +454,6 @@ struct GemmParamsMx : GemmParamsOw {
   const uint8_t* asf;
   const int* asf_off;
   int sh;
-  int pa_m;  // PA: the activation's rows
 };
 // F8 (the dense mm_fp8 / bmm_fp8): w the FP8 weights, byte (b, n, k) at b batch_stride +
 // n row_stride + (k / 128) kstep_stride + k % 128, b the block's expert (its batch); act prep's
@@ -850,10 +849,8 @@ __device__ __forceinline__ int shuffled_row(int n) {
 // k-step's sum times its FP32 scales (GemmParamsF8).
 template <int R, int WC, int NW, int ACT, int STAGES, bool KT, int NC = 1, bool G1E = false,
           bool Q12F = false, bool VS = false, bool FQ = false, bool PT = false, bool OW = false,
-          bool MX = false, bool SH = false, int F8 = 0, bool GW = false, bool SK = false,
-          bool PA = false>
-__device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> const& p) {
-  static_assert(!PA || (OW && R == 8 && !MX && !SH && F8 == 0 && !KT && !FQ && !PT), "PA");
+          bool MX = false, bool SH = false, int F8 = 0, bool GW = false, bool SK = false>
+__device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) {
   static_assert(!FQ || ACT != 0 || R == 8, "FQ: a GEMM1 epilogue or the R 8 GEMM2 sum");
   static_assert(!SK || (OW && !KT && !FQ && !PT && F8 == 0), "SK: OW, whole k-steps");
   static_assert(!MX || OW, "MX: OW");
@@ -889,35 +886,11 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
   constexpr uint32_t kActOff = F8 ? kF8WBytes : NC * kRec;
   constexpr uint32_t kSfOff = F8 ? kF8WBytes + R * 256 : kWBytes;
   constexpr uint32_t kStage =
-      F8   ? kSfOff + (MX || GW ? ((MX ? 512 : 16) + R * 4 + 127) / 128 * 128 : 0)
-      : PA ? NC * kRec
-           : C::kStageBytes;  // ow_stage_bytes
+      F8 ? kSfOff + (MX || GW ? ((MX ? 512 : 16) + R * 4 + 127) / 128 * 128 : 0)
+         : C::kStageBytes;  // ow_stage_bytes
   constexpr uint32_t kRing = STAGES * kStage;
   extern __shared__ __align__(128) uint8_t smem[];
-  const int nb = [&] {
-    if constexpr (PA)
-      return (p.pa_m + R - 1) / R;
-    else
-      return *p.nblocks;
-  }();
-  [[maybe_unused]] auto blk_rows = [&](int b) -> int {
-    if constexpr (PA)
-      return min(R, p.pa_m - b * R);
-    else
-      return p.block_rows[b];
-  };
-  [[maybe_unused]] auto blk_e = [&](int b) -> int {
-    if constexpr (PA)
-      return 0;
-    else
-      return p.block_expert[b];
-  };
-  [[maybe_unused]] auto blk_row = [&](int b, int r) -> int {
-    if constexpr (PA)
-      return b * R + r;
-    else
-      return p.rowmap[b * R + r];
-  };
+  const int nb = *p.nblocks;
   const int K = p.K;
   const int record_chunks = OW ? (p.N + kTileN - 1) / kTileN : p.N / kTileN;
   const int chunks = (record_chunks + NC - 1) / NC;
@@ -995,9 +968,9 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
   [[maybe_unused]] float pt_s[PT && ACT ? RJ : 1];
   [[maybe_unused]] float pt_a = 0.f;
   auto load_block = [&]() {
-    const long e = blk_e(ib);
+    const long e = p.block_expert[ib];
     if constexpr (PT && ACT) pt_a = p.alpha[e];
-    const int brows = ACT == 0 ? blk_rows(ib) : R;
+    const int brows = ACT == 0 ? p.block_rows[ib] : R;
 #pragma unroll
     for (int rec = 0; rec < NC; ++rec) {
       const int c = iw / S + rec;
@@ -1134,7 +1107,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
     }
 #pragma unroll
     for (int j = 0; j < RJ; ++j) {
-      if (PA || !has_act) continue;
+      if (!has_act) continue;
       const uint32_t sa = sa_i + j * RP * AP + islot;
       if constexpr (kRowIndex) {
         const bool av = arow[j] >= 0;
@@ -1242,7 +1215,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
     if constexpr (F8 != 0)  // the scales' product first, as cuBLAS
       a = p.bs ? p.alpha[0] * p.bs[0] : p.alpha[0];
     else
-      a = p.alpha[blk_e(b)] * (OW ? 1.f : 128.f);  // products carry 2^-7
+      a = p.alpha[p.block_expert[b]] * (OW ? 1.f : 128.f);  // products carry 2^-7
     const int Nout = p.Nout;
     [[maybe_unused]] float3 prm{};  // kExt GEMM1: the activation's parameters
     if constexpr (kExt && ACT != 0) prm = ext_q_of(b);
@@ -1306,11 +1279,14 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
     int dst[G][2];
     [[maybe_unused]] float2 rs2[G];  // PT GEMM2: rows 2 tq and 2 tq + 1's scales
     if constexpr (ACT == 0) {
-      const int rows = blk_rows(b);
+      const int rows = p.block_rows[b];
 #pragma unroll
       for (int gi = 0; gi < G; ++gi)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) dst[gi][h] = blk_row(b, wt * TW + gi * 8 + 2 * tq + h);
+        for (int h = 0; h < 2; ++h) {
+          const int r = wt * TW + gi * 8 + 2 * tq + h;
+          dst[gi][h] = p.rowmap[b * R + r];
+        }
       if constexpr (PT)
 #pragma unroll
         for (int gi = 0; gi < G; ++gi)
@@ -1591,8 +1567,6 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
       OW ? sbase + kActOff + (wt * TW + g8) * 256 +
                (4 * (((ow_x >> 2) & 1) ^ 1) + (tq ^ (ow_x & 3))) * 16
          : 0u;
-  // PA: the activation's offset past sa_o0 / sa_o1 at k-step u, pa_base + u pa_stride
-  [[maybe_unused]] uint32_t pa_cur = 0, pa_base = 0, pa_stride = 0;
   // F8: ldmatrix x4 m = lane >> 3 reads weight row ws 16 + (m & 1) 8 + (lane & 7), chunk m >> 1 of
   // k32 group 0 (group j: the address ^ (j << 5), chunk 2 j + (m >> 1)), so word t of matrix m
   // holds k 16 (m >> 1) + 4 t .. + 3 of row g (m even) or g + 8
@@ -1680,7 +1654,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
           for (int gi = 0; gi < NG; ++gi) {
             uint32_t bf[4];
             lds128(bf,
-                   ((j & 1) ? sa_o1 : sa_o0) + (PA ? pa_cur : sb) + gi * 8 * 256 + (j >> 1) * 128);
+                   ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
 #pragma unroll
             for (int s = 0; s < SC; ++s) {
               float d[4] = {0.f, 0.f, 0.f, 0.f};
@@ -1763,7 +1737,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
           for (int gi = 0; gi < NG; ++gi) {
             uint32_t bf[4];
             lds128(bf,
-                   ((j & 1) ? sa_o1 : sa_o0) + (PA ? pa_cur : sb) + gi * 8 * 256 + (j >> 1) * 128);
+                   ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
 #pragma unroll
             for (int s = 0; s < SC; ++s) {
               float d[4] = {0.f, 0.f, 0.f, 0.f};
@@ -1827,7 +1801,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
 #pragma unroll
           for (int gi = 0; gi < NG; ++gi)
             lds128(bf[gi],
-                   ((j & 1) ? sa_o1 : sa_o0) + (PA ? pa_cur : sb) + gi * 8 * 256 + (j >> 1) * 128);
+                   ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
 #pragma unroll
           for (int s = 0; s < SC; ++s) {
             if constexpr (GW) {  // group j's exact sum d, then acc += RN(d scale), as MXFP8
@@ -1892,7 +1866,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
 #pragma unroll
         for (int gi = 0; gi < NG; ++gi)
           lds128(bf[gi],
-                 ((j & 1) ? sa_o1 : sa_o0) + (PA ? pa_cur : sb) + gi * 8 * 256 + (j >> 1) * 128);
+                 ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
 #pragma unroll
         for (int s = 0; s < SC; ++s) {
           const uint32_t wg = wq[s][2 * j], wg8 = wq[s][2 * j + 1], wh = wg >> 8, wh8 = wg8 >> 8;
@@ -2045,61 +2019,10 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
     }
   };
 
-  [[maybe_unused]] const int pa_k0 = iks;
 #pragma unroll
   for (int i = 0; i < STAGES - 1; ++i) {
     if (i < nk) issue();
     flashinfer::cp_async::commit_group();
-  }
-  if constexpr (PA) {
-    // the block's mv rows over this CTA's nk k-steps, restored once past the ring and its zero
-    // line: row r, k-step u at line u mv + r (chunk q at q ^ X(r)); padding rows read the zero line
-    const int mv = blk_rows(ib);
-    if (tid < 16)
-      asm volatile("st.shared.v4.u32 [%0], {%1, %1, %1, %1};" ::"r"(sbase + kRing + tid * 16),
-                   "r"(0u)
-                   : "memory");
-    const int per = nk * 16, tot = mv * per;
-    const uint8_t* xa = reinterpret_cast<const uint8_t*>(p.act);
-    constexpr int PB = 4;
-    for (int i0 = tid; i0 < tot; i0 += NT * PB) {
-      uint32_t cw[PB], dst[PB];
-      uint8_t sv[PB];
-#pragma unroll
-      for (int b = 0; b < PB; ++b) {
-        const int i = i0 + b * NT;
-        cw[b] = 0;
-        sv[b] = 0;
-        dst[b] = 0;
-        if (i < tot) {
-          const int r = i / per, w = i - r * per, u = w >> 4, q = w & 15;
-          const long t = static_cast<long>(ib) * R + r;
-          const int ks = pa_k0 + u, g = ks * 8 + (q >> 1);
-          cw[b] = __ldg(
-              reinterpret_cast<const uint32_t*>(xa + t * (K / 2) + ks * (kTileK / 2) + q * 4));
-          sv[b] = __ldg(
-              p.asf +
-              (p.sh ? ((t >> 3) * p.nka + (g >> 2)) * 32 + (t & 7) * 4
-                    : ((t >> 7) * p.nka + (g >> 2)) * 512 + (t & 31) * 16 + ((t >> 5) & 3) * 4) +
-              (g & 3));
-          const int x = (r & 7) ^ ((r & 1) << 2);
-          dst[b] = sbase + kRing + 256 + (u * mv + r) * 256 + (q ^ x) * 16;
-        }
-      }
-#pragma unroll
-      for (int b = 0; b < PB; ++b)
-        if (i0 + b * NT < tot) {
-          uint32_t o[4];
-          restore_nvfp4x8(cw[b], sv[b], o);
-          pair_k4(o);
-          asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(dst[b]), "r"(o[0]),
-                       "r"(o[1]), "r"(o[2]), "r"(o[3])
-                       : "memory");
-        }
-    }
-    // sa_o0 / sa_o1 hold row g8 at sbase + kActOff + g8 256 (wt 0, gi 0)
-    pa_stride = g8 < mv ? mv * 256u : 0u;
-    pa_base = g8 < mv ? kRing + 256u - kActOff : kRing - kActOff - g8 * 256u;
   }
   if constexpr (PT && ACT) {
     // GEMM1's row scales, the reference's FTZ alpha s_t (padding rows 0; kExt gated: s_t, each
@@ -2121,7 +2044,6 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX || PA, F8> cons
     if (u + STAGES - 1 < nk) issue();
     flashinfer::cp_async::commit_group();
     const uint32_t sb = cslot;
-    if constexpr (PA) pa_cur = pa_base + u * pa_stride;
     cslot = cslot + kStage == kRing ? 0u : cslot + kStage;
     bool hf = false;
     if constexpr (KT) hf = half && u == S - 1;
@@ -2217,13 +2139,6 @@ template <int R, int WC, int NW, int STAGES>
 __global__ void __launch_bounds__(NW * 32) gemm_ow_sk(GemmParamsT<false, true> p) {
   gemm_body<R, WC, NW, 0, STAGES, false, 1, false, false, false, false, false, true, false, false,
             0, false, true>(p);
-}
-
-// P1 (prototype): gemm_ow at R 8, the activation restored from NVFP4 in the prologue, no prep
-template <int R, int WC, int NW, int STAGES, bool SK>
-__global__ void __launch_bounds__(NW * 32) gemm_ow_pa(GemmParamsT<false, true, true> p) {
-  gemm_body<R, WC, NW, 0, STAGES, false, 1, false, false, false, false, false, true, false, false,
-            0, false, SK, true>(p);
 }
 
 // gemm_f8's input: the threads stride over the routing of b batches of bm rows to blocks of R
@@ -3148,67 +3063,6 @@ void launch_tile_ow(int R, GemmParamsT<false, true, MX, F8> const& p, int grid, 
 }
 #endif
 
-#ifdef RECORDS_OW
-// gemm_ow_pa's dynamic shared memory limit, raised once per device to all the device allows (the
-// limit is per kernel, so a call that needs less must never lower it under another call's larger
-// launch, as raise_smem_limit); returns the limit. Concurrent first calls store the same value.
-template <int STAGES, bool SK>
-int pa_limit() {
-  static std::atomic<int> cache[64] = {};
-  int dev = 0, v = 0;
-  TVM_FFI_ICHECK(cudaGetDevice(&dev) == cudaSuccess) << "P1: no current device";
-  const bool cached = dev >= 0 && dev < 64;
-  if (cached) v = cache[dev].load(std::memory_order_acquire);
-  if (v == 0) {
-    auto kern = gemm_ow_pa<8, 8, 8, STAGES, SK>;
-    cudaFuncAttributes a{};
-    TVM_FFI_ICHECK(cudaFuncGetAttributes(&a, kern) == cudaSuccess)
-        << "P1: cannot query the kernel attributes";
-    v = max_smem_optin() - static_cast<int>(a.sharedSizeBytes);
-    TVM_FFI_ICHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, v) ==
-                   cudaSuccess)
-        << "P1: cannot raise the shared memory limit";
-    if (cached) cache[dev].store(v, std::memory_order_release);
-  }
-  return v;
-}
-template <int STAGES, bool SK>
-int pa_occ(int smem) {  // resident CTAs per SM at smem dynamic bytes (smem <= pa_limit)
-  int v = 0;
-  TVM_FFI_ICHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&v, gemm_ow_pa<8, 8, 8, STAGES, SK>,
-                                                               256, smem) == cudaSuccess)
-      << "P1: the occupancy query failed";
-  return v;
-}
-// P1's launch plan for one call: the ring depth and dynamic shared memory of gemm_ow_pa, decided
-// once before anything is allocated or launched and used as is by the launcher. stages 0: the
-// activation does not fit the device's shared memory (or no CTA can be resident), so the call runs
-// the dense prep + GEMM path with the same operands, tactic and result bits. A CUDA error is
-// raised, not reported as stages 0. The kernel's limit is already at the device ceiling (pa_limit),
-// so the plan only passes request bytes to the occupancy query and the launch.
-struct PaPlan {
-  int stages;
-  int smem;
-};
-template <bool SK>
-PaPlan pa_plan(int extra) {
-  const int m3 = 3 * kRec + extra, m4 = 4 * kRec + extra;
-  if (m3 > pa_limit<3, SK>()) return {0, 0};  // even the smallest ring does not fit
-  const int o3 = pa_occ<3, SK>(m3);
-  if (o3 < 1) return {0, 0};
-  if (m4 <= pa_limit<4, SK>() && o3 <= pa_occ<4, SK>(m4)) return {4, m4};
-  return {3, m3};
-}
-template <bool SK>
-void launch_ow_pa_t(GemmParamsMx const& p, int grid, cudaStream_t st, int spl, PaPlan const& pl) {
-  if (pl.stages == 4) {
-    gemm_ow_pa<8, 8, 8, 4, SK><<<dim3(grid, spl), 256, pl.smem, st>>>(p);
-  } else {
-    gemm_ow_pa<8, 8, 8, 3, SK><<<dim3(grid, spl), 256, pl.smem, st>>>(p);
-  }
-}
-#endif
-
 template <int R>
 int prep_static_smem() {  // prep's own __shared__ bytes (wsum)
   static const int s = [] {
@@ -4047,55 +3901,9 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   // prep's ints and the arrival counts, the BF16 activation and split > 1's partial sums, each
   // 256 B aligned
   auto up = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
-  static const bool pa_on = [] {
-    const char* e = std::getenv("W4A16_PA");
-    return e && e[0] == '1';
-  }();
   const int64_t n_pad = (N + kTileN - 1) / kTileN * kTileN, nka = K / 64, S = K / kTileK,
                 band = x_fmt == 6 ? 8 : 128;
   const cudaStream_t st = get_stream(dev);
-  PaPlan pa_pl{0, 0};  // stages 0: the call takes the dense prep + GEMM path below
-  if (pa_on && !a16 && R == 8 && (x_fmt == 0 || x_fmt == 6) && !shuffled && K % kTileK == 0 &&
-      reinterpret_cast<uintptr_t>(a.data_ptr()) % 4 == 0 &&
-      reinterpret_cast<uintptr_t>(a_sf.data_ptr()) % 4 == 0) {
-    TVM_FFI_ICHECK(b_sf.numel() >= n_pad * nka * 4 &&
-                   a_sf.numel() >= (M + band - 1) / band * band * nka * 4 &&
-                   (alpha.numel() == 1 || alpha.numel() >= M) && split <= S)
-        << "mm_fp4: b_sf [pad(N, 128), K / 16], a_sf [pad(M, band), K / 16], split <= K / 128";
-    CHECK_INPUT_AND_TYPE(alpha, dl_float32);
-    const int extra =
-        static_cast<int>(256 + std::min<int64_t>(R, M) * ((S + split - 1) / split) * 256);
-    pa_pl = split > 1 ? pa_plan<true>(extra) : pa_plan<false>(extra);
-  }
-  if (pa_pl.stages != 0) {
-    GemmParamsMx p{};
-    p.w = static_cast<const uint8_t*>(b.data_ptr());
-    p.sf = static_cast<const uint8_t*>(b_sf.data_ptr());
-    p.nka = static_cast<int>(nka);
-    p.alpha_rows = alpha.numel() > 1;
-    p.alpha = static_cast<const float*>(alpha.data_ptr());
-    p.act = static_cast<const XT*>(a.data_ptr());
-    p.out = static_cast<XT*>(out.data_ptr());
-    p.N = static_cast<int>(N);
-    p.K = static_cast<int>(K);
-    p.Nout = static_cast<int>(Nout);
-    p.asf = static_cast<const uint8_t*>(a_sf.data_ptr());
-    p.sh = x_fmt == 6;
-    p.pa_m = static_cast<int>(M);
-    const int grid = static_cast<int>(nb * (n_pad / kTileN));
-    if (split > 1) {
-      const int64_t sum_at = up(4 * tiles);
-      ffi::Tensor own;
-      char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own, st);
-      p.cnt = reinterpret_cast<int*>(base);
-      p.ws = reinterpret_cast<float*>(base + sum_at);
-      cudaMemsetAsync(p.cnt, 0, 4 * tiles, st);
-      launch_ow_pa_t<true>(p, grid, st, static_cast<int>(split), pa_pl);
-    } else {
-      launch_ow_pa_t<false>(p, grid, st, 1, pa_pl);
-    }
-    return true;
-  }
   const int64_t act_at = up(4 * (nmeta + nrow + tiles)),
                 sum_at = act_at + up(M * K * kXdl.bits / 8);
   ffi::Tensor own;
