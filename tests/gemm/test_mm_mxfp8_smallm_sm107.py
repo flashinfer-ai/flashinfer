@@ -20,6 +20,7 @@ from flashinfer.gemm import mxfp8_smallm_sm107 as specialized
 from flashinfer.gemm.gemm_base import MM_MXFP8_BACKENDS
 from flashinfer.gemm.mxfp8_smallm_sm107 import (
     _DISABLE_ENV,
+    _PDL_DISABLE_ENV,
     _load_allowlist,
     _mm_mxfp8_specialized_stats,
     _swizzled_sf_numel,
@@ -470,6 +471,32 @@ def test_specialized_matches_exact_reference_on_every_allowlisted_shape(
 
 
 @requires_sm107
+def test_specialized_plain_launch_matches_exact_reference_on_every_allowlisted_shape(
+    monkeypatch,
+):
+    """The same numerical check with PDL turned off: every route's plain
+    kernel, including the cluster routes of the K=5120 rows that the default
+    launch replaces with lower-block-count twins."""
+    monkeypatch.delenv(_DISABLE_ENV, raising=False)
+    monkeypatch.setenv(_PDL_DISABLE_ENV, "1")
+    allowlist = _load_allowlist()
+    assert allowlist is not None
+    calls = _count_kernel_launches(monkeypatch)
+    for served, (m, n, k) in enumerate(sorted(allowlist["shapes"]), start=1):
+        a_q, b_q, a_sf, b_sf, _ = _quantized_problem(m, n, k)
+        reference = _exact_dequant_reference(a_q, b_q, a_sf, b_sf)
+        res = mm_mxfp8(
+            a_q, b_q.T, a_sf, b_sf, out_dtype=torch.bfloat16, backend="specialized"
+        )
+        assert len(calls) == served, (
+            f"({m},{n},{k}): allowlisted explicit call must run the kernel"
+        )
+        _assert_matches_exact_reference(
+            reference, res, f"allowlist plain launch ({m},{n},{k})"
+        )
+
+
+@requires_sm107
 def test_specialized_small_scale_precise_path(monkeypatch):
     """A dequantizes to 2^-136, below half the smallest BF16 subnormal.
     Ordinary BF16 MMA would return zero. Neither scale triggers rebalancing.
@@ -759,3 +786,138 @@ def test_eligibility_probe_tolerates_out_none(monkeypatch):
         )
         == "out_dtype"
     )
+
+
+# ---------------------------------------------------------------------------
+# Programmatic dependent launch (the default): a measured route is launched
+# as its PDL twin.  It may become resident while the previous kernel
+# of the stream is still writing its activation, and a single-CTA route
+# releases the stream's next kernel before it has written its own output.
+# Both directions are only correct if the kernel waits for its producer and
+# its consumer waits for it.
+# ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _pdl_launch_default(monkeypatch):
+    monkeypatch.delenv(_PDL_DISABLE_ENV, raising=False)
+
+
+def test_pdl_launch_is_default_and_env_disables(monkeypatch):
+    """PDL launch by default; the environment variable selects the plain FFI
+    entry, read at call time."""
+    assert specialized.pdl_launch_enabled() is True
+    entries = []
+
+    class _Module:
+        def mm_mxfp8_smallm_sm107_run(self, *args):
+            entries.append("plain")
+
+        def mm_mxfp8_smallm_sm107_run_pdl(self, *args):
+            entries.append("pdl")
+
+    monkeypatch.setattr(specialized, "_get_specialized_module", lambda: _Module())
+    a, b, a_sf, b_sf = _cpu_mxfp8_args()
+    out = torch.empty(1, dtype=torch.bfloat16)
+    assert specialized._launch_specialized(a, b, a_sf, b_sf, out)
+    monkeypatch.setenv(_PDL_DISABLE_ENV, "1")
+    assert specialized.pdl_launch_enabled() is False
+    assert specialized._launch_specialized(a, b, a_sf, b_sf, out)
+    monkeypatch.delenv(_PDL_DISABLE_ENV)
+    assert specialized._launch_specialized(a, b, a_sf, b_sf, out)
+    assert entries == ["pdl", "plain", "pdl"]
+
+
+def _pdl_chain_step(x, w1, w1_sf, w2, w2_sf, sync):
+    """x [M, K0] -> quantize -> (M, N1, K0) route -> quantize -> (M, N2, N1)
+    route. The quantizer is a PDL kernel that releases
+    its dependents early, so each GEMM is launched behind a producer that is
+    still running and in front of a consumer that is already resident."""
+
+    def barrier():
+        if sync:
+            torch.cuda.synchronize()
+
+    a_q, a_sf = mxfp8_quantize(
+        x, sf_swizzle_layout=SfLayout.layout_128x4, backend="cute-dsl", enable_pdl=True
+    )
+    barrier()
+    h = mm_mxfp8(a_q, w1, a_sf, w1_sf, out_dtype=torch.bfloat16, backend="specialized")
+    barrier()
+    h_q, h_sf = mxfp8_quantize(
+        h, sf_swizzle_layout=SfLayout.layout_128x4, backend="cute-dsl", enable_pdl=True
+    )
+    barrier()
+    y = mm_mxfp8(h_q, w2, h_sf, w2_sf, out_dtype=torch.bfloat16, backend="specialized")
+    barrier()
+    return h, y
+
+
+# (K0, N1, N2): twins released at entry (single-CTA route, then the
+# lower-block-count K=5120 twin), and twins released on completion (the
+# N=6144, K=1024 route, then a cluster route).
+_PDL_CHAINS = {"entry": (576, 5120, 1152), "completion": (1024, 6144, 768)}
+
+
+def _pdl_chain_problem(m, chain):
+    k0, n1, n2 = _PDL_CHAINS[chain]
+    assert (m, n1, k0) in _ON_LIST_SHAPES and (m, n2, n1) in _ON_LIST_SHAPES
+    torch.manual_seed(7 * m + 1)
+    w1 = torch.randn([n1, k0], device="cuda", dtype=torch.bfloat16) * 0.25
+    w2 = torch.randn([n2, n1], device="cuda", dtype=torch.bfloat16) * 0.05
+    w1_q, w1_sf = mxfp8_quantize(w1, sf_swizzle_layout=SfLayout.layout_128x4)
+    w2_q, w2_sf = mxfp8_quantize(w2, sf_swizzle_layout=SfLayout.layout_128x4)
+    xs = [
+        torch.randn([m, k0], device="cuda", dtype=torch.bfloat16) * (0.1 + 0.05 * i)
+        for i in range(24)
+    ]
+    return xs, w1_q.T, w1_sf, w2_q.T, w2_sf
+
+
+@requires_sm107
+@pytest.mark.parametrize(
+    "m,chain",
+    [(1, "entry"), (4, "entry"), (8, "entry"), (4, "completion"), (12, "completion")],
+)
+def test_specialized_pdl_chain_matches_synchronized_chain(m, chain, monkeypatch):
+    """Back-to-back launches with no host synchronization produce exactly what
+    the same chain produces with a synchronize after every kernel."""
+    monkeypatch.delenv(_DISABLE_ENV, raising=False)
+    xs, w1, w1_sf, w2, w2_sf = _pdl_chain_problem(m, chain)
+    calls = _count_kernel_launches(monkeypatch)
+    expected = [_pdl_chain_step(x, w1, w1_sf, w2, w2_sf, sync=True) for x in xs]
+    assert len(calls) == 2 * len(xs)
+    for _ in range(4):
+        got = [_pdl_chain_step(x, w1, w1_sf, w2, w2_sf, sync=False) for x in xs]
+        torch.cuda.synchronize()
+        for i, ((h_ref, y_ref), (h, y)) in enumerate(zip(expected, got, strict=True)):
+            assert torch.equal(h_ref, h), f"M={m} step {i}: first GEMM differs"
+            assert torch.equal(y_ref, y), f"M={m} step {i}: second GEMM differs"
+
+
+@requires_sm107
+@pytest.mark.parametrize("m,chain", [(1, "entry"), (8, "entry"), (8, "completion")])
+def test_specialized_pdl_chain_in_cuda_graph(m, chain, monkeypatch):
+    """The same chain captured in one CUDA graph: the PDL edges are part of
+    the graph, and every replay must reproduce the synchronized result for
+    the inputs it is given."""
+    monkeypatch.delenv(_DISABLE_ENV, raising=False)
+    xs, w1, w1_sf, w2, w2_sf = _pdl_chain_problem(m, chain)
+    expected = [_pdl_chain_step(x, w1, w1_sf, w2, w2_sf, sync=True) for x in xs]
+    x_in = xs[0].clone()
+    # Warm every kernel outside capture (JIT, autotune-free explicit backends).
+    _pdl_chain_step(x_in, w1, w1_sf, w2, w2_sf, sync=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outs = [
+            _pdl_chain_step(x_in, w1, w1_sf, w2, w2_sf, sync=False) for _ in range(4)
+        ]
+    for i, x in enumerate(xs):
+        x_in.copy_(x)
+        graph.replay()
+        torch.cuda.synchronize()
+        for h, y in outs:
+            assert torch.equal(expected[i][0], h), (
+                f"M={m} replay {i}: first GEMM differs"
+            )
+            assert torch.equal(expected[i][1], y), (
+                f"M={m} replay {i}: second GEMM differs"
+            )

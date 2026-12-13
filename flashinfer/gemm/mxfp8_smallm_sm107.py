@@ -38,6 +38,21 @@ Dispatch contract (the specialized-backend pattern):
   raises (reason ``kill_switch``).
 - ``fallback_reasons`` and per-backend dispatch counters are recorded; see
   ``_mm_mxfp8_specialized_stats``.
+
+Launch: the allowlisted routes are programmatic-dependent-launch (PDL)
+kernels, like the stock CuTe-DSL ``mm_mxfp8`` kernels on SM107: the kernel
+waits for the previous kernel of its stream before it reads its operands, so
+it can directly follow a PDL kernel that produces them, and a PDL kernel that
+consumes its output can directly follow it. A serving decode CUDA graph
+places these GEMMs between PDL producers and PDL consumers; a plain launch
+there stalls the chain and costs more than the kernel saves. Under PDL the
+K=5120 rows up to M=16 (N=1152) / M=8 (N=1792) use a lower-block-count
+single-CTA route instead of their cluster route: it leaves room for a kernel
+running beside the GEMM on another stream. Run alone that route is slower
+than the cluster route and still faster than or level with CuTe-DSL; it is
+the form that replays faster than CuTe-DSL in a serving decode graph.
+``FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1`` (read at call time) restores
+the plain launch of every route, cluster routes included.
 """
 
 import functools
@@ -61,6 +76,15 @@ _DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 
 # Dispatch surface of the specialized backend (package data).
 _WORKLOAD_FILE = "mm_mxfp8_specialized_sm107_workloads.json"
+
+# Set to "1" to launch the allowlisted routes as plain kernels instead of PDL
+# kernels (see the module docstring). Read at call time.
+_PDL_DISABLE_ENV = "FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE"
+
+
+def pdl_launch_enabled() -> bool:
+    """Whether the allowlisted routes launch as PDL kernels (the default)."""
+    return os.environ.get(_PDL_DISABLE_ENV) != "1"
 
 
 @functools.cache
@@ -343,7 +367,12 @@ def _launch_specialized(
     module = _get_specialized_module()
     if module is None:
         return False
-    module.mm_mxfp8_smallm_sm107_run(a, b.t(), a_descale, b_descale, out)
+    run = (
+        module.mm_mxfp8_smallm_sm107_run_pdl
+        if pdl_launch_enabled()
+        else module.mm_mxfp8_smallm_sm107_run
+    )
+    run(a, b.t(), a_descale, b_descale, out)
     return True
 
 
