@@ -202,6 +202,20 @@ def test_strict_math_selects_reference_keys(top_k, next_n, page_size):
         check_decode(indices, case, top_k)
 
 
+def test_replan_replaces_lengths_for_multi_tile_decode():
+    # Two query tiles per request and a pool larger than L2 select raster order.
+    batch, next_n, heads = 64, 5, 64
+    case = decode_case([8192] * batch, next_n, heads, page_size=64, max_keys=TEST_KEYS)
+    wrapper = make_wrapper(case, heads=heads, max_keys=TEST_KEYS)
+    out = torch.full((batch * next_n, 512), 2048, dtype=torch.int32, device="cuda")
+    first = replace(case, seq_lens=out.flatten()[:batch])
+    run_eager(wrapper, first)
+
+    # After an eager replan the previous lengths are free for the caller to reuse.
+    assert run_eager(wrapper, case, out=out) is out
+    check_decode(out, case, 512)
+
+
 def test_query_and_page_pool_can_share_the_same_base_address():
     case = decode_case([8192], 1, 8, page_size=64, max_keys=8192)
     wrapper = make_wrapper(case, heads=8, max_keys=8192)

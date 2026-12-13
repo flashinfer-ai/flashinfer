@@ -683,6 +683,45 @@ def test_tuner_round_trips_the_packaged_table(tmp_path):
     assert output.read_text() == PACKAGED.read_text()
 
 
+@pytest.mark.parametrize(
+    "override, field",
+    [
+        ({"next_n": 2}, "next_n"),
+        ({"max_chunk_size": 16}, "max_chunk_size"),
+        ({"page_size": None}, "page_size"),
+        ({"page_size": 0}, "page_size"),
+    ],
+)
+def test_seed_rejects_inconsistent_decode_geometry(
+    tmp_path, monkeypatch, capsys, override, field
+):
+    from flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score import (
+        main,
+    )
+
+    cell = dict(
+        phase="decode",
+        arch=ARCH,
+        num_sms=148,
+        num_heads=8,
+        batch=8,
+        query_rows=1,
+        max_chunk_size=8,
+        max_keys=32768,
+        top_k=512,
+        math_mode="relu_fast",
+    )
+    plan = tmp_path / "plan.json"
+    output = tmp_path / "probe.json"
+    plan.write_text(json.dumps({"cells": [cell | override]}))
+    flags = ["--cell-table", PACKAGED, "--tune-plan", plan, "--out", output]
+    monkeypatch.setattr(sys, "argv", ["tuner", "seed", *map(str, flags)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2 and field in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_seeded_band_serves_every_k1_k2_pairing(tmp_path):
     """Seeding keeps a band's offers; serving adds each K1 x K2 pairing they lack."""
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
@@ -706,14 +745,18 @@ def test_seeded_band_serves_every_k1_k2_pairing(tmp_path):
     tactics = [{"route": "auto"}, *({"route": "sampled", "k1_sample": a} for a in k1)]
     tactics[2:2] = [tactics[1]]  # Duplicates stay, so later ranks hold.
     tactics += [dict(route="auto", **b) for b in k2]
-    table = {"shortlists": [{"key": key, "tactics": tactics}]}
+    other = dict(key=asdict(replace(serving, num_heads=4)), tactics=[{"route": "auto"}])
+    table = {"shortlists": [{"key": key, "tactics": tactics}, other]}
     cell = dict(phase="decode", arch=ARCH, num_sms=148, num_heads=8, next_n=1)
     cell |= dict(max_keys=32768, max_chunk_size=8, top_k=512, math_mode="relu_fast")
     paths = [tmp_path / f"{name}.json" for name in ("table", "plan", "seed")]
     for path, body in zip(paths[:2], (table, {"cells": [cell]}), strict=True):
         path.write_text(json.dumps(body))
+    # Publishing through another name for the input must preserve the serving table.
+    os.link(paths[0], paths[2])
     flags = ["--cell-table", paths[0], "--tune-plan", paths[1], "--out", paths[2]]
     run_tool("tune_prims_ts_attn_score.py", "seed", *flags)
+    assert json.loads(paths[0].read_text()) == table
     seeded = json.loads(paths[2].read_text())
     [band] = expand_templates(seeded)["shortlists"]
     assert band["tactics"] == tactics
@@ -852,8 +895,11 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys
     )
     monkeypatch.setattr(sys, "argv", [*argv, "--autotune-l2", "cold"])
     other = dict(key=asdict(replace(key, num_heads=4)), tactics=offers)
-    output.write_text(json.dumps({"shortlists": [other]}))
+    serving = tmp_path / "serving.json"
+    serving.write_text(json.dumps({"shortlists": [other]}))
+    output.symlink_to(serving)
     main()
+    assert output.is_symlink()
     ranked = expand_templates(json.loads(output.read_text()))
     assert other in ranked["shortlists"]
     assert dict(key=asdict(key), tactics=offers[1:]) in ranked["shortlists"]
@@ -1075,8 +1121,7 @@ def test_bench_chain_cli_reports_a_passing_cell(tmp_path, phase):
     assert json.loads(cached.read_text())["status"] == "pass"
 
 
-@gpu
-def test_api_bench_decode_ab_reports_success(tmp_path):
+def run_natural_decode(tmp_path, *options):
     output = tmp_path / "decode_ab.json"
     flags = shlex.split(
         "--phase=decode --num-heads=8 --batch-size=8 --q=1 --keys=8192 "
@@ -1086,14 +1131,30 @@ def test_api_bench_decode_ab_reports_success(tmp_path):
         "--settle-seconds=0 --pause-seconds=0"
     )
     bench = REPO / "benchmarks/bench_mqa_topk.py"
-    run_tool(bench, *flags, "--output", output)
+    run_tool(bench, *flags, *options, "--output", output)
     result = json.loads(output.read_text())
     assert result["status"] == "complete"
-    row = result["rows"][0]
+    return result["rows"][0]
+
+
+@gpu
+def test_api_bench_decode_ab_reports_success(tmp_path):
+    row = run_natural_decode(tmp_path)
     assert row["routes"]["a"]["route"] == "native_paged_full_gvr2"
     assert row["routes"]["b"]["requested_config"] == {"inline_balanced": False}
     for role, check in row["correctness"]["after"].items():
         assert check["layer_checked"] == (role == "b")
+        assert 0 <= check["batch_tie_rows"] <= check["rows"]
+
+
+@gpu
+def test_natural_decode_captures_each_tree_under_its_own_config(tmp_path):
+    # Even the same checkout gets a fresh module namespace for each tree arm.
+    row = run_natural_decode(tmp_path, "--a-tree", REPO, "--b-tree", REPO)
+    assert row["routes"]["a"]["resolved_config"]["inline_balanced"] is True
+    assert row["routes"]["b"]["resolved_config"]["inline_balanced"] is False
+    for role in ("a", "b"):
+        check = row["correctness"]["after"][role]
         assert 0 <= check["batch_tie_rows"] <= check["rows"]
 
 
