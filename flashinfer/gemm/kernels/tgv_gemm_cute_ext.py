@@ -17,10 +17,10 @@ Toggled by ``use_2cta`` in the constructor:
                               cta_n ∈ [16, 256] step 16; each cluster of 2
                               CTAs jointly computes one (2*cta_m, cta_n) tile.
 
-Computes `C = A @ B` for batched bf16 → fp32-accum → bf16 GEMM:
+Computes `C = A @ B` for batched bf16 → fp32-accum → bf16 (or fp32) GEMM:
   A:  (M, K, L)  K-major,  bf16
   B:  (N, K, L)  K-major,  bf16
-  C:  (M, N, L)  M-major,  bf16
+  C:  (M, N, L)  M-major,  bf16 or fp32
 
 ## Warp specialization (8 warps, 256 threads/CTA; warp 3 idle)
   Warp 0     DMA_A   TMA-loads A tiles into sA[..., stage]
@@ -42,13 +42,19 @@ Computes `C = A @ B` for batched bf16 → fp32-accum → bf16 GEMM:
                     activations have landed).
   bar_mma_epilog    1 arrival   (MMA tcgen05.commit; "acc ready"; 2-CTA
                     multicasts to both CTAs).
-  bar_tmem_alloc    160 arrivals (32 MMA + 128 EPILOG); two-phase:
+  bar_tmem_alloc    160 arrivals (32 MMA + 128 EPILOG); two-phase (the MMA warp
+                    waits for phase 0 before its phase-1 arrival):
                       phase 0→1 = MMA finished alloc_tmem
                       phase 1→0 = EPILOG finished tcgen05.ld (safe to dealloc)
                     The handshake is within-CTA only. In 2-CTA mode, alloc,
                     relinquish and dealloc are cta_group::2 collectives (one
                     warp in each CTA of the pair); a cluster barrier at
                     kernel exit keeps both CTAs resident until both finish.
+  bar_tmem_dealloc  2-CTA only (not allocated in 1-CTA). 32 arrivals from the
+                    PEER CTA's MMA warp (remote arrive on the peer's copy);
+                    each MMA warp waits on its own copy before the collective
+                    tcgen05.dealloc.cta_group::2, for which the PTX ISA
+                    requires both CTAs to synchronize their TMEM accesses.
 
 A 1-element Int32 SMEM slot (tmem_base_ptr) is written by alloc_tmem and read
 by retrieve_tmem_ptr in MMA + EPILOG.
@@ -239,9 +245,12 @@ class TgvGemmCuteExtKernel:
         arch: str = "sm_100",
         # Store the tile into peer buffers instead of ``c``.
         peer_store: Optional[LamportPeerStoreConfig] = None,
+        # Only names the kernel; the epilogue casts to ``c``'s element type.
+        out_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
     ):
         self.peer_store = peer_store
         self.acc_dtype = acc_dtype
+        self.out_dtype = out_dtype
         self.cta_m = cta_m
         self.cta_n = cta_n
         self.cta_k = cta_k
@@ -282,6 +291,16 @@ class TgvGemmCuteExtKernel:
             self.mma_tiler_mn = (cta_m, cta_n)
             self.cta_group = tcgen05.CtaGroup.ONE
             self.tma_op = cute_ext.OperationTypeEnum.SM90_TMA_LOAD
+
+    def __repr__(self) -> str:
+        # The generated kernel name embeds this, so profiles show the config.
+        return (
+            f"TgvGemmCuteExtKernel_cta{self.cta_m}x{self.cta_n}x{self.cta_k}"
+            f"_2cta{int(self.use_2cta)}_pdl{int(self.use_pdl)}"
+            f"_bias{int(self.has_bias)}"
+            f"_out{self.out_dtype.__name__.lower()}"
+            f"{'' if self.peer_store is None else '_peer'}"
+        )
 
     @cute.experimental.jit
     def __call__(
@@ -458,6 +477,14 @@ class TgvGemmCuteExtKernel:
         bar_tmem_alloc_arr = cute_ext.allocate(
             cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(1), alignment=8
         )
+        # 2-CTA only: rendezvous of the two MMA warps before the collective
+        # TMEM dealloc. 1-CTA passes None and never touches it.
+        bar_tmem_dealloc = None
+        if cutlass.const_expr(self.use_2cta):
+            bar_tmem_dealloc_arr = cute_ext.allocate(
+                cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(1), alignment=8
+            )
+            bar_tmem_dealloc = bar_tmem_dealloc_arr.iterator  # Pointer[Int64]
         # alloc_tmem writes the TMEM base address to this slot; both MMA and
         # EPILOG read it back via retrieve_tmem_ptr.
         tmem_base_arr = cute_ext.allocate(
@@ -487,6 +514,8 @@ class TgvGemmCuteExtKernel:
                 cute.arch.mbarrier_init(
                     bar_tmem_alloc, 32 + 128
                 )  # MMA + 4 EPILOG warps
+                if cutlass.const_expr(self.use_2cta):
+                    cute.arch.mbarrier_init(bar_tmem_dealloc, 32)  # peer CTA's MMA warp
 
         cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.use_2cta):
@@ -585,6 +614,8 @@ class TgvGemmCuteExtKernel:
                 bar_empty,
                 bar_mma_epilog,
                 bar_tmem_alloc,
+                bar_tmem_dealloc,
+                cta_rank_in_cluster,
                 tiled_mma,
                 sA,
                 sB,
@@ -803,6 +834,8 @@ class TgvGemmCuteExtKernel:
         bar_empty,  # Pointer[Int64], DMA_Stage entries
         bar_mma_epilog,  # Pointer[Int64], 1 entry
         bar_tmem_alloc,  # Pointer[Int64], 1 entry, 160-arrival
+        bar_tmem_dealloc,  # Pointer[Int64], 1 entry, 32-arrival (2-CTA only, else None)
+        cta_rank_in_cluster: cutlass.Int32,
         tiled_mma: cute.TiledMma,
         sA: cute.Tensor,  # ((Mma_M, Mma_K), NumMma_M, NumMma_K, DMA_Stage)
         sB: cute.Tensor,  # ((Mma_N, Mma_K), NumMma_N, NumMma_K, DMA_Stage)
@@ -903,8 +936,8 @@ class TgvGemmCuteExtKernel:
         # bar_tmem_alloc phase 1 fires after EPILOG's tcgen05.ld is observable
         # (post fence_view_async_tmem_load). Each CTA waits only for its own
         # EPILOG. In 2-CTA mode the dealloc pairs with the peer MMA warp's
-        # (cta_group::2 collective); the exit barrier in kernel() keeps the
-        # peer resident until both are issued.
+        # (cta_group::2 collective, rendezvous below); the exit barrier in
+        # kernel() keeps the peer resident until both are issued.
         #
         # The phase-1 arrival must not be made while phase 0 is still open:
         # MMA does not otherwise wait for EPILOG's phase-0 arrivals, so the
@@ -913,6 +946,15 @@ class TgvGemmCuteExtKernel:
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)  # phase 1: 32 of 160
         cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
+        if cutlass.const_expr(self.use_2cta):
+            # tcgen05.dealloc.cta_group::2 is collective: the PTX ISA requires the
+            # issuing warp and the peer CTA's warp to synchronize their TMEM
+            # accesses first. Rendezvous with the peer MMA warp, as
+            # cutlass.utils.TmemAllocator.free does.
+            cute.arch.mbarrier_arrive(bar_tmem_dealloc, cta_rank_in_cluster ^ 1)
+            cute.arch.mbarrier_wait(bar_tmem_dealloc, 0)
+        # tcgen05.fence::after_thread_sync: order the dealloc after the tcgen05
+        # work handed off through the waits above.
         _tcgen05_fence(before=False)
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=self.use_2cta)
 
@@ -1063,9 +1105,10 @@ class TgvGemmCuteExtKernel:
         # TMEM → RMEM (one tcgen05.ld for the 64×8 tile).
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
 
-        # tcgen05.ld is async — fence makes the result visible to (a) the
-        # rAcc.load() below and (b) MMA's dealloc_tmem after we arrive
-        # on bar_tmem_alloc phase 1.
+        # tcgen05.ld is async — wait for it so the rAcc.load() below sees
+        # the result. tcgen05.fence::before_thread_sync then orders the
+        # retired load before MMA's dealloc_tmem, which follows our
+        # bar_tmem_alloc phase-1 arrival.
         cute.arch.fence_view_async_tmem_load()
         _tcgen05_fence(before=True)
 
@@ -1168,6 +1211,10 @@ _TORCH_TO_CUTLASS_DTYPE = {
     torch.bfloat16: cutlass.BFloat16,
     torch.float16: cutlass.Float16,
 }
+_TORCH_TO_CUTLASS_OUT_DTYPE = {
+    **_TORCH_TO_CUTLASS_DTYPE,
+    torch.float32: cutlass.Float32,
+}
 
 # Per-process cache mapping (dtype, config…) → compiled cute_ext callable.
 # We need to construct concrete cute.Tensors once and reuse the resulting
@@ -1204,7 +1251,12 @@ def _make_layout_tensor(
 
 
 def _make_compile_repr_tensors(
-    dtype: torch.dtype, has_bias: bool, a_leading: int, b_leading: int, c_leading: int
+    dtype: torch.dtype,
+    c_dtype: torch.dtype,
+    has_bias: bool,
+    a_leading: int,
+    b_leading: int,
+    c_leading: int,
 ):
     """Build representative tensors with strides matching the requested
     leading-dim pattern. After the A↔B swap, the cute_ext kernel sees:
@@ -1226,7 +1278,7 @@ def _make_compile_repr_tensors(
         (L, K, M), dtype, b_leading
     )  # kernel B shape (L, K, M_pt)
     C_t = _make_layout_tensor(
-        (L, N, M), dtype, c_leading
+        (L, N, M), c_dtype, c_leading
     )  # kernel C shape (L, N_pt, M_pt)
 
     a_ = from_dlpack(A_t, assumed_align=32).mark_layout_dynamic(leading_dim=a_leading)
@@ -1246,6 +1298,7 @@ def _make_compile_repr_tensors(
 
 def _get_compiled_cute_ext_kernel(
     dtype: torch.dtype,
+    c_dtype: torch.dtype,
     cta_m: int,
     cta_n: int,
     cta_k: int,
@@ -1269,6 +1322,7 @@ def _get_compiled_cute_ext_kernel(
     """
     key = (
         dtype,
+        c_dtype,
         cta_m,
         cta_n,
         cta_k,
@@ -1290,6 +1344,10 @@ def _get_compiled_cute_ext_kernel(
         raise ValueError(
             f"TGV cute_ext backend supports {list(_TORCH_TO_CUTLASS_DTYPE)}; got {dtype}."
         )
+    if c_dtype not in _TORCH_TO_CUTLASS_OUT_DTYPE:
+        raise ValueError(
+            f"TGV cute_ext output supports {list(_TORCH_TO_CUTLASS_OUT_DTYPE)}; got {c_dtype}."
+        )
 
     gemm = TgvGemmCuteExtKernel(
         acc_dtype=cutlass.Float32,
@@ -1302,10 +1360,12 @@ def _get_compiled_cute_ext_kernel(
         has_bias=has_bias,
         arch=arch,
         peer_store=peer_store,
+        out_dtype=_TORCH_TO_CUTLASS_OUT_DTYPE[c_dtype],
     )
 
     a_, b_, c_, bias_ = _make_compile_repr_tensors(
         dtype,
+        c_dtype,
         has_bias,
         a_leading,
         b_leading,
@@ -1470,6 +1530,7 @@ def run_tgv_cute_ext(
 
     compiled = _get_compiled_cute_ext_kernel(
         dtype=a.dtype,
+        c_dtype=out.dtype,
         cta_m=cta_m,
         cta_n=cta_n,
         cta_k=_TGV_CUTE_EXT_CTA_K,

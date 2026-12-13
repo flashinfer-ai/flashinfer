@@ -30,11 +30,12 @@ def _tp_moe_finalize_rmsnorm_reference(
     eps,
     gain_center,
     weight_before_norm,
+    topk_ids=None,
     **_unused,
 ):
     """Single-rank reference treating gathered GEMM2 rows as already reduced."""
     num_tokens, num_experts = expanded_idx_to_permuted_idx.shape
-    hidden_size = norm_weight.shape[0]
+    hidden_size = norm_weight.shape[-1]
     indices = expanded_idx_to_permuted_idx.reshape(-1).to(torch.int64)
     valid = (indices >= 0) & (indices < gemm2_permuted.shape[0])
     if gemm2_permuted.shape[0] == 0:
@@ -46,17 +47,34 @@ def _tp_moe_finalize_rmsnorm_reference(
         rows = rows.reshape(num_tokens, num_experts, hidden_size)
         rows = rows.masked_fill(~valid.reshape(num_tokens, num_experts, 1), 0)
     rows = rows.to(torch.float32)
+    valid_expert = None
+    if norm_weight.ndim == 2:
+        if topk_ids is None:
+            raise ValueError("2-D norm_weight requires topk_ids")
+        num_local_experts = norm_weight.shape[0]
+        valid_expert = (topk_ids >= 0) & (topk_ids < num_local_experts)
+        if num_local_experts == 0:
+            scale = torch.zeros(
+                (num_tokens, num_experts, hidden_size),
+                dtype=torch.float32,
+                device=norm_weight.device,
+            )
+        else:
+            safe_ids = topk_ids.clamp(0, num_local_experts - 1).to(torch.int64)
+            scale = norm_weight[safe_ids].to(torch.float32) + float(gain_center)
+            scale = scale.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
+    else:
+        scale = norm_weight.to(torch.float32) + float(gain_center)
     if weight_before_norm:
-        rows = rows * (norm_weight.to(torch.float32) + float(gain_center))
+        rows = rows * scale
     inv_rms = torch.rsqrt(rows.square().mean(dim=-1, keepdim=True) + float(eps))
     normalized = rows * inv_rms
     if not weight_before_norm:
-        normalized = normalized * (norm_weight.to(torch.float32) + float(gain_center))
-    return (
-        normalized.mul(expert_weights.to(torch.float32).unsqueeze(-1))
-        .sum(dim=1)
-        .to(torch.bfloat16)
-    )
+        normalized = normalized * scale
+    weighted = normalized.mul(expert_weights.to(torch.float32).unsqueeze(-1))
+    if valid_expert is not None:
+        weighted = weighted.masked_fill(~valid_expert.unsqueeze(-1), 0.0)
+    return weighted.sum(dim=1).to(torch.bfloat16)
 
 
 tp_moe_finalize_rmsnorm_trace = TraceTemplate(
@@ -95,6 +113,64 @@ tp_moe_finalize_rmsnorm_trace = TraceTemplate(
     },
     tags=["status:verified", "stage:comm", "fused", "tp4"],
     reference=_tp_moe_finalize_rmsnorm_reference,
+)
+
+
+tp_moe_finalize_rmsnorm_per_expert_trace = TraceTemplate(
+    op_type="tp_moe_finalize_rmsnorm",
+    name_prefix="tp_moe_finalize_rmsnorm_per_expert",
+    description=(
+        "Gather raw permuted GEMM2 rows, reduce them across TP ranks, apply "
+        "per-expert RMSNorm with an FP32 per-expert scale table indexed by "
+        "topk_ids, and perform the BF16- or FP32-routing-weighted finalize. "
+        "The trace reference treats the gathered rows as already TP-reduced."
+    ),
+    axes={
+        "num_tokens": Var(),
+        "num_permuted_rows": Var(),
+        "num_experts": Const(abbrev="e"),
+        "num_local_experts": Const(abbrev="le"),
+        "hidden_size": Const(abbrev="h"),
+        "hidden_size_padded": Const(abbrev="hp"),
+    },
+    inputs={
+        "gemm2_permuted": Tensor(["num_permuted_rows", "hidden_size_padded"]),
+        "expert_weights": Tensor(["num_tokens", "num_experts"]),
+        "expanded_idx_to_permuted_idx": Tensor(
+            ["num_tokens", "num_experts"], dtype="int32"
+        ),
+        "norm_weight": Tensor(["num_local_experts", "hidden_size"], dtype="float32"),
+        "topk_ids": Tensor(["num_tokens", "num_experts"], dtype="int32"),
+        "eps": Scalar("float32"),
+        "gain_center": Scalar("float32"),
+        "weight_before_norm": Scalar("int32"),
+    },
+    outputs={
+        "output": Tensor(
+            ["num_tokens", "hidden_size"],
+            dtype_from="gemm2_permuted",
+            param="output",
+        )
+    },
+    tags=["status:verified", "stage:comm", "fused", "tp4"],
+    reference=_tp_moe_finalize_rmsnorm_reference,
+)
+
+
+def tp_moe_finalize_rmsnorm_trace_dispatch(**kwargs):
+    norm_weight = kwargs.get("norm_weight")
+    if norm_weight is not None:
+        per_expert = norm_weight.ndim == 2
+    else:
+        per_expert = kwargs.get("topk_ids") is not None or "num_local_experts" in kwargs
+    if per_expert:
+        return tp_moe_finalize_rmsnorm_per_expert_trace
+    return tp_moe_finalize_rmsnorm_trace
+
+
+tp_moe_finalize_rmsnorm_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    tp_moe_finalize_rmsnorm_trace,
+    tp_moe_finalize_rmsnorm_per_expert_trace,
 )
 
 
@@ -1076,21 +1152,26 @@ def _decode_cp_a2a_lse_reduce_reference(
     cp_rank: int,
     cp_size: int,
     lse_mode: str = "base2",
+    mask=None,
     **_unused,
 ):
     """Local LSE merge reference; multi-rank exchange is tested under tests/comm."""
+    valid = torch.isfinite(partial_lse)
+    if mask is not None:
+        valid = valid & mask[:, None, None]
     lse = torch.where(
-        torch.isnan(partial_lse) | torch.isposinf(partial_lse),
+        ~valid,
         torch.full_like(partial_lse, float("-inf")),
         partial_lse,
     )
-    lse_max = lse.amax(dim=-1, keepdim=True)
+    lse_max = lse.amax(dim=-2, keepdim=True)
     lse_max = torch.where(torch.isneginf(lse_max), 0, lse_max)
     weights = (
         torch.exp(lse - lse_max) if lse_mode == "basee" else torch.exp2(lse - lse_max)
     )
-    denom = weights.sum(dim=-1, keepdim=True)
-    output = (partial_o.float() * weights.unsqueeze(-1)).sum(dim=-2)
+    denom = weights.sum(dim=-2).unsqueeze(-1)
+    safe_o = torch.where(valid.unsqueeze(-1), partial_o.float(), 0)
+    output = (safe_o * weights.unsqueeze(-1)).sum(dim=-3)
     output = output / denom.clamp_min(1e-20)
     output = torch.where(denom == 0, torch.zeros_like(output), output)
     return output.to(partial_o.dtype)
@@ -1098,7 +1179,7 @@ def _decode_cp_a2a_lse_reduce_reference(
 
 def _decode_cp_a2a_lse_reduce_init(
     *,
-    batch_dim: int,
+    heads: int,
     cp_size: int,
     head_dim: int = 128,
     workspace_bytes: int = 16,
@@ -1111,11 +1192,9 @@ def _decode_cp_a2a_lse_reduce_init(
     torch.manual_seed(seed)
     return {
         "partial_o": torch.randn(
-            batch_dim, cp_size, head_dim, dtype=torch.bfloat16, device=device
+            cp_size, heads, head_dim, dtype=torch.bfloat16, device=device
         ),
-        "partial_lse": torch.randn(
-            batch_dim, cp_size, dtype=torch.float32, device=device
-        ),
+        "partial_lse": torch.randn(cp_size, heads, dtype=torch.float32, device=device),
         "workspace": torch.zeros(workspace_bytes, dtype=torch.uint8, device=device),
         "cp_rank": int(cp_rank),
         "cp_size": int(cp_size),
@@ -1132,27 +1211,22 @@ decode_cp_a2a_lse_reduce_trace = TraceTemplate(
         "LSE merge; multi-rank exchange correctness is exercised by tests/comm."
     ),
     axes={
-        "batch_dim": Var(
-            description=(
-                "Flattened batch and head dimensions (batch * heads); heads may "
-                "be local or total."
-            )
-        ),
+        "heads": Var(description="Number of heads per destination."),
         "cp_size": Var(description="Context-parallel group size."),
         "head_dim": Const(abbrev="d"),
         "workspace_bytes": Var(),
     },
     inputs={
         "partial_o": Tensor(
-            ["batch_dim", "cp_size", "head_dim"],
+            ["cp_size", "heads", "head_dim"],
             description=(
-                "Per-rank partial attention outputs [batch, heads, cp_size, head_dim]."
+                "Per-rank partial attention outputs [cp_size, heads, head_dim]."
             ),
         ),
         "partial_lse": Tensor(
-            ["batch_dim", "cp_size"],
+            ["cp_size", "heads"],
             dtype="float32",
-            description="Per-rank log-sum-exp values [batch, heads, cp_size].",
+            description="Per-rank log-sum-exp values [cp_size, heads].",
         ),
         "workspace": Tensor(["workspace_bytes"], dtype="uint8"),
         "cp_rank": Scalar("int32"),
@@ -1161,14 +1235,88 @@ decode_cp_a2a_lse_reduce_trace = TraceTemplate(
     },
     outputs={
         "output": Tensor(
-            ["batch_dim", "head_dim"],
+            ["heads", "head_dim"],
             dtype_from="partial_o",
-            description="Reduced output [batch, heads, head_dim].",
+            description="Reduced output [heads, head_dim].",
         ),
     },
     tags=["status:experimental", "stage:comm"],
     reference=_decode_cp_a2a_lse_reduce_reference,
     init=_decode_cp_a2a_lse_reduce_init,
+)
+
+
+def _decode_cp_a2a_lse_reduce_token_init(
+    *,
+    batch: int,
+    heads: int,
+    cp_size: int,
+    head_dim: int = 512,
+    workspace_bytes: int = 16,
+    cp_rank: int = 0,
+    lse_mode: str = "base2",
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build validity schema inputs, without a collective workspace allocation."""
+    torch.manual_seed(seed)
+    return {
+        "partial_o": torch.randn(
+            batch, cp_size, heads, head_dim, dtype=torch.bfloat16, device=device
+        ),
+        "partial_lse": torch.randn(
+            batch, cp_size, heads, dtype=torch.float32, device=device
+        ),
+        "workspace": torch.zeros(workspace_bytes, dtype=torch.uint8, device=device),
+        "mask": torch.ones(batch, dtype=torch.bool, device=device),
+        "cp_rank": int(cp_rank),
+        "cp_size": int(cp_size),
+        "lse_mode": lse_mode,
+    }
+
+
+decode_cp_a2a_lse_reduce_token_trace = TraceTemplate(
+    op_type="comm",
+    name_prefix="decode_cp_a2a_lse_reduce_tokens",
+    description="Local LSE merge schema with optional source-token validity; distributed exchange is tested in tests/comm.",
+    axes={
+        "batch": Var(),
+        "heads": Var(),
+        "cp_size": Var(),
+        "head_dim": Const(abbrev="d"),
+        "workspace_bytes": Var(),
+    },
+    inputs={
+        "partial_o": Tensor(["batch", "cp_size", "heads", "head_dim"]),
+        "partial_lse": Tensor(["batch", "cp_size", "heads"], dtype="float32"),
+        "workspace": Tensor(["workspace_bytes"], dtype="uint8"),
+        "mask": Tensor(["batch"], dtype="bool", optional=True),
+        "cp_rank": Scalar("int32"),
+        "cp_size": Scalar("int32"),
+        "lse_mode": Scalar("str"),
+    },
+    outputs={"output": Tensor(["batch", "heads", "head_dim"], dtype_from="partial_o")},
+    tags=["status:experimental", "stage:comm"],
+    reference=_decode_cp_a2a_lse_reduce_reference,
+    init=_decode_cp_a2a_lse_reduce_token_init,
+)
+
+
+def decode_cp_a2a_lse_reduce_trace_dispatch(**kwargs):
+    partial_o = kwargs.get("partial_o")
+    if partial_o is not None:
+        batched = partial_o.ndim == 4
+    else:
+        # fi_init passes axis values instead of tensors.
+        batched = "batch" in kwargs
+    if batched:
+        return decode_cp_a2a_lse_reduce_token_trace
+    return decode_cp_a2a_lse_reduce_trace
+
+
+decode_cp_a2a_lse_reduce_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    decode_cp_a2a_lse_reduce_trace,
+    decode_cp_a2a_lse_reduce_token_trace,
 )
 
 
@@ -1207,14 +1355,24 @@ all_gather_rmsnorm_fp4_quantize_trace = TraceTemplate(
     description="Gather TP column shards, normalize, and quantize to NVFP4.",
     axes={
         "num_tokens": Var(),
-        "shard_hidden": Const(abbrev="sh"),
+        # shard=None (consumer only): the workspace gives the shard width.
+        "shard_hidden": Const(
+            abbrev="sh",
+            extract=lambda kw: (
+                kw["workspace"].hidden_dim // kw["workspace"].tp_size
+                if kw.get("shard") is None
+                else kw["shard"].shape[1]
+            ),
+        ),
         "hidden": Const(abbrev="h"),
         "packed_hidden": Var(),
         "scale_hidden": Var(),
         "one": Const(value=1),
     },
     inputs={
-        "shard": Tensor(["num_tokens", "shard_hidden"]),
+        "shard": Tensor(
+            ["num_tokens", "shard_hidden"], dtype="bfloat16", optional=True
+        ),
         "weight": Tensor(["hidden"]),
         "global_scale": Tensor(["one"], dtype="float32"),
         "eps": Scalar("float32"),

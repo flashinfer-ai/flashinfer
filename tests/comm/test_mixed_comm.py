@@ -13,6 +13,7 @@ from flashinfer.comm.mixed_comm import (
     MixedCommOp,
     run_mixed_comm,
 )
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 def prepare_data(max_local_bs, hidden_size, world_size, dtype, device):
@@ -193,7 +194,7 @@ def _run_worker(
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("local_size", [2, 4, 8])
+@pytest.mark.parametrize("local_size", gpu_cases([2, 4, 8]))
 def test_mixed_comm(local_size, num_nodes, node_id, dtype, dist_init_method):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
     compute_capability_number = compute_capability[0] * 10 + compute_capability[1]

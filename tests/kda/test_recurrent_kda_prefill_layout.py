@@ -129,7 +129,7 @@ def test_prefill_rejects_original_input_output_alias_before_packing(monkeypatch,
     assert not seen
 
 
-def test_prefill_fallback_preserves_decode_qk_layout(monkeypatch):
+def test_prefill_without_a_backend_does_not_fall_back_to_decode(monkeypatch):
     values = _inputs()
     monkeypatch.setattr(kda, "is_cute_dsl_available", lambda: False)
     monkeypatch.setattr(
@@ -143,16 +143,67 @@ def test_prefill_fallback_preserves_decode_qk_layout(monkeypatch):
     monkeypatch.setattr(
         kda._kda_prefill, "_flash_kda_prefill_is_eligible", lambda **kwargs: False
     )
-    seen = {}
+    monkeypatch.setattr(
+        kda._kda_decode,
+        "_dispatch_recurrent_kda_decode",
+        lambda **kwargs: pytest.fail("a multi-token prefill must not reach decode"),
+    )
+    with pytest.raises(ValueError, match="found no prefill backend"):
+        kda.recurrent_kda(**values, backend="auto")
 
-    def decode(**kwargs):
-        seen.update(kwargs)
-        return kwargs["output"], kwargs["initial_state"]
 
-    monkeypatch.setattr(kda._kda_decode, "_dispatch_recurrent_kda_decode", decode)
-    kda.recurrent_kda(**values, backend="auto")
-    assert seen["q"] is values["q"]
-    assert seen["k"] is values["k"]
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_auto_wide_head_prefill_keeps_cute_when_cake_rejects_strided_v(monkeypatch):
+    device = torch.device("cuda")
+    if get_compute_capability(device) not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103 KDA prefill")
+    # Without cuDNN the wide-head policy prefers Cake, which reads only a
+    # contiguous V. CuTe DSL reads this token-strided V.
+    monkeypatch.setattr(kda, "_cudnn_kda_prefill_available", lambda: False)
+    values = _strict_prefill_kwargs(
+        _make_inputs(
+            seq_lens=(1024,),
+            num_heads=96,
+            packed=True,
+            initial_state=True,
+            seed=73,
+        )
+    )
+    width = 96 * 128
+    carrier = torch.full(
+        (1, 1024, width + 8), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    values["v"] = carrier[..., :width].view(values["v"].shape).copy_(values["v"])
+    assert (
+        kda._select_kda_prefill_backend(
+            values["q"],
+            values["initial_state"],
+            values["cu_seqlens"],
+            allow_cudnn=False,
+        )
+        == "cake"
+    )
+    launches = []
+    run_cute = kda._kda_prefill_cute._run_cute_dsl_kda_prefill
+
+    def record(**kwargs):
+        launches.append(kwargs["v"])
+        return run_cute(**kwargs)
+
+    monkeypatch.setattr(kda._kda_prefill_cute, "_run_cute_dsl_kda_prefill", record)
+    initial_state = values["initial_state"].clone()
+
+    actual = kda.recurrent_kda(**values, output_final_state=True, backend="auto")
+
+    assert len(launches) == 1
+    assert launches[0] is values["v"]
+    expected = kda.recurrent_kda(
+        **dict(values, initial_state=initial_state),
+        output_final_state=True,
+        backend="cute-dsl",
+    )
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

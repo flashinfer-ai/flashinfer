@@ -1040,14 +1040,15 @@ def test_paged_query_lengths_are_independent_of_storage_offsets(
 
 @pytest.mark.skipif(not prefill.CUDNN_AVAILABLE, reason="requires cuDNN graph support")
 @pytest.mark.parametrize("metadata_device", ["cpu", "cuda"])
-def test_paged_auto_device_lengths_do_not_add_readback(metadata_device):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_paged_auto_device_lengths_do_not_add_readback(dtype, metadata_device):
     if (
         torch.cuda.get_device_capability() != (10, 0)
         or not prefill._cudnn_supports_paged_auto()
     ):
         pytest.skip("requires the qualified SM100 paged-auto runtime")
     device = torch.device("cuda")
-    q = torch.randn(128, 16, 128, device=device, dtype=torch.bfloat16)
+    q = torch.randn(128, 16, 128, device=device, dtype=dtype)
     k = torch.randn(512, 4, 16, 128, device=device, dtype=q.dtype)
     v = torch.randn_like(k)
     table = torch.arange(512, device=device, dtype=torch.int32).reshape(1, -1)
@@ -1384,10 +1385,11 @@ def test_prefill_scales_capture_replay(paged, scale_type, dtype):
     [
         ([128], [8192], "cudnn"),
         ([1024, 1536], [1024, 1536], "cudnn"),
-        ([128, 1536], [1024, 1536], "fa2"),
+        ([128, 1536], [1024, 1536], "cudnn"),
         ([256] * 6, [4096] * 6, "cudnn"),
         ([2048], [4096], "cudnn"),
         ([1024] * 6, [1024] * 6, "cudnn"),
+        ([64, 96], [1024, 1536], "fa2"),
     ],
     ids=[
         "prefix",
@@ -1396,9 +1398,13 @@ def test_prefill_scales_capture_replay(paged, scale_type, dtype):
         "large_batch",
         "long_query",
         "large_full",
+        "short_queries_short_cache",
     ],
 )
-def test_paged_auto_preserves_runtime_scales(q_lengths, kv_lengths, expected_backend):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_paged_auto_preserves_runtime_scales(
+    dtype, q_lengths, kv_lengths, expected_backend
+):
     if (
         torch.cuda.get_device_capability() != (10, 0)
         or not prefill._cudnn_supports_paged_auto()
@@ -1406,7 +1412,7 @@ def test_paged_auto_preserves_runtime_scales(q_lengths, kv_lengths, expected_bac
         pytest.skip("requires the qualified SM100 paged-auto runtime")
     torch.manual_seed(19)
     counts = [length // 16 for length in kv_lengths]
-    q = torch.randn(sum(q_lengths), 16, 128, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(sum(q_lengths), 16, 128, device="cuda", dtype=dtype)
     k = torch.randn(sum(counts), 16, 4, 128, device=q.device, dtype=q.dtype)
     v = torch.randn_like(k)
     qo = torch.tensor([0, *q_lengths], dtype=torch.int32).cumsum(0).int()
@@ -2131,6 +2137,35 @@ def test_paged_auto_capture_reserves_initialized_page_capacity(
         check(metadata)
     finally:
         graph.reset()
+
+
+@pytest.mark.skipif(not prefill.CUDNN_AVAILABLE, reason="requires cuDNN graph support")
+@pytest.mark.parametrize("n,declared", [(1, 16), (16, 16), (17, 32), (64, 64)])
+def test_paged_auto_short_query_classes(monkeypatch, n, declared):
+    if (
+        not prefill._cudnn_supports_paged_auto()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+    ):
+        pytest.skip("requires the qualified SM100 / SM103 paged-auto runtime")
+    monkeypatch.setattr(
+        flashinfer.prefill, "_blackwell_paged_auto_cudnn", lambda *a: True
+    )
+    torch.manual_seed(44)
+    q = torch.randn(n, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(256, 16, 2, 128, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+    qo = torch.tensor([0, n], dtype=torch.int32)
+    ip = torch.tensor([0, 256], dtype=torch.int32)
+    ix = torch.randperm(256, device="cuda", dtype=torch.int32)
+    last = torch.tensor([16], dtype=torch.int32)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(128 << 20, device="cuda", dtype=torch.uint8), "HND", backend="auto"
+    )
+    w.plan(qo, ip, ix, last, 8, 2, 128, 16, causal=True, q_data_type=q.dtype)
+    assert w._backend == "cudnn" and w._cudnn_paged_bounds[0] == declared
+    out = w.run(q, (k.transpose(1, 2), v.transpose(1, 2)))
+    ref, _ = _reference(q, k, v, qo, ip, ix, last, causal=True, scale=128**-0.5)
+    torch.testing.assert_close(out.float(), ref, atol=0.015, rtol=0.015)
 
 
 @pytest.mark.skipif(not prefill.CUDNN_AVAILABLE, reason="requires cuDNN graph support")

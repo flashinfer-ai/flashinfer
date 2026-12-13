@@ -18,7 +18,7 @@ import contextlib
 import ctypes
 import functools
 import warnings
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import cutlass
 import cutlass._mlir.dialects.cute as _cute_ir
@@ -40,6 +40,49 @@ from .availability import (  # noqa: F401
 if not hasattr(cute.nvgpu, "OperandMajorMode"):
     with contextlib.suppress(AttributeError):
         cute.nvgpu.OperandMajorMode = cute.nvgpu.tcgen05.OperandMajorMode
+
+
+def _primitives():
+    """``cutlass.experimental.primitives``, imported when a kernel first needs it.
+
+    The namespace exists from CuTe DSL 4.7; importing it here instead of at
+    module scope keeps ``flashinfer.cute_dsl`` importable on an older DSL.
+    """
+    try:
+        import cutlass.experimental.primitives as prims
+    except ImportError as e:
+        raise RuntimeError(
+            "mbarrier_wait_acquire_cluster needs CuTe DSL 4.7 or newer"
+        ) from e
+    return prims
+
+
+def _try_wait_parity_relaxed_cluster(mbar_ptr, phase):
+    prims = _primitives()
+    return prims.mbarrier_try_wait_parity(
+        mbar_ptr,
+        phase,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    )
+
+
+def _fence_acquire_sync_restrict():
+    prims = _primitives()
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
+
+@cute.jit
+def mbarrier_wait_acquire_cluster(mbar_ptr: cute.Pointer, phase: cutlass.Int32) -> None:
+    """Wait at cluster scope on a barrier that a peer CTA's ``st.async`` completes.
+
+    A relaxed cluster-scope wait followed by an acquire fence restricted to
+    ``shared::cluster``: the acquire pattern of the PTX memory model without the
+    L1 invalidation an ``.acquire.cluster`` wait would cost.
+    """
+    while not _try_wait_parity_relaxed_cluster(mbar_ptr, phase):
+        pass
+    _fence_acquire_sync_restrict()
 
 
 def ceil_div(a: int, b: int) -> int:
@@ -167,53 +210,82 @@ def _ensure_user_env():
         os.environ["USER"] = str(os.getuid())
 
 
-# Cache for HardwareInfo - it's expensive to create on every call
-_hardware_info_cache: "cutlass.utils.HardwareInfo | None" = None
-
-
-def get_hardware_info() -> "cutlass.utils.HardwareInfo":
-    """Get cached HardwareInfo singleton.
-
-    HardwareInfo queries CUDA device capabilities, which can be expensive.
-    This function caches the singleton to avoid repeated queries.
-    """
-    global _hardware_info_cache
-    if _hardware_info_cache is None:
-        _hardware_info_cache = cutlass.utils.HardwareInfo()
-    return _hardware_info_cache
+def _resolve_cuda_device_index(
+    device: Optional[Union[torch.device, int, str]],
+) -> int:
+    if isinstance(device, int) and not isinstance(device, bool):
+        return device
+    if isinstance(device, str):
+        device = torch.device(device)
+    if isinstance(device, torch.device) and device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
 
 
 @functools.cache
-def get_max_active_clusters(cluster_size: int) -> int:
-    """Get max active clusters for a given cluster size (cached).
+def _get_hardware_info_for_device(device_idx: int) -> "cutlass.utils.HardwareInfo":
+    if torch.cuda.is_available():
+        with torch.cuda.device(device_idx):
+            return cutlass.utils.HardwareInfo(device_id=device_idx)
+    return cutlass.utils.HardwareInfo(device_id=device_idx)
 
-    Args:
-        cluster_size: Product of cluster_shape_mn dimensions.
 
-    Returns:
-        Maximum number of active clusters supported by hardware.
+def get_hardware_info(
+    device: Optional[Union[torch.device, int, str]] = None,
+) -> "cutlass.utils.HardwareInfo":
+    """Get cached HardwareInfo for a CUDA device (defaults to current device).
+
+    HardwareInfo queries CUDA device capabilities, which can be expensive.
+    This function caches one instance per device index to avoid repeated queries.
     """
+    return _get_hardware_info_for_device(_resolve_cuda_device_index(device))
+
+
+@functools.cache
+def _get_max_active_clusters_for_device(device_idx: int, cluster_size: int) -> int:
     try:
-        return get_hardware_info().get_max_active_clusters(cluster_size)
+        # HardwareInfo reads attributes of device_id and loads its probe kernel
+        # in the current context, so both must target the same device.
+        if torch.cuda.is_available():
+            with torch.cuda.device(device_idx):
+                return get_hardware_info(device_idx).get_max_active_clusters(
+                    cluster_size
+                )
+        return get_hardware_info(device_idx).get_max_active_clusters(cluster_size)
     except Exception as exc:
         # nvidia_cutlass_dsl's hardware probe (cuKernelGetFunction) can fail
         # in spawned subprocesses (e.g. vLLM EngineCore) when the CUDA driver
         # API context is not current at first use, even if the PyTorch CUDA
-        # runtime is initialised. Fall back to the GPU's physical SM count,
-        # which is a safe upper bound: callers that clamp to sm_count (such
-        # as the SM120 MoE dispatch's ``min(get_max_active_clusters(1),
-        # sm_count)``) are unaffected; other callers under-parallelize
-        # slightly when per-CTA resources allow more than one cluster per
-        # SM, but never over-request (which could deadlock a resident grid).
+        # runtime is initialised. Fall back to the GPU's physical SM count
+        # divided by cluster_size, which is a safe upper bound that never
+        # over-requests (which could deadlock a resident grid).
         warnings.warn(
             f"cutlass.get_max_active_clusters failed "
-            f"({type(exc).__name__}: {exc}); falling back to sm_count. "
-            f"This can happen in spawned subprocesses where the CUDA driver "
-            f"API context is not current.",
+            f"({type(exc).__name__}: {exc}); falling back to "
+            f"sm_count // cluster_size. This can happen in spawned "
+            f"subprocesses where the CUDA driver API context is not current.",
             RuntimeWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
-        return get_num_sm(torch.device("cuda"))
+        return get_num_sm(torch.device("cuda", device_idx)) // max(cluster_size, 1)
+
+
+def get_max_active_clusters(
+    cluster_size: int,
+    device: Optional[Union[torch.device, int, str]] = None,
+) -> int:
+    """Get max active clusters for a given cluster size and CUDA device (cached).
+
+    Args:
+        cluster_size: Product of cluster_shape_mn dimensions.
+        device: CUDA device or device index. Defaults to the current CUDA device.
+
+    Returns:
+        Maximum number of active clusters supported by hardware on ``device``.
+    """
+    return _get_max_active_clusters_for_device(
+        _resolve_cuda_device_index(device), cluster_size
+    )
 
 
 # WAR for CuTeDSL make_ptr implementation for flashinfer

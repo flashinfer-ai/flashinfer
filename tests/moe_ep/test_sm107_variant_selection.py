@@ -13,10 +13,7 @@ from flashinfer.autotuner import AutoTuner
 from flashinfer.moe_ep.backends.mega.kernel.sm107 import variant_selection as selection
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
-    block_scaled,
-    knob_cache,
-)
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import block_scaled, knob_cache
 
 
 CONFIGS = [
@@ -125,7 +122,9 @@ def protocol(monkeypatch):
     )
     protocol = selection._VariantProtocol(backend, owner, (None, None), None)
     contract = {"variants": ["inference", "genphase"]}
-    monkeypatch.setattr(backend, "_eligible", lambda fleet: contract["variants"])
+    monkeypatch.setattr(
+        backend, "_eligible", lambda fleet, kernel_variant="auto": contract["variants"]
+    )
     monkeypatch.setattr(protocol, "_contract", lambda variants, context: contract)
     monkeypatch.setattr(protocol, "_install", Mock())
     return protocol, contract
@@ -236,7 +235,7 @@ def test_captured_default_replacement_requires_pending_selection(protocol):
 
 
 def test_inner_skip_changes_selection_identity(protocol):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
         NAMESPACE as NATIVE_NAMESPACE,
     )
 
@@ -325,6 +324,7 @@ def test_collective_cache_hits_reconcile_different_winners(protocol, monkeypatch
     [
         pytest.param(6, {"inference": [{}]}, id="candidates"),
         pytest.param(8, 11, id="timed_iters"),
+        pytest.param(11, 1.5, id="input_norm_const"),
     ],
 )
 def test_collective_variant_controls_must_agree(protocol, monkeypatch, index, value):
@@ -380,9 +380,7 @@ def test_compute_releases_staged_tensors(protocol, monkeypatch, phase):
 def test_prepared_eager_execution_does_not_poll_cache_or_peers(
     protocol, monkeypatch, winner
 ):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
-        autotune as native,
-    )
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import autotune as native
     from tests.moe_ep.sm107_test_utils import unrelated_autotune_contexts
 
     protocol, _ = protocol
@@ -398,7 +396,7 @@ def test_prepared_eager_execution_does_not_poll_cache_or_peers(
 
     with monkeypatch.context() as patch:
         patch.setattr(backend, "_gather", unexpected)
-        patch.setattr(selection, "_cache_identity", unexpected)
+        patch.setattr(type(backend), "_cache_identity", unexpected)
         patch.setattr(native, "_unique_candidates", unexpected)
         # Rank-local invalidation is reconciled in an explicit context.
         AutoTuner.get().clear_cache()
@@ -432,6 +430,9 @@ def test_install_prepares_independent_storage_before_releasing_previous(
     raw = SimpleNamespace(prepare=lambda *weights: events.append("prepare"))
     selected = Mock()
     selected._allocate_workspace.return_value = raw
+    selected.ep_prepare_fixed.side_effect = (
+        lambda workspace, weights: workspace.prepare(*weights)
+    )
     monkeypatch.setattr(protocol.backend, "_backend", lambda *args: selected)
     protocol._install({"variant": "genphase", "knobs": {}})
     assert events == ["prepare", "release"]
@@ -441,7 +442,7 @@ def test_install_prepares_independent_storage_before_releasing_previous(
 
 @pytest.fixture
 def forward_sweep(protocol, monkeypatch):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         autotune as native,
         correctness,
         tuning_measurement,
@@ -608,7 +609,7 @@ def forward_sweep(protocol, monkeypatch):
 def test_full_forward_sweep_selects_across_all_knobs(
     forward_sweep, output_view, variant, failure
 ):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         autotune as native,
         tuning_protocol,
     )
@@ -691,8 +692,8 @@ def test_offline_variants_search_afresh_and_publish_without_installing(
 ):
     from flashinfer.moe_ep import tune
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import tuning
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         autotune as native,
         tuning_protocol,
     )
@@ -884,14 +885,55 @@ def _fixed_forward_tune(protocol, variant, candidates):
     return knobs
 
 
+def test_route_exchange_invalidates_tuning_records(forward_sweep, monkeypatch):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
+        RubinTuningProtocol,
+    )
+
+    state, tuner = forward_sweep, AutoTuner.get()
+    protocol = state.protocol
+    monkeypatch.delattr(protocol, "_contract")
+    rows = protocol.tensors.num_tokens
+    native = RubinTuningProtocol(
+        None, None, None, protocol.owner.workspace, num_tokens=rows
+    )
+    query = native._query(rows)
+
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            knob_cache, "BACKEND_REVISION", "sm107-block-scaled-70a6878d-runtime-v1"
+        )
+        with autotune_v2():
+            assert tuner.choose_with_protocol(selection.NAMESPACE, protocol)
+        assert knob_cache.lookup_knobs(**query) == state.grid[1]
+
+    protocol.owner._tuning_state = AutoTuningState()
+    state.measured.clear()
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_with_protocol(selection.NAMESPACE, protocol) is None
+        assert _fixed_forward_tune(protocol, "inference", state.grid) is None
+    assert knob_cache.lookup_knobs(**query) is None
+    assert not state.measured
+
+    with autotune_v2():
+        current = tuner.choose_with_protocol(selection.NAMESPACE, protocol)
+    assert state.measured
+    state.measured.clear()
+
+    assert knob_cache.lookup_knobs(**query) == state.grid[1]
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_with_protocol(selection.NAMESPACE, protocol) == current
+        assert _fixed_forward_tune(protocol, "inference", state.grid) == state.grid[1]
+    assert not state.measured
+
+
 @pytest.mark.parametrize("variant", [None, "inference", "genphase"])
 @pytest.mark.parametrize("cache", ["managed", "file"])
 def test_new_live_workload_searches_all_knobs(
     forward_sweep, monkeypatch, tmp_path, variant, cache
 ):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
-        NAMESPACE,
-    )
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import NAMESPACE
 
     state, tuner = forward_sweep, AutoTuner.get()
     protocol = state.protocol
@@ -966,9 +1008,7 @@ def test_new_live_workload_searches_all_knobs(
 def test_new_capacity_search_preserves_persisted_replay_fallback(
     forward_sweep, monkeypatch, seed, live
 ):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
-        NAMESPACE,
-    )
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import NAMESPACE
 
     state, tuner = forward_sweep, AutoTuner.get()
     protocol = state.protocol
@@ -1057,7 +1097,7 @@ def test_new_capacity_search_preserves_persisted_replay_fallback(
 def test_inner_reuse_respects_rejection_and_tuning_controls(
     forward_sweep, monkeypatch, mode
 ):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         autotune as native,
         tuning_protocol,
     )
