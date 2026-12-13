@@ -121,7 +121,11 @@ constexpr bool kF16 = true;
 #ifdef RECORDS_F16ACC
 // RECORDS_F16ACC (with RECORDS_F16): the dense OW NVFP4 GEMM sums each k128 in FP16 (the HMMA
 // at its FP16-accumulate rate) and adds it to the FP32 sums; its weights are c s 2^-14, exact,
-// so a k128 of products of at most 6 x 448 x 2^-14 x 2688 stays under 65504.
+// so a k128 of products of at most 6 x 448 x 2^-14 x 2688 stays under 65504. The price is the
+// low end: the HMMA adds each k16 in FP16, so products and partial sums near or under the FP16
+// subnormal range (2^-24) are lost, and a k128 whose final sum is above 2^-25 can still come out
+// as zero where the FP32 accumulation keeps it (measured: +0.5 codes on both sides under equal
+// block scales of 2^-6 or less).
 constexpr bool kF16Acc = true;
 #else
 constexpr bool kF16Acc = false;
