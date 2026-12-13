@@ -378,5 +378,89 @@ def test_bmm_mxfp8_cute_dsl_autotune_modes(out_dtype):
             assert cos > 0.999
 
 
+def _bmm_mxfp8_cudnn_gate():
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if not bmm_mxfp8.is_backend_supported("cudnn", major * 10 + minor):
+        pytest.skip("bmm_mxfp8 cudnn backend requires SM100+.")
+
+
+# The fuzzer has no strided-out axis, so the cuDNN refusal is anchored here (#10789).
+def test_bmm_mxfp8_cudnn_refuses_strided_out_without_override_shape(monkeypatch):
+    """The cuDNN requirement refuses a strided out when the override-shape path
+    is unavailable, instead of writing it packed past the view (#10789)."""
+    _bmm_mxfp8_cudnn_gate()
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    A = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    Bq = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    # E8M0 127 is 1.0; 2048 is the 128x4 swizzled length for 256 rows, k=256.
+    A_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    B_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    buf = torch.empty((2, 128, 320), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="requires a contiguous out"):
+        gemm_base._cudnn_bmm_mxfp8_requirement(  # pyright: ignore[reportPrivateUsage]
+            A, B, A_scale, B_scale, torch.bfloat16, out=buf[..., :128], backend="cudnn"
+        )
+
+
+def test_bmm_mxfp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
+    """backend="auto" drops cuDNN for a strided out instead of raising (#10789)."""
+    _bmm_mxfp8_cudnn_gate()
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    A = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    Bq = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    A_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    B_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    buf = torch.empty((2, 128, 320), dtype=torch.bfloat16)
+    assert not gemm_base._cudnn_bmm_mxfp8_requirement(  # pyright: ignore[reportPrivateUsage]
+        A, B, A_scale, B_scale, torch.bfloat16, out=buf[..., :128], backend="auto"
+    )
+
+
+def test_bmm_mxfp8_cudnn_requires_contiguous_out_in_fallback(monkeypatch):
+    """The tactic-failure fallback refuses a strided out even when the
+    override-shape path is available, so it cannot write packed (#10789)."""
+    _bmm_mxfp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    # _cudnn_gemm_mxfp8_runner is a plain function, not lru_cached: nothing to clear.
+    runner = gemm_base._cudnn_gemm_mxfp8_runner()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(runner, "_use_override_shape", True)
+
+    def raiser(a, b, out, tactic=-1):
+        raise RuntimeError("simulated tactic failure")
+
+    monkeypatch.setattr(runner, "_get_override_graph", raiser)
+    A = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    Bq = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    A_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    B_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    buf = torch.empty((2, 128, 320), dtype=torch.bfloat16)
+    workspace = torch.zeros(1024, dtype=torch.uint8)
+    inputs = [A, B, A_scale, B_scale, buf[..., :128], workspace]
+    with (
+        pytest.warns(UserWarning, match="falling back to default tactic=-1"),
+        pytest.raises(ValueError, match="requires a contiguous out"),
+    ):
+        runner.forward(inputs, tactic=0)
+
+
+def test_bmm_mxfp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatch):
+    """A contiguous out stays eligible on the strideless cuDNN path (#10789)."""
+    _bmm_mxfp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    A = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    Bq = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    A_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    B_scale = torch.full((2048,), 127, dtype=torch.uint8)
+    out = torch.empty((2, 128, 128), dtype=torch.bfloat16)
+    assert gemm_base._cudnn_bmm_mxfp8_requirement(  # pyright: ignore[reportPrivateUsage]
+        A, B, A_scale, B_scale, torch.bfloat16, out=out, backend="cudnn"
+    )
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

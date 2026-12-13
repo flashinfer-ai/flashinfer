@@ -5341,6 +5341,21 @@ def _is_cudnn_override_shape_available() -> bool:
         return False
 
 
+def _cudnn_out_is_honored(
+    out: Optional[torch.Tensor], override_shape_available: bool
+) -> bool:
+    """Whether the cuDNN path can honor `out`'s layout."""
+    return out is None or out.is_contiguous() or override_shape_available
+
+
+def _cudnn_strided_out_error(ops: str) -> ValueError:
+    return ValueError(
+        f"{ops} with backend='cudnn' requires a contiguous out when the cuDNN "
+        "override-shape path is unavailable (cuDNN < 9.23.1) or when a tuned "
+        "tactic fails and the runner falls back to the default plan."
+    )
+
+
 # cuDNN frees a plan's runtime-compiled kernels together with the last Python
 # reference to its graph.  CUDA graph replay bypasses Python, so the lru_caches
 # on the build_cudnn_gemm_* helpers never see a captured graph being used and
@@ -6686,6 +6701,9 @@ def _cudnn_gemm_fp8(
 ):
     _check_cudnn_availability()
 
+    if not _cudnn_out_is_honored(out, False):
+        raise _cudnn_strided_out_error("mm_fp8 / bmm_fp8")
+
     graph = build_cudnn_gemm_fp8_graph(
         a.shape,
         a.stride(),
@@ -7440,9 +7458,17 @@ def _cublas_mm_fp8_requirement(a: torch.Tensor, b: torch.Tensor, **_):
 
 @supported_compute_capability([89, 90, 100, 103, 107, 110, 120, 121])
 def _cudnn_mm_fp8_requirement(
-    a: torch.Tensor, b: torch.Tensor, backend: str = "auto", **_
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    backend: str = "auto",
+    **_,
 ):
     _check_mm_fp8_unprocessed_weight(a, b)
+    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+        if backend == "cudnn":
+            raise _cudnn_strided_out_error("mm_fp8")
+        return False
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -7582,6 +7608,10 @@ def mm_fp8(
 
     out: Optional[torch.Tensor]
         Output tensor, shape (m, n). If None, a new tensor will be allocated.
+        cuDNN honors a non-contiguous ``out`` only on its override-shape path
+        (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
+        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
+        runner falls back to the default plan, the call raises ``ValueError``.
 
     backend: Literal["trtllm_low_latency", "cutedsl_low_latency", "cublas", "cudnn", "cutlass", "cake", "auto"]
         Backend to use for computation. Default is "trtllm_low_latency".
@@ -8128,6 +8158,10 @@ def _cudnn_mm_mxfp8_requirement(
     if use_8x4_sf_layout:
         return False
     if a_descale.ndim != 1 or b_descale.ndim != 1:
+        return False
+    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+        if backend == "cudnn":
+            raise _cudnn_strided_out_error("mm_mxfp8")
         return False
     return _cudnn_available_or_raise_for_backend(backend)
 
@@ -9556,6 +9590,10 @@ def mm_mxfp8(
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16. If provided, the result is written
         into it (supported by the CUTLASS, cuDNN, b12x, and cutedsl_low_latency backends).
+        cuDNN honors a non-contiguous ``out`` only on its override-shape path
+        (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
+        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
+        runner falls back to the default plan, the call raises ``ValueError``.
         Defaults to ``None``.
 
     out_dtype: torch.dtype
@@ -12255,6 +12293,10 @@ def _cudnn_bmm_fp8_requirement(
 ):
     if bias is not None:
         raise ValueError("bmm_fp8 supports a bias only with the cublas backend.")
+    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+        if backend == "cudnn":
+            raise _cudnn_strided_out_error("bmm_fp8")
+        return False
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -12990,6 +13032,10 @@ def gemm_fp8_nt_groupwise(
 
     out: Optional[torch.Tensor]
         Output tensor, shape (m, n). If not specified, we will create an output tensor explicitly.
+        cuDNN honors a non-contiguous ``out`` only on its override-shape path
+        (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
+        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
+        runner falls back to the default plan, the call raises ``ValueError``.
 
     out_dtype: Optional[torch.dtype]
         If out is not specified, we will create an output tensor with this dtype.
@@ -15350,6 +15396,9 @@ def _cudnn_gemm_mxfp8(
     workspace_buffer: torch.Tensor = None,
     tactic=-1,
 ):
+    if not _cudnn_out_is_honored(out, False):
+        raise _cudnn_strided_out_error("mm_mxfp8 / bmm_mxfp8")
+
     # mxfp8 block size is 32
     block_size = 32
 
@@ -15536,6 +15585,10 @@ def _cudnn_bmm_mxfp8_requirement(
     out_scale: Optional[torch.Tensor] = None,
 ):
     if dtype == torch.float8_e4m3fn or out_scale is not None:
+        return False
+    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+        if backend == "cudnn":
+            raise _cudnn_strided_out_error("bmm_mxfp8")
         return False
     return _cudnn_available_or_raise_for_backend(backend)
 
@@ -15753,6 +15806,10 @@ def bmm_mxfp8(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (b, m, n), of ``dtype``, defaults to ``None``.
+        cuDNN honors a non-contiguous ``out`` only on its override-shape path
+        (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
+        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
+        runner falls back to the default plan, the call raises ``ValueError``.
 
     backend: Literal["cudnn", "cutlass", "cute-dsl", "auto"]
         The backend to use for the operation. Defaults to ``"auto"``.
