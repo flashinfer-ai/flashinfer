@@ -821,8 +821,9 @@ def test_default_alpha_is_visible_to_a_call_on_another_stream(monkeypatch):
     # the next ``alpha=None`` call is the first use again
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
-    busy = torch.randn(4096, 4096, device="cuda")
     with torch.cuda.stream(s1):
+        # made on s1, so s1 never reads it before it is filled
+        busy = torch.randn(4096, 4096, device="cuda")
         for _ in range(8):
             busy = torch.mm(
                 busy, busy
