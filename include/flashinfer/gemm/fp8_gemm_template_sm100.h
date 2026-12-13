@@ -216,7 +216,9 @@ size_t genericFp8GemmKernelLauncherSm100(__nv_fp8_e4m3 const* A, __nv_fp8_e4m3 c
     throw std::runtime_error("[Fp8 Gemm Runner] failed to initialize");
   }
 
-  auto runStatus = gemm.run(stream, nullptr, true);
+  // No PDL: the epilogue reads *scale_a and *scale_b at kernel entry, before griddepcontrol.wait,
+  // so with PDL it can read a scale before the previous kernel has written it.
+  auto runStatus = gemm.run(stream, nullptr, /*launch_with_pdl=*/false);
   if (runStatus != cutlass::Status::kSuccess) {
     throw std::runtime_error("[Fp8 Gemm Runner] failed to run");
   }

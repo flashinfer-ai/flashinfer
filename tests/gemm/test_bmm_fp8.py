@@ -9,7 +9,8 @@ import torch.nn.functional as F
 
 from flashinfer import autotune, bmm_fp8
 from flashinfer.gemm.gemm_base import get_gemm_module
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, is_sm12x_supported
+from tests.utils.test_helpers.pdl import late_store
 from tests.utils_fp8 import to_float8
 
 
@@ -297,6 +298,54 @@ def test_bmm_fp8_bias_tuning_key() -> None:
     assert runner.get_cache_key_extras(inputs + [bias]) != runner.get_cache_key_extras(
         inputs + [bias_16]
     )
+
+
+# The fuzzer has no axis for a scale that the previous kernel is still writing, so
+# that case is anchored here.
+@pytest.mark.parametrize("m", [1, 128])
+def test_bmm_fp8_cutlass_pdl_waits_for_scale(m: int) -> None:
+    device = torch.device("cuda")
+    major, minor = get_compute_capability(device)
+    if not bmm_fp8.is_backend_supported("cutlass", major * 10 + minor):
+        pytest.skip("bmm_fp8 has no cutlass backend on this GPU.")
+    if is_sm12x_supported(device):
+        # SM12x runs a different CUTLASS kernel, with copy kernels before it.
+        pytest.skip("Covers the SM100-family CUTLASS FP8 GEMM only.")
+    torch.manual_seed(0)
+    n = k = 4096
+    input_fp8, input_inv_s = to_float8(
+        torch.randn([1, m, k], device=device, dtype=torch.bfloat16)
+    )
+    mat2 = torch.randn([1, n, k], device=device, dtype=torch.bfloat16)
+    mat2_fp8, mat2_inv_s = to_float8(mat2.transpose(-2, -1))
+    expected = torch.empty([1, m, n], device=device, dtype=torch.bfloat16)
+    bmm_fp8(
+        input_fp8,
+        mat2_fp8,
+        input_inv_s,
+        mat2_inv_s,
+        torch.bfloat16,
+        expected,
+        backend="cutlass",
+    )
+
+    # The scale the previous kernel is still producing, as in a dynamic-scale pipeline.
+    # No other kernel may run between that producer and the GEMM.
+    scale_value = input_inv_s.item()
+    scale = torch.full_like(input_inv_s, scale_value * 4)
+    out = torch.empty_like(expected)
+    late_store(scale, scale_value)
+    bmm_fp8(
+        input_fp8,
+        mat2_fp8,
+        scale,
+        mat2_inv_s,
+        torch.bfloat16,
+        out,
+        backend="cutlass",
+    )
+
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
