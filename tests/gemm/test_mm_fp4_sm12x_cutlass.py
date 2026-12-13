@@ -144,9 +144,9 @@ def test_mm_fp4_cutlass_sm120_untuned_tactic_is_data_parallel(monkeypatch, tmp_p
         return out
 
     # All 8 seeds run, so the data-parallel match is checked on each of them. The
-    # negative control needs one seed where a stream-K tactic differs, or the
-    # operands could not tell the two schedules apart.
-    stream_k_differs = False
+    # negative control needs, for each stream-K tactic, one seed where it differs
+    # from the untuned call, or the operands could not tell that tactic from it.
+    stream_k_never_differed = set(stream_k)
     for seed in range(20261029, 20261029 + 8):
         operands = _nvfp4_operands_wide_range(m, n, k, seed)
         untuned = run(operands)
@@ -154,13 +154,16 @@ def test_mm_fp4_cutlass_sm120_untuned_tactic_is_data_parallel(monkeypatch, tmp_p
         assert any(torch.equal(run(operands, t), untuned) for t in data_parallel), (
             f"no data-parallel tactic matched the untuned call (seed {seed})"
         )
-        stream_k_differs |= any(
-            not torch.equal(run(operands, t), untuned) for t in stream_k
-        )
-    if not stream_k_differs:
+        stream_k_never_differed -= {
+            t
+            for t in stream_k_never_differed
+            if not torch.equal(run(operands, t), untuned)
+        }
+    if stream_k_never_differed:
         pytest.xfail(
-            "every stream-K tactic matched the untuned call on all 8 seeds on this "
-            "GPU, so the operands could not tell the two schedules apart"
+            f"stream-K tactics {sorted(stream_k_never_differed)} matched the untuned "
+            "call on all 8 seeds on this GPU, so the operands could not tell them "
+            "from it"
         )
 
 
@@ -357,6 +360,10 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
             mm_fp4(
                 a_fp4, b_fp4.T, a_s, b_s.T, one, torch.bfloat16, out, backend="cutlass"
             )
+    # Overwrite the warmup results, so a call below that skipped its launch
+    # would not leave the expected output in place.
+    out_a.fill_(float("nan"))
+    out_b.fill_(float("nan"))
     torch.cuda.synchronize()
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     real_ones = torch.ones
