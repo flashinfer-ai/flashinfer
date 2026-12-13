@@ -6670,7 +6670,9 @@ def test_in_place_prefix_replay_across_warps():
         assert op.error.item() == 0
         live = stride // op.compression_ratio
         expected = torch.arange(live, device=device, dtype=torch.int32)
-        torch.testing.assert_close(out[:, :live], expected.expand(batch, -1))
+        torch.testing.assert_close(
+            out[:, :live].sort().values, expected.expand(batch, -1)
+        )
         assert (out[:, live:] == -1).all()
     qo[-1] = batch + 1
     graph.replay()

@@ -26,6 +26,8 @@ the actual page table and workspace.
 from __future__ import annotations
 
 import dataclasses
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 from functools import lru_cache
 from importlib import resources
@@ -214,7 +216,7 @@ def expand_templates(document):
         if not isinstance(block, dict) or "_template" not in block:
             return block
         name = block["_template"]
-        if name not in templates:
+        if not isinstance(name, str) or name not in templates:
             raise ValueError(f"unknown shortlist template {name!r}")
         if name in stack:
             raise ValueError(f"shortlist template cycle: {' -> '.join((*stack, name))}")
@@ -354,6 +356,19 @@ def _shortlists():
     return parse_shortlists(_packaged_document())
 
 
+_PROBE_TABLE = ContextVar("prims_ts_probe_table", default=None)
+
+
+@contextmanager
+def use_probe_table(table):
+    """Scope a tuner probe to this context without replacing packaged offers."""
+    token = _PROBE_TABLE.set(table)
+    try:
+        yield
+    finally:
+        _PROBE_TABLE.reset(token)
+
+
 def offer_key(record):
     """Key the stored choices, including any explicit METADATA selection."""
     return json.dumps(record, sort_keys=True, separators=(",", ":"))
@@ -399,7 +414,10 @@ def shortlist(key, table=None, *, stored=False):
     cannot run and resolves the remaining fields. Every band inside the
     serving envelope must resolve to a table tactic.
     """
-    if key is None:
+    if table is None:
+        table = _PROBE_TABLE.get()
+    # Untuned targets use the planner until a serving table is available.
+    if key is None or (table is None and key.arch == "sm_107a"):
         return ()
     table = _shortlists() if table is None else table
     contexts = [band for band, _ in _max_keys_bands()]

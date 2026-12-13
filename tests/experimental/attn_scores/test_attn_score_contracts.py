@@ -19,6 +19,7 @@ import os
 import shlex
 import subprocess
 import sys
+import weakref
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -107,6 +108,154 @@ def test_packaged_table_has_offers_for_every_l0_cell(
         math_mode="relu_fast",
     )
     assert parsed_shortlists.get(key), key
+
+
+def test_untuned_arch_uses_planner():
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        serving_key,
+        shortlist,
+    )
+
+    for next_n in (None, 1):
+        key = serving_key(
+            "sm_107a",
+            8,
+            128,
+            32768,
+            rows=8,
+            sms=148,
+            top_k=512,
+            math_mode="relu_fast",
+            next_n=next_n,
+            allow_outside=True,
+        )
+        assert shortlist(key) == ()
+
+
+def test_probe_table_is_scoped_to_tuning(parsed_shortlists):
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        shortlist,
+        use_probe_table,
+    )
+
+    key = next(iter(parsed_shortlists))
+    original = shortlist(key, stored=True)
+    probe = ({"route": "auto"}, {"route": "sampled"})
+    with (
+        pytest.raises(RuntimeError, match="failed probe"),
+        use_probe_table({key: probe}),
+    ):
+        assert shortlist(key, stored=True) is probe
+        assert shortlist(key, parsed_shortlists, stored=True) == original
+        raise RuntimeError("failed probe")
+    assert shortlist(key, stored=True) == original
+
+
+def test_partial_sampler_rejects_overlapping_draws():
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
+        SamplerTactic,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_max_ctas_kernel import (
+        _sample_stage_width,
+    )
+
+    tactic = SamplerTactic(
+        samples_per_stage=32, stage_unroll=2, allow_serial_accumulator=True
+    )
+    with pytest.raises(TacticRejected, match="stage_unroll"):
+        _sample_stage_width(tactic, 2048, 148, 128)
+    assert _sample_stage_width(replace(tactic, stage_unroll=1), 2048, 148, 128) == 32
+
+
+def test_reference_sampler_rejects_inherited_tactic():
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        use_tactic,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
+        SamplerTactic,
+    )
+
+    with (
+        use_tactic(sampler=SamplerTactic()),
+        pytest.raises(TacticRejected, match="explicit sampler"),
+        use_tactic(reference_sampler=True),
+    ):
+        pass
+
+
+def test_cold_offers_survive_binding():
+    for next_n in (1, None):
+        result = preview(
+            PACKAGED, rows=128, keys=32768, heads=8, next_n=next_n, autotune=True
+        )
+        assert 0 in {candidate["tactic"] for candidate in result["candidates"]}, result[
+            "rejected"
+        ]
+
+
+def test_bogus_cached_tactic_falls_back_to_first_offer(monkeypatch):
+    from types import SimpleNamespace
+    from flashinfer.experimental.attn_scores.prims_ts import runner
+
+    monkeypatch.setattr(runner, "_key_inputs", lambda device: [])
+    tuner = SimpleNamespace(
+        is_tuning_mode=True, search_cache=lambda *a, **kw: (True, None, 2, None)
+    )
+    choices = runner.PrimsTsAttnScoreRunner("test", (0, 1), None, ())
+    assert choices.choose_index(tuner, "cpu", lookup_only=True) == 0
+
+
+def test_b_first_mismatch_survives_aggregation():
+    from flashinfer.experimental.attn_scores.prims_ts.tools import (
+        benchmark_utils as bench,
+    )
+
+    row = dict(
+        bs=1,
+        num_heads=8,
+        q=1,
+        kv=8192,
+        physical_keys=8192,
+        compression_ratio=1,
+        top_k=512,
+        page_size=64,
+        physical_capacity=8192,
+        routes={},
+        full_unavailable=True,
+        comparison={"blocks": {"b": {"median_us": 1}}},
+    )
+    strata = [
+        dict(device="same", rows=[dict(row, full_mismatch=failed)])
+        for failed in (False, True)
+    ]
+    [combined] = bench._aggregate_decode_rows(strata)
+    assert combined["status"] == "full_mismatch"
+    assert combined["full_mismatch"]
+    assert bench.full_check_status([combined]) == "full_mismatch"
+
+
+def test_failed_receipt_preserves_destination(tmp_path):
+    from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
+        _save_result,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
+        _reserve_output,
+    )
+
+    path = tmp_path / "run.json"
+    _reserve_output(path)
+    with pytest.raises(FileExistsError):
+        _reserve_output(path)
+    with pytest.raises(ValueError):
+        _save_result(path, {"value": float("nan")})
+    assert list(tmp_path.iterdir()) == [path]
+    assert json.loads(path.read_text()) == {"status": "starting"}
 
 
 def test_matching_decode_fields_keep_default_sharding_with_sampler_override():
@@ -220,6 +369,7 @@ def test_mixed_relu_bench_preserves_decode_work_item():
             r"use top-level inline_meta=false.*k2_candidate\.inline_balanced",
         ),
         ("sampler", "not tactic blocks; use k1_sample and k2_candidate"),
+        ("invalid_template", "unknown shortlist template"),
         ("missing_template", "unknown shortlist template 'k1'"),
         ("template_cycle", "shortlist template cycle: k1 -> k1"),
     ],
@@ -248,7 +398,7 @@ def test_table_rejects_legacy_or_nonserving_fields(serving_table, field, message
     elif field == "inline_balanced":
         offer["k2_candidate"] = {field: False}
     elif "template" in field:
-        offer["k1_sample"] = {"_template": "k1"}
+        offer["k1_sample"] = {"_template": [] if field == "invalid_template" else "k1"}
     else:
         offer["k1_sample"] = {field: 2}
     table = {"shortlists": [{"key": key, "tactics": [offer]}]}
@@ -627,7 +777,6 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys
         top_k=512,
         math_mode="relu_fast",
         next_n=1,
-        page_size=64,
         compression_ratio=4,
     )
     band = dict(rows=32, sms=148, top_k=512, math_mode="relu_fast", next_n=1)
@@ -642,6 +791,7 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys
     table.write_text(
         json.dumps({"shortlists": [{"key": asdict(key), "tactics": offers}]})
     )
+    # The plan omits the default page size. The benchmark records its resolved value.
     plan.write_text(json.dumps({"cells": [cell]}))
     paths = ("--cell-table", table, "--tune-plan", plan, "--work-dir", tmp_path)
     argv = ["tuner", "rank", *map(str, paths), "--out", str(output)]
@@ -701,9 +851,12 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys
         and "expected hot-L2 autotune ranking" in capsys.readouterr().err
     )
     monkeypatch.setattr(sys, "argv", [*argv, "--autotune-l2", "cold"])
+    other = dict(key=asdict(replace(key, num_heads=4)), tactics=offers)
+    output.write_text(json.dumps({"shortlists": [other]}))
     main()
     ranked = expand_templates(json.loads(output.read_text()))
-    assert ranked["shortlists"][0]["tactics"] == offers[1:]
+    assert other in ranked["shortlists"]
+    assert dict(key=asdict(key), tactics=offers[1:]) in ranked["shortlists"]
     [ranking] = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
     assert ranking["autotune_l2"] == "cold"
 
@@ -850,22 +1003,29 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
     env.pop("FLASHINFER_DISABLE_JIT", None)
     env.pop("FLASHINFER_CUTE_DSL_DISABLE_CACHE", None)
 
-    def probe(**extra):
-        return subprocess.Popen(
-            [sys.executable, "-c", DECODE_PROBE],
-            cwd=REPO,
-            env={**env, **extra},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+    def run_probes(count, **extra):
+        probes = []
+        try:
+            for _ in range(count):
+                process = subprocess.Popen(
+                    [sys.executable, "-c", DECODE_PROBE],
+                    cwd=REPO,
+                    env={**env, **extra},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                probes.append(process)
+            for process in probes:
+                output, _ = process.communicate(timeout=1800)
+                assert process.returncode == 0, output[-4000:]
+        finally:
+            for process in probes:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
 
-    def finish(process):
-        output, _ = process.communicate(timeout=1800)
-        assert process.returncode == 0, output[-4000:]
-
-    for process in [probe() for _ in range(3)]:
-        finish(process)
+    run_probes(3)
     builds = Counter(
         record["name"]
         for line in (tmp_path / "builds.jsonl").read_text().splitlines()
@@ -883,7 +1043,7 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
     try:
         for path in paths:
             path.chmod(0o555 if path.is_dir() else 0o444)
-        finish(probe(FLASHINFER_DISABLE_JIT="1"))
+        run_probes(1, FLASHINFER_DISABLE_JIT="1")
         # Root ignores file modes; a cache hit must still add or change nothing here.
         assert sorted(cache.rglob("*")) == sorted(paths[1:]) and snapshot() == before
     finally:
@@ -892,7 +1052,8 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
 
 
 # Event timing requires a clock sample, collected every 100 ms.
-SMOKE_TIMING = "--min-seconds=0.15 --warmup=0 --pause-seconds=0 --replay-batch=1 --activity-replays=1"
+# Allow several 100 ms clock samples per block, including on busy CI hosts.
+SMOKE_TIMING = "--min-seconds=0.5 --warmup=0 --pause-seconds=0 --replay-batch=1 --activity-replays=1"
 
 
 @gpu
@@ -921,15 +1082,18 @@ def test_api_bench_decode_ab_reports_success(tmp_path):
         "--phase=decode --num-heads=8 --batch-size=8 --q=1 --keys=8192 "
         "--page-size=64 --top-k=512 --compression-ratio=4 --global-pooled --split-kv "
         "--b-config=inline_balanced=false --timing-protocol=natural "
-        "--construction-order=a-first --min-seconds=0.15 --replay-batch=2 "
+        "--construction-order=a-first --min-seconds=0.5 --replay-batch=2 "
         "--settle-seconds=0 --pause-seconds=0"
     )
     bench = REPO / "benchmarks/bench_mqa_topk.py"
     run_tool(bench, *flags, "--output", output)
     result = json.loads(output.read_text())
     assert result["status"] == "complete"
-    for check in result["rows"][0]["correctness"]["after"].values():
-        assert check["layer_checked"]
+    row = result["rows"][0]
+    assert row["routes"]["a"]["route"] == "native_paged_full_gvr2"
+    assert row["routes"]["b"]["requested_config"] == {"inline_balanced": False}
+    for role, check in row["correctness"]["after"].items():
+        assert check["layer_checked"] == (role == "b")
         assert 0 <= check["batch_tie_rows"] <= check["rows"]
 
 
@@ -963,6 +1127,11 @@ def test_decode_route_check_validates_layer_graph():
         check_decode_routes(inputs, {"b": replace(route, layer_graph=bad_graph)})
     with pytest.raises(AssertionError, match="timed batch"):
         check_decode_routes(inputs, {"b": route}, timed_graphs={"b": bad_graph})
+
+    # A factory retaining its route can defer graph destruction into another capture.
+    reference = weakref.ref(route)
+    del route
+    assert reference() is None
 
 
 SAMPLER = "--kernel sample --config k1.implementation="

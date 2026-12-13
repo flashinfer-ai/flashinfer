@@ -107,7 +107,7 @@ class DecodeQueueRecovery:
             raise
 
     def __init__(
-        self, *, q, weights, pages, seq_lens, block_table, starts, ends,
+        self, *, operands, starts, ends,
         thresholds, counts, upper, row_queue, out, page_size, max_keys,
         next_n, top_k, math_mode, sms, request_recovery=False,
         recycle=False, reset_counts=None,
@@ -121,6 +121,9 @@ class DecodeQueueRecovery:
         self._closed = False
         # One list, shared by every binding of this scratch: one caller graph.
         self._capture_id = [0]
+        inputs = operands.inputs
+        q, weights, pages = inputs.q, inputs.weights, inputs.pages
+        seq_lens, block_table = inputs.seq_lens, inputs.block_table
         batch, heads = seq_lens.numel(), q.shape[-2]
         umma_n, task_queries, slots, columns, candidate_words = recovery_geometry(
             batch, next_n, heads, max_keys, top_k, sms,
@@ -140,10 +143,12 @@ class DecodeQueueRecovery:
         self.counters = torch.zeros_like(self.marks)
         pool = pages.view(torch.uint8).reshape(pages.shape[0], -1)
         page_bytes = page_size * 132
-        keys = torch.as_strided(
+        keys = operands.view(pages, torch.as_strided(
             pool, (page_size, 128, pages.shape[0]), (128, 1, page_bytes),
-        )
-        scales = pool[:, page_size * 128:].view(torch.float32).t()
+        ))
+        scales = operands.view(pages, pool[:, page_size * 128:].view(torch.float32).t())
+        query = operands.view(q, q.view(torch.uint8).reshape(-1, 128))
+        weight = operands.view(weights, weights.reshape(-1))
         self._owners = (q, weights, pages, seq_lens, block_table, keys, scales)
         kernel_options = dict(
             num_heads=heads, umma_n=umma_n, num_sms=0,
@@ -158,7 +163,7 @@ class DecodeQueueRecovery:
             task_queries=task_queries,
         )
         self._args = (
-            keys, scales, q.view(torch.uint8).reshape(-1, 128), weights.reshape(-1),
+            keys, scales, query, weight,
             self.dense, starts, ends, thresholds, counts, self.candidates, out,
             self.counters, row_queue, upper, batch * next_n, max_keys,
         )
@@ -248,6 +253,8 @@ class DecodeQueueRecovery:
     def run(self, *, reset_scratch=True, request_recovery=False):
         if self._closed:
             raise RuntimeError("paged recovery is closed")
+        if request_recovery and reset_scratch:
+            raise ValueError("request recovery requires reset_scratch=False to preserve the queue")
         with self._torch.cuda.device(self.dense.device):
             self._run_on_device(reset_scratch, request_recovery)
 

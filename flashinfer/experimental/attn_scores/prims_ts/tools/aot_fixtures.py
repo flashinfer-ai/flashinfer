@@ -7,7 +7,6 @@ import dataclasses
 import hashlib
 import json
 import os
-from importlib.metadata import version
 from pathlib import Path
 
 import torch
@@ -314,6 +313,8 @@ def build_inventory(document, workers, *, report_path=None):
     completed = {}
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
+        from flashinfer.jit.cute_dsl_core import _get_cute_dsl_version
+
         source = source_identity(script=Path(__file__))
         identity = dict(
             inventory=hashlib.sha256(
@@ -325,7 +326,7 @@ def build_inventory(document, workers, *, report_path=None):
             },
             torch=torch.__version__,
             cuda=torch.version.cuda,
-            cutlass=version("nvidia-cutlass-dsl"),
+            compiler_stack=_get_cute_dsl_version(),
             compiler_options={
                 name: os.environ.get(name)
                 for name in (

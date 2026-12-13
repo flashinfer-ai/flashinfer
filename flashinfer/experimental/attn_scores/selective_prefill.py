@@ -603,6 +603,19 @@ class _CapacitySelectiveTopKPlan:
         self._guard_args.pop(key, None)
         self._score_bindings.pop(key, None)
 
+    def _capacity_guard_tensors(self):
+        """Published step and window tensors the capacity guard can invalidate."""
+        state = self._state
+        step = (
+            state.safe_qo_indptr,
+            state.physical_kv_indptr,
+            state.active_shape,
+            state.row_ends,
+            state.row_requests,
+            state.error,
+        )
+        return step, (self._starts, self._ends, self._score_ends)
+
     def _prepare_key_capacity_guard(self, keys, key):
         """Empty the step on a layer whose K is shorter than its live keys.
 
@@ -620,22 +633,12 @@ class _CapacitySelectiveTopKPlan:
         from ._topk_runtime import _compile_for_device, _current_stream
 
         state = self._state
-        step = tuple(
-            from_dlpack(t, assumed_align=4)
-            for t in (
-                state.safe_qo_indptr,
-                state.physical_kv_indptr,
-                state.active_shape,
-                state.row_ends,
-                state.row_requests,
-                state.error,
-            )
-        )
-        windows = tuple(
-            from_dlpack(t, assumed_align=4)
-            for t in (self._starts, self._ends, self._score_ends)
-        )
-        args = (step, windows, cutlass.Int32(keys.shape[0]))
+        step, windows = self._capacity_guard_tensors()
+
+        def bind(tensors):
+            return tuple(from_dlpack(t, assumed_align=4) for t in tensors)
+
+        args = (bind(step), bind(windows), cutlass.Int32(keys.shape[0]))
         if self._guard_compiled is None:
             self._guard_compiled = _bind_metadata_module_lifetime(
                 _compile_for_device(
@@ -659,8 +662,20 @@ class _CapacitySelectiveTopKPlan:
         key = self._pool_key(keys, k_scale)
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("prepare_pool must run outside CUDA graph capture")
-        if key not in self._pool_bindings:
+        if key in self._pool_bindings:
+            return
+        if not self._step_prepared or keys.shape[0] >= self._capacity_keys:
+            return self._prepare_pool(keys, k_scale, key)
+
+        # A short pool may empty the current step during warmup. Graph replay
+        # can change device metadata without updating the last eager plan.
+        step, windows = self._capacity_guard_tensors()
+        saved = [(t, t.clone()) for t in (*step, *windows)]
+        try:
             self._prepare_pool(keys, k_scale, key)
+        finally:
+            for tensor, original in saved:
+                tensor.copy_(original)
 
     def _prepare_pool(self, keys, scale, key):
         """Bind a K/scale pool at its first eager run; CUDA graphs belong to the caller.
@@ -1576,7 +1591,7 @@ class _CapacitySelectiveTopKPlan:
                 static_overlap = self._overlaps_plan(bounds)
                 inputs = tuple(
                     _byte_range(tensor)
-                    for tensor in (q, weights, kv_fused)
+                    for tensor in (q, weights, kv_fused, *self._state.step_prefixes)
                     if isinstance(tensor, torch.Tensor)
                 )
                 if static_overlap or any(_overlap(bounds, other) for other in inputs):

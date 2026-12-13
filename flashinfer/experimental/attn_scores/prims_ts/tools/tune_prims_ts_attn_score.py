@@ -50,11 +50,13 @@ from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
 )
 from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
     K2Verdict,
+    normalize_workload,
     preview_cell as preview_cell,
     with_cell_overrides,
 )
 from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
     AUTOTUNE_PROFILE_BUDGET_S,
+    atomic_output,
 )
 
 # NOTE: Do NOT add global constants here.
@@ -484,6 +486,7 @@ def append_cell_offer(
 
 
 def _band_key(workload):
+    workload = normalize_workload(workload)
     return serving_key(
         workload["arch"],
         workload["num_heads"],
@@ -623,12 +626,15 @@ def seed_shortlists(table, plan):
 def run_seed(args):
     if args.cell_table is None or args.tune_plan is None:
         raise ValueError("seed requires --cell-table and --tune-plan")
+    if Path(args.out).resolve() == args.cell_table.resolve():
+        raise ValueError("seed requires a separate probe table output")
     document = seed_shortlists(_read_json(args.cell_table), _read_json(args.tune_plan))
     Path(args.out).write_text(_table_text(document))
     print(f"Wrote {len(document['shortlists'])} shortlist bands for measurement")
 
 
 def _tuning_cell(workload):
+    workload = normalize_workload(workload)
     return (
         workload["phase"],
         workload["arch"],
@@ -812,8 +818,22 @@ def run_rank(args):
     blocked = [row for row in report if not row["d7_pass"]]
     if blocked:
         raise ValueError(f"D7: {len(blocked)} exact workloads took at least 10 s")
-    Path(args.out).write_text(_table_text(document))
-    print(f"Wrote {len(document['shortlists'])} measured shortlist bands")
+    destination = Path(args.out)
+    if destination.exists():
+        original = parse_shortlists(_read_json(destination))
+        merged = original | parse_shortlists(document)
+        document = dict(
+            shortlists=[
+                dict(key=asdict(key), tactics=list(offers))
+                for key, offers in sorted(merged.items())
+            ]
+        )
+    text = _table_text(document)
+    if parse_shortlists(json.loads(text)) != parse_shortlists(document):
+        raise ValueError("formatted shortlist changed serving coverage or tactics")
+    with atomic_output(destination) as stream:
+        stream.write(text)
+    print(f"Wrote {len(document['shortlists'])} shortlist bands")
 
 
 def report_autotune_time(directory):

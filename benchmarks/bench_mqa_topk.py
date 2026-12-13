@@ -75,7 +75,7 @@ import importlib.util
 import inspect
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import math
 import statistics
@@ -336,49 +336,51 @@ def tree_route_builders(tree):
 def run_decode_ab_row(original_tokens, args):
     """Build arms A and B of one decode cell, then check and time them."""
 
-    def public(inputs, config):
-        return lambda: build_decode_public_route(
-            inputs,
-            global_pooled=args.global_pooled,
-            split_kv=args.split_kv,
-            math_mode=args.math_mode or "relu_fast",
-            plan_autotune=bool(args.autotune),
-            tactic_overrides=config,
-        )
+    options = dict(
+        global_pooled=args.global_pooled,
+        split_kv=args.split_kv,
+        math_mode=args.math_mode or "relu_fast",
+    )
 
-    def from_tree(inputs, tree):
-        config = (
-            args.resolved_a_config if tree == args.a_tree else args.resolved_b_config
-        )
-        with (
-            tree_route_builders(tree) as module,
-            tactic_scope(config),
-            observe_decode_config() as configs,
-        ):
-            route = module.build_decode_public_route(
+    def public(inputs, config, tree):
+        if tree is None:
+            return build_decode_public_route(
                 inputs,
-                global_pooled=args.global_pooled,
-                split_kv=args.split_kv,
-                math_mode=args.math_mode or "relu_fast",
+                **options,
+                plan_autotune=bool(args.autotune),
+                tactic_overrides=config,
             )
+        with tree_route_builders(tree) as module:
+            build_route = module.build_decode_public_route
+            params = inspect.signature(build_route).parameters
+            kwargs = options.copy()
+            if "plan_autotune" in params:
+                kwargs["plan_autotune"] = bool(args.autotune)
+            elif args.autotune:
+                raise ValueError(f"{tree} does not support --autotune")
+            # Older builders read overrides only from the ambient scope.
+            if "tactic_overrides" in params:
+                kwargs["tactic_overrides"] = config
+                scope = nullcontext()
+            else:
+                scope = tactic_scope(config)
+            with scope, observe_decode_config() as configs:
+                route = build_route(inputs, **kwargs)
             publish_observed_config(route.identity, configs)
             route.identity["requested_config"] = config
             return route
 
+    compare_public = bool(args.a_config or args.a_tree is not None)
+
     def builders(inputs):
-        if args.a_tree is not None:
-            return {
-                "a": lambda: from_tree(inputs, args.a_tree),
-                "b": lambda: from_tree(inputs, args.b_tree),
-            }
         return {
-            "a": public(inputs, args.resolved_a_config)
-            if args.compare_configs
+            "a": (lambda: public(inputs, args.resolved_a_config, args.a_tree))
+            if compare_public
             else lambda: build_decode_full_route(inputs),
-            "b": public(inputs, args.resolved_b_config),
+            "b": lambda: public(inputs, args.resolved_b_config, args.b_tree),
         }
 
-    if not args.compare_configs and args.a_tree is None:
+    if not compare_public:
         return run_decode_row(original_tokens, args, builders)
     with tempfile.TemporaryDirectory(prefix="mqa-kernel-identity-") as directory:
 
@@ -469,7 +471,6 @@ def add_decode_options(parser):
 def configure_decode_arms(args):
     args.resolved_a_config = parse_config(args.config) | parse_config(args.a_config)
     args.resolved_b_config = parse_config(args.config) | parse_config(args.b_config)
-    args.compare_configs = bool(args.a_config or args.b_config)
     if (args.resolved_a_config or args.resolved_b_config) and not args.global_pooled:
         raise ValueError("decode publication tactics require --global-pooled")
     if args.split_kv and not args.global_pooled:
@@ -1089,6 +1090,7 @@ def run_row(kv_len, args):
         warmup_seconds=args.settle_seconds,
         samples=args.repeats,
         pause_seconds=pause_seconds,
+        target_seconds=getattr(args, "block_seconds", 1.0),
     )
     comparison = None
     step_comparison = None
@@ -1427,27 +1429,37 @@ def _validated_routes(component, repeats):
 def render_summary(paths):
     """Render one environment/GPU's block-paired JSON without CUDA work."""
     results = [(str(path), json.loads(path.read_text())) for path in paths]
-    if any(result["schema_version"] in (23, 24) for _, result in results):
-        if any(result["schema_version"] not in (23, 24) for _, result in results):
-            raise ValueError("cannot combine legacy and block-timing reports")
-        return "\n\n".join(render_decode_result(result) for _, result in results)
     return _render_results(results)
 
 
 def _render_results(results):
-    rows, identities, seen, partial = [], set(), set(), []
-    for path, result in results:
-        schema = result["schema_version"]
-        if schema not in (21, 22):
-            raise ValueError(f"expected block-paired schema 21 or 22: {path}")
-        identities.add(
-            (
-                result["device"]["name"],
-                json.dumps(result["environment"], sort_keys=True),
-                schema,
-                result["device"].get("uuid", result["device"]["name"]),
-            )
+    if not results:
+        raise ValueError("expected nonempty results from one environment/GPU")
+    _, first = results[0]
+
+    def identity(result):
+        return (
+            result["schema_version"],
+            result["device"],
+            result["environment"],
+            result.get("protocol", {}).get("timing_protocol"),
         )
+
+    expected = identity(first)
+    if any(identity(result) != expected for _, result in results):
+        raise ValueError(
+            "expected results from one environment/GPU with a common schema and timing protocol"
+        )
+    if first.get("protocol", {}).get("timing_protocol") == "natural":
+        return "\n\n".join(render_natural_result(result) for _, result in results)
+    schema = first["schema_version"]
+    if schema in (23, 24):
+        return "\n\n".join(render_decode_result(result) for _, result in results)
+    if schema not in (21, 22):
+        raise ValueError(f"expected block-paired schema 21 or 22: {results[0][0]}")
+
+    rows, seen, partial = [], set(), []
+    for path, result in results:
         if result["status"] != "complete":
             partial.append(str(path))
         for row in result["rows"]:
@@ -1523,9 +1535,8 @@ def _render_results(results):
                     "layer-only schema must omit per-step setup measurements"
                 )
             rows.append((row, summaries, step_summaries))
-    if len(identities) != 1 or not rows:
+    if not rows:
         raise ValueError("expected nonempty results from one environment/GPU")
-    identity = next(iter(identities))
     settling_modes = {
         row["protocol"].get("steady_state_warmup_requested_s", 0.0)
         for row, _, _ in rows
@@ -1551,7 +1562,7 @@ def _render_results(results):
         else "medians of the configured consecutive replay blocks"
     )
     lines = [
-        f"GPU `{identity[0]}`. {len(rows)} comparisons.",
+        f"GPU `{first['device']['name']}`. {len(rows)} comparisons.",
         "",
         f"Latency in ms: {median_scope}.",
         f"Same-route settling warmup immediately before each timed block: {settling_seconds:g} seconds; {pause_seconds:g}-second pauses after each block.",
@@ -1634,7 +1645,7 @@ def _render_results(results):
             "Per-row A x N, pause, B x N, pause, or the reverse order, as recorded in protocol.order; one event-timed replay per sample, no deliberate intra-arm sleep. Host event/enqueue gaps remain. Device snapshots do not establish power isolation.",
         ]
     )
-    if identity[2] == 21:
+    if schema == 21:
         lines.extend(
             [
                 "",
@@ -1796,10 +1807,6 @@ def run(args, argv, *, script) -> None:
     cells = comparison_cells(args)
 
     def render(result):
-        if args.timing_protocol == "natural":
-            return render_natural_result(result)
-        if args.phase == "decode" or args.timing_protocol == "block":
-            return render_decode_result(result)
         return _render_results([("benchmark", result)])
 
     run_cell = run_decode_ab_row if args.phase == "decode" else run_row

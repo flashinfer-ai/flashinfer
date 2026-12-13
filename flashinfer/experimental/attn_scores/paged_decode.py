@@ -601,10 +601,8 @@ class PagedSelectiveTopK:
             state = prepare_workspace(plan)
             self._workspaces.put(key, state, watched)
         state.tactic = indices[index]
-        state.shortlist_plan = plan
         if state._template is not None:
             state._template.tactic = indices[index]
-            state._template.shortlist_plan = plan
         self._candidate_plans[("shortlist", shape, tactic_key)] = plan
         self._tactic_bindings.put(binding, state, watched)
         return state

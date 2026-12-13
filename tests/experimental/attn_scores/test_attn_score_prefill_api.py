@@ -502,6 +502,26 @@ def test_prefill_returns_scores_for_direct_out():
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_negative_prefix_views_use_logical_values(backend):
+    case = serving_case(seed=13)
+    wrapper = make_wrapper(backend, case)
+    logical = replace(case, kv_indptr=torch._neg_view(-case.kv_indptr))
+    check_result(wrapper, run_eager(wrapper, logical), case)
+
+
+def test_output_rejects_current_prefix_after_replan():
+    case = serving_case(seed=13)
+    wrapper = make_wrapper("primsts", case)
+    run_eager(wrapper, case)
+    out = torch.empty((case.rows, 512), device="cuda", dtype=torch.int32)
+    prefix = out[0, : case.kv_indptr.numel()]
+    prefix.copy_(case.kv_indptr)
+    wrapper.plan(case.qo_indptr, prefix, num_query_rows=case.rows)
+    with pytest.raises(ValueError, match="overlap"):
+        wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales, out=out)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_staged_query_prefix_pairs_with_caller_kv_prefix(backend):
     """A plan may pass the wrapper's staged Q prefix with the caller's KV prefix."""
     case = serving_case(seed=13)
@@ -528,6 +548,20 @@ def test_deprecated_prepare_pool_binds_before_plan_and_capture(backend):
         wrapper.prepare_pool(case.keys, k_scale=case.key_scales)
     graph, indices = capture_prefill(wrapper, case)
     graph.replay()
+    check_result(wrapper, indices, case)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_preparing_short_pool_preserves_current_step(backend):
+    case = serving_case(seed=17)
+    wrapper = make_wrapper(backend, case)
+    check_result(wrapper, run_eager(wrapper, case), case)
+    short = case.keys.shape[0] // 2
+    with pytest.warns(DeprecationWarning, match="prepare_pool"):
+        wrapper.prepare_pool(case.keys[:short], k_scale=case.key_scales[:short])
+
+    # Continue the same step with the original pool, without planning again.
+    indices = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
     check_result(wrapper, indices, case)
 
 

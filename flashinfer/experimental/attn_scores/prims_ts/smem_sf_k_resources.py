@@ -184,10 +184,6 @@ class SmemSfKResource(MemoryResource):
                 )
                 for k in range(4)
             )
-            if cutlass.const_expr(
-                self.cfg.math_mode == "relu_fast" and self.cfg.smem_weights
-            ):
-                values = tuple(v * Float32(0.5) for v in values)
             return cutlass.Vector.from_elements(values, Float32)
         row = (cute.arch.warp_idx() % 4) * WARP_SIZE + cute.arch.lane_idx()
         scale = prims.load_ext(
@@ -196,9 +192,4 @@ class SmemSfKResource(MemoryResource):
             order=prims.MemOrder.ACQUIRE if acquire else prims.MemOrder.RELAXED,
             scope=prims.MemScope.CTA,
         )
-        # Raw TMA weights kept in SMEM retain scale-side compensation.
-        if cutlass.const_expr(
-            self.cfg.math_mode == "relu_fast" and self.cfg.smem_weights
-        ):
-            scale = scale * Float32(0.5)
         return scale

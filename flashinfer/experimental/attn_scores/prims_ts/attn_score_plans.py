@@ -270,6 +270,7 @@ def resolve_decode_offer(
             ctas_per_sm=None,
             stage_unroll=tactic.stage_unroll,
         )
+        cfg = tactic.apply_to_config(cfg)
         options.update(kernel_cfg=cfg, kernel_capacity=base.capacity, offline=False)
     with use_tactic(tactic):
         plan = decode_candidate_plan(**options)
