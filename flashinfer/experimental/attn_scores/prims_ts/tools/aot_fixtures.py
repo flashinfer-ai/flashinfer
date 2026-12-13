@@ -163,6 +163,7 @@ def compile_cell_fixture(fixture):
                 pooled_selection,
             )
             from flashinfer.experimental.attn_scores.selective_decode import (
+                DecodeInputs,
                 DecodeSelectiveWorkspace,
             )
 
@@ -180,11 +181,13 @@ def compile_cell_fixture(fixture):
                 )
                 patches.enter_context(patch.object(module, name, stub))
             DecodeSelectiveWorkspace(
-                tensor((batch, queries, heads, 128), torch.float8_e4m3fn),
-                weights,
-                tensor((page_count, page * 132), torch.uint8),
-                tensor((batch,)),
-                tensor((batch, (keys + page - 1) // page)),
+                DecodeInputs(
+                    q=tensor((batch, queries, heads, 128), torch.float8_e4m3fn),
+                    weights=weights,
+                    pages=tensor((page_count, page * 132), torch.uint8),
+                    seq_lens=tensor((batch,)),
+                    block_table=tensor((batch, (keys + page - 1) // page)),
+                ),
                 page_size=page,
                 max_keys=keys,
                 next_n=queries,

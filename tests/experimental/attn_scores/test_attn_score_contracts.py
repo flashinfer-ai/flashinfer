@@ -921,12 +921,48 @@ def test_api_bench_decode_ab_reports_success(tmp_path):
         "--phase=decode --num-heads=8 --batch-size=8 --q=1 --keys=8192 "
         "--page-size=64 --top-k=512 --compression-ratio=4 --global-pooled --split-kv "
         "--b-config=inline_balanced=false --timing-protocol=natural "
-        "--construction-order=a-first --min-seconds=0.15 --replay-batch=1 "
+        "--construction-order=a-first --min-seconds=0.15 --replay-batch=2 "
         "--settle-seconds=0 --pause-seconds=0"
     )
     bench = REPO / "benchmarks/bench_mqa_topk.py"
     run_tool(bench, *flags, "--output", output)
-    assert json.loads(output.read_text())["status"] == "complete"
+    result = json.loads(output.read_text())
+    assert result["status"] == "complete"
+    for check in result["rows"][0]["correctness"]["after"].values():
+        assert check["layer_checked"]
+        assert 0 <= check["batch_tie_rows"] <= check["rows"]
+
+
+@gpu
+def test_decode_route_check_validates_layer_graph():
+    """Decode route checking must validate the timed layer graph, not only replay()."""
+    from flashinfer.experimental.attn_scores.prims_ts.tools.decode_benchmark_inputs import (
+        build_decode_inputs,
+        build_decode_public_route,
+        check_decode_routes,
+    )
+
+    inputs = build_decode_inputs(
+        batch=2,
+        heads=8,
+        original_tokens=4096,
+        compression_ratio=4,
+        page_size=64,
+        top_k=512,
+        seed=19,
+        next_n=1,
+    )
+    route = build_decode_public_route(inputs, plan_autotune=False)
+    assert route.layer_graph is not None
+    check_decode_routes(inputs, {"b": route})
+
+    bad_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(bad_graph):
+        route.output.fill_(-1)
+    with pytest.raises(AssertionError, match="layer"):
+        check_decode_routes(inputs, {"b": replace(route, layer_graph=bad_graph)})
+    with pytest.raises(AssertionError, match="timed batch"):
+        check_decode_routes(inputs, {"b": route}, timed_graphs={"b": bad_graph})
 
 
 SAMPLER = "--kernel sample --config k1.implementation="

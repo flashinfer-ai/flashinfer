@@ -18,11 +18,12 @@ import inspect
 import math
 import os
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import torch
 
 from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
+    _capture_replays,
     _comparison_from_blocks,
     _context_capacity,
     _fuse_paged_kv,
@@ -169,12 +170,14 @@ class DecodeRoute:
     # The per-layer chain without the step's metadata, when the route has one.
     layer_graph: object = None
     layer_capture_factory: object = None
+    layer_owner: object = None
+    layer_publish: object = None
 
     def replay(self):
         self.graph.replay()
 
     def replay_layer(self):
-        """Replay one layer; ``replay`` first publishes the step's metadata."""
+        """Replay a layer after its own workspace has published the step bounds."""
         (self.layer_graph or self.graph).replay()
 
 
@@ -506,7 +509,17 @@ def _build_decode_public_route(
     route.graph_wrappers = graph_wrappers
     if layer_call(bound_workspace) is not None:
         # Recovery binds a workspace to one caller graph; this graph gets its own.
-        route.layer_graph = _capture_route(prepare_layer_capture())
+        publish = prepare_capture()
+        layer_owner = graph_wrappers[-1]
+        route.layer_owner = layer_owner
+
+        def publish_layer():
+            layer_owner.plan(inputs.lengths, inputs.table, next_n=next_n)
+            return publish()
+
+        route.layer_publish = publish_layer
+        layer_fn = layer_call(getattr(layer_owner, "_last_workspace", None)) or publish
+        route.layer_graph = _capture_route(layer_fn)
         route.identity["layer_boundary"] = (
             "a later layer: K1 reuses the step's published request bounds"
         )
@@ -514,7 +527,14 @@ def _build_decode_public_route(
 
 
 def check_decode_routes(
-    inputs, routes, *, replays=1, poison_workspace=False, record_full_errors=False
+    inputs,
+    routes,
+    *,
+    replays=1,
+    poison_workspace=False,
+    record_full_errors=False,
+    publish_layer=True,
+    timed_graphs=None,
 ):
     """Keep selective failures strict; optionally record and retry Full failures.
 
@@ -524,35 +544,64 @@ def check_decode_routes(
     ends = inputs.row_lengths()
     references = list(_decode_reference_rows(inputs, ends))
 
-    def check(name, route):
+    def verify_output(name, route):
+        torch.cuda.synchronize()
+        if route.status is not None and bool(route.status.any()):
+            raise AssertionError(
+                f"{name}: paged validation status {route.status.tolist()}"
+            )
         ties = 0
-        for _ in range(replays):
-            route.output.fill_(-2)
-            if poison_workspace and hasattr(route.owner, "_last_workspace"):
-                route.owner._last_workspace._reset[3].fill_(0x51515151)
-            route.replay()
-            torch.cuda.synchronize()
-            if route.status is not None and bool(route.status.any()):
-                raise AssertionError(
-                    f"{name}: paged validation status {route.status.tolist()}"
-                )
-            for row, (request, query, reference) in enumerate(references):
-                result = check_topk_equivalence(
-                    route.output[row : row + 1],
-                    reference,
-                    inputs.q[request, query][None],
-                    inputs.keys[request],
-                    inputs.scales[request],
-                    inputs.weights[request, query][None],
-                    start,
-                    ends[request, query : query + 1],
-                )
-                if not result["ok"]:
-                    raise AssertionError(f"{name}, request {row}: {result['failures']}")
-                ties += result["tie_rows"]
-        return dict(
-            rows=len(references) * replays, tie_rows=ties, poisoned_replays=replays
+        for row, (request, query, reference) in enumerate(references):
+            result = check_topk_equivalence(
+                route.output[row : row + 1],
+                reference,
+                inputs.q[request, query][None],
+                inputs.keys[request],
+                inputs.scales[request],
+                inputs.weights[request, query][None],
+                start,
+                ends[request, query : query + 1],
+            )
+            if not result["ok"]:
+                raise AssertionError(f"{name}, request {row}: {result['failures']}")
+            ties += result["tie_rows"]
+        return ties
+
+    def poison(owner):
+        if poison_workspace and hasattr(owner, "_last_workspace"):
+            owner._last_workspace._reset[3].fill_(0x51515151)
+
+    def check(name, route):
+        def check_replays(label, replay, owner):
+            ties = 0
+            for _ in range(replays):
+                route.output.fill_(-2)
+                poison(owner)
+                replay()
+                ties += verify_output(label, route)
+            return ties
+
+        result = dict(
+            rows=len(references) * replays,
+            tie_rows=check_replays(name, route.replay, route.owner),
+            poisoned_replays=replays,
+            layer_checked=route.layer_graph is not None,
         )
+        if route.layer_graph is not None:
+            # Older comparison trees have no hook to refresh layer bounds.
+            publish = getattr(route, "layer_publish", None)
+            if publish_layer and publish is not None:
+                publish()
+            result["layer_tie_rows"] = check_replays(
+                f"{name} (layer)",
+                route.replay_layer,
+                getattr(route, "layer_owner", None) or route.owner,
+            )
+        if timed_graphs and name in timed_graphs:
+            result["batch_tie_rows"] = check_replays(
+                f"{name} (timed batch)", timed_graphs[name].replay, None
+            )
+        return result
 
     checked = {}
     for name, route in routes.items():
@@ -656,20 +705,15 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
         # Identical binaries and layouts can use the same graph and workspace,
         # removing allocation order as a variable in this control measurement.
         left, right = routes["a"], routes["b"]
-        routes["b"] = DecodeRoute(
-            left.owner,
-            left.graph,
-            left.output,
-            right.identity,
-            left.status,
-            left.capture,
-            left.capture_factory,
-            left.layer_graph,
-            left.layer_capture_factory,
-        )
+        routes["b"] = replace(left, identity=right.identity)
     for route in routes.values():
+        publish = getattr(route, "layer_publish", None)
+        if publish is not None:
+            publish()
         for _ in range(args.warmups):
             route.replay()
+            if route.layer_graph is not None:
+                route.replay_layer()
     torch.cuda.synchronize()
     # Each layer reuses the step's metadata, published by the warm-up replays.
     per_layer = getattr(args, "timing_scope", "layer") == "layer"
@@ -684,14 +728,20 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
         return route.capture_factory() if route.capture_factory else route.capture
 
     natural = getattr(args, "timing_protocol", "block") == "natural"
+    timed_graphs = {}
     if natural:
+        # Keep the actual batched graphs alive for the post-timing reference check.
+        for role, route in routes.items():
+            capture = capture_call(route)
+            if capture is not None:
+                timed_graphs[role] = _capture_replays(capture, args.replay_batch)
         comparison = natural_comparison(
             timed,
             warmup_seconds=args.settle_seconds,
             pause_seconds=args.pause_seconds,
             min_seconds=args.min_seconds,
             replay_batch=args.replay_batch,
-            capture_calls={role: capture_call(route) for role, route in routes.items()},
+            captured_graphs=timed_graphs,
         )
     else:
         timing = dict(
@@ -718,7 +768,9 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
             role: graph_activities(timed[role], repeats, mode="required", required=())
             for role in routes
         }
-    after = check_decode_routes(inputs, routes, **checks)
+    after = check_decode_routes(
+        inputs, routes, publish_layer=False, timed_graphs=timed_graphs, **checks
+    )
     mismatch = full_check_failed((before, shortened, after))
     return {
         "status": full_check_status((before, shortened, after)),

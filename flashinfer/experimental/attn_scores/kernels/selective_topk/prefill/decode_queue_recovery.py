@@ -236,9 +236,13 @@ class DecodeQueueRecovery:
         # GC may run this during another stream's graph capture, where CUDA
         # calls fail: queue the launch buffers instead of synchronizing. The
         # callback is bound to the class so it holds no reference to self.
+        # Keep only workspace-owned buffers so detached templates release caller inputs.
+        scratch = (
+            self.dense, self.candidates, self.marks, self.queue, self.counters,
+            starts, ends, thresholds, counts, row_queue, upper, reset_counts, out,
+        )
         self._finalizer = weakref.finalize(
-            self, type(self)._retire, device,
-            (self._args, self._row_args, self._chain_metadata, self.queue),
+            self, type(self)._retire, device, scratch,
         )
 
     def run(self, *, reset_scratch=True, request_recovery=False):
