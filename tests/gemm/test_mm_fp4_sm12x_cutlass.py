@@ -286,7 +286,7 @@ def test_mm_fp4_cutlass_sm12x_runs_aligned_edge_shapes(monkeypatch, tmp_path, n,
         assert cos_sim > 0.97, f"tactic {tactic}"
 
 
-def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
+def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path, request):
     # With the cached 1.0 of _prepare_alpha_for_launch (one per device) cleared,
     # each call under capture must create a 1.0 inside its graph. Creating the
     # cached tensor during capture would fail on stream.synchronize(), and a fill
@@ -296,6 +296,18 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     major, minor = get_compute_capability(torch.device("cuda"))
     if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
         pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    if (major, minor) == (12, 1):
+        # Measured on a GB10 (SM121): the first replay is wrong in up to half the
+        # elements, not in the last bits; not on every run, so strict=False.
+        request.applymarker(
+            pytest.mark.xfail(
+                reason="SM121: the SM12x CUTLASS FP4 kernel launches with PDL and its "
+                "epilogue reads alpha before the PDL wait, so a replay can read the 1.0 "
+                "before the fill recorded just ahead of it has written it "
+                "(NVIDIA/cutlass#3786)",
+                strict=False,
+            )
+        )
     # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so the captured
     # calls and the eager reference run the same untuned tactic, and other tests'
     # entries stay.
@@ -320,11 +332,8 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
-    # The test is about the 1.0 being valid at replay, not about bit identity, so
-    # it compares with a tolerance. On the DGX Spark (SM121) CI job a replay and
-    # the eager call differed in some elements.
-    torch.testing.assert_close(outs[1], ref, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(outs[0], ref, rtol=1e-2, atol=1e-2)
+    _assert_untuned_cutlass_outputs_match(outs[1], ref)
+    _assert_untuned_cutlass_outputs_match(outs[0], ref)
 
 
 def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
