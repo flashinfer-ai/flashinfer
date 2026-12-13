@@ -7587,7 +7587,7 @@ def nvfp4_sparse_mla_decode(
     )
 
 
-@flashinfer_experimental_api(feature="native-QK NVFP4 sparse MLA decode (SM100/SM103)")
+@flashinfer_experimental_api(feature="native-QK NVFP4 sparse MLA decode (SM103)")
 def nvfp4_sparse_mla_decode_native_qk(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -7602,13 +7602,14 @@ def nvfp4_sparse_mla_decode_native_qk(
     lse: Optional[torch.Tensor] = None,
     return_lse: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    """Run native-QK NVFP4 sparse MLA decode on SM100/SM103.
+    """Run native-QK NVFP4 sparse MLA decode on SM103 with CUDA Toolkit 13.1+.
 
     Inputs are contiguous BF16 or E4M3 ``q`` with shape ``[T, H, 576]`` or
     ``[T, 1, H, 576]``, uint8 ``kv_cache`` rows of 352 bytes, and int32
     ``indices [T, 2048]``. ``H`` is 12, 16, 64, 96 or 128. ``topk_length``
     optionally supplies int32 ``[T]`` prefix lengths. Negative and out-of-range
-    slots are masked. ``sm_scale`` defaults to ``1/sqrt(576)``. Each CTA rounds
+    slots are masked. ``sm_scale`` defaults to ``1/sqrt(576)`` and must stay
+    positive and finite after scaling by ``log2(e)`` in FP32. Each CTA rounds
     NoPE Q to block-16 NVFP4 and uses E4M3 for the last 64 dimensions.
     E4M3 inputs are unscaled. The first 512 dimensions of each key are
     used directly by the block-scaled QK MMA.
@@ -7617,8 +7618,9 @@ def nvfp4_sparse_mla_decode_native_qk(
     ``[pages,S,1,352]``, or ``[pages,1,S,352]``. Within a page the S rows
     are packed. Page strides may include padding in multiples of 16 bytes.
     Each index is a physical slot ``page * S + offset`` excluding padding.
-    Index rows are contiguous and may have a row stride of at least 2048
-    elements. The optional length vector is contiguous.
+    Index rows are contiguous with a stride of at least 2048 elements for
+    multiple rows. A single index row, flat KV row or KV page may have any
+    outer stride. The optional length vector is contiguous.
 
     ``pv_dtype="fp8"`` (default) converts P and V to E4M3 for PV.
     The multi-block H12/H16 and full-width H96 kernels round P relative
@@ -7655,7 +7657,7 @@ def nvfp4_sparse_mla_decode_native_qk(
 
 
 @flashinfer_experimental_api(
-    feature="prepared native-QK NVFP4 sparse MLA decode (SM100/SM103)"
+    feature="prepared native-QK NVFP4 sparse MLA decode (SM103)"
 )
 def prepare_nvfp4_sparse_mla_decode(
     *,
@@ -7665,9 +7667,10 @@ def prepare_nvfp4_sparse_mla_decode(
     num_splits: int = 0,
     pv_dtype: Literal["fp8", "nvfp4"] = "fp8",
 ):
-    """Prepare a native-QK sparse MLA runner for up to ``max_tokens`` rows.
+    """Prepare an SM103 native-QK sparse MLA runner for up to ``max_tokens`` rows.
 
-    Preparation loads the JIT module and allocates scratch, BF16 output and
+    Preparation requires CUDA Toolkit 13.1+ and loads the JIT module.
+    It allocates scratch, BF16 output and
     FP32 LSE on the requested CUDA device (defaulting to the current one).
     ``num_splits=0`` selects one split count at capacity, available as
     ``runner.plan.num_split``. All calls use that count for every row.
@@ -7696,12 +7699,12 @@ def prepare_nvfp4_sparse_mla_decode(
 
 
 @flashinfer_experimental_api(
-    feature="native-QK NVFP4 sparse MLA workspace sizing (SM100/SM103)"
+    feature="native-QK NVFP4 sparse MLA workspace sizing (SM103)"
 )
 def nvfp4_sparse_mla_native_qk_workspace_size(
     num_tokens: int, num_heads: int, num_splits: int = 0
 ) -> int:
-    """Return the native-QK scratch size in bytes, zero for one split.
+    """Return the SM103 native-QK scratch size in bytes, zero for one split.
 
     Automatic mode (``num_splits=0``) uses 16 splits for H12/H16 at up to
     9 tokens and H96 at up to 4 tokens. Otherwise it uses 8, 6, 4, 3 or 2

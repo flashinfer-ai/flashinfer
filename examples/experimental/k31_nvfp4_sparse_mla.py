@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 by FlashInfer team.
-"""Run K3.1 sparse MLA with native NVFP4 QK and PV on SM100/SM103."""
+"""Run K3.1 sparse MLA with native NVFP4 QK and PV on SM103."""
 
 import torch
 

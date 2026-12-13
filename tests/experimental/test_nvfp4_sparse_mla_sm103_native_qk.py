@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 by FlashInfer team.
-"""SM100 / SM103 sparse MLA with native block-scaled NVFP4 QK and E4M3 PV."""
+"""SM103 sparse MLA with native block-scaled NVFP4 QK and E4M3 PV."""
 
 import pytest
 import torch
@@ -15,8 +15,8 @@ from flashinfer.utils import get_compute_capability
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
-    reason="Native NVFP4 sparse MLA QK requires SM100 or SM103",
+    or get_compute_capability(torch.device("cuda")) != (10, 3),
+    reason="Native NVFP4 sparse MLA QK requires SM103",
 )
 
 TOPK = 2048
@@ -129,7 +129,7 @@ def _reference(q, cache, idx, lengths, scale=SCALE, *, quantized=True, num_split
     q = q.reshape(q.shape[0], -1, 576)
     query = _quantized_query(q) if quantized else q.float()
     kv = _dequantize(cache)
-    valid = idx >= 0
+    valid = (idx >= 0) & (idx < len(kv))
     if lengths is not None:
         valid &= torch.arange(TOPK, device=q.device) < lengths[:, None]
     out = torch.empty(*q.shape[:-1], 512, device=q.device)
@@ -144,7 +144,7 @@ def _reference(q, cache, idx, lengths, scale=SCALE, *, quantized=True, num_split
         online = _online_fp8_pv(segment_end - segment_start, q.shape[1], segment_splits)
         for start in range(segment_start, segment_end, 8):
             rows = slice(start, min(start + 8, segment_end))
-            keys = kv[idx[rows].clamp_min(0).long()]
+            keys = kv[idx[rows].masked_fill(~valid[rows], 0).long()]
             scores = torch.bmm(query[rows], keys.transpose(1, 2)) * scale
             scores.masked_fill_(~valid[rows, None, :], -torch.inf)
             lse[rows] = scores.logsumexp(-1)
@@ -217,10 +217,11 @@ def test_other_heads(cache, heads):
     _check_native(actual, _reference(q, cache, idx, lengths))
 
 
-@pytest.mark.parametrize("length", [0, 1, 127, 128, 129, 2047, 2048])
+@pytest.mark.parametrize("length", [0, 1, 2, 127, 128, 129, 2047, 2048])
 def test_single_token_prefix(cache, length):
     q, idx, lengths = _inputs(1, 12)
     lengths.fill_(length)
+    idx[0, 1] = len(cache)  # Slot zero remains valid in the same live prefix.
     idx[:, 2::13] = -1
     actual = decode(q, cache, idx, lengths, return_lse=True)
     _check_native(actual, _reference(q, cache, idx, lengths))

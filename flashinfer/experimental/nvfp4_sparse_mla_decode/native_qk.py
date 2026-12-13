@@ -6,15 +6,17 @@ from __future__ import annotations
 import functools
 import math
 import operator
+from ctypes import c_float
 from dataclasses import dataclass
 from typing import Literal, Optional
 
 import torch
 
-from .backend import HEAD_DIM, ROW_BYTES, V_HEAD_DIM, device_arch
+from .backend import ARCH_BY_COMPUTE_CAPABILITY, HEAD_DIM, LOG2E, ROW_BYTES, V_HEAD_DIM
 from .jit import gen_native_qk_module
 
 _TOPK = 2048
+_LOG2E_FP32 = c_float(LOG2E).value
 _WAVE = 148  # One resident CTA per SM on a 148-SM SM103 GPU.
 _HEADS = (12, 16, 64, 96, 128)
 _SPLITS = (1, 2, 3, 4, 6, 8, 16)
@@ -66,6 +68,16 @@ def workspace_size(num_tokens: int, num_heads: int, num_splits: int = 0) -> int:
     )
 
 
+def _native_qk_arch(device: torch.device) -> str:
+    capability = torch.cuda.get_device_capability(device)
+    arch = ARCH_BY_COMPUTE_CAPABILITY.get(capability)
+    if arch != "sm_103a":
+        raise ValueError(
+            f"native-QK requires SM103 (compute capability 10.3), got {capability}"
+        )
+    return arch
+
+
 @functools.cache
 def _get_module(arch: str):
     return gen_native_qk_module(arch).build_and_load()
@@ -107,7 +119,7 @@ class Nvfp4SparseMlaDecodeRunner:
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         with torch.cuda.device(device):
-            _get_module(device_arch(device))
+            _get_module(_native_qk_arch(device))
         self.plan = _Plan(tokens, heads, device, splits, pv_dtype)
         self.workspace = (
             torch.empty(size, dtype=torch.uint8, device=device) if size else None
@@ -172,13 +184,13 @@ def _cache_view(kv: torch.Tensor) -> torch.Tensor:
     if kv.ndim not in (2, 3) or kv.shape[-1] != ROW_BYTES or kv.stride(-1) != 1:
         raise ValueError(f"kv_cache must have contiguous {ROW_BYTES}-byte rows")
     if kv.ndim == 2:
-        if kv.stride(0) != ROW_BYTES:
+        if kv.shape[0] > 1 and kv.stride(0) != ROW_BYTES:
             raise ValueError("flat kv_cache must be contiguous")
         return kv
     page_size = kv.shape[1]
-    if page_size < 1 or (page_size > 1 and kv.stride(1) != ROW_BYTES):
+    if not 1 <= page_size <= 2**31 - 1 or (page_size > 1 and kv.stride(1) != ROW_BYTES):
         raise ValueError("kv_cache pages must contain contiguous 352-byte rows")
-    if kv.stride(0) < page_size * ROW_BYTES or kv.stride(0) % 16:
+    if kv.shape[0] > 1 and (kv.stride(0) < page_size * ROW_BYTES or kv.stride(0) % 16):
         raise ValueError("kv_cache pages must be non-overlapping and 16-byte aligned")
     if kv.stride(0) == page_size * ROW_BYTES:
         return kv.view(-1, ROW_BYTES)
@@ -202,11 +214,13 @@ def run(
     if pv_dtype not in ("fp8", "nvfp4"):
         raise ValueError("pv_dtype must be 'fp8' or 'nvfp4'")
     scale = HEAD_DIM**-0.5 if sm_scale is None else float(sm_scale)
-    if not math.isfinite(scale) or scale <= 0.0:
-        raise ValueError("sm_scale must be a positive finite scalar")
+    # Match both FP32 roundings in the launcher's scale_log2 calculation.
+    scale_log2 = c_float(c_float(scale).value * _LOG2E_FP32).value
+    if not math.isfinite(scale_log2) or scale_log2 <= 0.0:
+        raise ValueError("sm_scale must stay positive and finite in FP32 log2 space")
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
-    arch = device_arch(q.device)
+    arch = _native_qk_arch(q.device)
     if q.ndim == 4 and q.shape[1] == 1:
         q = q.squeeze(1)
     if q.ndim != 3 or q.shape[-1] != HEAD_DIM or q.shape[1] not in _HEADS:
@@ -231,7 +245,7 @@ def run(
     check("kv_cache", kv_cache, torch.uint8, aligned=True, contiguous=False)
     kv_cache = _cache_view(kv_cache)
     check("indices", indices, torch.int32, (tokens, _TOPK), contiguous=False)
-    if indices.stride(1) != 1 or indices.stride(0) < _TOPK:
+    if indices.stride(1) != 1 or (tokens > 1 and indices.stride(0) < _TOPK):
         raise ValueError("indices must have contiguous, non-overlapping rows")
     if topk_length is not None:
         check("topk_length", topk_length, torch.int32, (tokens,))

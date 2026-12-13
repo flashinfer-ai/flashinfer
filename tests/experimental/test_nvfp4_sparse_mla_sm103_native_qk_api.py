@@ -4,7 +4,9 @@
 
 import pytest
 import torch
+from packaging.version import Version
 
+from flashinfer.experimental.nvfp4_sparse_mla_decode import jit
 from flashinfer.mla import (
     nvfp4_sparse_mla_decode_native_qk as decode,
     nvfp4_sparse_mla_native_qk_workspace_size as workspace_size,
@@ -12,10 +14,10 @@ from flashinfer.mla import (
 )
 from flashinfer.utils import get_compute_capability
 
-requires_blackwell = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
-    reason="Native NVFP4 sparse MLA QK requires SM100 or SM103",
+    or get_compute_capability(torch.device("cuda")) != (10, 3),
+    reason="Native NVFP4 sparse MLA QK requires SM103",
 )
 
 
@@ -43,7 +45,65 @@ def test_prepare_rejects_invalid_buckets(key, value):
         prepare(**options)
 
 
-@requires_blackwell
+@pytest.mark.parametrize("capability", [(10, 0), (9, 0)])
+def test_rejects_other_architectures(monkeypatch, capability):
+    inputs = _inputs("cuda")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    with pytest.raises(ValueError, match="SM103"):
+        decode(**inputs)
+    with pytest.raises(ValueError, match="SM103"):
+        prepare(max_tokens=2, num_heads=12)
+    with pytest.raises(ValueError, match="SM103"):
+        jit.gen_native_qk_module(f"sm_{capability[0]}{capability[1]}a")
+
+
+def test_rejects_old_cuda_toolkit(monkeypatch):
+    monkeypatch.delenv("FLASHINFER_NVCC", raising=False)
+    monkeypatch.setattr(jit, "get_cuda_version", lambda: Version("13.0"))
+    # Bypass the spec cache if an earlier test has already loaded the module.
+    with pytest.raises(RuntimeError, match=r"CUDA 13\.1\+.*PTX ISA 9\.1"):
+        jit.gen_native_qk_module.__wrapped__("sm_103a")
+
+
+def test_rejects_old_nvcc_override(monkeypatch):
+    from flashinfer.attn_scores import prefill_indexer
+
+    monkeypatch.setenv("FLASHINFER_NVCC", "nvcc")
+    monkeypatch.setattr(jit, "get_cuda_version", lambda: Version("13.1"))
+    monkeypatch.setattr(prefill_indexer, "_jit_nvcc_release", lambda: "13.0")
+    with pytest.raises(RuntimeError, match=r"CUDA 13\.1\+"):
+        jit.gen_native_qk_module.__wrapped__("sm_103a")
+
+
+@pytest.mark.parametrize("sm_scale", [2.5e38, 1e-100])
+def test_rejects_invalid_fp32_log2_scale(sm_scale):
+    inputs = _inputs("cuda")
+    runner = prepare(max_tokens=2, num_heads=12)
+    for run in (decode, runner.run):
+        with pytest.raises(ValueError, match="sm_scale"):
+            run(**inputs, sm_scale=sm_scale)
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_singleton_outer_strides(paged):
+    # Simulate the singleton strides reported by the DLPack fallback.
+    q = torch.zeros(1, 12, 576, dtype=torch.bfloat16, device="cuda")
+    idx = torch.empty_strided((1, 2048), (1, 1), dtype=torch.int32, device="cuda")
+    shape, strides = ((1, 64, 352), (1, 352, 1)) if paged else ((1, 352), (1, 1))
+    kv = torch.empty_strided(shape, strides, dtype=torch.uint8, device="cuda")
+    kv.zero_()
+    last = kv.view(-1, 352)[-1]
+    last[:256] = 0x22  # E2M1 ones
+    last[320:] = 0x38  # E4M3 unit scales
+    idx.fill_(-1)
+    idx[0, 0] = 63 if paged else 0
+    runner = prepare(max_tokens=1, num_heads=12)
+    for run in (decode, runner.run):
+        out, lse = run(q, kv, idx, return_lse=True)
+        assert (out == 1).all()
+        assert (lse == 0).all()
+
+
 def test_runner_bucket_guards_and_reuse():
     runner = prepare(max_tokens=2, num_heads=12)
     inputs = _inputs("cuda")
@@ -73,7 +133,6 @@ def test_runner_bucket_guards_and_reuse():
     assert torch.equal(dest, out) and torch.equal(stats, lse)
 
 
-@requires_blackwell
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize(
     "capacity,heads,requested,splits,pv",
@@ -123,7 +182,10 @@ def test_runner_graph_no_allocation(capacity, heads, requested, splits, pv, retu
     t = capacity - 1
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
+        # Exclude the graph's own setup allocations from the runner's count.
+        before = allocations()
         result = run(t)
+        assert allocations() == before
     tensors = result if return_lse else (result,)
     for _ in range(2):
         q.neg_()
@@ -235,7 +297,6 @@ def test_rejects_unknown_pv_dtype(pv_dtype):
         decode(**_inputs("cpu"), pv_dtype=pv_dtype)
 
 
-@requires_blackwell
 @pytest.mark.parametrize(
     "name,shape,dtype",
     [
@@ -266,7 +327,6 @@ def test_invalid_tensor(name, shape, dtype):
         decode(**inputs, num_splits=4)
 
 
-@requires_blackwell
 def test_rejects_padded_or_misaligned_kv():
     inputs = _inputs("cuda")
     inputs["kv_cache"] = torch.zeros(2, 368, device="cuda", dtype=torch.uint8)[:, :352]
@@ -278,7 +338,6 @@ def test_rejects_padded_or_misaligned_kv():
         decode(**inputs)
 
 
-@requires_blackwell
 def test_invalid_page_and_index_strides():
     inputs = _inputs("cuda")
     for kv in (
@@ -296,7 +355,6 @@ def test_invalid_page_and_index_strides():
             decode(**{**inputs, "indices": idx})
 
 
-@requires_blackwell
 @pytest.mark.parametrize("pv_dtype", ["nvfp4", "fp8"])
 @pytest.mark.parametrize("layout", ["paged", "nhd", "hnd"])
 @pytest.mark.parametrize("page_size", [3, 64])
@@ -338,7 +396,6 @@ def test_page_and_index_strides(pv_dtype, layout, page_size, num_splits):
     assert torch.equal(lse, expected_lse)
 
 
-@requires_blackwell
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("pv_dtype", ["fp8", "nvfp4"])
 def test_one_key_rounding_and_empty_row(q_dtype, pv_dtype):
@@ -370,7 +427,6 @@ def test_one_key_rounding_and_empty_row(q_dtype, pv_dtype):
     assert torch.isneginf(lse[1]).all()
 
 
-@requires_blackwell
 @pytest.mark.parametrize("heads", [12, 16, 96])
 @pytest.mark.parametrize("splits", [1, 2])
 def test_one_dirty_head_per_row(heads, splits):
@@ -402,7 +458,6 @@ def test_one_dirty_head_per_row(heads, splits):
     torch.testing.assert_close(lse, ref, rtol=0, atol=1e-5)
 
 
-@requires_blackwell
 @pytest.mark.parametrize("heads", [12, 16, 96])
 @pytest.mark.parametrize("splits", [1, 2, 4, 8])
 def test_fp8_pv_slice_reuse(heads, splits):
@@ -462,7 +517,6 @@ def test_tiled_head_workspace_keeps_uniform_launch(heads):
     assert workspace_size(192, heads) == 0
 
 
-@requires_blackwell
 @pytest.mark.parametrize("pv_dtype", ["nvfp4", "fp8"])
 @pytest.mark.parametrize(
     "tokens,heads,tail_splits",
@@ -542,7 +596,6 @@ def test_partial_wave_graph(tokens, heads, tail_splits, pv_dtype):
         assert torch.equal(result[rows], ref)
 
 
-@requires_blackwell
 @pytest.mark.parametrize("heads", [12, 96])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_two_way_tail_flat_kv(heads, dtype):

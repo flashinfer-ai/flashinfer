@@ -65,7 +65,9 @@ A NoPE value is `e2m1 * scale`, with no per-tensor factor.
 ## K3.1 native NVFP4 QK and PV (experimental)
 
 `flashinfer.mla.nvfp4_sparse_mla_decode_native_qk` is a separate opt-in JIT
-entry point for SM100 and SM103. It uses the same 352-byte records as
+entry point for **SM103 only**. Both this function and the prepared runner
+require **CUDA Toolkit 13.1 or newer** to assemble the PTX ISA 9.1 instruction
+`cvt.rn.satfinite.e2m1x2.f16x2`. They use the same 352-byte records as
 Prims-TS `nvfp4.fp8rope`. Existing API defaults and automatic routing are
 unchanged. The following example reuses the cache and indices from Usage.
 
@@ -93,6 +95,8 @@ out, lse = nvfp4_sparse_mla_decode_native_qk(
   index list. Positions at or beyond the optional int32 `topk_length[t]`
   and out-of-range slots (including `-1`) are masked. A hole does not
   shift the end of the prefix. The default softmax scale is `1/sqrt(576)`.
+  The scale must remain positive and finite after conversion to FP32
+  and multiplication by FP32 `log2(e)`.
 - Output is BF16 `[T,H,512]`. With `return_lse=True` the second result is
   FP32 natural-log LSE `[T,H]`. Empty rows produce zeros and negative infinity.
   Keep buffers on one CUDA device. Q, KV, output and workspace
@@ -100,7 +104,9 @@ out, lse = nvfp4_sparse_mla_decode_native_qk(
 - KV may be flat `[rows,352]`, paged `[pages,S,352]`, NHD `[pages,S,1,352]`
   or HND `[pages,1,S,352]`. Pack rows within a page. Page strides may
   include 16-byte-aligned padding. Physical slot IDs exclude this padding.
-  Index rows allow a leading stride of at least 2048 elements.
+  Index rows are contiguous. For multiple rows, the leading stride must be
+  at least 2048 elements. A single index row, flat KV row or KV page may
+  have any outer stride.
 - `num_splits=0` selects 16 splits for H12/H16 with T ≤ 9 or H96 with T ≤ 4.
   Otherwise it selects 8 splits for T ≤ 18, 6 for 19–24, 4 for 25–37,
   3 for 38–49 and 2 for 50–74. H12/H16/H96 use 3 splits at T = 75–98.
@@ -205,7 +211,7 @@ the remaining 32 and reuses the reciprocal table for E4M3 input.
 Six warps read the scores directly from tensor memory, with one lane
 per head in each 64-key half. The first pass finds block maxima. SM103
 uses the signed reducing load on complete blocks with a nonnegative scale.
-Masked blocks and SM100 use an explicit maximum over valid scores.
+Masked blocks use an explicit maximum over valid scores.
 A second pass produces packed probabilities and unrounded four-key sums
 without retaining all 64 scores in registers. Warp 11 uses the published
 maxima to compute online rescaling factors in parallel with this pass.
@@ -249,8 +255,7 @@ chip. The narrow multi-tile ring and the full 96-head multi-tile kernel
 use a pair of block-scaled identity MMAs per 128-channel slice. Each
 pair selects two disjoint sets of 64 channels and produces exact FP32
 values for finite E4M3 scales. SM103 reduces the absolute maximum of each
-16-key block during the tensor-memory load. SM100 computes the same
-maximum in registers. On SM103, one of each four 16-key groups per lane
+16-key block during the tensor-memory load. One of each four 16-key groups per lane
 uses FP32 pairwise multiplication before E2M1 conversion. In the H12/H16
 ring pipeline it is the second group of the first channel slice and the last
 group of the other three slices. The H96 pipeline uses the first group.

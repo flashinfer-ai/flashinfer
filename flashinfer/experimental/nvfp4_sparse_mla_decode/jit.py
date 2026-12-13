@@ -18,10 +18,14 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import os
 from pathlib import Path
+
+from packaging.version import Version
 
 from ...jit import env as jit_env
 from ...jit.core import JitSpec, gen_jit_spec, sm100a_nvcc_flags, sm103a_nvcc_flags
+from ...jit.cpp_ext import get_cuda_version
 
 _CSRC = Path(__file__).resolve().parent / "csrc"
 _SOURCES = ("nvfp4_sparse_mla_decode.cu", "nvfp4_sparse_mla_decode_jit_binding.cu")
@@ -68,11 +72,29 @@ def gen_nvfp4_sparse_mla_decode_module(arch: str) -> JitSpec:
     )
 
 
+def _native_qk_cuda_version() -> Version:
+    if not os.environ.get("FLASHINFER_NVCC"):
+        return get_cuda_version()
+    # get_cuda_version probes CUDA_HOME, which can differ from the JIT compiler.
+    from ...attn_scores.prefill_indexer import _jit_nvcc_release
+
+    release = _jit_nvcc_release()
+    if not release:
+        raise RuntimeError("Could not determine the CUDA version of FLASHINFER_NVCC")
+    return Version(release)
+
+
 @functools.cache
 def gen_native_qk_module(arch: str) -> JitSpec:
-    """JIT spec of the native-QK NVFP4 sparse-MLA kernel for ``arch``."""
-    if arch not in _ARCH_NVCC_FLAGS:
-        raise ValueError(f"native-QK NVFP4 sparse MLA decode is not built for {arch}")
+    """JIT spec of the SM103 native-QK NVFP4 sparse-MLA kernel."""
+    if arch != "sm_103a":
+        raise ValueError(f"native-QK requires SM103 (sm_103a), got {arch}")
+    version = _native_qk_cuda_version()
+    if version < Version("13.1"):
+        raise RuntimeError(
+            "native-QK requires CUDA 13.1+ for the PTX ISA 9.1 instruction "
+            f"cvt.rn.satfinite.e2m1x2.f16x2, found CUDA {version}"
+        )
     digest = _source_digest(_NATIVE_QK_SOURCES + _NATIVE_QK_HEADERS)
     return gen_jit_spec(
         name=f"nvfp4_sparse_mla_decode_native_qk_{arch.replace('_', '')}_{digest}",

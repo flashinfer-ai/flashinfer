@@ -43,7 +43,8 @@ void run_impl(TensorView q, TensorView kv, TensorView indices, Optional<TensorVi
   TVM_FFI_ICHECK(h == 12 || h == 16 || h == 64 || h == 96 || h == 128);
   TVM_FFI_ICHECK(q.size(2) == 576 && kv.size(-1) == 352 && kv.stride(-1) == 1);
   TVM_FFI_ICHECK(indices.size(0) == t && indices.size(1) == kernel::kTopK);
-  TVM_FFI_ICHECK(indices.stride(0) >= kernel::kTopK && indices.stride(1) == 1);
+  // The DLPack fallback can report stride 1 for any singleton dimension.
+  TVM_FFI_ICHECK(indices.stride(1) == 1 && (t <= 1 || indices.stride(0) >= kernel::kTopK));
   TVM_FFI_ICHECK(out.size(0) == t && out.size(1) == h && out.size(2) == kernel::kValue);
   TVM_FFI_ICHECK(splits == 1 || splits == 2 || splits == 3 || splits == 4 || splits == 6 ||
                  splits == 8 || splits == 16);
@@ -65,12 +66,14 @@ void run_impl(TensorView q, TensorView kv, TensorView indices, Optional<TensorVi
   if (kv.ndim() == 3) {
     TVM_FFI_ICHECK(kv.size(1) > 0 && kv.size(1) <= INT32_MAX);
     TVM_FFI_ICHECK(kv.size(1) == 1 || kv.stride(1) == 352);
-    TVM_FFI_ICHECK(kv.stride(0) >= kv.size(1) * 352 && kv.stride(0) % 16 == 0);
+    if (kv.size(0) > 1) {
+      TVM_FFI_ICHECK(kv.stride(0) >= kv.size(1) * 352 && kv.stride(0) % 16 == 0);
+    }
     p.page_size = static_cast<int>(kv.size(1));
     p.page_stride = kv.stride(0);  // uint8 KV strides are in bytes
     p.capacity = kv.size(0) * kv.size(1);
   } else {
-    TVM_FFI_ICHECK_EQ(kv.stride(0), 352);
+    TVM_FFI_ICHECK(kv.size(0) <= 1 || kv.stride(0) == 352);
     p.capacity = kv.size(0);
   }
   p.heads = static_cast<int>(h);

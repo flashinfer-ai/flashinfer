@@ -15,8 +15,8 @@ from flashinfer.utils import get_compute_capability
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
-    reason="Native NVFP4 sparse MLA requires SM100 or SM103",
+    or get_compute_capability(torch.device("cuda")) != (10, 3),
+    reason="Native NVFP4 sparse MLA requires SM103",
 )
 
 FP8 = torch.float8_e4m3fn
@@ -397,16 +397,24 @@ def test_full_pipeline_graph_reuse(heads, dtype):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         launch()
-    for _ in range(2):
+    for changed in (False, True):
+        if changed:
+            idx.copy_(idx.roll(257, 1))
+            lengths.copy_(lengths.roll(1))
+            q.copy_((-q.float()).to(dtype))
+            pages.copy_(pages.roll(5, 0))
+            if heads == 96:
+                lengths[-1] = 129
         out.fill_(torch.nan)
         lse.fill_(torch.nan)
         graph.replay()
-        ref = _reference(q[:6], pages.contiguous(), idx[:6], lengths[:6])
-        _compare((out[:6], lse[:6]), ref)
-        idx.copy_(idx.roll(257, 1))
-        lengths.copy_(lengths.roll(1))
-        q.copy_((-q.float()).to(dtype))
-        pages.copy_(pages.roll(5, 0))
+        assert not out.isnan().any()
+        assert not lse.isnan().any()
+        cache = pages.contiguous()
+        _compare((out[:6], lse[:6]), _reference(q[:6], cache, idx[:6], lengths[:6]))
+        if heads == 96:
+            ref = _reference(q[-1:], cache, idx[-1:], lengths[-1:])
+            _compare((out[-1:], lse[-1:]), ref)
 
 
 @pytest.mark.parametrize("dtype", [FP8, torch.bfloat16])
