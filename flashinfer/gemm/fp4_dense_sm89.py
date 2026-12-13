@@ -92,7 +92,9 @@ def mm_fp4_sm89_counters(device: torch.device) -> torch.Tensor:
     )
 
 
-def _check_counters(counters: Optional[torch.Tensor], *others: Optional[torch.Tensor]) -> None:
+def _check_counters(
+    counters: Optional[torch.Tensor], *others: Optional[torch.Tensor]
+) -> None:
     if counters is None:
         return
     if counters.dtype != torch.int32 or not counters.is_contiguous():
@@ -135,7 +137,9 @@ def mm_fp4_sm89_prepared(
         )
     if m == 0:
         return out
-    _check_counters(counters, a, a_descale, weight.w, weight.w_sf, alpha, out, workspace)
+    _check_counters(
+        counters, a, a_descale, weight.w, weight.w_sf, alpha, out, workspace
+    )
     _module().mm_fp4_prepared(
         _bytes(a),
         _bytes(a_descale),
