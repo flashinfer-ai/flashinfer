@@ -661,8 +661,8 @@ _two_devices = (
     reason="needs two CUDA devices of SM100 / SM103 / SM107 with the CuTe DSL",
 )
 def test_default_alpha_capture_on_a_non_current_device(monkeypatch):
-    """alpha = None captured on a device 1 stream while device 0 is current: the capture is seen on device 1, so nothing
-    is cached, and the replay equals the eager result bit for bit."""
+    """alpha = None captured on a device 1 stream while device 0 is current: the capture is seen on device 1, so the
+    helper's cache (_CUTE_DSL_ALPHA_ONE_CACHE) stays empty, and the replay equals the eager result bit for bit."""
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})

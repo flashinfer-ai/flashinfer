@@ -807,7 +807,7 @@ def test_forced_configuration_must_be_a_member_of_the_enumerated_space():
 
 
 @needs_device
-def test_default_alpha_is_visible_to_a_call_on_another_stream():
+def test_default_alpha_is_visible_to_a_call_on_another_stream(monkeypatch):
     """``alpha=None`` takes the device's cached 1.0, filled and synchronised at its first use: a call on an independent
     stream right after that first use (which queued behind other work) reads the filled scalar, not the allocation's
     stale bytes."""
@@ -819,9 +819,7 @@ def test_default_alpha_is_visible_to_a_call_on_another_stream():
     ref = bits(mm(a, b, sfa, sfb, alpha_t(1.0))).clone()
     torch.cuda.synchronize()
     # the next ``alpha=None`` call is the first use again
-    gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE.pop(
-        torch.device("cuda", torch.cuda.current_device()), None
-    )
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
     busy = torch.randn(4096, 4096, device="cuda")
     with torch.cuda.stream(s1):
