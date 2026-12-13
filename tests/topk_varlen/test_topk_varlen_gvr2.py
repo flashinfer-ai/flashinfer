@@ -2001,3 +2001,27 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+@requires_gvr2
+def test_gvr2_cutoff_tie_breaks_by_original_column_index():
+    """Equal-score cutoff ties in GVR2 quadratic refinement must break by
+    original logical column index (``ci[j] < ci[i]`` / ``s_ci[j] < s_ci[i]``)
+    rather than atomically assigned scratch-buffer slot order (``j < i``),
+    which depends on warp scheduling and makes repeated prefills non-deterministic."""
+    rows = 4096
+    scores = torch.zeros(rows, 3072, device=_DEV, dtype=torch.float32)
+    scores[:, :511] = torch.arange(512, 1, -1, device=_DEV, dtype=torch.float32)
+    scores[:, 830] = 1.0
+    scores[:, 919] = 1.0
+    lengths = torch.full((rows,), 1123, device=_DEV, dtype=torch.int32)
+    indices, _ = flashinfer.top_k_varlen(
+        scores,
+        lengths,
+        512,
+        row_starts=torch.zeros_like(lengths),
+        backend="gvr_2",
+    )
+    expected = torch.arange(512, device=_DEV, dtype=torch.int32)
+    expected[-1] = 830
+    assert torch.equal(indices.sort(dim=-1).values, expected.expand_as(indices))
