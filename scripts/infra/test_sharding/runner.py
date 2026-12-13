@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -27,7 +29,7 @@ from .junit import (
 from .models import RUNTIME_TIMING_PROFILE, CollectedNode, Plan, PlanningOptions, Unit
 from .planner import build_plan, capacity_metrics, source_affine_unit_bins
 from .processes import start_process_group, terminate_process_group
-from .scheduling import ResourceQueue
+from .scheduling import GPUGroupQueue, ResourceQueue
 from .state import (
     AttemptRecord,
     AttemptSettings,
@@ -62,7 +64,12 @@ from .summary import (
     publish_summary,
     publish_summary_under_lock,
 )
-from .workers import BatchExecutionRequest, execute_batch, write_console
+from .workers import (
+    BatchExecutionRequest,
+    execute_batch,
+    reserve_master_port_block,
+    write_console,
+)
 
 
 _COLLECTION_HEARTBEAT_SECONDS = 30.0
@@ -193,6 +200,7 @@ class ExecutionSettings:
     memory_interval: float = 2.0
     pytest_command_prefix: tuple[str, ...] = ()
     timing_profile: str = RUNTIME_TIMING_PROFILE
+    pack_gpu_groups: bool = False
 
 
 @dataclass(frozen=True)
@@ -867,6 +875,37 @@ def visible_devices() -> list[str | None]:
     return [str(index) for index in range(count)] if count else [None]
 
 
+def _device_architectures(devices: tuple[str, ...]) -> dict[str, int]:
+    if not devices:
+        return {}
+    # Query CUDA's ordering under the same mask used for test workers. In
+    # particular, CUDA ordinals need not match nvidia-smi indices.
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import torch\n"
+                "for index in range(torch.cuda.device_count()):\n"
+                "    major, minor = torch.cuda.get_device_capability(index)\n"
+                "    print(major * 10 + minor)",
+            ],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(devices)},
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        capabilities = [int(line) for line in result.stdout.splitlines()]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    # CUDA can truncate a mask at an invalid device or an unsupported MIG
+    # combination. In that case the queue falls back to serial placement.
+    if len(capabilities) != len(devices):
+        return {}
+    return dict(zip(devices, capabilities, strict=True))
+
+
 def _synthesize_batch(
     junit_dir: Path,
     unit: Unit,
@@ -1280,26 +1319,19 @@ class _ShardExecutor:
                 with self.resource_queue.reserve(index) as unit:
                     if unit is None:
                         return
-                    before = {
-                        batch.id
-                        for batch in unit.batches
-                        if batch_is_final(self.junit_dir, unit, batch)
-                    }
-                    pending_nodes = sum(
-                        len(batch.nodeids)
-                        for batch in unit.batches
-                        if batch.id not in before
+                    stats.update(
+                        self._run_worker_unit(index, unit, node_exclusive=False)
                     )
-                    self._report_worker_task(
-                        index, unit, pending_nodes, node_exclusive=False
-                    )
-                    self._execute_unit(index, unit, node_exclusive=False)
-                    stats.update(self._new_unit_outcomes(unit, before))
         finally:
             self._report_worker_end(index, started, stats, node_exclusive=False)
 
     def _run_node_exclusive_phase(self) -> None:
         if not self.node_exclusive_units:
+            return
+        if self.execution.pack_gpu_groups and any(
+            unit.requires_serial_gpu for unit in self.node_exclusive_units
+        ):
+            self._run_gpu_group_phase()
             return
         started = time.monotonic()
         stats: Counter[str] = Counter()
@@ -1310,25 +1342,140 @@ class _ShardExecutor:
             for unit in self.node_exclusive_units:
                 if self.stop_workers.is_set():
                     return
-                before = {
-                    batch.id
-                    for batch in unit.batches
-                    if batch_is_final(self.junit_dir, unit, batch)
-                }
-                pending_nodes = sum(
-                    len(batch.nodeids)
-                    for batch in unit.batches
-                    if batch.id not in before
+                stats.update(
+                    self._run_worker_unit(
+                        0, unit, node_exclusive=True, worker_label="node_exclusive-0"
+                    )
                 )
-                self._report_worker_task(
-                    "node_exclusive-0", unit, pending_nodes, node_exclusive=True
-                )
-                self._execute_unit(0, unit, node_exclusive=True)
-                stats.update(self._new_unit_outcomes(unit, before))
         finally:
             self._report_worker_end(
                 "node_exclusive-0", started, stats, node_exclusive=True
             )
+
+    def _run_gpu_group_phase(self) -> None:
+        devices = tuple(
+            device for device in self.allocation_devices if device is not None
+        )
+        pending_resources = [
+            batch.gpu_resources
+            for unit in self.node_exclusive_units
+            for batch in unit.batches
+            if batch.gpu_resources is not None
+            and not batch_is_final(self.junit_dir, unit, batch)
+        ]
+        queue = GPUGroupQueue(
+            devices=devices,
+            pending=list(self.node_exclusive_units),
+            exclusive_sources=self.node_exclusive_sources,
+            host_heavy_sources=self.host_memory_heavy_sources,
+            stop=self.stop_workers,
+            device_architectures=_device_architectures(devices)
+            if any(
+                resources.architecture is not None for resources in pending_resources
+            )
+            else {},
+        )
+        workers = max(1, min(len(devices), len(queue.pending)))
+        torchrun_prefix = os.environ.get("TORCHRUN_PREFIX")
+        # A fixed rendezvous belongs to one group; do not share it concurrently.
+        if os.environ.get("MASTER_PORT") or (
+            torchrun_prefix
+            and any(resources.launcher == "torchrun" for resources in pending_resources)
+            and "--standalone" not in shlex.split(torchrun_prefix)
+        ):
+            workers = 1
+            write_console(
+                "GPU GROUP PACKING: fixed rendezvous configuration; using one group worker"
+            )
+
+        def worker(index: int) -> None:
+            started = time.monotonic()
+            stats: Counter[str] = Counter()
+            label = f"gpu_group-{index}"
+            write_console(
+                f"WORKER START worker={label} time={_timestamp()} device=reserved-gpus"
+            )
+            try:
+                port_context = (
+                    nullcontext(int(os.environ["MASTER_PORT"]))
+                    if os.environ.get("MASTER_PORT")
+                    else reserve_master_port_block()
+                )
+                with port_context as rendezvous_port:
+                    while not self.stop_workers.is_set():
+                        with queue.reserve(index) as reservation:
+                            if reservation is None or self.stop_workers.is_set():
+                                return
+                            unit, assigned = reservation
+                            exclusive = any(
+                                batch.source_file in self.node_exclusive_sources
+                                for batch in unit.batches
+                            )
+                            stats.update(
+                                self._run_worker_unit(
+                                    index,
+                                    unit,
+                                    node_exclusive=exclusive,
+                                    worker_label=label,
+                                    assigned_devices=assigned,
+                                    rendezvous_port=rendezvous_port,
+                                )
+                            )
+            except Exception:
+                queue.request_stop()
+                raise
+            finally:
+                self._report_worker_end(label, started, stats, node_exclusive=False)
+
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="gpu-group"
+        ) as executor:
+            futures = {
+                executor.submit(worker, index): index for index in range(workers)
+            }
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as error:
+                    queue.request_stop()
+                    self._record_infrastructure_error(
+                        f"gpu-group-{futures[future]}: {type(error).__name__}: {error}"
+                    )
+
+    def _run_worker_unit(
+        self,
+        worker_index: int,
+        unit: Unit,
+        *,
+        node_exclusive: bool,
+        worker_label: str | None = None,
+        assigned_devices: tuple[str, ...] | None = None,
+        rendezvous_port: int | None = None,
+    ) -> Counter[str]:
+        before = {
+            batch.id
+            for batch in unit.batches
+            if batch_is_final(self.junit_dir, unit, batch)
+        }
+        pending_nodes = sum(
+            len(batch.nodeids) for batch in unit.batches if batch.id not in before
+        )
+        label = worker_index if worker_label is None else worker_label
+        self._report_worker_task(
+            label, unit, pending_nodes, node_exclusive=node_exclusive
+        )
+        if assigned_devices is not None:
+            write_console(
+                f"GPU GROUP ASSIGN worker={label} unit={unit.id} devices={','.join(assigned_devices)}"
+            )
+        self._execute_unit(
+            worker_index,
+            unit,
+            node_exclusive=node_exclusive,
+            assigned_devices=assigned_devices,
+            rendezvous_port=rendezvous_port,
+        )
+        return self._new_unit_outcomes(unit, before)
 
     def _report_worker_task(
         self, worker: int | str, unit: Unit, node_count: int, *, node_exclusive: bool
@@ -1391,7 +1538,13 @@ class _ShardExecutor:
         )
 
     def _execute_unit(
-        self, worker_index: int, unit: Unit, *, node_exclusive: bool
+        self,
+        worker_index: int,
+        unit: Unit,
+        *,
+        node_exclusive: bool,
+        assigned_devices: tuple[str, ...] | None = None,
+        rendezvous_port: int | None = None,
     ) -> None:
         claim_path = claims_dir(self.junit_dir) / f"{unit.id}.json"
         prior_elapsed = recover_unit_elapsed(
@@ -1409,7 +1562,12 @@ class _ShardExecutor:
         )
         try:
             completed = self._execute_unit_batches(
-                worker_index, unit, timer, node_exclusive=node_exclusive
+                worker_index,
+                unit,
+                timer,
+                node_exclusive=node_exclusive,
+                assigned_devices=assigned_devices,
+                rendezvous_port=rendezvous_port,
             )
             if completed:
                 self._report_unit_complete(worker_index, unit)
@@ -1422,7 +1580,12 @@ class _ShardExecutor:
             )
             self.heartbeat.remove(claim_path)
 
-    def _batch_devices(self, batch, worker_index: int) -> str | None:
+    def _batch_devices(
+        self, batch, worker_index: int, assigned_devices: tuple[str, ...] | None = None
+    ) -> str | None:
+        if assigned_devices is not None:
+            count = batch.gpu_resources.count if batch.gpu_resources else 1
+            return ",".join(assigned_devices[:count])
         resources = batch.gpu_resources
         if resources is None or not resources.serial:
             return self.devices[worker_index]
@@ -1439,10 +1602,14 @@ class _ShardExecutor:
         timer: _UnitTimer,
         *,
         node_exclusive: bool,
+        assigned_devices: tuple[str, ...] | None = None,
+        rendezvous_port: int | None = None,
     ) -> bool:
         for batch_position, batch in enumerate(unit.batches):
             if batch_is_final(self.junit_dir, unit, batch):
                 continue
+            if assigned_devices is not None and self.stop_workers.is_set():
+                return False
             remaining, timeout_reason = self._remaining_budget(timer)
             if remaining is not None and remaining <= 0:
                 status = "timeout"
@@ -1460,14 +1627,19 @@ class _ShardExecutor:
                         timeout_reason=timeout_reason,
                         grace_seconds=self.execution.attempt.timeout_grace_seconds,
                         worker_index=worker_index,
-                        device=self._batch_devices(batch, worker_index),
-                        gpu_capacity=len(
+                        device=self._batch_devices(
+                            batch, worker_index, assigned_devices
+                        ),
+                        gpu_capacity=len(assigned_devices)
+                        if assigned_devices is not None
+                        else len(
                             [
                                 device
                                 for device in self.allocation_devices
                                 if device is not None
                             ]
                         ),
+                        rendezvous_port=rendezvous_port,
                         monitor_memory=self.execution.monitor_memory,
                         memory_interval=self.execution.memory_interval,
                         pytest_command_prefix=self.execution.pytest_command_prefix,
@@ -1477,6 +1649,9 @@ class _ShardExecutor:
                 self.heartbeat.raise_if_failed()
                 status = result.status
             if status == "infrastructure":
+                if assigned_devices is not None:
+                    # Cleanup may be uncertain; stop before releasing this subset.
+                    self.stop_workers.set()
                 diagnostic = (
                     f"source={batch.source_file} batch={batch.id} "
                     f"nodes={len(batch.nodeids)} first_node={batch.nodeids[0]} "
@@ -1484,11 +1659,10 @@ class _ShardExecutor:
                 )
                 write_console(f"ERROR: {diagnostic}")
                 self._record_infrastructure_error(diagnostic)
+                return False
             if status == "finalized":
                 self._record_batch_progress(unit, batch)
                 continue
-            if status == "infrastructure":
-                return False
             completed = self._handle_timeout(
                 unit,
                 batch_position,

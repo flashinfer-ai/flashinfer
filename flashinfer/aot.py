@@ -124,6 +124,9 @@ from .jit.fused_moe import (
 from .jit.cake_fused_moe_warp_decode import (
     gen_cake_fused_moe_warp_decode_module,
 )
+from .jit.cake_fused_moe_mxfp8 import (
+    aot_specs as gen_cake_fused_moe_mxfp8_aot_modules,
+)
 from .jit.bgmv_moe import (
     BGMV_MOE_SUPPORTED_MAJOR_VERSIONS,
     gen_bgmv_moe_module,
@@ -1028,6 +1031,7 @@ def gen_all_modules(
                 )
         if sm_capabilities.get("sm100a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm100a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_100a"))
         # DSv4 hash-based MoE routing (SM-portable)
         jit_specs.append(gen_hash_topk_module())
         # For cuDNN grouped_mm unified MoE API
@@ -1127,6 +1131,7 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm103_module_cutlass_fp4())
         if sm_capabilities.get("sm103a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm103a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_103a"))
         # Kernels of the specialized MoELayer backend register their own modules
         # (flashinfer/fused_moe/backends/specialized/kernels/).
         jit_specs.extend(gen_specialized_moe_aot_modules(sm_capabilities))

@@ -23,10 +23,17 @@ def cuda_device():
     return torch.device("cuda")
 
 
-def _workspace(capacity, hidden, device, kind="mxfp8_e4m3"):
+def _workspace(capacity, hidden, device, kind="mxfp8_e4m3", tile_rows=None):
     dtype = torch.float8_e4m3fn if kind == "mxfp8_e4m3" else torch.float8_e5m2
+
+    def shared_staging_rows(count):
+        if tile_rows is None:
+            return capacity
+        return (count + tile_rows - 1) // tile_rows * tile_rows
+
     workspace = SimpleNamespace(
         config=SimpleNamespace(shared_expert=SimpleNamespace(kind=kind)),
+        shared_staging_rows=shared_staging_rows,
         shared_x=torch.empty((capacity, hidden), device=device, dtype=dtype),
         shared_x_sf_linear=torch.empty(
             (capacity, hidden // 32), device=device, dtype=torch.float8_e8m0fnu
@@ -55,21 +62,26 @@ def _stage(x, workspace, *, shared_x=None, scales=None):
     )
 
 
-def _check(x, workspace, scales=None):
-    data = torch.zeros_like(workspace.shared_x.view(torch.uint8))
-    sf = torch.zeros_like(workspace.shared_x_sf_linear.view(torch.uint8))
+def _check(x, workspace, scales=None, *, before=None):
+    rows = workspace.shared_staging_rows(x.shape[0])
+    data = torch.zeros_like(workspace.shared_x[:rows].view(torch.uint8))
+    sf = torch.zeros_like(workspace.shared_x_sf_linear[:rows].view(torch.uint8))
     if x.shape[0]:
         if x.dtype == torch.bfloat16:
             x, scales = quantize_mxfp8_block32(x, workspace.shared_x.dtype)
         data[: x.shape[0]].copy_(x.view(torch.uint8))
         sf[: x.shape[0]].copy_(scales.view(torch.uint8))
-    assert torch.equal(data, workspace.shared_x.view(torch.uint8)), "data bytes"
-    assert torch.equal(sf, workspace.shared_x_sf_linear.view(torch.uint8)), (
-        "scale bytes"
-    )
-    assert torch.equal(to_blocked(sf), workspace.shared_x_sf.view(torch.uint8)), (
-        "swizzle"
-    )
+    for name, expected in (
+        ("shared_x", data),
+        ("shared_x_sf_linear", sf),
+        ("shared_x_sf", to_blocked(sf)),
+    ):
+        actual = getattr(workspace, name).view(torch.uint8)
+        assert torch.equal(expected, actual[: expected.shape[0]]), name
+        if before is not None:
+            assert torch.equal(
+                actual[expected.shape[0] :], before[name][expected.shape[0] :]
+            ), name
 
 
 @pytest.mark.parametrize("count,hidden", [(0, 128), (1, 128), (32, 5120), (192, 5120)])
@@ -148,6 +160,48 @@ def test_shared_staging_graphs_share_workspace(cuda_device):
         getattr(workspace, name).data_ptr()
         for name in ("shared_x", "shared_x_sf_linear", "shared_x_sf")
     ]
+
+
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_bucket_bounded_shared_staging_graphs(cuda_device, prequantized, monkeypatch):
+    if not prequantized:
+        stage = shared_expert._shared_bf16_stager()
+        if stage is None:
+            pytest.skip("requires the fused BF16 stager")
+        monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
+
+    workspace = _workspace(456, 5120, cuda_device, tile_rows=64)
+    names = ("shared_x", "shared_x_sf_linear", "shared_x_sf")
+
+    def make_input(rows):
+        x = torch.randn((rows, 5120), device=cuda_device, dtype=torch.bfloat16)
+        if prequantized:
+            return quantize_mxfp8_block32(x, workspace.shared_x.dtype)
+        return x, None
+
+    inputs = [make_input(rows) for rows in (127, 129)]
+    graphs = []
+    for x, sf in inputs:
+        _stage(x, workspace, scales=sf)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _stage(x, workspace, scales=sf)
+        graphs.append(graph)
+
+    for index in (1, 0, 1, 0):
+        x, sf = inputs[index]
+        new_x, new_sf = make_input(x.shape[0])
+        x.view(torch.uint8).copy_(new_x.view(torch.uint8))
+        if sf is not None:
+            sf.view(torch.uint8).copy_(new_sf.view(torch.uint8))
+        before = {
+            name: getattr(workspace, name).view(torch.uint8).clone() for name in names
+        }
+        graphs[index].replay()
+        _check(x, workspace, scales=sf, before=before)
+
+    _stage(inputs[0][0][:0], workspace)
+    assert workspace._shared_staged_rows == 0
 
 
 def test_shared_staging_separate_input(cuda_device):
