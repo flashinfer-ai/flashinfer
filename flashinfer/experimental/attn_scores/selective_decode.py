@@ -5,7 +5,8 @@
 import logging
 from copy import copy
 from dataclasses import dataclass, fields as dataclass_fields, replace
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -1045,15 +1046,13 @@ def decode_metadata_plan(plan, cfg, sampler, *, next_n, max_keys):
     return DecodeMetadataPlan(kernel, balance, sampler_inline)
 
 
-def _substitute(value, old, new):
-    """Return ``value`` with the tensor object ``old`` replaced by ``new``."""
-    if value is old:
-        return new
+def _map_arguments(value, transform):
+    """Preserve the nested argument layouts shared by all decode stages."""
     if isinstance(value, tuple):
-        return tuple(_substitute(item, old, new) for item in value)
+        return tuple(_map_arguments(item, transform) for item in value)
     if isinstance(value, list):
-        return [_substitute(item, old, new) for item in value]
-    return value
+        return [_map_arguments(item, transform) for item in value]
+    return transform(value)
 
 
 def _map_stages(stages, convert):
@@ -1072,15 +1071,68 @@ def _map_stages(stages, convert):
     return tuple(mapped)
 
 
-def _byte_extent(tensor):
-    """Bytes from a tensor's first element to the end of its last one."""
-    if tensor.numel() == 0:
-        return 0
-    last = sum(
-        (size - 1) * stride
-        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+def _effective_layout(tensor):
+    """Dtype, shape and strides on non-singleton dimensions.
+
+    Matches ``torch.Tensor.is_contiguous()``, which ignores strides of
+    size-1 and empty dimensions.
+    """
+    strides = (
+        ()
+        if tensor.numel() == 0
+        else tuple(
+            stride
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+            if size != 1
+        )
     )
-    return (last + 1) * tensor.element_size()
+    return (tensor.dtype, tuple(tensor.shape), strides)
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class DecodeInputs:
+    """Caller tensors for one paged decode layer. Output storage is bound separately."""
+
+    q: torch.Tensor
+    weights: torch.Tensor
+    pages: torch.Tensor
+    seq_lens: torch.Tensor
+    block_table: torch.Tensor
+
+    def named_tensors(self):
+        # dataclasses.asdict would deep-copy the caller's tensors.
+        return vars(self).items()
+
+    def layout(self):
+        return tuple((name, _effective_layout(t)) for name, t in self.named_tensors())
+
+    def canonical_views(self):
+        """Use canonical singleton strides when compiling a reusable template."""
+        return DecodeInputs(
+            **{name: t.view(t.shape) for name, t in self.named_tensors()}
+        )
+
+
+@dataclass(frozen=True)
+class _InputView:
+    """A launch operand relative to a caller tensor, without owning its storage."""
+
+    source: str
+    byte_offset: int
+    dtype: torch.dtype
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+
+    def bind(self, inputs: DecodeInputs):
+        source = getattr(inputs, self.source)
+        storage = source.untyped_storage()
+        offset = source.data_ptr() - storage.data_ptr() + self.byte_offset
+        # A fresh tensor shares storage without retaining the watched Python object.
+        view = source.new_empty(0, dtype=self.dtype)
+        index, remainder = divmod(offset, view.element_size())
+        if remainder:
+            raise ValueError("an input view is misaligned for its dtype")
+        return view.set_(storage, index, self.shape, self.stride)
 
 
 class DecodeSelectiveWorkspace:
@@ -1088,11 +1140,7 @@ class DecodeSelectiveWorkspace:
 
     def __init__(
         self,
-        q,
-        weights,
-        pages,
-        seq_lens,
-        block_table,
+        inputs: DecodeInputs,
         *,
         page_size,
         max_keys,
@@ -1139,6 +1187,9 @@ class DecodeSelectiveWorkspace:
             inline_candidate_schedule,
         )
 
+        q, weights = inputs.q, inputs.weights
+        pages = inputs.pages
+        seq_lens, block_table = inputs.seq_lens, inputs.block_table
         warp_size = cute.arch.WARP_SIZE
         batch, heads = seq_lens.numel(), q.shape[-2]
         if batch > AttnScoreBindingEnvelope.decode_batch:
@@ -1219,7 +1270,7 @@ class DecodeSelectiveWorkspace:
             > candidate.cfg.smem_capacity
         ):
             raise TacticRejected("balanced prefix exceeds the shared-memory budget")
-        self.inputs = (q, weights, pages, seq_lens, block_table)
+        self.inputs: DecodeInputs | None = inputs
         # Bindings without a caller out write this one.
         self._own_out = torch.empty((rows, top_k), device=device, dtype=torch.int32)
         self.out = self._own_out if out is None else out
@@ -1423,51 +1474,49 @@ class DecodeSelectiveWorkspace:
             values,
             upper,
             thresholds,
+            reservations if global_pooled else None,
         )
-        sample_args = (*sample_args, reservations if global_pooled else None)
         self._sampler_args = sample_args
         from dataclasses import asdict
 
         from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_max_ctas_kernel import (
             decode_sample_overlap,
         )
-        from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_kernel import (
+
+        from .prims_ts.sample.attn_score_sample_kernel import build_prims_decode_sampler
+
+        # Only bind shape and compilation options here. The sampler arguments
+        # and inline metadata refer to the current layer's input storage.
+        self._sampler_factory = partial(
             build_prims_decode_sampler,
+            heads=heads,
+            page_size=page_size,
+            next_n=next_n,
+            top_k=top_k,
+            math_mode=math_mode,
+            sms=sms,
+            arch=arch,
+            compile_stage=compile_stage,
+            tactic=self.sampler_tactic,
+            balanced=sampler_balanced,
+            candidate=candidate,
+            sample_rows_capacity=min(
+                max_chunk_size or rows, (max_batch_size or batch) * next_n
+            ),
         )
-
-        def build_sampler(*, pdl=True, bound=resolved.sampler):
-            return build_prims_decode_sampler(
-                sample_args=sample_args,
-                heads=heads,
-                page_size=page_size,
-                next_n=next_n,
-                top_k=top_k,
-                math_mode=math_mode,
-                sms=sms,
-                arch=arch,
-                compile_stage=compile_stage,
-                tactic=self.sampler_tactic,
-                pdl=pdl,
-                local_metadata=(seq_lens, cctx, cmeta, publish_bounds)
-                if inline_chain and pdl
-                else None,
-                balanced=sampler_balanced,
-                candidate=candidate,
-                sample_rows_capacity=min(
-                    max_chunk_size or rows, (max_batch_size or batch) * next_n
-                ),
-                # The PDL chain launches the K1 the resolver bound.
-                resolved=bound if pdl else None,
-            )
-
-        sampler = build_sampler()
+        local_metadata = (
+            (seq_lens, cctx, cmeta, publish_bounds) if inline_chain else None
+        )
+        sampler = self._sampler_build(
+            bound=resolved.sampler, local_metadata=local_metadata
+        )
         # A later layer's chain-head K1 (see ``_layer_stages``) is its own
         # kernel and capture symbol.
         layer_bound = resolved.layer_sampler(arch)
         layer_sampler = (
             sampler
             if layer_bound is resolved.sampler
-            else build_sampler(bound=layer_bound)
+            else self._sampler_build(bound=layer_bound, local_metadata=local_metadata)
         )
         self._layer_sampler_overlap = None
         if global_pooled and candidate.cfg.pdl:
@@ -1489,7 +1538,6 @@ class DecodeSelectiveWorkspace:
                 tmem_capacity=candidate.cfg.tmem_columns,
             )
         sampler_stages = sampler.stages(sample_args)
-        self._sampler_build = build_sampler
         self._sampler_kind = "decode_primsts"
         self._sampler_variant = sampler.score.variant_name
         self.sampler_config = asdict(sampler.score.cfg)
@@ -1531,27 +1579,34 @@ class DecodeSelectiveWorkspace:
         scorer = compile_stage(
             candidate, candidate_args, registers=True, persistent=True
         )
-        select_args = (
-            candidates,
-            counts,
-            starts,
-            ends,
-            self.out,
-            thresholds[:rows],
-            upper,
-            queue,
-        )
-        signature = tuple((t.dtype, t.ndim) for t in select_args)
-        selector_options = {}
+        selector_options: dict[str, Any] = {}
+        selector_output = self.out
         if deterministic:
             selector_options.update(det_capacity=max_keys, sort=sort)
         elif return_topk_scores:
             selector_options["score_dtype"] = self.scores.dtype
-            select_args = (
-                *select_args[:4],
-                (self.out, self.scores, score_ready),
-                *select_args[5:],
+            selector_output = (self.out, self.scores, score_ready)
+
+        selector_queue = (
+            (queue, self._recovery.marks, self._recovery.queue, next_n)
+            if self._request_recovery
+            else queue
+        )
+
+        def selector_args(output, recovery):
+            banks = (candidates, reservations) if global_pooled else (candidates,)
+            return (
+                *banks,
+                counts,
+                starts,
+                ends,
+                output,
+                thresholds[:rows],
+                upper,
+                recovery,
             )
+
+        select_args = selector_args(selector_output, selector_queue)
         selector_builder = (
             compile_private_selector if split_kv == 2 else compile_selector
         )
@@ -1570,8 +1625,10 @@ class DecodeSelectiveWorkspace:
                 recover_failed_row=True,
                 **selector_options,
             )
-            select_args = (candidates, reservations, *select_args[1:])
         else:
+            # The compiler expands the output and queue from the base tensor
+            # signature using score_dtype and request_recovery.
+            signature = tuple((t.dtype, t.ndim) for t in selector_args(self.out, queue))
             selector = selector_builder(
                 top_k,
                 cutlass.Float32,
@@ -1583,12 +1640,6 @@ class DecodeSelectiveWorkspace:
                 pdl=True,
                 request_recovery=self._request_recovery,
                 **selector_options,
-            )
-
-        if self._request_recovery:
-            select_args = (
-                *select_args[:-1],
-                (select_args[-1], self._recovery.marks, self._recovery.queue, next_n),
             )
 
         # K2 reads Q/W/K and the schedule before its PDL wait. K1 must wait
@@ -1614,7 +1665,10 @@ class DecodeSelectiveWorkspace:
         elif inline_chain:
             layer_sampler_stages = _map_stages(
                 sampler_stages,
-                lambda value: _substitute(value, publish_bounds, reuse_bounds),
+                lambda args: _map_arguments(
+                    args,
+                    lambda value: reuse_bounds if value is publish_bounds else value,
+                ),
             )
         self._layer_stages = (
             *layer_sampler_stages,
@@ -1649,7 +1703,16 @@ class DecodeSelectiveWorkspace:
             )
             post.append(("scores", score, args))
         self._post_stages = tuple(post)
+        self._template: DecodeSelectiveWorkspace | None = None
         self._closed = False
+
+    def _sampler_build(self, *, pdl=True, bound=None, local_metadata=None):
+        return self._sampler_factory(
+            sample_args=self._sampler_args,
+            pdl=pdl,
+            local_metadata=local_metadata,
+            resolved=bound,
+        )
 
     def run(self, *, step_metadata=True):
         """Launch the chain; ``step_metadata=False`` reuses the step's bounds.
@@ -1703,68 +1766,17 @@ class DecodeSelectiveWorkspace:
             return self.out, self.scores
         return self.out
 
-    def rebind(self, q, weights, pages, seq_lens, block_table, out=None):
-        """Return a binding of new inputs that shares this workspace.
+    def _map_launch_args(self, transform):
+        """Apply the same operand transform when detaching and binding a template."""
 
-        Each input and ``out`` must have the dtype, shape and stride of the
-        tensor it replaces; without ``out`` the binding writes the workspace's
-        own output. The binding shares scratch, compiled stages and recovery
-        queues, so run bindings of one workspace serially, as replays of one
-        binding already are.
-        Rebinding only creates tensor views: it allocates and launches nothing.
-        """
-        old = (*self.inputs, self.out)
-        new = (
-            q,
-            weights,
-            pages,
-            seq_lens,
-            block_table,
-            self._own_out if out is None else out,
-        )
-        ranges = []
-        for before, after in zip(old, new, strict=True):
-            if (before.dtype, before.shape, before.stride()) != (
-                after.dtype,
-                after.shape,
-                after.stride(),
-            ):
-                raise ValueError("rebind needs the workspace's input layouts")
-            start = before.data_ptr()
-            ranges.append((start, start + _byte_extent(before), after))
+        def convert(args):
+            return _map_arguments(args, transform)
 
-        def rebase(value):
-            if isinstance(value, tuple):
-                return tuple(rebase(item) for item in value)
-            if isinstance(value, list):
-                return [rebase(item) for item in value]
-            if not isinstance(value, torch.Tensor):
-                return value
-            start = value.data_ptr()
-            for low, high, after in ranges:
-                if not low <= start < high:
-                    continue
-                if start + _byte_extent(value) > high:
-                    raise ValueError("an input view extends past its input")
-                storage = after.untyped_storage()
-                offset = after.data_ptr() - storage.data_ptr() + start - low
-                if offset % value.element_size():
-                    raise ValueError("an input view is misaligned for its dtype")
-                return torch.empty(0, dtype=value.dtype, device=value.device).set_(
-                    storage, offset // value.element_size(), value.shape, value.stride()
-                )
-            return value
-
-        bound = copy(self)
-        bound.inputs = new[:5]
-        bound.out = new[5]
-        bound._stages, bound._layer_stages = (
-            _map_stages(stages, rebase) for stages in (self._stages, self._layer_stages)
-        )
-        bound._post_stages = _map_stages(self._post_stages, rebase)
-        bound._sampler_args = rebase(self._sampler_args)
+        self._stages = _map_stages(self._stages, convert)
+        self._layer_stages = _map_stages(self._layer_stages, convert)
+        self._post_stages = _map_stages(self._post_stages, convert)
+        self._sampler_args = convert(self._sampler_args)
         if self._recovery is not None:
-            recovery = bound._recovery = copy(self._recovery)
             for name in (
                 "_owners",
                 "_args",
@@ -1772,7 +1784,75 @@ class DecodeSelectiveWorkspace:
                 "_metadata",
                 "_chain_metadata",
             ):
-                setattr(recovery, name, rebase(getattr(recovery, name)))
+                setattr(self._recovery, name, convert(getattr(self._recovery, name)))
+
+    def detach_inputs(self):
+        """Keep scratch on the template and describe caller operands by layout."""
+        from ._topk_runtime import _byte_range
+
+        if self.inputs is None:
+            raise RuntimeError("workspace inputs are already detached")
+        self._input_layouts = self.inputs.layout()
+        names = {id(t): name for name, t in self.inputs.named_tensors()}
+        ranges = {name: _byte_range(t) for name, t in self.inputs.named_tensors()}
+        owned = {id(self._own_out): self._own_out}
+
+        def describe(value):
+            if not isinstance(value, torch.Tensor) or not value.numel():
+                return value
+            # Match direct arguments first. K4 also takes strided key and scale
+            # views into the fused pool, with offsets measured in bytes.
+            source = names.get(id(value))
+            begin, end = _byte_range(value)
+            if source is None:
+                for name, (low, high) in ranges.items():
+                    if low <= begin < high:
+                        if end > high:
+                            raise ValueError("an input view extends past its input")
+                        source = name
+                        break
+            if source is None:
+                owned[id(value)] = value
+                return value
+            return _InputView(
+                source=source,
+                byte_offset=begin - ranges[source][0],
+                dtype=value.dtype,
+                shape=tuple(value.shape),
+                stride=tuple(value.stride()),
+            )
+
+        self._map_launch_args(describe)
+        self.inputs = None
+        self.owned_tensors = tuple(owned.values())
+
+    def rebind(self, inputs: DecodeInputs, *, out=None):
+        """Bind a detached template. All bindings share scratch and run serially."""
+        if inputs.layout() != self._input_layouts:
+            raise ValueError("rebind needs the workspace's input layouts")
+
+        bound = copy(self)
+        bound._template = self
+        # The wrapper validates out and returns the caller's exact object.
+        # Launch with the canonical strides even for a single-row slice.
+        if out is not None:
+            bound.out = out.detach().as_strided(
+                self._own_out.shape, self._own_out.stride()
+            )
+        views: dict[_InputView, torch.Tensor] = {}
+
+        def bind(value):
+            if value is self._own_out:
+                return bound.out
+            if isinstance(value, _InputView):
+                if value not in views:
+                    views[value] = value.bind(inputs)
+                return views[value]
+            return value
+
+        # Only the template owns the recovery finalizer. Bindings share its scratch.
+        bound._recovery = copy(self._recovery)
+        bound._map_launch_args(bind)
         return bound
 
     def close(self):

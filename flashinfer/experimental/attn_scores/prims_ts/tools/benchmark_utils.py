@@ -2382,11 +2382,13 @@ def natural_comparison(
     min_seconds=3.0,
     replay_batch=64,
     capture_calls=None,
+    captured_graphs=None,
 ):
     """Use the scorer benchmark's fixed timer for public full-chain graphs."""
     return _time_arms(
         calls,
         capture_calls=capture_calls,
+        captured_graphs=captured_graphs,
         warmup_seconds=warmup_seconds,
         min_seconds=min_seconds,
         pause_seconds=pause_seconds,

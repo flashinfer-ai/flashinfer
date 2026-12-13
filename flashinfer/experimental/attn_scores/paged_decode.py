@@ -11,55 +11,65 @@
 """PrimsTS paged decode plan behind ``FP8PagedMQATopKWrapper``."""
 
 from collections import OrderedDict
+from dataclasses import dataclass, replace
 from typing import Any
+import weakref
 
 import torch
 
 
-class _BindingCache:
-    """Prepared input bindings by pointer identity.
+@dataclass
+class _EagerBinding:
+    workspace: Any
+    watched: tuple[weakref.ref, ...] = ()
 
-    A binding used during capture stays until ``clear``: its graph launches
-    with those pointers. Bindings used only eagerly beyond ``limit`` are
-    released, oldest first, outside capture. A binding is views of its
-    inputs over a template workspace that owns the scratch, so releasing one
-    frees no device memory and rebuilding it launches nothing.
+
+class _BindingCache:
+    """Eager bindings live until a caller tensor dies or the LRU fills.
+    Captured bindings must keep their launch addresses alive until clear().
     """
 
     def __init__(self, limit=4096):
-        self._entries = OrderedDict()
-        self._pinned = set()
+        self._eager: OrderedDict[Any, _EagerBinding] = OrderedDict()
+        self._pinned: dict[Any, Any] = {}
         self._limit = limit
 
     def get(self, key):
-        value = self._entries.get(key)
-        if value is not None:
-            self._entries.move_to_end(key)
-            if torch.cuda.is_current_stream_capturing():
-                self._pinned.add(key)
-        return value
-
-    def __contains__(self, key):
-        return key in self._entries
-
-    def __getitem__(self, key):
-        return self.get(key)
-
-    def __setitem__(self, key, value):
-        self._entries[key] = value
-        self._entries.move_to_end(key)
+        if key in self._pinned:
+            return self._pinned[key]
+        entry = self._eager.get(key)
+        if entry is None:
+            return None
         if torch.cuda.is_current_stream_capturing():
-            self._pinned.add(key)
-            return
-        unpinned = [k for k in self._entries if k not in self._pinned]
-        for stale in unpinned[: max(0, len(unpinned) - self._limit)]:
-            del self._entries[stale]
+            self._pinned[key] = self._eager.pop(key).workspace
+        else:
+            self._eager.move_to_end(key)
+        return entry.workspace
 
-    def values(self):
-        return self._entries.values()
+    def put(self, key, workspace, watched):
+        if key in self._pinned or torch.cuda.is_current_stream_capturing():
+            self._eager.pop(key, None)
+            self._pinned[key] = workspace
+            return
+
+        entry = _EagerBinding(workspace)
+        cache_ref = weakref.ref(self)
+        entry_ref = weakref.ref(entry)
+
+        def evict(_):
+            cache = cache_ref()
+            # A replacement can reuse the same addresses before this callback runs.
+            if cache is not None and cache._eager.get(key) is entry_ref():
+                cache._eager.pop(key, None)
+
+        entry.watched = tuple(weakref.ref(t, evict) for t in watched)
+        self._eager[key] = entry
+        self._eager.move_to_end(key)
+        if len(self._eager) > self._limit:
+            self._eager.popitem(last=False)
 
     def clear(self):
-        self._entries.clear()
+        self._eager.clear()
         self._pinned.clear()
 
 
@@ -72,14 +82,15 @@ def _is_contiguous_tensor(tensor, device, dtype):
     )
 
 
-def _capacity_tuning_inputs(seq_lens, block_table, kv_fused, max_keys):
-    lengths = torch.full_like(seq_lens, max_keys)
-    if torch.equal(seq_lens, lengths):
-        return lengths, block_table, kv_fused
+def _capacity_tuning_inputs(inputs, max_keys):
+    lengths = torch.full_like(inputs.seq_lens, max_keys)
+    if torch.equal(inputs.seq_lens, lengths):
+        return replace(inputs, seq_lens=lengths)
 
     # Inactive page entries and backing pages need not be initialized.
     # Give every tactic the same valid full-capacity input.
-    page_size = kv_fused.shape[1]
+    block_table = inputs.block_table
+    page_size = inputs.pages.shape[1]
     pages_per_row = (max_keys + page_size - 1) // page_size
     batch, table_width = block_table.shape
     num_pages = batch * pages_per_row
@@ -89,7 +100,7 @@ def _capacity_tuning_inputs(seq_lens, block_table, kv_fused, max_keys):
     ).clamp_max_(pages_per_row - 1)
     offsets = torch.arange(batch, dtype=block_table.dtype, device=block_table.device)
     table = offsets[:, None] * pages_per_row + columns
-    pages = kv_fused.new_empty((num_pages, *kv_fused.shape[1:]))
+    pages = inputs.pages.new_empty((num_pages, *inputs.pages.shape[1:]))
     payload = pages.view(num_pages, -1)
     key_bytes = pages.shape[1] * 128
     from flashinfer.experimental.attn_scores.prims_ts.runner import _fill_profile_fp8
@@ -97,7 +108,7 @@ def _capacity_tuning_inputs(seq_lens, block_table, kv_fused, max_keys):
     generator = torch.Generator(device=pages.device).manual_seed(0)
     _fill_profile_fp8(payload[:, :key_bytes], generator)
     payload[:, key_bytes:].view(torch.float32).fill_(1)
-    return lengths, table, pages
+    return replace(inputs, seq_lens=lengths, block_table=table, pages=pages)
 
 
 def _layer_runner(workspace):
@@ -105,11 +116,12 @@ def _layer_runner(workspace):
 
     Later calls skip the step's METADATA/BALANCE, or K1's inline bounds.
     """
-    published = []
+    published = False
 
     def run():
+        nonlocal published
         output = workspace.run(step_metadata=not published)
-        published.append(True)
+        published = True
         return output
 
     return run
@@ -251,7 +263,44 @@ class PagedSelectiveTopK:
         self._tactic_selected: dict[Any, Any] = {}
         # The workspace owning scratch per (plan, input layout).
         self._templates: dict[Any, Any] = {}
-        self._last_workspace = None
+        self._protected_ranges: tuple[tuple[int, int], ...] = ()
+        self._last_binding_ref: weakref.ref[Any] | None = None
+        self._last_template = None
+
+    @property
+    def _last_workspace(self):
+        if self._last_binding_ref is not None:
+            bound = self._last_binding_ref()
+            if bound is not None:
+                return bound
+        return self._last_template
+
+    def _record_last_workspace(self, workspace):
+        self._last_binding_ref = weakref.ref(workspace)
+        self._last_template = workspace._template or workspace
+
+    def _cache_protected_ranges(self):
+        from ._topk_runtime import _merge_byte_ranges
+
+        self._protected_ranges = _merge_byte_ranges(
+            tensor
+            for _, template in self._templates.values()
+            for tensor in template.owned_tensors
+        )
+
+    def _check_output(self, inputs, out, *, own_out=None):
+        """Check each new pointer binding before it enters either cache."""
+        if out is None:
+            return
+        from ._topk_runtime import _byte_range, _overlap, _overlaps_ranges
+
+        bounds = _byte_range(out)
+        if any(_overlap(bounds, _byte_range(t)) for _, t in inputs.named_tensors()):
+            raise ValueError("out must not overlap inputs")
+        if own_out is not None and bounds == _byte_range(own_out):
+            return
+        if _overlaps_ranges(bounds, self._protected_ranges):
+            raise ValueError("out must not overlap plan-owned storage")
 
     def plan(self, seq_lens, block_table, *, next_n=1):
         if not isinstance(seq_lens, torch.Tensor) or not isinstance(
@@ -318,21 +367,23 @@ class PagedSelectiveTopK:
             raise ValueError(
                 "kv_fused must be contiguous uint8 [pages,page_size,1,132]"
             )
-        inputs = (q, weights, kv_fused, seq_lens, block_table)
+        from .selective_decode import DecodeInputs, DecodeSelectiveWorkspace
+
+        inputs = DecodeInputs(
+            q=q,
+            weights=weights,
+            pages=kv_fused,
+            seq_lens=seq_lens,
+            block_table=block_table,
+        )
         if out is not None:
             if not _is_contiguous_tensor(out, self.device, torch.int32) or tuple(
                 out.shape
             ) != (batch * next_n, self.top_k):
                 raise ValueError("out must be contiguous int32 [B*next_n,top_k]")
-            from flashinfer.experimental.attn_scores._topk_runtime import (
-                _byte_range,
-                _overlap,
-            )
-
-            out_bounds = _byte_range(out)
-            if any(_overlap(out_bounds, _byte_range(t)) for t in inputs):
-                raise ValueError("out must not overlap inputs")
-        tensors = inputs if out is None else (*inputs, out)
+        tensors = tuple(t for _, t in inputs.named_tensors())
+        if out is not None:
+            tensors += (out,)
         if any(t.data_ptr() % 16 for t in tensors):
             raise ValueError("paged inputs and output must be 16-byte aligned")
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
@@ -346,35 +397,35 @@ class PagedSelectiveTopK:
         tactic_key = requested.key() if requested is not None else None
 
         tuning_inputs = None
-        layout = tuple((t.dtype, tuple(t.shape), tuple(t.stride())) for t in inputs)
+        layout = inputs.layout()
 
         def prepare_workspace(candidate_plan, *, tuning=False):
             nonlocal tuning_inputs
             if tuning:
                 if tuning_inputs is None:
-                    tuning_inputs = _capacity_tuning_inputs(
-                        seq_lens, block_table, kv_fused, self.max_keys
-                    )
-                lengths, table, pages = tuning_inputs
+                    tuning_inputs = _capacity_tuning_inputs(inputs, self.max_keys)
+                build_inputs = tuning_inputs
             else:
                 tuning_inputs = None
-                lengths, table, pages = seq_lens, block_table, kv_fused
                 # New pointers of one plan and layout rebind its template.
                 template_key = (id(candidate_plan), next_n, layout)
                 entry = self._templates.get(template_key)
-                if entry is not None and entry[0] is candidate_plan:
-                    return entry[1].rebind(q, weights, pages, lengths, table, out)
+                template = entry[1] if entry is not None else None
+                self._check_output(
+                    inputs,
+                    out,
+                    own_out=template._own_out if template is not None else None,
+                )
+                if template is not None:
+                    return template.rebind(inputs, out=out)
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError(
                         "run each input shape once eagerly before capture"
                     )
+                build_inputs = inputs.canonical_views()
             with use_tactic(requested, sampler=sampler_tactic):
                 workspace = DecodeSelectiveWorkspace(
-                    q,
-                    weights,
-                    pages,
-                    lengths,
-                    table,
+                    build_inputs,
                     page_size=self.page_size,
                     max_keys=self.max_keys,
                     next_n=next_n,
@@ -385,24 +436,24 @@ class PagedSelectiveTopK:
                     compression_ratio=self._compression_ratio,
                     max_batch_size=self.max_batch_size,
                     max_chunk_size=self.max_chunk_size,
-                    out=None if tuning else out,
+                    out=None,
                     deterministic=self.deterministic,
                     sort=self.sort,
                     return_topk_scores=self.return_topk_scores,
                 )
             if not tuning:
+                workspace.detach_inputs()
                 self._templates[template_key] = (candidate_plan, workspace)
                 # The step an eager run and a capture last published, shared
                 # by every binding of this workspace's scratch.
                 workspace.published_steps = [None, None]
+                self._cache_protected_ranges()
+                return workspace.rebind(inputs, out=out)
             return workspace
 
-        from flashinfer.experimental.attn_scores.selective_decode import (
-            DecodeSelectiveWorkspace,
-        )
-
         binding = (
-            *((t.data_ptr(), tuple(t.shape), tuple(t.stride())) for t in tensors),
+            layout,
+            tuple(t.data_ptr() for t in tensors),
             next_n,
             out is None,
             sampler_tactic,
@@ -411,15 +462,13 @@ class PagedSelectiveTopK:
         if requested is None and sampler_tactic is None:
             selected = self._tactic_workspace(
                 binding,
-                seq_lens,
-                block_table.shape[1],
-                kv_fused.shape[0],
+                inputs,
                 next_n,
                 prepare_workspace,
+                tensors,
             )
             if selected is not None:
-                self._last_workspace = selected
-                return self._launch(selected)
+                return self._launch(selected, out=out)
 
         # The selected sampler determines whether K2 needs a written range.
         plan_key = (batch, next_n, tactic_key, sampler_tactic)
@@ -460,18 +509,15 @@ class PagedSelectiveTopK:
                 )
         candidate_plan = self._candidate_plans[plan_key]
         mode = candidate_plan.dispatch
-        key = (
-            *binding[:-1],
-            (mode.global_pooled, mode.balanced_kv, mode.l2_raster),
-            tactic_key,
-        )
-        if key not in self._workspaces:
+        key = (binding, mode.global_pooled, mode.balanced_kv, mode.l2_raster)
+        selected = self._workspaces.get(key)
+        if selected is None:
             # During capture only a shape with a prepared template may bind.
-            self._workspaces[key] = prepare_workspace(candidate_plan)
-        self._last_workspace = self._workspaces[key]
-        return self._launch(self._last_workspace)
+            selected = prepare_workspace(candidate_plan)
+            self._workspaces.put(key, selected, tensors)
+        return self._launch(selected, out=out)
 
-    def _launch(self, workspace):
+    def _launch(self, workspace, *, out=None):
         """Run a layer; the step's first run of a workspace publishes bounds.
 
         That run launches the step's METADATA/BALANCE or publishes K1's inline
@@ -489,13 +535,26 @@ class PagedSelectiveTopK:
         output = workspace.run(step_metadata=stale)
         # A run that raises leaves the step unpublished.
         published[captured] = self._step
-        return output
+        self._record_last_workspace(workspace)
+        if out is None:
+            return output
+        return (out, output[1]) if self.return_topk_scores else out
 
     def _tactic_workspace(
-        self, binding, lengths, page_table_extent, num_pages, next_n, prepare_workspace
+        self,
+        binding,
+        inputs,
+        next_n,
+        prepare_workspace,
+        watched,
     ):
         bound = self._tactic_bindings.get(binding)
-        geometry = lengths.numel(), next_n, page_table_extent, num_pages
+        geometry = (
+            inputs.seq_lens.numel(),
+            next_n,
+            inputs.block_table.shape[1],
+            inputs.pages.shape[0],
+        )
         capturing = torch.cuda.is_current_stream_capturing()
         if capturing and (bound is not None or geometry not in self._tactic_selected):
             return bound
@@ -536,14 +595,18 @@ class PagedSelectiveTopK:
             index = runner.choose_index(tuner, self.device)
         self._tactic_selected[geometry] = index
         tactic_key, plan = offers[index].key(), plans[index]
-        key = (*binding, tactic_key)
-        if key not in self._workspaces:
-            self._workspaces[key] = prepare_workspace(plan)
-        state = self._workspaces[key]
+        key = (binding, tactic_key)
+        state = self._workspaces.get(key)
+        if state is None:
+            state = prepare_workspace(plan)
+            self._workspaces.put(key, state, watched)
         state.tactic = indices[index]
         state.shortlist_plan = plan
+        if state._template is not None:
+            state._template.tactic = indices[index]
+            state._template.shortlist_plan = plan
         self._candidate_plans[("shortlist", shape, tactic_key)] = plan
-        self._tactic_bindings[binding] = state
+        self._tactic_bindings.put(binding, state, watched)
         return state
 
     def _tactic_offers(self, batch, next_n, page_table_extent, num_pages):
@@ -621,7 +684,9 @@ class PagedSelectiveTopK:
         self._tactic_selected.clear()
         self._candidate_plans.clear()
         self._templates.clear()
-        self._last_workspace = None
+        self._cache_protected_ranges()
+        self._last_binding_ref = None
+        self._last_template = None
 
     @property
     def compression_ratio(self) -> int:
