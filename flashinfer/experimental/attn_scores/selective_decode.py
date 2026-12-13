@@ -1341,7 +1341,9 @@ class DecodeSelectiveWorkspace:
             assert candidates.dtype == torch.int64 and candidates.stride(1) == 1
             assert candidates.stride(0) % 2 == 0 and candidates.data_ptr() % 16 == 0
         if inline_balanced:
-            schedule = inline_candidate_schedule(seq_lens, l2_raster=l2_raster)
+            schedule = operands.view(
+                seq_lens, inline_candidate_schedule(seq_lens, l2_raster=l2_raster)
+            )
         elif global_pooled:
             from flashinfer.experimental.attn_scores.prims_ts.attn_score_decode import (
                 make_candidate_schedule,
