@@ -358,10 +358,10 @@ def bind_prefill_sampler_tactic(sampler_backend, requested, *, has_sample_config
 
     if sampler_backend == "cutedsl":
         return None
-    if sampler_backend == "primsts":
-        return SamplerTactic()
     if requested:
         return SamplerTactic(**dict(requested))
+    if sampler_backend == "primsts":
+        return SamplerTactic()
     if not has_sample_config or uses_reference_sampler():
         return None
     return active_sampler_tactic() or SamplerTactic()

@@ -468,17 +468,19 @@ class SelectedScores:
                 out[row, slot + pair * 8] = out.element_type(value)
 
 
-def bind_paged_scores(q, weights, pages, block_table, ready, ids, scores, sms, math_mode):
+def bind_paged_scores(operands, ready, ids, scores, sms, math_mode):
     """Bind FP8 score recomputation to the decode page table and output."""
+    inputs = operands.inputs
+    q, weights, pages = inputs.q, inputs.weights, inputs.pages
     page_size = pages.shape[1]
     pool = pages.reshape(pages.shape[0], -1)
     args = (
-        q.view(torch.int32).reshape(-1, 32),
-        pool.view(torch.int32),
+        operands.view(q, q.view(torch.int32).reshape(-1, 32)),
+        operands.view(pages, pool.view(torch.int32)),
         ids,
-        pool.view(torch.float32),
-        weights.reshape(-1, q.shape[-2]),
-        block_table,
+        operands.view(pages, pool.view(torch.float32)),
+        operands.view(weights, weights.reshape(-1, q.shape[-2])),
+        inputs.block_table,
         ids,
         ready,
         ids,

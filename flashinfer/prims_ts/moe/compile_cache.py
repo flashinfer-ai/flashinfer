@@ -106,7 +106,8 @@ def _kernel_source_files() -> tuple[str, ...]:
 
     The kernel and its ``cute.compile`` entry point live in ``batched_gemm``,
     whose generated code depends outside the package only on the CuTe-DSL
-    bootstrap in ``cutlass_dsl.py`` and the FP4 conversion helpers in
+    bootstrap in ``cutlass_dsl.py``, the barriers in ``pdl_resources.py``,
+    and the FP4 conversion helpers in
     ``flashinfer/cute_dsl/fp4_common.py``. The MoE adapters only choose the
     config and build the launch arguments, both of which are part of each
     kernel's name instead.
@@ -115,6 +116,7 @@ def _kernel_source_files() -> tuple[str, ...]:
     files = [
         *(root / "batched_gemm").rglob("*.py"),
         root / "cutlass_dsl.py",
+        root / "pdl_resources.py",
         root.parent / "cute_dsl" / "fp4_common.py",
     ]
     return tuple(sorted(str(path) for path in files))

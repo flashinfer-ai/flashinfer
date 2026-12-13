@@ -361,12 +361,13 @@ def _compile_with_cache(
     """Load a cached kernel without locking; compile a miss once under the kernel lock."""
     from flashinfer.jit.cute_dsl_core import (
         _compile_in_process,
+        cute_dsl_cache_disabled,
         build_and_load_cute_dsl_kernel,
     )
     from flashinfer.jit.core import MissingJITCacheError
 
     if identity is None:
-        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        if not cute_dsl_cache_disabled() and os.environ.get("FLASHINFER_DISABLE_JIT"):
             raise MissingJITCacheError(
                 "JIT compilation is disabled via FLASHINFER_DISABLE_JIT, "
                 "but the required kernel is not found in the JIT cache.",

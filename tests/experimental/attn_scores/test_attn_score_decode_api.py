@@ -17,9 +17,6 @@ from dataclasses import replace
 import pytest
 import torch
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.decode_queue_recovery import (
-    DecodeQueueRecovery,
-)
 from tests.experimental.attn_scores.attn_score_reference import (
     check_decode,
     decode_case,
@@ -203,6 +200,17 @@ def test_strict_math_selects_reference_keys(top_k, next_n, page_size):
         graph.replay()
         torch.cuda.synchronize()
         check_decode(indices, case, top_k)
+
+
+def test_query_and_page_pool_can_share_the_same_base_address():
+    case = decode_case([8192], 1, 8, page_size=64, max_keys=8192)
+    wrapper = make_wrapper(case, heads=8, max_keys=8192)
+    query = case.pool.flatten()[: case.q.numel()].view(case.q.dtype).view_as(case.q)
+    shared = replace(case, q=query)
+    check_decode(run_eager(wrapper, shared), shared, 512)
+    # Rebinding separates the query and pool while retaining both layouts.
+    independent = replace(case, pool=case.pool.clone())
+    check_decode(run_eager(wrapper, independent), independent, 512)
 
 
 def test_out_argument_is_filled_and_returned():
@@ -877,6 +885,10 @@ def test_one_wrapper_serves_a_graph_per_batch_shape():
 
 def test_collecting_another_recovery_workspace_during_capture():
     """Cyclic GC can retire an unused wrapper while an unrelated graph captures."""
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.decode_queue_recovery import (
+        DecodeQueueRecovery,
+    )
+
     (case,) = layer_cases(1, ragged_lengths(8, TEST_KEYS, 95), 1)
     # Plan and build the captured wrapper eagerly: new shapes cannot be planned
     # during capture, and workspace construction drains the retirement queue.
@@ -886,6 +898,8 @@ def test_collecting_another_recovery_workspace_during_capture():
     retired = make_wrapper(case, heads=8, max_keys=TEST_KEYS)
     check_decode(run_eager(retired, case), case, 512)
     reference = weakref.ref(retired)
+    # Release unrelated CUDA graphs before isolating the retirement cycle.
+    gc.collect()
     # Stop automatic cyclic GC so collection happens only where the test says.
     gc_was_enabled = gc.isenabled()
     gc.disable()
@@ -907,7 +921,9 @@ def test_collecting_another_recovery_workspace_during_capture():
     finally:
         # Discard the graph before clear_pools, which drains the retired scratch.
         del graph
-        wrapper.clear_pools()
-        if gc_was_enabled:
-            gc.enable()
+        try:
+            wrapper.clear_pools()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
     assert not DecodeQueueRecovery._retired.get(case.q.device)

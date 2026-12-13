@@ -1135,6 +1135,37 @@ class _InputView:
         return view.set_(storage, index, self.shape, self.stride)
 
 
+class _DecodeOperands:
+    """Track which caller tensor supplies each launch argument during construction."""
+
+    def __init__(self, inputs: DecodeInputs):
+        self.inputs = inputs
+        # Inputs may share storage, even at the same byte offset.
+        self._sources = {t: name for name, t in inputs.named_tensors()}
+
+    def view(self, source: torch.Tensor, view: torch.Tensor) -> torch.Tensor:
+        self._sources[view] = self._sources[source]
+        return view
+
+    def describe(self, tensor: torch.Tensor) -> _InputView | None:
+        from ._topk_runtime import _byte_range
+
+        source = self._sources.get(tensor)
+        if source is None:
+            return None
+        low, high = _byte_range(getattr(self.inputs, source))
+        begin, end = _byte_range(tensor)
+        if not low <= begin <= end <= high:
+            raise ValueError("an input view extends past its input")
+        return _InputView(
+            source=source,
+            byte_offset=begin - low,
+            dtype=tensor.dtype,
+            shape=tuple(tensor.shape),
+            stride=tuple(tensor.stride()),
+        )
+
+
 class DecodeSelectiveWorkspace:
     """Own stage buffers and queued recovery for one bound set of inputs."""
 
@@ -1236,6 +1267,7 @@ class DecodeSelectiveWorkspace:
             plan.query_tiles,
             plan.split_kv,
         )
+        self.candidate_plan = plan
         self.sampler_tactic = plan.sampler
         if self.sampler_tactic is None:
             self.sampler_tactic = _resolve_decode_plan_sampler(
@@ -1270,7 +1302,8 @@ class DecodeSelectiveWorkspace:
             > candidate.cfg.smem_capacity
         ):
             raise TacticRejected("balanced prefix exceeds the shared-memory budget")
-        self.inputs: DecodeInputs | None = inputs
+        operands = _DecodeOperands(inputs)
+        self._operands: _DecodeOperands | None = operands
         # Bindings without a caller out write this one.
         self._own_out = torch.empty((rows, top_k), device=device, dtype=torch.int32)
         self.out = self._own_out if out is None else out
@@ -1324,9 +1357,11 @@ class DecodeSelectiveWorkspace:
             )
         else:
             schedule = torch.empty((sms + 1, 2), device=device, dtype=torch.int32)
-        qview = q.view(torch.uint8).reshape(-1, 128, 1)
-        wview = weights.reshape(rows, heads)
-        pageview = pages.view(torch.uint8).reshape(pages.shape[0], -1)
+        qview = operands.view(q, q.view(torch.uint8).reshape(-1, 128, 1))
+        wview = operands.view(weights, weights.reshape(rows, heads))
+        pageview = operands.view(
+            pages, pages.view(torch.uint8).reshape(pages.shape[0], -1)
+        )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         options = f"--enable-tvm-ffi --gpu-arch {arch.name}"
 
@@ -1387,11 +1422,7 @@ class DecodeSelectiveWorkspace:
 
         self._request_recovery = next_n > 1
         self._recovery = DecodeQueueRecovery(
-            q=q,
-            weights=weights,
-            pages=pages,
-            seq_lens=seq_lens,
-            block_table=block_table,
+            operands=operands,
             starts=starts,
             ends=ends,
             thresholds=thresholds[:rows],
@@ -1691,15 +1722,7 @@ class DecodeSelectiveWorkspace:
             )
 
             score, args = bind_paged_scores(
-                q,
-                weights,
-                pages,
-                block_table,
-                score_ready,
-                self.out,
-                self.scores,
-                sms,
-                math_mode,
+                operands, score_ready, self.out, self.scores, sms, math_mode
             )
             post.append(("scores", score, args))
         self._post_stages = tuple(post)
@@ -1788,42 +1811,23 @@ class DecodeSelectiveWorkspace:
 
     def detach_inputs(self):
         """Keep scratch on the template and describe caller operands by layout."""
-        from ._topk_runtime import _byte_range
-
-        if self.inputs is None:
+        operands = self._operands
+        if operands is None:
             raise RuntimeError("workspace inputs are already detached")
-        self._input_layouts = self.inputs.layout()
-        names = {id(t): name for name, t in self.inputs.named_tensors()}
-        ranges = {name: _byte_range(t) for name, t in self.inputs.named_tensors()}
+        self._input_layouts = operands.inputs.layout()
         owned = {id(self._own_out): self._own_out}
 
         def describe(value):
             if not isinstance(value, torch.Tensor) or not value.numel():
                 return value
-            # Match direct arguments first. K4 also takes strided key and scale
-            # views into the fused pool, with offsets measured in bytes.
-            source = names.get(id(value))
-            begin, end = _byte_range(value)
-            if source is None:
-                for name, (low, high) in ranges.items():
-                    if low <= begin < high:
-                        if end > high:
-                            raise ValueError("an input view extends past its input")
-                        source = name
-                        break
-            if source is None:
-                owned[id(value)] = value
-                return value
-            return _InputView(
-                source=source,
-                byte_offset=begin - ranges[source][0],
-                dtype=value.dtype,
-                shape=tuple(value.shape),
-                stride=tuple(value.stride()),
-            )
+            view = operands.describe(value)
+            if view is not None:
+                return view
+            owned[id(value)] = value
+            return value
 
         self._map_launch_args(describe)
-        self.inputs = None
+        self._operands = None
         self.owned_tensors = tuple(owned.values())
 
     def rebind(self, inputs: DecodeInputs, *, out=None):

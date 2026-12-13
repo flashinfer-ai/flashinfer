@@ -822,12 +822,6 @@ class AttnScoreConfig:
             or self.stage_unroll % self.stream_stage_stride
         ):
             raise TacticRejected("stage_unroll must visit every KV stream")
-        if self.stage_unroll not in (1, 2, 3, 4, 6, 8) or (
-            self.stage_unroll % 3 == 0
-            and self.num_kv_stages % 3 != 0
-            and self.num_umma_stages % 3 != 0
-        ):
-            raise TacticRejected("stage_unroll must match a small structural group")
         if self.runtime_work_units:
             validate_decode_work_unit_geometry(self.tile_kv, self.unroll_tokens)
         available = min(self.tmem_columns, 512) // (
@@ -838,14 +832,6 @@ class AttnScoreConfig:
         if self.num_umma_stages > available:
             object.__setattr__(
                 self, "num_umma_stages", 1 << (available.bit_length() - 1)
-            )
-        if (
-            self.stage_unroll == 8
-            and max(self.kv_banks, self.accumulator_banks * self.stream_stage_stride)
-            < 8
-        ):
-            raise TacticRejected(
-                "eight unrolled stages require an eight-stage bank period"
             )
         if (
             self.num_scale_stages is not None
@@ -894,6 +880,21 @@ class AttnScoreConfig:
             raise TacticRejected(
                 f"pipeline rings and publication need {self.smem_bytes} shared bytes, "
                 f"exceeding the {self.smem_capacity}-byte SMEM budget"
+            )
+        # Ring fitting can shorten both bank periods. Validate the final depths.
+        if self.stage_unroll not in (1, 2, 3, 4, 6, 8) or (
+            self.stage_unroll % 3 == 0
+            and self.num_kv_stages % 3 != 0
+            and self.num_umma_stages % 3 != 0
+        ):
+            raise TacticRejected("stage_unroll must match a small structural group")
+        if (
+            self.stage_unroll == 8
+            and max(self.kv_banks, self.accumulator_banks * self.stream_stage_stride)
+            < 8
+        ):
+            raise TacticRejected(
+                "eight unrolled stages require an eight-stage bank period"
             )
         _ = self.variant_name
 
@@ -1256,11 +1257,7 @@ class AttnScoreConfig:
         """Resolved work assignment: sched_mode, or the layout's default."""
         if self.sched_mode is not None:
             return self.sched_mode
-        if self.epi_wg_kv == 1:
-            if self.kv_splits > 1:
-                return "clc"
-            return "grid_stride"
-        return "metadata"
+        return "clc" if self.kv_splits > 1 else "grid_stride"
 
     @property
     def prepared_sample_ranges(self) -> bool:
@@ -1874,7 +1871,7 @@ def validate_relu_alu_mask(
         raise TacticRejected("the ALU ReLU period must divide the head count")
 
 
-class ScaleLoadSmemBudgetError(ValueError):
+class ScaleLoadSmemBudgetError(TacticRejected):
     """The scale-load ring exceeds the shared-memory budget."""
 
 

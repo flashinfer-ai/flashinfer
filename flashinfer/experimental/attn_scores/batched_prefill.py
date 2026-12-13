@@ -65,8 +65,10 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
             raise ValueError("aligned candidate-block pool exceeds int32 indexing")
         if self._aligned_keys is None or self._aligned_keys.shape[0] < padded:
             # Bindings prepared earlier keep the smaller pool their engines use.
-            self._aligned_keys = keys.new_zeros((padded, 64))
-            self._aligned_scales = self._scales.new_zeros((padded, 4))
+            self._aligned_keys, self._aligned_scales = (
+                keys.new_zeros((padded, 64)),
+                self._scales.new_zeros((padded, 4)),
+            )
         # The kernels address K and scales through their base pointers, so the
         # pool-sized layouts stay dynamic and one compile serves every K binding.
         pool = (

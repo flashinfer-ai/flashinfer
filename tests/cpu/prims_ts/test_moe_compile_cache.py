@@ -14,6 +14,7 @@
 
 import contextlib
 import gc
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 import weakref
@@ -23,6 +24,12 @@ import torch
 
 from flashinfer.jit import cute_dsl_core
 from flashinfer.prims_ts.moe import compile_cache
+
+
+@pytest.mark.cpu_only
+def test_gemm_cache_tracks_pdl_barriers():
+    root = Path(compile_cache.__file__).resolve().parents[1]
+    assert str(root / "pdl_resources.py") in compile_cache._kernel_source_files()
 
 
 @pytest.mark.cpu_only

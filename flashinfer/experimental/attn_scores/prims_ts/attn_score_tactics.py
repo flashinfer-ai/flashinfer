@@ -602,16 +602,14 @@ def use_tactic(tactic=..., *, sampler=..., reference_sampler=...) -> Iterator[No
 
         if not isinstance(sampler, SamplerTactic):
             raise TypeError("expected SamplerTactic or None")
-        if reference_sampler is True:
-            raise TacticRejected("an explicit sampler requires the PrimsTS provider")
         reference = False
-    token = _ACTIVE.set(
-        (
-            candidate if tactic is ... else tactic,
-            sampling if sampler is ... else sampler,
-            reference if reference_sampler is ... else reference_sampler,
-        )
-    )
+    if sampler is not ...:
+        sampling = sampler
+    if reference_sampler is not ...:
+        reference = reference_sampler
+    if sampling is not None and reference:
+        raise TacticRejected("an explicit sampler requires the PrimsTS provider")
+    token = _ACTIVE.set((candidate if tactic is ... else tactic, sampling, reference))
     try:
         yield
     finally:

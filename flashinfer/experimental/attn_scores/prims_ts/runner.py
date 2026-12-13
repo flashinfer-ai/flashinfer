@@ -148,10 +148,12 @@ class PrimsTsAttnScoreRunner(TunableRunner):
                     self.tuning_config,
                     inputs=inputs,
                 )
-                return max(index, 0) if hit else 0
-            _, index = tuner.choose_one(
-                self.operation_name, [self], self.tuning_config, inputs
-            )
+                if not hit:
+                    return 0
+            else:
+                _, index = tuner.choose_one(
+                    self.operation_name, [self], self.tuning_config, inputs
+                )
             return index if 0 <= index < len(self.tactics) else 0
         finally:
             self.close()

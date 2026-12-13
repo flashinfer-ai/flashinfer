@@ -435,7 +435,9 @@ class _CapacityStepInputs:
             if prefix_copies is not None
             else self._prefix_copies(qo_indptr, kv_indptr)
         )
-        in_place = self.reads_prefixes_in_place(qo_indptr)
+        # DLPack and pointer-based staging both expose raw storage.
+        needs_copy = qo_indptr.is_neg() or kv_indptr.is_neg()
+        in_place = self.reads_prefixes_in_place(qo_indptr) and not needs_copy
         if in_place:
             copies = ()
         step_shape = (num_query_rows, qo_indptr.numel() - 1)
@@ -444,7 +446,7 @@ class _CapacityStepInputs:
             capturing
             and copies
             and self._stage_prefixes is not None
-            and not (qo_indptr.is_neg() or kv_indptr.is_neg())
+            and not needs_copy
             and (
                 qo_indptr.data_ptr() != self.qo_indptr.data_ptr()
                 or kv_indptr.data_ptr() != self.kv_indptr.data_ptr()

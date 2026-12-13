@@ -223,6 +223,8 @@ class ThrowawayTopK:
         )
         self.resolved_backend = backend
         use_banked = self._prims_banked_candidates = backend == "primsts"
+        if use_banked and (_filter_config or {}).get("publish_blocks"):
+            raise ValueError("PrimsTS does not support candidate block publication")
         # The CuTe DSL backend stores every key for short domains. Native
         # H32/K2048 block-scaled inputs use sampling to limit FP32 candidate
         # reads. PrimsTS always samples.

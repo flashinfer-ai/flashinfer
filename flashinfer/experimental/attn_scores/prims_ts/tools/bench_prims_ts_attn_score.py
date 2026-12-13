@@ -163,6 +163,7 @@ from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
     resolved_kernel_names,
     serving_key,
     shortlist,
+    use_probe_table,
 )
 from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
     AttnScoreTactic,
@@ -519,6 +520,7 @@ class ConfigSweep:
 
     def combos(self, args):
         """Per-arm copies of ``args``, one per combination, in product order."""
+        _check_arm_count(math.prod(len(values) for _, _, values in self.entries))
         combos = []
         for combo in itertools.product(*(values for _, _, values in self.entries)):
             arm = copy.copy(args)
@@ -576,12 +578,16 @@ def _arm_combos(args):
 DISPATCH = "Dispatch"
 
 
-def _label_arms(combos):
-    if len(combos) > len(string.ascii_uppercase):
+def _check_arm_count(count):
+    if count > len(string.ascii_uppercase):
         raise ValueError(
-            f"config: {len(combos)} arms exceed 26 (A-Z); sweep larger grids with "
+            f"config: {count} arms exceed 26 (A-Z); sweep larger grids with "
             "python -m flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score"
         )
+
+
+def _label_arms(combos):
+    _check_arm_count(len(combos))
     return dict(zip(string.ascii_uppercase, combos, strict=False))
 
 
@@ -1020,6 +1026,8 @@ class ConfigResolver:
                     f"k2.{field}: use --{field.replace('_', '-')} to change the input contract"
                 )
             setattr(args, field, value)
+            if field == "kv_per_work_item":
+                args.requested_kv_per_work_item = value
             if value is None:
                 args._auto_fields.add(field)
 
@@ -1844,13 +1852,12 @@ class CandidateOracle:
             self.layouts[key] = contexts, allowed, required
         return self.layouts[key]
 
-    def check(self, cfg, thresholds, values, counts, work_item):
+    def check(self, cfg, thresholds, values, counts, work_item, *, capacity):
         """Check every candidate row of one replay in batches; returns row evidence.
 
         ``work_item`` is the arm's resolved K2 work-item length; arms of one
         sweep share this oracle but not their stage unroll.
         """
-        capacity = self.args.capacity
         self.bind(thresholds)
         contexts, allowed_counts, required_counts = self.layout(
             cfg, capacity, work_item
@@ -3132,7 +3139,12 @@ class CandidateScorer(PreparedScorer):
         self._launch()
         torch.cuda.synchronize()
         first_check = oracle.check(
-            cfg, thresholds, values, counts, args.kv_per_work_item
+            cfg,
+            thresholds,
+            values,
+            counts,
+            args.kv_per_work_item,
+            capacity=args.capacity,
         )
 
         self.cfg, self.values, self.counts = cfg, values, counts
@@ -3177,7 +3189,12 @@ class CandidateScorer(PreparedScorer):
         self.graph.replay()
         torch.cuda.synchronize()
         return self.oracle.check(
-            self.cfg, self.thresholds, self.values, self.counts, self.work_item
+            self.cfg,
+            self.thresholds,
+            self.values,
+            self.counts,
+            self.work_item,
+            capacity=self.args.capacity,
         )
 
     def report(self, median_ms, samples_ms):
@@ -4105,6 +4122,8 @@ def validate_sample(args, *, gpu):
         raise ValueError(
             "compare-cutedsl requires prefill; decode has no CuTeDSL sampler"
         )
+    if _phase(args) == "prefill" and args.batch != 1:
+        raise ValueError("prefill sampler requires batch=1")
     if _phase(args) == "prefill" and args.max_kv_len is not None:
         raise ValueError("max-kv-len is for paged decode")
     if args.head_dim != 128:
@@ -4965,9 +4984,7 @@ def prepare_public_chain(workload, *, enabled, cache=None):
 def _details(owner, paged):
     if paged:
         state = owner._last_workspace
-        plan = getattr(state, "shortlist_plan", None)
-        if plan is None:
-            plan = next(reversed(owner._candidate_plans.values()))
+        plan = state.candidate_plan
         index = getattr(state, "tactic", 0)
         return dict(
             tactic=index,
@@ -5065,8 +5082,16 @@ def _table_digest():
     ).hexdigest()
 
 
-def run_public_chain(args):
+def _reserve_output(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as output:
+        output.write('{"status": "starting"}\n')
+
+
+def run_public_chain(args, *, table_sha256=None):
     """Tune before capture, then time the deterministic public chain."""
+    if args.output:
+        _reserve_output(args.output)
     workload = _Workload(args)
     choices = {"Tuned" if args.autotune else "Top": args.autotune}
     if args.compare_top and args.autotune:
@@ -5125,7 +5150,7 @@ def run_public_chain(args):
         source=source_identity(script=Path(BENCH_CLI)),
         status="pass" if ok else "failed",
         scorer=f"{workload.phase}-public-chain",
-        table_sha256=_table_digest(),
+        table_sha256=table_sha256 or _table_digest(),
         workload=dict(
             arch="sm_%d%da" % torch.cuda.get_device_capability(workload.device),
             num_sms=torch.cuda.get_device_properties(
@@ -5184,6 +5209,17 @@ def run_public_chain(args):
     return result
 
 
+def normalize_workload(cell):
+    """Use the same exact-shape defaults for probing and ranking."""
+    workload = {"head_dim": 128, "compression_ratio": 4, **cell}
+    if workload["phase"] == "decode":
+        workload.setdefault("page_size", 64)
+        workload.setdefault("next_n", workload.get("query_rows", 1))
+    else:
+        workload.update(page_size=None, next_n=None)
+    return workload
+
+
 def run_tune_plan(args):
     """Measure exact bindings from the tuner plan with fresh winner state."""
     from flashinfer.autotuner import AutoTuner
@@ -5199,7 +5235,10 @@ def run_tune_plan(args):
         )
     if args.list_config:
         raise ValueError("--tune-plan measures on CUDA")
-    workloads = json.loads(args.tune_plan.read_text())["cells"]
+    workloads = [
+        normalize_workload(cell)
+        for cell in json.loads(args.tune_plan.read_text())["cells"]
+    ]
     args.output.mkdir(parents=True, exist_ok=True)
     tuner = AutoTuner.get()
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -5218,26 +5257,34 @@ def run_tune_plan(args):
         config.batch = workload["batch"]
         config.query_rows = workload["query_rows"]
         config.num_heads = workload["num_heads"]
-        config.head_dim = workload.get("head_dim", 128)
+        config.head_dim = workload["head_dim"]
         config.kv_len = workload["max_keys"]
         config.max_kv_len = None
-        config.page_size = workload.get("page_size", 64)
-        config.compression_ratio = workload.get("compression_ratio", 4)
+        config.page_size = workload["page_size"] or 0
+        config.compression_ratio = workload["compression_ratio"]
         config.math_mode = workload["math_mode"]
         config.top_k = workload["top_k"]
         config.output = args.output / f"cell-{index:04d}.json"
         validate_args(config, gpu=True)
         configurations.append((workload, config))
 
-    for index, (workload, config) in enumerate(configurations, 1):
-        if config.output.is_file():
-            raise ValueError(f"{config.output}: choose a fresh output directory")
-        print(f"[{index}/{len(configurations)}] {workload}", flush=True)
-        tuner.clear_cache()
-        try:
-            run_public_chain(config)
-        finally:
+    if args.probe_table is None:
+        table, digest = None, _table_digest()
+    else:
+        raw = args.probe_table.read_bytes()
+        table, digest = (
+            parse_shortlists(json.loads(raw)),
+            hashlib.sha256(raw).hexdigest(),
+        )
+
+    with use_probe_table(table):
+        for index, (workload, config) in enumerate(configurations, 1):
+            print(f"[{index}/{len(configurations)}] {workload}", flush=True)
             tuner.clear_cache()
+            try:
+                run_public_chain(config, table_sha256=digest)
+            finally:
+                tuner.clear_cache()
 
 
 def _timing_plan(arm, cfg):
@@ -5725,6 +5772,11 @@ def parser():
         help="Chain mode: check the oracle and poisoned candidate replay without timing.",
     )
     tuning.add_argument(
+        "--probe-table",
+        type=Path,
+        help="Use a temporary shortlist table for this tune plan only.",
+    )
+    tuning.add_argument(
         "--tune-plan",
         type=Path,
         help="Measure exact workloads from a tuner plan in chain mode.",
@@ -5904,6 +5956,8 @@ def main():
     cli = parser()
     args = cli.parse_args()
     try:
+        if args.probe_table is not None and args.tune_plan is None:
+            raise ValueError("--probe-table requires --tune-plan")
         if args.tune_plan is not None:
             _run_with_l2_policy(args, run_tune_plan)
             return
@@ -5925,7 +5979,7 @@ def main():
                 args, args.preview_shape_cells, offers=offers
             )
             if args.output:
-                args.output.parent.mkdir(parents=True, exist_ok=True)
+                _reserve_output(args.output)
                 _save_result(args.output, preview)
             print(json.dumps(preview, indent=2))
             return
@@ -5948,9 +6002,7 @@ def main():
                 (list_sample_config if args.kernel == "sample" else list_config)(args)
             return
         if args.kernel == "candidate" and args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("x") as output:
-                output.write('{"status": "starting"}\n')
+            _reserve_output(args.output)
         runners = {
             "candidate": run_candidate,
             "sample": run_sample,

@@ -144,8 +144,9 @@ class AlignBlockKeys:
 
     @cute.jit
     def __call__(self, args, stream: cuda.CUstream):
+        blocks = min(self.blocks, cute.ceil_div(args[1].shape[0], 64))
         self.kernel(*args).launch(
-            grid=(args[0].shape[0] - 1, self.blocks, 1),
+            grid=(args[0].shape[0] - 1, blocks, 1),
             block=(256, 1, 1),
             stream=stream,
         )
@@ -178,4 +179,4 @@ class AlignBlockKeys:
             row = tile * 64 + tid
             if tid < 64 and row < count:
                 packed_scales[dst + row] = scales[first + row]
-            tile += self.blocks
+            tile += cute.arch.grid_dim()[1]

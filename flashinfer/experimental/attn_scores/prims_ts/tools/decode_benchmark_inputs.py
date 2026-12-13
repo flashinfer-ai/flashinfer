@@ -17,6 +17,7 @@
 import inspect
 import math
 import os
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 
@@ -158,6 +159,17 @@ def build_decode_inputs(
     )
 
 
+@dataclass(frozen=True)
+class _DecodeCapture:
+    """Keep a graph's wrapper and its launch together without retaining the route."""
+
+    owner: object
+    launch: Callable
+
+    def __call__(self):
+        return self.launch()
+
+
 @dataclass
 class DecodeRoute:
     owner: object
@@ -172,6 +184,7 @@ class DecodeRoute:
     layer_capture_factory: object = None
     layer_owner: object = None
     layer_publish: object = None
+    timed_owner: object = None
 
     def replay(self):
         self.graph.replay()
@@ -384,6 +397,7 @@ def build_decode_public_route(
             math_mode=math_mode,
             wrapper_factory=wrapper_factory,
             plan_autotune=plan_autotune,
+            overrides=overrides,
         )
     route.identity["requested_config"] = tactic_overrides or {}
     publish_observed_config(route.identity, configs)
@@ -398,6 +412,7 @@ def _build_decode_public_route(
     math_mode="relu_fast",
     wrapper_factory=None,
     plan_autotune=None,
+    overrides=None,
 ):
     """Prepare the public API, including recovery; each graph gets its own wrapper."""
     if wrapper_factory is None:
@@ -423,8 +438,6 @@ def _build_decode_public_route(
         return made
 
     wrapper = make_wrapper()
-    # Keep each graph's wrapper alive with the route.
-    graph_wrappers = [wrapper]
 
     def run(owner=wrapper, *, destination=None):
         return owner.run(
@@ -443,8 +456,23 @@ def _build_decode_public_route(
     )
 
     bound_workspace = getattr(wrapper, "_last_workspace", None)
-    choice = getattr(bound_workspace, "tactic", None)
-    plan = getattr(bound_workspace, "shortlist_plan", None)
+
+    def resolved_plan(workspace):
+        return getattr(workspace, "candidate_plan", None) or getattr(
+            workspace, "shortlist_plan", None
+        )
+
+    def capture_identity(workspace):
+        selected = resolved_plan(workspace)
+        return (
+            getattr(workspace, "tactic", None),
+            getattr(workspace, "sampler_tactic", None),
+            getattr(workspace, "metadata_mode", None),
+            decode_plan_config(selected) if selected is not None else None,
+        )
+
+    plan = resolved_plan(bound_workspace)
+    expected = capture_identity(bound_workspace)
     kernels = resolved_kernel_names(
         k1=getattr(bound_workspace, "_sampler_variant", None),
         k2=None if plan is None else plan.kernel.cfg,
@@ -452,20 +480,21 @@ def _build_decode_public_route(
     )
     graph = _capture_route(run)
 
-    def prepare_capture():
+    def prepare_graph():
         # Give each caller graph its own wrapper while retaining the route's
         # checked output buffer.
-        owner = make_wrapper()
-        graph_wrappers.append(owner)
-
         def capture():
             return run(owner, destination=output)
 
-        with public_chain_autotune(False if plan_autotune is False else None):
-            capture()
+        with tactic_scope(overrides or {}):
+            owner = make_wrapper()
+            with public_chain_autotune(False if plan_autotune is False else None):
+                capture()
+        workspace = getattr(owner, "_last_workspace", None)
+        if capture_identity(workspace) != expected:
+            raise RuntimeError("timing graph resolved a different decode tactic")
         torch.cuda.synchronize()
-        route.status = getattr(owner, "status", None)
-        return capture
+        return _DecodeCapture(owner, capture)
 
     def layer_call(binding):
         # Older source trees publish METADATA in every run.
@@ -477,10 +506,9 @@ def _build_decode_public_route(
         return lambda: binding.run(step_metadata=False)
 
     def prepare_layer_capture():
-        capture = prepare_capture()
-        return (
-            layer_call(getattr(graph_wrappers[-1], "_last_workspace", None)) or capture
-        )
+        capture = prepare_graph()
+        layer = layer_call(getattr(capture.owner, "_last_workspace", None))
+        return replace(capture, launch=layer) if layer is not None else capture
 
     route = DecodeRoute(
         wrapper,
@@ -490,7 +518,7 @@ def _build_decode_public_route(
             **source_identity(),
             "route": "public_paged_selective",
             "dispatch_source": "table",
-            "tactic": choice,
+            "tactic": getattr(bound_workspace, "tactic", None),
             "kernel_names": kernels,
             "autotune": plan_autotune,
             "autotune_profiling": profiling,
@@ -503,14 +531,13 @@ def _build_decode_public_route(
         },
         getattr(wrapper, "status", None),
         capture=run,
-        capture_factory=prepare_capture,
+        capture_factory=prepare_graph,
         layer_capture_factory=prepare_layer_capture,
     )
-    route.graph_wrappers = graph_wrappers
     if layer_call(bound_workspace) is not None:
         # Recovery binds a workspace to one caller graph; this graph gets its own.
-        publish = prepare_capture()
-        layer_owner = graph_wrappers[-1]
+        publish = prepare_graph()
+        layer_owner = publish.owner
         route.layer_owner = layer_owner
 
         def publish_layer():
@@ -544,12 +571,11 @@ def check_decode_routes(
     ends = inputs.row_lengths()
     references = list(_decode_reference_rows(inputs, ends))
 
-    def verify_output(name, route):
+    def verify_output(name, route, owner):
         torch.cuda.synchronize()
-        if route.status is not None and bool(route.status.any()):
-            raise AssertionError(
-                f"{name}: paged validation status {route.status.tolist()}"
-            )
+        status = getattr(owner, "status", route.status)
+        if status is not None and bool(status.any()):
+            raise AssertionError(f"{name}: paged validation status {status.tolist()}")
         ties = 0
         for row, (request, query, reference) in enumerate(references):
             result = check_topk_equivalence(
@@ -578,7 +604,7 @@ def check_decode_routes(
                 route.output.fill_(-2)
                 poison(owner)
                 replay()
-                ties += verify_output(label, route)
+                ties += verify_output(label, route, owner)
             return ties
 
         result = dict(
@@ -599,7 +625,9 @@ def check_decode_routes(
             )
         if timed_graphs and name in timed_graphs:
             result["batch_tie_rows"] = check_replays(
-                f"{name} (timed batch)", timed_graphs[name].replay, None
+                f"{name} (timed batch)",
+                timed_graphs[name].replay,
+                getattr(route, "timed_owner", None),
             )
         return result
 
@@ -734,6 +762,8 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
         for role, route in routes.items():
             capture = capture_call(route)
             if capture is not None:
+                # Older source trees return a bare callable and retain their own wrappers.
+                route.timed_owner = getattr(capture, "owner", None)
                 timed_graphs[role] = _capture_replays(capture, args.replay_batch)
         comparison = natural_comparison(
             timed,

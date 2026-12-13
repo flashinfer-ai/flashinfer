@@ -190,17 +190,31 @@ def _summarize(samples: list[float]) -> dict[str, float]:
     }
 
 
+@contextmanager
+def atomic_output(path):
+    """Publish a complete file and discard failed writes."""
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as temporary:
+            pending = Path(temporary.name)
+            yield temporary
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        if path.exists():
+            pending.chmod(path.stat().st_mode)
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
 def _save_result(path, result):
     """Atomically replace this invocation's already-reserved output file."""
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False
-    ) as temporary:
-        json.dump(result, temporary, indent=2, allow_nan=False)
-        temporary.write("\n")
-        temporary.flush()
-        os.fsync(temporary.fileno())
-        temporary_path = temporary.name
-    os.replace(temporary_path, path)
+    with atomic_output(path) as stream:
+        json.dump(result, stream, indent=2, allow_nan=False)
+        stream.write("\n")
 
 
 class _ProgressFormatter(logging.Formatter):
@@ -648,8 +662,10 @@ def _aggregate_decode_rows(strata):
             step_comparison = _aggregate_comparisons(
                 [left["step_comparison"], right["step_comparison"]]
             )
+        status = full_check_status((left, right))
         combined = {
             **left,
+            "status": status,
             "comparison": comparison,
             **(
                 {"step_comparison": step_comparison}
@@ -658,6 +674,7 @@ def _aggregate_decode_rows(strata):
             ),
             "construction_order": "both",
             "raw_strata": [0, 1],
+            "full_mismatch": status == "full_mismatch",
         }
         if "full_gvr2" in left:
             pair = comparison["pairs"]["ab"]
@@ -2584,6 +2601,9 @@ def run_api_strata(argv, args, *, script):
         result = {key: value for key, value in strata[0].items() if key != "rows"}
         result["construction_strata"] = strata
         result["rows"] = _aggregate_decode_rows(strata)
+        result["status"] = full_check_status(
+            result["rows"], unchecked=any(s["status"] == "unchecked" for s in strata)
+        )
         return result
     except BaseException:
         _LOG.error("construction-order outputs: %s", directory)
