@@ -219,20 +219,21 @@ def autotune_bf16_nvfp4_mega_moe(
             raise ValueError(
                 f"y must be contiguous CUDA bfloat16 with shape ({n}, {cfg.hidden})"
             )
+        fc1_alpha, fc2_alpha, fc1_norm_const = symm_buffer._resolved_epilogue_tensors()
         inputs = MegaMoEBf16Nvfp4Inputs(
             symm_buffer.x,
             symm_buffer.topk_idx,
             symm_buffer.topk_weights,
             transformed_l1[0],
             transformed_l1[1],
-            symm_buffer.fc1_alpha,
+            fc1_alpha,
             transformed_l2[0],
             transformed_l2[1],
-            symm_buffer.fc2_alpha,
+            fc2_alpha,
             symm_buffer.kernel_combine_output,
             None if current.in_kernel_fc2_reduce else y,
             symm_buffer._staging_inputs,
-            symm_buffer.fc1_norm_const if symm_buffer._use_fc1_norm_const else None,
+            fc1_norm_const,
         )
         # Compilation and argument conversion are local. Every EP rank agrees
         # on their success before the first eager communication-kernel launch.

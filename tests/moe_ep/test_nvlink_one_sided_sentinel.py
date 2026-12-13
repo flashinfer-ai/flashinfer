@@ -250,7 +250,9 @@ def _planted_defect(monkeypatch):
     _use_planted_defect(monkeypatch.setattr)
 
 
-multi_rank = pytest.mark.gpu_2  # tests/conftest.py skips it without a launcher
+multi_rank = pytest.mark.gpu_resources(
+    count=4, launcher="torchrun", ranks=4, nodes=(1, 4)
+)
 
 
 def _supported() -> str:
@@ -1517,6 +1519,20 @@ _LAYOUT = SimpleNamespace(
     SENTINEL_FORMAT_NVFP4=3,
 )
 Row = one_sided._SentinelRow
+
+
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+def test_two_rank_protocol_switching(group):
+    if group.world != 2:
+        pytest.skip("requires torchrun with exactly 2 ranks")
+    test_protocol_switching(group)
+
+
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+def test_two_rank_cuda_graph_replay(group):
+    if group.world != 2:
+        pytest.skip("requires torchrun with exactly 2 ranks")
+    test_cuda_graph_replay(group, "bf16")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="loads the kernel module")

@@ -14,8 +14,11 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.nvfp4_policy import (
     validate_nvfp4_kperm,
 )
 from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
+    _fused_default_table,
+    _has_shared_default,
     _row_tile_variants,
     _row_tiled,
+    _table_key,
     hopper_mxfp4_candidates,
     normalize_mxfp4_optimization_tactic,
     resolve_mxfp4_tactic_optimizations,
@@ -24,6 +27,7 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.nvfp4_candidate_data import (
     NVFP4_SF0_CANDIDATE_SEEDS,
     _H200_REFERENCE,
     NVFP4_DEFAULT_TACTICS_BY_TOKENS,
+    NVFP4_EP8_OVERRIDES,
     NVFP4_SF0_DEFAULT_CORES_BY_TOKENS,
     NVFP4_SF2_CANDIDATE_SEEDS,
     _scale_ring_tactic,
@@ -198,6 +202,32 @@ def hopper_nvfp4_default_profile(
         routing_profile=routing_profile,
         kperm=kperm,
     )
+    overrides = NVFP4_EP8_OVERRIDES.get((hidden, intermediate, num_experts, num_topk))
+    if overrides is not None and world_size == 8 and kperm == 64:
+        table = _fused_default_table(
+            routing_profile,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_experts,
+            world_size=world_size,
+            num_topk=num_topk,
+        )
+        if table and not _has_shared_default(
+            max_tokens,
+            routing_profile,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_experts,
+            world_size=world_size,
+            num_topk=num_topk,
+        ):
+            key = _table_key(table, max_tokens)
+            return dict(
+                requested_tactic=normalize_hopper_nvfp4_tactic(
+                    dict(table[key], **overrides.get(key, {}))
+                ),
+                requested_config=dict(kperm=64, nvfp4_fc1_k256_overlap=False),
+            )
     if any(
         type(context[name]) is not type(value) or context[name] != value
         for name, value in _H200_REFERENCE.items()

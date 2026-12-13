@@ -203,6 +203,8 @@ jobs:
       CI_GPU_NAME: ${{ matrix.gpu_name }}
       MATRIX_KIND: ${{ matrix.kind }}
       TEST_SCRIPT: ${{ matrix.script }}
+      # single or multi on the bare-run H100 jobs; empty (runner default all) elsewhere.
+      GPU_MODE: ${{ matrix.gpu_mode }}
       # Empty for every lane except the experimental one. Quoted at the use site and
       # never interpolated into script text - it originates from the PR body.
       TEST_PATH_ARG: ${{ matrix.test_path }}
@@ -313,6 +315,11 @@ jobs:
             task_jit_run_tests_part[1-5].sh) LANE="${TEST_SCRIPT#task_jit_run_tests_}"; LANE="${LANE%.sh}" ;;
             *) LANE=all ;;
           esac
+          # The two H100 jobs compile different files and write concurrently, so
+          # each keeps its own seed; targeted H100 runs read the single-GPU one.
+          if [ "${MATRIX_KIND}" = "h100" ]; then
+            LANE="${GPU_MODE:-single}"
+          fi
           if [ -n "${S3_BUCKET}" ] && [ -n "${S3_REGION}" ]; then
             echo "CI_COMPILE_CACHE_S3_URL=https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/compile-cache/main" >> "${GITHUB_ENV}"
             echo "CI_COMPILE_CACHE_S3_LANE=${CI_GPU_NAME}/${LANE}" >> "${GITHUB_ENV}"
@@ -371,6 +378,9 @@ jobs:
           TEST_RUNNER_ARGS=()
           if [ "${MATRIX_KIND}" = "h100" ]; then
             TEST_RUNNER_ARGS+=(--workers-per-gpu 2)
+            if [ -n "${GPU_MODE}" ]; then
+              TEST_RUNNER_ARGS+=(--gpu-mode "${GPU_MODE}")
+            fi
             # The CPU Unittest lane runs tests/cpu on every run, so the H100
             # lane's tests/ collection leaves it out. ci/bash.sh appends its own
             # --ignore and forwards PYTEST_ADDOPTS into GPU containers.
@@ -515,7 +525,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           # Non-H100 names add the runner SM: A10G and T4 rows can run the same script.
-          name: junit-${{ (matrix.kind == 'h100' || matrix.kind == 'cpu') && matrix.kind || format('{0}-{1}', matrix.script, matrix.runner[4]) }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # The two bare-run H100 jobs add their GPU mode.
+          name: junit-${{ matrix.kind == 'h100' && format('h100-{0}', matrix.gpu_mode || 'all') || matrix.kind == 'cpu' && 'cpu' || format('{0}-{1}', matrix.script, matrix.runner[4]) }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             junit/**/*.xml
             junit/**/*.telemetry.json

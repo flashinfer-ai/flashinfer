@@ -38,6 +38,20 @@ from cutlass.experimental.task_scheduling.resources import (
     TileSchedulerConfig,
     WorkQueue,
 )
+from cutlass.experimental.task_scheduling.schedule_builder import (
+    ConditionalBlock,
+    DomainLoop,
+    Step,
+    WorkTileLoop,
+)
+from cutlass.experimental.task_scheduling.task import Task
+
+try:
+    from cutlass.experimental.task_scheduling.enums import SKIPPABLE
+except ImportError:  # CUTLASS DSL 4.7
+    from cutlass.experimental.task_scheduling.schedule_builder import BlockCondition
+
+    SKIPPABLE = BlockCondition.Skippable
 
 from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
     ActKind,
@@ -56,6 +70,7 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
 )
 from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
     _make_pipeline_configs,
+    _uses_clc_exit_cluster_barrier,
 )
 from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
     _runtime_config,
@@ -529,6 +544,10 @@ class _DummyProxyResource(MemoryResource):
     def consumer_work(self, stage_info):
         pass
 
+    @producer_work
+    def publish_smem_writes(self, stage_info):
+        pass
+
 
 def _res(name: str, **kwargs) -> MemoryResource:
     if name == "Proxy":
@@ -605,20 +624,101 @@ def test_fast_drain_work_queue_omits_smem_when_disabled(
     assert work_queue.get_smem_requirements() == []
 
 
-def _producer_aux_labels(schedule_list) -> list[str | None]:
+@pytest.fixture(autouse=True)
+def _record_captured_schedules(monkeypatch):
+    # CUTLASS DSL 4.7/4.8 Tasks lower the captured schedule tree into flat
+    # lists and drop it; keep it so every DSL is checked against the same tree.
+    init = Task.__init__
+
+    def recording_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._captured_schedule = kwargs["schedule"]
+
+    monkeypatch.setattr(Task, "__init__", recording_init)
+
+
+def _body(task) -> list:
+    return task._captured_schedule.body
+
+
+def _iter_nodes(nodes):
+    for node in nodes:
+        yield node
+        yield from _iter_nodes(getattr(node, "body", ()))
+
+
+def _steps(nodes) -> list[Step]:
+    return [node for node in _iter_nodes(nodes) if isinstance(node, Step)]
+
+
+def _nodes_of_type(task, node_type) -> list:
+    return [node for node in _iter_nodes(_body(task)) if isinstance(node, node_type)]
+
+
+def _work_tile_loop(task) -> WorkTileLoop:
+    (loop,) = _nodes_of_type(task, WorkTileLoop)
+    return loop
+
+
+def _skippable_steps(task) -> list[Step]:
     return [
-        label
-        for _resource, stage, _call_idx, *rest in schedule_list
-        for label in [rest[-1]]
-        if stage == ScheduleStage.ProducerAuxWork
+        step
+        for block in _nodes_of_type(task, ConditionalBlock)
+        if block.condition is SKIPPABLE
+        for step in _steps(block.body)
     ]
 
 
-def _all_producer_aux_labels(task) -> list[str | None]:
-    return (
-        _producer_aux_labels(task.head_schedule_list)
-        + _producer_aux_labels(task.loop_schedule_list)
-        + _producer_aux_labels(task.tail_schedule_list)
+def _k_tile_phases(task) -> tuple[list[Step], list[Step], list[Step]]:
+    """Steps before, inside, and after the task's first K-tile DomainLoop."""
+    head: list[Step] = []
+    loop: list[Step] = []
+    tail: list[Step] = []
+    current = head
+
+    def visit(nodes):
+        nonlocal current
+        for node in nodes:
+            if isinstance(node, DomainLoop) and current is head:
+                loop.extend(_steps(node.body))
+                current = tail
+            elif isinstance(node, Step):
+                current.append(node)
+            else:
+                visit(getattr(node, "body", ()))
+
+    visit(_body(task))
+    return head, loop, tail
+
+
+def _stages(steps, resource) -> list[ScheduleStage]:
+    return [step.schedule_stage for step in steps if step.memory_resource is resource]
+
+
+def _top_level_index(task, node) -> int:
+    return next(i for i, child in enumerate(_body(task)) if child is node)
+
+
+def _advance_on_acquire_pipeline_cfg() -> PipelineConfig:
+    return PipelineConfig.create_async_umma_pipeline_cfg(
+        num_stages=4,
+        producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, size=32),
+        consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, size=1),
+        cta_layout_vmnk=(2, 1, 1, 1),
+        advance_on_acquire=True,
+    )
+
+
+@pytest.mark.cpu_only
+def test_clc_exit_barrier_excludes_static_persistent_scheduler(monkeypatch):
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER", "1")
+    common = dict(cluster_dim_x=2, cluster_dim_y=1)
+
+    assert _uses_clc_exit_cluster_barrier(
+        make_config(tile_scheduler=int(TileScheduler.PERSISTENT), **common)
+    )
+    assert not _uses_clc_exit_cluster_barrier(
+        make_config(tile_scheduler=int(TileScheduler.STATIC_PERSISTENT), **common)
     )
 
 
@@ -639,7 +739,7 @@ def _cfg(**overrides) -> SimpleNamespace:
         "num_load_b_warps": 1,
         "load_b_task_regs": 24,
         "load_b_regs": 24,
-        "sync_regs": 24,
+        "sync_task_regs": 24,
         "is_rubin": False,
         "has_routed_sfs": True,
         "uses_ldgsts_routed_sfs": True,
@@ -860,24 +960,40 @@ def test_persistent_task_factories_build_captured_schedule_lists():
     ]
 
     assert len(tasks) == 17
+    assert all(_steps(_body(task)) for task in tasks)
+    assert _nodes_of_type(load_sfb, DomainLoop)[0].start == 0
+
+    load_a_body = _body(load_a)
+    load_a_loop_pos = _top_level_index(load_a, _work_tile_loop(load_a))
+    assert any(
+        step.memory_resource is pdl_wait
+        and step.schedule_stage == ScheduleStage.ConsumerWork
+        for step in _steps(load_a_body[:load_a_loop_pos])
+    )
+    assert any(
+        step.memory_resource is pdl_launch
+        and step.schedule_stage == ScheduleStage.ProducerWork
+        for step in _steps(load_a_body[load_a_loop_pos + 1 :])
+    )
+
     assert all(
-        task.head_schedule_list or task.loop_schedule_list or task.tail_schedule_list
+        _work_tile_loop(task).skip_if is BatchedGemmWorkQueue.should_skip_work_tile
         for task in tasks
     )
-    assert load_sfb.domain_start == 0
-    assert (id(pdl_wait), ScheduleStage.ConsumerWork, 0) in (
-        load_a.pre_work_loop_head_slots
+    assert any(
+        step.label == "compute_a_coords_head" for step in _skippable_steps(load_a)
     )
-    assert (id(pdl_launch), ScheduleStage.ProducerWork, 0) in (
-        load_a.post_work_loop_tail_slots
+    assert any(
+        step.memory_resource is work_throttle for step in _skippable_steps(workid)
     )
-    assert all(
-        task.skip_if is BatchedGemmWorkQueue.should_skip_work_tile for task in tasks
+    assert not any(
+        step.memory_resource is work_queue for step in _skippable_steps(load_a)
     )
-    assert load_a.skippable_head_slots
-    assert any(slot[0] == id(work_throttle) for slot in workid.skippable_tail_slots)
-    assert (id(work_queue), ScheduleStage.ConsumerWork, 0) not in (
-        load_a.skippable_tail_slots
+    assert any(
+        step.memory_resource is work_queue
+        and step.schedule_stage == ScheduleStage.ConsumerWork
+        for step in _work_tile_loop(load_a).body
+        if isinstance(step, Step)
     )
 
 
@@ -893,9 +1009,11 @@ def test_persistent_task_factories_omit_skip_when_early_exit_disabled():
         num_k_tiles=5,
     )
 
-    assert load_a.skip_if is None
-    assert load_a.skippable_head_slots == frozenset()
-    assert load_a.skippable_tail_slots == frozenset()
+    assert _work_tile_loop(load_a).skip_if is None
+    assert not any(
+        block.condition is SKIPPABLE
+        for block in _nodes_of_type(load_a, ConditionalBlock)
+    )
 
 
 @pytest.mark.cpu_only
@@ -911,8 +1029,9 @@ def test_mma_u2_uses_compiler_unroll_with_scalar_domain_step():
         num_k_tiles=12,
     )
 
-    assert mma.step == 1
-    assert mma.unroll == 2
+    assert [(loop.step, loop.unroll) for loop in _nodes_of_type(mma, DomainLoop)] == [
+        (1, 2)
+    ]
 
 
 @pytest.mark.cpu_only
@@ -987,14 +1106,9 @@ def test_load_a_try_acquire_is_per_k_tile():
         num_k_tiles=5,
     )
 
-    assert all(
-        stage != ScheduleStage.ProducerTryAcquire
-        for _, stage, *_ in load_a.head_schedule_list
-    )
-    assert any(
-        resource is smem_a and stage == ScheduleStage.ProducerTryAcquire
-        for resource, stage, *_ in load_a.loop_schedule_list
-    )
+    head, loop, _ = _k_tile_phases(load_a)
+    assert all(step.schedule_stage != ScheduleStage.ProducerTryAcquire for step in head)
+    assert ScheduleStage.ProducerTryAcquire in _stages(loop, smem_a)
 
 
 @pytest.mark.cpu_only
@@ -1006,11 +1120,13 @@ def test_non_cluster_routed_sf_ldgsts_schedules_pre_commit_hook(sm_arch):
     load_sfa = create_load_sfa_task(
         cfg, _res("GmemSfA"), smem_sfa, _work_queue(), num_k_tiles=5
     )
+
+    _, loop, _ = _k_tile_phases(load_sfa)
     has_drain = any(
-        entry[0] is smem_sfa
-        and entry[1] == ScheduleStage.ProducerAuxWork
-        and entry[-1] == "drain_loop"
-        for entry in load_sfa.loop_schedule_list
+        step.memory_resource is smem_sfa
+        and step.schedule_stage == ScheduleStage.ProducerAuxWork
+        and step.label == "drain_loop"
+        for step in loop
     )
     assert has_drain == (sm_arch in (100, 103))
 
@@ -1212,7 +1328,7 @@ def test_fused_operand_sf_schedule_matches_high_throughput_warp_layout(sm_arch):
         _res("GmemSfB"),
         _res(
             "SmemSfB",
-            pipeline_config=SimpleNamespace(advance_on_acquire=True),
+            pipeline_config=_advance_on_acquire_pipeline_cfg(),
             producer_commit_prefetch_depth=2,
         ),
         work_queue,
@@ -1260,8 +1376,18 @@ def test_fused_sf_copy_reserves_tmem_after_accumulator():
 def test_ts_async_umma_commit_uses_2sm_cluster_arrive():
     source = inspect.getsource(ts_pipeline.TSPipelineAsyncUmma.producer_commit)
 
-    assert "0xFEFFFFFF" in source
-    assert source.count("mbarrier.arrive.shared::cluster.b64") == 1
+    # The 2SM commit arrives on the even (pair-leader) rank's full barrier.
+    # CUTLASS DSL 4.8.0 clears the rank bit of the shared::cluster address in
+    # inline PTX; later DSLs pass the leader rank to the native arrive.
+    inline_ptx_form = (
+        "0xFEFFFFFF" in source
+        and source.count("mbarrier.arrive.shared::cluster.b64") == 1
+    )
+    leader_rank_form = (
+        "cta_rank & cutlass.Int32(-2)" in source
+        and source.count("self.sync_object_full.arrive(state.index, leader_rank") == 1
+    )
+    assert inline_ptx_form or leader_rank_form
 
 
 @pytest.mark.cpu_only
@@ -1285,6 +1411,7 @@ def test_ldgsts_sf_relay_commits_without_prefetch_throttle():
         cfg=cfg,
         pipeline_config=_make_pipeline_configs(cfg)["smem_sfb"],
         producer_commit_prefetch_depth=_ldgsts_sfb_producer_commit_prefetch_depth(cfg),
+        num_k_tiles=8,
         name="SmemSfB",
     )
     assert res.uses_async_load_pipeline
@@ -1311,6 +1438,7 @@ def test_ldgsts_sf_relay_commits_without_prefetch_throttle():
         producer_commit_prefetch_depth=_ldgsts_sfb_producer_commit_prefetch_depth(
             two_stage_cfg
         ),
+        num_k_tiles=8,
         name="SmemSfB",
     )
     assert two_stage_res.cp_async_wait_group_depth == 0
@@ -1344,27 +1472,78 @@ def test_ldgsts_sfb_relay_commits_each_load_without_drain():
     )
 
     assert not smem_sfb.pipeline_config.advance_on_acquire
-    entries = (
-        load_sfb.head_schedule_list
-        + load_sfb.loop_schedule_list
-        + load_sfb.tail_schedule_list
+    assert not any(
+        step.label in ("drain_loop", "drain_tail") for step in _steps(_body(load_sfb))
     )
-    assert not any(entry[-1] in ("drain_loop", "drain_tail") for entry in entries)
-    loop_entries = [
-        entry for entry in load_sfb.loop_schedule_list if entry[0] is smem_sfb
-    ]
-    assert [entry[1] for entry in loop_entries][-2:] == [
+    _, loop, _ = _k_tile_phases(load_sfb)
+    loop_steps = [step for step in loop if step.memory_resource is smem_sfb]
+    assert [step.schedule_stage for step in loop_steps][-2:] == [
         ScheduleStage.ProducerWork,
         ScheduleStage.ProducerCommit,
     ]
-    assert loop_entries[-2][-1] == "load_sfb_tile"
+    assert loop_steps[-2].label == "load_sfb_tile"
+
+
+@pytest.mark.cpu_only
+def test_ldgsts_sfb_advance_on_acquire_prefetches_head_and_drains_tail():
+    cfg = make_config(
+        umma_cta_count=2,
+        num_stages_smem_sfb=6,
+        route_act=int(RouteImpl.TMA),
+        route_sfs_act=int(RouteImpl.LDGSTS),
+        tile_scheduler=int(TileScheduler.PERSISTENT),
+        tile_n=128,
+        sf_layout_a=int(SfLayout.R128c4),
+        sf_layout_b=int(SfLayout.LINEAR),
+    )
+    smem_sfb = SmemSfLdgstsBResource(
+        name="SmemSfB",
+        cfg=cfg,
+        pipeline_config=_make_pipeline_configs(cfg)["smem_sfb"],
+        producer_commit_prefetch_depth=_ldgsts_sfb_producer_commit_prefetch_depth(cfg),
+        num_k_tiles=8,
+    )
+    load_sfb = create_load_sfb_task(
+        cfg,
+        _res("GmemSfB"),
+        smem_sfb,
+        _work_queue(),
+        num_k_tiles=8,
+    )
+
+    head, loop, tail = _k_tile_phases(load_sfb)
+    head_stages = _stages(head, smem_sfb)
+    loop_steps = [step for step in loop if step.memory_resource is smem_sfb]
+    tail_steps = [step for step in tail if step.memory_resource is smem_sfb]
+
+    assert head_stages.count(ScheduleStage.ProducerWork) == 3
+    assert ScheduleStage.ProducerCommit not in head_stages
+    assert [step.schedule_stage for step in loop_steps[:2]] == [
+        ScheduleStage.ProducerWork,
+        ScheduleStage.ProducerCommit,
+    ]
+    assert loop_steps[0].label == "drain_loop"
+    assert [step.schedule_stage for step in tail_steps] == [
+        ScheduleStage.ProducerWork,
+        ScheduleStage.ProducerCommit,
+        ScheduleStage.ProducerWork,
+        ScheduleStage.ProducerCommit,
+        ScheduleStage.ProducerWork,
+        ScheduleStage.ProducerCommit,
+    ]
+    assert [step.label for step in tail_steps[::2]] == ["drain_tail"] * 3
+    assert [step.constexpr_kwargs["prefetch_idx"] for step in tail_steps[::2]] == [
+        0,
+        1,
+        2,
+    ]
 
 
 @pytest.mark.cpu_only
 def test_ldgsts_sfa_prefetch_drains_tail_with_prefetch_ordinals():
     smem_sfa = _res(
         "SmemSfA",
-        pipeline_config=SimpleNamespace(advance_on_acquire=True),
+        pipeline_config=_advance_on_acquire_pipeline_cfg(),
         producer_commit_prefetch_depth=3,
     )
     load_sfa = create_load_sfa_task(
@@ -1375,12 +1554,15 @@ def test_ldgsts_sfa_prefetch_drains_tail_with_prefetch_ordinals():
         num_k_tiles=8,
     )
 
-    tail_entries = [
-        entry for entry in load_sfa.tail_schedule_list if entry[0] is smem_sfa
-    ]
+    _, _, tail = _k_tile_phases(load_sfa)
+    tail_steps = [step for step in tail if step.memory_resource is smem_sfa]
 
-    assert [entry[-1] for entry in tail_entries[::2]] == ["drain_tail"] * 3
-    assert [entry[2] for entry in tail_entries[::2]] == [0, 1, 2]
+    assert [step.label for step in tail_steps[::2]] == ["drain_tail"] * 3
+    assert [step.constexpr_kwargs["prefetch_idx"] for step in tail_steps[::2]] == [
+        0,
+        1,
+        2,
+    ]
 
 
 @pytest.mark.cpu_only
@@ -1448,53 +1630,45 @@ def test_combined_tmem_sfab_delays_commit_and_smem_release():
         num_k_tiles=4,
     )
 
-    head_entries = [
-        entry
-        for entry in copy_sfab.head_schedule_list
-        if entry[0] in {smem_sfa, smem_sfb, tmem_sfab}
-        and entry[1] != ScheduleStage.ConsumerAuxWork
-        and entry[1] != ScheduleStage.ProducerAuxWork
-    ]
-    loop_entries = [
-        entry
-        for entry in copy_sfab.loop_schedule_list
-        if entry[0] in {smem_sfa, smem_sfb, tmem_sfab}
-        and entry[1] != ScheduleStage.ConsumerAuxWork
-        and entry[1] != ScheduleStage.ProducerAuxWork
-    ]
-    tail_entries = [
-        entry
-        for entry in copy_sfab.tail_schedule_list
-        if entry[0] in {smem_sfa, smem_sfb, tmem_sfab}
-        and entry[1] != ScheduleStage.ConsumerAuxWork
-        and entry[1] != ScheduleStage.ProducerAuxWork
-    ]
+    def non_aux_stages(steps):
+        return [
+            step.schedule_stage
+            for step in steps
+            if any(
+                step.memory_resource is resource
+                for resource in (smem_sfa, smem_sfb, tmem_sfab)
+            )
+            and step.schedule_stage
+            not in (ScheduleStage.ConsumerAuxWork, ScheduleStage.ProducerAuxWork)
+        ]
 
-    assert (tmem_sfab, ScheduleStage.ProducerCommit) not in [
-        (entry[0], entry[1]) for entry in head_entries
-    ]
-    assert [entry[1] for entry in head_entries[:4]] == [
+    head, loop, tail = _k_tile_phases(copy_sfab)
+    head_stages = non_aux_stages(head)
+    loop_stages = non_aux_stages(loop)
+
+    assert ScheduleStage.ProducerCommit not in _stages(head, tmem_sfab)
+    assert head_stages[:4] == [
         ScheduleStage.ConsumerTryWait,
         ScheduleStage.ConsumerTryWait,
         ScheduleStage.ConsumerWait,
         ScheduleStage.ConsumerWait,
     ]
-    assert [entry[1] for entry in head_entries[-2:]] == [
+    assert head_stages[-2:] == [
         ScheduleStage.ProducerAcquire,
         ScheduleStage.ProducerWork,
     ]
-    assert [entry[1] for entry in loop_entries[:3]] == [
+    assert loop_stages[:3] == [
         ScheduleStage.ProducerCommit,
         ScheduleStage.ConsumerRelease,
         ScheduleStage.ConsumerRelease,
     ]
-    assert [entry[1] for entry in loop_entries[3:7]] == [
+    assert loop_stages[3:7] == [
         ScheduleStage.ConsumerTryWait,
         ScheduleStage.ConsumerTryWait,
         ScheduleStage.ConsumerWait,
         ScheduleStage.ConsumerWait,
     ]
-    assert [entry[1] for entry in tail_entries] == [
+    assert non_aux_stages(tail) == [
         ScheduleStage.ProducerCommit,
         ScheduleStage.ConsumerRelease,
         ScheduleStage.ConsumerRelease,

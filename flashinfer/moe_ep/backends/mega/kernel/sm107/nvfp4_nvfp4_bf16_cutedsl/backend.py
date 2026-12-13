@@ -56,6 +56,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(self, config: Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig) -> None:
         super().__init__(config)
@@ -422,15 +423,24 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         num_tokens = t.hidden_states.shape[0]
         capacity = workspace.x.shape[0]
         if num_tokens > 0:
+            from ..routing_staging import stage_packed_inputs, stage_routes
+
+            scales = t.scales
+            assert scales is not None
+            sf_cols = scales.shape[1]
+            if stage_packed_inputs(
+                t, workspace, scale_cols=sf_cols, eplb_routing=eplb_routing
+            ):
+                workspace.note_staged_tokens(num_tokens)
+                return
+
             workspace.x[:num_tokens].view(torch.uint8).copy_(
                 t.hidden_states.view(torch.uint8)
             )
-            sf_cols = t.scales.shape[1]
             workspace.x_sf[:num_tokens].view(torch.uint8).zero_()
             workspace.x_sf[:num_tokens, :sf_cols].view(torch.uint8).copy_(
-                t.scales.view(torch.uint8)
+                scales.view(torch.uint8)
             )
-            from ..routing_staging import stage_routes
 
             stage_routes(
                 t.topk_ids,
@@ -490,7 +500,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             sm107_block_scaled_mega_moe,
         )
 
-        if output is not None:
+        if output is not None and self._kernel_config.shared_expert is None:
             num_tokens = int(output.shape[0])
         else:
             num_tokens = workspace.staged_tokens()
@@ -498,6 +508,8 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 raise RuntimeError(
                     "compute() called before stage_inputs(); no token count is staged."
                 )
+            if output is not None:
+                num_tokens = min(num_tokens, int(output.shape[0]))
 
         from ..automatic import prepare_auto_configuration
 

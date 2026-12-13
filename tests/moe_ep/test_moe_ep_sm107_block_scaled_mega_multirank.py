@@ -7,7 +7,7 @@ Runs ONLY under its own torchrun invocation (``run_tests.sh mega_sm107``)::
 
     torchrun --nproc_per_node=4 -m pytest \
         tests/moe_ep/test_moe_ep_sm107_block_scaled_mega_multirank.py -v \
-        -m "gpu_2 and arch_rubin"
+        -m "gpu_resources and arch_rubin"
 
 Every rank builds the SAME global expert bank (fixed seed), the layer routes
 real cross-rank EP traffic over the NVLink symmetric heap, and each rank's
@@ -24,7 +24,9 @@ import os
 from dataclasses import replace
 
 import pytest
+
 import torch
+
 
 pytest.importorskip("flashinfer.moe_ep.shims.sm107.cutedsl_megamoe")
 
@@ -162,7 +164,6 @@ def _megakernel_config(quant_kind: str, **overrides):
     )
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("family", ["inference", "genphase"])
 @pytest.mark.parametrize("ikr,early", [(False, True), (False, False), (True, True)])
@@ -174,6 +175,7 @@ def _megakernel_config(quant_kind: str, **overrides):
     ]
     + [("nvfp4", situ, True) for situ in (False, True)],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_prequantized_situ_and_scaling_multirank(
     family, kind, situ, scaled, ikr, early
 ):
@@ -269,11 +271,11 @@ def test_prequantized_situ_and_scaling_multirank(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "mxfp4_mxfp8"]
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_prequantized_situ_pooled_graph_with_scaling(kind):
     import torch.distributed as dist
     from flashinfer.moe_ep import PrequantizedMoEWeights
@@ -444,6 +446,7 @@ def test_sm107_mega_kernels_are_registered():
 
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("quant_kind", ["mxfp8_e4m3", "mxfp8_e5m2", "nvfp4"])
+@pytest.mark.gpu_resources(count=1, architecture=107)
 def test_sm107_preprocess_mega_weights_from_bf16(quant_kind):
     _require_cuda()
     from flashinfer.moe_ep import (
@@ -478,7 +481,6 @@ def test_sm107_preprocess_mega_weights_from_bf16(quant_kind):
         assert fc2_sf.dtype == torch.float8_e8m0fnu
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "quant_kind, in_kernel_fc2_reduce, apply_routing_weights_before_fc2",
@@ -488,6 +490,7 @@ def test_sm107_preprocess_mega_weights_from_bf16(quant_kind):
         for ikr, early in ((False, True), (False, False), (True, True))
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_moe_ep_sm107_block_scaled_mega_multirank_torch_oracle(
     quant_kind, in_kernel_fc2_reduce, apply_routing_weights_before_fc2
 ):
@@ -570,10 +573,10 @@ def test_moe_ep_sm107_block_scaled_mega_multirank_torch_oracle(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2"])
 @pytest.mark.parametrize("variant", ["standard", "genphase"])
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_pooled_layers_graph_rebinds_weights_and_stream(kind, variant):
     import torch.distributed as dist
 
@@ -656,8 +659,8 @@ def test_sm107_pooled_layers_graph_rebinds_weights_and_stream(kind, variant):
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_mxfp4_k3_routed_expert_geometry_multirank():
     from tests.moe_ep.sm107_test_utils import run_mxfp4_k3_geometry
 
@@ -667,7 +670,6 @@ def test_mxfp4_k3_routed_expert_geometry_multirank():
     run_mxfp4_k3_geometry(rank, world)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "kind,variant,combine,early,ikr",
@@ -684,6 +686,7 @@ def test_mxfp4_k3_routed_expert_geometry_multirank():
         for early in (False, True)
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_masked_nonfinite_scores_pooled_graph(kind, variant, combine, early, ikr):
     import torch.distributed as dist
     from tests.moe_ep.sm107_test_utils import quantize, weight_pack
@@ -818,7 +821,6 @@ def _assert_collective_reference(actual, expected, kind):
     assert not failed.item(), failure or "reference failed on another rank"
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("family", ["inference", "genphase"])
 @pytest.mark.parametrize(
@@ -830,6 +832,7 @@ def _assert_collective_reference(actual, expected, kind):
         for quantize_input in (True, False)
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_transformed_expert_updates_in_captured_graph(
     kind, family, quantize_input, eplb, monkeypatch
 ):

@@ -1634,3 +1634,49 @@ def test_moe_apply_dispatches_shared_experts_sibling(monkeypatch, fi_api, make_k
     getattr(core, attr)(**make_kwargs(1))
     assert calls == ["original", "shared"]
     assert ta.stats().get(fi_api, {}).get("fallback_no_candidate", 0) >= 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend", ["sm90", "sm100", "sm120"])
+@pytest.mark.parametrize("return_routing", [False, True])
+def test_multi_head_latent_moe_apply_prepared_weights(backend, return_routing):
+    pytest.importorskip("cutlass.cute")
+    from flashinfer import fused_moe
+
+    # Real prepared layouts on the meta device. A fallback would enter the
+    # native operator, which requires CUDA.
+    with torch.device("meta"):
+        x = torch.empty((2, 8, 256), dtype=torch.bfloat16)
+        bias = torch.empty((8, 32), dtype=torch.float32)
+        router = torch.empty((3, 8, 32, 256), dtype=torch.bfloat16)
+        if backend == "sm120":
+            banks = {"packed_experts": torch.empty((256, 8, 12288), dtype=x.dtype)}
+        else:
+            banks = {
+                "w13": torch.empty((256, 256, 256), dtype=x.dtype),
+                "w2": torch.empty((256, 256, 128), dtype=x.dtype),
+            }
+        idx = torch.empty((2, 8, 4), dtype=torch.int32)
+        probs = torch.empty_like(idx, dtype=torch.float32)
+    weights = fused_moe.MultiHeadLatentMoEWeights(
+        backend, router, tuple(banks.values()), 128
+    )
+    kwargs = dict(
+        x=x, weights=weights, expert_bias=bias, top_k=4, return_routing=return_routing
+    )
+    definition = fused_moe.multi_head_latent_moe.fi_trace(**kwargs)
+    assert definition["name"].endswith("_c8" if backend == "sm120" else "_i128")
+
+    def candidate(**inputs):
+        assert inputs["router3"] is router
+        for name, tensor in banks.items():
+            assert inputs[name] is tensor
+        return (x, idx, probs) if return_routing else x
+
+    assert ta.enable_apply({definition["name"]: candidate})
+    result = fused_moe.multi_head_latent_moe(**kwargs)
+    if return_routing:
+        out, got_idx, got_probs = result
+        assert out is x and got_idx is idx and got_probs is probs
+    else:
+        assert result is x

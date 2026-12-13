@@ -20,13 +20,27 @@ EXPERTS, HIDDEN, INTERMEDIATE, TOPK = 896, 3584, 3072, 16
 FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _runtime(*, experts=EXPERTS):
+@pytest.fixture(
+    params=[
+        1,
+        pytest.param(
+            2, marks=pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+        ),
+    ]
+)
+def ep_size(request):
+    return request.param
+
+
+def _runtime(*, experts=EXPERTS, expected_world=1):
     if not torch.cuda.is_available():
         pytest.skip("requires SM100/SM103")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires SM100/SM103")
     world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world != expected_world:
+        pytest.skip(f"requires {expected_world} ranks, got {world}")
     if experts % world:
         pytest.skip("EP size must divide the expert count")
     if world > 1 and not dist.is_initialized():
@@ -202,9 +216,9 @@ def _check(actual, expected):
 )
 @pytest.mark.parametrize("wire", ["bf16", "mxfp8"])
 def test_variable_geometry_eager_and_graph(
-    kind, experts, hidden, intermediate, top_k, wire
+    kind, experts, hidden, intermediate, top_k, wire, ep_size
 ):
-    rank, world = _runtime(experts=experts)
+    rank, world = _runtime(experts=experts, expected_world=ep_size)
     calibration = {}
     if kind == "nvfp4":
         expert = torch.arange(experts // world, device="cuda") + rank * (
@@ -269,8 +283,8 @@ def test_variable_geometry_eager_and_graph(
 
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8"])
 @pytest.mark.parametrize("wire", ["bf16", "mxfp8"])
-def test_kimi_k3_public_eager_graph_and_masks(kind, wire):
-    rank, world = _runtime()
+def test_kimi_k3_public_eager_graph_and_masks(kind, wire, ep_size):
+    rank, world = _runtime(expected_world=ep_size)
     from flashinfer.moe_ep.shims.sm100 import kimi_k3 as native
 
     calibration = {}

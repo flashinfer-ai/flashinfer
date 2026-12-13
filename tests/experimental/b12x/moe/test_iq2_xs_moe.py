@@ -30,6 +30,9 @@ from .test_iq2_xs import blocks
         ("relu2", True, "direct", 6, (1, 3, 6)),
         ("relu2", False, "direct", 8, (1, 3, 8)),
         ("relu2", True, "direct", 8, (1, 3, 8)),
+        ("gelu_tanh", False, "packed", 16, (1, 3, 8, 16)),
+        ("gelu_tanh", True, "packed", 65, (9, 17, 33, 65)),
+        ("gelu_tanh", True, "direct", 8, (8,)),
     ],
 )
 @pytest.mark.parametrize("codec", ["iq2_xs", "iq2_xxs", "q8_0"])
@@ -40,7 +43,7 @@ def test_prepared_execution(
     ids = (7, 0, 5) if mapped else tuple(range(8))
     w13 = blocks(
         e=len(ids),
-        n=intermediate_size * (2 if activation == "silu" else 1),
+        n=intermediate_size * (2 if activation != "relu2" else 1),
         k=hidden_size,
         codec=codec,
     )

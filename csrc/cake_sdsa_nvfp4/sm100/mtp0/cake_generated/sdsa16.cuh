@@ -1,0 +1,1755 @@
+/*
+ * Copyright (c) 2026 by FlashInfer team.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+typedef signed char        int8_t;
+typedef unsigned char      uint8_t;
+typedef unsigned short     uint16_t;
+typedef unsigned int       uint32_t;
+#if defined(__CUDACC_RTC__)
+typedef unsigned long long uint64_t;
+#else
+typedef unsigned long      uint64_t;
+#endif
+static_assert(sizeof(uint64_t) == 8, "Cake requires an LP64 CUDA host ABI");
+typedef signed int         int32_t;
+typedef short int          int16_t;
+struct __align__(64) CakeTensorMap64 { uint64_t opaque[16]; };
+static_assert(sizeof(CakeTensorMap64) == 128, "64-aligned tensor-map ABI size");
+static_assert(alignof(CakeTensorMap64) == 64, "64-aligned tensor-map ABI alignment");
+
+#if defined(__CUDACC_RTC__)
+typedef struct __align__(128) { uint64_t opaque[16]; } CUtensorMap;
+#else
+#include <cuda.h>
+#endif
+
+static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 bytes");
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
+__device__ __forceinline__ int make_warp_uniform(int x) {
+    int result;
+    asm volatile("shfl.sync.idx.b32 %0, %1, 0, 0x1F, 0xFFFFFFFF;"
+                 : "=r"(result) : "r"(x));
+    return result;
+}
+
+#define CAKE_INF CUDART_INF_F
+#define TMEM_NCOLS 128
+#define TMEM_S_OFFSET 0
+#define TMEM_O_OFFSET 64
+#define SMEM_Q_S_OFF 1024
+#define SMEM_Q_S_STAGE_BYTES 8192
+#define SMEM_Q_S_STRIDE 8192
+#define SMEM_K_S_OFF 9216
+#define SMEM_K_S_STAGE_BYTES 32768
+#define SMEM_K_S_STRIDE 32768
+#define SMEM_V_S_OFF 74752
+#define SMEM_V_S_STAGE_BYTES 32768
+#define SMEM_V_S_STRIDE 32768
+#define SMEM_P_S_OFF 140288
+#define SMEM_P_S_STAGE_BYTES 4096
+#define SMEM_P_S_STRIDE 4096
+#define SMEM_SLOT_TAB_OFF 150528
+#define SMEM_SLOT_TAB_STAGE_BYTES 512
+#define SMEM_SLOT_TAB_STRIDE 512
+#define SMEM_RED_OFF 151040
+#define SMEM_RED_STAGE_BYTES 1024
+#define SMEM_RED_STRIDE 1024
+#define SMEM_BC_OFF 152064
+#define SMEM_BC_STAGE_BYTES 1536
+#define SMEM_BC_STRIDE 1536
+#define SMEM_FLAGS_OFF 153600
+#define SMEM_FLAGS_STAGE_BYTES 32
+#define SMEM_FLAGS_STRIDE 32
+#define SMEM_RML_OFF 161824
+#define SMEM_RML_STAGE_BYTES 4096
+#define SMEM_RML_STRIDE 4096
+#define SMEM_WTS_OFF 153632
+#define SMEM_WTS_STAGE_BYTES 8192
+#define SMEM_WTS_STRIDE 8192
+#define SMEM_RPO_OFF 165920
+#define SMEM_RPO_STAGE_BYTES 16384
+#define SMEM_RPO_STRIDE 16384
+#define SMEM_TOTAL 182400
+#define THREADS 512
+#define LAUNCH_MIN_BLOCKS 1
+
+#include <math_constants.h>
+
+__device__ __forceinline__ uint32_t elect_sync() {
+    uint32_t pred = 0;
+    asm volatile(
+        "{\n\t"
+        ".reg .pred %%px;\n\t"
+        "elect.sync _|%%px, %1;\n\t"
+        "@%%px mov.s32 %0, 1;\n\t"
+        "}\n"
+        : "+r"(pred)
+        : "r"(0xFFFFFFFF));
+    return pred;
+}
+
+
+__device__ __forceinline__ void mbarrier_init(int mbar_addr, int count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
+        :: "r"(mbar_addr), "r"(count) : "memory");
+}
+
+
+
+// CTA-local pipelines have short, resident producer/consumer edges.  Omitting
+// suspendTimeHint keeps a miss on the lightweight TRYWAIT retry path; the
+// explicit loop still makes this helper blocking until acquire succeeds.
+__device__ __forceinline__ void mbarrier_wait(int mbar_addr, int phase) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "LAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64"
+        " P1, [%0], %1;\n\t"
+        "@P1 bra.uni DONE;\n\t"
+        "bra.uni LAB_WAIT;\n\t"
+        "DONE:\n\t"
+        "}\n"
+        :: "r"(mbar_addr), "r"(phase) : "memory");
+}
+
+__device__ __forceinline__ void mbarrier_wait_cluster_hint(
+        int mbar_addr, int phase, uint32_t suspend_time_hint) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "LAB_WAIT_CLUSTER_HINT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64"
+        " P1, [%0], %1, %2;\n\t"
+        "@P1 bra.uni DONE_CLUSTER_HINT;\n\t"
+        "bra.uni LAB_WAIT_CLUSTER_HINT;\n\t"
+        "DONE_CLUSTER_HINT:\n\t"
+        "}\n"
+        :: "r"(mbar_addr), "r"(phase), "r"(suspend_time_hint) : "memory");
+}
+
+
+
+
+union MmaSmemDesc {
+    uint64_t u64;
+    uint32_t u32[2];
+};
+
+
+
+__device__ __forceinline__ void mbarrier_arrive(int mbar_addr) {
+    asm volatile(
+        "mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
+        :: "r"(mbar_addr) : "memory");
+}
+
+
+__device__ __forceinline__ void mbarrier_arrive_expect_tx(int mbar_addr, uint32_t bytes) {
+    asm volatile(
+        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
+        :: "r"(mbar_addr), "r"(bytes) : "memory");
+}
+
+
+
+__device__ __forceinline__ void tmem_st_x32_f32(int tmem_addr, const float* src) {
+    asm volatile(
+        "tcgen05.st.sync.aligned.32x32b.x32.b32"
+        " [%0], {%1, %2, %3, %4, %5, %6, %7, %8,"
+        "  %9, %10, %11, %12, %13, %14, %15, %16,"
+        "  %17, %18, %19, %20, %21, %22, %23, %24,"
+        "  %25, %26, %27, %28, %29, %30, %31, %32};"
+        :: "r"(tmem_addr),
+           "f"(src[0]),  "f"(src[1]),  "f"(src[2]),  "f"(src[3]),
+           "f"(src[4]),  "f"(src[5]),  "f"(src[6]),  "f"(src[7]),
+           "f"(src[8]),  "f"(src[9]),  "f"(src[10]), "f"(src[11]),
+           "f"(src[12]), "f"(src[13]), "f"(src[14]), "f"(src[15]),
+           "f"(src[16]), "f"(src[17]), "f"(src[18]), "f"(src[19]),
+           "f"(src[20]), "f"(src[21]), "f"(src[22]), "f"(src[23]),
+           "f"(src[24]), "f"(src[25]), "f"(src[26]), "f"(src[27]),
+           "f"(src[28]), "f"(src[29]), "f"(src[30]), "f"(src[31]));
+}
+
+
+__device__ __forceinline__ float approx_exp2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+
+__device__ __forceinline__ float max_noftz(float a, float b) {
+    float c;
+    asm("max.f32 %0, %1, %2;" : "=f"(c) : "f"(a), "f"(b));
+    return c;
+}
+
+
+// Stock NVFP4 -> E4M3 dequantization: RN_satfinite_E4M3((e * sf) * fl(1/6)), bit-exact to the stock
+// conversion (compact_nvfp4_kv_cache). Per block scale sf, the E4M3 bytes of the 8 E2M1 magnitudes
+// (lo: 0, 0.5, 1, 1.5; hi: 2, 3, 4, 6, each times sf / 6) and the sign mask (0 for a NaN scale);
+// prmt then selects each code's byte and the code's sign bit is XORed in. The products 1.5, 3 and 6
+// times sf * fl(1/6) are sf / 4, sf / 2 and sf exactly; the others are power-of-2 multiples of
+// y1 = sf * fl(1/6) (after Daniel Afrimi's Triton kernel, vLLM PR 71618, Apache-2.0).
+struct Nvfp4Tab {
+    unsigned int lo, hi, sign;
+};
+
+__device__ __forceinline__ Nvfp4Tab nvfp4_tab(float sf) {
+    Nvfp4Tab t;
+    asm("{\n\t"
+        ".reg .b16 a, b, c, d;\n\t"
+        ".reg .f32 y1, z, h1, h3, t2, t4, y3;\n\t"
+        ".reg .pred isn;\n\t"
+        "mul.rn.f32 y1, %3, 0f3E2AAAAB;\n\t"
+        "mul.rn.f32 z, y1, 0f00000000;\n\t"
+        "mul.rn.f32 h1, y1, 0f3F000000;\n\t"
+        "mul.rn.f32 t2, y1, 0f40000000;\n\t"
+        "mul.rn.f32 t4, y1, 0f40800000;\n\t"
+        "mul.rn.f32 h3, %3, 0f3E800000;\n\t"
+        "mul.rn.f32 y3, %3, 0f3F000000;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 a, h1, z;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 b, h3, y1;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 c, y3, t2;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 d, %3, t4;\n\t"
+        "mov.b32 %0, {a, b};\n\t"
+        "mov.b32 %1, {c, d};\n\t"
+        "testp.notanumber.f32 isn, %3;\n\t"
+        "selp.b32 %2, 0, 0x80808080, isn;\n\t"
+        "}"
+        : "=r"(t.lo), "=r"(t.hi), "=r"(t.sign) : "f"(sf));
+    return t;
+}
+
+// The tables of a 16-bit pair of E4M3 block scales (low byte: the first block).
+__device__ __forceinline__ void nvfp4_tabs(unsigned int s16, Nvfp4Tab& t0, Nvfp4Tab& t1) {
+    float sf0, sf1;
+    asm("{\n\t"
+        ".reg .b16 s, l, h;\n\t"
+        ".reg .b32 x;\n\t"
+        "cvt.u16.u32 s, %2;\n\t"
+        "cvt.rn.f16x2.e4m3x2 x, s;\n\t"
+        "mov.b32 {l, h}, x;\n\t"
+        "cvt.f32.f16 %0, l;\n\t"
+        "cvt.f32.f16 %1, h;\n\t"
+        "}"
+        : "=f"(sf0), "=f"(sf1) : "r"(s16));
+    t0 = nvfp4_tab(sf0);
+    t1 = nvfp4_tab(sf1);
+}
+
+// E4M3 bytes of the codes in nibbles 0-3 (lo) or 4-7 (hi) of a packed E2M1 word, in nibble order.
+__device__ __forceinline__ unsigned int nvfp4_lo(unsigned int q, const Nvfp4Tab& t) {
+    unsigned int r;
+    asm("{\n\t"
+        ".reg .b32 m, a, g;\n\t"
+        "and.b32 m, %1, 0x77777777;\n\t"
+        "prmt.b32 %0, %2, %3, m;\n\t"
+        "shl.b32 a, %1, 4;\n\t"
+        "prmt.b32 g, a, %1, 0xD9C8;\n\t"
+        "and.b32 g, g, %4;\n\t"
+        "xor.b32 %0, %0, g;\n\t"
+        "}"
+        : "=r"(r) : "r"(q), "r"(t.lo), "r"(t.hi), "r"(t.sign));
+    return r;
+}
+
+__device__ __forceinline__ unsigned int nvfp4_hi(unsigned int q, const Nvfp4Tab& t) {
+    unsigned int r;
+    asm("{\n\t"
+        ".reg .b32 m, a, g;\n\t"
+        "and.b32 m, %1, 0x77777777;\n\t"
+        "shr.u32 m, m, 16;\n\t"
+        "prmt.b32 %0, %2, %3, m;\n\t"
+        "shl.b32 a, %1, 4;\n\t"
+        "prmt.b32 g, a, %1, 0xFBEA;\n\t"
+        "and.b32 g, g, %4;\n\t"
+        "xor.b32 %0, %0, g;\n\t"
+        "}"
+        : "=r"(r) : "r"(q), "r"(t.lo), "r"(t.hi), "r"(t.sign));
+    return r;
+}
+
+
+
+
+__device__ __forceinline__ void tcgen05_commit_leader(
+    int mbar_addr, uint32_t leader) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred leader;\n\t"
+        "setp.ne.b32 leader, %1, 0;\n\t"
+        "@leader tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\n\t"
+        "}\n"
+        :: "r"(mbar_addr), "r"(leader) : "memory");
+}
+
+
+__device__ __forceinline__ unsigned int __as_u32(float v) {
+    unsigned int u;
+    asm("mov.b32 %0, %1;" : "=r"(u) : "f"(v));
+    return u;
+}
+__device__ __forceinline__ unsigned int __as_u32(__nv_bfloat162 v) {
+    return *reinterpret_cast<const unsigned int*>(&v);
+}
+__device__ __forceinline__ unsigned int __as_u32(unsigned int v) { return v; }
+__device__ __forceinline__ unsigned int __as_u32(int v) {
+    unsigned int u;
+    asm("mov.b32 %0, %1;" : "=r"(u) : "r"(v));
+    return u;
+}
+
+extern "C" {
+
+__global__ __launch_bounds__(512, LAUNCH_MIN_BLOCKS) __cluster_dims__(16,1,1) void
+kernel_kf_mtp0_cake_sdsa16(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_cache, int* __restrict__ positions, int* __restrict__ block_table, __nv_bfloat16* __restrict__ out, int table_width, int rows, float scale_log2, float out_scale)
+{
+    const int tid = threadIdx.x;
+    const int warp = make_warp_uniform(tid / 32);
+    const int lane = tid % 32;
+
+    extern __shared__ __align__(1024) char smem_raw[];
+    int smem;
+#if __CUDA_ARCH__ == 1000
+    asm volatile("{ .reg .u64 smem_ptr; cvta.to.shared.u64 smem_ptr, %1; cvt.u32.u64 %0, smem_ptr; }" : "=r"(smem) : "l"(smem_raw));
+    smem = make_warp_uniform(smem);
+#else
+    smem = (int)(unsigned long long)__cvta_generic_to_shared(smem_raw);
+#endif
+
+    const int mbar_base = smem;
+    #define k_full_addr (mbar_base + 0)
+    #define k_empty_addr (mbar_base + 16)
+    #define v_full_addr (mbar_base + 32)
+    #define v_empty_addr (mbar_base + 48)
+    #define s_full_addr (mbar_base + 64)
+    #define s_empty_addr (mbar_base + 80)
+    #define p_full_addr (mbar_base + 96)
+    #define o_done_addr (mbar_base + 112)
+    #define q_full_addr (mbar_base + 128)
+    #define mrg_addr (mbar_base + 136)
+
+    const int bid = blockIdx.x;
+    const int num_bids = gridDim.x;
+    const unsigned int clusters_x = gridDim.x / 16;
+    const unsigned int cluster_id = ((blockIdx.z * gridDim.y + blockIdx.y) * clusters_x) + blockIdx.x / 16;
+    const unsigned int num_clusters = clusters_x * gridDim.y * gridDim.z;
+
+    int cta_rank;
+    asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
+
+    // Kernel setup ops
+    uint8_t* q_s = reinterpret_cast<uint8_t*>(smem_raw + 1024);
+    const int q_s_addr = smem + 1024;
+    uint8_t* k_s = reinterpret_cast<uint8_t*>(smem_raw + 9216);
+    const int k_s_addr = smem + 9216;
+    uint8_t* v_s = reinterpret_cast<uint8_t*>(smem_raw + 74752);
+    const int v_s_addr = smem + 74752;
+    uint8_t* p_s = reinterpret_cast<uint8_t*>(smem_raw + 140288);
+    const int p_s_addr = smem + 140288;
+    unsigned int* slot_tab = reinterpret_cast<unsigned int*>(smem_raw + 150528);
+    const int slot_tab_addr = smem + 150528;
+    float* red = reinterpret_cast<float*>(smem_raw + 151040);
+    const int red_addr = smem + 151040;
+    float* bc = reinterpret_cast<float*>(smem_raw + 152064);
+    const int bc_addr = smem + 152064;
+    unsigned int* flags = reinterpret_cast<unsigned int*>(smem_raw + 153600);
+    const int flags_addr = smem + 153600;
+    float* rml = reinterpret_cast<float*>(smem_raw + 161824);
+    const int rml_addr = smem + 161824;
+    float* wts = reinterpret_cast<float*>(smem_raw + 153632);
+    const int wts_addr = smem + 153632;
+    uint16_t* rpo = reinterpret_cast<uint16_t*>(smem_raw + 165920);
+    const int rpo_addr = smem + 165920;
+    int k_row = blockIdx.x / 16;
+    int k_rank = blockIdx.x - k_row * 16;
+    long long k_bt_base = (long long)(k_row / rows) * (long long)table_width;
+    if (warp >= 4 && warp < 12) {
+        int pos_pre[1];
+        #pragma unroll
+        for (int it = 0; it < 1; it++) {
+            int n0 = it * 256 + (tid - 128);
+            int nc = ((n0 < 128) ? n0 : 127);
+            pos_pre[it] = positions[(long long)k_row * 2048 + (long long)(k_rank * 128 + nc)];
+        }
+        #pragma unroll 1
+        for (int li = k_rank + (tid - 128) * 16; li < table_width + 31 >> 5; li += 4096) {
+            asm volatile("prefetch.global.L2 [%0];" :: "l"((uint64_t)(block_table + (k_bt_base + (long long)(li * 32)))));
+        }
+        #pragma unroll
+        for (int it_1 = 0; it_1 < 1; it_1++) {
+            int n1 = it_1 * 256 + (tid - 128);
+            int p = pos_pre[it_1];
+            int pc = ((p >= 0) ? p : 0);
+            int page = block_table[k_bt_base + (long long)(pc >> 6)];
+            if (n1 < 128) {
+                slot_tab[n1] = ((p >= 0) ? (unsigned int)page * 64 + (unsigned int)(pc & 63) : 4294967295u);
+            }
+        }
+    }
+    unsigned int vmask = 0;
+    if (warp < 4) {
+        int qh = tid >> 2;
+        int qp = tid & 3;
+        float qwf[16];
+        float* qptr = reinterpret_cast<float*>(query + ((long long)(k_row * 32 + qh) * 256 + (long long)(qp * 64)));
+        #pragma unroll
+        for (int g = 0; g < 4; g++) {
+            {
+                float4 _v4 = *reinterpret_cast<const float4*>(qptr + (g * 4) + 0);
+                qwf[g * 4 + 0] = _v4.x;
+                qwf[g * 4 + 1] = _v4.y;
+                qwf[g * 4 + 2] = _v4.z;
+                qwf[g * 4 + 3] = _v4.w;
+            }
+        }
+        int pos_sm[1];
+        #pragma unroll
+        for (int tt = 0; tt < 1; tt++) {
+            pos_sm[tt] = positions[(long long)k_row * 2048 + (long long)(k_rank * 128 + tid + tt * 128)];
+        }
+        unsigned int q_row = q_s_addr + (unsigned int)((qp >> 1) * 4096 + qh * 128);
+        #pragma unroll
+        for (int g_1 = 0; g_1 < 4; g_1++) {
+            asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(q_row + (unsigned int)(((qp & 1) * 4 + g_1 ^ qh & 7) * 16)), "r"(__as_u32(qwf[4 * g_1])), "r"(__as_u32(qwf[4 * g_1 + 1])), "r"(__as_u32(qwf[4 * g_1 + 2])), "r"(__as_u32(qwf[4 * g_1 + 3])) : "memory");
+        }
+        unsigned int vm = 0;
+        #pragma unroll
+        for (int tt_1 = 0; tt_1 < 1; tt_1++) {
+            vm = vm | ((pos_sm[tt_1] >= 0) ? 1 << (unsigned int)tt_1 : 0);
+        }
+        vmask = vm;
+    }
+
+    // Mbarrier init (10 pipeline groups, 0 ordered-sequence groups, 18 barriers)
+    // Mbarriers at smem_raw[0..144)
+
+    if (warp == 0) {
+        uint32_t leader = elect_sync();
+        if (leader) {
+            // k_full: 2 barriers, init_count=4
+            mbarrier_init(smem + 0, 4);
+            mbarrier_init(smem + 8, 4);
+            // k_empty: 2 barriers, init_count=1
+            mbarrier_init(smem + 16, 1);
+            mbarrier_init(smem + 24, 1);
+            // v_full: 2 barriers, init_count=4
+            mbarrier_init(smem + 32, 4);
+            mbarrier_init(smem + 40, 4);
+            // v_empty: 2 barriers, init_count=1
+            mbarrier_init(smem + 48, 1);
+            mbarrier_init(smem + 56, 1);
+            // s_full: 2 barriers, init_count=1
+            mbarrier_init(smem + 64, 1);
+            mbarrier_init(smem + 72, 1);
+            // s_empty: 2 barriers, init_count=4
+            mbarrier_init(smem + 80, 4);
+            mbarrier_init(smem + 88, 4);
+            // p_full: 2 barriers, init_count=4
+            mbarrier_init(smem + 96, 4);
+            mbarrier_init(smem + 104, 4);
+            // o_done: 2 barriers, init_count=1
+            mbarrier_init(smem + 112, 1);
+            mbarrier_init(smem + 120, 1);
+            // q_full: 1 barriers, init_count=4
+            mbarrier_init(smem + 128, 4);
+            // mrg: 1 barriers, init_count=1
+            mbarrier_init(smem + 136, 1);
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+    }
+
+    __syncwarp();
+
+    // TMEM alloc (128 columns, 128 used)
+    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 144);
+    if (warp == 0) {
+        int _tmem_hold = smem + 144;
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_hold), "r"(128) : "memory");
+        __syncwarp();
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    }
+
+    __syncthreads();
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+
+    const int taddr = tmem_addr_storage[0];
+
+    // Kernel post-init ops
+    const int tmem_s = taddr;
+    const int tmem_o = taddr + 64;
+    if (warp >= 12 && warp <= 15) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
+    }
+
+    // ---- Role: softmax ----
+    if (warp <= 3) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 168;");
+        { // softmax_main
+            int row = blockIdx.x / 16;
+            int rank = blockIdx.x - row * 16;
+            int w = warp;
+            int lane_1 = lane;
+            unsigned int tlane = (unsigned int)(w * 32) << 16;
+            long long key0 = (long long)row * 2048 + (long long)(rank * 128 + w * 32 + lane_1);
+            float sv[32];
+            float tr[32];
+            float l_run[32] = {0};
+            float mu4[4];
+            float al4[4];
+            float ov[32];
+            unsigned int pw[8];
+            float m_l = -CUDART_INF_F;
+            if (w == 0) {
+                if (elect_sync()) {
+                    mbarrier_arrive_expect_tx(mrg_addr, 20480);
+                }
+            }
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncwarp();
+            if (elect_sync()) {
+                mbarrier_arrive(q_full_addr);
+            }
+            int kt = w * 32 + lane_1;
+            unsigned int p_dst = p_s_addr + (unsigned int)(kt * 32);
+            int psw = kt >> 2 & 1;
+            #pragma unroll 1
+            for (int t = 0; t < 1; t++) {
+                bool kvalid = (vmask >> (unsigned int)t & 1) != 0;
+                bool kpad = (vmask >> (unsigned int)t & 1) == 0;
+                int _stage_s_full = (int)((unsigned int)t % 2);
+                int _parity_s_full = (int)((unsigned int)t / 2 % 2);
+                mbarrier_wait(s_full_addr + (_stage_s_full) * 8, _parity_s_full);
+                asm volatile("tcgen05.fence::after_thread_sync;");
+                unsigned int s_addr = (unsigned int)tmem_s + (unsigned int)(t % 2 * 32) + tlane;
+                asm volatile(
+                    "tcgen05.ld.sync.aligned.32x32b.x32.b32"
+                    " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
+                    : "=f"(sv[0]), "=f"(sv[1]), "=f"(sv[2]), "=f"(sv[3]), "=f"(sv[4]), "=f"(sv[5]), "=f"(sv[6]), "=f"(sv[7]), "=f"(sv[8]), "=f"(sv[9]), "=f"(sv[10]), "=f"(sv[11]), "=f"(sv[12]), "=f"(sv[13]), "=f"(sv[14]), "=f"(sv[15]), "=f"(sv[16]), "=f"(sv[17]), "=f"(sv[18]), "=f"(sv[19]), "=f"(sv[20]), "=f"(sv[21]), "=f"(sv[22]), "=f"(sv[23]), "=f"(sv[24]), "=f"(sv[25]), "=f"(sv[26]), "=f"(sv[27]), "=f"(sv[28]), "=f"(sv[29]), "=f"(sv[30]), "=f"(sv[31])
+                    : "r"(s_addr));
+                asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+                bool rescale = 0;
+                {  // the exact running max, every tile
+                    #pragma unroll
+                    for (int h = 0; h < 32; h++) {
+                        sv[h] = ((kvalid) ? sv[h] * scale_log2 : -CUDART_INF_F);
+                        tr[h] = sv[h];
+                    }
+                    bool hi_0 = (lane_1 & 16) != 0;
+                    #pragma unroll
+                    for (int k_0 = 0; k_0 < 16; k_0++) {
+                        float send_0 = ((hi_0) ? tr[k_0] : tr[k_0 + 16]);
+                        float keep_0 = ((hi_0) ? tr[k_0 + 16] : tr[k_0]);
+                        float recv_0 = __shfl_xor_sync(0xFFFFFFFF, send_0, 16);
+                        tr[k_0] = max_noftz(keep_0, recv_0);
+                    }
+                    bool hi_1 = (lane_1 & 8) != 0;
+                    #pragma unroll
+                    for (int k_1 = 0; k_1 < 8; k_1++) {
+                        float send_1 = ((hi_1) ? tr[k_1] : tr[k_1 + 8]);
+                        float keep_1 = ((hi_1) ? tr[k_1 + 8] : tr[k_1]);
+                        float recv_1 = __shfl_xor_sync(0xFFFFFFFF, send_1, 8);
+                        tr[k_1] = max_noftz(keep_1, recv_1);
+                    }
+                    bool hi_2 = (lane_1 & 4) != 0;
+                    #pragma unroll
+                    for (int k_2 = 0; k_2 < 4; k_2++) {
+                        float send_2 = ((hi_2) ? tr[k_2] : tr[k_2 + 4]);
+                        float keep_2 = ((hi_2) ? tr[k_2 + 4] : tr[k_2]);
+                        float recv_2 = __shfl_xor_sync(0xFFFFFFFF, send_2, 4);
+                        tr[k_2] = max_noftz(keep_2, recv_2);
+                    }
+                    bool hi_3 = (lane_1 & 2) != 0;
+                    #pragma unroll
+                    for (int k_3 = 0; k_3 < 2; k_3++) {
+                        float send_3 = ((hi_3) ? tr[k_3] : tr[k_3 + 2]);
+                        float keep_3 = ((hi_3) ? tr[k_3 + 2] : tr[k_3]);
+                        float recv_3 = __shfl_xor_sync(0xFFFFFFFF, send_3, 2);
+                        tr[k_3] = max_noftz(keep_3, recv_3);
+                    }
+                    bool hi_4 = (lane_1 & 1) != 0;
+                    #pragma unroll
+                    for (int k_4 = 0; k_4 < 1; k_4++) {
+                        float send_4 = ((hi_4) ? tr[k_4] : tr[k_4 + 1]);
+                        float keep_4 = ((hi_4) ? tr[k_4 + 1] : tr[k_4]);
+                        float recv_4 = __shfl_xor_sync(0xFFFFFFFF, send_4, 1);
+                        tr[k_4] = max_noftz(keep_4, recv_4);
+                    }
+                    red[t % 2 * 128 + w * 32 + lane_1] = tr[0];
+                    asm volatile("barrier.sync 1, 128;" ::: "memory");
+                    float tmax;
+                    asm("max.f32 %0, %1, %2;" : "=f"(tmax) : "f"(max_noftz(red[t % 2 * 128 + lane_1], red[t % 2 * 128 + 32 + lane_1])), "f"(max_noftz(red[t % 2 * 128 + 64 + lane_1], red[t % 2 * 128 + 96 + lane_1])));
+                    bool grow = tmax > m_l;
+                    float m_new = ((grow) ? tmax : m_l);
+                    float m_use = ((m_new == -CUDART_INF_F) ? 0.0f : m_new);
+                    // An empty accumulator (no key yet) takes alpha = 1: exp2 of the gap to 0 can overflow.
+                    float m_old_use = ((m_l == -CUDART_INF_F) ? m_use : m_l);
+                    float _exp2_1 = approx_exp2(m_old_use - m_use);
+                    float alpha = ((grow) ? _exp2_1 : 1.0f);
+                    m_l = m_new;
+                    int _warp_vote_2 = __any_sync(0xFFFFFFFF, grow);
+                    rescale = _warp_vote_2;
+                    bc[w * 96 + 32 + lane_1] = m_use;
+                    bc[w * 96 + 64 + lane_1] = alpha;
+                    __syncwarp();
+                    #pragma unroll
+                    for (int g_3 = 0; g_3 < 8; g_3++) {
+                        asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                            : "=r"(*reinterpret_cast<uint32_t*>(&mu4[0])), "=r"(*reinterpret_cast<uint32_t*>(&mu4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mu4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mu4[(0) + 3]))
+                            : "r"(bc_addr + (unsigned int)(w * 384 + 128 + g_3 * 16)));
+                        asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                            : "=r"(*reinterpret_cast<uint32_t*>(&al4[0])), "=r"(*reinterpret_cast<uint32_t*>(&al4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&al4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&al4[(0) + 3]))
+                            : "r"(bc_addr + (unsigned int)(w * 384 + 256 + g_3 * 16)));
+                        #pragma unroll
+                        for (int k_5 = 0; k_5 < 4; k_5++) {
+                            float pv = approx_exp2(sv[g_3 * 4 + k_5] - mu4[k_5]);
+                            l_run[g_3 * 4 + k_5] = __fmaf_rn(l_run[g_3 * 4 + k_5], al4[k_5], pv);
+                            sv[g_3 * 4 + k_5] = pv;
+                        }
+                    }
+                }
+                asm volatile("tcgen05.fence::before_thread_sync;");
+                __syncwarp();
+                if (elect_sync()) {
+                    mbarrier_arrive(s_empty_addr + ((int)((unsigned int)t % 2)) * 8);
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[0] * 448.0f), "f"(sv[1] * 448.0f),
+                                           "f"(sv[2] * 448.0f), "f"(sv[3] * 448.0f));
+                    pw[0] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[4] * 448.0f), "f"(sv[5] * 448.0f),
+                                           "f"(sv[6] * 448.0f), "f"(sv[7] * 448.0f));
+                    pw[1] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[8] * 448.0f), "f"(sv[9] * 448.0f),
+                                           "f"(sv[10] * 448.0f), "f"(sv[11] * 448.0f));
+                    pw[2] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[12] * 448.0f), "f"(sv[13] * 448.0f),
+                                           "f"(sv[14] * 448.0f), "f"(sv[15] * 448.0f));
+                    pw[3] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[16] * 448.0f), "f"(sv[17] * 448.0f),
+                                           "f"(sv[18] * 448.0f), "f"(sv[19] * 448.0f));
+                    pw[4] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[20] * 448.0f), "f"(sv[21] * 448.0f),
+                                           "f"(sv[22] * 448.0f), "f"(sv[23] * 448.0f));
+                    pw[5] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[24] * 448.0f), "f"(sv[25] * 448.0f),
+                                           "f"(sv[26] * 448.0f), "f"(sv[27] * 448.0f));
+                    pw[6] = _packed;
+                }
+                {
+                    uint32_t _packed;
+                    asm volatile("{\n\t"
+                        ".reg .b16 _lo;\n\t"
+                        ".reg .b16 _hi;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _lo, %2, %1;\n\t"
+                        "cvt.rn.satfinite.e4m3x2.f32 _hi, %4, %3;\n\t"
+                        "mov.b32 %0, {_lo, _hi};\n\t"
+                        "}"
+                        : "=r"(_packed) : "f"(sv[28] * 448.0f), "f"(sv[29] * 448.0f),
+                                           "f"(sv[30] * 448.0f), "f"(sv[31] * 448.0f));
+                    pw[7] = _packed;
+                }
+                int _stage_o_done = (int)((unsigned int)t % 2);
+                int _parity_o_done = (int)((unsigned int)t / 2 % 2) ^ 1;
+                mbarrier_wait(o_done_addr + (_stage_o_done) * 8, _parity_o_done);
+                unsigned int pst = p_dst + (unsigned int)(t % 2 * 4096);
+                asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(pst + (unsigned int)(psw * 16)), "r"(pw[0]), "r"(pw[1]), "r"(pw[2]), "r"(pw[3]) : "memory");
+                asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(pst + (unsigned int)((psw ^ 1) * 16)), "r"(pw[4]), "r"(pw[5]), "r"(pw[6]), "r"(pw[7]) : "memory");
+                if (rescale && t > 0) {
+                    int _stage_o_done_1 = (int)((unsigned int)(t - 1) % 2);
+                    int _parity_o_done_1 = (int)((unsigned int)(t - 1) / 2 % 2);
+                    mbarrier_wait(o_done_addr + (_stage_o_done_1) * 8, _parity_o_done_1);
+                    asm volatile("tcgen05.fence::after_thread_sync;");
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; hh++) {
+                        asm volatile(
+                            "tcgen05.ld.sync.aligned.32x32b.x32.b32"
+                            " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
+                            : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]), "=f"(ov[6]), "=f"(ov[7]), "=f"(ov[8]), "=f"(ov[9]), "=f"(ov[10]), "=f"(ov[11]), "=f"(ov[12]), "=f"(ov[13]), "=f"(ov[14]), "=f"(ov[15]), "=f"(ov[16]), "=f"(ov[17]), "=f"(ov[18]), "=f"(ov[19]), "=f"(ov[20]), "=f"(ov[21]), "=f"(ov[22]), "=f"(ov[23]), "=f"(ov[24]), "=f"(ov[25]), "=f"(ov[26]), "=f"(ov[27]), "=f"(ov[28]), "=f"(ov[29]), "=f"(ov[30]), "=f"(ov[31])
+                            : "r"((unsigned int)tmem_o + (unsigned int)(hh * 32) + tlane));
+                        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+                        #pragma unroll
+                        for (int g_4 = 0; g_4 < 8; g_4++) {
+                            asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                                : "=r"(*reinterpret_cast<uint32_t*>(&al4[0])), "=r"(*reinterpret_cast<uint32_t*>(&al4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&al4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&al4[(0) + 3]))
+                                : "r"(bc_addr + (unsigned int)(w * 384 + 256 + g_4 * 16)));
+                            #pragma unroll
+                            for (int k_6 = 0; k_6 < 4; k_6++) {
+                                ov[g_4 * 4 + k_6] = ov[g_4 * 4 + k_6] * al4[k_6];
+                            }
+                        }
+                        tmem_st_x32_f32((unsigned int)tmem_o + (unsigned int)(hh * 32) + tlane, ov);
+                    }
+                    asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+                }
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                asm volatile("tcgen05.fence::before_thread_sync;");
+                __syncwarp();
+                if (elect_sync()) {
+                    mbarrier_arrive(p_full_addr + ((int)((unsigned int)t % 2)) * 8);
+                }
+            }
+            mbarrier_wait(o_done_addr, 0);
+            asm volatile("tcgen05.fence::after_thread_sync;");
+            bool hi_5 = (lane_1 & 16) != 0;
+            #pragma unroll
+            for (int k_5_1 = 0; k_5_1 < 16; k_5_1++) {
+                float send_5 = ((hi_5) ? l_run[k_5_1] : l_run[k_5_1 + 16]);
+                float keep_5 = ((hi_5) ? l_run[k_5_1 + 16] : l_run[k_5_1]);
+                float recv_5 = __shfl_xor_sync(0xFFFFFFFF, send_5, 16);
+                l_run[k_5_1] = keep_5 + recv_5;
+            }
+            bool hi_6 = (lane_1 & 8) != 0;
+            #pragma unroll
+            for (int k_6_1 = 0; k_6_1 < 8; k_6_1++) {
+                float send_6 = ((hi_6) ? l_run[k_6_1] : l_run[k_6_1 + 8]);
+                float keep_6 = ((hi_6) ? l_run[k_6_1 + 8] : l_run[k_6_1]);
+                float recv_6 = __shfl_xor_sync(0xFFFFFFFF, send_6, 8);
+                l_run[k_6_1] = keep_6 + recv_6;
+            }
+            bool hi_7 = (lane_1 & 4) != 0;
+            #pragma unroll
+            for (int k_7 = 0; k_7 < 4; k_7++) {
+                float send_7 = ((hi_7) ? l_run[k_7] : l_run[k_7 + 4]);
+                float keep_7 = ((hi_7) ? l_run[k_7 + 4] : l_run[k_7]);
+                float recv_7 = __shfl_xor_sync(0xFFFFFFFF, send_7, 4);
+                l_run[k_7] = keep_7 + recv_7;
+            }
+            bool hi_8 = (lane_1 & 2) != 0;
+            #pragma unroll
+            for (int k_8 = 0; k_8 < 2; k_8++) {
+                float send_8 = ((hi_8) ? l_run[k_8] : l_run[k_8 + 2]);
+                float keep_8 = ((hi_8) ? l_run[k_8 + 2] : l_run[k_8]);
+                float recv_8 = __shfl_xor_sync(0xFFFFFFFF, send_8, 2);
+                l_run[k_8] = keep_8 + recv_8;
+            }
+            bool hi_9 = (lane_1 & 1) != 0;
+            #pragma unroll
+            for (int k_9 = 0; k_9 < 1; k_9++) {
+                float send_9 = ((hi_9) ? l_run[k_9] : l_run[k_9 + 1]);
+                float keep_9 = ((hi_9) ? l_run[k_9 + 1] : l_run[k_9]);
+                float recv_9 = __shfl_xor_sync(0xFFFFFFFF, send_9, 1);
+                l_run[k_9] = keep_9 + recv_9;
+            }
+            red[w * 32 + lane_1] = l_run[0];
+            asm volatile("barrier.sync 1, 128;" ::: "memory");
+            float l_l = red[lane_1] + red[32 + lane_1] + (red[64 + lane_1] + red[96 + lane_1]);
+            #pragma unroll
+            for (int pi = 0; pi < 4; pi++) {
+                int pr = pi * 4 + w;
+                if (pr < 16) {
+                    uint32_t ml_dst;
+                    asm volatile(
+                        "mapa.shared::cluster.u32 %0, %1, %2;"
+                        : "=r"(ml_dst) : "r"(rml_addr + (unsigned int)((rank * 64 + lane_1 * 2) * 4)), "r"((unsigned int)pr));
+                    uint32_t _mbar_peer_3;
+                    asm(
+                        "mapa.shared::cluster.u32 %0, %1, %2;"
+                        : "=r"(_mbar_peer_3) : "r"(mrg_addr), "r"(pr));
+                    asm volatile(
+                        "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];"
+                        :: "r"(ml_dst), "f"(m_l), "r"(_mbar_peer_3) : "memory");
+                    uint32_t _mbar_peer_4;
+                    asm(
+                        "mapa.shared::cluster.u32 %0, %1, %2;"
+                        : "=r"(_mbar_peer_4) : "r"(mrg_addr), "r"(pr));
+                    asm volatile(
+                        "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];"
+                        :: "r"(ml_dst + 4), "f"(l_l), "r"(_mbar_peer_4) : "memory");
+                }
+            }
+            unsigned int ob16[16];
+            #pragma unroll
+            for (int hh_1 = 0; hh_1 < 2; hh_1++) {
+                asm volatile(
+                    "tcgen05.ld.sync.aligned.32x32b.x32.b32"
+                    " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
+                    : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]), "=f"(ov[6]), "=f"(ov[7]), "=f"(ov[8]), "=f"(ov[9]), "=f"(ov[10]), "=f"(ov[11]), "=f"(ov[12]), "=f"(ov[13]), "=f"(ov[14]), "=f"(ov[15]), "=f"(ov[16]), "=f"(ov[17]), "=f"(ov[18]), "=f"(ov[19]), "=f"(ov[20]), "=f"(ov[21]), "=f"(ov[22]), "=f"(ov[23]), "=f"(ov[24]), "=f"(ov[25]), "=f"(ov[26]), "=f"(ov[27]), "=f"(ov[28]), "=f"(ov[29]), "=f"(ov[30]), "=f"(ov[31])
+                    : "r"((unsigned int)tmem_o + (unsigned int)(hh_1 * 32) + tlane));
+                asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+                int d = hh_1 * 128 + w * 32 + lane_1;
+                int owner = d / 16;
+                uint32_t dst;
+                asm volatile(
+                    "mapa.shared::cluster.u32 %0, %1, %2;"
+                    : "=r"(dst) : "r"(rpo_addr + (unsigned int)((rank * 4 * 16 + d % 16) * 16)), "r"((unsigned int)owner));
+                #pragma unroll
+                for (int _lp = 0; _lp < 16; _lp++) {
+                    __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ov[_lp*2 + 0], ov[_lp*2+1 + 0]));
+                    ob16[_lp] = *(uint32_t*)&_bf2;
+                }
+                #pragma unroll
+                for (int g_5 = 0; g_5 < 4; g_5++) {
+                    uint32_t _mbar_peer_5;
+                    asm(
+                        "mapa.shared::cluster.u32 %0, %1, %2;"
+                        : "=r"(_mbar_peer_5) : "r"(mrg_addr), "r"(owner));
+                    asm volatile(
+                        "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];"
+                        :: "r"(dst + (unsigned int)(g_5 * 16 * 16)), "r"(ob16[4 * g_5]), "r"(ob16[4 * g_5 + 1]), "r"(ob16[4 * g_5 + 2]), "r"(ob16[4 * g_5 + 3]), "r"(_mbar_peer_5) : "memory");
+                }
+            }
+            mbarrier_wait_cluster_hint(mrg_addr, 0, 10000000);
+            float mm[16];
+            float ll[16];
+            #pragma unroll
+            for (int pr_1 = 0; pr_1 < 16; pr_1++) {
+                mm[pr_1] = rml[pr_1 * 64 + lane_1 * 2];
+                ll[pr_1] = rml[pr_1 * 64 + lane_1 * 2 + 1];
+            }
+            float mx = -CUDART_INF_F;
+            #pragma unroll
+            for (int pr_2 = 0; pr_2 < 16; pr_2++) {
+                mx = max_noftz(mx, mm[pr_2]);
+            }
+            float mref = ((mx == -CUDART_INF_F) ? 0.0f : mx);
+            float tot = 0.0f;
+            #pragma unroll
+            for (int pr_3 = 0; pr_3 < 16; pr_3++) {
+                float _exp2_6 = approx_exp2(mm[pr_3] - mref);
+                mm[pr_3] = _exp2_6;
+                tot = __fmaf_rn(mm[pr_3], ll[pr_3], tot);
+            }
+            float sc = ((tot > 0.0f) ? out_scale / tot : 0.0f);
+            #pragma unroll
+            for (int pr_4 = 0; pr_4 < 16; pr_4++) {
+                wts[(w * 16 + pr_4) * 32 + lane_1] = mm[pr_4] * sc;
+            }
+            __syncwarp();
+            int item_0 = w * 32 + lane_1;
+            if (item_0 < 64) {
+                int dl_0 = item_0 % 16;
+                int hg_0 = item_0 / 16;
+                float acc_0[8] = {0};
+                unsigned int obw_0[4];
+                float wq_0[8];
+                #pragma unroll
+                for (int pr_0 = 0; pr_0 < 16; pr_0++) {
+                    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(*reinterpret_cast<uint32_t*>(&obw_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&obw_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&obw_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&obw_0[(0) + 3]))
+                        : "r"(rpo_addr + (unsigned int)(((pr_0 * 4 + hg_0) * 16 + dl_0) * 16)));
+                    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(*reinterpret_cast<uint32_t*>(&wq_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&wq_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&wq_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&wq_0[(0) + 3]))
+                        : "r"(wts_addr + (unsigned int)(((w * 16 + pr_0) * 32 + hg_0 * 8) * 4)));
+                    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(*reinterpret_cast<uint32_t*>(&wq_0[4])), "=r"(*reinterpret_cast<uint32_t*>(&wq_0[(4) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&wq_0[(4) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&wq_0[(4) + 3]))
+                        : "r"(wts_addr + (unsigned int)(((w * 16 + pr_0) * 32 + hg_0 * 8 + 4) * 4)));
+                    #pragma unroll
+                    for (int k_10 = 0; k_10 < 4; k_10++) {
+                        unsigned int word_0 = obw_0[k_10];
+                        acc_0[2 * k_10] = __fmaf_rn(wq_0[2 * k_10], __uint_as_float(word_0 << 16), acc_0[2 * k_10]);
+                        acc_0[2 * k_10 + 1] = __fmaf_rn(wq_0[2 * k_10 + 1], __uint_as_float(word_0 & 4294901760u), acc_0[2 * k_10 + 1]);
+                    }
+                }
+                int d2_0 = rank * 16 + dl_0;
+                #pragma unroll
+                for (int k_11 = 0; k_11 < 8; k_11++) {
+                    out[((long long)row * 32 + (long long)(hg_0 * 8 + k_11)) * 256 + (long long)d2_0] = (__nv_bfloat16)acc_0[k_11];
+                }
+            }
+            asm volatile("tcgen05.fence::before_thread_sync;");
+            asm volatile("barrier.sync 1, 128;" ::: "memory");
+            if (w == 0) {
+                asm volatile("tcgen05.fence::after_thread_sync;");
+                asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(128));
+            }
+        }
+    }
+    // ---- Role: kconv ----
+    if (warp >= 4 && warp <= 7) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 152;");
+        { // kconv_main
+            int j = tid - 128;
+            float r0[16];
+            float r1[16];
+            float r2[16];
+            float r3[16];
+            unsigned int w0[4];
+            unsigned int w1[4];
+            unsigned int w2[4];
+            unsigned int w3[4];
+            unsigned int okm = 0;
+            #pragma unroll
+            for (int uu = 0; uu < 4; uu++) {
+                int key = (uu >> 1) * 32 + (j >> 2);
+                int c = (uu & 1) * 4 + (j & 3);
+                unsigned int sl = slot_tab[key];
+                bool ok = sl != 4294967295u;
+                unsigned int slc = ((ok) ? sl : 0);
+                unsigned int tok = slc & 63;
+                long long base = (long long)(slc >> 6) * 18432;
+                long long rb = base + (long long)(tok * 128 + (unsigned int)(c * 16));
+                {
+                    float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb) + 0);
+                    r0[uu * 4 + 0] = _v4.x;
+                    r0[uu * 4 + 1] = _v4.y;
+                    r0[uu * 4 + 2] = _v4.z;
+                    r0[uu * 4 + 3] = _v4.w;
+                }
+                long long kb = base + (long long)(8192 + tok * 16 + (unsigned int)((c >> 1) * 4));
+                w0[uu] = *reinterpret_cast<unsigned int*>(kv_cache + kb);
+            }
+            unsigned int ok0 = okm;
+            unsigned int okm_0 = 0;
+            #pragma unroll
+            for (int uu_1 = 0; uu_1 < 4; uu_1++) {
+                int key_1 = (2 + (uu_1 >> 1)) * 32 + (j >> 2);
+                int c_1 = (uu_1 & 1) * 4 + (j & 3);
+                unsigned int sl_1 = slot_tab[key_1];
+                bool ok_1 = sl_1 != 4294967295u;
+                unsigned int slc_1 = ((ok_1) ? sl_1 : 0);
+                unsigned int tok_1 = slc_1 & 63;
+                long long base_1 = (long long)(slc_1 >> 6) * 18432;
+                long long rb_1 = base_1 + (long long)(tok_1 * 128 + (unsigned int)(c_1 * 16));
+                {
+                    float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_1) + 0);
+                    r1[uu_1 * 4 + 0] = _v4.x;
+                    r1[uu_1 * 4 + 1] = _v4.y;
+                    r1[uu_1 * 4 + 2] = _v4.z;
+                    r1[uu_1 * 4 + 3] = _v4.w;
+                }
+                long long kb_1 = base_1 + (long long)(8192 + tok_1 * 16 + (unsigned int)((c_1 >> 1) * 4));
+                w1[uu_1] = *reinterpret_cast<unsigned int*>(kv_cache + kb_1);
+            }
+            unsigned int ok1 = okm_0;
+            unsigned int ok2 = 0;
+            unsigned int ok3 = 0;
+            #pragma unroll 1
+            for (int t2 = 0; t2 < 1; t2 += 2) {
+                if (t2 + 1 < 1) {
+                    unsigned int okm_2 = 0;
+                    #pragma unroll
+                    for (int uu_2 = 0; uu_2 < 4; uu_2++) {
+                        int key_2 = (2 + (uu_2 >> 1)) * 32 + (j >> 2);
+                        int c_2 = (uu_2 & 1) * 4 + (j & 3);
+                        unsigned int sl_2 = slot_tab[(t2 + 1) * 128 + key_2];
+                        bool ok_2 = sl_2 != 4294967295u;
+                        unsigned int slc_2 = ((ok_2) ? sl_2 : 0);
+                        unsigned int tok_2 = slc_2 & 63;
+                        long long base_2 = (long long)(slc_2 >> 6) * 18432;
+                        long long rb_2 = base_2 + (long long)(tok_2 * 128 + (unsigned int)(c_2 * 16));
+                        {
+                            float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_2) + 0);
+                            r3[uu_2 * 4 + 0] = _v4.x;
+                            r3[uu_2 * 4 + 1] = _v4.y;
+                            r3[uu_2 * 4 + 2] = _v4.z;
+                            r3[uu_2 * 4 + 3] = _v4.w;
+                        }
+                        long long kb_2 = base_2 + (long long)(8192 + tok_2 * 16 + (unsigned int)((c_2 >> 1) * 4));
+                        w3[uu_2] = *reinterpret_cast<unsigned int*>(kv_cache + kb_2);
+                    }
+                    ok3 = okm_2;
+                }
+                int _stage_k_empty = (int)((unsigned int)t2 % 2);
+                int _parity_k_empty = (int)((unsigned int)t2 / 2 % 2) ^ 1;
+                mbarrier_wait(k_empty_addr + (_stage_k_empty) * 8, _parity_k_empty);
+                unsigned int dst_e = k_s_addr + (unsigned int)(t2 % 2 * 32768);
+                unsigned int ow[8];
+                #pragma unroll
+                for (int uu_3 = 0; uu_3 < 4; uu_3++) {
+                    int key_3 = (uu_3 >> 1) * 32 + (j >> 2);
+                    int c_3 = (uu_3 & 1) * 4 + (j & 3);
+                    unsigned int info = ok0 >> (unsigned int)(4 * uu_3) & 15;
+                    unsigned int s16 = 0;
+                    s16 = w0[uu_3] >> (unsigned int)((c_3 & 1) * 16) & 65535;
+                    Nvfp4Tab sc0, sc1;
+                    nvfp4_tabs(s16, sc0, sc1);
+                    uint32_t _mul_e4m3x4_e2m1x4_3 = nvfp4_lo(__as_u32(r0[uu_3 * 4]), sc0);
+                    ow[0] = _mul_e4m3x4_e2m1x4_3;
+                    uint32_t _mul_e4m3x4_e2m1x4_4 = nvfp4_hi(__as_u32(r0[uu_3 * 4]), sc0);
+                    ow[1] = _mul_e4m3x4_e2m1x4_4;
+                    uint32_t _mul_e4m3x4_e2m1x4_5 = nvfp4_lo(__as_u32(r0[uu_3 * 4 + 1]), sc0);
+                    ow[2] = _mul_e4m3x4_e2m1x4_5;
+                    uint32_t _mul_e4m3x4_e2m1x4_6 = nvfp4_hi(__as_u32(r0[uu_3 * 4 + 1]), sc0);
+                    ow[3] = _mul_e4m3x4_e2m1x4_6;
+                    uint32_t _mul_e4m3x4_e2m1x4_7 = nvfp4_lo(__as_u32(r0[uu_3 * 4 + 2]), sc1);
+                    ow[4] = _mul_e4m3x4_e2m1x4_7;
+                    uint32_t _mul_e4m3x4_e2m1x4_8 = nvfp4_hi(__as_u32(r0[uu_3 * 4 + 2]), sc1);
+                    ow[5] = _mul_e4m3x4_e2m1x4_8;
+                    uint32_t _mul_e4m3x4_e2m1x4_9 = nvfp4_lo(__as_u32(r0[uu_3 * 4 + 3]), sc1);
+                    ow[6] = _mul_e4m3x4_e2m1x4_9;
+                    uint32_t _mul_e4m3x4_e2m1x4_10 = nvfp4_hi(__as_u32(r0[uu_3 * 4 + 3]), sc1);
+                    ow[7] = _mul_e4m3x4_e2m1x4_10;
+                    unsigned int drow = dst_e + (unsigned int)((c_3 >> 2) * 16384 + key_3 * 128);
+                    int ch = (c_3 & 3) * 2;
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow + (unsigned int)((ch ^ key_3 & 7) * 16)), "r"(ow[0]), "r"(ow[1]), "r"(ow[2]), "r"(ow[3]) : "memory");
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow + (unsigned int)((ch + 1 ^ key_3 & 7) * 16)), "r"(ow[4]), "r"(ow[5]), "r"(ow[6]), "r"(ow[7]) : "memory");
+                }
+                if (t2 + 2 < 1) {
+                    unsigned int okm_3 = 0;
+                    #pragma unroll
+                    for (int uu_4 = 0; uu_4 < 4; uu_4++) {
+                        int key_4 = (uu_4 >> 1) * 32 + (j >> 2);
+                        int c_4 = (uu_4 & 1) * 4 + (j & 3);
+                        unsigned int sl_3 = slot_tab[(t2 + 2) * 128 + key_4];
+                        bool ok_3 = sl_3 != 4294967295u;
+                        unsigned int slc_3 = ((ok_3) ? sl_3 : 0);
+                        unsigned int tok_3 = slc_3 & 63;
+                        long long base_3 = (long long)(slc_3 >> 6) * 18432;
+                        long long rb_3 = base_3 + (long long)(tok_3 * 128 + (unsigned int)(c_4 * 16));
+                        {
+                            float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_3) + 0);
+                            r0[uu_4 * 4 + 0] = _v4.x;
+                            r0[uu_4 * 4 + 1] = _v4.y;
+                            r0[uu_4 * 4 + 2] = _v4.z;
+                            r0[uu_4 * 4 + 3] = _v4.w;
+                        }
+                        long long kb_3 = base_3 + (long long)(8192 + tok_3 * 16 + (unsigned int)((c_4 >> 1) * 4));
+                        w0[uu_4] = *reinterpret_cast<unsigned int*>(kv_cache + kb_3);
+                    }
+                    ok0 = okm_3;
+                }
+                unsigned int ow_0[8];
+                #pragma unroll
+                for (int uu_5 = 0; uu_5 < 4; uu_5++) {
+                    int key_5 = (2 + (uu_5 >> 1)) * 32 + (j >> 2);
+                    int c_5 = (uu_5 & 1) * 4 + (j & 3);
+                    unsigned int info_1 = ok1 >> (unsigned int)(4 * uu_5) & 15;
+                    unsigned int s16_1 = 0;
+                    s16_1 = w1[uu_5] >> (unsigned int)((c_5 & 1) * 16) & 65535;
+                    Nvfp4Tab sc0_1, sc1_1;
+                    nvfp4_tabs(s16_1, sc0_1, sc1_1);
+                    uint32_t _mul_e4m3x4_e2m1x4_12 = nvfp4_lo(__as_u32(r1[uu_5 * 4]), sc0_1);
+                    ow_0[0] = _mul_e4m3x4_e2m1x4_12;
+                    uint32_t _mul_e4m3x4_e2m1x4_13 = nvfp4_hi(__as_u32(r1[uu_5 * 4]), sc0_1);
+                    ow_0[1] = _mul_e4m3x4_e2m1x4_13;
+                    uint32_t _mul_e4m3x4_e2m1x4_14 = nvfp4_lo(__as_u32(r1[uu_5 * 4 + 1]), sc0_1);
+                    ow_0[2] = _mul_e4m3x4_e2m1x4_14;
+                    uint32_t _mul_e4m3x4_e2m1x4_15 = nvfp4_hi(__as_u32(r1[uu_5 * 4 + 1]), sc0_1);
+                    ow_0[3] = _mul_e4m3x4_e2m1x4_15;
+                    uint32_t _mul_e4m3x4_e2m1x4_16 = nvfp4_lo(__as_u32(r1[uu_5 * 4 + 2]), sc1_1);
+                    ow_0[4] = _mul_e4m3x4_e2m1x4_16;
+                    uint32_t _mul_e4m3x4_e2m1x4_17 = nvfp4_hi(__as_u32(r1[uu_5 * 4 + 2]), sc1_1);
+                    ow_0[5] = _mul_e4m3x4_e2m1x4_17;
+                    uint32_t _mul_e4m3x4_e2m1x4_18 = nvfp4_lo(__as_u32(r1[uu_5 * 4 + 3]), sc1_1);
+                    ow_0[6] = _mul_e4m3x4_e2m1x4_18;
+                    uint32_t _mul_e4m3x4_e2m1x4_19 = nvfp4_hi(__as_u32(r1[uu_5 * 4 + 3]), sc1_1);
+                    ow_0[7] = _mul_e4m3x4_e2m1x4_19;
+                    unsigned int drow_1 = dst_e + (unsigned int)((c_5 >> 2) * 16384 + key_5 * 128);
+                    int ch_1 = (c_5 & 3) * 2;
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_1 + (unsigned int)((ch_1 ^ key_5 & 7) * 16)), "r"(ow_0[0]), "r"(ow_0[1]), "r"(ow_0[2]), "r"(ow_0[3]) : "memory");
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_1 + (unsigned int)((ch_1 + 1 ^ key_5 & 7) * 16)), "r"(ow_0[4]), "r"(ow_0[5]), "r"(ow_0[6]), "r"(ow_0[7]) : "memory");
+                }
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncwarp();
+                if (elect_sync()) {
+                    mbarrier_arrive(k_full_addr + ((int)((unsigned int)t2 % 2)) * 8);
+                }
+                if (t2 + 2 < 1) {
+                    unsigned int okm_4 = 0;
+                    #pragma unroll
+                    for (int uu_6 = 0; uu_6 < 4; uu_6++) {
+                        int key_6 = (2 + (uu_6 >> 1)) * 32 + (j >> 2);
+                        int c_6 = (uu_6 & 1) * 4 + (j & 3);
+                        unsigned int sl_4 = slot_tab[(t2 + 2) * 128 + key_6];
+                        bool ok_4 = sl_4 != 4294967295u;
+                        unsigned int slc_4 = ((ok_4) ? sl_4 : 0);
+                        unsigned int tok_4 = slc_4 & 63;
+                        long long base_4 = (long long)(slc_4 >> 6) * 18432;
+                        long long rb_4 = base_4 + (long long)(tok_4 * 128 + (unsigned int)(c_6 * 16));
+                        {
+                            float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_4) + 0);
+                            r1[uu_6 * 4 + 0] = _v4.x;
+                            r1[uu_6 * 4 + 1] = _v4.y;
+                            r1[uu_6 * 4 + 2] = _v4.z;
+                            r1[uu_6 * 4 + 3] = _v4.w;
+                        }
+                        long long kb_4 = base_4 + (long long)(8192 + tok_4 * 16 + (unsigned int)((c_6 >> 1) * 4));
+                        w1[uu_6] = *reinterpret_cast<unsigned int*>(kv_cache + kb_4);
+                    }
+                    ok1 = okm_4;
+                }
+                if (t2 + 1 < 1) {
+                    int _stage_k_empty_1 = (int)((unsigned int)(t2 + 1) % 2);
+                    int _parity_k_empty_1 = (int)((unsigned int)(t2 + 1) / 2 % 2) ^ 1;
+                    mbarrier_wait(k_empty_addr + (_stage_k_empty_1) * 8, _parity_k_empty_1);
+                    unsigned int dst_o = k_s_addr + (unsigned int)((t2 + 1) % 2 * 32768);
+                    unsigned int ow_1[8];
+                    #pragma unroll
+                    for (int uu_7 = 0; uu_7 < 4; uu_7++) {
+                        int key_7 = (uu_7 >> 1) * 32 + (j >> 2);
+                        int c_7 = (uu_7 & 1) * 4 + (j & 3);
+                        unsigned int info_2 = ok2 >> (unsigned int)(4 * uu_7) & 15;
+                        unsigned int s16_2 = 0;
+                        s16_2 = w2[uu_7] >> (unsigned int)((c_7 & 1) * 16) & 65535;
+                        Nvfp4Tab sc0_2, sc1_2;
+                        nvfp4_tabs(s16_2, sc0_2, sc1_2);
+                        uint32_t _mul_e4m3x4_e2m1x4_21 = nvfp4_lo(__as_u32(r2[uu_7 * 4]), sc0_2);
+                        ow_1[0] = _mul_e4m3x4_e2m1x4_21;
+                        uint32_t _mul_e4m3x4_e2m1x4_22 = nvfp4_hi(__as_u32(r2[uu_7 * 4]), sc0_2);
+                        ow_1[1] = _mul_e4m3x4_e2m1x4_22;
+                        uint32_t _mul_e4m3x4_e2m1x4_23 = nvfp4_lo(__as_u32(r2[uu_7 * 4 + 1]), sc0_2);
+                        ow_1[2] = _mul_e4m3x4_e2m1x4_23;
+                        uint32_t _mul_e4m3x4_e2m1x4_24 = nvfp4_hi(__as_u32(r2[uu_7 * 4 + 1]), sc0_2);
+                        ow_1[3] = _mul_e4m3x4_e2m1x4_24;
+                        uint32_t _mul_e4m3x4_e2m1x4_25 = nvfp4_lo(__as_u32(r2[uu_7 * 4 + 2]), sc1_2);
+                        ow_1[4] = _mul_e4m3x4_e2m1x4_25;
+                        uint32_t _mul_e4m3x4_e2m1x4_26 = nvfp4_hi(__as_u32(r2[uu_7 * 4 + 2]), sc1_2);
+                        ow_1[5] = _mul_e4m3x4_e2m1x4_26;
+                        uint32_t _mul_e4m3x4_e2m1x4_27 = nvfp4_lo(__as_u32(r2[uu_7 * 4 + 3]), sc1_2);
+                        ow_1[6] = _mul_e4m3x4_e2m1x4_27;
+                        uint32_t _mul_e4m3x4_e2m1x4_28 = nvfp4_hi(__as_u32(r2[uu_7 * 4 + 3]), sc1_2);
+                        ow_1[7] = _mul_e4m3x4_e2m1x4_28;
+                        unsigned int drow_2 = dst_o + (unsigned int)((c_7 >> 2) * 16384 + key_7 * 128);
+                        int ch_2 = (c_7 & 3) * 2;
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_2 + (unsigned int)((ch_2 ^ key_7 & 7) * 16)), "r"(ow_1[0]), "r"(ow_1[1]), "r"(ow_1[2]), "r"(ow_1[3]) : "memory");
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_2 + (unsigned int)((ch_2 + 1 ^ key_7 & 7) * 16)), "r"(ow_1[4]), "r"(ow_1[5]), "r"(ow_1[6]), "r"(ow_1[7]) : "memory");
+                    }
+                    if (t2 + 3 < 1) {
+                        unsigned int okm_5 = 0;
+                        #pragma unroll
+                        for (int uu_8 = 0; uu_8 < 4; uu_8++) {
+                            int key_8 = (uu_8 >> 1) * 32 + (j >> 2);
+                            int c_8 = (uu_8 & 1) * 4 + (j & 3);
+                            unsigned int sl_5 = slot_tab[(t2 + 3) * 128 + key_8];
+                            bool ok_5 = sl_5 != 4294967295u;
+                            unsigned int slc_5 = ((ok_5) ? sl_5 : 0);
+                            unsigned int tok_5 = slc_5 & 63;
+                            long long base_5 = (long long)(slc_5 >> 6) * 18432;
+                            long long rb_5 = base_5 + (long long)(tok_5 * 128 + (unsigned int)(c_8 * 16));
+                            {
+                                float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_5) + 0);
+                                r2[uu_8 * 4 + 0] = _v4.x;
+                                r2[uu_8 * 4 + 1] = _v4.y;
+                                r2[uu_8 * 4 + 2] = _v4.z;
+                                r2[uu_8 * 4 + 3] = _v4.w;
+                            }
+                            long long kb_5 = base_5 + (long long)(8192 + tok_5 * 16 + (unsigned int)((c_8 >> 1) * 4));
+                            w2[uu_8] = *reinterpret_cast<unsigned int*>(kv_cache + kb_5);
+                        }
+                        ok2 = okm_5;
+                    }
+                    unsigned int ow_2[8];
+                    #pragma unroll
+                    for (int uu_9 = 0; uu_9 < 4; uu_9++) {
+                        int key_9 = (2 + (uu_9 >> 1)) * 32 + (j >> 2);
+                        int c_9 = (uu_9 & 1) * 4 + (j & 3);
+                        unsigned int info_3 = ok3 >> (unsigned int)(4 * uu_9) & 15;
+                        unsigned int s16_3 = 0;
+                        s16_3 = w3[uu_9] >> (unsigned int)((c_9 & 1) * 16) & 65535;
+                        Nvfp4Tab sc0_3, sc1_3;
+                        nvfp4_tabs(s16_3, sc0_3, sc1_3);
+                        uint32_t _mul_e4m3x4_e2m1x4_30 = nvfp4_lo(__as_u32(r3[uu_9 * 4]), sc0_3);
+                        ow_2[0] = _mul_e4m3x4_e2m1x4_30;
+                        uint32_t _mul_e4m3x4_e2m1x4_31 = nvfp4_hi(__as_u32(r3[uu_9 * 4]), sc0_3);
+                        ow_2[1] = _mul_e4m3x4_e2m1x4_31;
+                        uint32_t _mul_e4m3x4_e2m1x4_32 = nvfp4_lo(__as_u32(r3[uu_9 * 4 + 1]), sc0_3);
+                        ow_2[2] = _mul_e4m3x4_e2m1x4_32;
+                        uint32_t _mul_e4m3x4_e2m1x4_33 = nvfp4_hi(__as_u32(r3[uu_9 * 4 + 1]), sc0_3);
+                        ow_2[3] = _mul_e4m3x4_e2m1x4_33;
+                        uint32_t _mul_e4m3x4_e2m1x4_34 = nvfp4_lo(__as_u32(r3[uu_9 * 4 + 2]), sc1_3);
+                        ow_2[4] = _mul_e4m3x4_e2m1x4_34;
+                        uint32_t _mul_e4m3x4_e2m1x4_35 = nvfp4_hi(__as_u32(r3[uu_9 * 4 + 2]), sc1_3);
+                        ow_2[5] = _mul_e4m3x4_e2m1x4_35;
+                        uint32_t _mul_e4m3x4_e2m1x4_36 = nvfp4_lo(__as_u32(r3[uu_9 * 4 + 3]), sc1_3);
+                        ow_2[6] = _mul_e4m3x4_e2m1x4_36;
+                        uint32_t _mul_e4m3x4_e2m1x4_37 = nvfp4_hi(__as_u32(r3[uu_9 * 4 + 3]), sc1_3);
+                        ow_2[7] = _mul_e4m3x4_e2m1x4_37;
+                        unsigned int drow_3 = dst_o + (unsigned int)((c_9 >> 2) * 16384 + key_9 * 128);
+                        int ch_3 = (c_9 & 3) * 2;
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_3 + (unsigned int)((ch_3 ^ key_9 & 7) * 16)), "r"(ow_2[0]), "r"(ow_2[1]), "r"(ow_2[2]), "r"(ow_2[3]) : "memory");
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_3 + (unsigned int)((ch_3 + 1 ^ key_9 & 7) * 16)), "r"(ow_2[4]), "r"(ow_2[5]), "r"(ow_2[6]), "r"(ow_2[7]) : "memory");
+                    }
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncwarp();
+                    if (elect_sync()) {
+                        mbarrier_arrive(k_full_addr + ((int)((unsigned int)(t2 + 1) % 2)) * 8);
+                    }
+                }
+            }
+        }
+    }
+    // ---- Role: vconv ----
+    if (warp >= 8 && warp <= 11) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 152;");
+        { // vconv_main
+            int j_1 = tid - 256;
+            float r0_1[16];
+            float r1_1[16];
+            float r2_1[16];
+            float r3_1[16];
+            unsigned int w0_1[8];
+            unsigned int w1_1[8];
+            unsigned int w2_1[8];
+            unsigned int w3_1[8];
+            unsigned int okm_1 = 0;
+            #pragma unroll
+            for (int uu_10 = 0; uu_10 < 4; uu_10++) {
+                int key_10 = (uu_10 >> 1) * 32 + (j_1 >> 2);
+                int c_10 = (uu_10 & 1) * 4 + (j_1 & 3);
+                unsigned int sl_6 = slot_tab[key_10];
+                bool ok_6 = sl_6 != 4294967295u;
+                unsigned int slc_6 = ((ok_6) ? sl_6 : 0);
+                unsigned int tok_6 = slc_6 & 63;
+                long long base_6 = (long long)(slc_6 >> 6) * 18432;
+                long long rb_6 = base_6 + (long long)(tok_6 * 128 + (unsigned int)(9216 + c_10 * 16));
+                {
+                    float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_6) + 0);
+                    r0_1[uu_10 * 4 + 0] = _v4.x;
+                    r0_1[uu_10 * 4 + 1] = _v4.y;
+                    r0_1[uu_10 * 4 + 2] = _v4.z;
+                    r0_1[uu_10 * 4 + 3] = _v4.w;
+                }
+                long long vb = base_6 + (long long)(17408 + (tok_6 >> 2) * 64 + (unsigned int)((c_10 >> 1) * 16 + (c_10 & 1) * 8));
+                unsigned int* vp = reinterpret_cast<unsigned int*>(kv_cache + vb);
+                w0_1[2 * uu_10] = vp[0];
+                w0_1[2 * uu_10 + 1] = vp[1];
+                okm_1 = okm_1 | (tok_6 & 3) << (unsigned int)(4 * uu_10) | ((ok_6) ? 8 << (unsigned int)(4 * uu_10) : 0);
+            }
+            unsigned int ok0_1 = okm_1;
+            unsigned int okm_6 = 0;
+            #pragma unroll
+            for (int uu_11 = 0; uu_11 < 4; uu_11++) {
+                int key_11 = (2 + (uu_11 >> 1)) * 32 + (j_1 >> 2);
+                int c_11 = (uu_11 & 1) * 4 + (j_1 & 3);
+                unsigned int sl_7 = slot_tab[key_11];
+                bool ok_7 = sl_7 != 4294967295u;
+                unsigned int slc_7 = ((ok_7) ? sl_7 : 0);
+                unsigned int tok_7 = slc_7 & 63;
+                long long base_7 = (long long)(slc_7 >> 6) * 18432;
+                long long rb_7 = base_7 + (long long)(tok_7 * 128 + (unsigned int)(9216 + c_11 * 16));
+                {
+                    float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_7) + 0);
+                    r1_1[uu_11 * 4 + 0] = _v4.x;
+                    r1_1[uu_11 * 4 + 1] = _v4.y;
+                    r1_1[uu_11 * 4 + 2] = _v4.z;
+                    r1_1[uu_11 * 4 + 3] = _v4.w;
+                }
+                long long vb_1 = base_7 + (long long)(17408 + (tok_7 >> 2) * 64 + (unsigned int)((c_11 >> 1) * 16 + (c_11 & 1) * 8));
+                unsigned int* vp_1 = reinterpret_cast<unsigned int*>(kv_cache + vb_1);
+                w1_1[2 * uu_11] = vp_1[0];
+                w1_1[2 * uu_11 + 1] = vp_1[1];
+                okm_6 = okm_6 | (tok_7 & 3) << (unsigned int)(4 * uu_11) | ((ok_7) ? 8 << (unsigned int)(4 * uu_11) : 0);
+            }
+            unsigned int ok1_1 = okm_6;
+            unsigned int ok2_1 = 0;
+            unsigned int ok3_1 = 0;
+            #pragma unroll 1
+            for (int t2_1 = 0; t2_1 < 1; t2_1 += 2) {
+                if (t2_1 + 1 < 1) {
+                    unsigned int okm_8 = 0;
+                    #pragma unroll
+                    for (int uu_12 = 0; uu_12 < 4; uu_12++) {
+                        int key_12 = (2 + (uu_12 >> 1)) * 32 + (j_1 >> 2);
+                        int c_12 = (uu_12 & 1) * 4 + (j_1 & 3);
+                        unsigned int sl_8 = slot_tab[(t2_1 + 1) * 128 + key_12];
+                        bool ok_8 = sl_8 != 4294967295u;
+                        unsigned int slc_8 = ((ok_8) ? sl_8 : 0);
+                        unsigned int tok_8 = slc_8 & 63;
+                        long long base_8 = (long long)(slc_8 >> 6) * 18432;
+                        long long rb_8 = base_8 + (long long)(tok_8 * 128 + (unsigned int)(9216 + c_12 * 16));
+                        {
+                            float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_8) + 0);
+                            r3_1[uu_12 * 4 + 0] = _v4.x;
+                            r3_1[uu_12 * 4 + 1] = _v4.y;
+                            r3_1[uu_12 * 4 + 2] = _v4.z;
+                            r3_1[uu_12 * 4 + 3] = _v4.w;
+                        }
+                        long long vb_2 = base_8 + (long long)(17408 + (tok_8 >> 2) * 64 + (unsigned int)((c_12 >> 1) * 16 + (c_12 & 1) * 8));
+                        unsigned int* vp_2 = reinterpret_cast<unsigned int*>(kv_cache + vb_2);
+                        w3_1[2 * uu_12] = vp_2[0];
+                        w3_1[2 * uu_12 + 1] = vp_2[1];
+                        okm_8 = okm_8 | (tok_8 & 3) << (unsigned int)(4 * uu_12) | ((ok_8) ? 8 << (unsigned int)(4 * uu_12) : 0);
+                    }
+                    ok3_1 = okm_8;
+                }
+                int _stage_v_empty = (int)((unsigned int)t2_1 % 2);
+                int _parity_v_empty = (int)((unsigned int)t2_1 / 2 % 2) ^ 1;
+                mbarrier_wait(v_empty_addr + (_stage_v_empty) * 8, _parity_v_empty);
+                unsigned int dst_e_1 = v_s_addr + (unsigned int)(t2_1 % 2 * 32768);
+                unsigned int ow_3[8];
+                #pragma unroll
+                for (int uu_13 = 0; uu_13 < 4; uu_13++) {
+                    int key_13 = (uu_13 >> 1) * 32 + (j_1 >> 2);
+                    int c_13 = (uu_13 & 1) * 4 + (j_1 & 3);
+                    unsigned int info_4 = ok0_1 >> (unsigned int)(4 * uu_13) & 15;
+                    unsigned int s16_4 = 0;
+                    unsigned int vsel = info_4 & 3;
+                    uint32_t _prmt_3;
+                    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(_prmt_3) : "r"(w0_1[2 * uu_13]), "r"(w0_1[2 * uu_13 + 1]), "r"(vsel | vsel + 4 << 4));
+                    s16_4 = _prmt_3 & 65535;
+                    s16_4 = (((info_4 & 8) != 0) ? s16_4 : 0);
+                    Nvfp4Tab sc0_4, sc1_4;
+                    nvfp4_tabs(s16_4, sc0_4, sc1_4);
+                    uint32_t _mul_e4m3x4_e2m1x4_4_1 = nvfp4_lo(__as_u32(r0_1[uu_13 * 4]), sc0_4);
+                    ow_3[0] = _mul_e4m3x4_e2m1x4_4_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_5_1 = nvfp4_hi(__as_u32(r0_1[uu_13 * 4]), sc0_4);
+                    ow_3[1] = _mul_e4m3x4_e2m1x4_5_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_6_1 = nvfp4_lo(__as_u32(r0_1[uu_13 * 4 + 1]), sc0_4);
+                    ow_3[2] = _mul_e4m3x4_e2m1x4_6_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_7_1 = nvfp4_hi(__as_u32(r0_1[uu_13 * 4 + 1]), sc0_4);
+                    ow_3[3] = _mul_e4m3x4_e2m1x4_7_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_8_1 = nvfp4_lo(__as_u32(r0_1[uu_13 * 4 + 2]), sc1_4);
+                    ow_3[4] = _mul_e4m3x4_e2m1x4_8_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_9_1 = nvfp4_hi(__as_u32(r0_1[uu_13 * 4 + 2]), sc1_4);
+                    ow_3[5] = _mul_e4m3x4_e2m1x4_9_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_10_1 = nvfp4_lo(__as_u32(r0_1[uu_13 * 4 + 3]), sc1_4);
+                    ow_3[6] = _mul_e4m3x4_e2m1x4_10_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_11 = nvfp4_hi(__as_u32(r0_1[uu_13 * 4 + 3]), sc1_4);
+                    ow_3[7] = _mul_e4m3x4_e2m1x4_11;
+                    unsigned int drow_4 = dst_e_1 + (unsigned int)((c_13 >> 2) * 16384 + key_13 * 128);
+                    int ch_4 = (c_13 & 3) * 2;
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_4 + (unsigned int)((ch_4 ^ key_13 & 7) * 16)), "r"(ow_3[0]), "r"(ow_3[1]), "r"(ow_3[2]), "r"(ow_3[3]) : "memory");
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_4 + (unsigned int)((ch_4 + 1 ^ key_13 & 7) * 16)), "r"(ow_3[4]), "r"(ow_3[5]), "r"(ow_3[6]), "r"(ow_3[7]) : "memory");
+                }
+                if (t2_1 + 2 < 1) {
+                    unsigned int okm_9 = 0;
+                    #pragma unroll
+                    for (int uu_14 = 0; uu_14 < 4; uu_14++) {
+                        int key_14 = (uu_14 >> 1) * 32 + (j_1 >> 2);
+                        int c_14 = (uu_14 & 1) * 4 + (j_1 & 3);
+                        unsigned int sl_9 = slot_tab[(t2_1 + 2) * 128 + key_14];
+                        bool ok_9 = sl_9 != 4294967295u;
+                        unsigned int slc_9 = ((ok_9) ? sl_9 : 0);
+                        unsigned int tok_9 = slc_9 & 63;
+                        long long base_9 = (long long)(slc_9 >> 6) * 18432;
+                        long long rb_9 = base_9 + (long long)(tok_9 * 128 + (unsigned int)(9216 + c_14 * 16));
+                        {
+                            float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_9) + 0);
+                            r0_1[uu_14 * 4 + 0] = _v4.x;
+                            r0_1[uu_14 * 4 + 1] = _v4.y;
+                            r0_1[uu_14 * 4 + 2] = _v4.z;
+                            r0_1[uu_14 * 4 + 3] = _v4.w;
+                        }
+                        long long vb_3 = base_9 + (long long)(17408 + (tok_9 >> 2) * 64 + (unsigned int)((c_14 >> 1) * 16 + (c_14 & 1) * 8));
+                        unsigned int* vp_3 = reinterpret_cast<unsigned int*>(kv_cache + vb_3);
+                        w0_1[2 * uu_14] = vp_3[0];
+                        w0_1[2 * uu_14 + 1] = vp_3[1];
+                        okm_9 = okm_9 | (tok_9 & 3) << (unsigned int)(4 * uu_14) | ((ok_9) ? 8 << (unsigned int)(4 * uu_14) : 0);
+                    }
+                    ok0_1 = okm_9;
+                }
+                unsigned int ow_3_1[8];
+                #pragma unroll
+                for (int uu_15 = 0; uu_15 < 4; uu_15++) {
+                    int key_15 = (2 + (uu_15 >> 1)) * 32 + (j_1 >> 2);
+                    int c_15 = (uu_15 & 1) * 4 + (j_1 & 3);
+                    unsigned int info_5 = ok1_1 >> (unsigned int)(4 * uu_15) & 15;
+                    unsigned int s16_5 = 0;
+                    unsigned int vsel_1 = info_5 & 3;
+                    uint32_t _prmt_13;
+                    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(_prmt_13) : "r"(w1_1[2 * uu_15]), "r"(w1_1[2 * uu_15 + 1]), "r"(vsel_1 | vsel_1 + 4 << 4));
+                    s16_5 = _prmt_13 & 65535;
+                    s16_5 = (((info_5 & 8) != 0) ? s16_5 : 0);
+                    Nvfp4Tab sc0_5, sc1_5;
+                    nvfp4_tabs(s16_5, sc0_5, sc1_5);
+                    uint32_t _mul_e4m3x4_e2m1x4_14_1 = nvfp4_lo(__as_u32(r1_1[uu_15 * 4]), sc0_5);
+                    ow_3_1[0] = _mul_e4m3x4_e2m1x4_14_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_15_1 = nvfp4_hi(__as_u32(r1_1[uu_15 * 4]), sc0_5);
+                    ow_3_1[1] = _mul_e4m3x4_e2m1x4_15_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_16_1 = nvfp4_lo(__as_u32(r1_1[uu_15 * 4 + 1]), sc0_5);
+                    ow_3_1[2] = _mul_e4m3x4_e2m1x4_16_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_17_1 = nvfp4_hi(__as_u32(r1_1[uu_15 * 4 + 1]), sc0_5);
+                    ow_3_1[3] = _mul_e4m3x4_e2m1x4_17_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_18_1 = nvfp4_lo(__as_u32(r1_1[uu_15 * 4 + 2]), sc1_5);
+                    ow_3_1[4] = _mul_e4m3x4_e2m1x4_18_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_19_1 = nvfp4_hi(__as_u32(r1_1[uu_15 * 4 + 2]), sc1_5);
+                    ow_3_1[5] = _mul_e4m3x4_e2m1x4_19_1;
+                    uint32_t _mul_e4m3x4_e2m1x4_20 = nvfp4_lo(__as_u32(r1_1[uu_15 * 4 + 3]), sc1_5);
+                    ow_3_1[6] = _mul_e4m3x4_e2m1x4_20;
+                    uint32_t _mul_e4m3x4_e2m1x4_21_1 = nvfp4_hi(__as_u32(r1_1[uu_15 * 4 + 3]), sc1_5);
+                    ow_3_1[7] = _mul_e4m3x4_e2m1x4_21_1;
+                    unsigned int drow_5 = dst_e_1 + (unsigned int)((c_15 >> 2) * 16384 + key_15 * 128);
+                    int ch_5 = (c_15 & 3) * 2;
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_5 + (unsigned int)((ch_5 ^ key_15 & 7) * 16)), "r"(ow_3_1[0]), "r"(ow_3_1[1]), "r"(ow_3_1[2]), "r"(ow_3_1[3]) : "memory");
+                    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_5 + (unsigned int)((ch_5 + 1 ^ key_15 & 7) * 16)), "r"(ow_3_1[4]), "r"(ow_3_1[5]), "r"(ow_3_1[6]), "r"(ow_3_1[7]) : "memory");
+                }
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncwarp();
+                if (elect_sync()) {
+                    mbarrier_arrive(v_full_addr + ((int)((unsigned int)t2_1 % 2)) * 8);
+                }
+                if (t2_1 + 2 < 1) {
+                    unsigned int okm_10 = 0;
+                    #pragma unroll
+                    for (int uu_16 = 0; uu_16 < 4; uu_16++) {
+                        int key_16 = (2 + (uu_16 >> 1)) * 32 + (j_1 >> 2);
+                        int c_16 = (uu_16 & 1) * 4 + (j_1 & 3);
+                        unsigned int sl_10 = slot_tab[(t2_1 + 2) * 128 + key_16];
+                        bool ok_10 = sl_10 != 4294967295u;
+                        unsigned int slc_10 = ((ok_10) ? sl_10 : 0);
+                        unsigned int tok_10 = slc_10 & 63;
+                        long long base_10 = (long long)(slc_10 >> 6) * 18432;
+                        long long rb_10 = base_10 + (long long)(tok_10 * 128 + (unsigned int)(9216 + c_16 * 16));
+                        {
+                            float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_10) + 0);
+                            r1_1[uu_16 * 4 + 0] = _v4.x;
+                            r1_1[uu_16 * 4 + 1] = _v4.y;
+                            r1_1[uu_16 * 4 + 2] = _v4.z;
+                            r1_1[uu_16 * 4 + 3] = _v4.w;
+                        }
+                        long long vb_4 = base_10 + (long long)(17408 + (tok_10 >> 2) * 64 + (unsigned int)((c_16 >> 1) * 16 + (c_16 & 1) * 8));
+                        unsigned int* vp_4 = reinterpret_cast<unsigned int*>(kv_cache + vb_4);
+                        w1_1[2 * uu_16] = vp_4[0];
+                        w1_1[2 * uu_16 + 1] = vp_4[1];
+                        okm_10 = okm_10 | (tok_10 & 3) << (unsigned int)(4 * uu_16) | ((ok_10) ? 8 << (unsigned int)(4 * uu_16) : 0);
+                    }
+                    ok1_1 = okm_10;
+                }
+                if (t2_1 + 1 < 1) {
+                    int _stage_v_empty_1 = (int)((unsigned int)(t2_1 + 1) % 2);
+                    int _parity_v_empty_1 = (int)((unsigned int)(t2_1 + 1) / 2 % 2) ^ 1;
+                    mbarrier_wait(v_empty_addr + (_stage_v_empty_1) * 8, _parity_v_empty_1);
+                    unsigned int dst_o_1 = v_s_addr + (unsigned int)((t2_1 + 1) % 2 * 32768);
+                    unsigned int ow_4[8];
+                    #pragma unroll
+                    for (int uu_17 = 0; uu_17 < 4; uu_17++) {
+                        int key_17 = (uu_17 >> 1) * 32 + (j_1 >> 2);
+                        int c_17 = (uu_17 & 1) * 4 + (j_1 & 3);
+                        unsigned int info_6 = ok2_1 >> (unsigned int)(4 * uu_17) & 15;
+                        unsigned int s16_6 = 0;
+                        unsigned int vsel_2 = info_6 & 3;
+                        uint32_t _prmt_23;
+                        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(_prmt_23) : "r"(w2_1[2 * uu_17]), "r"(w2_1[2 * uu_17 + 1]), "r"(vsel_2 | vsel_2 + 4 << 4));
+                        s16_6 = _prmt_23 & 65535;
+                        s16_6 = (((info_6 & 8) != 0) ? s16_6 : 0);
+                        Nvfp4Tab sc0_6, sc1_6;
+                        nvfp4_tabs(s16_6, sc0_6, sc1_6);
+                        uint32_t _mul_e4m3x4_e2m1x4_24_1 = nvfp4_lo(__as_u32(r2_1[uu_17 * 4]), sc0_6);
+                        ow_4[0] = _mul_e4m3x4_e2m1x4_24_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_25_1 = nvfp4_hi(__as_u32(r2_1[uu_17 * 4]), sc0_6);
+                        ow_4[1] = _mul_e4m3x4_e2m1x4_25_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_26_1 = nvfp4_lo(__as_u32(r2_1[uu_17 * 4 + 1]), sc0_6);
+                        ow_4[2] = _mul_e4m3x4_e2m1x4_26_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_27_1 = nvfp4_hi(__as_u32(r2_1[uu_17 * 4 + 1]), sc0_6);
+                        ow_4[3] = _mul_e4m3x4_e2m1x4_27_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_28_1 = nvfp4_lo(__as_u32(r2_1[uu_17 * 4 + 2]), sc1_6);
+                        ow_4[4] = _mul_e4m3x4_e2m1x4_28_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_29 = nvfp4_hi(__as_u32(r2_1[uu_17 * 4 + 2]), sc1_6);
+                        ow_4[5] = _mul_e4m3x4_e2m1x4_29;
+                        uint32_t _mul_e4m3x4_e2m1x4_30_1 = nvfp4_lo(__as_u32(r2_1[uu_17 * 4 + 3]), sc1_6);
+                        ow_4[6] = _mul_e4m3x4_e2m1x4_30_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_31_1 = nvfp4_hi(__as_u32(r2_1[uu_17 * 4 + 3]), sc1_6);
+                        ow_4[7] = _mul_e4m3x4_e2m1x4_31_1;
+                        unsigned int drow_6 = dst_o_1 + (unsigned int)((c_17 >> 2) * 16384 + key_17 * 128);
+                        int ch_6 = (c_17 & 3) * 2;
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_6 + (unsigned int)((ch_6 ^ key_17 & 7) * 16)), "r"(ow_4[0]), "r"(ow_4[1]), "r"(ow_4[2]), "r"(ow_4[3]) : "memory");
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_6 + (unsigned int)((ch_6 + 1 ^ key_17 & 7) * 16)), "r"(ow_4[4]), "r"(ow_4[5]), "r"(ow_4[6]), "r"(ow_4[7]) : "memory");
+                    }
+                    if (t2_1 + 3 < 1) {
+                        unsigned int okm_11 = 0;
+                        #pragma unroll
+                        for (int uu_18 = 0; uu_18 < 4; uu_18++) {
+                            int key_18 = (uu_18 >> 1) * 32 + (j_1 >> 2);
+                            int c_18 = (uu_18 & 1) * 4 + (j_1 & 3);
+                            unsigned int sl_11 = slot_tab[(t2_1 + 3) * 128 + key_18];
+                            bool ok_11 = sl_11 != 4294967295u;
+                            unsigned int slc_11 = ((ok_11) ? sl_11 : 0);
+                            unsigned int tok_11 = slc_11 & 63;
+                            long long base_11 = (long long)(slc_11 >> 6) * 18432;
+                            long long rb_11 = base_11 + (long long)(tok_11 * 128 + (unsigned int)(9216 + c_18 * 16));
+                            {
+                                float4 _v4 = *reinterpret_cast<const float4*>(reinterpret_cast<float*>(kv_cache + rb_11) + 0);
+                                r2_1[uu_18 * 4 + 0] = _v4.x;
+                                r2_1[uu_18 * 4 + 1] = _v4.y;
+                                r2_1[uu_18 * 4 + 2] = _v4.z;
+                                r2_1[uu_18 * 4 + 3] = _v4.w;
+                            }
+                            long long vb_5 = base_11 + (long long)(17408 + (tok_11 >> 2) * 64 + (unsigned int)((c_18 >> 1) * 16 + (c_18 & 1) * 8));
+                            unsigned int* vp_5 = reinterpret_cast<unsigned int*>(kv_cache + vb_5);
+                            w2_1[2 * uu_18] = vp_5[0];
+                            w2_1[2 * uu_18 + 1] = vp_5[1];
+                            okm_11 = okm_11 | (tok_11 & 3) << (unsigned int)(4 * uu_18) | ((ok_11) ? 8 << (unsigned int)(4 * uu_18) : 0);
+                        }
+                        ok2_1 = okm_11;
+                    }
+                    unsigned int ow_5[8];
+                    #pragma unroll
+                    for (int uu_19 = 0; uu_19 < 4; uu_19++) {
+                        int key_19 = (2 + (uu_19 >> 1)) * 32 + (j_1 >> 2);
+                        int c_19 = (uu_19 & 1) * 4 + (j_1 & 3);
+                        unsigned int info_7 = ok3_1 >> (unsigned int)(4 * uu_19) & 15;
+                        unsigned int s16_7 = 0;
+                        unsigned int vsel_3 = info_7 & 3;
+                        uint32_t _prmt_33;
+                        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(_prmt_33) : "r"(w3_1[2 * uu_19]), "r"(w3_1[2 * uu_19 + 1]), "r"(vsel_3 | vsel_3 + 4 << 4));
+                        s16_7 = _prmt_33 & 65535;
+                        s16_7 = (((info_7 & 8) != 0) ? s16_7 : 0);
+                        Nvfp4Tab sc0_7, sc1_7;
+                        nvfp4_tabs(s16_7, sc0_7, sc1_7);
+                        uint32_t _mul_e4m3x4_e2m1x4_34_1 = nvfp4_lo(__as_u32(r3_1[uu_19 * 4]), sc0_7);
+                        ow_5[0] = _mul_e4m3x4_e2m1x4_34_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_35_1 = nvfp4_hi(__as_u32(r3_1[uu_19 * 4]), sc0_7);
+                        ow_5[1] = _mul_e4m3x4_e2m1x4_35_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_36_1 = nvfp4_lo(__as_u32(r3_1[uu_19 * 4 + 1]), sc0_7);
+                        ow_5[2] = _mul_e4m3x4_e2m1x4_36_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_37_1 = nvfp4_hi(__as_u32(r3_1[uu_19 * 4 + 1]), sc0_7);
+                        ow_5[3] = _mul_e4m3x4_e2m1x4_37_1;
+                        uint32_t _mul_e4m3x4_e2m1x4_38 = nvfp4_lo(__as_u32(r3_1[uu_19 * 4 + 2]), sc1_7);
+                        ow_5[4] = _mul_e4m3x4_e2m1x4_38;
+                        uint32_t _mul_e4m3x4_e2m1x4_39 = nvfp4_hi(__as_u32(r3_1[uu_19 * 4 + 2]), sc1_7);
+                        ow_5[5] = _mul_e4m3x4_e2m1x4_39;
+                        uint32_t _mul_e4m3x4_e2m1x4_40 = nvfp4_lo(__as_u32(r3_1[uu_19 * 4 + 3]), sc1_7);
+                        ow_5[6] = _mul_e4m3x4_e2m1x4_40;
+                        uint32_t _mul_e4m3x4_e2m1x4_41 = nvfp4_hi(__as_u32(r3_1[uu_19 * 4 + 3]), sc1_7);
+                        ow_5[7] = _mul_e4m3x4_e2m1x4_41;
+                        unsigned int drow_7 = dst_o_1 + (unsigned int)((c_19 >> 2) * 16384 + key_19 * 128);
+                        int ch_7 = (c_19 & 3) * 2;
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_7 + (unsigned int)((ch_7 ^ key_19 & 7) * 16)), "r"(ow_5[0]), "r"(ow_5[1]), "r"(ow_5[2]), "r"(ow_5[3]) : "memory");
+                        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"(drow_7 + (unsigned int)((ch_7 + 1 ^ key_19 & 7) * 16)), "r"(ow_5[4]), "r"(ow_5[5]), "r"(ow_5[6]), "r"(ow_5[7]) : "memory");
+                    }
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncwarp();
+                    if (elect_sync()) {
+                        mbarrier_arrive(v_full_addr + ((int)((unsigned int)(t2_1 + 1) % 2)) * 8);
+                    }
+                }
+            }
+        }
+    }
+    // ---- Role: mma ----
+    if (warp == 12) {
+        { // mma_main
+            mbarrier_wait(q_full_addr, 0);
+            #pragma unroll 1
+            for (int t_1 = 0; t_1 < 1; t_1++) {
+                int _stage_k_full = (int)((unsigned int)t_1 % 2);
+                int _parity_k_full = (int)((unsigned int)t_1 / 2 % 2);
+                mbarrier_wait(k_full_addr + (_stage_k_full) * 8, _parity_k_full);
+                int _stage_s_empty = (int)((unsigned int)t_1 % 2);
+                int _parity_s_empty = (int)((unsigned int)t_1 / 2 % 2) ^ 1;
+                mbarrier_wait(s_empty_addr + (_stage_s_empty) * 8, _parity_s_empty);
+                asm volatile("tcgen05.fence::after_thread_sync;");
+                int a_lo = (((k_s_addr) >> 4) & 0x3FFF) + (t_1 % 2) * 2048;
+                int b_lo = ((q_s_addr) >> 4) & 0x3FFF;
+                uint32_t _elected_0 = elect_sync();
+                asm volatile(
+                    "{\n\t"
+                    ".reg .pred leader, p0, p1;\n\t"
+                    ".reg .b32 adhi, bdhi, alo, blo, id;\n\t"
+                    ".reg .b64 da, db;\n\t"
+                    "setp.ne.b32 leader, %4, 0;\n\t"
+                    "setp.ne.b32 p0, %3, 0;\n\t"
+                    "setp.ne.b32 p1, 1, 0;\n\t"
+                    ""
+                    "mov.b32 adhi, 0x40004040;\n\t"
+                    "mov.b32 bdhi, 0x40004040;\n\t"
+                    "mov.b32 id, 134742032;\n\t"
+                    "mov.b32 alo, %0;\n\t"
+                    "mov.b32 blo, %1;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p0;\n\t"
+                    "add.u32 alo, alo, 2;\n\t"
+                    "add.u32 blo, blo, 2;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 2;\n\t"
+                    "add.u32 blo, blo, 2;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 2;\n\t"
+                    "add.u32 blo, blo, 2;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 1018;\n\t"
+                    "add.u32 blo, blo, 250;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 2;\n\t"
+                    "add.u32 blo, blo, 2;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 2;\n\t"
+                    "add.u32 blo, blo, 2;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 2;\n\t"
+                    "add.u32 blo, blo, 2;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "}\n"
+                    :: "r"(a_lo), "r"(b_lo), "r"((tmem_s + (t_1 % 2 * 32))), "r"(0), "r"(_elected_0) : "memory");
+                tcgen05_commit_leader(s_full_addr + ((int)((unsigned int)t_1 % 2)) * 8, _elected_0);
+                tcgen05_commit_leader(k_empty_addr + ((int)((unsigned int)t_1 % 2)) * 8, _elected_0);
+            }
+        }
+    }
+    // ---- Role: pvmma ----
+    if (warp == 13) {
+        { // pvmma_main
+            #pragma unroll 1
+            for (int t_2 = 0; t_2 < 1; t_2++) {
+                int _stage_p_full = (int)((unsigned int)t_2 % 2);
+                int _parity_p_full = (int)((unsigned int)t_2 / 2 % 2);
+                mbarrier_wait(p_full_addr + (_stage_p_full) * 8, _parity_p_full);
+                int _stage_v_full = (int)((unsigned int)t_2 % 2);
+                int _parity_v_full = (int)((unsigned int)t_2 / 2 % 2);
+                mbarrier_wait(v_full_addr + (_stage_v_full) * 8, _parity_v_full);
+                asm volatile("tcgen05.fence::after_thread_sync;");
+                int pb_lo = ((((p_s_addr) >> 4) & 0x3FFF) | 0x1000000) + (t_2 % 2) * 256;
+                int va_lo_0 = ((((v_s_addr) >> 4) & 0x3FFF) | 0x4000000) + (t_2 % 2) * 2048;
+                asm volatile(
+                    "{\n\t"
+                    ".reg .pred leader, p0, p1;\n\t"
+                    ".reg .b32 adhi, bdhi, alo, blo, id;\n\t"
+                    ".reg .b64 da, db;\n\t"
+                    "elect.sync _|leader, 0xFFFFFFFF;\n\t"
+                    "setp.ne.b32 p0, %3, 0;\n\t"
+                    "setp.ne.b32 p1, 1, 0;\n\t"
+                    ""
+                    "mov.b32 adhi, 0x40004040;\n\t"
+                    "mov.b32 bdhi, 0xC0004010;\n\t"
+                    "mov.b32 id, 134840336;\n\t"
+                    "mov.b32 alo, %0;\n\t"
+                    "mov.b32 blo, %1;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p0;\n\t"
+                    "add.u32 alo, alo, 256;\n\t"
+                    "add.u32 blo, blo, 64;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 256;\n\t"
+                    "add.u32 blo, blo, 64;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 256;\n\t"
+                    "add.u32 blo, blo, 64;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "}\n"
+                    :: "r"(va_lo_0), "r"(pb_lo), "r"(tmem_o), "r"(((t_2 == 0) ? 0 : 1)) : "memory");
+                int va_lo_1 = ((((v_s_addr + 16384) >> 4) & 0x3FFF) | 0x4000000) + (t_2 % 2) * 2048;
+                asm volatile(
+                    "{\n\t"
+                    ".reg .pred leader, p0, p1;\n\t"
+                    ".reg .b32 adhi, bdhi, alo, blo, id;\n\t"
+                    ".reg .b64 da, db;\n\t"
+                    "elect.sync _|leader, 0xFFFFFFFF;\n\t"
+                    "setp.ne.b32 p0, %3, 0;\n\t"
+                    "setp.ne.b32 p1, 1, 0;\n\t"
+                    ""
+                    "mov.b32 adhi, 0x40004040;\n\t"
+                    "mov.b32 bdhi, 0xC0004010;\n\t"
+                    "mov.b32 id, 134840336;\n\t"
+                    "mov.b32 alo, %0;\n\t"
+                    "mov.b32 blo, %1;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p0;\n\t"
+                    "add.u32 alo, alo, 256;\n\t"
+                    "add.u32 blo, blo, 64;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 256;\n\t"
+                    "add.u32 blo, blo, 64;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "add.u32 alo, alo, 256;\n\t"
+                    "add.u32 blo, blo, 64;\n\t"
+                    "mov.b64 da, {alo, adhi};\n\t"
+                    "mov.b64 db, {blo, bdhi};\n\t"
+                    "@leader tcgen05.mma.cta_group::1.kind::f8f6f4 [%2], da, db, id, p1;\n\t"
+                    "}\n"
+                    :: "r"(va_lo_1), "r"(pb_lo), "r"((tmem_o + (32))), "r"(((t_2 == 0) ? 0 : 1)) : "memory");
+                uint32_t _elected_0 = elect_sync();
+                tcgen05_commit_leader(o_done_addr + ((int)((unsigned int)t_2 % 2)) * 8, _elected_0);
+                tcgen05_commit_leader(v_empty_addr + ((int)((unsigned int)t_2 % 2)) * 8, _elected_0);
+            }
+        }
+    }
+
+    // Cleanup
+}
+
+} // extern "C"
+

@@ -120,7 +120,10 @@ above 4096; on H200 it measured 0.61-0.98x the N64 default at nine of these
 capacities, from 1152 to 32768 tokens. Clamp and SM90 product name do not
 gate it. Other model shapes, routing or K layouts use a shape-compatible
 fallback. These are legal starting configurations, not measured performance
-guarantees for other capacities or hardware.
+guarantees for other capacities or hardware. At 8 ranks, K64, the three
+shapes with an MXFP4 8-rank table (TUNING.md) take that table's entry for the
+workspace capacity with lockstep scales and no FC1 overlap;
+`NVFP4_EP8_OVERRIDES` lists the differences.
 
 `knobs=None` first reads the separate NV tuning cache, then uses the default
 heuristic on a miss. `knobs="auto"` performs a collective bounded search on

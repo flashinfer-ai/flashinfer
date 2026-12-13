@@ -3667,6 +3667,7 @@ def test_alignment_constants_match_the_kernel_sources() -> None:
         assert f16_widest == backend.F16_STATE_ALIGNMENT_BYTES == 8
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU")
 def test_runs_on_a_non_current_device_and_its_current_stream() -> None:
     """Inputs on cuda:1 whose current stream is a non-default stream, called while cuda:0

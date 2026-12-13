@@ -10,6 +10,7 @@ import flashinfer.mla._core as mla_core
 from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
 from flashinfer.mla._core import get_trtllm_gen_fmha_module
 from flashinfer.utils import get_compute_capability
+from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
 
 WORKSPACE_SIZE = 128 * 1024 * 1024
 DSV4_HEAD_DIM = 512
@@ -1465,3 +1466,113 @@ def test_trtllm_gen_dsv4_rope_quant_correctness(batch_size, q_len, topk, is_varl
     torch.testing.assert_close(out, expected_out, atol=0, rtol=0)
     torch.testing.assert_close(out_scale, expected_scale, atol=0, rtol=0)
     assert torch.all(scale_storage[..., num_tokens:] == 0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("padded_pages", [False, True])
+def test_trtllm_gen_sparse_mla_dsv4_small_swa_pool(
+    dtype: torch.dtype, padded_pages: bool
+) -> None:
+    """DSv4 sliding-window pool < 128 KiB with -1 SWA slots must not fault at an unmapped boundary."""
+    _skip_unless_sm100_or_sm103_or_sm107()
+    torch.manual_seed(42)
+    batch, heads, d, swa_topk = 3, 64, DSV4_HEAD_DIM, DSV4_SWA_TOPK
+    # Logical index 47 remaps to storage row 51 (the last of 52 padded rows),
+    # so an under-declared num_pages * page_size = 48 extent would zero it out.
+    seq_lens = torch.tensor([5, 17, 48], dtype=torch.int32, device="cuda")
+    swa = torch.full((batch, swa_topk), -1, dtype=torch.int32, device="cuda")
+    for b, n in enumerate(seq_lens.tolist()):
+        swa[b, :n] = torch.arange(n, dtype=torch.int32, device="cuda")
+    swa[0, 0] = -1
+    query = (torch.randn(batch, 1, heads, d, device="cuda") * 0.25).to(dtype)
+    compressed = (torch.randn(4, 1, 64, d, device="cuda") * 0.25).to(dtype)
+    workspace = torch.zeros(WORKSPACE_SIZE, dtype=torch.uint8, device="cuda")
+    topk_lens = torch.full((batch,), swa_topk, dtype=torch.int32, device="cuda")
+
+    def run(swa_pool: torch.Tensor) -> torch.Tensor:
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            query=query,
+            swa_kv_cache=swa_pool,
+            workspace_buffer=workspace,
+            sparse_indices=swa,
+            compressed_kv_cache=compressed,
+            sparse_topk_lens=topk_lens,
+            seq_lens=seq_lens,
+            bmm1_scale=1.0 / math.sqrt(d),
+            kv_layout="HND",
+            sparse_indices_are_storage_offsets=False if padded_pages else None,
+            backend="trtllm-gen",
+        )
+
+    if not padded_pages:
+        # 1 page of 64 rows: 64 KiB (BF16) / 32 KiB (FP8), both < 128 KiB.
+        with tensor_at_unmapped_boundary((1, 1, 64, d), dtype) as swa_pool:
+            swa_pool.copy_(
+                (torch.randn(swa_pool.shape, device="cuda") * 0.25).to(dtype)
+            )
+            out = run(swa_pool)
+            expected = run(swa_pool.clone())
+    else:
+        # 2 pages of 24 rows with 4-row padding between pages: 52 rows total
+        # (52 KiB BF16 / 26 KiB FP8, both < 128 KiB).
+        num_pages, page_size, page_stride_rows = 2, 24, 28
+        total_rows = (num_pages - 1) * page_stride_rows + page_size
+        with tensor_at_unmapped_boundary((total_rows, d), dtype) as backing:
+            backing.copy_((torch.randn(backing.shape, device="cuda") * 0.25).to(dtype))
+            swa_pool = torch.as_strided(
+                backing,
+                (num_pages, 1, page_size, d),
+                (page_stride_rows * d, page_size * d, d, 1),
+            )
+            out = run(swa_pool)
+            expected = run(swa_pool.contiguous().clone())
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_trtllm_gen_sparse_mla_dsv4_aliased_larger_swa_pool() -> None:
+    """When swa_kv_cache and compressed_kv_cache share a base pointer with different
+    page counts, tmaKSlidingWindowKvPool_ must use swa_kv_cache's own row count."""
+    _skip_unless_sm100_or_sm103_or_sm107()
+    torch.manual_seed(43)
+    dtype = torch.bfloat16
+    batch, heads, d, swa_topk, page_size = 2, 64, DSV4_HEAD_DIM, DSV4_SWA_TOPK, 32
+    shared_pool = (torch.randn(4, 1, page_size, d, device="cuda") * 0.25).to(dtype)
+    compressed_slice = shared_pool[:1]  # 32 rows, same data_ptr() as shared_pool
+    # Index tokens in page 3 (rows 96..127), strictly beyond compressed_slice's 32 rows.
+    seq_lens = torch.tensor([128, 128], dtype=torch.int32, device="cuda")
+    swa = (
+        torch.arange(96, 128, dtype=torch.int32, device="cuda")
+        .repeat(4)
+        .view(1, swa_topk)
+        .expand(batch, swa_topk)
+        .contiguous()
+    )
+    query = (torch.randn(batch, 1, heads, d, device="cuda") * 0.25).to(dtype)
+    workspace = torch.zeros(WORKSPACE_SIZE, dtype=torch.uint8, device="cuda")
+    topk_lens = torch.full((batch,), swa_topk, dtype=torch.int32, device="cuda")
+
+    def run(swa_pool: torch.Tensor, comp_pool: torch.Tensor) -> torch.Tensor:
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            query=query,
+            swa_kv_cache=swa_pool,
+            workspace_buffer=workspace,
+            sparse_indices=swa,
+            compressed_kv_cache=comp_pool,
+            sparse_topk_lens=topk_lens,
+            seq_lens=seq_lens,
+            bmm1_scale=1.0 / math.sqrt(d),
+            kv_layout="HND",
+            backend="trtllm-gen",
+        )
+
+    out_aliased = run(shared_pool, compressed_slice)
+    out_full = run(shared_pool.clone(), shared_pool.clone())
+    torch.testing.assert_close(out_aliased, out_full, rtol=0, atol=0)
+    # Cross-check against an independent reference so silent zero-fill in both runs
+    # cannot pass.
+    kv_page3 = shared_pool[3, 0].float()
+    logits = (query[:, 0].float() @ kv_page3.T) / math.sqrt(d)
+    ref = (logits.softmax(dim=-1) @ kv_page3).unsqueeze(1)
+    torch.testing.assert_close(out_aliased.float(), ref, rtol=2e-2, atol=2e-2)

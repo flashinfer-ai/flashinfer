@@ -35,6 +35,8 @@ def test_unguarded_caller_does_not_reexecute_while_holding_cache_lock(tmp_path):
             from pathlib import Path
             import sys
             from filelock import FileLock
+
+            print("probe: importing FlashInfer", flush=True)
             from flashinfer.gemm.gemm_mm_mxfp8_precompile import (
                 _run_mm_mxfp8_precompile_pool,
             )
@@ -44,6 +46,7 @@ def test_unguarded_caller_does_not_reexecute_while_holding_cache_lock(tmp_path):
                 stream.write('entered\\n')
             # Deliberately no __main__ guard: this is an ordinary calling script.
             with FileLock(root / 'precompile.lock'):
+                print("probe: starting compile workers", flush=True)
                 # An invalid compile description exercises worker error fallback
                 # without a GPU. Device -1 is a no-op in torch.cuda.set_device.
                 _run_mm_mxfp8_precompile_pool(
@@ -64,7 +67,10 @@ def test_unguarded_caller_does_not_reexecute_while_holding_cache_lock(tmp_path):
         start_new_session=True,
     )
     try:
-        output, _ = process.communicate(timeout=40)
+        # The caller and two clean worker interpreters import Torch/FlashInfer.
+        # A cold or contended CPU runner can spend over 40s on startup alone;
+        # retain a finite deadlock guard without treating import latency as one.
+        output, _ = process.communicate(timeout=120)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         output, _ = process.communicate()
