@@ -14,8 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from collections import Counter
 import itertools
+from pathlib import Path
+import shutil
+import subprocess
 
+import pytest
 import torch
 
 import flashinfer
@@ -23,6 +28,8 @@ from flashinfer.jit import JitSpec
 from flashinfer.jit.attention.modules import (
     _gen_batch_attention_primary_module,
 )
+from flashinfer.jit.core import MissingJITCacheError, _HeterogeneousAOTModule
+from flashinfer.jit.cpp_ext import get_cuda_path, is_windows
 from flashinfer.utils import (
     is_fa3_backend_supported,
     is_fa3_prefill_head_dim_supported,
@@ -242,3 +249,72 @@ def gen_prefill_attention_modules(
     jit_specs.append(flashinfer.page.gen_page_module())
 
     return jit_specs
+
+
+def find_cuobjdump() -> str | None:
+    """Locate the CUDA ``cuobjdump`` executable, or return ``None`` if absent."""
+    exe = "cuobjdump.exe" if is_windows else "cuobjdump"
+    found = shutil.which(exe)
+    if found is not None:
+        return found
+    try:
+        candidate = Path(get_cuda_path()) / "bin" / exe
+    except (RuntimeError, OSError):
+        return None
+    return str(candidate) if candidate.is_file() else None
+
+
+def _resolve_loaded_library_paths(spec: JitSpec) -> tuple[Path, ...]:
+    """Load ``spec`` (building via JIT if needed) and return the loaded library paths."""
+    loaded = spec.try_load()
+    if loaded is None:
+        try:
+            loaded = spec.build_and_load()
+        except MissingJITCacheError:
+            pytest.skip(
+                f"JIT disabled and {spec.name} is not in the installed AOT cache"
+            )
+        if isinstance(loaded, _HeterogeneousAOTModule):
+            return tuple(artifact.path for artifact, _ in loaded._loaded_modules)
+        return (spec.jit_library_path,)
+    if isinstance(loaded, _HeterogeneousAOTModule):
+        return tuple(artifact.path for artifact, _ in loaded._loaded_modules)
+    aot_artifacts = spec.aot_artifacts
+    if len(aot_artifacts) == 1:
+        return (aot_artifacts[0].path,)
+    loaded_aot_paths: list[Path] = []
+    for artifact in aot_artifacts:
+        try:
+            spec.load(artifact.path)
+        except Exception:
+            continue
+        loaded_aot_paths.append(artifact.path)
+    return tuple(loaded_aot_paths)
+
+
+def assert_unique_entry_kernels(spec: JitSpec) -> None:
+    """Assert every loaded library for ``spec`` has unique ``STO_ENTRY`` symbols per arch."""
+    cuobjdump = find_cuobjdump()
+    if cuobjdump is None:
+        pytest.skip("cuobjdump is required to inspect ELF entry symbols")
+
+    lib_paths = _resolve_loaded_library_paths(spec)
+    assert lib_paths, f"expected at least one loaded library for {spec.name}"
+
+    for lib_path in lib_paths:
+        out = subprocess.check_output(
+            [cuobjdump, "--dump-elf-symbols", str(lib_path)],
+            text=True,
+        )
+        arch = "unknown"
+        counts: Counter[tuple[str, str]] = Counter()
+        for line in out.splitlines():
+            if line.startswith("arch = "):
+                arch = line.split("=", 1)[1].strip()
+            elif "STO_ENTRY" in line:
+                counts[(arch, line.split()[-1])] += 1
+        assert counts, f"expected at least one STO_ENTRY kernel in {lib_path.name}"
+        duplicates = {k: v for k, v in counts.items() if v > 1}
+        assert not duplicates, (
+            f"duplicate entry kernels in {lib_path.name}: {duplicates}"
+        )

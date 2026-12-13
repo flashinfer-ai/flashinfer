@@ -3,6 +3,16 @@
 
 namespace flashinfer {
 
+// Instantiated once per module in the host TU (batch_prefill.cu) to avoid
+// registering duplicate merge/sum entry kernels across mask_mode TUs.
+extern template cudaError_t VariableLengthMergeStates<DTypeO, DTypeO, IdType>(
+    DTypeO* v, float* s, IdType* indptr, DTypeO* v_merged, float* s_merged, uint32_t max_seq_len,
+    uint32_t* seq_len, uint32_t num_heads, uint32_t head_dim, bool enable_pdl,
+    cudaStream_t stream);
+extern template cudaError_t VariableLengthAttentionSum<DTypeO, DTypeO, IdType>(
+    DTypeO* v, IdType* indptr, DTypeO* v_sum, uint32_t max_seq_len, uint32_t* seq_len,
+    uint32_t num_heads, uint32_t head_dim, bool enable_pdl, cudaStream_t stream);
+
 constexpr auto use_custom_mask = {{ mask_mode }} == MaskMode::kCustom;
 
 {# MSVC emits references for every DISPATCH_CTA_TILE_Q switch arm, so the Windows build
