@@ -34,16 +34,12 @@ import traceback
 import warnings
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 
 from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
     communication as one_sided,
-)
-from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-    config as one_sided_config,
 )
 
 from ._mpi_launch import adopt_mpi_launch
@@ -314,9 +310,7 @@ def _instance(
     invalid_expert_id: int = -1,
     **config,
 ):
-    """One instance per configuration and test (construction is collective).
-    ``auto_sentinel_max_tokens`` stands in for ``AUTO_SENTINEL_MAX_TOKENS``
-    while the instance is constructed."""
+    """One instance per configuration and test (construction is collective)."""
     from flashinfer.fused_moe import QuantFormat
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -350,19 +344,15 @@ def _instance(
             invalid_expert_id=invalid_expert_id,
         )
         config.setdefault("timeout_sec", 60)
-        limit = (
-            contextlib.nullcontext()
-            if auto_sentinel_max_tokens is None
-            else mock.patch.object(
-                one_sided_config, "AUTO_SENTINEL_MAX_TOKENS", auto_sentinel_max_tokens
-            )
+        _INSTANCES[key] = create_communication(
+            BootstrapConfig(world_size=g.world, rank=g.rank),
+            params,
+            NVLinkOneSidedConfig(
+                sync_protocol=sync_protocol,
+                auto_sentinel_max_tokens=auto_sentinel_max_tokens,
+                **config,
+            ),
         )
-        with limit:
-            _INSTANCES[key] = create_communication(
-                BootstrapConfig(world_size=g.world, rank=g.rank),
-                params,
-                NVLinkOneSidedConfig(sync_protocol=sync_protocol, **config),
-            )
     return _INSTANCES[key]
 
 
