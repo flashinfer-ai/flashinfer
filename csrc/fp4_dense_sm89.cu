@@ -43,6 +43,16 @@
 #ifdef FP4_DENSE_SM89_Q46
 #include "tensorrt_llm/kernels/quantization_utils.cuh"
 #endif
+// FP4_DENSE_SM89_A8 (a module of its own, experimental): mm_fp4_prepared_bf16a quantizes the BF16
+// activation to FP8 E4M3 values with the NVFP4 scale chain (per-16 UE4M3 block scales under a
+// global scale) instead of to NVFP4 codes: block scale e4m3(gs x amax / 448), values
+// e4m3(x / (scale / gs)) saturated, gs the A8 encode scale (448 x 448 / calibrated amax)
+#ifdef FP4_DENSE_SM89_A8
+#include <cuda_fp8.h>
+#endif
+#if defined(FP4_DENSE_SM89_Q46) || defined(FP4_DENSE_SM89_A8)
+#define FP4_DENSE_SM89_QA 1
+#endif
 
 namespace flashinfer::fp4_dense_sm89 {
 constexpr int BN = 128, BK = 64, NT = 128, PB = 2, ROWB = BK;  // 64 B per decoded e4m3 row
@@ -180,7 +190,46 @@ __device__ __forceinline__ void commit(const Raw& r, uint32_t s) {
 #pragma unroll
   for (int j = 0; j < 4; ++j) sts32f(sW + (j * C::SWN + pw) * 4, sc(r.wsw, j));
   if constexpr (C::Q) {
-#ifdef FP4_DENSE_SM89_Q46
+#if defined(FP4_DENSE_SM89_A8)
+    // token row t / 8, values 8p..8p+7 of the step (p = t % 8): K block p / 2, its lane pair
+    // (t, t ^ 1) sharing the block maximum
+    const int row = t >> 3, p = t & 7;
+    uint2 e = make_uint2(0, 0);
+    uint32_t sf = 0;
+    if (!r.qz) {  // warp uniform, so every lane pair reaches the shuffle together
+      const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r.xq);
+      float v[8], amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(h[i]);
+        v[2 * i] = f.x;
+        v[2 * i + 1] = f.y;
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+      }
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      // IEEE divisions (the module builds with -use_fast_math)
+      sf = __nv_cvt_float_to_fp8(fminf(__fdiv_rn(r.qs * amax, 448.f), 448.f), __NV_SATFINITE,
+                                 __NV_E4M3);
+      const float deq = __fdiv_rn(sc(sf, 0), r.qs);
+      const float inv = deq == 0.f ? 0.f : __frcp_rn(deq);
+      uint32_t wd[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(
+            make_float2(v[4 * i] * inv, v[4 * i + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(
+            make_float2(v[4 * i + 2] * inv, v[4 * i + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+        wd[i] = (lo & 0xFFFFu) | (hi << 16);
+      }
+      e = make_uint2(wd[0], wd[1]);
+    }
+    sts64(sB + swz(row, p >> 1) + (p & 1) * 8, e);
+    if ((p & 1) == 0) {
+      const int wm = row / (C::NJ * 8), cc = row % (C::NJ * 8);
+      const int pa = wm * 4 * C::SAS + ((cc & 7) >> 1) * C::SAS + (cc >> 3) * 2 + (cc & 1);
+      sts32f(sS + ((p >> 1) * C::SAN + pa) * 4, sc(sf, 0));
+    }
+#elif defined(FP4_DENSE_SM89_Q46)
     // token row t / 8, values 8p..8p+7 of the step (p = t % 8): K block p / 2, its lane pair
     // (t, t ^ 1) sharing the block maximum and the 4-or-6 choice
     const int row = t >> 3, p = t & 7;
@@ -357,9 +406,14 @@ __device__ __forceinline__ void store(const float (&acc)[C::MI][C::NJ][4],
 }
 // alpha x 2^12, read where it is applied: read at kernel entry, the multiply waited for the load
 // ahead of the first weight prefetch. asm volatile keeps it from being hoisted back there.
+// (A8: only the weight codes carry 2^-6, so alpha x 2^6)
+template <class C>
 __device__ __forceinline__ float out_scale(const float* __restrict__ alpha) {
   float a;
   asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(a) : "l"(alpha));
+#ifdef FP4_DENSE_SM89_A8
+  if constexpr (C::Q) return a * 64.f;
+#endif
   return a * 4096.f;
 }
 __device__ __forceinline__ int sk_owner(long long i, long long I, int G) {
@@ -520,7 +574,7 @@ __global__ void __launch_bounds__(NT, C::MINB)
     int nb, m0;
     tile(t, NB, MB, GM, BM, nb, m0);
     run<C>(acc, s0, Wt, WS, X4, XS4, nb, m0, KT, 0, KT, M, K, wn, wm, arow, ach, brow, bch, lane);
-    store<C>(acc, out, out_scale(alpha), nb * BN, m0, wr, wt, lane, M, N);
+    store<C>(acc, out, out_scale<C>(alpha), nb * BN, m0, wr, wt, lane, M, N);
   }
   const long long I = (long long)(T - Tdp) * KT;
   if (I <= 0) return;
@@ -538,7 +592,7 @@ __global__ void __launch_bounds__(NT, C::MINB)
     tile(t, NB, MB, GM, BM, nb, m0);
     run<C>(acc, s0, Wt, WS, X4, XS4, nb, m0, KT, kb, ke, M, K, wn, wm, arow, ach, brow, bch, lane);
     if (kb == 0 && ke == KT) {
-      store<C>(acc, out, out_scale(alpha), nb * BN, m0, wr, wt, lane, M, N);
+      store<C>(acc, out, out_scale<C>(alpha), nb * BN, m0, wr, wt, lane, M, N);
     } else {
       float* my = wsp + (size_t)(2 * c + (tl == tl0 ? 0 : 1)) * (ACCN * NT);
       const bool nar = narrow<C>(m0, M);
@@ -588,7 +642,7 @@ __global__ void __launch_bounds__(NT, C::MINB)
               chi = sk_owner((long long)tl * KT + KT - 1, I, G);
     int nb, m0;
     tile(t, NB, MB, GM, BM, nb, m0);
-    const float f = out_scale(alpha);
+    const float f = out_scale<C>(alpha);
     if (narrow<C>(m0, M)) {
       reduce_narrow<C>(wsp, out, f, clo, chi, tl, I, G, KT, nb, m0, M, N, wr, lane, tid);
       continue;
@@ -760,7 +814,7 @@ void mm_fp4_prepared(TensorView a, TensorView a_sf, TensorView w, TensorView w_s
   }
 }
 
-#ifdef FP4_DENSE_SM89_Q46
+#ifdef FP4_DENSE_SM89_QA
 using C16Q = Cfg<2, 2, 4, 4, true>;  // C16 on a BF16 activation
 
 // out [M, N] BF16 = mm_fp4_prepared(fp4_quantize(x, global_scale) under the recipe Q46, ...): x
@@ -804,7 +858,7 @@ void mm_fp4_prepared_bf16a(TensorView x, TensorView global_scale, TensorView w, 
 }  // namespace flashinfer::fp4_dense_sm89
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4_prepared, flashinfer::fp4_dense_sm89::mm_fp4_prepared);
-#ifdef FP4_DENSE_SM89_Q46
+#ifdef FP4_DENSE_SM89_QA
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4_prepared_bf16a,
                               flashinfer::fp4_dense_sm89::mm_fp4_prepared_bf16a);
 #endif

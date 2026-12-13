@@ -14,7 +14,11 @@ from typing import NamedTuple, Optional
 
 import torch
 
-from ..jit.gemm.core import gen_fp4_dense_sm89_module, gen_fp4_dense_sm89_q46_module
+from ..jit.gemm.core import (
+    gen_fp4_dense_sm89_a8_module,
+    gen_fp4_dense_sm89_module,
+    gen_fp4_dense_sm89_q46_module,
+)
 from ..quantization.nvfp4_quantization_utils import NVFP44Over6Config, env_flag_enabled
 from ..utils import get_compute_capability
 from .fp4_dense_sm8x import _bytes, _unswizzle
@@ -35,6 +39,11 @@ class Sm89Fp4Weight(NamedTuple):
 @functools.cache
 def _module():
     return gen_fp4_dense_sm89_module().build_and_load()
+
+
+@functools.cache
+def _a8_module():
+    return gen_fp4_dense_sm89_a8_module().build_and_load()
 
 
 @functools.cache
@@ -213,6 +222,43 @@ def mm_fp4_sm89_bf16a(
         counters, x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
     )
     _q46_module(recipe).mm_fp4_prepared_bf16a(
+        x, global_scale, weight.w, weight.w_sf, alpha, out, workspace, counters
+    )
+    return out
+
+
+def mm_fp4_sm89_bf16a8(
+    x: torch.Tensor,
+    global_scale: torch.Tensor,
+    weight: Sm89Fp4Weight,
+    alpha: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    counters: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Experimental W4A8: ``out`` BF16 ``[M, N]`` = ``(xq @ W^T) * alpha`` with ``xq`` ``x``
+    quantized in the GEMM's prologue to FP8 E4M3 values under per-16 UE4M3 block scales and
+    ``global_scale`` (one float32, the A8 encode scale 448 * 448 / amax); ``alpha`` the inverse
+    of the activation and weight global scales. ``out``, ``workspace``, ``counters`` as
+    ``mm_fp4_sm89_bf16a``."""
+    _check_device(x)
+    if x.dim() != 2 or int(x.shape[1]) != weight.k or x.dtype != torch.bfloat16:
+        raise ValueError(f"x: bfloat16 [M, {weight.k}]; got {x.dtype} {tuple(x.shape)}")
+    m = int(x.shape[0])
+    if out is None:
+        out = torch.empty((m, weight.n), dtype=torch.bfloat16, device=x.device)
+    elif tuple(out.shape) != (m, weight.n) or out.dtype != torch.bfloat16:
+        raise ValueError(
+            f"out: bfloat16 {(m, weight.n)}; got {out.dtype} {tuple(out.shape)}"
+        )
+    elif _bytes_overlap(out, x):
+        raise ValueError("out: must not overlap x")
+    if m == 0:
+        return out
+    _check_counters(
+        counters, x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
+    )
+    _a8_module().mm_fp4_prepared_bf16a(
         x, global_scale, weight.w, weight.w_sf, alpha, out, workspace, counters
     )
     return out

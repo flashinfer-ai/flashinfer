@@ -106,6 +106,16 @@ def gen_fp4_dense_sm89_q46_module(recipe) -> JitSpec:
     )
 
 
+def gen_fp4_dense_sm89_a8_module() -> JitSpec:
+    """The SM89 FP4 GEMM with mm_fp4_prepared_bf16a quantizing the BF16 activation to FP8 E4M3
+    values under the NVFP4 scale chain (experimental W4A8)."""
+    return gen_jit_spec(
+        "fp4_dense_sm89_a8",
+        [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm89.cu"],
+        extra_cuda_cflags=sm89_nvcc_flags + ["-DFP4_DENSE_SM89_A8"],
+    )
+
+
 def gen_mm_bf16_cublaslt_module() -> JitSpec:
     nvcc_flags = current_compilation_context.get_nvcc_flags_list(
         supported_major_versions=[8, 9, 10, 11, 12]
