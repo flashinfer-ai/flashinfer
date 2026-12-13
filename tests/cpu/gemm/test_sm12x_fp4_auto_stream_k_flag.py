@@ -162,14 +162,19 @@ def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
-def test_flag_set_with_only_cutlass_left_does_not_log(monkeypatch, cc):
-    # When CUTLASS is the only suitable backend, auto runs CUTLASS alone, so it
-    # must not log that the flag did not narrow it to CUTLASS.
+@pytest.mark.parametrize("suitable", [["cutlass"], ALL])
+def test_flag_set_narrowed_to_cutlass_does_not_log(monkeypatch, cc, suitable):
+    # When "cutlass" is suitable, alone or with other backends, the flag
+    # narrows auto to CUTLASS. It must then not log that the flag did not
+    # narrow auto, nor spend the once-per-process log, so a later call the
+    # flag misses is still logged.
     logged = []
     _fresh_flag_log(monkeypatch)
     _record_flag_warnings(monkeypatch, logged)
-    assert _auto(monkeypatch, cc, flag="1", suitable=["cutlass"]) == ["cutlass"]
+    assert _auto(monkeypatch, cc, flag="1", suitable=suitable) == ["cutlass"]
     assert not logged and not _flag_log_spent()
+    assert _auto(monkeypatch, cc, flag="1", suitable=["cudnn", "b12x"], use_nvfp4=False)
+    assert len(logged) == 1
 
 
 @pytest.mark.cpu_only
