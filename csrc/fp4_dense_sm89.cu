@@ -642,10 +642,13 @@ void launch(TensorView a, TensorView a_sf, TensorView w, TensorView w_sf, Tensor
   });
   const int nsm = s_attr[d].nsm, l2b = s_attr[d].l2b, occ = s_attr[d].occ;
   const int T = static_cast<int>((N / BN) * cdiv(M, C::BM));
-  // with fewer tiles than resident CTAs every tile is split over K; at most one CTA per K step,
-  // so no CTA is left without a K range of its own
-  const int G =
-      T < nsm * occ ? static_cast<int>(std::min<int64_t>(nsm * occ, T * (K / BK))) : nsm * occ;
+  // one token tile (M <= BM) with R/2 < T < R (R = resident CTAs): one CTA per output tile, no K
+  // split, which avoids the split's partial stores, arrivals and reduce. Otherwise, with fewer
+  // tiles than resident CTAs every tile is split over K; at most one CTA per K step, so no CTA is
+  // left without a K range of its own
+  const int G = M <= C::BM && T < nsm * occ && nsm * occ - T < T ? T
+                : T < nsm * occ ? static_cast<int>(std::min<int64_t>(nsm * occ, T * (K / BK)))
+                                : nsm * occ;
   // token-group raster: as many activation tiles (NVFP4 codes and scales, or BF16 under Q) as a
   // quarter of L2 holds, 1 to 16
   const int64_t arow = static_cast<int64_t>(C::BM) * (C::Q ? K * 2 : K / 2 + K / 16);
