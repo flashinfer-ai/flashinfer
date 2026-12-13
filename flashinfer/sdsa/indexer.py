@@ -478,6 +478,7 @@ def quantize_write_index_qk_nvfp4(
     """
     if not is_cute_dsl_experimental_available():
         raise RuntimeError("quantize_write_index_qk_nvfp4 needs CuTe DSL 4.7 or newer")
+    from ..cute_dsl import fp4_common
     from ..cute_dsl.launch import launch
     from . import indexer_sm100
     from .indexer_sm100 import (
@@ -533,8 +534,8 @@ def quantize_write_index_qk_nvfp4(
             TILE,
             (*args, packed_query, query_scales),
             (),
-            module="sdsa_indexer",
-            key_files=(indexer_sm100.__file__,),
+            module="sdsa_index_qk_write",
+            key_files=(indexer_sm100.__file__, fp4_common.__file__),
         )
 
 
