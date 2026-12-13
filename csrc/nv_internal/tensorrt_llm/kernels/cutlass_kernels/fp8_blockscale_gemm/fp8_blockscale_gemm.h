@@ -64,6 +64,8 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
 
   void configureWorkspace(char* ws_ptr) { workspace_ = ws_ptr; }
 
+  virtual void setExpectedM(size_t expected_m) = 0;
+
   virtual size_t getFP8DataSize(int shape_m, int shape_n, bool is_act) = 0;
   virtual size_t getActScaleSize(int shape_m, int shape_k) = 0;
   virtual size_t getWeightScaleSize(int shape_n, int shape_k) = 0;
@@ -111,7 +113,7 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
   size_t getWorkspaceSize(size_t shape_m, size_t shape_n, size_t shape_k, size_t top_k = 1,
                           size_t num_problems = 1) override;
 
-  void setExpectedM(size_t expected_m) { expected_m_ = expected_m; }
+  void setExpectedM(size_t expected_m) override { expected_m_ = expected_m; }
 
   size_t getFP8DataSize(int shape_m, int shape_n, bool is_act) override;
   size_t getActScaleSize(int shape_m, int shape_k) override;
