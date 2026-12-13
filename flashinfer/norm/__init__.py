@@ -2068,6 +2068,9 @@ def fused_rmsnorm_silu(
 
     ``out[i] = SiLU(RMSNorm(input[i], weight, eps))``
 
+    The input, weight, output and NVFP4 block scales must be contiguous and
+    aligned for the selected kernel's vector loads and stores.
+
     where ``SiLU(x) = x / (1 + exp(-x))``
 
     Optimized for SM100 (B200) for WAN VAE decoder problem sizes.
