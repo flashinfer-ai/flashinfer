@@ -372,3 +372,7 @@ if __name__ == "__main__":
         args = parse_args()
         args.output_path = testlist_args.output_path
         run_test(args)
+        # A routine that dropped a backend's row for a failed refcheck sets
+        # this, so the rows that passed are written and the run still fails.
+        if getattr(args, "refcheck_failed", False):
+            sys.exit(1)

@@ -507,6 +507,9 @@ def _refcheck_all(args, backend, checks):
         ok = False
     if not ok:
         print(f"[ERROR] Backend {backend} failed the refcheck; its row is dropped.")
+        if not args.allow_output_mismatch:
+            # Read by the standalone driver, which then exits nonzero.
+            args.refcheck_failed = True
     return ok
 
 
@@ -672,7 +675,13 @@ def _warm_and_time(args, backend, runner, restore, spy_default, eager=False):
     restore()
     if args.verbose >= 1:
         print(f"[INFO] backend {backend} resolved to: {route}")
-    times, used_graph = _time(args, runner, eager)
+    try:
+        times, used_graph = _time(args, runner, eager)
+    except Exception as exc:  # noqa: BLE001 -- costs this backend's row only
+        print(
+            f"[ERROR] backend {backend} failed in timing: {type(exc).__name__}: {exc}"
+        )
+        return [], "", None
     # Read back by _emit for this backend's row.
     # Prefill rows keep main's key: timed eagerly, column echoes the flag.
     args.kda_timed_eagerly = args.no_cuda_graph if eager else not used_graph
@@ -894,6 +903,23 @@ def _prefill_runner(backend, inputs, args, output, final_state, device):
     )
     if backend in _PREFILL_API_BACKENDS:
         api_backend = _PREFILL_API_BACKENDS[backend]
+        # The public SM120 route (auto / cute-dsl on CC 12.0) allocates its own
+        # bfloat16 final state when no initial state is passed
+        # (kda_prefill._sm120_final_state_scratch); the row would be labelled
+        # float32 while moving bfloat16 state.
+        if (
+            api_backend in ("auto", "cute-dsl")
+            and torch.cuda.get_device_capability(device) == (12, 0)
+            and inputs["initial_state"] is None
+            and args.state_dtype == "float32"
+            and args.use_gate_in_kernel
+            and args.beta_is_logit
+            and args.lower_bound is not None
+        ):
+            raise ValueError(
+                f"{backend} on SM120 cannot run --state_dtype float32 without "
+                "--has_initial_state: the library returns a bfloat16 final state"
+            )
 
         def call():
             _, state = flashinfer.recurrent_kda(
@@ -1025,8 +1051,13 @@ def testRecurrentKDAPrefill(args):
         try:
             from flashinfer.kda_kernels import sm120_prefill
 
+            # As the library's auto policy: the longest realized sequence
+            # (equal to s_qo unless --ragged).
             sm120_variant = sm120_prefill.choose_variant(
-                args.batch_size, args.num_q_heads, args.s_qo, sm_count=sm_count
+                args.batch_size,
+                args.num_q_heads,
+                max(inputs["lengths"]),
+                sm_count=sm_count,
             )
             profile_key, _ = sm120_prefill.auto_profile(sm_count)
             policy_source = "tuned" if profile_key == sm_count else "fallback"

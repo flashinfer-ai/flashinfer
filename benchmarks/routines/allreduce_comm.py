@@ -64,6 +64,7 @@ patterns and the mnnvl-cutedsl / vllm / quantized_fp8 backends, which have one
 protocol or choose it internally.
 """
 
+import ctypes
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -85,6 +86,7 @@ from flashinfer.comm import (
     vllm_meta_size,
     vllm_register_buffer,
 )
+from flashinfer.comm.cuda_ipc import cudart
 from flashinfer.comm.mnnvl import MnnvlMemory, TorchDistBackend
 from flashinfer.comm.trtllm_mnnvl_ar import MNNVLAllreduceFusionStrategy
 from flashinfer.norm import rmsnorm
@@ -225,6 +227,15 @@ def _unsupported_reason(backend: str, pattern_code: int, args) -> Optional[str]:
     return None
 
 
+def _capability_backend(workspace) -> str:
+    """Backend whose pattern support applies to a workspace.
+
+    "auto" may build a "specialized" workspace, which serves every call outside
+    its one kernel with its fallback (trtllm / mnnvl) workspace.
+    """
+    return getattr(workspace, "fallback_backend", workspace.backend)
+
+
 class PlainAllReduceWorkspace:
     """Drive an unfused all-reduce API like a fusion workspace (pattern allreduce).
 
@@ -248,23 +259,40 @@ class PlainAllReduceWorkspace:
             max_token_num * hidden_dim * torch.tensor([], dtype=dtype).element_size()
         )
         self.graph_capturable = backend != "vllm"
-        self._fa = None
+        # vllm: a setup failure is kept here instead of raised, so the caller can
+        # vote on it and every rank then releases the same stages in destroy().
+        self.error = None
+        self._fa = self._meta_ptrs = self._buffer_ptrs = None
         if backend == "vllm":
             world_size = dist.get_world_size()
             if world_size % 2 or world_size > 8:
-                # Checked before the shared buffers exist: vllm_init_custom_ar
-                # would raise after them and nothing would free them.
+                # Same on every rank, before any shared buffer exists.
                 raise ValueError("vllm_all_reduce needs an even world size <= 8")
-            self._meta_ptrs = create_shared_buffer(
-                vllm_meta_size() + self.max_bytes, group=self.group
-            )
-            self._rank_data = torch.empty(
-                8 * 1024 * 1024, dtype=torch.uint8, device="cuda"
-            )
-            self._buffer_ptrs = create_shared_buffer(self.max_bytes, group=self.group)
-            self._fa = vllm_init_custom_ar(self._meta_ptrs, self._rank_data, rank, True)
-            vllm_register_buffer(self._fa, self._buffer_ptrs)
-            self._reg_buffer = self._buffer_ptrs[rank]
+            try:
+                # Both collectives first; every step after them is rank-local.
+                self._meta_ptrs = create_shared_buffer(
+                    vllm_meta_size() + self.max_bytes, group=self.group
+                )
+                self._buffer_ptrs = create_shared_buffer(
+                    self.max_bytes, group=self.group
+                )
+                # cudaMalloc does not clear memory and the kernel's barrier needs
+                # every rank's counters (the Signal header) to start equal. The
+                # caller's vote on self.error orders this before the first launch.
+                cudart.cudaMemset(
+                    ctypes.c_void_p(self._meta_ptrs[rank]), 0, vllm_meta_size()
+                )
+                torch.cuda.synchronize()
+                self._rank_data = torch.empty(
+                    8 * 1024 * 1024, dtype=torch.uint8, device="cuda"
+                )
+                self._fa = vllm_init_custom_ar(
+                    self._meta_ptrs, self._rank_data, rank, True
+                )
+                vllm_register_buffer(self._fa, self._buffer_ptrs)
+                self._reg_buffer = self._buffer_ptrs[rank]
+            except Exception as e:  # noqa: BLE001
+                self.error = e
         else:
             # Lazy: flashinfer.comm exposes it lazily too (it pulls in Triton).
             from flashinfer.comm import quantized_all_reduce
@@ -297,9 +325,15 @@ class PlainAllReduceWorkspace:
         if self._fa is not None:
             torch.cuda.synchronize()
             vllm_dispose(self._fa)
-            free_shared_buffer(self._buffer_ptrs, self.group)
-            free_shared_buffer(self._meta_ptrs, self.group)
             self._fa = None
+        # Collective frees, keyed on the buffers that exist (the same set on every
+        # rank), not on whether this rank's setup finished.
+        if self._buffer_ptrs is not None:
+            free_shared_buffer(self._buffer_ptrs, self.group)
+            self._buffer_ptrs = None
+        if self._meta_ptrs is not None:
+            free_shared_buffer(self._meta_ptrs, self.group)
+            self._meta_ptrs = None
 
 
 DEFAULT_TOP_K = 8
@@ -630,24 +664,48 @@ def _validate_allreduce(
     raises, so a failure on some ranks cannot leave the others waiting.
     """
     torch.manual_seed(42)
+    needs_bcast = pattern_code != AllReduceFusionPattern.kAllReduce
 
-    # Create identical data across ranks for reference computation
-    x_full = torch.randn(
-        (world_size, num_tokens, hidden_size), dtype=input_dtype, device="cuda"
-    )
-    x_local = x_full[rank].clone()
-    residual = torch.randn((num_tokens, hidden_size), dtype=input_dtype, device="cuda")
-    norm_weight = torch.randn((hidden_size,), dtype=input_dtype, device="cuda")
-    if pattern_code != AllReduceFusionPattern.kAllReduce:
-        # Broadcast residual and norm_weight so all ranks have the same data
-        residual_cpu = comm.bcast(residual.cpu().float().numpy(), root=0)
-        norm_weight_cpu = comm.bcast(norm_weight.cpu().float().numpy(), root=0)
-        residual = torch.from_numpy(residual_cpu).to(device="cuda", dtype=input_dtype)
-        norm_weight = torch.from_numpy(norm_weight_cpu).to(
-            device="cuda", dtype=input_dtype
+    # Rank-local preparation, voted on before the broadcasts: a rank that failed
+    # to allocate must not leave the others waiting in comm.bcast.
+    residual_cpu, norm_weight_cpu, error = None, None, None
+    try:
+        # Create identical data across ranks for reference computation
+        x_full = torch.randn(
+            (world_size, num_tokens, hidden_size), dtype=input_dtype, device="cuda"
         )
+        x_local = x_full[rank].clone()
+        residual = torch.randn(
+            (num_tokens, hidden_size), dtype=input_dtype, device="cuda"
+        )
+        norm_weight = torch.randn((hidden_size,), dtype=input_dtype, device="cuda")
+        if needs_bcast and rank == 0:
+            residual_cpu = residual.cpu().float().numpy()
+            norm_weight_cpu = norm_weight.cpu().float().numpy()
+    except Exception as e:  # noqa: BLE001
+        error = e
+    if not comm.allreduce(error is None, op=MPI.LAND):
+        if error is not None:
+            print(
+                f"[VALIDATE] rank {rank} setup failed: {type(error).__name__}: {error}"
+            )
+        elif rank == 0:
+            print("[VALIDATE] FAILED: setup failed on another rank")
+        return False
+
+    if needs_bcast:
+        # Broadcast residual and norm_weight so all ranks have the same data
+        residual_cpu = comm.bcast(residual_cpu, root=0)
+        norm_weight_cpu = comm.bcast(norm_weight_cpu, root=0)
 
     try:
+        if needs_bcast:
+            residual = torch.from_numpy(residual_cpu).to(
+                device="cuda", dtype=input_dtype
+            )
+            norm_weight = torch.from_numpy(norm_weight_cpu).to(
+                device="cuda", dtype=input_dtype
+            )
         passed = _validate_local(
             workspace,
             x_full,
@@ -873,10 +931,33 @@ def _benchmark_single_config(
             )
         return None
 
-    # Create input tensors
-    x, fusion_kwargs, out_key = _build_pattern_operands(
-        pattern_code, num_tokens, hidden_size, input_dtype, args, device
-    )
+    def any_rank_failed(error) -> bool:
+        """Vote on a rank-local step; report and return True if any rank failed."""
+        if comm.allreduce(error is None, op=MPI.LAND):
+            return False
+        elem_size = torch.tensor([], dtype=input_dtype).element_size()
+        msg_size_mb = num_tokens * hidden_size * elem_size / (1024 * 1024)
+        if error is not None:
+            print(
+                f"[ERROR] rank {rank}: {requested_backend} failed for shape="
+                f"({num_tokens}, {hidden_size}) msg_size={msg_size_mb:.1f} MiB: "
+                f"{type(error).__name__}: {error}"
+            )
+        elif rank == 0:
+            print(f"[ERROR] {requested_backend} failed on another rank; no row.")
+        return True
+
+    # Create input tensors. Voted on before the barrier below: a rank that ran
+    # out of memory here must not leave the others waiting in it.
+    error = None
+    try:
+        x, fusion_kwargs, out_key = _build_pattern_operands(
+            pattern_code, num_tokens, hidden_size, input_dtype, args, device
+        )
+    except Exception as e:  # noqa: BLE001
+        error = e
+    if any_rank_failed(error):
+        return None
 
     if isinstance(workspace, PlainAllReduceWorkspace):
 
@@ -922,17 +1003,7 @@ def _benchmark_single_config(
     # Decide together: a rank that failed alone must not leave the others
     # blocked in the gather below. (A kernel that dies while its peers are
     # inside it cannot be rescued here.)
-    if not comm.allreduce(error is None, op=MPI.LAND):
-        elem_size = torch.tensor([], dtype=input_dtype).element_size()
-        msg_size_mb = num_tokens * hidden_size * elem_size / (1024 * 1024)
-        if error is not None:
-            print(
-                f"[ERROR] rank {rank}: {requested_backend} failed for shape="
-                f"({num_tokens}, {hidden_size}) msg_size={msg_size_mb:.1f} MiB: "
-                f"{type(error).__name__}: {error}"
-            )
-        elif rank == 0:
-            print(f"[ERROR] {requested_backend} failed on another rank; no row.")
+    if any_rank_failed(error):
         return None
 
     num_measure_iters = len(times)
@@ -1229,6 +1300,24 @@ def test_allreduce_fusion(args):
 
     try:
         for backend in backend_list:
+            if backend != "auto":
+                # An explicit backend's support is known from the arguments alone
+                # (alike on every rank): skip before building a workspace, so an
+                # unsupported pair never opens e.g. the vLLM IPC buffers. "auto"
+                # is checked below, once it has resolved.
+                reasons = {
+                    p: _unsupported_reason(backend, PATTERN_NAME_TO_CODE[p], args)
+                    for p in pattern_list
+                }
+                if all(r is not None for r in reasons.values()):
+                    if rank == 0:
+                        for pattern_name, reason in reasons.items():
+                            print(
+                                f"[WARNING] {backend} {reason}; skipping "
+                                f"pattern {pattern_name}"
+                            )
+                    continue
+
             # Create workspace sized for the largest shape
             comm_backend = TorchDistBackend() if torch_dist_initialized else None
 
@@ -1238,6 +1327,7 @@ def test_allreduce_fusion(args):
                     workspace = PlainAllReduceWorkspace(
                         backend, rank, num_tokens, hidden_size, input_dtype
                     )
+                    error = workspace.error
                 elif backend == "mnnvl-cutedsl":
                     # Not reachable through create_allreduce_fusion_workspace: the
                     # kernels are compiled for one static (tp, hidden, top_k) profile.
@@ -1291,7 +1381,9 @@ def test_allreduce_fusion(args):
                 for pattern_name in pattern_list:
                     pattern_code = PATTERN_NAME_TO_CODE[pattern_name]
 
-                    reason = _unsupported_reason(workspace.backend, pattern_code, args)
+                    reason = _unsupported_reason(
+                        _capability_backend(workspace), pattern_code, args
+                    )
                     if reason is not None:
                         if rank == 0:
                             print(
@@ -1362,8 +1454,8 @@ def test_allreduce_fusion(args):
                                 requested_backend=backend,
                             )
                         except Exception as e:  # noqa: BLE001
-                            # Operand setup raises the same way on every rank,
-                            # before any collective; keep the other backends.
+                            # Rank-local operand setup is voted on inside; what
+                            # reaches here raised alike on every rank.
                             if rank == 0:
                                 print(
                                     f"[ERROR] {backend} {pattern_name}: "

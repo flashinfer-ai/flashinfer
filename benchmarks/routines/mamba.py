@@ -598,9 +598,11 @@ def _refcheck(
     return True
 
 
-def _drop_row(backend_times, backend):
+def _drop_row(args, backend_times, backend):
     print(f"[ERROR] Backend {backend} failed the refcheck; its row is dropped.")
     backend_times[backend] = []
+    # Read by the standalone driver, which then exits nonzero.
+    args.refcheck_failed = True
 
 
 def _dt_and_bias(dt_shape, nheads, dtype, dt_softplus, device):
@@ -998,8 +1000,9 @@ def testSelectiveStateUpdate(args):
     # Save a clean snapshot of state_cache and its scale before any
     # benchmarking: bench_gpu_time mutates both in place (Triton rewrites the
     # int16 scales on every call), and every refcheck run starts from it.
-    clean_state_snapshot = state_cache.clone()
-    clean_scale_snapshot = _clone_opt(state_scale)
+    # Only the refcheck reads it, and it doubles the state pool's memory.
+    clean_state_snapshot = state_cache.clone() if run_refcheck else None
+    clean_scale_snapshot = _clone_opt(state_scale) if run_refcheck else None
 
     def fresh_inputs():
         return (
@@ -1020,11 +1023,16 @@ def testSelectiveStateUpdate(args):
         intermediate-state buffer."""
         state, s_scale, i_buf, i_scales = inputs[0], inputs[4], inputs[5], inputs[6]
         written = {}
-        # The Triton reference has no dst_state_batch_indices (it writes the
-        # final state in place), so a checkpoint slot has no reference. With
+        # With --dst_checkpoint_step the kernel writes only the destination
+        # slot (checkpoint_reference supplies its expected value). With
         # intermediate states the simple MTP kernel writes those instead of
         # the final slot; their last entry is the final state.
-        if dst_ckpt_step < 0 and i_buf is None:
+        if dst_ckpt_step >= 0:
+            slots = dst_ckpt_indices[:, dst_ckpt_step]
+            written["checkpoint state"] = dequant(
+                state[slots], None if s_scale is None else s_scale[slots]
+            )
+        elif i_buf is None:
             slots = dst_indices.flatten().long() if is_varlen else slot_idx
             written["final state"] = dequant(
                 state[slots], None if s_scale is None else s_scale[slots]
@@ -1033,12 +1041,42 @@ def testSelectiveStateUpdate(args):
             written["intermediate states"] = dequant(i_buf, i_scales)
         return written
 
+    def checkpoint_reference():
+        """Expected --dst_checkpoint_step state: the kernel stores the state
+        after token k, i.e. after k + 1 tokens, whether or not the final state
+        is written back. The Triton reference has no destination indices, so
+        run it over those k + 1 tokens and read the source slots it updated in
+        place."""
+        n = dst_ckpt_step + 1
+        state = clean_state_snapshot.clone()
+        s_scale = _clone_opt(clean_scale_snapshot)
+        selective_state_update_triton_reference(
+            state,
+            x[:, :n],
+            dt[:, :n],
+            A,
+            B[:, :n],
+            C[:, :n],
+            D,
+            z=None if z is None else z[:, :n],
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=slot_idx,
+            cache_steps=n,
+            state_scale=s_scale,
+            rand_seed=triton_rand_seed,
+            philox_rounds=philox_rounds,
+        )
+        return dequant(state[slot_idx], None if s_scale is None else s_scale[slot_idx])
+
     # Reference check: use Triton as golden reference
     has_reference_output = False
     if run_refcheck:
         ref_inputs = fresh_inputs()
         reference_output = run_backend("triton", *ref_inputs).detach().clone()
         reference_states = written_states(ref_inputs)
+        if dst_ckpt_step >= 0:
+            reference_states["checkpoint state"] = checkpoint_reference()
         has_reference_output = True
 
     # Storage for timing results and outputs
@@ -1096,7 +1134,7 @@ def testSelectiveStateUpdate(args):
                     what=what,
                 )
             if not ok:
-                _drop_row(backend_times, backend)
+                _drop_row(args, backend_times, backend)
 
     # Compute and report performance metrics
     T_val = cache_steps if cache_steps > 0 else 1
@@ -1416,7 +1454,7 @@ def testSSDCombined(args):
             input_args=(b, x, dt, B, C),
         )
         if not ok:
-            _drop_row(backend_times, b)
+            _drop_row(args, backend_times, b)
 
     # Traffic: x, z, out (io), B, C, dt (fp32), initial + final states
     tokens = rows * L
@@ -1721,10 +1759,23 @@ def testCheckpointingSSU(args):
         "dt_cache": (1e-4, 1e-4),
     }
     reference = None
+    refcheck_unavailable = False
     if args.refcheck:
-        m_ref = make_mutables()
-        reference = {"out": run_backend("triton", m_ref).detach().clone()}
-        reference.update(postconditions(m_ref))
+        # The reference can reject a case the CUDA backends support (e.g. FP8
+        # state below SM89): time them anyway, unvalidated and marked so.
+        try:
+            m_ref = make_mutables()
+            ref = {"out": run_backend("triton", m_ref).detach().clone()}
+            torch.cuda.synchronize()
+            ref.update(postconditions(m_ref))
+            reference = ref
+        except Exception as e:  # noqa: BLE001 -- reported, backends still timed
+            refcheck_unavailable = True
+            print(
+                "[WARNING] refcheck unavailable for this case: the Triton "
+                f"reference failed ({type(e).__name__}: {e}). Backends are timed "
+                "WITHOUT validation; their rows record refcheck_passed=unavailable."
+            )
 
     backend_times = {}
     for b in list(backends):
@@ -1765,7 +1816,7 @@ def testCheckpointingSSU(args):
             backends.remove(b)
             continue
         if not ok:
-            _drop_row(backend_times, b)
+            _drop_row(args, backend_times, b)
 
     sb = state_dtype.itemsize
     ab = act_dtype.itemsize
@@ -1817,6 +1868,8 @@ def testCheckpointingSSU(args):
                 "philox_rounds": philox_rounds,
                 "d_split": "auto" if args.d_split is None else args.d_split,
                 "mamba_kernel": labels[b] + (":write" if write_path else ":nowrite"),
+                # "" for a checked (or unrequested) row; never reads as a pass.
+                "refcheck_passed": "unavailable" if refcheck_unavailable else "",
             },
         )
     return res
@@ -2009,7 +2062,7 @@ def testReplaySSMMaterialize(args):
             input_args=(b,),
         )
         if not ok:
-            _drop_row(backend_times, b)
+            _drop_row(args, backend_times, b)
 
     sb = state_dtype.itemsize
     # source state read + destination write (with their per-row 8-bit scales)

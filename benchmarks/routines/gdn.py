@@ -846,8 +846,11 @@ def _check_rel_err(args, tested, reference, tol, what="Output tensor"):
     return failed
 
 
-def _drop_failed(times, failed):
+def _drop_failed(args, times, failed):
     """Drop the rows of backends that failed the refcheck, keep the others."""
+    if failed:
+        # The standalone driver exits nonzero after writing the other rows.
+        args.refcheck_failed = True
     for name in sorted(failed):
         print(f"[ERROR] Backend {name} failed the refcheck; its row is dropped.")
         times[name] = []
@@ -862,13 +865,19 @@ def _backend_failed(args, backend, exc):
 def _each_backend(args, backends, fn):
     """Call fn(backend) for every backend, isolating exceptions per backend."""
     for backend in backends:
+        if backend in args.gdn_failed_backends:
+            continue
         try:
             fn(backend)
         except Exception as e:  # noqa: BLE001
             _backend_failed(args, backend, e)
 
 
-def _time_backends(args, backends, run_backend, extra_args=(), cuda_graph=None):
+def _time_backends(
+    args, backends, run_backend, extra_args=(), cuda_graph=None, warm_l2=()
+):
+    """extra_args: state tensors the timer may clone and rotate for a cold L2
+    (CUDA-event graph timing). warm_l2: backends timed without cold L2."""
     use_graph = (not args.no_cuda_graph) if cuda_graph is None else cuda_graph
     times = {}
     for cur_backend in backends:
@@ -883,6 +892,7 @@ def _time_backends(args, backends, run_backend, extra_args=(), cuda_graph=None):
                 enable_cupti=args.use_cupti,
                 use_cuda_graph=use_graph,
                 input_args=(cur_backend, *extra_args),
+                cold_l2_cache=cur_backend not in warm_l2,
             )
         except Exception as e:  # noqa: BLE001
             _backend_failed(args, cur_backend, e)
@@ -1326,8 +1336,10 @@ def _testGdnDecodeLike(args, seq_len):
         from flashinfer.gdn_kernels import gated_delta_rule_mtp_wy_output_only
 
         if gated_delta_rule_mtp_wy_output_only is None:
-            raise RuntimeError(
-                "cute-dsl-wy: gdn_decode_bf16_wy_output_only failed to import"
+            _backend_failed(
+                args,
+                "cute-dsl-wy",
+                RuntimeError("gdn_decode_bf16_wy_output_only failed to import"),
             )
         wy_mtp = gated_delta_rule_mtp_wy_output_only
 
@@ -1354,10 +1366,8 @@ def _testGdnDecodeLike(args, seq_len):
 
     def run_backend(backend, state, out=output):
         if backend == "rubin_ugpu":
-            # refcheck passes a fresh copy of the pool, timing passes
-            # state_pool itself (the state then evolves in place)
-            if state is not state_pool:
-                to_ugpu(state)
+            # Always the localized pool: `state` (possibly a clone made by the
+            # timer) is ignored, so no pool copy is ever timed.
             return _pretranspose_pool_call(ugpu_pool, "auto", out)
         if backend in _DECODE_DISPATCH:
             lib_backend = _DECODE_DISPATCH[backend]
@@ -1535,6 +1545,8 @@ def _testGdnDecodeLike(args, seq_len):
 
         def _one(cur_backend):
             fresh_state = clean_state_snapshot.clone()
+            if cur_backend == "rubin_ugpu":
+                to_ugpu(fresh_state)
             if intermediate_states_buffer is not None:
                 intermediate_states_buffer.zero_()
             outputs[cur_backend] = (
@@ -1556,7 +1568,21 @@ def _testGdnDecodeLike(args, seq_len):
 
         _each_backend(args, backends, _one)
 
-    times = _time_backends(args, backends, run_backend, extra_args=(state_pool,))
+    # The localized pool cannot be rotated (a clone loses its per-die
+    # placement), so CUDA-event timing has no cold-L2 method for rubin_ugpu
+    # that is the same in graph and eager mode: time it warm in both. CUPTI
+    # timing (the default) flushes L2 between calls for every backend.
+    warm_l2 = ()
+    if "rubin_ugpu" in backends and not args.use_cupti:
+        warm_l2 = ("rubin_ugpu",)
+        print(
+            "[WARNING] rubin_ugpu: timed with a warm L2 under --use_cuda_events "
+            "(the localized state pool cannot be rotated); the other backends "
+            "are timed cold."
+        )
+    times = _time_backends(
+        args, backends, run_backend, extra_args=(state_pool,), warm_l2=warm_l2
+    )
 
     if run_refcheck and outputs:
         # bf16 state rounds the recurrent state every step in the reference
@@ -1578,7 +1604,7 @@ def _testGdnDecodeLike(args, seq_len):
                 state_tol,
                 what="Intermediate states",
             )
-        _drop_failed(times, failed)
+        _drop_failed(args, times, failed)
 
     # Compute and report performance metrics
     problem_flops = gdn_decode_flops(batch_size, num_q_heads, num_v_heads, head_size, T)
@@ -1857,43 +1883,51 @@ def testChunkGatedDeltaRule(args):
     # raw-gate calls (use_gate_in_kernel), which this routine does not make.
     kernels = {b_: b_ for b_ in backends}
     if "flashinfer" in backends:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            run_backend("flashinfer", torch.empty_like(output), **fresh_state_args())
-            torch.cuda.synchronize()
-        from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
-            should_use_cp_host,
-        )
-        from flashinfer.utils import (
-            get_compute_capability,
-            get_device_name,
-            get_device_sm_count,
-        )
-
-        cc = get_compute_capability(device)
-        # SM8x has its own CP rule on the exact longest sequence
-        # (gdn_prefill.py should_use_cp_sm80_host); not reproduced here.
-        if cc[0] == 11:
-            from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
-                should_use_cp_sm110_host,
-            )
-
-            heuristic = should_use_cp_sm110_host(
-                num_seqs * num_sab_heads, cc, max_seq_len=max_seqlen
-            )
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                run_backend(
+                    "flashinfer", torch.empty_like(output), **fresh_state_args()
+                )
+                torch.cuda.synchronize()
+        except Exception as e:  # noqa: BLE001
+            _backend_failed(args, "flashinfer", e)
         else:
-            heuristic = cc[0] in (9, 10, 12) and should_use_cp_host(
-                num_seqs * num_sab_heads,
-                get_device_sm_count(device),
-                get_device_name(device),
-                device_capability=cc,
+            from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+                should_use_cp_host,
             )
-        fell_back = any("CP dispatch is unavailable" in str(w.message) for w in caught)
-        wants_cp = heuristic if cli_use_cp == "auto" else cli_use_cp
-        kernels["flashinfer"] = (
-            "cute-dsl-cp" if wants_cp and not fell_back else "cute-dsl"
-        )
-        print(f"[INFO] flashinfer (auto) dispatches to: {kernels['flashinfer']}")
+            from flashinfer.utils import (
+                get_compute_capability,
+                get_device_name,
+                get_device_sm_count,
+            )
+
+            cc = get_compute_capability(device)
+            # SM8x has its own CP rule on the exact longest sequence
+            # (gdn_prefill.py should_use_cp_sm80_host); not reproduced here.
+            if cc[0] == 11:
+                from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+                    should_use_cp_sm110_host,
+                )
+
+                heuristic = should_use_cp_sm110_host(
+                    num_seqs * num_sab_heads, cc, max_seq_len=max_seqlen
+                )
+            else:
+                heuristic = cc[0] in (9, 10, 12) and should_use_cp_host(
+                    num_seqs * num_sab_heads,
+                    get_device_sm_count(device),
+                    get_device_name(device),
+                    device_capability=cc,
+                )
+            fell_back = any(
+                "CP dispatch is unavailable" in str(w.message) for w in caught
+            )
+            wants_cp = heuristic if cli_use_cp == "auto" else cli_use_cp
+            kernels["flashinfer"] = (
+                "cute-dsl-cp" if wants_cp and not fell_back else "cute-dsl"
+            )
+            print(f"[INFO] flashinfer (auto) dispatches to: {kernels['flashinfer']}")
 
     # Reference check (all but fla; fla uses a different gate
     # parameterization and is benchmarked perf-only)
@@ -1951,7 +1985,7 @@ def testChunkGatedDeltaRule(args):
             state_tol.get(state_dtype, 1e-1),
             what="Final state",
         )
-        _drop_failed(times, failed)
+        _drop_failed(args, times, failed)
 
     # Compute and report performance metrics
     problem_flops = gdn_prefill_flops(total_tokens, num_sab_heads, head_size)
@@ -2115,7 +2149,7 @@ def testChunkGatedDeltaRule2(args):
         failed |= _check_rel_err(
             args, final_states, ref_state, 5e-2, what="Final state"
         )
-        _drop_failed(times, failed)
+        _drop_failed(args, times, failed)
 
     flops = gdn_prefill_flops(total, H_o, D)
     bytes_ = gdn_prefill_bytes(
@@ -2248,7 +2282,7 @@ def testChunkGatedDeltaProduct(args):
         failed |= _check_rel_err(
             args, final_states, ref_state, 5e-2, what="Final state"
         )
-        _drop_failed(times, failed)
+        _drop_failed(args, times, failed)
 
     # n Householder updates per token: 2 GEMM-equivalents per update + readout.
     flops = 2 * 2 * expanded * H_o * D * D
@@ -2376,6 +2410,8 @@ def testGatedDeltaRuleMtpUcache(args):
     P = args.hist_len
     ring = _UCACHE_ROT_RING if is_flush else _UCACHE_FLAT_RING
     flush_min = _ucache_flush_min(T)
+    if P < 0:
+        raise ValueError(f"--hist_len must be >= 0, got {P}")
     if is_flush and args.hist_len >= flush_min:
         raise ValueError(
             f"--hist_len must be below the fold threshold {flush_min} (17 - seq_len)"
@@ -2480,7 +2516,11 @@ def testGatedDeltaRuleMtpUcache(args):
 
         _each_backend(args, backends, _one)
 
-    times = _time_backends(args, backends, run_backend)
+    # Flush rows re-fold the same ring into the pool on every call (cursors
+    # are not committed), so the pool values drift but each call does the same
+    # work. As in bench_gdn_ucache_flush.py --no-commit, the pool is not
+    # restored: the timer has no untimed per-call hook.
+    times = _time_backends(args, backends, run_backend, extra_args=(pool, kc, uc, gc))
     if args.refcheck and outputs:
         failed = set()
         # Max-abs tolerances of tests/gdn/test_decode_ucache.py (Y_TOL, STATE_TOL).
@@ -2502,7 +2542,7 @@ def testGatedDeltaRuleMtpUcache(args):
                         f"[REFCHECK] Backend {name} {what}: PASSED (max abs err "
                         f"{err:.3e})"
                     )
-        _drop_failed(times, failed)
+        _drop_failed(args, times, failed)
 
     n_fold = sum(1 for p in hist if is_flush and p >= flush_min)
     flops = gdn_decode_flops(B, H, HV, D, T)
@@ -2658,7 +2698,12 @@ def testGdnFusedDecodeStep(args):
             outputs[b_] = run_backend(b_, c2, s2, torch.empty_like(out)).clone()
             conv_pools[b_], ssm_pools[b_] = c2[slots_], s2[slots_]
 
-    times = _time_backends(args, backends, run_backend)
+    times = _time_backends(
+        args,
+        backends,
+        run_backend,
+        extra_args=(inputs["conv_state"], inputs["ssm_state"]),
+    )
     # A specialized kernel that fails at run time is latched off for the rest of
     # the process and the library silently serves the composable path
     # (gdn_fused_decode.py:414-416); re-probe so such a row is not labelled
@@ -2677,7 +2722,7 @@ def testGdnFusedDecodeStep(args):
         failed |= _check_rel_err(
             args, conv_pools, c_ref[slots_], 2e-2, what="Conv state"
         )
-        _drop_failed(times, failed)
+        _drop_failed(args, times, failed)
 
     flops = gdn_decode_flops(B, H, HV, D, 1) + 2 * B * hidden * n_ba
     # q/k/v and a/b are produced on chip (conv of mixed_qkv, b/a GEMV), so
@@ -2799,9 +2844,10 @@ def testGatedDeltaRuleReplaySSMCommit(args):
 
         _each_backend(args, backends, _one)
 
-    times = _time_backends(args, backends, run_backend)
+    times = _time_backends(args, backends, run_backend, extra_args=(ckpt,))
     if args.refcheck and outputs:
         _drop_failed(
+            args,
             times,
             _check_and_report(
                 args, outputs, reference, 2e-2, 2e-2, what="Committed state"
