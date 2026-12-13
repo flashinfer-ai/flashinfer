@@ -238,7 +238,7 @@ default. MXFP4 uses dense scoring.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `FLASHINFER_RATCHET_SMEM_COMPACT` | `0` | Set to `1` to enable pruning for FP8 plans with at least 16 query rows. H64 automatic routing requires 1,024 complete 256-key tiles. H32 requires 768 tiles for 8,192 or more query rows and more than 1,024 tiles for smaller batches. Explicit forced modes are available from 512 tiles. |
+| `FLASHINFER_RATCHET_SMEM_COMPACT` | `0` | Set to `1` to enable pruning for FP8 plans with at least 16 query rows. Automatic routing requires 1,024 complete 256-key tiles for H64 and 768 tiles for H32 at 8,192 or more query rows, and 1,280 tiles for smaller batches on both head counts. Explicit forced modes are available from 512 tiles. |
 | `FLASHINFER_RATCHET_SMEM_COMPACT_SLOTS` | H32 `16`, H64 `20` | Sets the main probe width in the two-pass implementation. H32 supports 8, 12, and 16 slots. H64 supports 16 and 20. |
 | `FLASHINFER_RATCHET_NUM_NEG_DIRS` | `dual` | The device gate compares one and two negative support directions. Set to `1` or `2` to use a fixed number. |
 | `FLASHINFER_RATCHET_H32_SMALL_SLOTS` | `8` | With an H32 16-slot probe and automatic dual-direction gating, evaluate an additional 8- or 12-slot probe. Set to `0` to disable the additional width. |

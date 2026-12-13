@@ -1306,7 +1306,7 @@ def test_device_selected_full_prep_graph():
 
 @_requires_sm100
 @pytest.mark.parametrize("force_mode,n,compact_planned", [
-    ("0", 131072, False), ("0", 262144, False), ("0", 262400, True), ("1", 131072, True),
+    ("0", 131072, False), ("0", 270336, False), ("0", 327680, True), ("1", 131072, True),
 ])
 def test_compact_wrapper_rebinds_two_key_pools(monkeypatch, force_mode, n, compact_planned):
     import flashinfer
@@ -1767,8 +1767,9 @@ def test_h32_capture_without_pytorch_graph_owner(monkeypatch, lookup):
 
 @_requires_sm100
 @pytest.mark.parametrize("heads,n,slots,force,planned", [
-    (32, 327680, 16, 0, True), (64, 261888, 20, 0, False),
-    (64, 262144, 20, 0, True), (64, 131072, 20, 1, True),
+    (32, 270336, 16, 0, False), (32, 327680, 16, 0, True),
+    (64, 270336, 20, 0, False), (64, 327680, 20, 0, True),
+    (64, 131072, 20, 1, True),
 ])
 def test_retained_public_plan_uses_physical_tile_count(monkeypatch, heads, n, slots, force, planned):
     from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.ratchet import RatchetTopK

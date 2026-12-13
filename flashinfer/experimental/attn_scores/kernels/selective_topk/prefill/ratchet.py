@@ -440,7 +440,7 @@ class RatchetTopK:
             and (nt >= 512)
             and (m >= 16)
             and (
-                ((nt >= 1024) if heads == 64 else (nt >= 768 if m >= 8192 else nt > 1024))
+                (((nt >= 1024) if heads == 64 else (nt >= 768)) if m >= 8192 else (nt >= 1280))
                 or int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_FORCE", "0") or "0") != 0
             )
         )
