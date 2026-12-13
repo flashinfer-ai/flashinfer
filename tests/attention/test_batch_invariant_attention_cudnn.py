@@ -577,6 +577,36 @@ def test_token_head_scales_phases_agree_and_match_reference(d, kv_dtype):
 
 
 @pytest.mark.parametrize(
+    "cc,caps,served",
+    [
+        ((9, 0), {}, False),
+        ((10, 0), {}, True),
+        ((9, 0), {"ragged_kv_descales": frozenset({"token_head"})}, True),
+        ((10, 0), {"ragged_kv_descales": frozenset()}, False),
+    ],
+    ids=[
+        "sm90_older_frontend",
+        "sm100_older_frontend",
+        "sm90_row_lists_it",
+        "sm100_row_omits_it",
+    ],
+)
+def test_ragged_token_head_probe_reads_the_row(cc, caps, served, monkeypatch):
+    """Per-key scales over ragged K / V follow the row's ``ragged_kv_descales``; a cuDNN-FE from before the field served
+    them on SM100 / SM103 only."""
+    binder = getattr(
+        getattr(cudnn_class._cudnn(), "_pybind_module", None), "_SdpaThdBinder", None
+    )
+    if not getattr(binder, "supports_ragged_kv_scale_th", False):
+        pytest.skip("this cuDNN-FE binds no per-key scales over ragged K / V")
+    monkeypatch.setattr(cudnn_class, "sm100_token_head_kv", lambda *cc: True)
+    monkeypatch.setattr(
+        cudnn_class, "_bi_capabilities", lambda *cc: type("Caps", (), caps)()
+    )
+    assert cudnn_class.sm100_ragged_token_head_kv(cc) is served
+
+
+@pytest.mark.parametrize(
     "case",
     [
         "nvfp4_custom_mask",

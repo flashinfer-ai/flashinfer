@@ -224,11 +224,18 @@ def sm100_token_head_kv(cc=(10, 0)) -> bool:
 
 def sm100_ragged_token_head_kv(cc=(10, 0)) -> bool:
     """Whether the batch-invariant row of ``cc`` serves per-(token, KV head) scales over ragged K / V, each scale tensor
-    sharing its K / V tensor's ragged offsets (cuDNN-FE #3457; SM100 / SM103)."""
-    if tuple(cc) not in ((10, 0), (10, 3)) or not sm100_token_head_kv(cc):
+    sharing its K / V tensor's ragged offsets (cuDNN-FE #3457 on SM100 / SM103; rows listing ``ragged_kv_descales``,
+    SM90 included, after it)."""
+    if not sm100_token_head_kv(cc):
         return False
     binder = getattr(getattr(_cudnn(), "_pybind_module", None), "_SdpaThdBinder", None)
-    return bool(getattr(binder, "supports_ragged_kv_scale_th", False))
+    if not getattr(binder, "supports_ragged_kv_scale_th", False):
+        return False
+    caps = _bi_capabilities(tuple(cc))
+    if hasattr(caps, "ragged_kv_descales"):
+        return "token_head" in caps.ragged_kv_descales
+    # A cuDNN-FE from before the capability: #3457 served SM100 / SM103 only.
+    return tuple(cc) in _SM100_SM103
 
 
 def sm100_key_mask(cc=(10, 0)) -> bool:
@@ -640,7 +647,7 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS,
                 f"{name} on the ragged wrapper",
-                "the paged wrappers, or per-(token, KV head) scales on SM100 / SM103 with cuDNN-FE #3457",
+                "the paged wrappers, or per-(token, KV head) scales with a cuDNN-FE whose row serves them over ragged K / V",
             )
         if v_sf_swizzled and kv_fmt != "nvfp4":
             raise unsupported(
