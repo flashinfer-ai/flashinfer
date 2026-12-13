@@ -1092,10 +1092,11 @@ def top_k(
         clusters_eligible,
         # Native top_k needs a contiguous input whose start is 16-byte aligned (it
         # loads rows as 16-byte vectors), while CUB accepts padded and offset rows,
-        # so other inputs keep the existing thresholds
+        # so other inputs keep the existing thresholds. The pointer is read last, so
+        # other architectures never call data_ptr() (a torch.compile graph break)
         sm90=input.is_contiguous()
-        and input.data_ptr() % 16 == 0
-        and get_compute_capability(input.device)[0] == 9,
+        and get_compute_capability(input.device)[0] == 9
+        and input.data_ptr() % 16 == 0,
     )
     if dsa_graph_safe and not use_cub:
         use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)
