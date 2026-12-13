@@ -185,6 +185,7 @@ class DecodeRoute:
     layer_owner: object = None
     layer_publish: object = None
     timed_owner: object = None
+    timed_graph: object = None
 
     def replay(self):
         self.graph.replay()
@@ -664,6 +665,31 @@ def _decode_reference_rows(inputs, row_lengths):
             yield request, query, reference
 
 
+def prepare_timed_graph(route, args):
+    """Keep one replay batch per route, captured under its source tree."""
+    graph = getattr(route, "timed_graph", None)
+    if graph is not None:
+        return graph
+
+    if (
+        getattr(args, "timing_scope", "layer") == "layer"
+        and route.layer_capture_factory
+    ):
+        capture = route.layer_capture_factory()
+    elif route.capture_factory:
+        capture = route.capture_factory()
+    else:
+        capture = route.capture
+    if capture is None:
+        return None
+
+    graph = _capture_replays(capture, args.replay_batch)
+    # Older trees return a bare callable and retain their own wrappers.
+    route.timed_owner = getattr(capture, "owner", None)
+    route.timed_graph = graph
+    return graph
+
+
 def run_decode_row(original_tokens, args, builders=None, *, build=None):
     """Check and time arms A and B of one decode cell.
 
@@ -726,14 +752,12 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
     inputs.set_lengths((lengths - short * args.page_size).clamp_min(1))
     shortened = check_decode_routes(inputs, routes, **checks)
     inputs.set_lengths(lengths)
-    identical = build is not None and identical_decode_routes(
-        {role: route.identity for role, route in routes.items()}
-    )
+    identities = {role: route.identity for role, route in routes.items()}
+    identical = build is not None and identical_decode_routes(identities)
     if identical:
         # Identical binaries and layouts can use the same graph and workspace,
         # removing allocation order as a variable in this control measurement.
-        left, right = routes["a"], routes["b"]
-        routes["b"] = replace(left, identity=right.identity)
+        routes["b"] = routes["a"]
     for route in routes.values():
         publish = getattr(route, "layer_publish", None)
         if publish is not None:
@@ -750,21 +774,13 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
         for role, route in routes.items()
     }
 
-    def capture_call(route):
-        if per_layer and route.layer_capture_factory:
-            return route.layer_capture_factory()
-        return route.capture_factory() if route.capture_factory else route.capture
-
     natural = getattr(args, "timing_protocol", "block") == "natural"
     timed_graphs = {}
     if natural:
-        # Keep the actual batched graphs alive for the post-timing reference check.
         for role, route in routes.items():
-            capture = capture_call(route)
-            if capture is not None:
-                # Older source trees return a bare callable and retain their own wrappers.
-                route.timed_owner = getattr(capture, "owner", None)
-                timed_graphs[role] = _capture_replays(capture, args.replay_batch)
+            graph = prepare_timed_graph(route, args)
+            if graph is not None:
+                timed_graphs[role] = graph
         comparison = natural_comparison(
             timed,
             warmup_seconds=args.settle_seconds,
@@ -823,7 +839,7 @@ def run_decode_row(original_tokens, args, builders=None, *, build=None):
         if per_layer
         else "per step: the layer that publishes PrimsTS's request bounds",
         "pid": os.getpid(),
-        "routes": {role: route.identity for role, route in routes.items()},
+        "routes": identities,
         "comparison": comparison,
         **({"activities": activities} if activities else {}),
         "correctness": {"before": before, "shortened": shortened, "after": after},

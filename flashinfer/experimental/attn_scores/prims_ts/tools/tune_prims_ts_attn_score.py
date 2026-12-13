@@ -629,7 +629,8 @@ def run_seed(args):
     if Path(args.out).resolve() == args.cell_table.resolve():
         raise ValueError("seed requires a separate probe table output")
     document = seed_shortlists(_read_json(args.cell_table), _read_json(args.tune_plan))
-    Path(args.out).write_text(_table_text(document))
+    with atomic_output(Path(args.out)) as stream:
+        stream.write(_table_text(document))
     print(f"Wrote {len(document['shortlists'])} shortlist bands for measurement")
 
 
@@ -818,7 +819,7 @@ def run_rank(args):
     blocked = [row for row in report if not row["d7_pass"]]
     if blocked:
         raise ValueError(f"D7: {len(blocked)} exact workloads took at least 10 s")
-    destination = Path(args.out)
+    destination = Path(args.out).resolve()
     if destination.exists():
         original = parse_shortlists(_read_json(destination))
         merged = original | parse_shortlists(document)

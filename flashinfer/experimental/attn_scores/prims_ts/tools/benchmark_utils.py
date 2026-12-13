@@ -370,6 +370,8 @@ def render_natural_result(result):
         f"| B | H | Q | Keys | {label_a} | cutedsl us | {label_b} | Context selective us | {ratio_label} | Flags |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if result.get("status") in ("failed", "running", "partial", "starting"):
+        lines.insert(0, f"Partial result (run status {result['status']}).\n")
     for row in result["rows"]:
         prefill = "natural_comparison" in row
         blocks = row["natural_comparison" if prefill else "comparison"]["blocks"]

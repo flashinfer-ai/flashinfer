@@ -491,6 +491,40 @@ def test_fixed_context_capacity_keeps_live_oracle_bounds(
     assert result["correctness"]["max_topk_value_error_after"]["selective"] < 1e-4
 
 
+@pytest.mark.parametrize("schema", [22, 23, 24, 999])
+def test_natural_summary_validates_receipt(benchmark, tmp_path, capsys, schema):
+    import json
+
+    block = dict(median_us=5.0)
+    row = dict(bs=1, q=1, num_heads=8)
+    if schema == 22:
+        row.update(
+            physical_kv=8192, natural_comparison=dict(blocks={"selective": block})
+        )
+    else:
+        row.update(physical_keys=8192, comparison=dict(blocks={"b": block}))
+    result = dict(
+        schema_version=schema,
+        protocol={"timing_protocol": "natural"},
+        device={"name": "B200"},
+        environment={},
+        status="failed",
+        rows=[row],
+    )
+    path = tmp_path / "partial.json"
+    path.write_text(json.dumps(result))
+    args = ["--summarize", str(path)]
+    if schema in (24, 999):
+        with pytest.raises(ValueError, match="unsupported schema"):
+            benchmark.main(args)
+        return
+
+    benchmark.main(args)
+    summary = capsys.readouterr().out
+    assert "Partial result" in summary and "failed" in summary
+    assert "8192" in summary and "pass" in summary
+
+
 def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_path):
     import json
     import subprocess
@@ -910,7 +944,7 @@ def test_selective_warning_and_lazy_import_in_fresh_process():
 @pytest.mark.parametrize(
     ("protocol", "extra", "summary_text"),
     [
-        ("block", [], "Prefill API"),
+        ("block", ["--block-seconds", "0.5"], "Prefill API"),
         ("legacy", ["--reverse-order"], "comparisons"),
         # The PrimsTS backend takes FP8 Q/K and FP32 logits; these run on CuTeDSL.
         (
@@ -1000,6 +1034,8 @@ def test_benchmark_cli_smoke(tmp_path, protocol, extra, summary_text):
     assert data["status"] == "complete"
     assert len(data["rows"]) == 1
     row = data["rows"][0]
+    if protocol == "block":
+        assert row["protocol"]["target_seconds"] == data["protocol"]["target_seconds"]
     cell = {
         key: row[key] for key in ("bs", "num_heads", "q", "compression_ratio", "kv")
     }

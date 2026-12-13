@@ -118,13 +118,13 @@ from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
     prefill_partition_info,
     public_chain_autotune,
     render_decode_result,
-    render_natural_result,
     run_cells,
 )
 from flashinfer.experimental.attn_scores.prims_ts.tools.decode_benchmark_inputs import (
     build_decode_full_route,
     build_decode_public_route,
     observe_decode_config,
+    prepare_timed_graph,
     publish_observed_config,
     run_decode_row,
     tactic_scope,
@@ -366,6 +366,8 @@ def run_decode_ab_row(original_tokens, args):
                 scope = tactic_scope(config)
             with scope, observe_decode_config() as configs:
                 route = build_route(inputs, **kwargs)
+                if args.timing_protocol == "natural":
+                    prepare_timed_graph(route, args)
             publish_observed_config(route.identity, configs)
             route.identity["requested_config"] = config
             return route
@@ -1387,7 +1389,7 @@ def run_row(kv_len, args):
                 {
                     "order": "own AA then AB/BA",
                     "inner": "calibrated, minimum 10",
-                    "target_seconds": 1.0,
+                    "target_seconds": timing_options["target_seconds"],
                     "post_component_pauses": None,
                     "step_order": "own AA then AB/BA" if not layer_only else "omitted",
                 }
@@ -1450,13 +1452,22 @@ def _render_results(results):
         raise ValueError(
             "expected results from one environment/GPU with a common schema and timing protocol"
         )
-    if first.get("protocol", {}).get("timing_protocol") == "natural":
-        return "\n\n".join(render_natural_result(result) for _, result in results)
     schema = first["schema_version"]
-    if schema in (23, 24):
+    protocol = first.get("protocol", {}).get("timing_protocol")
+    # Older receipts omit the protocol. Natural runs use layer-only prefill
+    # or paged decode, while block prefill has its own schema.
+    supported = {
+        21: ("legacy",),
+        22: ("legacy", "natural"),
+        23: ("block", "natural"),
+        24: ("block",),
+    }
+    if schema not in supported or (
+        protocol is not None and protocol not in supported[schema]
+    ):
+        raise ValueError(f"unsupported schema {schema} with timing protocol {protocol}")
+    if protocol == "natural" or schema in (23, 24):
         return "\n\n".join(render_decode_result(result) for _, result in results)
-    if schema not in (21, 22):
-        raise ValueError(f"expected block-paired schema 21 or 22: {results[0][0]}")
 
     rows, seen, partial = [], set(), []
     for path, result in results:

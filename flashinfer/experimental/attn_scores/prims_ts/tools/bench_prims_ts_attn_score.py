@@ -5214,7 +5214,17 @@ def normalize_workload(cell):
     workload = {"head_dim": 128, "compression_ratio": 4, **cell}
     if workload["phase"] == "decode":
         workload.setdefault("page_size", 64)
-        workload.setdefault("next_n", workload.get("query_rows", 1))
+        if workload["page_size"] not in (32, 64, 128):
+            raise ValueError("decode page_size must be 32, 64 or 128")
+        # Seed and rank also accept compact cells with only next_n and total rows.
+        queries = workload.setdefault("next_n", workload.get("query_rows", 1))
+        if "query_rows" in workload and queries != workload["query_rows"]:
+            raise ValueError("decode next_n must match query_rows")
+        if (
+            "batch" in workload
+            and workload["max_chunk_size"] != workload["batch"] * queries
+        ):
+            raise ValueError("decode max_chunk_size must equal batch * query_rows")
     else:
         workload.update(page_size=None, next_n=None)
     return workload
