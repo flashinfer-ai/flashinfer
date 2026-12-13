@@ -885,6 +885,7 @@ def _program_carriers(
                     plan.n,
                     plan.num_topk,
                     device=plan.device,
+                    deterministic_output=plan.deterministic_output,
                 )
             )
         else:

@@ -5,11 +5,11 @@ by _logical_weight_to_w4a8_rp_inplace) directly.
 
 Consumes the N256/K128 in-place-repacked FP4 weights and e8m0 sfb grids
 directly (inverse mappings verified in tests/test_w4a8_rp_inverse_mapping.py),
-with BF16 activations (no input quantization) and f32 accumulation. Two plain
-(non-cooperative) launches: FC1 dots gate+up rows into an fp32 intermediate,
-FC2 applies SiLU inline and folds router-weighted partials into the bf16
-output via scatter-add. The wrapper zeroes the intermediate and output first;
-there are no grid barriers and no CTA co-residency assumptions, so the
+with BF16 activations (no input quantization) and f32 accumulation. The
+default uses atomic adds for gate/up and the router-weighted BF16 output.
+In deterministic mode each projection writes disjoint FP32 partials and
+reduces them in a fixed order. Only the final sum rounds to BF16.
+There are no grid barriers and no CTA co-residency assumptions, so the
 kernels are safe on busy serving streams.
 
 Thread mapping (256 threads/CTA), the core of the rp coalescing story: one rp
@@ -19,10 +19,9 @@ cgrp=t&3) issues one 16 B ``ld.global.nc.v4`` per k32 covering n8i=0..3 — four
 8-apart logical rows at one k window — so a warp (fixed n8c) covers a fully
 coalesced 512 B run per k32, and the 4-lane cgrp butterfly folds the k dim.
 
-The prep rotation normalizes both declared w13 layouts to the same rp tile
-order (tiles [0, N/256) hold the "up" rows, [N/256, 2N/256) the "gate" rows of
-the same channels), so FC1 stores inter rows through ``(p + n) % 2n`` and FC2
-reads gate at [0, n), up at [n, 2n) unconditionally.
+Preparation places the up rows before the gate rows, padding each half
+to a multiple of 128. FC1 skips padding and restores logical order, so
+FC2 reads gate at [0, n) and up at [n, 2n).
 """
 
 from __future__ import annotations
@@ -50,6 +49,22 @@ from b12x._lib.intrinsics import (
 _BLOCK_THREADS = 256
 _FC1_KT_PER_TASK = 4
 _FC2_KT_PER_TASK = 2
+
+
+def _fc2_groups(n: int) -> int:
+    """Number of partial vectors per route, including the final padded tile."""
+    tiles = -(-n // 128)
+    return tiles // _FC2_KT_PER_TASK if tiles % _FC2_KT_PER_TASK == 0 else tiles
+
+
+def tiny_scratch_elements(k: int, n: int, routes: int) -> int:
+    """Gate/up sums followed by a shared split-K buffer, in FP32 elements."""
+    fc1 = 2 * n * (k // (128 * _FC1_KT_PER_TASK))
+    fc2 = k * _fc2_groups(n)
+    elements = routes * (2 * n + max(fc1, fc2))
+    if elements >= 1 << 31:
+        raise ValueError("tiny decode scratch exceeds int32 indexing")
+    return elements
 
 
 class MoETinyDecodeKernelBackend:
@@ -81,12 +96,13 @@ class MoETinyDecodeKernelBackend:
         num_topk: int,
         weight_E: int,
         *,
+        deterministic_output: bool = False,
         device: torch.device | None = None,
     ) -> None:
         del device
         # Weights arrive in the ceil-tiled rp layout: partial 256-row / 128-col
         # tiles are stored zero-filled, so any n % 32 shard works. FC1's
-        # zero rows contribute exact +0.0 through the rotated scatter-add;
+        # padding rows are skipped when writing partials;
         # FC2 bounds its intermediate loads by k2_tail_g32 (see the kernel).
         if k % 256 != 0 or n % 32 != 0:
             raise ValueError("tiny_decode requires k % 256 == 0 and n % 32 == 0")
@@ -100,14 +116,18 @@ class MoETinyDecodeKernelBackend:
             raise ValueError("tiny_decode k-tile counts not divisible by task sizes")
         # FC2 walks the intermediate dim in per-task groups of K tiles. Odd
         # tile counts (e.g. n=384 -> 3 tiles from GLM 2048/TP6 padded shards)
-        # drop to one tile per task; partials are scatter-added, so the task
-        # split does not change results.
-        fc2_kt_per_task = _FC2_KT_PER_TASK if kt2 % _FC2_KT_PER_TASK == 0 else 1
+        # drop to one tile per task.
+        groups = _fc2_groups(n)
+        fc2_kt_per_task = kt2 // groups
         cfg = dict(
             m=m,
             k=k,
             n=n,
             two_n=2 * n,
+            deterministic=deterministic_output,
+            scratch_elements=tiny_scratch_elements(k, n, rt)
+            if deterministic_output
+            else rt * 2 * n,
             num_topk=num_topk,
             weight_E=weight_E,
             rt=rt,
@@ -124,13 +144,13 @@ class MoETinyDecodeKernelBackend:
             # 128-row boundary (up at [0, n_pad128), gate at [n_pad128, ...)).
             n_pad128=kt2 * 128,
             fc2_kt_per_task=fc2_kt_per_task,
-            fc2_ktg=kt2 // fc2_kt_per_task,
+            fc2_ktg=groups,
             w13_words=nt13 * kt13 * 4096,
             w2_words=(k // 256) * kt2 * 4096,
             sfb13_bytes=nt13 * kt13 * 1024,
             sfb2_bytes=(k // 256) * kt2 * 1024,
             fc1_tasks=rt * nt13 * (kt13 // _FC1_KT_PER_TASK),
-            fc2_tasks=rt * (k // 256) * (kt2 // fc2_kt_per_task),
+            fc2_tasks=rt * (k // 256) * groups,
         )
         self._c = cfg
         self._cfg_key = tuple(sorted(cfg.items()))
@@ -202,12 +222,12 @@ class MoETinyDecodeKernelBackend:
         a_input: cute.Tensor,  # bf16 [m*k]
         w13: cute.Tensor,  # u8 rp bytes, expert-major
         sfb13: cute.Tensor,  # u8 sfb bytes, expert-major
-        inter: cute.Tensor,  # f32 [rt * 2n] (pre-zeroed for phase 1)
+        inter: cute.Tensor,  # f32 gate/up followed by split-K partials
         w2: cute.Tensor,  # u8 rp bytes
         sfb2: cute.Tensor,  # u8 sfb bytes
         topk_ids: cute.Tensor,  # i32 [rt]
         topk_weights: cute.Tensor,  # f32 [rt]
-        out: cute.Tensor,  # bf16 [m*k] (pre-zeroed for phase 2)
+        out: cute.Tensor,  # bf16 [m*k]
     ):
         c = self._c
         tidx, _, _ = cute.arch.thread_idx()
@@ -219,10 +239,8 @@ class MoETinyDecodeKernelBackend:
         x_base = get_ptr_as_int64(a_input, Int32(0))
         w13_base = get_ptr_as_int64(w13, Int32(0))
         sfb13_base = get_ptr_as_int64(sfb13, Int32(0))
-        inter_base = get_ptr_as_int64(inter, Int32(0))
         w2_base = get_ptr_as_int64(w2, Int32(0))
         sfb2_base = get_ptr_as_int64(sfb2, Int32(0))
-        out_base = get_ptr_as_int64(out, Int32(0))
 
         if cutlass.const_expr(self.compile_time_phase == 1):
             # ---- FC1: block = (rt, nt13, ktg) ----
@@ -235,7 +253,7 @@ class MoETinyDecodeKernelBackend:
             route_active = route_eid >= Int32(0) and route_eid < Int32(c["weight_E"])
             # vLLM represents CUDA-graph padding and non-local EP routes with
             # an expert id outside [0, weight_E). Keep every address in range;
-            # inactive routes retain the pre-zeroed intermediate and output.
+            # deterministic replay must also overwrite inactive partials.
             eid = Int64(0)
             if route_active:
                 eid = Int64(route_eid)
@@ -299,32 +317,32 @@ class MoETinyDecodeKernelBackend:
             acc1 = warp_reduce(acc1, lambda a, b: a + b, width=4)
             acc2 = warp_reduce(acc2, lambda a, b: a + b, width=4)
             acc3 = warp_reduce(acc3, lambda a, b: a + b, width=4)
-            if route_active and cgrp == Int32(0):
-                ibase_rt = inter_base + Int64(rt_idx) * Int64(c["two_n"] * 4)
+            if cgrp == Int32(0):
+                base = rt_idx * Int32(c["two_n"])
+                if cutlass.const_expr(c["deterministic"]):
+                    row = rt_idx * Int32(c["fc1_ktg"]) + ktg
+                    base = Int32(c["rt"] * c["two_n"]) + row * Int32(c["two_n"])
                 accs = (acc0, acc1, acc2, acc3)
                 for v in cutlass.range_constexpr(4):
                     p = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
-                    if cutlass.const_expr(c["k2_tail_g32"] > 0):
-                        # Half-aligned tail storage: up rows at
-                        # [0, n_pad128), gate rows at [n_pad128, 2*n_pad128),
-                        # each half zero-padded past the logical n. Skip the
-                        # dead rows' stores (their accs are exact zeros, but
-                        # the mapped inter rows would go out of bounds).
-                        is_gate = p >= Int32(c["n_pad128"])
-                        half_dst = p
-                        r_log = p + Int32(c["n"])
-                        if is_gate:
-                            half_dst = p - Int32(c["n_pad128"])
-                            r_log = half_dst
-                        if half_dst < Int32(c["n"]):
-                            red_add_global_f32(
-                                ibase_rt + Int64(r_log) * Int64(4), accs[v]
+                    # Repacked halves are [up, gate], each padded to 128.
+                    # Write only logical rows in [gate, up] order.
+                    half_dst = p
+                    col = p + Int32(c["n"])
+                    if p >= Int32(c["n_pad128"]):
+                        half_dst = p - Int32(c["n_pad128"])
+                        col = half_dst
+                    if half_dst < Int32(c["n"]):
+                        if cutlass.const_expr(c["deterministic"]):
+                            inter[base + col] = (
+                                accs[v] if route_active else Float32(0.0)
                             )
-                    else:
-                        r_log = p + Int32(c["n"])
-                        if r_log >= Int32(c["two_n"]):
-                            r_log -= Int32(c["two_n"])
-                        red_add_global_f32(ibase_rt + Int64(r_log) * Int64(4), accs[v])
+                        elif route_active:
+                            red_add_global_f32(
+                                get_ptr_as_int64(inter, Int32(0))
+                                + Int64(base + col) * Int64(4),
+                                accs[v],
+                            )
 
         if cutlass.const_expr(self.compile_time_phase == 2):
             # ---- FC2: block = (rt, nt2, ktg2) ----
@@ -338,7 +356,6 @@ class MoETinyDecodeKernelBackend:
             eid = Int64(0)
             if route_active:
                 eid = Int64(route_eid)
-            tok = rt_idx // Int32(c["num_topk"])
             rw = Float32(topk_weights[rt_idx])
             we_base = w2_base + eid * Int64(c["w2_words"] * 4)
             se_base = sfb2_base + eid * Int64(c["sfb2_bytes"])
@@ -439,21 +456,58 @@ class MoETinyDecodeKernelBackend:
             acc1 = warp_reduce(acc1, lambda a, b: a + b, width=4)
             acc2 = warp_reduce(acc2, lambda a, b: a + b, width=4)
             acc3 = warp_reduce(acc3, lambda a, b: a + b, width=4)
-            # pair consecutive output rows: partner lane differs in r8 bit0 (lane^4)
-            o0 = cute.arch.shuffle_sync_bfly(acc0, offset=4)
-            o1 = cute.arch.shuffle_sync_bfly(acc1, offset=4)
-            o2 = cute.arch.shuffle_sync_bfly(acc2, offset=4)
-            o3 = cute.arch.shuffle_sync_bfly(acc3, offset=4)
-            if route_active and cgrp == Int32(0):
-                if (r8 % Int32(2)) == Int32(0):
-                    ob = out_base + Int64(tok) * Int64(c["k"] * 2)
+            if cutlass.const_expr(c["deterministic"]):
+                # Each CTA owns a distinct route, K group and 256-column tile.
+                # Inactive routes must overwrite any partials left by graph replay.
+                if cgrp == Int32(0):
+                    row = rt_idx * Int32(c["fc2_ktg"]) + ktg
+                    base = Int32(c["rt"] * c["two_n"]) + row * Int32(c["k"])
                     accs = (acc0, acc1, acc2, acc3)
-                    others = (o0, o1, o2, o3)
                     for v in cutlass.range_constexpr(4):
-                        p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
-                        scatter_add_bf16x2(
-                            ob + Int64(p2) * Int64(2), accs[v], others[v]
-                        )
+                        col = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
+                        inter[base + col] = accs[v] if route_active else Float32(0.0)
+            else:
+                tok = rt_idx // Int32(c["num_topk"])
+                out_base = get_ptr_as_int64(out, Int32(0))
+                # pair consecutive output rows: partner lane differs in r8 bit0 (lane^4)
+                o0 = cute.arch.shuffle_sync_bfly(acc0, offset=4)
+                o1 = cute.arch.shuffle_sync_bfly(acc1, offset=4)
+                o2 = cute.arch.shuffle_sync_bfly(acc2, offset=4)
+                o3 = cute.arch.shuffle_sync_bfly(acc3, offset=4)
+                if route_active and cgrp == Int32(0):
+                    if (r8 % Int32(2)) == Int32(0):
+                        ob = out_base + Int64(tok) * Int64(c["k"] * 2)
+                        accs = (acc0, acc1, acc2, acc3)
+                        others = (o0, o1, o2, o3)
+                        for v in cutlass.range_constexpr(4):
+                            p2 = nt * Int32(256) + n8c * Int32(32) + Int32(v * 8) + r8
+                            scatter_add_bf16x2(
+                                ob + Int64(p2) * Int64(2), accs[v], others[v]
+                            )
+
+    @cute.kernel
+    def reduce_partials(self, inter: cute.Tensor, out: cute.Tensor):
+        c = self._c
+        tid, _, _ = cute.arch.thread_idx()
+        block, row, _ = cute.arch.block_idx()
+        col = block * Int32(64) + tid
+        # FC1 reduces K groups per route. FC2 also folds the routes per token.
+        width = (
+            c["two_n"] if cutlass.const_expr(self.compile_time_phase == 1) else c["k"]
+        )
+        rows = (
+            c["fc1_ktg"]
+            if cutlass.const_expr(self.compile_time_phase == 1)
+            else c["num_topk"] * c["fc2_ktg"]
+        )
+        base = Int32(c["rt"] * c["two_n"]) + row * Int32(rows * width)
+        total = Float32(0.0)
+        for i in cutlass.range(rows, unroll=4):
+            total += inter[base + i * Int32(width) + col]
+        if cutlass.const_expr(self.compile_time_phase == 1):
+            inter[row * Int32(width) + col] = total
+        else:
+            out[row * Int32(width) + col] = total.to(cutlass.BFloat16)
 
     @cute.jit
     def __call__(
@@ -477,9 +531,8 @@ class MoETinyDecodeKernelBackend:
         sfb13 = cute.make_tensor(
             sfb13_ptr, cute.make_layout(Int64(c["weight_E"] * c["sfb13_bytes"]))
         )
-        inter = cute.make_tensor(
-            inter_ptr, cute.make_layout(Int32(c["rt"] * c["two_n"]))
-        )
+        elements = c["scratch_elements"]
+        inter = cute.make_tensor(inter_ptr, cute.make_layout(Int32(elements)))
         w2 = cute.make_tensor(
             w2_ptr, cute.make_layout(Int64(c["weight_E"] * c["w2_words"] * 4))
         )
@@ -505,6 +558,15 @@ class MoETinyDecodeKernelBackend:
             block=(_BLOCK_THREADS, 1, 1),
             stream=stream,
         )
+        if cutlass.const_expr(c["deterministic"]):
+            if cutlass.const_expr(self.compile_time_phase == 1):
+                self.reduce_partials(inter, out).launch(
+                    grid=(c["two_n"] // 64, c["rt"], 1), block=(64, 1, 1), stream=stream
+                )
+            else:
+                self.reduce_partials(inter, out).launch(
+                    grid=(c["k"] // 64, c["m"], 1), block=(64, 1, 1), stream=stream
+                )
 
     @staticmethod
     def launch(
@@ -520,14 +582,16 @@ class MoETinyDecodeKernelBackend:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         out: torch.Tensor,
+        deterministic_output: bool = False,
     ):
         def ptr(dt, t, align=16):
             return make_ptr(
                 dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
             )
 
-        inter_fp32.zero_()
-        out.zero_()
+        if not deterministic_output:
+            inter_fp32.zero_()
+            out.zero_()
         stream = current_cuda_stream()
         args = (
             ptr(cutlass.BFloat16, x),

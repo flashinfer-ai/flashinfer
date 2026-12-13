@@ -36,7 +36,13 @@ class ExecutionCapacity:
 
 @dataclass(frozen=True, kw_only=True)
 class RoutingSpec:
-    """Immutable routing and numerical controls captured by preparation."""
+    """Immutable routing and numerical controls captured by preparation.
+
+    With an explicit micro override, deterministic_output=True selects a
+    fixed-order FP32 reduction for repacked MXFP4 tiny decode (BF16 SiLU,
+    1–4 tokens). The two projections reuse additional split-K scratch.
+    This controls reduction order for fixed inputs and routes only.
+    """
 
     apply_router_weight_on_input: bool = False
     logits_dtype: torch.dtype | None = None

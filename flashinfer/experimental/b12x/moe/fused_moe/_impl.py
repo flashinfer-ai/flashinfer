@@ -3696,6 +3696,13 @@ def _plan_core_workspace(
     source_format = _normalize_fp4_source_format(source_format)
     quant_mode = _normalize_quant_mode_for_source(quant_mode, source_format)
     activation = normalize_moe_activation(activation)
+    deterministic_tiny = bool(
+        deterministic_output
+        and implementation == "micro"
+        and quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and n % 128 != 64
+    )
     deterministic_output = bool(deterministic_output and implementation == "dynamic")
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_swiglu_params(
         activation,
@@ -4201,10 +4208,17 @@ def _plan_core_workspace(
         packed_input_dtype = torch.uint8
         micro_intermediate_elements = state_E * n
         if quant_mode == "w4a8_mx":
-            # tiny_decode stages fp32 [routed_rows, 2n] gate/up sums here.
+            # The tiny path stores FP32 split-K partials after the gate/up sums.
             micro_intermediate_elements = max(
                 micro_intermediate_elements, max_rows * 2 * n
             )
+            if deterministic_tiny:
+                from b12x.moe._shared.kernels.tiny_decode import tiny_scratch_elements
+
+                micro_intermediate_elements = max(
+                    micro_intermediate_elements,
+                    tiny_scratch_elements(k, n, routed_rows),
+                )
             if n % 128 == 0:
                 # Trellis-native micro decode: per-token f16-pair
                 # intermediate words plus the FC1 K-split scratch tail
@@ -4258,7 +4272,7 @@ def _plan_core_workspace(
             num_topk=num_topk,
             device=device,
             dtype=dtype,
-            deterministic_output=False,
+            deterministic_output=deterministic_tiny,
             tensor_specs=common_specs
             + (
                 _TensorAllocSpec(
@@ -8219,6 +8233,27 @@ def plan_tp_moe_execution(
             tile_m=16,
             tile_n=128,
         )
+    elif (
+        implementation == "micro"
+        and quant_mode == "w4a8_mx"
+        and source_format == "fp4_e8m0_k32"
+        and deterministic_output
+    ):
+        if (
+            dtype != torch.bfloat16
+            or apply_router_weight_on_input
+            or swiglu_limit is not None
+            or swiglu_alpha != 1.0
+            or swiglu_beta != 0.0
+            or not _tiny_decode_enabled()
+            or not _tiny_decode_supports(
+                num_tokens=num_tokens, k=k, n=n, activation=activation
+            )
+        ):
+            raise ValueError(
+                "deterministic tiny decode requires supported BF16 SiLU geometry and router weights after FC2"
+            )
+        execution = replace(execution, reduction=OutputReduction.ROUTE_BUFFER_TOPK_SUM)
     if not weight_plan.supports(
         quant_mode=quant_mode,
         execution=execution,
@@ -8433,6 +8468,17 @@ def _workspace_pool_key(
     )
 
 
+def _fits_tiny_partials(workspace: TPMicroWorkspace, plan: TPMoEPlan) -> bool:
+    # A pool can also hold the smaller atomic workspace for this geometry.
+    if not plan.deterministic_output or plan.n % 128 == 64:
+        return True
+    from b12x.moe._shared.kernels.tiny_decode import tiny_scratch_elements
+
+    return workspace.micro_intermediate.nbytes >= 4 * tiny_scratch_elements(
+        plan.k, plan.n, plan.routed_rows
+    )
+
+
 def _lookup_capture_micro_workspace(
     workspace: TPMoEWorkspacePool,
     *,
@@ -8459,6 +8505,8 @@ def _lookup_capture_micro_workspace(
         if candidate.max_rows < plan.max_rows:
             continue
         if candidate.routed_rows_capacity < plan.routed_rows:
+            continue
+        if not _fits_tiny_partials(candidate, plan):
             continue
         return candidate
     return None
@@ -8773,6 +8821,10 @@ def _resolve_workspace(
     needs_growth = (
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
+        or (
+            isinstance(resolved, TPMicroWorkspace)
+            and not _fits_tiny_partials(resolved, plan)
+        )
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -13824,6 +13876,7 @@ def _get_tiny_decode_kernel(
     num_topk: int,
     *,
     device: torch.device | None = None,
+    deterministic_output: bool = False,
 ):
     from b12x.moe._shared.kernels.tiny_decode import (
         MoETinyDecodeKernelBackendPhase1,
@@ -13836,7 +13889,15 @@ def _get_tiny_decode_kernel(
         MoETinyDecodeKernelBackendPhase2,
     ):
         kernel = kernel_cls()
-        kernel.configure(m, k, n, num_topk, weight_E, device=device)
+        kernel.configure(
+            m,
+            k,
+            n,
+            num_topk,
+            weight_E,
+            device=device,
+            deterministic_output=deterministic_output,
+        )
         cache_key = ("tiny_decode",) + kernel.__cache_key__
         cached = None if planning() else _TINY_DECODE_KERNEL_CACHE.get(cache_key)
         if cached is not None:
@@ -13863,7 +13924,7 @@ def _get_tiny_decode_kernel(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "integration.tp_moe.tiny_decode",
-                1,
+                2,
                 cache_key,
             ),
         )
@@ -13891,20 +13952,35 @@ def _launch_tiny_decode_flat(
     k: int,
     n: int,
     num_topk: int,
+    deterministic_output: bool,
 ) -> None:
     from b12x.moe._shared.kernels.tiny_decode import (
         MoETinyDecodeKernelBackend,
+        tiny_scratch_elements,
     )
 
     del barrier_count, barrier_epoch
     compiled_fc1, compiled_fc2 = _get_tiny_decode_kernel(
-        weight_E, m, k, n, num_topk, device=a.device
+        weight_E,
+        m,
+        k,
+        n,
+        num_topk,
+        device=a.device,
+        deterministic_output=deterministic_output,
     )
-    rt = m * num_topk
-    inter = micro_intermediate.view(torch.float32).reshape(-1)[: rt * 2 * n]
+    required = (
+        tiny_scratch_elements(k, n, m * num_topk)
+        if deterministic_output
+        else m * num_topk * 2 * n
+    )
+    inter = micro_intermediate.view(torch.float32).reshape(-1)[:required]
+    if inter.numel() < required:
+        raise ValueError("Insufficient scratch for tiny decode FP32 partials")
     MoETinyDecodeKernelBackend.launch(
         compiled_fc1,
         compiled_fc2,
+        deterministic_output=deterministic_output,
         x=a.reshape(-1),
         w13_rp=w1_storage,
         sfb13=w1_scale_storage,
@@ -13939,9 +14015,11 @@ def _tp_moe_tiny_decode_launch_op(
     n: int,
     num_topk: int,
     volatile_launch_state: bool,
+    deterministic_output: bool = False,
 ) -> None:
     del volatile_launch_state
     _launch_tiny_decode_flat(
+        deterministic_output=deterministic_output,
         barrier_count=barrier_count,
         barrier_epoch=barrier_epoch,
         micro_intermediate=micro_intermediate,
@@ -13980,6 +14058,7 @@ def _tp_moe_tiny_decode_launch_fake(
     n: int,
     num_topk: int,
     volatile_launch_state: bool,
+    deterministic_output: bool = False,
 ) -> None:
     return None
 
@@ -14121,6 +14200,7 @@ def _launch_micro(
     swiglu_beta: float = 0.0,
     unit_scale_contract: bool = False,
     w4a8_trellis: bool = False,
+    deterministic_output: bool = False,
 ) -> None:
     del stream, unit_scale_contract
     quant_mode = _normalize_quant_mode(quant_mode)
@@ -14152,6 +14232,7 @@ def _launch_micro(
             n,
             num_topk,
             workspace.volatile_launch_state,
+            deterministic_output,
         )
         return
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
@@ -15035,6 +15116,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             swiglu_beta=swiglu_beta,
             unit_scale_contract=unit_scale_contract,
             w4a8_trellis=micro_w4a8_trellis,
+            deterministic_output=plan.deterministic_output,
         )
     return scatter_output
 

@@ -1228,7 +1228,9 @@ def _materialize_tuning(query, device, choice):
     if config.backend == "micro" and not _policy_micro_supported(effective_query):
         raise ValueError("micro MoE does not support this concrete query")
     if config.backend == "micro" and query.deterministic_output:
-        raise ValueError("micro MoE has no deterministic combine")
+        # Deterministic MXFP4 tiny decode uses BF16 inputs directly. Keep it
+        # explicit so tuning cannot change a dynamic query's activation recipe.
+        raise ValueError("deterministic micro MoE is not an autotuning candidate")
     if config.backend == "dynamic":
         if (
             effective_query.quant_mode in {"w6a8_mx", "w8a8_mx"}
