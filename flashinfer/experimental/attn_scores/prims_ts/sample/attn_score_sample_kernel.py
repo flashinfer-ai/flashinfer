@@ -355,10 +355,9 @@ def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
         raise TacticRejected("sampler_backend must be auto, cutedsl or primsts")
     kwargs = dict(kwargs)
     requested = kwargs.pop("sampler_tactic", ())
-    _, attrs, _ = sampler_kernel(*args, **kwargs)
-    cfg = None if kwargs.get("exhaustive") else _prefill_sample_config(arguments, attrs)
+    exhaustive = kwargs.get("exhaustive", False)
     tactic = prefill_binding.bind_prefill_sampler_tactic(
-        sampler_backend, requested, has_sample_config=cfg is not None
+        sampler_backend, requested, has_sample_config=not exhaustive
     )
     if tactic is None:
         config = sampler_config(*args, **kwargs)
@@ -368,10 +367,12 @@ def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
             config=config,
             build=functools.partial(compile_sampler, *args, **kwargs),
         )
-    if cfg is None:
+    if exhaustive:
         raise TacticRejected(
             "PrimsTS sample scoring requires non-exhaustive FP8 prefill"
         )
+    _, attrs, _ = sampler_kernel(*args, **kwargs)
+    cfg = _prefill_sample_config(arguments, attrs)
     device = arguments[0].device
     arch = attn_score_arch(torch.cuda.get_device_capability(device))
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count

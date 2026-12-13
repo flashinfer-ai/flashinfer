@@ -100,7 +100,9 @@ def _accumulate_heads(
         w0, w1, w2, w3 = (
             weights[relu_alu_weight_index(cfg, n + i, alu_slot)] for i in range(4)
         )
-    if cutlass.const_expr(half_weights):
+    if cutlass.const_expr(
+        half_weights or (fast and getattr(cfg, "smem_weights", False))
+    ):
         w0, w1, w2, w3 = (w0 * 0.5, w1 * 0.5, w2 * 0.5, w3 * 0.5)
     s0x, s0y = _fma_f32x2((a0, a1), (w0, w1), (sums[0], sums[1]))
     s1x, s1y = _fma_f32x2((a2, a3), (w2, w3), (sums[2], sums[3]))

@@ -58,19 +58,20 @@ Check the top offer of every planned band for correctness with tuning off:
 
 ```bash
 python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --kernel chain --no-autotune --correctness-only --tune-plan PLAN.json
+  --kernel chain --no-autotune --correctness-only --tune-plan PLAN.json --output results/correctness
 ```
 
-Regenerate the packaged shortlist table from a tuner plan:
+Benchmark the probe bands in isolation. Ranking merges the measured bands into the
+existing serving table and preserves all other bands.
 
 ```bash
 tuner=flashinfer/experimental/attn_scores/prims_ts/tools/tune_prims_ts_attn_score.py
 table=flashinfer/experimental/attn_scores/prims_ts/prims_ts_attn_score_configs.json
-python "$tuner" seed --cell-table "$table" --tune-plan PLAN.json --out "$table"
-cp "$table" /tmp/prims-ts-probe-table.json
+probe=$(mktemp)
+python "$tuner" seed --cell-table "$table" --tune-plan PLAN.json --out "$probe"
 python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --kernel chain --autotune --autotune-l2 hot --tune-plan PLAN.json --output results/shortlists
-python "$tuner" rank --cell-table /tmp/prims-ts-probe-table.json \
+  --kernel chain --autotune --autotune-l2 hot --tune-plan PLAN.json --probe-table "$probe" --output results/shortlists
+python "$tuner" rank --cell-table "$probe" \
   --tune-plan PLAN.json --autotune-l2 hot --work-dir results/shortlists --out "$table"
 ```
 

@@ -2184,6 +2184,8 @@ def _sample_stage_width(tactic, capacity, sms, tile_kv):
             "partial sampler stages require one MMA tile and a power-of-two "
             "size at or above the per-SM share of sample capacity"
         )
+    if width < tile_kv and sample_stage_unroll(tactic) != 1:
+        raise TacticRejected("partial sampler stages require stage_unroll=1")
     if tactic.score_tile_extrema and width < WARP_SIZE:
         raise TacticRejected(
             "sampler score extrema require at least one warp of draws per stage"

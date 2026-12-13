@@ -10,7 +10,6 @@ stores reaches the standard autotuner, which keeps it when it measures fastest.
 
 import torch
 
-from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import offer_key
 from tests.experimental.attn_scores.attn_score_reference import (
     check_decode,
     check_prefill,
@@ -117,7 +116,7 @@ def test_autotune_picks_a_faster_unstored_pairing(tmp_path, monkeypatch):
     )
 
     stored = {
-        offer_key(tactic)
+        shortlists.offer_key(tactic)
         for tactics in shortlists._shortlists().values()
         for tactic in tactics
     }
