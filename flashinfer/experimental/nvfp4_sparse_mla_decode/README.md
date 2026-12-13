@@ -62,7 +62,233 @@ reference.
 
 A NoPE value is `e2m1 * scale`, with no per-tensor factor.
 
-## Limits
+## K3.1 native NVFP4 QK and PV (experimental)
+
+`flashinfer.mla.nvfp4_sparse_mla_decode_native_qk` is a separate opt-in JIT
+entry point for SM100 and SM103. It uses the same 352-byte records as
+Prims-TS `nvfp4.fp8rope`. Existing API defaults and automatic routing are
+unchanged. The following example reuses the cache and indices from Usage.
+
+```python
+from flashinfer.mla import (
+    nvfp4_sparse_mla_decode_native_qk,
+    nvfp4_sparse_mla_native_qk_workspace_size,
+)
+
+T, H = indices.shape[0], 12
+q = torch.randn(T, H, 576, device="cuda").to(torch.float8_e4m3fn)
+lengths = torch.full((T,), 1500, device="cuda", dtype=torch.int32)
+size = nvfp4_sparse_mla_native_qk_workspace_size(T, H)
+workspace = torch.empty(size, device="cuda", dtype=torch.uint8) if size else None
+out = torch.empty(T, H, 512, device="cuda", dtype=torch.bfloat16)
+lse = torch.empty(T, H, device="cuda", dtype=torch.float32)
+out, lse = nvfp4_sparse_mla_decode_native_qk(
+    q, kv_cache, indices, lengths, pv_dtype="nvfp4",
+    workspace=workspace, out=out, lse=lse, return_lse=True,
+)
+```
+
+- Q is contiguous E4M3 or BF16 with shape `[T,H,576]` or `[T,1,H,576]`. Head counts are
+  12, 16, 64, 96 and 128. Each row has its own int32 `[T,2048]` physical
+  index list. Positions at or beyond the optional int32 `topk_length[t]`
+  and out-of-range slots (including `-1`) are masked. A hole does not
+  shift the end of the prefix. The default softmax scale is `1/sqrt(576)`.
+- Output is BF16 `[T,H,512]`. With `return_lse=True` the second result is
+  FP32 natural-log LSE `[T,H]`. Empty rows produce zeros and negative infinity.
+  Keep buffers on one CUDA device. Q, KV, output and workspace
+  require 16-byte alignment. Use distinct storage for inputs, outputs and scratch.
+- KV may be flat `[rows,352]`, paged `[pages,S,352]`, NHD `[pages,S,1,352]`
+  or HND `[pages,1,S,352]`. Pack rows within a page. Page strides may
+  include 16-byte-aligned padding. Physical slot IDs exclude this padding.
+  Index rows allow a leading stride of at least 2048 elements.
+- `num_splits=0` selects 16 splits for H12/H16 with T ≤ 9 or H96 with T ≤ 4.
+  Otherwise it selects 8 splits for T ≤ 18, 6 for 19–24, 4 for 25–37,
+  3 for 38–49 and 2 for 50–74. H12/H16/H96 use 3 splits at T = 75–98.
+  At T > 148 for these head counts, let `R = T % 148`. If `1 <= R <= 74`,
+  the first `T - R` rows run unsplit and the final R rows use the small-batch
+  rule above. This targets one resident CTA per SM on a 148-SM SM103 GPU.
+  With NVFP4 PV, H12 or H96, and 50–74 tail rows, a single decode grid
+  schedules one CTA per direct row and two adjacent CTAs per tail row.
+  A free SM can start a tail CTA while other SMs finish their direct rows.
+  This uses the same tail-only workspace as separate decode launches.
+  Other large batches run unsplit. Explicit split counts of 1, 2, 3, 4, 6, 8
+  or 16 apply to all rows. Splits preserve whole 128-key blocks and their
+  quantization groups. Only the split rows use the combine kernel.
+  One split writes the final result directly. For split rows only, allocate
+  a 1-D uint8 workspace of `split_rows * H * num_splits * (512 * 2 + 8)` bytes.
+  Use the workspace helper for the actual shape before capture. For example,
+  T = 192 and H = 12 schedule 148 direct rows and 44 rows with 3 splits.
+  The benchmark reports 148 in `unsplit_prefix_tokens` and 3 in `num_splits`.
+  Different split counts can change FP8 probability rounding and BF16
+  rounding at partial output boundaries.
+  For CUDA graphs, warm up before capture, preallocate the buffers as above,
+  and keep their addresses and the split count fixed during replay.
+
+### Prepared native-QK runner
+
+Use one runner per concurrent stream. Preparation loads the JIT module and
+allocates the bucket's scratch and reusable outputs on the selected device.
+
+```python
+from flashinfer.mla import prepare_nvfp4_sparse_mla_decode
+
+runner = prepare_nvfp4_sparse_mla_decode(
+    max_tokens=32, num_heads=12, device=q.device, num_splits=0, pv_dtype="fp8"
+)
+out = runner(q, kv_cache, indices, lengths)
+out, lse = runner.run(q, kv_cache, indices, lengths, return_lse=True)
+```
+
+The runner accepts `0 <= T <= max_tokens` with the input layouts above.
+Automatic planning picks one split count for the bucket at capacity.
+All rows use `runner.plan.num_split`, including smaller calls and partial
+waves. Pass that explicit count to the functional API for the same rounding.
+Use separate buckets if the workload benefits from different split counts.
+
+The runner retains `max_tokens * num_heads * 1028` bytes for BF16 output and
+FP32 LSE, plus the uniform split workspace above when the split count exceeds
+one. Default results alias that storage and the next call can overwrite them.
+Pass `out=` and optionally `lse=` to keep caller-owned results. Use a host
+float for `sm_scale`. Calls and CUDA graph replays allocate no CUDA buffers
+and require no host-device synchronization. Warm up before capture. Keep the
+runner, inputs and outputs alive at fixed addresses for each graph, update
+input contents in place and capture a separate graph for each shape.
+
+### Native-QK pipeline
+
+Each CTA quantizes the query once. One SM issues eight K64 block-scaled
+NVFP4 MMAs for NoPE and two K32 E4M3 MMAs for RoPE into the same FP32
+logits, with keys on the M axis and heads on the N axis. The 64 tail
+channels only participate in QK. Each split accumulates in FP32. Both PV paths store the
+512 partial numerator values in BF16 and keep the maximum, unrounded
+denominator and final split reduction in FP32.
+
+For H12/H16 with up to eight splits, both PV paths use three 128-key slots.
+In the 736-thread NVFP4 pipeline, four warps gather KV, four compute
+probabilities, eight requantize V, and four accumulate the output.
+Three more warps issue QK, V transposes and PV independently. The QK
+and transpose issuers join the four loaders before using each slot.
+The QK issuer copies all eight K scale blocks before the first MMA.
+The PV issuer joins the four score warps, eight V warps and four output
+warps before copying the V and P scales and issuing the four PV slices.
+The transpose issuer alternates between two tensor-memory slots. During
+initialization, the last eight warps each write complete vectors of the
+identity operand. Once the value warps have read a slot, the issuer can
+refill it for the next tile while they quantize the current one. Each value lane packs all 64 candidates of
+the first channel slice into registers before waiting for the preceding PV
+to finish reading the shared V buffer. A separate handoff protects the
+per-tile rescaling factors until the output warps finish using them. With
+12 heads, each output warp reads four heads from all four channel slices
+together to reuse their rescaling factors. The FP4 ring uses a 64-byte L2
+prefetch hint for both KV payloads and scales. Each lane still copies 16 bytes
+and zero-fills invalid slots. The final PV completion orders the preceding
+score and transpose reads. After the four output warps finish reading TMEM,
+one of them releases it before storing the output. An empty split skips the
+MMA loop and reaches the same release after the allocation barrier.
+
+For FP8 PV with H12/H16 and up to eight splits, a CTA pipelines three
+128-key blocks. Two warp groups reuse retired scale storage for logits.
+The K loaders, score readers, V producers and output readers arrive at
+separate counted barriers. Each 16 KiB V slice has its own ready event.
+Its PV completion frees that slice for reuse independently of the other
+three. Two output groups own alternating 128-channel slices. With one
+or two splits the CTA uses 928 threads, including a dedicated QK issuer
+and two V warps per slice. Shorter splits use 768 threads and one V warp
+per slice. The 16-split path keeps its single-block kernel.
+Unsplit H12 expands the first 32 keys of each V slice in registers
+while the previous PV still uses the shared buffer.
+
+For H96 a CTA processes 16, 32, 48 or 96 heads as the number of token
+and split pairs grows. The multi-tile 96-head NVFP4 CTA computes QK with
+the queries as the 128-row operand. It quantizes the 96 live rows, zero-fills
+the remaining 32 and reuses the reciprocal table for E4M3 input.
+Six warps read the scores directly from tensor memory, with one lane
+per head in each 64-key half. The first pass finds block maxima. SM103
+uses the signed reducing load on complete blocks with a nonnegative scale.
+Masked blocks and SM100 use an explicit maximum over valid scores.
+A second pass produces packed probabilities and unrounded four-key sums
+without retaining all 64 scores in registers. Warp 11 uses the published
+maxima to compute online rescaling factors in parallel with this pass.
+
+The first V transpose and QK share the same eight K scale blocks. The
+first transpose loads two blocks and QK fills the remaining six for the
+other three transposes. Eight V warps signal warp 15 after reading each
+of the first three 128-by-128 tensor-memory slices. Warp 15 can then issue
+the next transpose while the readers requantize the current slice.
+The QK issuer stages K scales 4–7 four atoms ahead. During PV the
+issuer stages V scales two atoms ahead, keeping both P scales resident.
+Each thread parks 48 FP32 output accumulators
+in tensor memory during QK. The V group prefetches the first 64 keys of
+the next tile after the last transpose. During PV, six V warps merge the
+denominator in the original FP32 addition order while the probability
+warps fetch the remaining keys. The 352-byte row and split workspace are
+unchanged.
+
+The H12/H16 FP8 ring and the full-width, multi-block H96 FP8 kernel
+keep the FP32 numerator in tensor memory across the split. Each head
+tracks the maximum of all logits seen in the split. A tile rounds
+`448 * exp(score - running_max)` to E4M3. If the maximum increases,
+the kernel rescales prior contributions by `exp(old_max - running_max)`
+before accumulating the new PV. Empty tiles add zero mass. H12/H16
+skip TMEM loads and stores for unchanged groups of four heads. The four
+H96 softmax groups each correct 24 heads in groups of eight. Three K slots
+reuse retired inputs for scores. Eight V warps read packed K before releasing
+each slot. Four logical V slices share two physical buffers, each protected
+by its preceding PV completion. Every split combine uses programmatic
+dependent launch and waits for the decode grid before reading partials.
+The final store reads the accumulated numerator once. Other FP8 head
+tiles retain per-tile probability rounding.
+
+| `pv_dtype` | Probability operand | Value operand | PV instruction |
+|---|---|---|---|
+| `"nvfp4"` | E2M1, E4M3 scale per 16 candidates | E2M1, new E4M3 scale per channel and 16 gathered candidates | block-scaled NVFP4 K64 |
+| `"fp8"` (default control) | E4M3 | E4M3 expanded from packed KV | FP8 K32 |
+
+Both NVFP4 schedules transpose and re-quantize the gathered values on
+chip. The narrow multi-tile ring and the full 96-head multi-tile kernel
+use a pair of block-scaled identity MMAs per 128-channel slice. Each
+pair selects two disjoint sets of 64 channels and produces exact FP32
+values for finite E4M3 scales. SM103 reduces the absolute maximum of each
+16-key block during the tensor-memory load. SM100 computes the same
+maximum in registers. On SM103, one of each four 16-key groups per lane
+uses FP32 pairwise multiplication before E2M1 conversion. In the H12/H16
+ring pipeline it is the second group of the first channel slice and the last
+group of the other three slices. The H96 pipeline uses the first group.
+Other groups use half2 multiplication. The ring has separate rounded
+reciprocals for the two paths. The FP32 reciprocal is computed directly
+to preserve E2M1 rounding at ties. Other shapes use a register transpose. The original K scales run along channels and
+cannot be reused along the PV reduction axis. No second KV pool, persistent
+V scales or global dequantization buffer is required. Invalid slots stay in
+their original groups with zero value and probability. Each 128-key tile
+scales its unnormalized weights by 1536 (6 × 256) for NVFP4 or 448 for
+E4M3, and the final normalization removes this gain. With 16 splits and
+H12/H16, T ≤ 2 divides V into four channel ranges and T = 3–4 into two.
+These CTAs recompute QK but write disjoint numerator slices. Only the first
+writes the shared maximum and mass. Selecting NVFP4 never falls back to FP8.
+
+Numerical and performance results for the original CUDA backend elsewhere
+in this document do not apply to this entry point. Check model quality and
+benchmark the target shapes before enabling it. The tests include an
+independent block-16 reference, empty ranks, strided pages, CUDA graph
+replay and separate probability and value error measurements.
+
+```sh
+python examples/experimental/k31_nvfp4_sparse_mla.py
+python -m pytest -qs tests/experimental/test_k31_nvfp4_sparse_mla_pv.py \
+  tests/experimental/test_nvfp4_sparse_mla_sm103_native_qk_api.py \
+  tests/experimental/test_nvfp4_sparse_mla_sm103_native_qk.py
+python benchmarks/bench_k31_nvfp4_sparse_mla_352b.py --heads 12 96 \
+  --splits 0 --trials 3 --cache warm cold --csv results.csv
+```
+
+The four paths use the same E4M3 queries and sparse rows. Both native
+paths share one packed cache with the 352-byte Prims-TS baseline. The
+576-byte FP8 baseline is derived from the same BF16 source. Use
+`--include-q-cast` to charge Q conversion, `--native-bf16` to feed BF16
+to native QK, or `--index-pattern overlap` to share 75% of candidates
+within each group of four verification rows. Each row keeps its own list.
+
+## Limits of the original CUDA backend
 
 - Compute capability 10.0 (B200, GB200) or 10.3 (B300, GB300): the module is built for `sm_100a` or `sm_103a` to
   match the device.

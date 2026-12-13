@@ -26,6 +26,8 @@ from ...jit.core import JitSpec, gen_jit_spec, sm100a_nvcc_flags, sm103a_nvcc_fl
 _CSRC = Path(__file__).resolve().parent / "csrc"
 _SOURCES = ("nvfp4_sparse_mla_decode.cu", "nvfp4_sparse_mla_decode_jit_binding.cu")
 _HEADERS = ("nvfp4_sparse_mla_decode.cuh",)
+_NATIVE_QK_SOURCES = ("native_qk.cu",)
+_NATIVE_QK_HEADERS = ("native_qk.cuh",)
 # Architecture-specific targets: the kernel uses e2m1 conversions that the family-portable targets lack.
 _ARCH_NVCC_FLAGS = {"sm_100a": sm100a_nvcc_flags, "sm_103a": sm103a_nvcc_flags}
 
@@ -44,9 +46,9 @@ def _header_dirs() -> list[Path]:
     )
 
 
-def _source_digest() -> str:
+def _source_digest(files: tuple[str, ...] = _SOURCES + _HEADERS) -> str:
     digest = hashlib.sha256()
-    for name in (*_SOURCES, *_HEADERS):
+    for name in files:
         digest.update((_CSRC / name).read_bytes())
     return digest.hexdigest()[:16]
 
@@ -62,5 +64,20 @@ def gen_nvfp4_sparse_mla_decode_module(arch: str) -> JitSpec:
         extra_cuda_cflags=list(_ARCH_NVCC_FLAGS[arch]),
         extra_include_paths=[_CSRC, *_header_dirs()],
         # The kernel was validated without fast math; keep exp2f and the f16 conversions exact.
+        use_fast_math=False,
+    )
+
+
+@functools.cache
+def gen_native_qk_module(arch: str) -> JitSpec:
+    """JIT spec of the native-QK NVFP4 sparse-MLA kernel for ``arch``."""
+    if arch not in _ARCH_NVCC_FLAGS:
+        raise ValueError(f"native-QK NVFP4 sparse MLA decode is not built for {arch}")
+    digest = _source_digest(_NATIVE_QK_SOURCES + _NATIVE_QK_HEADERS)
+    return gen_jit_spec(
+        name=f"nvfp4_sparse_mla_decode_native_qk_{arch.replace('_', '')}_{digest}",
+        sources=[_CSRC / name for name in _NATIVE_QK_SOURCES],
+        extra_cuda_cflags=list(_ARCH_NVCC_FLAGS[arch]),
+        extra_include_paths=[_CSRC, *_header_dirs()],
         use_fast_math=False,
     )
