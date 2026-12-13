@@ -518,7 +518,7 @@ class _CapacitySelectiveTopKPlan:
         return self._state.input_buffers()
 
     def _cache_protected_ranges(self):
-        from ._topk_runtime import _byte_range
+        from ._topk_runtime import _merge_byte_ranges
 
         # The metadata and bounds buffers also belong to the plan.
         owners = list(self.__dict__.values())
@@ -527,23 +527,12 @@ class _CapacitySelectiveTopKPlan:
             owners.extend(self._engine.__dict__.values())
         owners.extend(binding[0] for binding in self._pool_bindings.values())
         owners.extend(self._scale_owners.values())
-        ranges = sorted(
-            _byte_range(t) for t in owners if isinstance(t, torch.Tensor) and t.numel()
-        )
-        merged = []
-        for begin, end in ranges:
-            if merged and begin <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
-            else:
-                merged.append((begin, end))
-        self._protected_ranges = tuple(merged)
+        self._protected_ranges = _merge_byte_ranges(owners)
 
     def _overlaps_plan(self, bounds):
-        from bisect import bisect_left
-        from ._topk_runtime import _overlap
+        from ._topk_runtime import _overlaps_ranges
 
-        index = bisect_left(self._protected_ranges, (bounds[1],))
-        return index > 0 and _overlap(bounds, self._protected_ranges[index - 1])
+        return _overlaps_ranges(bounds, self._protected_ranges)
 
     @staticmethod
     def _layout(tensor):

@@ -61,9 +61,11 @@ class FP8PagedMQATopKWrapper:
 
     Input pointers are part of each prepared binding. The bindings of one
     workspace share its scratch, including recovery scratch (up to 64 MiB),
-    so new input buffers add no device storage; eager-only bindings beyond a
-    bounded count are released, oldest first. To recapture a shape after
-    discarding its graph, call ``clear_pools`` and run it eagerly again.
+    so new input buffers add no device storage; eager-only bindings are
+    released when any of their caller tensors is collected (or beyond a
+    bounded count, oldest first) so they do not keep caller storage alive.
+    To recapture a shape after discarding its graph, call ``clear_pools``
+    and run it eagerly again.
     Workspace-owned output is shared by the bindings of one shape and
     overwritten by the next run or replay of any of them.
 
@@ -275,7 +277,8 @@ class FP8PagedMQATopKWrapper:
             16-byte-aligned storage. Input storage is read directly.
         out : torch.Tensor, optional
             Contiguous CUDA int32 ``[B * next_n, top_k]``, 16-byte aligned
-            and disjoint from q, weights, kv_fused and both plan tensors.
+            and disjoint from q, weights, kv_fused, both plan tensors and
+            workspace-owned storage other than this shape's own output.
             When provided, this exact tensor is returned. Otherwise the
             workspace owns the output: every run without ``out`` on that
             input shape returns the same tensor, which the next such run or

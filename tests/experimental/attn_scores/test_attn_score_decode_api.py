@@ -223,6 +223,55 @@ def test_out_argument_is_filled_and_returned():
     check_decode(out, case, 512)
 
 
+def test_out_overlapping_workspace_scores_is_rejected():
+    max_keys = 8192
+    case = decode_case([5000, 100, 8192], 1, 8, page_size=64, max_keys=max_keys)
+    wrapper = make_wrapper(case, heads=8, max_keys=max_keys, return_topk_scores=True)
+    indices, scores = run_eager(wrapper, case)
+    check_decode(indices, case, 512)
+    check_returned_scores(indices, scores, case)
+    with pytest.raises(ValueError, match="overlap"):
+        wrapper.run(case.q, case.weights, case.pool, out=scores.view(torch.int32))
+    returned, returned_scores = wrapper.run(
+        case.q, case.weights, case.pool, out=indices
+    )
+    torch.cuda.synchronize()
+    assert returned is indices
+    check_decode(returned, case, 512)
+    check_returned_scores(returned, returned_scores, case)
+
+
+def test_out_view_as_returns_caller_tensor():
+    max_keys = 8192
+    case = decode_case([5000, 100, 8192], 1, 8, page_size=64, max_keys=max_keys)
+    wrapper = make_wrapper(case, heads=8, max_keys=max_keys)
+    out = torch.full((3, 512), 7, dtype=torch.int32, device="cuda")
+    first = run_eager(wrapper, case, out=out)
+    assert first is out
+    check_decode(first, case, 512)
+    alias = out.view_as(out)
+    alias.fill_(-3)
+    second = wrapper.run(case.q, case.weights, case.pool, out=alias)
+    torch.cuda.synchronize()
+    assert second is alias
+    check_decode(second, case, 512)
+
+
+def test_contiguous_singleton_stride_out_matches_reference():
+    max_keys = 8192
+    case = decode_case([5000], 1, 8, page_size=64, max_keys=max_keys)
+    wrapper = make_wrapper(case, heads=8, max_keys=max_keys)
+    run_eager(wrapper, case)
+    backing = torch.full((1, 1024), -7, dtype=torch.int32, device="cuda")
+    out = backing[:, :512]
+    assert out.is_contiguous() and out.stride() == (1024, 1)
+    returned = wrapper.run(case.q, case.weights, case.pool, out=out)
+    torch.cuda.synchronize()
+    assert returned is out
+    check_decode(out, case, 512)
+    assert torch.all(backing[:, 512:] == -7)
+
+
 def check_returned_scores(indices, scores, case):
     """Check scores at the selected logical IDs, including short rows."""
     assert scores.dtype == torch.float32 and scores.shape == indices.shape
@@ -642,6 +691,44 @@ def test_storage_does_not_grow_with_layers_or_steps():
             indices, grown = call(case)
             assert grown == 0, f"run allocated {grown} bytes"
             check_decode(indices, case, 512)
+
+
+def test_eager_run_releases_caller_tensors_and_memory():
+    """Eager bindings must not retain caller tensors or their CUDA storage."""
+    max_keys = 8192
+    case = decode_case([5000, 100, 8192], 1, 8, page_size=64, max_keys=max_keys)
+    wrapper = make_wrapper(case, heads=8, max_keys=max_keys)
+    # First eager call prepares the template; its caller tensors must also die.
+    first_q = case.q.clone()
+    first_w = case.weights.clone()
+    first_pool = case.pool.clone()
+    first_out = torch.empty((3, 512), dtype=torch.int32, device="cuda")
+    first_refs = [weakref.ref(t) for t in (first_q, first_w, first_pool, first_out)]
+    wrapper.plan(case.seq_lens, case.block_table)
+    returned = wrapper.run(first_q, first_w, first_pool, out=first_out)
+    torch.cuda.synchronize()
+    assert returned is first_out
+    check_decode(first_out, case, 512)
+    del returned, first_q, first_w, first_pool, first_out
+    gc.collect()
+    assert all(ref() is None for ref in first_refs)
+
+    # Once template scratch is allocated, subsequent eager calls return to baseline.
+    baseline = torch.cuda.memory_allocated()
+    for _ in range(3):
+        q = case.q.clone()
+        weights = case.weights.clone()
+        pool = case.pool.clone()
+        out = torch.empty((3, 512), dtype=torch.int32, device="cuda")
+        refs = [weakref.ref(t) for t in (q, weights, pool, out)]
+        returned = wrapper.run(q, weights, pool, out=out)
+        torch.cuda.synchronize()
+        assert returned is out
+        check_decode(out, case, 512)
+        del returned, q, weights, pool, out
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+        assert torch.cuda.memory_allocated() == baseline
 
 
 @pytest.mark.parametrize("separate", [False, True])
