@@ -550,7 +550,6 @@ __global__ void __launch_bounds__(NT, C::MINB)
 #pragma unroll
             for (int q = 0; q < 4; ++q)
               __stcg(my + ((i * NJ + j) * 4 + q) * NT + tid, acc[i][j][q]);
-      __threadfence();
       __syncthreads();
       // the tile's CTAs clo..chi each hold one K range; the last to arrive sums them all, so no
       // CTA waits on another (no co-residency assumption). The arrival is an acq_rel RMW: it
