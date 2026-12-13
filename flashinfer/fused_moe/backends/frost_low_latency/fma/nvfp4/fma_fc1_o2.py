@@ -8,7 +8,7 @@ from cutlass import cute, utils
 from flashinfer.cute_dsl.fp4_common import (
     cvt_e2m1x8_f32,
     cvt_f32_to_e4m3,
-    cvt_e4m3_byte_to,
+    cvt_e4m3_byte_to_dtype,
     cvt_e4m3_to_f32_via_f16,
     rcp_approx_ftz,
     fdiv_rn,
@@ -95,7 +95,7 @@ def _routed_fc1_kernel(
                     xs_bits = x_scale[
                         0, (scale_col // 4) * 512 + token * 16 + scale_col % 4
                     ]
-                xs = cvt_e4m3_byte_to(xs_bits, cutlass.Float32)
+                xs = cvt_e4m3_byte_to_dtype(xs_bits, cutlass.Float32)
 
                 # F8_128x4 physical address for logical (row, scale_col).
                 sf_index = (
@@ -107,11 +107,11 @@ def _routed_fc1_kernel(
                 )
                 sf_phys_row = sf_index // SCALE_COLS
                 sf_phys_col = sf_index - sf_phys_row * SCALE_COLS
-                ws_up = cvt_e4m3_byte_to(
+                ws_up = cvt_e4m3_byte_to_dtype(
                     weight_scale[0, expert, sf_phys_row, sf_phys_col], cutlass.Float32
                 )
                 if cutlass.const_expr(gated):
-                    ws_gate = cvt_e4m3_byte_to(
+                    ws_gate = cvt_e4m3_byte_to_dtype(
                         weight_scale[1, expert, sf_phys_row, sf_phys_col],
                         cutlass.Float32,
                     )
@@ -125,11 +125,11 @@ def _routed_fc1_kernel(
                 )
                 sf_phys_row2 = sf_index2 // SCALE_COLS
                 sf_phys_col2 = sf_index2 - sf_phys_row2 * SCALE_COLS
-                ws_up2 = cvt_e4m3_byte_to(
+                ws_up2 = cvt_e4m3_byte_to_dtype(
                     weight_scale[0, expert, sf_phys_row2, sf_phys_col2], cutlass.Float32
                 )
                 if cutlass.const_expr(gated):
-                    ws_gate2 = cvt_e4m3_byte_to(
+                    ws_gate2 = cvt_e4m3_byte_to_dtype(
                         weight_scale[1, expert, sf_phys_row2, sf_phys_col2],
                         cutlass.Float32,
                     )

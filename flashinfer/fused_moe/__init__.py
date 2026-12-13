@@ -40,9 +40,9 @@ from .api import (
     # Unified configs and packs
     B12xNvfp4Config,
     B12xW4A16Config,
-    RecordsNvfp4Bf16Config,
-    RecordsNvfp4Config,
-    RecordsMxfp4Config,
+    Sm80Nvfp4Bf16Config,
+    Sm80Nvfp4Config,
+    Sm80Mxfp4Config,
     SpecializedW4A16Config,
     BackendOptions,
     CakeStepFunConfig,
@@ -241,14 +241,14 @@ from .prepare import (
     interleave_moe_weights_for_sm90_mixed_gemm,
     preprocess_moe_weights_for_sm90_mixed_gemm_humming,
 )
-from .records_prepare_sm8x import (
-    prepare_records_mxfp4_weights,
-    prepare_records_nvfp4_weights,
+from .w4a16_prepare_sm80 import (
+    prepare_sm80_mxfp4_weights,
+    prepare_sm80_nvfp4_weights,
 )
-from .records_runners_sm8x import (
-    RecordsMxfp4Runner,
-    RecordsNvfp4Bf16Runner,
-    RecordsNvfp4Runner,
+from .w4a16_runners_sm80 import (
+    Sm80Mxfp4Runner,
+    Sm80Nvfp4Bf16Runner,
+    Sm80Nvfp4Runner,
 )
 
 from ..tllm_enums import (
@@ -413,12 +413,12 @@ __all__ = [
     "B12xNvfp4Runner",
     "B12xW4A16Config",
     "B12xW4A16Runner",
-    "RecordsNvfp4Bf16Config",
-    "RecordsNvfp4Bf16Runner",
-    "RecordsNvfp4Config",
-    "RecordsNvfp4Runner",
-    "RecordsMxfp4Config",
-    "RecordsMxfp4Runner",
+    "Sm80Nvfp4Bf16Config",
+    "Sm80Nvfp4Bf16Runner",
+    "Sm80Nvfp4Config",
+    "Sm80Nvfp4Runner",
+    "Sm80Mxfp4Config",
+    "Sm80Mxfp4Runner",
     "SpecializedW4A16Config",
     "SpecializedW4A16Runner",
     "BackendOptions",
@@ -546,8 +546,8 @@ __all__ = [
     "interleave_moe_scales_for_sm90_mixed_gemm",
     "interleave_cute_dsl_moe_weights",
     "interleave_moe_weights_for_sm90_mixed_gemm",
-    "prepare_records_mxfp4_weights",
-    "prepare_records_nvfp4_weights",
+    "prepare_sm80_mxfp4_weights",
+    "prepare_sm80_nvfp4_weights",
     "preprocess_moe_weights_for_sm90_mixed_gemm_humming",
     "gen_cutlass_fused_moe_sm120_module",
     "gen_cutlass_fused_moe_sm103_module",

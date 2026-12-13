@@ -626,9 +626,9 @@ class CudnnFrostNvfp4MoeRunner(FrostRunnerMixin, MoERunner):
         self._check_scale(alpha1, positive=False)
         self._check_scale(alpha2, positive=False)
         if self._sm8x is not None:
-            from ..moe_sm8x import pack_nvfp4_sm8x
+            from ..moe_sm8x import sm8x_pack_nvfp4
 
-            return pack_nvfp4_sm8x(locals())
+            return sm8x_pack_nvfp4(locals())
         xsf = xsf.view(torch.uint8)
         a1 = a1.reshape(1)
         a2 = a2.reshape(1)

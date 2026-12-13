@@ -1504,7 +1504,7 @@ class CuteDslMoEWrapper:
     parameter or `autotune()` context.
 
     Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM80 to SM90 run the records path of :func:`cute_dsl_fused_moe`.
+    limited to SM100 and SM103. SM80 to SM90 run the SM80 path of :func:`cute_dsl_fused_moe`.
 
     Attributes:
         num_experts: Total number of experts.
@@ -1727,7 +1727,7 @@ class CuteDslMoEWrapper:
                 and torch.cuda.get_device_capability(device_obj)[0] < 10
             ):
                 raise NotImplementedError(
-                    "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on records, "
+                    "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights, "
                     "not quant_mode='mxfp8'."
                 )
 
@@ -1993,7 +1993,7 @@ class CuteDslMoEWrapper:
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
         if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
-            # Below SM100: the functional API's records path under this configuration.
+            # Below SM100: the functional API's SM80 path under this configuration.
             return cute_dsl_fused_moe(
                 x, x_sf, token_selected_experts, token_final_scales, w1_weight, w1_weight_sf,
                 w1_alpha, fc2_input_scale, w2_weight, w2_weight_sf, w2_alpha, self.num_experts,
@@ -2119,13 +2119,15 @@ class CuteDslMoEWrapper:
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""
         cuda = torch.cuda.is_available()
-        if cuda and torch.cuda.get_device_capability(self.device)[0] < 10:  # records
-            from ..records_moe_sm8x import _W4A16_SM80_PT_TACTICS
-            from ..records_prepare_sm8x import W4A16_SM80_TACTICS
+        if (
+            cuda and torch.cuda.get_device_capability(self.device)[0] < 10
+        ):  # SM80 W4A16 path
+            from ..w4a16_moe_sm80 import _W4A16_SM80_PER_TOKEN_TACTICS
+            from ..w4a16_prepare_sm80 import W4A16_SM80_TACTICS
 
             # W4A4 may run per token, on a subset of the tactics
             pt = self.quant_mode == "w4a4"
-            return list(_W4A16_SM80_PT_TACTICS if pt else W4A16_SM80_TACTICS)
+            return list(_W4A16_SM80_PER_TOKEN_TACTICS if pt else W4A16_SM80_TACTICS)
         if self.routing_weights_before_fc2:
             return [DEFAULT_BLACKWELL_MOE_TACTIC]
         if self.swap_ab and self.quant_mode != "w4a16":
@@ -2334,9 +2336,9 @@ def cute_dsl_fused_moe(
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
     Supported architectures: SM100, SM103, and SM107. Of these, W4A8 and W8A8 are
-    limited to SM100 and SM103. SM80 to SM90 run W4A4 and W4A16 on the records of
-    :func:`prepare_records_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
-    those of :func:`prepare_records_mxfp4_weights` (their global scales in the alphas).
+    limited to SM100 and SM103. SM80 to SM90 run W4A4 and W4A16 on the packed weights of
+    :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
+    those of :func:`prepare_sm80_mxfp4_weights` (their global scales in the alphas).
     This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
 
@@ -2544,9 +2546,9 @@ def cute_dsl_fused_moe(
     quant_mode = _canonicalize_quant_mode(quant_mode)
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
     if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
-        from .fused_moe_sm8x import cute_dsl_fused_moe_records
+        from .fused_moe_sm8x import sm8x_cute_dsl_fused_moe_nvfp4
 
-        return cute_dsl_fused_moe_records(locals())
+        return sm8x_cute_dsl_fused_moe_nvfp4(locals())
     _require_cute_dsl_arch_for(x.device, native_only=True)
     if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size

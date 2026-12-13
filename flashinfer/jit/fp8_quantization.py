@@ -15,7 +15,7 @@ limitations under the License.
 """
 
 from .core import JitSpec, gen_jit_spec, current_compilation_context
-from .fp4_quantization import sw_cvt_nvcc_flags
+from .fp4_quantization import software_cvt_nvcc_flags
 from . import env as jit_env
 
 
@@ -36,7 +36,7 @@ def gen_mxfp8_quantization_sm100_module(device_arch: str = "100") -> JitSpec:
                 supported_major_versions=None, map_sm107_to_100f=True
             )
             if device_arch == "100"
-            else sw_cvt_nvcc_flags(device_arch)
+            else software_cvt_nvcc_flags(device_arch)
         )
         + [
             "-DENABLE_BF16",

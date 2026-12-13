@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """SM8x FP8 ``mm_fp8`` / ``bmm_fp8`` (per-tensor) and ``mm_mxfp8`` / ``bmm_mxfp8`` on the W4A16
-MoE records GEMM's dense path.
+SM80 W4A16 MoE GEMM's dense path.
 
-SM8x has no FP8 MMA. ``prep_f8`` restores ``A`` (E4M3 or E5M2) to BF16 exactly, and ``gemm_f8``
+SM8x has no FP8 MMA. ``prep_fp8`` restores ``A`` (E4M3 or E5M2) to BF16 exactly, and ``gemm_fp8``
 reads the FP8 weight as given (E4M3 or E5M2: the unprocessed column-major ``B``, or the trtllm
 backend's prepared weight in its row shuffle) and writes ``A_scale * B_scale * (A @ B)`` in BF16
 or FP16, the scales' product formed first, as cuBLAS and cuDNN apply them; MXFP8 applies the
@@ -14,8 +14,8 @@ FP32 scales of ``A``'s 1- or 128-row groups and ``B``'s 128-row groups per 128-e
 the SM100 DeepGEMM takes of their scales, as MXFP8 scales, the rows routed by ``m_indices`` or
 ``masked_m``; ``group_gemm_mxfp8_mxfp4_nt_groupwise`` the MXFP4 weights on the dense
 ``mm_fp4`` GEMM (``gemm_fp4``) with ``A`` restored to BF16 in its routed row order, as
-``masked_scaled_bmm`` and ``ragged_scaled_bmm`` their FP4 weights (MXFP8: ``gemm_f8``).
-``mm_bf16_fp8`` and ``mm_fp16_fp8`` run ``gemm_f8`` on the 16-bit activation with the E4M3
+``masked_scaled_bmm`` and ``ragged_scaled_bmm`` their FP4 weights (MXFP8: ``gemm_fp8``).
+``mm_bf16_fp8`` and ``mm_fp16_fp8`` run ``gemm_fp8`` on the 16-bit activation with the E4M3
 weight restored exactly in its type, the bias added to the FP32 sum before the one rounding.
 Every backend name keeps its SM100+ requirements and runs here; on SM89 the native per-tensor
 cuBLAS and cuDNN backends keep their own runners.
@@ -34,7 +34,7 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
-from ..fused_moe.records_moe_sm8x import _w4a16_moe_sm80_module
+from ..fused_moe.w4a16_moe_sm80 import _w4a16_moe_sm80_module
 from ..utils import get_shared_bytes_per_block_optin
 from .fp4_dense_sm8x import _ones, _out_module, _pad
 
@@ -43,17 +43,17 @@ _FMT = {_E4M3: 1, _E5M2: 2}
 _OUT = (torch.bfloat16, torch.float16, torch.float32)  # the GEMM2 output modules
 _FP4_FMT = {"nvfp4": 0, "mxfp4": 5, "mixed": None}  # the prep's A format (mixed: FP8)
 _I32_MAX = 2**31 - 1
-# GW over E4M3 weights: gemm_f8 takes the weight's FP32 scale times 2^8 (the products carry
+# GW over E4M3 weights: gemm_fp8 takes the weight's FP32 scale times 2^8 (the products carry
 # 2^-8) before the activation's, an intermediate that overflows from 2^120 where the scales'
 # product sa sb is finite to 2^128. The weight scales enter divided by 2^8 (exact from 2^-118)
 # and alpha 2^8 restores the sum: the same product sa sb, without that intermediate.
-GW_E4M3_ALPHA = 256.0
+GROUPWISE_E4M3_ALPHA = 256.0
 
 
-def gw_e4m3_weight_scales(scale_b: torch.Tensor) -> torch.Tensor:
+def groupwise_e4m3_weight_scales(scale_b: torch.Tensor) -> torch.Tensor:
     """The GW weight scales ``scale_b / 2^8`` of E4M3 weights, run with alpha
-    ``GW_E4M3_ALPHA``."""
-    return scale_b * (1.0 / GW_E4M3_ALPHA)
+    ``GROUPWISE_E4M3_ALPHA``."""
+    return scale_b * (1.0 / GROUPWISE_E4M3_ALPHA)
 
 
 def _weight(b: torch.Tensor, k: int, n: int, shuffled: bool):
@@ -135,7 +135,7 @@ def _group_rows(
     rowmap: torch.Tensor,
     perm: Optional[torch.Tensor] = None,
 ) -> None:
-    """``meta`` and ``rowmap`` of ``gemm_f8`` routing rows ``starts[i] .. ends[i]`` (disjoint,
+    """``meta`` and ``rowmap`` of ``gemm_fp8`` routing rows ``starts[i] .. ends[i]`` (disjoint,
     clamped to ``0 .. rows``; ``perm``: rows ``perm[starts[i]] .. perm[ends[i] - 1]``) to batch
     ``i`` in blocks of ``r`` rows, on the device (no host sync)."""
     groups = int(starts.shape[0])
@@ -166,7 +166,7 @@ def _route_rows(
     rowmap: torch.Tensor,
     workspace: torch.Tensor,
 ) -> None:
-    """``meta`` and ``rowmap`` of ``gemm_f8`` / ``gemm_fp4`` routing row ``f`` to group
+    """``meta`` and ``rowmap`` of ``gemm_fp8`` / ``gemm_fp4`` routing row ``f`` to group
     ``ids[f]`` (int32; -1 or from ``groups``: nowhere) in blocks of ``r`` rows, the groups in
     order and a group's rows in theirs, on the device (no host sync): the W4A16 prep's
     routing, past its shared table (``_prep_routes``) the rows sorted by group. ``max_blocks``:
@@ -284,7 +284,7 @@ def _run_fp8(
     ).split(ints)
     act = torch.empty((rows, kp), dtype=torch.bfloat16, device=a.device)
     module = _w4a16_moe_sm80_module(None, False, None, False)
-    module.prep_f8(
+    module.prep_fp8(
         x.reshape(-1), act, meta, rowmap, batches, k, r, max_blocks, _FMT[a.dtype]
     )
     ids = None
@@ -317,8 +317,11 @@ def _run_fp8(
     elif gm:
         alpha, beta, gsa, gsb = _ones(a.device), None, scale_a, scale_b
         if b.dtype == _E4M3:
-            alpha, gsb = alpha * GW_E4M3_ALPHA, gw_e4m3_weight_scales(scale_b)
-    gemm.gemm_f8(
+            alpha, gsb = (
+                alpha * GROUPWISE_E4M3_ALPHA,
+                groupwise_e4m3_weight_scales(scale_b),
+            )
+    gemm.gemm_fp8(
         w, alpha, beta, act, meta, rowmap, target, r, n, k, max_blocks, groups, rs, ks, bs,
         _FMT[b.dtype], shuffled, sf, asf, a8x4, sf_bstride, gsa, gsb, max(gm, 1), None,
     )  # fmt: skip
@@ -439,11 +442,13 @@ class Sm8xMxfp8Runner(TunableRunner):
 
 
 def sm8x_mxfp8_runner(
-    device: torch.device, shuffled: bool = False, a8x4: bool = False
+    device: torch.device,
+    use_shuffled_weight: bool = False,
+    use_8x4_sf_layout: bool = False,
 ) -> Sm8xMxfp8Runner:
     """The MXFP8 runner of every backend on SM8x (after the backend's requirement check)."""
     _ones(device)  # the constant alpha exists before any CUDA graph capture
-    return Sm8xMxfp8Runner(shuffled, a8x4)
+    return Sm8xMxfp8Runner(use_shuffled_weight, use_8x4_sf_layout)
 
 
 class Sm8xFp8GroupwiseRunner(TunableRunner):
@@ -705,11 +710,11 @@ def sm8x_grouped_mm_fp8(
     alpha: Optional[torch.Tensor],
     out_dtype: torch.dtype,
     out: Optional[torch.Tensor],
-    shuffled: bool = False,
+    use_shuffled_weight: bool = False,
 ) -> torch.Tensor:
     """``grouped_mm_fp8`` on SM80 / SM86 / SM87: ``alpha * (a @ b[e]^T)`` over cuDNN's MOE
     segments (the starts ``m_indptr[:-1]``, the last segment to ``a.shape[0]``);
-    ``shuffled``: ``b`` the trtllm MoE weight, its rows in the shuffle."""
+    ``use_shuffled_weight``: ``b`` the trtllm MoE weight, its rows in the shuffle."""
     _grouped_one_device(a, b, m_indptr, alpha, out)
     cum_m, k = (int(x) for x in a.shape)
     if k % 16:
@@ -721,7 +726,7 @@ def sm8x_grouped_mm_fp8(
         ip = torch.cat((starts, starts.new_full((1,), cum_m)))
         one = _ones(a.device)
         _run_group_groupwise(
-            a, b, one if alpha is None else alpha, one, ip, out, 0, shuffled
+            a, b, one if alpha is None else alpha, one, ip, out, 0, use_shuffled_weight
         )
     return out
 
@@ -1071,7 +1076,7 @@ def _tuned_rows_fp4(name: str, fmt: Optional[int], inputs: list) -> None:
     chosen(inputs=inputs, tactic=tactic)
 
 
-def _tuned_mx8(name: str, masked: bool, inputs: list, shuffled: bool = False) -> None:
+def _tuned_mxfp8(name: str, masked: bool, inputs: list, shuffled: bool = False) -> None:
     chosen, tactic = AutoTuner.get().choose_one(
         name + ("_shuffled" if shuffled else ""),
         [Sm8xDeepGemmFp8Runner(shuffled)],
@@ -1204,7 +1209,7 @@ def sm8x_masked_scaled_bmm(
     t = c if out_dtype in _OUT else torch.empty_like(c, dtype=torch.float32)
     sf = (a_scale.reshape(-1).view(torch.uint8), b_scale.reshape(-1).view(torch.uint8))
     if block_scale_type == "mxfp8":
-        _tuned_mx8("masked_scaled_bmm_sm8x", True, [a, b, *sf, masked_m, t])
+        _tuned_mxfp8("masked_scaled_bmm_sm8x", True, [a, b, *sf, masked_m, t])
     else:
         st = torch.arange(q, device=a.device) * m
         _tuned_rows_fp4(
@@ -1289,7 +1294,7 @@ def sm8x_ragged_scaled_bmm(
     sf = (a_scale.reshape(-1).view(torch.uint8), b_scale.reshape(-1).view(torch.uint8))
     if block_scale_type == "mxfp8":
         seg = torch.searchsorted(ip, torch.arange(total_m, device=a.device), right=True)
-        _tuned_mx8("ragged_scaled_bmm_sm8x", False, [a, b, *sf, seg - 1, c])
+        _tuned_mxfp8("ragged_scaled_bmm_sm8x", False, [a, b, *sf, seg - 1, c])
         if a_global_scale is not None or b_global_scale is not None:
             c.mul_(gs[(seg - 1).clamp_(0, q - 1)][:, None])
     else:
@@ -1345,11 +1350,11 @@ def sm8x_grouped_mm_mxfp8(
     m_indptr: torch.Tensor,
     out_dtype: torch.dtype,
     out: Optional[torch.Tensor],
-    shuffled: bool = False,
+    use_shuffled_weight: bool = False,
 ) -> torch.Tensor:
     """``grouped_mm_mxfp8`` on SM8x: ``a @ b[e]^T`` over cuDNN's MOE segments, the rows before
-    ``m_indptr[0]`` unwritten; ``shuffled``: ``b`` and its scales the trtllm MoE weight's, the
-    rows in the shuffle."""
+    ``m_indptr[0]`` unwritten; ``use_shuffled_weight``: ``b`` and its scales the trtllm MoE
+    weight's, the rows in the shuffle."""
     out, ip = _grouped_mm_rows(
         a, b, a_descale, b_descale, m_indptr, int(a.shape[1]), 32, out_dtype, out
     )
@@ -1358,7 +1363,12 @@ def sm8x_grouped_mm_mxfp8(
             ip, torch.arange(a.shape[0], device=a.device), right=True
         )
         sf = (a_descale.reshape(-1), b_descale.reshape(-1))
-        _tuned_mx8("grouped_mm_mxfp8_sm8x", False, [a, b, *sf, seg - 1, out], shuffled)
+        _tuned_mxfp8(
+            "grouped_mm_mxfp8_sm8x",
+            False,
+            [a, b, *sf, seg - 1, out],
+            use_shuffled_weight,
+        )
     return out
 
 
@@ -1421,8 +1431,8 @@ def _run_16(
     )
     act = torch.empty((m, kp), dtype=a.dtype, device=a.device)
     module = _w4a16_moe_sm80_module(None, False, None, a.dtype == torch.float16)
-    module.prep_f8(a.reshape(-1), act, meta, rowmap, 1, k, r, max_blocks, 0)
-    module.gemm_f8(
+    module.prep_fp8(a.reshape(-1), act, meta, rowmap, 1, k, r, max_blocks, 0)
+    module.gemm_fp8(
         b.view(torch.uint8).reshape(-1), alpha.reshape(1), None, act, meta, rowmap, out, r, n,
         k, max_blocks, 1, k, 128, 0, 3, False, None, None, False, 0, None, None, 1, bias,
     )  # fmt: skip

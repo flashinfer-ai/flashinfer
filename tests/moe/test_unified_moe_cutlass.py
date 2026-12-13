@@ -2575,7 +2575,7 @@ cutlass_nvfp4_required = pytest.mark.skipif(
 
 
 def _flat_cutlass_has_sm100_abi() -> bool:
-    # Below SM100 the flat CUTLASS API runs FP4 on records and has no MXFP8 kernel.
+    # Below SM100 the flat CUTLASS API runs FP4 on packed weights and has no MXFP8 kernel.
     return get_compute_capability(torch.device("cuda"))[0] >= 10
 
 

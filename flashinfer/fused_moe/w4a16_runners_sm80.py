@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The unified MoE API's records runners (NVFP4 and MXFP4 below SM100) over
-``records_moe_sm8x``; ``layer`` maps the ``Records*Config`` views of ``api`` to them.
+"""The unified MoE API's SM80 runners (NVFP4 and MXFP4 below SM100) over
+``w4a16_moe_sm80``; ``layer`` maps the ``Sm80*Config`` views of ``api`` to them.
 """
 
 import torch
@@ -17,9 +17,9 @@ from .api import (
     SiTU,
     SwiGLU,
     SwiGLUStep,
-    _RECORDS_NVFP4_ARCHS,
+    _SM80_NVFP4_ARCHS,
 )
-from .records_prepare_sm8x import W4A16_SM80_TACTICS, _w4a16_records_geometry
+from .w4a16_prepare_sm80 import W4A16_SM80_TACTICS, _w4a16_sm80_geometry
 from ..autotuner import TuningConfig
 from ..quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from ..utils import get_compute_capability
@@ -36,12 +36,12 @@ from .runners import (
 
 
 # ---------------------------------------------------------------------------
-# SM80 to SM90 records runners - NVFP4 weights on BF16 mma.sync
+# SM80 to SM90 runners - NVFP4 weights on BF16 mma.sync
 # ---------------------------------------------------------------------------
 
 
-class RecordsNvfp4Bf16Runner(MoERunner):
-    """Records W4A16 over the view of :class:`RecordsNvfp4Bf16Config`.
+class Sm80Nvfp4Bf16Runner(MoERunner):
+    """SM80 W4A16 over the view of :class:`Sm80Nvfp4Bf16Config`.
 
     Takes the activations of every NVFP4 x BF16 runner: the typed values,
     overridden per expert by the view's ``gemm1_alpha``, ``gemm1_beta`` and
@@ -50,9 +50,9 @@ class RecordsNvfp4Bf16Runner(MoERunner):
     ``W4A16_SM80_TACTICS``; -1 runs row tile 64.
     """
 
-    backend_key = "records_nvfp4_bf16"
-    # One records view serves W4A16 and W4A4.
-    weight_view_aliases: ClassVar[tuple[str, ...]] = ("records_nvfp4",)
+    backend_key = "sm80_nvfp4_bf16"
+    # One packed-weight view serves W4A16 and W4A4.
+    weight_view_aliases: ClassVar[tuple[str, ...]] = ("sm80_nvfp4",)
     weight_view_keys: ClassVar[tuple[str, ...]] = (backend_key, *weight_view_aliases)
     # Pre-routed ids and weights either way, as FrostLowLatencyRunner's
     supported_routing_modes: tuple[RoutingInputMode, ...] = (
@@ -79,7 +79,7 @@ class RecordsNvfp4Bf16Runner(MoERunner):
     def _check_support(self) -> None:
         super()._check_support()
         major, minor = get_compute_capability(self.device)
-        if major * 10 + minor not in _RECORDS_NVFP4_ARCHS:
+        if major * 10 + minor not in _SM80_NVFP4_ARCHS:
             raise RuntimeError(f"{type(self).__name__} requires SM80 to SM90.")
         if self._finalize_only and not self.config.finalize.do_finalize:
             raise NotImplementedError(
@@ -87,7 +87,7 @@ class RecordsNvfp4Bf16Runner(MoERunner):
             )
 
     def _build(self) -> None:
-        from .records_moe_sm8x import _w4a16_moe_sm80, _w4a16_moe_sm80_module
+        from .w4a16_moe_sm80 import _w4a16_moe_sm80, _w4a16_moe_sm80_module
 
         _w4a16_moe_sm80_module()
         self._run: Callable[..., Any] = _w4a16_moe_sm80
@@ -107,14 +107,14 @@ class RecordsNvfp4Bf16Runner(MoERunner):
         torch.cuda.current_stream(self.device).synchronize()
 
     def get_valid_tactics(self, inputs: List[torch.Tensor], profile: Any) -> List[Any]:
-        from .records_moe_sm8x import _W4A16_SM80_PT_TACTICS
+        from .w4a16_moe_sm80 import _W4A16_SM80_PER_TOKEN_TACTICS
 
         self._require_built()
         per_token = len(inputs) > 12 and inputs[12] is not None
-        return list(_W4A16_SM80_PT_TACTICS if per_token else W4A16_SM80_TACTICS)
+        return list(_W4A16_SM80_PER_TOKEN_TACTICS if per_token else W4A16_SM80_TACTICS)
 
     def tuning_config_for(self, inputs: List[torch.Tensor]) -> TuningConfig:
-        from .records_moe_sm8x import _w4a16_moe_sm80_tuning
+        from .w4a16_moe_sm80 import _w4a16_moe_sm80_tuning
 
         return _w4a16_moe_sm80_tuning(
             self.config.routing.num_experts,
@@ -123,7 +123,7 @@ class RecordsNvfp4Bf16Runner(MoERunner):
             inputs,
         )
 
-    def _records(
+    def _packed_weight_view(
         self, weights: MoEWeightPack, hidden_size: int
     ) -> dict[str, torch.Tensor]:
         key = next(
@@ -136,8 +136,8 @@ class RecordsNvfp4Bf16Runner(MoERunner):
         rows += experts.num_fused_shared_experts
         inter = experts.intermediate_size
         gated = self.config.activation.is_gated
-        # Records of other sizes may take as many bytes, and gated records reorder FC1's
-        # rows: the view must name what it was prepared for, as prepare_weights does
+        # Packed weights of other sizes may take as many bytes, and gated packed weights reorder
+        # FC1's rows: the view must name what it was prepared for, as prepare_weights does
         for name, want in (
             ("hidden_size", hidden_size),
             ("intermediate_size", inter),
@@ -145,14 +145,14 @@ class RecordsNvfp4Bf16Runner(MoERunner):
         ):
             if view.get(name) != want:
                 raise ValueError(
-                    f"{self.backend_key}: the view's records are for {name}="
+                    f"{self.backend_key}: the view's packed weights are for {name}="
                     f"{view.get(name)}, the layer's is {want}; prepare the view "
                     f"with the backend config's prepare_weights."
                 )
         # A gated MXFP4 expert may scale its halves apart: [rows, 2], up then gate.
         halves = gated and self.config.quant.weight is QuantFormat.MXFP4
-        bytes1 = _w4a16_records_geometry(inter * (1 + gated), hidden_size, gated)[3]
-        bytes2 = _w4a16_records_geometry(hidden_size, inter, False)[3]
+        bytes1 = _w4a16_sm80_geometry(inter * (1 + gated), hidden_size, gated)[3]
+        bytes2 = _w4a16_sm80_geometry(hidden_size, inter, False)[3]
         expected = {
             "w1": (((rows, bytes1),), torch.uint8),
             "w1_global_scale": (((rows,), (rows, 2))[: 1 + halves], torch.float32),
@@ -250,7 +250,7 @@ class RecordsNvfp4Bf16Runner(MoERunner):
             else (torch.float32,),
             require_contiguous=True,
         )
-        view = self._records(weights, x.shape[1])
+        view = self._packed_weight_view(weights, x.shape[1])
         alpha1, alpha2 = self._scales(view)
         ids, offset = act.topk_ids, self.config.experts.local_expert_offset
         ids = ids - offset if offset else ids
@@ -275,17 +275,17 @@ class RecordsNvfp4Bf16Runner(MoERunner):
         return self._launch(inputs, tactic)
 
     def _launch(self, inputs: List[Any], tactic: Any) -> Any:
-        from .records_moe_sm8x import _RecordsExt
+        from .w4a16_moe_sm80 import _Sm80EpilogueExt
 
         act, inter = self.config.activation, self.config.experts.intermediate_size
-        ext = _RecordsExt(int(act.type), tuple(inputs[13:]), self._typed_scalars())
+        ext = _Sm80EpilogueExt(int(act.type), tuple(inputs[13:]), self._typed_scalars())
         return self._run(
             *inputs[:8], inter, act.is_gated, tactic, *inputs[8:13], ext=ext
         )
 
 
-class RecordsNvfp4Runner(RecordsNvfp4Bf16Runner):
-    """Records over the view of :class:`RecordsNvfp4Config`, with the NVFP4 x
+class Sm80Nvfp4Runner(Sm80Nvfp4Bf16Runner):
+    """SM80 W4A4 over the view of :class:`Sm80Nvfp4Config`, with the NVFP4 x
     NVFP4 contract of :class:`TrtllmFp4RoutedRunner` below SM100 and the
     activations of every NVFP4 x NVFP4 runner.
 
@@ -294,16 +294,16 @@ class RecordsNvfp4Runner(RecordsNvfp4Bf16Runner):
     routing prep quantizes to NVFP4 under ``"w1_input_global_scale"``. GEMM1
     quantizes its output under ``"w2_input_global_scale"`` (FP32 scalars, the
     quantization multiplier ``1 / input_scale``; default 1, unread per token).
-    The records' routing prep divides the weights' global scales by them each
+    The SM80 kernels' routing prep divides the weights' global scales by them each
     call, so a CUDA graph reads a scale updated in place, as on SM100. The activation
     parameters are the view tensors in output units, as
-    :class:`RecordsNvfp4Bf16Runner` reads them. PowLU's ``m`` and ``limit``
+    :class:`Sm80Nvfp4Bf16Runner` reads them. PowLU's ``m`` and ``limit``
     and SiTU's unclamped linear branch, beyond TRT-LLM, are the typed values
     unless the view gives them.
     """
 
-    backend_key = "records_nvfp4"
-    weight_view_aliases: ClassVar[tuple[str, ...]] = ("records_nvfp4_bf16",)
+    backend_key = "sm80_nvfp4"
+    weight_view_aliases: ClassVar[tuple[str, ...]] = ("sm80_nvfp4_bf16",)
     weight_view_keys: ClassVar[tuple[str, ...]] = (backend_key, *weight_view_aliases)
     supported_routing_modes = TrtllmFp4RoutedRunner.supported_routing_modes
     supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
@@ -455,7 +455,7 @@ class RecordsNvfp4Runner(RecordsNvfp4Bf16Runner):
             )
             ids, w = act.topk_ids.contiguous(), act.topk_weights
             w = w if raw else w.to(torch.bfloat16).contiguous()
-        view = self._records(weights, hidden)
+        view = self._packed_weight_view(weights, hidden)
         if not self._mx4:
             _validate_prepared_activation_params(view, self.config.activation, name)
         s_gate, s2, s1, a1 = self._scales(view)
@@ -469,10 +469,10 @@ class RecordsNvfp4Runner(RecordsNvfp4Bf16Runner):
         return inputs + [xs, s1, act.routing_bias, None, pt, *params, a1]
 
     def _launch(self, inputs: List[Any], tactic: Any) -> Any:
-        from .records_moe_sm8x import (
-            _records_moe,
-            _RecordsExt,
-            _trtllm_fp4_records_moe,
+        from .w4a16_moe_sm80 import (
+            _sm80_moe,
+            _Sm80EpilogueExt,
+            _trtllm_fp4_sm80_moe,
             _trtllm_routing_sm80,
         )
 
@@ -481,18 +481,18 @@ class RecordsNvfp4Runner(RecordsNvfp4Bf16Runner):
         routing, experts = cfg.routing, cfg.experts
         finalize, inter = cfg.finalize.do_finalize, experts.intermediate_size
         tune_max = cfg.execution.tune_max_num_tokens
-        if self._mx4:  # quantized here, GEMM1's output to MXFP4 by the records
+        if self._mx4:  # quantized here, GEMM1's output to MXFP4 by the SM80 kernels
             from ..quantization.fp4_quantization import mxfp4_quantize
             from ..tllm_enums import SfLayout
 
-            ext = _RecordsExt(
+            ext = _Sm80EpilogueExt(
                 int(act.type), tuple(params), self._typed_scalars(), x_fmt=3, fq=2
             )
             # mxfp4_quantize's CUDA backend copies x to the current device
             with torch.cuda.device(x.device):
                 xq, xsf = mxfp4_quantize(x, sfLayout=SfLayout.layout_linear)
                 mx = [xq, ids, w, r1, s_gate, r2, s2, out, xsf.view(x.shape[0], -1)]
-                return _records_moe(mx, inter, act.is_gated, tune_max, tactic, ext=ext)
+                return _sm80_moe(mx, inter, act.is_gated, tune_max, tactic, ext=ext)
         slot_experts: List[torch.Tensor] = []
         if ids.is_floating_point():  # logits, routed as TRT-LLM's kernel does
             ids, w, *slot_experts = _trtllm_routing_sm80(
@@ -540,12 +540,12 @@ class RecordsNvfp4Runner(RecordsNvfp4Bf16Runner):
             _input_scales=None if a1 is None else (a1, s1),
         )
         slots = next(iter(slot_experts), None)
-        res = _trtllm_fp4_records_moe(a, ids, w, slots, tactic=tactic)
+        res = _trtllm_fp4_sm80_moe(a, ids, w, slots, tactic=tactic)
         return res[0] if finalize else res
 
 
-class RecordsMxfp4Runner(RecordsNvfp4Runner):
-    """Records over the view of :class:`RecordsMxfp4Config`: the MXFP4 x MXFP8
+class Sm80Mxfp4Runner(Sm80Nvfp4Runner):
+    """SM80 MXFP4 over the view of :class:`Sm80Mxfp4Config`: the MXFP4 x MXFP8
     and MXFP4 x BF16 contracts of :class:`TrtllmFp4RoutedRunner` and the MXFP4 x
     MXFP4 one of :class:`CuTileMxfp4Runner` below SM100 (BF16 hidden states
     quantized to MXFP4 before the GEMMs, GEMM1's output requantized to MXFP4),
@@ -554,7 +554,7 @@ class RecordsMxfp4Runner(RecordsNvfp4Runner):
     nearest even (cuTile's down) and GEMM1's output is requantized from BF16.
     """
 
-    backend_key = "records_mxfp4"
+    backend_key = "sm80_mxfp4"
     weight_view_aliases = ()
     weight_view_keys = (backend_key, *weight_view_aliases)
     supported_quant_variants = (

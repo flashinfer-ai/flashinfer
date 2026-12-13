@@ -562,7 +562,7 @@ _TRTLLM_ROUTED_ARCHS = (100, 103, 107)
 # The FP8 kernels are validated on the SM100 family only — the outer JIT module
 # compiles for major 12 as well, but those cubins fail at runtime on SM120/121.
 # SM80 / SM86 / SM87 / SM89 run the runners' semantics on the SM8x grouped GEMMs
-# (``fp8_moe_sm8x``).
+# (``grouped_gemm_runners_sm8x``).
 _TRTLLM_ROUTED_FP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
 
 # Prims-TS also requires an installed DSL that natively targets the device.
@@ -570,7 +570,7 @@ _PRIMS_TS_ARCHS = (100, 103, 107)
 
 # Dense BF16 follows the architecture dispatch already exposed by the flat
 # CUTLASS API; SM80/86/87, which the CUTLASS module has no kernel for, run
-# ``fp8_moe_sm8x``.
+# ``grouped_gemm_runners_sm8x``.
 _CUTLASS_BF16_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # W4A16 uses Hopper-specific mixed-input weight and scale layouts.
@@ -597,11 +597,11 @@ _CUTILE_SUPPORTED_ACTIVATIONS = (
 
 # NVFP4 CUTLASS fused MoE matches the flat-API skip: SM100/SM110/SM12x.
 # Major 10/11/12 covers SM100/103/107, SM110, and SM120/121. SM8x runs
-# ``fp8_moe_sm8x``.
+# ``grouped_gemm_runners_sm8x``.
 _CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
 
 # Per-tensor FP8 follows the dense CUTLASS architecture list; SM80/86/87, which
-# the CUTLASS module has no FP8 kernel for, run ``fp8_moe_sm8x``.
+# the CUTLASS module has no FP8 kernel for, run ``grouped_gemm_runners_sm8x``.
 _CUTLASS_FP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # DeepSeek-style 128x128 FP8 block scaling is Hopper-only in the flat API.
@@ -610,12 +610,12 @@ _CUTLASS_FP8_BLOCK_ARCHS = (90,)
 # MXFP8 activations x MXFP4 weights matches a *wider* flat-API skip than
 # MXFP8 x MXFP8: ``capability[0] not in [10, 11, 12]`` (SM100/103/107, SM110,
 # SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``. SM8x runs
-# ``fp8_moe_sm8x``.
+# ``grouped_gemm_runners_sm8x``.
 _CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
 
 # MXFP8 x MXFP8 follows the narrower flat skip: ``capability[0] not in [10]``
 # (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x. SM8x runs
-# ``fp8_moe_sm8x``.
+# ``grouped_gemm_runners_sm8x``.
 _CUTLASS_MXFP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
 
 # INT4 W4A8 and Humming MXFP4 x FP8 are Hopper mixed-input paths.
@@ -3254,18 +3254,18 @@ class B12xW4A16Config:
         return "B12xW4A16Config()"
 
 
-_RECORDS_NVFP4_ARCHS = (80, 86, 87, 89, 90)
+_SM80_NVFP4_ARCHS = (80, 86, 87, 89, 90)
 
 
 @dataclass(frozen=True)
-class RecordsNvfp4Bf16Config:
-    """SM80 to SM90 NVFP4-weight x BF16-activation backend on the records kernels.
+class Sm80Nvfp4Bf16Config:
+    """SM80 to SM90 NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
 
-    Records hold each expert's E2M1 codes and block scales together in the
+    Packed weights hold each expert's E2M1 codes and block scales together in the
     MMA fragment order of the BF16 ``mma.sync`` kernels
     (``csrc/w4a16_moe_sm80.cu``) and the activation parameters of
     :class:`TrtllmFp4Config`'s view; one prepared view serves this backend and
-    :class:`RecordsNvfp4Config` (W4A4). Supports every NVFP4 x BF16 runner's
+    :class:`Sm80Nvfp4Config` (W4A4). Supports every NVFP4 x BF16 runner's
     activations (limits in output units), packed or unpacked precomputed
     routing, expert parallelism, BF16 output and ``do_finalize=True``. Fused
     shared experts, per-token scales and an explicit 4over6 recipe are not
@@ -3274,7 +3274,7 @@ class RecordsNvfp4Bf16Config:
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _RECORDS_NVFP4_ARCHS
+        return arch in _SM80_NVFP4_ARCHS
 
     @staticmethod
     def prepare_weights(
@@ -3292,19 +3292,19 @@ class RecordsNvfp4Bf16Config:
         source_format: str = "modelopt",
         device=None,
     ):
-        """Build the records view from checkpoint NVFP4 weights.
+        """Build the packed-weight view from checkpoint NVFP4 weights.
 
-        Register it with ``MoEWeightPack.prepare_for("records_nvfp4_bf16", ...)``
-        or ``"records_nvfp4"``. See
-        :func:`flashinfer.fused_moe.records_prepare_sm8x.prepare_records_nvfp4_weights`. The
+        Register it with ``MoEWeightPack.prepare_for("sm80_nvfp4_bf16", ...)``
+        or ``"sm80_nvfp4"``. See
+        :func:`flashinfer.fused_moe.w4a16_prepare_sm80.prepare_sm80_nvfp4_weights`. The
         view keeps ``hidden_size`` and ``intermediate_size``, which the runners
         check the inputs against.
         """
         from .prepare import _activation_param_view
-        from .records_prepare_sm8x import prepare_records_nvfp4_weights
+        from .w4a16_prepare_sm80 import prepare_sm80_nvfp4_weights
 
         activation = activation or SwiGLU()
-        view = prepare_records_nvfp4_weights(
+        view = prepare_sm80_nvfp4_weights(
             w1_fp4,
             w1_block_scale,
             w1_global_scale,
@@ -3324,14 +3324,14 @@ class RecordsNvfp4Bf16Config:
         return {**view, **_activation_param_view(activation, rows, device), **sizes}
 
     def __repr__(self) -> str:
-        return "RecordsNvfp4Bf16Config()"
+        return "Sm80Nvfp4Bf16Config()"
 
 
 @dataclass(frozen=True)
-class RecordsNvfp4Config(RecordsNvfp4Bf16Config):
-    """SM80 to SM90 NVFP4-weight x NVFP4-activation backend on the records kernels.
+class Sm80Nvfp4Config(Sm80Nvfp4Bf16Config):
+    """SM80 to SM90 NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
 
-    The W4A4 peer of :class:`RecordsNvfp4Bf16Config` over the same view, with
+    The W4A4 peer of :class:`Sm80Nvfp4Bf16Config` over the same view, with
     :class:`TrtllmFp4Config`'s NVFP4 x NVFP4 support: its routing modes,
     expert parallelism, fused shared experts, per-token scales (with 4over6)
     and ``do_finalize=False``, and every NVFP4 x NVFP4 runner's activations
@@ -3345,24 +3345,24 @@ class RecordsNvfp4Config(RecordsNvfp4Bf16Config):
     """
 
     def __repr__(self) -> str:
-        return "RecordsNvfp4Config()"
+        return "Sm80Nvfp4Config()"
 
 
 @dataclass(frozen=True)
-class RecordsMxfp4Config:
-    """SM80 to SM90 MXFP4-weight backend on the records kernels.
+class Sm80Mxfp4Config:
+    """SM80 to SM90 MXFP4-weight backend on the SM80 W4A16 kernels.
 
     :class:`TrtllmFp4Config`'s MXFP4 x MXFP8 and MXFP4 x BF16 support, and
     :class:`CuTileMxfp4Config`'s MXFP4 x MXFP4 (BF16 hidden states, packed
     precomputed routing, no expert parallelism or fused shared experts,
     ``do_finalize=True``), with every runner's activations of each pair (limits
-    in output units), on the records of
-    :func:`flashinfer.fused_moe.records_prepare_sm8x.prepare_records_mxfp4_weights`.
+    in output units), on the packed weights of
+    :func:`flashinfer.fused_moe.w4a16_prepare_sm80.prepare_sm80_mxfp4_weights`.
     """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
-        return arch in _RECORDS_NVFP4_ARCHS
+        return arch in _SM80_NVFP4_ARCHS
 
     @staticmethod
     def prepare_weights(
@@ -3377,17 +3377,17 @@ class RecordsMxfp4Config:
         activation: Optional[ActivationConfig] = None,
         device=None,
     ):
-        """Build the records view from checkpoint MXFP4 weights.
+        """Build the packed-weight view from checkpoint MXFP4 weights.
 
-        Register it with ``MoEWeightPack.prepare_for("records_mxfp4", ...)``.
+        Register it with ``MoEWeightPack.prepare_for("sm80_mxfp4", ...)``.
         The view keeps ``hidden_size`` and ``intermediate_size``, which the
         runner checks the inputs against.
         """
         from .prepare import _activation_param_view
-        from .records_prepare_sm8x import prepare_records_mxfp4_weights
+        from .w4a16_prepare_sm80 import prepare_sm80_mxfp4_weights
 
         activation = activation or SwiGLU()
-        view = prepare_records_mxfp4_weights(
+        view = prepare_sm80_mxfp4_weights(
             w1_fp4,
             w1_block_scale,
             w2_fp4,
@@ -3404,7 +3404,7 @@ class RecordsMxfp4Config:
         return {**view, **_activation_param_view(activation, rows, device), **sizes}
 
     def __repr__(self) -> str:
-        return "RecordsMxfp4Config()"
+        return "Sm80Mxfp4Config()"
 
 
 @dataclass(frozen=True)
@@ -5065,9 +5065,9 @@ BackendConfigType = Union[
     SM12xNvfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
-    RecordsNvfp4Bf16Config,
-    RecordsNvfp4Config,
-    RecordsMxfp4Config,
+    Sm80Nvfp4Bf16Config,
+    Sm80Nvfp4Config,
+    Sm80Mxfp4Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
@@ -5125,9 +5125,9 @@ ALL_BACKEND_CONFIGS = (
     SM12xNvfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
-    RecordsNvfp4Bf16Config,
-    RecordsNvfp4Config,
-    RecordsMxfp4Config,
+    Sm80Nvfp4Bf16Config,
+    Sm80Nvfp4Config,
+    Sm80Mxfp4Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
@@ -5222,9 +5222,9 @@ _DEFAULT_BACKEND = BackendOptions(
         CuTileMxfp8Config(),
         CuTileNvfp4Bf16Config(),
         # Last of the backends that run below SM100.
-        RecordsNvfp4Bf16Config(),
-        RecordsNvfp4Config(),
-        RecordsMxfp4Config(),
+        Sm80Nvfp4Bf16Config(),
+        Sm80Nvfp4Config(),
+        Sm80Mxfp4Config(),
         CudnnFrostBf16Config(),
         CudnnFrostMxfp8Config(),
         CudnnFrostNvfp4Config(),

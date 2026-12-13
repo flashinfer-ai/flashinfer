@@ -128,7 +128,7 @@ def launch(
 
 
 @cute.jit
-def launch_wide(
+def launch_chunked_routes(
     q,
     sf,
     w1,
@@ -240,7 +240,7 @@ def execute(inputs, config):
                 ids.view(-1, chunk),
                 scores.view(-1, chunk),
             )
-            entry, experts = launch_wide, (config.routing.num_experts,)
+            entry, experts = launch_chunked_routes, (config.routing.num_experts,)
         compiled = _COMPILED.get(key)
         if compiled is None:
             if torch.cuda.is_current_stream_capturing():

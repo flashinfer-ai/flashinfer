@@ -31,7 +31,7 @@ from flashinfer.fused_moe.runners import (
     PrimsTsRunner,
     TrtllmFp4RoutedRunner,
 )
-from flashinfer.fused_moe.records_runners_sm8x import RecordsNvfp4Runner
+from flashinfer.fused_moe.w4a16_runners_sm80 import Sm80Nvfp4Runner
 
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 
@@ -43,7 +43,7 @@ _PER_TOKEN_RUNNERS = {
     CuteDslRunner,
     FireflyNvfp4Runner,
     PrimsTsRunner,
-    RecordsNvfp4Runner,
+    Sm80Nvfp4Runner,
     TrtllmFp4RoutedRunner,
 }
 _RUNNERS = sorted(set(_BACKEND_RUNNERS.values()), key=lambda cls: cls.__name__)

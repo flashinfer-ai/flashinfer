@@ -1621,18 +1621,18 @@ def cutlass_fused_moe(
             - gemm2 weights block scales
             - gemm2 dequant scale
 
-        FP4 below SM100 (SM80 to SM90) runs on records, which hold the weights too, so the
-        weights give only shapes. NVFP4's weights block scales are the records of
-        :func:`prepare_records_nvfp4_weights`; the input is BF16, quantized as it is routed, or
-        NVFP4 with ``input_sf``. Without the two activation global scales the activations stay
-        BF16 (W4A16). MXFP4 (int64-packed with MXFP8 or FP8 input; below SM90 also uint8 with
-        ``use_w4_group_scaling``) takes the records of :func:`prepare_records_mxfp4_weights`
-        with their global scales in the dequant scales: [gemm1 records, gemm1 dequant scale,
-        gemm2 records, gemm2 dequant scale], FP8 per tensor input the gemm2 activation scale
+        FP4 below SM100 (SM80 to SM90) runs on packed weights passed as the block scales, which hold
+        the codes too, so the weight tensors give only shapes. NVFP4's weights block scales are the
+        packed weights of :func:`prepare_sm80_nvfp4_weights`; the input is BF16, quantized as it is
+        routed, or NVFP4 with ``input_sf``. Without the two activation global scales the activations
+        stay BF16 (W4A16). MXFP4 (int64-packed with MXFP8 or FP8 input; below SM90 also uint8 with
+        ``use_w4_group_scaling``) takes the packed weights of :func:`prepare_sm80_mxfp4_weights`
+        with their global scales in the dequant scales: [gemm1 packed weights, gemm1 dequant scale,
+        gemm2 packed weights, gemm2 dequant scale], FP8 per tensor input the gemm2 activation scale
         third, GEMM2's input quantized as on SM100. Below SM90 ``use_wfp4afp8_humming`` takes
-        16-bit input and SM90's five scales (these records and dequant scales, the third unread),
-        GEMM1's and GEMM2's inputs FP8 E4M3 per token and row under dynamic scales as on SM90
-        (FP16: GEMM1 outputs past its range saturate before GEMM2's quantization; GEMM2's
+        16-bit input and SM90's five scales (these packed weights and dequant scales, the third
+        unread), GEMM1's and GEMM2's inputs FP8 E4M3 per token and row under dynamic scales as on
+        SM90 (FP16: GEMM1 outputs past its range saturate before GEMM2's quantization; GEMM2's
         rows stay unweighted in the 16-bit type before the top-k sum, as SM90's unfused
         mixed-input path).
 
@@ -1729,8 +1729,8 @@ def cutlass_fused_moe(
     use_wfp4afp8_humming : bool = False
         Selects the Humming-style MXFP4-weight x FP8-activation Hopper path with pre-MMA E8M0
         scale fusion. This flag is separate from W4A16 because both paths use uint8 FP4 weight
-        storage and ``use_w4_group_scaling=True``. Below SM90 the records run it with SM90's
-        numerics (see ``quant_scales``).
+        storage and ``use_w4_group_scaling=True``. Below SM90 the SM80 W4A16 kernels run it with
+        SM90's numerics (see ``quant_scales``).
 
     tune_max_num_tokens : int = 8192
         Maximum number of tokens for tuning. Defaults to 8192.
@@ -1766,7 +1766,7 @@ def cutlass_fused_moe(
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
         the runner's combined tactic list; ``-1`` keeps the default tactic for that GEMM.
-        The FP4 records below SM100 (see ``quant_scales``) reject it.
+        The SM80 W4A16 kernels below SM100 (see ``quant_scales``) reject it.
 
     workspace_buffer : Optional[torch.Tensor]
         Pre-allocated scratch buffer reused across calls to eliminate per-call workspace
@@ -1790,7 +1790,7 @@ def cutlass_fused_moe(
         their own buffer. A buffer sized for the maximum token count is valid for all
         smaller counts on the same call.
 
-        The FP4 records below SM100 (see ``quant_scales``) take no workspace buffer: they
+        The SM80 W4A16 kernels below SM100 (see ``quant_scales``) take no workspace buffer: they
         reject one, and :func:`cutlass_fused_moe_workspace_size` does not apply to them.
 
     backend : str
@@ -1929,7 +1929,7 @@ def cutlass_fused_moe(
     if use_wfp4afp8_humming and major >= 10:
         raise NotImplementedError(
             "Humming-style MXFP4 x FP8 fused MoE is only implemented for SM80 to SM90 (below "
-            "SM90 on records)."
+            "SM90 on packed weights)."
         )
 
     if min_latency_mode:
@@ -1960,9 +1960,9 @@ def cutlass_fused_moe(
         )
 
     if major < 10:
-        from .records_moe_sm8x import _cutlass_fused_moe_records
+        from .w4a16_moe_sm80 import _cutlass_fused_moe_sm80
 
-        res = _cutlass_fused_moe_records(locals())
+        res = _cutlass_fused_moe_sm80(locals())
         if res is not None:
             return res
 
@@ -2039,7 +2039,7 @@ def cutlass_fused_moe_workspace_size(
     Allocate the returned number of bytes once at model-load time (as a 1-D
     ``torch.uint8`` tensor) and pass the buffer as ``workspace_buffer=`` on
     every :func:`cutlass_fused_moe` call to eliminate the per-call
-    multi-GiB scratch allocation. The FP4 records below SM100 (see the
+    multi-GiB scratch allocation. The SM80 W4A16 kernels below SM100 (see the
     ``quant_scales`` of :func:`cutlass_fused_moe`) take no workspace buffer:
     this size does not apply to them.
 
@@ -7417,7 +7417,7 @@ def _trtllm_fp4_nvfp4_4over6_code(
     if nvfp4_4over6 is _UNSET:
         return NVFP4_4OVER6_CODE_FROM_ENV
     resolved = resolve_nvfp4_4over6(nvfp4_4over6)
-    # Below SM100 the records also quantize BF16 hidden states per token.
+    # Below SM100 the SM80 W4A16 kernels also quantize BF16 hidden states per token.
     quantized = hidden_states.dtype == torch.uint8 or (
         hidden_states.dtype == torch.bfloat16
         and get_compute_capability(hidden_states.device)[0] < 10
@@ -7624,7 +7624,7 @@ def trtllm_fp4_block_scale_moe(
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
-    Below SM100 (SM80 to SM90) NVFP4 runs on records as in
+    Below SM100 (SM80 to SM90) NVFP4 runs on packed weights as in
     :func:`trtllm_fp4_block_scale_routed_moe`, routed by the TRT-LLM routing kernels.
 
     Parameters
@@ -7824,7 +7824,7 @@ def trtllm_fp4_block_scale_moe(
         a single buffer. Requires ``do_finalize=True`` and no
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
-        Default ``None`` (allocate per call). Below SM100 the records reject it.
+        Default ``None`` (allocate per call). Below SM100 the SM80 W4A16 kernels reject it.
 
     nvfp4_4over6 : NVFP44Over6Config or None
         NVFP4 4over6 recipe for the per-token requantization of the GEMM2
@@ -7930,9 +7930,9 @@ def trtllm_fp4_block_scale_moe(
         num_tokens=hidden_states.shape[0],
     )
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] < 10:
-        from .records_moe_sm8x import _trtllm_fp4_block_scale_records
+        from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_sm80
 
-        return _trtllm_fp4_block_scale_records(locals())
+        return _trtllm_fp4_block_scale_sm80(locals())
     localized = _flatten_localized_moe_args(
         localized_weights, localized_streams, localized_sm_count, hidden_states.device
     )
@@ -8042,8 +8042,8 @@ def trtllm_fp4_block_scale_routed_moe(
        ``PackedScoreIdx`` in ``include/flashinfer/trtllm/fused_moe/RoutingKernel.h``).
     2. Unpacked format: ``topk_ids`` is a tuple ``(topk_ids, topk_weights)``.
 
-    Below SM100 (SM80 to SM90) NVFP4 runs on the records of
-    :func:`prepare_records_nvfp4_weights` in ``gemm1_weights_scale`` and
+    Below SM100 (SM80 to SM90) NVFP4 runs on the packed weights of
+    :func:`prepare_sm80_nvfp4_weights` in ``gemm1_weights_scale`` and
     ``gemm2_weights_scale``; the weights are not read. ``hidden_states`` is NVFP4 as
     below, BF16 quantized as it is routed under an FP32 [1] ``hidden_states_scale`` (per
     token the base inverse scale, the token scales written to ``per_token_scale``), or BF16
@@ -8221,7 +8221,7 @@ def trtllm_fp4_block_scale_routed_moe(
         a single buffer. Requires ``do_finalize=True`` and no
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
-        Default ``None`` (allocate per call). Below SM100 the records reject it.
+        Default ``None`` (allocate per call). Below SM100 the SM80 W4A16 kernels reject it.
 
     nvfp4_4over6 : NVFP44Over6Config or None
         NVFP4 4over6 recipe for the per-token requantization of the GEMM2
@@ -8308,9 +8308,9 @@ def trtllm_fp4_block_scale_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] < 10:
-        from .records_moe_sm8x import _trtllm_fp4_block_scale_routed_records
+        from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
-        return _trtllm_fp4_block_scale_routed_records(locals())
+        return _trtllm_fp4_block_scale_routed_sm80(locals())
     localized = _flatten_localized_moe_args(
         localized_weights, localized_streams, localized_sm_count, hidden_states.device
     )
@@ -8820,7 +8820,7 @@ def trtllm_fused_moe_workspace_size(
     ``trtllm_*_routed_moe``. The launch then carves its routing maps,
     intermediate GEMM outputs and batched-GEMM workspaces from that buffer
     instead of allocating and freeing them on every call. FP4 below SM100 runs
-    on records, which take no workspace buffer: this size does not apply to
+    on the SM80 W4A16 kernels, which take no workspace buffer: this size does not apply to
     them.
 
     With ``tactic=None``, the size is measured by the launcher's own allocation

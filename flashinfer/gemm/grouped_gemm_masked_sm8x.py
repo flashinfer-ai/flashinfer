@@ -18,7 +18,7 @@ from .kernels.grouped_gemm_masked_blackwell import (
     atomic_add_release_global,
 )
 from .fp4_dense_sm8x import _pad
-from .fp8_dense_sm8x import _OUT, _tuned_mx8, _tuned_rows_fp4
+from .fp8_dense_sm8x import _OUT, _tuned_mxfp8, _tuned_rows_fp4
 
 _SAT = {torch.float8_e4m3fn: 448.0, torch.float8_e5m2: 57344.0}
 _NAME = "grouped_gemm_nt_masked_sm8x"
@@ -89,7 +89,7 @@ def _signal(addr: int, value: int) -> None:
     )
 
 
-def sm8x_masked_gemm_api(
+def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
     m: int,
     n: int,
     k: int,
@@ -255,7 +255,7 @@ def sm8x_masked_gemm_api(
             if not fp4:
                 st = _unstack(s_tok, l, big, rk) if big % 128 and l > 1 else s_tok
                 sw = _unstack(s_wt, l, small, rk) if small % 128 and l > 1 else s_wt
-                _tuned_mx8(_NAME, True, [tok, wt, st, sw, mm, dst])
+                _tuned_mxfp8(_NAME, True, [tok, wt, st, sw, mm, dst])
                 return
             fmt = 0 if sf_dtype == cutlass.Float8E4M3FN else 5
             x, w = tok.reshape(l * big, kb), wt

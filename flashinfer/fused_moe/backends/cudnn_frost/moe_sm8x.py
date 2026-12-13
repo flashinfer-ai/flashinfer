@@ -21,9 +21,9 @@ class Sm8xFrostNvfp4Runner(CutlassNvfp4Runner):
 
     @staticmethod
     def _sm8x_body_class():
-        from ...fp8_moe_sm8x import Sm8xFrostNvfp4MoE
+        from ...grouped_gemm_runners_sm8x import Sm8xFrostGroupedGemmNvfp4Runner
 
-        return Sm8xFrostNvfp4MoE
+        return Sm8xFrostGroupedGemmNvfp4Runner
 
     def __init__(self, config, device):
         quant = dataclasses.replace(
@@ -38,9 +38,9 @@ class Sm8xFrostMxfp8Runner(CutlassMxfp8Runner):
 
     @staticmethod
     def _sm8x_body_class():
-        from ...fp8_moe_sm8x import Sm8xFrostMxfp8MoE
+        from ...grouped_gemm_runners_sm8x import Sm8xFrostGroupedGemmMxfp8Runner
 
-        return Sm8xFrostMxfp8MoE
+        return Sm8xFrostGroupedGemmMxfp8Runner
 
 
 class Sm8xFrostMxfp8Mxfp4Runner(CutlassMxfp8Mxfp4Runner):
@@ -48,12 +48,12 @@ class Sm8xFrostMxfp8Mxfp4Runner(CutlassMxfp8Mxfp4Runner):
 
     @staticmethod
     def _sm8x_body_class():
-        from ...fp8_moe_sm8x import Sm8xFrostMxfp8Mxfp4MoE
+        from ...grouped_gemm_runners_sm8x import Sm8xFrostGroupedGemmMxfp8Mxfp4Runner
 
-        return Sm8xFrostMxfp8Mxfp4MoE
+        return Sm8xFrostGroupedGemmMxfp8Mxfp4Runner
 
 
-def pack_nvfp4_sm8x(a):
+def sm8x_pack_nvfp4(a):
     a1 = a["a1"]
     a2 = a["a2"]
     act = a["act"]

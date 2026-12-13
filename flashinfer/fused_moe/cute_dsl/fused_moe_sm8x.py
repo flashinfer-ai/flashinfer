@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe-DSL fused MoE below SM100 (SM80 to SM90): the records body of ``cute_dsl_fused_moe``.
+"""CuTe-DSL fused MoE below SM100 (SM80 to SM90): the SM80 body of ``cute_dsl_fused_moe``.
 
-``cute_dsl_fused_moe`` delegates here on these architectures; the records MoE itself lives in
-``records_moe_sm8x``.
+``cute_dsl_fused_moe`` delegates here on these architectures; the SM80 W4A16 MoE itself lives in
+``w4a16_moe_sm80``.
 """
 
 import torch
@@ -20,7 +20,7 @@ from .moe_utils import (
 )
 
 
-def cute_dsl_fused_moe_records(a):
+def sm8x_cute_dsl_fused_moe_nvfp4(a):
     activation_type = a["activation_type"]
     clamped_relu2_limit = a["clamped_relu2_limit"]
     fc2_input_scale = a["fc2_input_scale"]
@@ -51,8 +51,8 @@ def cute_dsl_fused_moe_records(a):
     w2_weight_sf = a["w2_weight_sf"]
     x = a["x"]
     x_sf = a["x_sf"]
-    # Below SM100 W4A4, W4A16 and W4A8 run on records (prepare_records_nvfp4_weights;
-    # W4A8 prepare_records_mxfp4_weights, their global scales in the alphas), which hold
+    # Below SM100 W4A4, W4A16 and W4A8 run on packed weights (prepare_sm80_nvfp4_weights;
+    # W4A8 prepare_sm80_mxfp4_weights, their global scales in the alphas), which hold
     # the weights too, in the weight-scale slots: the weights give only shapes.
     # localized_* (per-domain copies of these weights) only steer the SM100 kernels.
     if swap_ab:  # SM100 and SM103 only, as SM100's check below
@@ -90,17 +90,19 @@ def cute_dsl_fused_moe_records(a):
         or (pt and not w4a4)
     ):
         raise NotImplementedError(
-            "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on records: BF16 or FP16 "
+            "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights: BF16 or FP16 "
             "output (the W4A16 input of that type), per token with W4A4."
         )
     if w4a8 and output_dtype is not torch.bfloat16:  # as on SM100
         raise ValueError("MXFP8 activations support only torch.bfloat16 output")
     if w4a8 and token_final_scales.dtype is not torch.float32:  # as on SM100
         raise TypeError("W4A8 token_final_scales must have dtype torch.float32")
-    recipe = resolve_nvfp4_4over6(nvfp4_4over6) if pt else None  # as on SM100
+    nvfp4_4over6_config = (
+        resolve_nvfp4_4over6(nvfp4_4over6) if pt else None
+    )  # as on SM100
     if pt and nvfp4_4over6 is not _UNSET:
-        _check_gemm2_input_scale(fc2_input_scale, recipe)
-    from ..records_moe_sm8x import _records_moe
+        _check_gemm2_input_scale(fc2_input_scale, nvfp4_4over6_config)
+    from ..w4a16_moe_sm80 import _sm80_moe
 
     shape = (x.shape[0], w2_weight.shape[1])
     if moe_output is None:
@@ -110,7 +112,7 @@ def cute_dsl_fused_moe_records(a):
             moe_output, shape, output_dtype, x.device, "moe_output"
         )
     ids = token_selected_experts
-    if ids.shape[1:] != (top_k,):  # the rows and weights: the records' checks
+    if ids.shape[1:] != (top_k,):  # the rows and weights: the SM80 kernels' checks
         raise ValueError("token_selected_experts must be [num_tokens, top_k].")
     if local_expert_offset:  # local ids; the other ranks' are skipped
         ids = ids - local_expert_offset
@@ -131,13 +133,13 @@ def cute_dsl_fused_moe_records(a):
     elif w4a8:  # its E8M0 scales [tokens, K / 32]
         inputs[0] = x.view(torch.uint8)
         inputs += [x_sf, None, None]  # uint8 [tokens, K / 32], checked above
-    from ..records_moe_sm8x import _RecordsExt
+    from ..w4a16_moe_sm80 import _Sm80EpilogueExt
 
     situ, inf = situ_beta is not None, float("inf")
     rw = token_final_scales if routing_weights_before_fc2 else None
     if rw is not None:  # GEMM1 weights its rows, the top-k sum adds them
         inputs[2] = torch.ones_like(rw)
-    ext = _RecordsExt(
+    ext = _Sm80EpilogueExt(
         ActivationType.Situ if situ else activation,
         (None, None, clamped_relu2_limit),
         (situ_beta, situ_linear_beta or inf, inf)
@@ -150,4 +152,12 @@ def cute_dsl_fused_moe_records(a):
         fq=int(w4a8),
     )
     inter = w2_weight.shape[2] * 2
-    return _records_moe(inputs, inter, gated, 8192, tactic, recipe=recipe, ext=ext)
+    return _sm80_moe(
+        inputs,
+        inter,
+        gated,
+        8192,
+        tactic,
+        nvfp4_4over6_config=nvfp4_4over6_config,
+        ext=ext,
+    )

@@ -1,6 +1,6 @@
-"""The unified MoELayer on the records backends (SM80 to SM90): each FP4 pair, NVFP4 per
+"""The unified MoELayer on the SM80 backends (SM80 to SM90): each FP4 pair, NVFP4 per
 token and an activation beyond TRT-LLM's against the dequantized reference of
-tests/moe/test_records_nvfp4_moe.py."""
+tests/moe/test_sm80_nvfp4_moe.py."""
 
 from dataclasses import replace
 
@@ -12,7 +12,7 @@ from flashinfer.fused_moe import api
 from flashinfer.quantization.fp4_quantization import mxfp4_quantize
 from flashinfer.tllm_enums import SfLayout
 from flashinfer.utils import get_compute_capability
-from tests.moe.test_records_nvfp4_moe import (
+from tests.moe.test_sm80_nvfp4_moe import (
     E, H, I, K, _a12, _close, _dq_mx, _eq, _inputs, _model, _mxfp8, _quant, _quant_pt,
     _reference,
 )  # fmt: skip
@@ -21,7 +21,7 @@ from tests.moe.utils import compute_reference_activation, powlu_ref
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or get_compute_capability(torch.device("cuda"))[0] not in (8, 9),
-    reason="records MoE runs on SM80 to SM90",
+    reason="SM80 W4A16 MoE runs on SM80 to SM90",
 )
 
 QF = fm.QuantFormat
@@ -48,7 +48,7 @@ def _mxfp4(a):
 
 
 def _nvfp4_view(backend, m, activation, scales):
-    """The NVFP4 records view of m, with the input global scales of W4A4."""
+    """The NVFP4 packed-weight view of m, with the input global scales of W4A4."""
     sf1, sf2 = (m[k].view(torch.float8_e4m3fn) for k in ("w1_sf", "w2_sf"))
     view = backend.prepare_weights(
         m["w1"], sf1, m["w1_g"], m["w2"], sf2, m["w2_g"], num_local_experts=E,
@@ -65,16 +65,16 @@ def _nvfp4_view(backend, m, activation, scales):
     ids=lambda c: f"{c[0].name}x{c[1].name}{'-pt' * c[2]}-{type(c[3]).__name__}",
 )
 @pytest.mark.parametrize("tokens", [1, 37])
-def test_records_unified(case, tokens):
+def test_unified_moe_sm80(case, tokens):
     weight, act_format, per_token, activation = case
     torch.manual_seed(0)
     x, ids, weights = _inputs(tokens)
     xs, extra, scales = None, {}, None
     xr, gemm2_input = x.float(), lambda a: a.float()
     if weight is NV:
-        m, key = _model(True), "records_nvfp4"
+        m, key = _model(True), "sm80_nvfp4"
         w4a16 = act_format is BF16
-        backend = api.RecordsNvfp4Bf16Config() if w4a16 else api.RecordsNvfp4Config()
+        backend = api.Sm80Nvfp4Bf16Config() if w4a16 else api.Sm80Nvfp4Config()
         if per_token:  # NVFP4 codes under token scales, the input global scales unread
             (x, xs, pt, xr), gemm2_input = _quant_pt(x), lambda a: _quant_pt(a)[3]
             extra = {"per_token_scale": pt}
@@ -86,8 +86,8 @@ def test_records_unified(case, tokens):
             xr, gemm2_input = _quant(x, scales[0])[2], lambda a: _quant(a, scales[1])[2]
         view = _nvfp4_view(backend, m, activation, scales)
     else:
-        m, backend = _model(True, mx=True), api.RecordsMxfp4Config()
-        key = "records_mxfp4"
+        m, backend = _model(True, mx=True), api.Sm80Mxfp4Config()
+        key = "sm80_mxfp4"
         view = backend.prepare_weights(
             m["w1"], m["w1_sf"], m["w2"], m["w2_sf"], num_local_experts=E,
             hidden_size=H, intermediate_size=I, activation=activation,
@@ -126,7 +126,7 @@ def test_records_unified(case, tokens):
         for b in (True, False)
     ]
     _close(out, min(refs, key=lambda r: (out.float() - r).norm()))
-    # The default backends hold the records ones; the pack, their view only
+    # The default backends hold the SM80 ones; the pack, their view only
     default = fm.MoELayer(
         replace(config, backend=api._DEFAULT_BACKEND), torch.device("cuda")
     )

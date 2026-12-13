@@ -523,7 +523,7 @@ def w8a16_fp8_gemm_workspace_bytes(
     counters, :func:`_sm90_workspace_layout`).  A pure function of the shape and
     the device's SM count; ``algo`` as :func:`launch_w8a16_fp8_gemm`."""
     major = get_compute_capability(device)[0]
-    if major == 8:  # SM8x has no FP8 MMA: the records GEMM, no workspace
+    if major == 8:  # SM8x has no FP8 MMA: the SM80 W4A16 GEMM, no workspace
         return 0
     num_sms = get_device_sm_count(device)
     if major == 9:
@@ -561,7 +561,7 @@ def launch_w8a16_fp8_gemm(
     # call under act's device, which need not be the current one.
     with torch.cuda.device(act.device):
         major = _target(act.device)[0]
-        # SM8x has no FP8 MMA: the records GEMM restores the weights exactly.
+        # SM8x has no FP8 MMA: the SM80 W4A16 GEMM restores the weights exactly.
         if major == 8:
             from .fp8_dense_sm8x import sm8x_mm_16bit_fp8
 

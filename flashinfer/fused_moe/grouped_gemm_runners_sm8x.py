@@ -115,7 +115,7 @@ def cutlass_activation(
     raise NotImplementedError(f"CUTLASS activation {t!r} has no SM8x implementation.")
 
 
-class _Sm8xMoEBodyBase(_CudnnGroupedGemmRunnerBase):
+class _Sm8xGroupedGemmRunnerBase(_CudnnGroupedGemmRunnerBase):
     """A delegating runner's pipeline over the SM8x grouped GEMMs. Built and driven by
     that runner, which checked the configuration and packed the inputs; only the
     pipeline's own limits are checked here."""
@@ -142,7 +142,7 @@ class _Sm8xMoEBodyBase(_CudnnGroupedGemmRunnerBase):
         _get_moe_utils_module()
 
 
-class _Sm8xCutlassMoEBase(_Sm8xMoEBodyBase):
+class _Sm8xCutlassGroupedGemmRunnerBase(_Sm8xGroupedGemmRunnerBase):
     """CUTLASS semantics on the cuDNN pipeline: GEMM1's per-expert alpha and the
     activation in float32, then the GEMM2 operand; ``run`` maps the CUTLASS runner's
     packed inputs onto this pipeline's."""
@@ -229,7 +229,7 @@ class _Sm8xCutlassMoEBase(_Sm8xMoEBodyBase):
         return layout, workspace
 
 
-class Sm8xCutlassFp8PerTensorMoE(_Sm8xCutlassMoEBase):
+class Sm8xCutlassGroupedGemmFp8PerTensorRunner(_Sm8xCutlassGroupedGemmRunnerBase):
     """``CutlassFp8PerTensorRunner`` on SM80 / SM86 / SM87. Inputs:
     ``[hidden, ids, weights, w1, w2, fc1_dequant, fc2_act_quant, fc2_dequant, out]``."""
 
@@ -273,7 +273,9 @@ class Sm8xCutlassFp8PerTensorMoE(_Sm8xCutlassMoEBase):
         return self._epilogue(acc, self._gemm2_alpha_input, layout, inputs)
 
 
-class Sm8xCutlassBf16MoE(_Sm8xCutlassMoEBase, CudnnGroupedGemmBf16Runner):
+class Sm8xCutlassGroupedGemmBf16Runner(
+    _Sm8xCutlassGroupedGemmRunnerBase, CudnnGroupedGemmBf16Runner
+):
     """``CutlassBf16Runner`` on SM80 / SM86 / SM87, which the CUTLASS module has no
     kernel for: the ``grouped_mm_bf16`` GEMMs with the CUTLASS activation between
     them. Inputs: ``[hidden, ids, weights, w1, w2, out]``."""
@@ -292,8 +294,8 @@ class Sm8xCutlassBf16MoE(_Sm8xCutlassMoEBase, CudnnGroupedGemmBf16Runner):
         return [*inputs[1:6], inputs[0]]
 
 
-class _Sm8xCutlassMxfp8MoEBase(
-    _Sm8xCutlassMoEBase, _CudnnGroupedGemmBlockScaleRunnerBase
+class _Sm8xCutlassGroupedGemmMxfp8RunnerBase(
+    _Sm8xCutlassGroupedGemmRunnerBase, _CudnnGroupedGemmBlockScaleRunnerBase
 ):
     """MXFP8 activations: E4M3 rows with UE8M0 32-element block scales, the
     intermediate MXFP8-quantized for GEMM2. Inputs: ``[hidden, ids, weights, w1, w2,
@@ -315,7 +317,7 @@ class _Sm8xCutlassMxfp8MoEBase(
         return [*inputs[1:10], act_sf.view(torch.uint8), inputs[0]]
 
 
-class Sm8xCutlassMxfp8MoE(_Sm8xCutlassMxfp8MoEBase):
+class Sm8xCutlassGroupedGemmMxfp8Runner(_Sm8xCutlassGroupedGemmMxfp8RunnerBase):
     """``CutlassMxfp8Runner`` on SM8x: E4M3 weights with int32-packed per-expert
     128x4-swizzled UE8M0 scales; ``fc1_input_scale`` and ``fc2_input_scale`` are the
     two GEMMs' per-expert alphas."""
@@ -356,7 +358,7 @@ class Sm8xCutlassMxfp8MoE(_Sm8xCutlassMxfp8MoEBase):
         return self._epilogue(acc, self._gemm2_alpha_input, layout, inputs)
 
 
-class Sm8xCutlassMxfp8Mxfp4MoE(_Sm8xCutlassMxfp8MoEBase):
+class Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner(_Sm8xCutlassGroupedGemmMxfp8RunnerBase):
     """``CutlassMxfp8Mxfp4Runner`` on SM8x: packed E2M1 weights with per-expert
     128x4-swizzled UE8M0 scales. CUTLASS reads neither input scale."""
 
@@ -397,7 +399,7 @@ class Sm8xCutlassMxfp8Mxfp4MoE(_Sm8xCutlassMxfp8MoEBase):
         )
 
 
-class Sm8xFrostMxfp8MoE(Sm8xCutlassMxfp8MoE):
+class Sm8xFrostGroupedGemmMxfp8Runner(Sm8xCutlassGroupedGemmMxfp8Runner):
     """``CudnnFrostMxfp8MoeRunner`` on SM8x: the CUTLASS pipeline with GEMM1's
     descaled float32 output kept for the activation, as Frost fuses the activation
     into its float32 accumulator."""
@@ -405,7 +407,7 @@ class Sm8xFrostMxfp8MoE(Sm8xCutlassMxfp8MoE):
     _gemm1_out_dtype = torch.float32
 
 
-class Sm8xFrostMxfp8Mxfp4MoE(Sm8xCutlassMxfp8Mxfp4MoE):
+class Sm8xFrostGroupedGemmMxfp8Mxfp4Runner(Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner):
     """``CudnnFrostMxfp8Mxfp4MoeRunner`` on SM8x: the CUTLASS pipeline's packed
     inputs, with Frost's per-expert ``fc1_input_scale`` and ``fc2_input_scale``
     scaling each GEMM's float32 output; GEMM1's stays float32 for the activation,
@@ -416,7 +418,9 @@ class Sm8xFrostMxfp8Mxfp4MoE(Sm8xCutlassMxfp8Mxfp4MoE):
     _gemm1_out_dtype = torch.float32
 
 
-class Sm8xCutlassNvfp4MoE(_Sm8xCutlassMoEBase, _CudnnGroupedGemmBlockScaleRunnerBase):
+class Sm8xCutlassGroupedGemmNvfp4Runner(
+    _Sm8xCutlassGroupedGemmRunnerBase, _CudnnGroupedGemmBlockScaleRunnerBase
+):
     """``CutlassNvfp4Runner`` on SM8x: packed E2M1 activations with linear E4M3
     16-element block scales, packed E2M1 weights with per-expert 128x4-swizzled E4M3
     scales. ``fc1_dequant`` and ``fc2_dequant`` are the two GEMMs' per-expert alphas;
@@ -520,7 +524,7 @@ class Sm8xCutlassNvfp4MoE(_Sm8xCutlassMoEBase, _CudnnGroupedGemmBlockScaleRunner
         )
 
 
-class Sm8xFrostNvfp4MoE(Sm8xCutlassNvfp4MoE):
+class Sm8xFrostGroupedGemmNvfp4Runner(Sm8xCutlassGroupedGemmNvfp4Runner):
     """``CudnnFrostNvfp4MoeRunner`` on SM8x: GEMM1's descaled float32 output stays
     float32 for the activation, as Frost fuses the activation into its
     accumulator."""
@@ -552,7 +556,7 @@ _TRTLLM_UNSUPPORTED_KWARGS = (
 _TRTLLM_UNSUPPORTED_SEQUENCE_KWARGS = ("da_routing_metadata", "da_body_workspace")
 
 
-class _Sm8xTrtllmFp8MoEBase(_Sm8xCutlassMoEBase):
+class _Sm8xTrtllmGroupedGemmFp8RunnerBase(_Sm8xCutlassGroupedGemmRunnerBase):
     """The TRT-LLM FP8 runners' semantics on the cuDNN pipeline: TRT-LLM's routing below
     SM100 (``_trtllm_routing_sm80``) or the caller's experts, then the GEMMs over the
     TRT-LLM weights. As on SM100 the fused shared experts follow the routed ones in the
@@ -634,7 +638,7 @@ class _Sm8xTrtllmFp8MoEBase(_Sm8xCutlassMoEBase):
         ``[gemm2_out, expert_weights, expanded_idx_to_permuted_idx]``."""
         from .api import RoutingInputMode
         from .core import _validate_routing_replay_out
-        from .records_moe_sm8x import _trtllm_routing_sm80
+        from .w4a16_moe_sm80 import _trtllm_routing_sm80
 
         name = type(self).__name__
         out, logits, topk_ids, expert_weights, hidden, hidden_scale, lora, pts = inputs
@@ -713,7 +717,9 @@ class _Sm8xTrtllmFp8MoEBase(_Sm8xCutlassMoEBase):
         return weights
 
 
-class Sm8xTrtllmMxfp8MoE(_Sm8xTrtllmFp8MoEBase, _CudnnGroupedGemmBlockScaleRunnerBase):
+class Sm8xTrtllmGroupedGemmMxfp8Runner(
+    _Sm8xTrtllmGroupedGemmFp8RunnerBase, _CudnnGroupedGemmBlockScaleRunnerBase
+):
     """``TrtllmFp8BlockRunner`` with MXFP8 on SM8x: the shuffled E4M3 weights with
     their UE8M0 32-element block scales, GEMM1's gated columns ``up, gate, ...``, the
     intermediate MXFP8-quantized for GEMM2. Inputs: ``[hidden, ids, weights, w1,
@@ -748,7 +754,7 @@ class Sm8xTrtllmMxfp8MoE(_Sm8xTrtllmFp8MoEBase, _CudnnGroupedGemmBlockScaleRunne
             layout.m_indptr,
             torch.float32,
             None,
-            shuffled=True,
+            use_shuffled_weight=True,
         )
 
     def _gemm2(self, inputs, layout, workspace, intermediate, tactic) -> torch.Tensor:
@@ -763,11 +769,11 @@ class Sm8xTrtllmMxfp8MoE(_Sm8xTrtllmFp8MoEBase, _CudnnGroupedGemmBlockScaleRunne
             layout.m_indptr,
             torch.bfloat16,
             None,
-            shuffled=True,
+            use_shuffled_weight=True,
         )
 
 
-class Sm8xTrtllmDeepSeekFp8MoE(_Sm8xTrtllmFp8MoEBase):
+class Sm8xTrtllmGroupedGemmDeepSeekFp8Runner(_Sm8xTrtllmGroupedGemmFp8RunnerBase):
     """``TrtllmFp8BlockRunner`` with DeepSeek FP8 on SM8x: E4M3 weights with float32
     128x128 block scales, the hidden states' and the intermediate's float32 1x128 block
     scales, GEMM1's gated columns ``[up | gate]``. Inputs: ``[hidden, ids, weights, w1,
@@ -863,7 +869,7 @@ class Sm8xTrtllmDeepSeekFp8MoE(_Sm8xTrtllmFp8MoEBase):
         return out
 
 
-class Sm8xTrtllmFp8PerTensorMoE(_Sm8xTrtllmFp8MoEBase):
+class Sm8xTrtllmGroupedGemmFp8PerTensorRunner(_Sm8xTrtllmGroupedGemmFp8RunnerBase):
     """``TrtllmFp8PerTensorRunner`` on SM8x: the shuffled E4M3 weights and three
     per-expert float32 scales, GEMM1's gated columns ``up, gate, ...``. For Llama4
     routing GEMM1's output first takes the token's routing weight, which the finalize
@@ -927,7 +933,7 @@ class Sm8xTrtllmFp8PerTensorMoE(_Sm8xTrtllmFp8MoEBase):
             None,
             torch.float32,
             None,
-            shuffled=True,
+            use_shuffled_weight=True,
         )
 
     def _activate(self, gemm1_out, layout, workspace, inputs) -> torch.Tensor:
@@ -972,6 +978,6 @@ class Sm8xTrtllmFp8PerTensorMoE(_Sm8xTrtllmFp8MoEBase):
             None,
             torch.float32,
             None,
-            shuffled=True,
+            use_shuffled_weight=True,
         )
         return self._epilogue(acc, self._gemm2_alpha_input, layout, inputs)

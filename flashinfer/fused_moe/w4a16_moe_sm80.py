@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""NVFP4 and MXFP4 records MoE below SM100 (SM80 to SM90): the ``csrc/w4a16_moe_sm80.cu`` module
-loader, the epilogue extensions, the tactic runner, the records MoE and the routing and gate
-bodies of ``trtllm_fp4_block_scale_moe``, ``trtllm_fp4_block_scale_routed_moe`` and
-``cutlass_fused_moe`` that ``core`` delegates to on these architectures.
+"""SM80 W4A16 MoE for NVFP4 and MXFP4 weights below SM100 (SM80 to SM90): the
+``csrc/w4a16_moe_sm80.cu`` module loader, the epilogue extensions, the tactic runner, the SM80 W4A16
+MoE and the routing and gate bodies of ``trtllm_fp4_block_scale_moe``,
+``trtllm_fp4_block_scale_routed_moe`` and ``cutlass_fused_moe`` that ``core`` delegates to on these
+architectures.
 """
 
 import functools
 import torch
-from .records_prepare_sm8x import W4A16_SM80_TACTICS, _w4a16_records_geometry
+from .w4a16_prepare_sm80 import W4A16_SM80_TACTICS, _w4a16_sm80_geometry
 from .shared.validation import resolve_moe_act_sf_layout
 from .trtllm_gen_routing import (
     _check_trtllm_gen_routing_supported,
@@ -48,12 +49,16 @@ from .core import (
 
 
 @functools.cache
-def _w4a16_moe_sm80_module(recipe=None, exact=False, act=None, f16=False):
-    return gen_w4a16_moe_sm80_module(recipe, exact, act, f16).build_and_load()
+def _w4a16_moe_sm80_module(
+    nvfp4_4over6_config=None, disable_fp4_quant_fast_math=False, act=None, f16=False
+):
+    return gen_w4a16_moe_sm80_module(
+        nvfp4_4over6_config, disable_fp4_quant_fast_math, act, f16
+    ).build_and_load()
 
 
 @dataclass(frozen=True)
-class _RecordsExt:
+class _Sm80EpilogueExt:
     """``_w4a16_moe_sm80``'s epilogue extensions, run by the ``act`` (``ActivationType``) module:
     GEMM1's activation parameters ``params``, FP32 [E] or [1] (None: ``scalars``), bit i of
     ``params_alpha`` scaling parameter i by alpha1[e]; bias ``bias1`` [E, I] (gated [E, 2I],
@@ -134,17 +139,19 @@ class _RecordsExt:
             g1 = None
         g2 = None
         if self.bias2 is not None:
-            g2 = _RECORDS_NO_EXT[:7] + (self.bias2, self.bias_alpha) + (None,) * 4
+            g2 = _SM80_NO_EPILOGUE_EXT[:7] + (self.bias2, self.bias_alpha) + (None,) * 4
         return g1, g2
 
 
-_RECORDS_NO_EXT = (None,) * 3 + (0.0,) * 3 + (0, None, False) + (None,) * 4
+_SM80_NO_EPILOGUE_EXT = (None,) * 3 + (0.0,) * 3 + (0, None, False) + (None,) * 4
 
 
-_W4A16_SM80_PT_TACTICS = W4A16_SM80_TACTICS[:4]  # per token: the base tiles 8 to 64
+_W4A16_SM80_PER_TOKEN_TACTICS = W4A16_SM80_TACTICS[
+    :4
+]  # per token: the base tiles 8 to 64
 
 
-def _check_records_device(x: torch.Tensor, *given: Any) -> None:
+def _check_sm80_device(x: torch.Tensor, *given: Any) -> None:
     """As SM100's launchers: every tensor (also in a tuple or list) on the input's device."""
     for v in given:
         for t in v if isinstance(v, (tuple, list)) else (v,):
@@ -157,11 +164,12 @@ def _check_records_device(x: torch.Tensor, *given: Any) -> None:
 def _w4a16_moe_sm80(
     x, topk_ids, topk_weights, r1, alpha1, r2, alpha2, out, intermediate_size, gated,
     tactic=-1, x_scale=None, fc2_scale=None, fc2_den=None, slot_experts=None,
-    per_token_scale=None, sf_swizzled=False, recipe=None, exact=False, ext=None,
+    per_token_scale=None, sf_swizzled=False, nvfp4_4over6_config=None,
+    disable_fp4_quant_fast_math=False, ext=None,
 ) -> torch.Tensor:  # fmt: skip
-    """NVFP4 records MoE below SM100 (prep routing, GEMM1 with the activation, GEMM2 and the top-k
-    sum) at ``tactic`` of ``W4A16_SM80_TACTICS`` (-1: row tile 64). ``x``: BF16 or FP16 (an FP16
-    module end to end) [tokens, K], or
+    """SM80 W4A16 MoE for NVFP4 weights below SM100 (prep routing, GEMM1 with the activation, GEMM2
+    and the top-k sum) at ``tactic`` of ``W4A16_SM80_TACTICS`` (-1: row tile 64). ``x``: BF16 or
+    FP16 (an FP16 module end to end) [tokens, K], or
     NVFP4 codes [tokens, K / 2] with ``x_scale`` their E4M3 block scales as uint8 (linear
     [tokens, >= K / 16], or 128x4 ``sf_swizzled``), restored by the prep; per token (ReLU2) the
     codes' ``per_token_scale`` (FP32 [tokens]). With 16-bit ``x`` and ``x_scale`` (W4A4, its FP32
@@ -172,16 +180,16 @@ def _w4a16_moe_sm80(
     None). ``alpha1``/``alpha2``: FP32 [E] (gated ``alpha1`` also [E, 2], linear then gate). Ids outside [0, E) are skipped; with
     ``slot_experts`` they are slots, ``slot_experts[slot]`` their experts. ``out``: the top-k sum
     [tokens, K], or None to return GEMM2's rows [tokens * top_k, K] in (token, k) order. The
-    NVFP4 activation quantizers run the 4over6 ``recipe`` (or the standard one), without fast
-    math if ``exact``. ``ext``: a ``_RecordsExt``."""
-    _check_records_device(
+    NVFP4 activation quantizers run the 4over6 ``nvfp4_4over6_config`` (or the standard one),
+    without fast math if ``disable_fp4_quant_fast_math``. ``ext``: a ``_Sm80EpilogueExt``."""
+    _check_sm80_device(
         x, topk_ids, topk_weights, r1, alpha1, r2, alpha2, out, x_scale, fc2_scale,
         fc2_den, slot_experts, per_token_scale, *(vars(ext).values() if ext else ()),
     )  # fmt: skip
     if x.dim() != 2:  # before its sizes are read
         raise ValueError(f"Below SM100 the MoE's input is 2D, got {tuple(x.shape)}.")
     pt = per_token_scale is not None
-    tactics = _W4A16_SM80_PT_TACTICS if pt else W4A16_SM80_TACTICS
+    tactics = _W4A16_SM80_PER_TOKEN_TACTICS if pt else W4A16_SM80_TACTICS
     tactic = W4A16_SM80_TACTICS[3] if tactic in (None, -1) else tuple(tactic)
     if tactic not in tactics:
         raise ValueError(f"Below SM100 the tactic is one of {tactics}, got {tactic}.")
@@ -189,7 +197,7 @@ def _w4a16_moe_sm80(
     dq = x_scale is not None  # the prep restores NVFP4 input into the 16-bit type
     codes, finalize = x.dtype == torch.uint8, out is not None
     xf = 0 if ext is None else ext.x_fmt
-    tokens, hidden = x.shape[0], (ext or _RecordsExt(0)).hidden(x)
+    tokens, hidden = x.shape[0], (ext or _Sm80EpilogueExt(0)).hidden(x)
     num_experts, top_k, m = r1.shape[0], topk_ids.shape[1], topk_ids.numel()
     routed = tokens, top_k
     if (topk_ids.shape, topk_weights.shape) != (routed,) * 2 or not (
@@ -213,7 +221,7 @@ def _w4a16_moe_sm80(
         den1 = None if ext is None or ext.alpha_den is None else ext.alpha_den[0]
         up = alpha1[:, 0].contiguous() if den1 is None else alpha1[:, 0] / den1
         alpha1 = alpha1[:, 1].contiguous()
-        ext = replace(ext or _RecordsExt(ActivationType.Swiglu), up=up)
+        ext = replace(ext or _Sm80EpilogueExt(ActivationType.Swiglu), up=up)
     # 16-bit input under per-expert global scales: quantized per entry, GEMM1 reading entry rows
     pe = dq and not codes and not xf and x_scale.numel() > 1
     if slot_experts is not None and (
@@ -222,8 +230,8 @@ def _w4a16_moe_sm80(
         topk_ids = slot_experts.index_select(0, topk_ids.view(-1)).view_as(topk_ids)
         slot_experts = None
     inter = intermediate_size
-    n1 = _w4a16_records_geometry(inter * (2 if gated else 1), hidden, gated)[0]
-    n2 = _w4a16_records_geometry(hidden, inter, False)[0]
+    n1 = _w4a16_sm80_geometry(inter * (2 if gated else 1), hidden, gated)[0]
+    n2 = _w4a16_sm80_geometry(hidden, inter, False)[0]
     max_blocks = (m + (row_tile - 1) * min(num_experts, m)) // row_tile
     rows = max_blocks * row_tile
     den = None if ext is None else ext.alpha_den
@@ -246,19 +254,23 @@ def _w4a16_moe_sm80(
     y = rest.pop(0).view(m, hidden) if finalize else y
     act = rest[0].view(xrows, hidden) if dq else x
     f16 = xt == torch.float16
-    module = _w4a16_moe_sm80_module(recipe, exact, None, f16)
+    module = _w4a16_moe_sm80_module(
+        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16
+    )
     xa = None if ext is None else int(ext.act)  # the extension module's activation
     m1 = m2 = module
-    e1 = e2 = _RECORDS_NO_EXT
+    e1 = e2 = _SM80_NO_EPILOGUE_EXT
     g1, g2 = (None, None) if ext is None else ext.gemms(m, w16)
     if (g1, g2) != (None, None):
-        mx = _w4a16_moe_sm80_module(recipe, exact, xa, f16)
+        mx = _w4a16_moe_sm80_module(
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16
+        )
         m1, e1 = (mx, g1) if g1 is not None else (m1, e1)
         m2, e2 = (mx, g2) if g2 is not None else (m2, e2)
     if pt and (not codes or ext is not None and ext.fc2_out is not None):
         # The prep (per_token_scale) or row_quant (fc2_out) writes the caller's tensors before
         # the GEMMs check theirs: those checks first.
-        e = ext or _RecordsExt(0)
+        e = ext or _Sm80EpilogueExt(0)
         if inter % (32 if e.fq else 16) or inter > 16384:  # row_mx's, row_quant's
             raise ValueError(
                 "Below SM100 per token the intermediate size is a multiple of 16 (an MX or "
@@ -283,13 +295,17 @@ def _w4a16_moe_sm80(
             or finalize and (out.dim() != 2 or out.shape[1] != hidden or out.data_ptr() % 16)
         ):  # fmt: skip
             raise ValueError(
-                "Below SM100 per token the records' tensors are contiguous: the scales FP32 [1] "
-                "or [num_experts] (fc2_den [1]), the biases FP32, BF16 or FP16 [num_experts, N], "
-                "the records and output 16 B and per_token_scale 8 B aligned, the output "
-                "[num_tokens, hidden]."
+                "Below SM100 per token the SM80 kernels' tensors are contiguous: the scales FP32 "
+                "[1] or [num_experts] (fc2_den [1]), the biases FP32, BF16 or FP16 [num_experts, "
+                "N], the packed weights and output 16 B and per_token_scale 8 B aligned, the "
+                "output [num_tokens, hidden]."
             )
     # MX inputs: the extension module's prep
-    (_w4a16_moe_sm80_module(recipe, exact, xa, f16) if xf else module).prep(
+    (
+        _w4a16_moe_sm80_module(nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16)
+        if xf
+        else module
+    ).prep(
         topk_ids, meta, rowmap, workspace, num_experts, row_tile, max_blocks,
         x if dq else None, x_scale, act if dq else None, sf_swizzled, slot_experts,
         None if codes else per_token_scale, xf,
@@ -307,13 +323,19 @@ def _w4a16_moe_sm80(
     rs2 = row_scales[0].view(torch.float32) if pt else None
     if ext is not None and ext.fq:  # GEMM2's MX or FP8 input, in place
         f4 = ext.fq == 4  # FP8 per row: rs2 alpha2 over the row's quant scale
-        _w4a16_moe_sm80_module(recipe, exact, xa, f16).row_mx(
+        _w4a16_moe_sm80_module(nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16).row_mx(
             blocked, meta, row_tile, max_blocks, ext.fq, alpha2 if f4 else ext.fq_inv,
             rs2 if f4 else None,
         )  # fmt: skip
     elif pt:  # with fc2_out the rows also go there, by rowmap's entries
         fo = None if ext is None else ext.fc2_out
-        rq = module if fo is None else _w4a16_moe_sm80_module(recipe, exact, xa, f16)
+        rq = (
+            module
+            if fo is None
+            else _w4a16_moe_sm80_module(
+                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16
+            )
+        )
         rq.row_quant(
             blocked, meta, alpha2, fc2_scale, rs2, row_tile, max_blocks, fc2_den,
             *((None,) * 4 if fo is None else (rowmap, *fo)),
@@ -413,21 +435,26 @@ class _W4A16Sm80Runner(TunableRunner):
     """``_w4a16_moe_sm80`` for the flat MoE APIs below SM100."""
 
     def __init__(
-        self, intermediate_size, gated, sf_swizzled=False, recipe=None, exact=False, ext=None,
+        self, intermediate_size, gated, sf_swizzled=False, nvfp4_4over6_config=None,
+        disable_fp4_quant_fast_math=False, ext=None,
     ):  # fmt: skip
         self.intermediate_size, self.gated, self.ext = intermediate_size, gated, ext
-        self.sf_swizzled, self.recipe, self.exact = sf_swizzled, recipe, exact
+        self.sf_swizzled, self.nvfp4_4over6_config, self.disable_fp4_quant_fast_math = (
+            sf_swizzled,
+            nvfp4_4over6_config,
+            disable_fp4_quant_fast_math,
+        )
 
     def __hash__(self) -> int:  # the extension's tensors are per call: its key instead
         ext = None if self.ext is None else (self.ext.key(), self.ext.scalars)
-        recipe = nvfp4_4over6_cache_key(self.recipe)
+        nvfp4_4over6_key = nvfp4_4over6_cache_key(self.nvfp4_4over6_config)
         return hash(
             (
                 self.intermediate_size,
                 self.gated,
                 self.sf_swizzled,
-                recipe,
-                self.exact,
+                nvfp4_4over6_key,
+                self.disable_fp4_quant_fast_math,
                 ext,
             )
         )
@@ -440,8 +467,8 @@ class _W4A16Sm80Runner(TunableRunner):
         )  # per expert: the prep's rows per entry
         pe = a1 is not None and a1.dtype == torch.float32 and a1.numel() > 1
         return (
-            nvfp4_4over6_cache_key(self.recipe),
-            self.exact,
+            nvfp4_4over6_cache_key(self.nvfp4_4over6_config),
+            self.disable_fp4_quant_fast_math,
             ext,
             inputs[0].dtype,
             out,
@@ -450,38 +477,39 @@ class _W4A16Sm80Runner(TunableRunner):
 
     def get_valid_tactics(self, inputs, profile) -> List[Tuple[int, int, int]]:
         per_token = len(inputs) > 12 and inputs[12] is not None
-        return list(_W4A16_SM80_PT_TACTICS if per_token else W4A16_SM80_TACTICS)
+        return list(_W4A16_SM80_PER_TOKEN_TACTICS if per_token else W4A16_SM80_TACTICS)
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         return _w4a16_moe_sm80(
             *inputs[:8], self.intermediate_size, self.gated, tactic, *inputs[8:],
-            sf_swizzled=self.sf_swizzled, recipe=self.recipe, exact=self.exact, ext=self.ext,
+            sf_swizzled=self.sf_swizzled, nvfp4_4over6_config=self.nvfp4_4over6_config,
+            disable_fp4_quant_fast_math=self.disable_fp4_quant_fast_math, ext=self.ext,
         )  # fmt: skip
 
 
-def _records_moe(
+def _sm80_moe(
     inputs,
     intermediate_size,
     gated,
     tune_max_num_tokens,
     tactic=None,
     sf_swizzled=False,
-    recipe=None,
+    nvfp4_4over6_config=None,
     ext=None,
 ) -> torch.Tensor:
-    """The flat APIs' NVFP4 MoE below SM100 on the records of
-    ``prepare_records_nvfp4_weights``, at ``tactic`` or the AutoTuner's. ``inputs``:
+    """The flat APIs' NVFP4 MoE below SM100 on the packed weights of
+    ``prepare_sm80_nvfp4_weights``, at ``tactic`` or the AutoTuner's. ``inputs``:
     ``_w4a16_moe_sm80``'s ``x, topk_ids, topk_weights, r1, alpha1, r2, alpha2, out``, then any of
     ``x_scale, fc2_scale, fc2_den, slot_experts, per_token_scale``. With ``x_scale`` (NVFP4
-    activations) the quantizers run the 4over6 ``recipe``, without fast math under
+    activations) the quantizers run the 4over6 ``nvfp4_4over6_config``, without fast math under
     FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH (or TRTLLM_...), read each call as on SM100."""
     x, r1, alpha1, r2, alpha2 = (inputs[i] for i in (0, 3, 4, 5, 6))
     experts = r1.shape[0]
-    hidden = (ext or _RecordsExt(0)).hidden(x)
+    hidden = (ext or _Sm80EpilogueExt(0)).hidden(x)
     rows1 = intermediate_size * (2 if gated else 1)
     expected = (
-        (experts, _w4a16_records_geometry(rows1, hidden, gated)[3]),
-        (experts, _w4a16_records_geometry(hidden, intermediate_size, False)[3]),
+        (experts, _w4a16_sm80_geometry(rows1, hidden, gated)[3]),
+        (experts, _w4a16_sm80_geometry(hidden, intermediate_size, False)[3]),
     )
     if (
         (tuple(r1.shape), tuple(r2.shape)) != expected
@@ -491,18 +519,23 @@ def _records_moe(
         or alpha2.numel() != experts
     ):
         raise ValueError(
-            f"Below SM100 the FP4 block scales are the uint8 records {expected} of "
-            "prepare_records_nvfp4_weights (or _mxfp4_) at the valid (unpadded) sizes and the "
+            f"Below SM100 the FP4 block scales are the uint8 packed weights {expected} of "
+            "prepare_sm80_nvfp4_weights (or _mxfp4_) at the valid (unpadded) sizes and the "
             "alphas FP32 [num_experts] (alpha1 gated also [num_experts, 2]), got "
             f"{r1.dtype} {tuple(r1.shape)}, {r2.dtype} {tuple(r2.shape)}, alphas {alpha1.dtype} "
             f"{tuple(alpha1.shape)} and {alpha2.dtype} {tuple(alpha2.shape)}."
         )
-    exact = (len(inputs) > 8 and inputs[8] is not None) and any(
+    disable_fp4_quant_fast_math = (len(inputs) > 8 and inputs[8] is not None) and any(
         env_flag_enabled(f"{p}_DISABLE_FP4_QUANT_FAST_MATH")
         for p in ("FLASHINFER", "TRTLLM")
     )
     runner = functools.partial(
-        _W4A16Sm80Runner, intermediate_size, gated, sf_swizzled, recipe, exact
+        _W4A16Sm80Runner,
+        intermediate_size,
+        gated,
+        sf_swizzled,
+        nvfp4_4over6_config,
+        disable_fp4_quant_fast_math,
     )
     if tactic is None:  # the profiles do not write fc2_out
         x_fmt = 0 if ext is None else ext.x_fmt
@@ -546,10 +579,10 @@ def _trtllm_routing_sm80(
     return expert_of_slot.index_select(0, slots).view(tokens, k), weights
 
 
-def _trtllm_fp4_records_moe(
+def _trtllm_fp4_sm80_moe(
     a, ids, weights, slot_experts=None, tactic=None
 ) -> List[torch.Tensor]:
-    """The TRT-LLM FP4 MoE below SM100, on the records of ``prepare_records_nvfp4_weights`` in
+    """The TRT-LLM FP4 MoE below SM100, on the packed weights of ``prepare_sm80_nvfp4_weights`` in
     the weight-scale slots, for ``a`` the arguments of ``trtllm_fp4_block_scale_routed_moe``
     (or ``trtllm_fp4_block_scale_moe``) and the global expert ``ids`` with their ``weights``
     (or slots with ``slot_experts``). The hidden states are NVFP4 (linear E4M3 block scales;
@@ -558,19 +591,19 @@ def _trtllm_fp4_records_moe(
     receives the token scales). GEMM1's output is quantized under ``output1_scale_scalar``
     (over ``output1_scale_gate_scalar`` when gated but SiTU, as on SM100). With NVFP4 activations
     the biases and the SiTU / SwigluStep limits are in accumulator units, as on SM100 (the
-    limits in output units with ``_out_limits``, as ``RecordsNvfp4Runner`` passes its view's). On the
-    records of ``prepare_records_mxfp4_weights`` (their global scales in the scalars as NVFP4's:
+    limits in output units with ``_out_limits``, as ``Sm80Nvfp4Runner`` passes its view's). On the
+    packed weights of ``prepare_sm80_mxfp4_weights`` (their global scales in the scalars as NVFP4's:
     ``output1_scale_gate_scalar`` [E] or [E, 2] linear then gate, a gated ``output1_scale_scalar``
     with the gate half's) the hidden states are also MXFP8 (``float8_e4m3fn`` under linear E8M0
     scales) or FP8 per tensor (its scale in the scalars), GEMM2's input MXFP8 or FP8 as on
     SM100, and the biases and limits in output units. With ``gemm1_lora_delta``
     the activation (BF16, (token, k) order, as GEMM2's rows) is appended to the return list.
-    With ``valid_hidden_size`` / ``valid_intermediate_size`` the records are of the valid
+    With ``valid_hidden_size`` / ``valid_intermediate_size`` the packed weights are of the valid
     (unpadded) weights and the rest is padded as on SM100: the hidden states, biases and delta are
     read at their valid columns, the finalized output is ``valid_hidden_size`` wide, and GEMM2's
     rows and the activation are zero-padded; without them a finalized ``output`` narrower than
     the hidden size receives its leading columns. Per token ``fc2_input_out`` receives GEMM2's
-    input as on SM100. With ``_input_scales`` (``RecordsNvfp4Runner``'s GEMM1 and GEMM2 input
+    input as on SM100. With ``_input_scales`` (``Sm80Nvfp4Runner``'s GEMM1 and GEMM2 input
     scales, FP32 [1]) the gate and GEMM2 scalars are the weights' global scales and
     ``output1_scale_scalar`` GEMM2's input scale, the alphas divided by the prep each call."""
     x, x_scale, pt = a["hidden_states"], a["hidden_states_scale"], a["per_token_scale"]
@@ -585,7 +618,7 @@ def _trtllm_fp4_records_moe(
         rows = a["local_num_experts"] + a["_nfse"]
         if min(r1.shape[0], r2.shape[0]) < rows:
             raise ValueError(
-                f"Below SM100 the records hold local_num_experts + num_fused_shared_experts "
+                f"Below SM100 the packed weights hold local_num_experts + num_fused_shared_experts "
                 f"({rows}) experts, got {r1.shape[0]} and {r2.shape[0]}."
             )
         r1, r2 = r1[:rows], r2[:rows]
@@ -599,7 +632,7 @@ def _trtllm_fp4_records_moe(
     nv = codes and not fp8  # NVFP4 codes
     tokens, hidden = x.shape[0], x.shape[1] * (2 if nv else 1)
     inter, out, fo = (a[n] for n in ("intermediate_size", "output", "fc2_input_out"))
-    _check_records_device(x, out, fo)  # before they are replaced or written
+    _check_sm80_device(x, out, fo)  # before they are replaced or written
     # SM100's checks: GEMM2's roundUp(valid, 128) columns within hidden, unfinalized rows as wide
     _infer_trtllm_moe_output_hidden_size(hidden, a["valid_hidden_size"])
     _check_valid_hidden_size_supports_finalize(a["valid_hidden_size"], finalize, hidden)
@@ -628,11 +661,11 @@ def _trtllm_fp4_records_moe(
         or a.get("workspace_buffer") is not None or a.get("routing_metadata") is not None
     ):  # fmt: skip
         raise NotImplementedError(
-            "Below SM100 TRT-LLM FP4 runs on records: NVFP4 hidden states, BF16 ones (with an "
-            "FP32 global scale for NVFP4 activations), per token NVFP4 activations, MXFP8 or FP8 "
-            "ones (MXFP4 records), with the GEMM scalars; valid sizes multiples of 16 (MXFP8 and "
-            "FP8: 32), the output [num_tokens, valid hidden] (without valid sizes at most hidden "
-            "wide: its leading columns); no workspace_buffer or routing_metadata."
+            "Below SM100 TRT-LLM FP4 runs on packed weights: NVFP4 hidden states, BF16 ones (with "
+            "an FP32 global scale for NVFP4 activations), per token NVFP4 activations, MXFP8 or "
+            "FP8 ones (MXFP4 packed weights), with the GEMM scalars; valid sizes multiples of 16 "
+            "(MXFP8 and FP8: 32), the output [num_tokens, valid hidden] (without valid sizes at "
+            "most hidden wide: its leading columns); no workspace_buffer or routing_metadata."
         )
     if fo is not None and (  # SM100's checks
         not isinstance(fo, (tuple, list)) or len(fo) != 3
@@ -723,7 +756,7 @@ def _trtllm_fp4_records_moe(
     if fo is not None:  # by (token, k) entry
         fo = (fo[0][:tokens].flatten(0, 1), fo[1][:tokens].view(torch.uint8).flatten(0, 1),
               fo[2][:tokens].view(-1))  # fmt: skip
-    ext = _RecordsExt(
+    ext = _Sm80EpilogueExt(
         act,
         (p["1_alpha"], p["1_beta"], p["1_clamp_limit"]),
         {unit[0]: (1.0, 1.0, inf), unit[1]: (1.0, 0.0, 7.0)}.get(act, (1.0, 0.0, inf)),
@@ -748,19 +781,22 @@ def _trtllm_fp4_records_moe(
     else:
         inputs += [x_scale if fp8 else None, None, None]
     # 4over6 requantizes per token only, as on SM100.
-    recipe = None if pt is None else resolve_nvfp4_4over6(a["nvfp4_4over6"])
-    y = _records_moe(
+    nvfp4_4over6_config = (
+        None if pt is None else resolve_nvfp4_4over6(a["nvfp4_4over6"])
+    )
+    y = _sm80_moe(
         inputs + [slot_experts, pt],
         iv,
         gated,
         a["tune_max_num_tokens"],
         tactic,
-        recipe=recipe,
+        nvfp4_4over6_config=nvfp4_4over6_config,
         ext=ext,
     )
-    if fo is not None and (
-        experts < a["num_experts"] or a.get("routing_logits") is None
-    ):  # once the call ran, what the records skip zero as on SM100: the other experts'
+    if (
+        fo is not None
+        and (experts < a["num_experts"] or a.get("routing_logits") is None)
+    ):  # once the call ran, what the SM80 kernels skip zero as on SM100: the other experts'
         # entries and the padded columns
         skip = ((ids < 0) | (ids >= experts)).view(-1, 1)
         for t, n in zip((*fo[:2], fo[2][:, None]), (iv // 2, iv // 16, 1), strict=True):
@@ -780,7 +816,7 @@ def _trtllm_fp4_records_moe(
     return res + ([act_out] if lora is not None else [])
 
 
-def _cutlass_fused_moe_records(a):
+def _cutlass_fused_moe_sm80(a):
     activation_type = a["activation_type"]
     cluster_size = a["cluster_size"]
     enable_alltoall = a["enable_alltoall"]
@@ -815,9 +851,10 @@ def _cutlass_fused_moe_records(a):
     use_w4_group_scaling = a["use_w4_group_scaling"]
     use_wfp4afp8_humming = a["use_wfp4afp8_humming"]
     workspace_buffer = a["workspace_buffer"]
-    # Below SM100 FP4 runs on records, which hold the weights too: the weights give only shapes.
-    # MXFP4: MXFP8 or FP8 activations, and below SM90 (which runs its CUTLASS kernels) BF16 or
-    # FP16 ones, Humming-style ones FP8 per token and row as on SM90.
+    # Below SM100 FP4 runs on packed weights passed as the block scales, which hold the codes too:
+    # the weight tensors give only shapes. MXFP4: MXFP8 or FP8 activations, and below SM90 (which
+    # runs its CUTLASS kernels) BF16 or FP16 ones, Humming-style ones FP8 per token and row as on
+    # SM90.
     fp8 = input.dtype == torch.float8_e4m3fn
     mxfp4 = not use_packed_weights and (
         (fp8 and fc1_expert_weights.dtype == torch.int64)
@@ -828,12 +865,13 @@ def _cutlass_fused_moe_records(a):
         )
     )
     if major < 10 and (is_nvfp4 or mxfp4):
-        # NVFP4 (prepare_records_nvfp4_weights): quant_scales is [a1, w1 records, alpha1, a2,
-        # w2 records, alpha2], the 16-bit input quantized as it is routed (or NVFP4 input with
-        # input_sf), or for 16-bit activations [w1 records, alpha1, w2 records, alpha2]. MXFP4
-        # (prepare_records_mxfp4_weights, their global scales in the alphas): [w1 records, alpha1,
-        # w2 records, alpha2] for MXFP8 (input_sf) or 16-bit activations; FP8 per tensor ones
-        # also GEMM2's input scale third, Humming-style ones an unread scalar or [E] there.
+        # NVFP4 (prepare_sm80_nvfp4_weights): quant_scales is [a1, w1 packed weights, alpha1, a2,
+        # w2 packed weights, alpha2], the 16-bit input quantized as it is routed (or NVFP4 input
+        # with input_sf), or for 16-bit activations [w1 packed weights, alpha1, w2 packed weights,
+        # alpha2]. MXFP4 (prepare_sm80_mxfp4_weights, their global scales in the alphas): [w1 packed
+        # weights, alpha1, w2 packed weights, alpha2] for MXFP8 (input_sf) or 16-bit activations;
+        # FP8 per tensor ones also GEMM2's input scale third, Humming-style ones an unread scalar or
+        # [E] there.
         w4a4 = is_nvfp4 and len(quant_scales) == 6
         if (
             not w4a4
@@ -841,7 +879,7 @@ def _cutlass_fused_moe_records(a):
             and resolved_nvfp4_4over6 is not None
         ):
             raise ValueError(
-                "nvfp4_4over6 requires NVFP4 activations; the W4A16 records path "
+                "nvfp4_4over6 requires NVFP4 activations; the W4A16 SM80 path "
                 "(four quant_scales) quantizes none. Pass None or omit it."
             )
         codes = input_sf is not None
@@ -865,7 +903,7 @@ def _cutlass_fused_moe_records(a):
             )
         ):
             raise NotImplementedError(
-                "Below SM100 FP4 runs on records: NVFP4 with BF16 or FP16 input (or with "
+                "Below SM100 FP4 runs on packed weights: NVFP4 with BF16 or FP16 input (or with "
                 "input_sf NVFP4), MXFP4 with MXFP8 (input_sf), FP8 per tensor or 16-bit input, and "
                 "output of BF16 or FP16 (16-bit input: that type); Humming-style MXFP4 16-bit "
                 "input, its third scale FP32, a scalar or [num_experts]"
@@ -880,7 +918,7 @@ def _cutlass_fused_moe_records(a):
         )  # FP8 per tensor: GEMM2's input FP8 under quant_scales[2]
         idx = (1, 2, 4, 5) if w4a4 else (0, 1, 3, 4) if n == 5 else range(4)
         r1, alpha1, r2, alpha2 = (quant_scales[i] for i in idx)
-        ext = _RecordsExt(
+        ext = _Sm80EpilogueExt(
             act,
             (situ_beta, situ_linear_beta, None)
             if situ
@@ -942,14 +980,21 @@ def _cutlass_fused_moe_records(a):
             != input.shape[1] * (2 if input.dtype == torch.uint8 else 1)
         ):
             raise ValueError(
-                "Below SM100 the records hold fc2_expert_weights' experts at its hidden size "
-                "(the input's), and fc1_expert_weights the same experts with intermediate_size "
-                "rows (gated: twice as many), as SM100 reads them."
+                "Below SM100 the packed weights hold fc2_expert_weights' experts at its hidden "
+                "size (the input's), and fc1_expert_weights the same experts with "
+                "intermediate_size rows (gated: twice as many), as SM100 reads them."
             )
         swizzled = codes and swizzled_input_sf
-        recipe = resolve_nvfp4_4over6(nvfp4_4over6) if w4a4 else None
-        _records_moe(
-            inputs, inter, gated, tune_max_num_tokens, None, swizzled, recipe, ext
+        nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6) if w4a4 else None
+        _sm80_moe(
+            inputs,
+            inter,
+            gated,
+            tune_max_num_tokens,
+            None,
+            swizzled,
+            nvfp4_4over6_config,
+            ext,
         )
         if keep:
             local = ((ids >= 0) & (ids < r1.shape[0])).any(1, keepdim=True)
@@ -957,7 +1002,7 @@ def _cutlass_fused_moe_records(a):
         return [output]
 
 
-def _trtllm_fp4_block_scale_records(a):
+def _trtllm_fp4_block_scale_sm80(a):
     _nfse = a["_nfse"]
     activation_type = a["activation_type"]
     do_finalize = a["do_finalize"]
@@ -977,9 +1022,7 @@ def _trtllm_fp4_block_scale_records(a):
     topk_group = a["topk_group"]
     if activation_type >= ActivationType.InvalidType:  # TRT-LLM's launcher's range
         raise ValueError(f"Invalid activation type: {activation_type}")
-    _check_records_device(
-        hidden_states, routing_logits, routing_bias, routing_replay_out
-    )
+    _check_sm80_device(hidden_states, routing_logits, routing_bias, routing_replay_out)
     if routing_logits.shape != (hidden_states.shape[0], num_experts) or (
         routing_bias is not None
         and (routing_bias.shape, routing_bias.dtype)
@@ -989,7 +1032,7 @@ def _trtllm_fp4_block_scale_records(a):
             "routing_logits must be [num_tokens, num_experts], routing_bias BF16 or FP32 "
             "[num_experts]."
         )
-    # Records look each slot's expert up as they route, unless the ids are replayed,
+    # The SM80 kernels look each slot's expert up as they route, unless the ids are replayed,
     # local to an EP rank (fewer local experts than routed) or returned unfinalized.
     gather = (
         routing_replay_out is not None
@@ -1001,13 +1044,13 @@ def _trtllm_fp4_block_scale_records(a):
         routing_logits, routing_bias, routing_method_type, top_k, n_group, topk_group,
         routed_scaling_factor, norm_topk_prob, enable_pdl, _nfse, bool(gather),
     )  # fmt: skip
-    res = _trtllm_fp4_records_moe(a, ids, weights, *slot_experts)
+    res = _trtllm_fp4_sm80_moe(a, ids, weights, *slot_experts)
     if routing_replay_out is not None:  # a call that runs
         routing_replay_out[: ids.shape[0]].copy_(ids[:, :top_k])
     return res
 
 
-def _trtllm_fp4_block_scale_routed_records(a):
+def _trtllm_fp4_block_scale_routed_sm80(a):
     _nfse = a["_nfse"]
     activation_type = a["activation_type"]
     hidden_states = a["hidden_states"]
@@ -1033,4 +1076,4 @@ def _trtllm_fp4_block_scale_routed_records(a):
         shared = (shared + num_experts).to(ids.dtype).expand(ids.shape[0], -1)
         ids = torch.cat((ids, shared), 1)
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
-    return _trtllm_fp4_records_moe(a, ids, weights)
+    return _trtllm_fp4_sm80_moe(a, ids, weights)

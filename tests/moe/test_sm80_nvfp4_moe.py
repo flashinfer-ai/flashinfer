@@ -1,5 +1,5 @@
-"""FP4 MoE below SM100 (SM80 to SM90) on the records of prepare_records_nvfp4_weights and
-prepare_records_mxfp4_weights: the flat APIs (cutlass, TRT-LLM routed and from logits,
+"""FP4 MoE below SM100 (SM80 to SM90) on the packed weights of prepare_sm80_nvfp4_weights and
+prepare_sm80_mxfp4_weights: the flat APIs (cutlass, TRT-LLM routed and from logits,
 CuTe-DSL) against a dequantized reference and against each other."""
 
 from functools import partial
@@ -11,8 +11,8 @@ import torch.nn.functional as F
 import flashinfer
 from flashinfer import SfLayout
 from flashinfer import fused_moe as fm
-from flashinfer.fused_moe.records_moe_sm8x import _records_moe
-from flashinfer.fused_moe.records_prepare_sm8x import W4A16_SM80_TACTICS
+from flashinfer.fused_moe.w4a16_moe_sm80 import _sm80_moe
+from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
 from flashinfer.quantization.nvfp4_quantization_utils import (
     NVFP44Over6Config,
     nvfp4_4over6_cache_key,
@@ -24,7 +24,7 @@ from tests.quantization.test_helpers.utils_fp4 import cast_from_fp4
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or get_compute_capability(torch.device("cuda"))[0] not in (8, 9),
-    reason="records NVFP4 MoE runs on SM80 to SM90",
+    reason="SM80 NVFP4 MoE runs on SM80 to SM90",
 )
 
 E, H, I, K = 8, 512, 256, 2
@@ -43,33 +43,33 @@ def _fp4(codes, sf, scale):
     return cast_from_fp4(codes) * sf8 * scale
 
 
-def _quant(x, gs, recipe=None):
+def _quant(x, gs, nvfp4_4over6_config=None):
     """NVFP4 codes, linear E4M3 scales (uint8) and the dequantized x, under gs [1]."""
     codes, sf = flashinfer.fp4_quantize(
-        x, gs, 16, is_sf_swizzled_layout=False, nvfp4_4over6=recipe
+        x, gs, 16, is_sf_swizzled_layout=False, nvfp4_4over6=nvfp4_4over6_config
     )
     codes, sf = codes.view(torch.uint8), sf.view(torch.uint8).reshape(len(x), -1)
     return codes, sf, _fp4(codes, sf, 1) / gs
 
 
-def _base(recipe=None):
+def _base(nvfp4_4over6_config=None):
     """The per-token base inverse scale (FP32 [1]) of the recipe."""
-    return torch.tensor([nvfp4_per_token_scale_inv(recipe)], device="cuda")
+    return torch.tensor([nvfp4_per_token_scale_inv(nvfp4_4over6_config)], device="cuda")
 
 
-def _quant_pt(x, recipe=None):
+def _quant_pt(x, nvfp4_4over6_config=None):
     """Per token (the CUDA quantizer): codes, scales, token scales, dequantized x."""
     codes, sf, s = flashinfer.nvfp4_quantize(
-        x, _base(recipe), SfLayout.layout_linear, backend="cuda",
-        per_token_activation=True, nvfp4_4over6=recipe,
+        x, _base(nvfp4_4over6_config), SfLayout.layout_linear, backend="cuda",
+        per_token_activation=True, nvfp4_4over6=nvfp4_4over6_config,
     )  # fmt: skip
     codes, sf = codes.view(torch.uint8), sf.view(torch.uint8).reshape(len(x), -1)
     return codes, sf, s, _fp4(codes, sf, s[:, None])
 
 
 def _prep_mx(w1, s1, w2, s2, act):
-    """The records of MXFP4 weights, as r1, w1_g, r2 and w2_g."""
-    rec = fm.prepare_records_mxfp4_weights(
+    """The packed weights of MXFP4 weights, as r1, w1_g, r2 and w2_g."""
+    rec = fm.prepare_sm80_mxfp4_weights(
         w1, s1, w2, s2, activation_type=act, num_local_experts=len(w1),
         hidden_size=H, intermediate_size=I,
     )  # fmt: skip
@@ -78,7 +78,7 @@ def _prep_mx(w1, s1, w2, s2, act):
 
 def _model(gated, mx=False, experts=E):
     """Random weights as NVFP4 (one global scale per expert) or MXFP4 (E8M0 scales),
-    their dequantization and records."""
+    their dequantization and packed weights."""
     torch.manual_seed(0)
     act = fm.ActivationType.Swiglu if gated else fm.ActivationType.Relu2
     m, u8 = {"act": act, "gated": gated}, {"dtype": torch.uint8, "device": "cuda"}
@@ -98,7 +98,7 @@ def _model(gated, mx=False, experts=E):
         m.update(_prep_mx(m["w1"], m["w1_sf"], m["w2"], m["w2_sf"], act))
     else:
         f8 = torch.float8_e4m3fn
-        rec = fm.prepare_records_nvfp4_weights(
+        rec = fm.prepare_sm80_nvfp4_weights(
             m["w1"], m["w1_sf"].view(f8), m["w1_g"], m["w2"], m["w2_sf"].view(f8),
             m["w2_g"], activation_type=act, num_local_experts=experts,
             hidden_size=H, intermediate_size=I,
@@ -199,22 +199,24 @@ def test_w4a16(gated, tokens):
     _eq(_cute16(m, x, ids, weights), out)
 
 
-@pytest.mark.parametrize("recipe", RECIPES, ids=nvfp4_4over6_cache_key)
+@pytest.mark.parametrize("nvfp4_4over6_config", RECIPES, ids=nvfp4_4over6_cache_key)
 @pytest.mark.parametrize("gated", [True, False])
 @pytest.mark.parametrize("tokens", TOKENS)
-def test_w4a4(recipe, gated, tokens):
+def test_w4a4(nvfp4_4over6_config, gated, tokens):
     """BF16 input quantized inside and NVFP4 codes (linear and 128x4 scales) agree. The
-    4over6 recipe is cutlass's (TRT-LLM's and CuTe-DSL's are per token)."""
+    4over6 config is cutlass's (TRT-LLM's and CuTe-DSL's are per token)."""
     m = _model(gated)
     x, ids, weights = _inputs(tokens)
-    a1, a2 = _a12(x, recipe.e4m3_max if recipe else 448)
-    codes, sf, xr = _quant(x, a1, recipe)
-    ref = _reference(m, xr, ids, weights, lambda a: _quant(a, a2, recipe)[2])
+    a1, a2 = _a12(x, nvfp4_4over6_config.e4m3_max if nvfp4_4over6_config else 448)
+    codes, sf, xr = _quant(x, a1, nvfp4_4over6_config)
+    ref = _reference(
+        m, xr, ids, weights, lambda a: _quant(a, a2, nvfp4_4over6_config)[2]
+    )
     al1, al2 = m["w1_g"] / a1, m["w2_g"] / a2
     scales = [a1, m["r1"], al1, a2, m["r2"], al2]
-    out = _cutlass(m, x, ids, weights, scales, nvfp4_4over6=recipe)
+    out = _cutlass(m, x, ids, weights, scales, nvfp4_4over6=nvfp4_4over6_config)
     _close(out, ref)
-    if recipe:  # the recipe reached the kernel
+    if nvfp4_4over6_config:  # the recipe reached the kernel
         assert not torch.equal(_cutlass(m, x, ids, weights, scales), out)
         return
     swizzled = flashinfer.fp4_quantize(x, a1, 16)[1].view(torch.uint8)
@@ -227,45 +229,47 @@ def test_w4a4(recipe, gated, tokens):
     _eq(_cute(m, codes, sf.unsqueeze(-1), ids, weights, al1, a2, al2), out)
 
 
-@pytest.mark.parametrize("recipe", RECIPES, ids=nvfp4_4over6_cache_key)
+@pytest.mark.parametrize("nvfp4_4over6_config", RECIPES, ids=nvfp4_4over6_cache_key)
 @pytest.mark.parametrize("gated", [True, False])
 @pytest.mark.parametrize("tokens", TOKENS)
-def test_per_token(recipe, gated, tokens):
+def test_per_token(nvfp4_4over6_config, gated, tokens):
     """Per token: TRT-LLM NVFP4 codes, TRT-LLM BF16 (writing the token scales) and CuTe-DSL
     agree, GEMM2 quantizing its rows under the recipe's base inverse scale (SM100's scalars:
     gated output1_scale_scalar the gate's, else ones)."""
     m = _model(gated)
     x, ids, weights = _inputs(tokens)
-    codes, sf, s, xr = _quant_pt(x, recipe)
-    ref = _reference(m, xr, ids, weights, lambda a: _quant_pt(a, recipe)[3])
+    codes, sf, s, xr = _quant_pt(x, nvfp4_4over6_config)
+    ref = _reference(
+        m, xr, ids, weights, lambda a: _quant_pt(a, nvfp4_4over6_config)[3]
+    )
     g1, g2, base, sf8 = (
         m["w1_g"],
         m["w2_g"],
-        _base(recipe),
+        _base(nvfp4_4over6_config),
         sf.view(torch.float8_e4m3fn),
     )
     args = (ids, weights, g1 if gated else torch.ones(E, device="cuda"), g1, g2)
-    kw = {"per_token_scale": s, "nvfp4_4over6": recipe}
+    kw = {"per_token_scale": s, "nvfp4_4over6": nvfp4_4over6_config}
     out = _trt(m, codes, sf8, *args, **kw)
     _close(out, ref)
     written = torch.empty_like(s)
     _eq(_trt(m, x, base, *args, **{**kw, "per_token_scale": written}), out)
     _eq(written, s)
     _eq(_cute(m, codes, sf.unsqueeze(-1), ids, weights, g1, base, g2, **kw), out)
-    if recipe:  # the recipe reached the kernels
+    if nvfp4_4over6_config:  # the recipe reached the kernels
         assert not torch.equal(_trt(m, codes, sf8, *args, per_token_scale=s), out)
 
 
 @pytest.mark.parametrize("gated", [True, False])
 def test_tactics(gated):
-    """Every records tactic of the kernel."""
+    """Every SM80 W4A16 tactic."""
     m = _model(gated)
     x, ids, weights = _inputs(300)
     ref = _reference(m, x.float(), ids, weights, lambda a: a.float())
     for tactic in W4A16_SM80_TACTICS:
         out = x.new_empty(300, H)
         inputs = [x, ids, weights, m["r1"], m["w1_g"], m["r2"], m["w2_g"], out]
-        _records_moe(inputs, I, gated, 8192, tactic)
+        _sm80_moe(inputs, I, gated, 8192, tactic)
         _close(out, ref)
 
 
@@ -311,7 +315,7 @@ def test_alltoall():
 
 @pytest.mark.parametrize("gated", [True, False])
 def test_valid_sizes(gated):
-    """Hidden states, biases and LoRA delta padded past the records' valid sizes, as on
+    """Hidden states, biases and LoRA delta padded past the packed weights' valid sizes, as on
     SM100: the output and the (zero-padded) activation are the unpadded run's."""
     m = _model(gated)
     tokens, hp, ip, g = 37, H + 128, I + 64, 2 if gated else 1
@@ -343,7 +347,7 @@ def test_valid_sizes(gated):
 @pytest.mark.parametrize("width", [H - 128, H - 2])
 def test_narrow_output(width):
     """Without valid sizes a narrower TRT-LLM output receives the leading columns, as on
-    SM100. An output on another device, an output, input or record one off 16 B, a
+    SM100. An output on another device, an output, input or packed weight one off 16 B, a
     CuTe-DSL output of other rows or type and routing of other shapes (CuTe-DSL, TRT-LLM,
     cutlass) are refused."""
     m = _model(True)
@@ -360,10 +364,14 @@ def test_narrow_output(width):
     for bad in (buf.cpu(), buf[:, :width].cpu()):  # full width or narrower
         with pytest.raises(ValueError, match="input's device"):
             _trt(*args, output=bad)
-    with pytest.raises(RuntimeError, match="act and records must be 16 B aligned"):
+    with pytest.raises(
+        RuntimeError, match="act and packed weights must be 16 B aligned"
+    ):
         _trt(m, off.copy_(x), *args[2:])
     r1 = m["r1"].new_empty(m["r1"].numel() + 1)[1:].view(m["r1"].shape).copy_(m["r1"])
-    with pytest.raises(RuntimeError, match="act and records must be 16 B aligned"):
+    with pytest.raises(
+        RuntimeError, match="act and packed weights must be 16 B aligned"
+    ):
         _trt({**m, "r1": r1}, *args[1:])
     with pytest.raises(ValueError, match="num_tokens, top_k"):
         _trt(m, x, None, ids[1:], weights[1:], *args[5:])
@@ -407,7 +415,7 @@ def test_fc2_input_out():
         y[ids == e] = rows[ids == e] @ m["w2_deq"][e].T
     _close(out, (y * weights[..., None]).sum(1), 1e-2)
     bad = [t.clone().fill_(9) for t in fo]
-    with pytest.raises(ValueError, match="BF16 or FP16"):  # the records' check
+    with pytest.raises(ValueError, match="BF16 or FP16"):  # the SM80 kernels' check
         run(bad, output=torch.empty(tokens, H, device="cuda"))
     with pytest.raises(ValueError, match="alphas FP32"):  # GEMM1's, before the zeroing
         run(bad, m["w1_g"][:half].half())
@@ -529,7 +537,7 @@ def test_mxfp4(gated, tokens):
     m = _model(gated, mx=True)
     x, ids, weights = _inputs(tokens)
     codes, sf, xr = _mxfp8(x)
-    # Records' GEMM1 applies the activation to its FP32 accumulator and rounds that to BF16.
+    # The SM80 GEMM1 applies the activation to its FP32 accumulator and rounds that to BF16.
     ref = _reference(m, xr, ids, weights, lambda a: _mxfp8(a)[2], gemm1_bf16=False)
     x8, scales = codes.view(torch.float8_e4m3fn), _scales(m)
     g1, g2 = m["w1_g"], m["w2_g"]

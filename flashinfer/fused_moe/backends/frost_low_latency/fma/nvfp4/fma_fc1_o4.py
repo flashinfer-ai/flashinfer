@@ -8,7 +8,7 @@ from cutlass import cute, utils
 from flashinfer.cute_dsl.fp4_common import (
     cvt_e2m1x8_f32,
     cvt_f32_to_e4m3,
-    cvt_e4m3_byte_to,
+    cvt_e4m3_byte_to_dtype,
     cvt_e4m3_to_f32_via_f16,
     rcp_approx_ftz,
     fdiv_rn,
@@ -100,22 +100,22 @@ def _kernel(
                     xs_bits = x_scale[token, sc]
                 else:
                     xs_bits = x_scale[0, (sc // 4) * 512 + token * 16 + sc % 4]
-                xs = cvt_e4m3_byte_to(xs_bits, cutlass.Float32)
+                xs = cvt_e4m3_byte_to_dtype(xs_bits, cutlass.Float32)
                 sf = row_scale_base + lane_scale_base + lane_group * 4096
                 plane = expert * sf_expert_stride + sf
                 gate_plane = sf_gate_stride + plane
-                su0 = cvt_e4m3_byte_to(ws8[plane], cutlass.Float32)
+                su0 = cvt_e4m3_byte_to_dtype(ws8[plane], cutlass.Float32)
                 if cutlass.const_expr(gated):
-                    sg0 = cvt_e4m3_byte_to(ws8[gate_plane], cutlass.Float32)
-                su1 = cvt_e4m3_byte_to(ws8[plane + 16], cutlass.Float32)
+                    sg0 = cvt_e4m3_byte_to_dtype(ws8[gate_plane], cutlass.Float32)
+                su1 = cvt_e4m3_byte_to_dtype(ws8[plane + 16], cutlass.Float32)
                 if cutlass.const_expr(gated):
-                    sg1 = cvt_e4m3_byte_to(ws8[gate_plane + 16], cutlass.Float32)
-                su2 = cvt_e4m3_byte_to(ws8[plane + 32], cutlass.Float32)
+                    sg1 = cvt_e4m3_byte_to_dtype(ws8[gate_plane + 16], cutlass.Float32)
+                su2 = cvt_e4m3_byte_to_dtype(ws8[plane + 32], cutlass.Float32)
                 if cutlass.const_expr(gated):
-                    sg2 = cvt_e4m3_byte_to(ws8[gate_plane + 32], cutlass.Float32)
-                su3 = cvt_e4m3_byte_to(ws8[plane + 48], cutlass.Float32)
+                    sg2 = cvt_e4m3_byte_to_dtype(ws8[gate_plane + 32], cutlass.Float32)
+                su3 = cvt_e4m3_byte_to_dtype(ws8[plane + 48], cutlass.Float32)
                 if cutlass.const_expr(gated):
-                    sg3 = cvt_e4m3_byte_to(ws8[gate_plane + 48], cutlass.Float32)
+                    sg3 = cvt_e4m3_byte_to_dtype(ws8[gate_plane + 48], cutlass.Float32)
 
                 gu0 = cutlass.vector.full((4,), 0.0, dtype=cutlass.Float16)
                 gg0 = cutlass.vector.full((4,), 0.0, dtype=cutlass.Float16)

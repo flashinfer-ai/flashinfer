@@ -10,7 +10,7 @@ from cutlass._mlir.dialects import vector
 from cutlass import cute, utils
 from cutlass._mlir.dialects import llvm
 from flashinfer.cute_dsl.fp4_common import (
-    cvt_e4m3_byte_to,
+    cvt_e4m3_byte_to_dtype,
     fp4_decode_2,
     target_arch,
 )
@@ -114,7 +114,7 @@ def _kernel(
         for group in range((C + 31) // 32):
             sc = lane + group * 32
             if sc < C:
-                sx = cvt_e4m3_byte_to(
+                sx = cvt_e4m3_byte_to_dtype(
                     smid[route * 128 * C + (sc // 4) * 512 + sc % 4], cutlass.Float32
                 )
                 sfidx = (
@@ -126,16 +126,16 @@ def _kernel(
                     + sc % 4
                 )
                 xv = x64[route * C + sc]
-                sw0 = cvt_e4m3_byte_to(ws[sfidx + 0], cutlass.Float32)
+                sw0 = cvt_e4m3_byte_to_dtype(ws[sfidx + 0], cutlass.Float32)
                 w0 = w64[(expert * H + row + 0) * C + sc]
                 g0 = cutlass.vector.full((4,), 0.0, dtype=cutlass.Float16)
-                sw1 = cvt_e4m3_byte_to(ws[sfidx + 16], cutlass.Float32)
+                sw1 = cvt_e4m3_byte_to_dtype(ws[sfidx + 16], cutlass.Float32)
                 w1 = w64[(expert * H + row + 1) * C + sc]
                 g1 = cutlass.vector.full((4,), 0.0, dtype=cutlass.Float16)
-                sw2 = cvt_e4m3_byte_to(ws[sfidx + 32], cutlass.Float32)
+                sw2 = cvt_e4m3_byte_to_dtype(ws[sfidx + 32], cutlass.Float32)
                 w2 = w64[(expert * H + row + 2) * C + sc]
                 g2 = cutlass.vector.full((4,), 0.0, dtype=cutlass.Float16)
-                sw3 = cvt_e4m3_byte_to(ws[sfidx + 48], cutlass.Float32)
+                sw3 = cvt_e4m3_byte_to_dtype(ws[sfidx + 48], cutlass.Float32)
                 w3 = w64[(expert * H + row + 3) * C + sc]
                 g3 = cutlass.vector.full((4,), 0.0, dtype=cutlass.Float16)
                 for b in range(4):

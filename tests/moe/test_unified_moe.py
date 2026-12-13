@@ -4731,8 +4731,8 @@ class TestFusedSharedExpertsBackendGating:
         assert supporting == {
             "ColonelsRunnerBF16",
             "ColonelsRunnerFP8",
-            "RecordsMxfp4Runner",
-            "RecordsNvfp4Runner",
+            "Sm80Mxfp4Runner",
+            "Sm80Nvfp4Runner",
             "TrtllmFp4RoutedRunner",
             "TrtllmFp8BlockRunner",
         }, (

@@ -18,7 +18,11 @@ from cutlass._mlir.dialects import llvm
 # Each replacement is exact for every input and follows the hardware cvt:
 # ties-to-even, satfinite, NaN -> +6 (E2M1) and 0x7F (E4M3).
 
-_SW_REGS = ".reg .b32 sw_b, sw_m, sw_t, sw_s, sw_lo, sw_hi;\n.reg .f32 sw_f;\n.reg .pred sw_p;\n"
+_SOFTWARE_CVT_REGS = (
+    ".reg .b32 sw_b, sw_m, sw_t, sw_s, sw_lo, sw_hi;\n"
+    ".reg .f32 sw_f;\n"
+    ".reg .pred sw_p;\n"
+)
 # E2M1 midpoints as float bits; a tie rounds toward the even code.
 _E2M1_STEPS = (
     ("gt", 0x3E800000), ("ge", 0x3F400000), ("gt", 0x3FA00000), ("ge", 0x3FE00000),
@@ -26,7 +30,7 @@ _E2M1_STEPS = (
 )  # fmt: skip
 
 
-def _sw_e2m1(src: str, dst: str) -> str:
+def _software_e2m1(src: str, dst: str) -> str:
     steps = "".join(
         f"set.{op}.u32.u32 sw_t, sw_m, {t:#010x};\nsub.u32 {dst}, {dst}, sw_t;\n"
         for op, t in _E2M1_STEPS
@@ -39,7 +43,7 @@ def _sw_e2m1(src: str, dst: str) -> str:
     )
 
 
-def _sw_e4m3(src: str, dst: str) -> str:
+def _software_e4m3(src: str, dst: str) -> str:
     # Normal range: round the f32 bits to 3 mantissa bits. Below 2^-6: rint(|x| * 2^9).
     return (
         f"mov.b32 sw_b, {src};\nand.b32 sw_m, sw_b, 0x7FFFFFFF;\n"
@@ -53,16 +57,17 @@ def _sw_e4m3(src: str, dst: str) -> str:
     )
 
 
-def _sw_pair(conv, d: str, a: str, b: str, width: int, cvt_dst: str) -> str:
+def _software_pair(conv, d: str, a: str, b: str, width: int, cvt_dst: str) -> str:
     # cvt.*x2.f32 d, a, b puts a in the upper half and b in the lower half.
     return (
-        f"{{\n{_SW_REGS}{conv(b, 'sw_lo')}{conv(a, 'sw_hi')}shl.b32 sw_hi, sw_hi, {width};\n"
+        f"{{\n{_SOFTWARE_CVT_REGS}{conv(b, 'sw_lo')}{conv(a, 'sw_hi')}"
+        f"shl.b32 sw_hi, sw_hi, {width};\n"
         f"or.b32 sw_lo, sw_lo, sw_hi;\ncvt.{cvt_dst}.u32 {d}, sw_lo;\n}}"
     )
 
 
 # The f16 high byte of each E2M1 magnitude comes from a prmt table; low bytes are 0.
-_SW_E2M1X2_TO_F16X2 = (
+_SOFTWARE_E2M1X2_TO_F16X2 = (
     r"{\n.reg .b32 sw_x, sw_a, sw_c, sw_g, sw_l0, sw_l1;\n"
     r"cvt.u32.u8 sw_x, \2;\nand.b32 sw_a, sw_x, 7;\nshl.b32 sw_a, sw_a, 4;\n"
     r"and.b32 sw_c, sw_x, 0x70;\nshl.b32 sw_c, sw_c, 8;\nor.b32 sw_a, sw_a, sw_c;\n"
@@ -72,7 +77,7 @@ _SW_E2M1X2_TO_F16X2 = (
     r"or.b32 \1, sw_a, sw_g;\n}"
 )
 # E4M3 bits shifted into f16 read as value * 2^-8, subnormals included; scale by 256.
-_SW_E4M3X2_TO_F16X2 = (
+_SOFTWARE_E4M3X2_TO_F16X2 = (
     r"{\n.reg .b32 sw_x, sw_a, sw_c, sw_g, sw_k;\n.reg .pred sw_p;\n"
     r"cvt.u32.u16 sw_x, \2;\nand.b32 sw_a, sw_x, 0x7F7F;\nshl.b32 sw_c, sw_a, 8;\n"
     r"or.b32 sw_a, sw_a, sw_c;\nand.b32 sw_a, sw_a, 0x7F007F;\nshl.b32 sw_a, sw_a, 7;\n"
@@ -87,13 +92,13 @@ _SW_E4M3X2_TO_F16X2 = (
 )
 _OP = r"([^\s,;]+)"
 # (first target with the instruction, pattern, software replacement)
-_SW_RULES = (
+_SOFTWARE_CVT_RULES = (
     ((10, 0), rf"cvt\.rn\.satfinite\.e2m1x2\.f32\s+{_OP},\s*{_OP},\s*{_OP};",
-     _sw_pair(_sw_e2m1, r"\1", r"\2", r"\3", 4, "u8")),
-    ((10, 0), rf"cvt\.rn\.f16x2\.e2m1x2\s+{_OP},\s*{_OP};", _SW_E2M1X2_TO_F16X2),
+     _software_pair(_software_e2m1, r"\1", r"\2", r"\3", 4, "u8")),
+    ((10, 0), rf"cvt\.rn\.f16x2\.e2m1x2\s+{_OP},\s*{_OP};", _SOFTWARE_E2M1X2_TO_F16X2),
     ((8, 9), rf"cvt\.rn\.satfinite\.e4m3x2\.f32\s+{_OP},\s*{_OP},\s*{_OP};",
-     _sw_pair(_sw_e4m3, r"\1", r"\2", r"\3", 8, "u16")),
-    ((8, 9), rf"cvt(?:\.rn)?\.f16x2\.e4m3x2\s+{_OP},\s*{_OP};", _SW_E4M3X2_TO_F16X2),
+     _software_pair(_software_e4m3, r"\1", r"\2", r"\3", 8, "u16")),
+    ((8, 9), rf"cvt(?:\.rn)?\.f16x2\.e4m3x2\s+{_OP},\s*{_OP};", _SOFTWARE_E4M3X2_TO_F16X2),
     ((9, 0), rf"mul(?:\.rn)?\.bf16x2\s+{_OP},\s*{_OP},\s*{_OP};",
      r"{\n.reg .b32 sw_z;\nmov.b32 sw_z, 0x80008000;\nfma.rn.bf16x2 \1, \2, \3, sw_z;\n}"),
     ((10, 0), r"ld\.global\.v8\.u32\s+\{((?:[^,}]*,){3}[^,}]*),([^}]*)\},\s*\[([^\]]+)\];",
@@ -109,7 +114,7 @@ def target_arch():
 def target_inline_asm(res, operands, asm: str, constraints: str, **kwargs):
     """``llvm.inline_asm`` with the conversions above lowered for the traced target."""
     arch = target_arch()
-    for first, pattern, replace in _SW_RULES:
+    for first, pattern, replace in _SOFTWARE_CVT_RULES:
         if arch < first:
             asm = re.sub(pattern, replace, asm)
     return llvm.inline_asm(res, operands, asm, constraints, **kwargs)

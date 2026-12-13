@@ -53,9 +53,9 @@ def check_native_bf16_fp4(
     # explicit until the caller can describe which representation it owns.
     if backend == "auto":
         return False
-    from ...fp4_dense_sm8x import sm8x_records_nk
+    from ...fp4_dense_sm8x import sm8x_prepared_weight_shape
 
-    nk = sm8x_records_nk(a, b, b_descale, alpha, block_size)
+    nk = sm8x_prepared_weight_shape(a, b, b_descale, alpha, block_size)
     n, k = nk if nk is not None else check_weights(b, b_descale, alpha, block_size)
     if (
         a.ndim != 2

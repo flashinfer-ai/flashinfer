@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental SM89 NVFP4 x NVFP4 dense GEMM on the FP8 tensor cores (``csrc/fp4_dense_sm89.cu``).
 
-Explicit opt-in only; ``mm_fp4`` and its operand contract are unchanged. ``prepare_mm_fp4_sm89``
-turns ``mm_fp4``'s weight operands (``b`` the ``[K/2, N]`` transpose of the ``[N, K/2]`` NVFP4
-weight, ``b_descale`` its 128x4-swizzled UE4M3 scales) into the kernel's tiled layout, which
-replaces them: ``mm_fp4_sm89_prepared`` takes it for every M, with ``mm_fp4``'s activation
-operands as ``fp4_quantize`` writes them (128x4-swizzled scales).
+Explicit opt-in only; ``mm_fp4`` and its operand contract are unchanged.
+``sm89_prepare_fp4_weights`` turns ``mm_fp4``'s weight operands (``b`` the ``[K/2, N]`` transpose of
+the ``[N, K/2]`` NVFP4 weight, ``b_descale`` its 128x4-swizzled UE4M3 scales) into the kernel's
+tiled layout, which replaces them: ``sm89_mm_fp4`` takes it for every M, with ``mm_fp4``'s
+activation operands as ``fp4_quantize`` writes them (128x4-swizzled scales).
 """
 
 import functools
@@ -15,9 +15,9 @@ from typing import NamedTuple, Optional
 import torch
 
 from ..jit.gemm.core import (
-    gen_fp4_dense_sm89_a8_module,
+    gen_fp4_dense_sm89_quantize_a_fp8_module,
     gen_fp4_dense_sm89_module,
-    gen_fp4_dense_sm89_q46_module,
+    gen_fp4_dense_sm89_quantize_a_module,
 )
 from ..quantization.nvfp4_quantization_utils import NVFP44Over6Config, env_flag_enabled
 from ..utils import get_compute_capability
@@ -42,13 +42,13 @@ def _module():
 
 
 @functools.cache
-def _a8_module():
-    return gen_fp4_dense_sm89_a8_module().build_and_load()
+def _sm89_quantize_a_fp8_module():
+    return gen_fp4_dense_sm89_quantize_a_fp8_module().build_and_load()
 
 
 @functools.cache
-def _q46_module(recipe: NVFP44Over6Config):
-    return gen_fp4_dense_sm89_q46_module(recipe).build_and_load()
+def _sm89_quantize_a_module(nvfp4_4over6_config: NVFP44Over6Config):
+    return gen_fp4_dense_sm89_quantize_a_module(nvfp4_4over6_config).build_and_load()
 
 
 def _check_device(t: torch.Tensor) -> None:
@@ -56,7 +56,7 @@ def _check_device(t: torch.Tensor) -> None:
         raise RuntimeError("the SM89 FP4 GEMM runs on SM89 devices only")
 
 
-def prepare_mm_fp4_sm89(b: torch.Tensor, b_descale: torch.Tensor) -> Sm89Fp4Weight:
+def sm89_prepare_fp4_weights(b: torch.Tensor, b_descale: torch.Tensor) -> Sm89Fp4Weight:
     """The tiled weight of ``mm_fp4``'s ``b`` ``[K/2, N]`` (uint8 or packed FP4) and its
     128x4-swizzled ``b_descale``; NVFP4 only (16-value blocks), positive N % 128 == 0 and
     K % 64 == 0."""
@@ -83,9 +83,9 @@ def prepare_mm_fp4_sm89(b: torch.Tensor, b_descale: torch.Tensor) -> Sm89Fp4Weig
     return Sm89Fp4Weight(w, w_sf, n, k)
 
 
-def mm_fp4_sm89_counters(device: torch.device) -> torch.Tensor:
-    """Zeroed int32 arrival counts for ``counters=`` of ``mm_fp4_sm89_prepared`` and
-    ``mm_fp4_sm89_bf16a``, enough for any shape and tile on ``device`` (two per resident CTA
+def sm89_mm_fp4_counters(device: torch.device) -> torch.Tensor:
+    """Zeroed int32 arrival counts for ``counters=`` of ``sm89_mm_fp4`` and
+    ``sm89_mm_fp4_quantize_a``, enough for any shape and tile on ``device`` (two per resident CTA
     slot). The caller owns them for one execution context: calls that run strictly one after
     another on one stream, eager or replayed from CUDA graphs captured on that stream (allocate
     before the first capture and keep them for every graph's lifetime). Never share them between
@@ -117,10 +117,10 @@ def _tile(m: int) -> int:
     return 16 if m <= 16 else 32 if m <= 32 else 64 if m <= 64 else 128
 
 
-def mm_fp4_sm89_prepared(
+def sm89_mm_fp4(
     a: torch.Tensor,
     a_descale: torch.Tensor,
-    weight: Sm89Fp4Weight,
+    b: Sm89Fp4Weight,
     alpha: torch.Tensor,
     out: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
@@ -132,28 +132,26 @@ def mm_fp4_sm89_prepared(
     ``workspace``: the current stream's byte buffer for the call's scratch (``mm_fp4``'s
     workspace contract), else the allocator's. ``tile``: the token tile (16, 32, 64, 128),
     by M when None. ``counters``: the execution context's arrival counts
-    (``mm_fp4_sm89_counters``), which spare the per-call zeroing; zeroed in the scratch when
+    (``sm89_mm_fp4_counters``), which spare the per-call zeroing; zeroed in the scratch when
     None."""
     _check_device(a)
-    if a.dim() != 2 or 2 * int(a.shape[1]) != weight.k:
-        raise ValueError(f"a: [M, {weight.k // 2}]; got {tuple(a.shape)}")
+    if a.dim() != 2 or 2 * int(a.shape[1]) != b.k:
+        raise ValueError(f"a: [M, {b.k // 2}]; got {tuple(a.shape)}")
     m = int(a.shape[0])
     if out is None:
-        out = torch.empty((m, weight.n), dtype=torch.bfloat16, device=a.device)
-    elif tuple(out.shape) != (m, weight.n) or out.dtype != torch.bfloat16:
+        out = torch.empty((m, b.n), dtype=torch.bfloat16, device=a.device)
+    elif tuple(out.shape) != (m, b.n) or out.dtype != torch.bfloat16:
         raise ValueError(
-            f"out: bfloat16 {(m, weight.n)}; got {out.dtype} {tuple(out.shape)}"
+            f"out: bfloat16 {(m, b.n)}; got {out.dtype} {tuple(out.shape)}"
         )
     if m == 0:
         return out
-    _check_counters(
-        counters, a, a_descale, weight.w, weight.w_sf, alpha, out, workspace
-    )
-    _module().mm_fp4_prepared(
+    _check_counters(counters, a, a_descale, b.w, b.w_sf, alpha, out, workspace)
+    _module().mm_fp4(
         _bytes(a),
         _bytes(a_descale),
-        weight.w,
-        weight.w_sf,
+        b.w,
+        b.w_sf,
         alpha,
         out,
         _tile(m) if tile is None else tile,
@@ -170,27 +168,29 @@ def _bytes_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a0 < b1 and b0 < a1
 
 
-def mm_fp4_sm89_bf16a(
-    x: torch.Tensor,
-    global_scale: torch.Tensor,
-    weight: Sm89Fp4Weight,
+def sm89_mm_fp4_quantize_a(
+    a: torch.Tensor,
+    a_global_scale: torch.Tensor,
+    b: Sm89Fp4Weight,
     alpha: torch.Tensor,
-    recipe: NVFP44Over6Config,
+    nvfp4_4over6_config: NVFP44Over6Config,
     out: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     counters: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """``mm_fp4_sm89_prepared(*fp4_quantize(x, global_scale, 16, False, True,
-    nvfp4_4over6=recipe), weight, alpha)`` with the quantization in the GEMM's prologue (the
-    16-token tile): ``x`` BF16 ``[M, K]`` contiguous, ``global_scale`` one float32 (not
-    inversed), ``recipe`` a 4over6 recipe. Only the default fast-math quantization is built in:
-    with ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`` (or its ``TRTLLM_`` alias), which
-    fp4_quantize honors, this raises. ``out`` must not overlap ``x``: other CTAs still read
-    ``x`` while one writes its output tile. ``workspace``, ``counters`` as
-    ``mm_fp4_sm89_prepared``."""
-    _check_device(x)
-    if not isinstance(recipe, NVFP44Over6Config):
-        raise TypeError(f"recipe: an NVFP44Over6Config; got {recipe!r}")
+    """``sm89_mm_fp4(*fp4_quantize(a, a_global_scale, 16, False, True,
+    nvfp4_4over6=nvfp4_4over6_config), b, alpha)`` with the quantization in the GEMM's prologue (the
+    16-token tile): ``a`` BF16 ``[M, K]`` contiguous, ``a_global_scale`` one float32 (not
+    inversed), ``nvfp4_4over6_config`` a 4over6 recipe. Only the default fast-math quantization is
+    built in: with ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`` (or its ``TRTLLM_`` alias), which
+    fp4_quantize honors, this raises. ``out`` must not overlap ``a``: other CTAs still read
+    ``a`` while one writes its output tile. ``workspace``, ``counters`` as
+    ``sm89_mm_fp4``."""
+    _check_device(a)
+    if not isinstance(nvfp4_4over6_config, NVFP44Over6Config):
+        raise TypeError(
+            f"nvfp4_4over6_config: an NVFP44Over6Config; got {nvfp4_4over6_config!r}"
+        )
     enabled = [
         name
         for name in (
@@ -201,64 +201,60 @@ def mm_fp4_sm89_bf16a(
     ]
     if enabled:
         raise ValueError(
-            "mm_fp4_sm89_bf16a only implements the default fast-math NVFP4 quantization, "
+            "sm89_mm_fp4_quantize_a only implements the default fast-math NVFP4 quantization, "
             f"but {', '.join(enabled)} is set; quantize with fp4_quantize and call "
-            "mm_fp4_sm89_prepared instead"
+            "sm89_mm_fp4 instead"
         )
-    if x.dim() != 2 or int(x.shape[1]) != weight.k or x.dtype != torch.bfloat16:
-        raise ValueError(f"x: bfloat16 [M, {weight.k}]; got {x.dtype} {tuple(x.shape)}")
-    m = int(x.shape[0])
+    if a.dim() != 2 or int(a.shape[1]) != b.k or a.dtype != torch.bfloat16:
+        raise ValueError(f"a: bfloat16 [M, {b.k}]; got {a.dtype} {tuple(a.shape)}")
+    m = int(a.shape[0])
     if out is None:
-        out = torch.empty((m, weight.n), dtype=torch.bfloat16, device=x.device)
-    elif tuple(out.shape) != (m, weight.n) or out.dtype != torch.bfloat16:
+        out = torch.empty((m, b.n), dtype=torch.bfloat16, device=a.device)
+    elif tuple(out.shape) != (m, b.n) or out.dtype != torch.bfloat16:
         raise ValueError(
-            f"out: bfloat16 {(m, weight.n)}; got {out.dtype} {tuple(out.shape)}"
+            f"out: bfloat16 {(m, b.n)}; got {out.dtype} {tuple(out.shape)}"
         )
-    elif _bytes_overlap(out, x):
-        raise ValueError("out: must not overlap x")
+    elif _bytes_overlap(out, a):
+        raise ValueError("out: must not overlap a")
     if m == 0:
         return out
-    _check_counters(
-        counters, x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
-    )
-    _q46_module(recipe).mm_fp4_prepared_bf16a(
-        x, global_scale, weight.w, weight.w_sf, alpha, out, workspace, counters
+    _check_counters(counters, a, a_global_scale, b.w, b.w_sf, alpha, out, workspace)
+    _sm89_quantize_a_module(nvfp4_4over6_config).mm_fp4_quantize_a(
+        a, a_global_scale, b.w, b.w_sf, alpha, out, workspace, counters
     )
     return out
 
 
-def mm_fp4_sm89_bf16a8(
-    x: torch.Tensor,
-    global_scale: torch.Tensor,
-    weight: Sm89Fp4Weight,
+def sm89_mm_fp4_quantize_a_fp8(
+    a: torch.Tensor,
+    a_global_scale: torch.Tensor,
+    b: Sm89Fp4Weight,
     alpha: torch.Tensor,
     out: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     counters: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Experimental W4A8: ``out`` BF16 ``[M, N]`` = ``(xq @ W^T) * alpha`` with ``xq`` ``x``
+    """Experimental W4A8: ``out`` BF16 ``[M, N]`` = ``(aq @ W^T) * alpha`` with ``aq`` ``a``
     quantized in the GEMM's prologue to FP8 E4M3 values under per-16 UE4M3 block scales and
-    ``global_scale`` (one float32, the A8 encode scale 448 * 448 / amax); ``alpha`` the inverse
+    ``a_global_scale`` (one float32, the A8 encode scale 448 * 448 / amax); ``alpha`` the inverse
     of the activation and weight global scales. ``out``, ``workspace``, ``counters`` as
-    ``mm_fp4_sm89_bf16a``."""
-    _check_device(x)
-    if x.dim() != 2 or int(x.shape[1]) != weight.k or x.dtype != torch.bfloat16:
-        raise ValueError(f"x: bfloat16 [M, {weight.k}]; got {x.dtype} {tuple(x.shape)}")
-    m = int(x.shape[0])
+    ``sm89_mm_fp4_quantize_a``."""
+    _check_device(a)
+    if a.dim() != 2 or int(a.shape[1]) != b.k or a.dtype != torch.bfloat16:
+        raise ValueError(f"a: bfloat16 [M, {b.k}]; got {a.dtype} {tuple(a.shape)}")
+    m = int(a.shape[0])
     if out is None:
-        out = torch.empty((m, weight.n), dtype=torch.bfloat16, device=x.device)
-    elif tuple(out.shape) != (m, weight.n) or out.dtype != torch.bfloat16:
+        out = torch.empty((m, b.n), dtype=torch.bfloat16, device=a.device)
+    elif tuple(out.shape) != (m, b.n) or out.dtype != torch.bfloat16:
         raise ValueError(
-            f"out: bfloat16 {(m, weight.n)}; got {out.dtype} {tuple(out.shape)}"
+            f"out: bfloat16 {(m, b.n)}; got {out.dtype} {tuple(out.shape)}"
         )
-    elif _bytes_overlap(out, x):
-        raise ValueError("out: must not overlap x")
+    elif _bytes_overlap(out, a):
+        raise ValueError("out: must not overlap a")
     if m == 0:
         return out
-    _check_counters(
-        counters, x, global_scale, weight.w, weight.w_sf, alpha, out, workspace
-    )
-    _a8_module().mm_fp4_prepared_bf16a(
-        x, global_scale, weight.w, weight.w_sf, alpha, out, workspace, counters
+    _check_counters(counters, a, a_global_scale, b.w, b.w_sf, alpha, out, workspace)
+    _sm89_quantize_a_fp8_module().mm_fp4_quantize_a(
+        a, a_global_scale, b.w, b.w_sf, alpha, out, workspace, counters
     )
     return out

@@ -494,7 +494,7 @@ struct Nvfp4QuantAndPerTokenScaleLauncher {
           nvfp4QuantAndPerTokenScaleKernel<T, BLOCK_SIZE, SF_LAYOUT, /*CACHE_INPUT*/ false,
                                            DisableFP4QuantFastMathTag::value, NVFP4ConfigTag>,
           grid, block, smem_size, stream, m, n, input, globalScaleInv, expandedIdxToPermutedIdx,
-#if defined(FLASHINFER_FP4_SW_CVT)
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT)
           weightOutput, scaleOutput, perTokenScaleOutput, globalScaleInvPtr);
 #else
           weightOutput, scaleOutput, perTokenScaleOutput);
@@ -539,7 +539,7 @@ void invokeNvfp4QuantAndPerTokenScale(uint32_t m, uint32_t n, T const* input, fl
                                       float const* globalScaleInvPtr) {
   // Kernel packs 16 values per thread via PackedVec load/store.
   TLLM_CHECK_WITH_INFO(n % 16 == 0, "n must be a multiple of 16 for NVFP4 quantization");
-#if defined(FLASHINFER_FP4_SW_CVT)
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT)
   TLLM_CHECK(!(globalScaleInvPtr && std::is_same_v<T, float>));  // Only fp16/bf16 kernels read it.
 #else
   TLLM_CHECK(!globalScaleInvPtr);
@@ -1077,7 +1077,7 @@ void invokeSiluAndMulNVFP4Quantization(void* output, void* output_scale, void* i
   while (grid.x <= multiProcessorCount && block.x > 64) {
     grid.x *= 2;
     block.x = (block.x + 1) / 2;
-#if defined(FLASHINFER_FP4_SW_CVT)
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT)
     block.x += block.x % 2;  // below SM100 two lanes share each scale: keep them in one block
 #endif
   }

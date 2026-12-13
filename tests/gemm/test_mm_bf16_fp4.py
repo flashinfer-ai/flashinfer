@@ -175,7 +175,7 @@ def _uses_exact_w4a16_reference(backend, device):
             return True
         elif capability in ((11, 0), (12, 0), (12, 1)) or capability[0] == 8:
             # These kernels can select split-K/GEMV and have separate layouts; SM8x
-            # runs the W4A16 records GEMM (torch reference, tolerance compare).
+            # runs the SM80 W4A16 GEMM (torch reference, tolerance compare).
             return False
         else:
             raise ValueError(f"Unsupported cute-dsl compute capability {capability}")

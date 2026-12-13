@@ -110,13 +110,14 @@ inline __device__ void quantizeAndStore(QuantT* dstPtr, uint4 vec, T const clamp
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // FP4/MXFP8 Conversion Functions
 
-#if defined(FLASHINFER_FP4_SW_CVT)
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT)
 // cvt.rn.satfinite.e2m1x2.f32 for one value: ties-to-even against the E2M1 midpoints, NaN -> +6.
 // The bits test the magnitude: >= 1.75, then >= 3.5 or 0.75, then > 5, 2.5, 1.25 or 0.25.
 __device__ __forceinline__ uint32_t fp32_to_e2m1_sw(float x) {
   uint32_t const bits = __float_as_uint(x);
   uint32_t const mag = bits & 0x7FFFFFFFu;
-#if defined(FLASHINFER_FP4_SW_CVT_FFMA)  // FMA-based code; opt-in per module (records)
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT_FFMA)  // FMA-based code; opt-in per module (the SM80 W4A16
+                                               // modules)
   uint32_t const lowc =
       __float_as_uint(__fmaf_rn(__uint_as_float(mag), 2.f, 8388608.f)) - 0x4B000000u;
   uint32_t const q = ((mag + 0x1FFFFFu + (mag >> 22 & 1u)) >> 22) - 252u;
@@ -186,7 +187,7 @@ inline __device__ uint32_t fp32_vec_to_e2m1(float (&array)[8]) {
       : "f"(array[0]), "f"(array[1]), "f"(array[2]), "f"(array[3]), "f"(array[4]), "f"(array[5]),
         "f"(array[6]), "f"(array[7]));
   return val;
-#elif defined(FLASHINFER_FP4_SW_CVT)
+#elif defined(FLASHINFER_FP4_SOFTWARE_CVT)
   uint32_t val = 0;
 #pragma unroll
   for (int i = 0; i < 8; ++i) val |= fp32_to_e2m1_sw(array[i]) << (4 * i);
@@ -217,7 +218,7 @@ inline __device__ uint32_t fp32_vec_to_e2m1(float2 (&array)[4]) {
       : "f"(array[0].x), "f"(array[0].y), "f"(array[1].x), "f"(array[1].y), "f"(array[2].x),
         "f"(array[2].y), "f"(array[3].x), "f"(array[3].y));
   return val;
-#elif defined(FLASHINFER_FP4_SW_CVT)
+#elif defined(FLASHINFER_FP4_SOFTWARE_CVT)
   uint32_t val = 0;
 #pragma unroll
   for (int i = 0; i < 4; ++i)
@@ -263,7 +264,7 @@ inline __device__ uint64_t fp32_vec_to_e2m1(float2 (&array)[8]) {
         "f"(array[5].x), "f"(array[5].y), "f"(array[6].x), "f"(array[6].y), "f"(array[7].x),
         "f"(array[7].y));
   return val;
-#elif defined(FLASHINFER_FP4_SW_CVT)
+#elif defined(FLASHINFER_FP4_SOFTWARE_CVT)
   return fp32_vec_to_e2m1(reinterpret_cast<float2(&)[4]>(array[0])) |
          uint64_t(fp32_vec_to_e2m1(reinterpret_cast<float2(&)[4]>(array[4]))) << 32;
 #else
@@ -411,7 +412,7 @@ __device__ __forceinline__ float2 e2m1x2_byte_to_float2(uint32_t byteVal) {
       "}"
       : "=f"(result.x), "=f"(result.y)
       : "r"(byteVal));
-#elif defined(FLASHINFER_FP4_SW_CVT)
+#elif defined(FLASHINFER_FP4_SOFTWARE_CVT)
   result.x = e2m1_to_fp32_sw(byteVal);
   result.y = e2m1_to_fp32_sw(byteVal >> 4);
 #else
@@ -447,7 +448,7 @@ __device__ __forceinline__ float2 e2m1x2_byte_scaled_e4m3_to_float2(uint32_t byt
       "}"
       : "=f"(result.x), "=f"(result.y)
       : "r"(byteVal), "r"(static_cast<uint32_t>(scaleVal)));
-#elif defined(FLASHINFER_FP4_SW_CVT)
+#elif defined(FLASHINFER_FP4_SOFTWARE_CVT)
   // Exact in fp32, as in f16: the factors carry at most 2 and 4 significant bits.
   result = e2m1x2_byte_to_float2(byteVal);
   float const scale = e4m3_to_fp32_sw(scaleVal);
@@ -534,7 +535,7 @@ template <class Type, int SF_VEC_SIZE, int CVT_ELTS_PER_THREAD, bool UE8M0_SF,
 __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt_warp_fp16_to_fp4(
     PackedVec<Type, CVT_ELTS_PER_THREAD>& vec, float SFScaleVal, uint8_t* SFout,
     float rowAmax = 0.0f) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SW_CVT))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SOFTWARE_CVT))
   static_assert(CVT_ELTS_PER_THREAD == 8 || CVT_ELTS_PER_THREAD == 16,
                 "CVT_ELTS_PER_THREAD must be 8 or 16");
   static_assert(std::is_same_v<NVFP4_4OVER6_CONFIG, std::false_type> ||
@@ -601,7 +602,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     // Compute this independent reciprocal before the E4M3 zero-scale check,
     // so the scale conversion does not delay it.
     float const reciprocalSFScaleVal = reciprocal_approximate_ftz(SFScaleVal);
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000
     auto SFValue = nvfp4_quantize_mul(SFScaleVal,
                                       nvfp4_quantize_mul(vecMax, reciprocal_approximate_ftz(6.0f)));
 #else
@@ -609,7 +610,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
 #endif
 
     // Here SFValue is always positive, so E4M3 is the same as UE4M3.
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 890
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 890
     fp8SFVal = fp32_to_e4m3_sw(SFValue);
     SFValue = e4m3_to_fp32_sw(fp8SFVal);
 #else
@@ -620,7 +621,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     // Get the output scale.
     // Recipe: final_scale = reciprocal(fp32(fp8(SFValue * SFScaleVal)) * reciprocal(SFScaleVal))
     // A nonzero block can round to a zero E4M3 scale; match the CuTe zero-scale contract.
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000
     outputScale =
         fp8SFVal != 0
             ? reciprocal_approximate_ftz(nvfp4_quantize_mul(SFValue, reciprocalSFScaleVal))
@@ -631,7 +632,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
   }
 
   if constexpr (!UE8M0_SF && IsNVFP44Over6Config<NVFP4_4OVER6_CONFIG>::value) {
-#if !(defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000)
+#if !(defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000)
     if (vecMax == 0.0f) {
       if (SFout) {
         *SFout = 0;
@@ -654,7 +655,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
       sfHighPrecision4 = sfHighPrecision6 * 1.5f;
     }
 
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 890
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 890
     uint8_t const fp8SFVal4 = fp32_to_e4m3_sw(sfHighPrecision4);
     uint8_t const fp8SFVal6 = fp32_to_e4m3_sw(sfHighPrecision6);
     float const sfValue4 = e4m3_to_fp32_sw(fp8SFVal4);
@@ -717,14 +718,14 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     // Below SM100 in software, each element's errors are kept and added up after the loop.
     [[maybe_unused]] float errors4[CVT_ELTS_PER_THREAD], errors6[CVT_ELTS_PER_THREAD];
     auto const addError = [](float& error, [[maybe_unused]] float& kept, float elementError) {
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000
       kept = elementError;
 #else
       error = __fadd_rn(error, elementError);
 #endif
     };
 
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000
     // Per token: __fdiv_rn(x, ERROR_DENOM) as its fast path (reciprocal, one FMA correction) with
     // no range check, exact for |x| in [2^-101, FLT_MAX] (FTZ or not); x = c rowAmax with c 0 (+0:
     // the same error) or |c| in [2^-10, 2^12].
@@ -799,7 +800,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
       }
     }
 
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000
   blockErrors:
     // Block errors add up in element order, as in a 16-element thread, so the 4/6 choice is width
     // independent: the pair's upper thread continues the lower thread's sum; both take its total.
@@ -868,7 +869,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
       fp2Vals[i].x = mx_quantize_mul(fp2Vals[i].x, outputScale);
       fp2Vals[i].y = mx_quantize_mul(fp2Vals[i].y, outputScale);
     } else {
-#if defined(FLASHINFER_FP4_SW_CVT) && __CUDA_ARCH__ < 1000
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT) && __CUDA_ARCH__ < 1000
       fp2Vals[i].x = nvfp4_quantize_mul(fp2Vals[i].x, outputScale);
       fp2Vals[i].y = nvfp4_quantize_mul(fp2Vals[i].y, outputScale);
 #else
@@ -973,7 +974,7 @@ cvt_warp_fp16_to_fp4_with_vec_max(PackedVec<Type, CVT_ELTS_PER_THREAD>& vec, flo
 template <class Type, int SF_VEC_SIZE, int CVT_ELTS_PER_THREAD, bool UE8M0_SF>
 __device__ uint64_t cvt_warp_fp8_to_fp4(PackedVec<Type, CVT_ELTS_PER_THREAD>& vec, float SFScaleVal,
                                         uint8_t* SFout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SW_CVT))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SOFTWARE_CVT))
 
   // Because the return value is a uint64_t, we need to ensure that the CVT_ELTS_PER_THREAD is 16.
   static_assert(CVT_ELTS_PER_THREAD == 16, "CVT_ELTS_PER_THREAD must be 16");
@@ -1061,7 +1062,7 @@ template <class Type, int SF_VEC_SIZE, int CVT_ELTS_PER_THREAD>
 __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint4, uint64_t> cvt_warp_fp16_to_mxfp8(
     PackedVec<Type, CVT_ELTS_PER_THREAD>& vec, uint8_t* SFout) {
   using ReturnType = std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint4, uint64_t>;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SW_CVT))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SOFTWARE_CVT))
   static_assert(CVT_ELTS_PER_THREAD == 8 || CVT_ELTS_PER_THREAD == 16,
                 "CVT_ELTS_PER_THREAD must be 8 or 16");
   // Get absolute maximum values among the local elements.
@@ -1255,7 +1256,7 @@ __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int
                                                 int colVecIdx, std::optional<int> numRows,
                                                 int numColVecs, SFType* SFout,
                                                 QuantizationSFLayout layout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SW_CVT))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SOFTWARE_CVT))
   static_assert(CVT_NUM_THREADS_PER_SF == 1 || CVT_NUM_THREADS_PER_SF == 2 ||
                 CVT_NUM_THREADS_PER_SF == 4);
 
@@ -1304,7 +1305,7 @@ __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int
 template <class SFType, int CVT_FP4_SF_VEC_SIZE, int CVT_FP4_NUM_THREADS_PER_SF>
 __device__ uint8_t* cvt_quant_to_fp4_get_sf_out_offset(int rowIdx, int colIdx, int numCols,
                                                        SFType* SFout) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SW_CVT))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || defined(FLASHINFER_FP4_SOFTWARE_CVT))
   static_assert(CVT_FP4_NUM_THREADS_PER_SF == 1 || CVT_FP4_NUM_THREADS_PER_SF == 2);
 
   // One pair of threads write one SF to global memory.

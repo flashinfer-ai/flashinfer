@@ -2266,7 +2266,7 @@ def cvt_e4m3_to_f32_via_f16(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def cvt_e4m3_byte_to(byte, dtype, *, loc=None, ip=None):
+def cvt_e4m3_byte_to_dtype(byte, dtype, *, loc=None, ip=None):
     """``byte.bitcast(Float8E4M3FN).to(dtype)``. The native E4M3 conversion needs
     SM89; earlier targets decode the byte in software."""
     if target_arch() >= (8, 9):

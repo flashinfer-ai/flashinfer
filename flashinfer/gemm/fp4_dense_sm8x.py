@@ -1,17 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""SM8x dense ``mm_bf16_fp4`` on the W4A16 MoE records GEMM (``csrc/w4a16_moe_sm80.cu``).
+"""SM8x dense ``mm_bf16_fp4`` on the SM80 W4A16 MoE GEMM (``csrc/w4a16_moe_sm80.cu``).
 
 Every ``mm_bf16_fp4`` backend name keeps its SM100+ requirements and runs here on SM8x as the
-records GEMM2 of one expert: activation none, top-k 1, no finalize, the identity row map of
+SM80 W4A16 GEMM2 of one expert: activation none, top-k 1, no finalize, the identity row map of
 the MoE prep (one expert keeps the entries in token order). A float16 (float32) output runs
-the BF16 module whose GEMM2 writes FP16 (``RECORDS_OUT_F16``), rounded once from FP32 (FP32,
-``RECORDS_OUT_F32``).
+the BF16 module whose GEMM2 writes FP16 (``W4A16_SM80_OUT_F16``), rounded once from FP32 (FP32,
+``W4A16_SM80_OUT_F32``).
 
-``prepare_bf16_fp4_weights`` on SM8x returns the records of every backend: ``b`` uint8
-``[N, ceil(size / N)]`` whose first ``size`` bytes are the records, ``b_descale`` an empty
+``prepare_bf16_fp4_weights`` on SM8x returns the packed weights of every backend: ``b`` uint8
+``[N, ceil(size / N)]`` whose first ``size`` bytes are the packed weights, ``b_descale`` an empty
 float8_e4m3fn tensor, ``alpha`` unchanged. ``mm_bf16_fp4`` also takes each backend's SM100+
-format (``cute-dsl-native``'s canonical weight among them) and builds its records per call.
+format (``cute-dsl-native``'s canonical weight among them) and builds its packed weights per call.
 
 ``mm_fp4`` (NVFP4 or MXFP4 operands) runs on SM8x for every backend as the prep's exact BF16
 restore of ``a`` and the dense GEMM ``gemm_fp4``, which reads the ``[N, K/2]`` weight and its
@@ -37,11 +37,11 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
-from ..fused_moe.records_moe_sm8x import _RECORDS_NO_EXT, _w4a16_moe_sm80_module
-from ..fused_moe.records_prepare_sm8x import (
+from ..fused_moe.w4a16_moe_sm80 import _SM80_NO_EPILOGUE_EXT, _w4a16_moe_sm80_module
+from ..fused_moe.w4a16_prepare_sm80 import (
     W4A16_SM80_TACTICS,
-    _w4a16_records,
-    _w4a16_records_geometry,
+    _sm80_pack_weights,
+    _w4a16_sm80_geometry,
 )
 from ..jit.fused_moe import gen_w4a16_moe_sm80_module
 from ..quantization.nvfp4_quantization_utils import (
@@ -108,40 +108,41 @@ def _flat_bytes(t: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _records_size(n: int, k: int) -> int:
-    return _w4a16_records_geometry(n, k, False)[3]
+def _prepared_size(n: int, k: int) -> int:
+    return _w4a16_sm80_geometry(n, k, False)[3]
 
 
-def _is_records(a: torch.Tensor, b: torch.Tensor, b_descale: torch.Tensor) -> bool:
-    """Whether ``(b, b_descale)`` is the SM8x prep's records of an ``[N, a.shape[1]]`` weight."""
+def _is_prepared(a: torch.Tensor, b: torch.Tensor, b_descale: torch.Tensor) -> bool:
+    """Whether ``(b, b_descale)`` is the SM8x prep's packed weights of an ``[N, a.shape[1]]``
+    weight."""
     if b.dim() != 2 or b.dtype != torch.uint8 or a.dim() != 2 or b_descale.numel():
         return False
     n, k = int(b.shape[0]), int(a.shape[1])
-    return n > 0 and k > 0 and int(b.shape[1]) == -(-_records_size(n, k) // n)
+    return n > 0 and k > 0 and int(b.shape[1]) == -(-_prepared_size(n, k) // n)
 
 
-def sm8x_records_nk(
+def sm8x_prepared_weight_shape(
     a: torch.Tensor,
     b: torch.Tensor,
     b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor],
     block_size: int,
 ) -> Optional[Tuple[int, int]]:
-    """``(N, K)`` of SM8x records ``b`` (checked as a backend checks its prepared weight), or
-    None when ``a`` is not on an SM8x device or ``b`` is not records."""
+    """``(N, K)`` of SM8x packed weights ``b`` (checked as a backend checks its prepared weight), or
+    None when ``a`` is not on an SM8x device or ``b`` is not packed weights."""
     if not a.is_cuda or get_compute_capability(a.device)[0] != 8:
         return None
-    if not _is_records(a, b, b_descale):
+    if not _is_prepared(a, b, b_descale):
         return None
     n, k = int(b.shape[0]), int(a.shape[1])
     if block_size != 16 or k % 16:
         raise ValueError(
-            f"SM8x records require block_size=16 and K%16=0; got {block_size}, K={k}"
+            f"SM8x packed weights require block_size=16 and K%16=0; got {block_size}, K={k}"
         )
     if n * k >= 2**31:
-        raise ValueError("SM8x records require N*K below 2**31")
+        raise ValueError("SM8x packed weights require N*K below 2**31")
     if not b.is_contiguous() or b.data_ptr() % 16:
-        raise ValueError("SM8x records must be contiguous and 16 B aligned")
+        raise ValueError("SM8x packed weights must be contiguous and 16 B aligned")
     tensors = [b, b_descale]
     if alpha is not None:
         if (
@@ -156,7 +157,7 @@ def sm8x_records_nk(
     return n, k
 
 
-def check_sm8x_blackwell_records(
+def check_sm8x_blackwell_prepared_weight(
     a: torch.Tensor,
     b: torch.Tensor,
     b_descale: torch.Tensor,
@@ -166,8 +167,9 @@ def check_sm8x_blackwell_records(
     block_size: int,
     backend: str,
 ) -> bool:
-    """The source-built Blackwell backends' checks on SM8x records (False: not records)."""
-    nk = sm8x_records_nk(a, b, b_descale, alpha, block_size)
+    """The source-built Blackwell backends' checks on SM8x packed weights (False: not packed
+    weights)."""
+    nk = sm8x_prepared_weight_shape(a, b, b_descale, alpha, block_size)
     if nk is None:
         return False
     n, _ = nk
@@ -211,7 +213,7 @@ def check_sm8x_blackwell_records(
 
 
 # ---------------------------------------------------------------------------------------------
-# Records of each backend's format
+# Packed weights from each backend's format
 # ---------------------------------------------------------------------------------------------
 
 
@@ -254,9 +256,10 @@ def _unpack_tiled(b: torch.Tensor, n: int, k: int) -> torch.Tensor:
     )
 
 
-def _records(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
-    """Records ``[1, size]`` of ``w`` uint8 ``(N, K/2)`` and linear E4M3 ``sf`` ``(N, K/16)``."""
-    return _w4a16_records(w.contiguous()[None], sf.contiguous()[None], gated=False)
+def _pack_sm80_weights(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
+    """Packed weights ``[1, size]`` of ``w`` uint8 ``(N, K/2)`` and linear E4M3 ``sf``
+    ``(N, K/16)``."""
+    return _sm80_pack_weights(w.contiguous()[None], sf.contiguous()[None], gated=False)
 
 
 def _format_of(backend: str, b: torch.Tensor) -> str:
@@ -272,19 +275,19 @@ def _format_of(backend: str, b: torch.Tensor) -> str:
     raise ValueError(f"unknown mm_bf16_fp4 backend {backend!r}")
 
 
-def _call_records(
+def _call_prepared_weight(
     a: torch.Tensor, b: torch.Tensor, b_descale: torch.Tensor, backend: str
 ) -> Tuple[torch.Tensor, int]:
-    """Records ``[1, size]`` and N of one call's weight: SM8x records as given, an SM100+
-    format converted."""
+    """Packed weights ``[1, size]`` and N of one call's weight: SM8x packed weights as given, an
+    SM100+ format converted."""
     k = int(a.shape[1])
-    if _is_records(a, b, b_descale):
+    if _is_prepared(a, b, b_descale):
         n = int(b.shape[0])
         if not b.is_contiguous() or b.data_ptr() % 16 or b.device != a.device:
             raise ValueError(
-                "SM8x records must be contiguous, 16 B aligned and on a's device"
+                "SM8x packed weights must be contiguous, 16 B aligned and on a's device"
             )
-        size = _records_size(n, k)
+        size = _prepared_size(n, k)
         return b.view(-1)[:size].view(1, size), n
     fmt = _format_of(backend, b)
     if fmt == "tiled":
@@ -312,9 +315,9 @@ def _call_records(
                 f"{backend} expects linear E4M3 scales of shape {(n, k_sf)}; got "
                 f"{b_descale.dtype} {tuple(b_descale.shape)}"
             )
-        return _records(b, b_descale.view(torch.uint8)), n
+        return _pack_sm80_weights(b, b_descale.view(torch.uint8)), n
     if fmt == "swz128x4":
-        return _records(b, _unswizzle(b_descale, n, k_sf)), n
+        return _pack_sm80_weights(b, _unswizzle(b_descale, n, k_sf)), n
     if b_descale.dtype != torch.uint8 or tuple(b_descale.shape) != (k_sf, n):
         raise ValueError(
             f"{backend} expects S0E5M3 uint8 scales of shape {(k_sf, n)}; got "
@@ -327,7 +330,7 @@ def _call_records(
         .to(torch.float8_e4m3fn)
         .view(torch.uint8)
     )
-    return _records(_unpack_tiled(b, n, k), sf), n
+    return _pack_sm80_weights(_unpack_tiled(b, n, k), sf), n
 
 
 # ---------------------------------------------------------------------------------------------
@@ -335,14 +338,14 @@ def _call_records(
 # ---------------------------------------------------------------------------------------------
 
 
-def sm8x_prepare_bf16_fp4(
+def sm8x_prepare_bf16_fp4_weights(
     b: torch.Tensor,
     b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor],
     block_size: int,
     backend: str,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """``prepare_bf16_fp4_weights`` on SM8x (after its common checks): the records of the
+    """``prepare_bf16_fp4_weights`` on SM8x (after its common checks): the packed weights of the
     canonical weight, under ``backend``'s own preparation checks."""
     n, k = int(b.shape[0]), int(b.shape[1]) * 2
     if backend == "cute-dsl-native":
@@ -368,7 +371,7 @@ def sm8x_prepare_bf16_fp4(
             raise ValueError(
                 f"blackwell-tiled requires N to be a multiple of 64; got N={n}"
             )
-    rec = _records(b, _unswizzle(b_descale, n, k // block_size))
+    rec = _pack_sm80_weights(b, _unswizzle(b_descale, n, k // block_size))
     size = int(rec.shape[1])
     row = -(-size // n)
     buf = torch.zeros(n * row, dtype=torch.uint8, device=b.device)
@@ -395,7 +398,7 @@ def _run(
     out: torch.Tensor,
     tactic: Tuple[int, int],
 ) -> None:
-    """``out[:, :n] = a @ W^T * alpha`` (``out`` BF16 or FP16) on the records: one expert's
+    """``out[:, :n] = a @ W^T * alpha`` (``out`` BF16 or FP16) on the packed weights: one expert's
     GEMM2, rows in token order."""
     r, g2 = tactic
     m, k = int(a.shape[0]), int(a.shape[1])
@@ -412,15 +415,15 @@ def _run(
         topk_ids, meta, rowmap, workspace, 1, r, max_blocks, None, None, None, False, None,
         None, 0, None, None, None, None, None,
     )  # fmt: skip
-    cols = _w4a16_records_geometry(n, k, False)[0]
+    cols = _w4a16_sm80_geometry(n, k, False)[0]
     gemm(
         rec, alpha, a, meta, rowmap, out, r, 0, 1, cols, k, int(out.shape[1]), max_blocks,
-        g2, None, None, None, None, None, None, None, 1, *_RECORDS_NO_EXT,
+        g2, None, None, None, None, None, None, None, 1, *_SM80_NO_EPILOGUE_EXT,
     )  # fmt: skip
 
 
-class Sm8xFp4DenseRunner(TunableRunner):
-    """``_run`` behind ``mm_bf16_fp4`` as an autotuner candidate; inputs ``[a, records,
+class Sm8xBf16Fp4Runner(TunableRunner):
+    """``_run`` behind ``mm_bf16_fp4`` as an autotuner candidate; inputs ``[a, packed_weights,
     b_descale, alpha, out_dtype, out]`` (``out`` the GEMM target, of ``out_dtype``); tactic
     (row tile, GEMM2 variant)."""
 
@@ -463,7 +466,7 @@ def sm8x_mm_bf16_fp4(
         )
     if not a.is_contiguous():
         raise ValueError("a, b, and b_descale must be contiguous")
-    rec, n = _call_records(a, b, b_descale, backend)
+    rec, n = _call_prepared_weight(a, b, b_descale, backend)
     m = int(a.shape[0])
     if out is None:
         out = torch.empty((m, n), device=a.device, dtype=out_dtype)
@@ -487,7 +490,7 @@ def sm8x_mm_bf16_fp4(
     )
     from .gemm_bf16_fp4_cudnn import _BF16_FP4_TUNING_CONFIG
 
-    runner = Sm8xFp4DenseRunner(("mm_bf16_fp4", backend), n)
+    runner = Sm8xBf16Fp4Runner(("mm_bf16_fp4", backend), n)
     inputs = [a, rec, b_descale, alpha, out_dtype, target]
     chosen, tactic = AutoTuner.get().choose_one(
         "bf16_fp4_gemm", [runner], _BF16_FP4_TUNING_CONFIG, inputs
@@ -504,10 +507,12 @@ def sm8x_mm_bf16_fp4(
 
 
 @functools.cache
-def _f16acc_module(recipe=None):
+def _f16acc_module(nvfp4_4over6_config=None):
     """The FP16 module whose dense GEMM sums each k128 in FP16 (FP16 output; SM89's NVFP4
     ``mm_fp4``, where the FP16-accumulate HMMA runs at twice the FP32-accumulate rate)."""
-    return gen_w4a16_moe_sm80_module(recipe, False, None, "acc").build_and_load()
+    return gen_w4a16_moe_sm80_module(
+        nvfp4_4over6_config, False, None, "acc"
+    ).build_and_load()
 
 
 def _mm_module(dtype: torch.dtype, device: torch.device, nvfp4: bool):
@@ -539,7 +544,7 @@ def _run_fp4(
     swizzled), then the dense GEMM (``gemm_fp4``) reads ``b`` and its 128x4-swizzled scales as
     given (MXFP4: and ``a``'s; ``shuffled``: both in the trtllm row shuffle). ``split`` > 1
     (NVFP4, unshuffled, K % 128 == 0): each output tile's K is split over ``split`` CTAs, whose
-    FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_sk``). One host call
+    FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_split_k``). One host call
     (``mm_fp4``) takes the operands as given and runs both. ``workspace``: the current stream's
     byte buffer that holds their scratch, when it is large enough (else the allocator's)."""
     m = int(a.shape[0])
@@ -653,10 +658,10 @@ def sm8x_mm_fp4_runner(
     out_dtype: torch.dtype,
     out: torch.Tensor,
     use_8x4_sf_layout: bool,
-    shuffled: bool = False,
+    use_shuffled_weight: bool = False,
 ) -> Sm8xMmFp4Runner:
     """The ``mm_fp4`` runner of every backend on SM8x (after the backend's requirement
-    check); ``shuffled``: ``b`` and its scales in the trtllm backend's row shuffle."""
+    check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -672,7 +677,7 @@ def sm8x_mm_fp4_runner(
             )
     if alpha is None:
         _ones(device)  # outside a tuner's graph capture
-    return _runner(shuffled, use_8x4_sf_layout)
+    return _runner(use_shuffled_weight, use_8x4_sf_layout)
 
 
 @functools.cache
@@ -734,30 +739,32 @@ def sm8x_mm_nvfp4_svdquant(
 
 # mm_fp4 with the activation quantize in the dense prep ---------------------------------------
 @functools.cache
-def _quantize_a_module(dtype: torch.dtype, device: torch.device, recipe):
-    """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``recipe``
+def _quantize_a_module(dtype: torch.dtype, device: torch.device, nvfp4_4over6_config):
+    """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``nvfp4_4over6_config``
     (fp4_quantize's software converter) and restores it: FP16, the FP16 module (FP16 output;
     SM89: the FP16-accumulate one); BF16, the BF16 module."""
     if dtype == torch.float16:
         if get_compute_capability(device) == (8, 9):
-            return _f16acc_module(recipe)
-        return gen_w4a16_moe_sm80_module(recipe, False, None, True).build_and_load()
-    return gen_w4a16_moe_sm80_module(recipe).build_and_load()
+            return _f16acc_module(nvfp4_4over6_config)
+        return gen_w4a16_moe_sm80_module(
+            nvfp4_4over6_config, False, None, True
+        ).build_and_load()
+    return gen_w4a16_moe_sm80_module(nvfp4_4over6_config).build_and_load()
 
 
 class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
     """``Sm8xMmFp4Runner`` on ``[a, b, a_global_scale, b_descale, alpha, out_dtype, out]`` with
     ``a`` 16-bit ``[M, K]`` (the output's type), quantized by the prep."""
 
-    def __init__(self, recipe):
+    def __init__(self, nvfp4_4over6_config):
         super().__init__(False, False)
-        self.recipe = recipe
+        self.nvfp4_4over6_config = nvfp4_4over6_config
 
     def __hash__(self) -> int:
-        return hash(self.recipe)
+        return hash(self.nvfp4_4over6_config)
 
     def get_cache_key_extras(self, inputs) -> tuple:
-        return (inputs[5], inputs[4].numel() > 1, self.recipe)
+        return (inputs[5], inputs[4].numel() > 1, self.nvfp4_4over6_config)
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
         tactics: List = [8, 16, 32, 64]
@@ -778,7 +785,7 @@ class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
         if tactic is None or tactic == -1:
             tactic = 64
         r, split = (tactic, 1) if isinstance(tactic, int) else tuple(tactic)
-        module = _quantize_a_module(out.dtype, out.device, self.recipe)
+        module = _quantize_a_module(out.dtype, out.device, self.nvfp4_4over6_config)
         if not module.mm_fp4(a, b, gs, b_descale, alpha, out, r, 0, False, split, None):
             raise RuntimeError("sm8x_mm_fp4_quantize_a: operands not taken")
         return out
@@ -811,7 +818,7 @@ def sm8x_mm_fp4_quantize_a(
     FP16 or BF16 ``[M, K]`` contiguous, ``a_global_scale`` FP32 [1], ``b`` ``[K/2, N]`` uint8
     (the transposed weight), ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as
     ``fp4_quantize`` resolves it."""
-    recipe = resolve_nvfp4_4over6(nvfp4_4over6)
+    nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     m, n = int(a.shape[0]), int(b.shape[1])
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
     if m == 0:
@@ -819,7 +826,7 @@ def sm8x_mm_fp4_quantize_a(
     inputs = [a, b, a_global_scale, _flat_bytes(b_descale), alpha, a.dtype, out]
     runner, tactic = AutoTuner.get().choose_one(
         "mm_fp4_quantize_a_sm8x",
-        [Sm8xMmFp4QuantizeARunner(recipe)],
+        [Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config)],
         _quantize_a_tuning(),
         inputs,
     )

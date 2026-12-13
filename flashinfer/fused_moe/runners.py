@@ -1918,7 +1918,7 @@ class _CutlassRunnerBase(MoERunner):
 
     @staticmethod
     def _sm8x_body_class() -> Any:
-        """The ``fp8_moe_sm8x`` pipeline that runs this pair where the CUTLASS
+        """The ``grouped_gemm_runners_sm8x`` pipeline that runs this pair where the CUTLASS
         module has no kernel for it (its ``_supported_archs``), or None."""
         return None
 
@@ -2550,9 +2550,9 @@ class CutlassBf16Runner(_CutlassRunnerBase):
 
     @staticmethod
     def _sm8x_body_class() -> Any:
-        from .fp8_moe_sm8x import Sm8xCutlassBf16MoE
+        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmBf16Runner
 
-        return Sm8xCutlassBf16MoE
+        return Sm8xCutlassGroupedGemmBf16Runner
 
 
 class CutlassW4A16Runner(_CutlassRunnerBase):
@@ -2754,9 +2754,9 @@ class CutlassNvfp4Runner(_CutlassRunnerBase):
 
     @staticmethod
     def _sm8x_body_class() -> Any:
-        from .fp8_moe_sm8x import Sm8xCutlassNvfp4MoE
+        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmNvfp4Runner
 
-        return Sm8xCutlassNvfp4MoE
+        return Sm8xCutlassGroupedGemmNvfp4Runner
 
 
 class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
@@ -2822,9 +2822,9 @@ class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
 
     @staticmethod
     def _sm8x_body_class() -> Any:
-        from .fp8_moe_sm8x import Sm8xCutlassFp8PerTensorMoE
+        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmFp8PerTensorRunner
 
-        return Sm8xCutlassFp8PerTensorMoE
+        return Sm8xCutlassGroupedGemmFp8PerTensorRunner
 
 
 class CutlassFp8BlockRunner(_CutlassRunnerBase):
@@ -3256,9 +3256,9 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
 
     @staticmethod
     def _sm8x_body_class() -> Any:
-        from .fp8_moe_sm8x import Sm8xCutlassMxfp8Mxfp4MoE
+        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner
 
-        return Sm8xCutlassMxfp8Mxfp4MoE
+        return Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner
 
 
 class CutlassMxfp8Runner(_CutlassRunnerBase):
@@ -3349,9 +3349,9 @@ class CutlassMxfp8Runner(_CutlassRunnerBase):
 
     @staticmethod
     def _sm8x_body_class() -> Any:
-        from .fp8_moe_sm8x import Sm8xCutlassMxfp8MoE
+        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmMxfp8Runner
 
-        return Sm8xCutlassMxfp8MoE
+        return Sm8xCutlassGroupedGemmMxfp8Runner
 
 
 class CutlassW4A8Runner(_CutlassRunnerBase):
@@ -6120,7 +6120,7 @@ class _TrtllmRunnerBase(MoERunner):
             self._sm8x.check_support()
 
     def _sm8x_body_class(self) -> Any:
-        """The ``fp8_moe_sm8x`` pipeline that runs this runner where the trtllm-gen
+        """The ``grouped_gemm_runners_sm8x`` pipeline that runs this runner where the trtllm-gen
         kernels do not exist (its ``_supported_archs``), or None."""
         return None
 
@@ -6809,11 +6809,14 @@ class TrtllmFp8BlockRunner(_TrtllmRunnerBase):
 
     def _sm8x_body_class(self) -> Any:
         from .api import QuantFormat
-        from .fp8_moe_sm8x import Sm8xTrtllmDeepSeekFp8MoE, Sm8xTrtllmMxfp8MoE
+        from .grouped_gemm_runners_sm8x import (
+            Sm8xTrtllmGroupedGemmDeepSeekFp8Runner,
+            Sm8xTrtllmGroupedGemmMxfp8Runner,
+        )
 
         if self.config.quant.pair == (QuantFormat.MXFP8, QuantFormat.MXFP8):
-            return Sm8xTrtllmMxfp8MoE
-        return Sm8xTrtllmDeepSeekFp8MoE
+            return Sm8xTrtllmGroupedGemmMxfp8Runner
+        return Sm8xTrtllmGroupedGemmDeepSeekFp8Runner
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -7198,9 +7201,9 @@ class TrtllmFp8PerTensorRunner(_TrtllmRunnerBase):
         self._attach_sm8x(arch)
 
     def _sm8x_body_class(self) -> Any:
-        from .fp8_moe_sm8x import Sm8xTrtllmFp8PerTensorMoE
+        from .grouped_gemm_runners_sm8x import Sm8xTrtllmGroupedGemmFp8PerTensorRunner
 
-        return Sm8xTrtllmFp8PerTensorMoE
+        return Sm8xTrtllmGroupedGemmFp8PerTensorRunner
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()

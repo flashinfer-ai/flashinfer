@@ -132,7 +132,7 @@ def _cute_dsl_bf16_fp4_requirement(
     major, minor = get_compute_capability(a.device)
     cc = major * 10 + minor
     expected_dtypes: Tuple[torch.dtype, ...]
-    if major == 8:  # SM8x runs its records or either SM100+ layout
+    if major == 8:  # SM8x runs its own packed weights or either SM100+ layout
         expected_dtypes = (torch.uint8, torch.int32)
     elif _cute_dsl_uses_sm100_layout(major, minor):
         expected_dtypes = (torch.uint8,)
@@ -164,10 +164,10 @@ def _blackwell_bf16_fp4_requirement(
     """Source-built Blackwell backends: the checks the compute path runs itself."""
     del enable_pdl
     from .gemm_bf16_fp4_blackwell import _validate_blackwell_bf16_fp4
-    from .fp4_dense_sm8x import check_sm8x_blackwell_records
+    from .fp4_dense_sm8x import check_sm8x_blackwell_prepared_weight
 
     args = (a, b, b_descale, alpha, out_dtype or a.dtype, out, block_size, backend)
-    if not check_sm8x_blackwell_records(*args):
+    if not check_sm8x_blackwell_prepared_weight(*args):
         _validate_blackwell_bf16_fp4(*args)
     return True
 
@@ -213,8 +213,8 @@ def prepare_bf16_fp4_weights(
             ``"cute-dsl"``, ``"blackwell-native"``, or
             ``"blackwell-tiled"``. The ``"cute-dsl-native"``
             backend returns the original canonical buffers without preparation.
-            On SM8x every backend returns the W4A16 records: ``b`` uint8
-            ``(N, ceil(size / N))`` with the records in its first ``size``
+            On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
+            ``(N, ceil(size / N))`` with the packed weights in its first ``size``
             bytes, ``b_descale`` an empty ``float8_e4m3fn`` tensor and
             ``alpha`` unchanged.
         block_size: SF block size.  Always 16 for FP4.
@@ -255,9 +255,9 @@ def prepare_bf16_fp4_weights(
         and b.is_cuda
         and get_compute_capability(b.device)[0] == 8
     ):
-        from .fp4_dense_sm8x import sm8x_prepare_bf16_fp4
+        from .fp4_dense_sm8x import sm8x_prepare_bf16_fp4_weights
 
-        return sm8x_prepare_bf16_fp4(b, b_descale, alpha, block_size, backend)
+        return sm8x_prepare_bf16_fp4_weights(b, b_descale, alpha, block_size, backend)
     if backend == "cute-dsl-native":
         from .kernels.native_bf16_fp4.support import check_weights
 

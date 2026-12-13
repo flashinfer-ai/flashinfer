@@ -5,7 +5,7 @@
 import cutlass
 from cutlass import cute
 from flashinfer.cute_dsl.fp4_common import (
-    cvt_e4m3_byte_to,
+    cvt_e4m3_byte_to_dtype,
     fp4_decode_2,
     f16x2_to_f32x2,
 )
@@ -96,7 +96,7 @@ def weight_scale(
         if byte == 255:
             bits = cutlass.Uint32(0x7FC00000)
         return bits.bitcast(cutlass.Float32)
-    return cvt_e4m3_byte_to(byte, cutlass.Float16)
+    return cvt_e4m3_byte_to_dtype(byte, cutlass.Float16)
 
 
 @cute.jit
