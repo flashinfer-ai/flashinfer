@@ -27,7 +27,6 @@
 #include <cstdlib>
 #include <cuda/std/bit>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace flashinfer {
 
@@ -318,15 +317,22 @@ __device__ __forceinline__ void quantize_store_fp8(float2 const* elements, __nv_
 
 constexpr int THREADS_PER_WARP = 32;
 
+// head_dim / 2 rotary frequencies. Passed to the kernel by value, so that every launch, including
+// one recorded in a CUDA graph, reads the frequencies of its own call.
+struct FreqTable {
+  float value[128];
+};
+
 template <int head_dim, bool interleave, int MAX_HEADS = 32, bool OUTPUT_FP8 = false,
           bool HAS_YARN = false>
 __global__ void fusedQKNormRopeKernel(
     __nv_bfloat16 const* qkv_in, void* q_out, void* k_out, void* v_out, int const num_heads_q,
     int const num_heads_k, int const num_heads_v, float const eps, __nv_bfloat16 const* q_weight,
-    __nv_bfloat16 const* k_weight, float const* freq_table, int64_t const num_tokens,
-    IntFastDiv const seq_len, IntFastDiv const ppw, IntFastDiv const pphppw,
-    int const num_frame_channels, int const num_height_channels, int const num_width_channels,
-    float attention_factor, bool is_qk_norm, float output_quant_scale, float v_quant_scale) {
+    __nv_bfloat16 const* k_weight, const __grid_constant__ FreqTable freq_table,
+    int64_t const num_tokens, IntFastDiv const seq_len, IntFastDiv const ppw,
+    IntFastDiv const pphppw, int const num_frame_channels, int const num_height_channels,
+    int const num_width_channels, float attention_factor, bool is_qk_norm, float output_quant_scale,
+    float v_quant_scale) {
   static_assert((head_dim & (head_dim - 1)) == 0,
                 "head_dim must be a power of 2 (required for bitwise modulo in NeoX RoPE path)");
   static_assert(
@@ -484,7 +490,7 @@ __global__ void fusedQKNormRopeKernel(
                      : dim_idx_x >= height_slice_start ? pos_id_h
                                                        : pos_id_t;
 
-        float freq_xy = freq_table[dim_idx_x >> 1];
+        float freq_xy = freq_table.value[dim_idx_x >> 1];
         float theta_xy = pos_id * freq_xy;
         float sin_xy, cos_xy;
         __sincosf(theta_xy, &sin_xy, &cos_xy);
@@ -515,7 +521,7 @@ __global__ void fusedQKNormRopeKernel(
                      : dim_idx_x >= height_slice_start ? pos_id_h
                                                        : pos_id_t;
 
-        float freq_x = freq_table[dim_idx_x >> 1];
+        float freq_x = freq_table.value[dim_idx_x >> 1];
         float theta_x = pos_id * freq_x;
         float sin_x, cos_x;
         __sincosf(theta_x, &sin_x, &cos_x);
@@ -526,7 +532,7 @@ __global__ void fusedQKNormRopeKernel(
                  : dim_idx_y >= height_slice_start ? pos_id_h
                                                    : pos_id_t;
 
-        float freq_y = freq_table[dim_idx_y >> 1];
+        float freq_y = freq_table.value[dim_idx_y >> 1];
         float theta_y = pos_id * freq_y;
         float sin_y, cos_y;
         __sincosf(theta_y, &sin_y, &cos_y);
@@ -628,27 +634,8 @@ static inline float compute_adjusted_freq_host(int half_dim_val, float base, int
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Section 9: Frequency table cache + host launcher
-//
-// The cache is allocated once and never freed to ensure cudagraph capture compatibility.
+// Section 9: Host launcher
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-
-struct FreqCacheEntry {
-  float* d_ptr = nullptr;
-  int alloc_floats = 0;
-  int head_dim = 0;
-  float base = 0.0f;
-  float factor = 0.0f;
-  float low = 0.0f;
-  float high = 0.0f;
-  int num_frame_channels = 0;
-  int num_height_channels = 0;
-  int num_width_channels = 0;
-};
-
-// Per-device frequency table cache. Keyed by CUDA device ID so that
-// multi-GPU usage within a single process is safe.
-static std::unordered_map<int, FreqCacheEntry> s_freq_cache_map;
 
 inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, void* v_out,
                                   int64_t const num_tokens, int const seq_len, int const ppf,
@@ -666,61 +653,24 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
     FLASHINFER_FUSED_CHECK(attention_factor == 1.0f);
   }
 
-  int device_id;
-  FLASHINFER_FUSED_CHECK(cudaGetDevice(&device_id) == cudaSuccess);
-  FreqCacheEntry& cache = s_freq_cache_map[device_id];
-
   int const table_size = head_dim / 2;
+  FLASHINFER_FUSED_CHECK(table_size <= 128);
+  FreqTable freq_table{};
+  int offset = 0;
 
-  if (cache.alloc_floats < table_size) {
-    // Allocate without freeing: the old pointer (if any) is intentionally
-    // leaked to keep it valid for any cudagraph that captured it.
-    float* new_ptr = nullptr;
-    FLASHINFER_FUSED_CHECK(cudaMalloc(&new_ptr, table_size * sizeof(float)) == cudaSuccess);
-    cache.d_ptr = new_ptr;
-    cache.alloc_floats = table_size;
-  }
+  for (int i = 0; i < num_frame_channels / 2; i++)
+    freq_table.value[offset++] =
+        compute_adjusted_freq_host(i, base, num_frame_channels, factor, low, high);
 
-  bool cache_miss =
-      (cache.head_dim != head_dim || cache.base != base || cache.factor != factor ||
-       cache.low != low || cache.high != high || cache.num_frame_channels != num_frame_channels ||
-       cache.num_height_channels != num_height_channels ||
-       cache.num_width_channels != num_width_channels);
+  for (int i = 0; i < num_height_channels / 2; i++)
+    freq_table.value[offset++] =
+        compute_adjusted_freq_host(i, base, num_height_channels, factor, low, high);
 
-  if (cache_miss) {
-    FLASHINFER_FUSED_CHECK(table_size <= 128);
-    float h_freq_table[128];
-    int offset = 0;
+  for (int i = 0; i < num_width_channels / 2; i++)
+    freq_table.value[offset++] =
+        compute_adjusted_freq_host(i, base, num_width_channels, factor, low, high);
 
-    for (int i = 0; i < num_frame_channels / 2; i++)
-      h_freq_table[offset++] =
-          compute_adjusted_freq_host(i, base, num_frame_channels, factor, low, high);
-
-    for (int i = 0; i < num_height_channels / 2; i++)
-      h_freq_table[offset++] =
-          compute_adjusted_freq_host(i, base, num_height_channels, factor, low, high);
-
-    for (int i = 0; i < num_width_channels / 2; i++)
-      h_freq_table[offset++] =
-          compute_adjusted_freq_host(i, base, num_width_channels, factor, low, high);
-
-    FLASHINFER_FUSED_CHECK(offset == table_size);
-
-    // cudaMemcpyAsync from unpinned host memory is synchronous by CUDA spec,
-    // so h_freq_table (stack-allocated) is safe. Using Async form so the call
-    // is associated with the caller's stream for cudagraph capture.
-    FLASHINFER_FUSED_CHECK(cudaMemcpyAsync(cache.d_ptr, h_freq_table, table_size * sizeof(float),
-                                           cudaMemcpyHostToDevice, stream) == cudaSuccess);
-
-    cache.head_dim = head_dim;
-    cache.base = base;
-    cache.factor = factor;
-    cache.low = low;
-    cache.high = high;
-    cache.num_frame_channels = num_frame_channels;
-    cache.num_height_channels = num_height_channels;
-    cache.num_width_channels = num_width_channels;
-  }
+  FLASHINFER_FUSED_CHECK(offset == table_size);
 
   int const maxHeads = max(max(num_heads_q, num_heads_k), num_heads_v);
   int const warpsPerBlock = maxHeads;
@@ -741,7 +691,7 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
             <<<gridDim, blockDim, 0, stream>>>(                                                   \
                 reinterpret_cast<__nv_bfloat16 const*>(qkv_in), q_out, k_out, v_out, num_heads_q, \
                 num_heads_k, num_heads_v, eps, reinterpret_cast<__nv_bfloat16 const*>(q_weight),  \
-                reinterpret_cast<__nv_bfloat16 const*>(k_weight), cache.d_ptr, num_tokens,        \
+                reinterpret_cast<__nv_bfloat16 const*>(k_weight), freq_table, num_tokens,         \
                 IntFastDiv(seq_len), IntFastDiv(ppw), IntFastDiv(pph * ppw), num_frame_channels,  \
                 num_height_channels, num_width_channels, attention_factor, is_qk_norm,            \
                 output_quant_scale, v_quant_scale);                                               \

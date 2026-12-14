@@ -1098,3 +1098,67 @@ def test_error_wrong_output_dtype():
             head_dim=128,
             q_out=bad_q_out,
         )
+
+
+# ---------------------------------------------------------------------------
+# Calls with different RoPE settings must not affect each other
+# ---------------------------------------------------------------------------
+
+
+def run_small_rope(qkv, base):
+    num_heads, head_dim = 4, 128
+    t_dim, h_dim, w_dim = compute_rope_dims(head_dim)
+    weight = torch.ones(num_heads * head_dim, device=qkv.device, dtype=qkv.dtype)
+    return fused_qk_rmsnorm_rope(
+        qkv,
+        weight,
+        weight,
+        ppf=2,
+        pph=8,
+        ppw=8,
+        num_frame_channels=t_dim,
+        num_height_channels=h_dim,
+        num_width_channels=w_dim,
+        num_heads_q=num_heads,
+        num_heads_k=num_heads,
+        num_heads_v=num_heads,
+        head_dim=head_dim,
+        base=base,
+    )
+
+
+def assert_same_outputs(outputs, expected):
+    for out, ref, name in zip(outputs, expected, ("q", "k", "v"), strict=True):
+        torch.testing.assert_close(out, ref, rtol=0, atol=0, msg=f"{name} mismatch")
+
+
+def test_cuda_graph_replay_after_call_with_other_base():
+    torch.manual_seed(0)
+    qkv = torch.randn(1, 128, 3 * 4 * 128, device="cuda", dtype=torch.bfloat16)
+    expected = run_small_rope(qkv, base=10000.0)  # also compiles the module
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run_small_rope(qkv, base=10000.0)
+    run_small_rope(qkv, base=100.0)
+    graph.replay()
+
+    assert_same_outputs(outputs, expected)
+
+
+def test_other_stream_while_default_stream_is_busy():
+    torch.manual_seed(0)
+    qkv = torch.randn(1, 128, 3 * 4 * 128, device="cuda", dtype=torch.bfloat16)
+    expected = run_small_rope(qkv, base=500.0)
+    run_small_rope(qkv, base=10000.0)
+    torch.cuda.synchronize()
+
+    torch.cuda._sleep(2_000_000_000)  # keep the default stream busy
+    run_small_rope(qkv, base=500.0)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        outputs = run_small_rope(qkv, base=500.0)
+    stream.synchronize()
+
+    assert_same_outputs(outputs, expected)
+    torch.cuda.synchronize()
