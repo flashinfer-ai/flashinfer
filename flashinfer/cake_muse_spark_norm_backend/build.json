@@ -176,7 +176,7 @@
       "path": "aot/cake_muse_spark_norm_01f367ce12ca8c4400d8_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_01f367ce12ca8c4400d8_binding.cu": "f8732002f29bff7e976048463955c3eb71842826d3cfe8b9471c610cb58de2cd",
-        "csrc/cake_muse_spark_norm_01f367ce12ca8c4400d8_kernel.cu": "682f719861a3f8ee546c6a020fe85f6c71d5da36b7a50a45cefd676e83d1c244",
+        "csrc/cake_muse_spark_norm_01f367ce12ca8c4400d8_kernel.cu": "83867eb6de509e982f62f83154987926197d1fe54d609c9a16fc71152a502097",
         "csrc/cake_muse_spark_norm_01f367ce12ca8c4400d8_occupancy.cu": "89040529186b98473f8edcd63046987d0607075e3fb29c99b0983c23cfe949b0"
       },
       "sources": [
@@ -376,7 +376,7 @@
       "path": "aot/cake_muse_spark_norm_171eaf21c95057ab32f2_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_171eaf21c95057ab32f2_binding.cu": "fb537aa42cfad5c3904416390334bbd34e0530bef06b14cd00f3b75b5a4f4462",
-        "csrc/cake_muse_spark_norm_171eaf21c95057ab32f2_kernel.cu": "8ccfc8e59769e06865032925087fb71245677a821f903edd15c394da5c58aa04",
+        "csrc/cake_muse_spark_norm_171eaf21c95057ab32f2_kernel.cu": "9318e5a91d428a5bce0b98a036d206d86a48f12d1c2d64e9d5812859687bc893",
         "csrc/cake_muse_spark_norm_171eaf21c95057ab32f2_occupancy.cu": "332e7120f1e2c4bd4f402101767cfb1ce1e041b662024a8b235df6afcb60a032"
       },
       "sources": [
@@ -451,7 +451,7 @@
       "path": "aot/cake_muse_spark_norm_1b708932f6df5f923404_sm_103a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_1b708932f6df5f923404_binding.cu": "0c4f37dc62941b3240384833fa4a6eddbb3f3783166dc87b158818fe938871fb",
-        "csrc/cake_muse_spark_norm_1b708932f6df5f923404_kernel.cu": "0c55b61d0e4f2bde0f4ba6ccfcbd46015bbcf902fcffdc84a601db25fdc36572",
+        "csrc/cake_muse_spark_norm_1b708932f6df5f923404_kernel.cu": "5f068ef463547010574df10b6ae83fd61928f026696fefa4cbf73723f3c67973",
         "csrc/cake_muse_spark_norm_1b708932f6df5f923404_occupancy.cu": "ed0c0fbbdf0eb1353070cf858b2da0877f49a0950634fe7208a0dee5325238d1"
       },
       "sources": [
@@ -476,7 +476,7 @@
       "path": "aot/cake_muse_spark_norm_1b708932f6df5f923404_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_1b708932f6df5f923404_binding.cu": "0c4f37dc62941b3240384833fa4a6eddbb3f3783166dc87b158818fe938871fb",
-        "csrc/cake_muse_spark_norm_1b708932f6df5f923404_kernel.cu": "0c55b61d0e4f2bde0f4ba6ccfcbd46015bbcf902fcffdc84a601db25fdc36572",
+        "csrc/cake_muse_spark_norm_1b708932f6df5f923404_kernel.cu": "5f068ef463547010574df10b6ae83fd61928f026696fefa4cbf73723f3c67973",
         "csrc/cake_muse_spark_norm_1b708932f6df5f923404_occupancy.cu": "ed0c0fbbdf0eb1353070cf858b2da0877f49a0950634fe7208a0dee5325238d1"
       },
       "sources": [
@@ -1176,7 +1176,7 @@
       "path": "aot/cake_muse_spark_norm_56a25f7f28ac8d326a5e_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_56a25f7f28ac8d326a5e_binding.cu": "36c1fa476211ecfb3f98091c0501074181181d70ab927a961afbce0b4726d112",
-        "csrc/cake_muse_spark_norm_56a25f7f28ac8d326a5e_kernel.cu": "99e2e10b14fd640db4f43199136a83410a9c4d02465237aed1ec315ba93369a0",
+        "csrc/cake_muse_spark_norm_56a25f7f28ac8d326a5e_kernel.cu": "73dc549eb78e2ecb3f19e47f86efdd93430e849beff11312b0bca22ae2b8b564",
         "csrc/cake_muse_spark_norm_56a25f7f28ac8d326a5e_occupancy.cu": "1ffbe573e552c0b9e56269564cb0c678bd6ad661a3395a1d3e27b3a133168108"
       },
       "sources": [
@@ -1201,7 +1201,7 @@
       "path": "aot/cake_muse_spark_norm_576f2cb48d8e7a8f8646_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_576f2cb48d8e7a8f8646_binding.cu": "8b98fbc050c10eb434cc8b600dd1eb2b5d8bd6342f589c60b69fe14bd39e6e70",
-        "csrc/cake_muse_spark_norm_576f2cb48d8e7a8f8646_kernel.cu": "1ca84ab26ca0b3f4f0848a07ceba294dae13e8892dddad7d7da2d64453b76384",
+        "csrc/cake_muse_spark_norm_576f2cb48d8e7a8f8646_kernel.cu": "6f04a73dbf39a65aa1f92d0b9d862038d1aa67c896f27aae7bdefcd80b3bbe8a",
         "csrc/cake_muse_spark_norm_576f2cb48d8e7a8f8646_occupancy.cu": "7643aa965780104586023c176e5b01c11b793bcb700985428de77687e241b35f"
       },
       "sources": [
@@ -1376,7 +1376,7 @@
       "path": "aot/cake_muse_spark_norm_5b7d97992e378fce4e14_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_5b7d97992e378fce4e14_binding.cu": "b40f1c001bfaf337c85d7d6f4aba8f4160efa0a4929d21c4942d2adbec3a6cc2",
-        "csrc/cake_muse_spark_norm_5b7d97992e378fce4e14_kernel.cu": "262a80bdd1a97032ba5012969c995f597ace5c060ba5468ade2a64b98292eaf8",
+        "csrc/cake_muse_spark_norm_5b7d97992e378fce4e14_kernel.cu": "25939ae6c29fe3015e7aad03f907be35a36d9e16a32b2e6dfb5fe528732fdf1e",
         "csrc/cake_muse_spark_norm_5b7d97992e378fce4e14_occupancy.cu": "0f5d5fa243510443c99c3c8f524385121c93f77184fda1ec1e7a5d341a2cdf73"
       },
       "sources": [
@@ -1426,7 +1426,7 @@
       "path": "aot/cake_muse_spark_norm_604c9cec5461ce75c7d4_sm_103a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_604c9cec5461ce75c7d4_binding.cu": "d49a001ef2945d26e798cf1b211da4155b00b9517301af3a5e8a3ad60d9ecdc8",
-        "csrc/cake_muse_spark_norm_604c9cec5461ce75c7d4_kernel.cu": "dc523f841090d8f29482312245a409f1a90ed780b95e20fadc21d379c9e7b622",
+        "csrc/cake_muse_spark_norm_604c9cec5461ce75c7d4_kernel.cu": "0f6eb3fcec5a40df72b42eb8268b451da831b08bb167b93463b2a8a00e64aa01",
         "csrc/cake_muse_spark_norm_604c9cec5461ce75c7d4_occupancy.cu": "549baae649e991725cb4bee293a8445e4597dad0c039589b61a50e348d0c005c"
       },
       "sources": [
@@ -1476,7 +1476,7 @@
       "path": "aot/cake_muse_spark_norm_6544aa126d66643a2eca_sm_103a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_binding.cu": "03372960b993dd184ecb285e94791ba8d5427091a1fd9a29dbeba58e9802743a",
-        "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_kernel.cu": "ad1f2976061c3ebbdfcf0df230999b96263f7e7b3e2fdf98c5323942640dc1d0",
+        "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_kernel.cu": "0afd7b6908406cfe7b333d7c5cc2e210a802ae0a66dc1629d81bc294d9ea1027",
         "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_occupancy.cu": "924de89f650698e967611ddc2c70423311042c2d3292ebf35ffa45fe49b343e3"
       },
       "sources": [
@@ -1501,7 +1501,7 @@
       "path": "aot/cake_muse_spark_norm_6544aa126d66643a2eca_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_binding.cu": "03372960b993dd184ecb285e94791ba8d5427091a1fd9a29dbeba58e9802743a",
-        "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_kernel.cu": "ad1f2976061c3ebbdfcf0df230999b96263f7e7b3e2fdf98c5323942640dc1d0",
+        "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_kernel.cu": "0afd7b6908406cfe7b333d7c5cc2e210a802ae0a66dc1629d81bc294d9ea1027",
         "csrc/cake_muse_spark_norm_6544aa126d66643a2eca_occupancy.cu": "924de89f650698e967611ddc2c70423311042c2d3292ebf35ffa45fe49b343e3"
       },
       "sources": [
@@ -1776,7 +1776,7 @@
       "path": "aot/cake_muse_spark_norm_8a8ed6d86fb6fc795ae5_sm_103a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_8a8ed6d86fb6fc795ae5_binding.cu": "947bdf00a3749757f40971808bf9ac20ab2a3709707b195299b99e4b06a67191",
-        "csrc/cake_muse_spark_norm_8a8ed6d86fb6fc795ae5_kernel.cu": "cb45dd5f6741d7cea4e6cf3ab6c66e080974e5a0167b11551837231543d4be4b",
+        "csrc/cake_muse_spark_norm_8a8ed6d86fb6fc795ae5_kernel.cu": "11028709ee2e2a61717198687d304b9fee9ac02a1651fdabddb193f4de11ae42",
         "csrc/cake_muse_spark_norm_8a8ed6d86fb6fc795ae5_occupancy.cu": "8134b571c3cdc10e9605e7d5bc0366a9d017630a0eeec14a605b11ba830b4ee4"
       },
       "sources": [
@@ -2126,7 +2126,7 @@
       "path": "aot/cake_muse_spark_norm_a104102dce44fbb8ec67_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_binding.cu": "f87d0892b939bd345befff7fa9ebc7c215049f347862e7ca44cf31ba8368d880",
-        "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_kernel.cu": "bd8655f12f47f254bc5c3c97aed6657db413b807920028978028ae31f7363913",
+        "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_kernel.cu": "a6aba61bb598f1272feabfda9208116c95d5bb9e57106509ae2e90e91aa748d2",
         "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_occupancy.cu": "df2183fb09c09b88d53c0fd61e594c8659901d68e824061c3f37bb96a2a0ca7e"
       },
       "sources": [
@@ -2151,7 +2151,7 @@
       "path": "aot/cake_muse_spark_norm_a104102dce44fbb8ec67_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_binding.cu": "f87d0892b939bd345befff7fa9ebc7c215049f347862e7ca44cf31ba8368d880",
-        "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_kernel.cu": "bd8655f12f47f254bc5c3c97aed6657db413b807920028978028ae31f7363913",
+        "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_kernel.cu": "a6aba61bb598f1272feabfda9208116c95d5bb9e57106509ae2e90e91aa748d2",
         "csrc/cake_muse_spark_norm_a104102dce44fbb8ec67_occupancy.cu": "df2183fb09c09b88d53c0fd61e594c8659901d68e824061c3f37bb96a2a0ca7e"
       },
       "sources": [
@@ -2176,7 +2176,7 @@
       "path": "aot/cake_muse_spark_norm_a3e3d41fdf1a7de89944_sm_103a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_a3e3d41fdf1a7de89944_binding.cu": "6696c17679c71ba5700b4137fc1295a85dca3430154c869667c4430f132a6385",
-        "csrc/cake_muse_spark_norm_a3e3d41fdf1a7de89944_kernel.cu": "a0224d2d1cd394b454b4f1c8b4bace29accfbec1e3abb52ae750e4ab9617968a",
+        "csrc/cake_muse_spark_norm_a3e3d41fdf1a7de89944_kernel.cu": "d8a85e6cccb8a8b32671278752c013e82f18330fbac1c1e6bf9c17fcdece61d6",
         "csrc/cake_muse_spark_norm_a3e3d41fdf1a7de89944_occupancy.cu": "bd20a08f91aca3d7e2b7163b5ef2b15c078c45313f9ea58733ddd6ba02a6cb86"
       },
       "sources": [
@@ -2401,7 +2401,7 @@
       "path": "aot/cake_muse_spark_norm_b8c01443cf68ca0106dd_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_b8c01443cf68ca0106dd_binding.cu": "d5a4f5eb9061472c1525ab4502b5ff4fa65e81d663e326373f1fa15106d6aed5",
-        "csrc/cake_muse_spark_norm_b8c01443cf68ca0106dd_kernel.cu": "389d405fdafe95b91bf00555cb950742454b1a194b74ac6c5ebe4a05fed23e79",
+        "csrc/cake_muse_spark_norm_b8c01443cf68ca0106dd_kernel.cu": "8e7da5b881e5cab64ecde4cab0cbf40025dd503d15d9f4082498d8c079276448",
         "csrc/cake_muse_spark_norm_b8c01443cf68ca0106dd_occupancy.cu": "aa45b6de6056e83fc752c324421e0a7db790f7eb91362243fc1c2cb402f1728c"
       },
       "sources": [
@@ -2626,7 +2626,7 @@
       "path": "aot/cake_muse_spark_norm_c5252f8c941823b73272_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_c5252f8c941823b73272_binding.cu": "fd4788a91e74cf2a147f5a1b76fb13ed7398ea56b6a2d00517bc321c9e7b1ff4",
-        "csrc/cake_muse_spark_norm_c5252f8c941823b73272_kernel.cu": "805c0a638f07fccdf62fbe4f709acb9db62b13637797290c9ae2550d45d1ab35",
+        "csrc/cake_muse_spark_norm_c5252f8c941823b73272_kernel.cu": "b882b9115ef791f0c347bf7e6c43706faead1ade6c45f363d4f9a657dd539259",
         "csrc/cake_muse_spark_norm_c5252f8c941823b73272_occupancy.cu": "72f7bbecf7acdb4fb0ce2b40c30058467008609a61c1fdd0474fdd922f943d74"
       },
       "sources": [
@@ -2651,7 +2651,7 @@
       "path": "aot/cake_muse_spark_norm_c5252f8c941823b73272_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_c5252f8c941823b73272_binding.cu": "fd4788a91e74cf2a147f5a1b76fb13ed7398ea56b6a2d00517bc321c9e7b1ff4",
-        "csrc/cake_muse_spark_norm_c5252f8c941823b73272_kernel.cu": "805c0a638f07fccdf62fbe4f709acb9db62b13637797290c9ae2550d45d1ab35",
+        "csrc/cake_muse_spark_norm_c5252f8c941823b73272_kernel.cu": "b882b9115ef791f0c347bf7e6c43706faead1ade6c45f363d4f9a657dd539259",
         "csrc/cake_muse_spark_norm_c5252f8c941823b73272_occupancy.cu": "72f7bbecf7acdb4fb0ce2b40c30058467008609a61c1fdd0474fdd922f943d74"
       },
       "sources": [
@@ -2676,7 +2676,7 @@
       "path": "aot/cake_muse_spark_norm_c6e6ea9de51a6f3e08d3_sm_100a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_c6e6ea9de51a6f3e08d3_binding.cu": "8255a7cd8a18aeb2ed64d800d65fe44a73573bbc4987ad1c36cb29d80b592cbf",
-        "csrc/cake_muse_spark_norm_c6e6ea9de51a6f3e08d3_kernel.cu": "405f76699e28d80be07588e7a4b971e26c53a239507e895d52dba3d8977d94b3",
+        "csrc/cake_muse_spark_norm_c6e6ea9de51a6f3e08d3_kernel.cu": "d2d1082493d0577ea09cb1dab18a4bfe1360758aaeda621de036ca44e9fe5f47",
         "csrc/cake_muse_spark_norm_c6e6ea9de51a6f3e08d3_occupancy.cu": "682bcad72ed248fc24f356725985aa370c56a660392dd3d2f738b617c6198a7d"
       },
       "sources": [
@@ -2776,7 +2776,7 @@
       "path": "aot/cake_muse_spark_norm_cf53bba296321e95278f_sm_103a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_cf53bba296321e95278f_binding.cu": "564e563542a841ad8a63ba7b45586e09399c4a92eadb1aac3cb00fbfafcdab43",
-        "csrc/cake_muse_spark_norm_cf53bba296321e95278f_kernel.cu": "dd8a2e383d6e77ceab90f9c257451bc1e453eeec71455533473872a0a722f7ad",
+        "csrc/cake_muse_spark_norm_cf53bba296321e95278f_kernel.cu": "b2112a4551590c9bae9e44e2fcf1b264b609e2220390c513f643e885057ff679",
         "csrc/cake_muse_spark_norm_cf53bba296321e95278f_occupancy.cu": "701aad6c7a897faeffec6aa3eb992dded6e153b305913567f6cf0e3ab7f8b205"
       },
       "sources": [
@@ -2876,7 +2876,7 @@
       "path": "aot/cake_muse_spark_norm_d50293d4cfce98fe2de4_sm_107a.so",
       "sha256": {
         "csrc/cake_muse_spark_norm_d50293d4cfce98fe2de4_binding.cu": "5df5de383730d064282094e3a8b024fa50f2fc07e66c8422150978021013cb7b",
-        "csrc/cake_muse_spark_norm_d50293d4cfce98fe2de4_kernel.cu": "dda1e2240817d6549ff991b7d0892971b24eb91c03948715968f7ede8def6af5",
+        "csrc/cake_muse_spark_norm_d50293d4cfce98fe2de4_kernel.cu": "93ddc7ff96016838ae73488b98fdeb4d9eaa7eec6d1cc51bfff74add606d53ea",
         "csrc/cake_muse_spark_norm_d50293d4cfce98fe2de4_occupancy.cu": "b7835234400635e93c9155360a984fd2c86181def83d4d7b2a0d7d570657d638"
       },
       "sources": [
