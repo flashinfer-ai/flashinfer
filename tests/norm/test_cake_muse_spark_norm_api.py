@@ -2547,9 +2547,12 @@ def test_peer_st_async_mbarrier_uses_cluster_acquire_scope():
     """Kernels receiving peer cluster st.async writes must acquire at .cluster scope."""
     csrc_dir = Path(loader.__file__).resolve().parent / "csrc"
     peer_files = []
+    cta_only_files = []
     for cu_path in sorted(csrc_dir.glob("*_kernel.cu")):
         source = cu_path.read_text(encoding="utf-8")
         if "st.async.shared::cluster.mbarrier::complete_tx::bytes" not in source:
+            if "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64" in source:
+                cta_only_files.append(cu_path.name)
             continue
         peer_files.append(cu_path.name)
         assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64" in source, (
@@ -2558,4 +2561,5 @@ def test_peer_st_async_mbarrier_uses_cluster_acquire_scope():
         assert "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64" not in source, (
             f"{cu_path.name} still uses block-scope .cta acquire"
         )
-    assert len(peer_files) == 16
+    assert len(peer_files) == 20
+    assert len(cta_only_files) == 8
