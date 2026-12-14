@@ -106,6 +106,8 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
     # False for it in auto, so "cutlass" is not suitable and with the flag auto
     # keeps the candidates it has without the flag.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
+    monkeypatch.setattr(gemm_base, "get_cuda_version", lambda *a, **k: Version("13.0"))
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
     a = torch.empty(16, 64, dtype=torch.uint8)
     b = torch.empty(128, 64, dtype=torch.uint8).T
     if which == "a":
@@ -114,9 +116,17 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
         scales = (SCALES[0], SCALES[1].contiguous())
     assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
     assert not gemm_base._cutlass_gemm_fp4_requirement(a, b, *scales)
-    kw = dict(suitable=["cudnn", "b12x"], scales=scales)
+    # The other candidates come from their own requirement functions: b12x reads
+    # the scales in the same byte order and rejects the copy too, and cuDNN is
+    # mocked unavailable here, so auto has no candidate, with or without the flag.
+    others = {
+        "cudnn": gemm_base._cudnn_gemm_fp4_requirement,
+        "b12x": gemm_base._b12x_gemm_fp4_requirement,
+    }
+    suitable = [name for name, req in others.items() if req(a, b, *scales)]
+    kw = dict(suitable=suitable, scales=scales)
     got = _auto(monkeypatch, cc, flag="1", **kw)
-    assert got and got == _auto(monkeypatch, cc, flag=None, **kw)
+    assert got == _auto(monkeypatch, cc, flag=None, **kw) == []
 
 
 @pytest.mark.cpu_only
