@@ -25,11 +25,9 @@ A uint16 or int32 seed tensor is refused; `seeds.view(torch.uint8)` gives the ex
 The routed source is `PackedSource(format="prq2", prq2_group_size=128)` with `PRQ2Weights`.
 The routed path supports groups of 16, 32, 64, 128, and 256 weights.
 For P1, P2 and P3, A16 decode shares the packed A4 planes. Each group stores one signed E4M3 scale byte.
-Hidden and intermediate sizes must be divisible by 128. Gated A4 row planes also take I % 128 == 64:
-FC2 G64/G32/G16 everywhere, G128 FC2 rows (scales `[E,H,ceil(I/128)]`, a partial last group) only in the
-fused W4A16 loop, up to 1024 tokens (larger capacities fail at plan time). H % 128 == 64 is not supported
-(H is also the FC2 N of the 128-wide A4 tiles). The A16 paired planes keep H/I % 128.
-The dense recipe is `prq2`, with K divisible by 64 and N divisible by 8.
+G256 requires an A4 plan and hidden and intermediate sizes divisible by 256.
+For other groups, see the routed width limits below.
+Dense weights require K divisible by 64 and N divisible by 8.
 Dense P2 (`prq2`), P1 (`prq1`) and P3 (`prq3`) take scale groups 16, 32, 64, 128 and 256; the scale shape `[N,ceil(K/G)]` selects the group.
 P1 seeds expand through one of three LCG codebooks, chosen per weight: `pack_weight(..., p1_codebook="dual32" | "lcg64" | "knuth64")`
 for dense layers and `PackedSource(p1_codebook=...)` for routed experts (`dual32` by default). The environment variable
@@ -60,11 +58,11 @@ Automatic SIMT tuning candidates remain limited to M1.
 
 | Path | Admits | Outside the scope |
 |---|---|---|
-| Routed experts, A16 and the A16 cutoff of A4 plans | ReLU2, SiLU, GELU-tanh; BF16 I/O; H and I divisible by 128 (FC2 G64: H by 256, I by 64; A16 cutoff of A4 plans: I by 64) | Clear error |
-| Routed experts, A4 | ReLU2, SiLU (SwiGLU), GELU-tanh (GeGLU); BF16 I/O; H divisible by 128; I by 128 (gated: by 64; G128 FC2 at I % 128 == 64: fused loop, N <= 1024); gated FC1 rows up-first (`w13`) | Clear error (H % 128 == 64 at plan_weights, capacity above 1024 at plan_execution) |
+| Routed experts, A16 and the A16 cutoff of A4 plans | ReLU2, SiLU, GELU-tanh; BF16 I/O; same width limits as the selected weight layout below | Clear error |
+| Routed experts, A4 | ReLU2, SiLU (SwiGLU), GELU-tanh (GeGLU); BF16 I/O; H and I divisible by 256 for G256. Other groups require H divisible by 128 (mixed G128/64 requires 256) and I divisible by 128 (64 for gated FC1). Partial G128 FC2 groups require the fused loop and N <= 1024; gated FC1 rows up-first (`w13`) | Clear error (H % 128 == 64 at plan_weights, capacity above 1024 at plan_execution) |
 | Gated A4 micro (M1 to M8) | Any shape the generic micro kernel admits | Packed M1 kernel: ReLU2 only |
 | Gated A4 dynamic and staged prefill | Staged phases (dynamic M128, `nvfp4_materialize_intermediate=True`, shared input) at any M, with the atomic or the fixed-order (deterministic) route sum; monolithic dynamic kernel at M16 to M128 tiles | PRQ2 runs separate gate and up passes; the fused M16/M32 gate-up pipeline is NVFP4 only |
-| W2A16 | Scale groups 16, 32, 64, 128 | Clear error |
+| W2A16 | Scale groups 16, 32, 64, 128. H and I divisible by 128 | Clear error |
 | W2A4 and hybrid | Matching FC1/FC2 groups of 16, 32, 64, 128 or 256 for P1, P2 and P3, plus 128/64; any A16 cutoff (`a16_max_tokens`, for example 1, 8, 16 or 128) | Clear error (other group pairs) |
 | A4 M1 packed micro and explicit direct M1 | M1, H1024, top-k 9, the 12 top-9 pairs below (`_prq2_m1_packed_geometry`) | Generic PRQ2 micro kernel: correct, slower |
 | Staged A4 prefill | M1..M131072, H1024, the 29 (experts, intermediate) pairs below, each at its own top-k (9 or 22) (`_prq2_staged_prefill_geometry`) | Explicit request: clear error. Default policy: monolithic dynamic kernel, correct, slower. |
@@ -230,7 +228,6 @@ Captured graphs require immutable scales. Rebuild and recapture after scale muta
 ## Hybrid: A4 prefill and A16 M1 decode on one weight set
 
 An A4 plan accepts any A16 cutoff `a16_max_tokens >= 1` (the tests use 1, 8, 16 and 128).
-FC1 can use G128, or G32 and G16 for P1, P2 and P3.
 With the cutoff, the plan has the modes `nvfp4` and `w4a16` and a row scale format (`prq2_r128` at G128).
 Calls at or below the cutoff run the W2A16 tensor-core kernel directly on the row-major A4 planes
 (P2 seed pairs `int32[E,N,K/16]`, signed scales `uint8[E,N,K/G]`).

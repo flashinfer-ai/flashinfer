@@ -54,17 +54,9 @@ def test_cutoff_selects_prq2_r128_on_the_a4_layout(cutoff):
     assert _plan(0, mode="a16")._impl.w4a16_scale_format == "prq2_g128"
 
 
-@pytest.mark.parametrize(
-    "cutoff,mode,group,match",
-    [
-        (1, "a4", 64, "G128"),
-        (0, "a4", 64, "G128"),
-        (1, "a16", 128, "A16 token cutoff"),
-    ],
-)
-def test_unsupported_cutoffs_are_rejected(cutoff, mode, group, match):
-    with pytest.raises(ValueError, match=match):
-        _plan(cutoff, mode=mode, group=group)
+def test_a16_rejects_token_cutoff():
+    with pytest.raises(ValueError, match="A16 token cutoff"):
+        _plan(1, mode="a16")
 
 
 def test_gated_silu_requires_up_first_rows_and_keeps_one_layout():

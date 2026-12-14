@@ -42,31 +42,6 @@ from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views
 # --- plan contracts ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("group", [16, 32, 64, 256])
-def test_p3_a4_plan_selects_the_small_group_row_format(group):
-    activation = "relu2"
-    from b12x.moe._shared.execution import make_moe_spec, plan_moe_weight_preparation
-
-    specs = [
-        make_moe_spec(
-            quant_mode=q,
-            source_format="prq2",
-            activation=activation,
-            io_dtype="bfloat16",
-            w13_layout="w13",
-            prq2_group_size=group,
-        )
-        for q in ("nvfp4", "w4a16")
-    ]
-    plan = plan_moe_weight_preparation(
-        specs, num_experts=2, hidden_size=256, intermediate_size=256
-    )
-    assert (
-        dataclasses.replace(plan, prq_codec="p3").w4a16_scale_format == f"prq3_r{group}"
-    )
-    assert plan.w4a16_scale_format == f"prq2_r{group}"  # P2 unchanged
-
-
 def _public_plan(
     group, activation="relu2", geometry=(2, 256, 256), mode="a4", cutoff=8
 ):

@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x._lib.prq_codec import (
-    P1_CODEBOOKS,
-    P1_ROWS_SCALE_FORMATS,
-    split_p1_rows_scale_format,
-)
+from b12x._lib.prq_codec import P1_CODEBOOKS, PRQ_GROUP_SIZES, PRQ_ROWS_GROUPS
 
 import os
 import logging
@@ -175,15 +171,7 @@ _W4A16_SCALE_FORMATS = {
     "prq2_g32": "prq2_g32",
     "prq2_g64": "prq2_g64",
     "prq2_g128": "prq2_g128",
-    "prq2_r128": "prq2_r128",
-    "prq2_r128_w2g64": "prq2_r128_w2g64",
-    **{f"prq2_r{g}": f"prq2_r{g}" for g in (16, 32, 64, 256)},
-    **{
-        f: f for f in P1_ROWS_SCALE_FORMATS
-    },  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
-    "prq3_r128": "prq3_r128",
-    "prq3_r128_w2g64": "prq3_r128_w2g64",
-    **{f"prq3_r{g}": f"prq3_r{g}" for g in (16, 32, 64, 256)},
+    **{f: f for f in PRQ_ROWS_GROUPS},
     "e4m3_k16": "e4m3_k16",
     "e4m3_k16_csf": "e4m3_k16_csf",
     "e4m3_k32": "e4m3_k32",
@@ -1726,27 +1714,8 @@ def _normalize_w4a16_scale_format(scale_format: str) -> str:
         ) from exc
 
 
-# Row-major A4 seed planes of every PRQ codec (P2 prq2, P1 prq1, P3 prq3). P1
-# formats name the seed codebook: prq1_r128 (dual32), prq1_knuth64_r128,
-# prq1_knuth64_r32, ...
-_P1_CODEBOOK_ROWS_FORMATS = tuple(
-    f for f in P1_ROWS_SCALE_FORMATS if f not in ("prq1_r128", "prq1_r128_w2g64")
-)
-_PRQ_ROWS_W2G64_SCALE_FORMATS = (
-    "prq2_r128_w2g64",
-    "prq1_r128_w2g64",
-    "prq3_r128_w2g64",
-    *(f for f in _P1_CODEBOOK_ROWS_FORMATS if f.endswith("_w2g64")),
-)
-_PRQ_ROWS_GROUPS = {
-    f"prq{codec}_r{group}": group
-    for codec in (1, 2, 3)
-    for group in (16, 32, 64, 128, 256)
-}
-_PRQ_ROWS_SCALE_FORMATS = (
-    *_PRQ_ROWS_GROUPS,
-    *_P1_CODEBOOK_ROWS_FORMATS,
-    *_PRQ_ROWS_W2G64_SCALE_FORMATS,
+_PRQ_ROWS_W2G64_SCALE_FORMATS = tuple(
+    f for f in PRQ_ROWS_GROUPS if f.endswith("_w2g64")
 )
 
 
@@ -1765,11 +1734,9 @@ def _prq3_planes(
 
 
 def _prq2_group_size(scale_format: str) -> int:
-    """FC1 G of a PRQ2 W2A16 scale format: prq2_g{G}, or prq2_r128[_w2g64]
-    (row-major A4 planes)."""
-    if _prq2_rows_scale_format(scale_format):
-        scale_format = split_p1_rows_scale_format(scale_format)[1]
-        return _PRQ_ROWS_GROUPS.get(scale_format, 128)
+    """FC1 scale group of a paired or row-major PRQ format."""
+    if scale_format in PRQ_ROWS_GROUPS:
+        return PRQ_ROWS_GROUPS[scale_format]
     return int(scale_format.removeprefix("prq2_g"))
 
 
@@ -1781,8 +1748,8 @@ def _prq2_w2_group_size(scale_format: str) -> int:
 
 
 def _prq2_rows_scale_format(scale_format: str | None) -> bool:
-    """Row-major PRQ2 A4 planes (FC2 G128 or G64)."""
-    return scale_format in _PRQ_ROWS_SCALE_FORMATS
+    """Row-major PRQ A4 planes."""
+    return scale_format in PRQ_ROWS_GROUPS
 
 
 def _w4a16_scale_format_for_source(source_format: str) -> str:
@@ -3043,17 +3010,13 @@ def _prq2_a4_fused_block(query: MoeDecodeQuery) -> int | None:
         # From 8 routes per expert on average (Gemma 4 N128: 128 x 8 / 128), most
         # experts need two M8 blocks; one M16 block reads their weights once
         # (GB10 smoke: Gemma N128 976 vs 1014 us). Fewer routes keep M8.
-        # This also covers FC2 G64, P1, P3 and P2 G32/G16, which have no micro
-        # kernel: the fused loop serves N 1 to 128 for them.
         return 16 if _PRQ2_A4_FUSED_M16_MIN_ROUTES_PER_EXPERT * experts <= routes else 8
     if (
         _prq_staged_only_format(query)
         and tokens <= _PRQ2_A4_FUSED_MAX_TOKENS
         and not _prq_staged_phases_selected(query)
     ):
-        # P1, P3 and P2 G32/G16 have no other A4 kernel when the default policy
-        # does not select the staged phases (deterministic_output=True and
-        # materialization on): keep the fused loop at any load.
+        # Without staged phases these formats need the fused loop at any load.
         return 16
     if (
         _PRQ2_A4_FUSED_TOKENS[1] < tokens <= _PRQ2_A4_FUSED_MAX_TOKENS
@@ -11898,13 +11861,12 @@ def _get_dynamic_kernel(
         # P3 (PRQ3): only the staged phase kernels decode P3 seeds.
         raise ValueError("PRQ3 A4 runs only the staged phase kernels")
     if prq2_group != 128 and (
-        prq2_group not in (16, 32, 64, 256)
+        prq2_group not in PRQ_GROUP_SIZES
         or not prq2
         or prq2_w2_g64
         or not nvfp4_materialize_intermediate
     ):
-        # P2 G32/G16: only the staged phase kernels read the small scale groups.
-        raise ValueError("PRQ G32/G16 A4 runs only the P1/P2/P3 staged phase kernels")
+        raise ValueError(f"PRQ G{prq2_group} A4 requires a supported staged kernel")
     # Both MX byte-container recipes ride the nvfp4-shaped launch ABI (no
     # repack/residual operands) and the MXFP8 activation scratch with UE8M0
     # K/32 scales (sf_vec_size 32).  w6a8_mx passes Float8E4M3FN views of the

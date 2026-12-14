@@ -313,21 +313,13 @@ def plan_weights(
         if (
             source.format.value == "prq2"
             and activation.mode is not ActivationMode.A4
-            and (source.prq_codec in ("p1", "p3") or source.prq2_group_size == 256)
-        ):
-            raise ValueError(
-                f"PRQ codec {source.prq_codec!r} with G{source.prq2_group_size} "
-                "requires A4 mode (A16 runs on the same planes)"
+            and (
+                source.prq_codec in ("p1", "p3")
+                or source.prq2_w2_group_size != source.prq2_group_size
             )
-        if (
-            source.format.value == "prq2"
-            and source.prq2_w2_group_size != source.prq2_group_size
-            and activation.mode is not ActivationMode.A4
         ):
-            # Only the row-major A4 planes (A4 kernels and their A16 route)
-            # read a G64 FC2; the paired W2A16 layout keeps one group.
             raise ValueError(
-                "PRQ2 FC2 G64 requires A4 mode (A16 runs on the A4 planes)"
+                "PRQ1, PRQ3 and mixed G128/G64 require A4 mode with optional A16 decode"
             )
         automatic = activation.mode is ActivationMode.AUTO
         if activation.a16_max_tokens and (

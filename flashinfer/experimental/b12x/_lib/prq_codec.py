@@ -116,13 +116,19 @@ def p1_active() -> PrqCodec:
 
 # MoE row formats encode the P1 codebook and scale group. The mixed
 # r128_w2g64 layout keeps FC1 at G128 and FC2 at G64.
+_P1_ROW_PREFIXES = {
+    book: "prq1" if book == "dual32" else f"prq1_{book}" for book in P1_CODEBOOKS
+}
+_ROW_GROUPS = {**{f"r{g}": g for g in PRQ_GROUP_SIZES}, "r128_w2g64": 128}
 P1_ROWS_SCALE_FORMATS = {
-    (f"prq1_{tail}" if book == "dual32" else f"prq1_{book}_{tail}"): (
-        book,
-        f"prq1_{tail}",
-    )
-    for book in P1_CODEBOOKS
-    for tail in ("r16", "r32", "r64", "r128", "r256", "r128_w2g64")
+    f"{prefix}_{tail}": (book, f"prq1_{tail}")
+    for book, prefix in _P1_ROW_PREFIXES.items()
+    for tail in _ROW_GROUPS
+}
+PRQ_ROWS_GROUPS = {
+    f"{prefix}_{tail}": group
+    for prefix in (*_P1_ROW_PREFIXES.values(), "prq2", "prq3")
+    for tail, group in _ROW_GROUPS.items()
 }
 
 
@@ -132,7 +138,7 @@ def p1_rows_scale_format(codebook: str, w2g64: bool, group_size: int = 128) -> s
     if group_size not in PRQ_GROUP_SIZES or (w2g64 and group_size != 128):
         raise ValueError(f"no P1 row scale format for G{group_size}, w2g64={w2g64}")
     tail = f"r{group_size}" + ("_w2g64" if w2g64 else "")
-    return f"prq1_{tail}" if codebook == "dual32" else f"prq1_{codebook}_{tail}"
+    return f"{_P1_ROW_PREFIXES[codebook]}_{tail}"
 
 
 def split_p1_rows_scale_format(scale_format: str | None) -> tuple[str, str | None]:

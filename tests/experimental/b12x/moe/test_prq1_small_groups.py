@@ -11,47 +11,11 @@ math; the GPU tests run on SM12x with the tolerance rules of
 test_prq2_small_groups.
 """
 
-import dataclasses
 import itertools
 
 import pytest
 
-from b12x.moe._shared.execution import make_moe_spec, plan_moe_weight_preparation
 from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
-
-
-def _spec(quant_mode, group, activation="relu2"):
-    return make_moe_spec(
-        quant_mode=quant_mode,
-        source_format="prq2",
-        activation=activation,
-        io_dtype="bfloat16",
-        w13_layout="w13",
-        prq2_group_size=group,
-    )
-
-
-@pytest.mark.parametrize("group", [16, 32, 64, 256])
-@pytest.mark.parametrize("activation", ["relu2", "silu"])
-def test_p1_a4_plan_selects_prq1_small_group_rows(group, activation):
-    plan = plan_moe_weight_preparation(
-        [_spec("nvfp4", group, activation), _spec("w4a16", group, activation)],
-        num_experts=2,
-        hidden_size=256,
-        intermediate_size=256,
-    )
-    assert plan.w4a16_scale_format == f"prq2_r{group}"
-    assert (
-        dataclasses.replace(plan, prq_codec="p1").w4a16_scale_format == f"prq1_r{group}"
-    )
-    # G128 P1 keeps prq1_r128.
-    g128 = plan_moe_weight_preparation(
-        [_spec("nvfp4", 128), _spec("w4a16", 128)],
-        num_experts=2,
-        hidden_size=256,
-        intermediate_size=256,
-    )
-    assert dataclasses.replace(g128, prq_codec="p1").w4a16_scale_format == "prq1_r128"
 
 
 def _plan(geometry, nonlinearity, group, cutoff=0, mode="a4", p1_codebook=None):

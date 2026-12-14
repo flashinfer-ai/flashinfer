@@ -750,15 +750,6 @@ class MoEExecutionPlan:
         }
 
 
-def _prq2_k2_alignment(spec) -> int:
-    """Required I (FC2 K) alignment of a PRQ2 A4 spec: 64 (the A4 kernels, and the
-    A16 route of an A4 plan, read K64 slices; G128 FC2 rows with I % 128 == 64
-    have a partial last group and run in the fused W4A16 loop). A pure A16 plan on
-    the paired layout still needs I % 128 (prepare_prq2_moe_weights)."""
-    del spec
-    return 64
-
-
 def _prq2_h_alignment(spec) -> int:
     """Required H alignment: FC2 G64 runs A16 on N256 FC2 tiles (H % 256). H is
     also the FC2 N, and the A4 FC2 tiles are 128 wide, so H % 128 otherwise."""
@@ -933,6 +924,11 @@ def plan_moe_weight_preparation(
     for spec in normalized_specs:
         if spec.source_format != source_format:
             raise ValueError("all preparation specs must share one source format")
+        if spec.source_weight_scale is ScaleEncoding.PRQ2_G256:
+            if not prq2_row_planes:
+                raise ValueError("PRQ G256 requires A4 mode with optional A16 decode")
+            if hidden_size % 256 or intermediate_size % 256:
+                raise ValueError("PRQ G256 requires H and I divisible by 256")
         if spec.quant_mode == "nvfp4" and source_format == "prq2":
             if (
                 spec.io_dtype != "bfloat16"
@@ -950,16 +946,10 @@ def plan_moe_weight_preparation(
                 raise ValueError(
                     "PRQ2 A4 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and a supported PRQ scale group"
                 )
-            if spec.source_weight_scale is ScaleEncoding.PRQ2_G256 and (
-                hidden_size % 256 or intermediate_size % 256
-            ):
-                raise ValueError("PRQ G256 requires H and I divisible by 256")
             # The A4 paths run the I % 128 == 64 tail only for gated FC1 (the
             # fused loop has no N-tile tail; the dynamic kernel takes the tail
             # for gated activations only), so ReLU2 keeps I % 128.
-            k2_alignment = (
-                128 if spec.activation == "relu2" else _prq2_k2_alignment(spec)
-            )
+            k2_alignment = 128 if spec.activation == "relu2" else 64
             if (
                 hidden_size % _prq2_h_alignment(spec)
                 or intermediate_size % k2_alignment
@@ -1100,18 +1090,11 @@ def plan_moe_weight_preparation(
                     raise ValueError(
                         "PRQ2 requires BF16 A16 with ReLU², SiLU, or GELU-tanh"
                     )
-                # A16 plans keep the K128 rules of the paired layout; the A16
-                # route of an A4 plan (row planes) and FC2 G64 / G32 / G16 take
-                # I % 64 (FC2 G64: H % 256).
-                if hidden_size % (
-                    256
-                    if spec.source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64
-                    else 128
-                ) or intermediate_size % (
-                    # Row planes (A4 plans and their A16 route) take I % 64.
-                    # Pure A16 plans use paired planes: I % 128 for every scale
-                    # group (G128, G32, G16) and FC2 G64 needs A4 planes anyway.
-                    64 if prq2_row_planes else 128
+                # Paired A16 weights need K128. A4 row planes also support K64 tails.
+                k2_alignment = 64 if prq2_row_planes else 128
+                if (
+                    hidden_size % _prq2_h_alignment(spec)
+                    or intermediate_size % k2_alignment
                 ):
                     raise ValueError(
                         "PRQ2 requires H/I divisible by 128 (A4 row planes and their "

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
-from b12x._lib.prq_codec import P1_ROWS_SCALE_FORMATS, split_p1_rows_scale_format
+from b12x._lib.prq_codec import PRQ_ROWS_GROUPS, split_p1_rows_scale_format
 
 from dataclasses import dataclass, replace
 
@@ -497,44 +497,20 @@ def _validate_prq2_a4_fused(query, config) -> None:
         and config.w4a16_block_size_m in (None, 8, 16)
         and query.activation in {"relu2", "silu", "gelu_tanh"}
         and query.swiglu_limit is None
-        and query.w4a16_scale_format
-        in (
-            "prq2_r128",
-            "prq2_r128_w2g64",
-            *(f"prq2_r{g}" for g in (16, 32, 64, 256)),
-            *P1_ROWS_SCALE_FORMATS,  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
-            "prq3_r128",
-            "prq3_r128_w2g64",
-            *(f"prq3_r{g}" for g in (16, 32, 64, 256)),
-        )
+        and query.w4a16_scale_format in PRQ_ROWS_GROUPS
         and query.io_dtype == "bfloat16"
         and not query.apply_router_weight_on_input
         and not query.collect_activation_amax
     ):
         raise ValueError(
             "fused PRQ2 A4 needs packed routes, the default tile, M8 or M16 route blocks, "
-            "ReLU2, plain SiLU or GELU-tanh, BF16 inputs, PRQ row planes (P1, P2 or P3 "
-            "at G128 with FC2 G128/G64, or G32/G16), and no router-weight input "
-            "scaling or activation amax"
+            "ReLU2, plain SiLU or GELU-tanh, BF16 inputs, PRQ row planes, "
+            "and no router-weight input scaling or activation amax"
         )
 
 
-# Row formats whose A4 kernels read K64 slices (I % 64 == 0 suffices) and that have
-# no micro kernel: FC2 G64 of every codec, and P2 G32/G16 (P2_B32/B16).
-_PRQ_K64_SCALE_FORMATS = (
-    "prq2_r128_w2g64",
-    *(f for f in P1_ROWS_SCALE_FORMATS if f.endswith("_w2g64")),
-    "prq3_r128_w2g64",
-    *(f"prq2_r{g}" for g in (16, 32, 64, 256)),
-    *(f"prq3_r{g}" for g in (16, 32, 64, 256)),
-    # P1 G32/G16 (P1_B32/B16, any codebook): the staged phases read P1 rows as
-    # K64 halves.
-    *(
-        f
-        for f, (_, rows) in P1_ROWS_SCALE_FORMATS.items()
-        if rows in ("prq1_r16", "prq1_r32", "prq1_r64", "prq1_r256")
-    ),
-)
+# The micro kernel requires G128 scales in the second projection.
+_PRQ_K64_SCALE_FORMATS = tuple(f for f in PRQ_ROWS_GROUPS if not f.endswith("_r128"))
 
 
 def _prq_fused_only(query) -> bool:
@@ -549,11 +525,9 @@ def _prq_fused_only(query) -> bool:
 
 
 def _prq_staged_only_format(query) -> bool:
-    """P1 (PRQ1), P3 (PRQ3) or P2 G32/G16 rows: outside the fused W4A16 loop,
-    only the staged phases decode them in A4."""
-    return str(query.w4a16_scale_format or "").startswith(
-        ("prq1_", "prq3_", "prq2_r32", "prq2_r16", "prq2_r64", "prq2_r256")
-    )
+    """Only P2 with FC1 G128 can run A4 outside the fused or staged kernels."""
+    fmt = query.w4a16_scale_format
+    return fmt in PRQ_ROWS_GROUPS and fmt not in ("prq2_r128", "prq2_r128_w2g64")
 
 
 def _prq_staged_phases_selected(query) -> bool:
@@ -592,18 +566,11 @@ def _prq2_gated_staged_default(query) -> bool:
 
 
 def _prq1_relu2_staged_default(query) -> bool:
-    """P1 (PRQ1), P3 (PRQ3) or P2 G32/G16 ReLU2 above the fused A4 loop: only the
-    staged phases decode P1 and P3 seeds and read G32/G16 scales."""
+    """Select staged ReLU2 prefill for formats without an unstaged dynamic kernel."""
     return bool(
         _nvfp4_query(query)
         and query.source_format == "prq2"
-        and (
-            str(query.w4a16_scale_format or "").startswith(
-                ("prq1_", "prq3_", "prq2_r32", "prq2_r16", "prq2_r64", "prq2_r256")
-            )
-            # W2-s A4: only the staged phases and the fused loop apply T_G.
-            or getattr(query, "prq_w2s", False)
-        )
+        and (_prq_staged_only_format(query) or getattr(query, "prq_w2s", False))
         and query.activation == "relu2"
         and query.deterministic_output
         and query.shared_input_scales
@@ -795,9 +762,7 @@ def validate_moe_decode_config(
     if query.source_format == "prq2":
         # Row planes (A4, and A16 on the A4 planes) take I % 64; the A16
         # paired planes keep I % 128.
-        rows = str(
-            split_p1_rows_scale_format(query.w4a16_scale_format)[1] or ""
-        ).startswith(("prq1_r", "prq2_r", "prq3_r"))
+        rows = query.w4a16_scale_format in PRQ_ROWS_GROUPS
         if (
             query.quant_mode not in {"w4a16", "nvfp4"}
             or query.io_dtype != "bfloat16"
@@ -844,13 +809,10 @@ def validate_moe_decode_config(
         ):
             # The micro kernel reads G128 FC2 scales.
             raise ValueError(
-                "PRQ2 FC2 G64 runs A4 in the fused W4A16 loop "
-                f"(N <= {_PRQ2_A4_FUSED_MAX_TOKENS}), the dynamic kernel or the staged "
-                f"phases, not the {config.backend} kernel"
+                f"PRQ A4 with {query.w4a16_scale_format} requires the fused W4A16 "
+                f"loop or a compatible dynamic kernel, got {config.backend}"
             )
         if query.quant_mode == "nvfp4" and _prq_staged_only_format(query):
-            # The micro kernel decodes only P2 seeds, and the dynamic kernel
-            # decodes P1, P3 and G32/G16 rows only in the staged phases.
             if config.backend == "micro" or (
                 config.backend == "dynamic"
                 and not config.nvfp4_materialize_intermediate

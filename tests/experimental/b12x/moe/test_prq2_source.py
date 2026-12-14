@@ -44,7 +44,7 @@ def test_source_group_reaches_compact_preparation_contract(group):
     assert plan.discards_source_parameters
 
 
-@pytest.mark.parametrize("group", [128, 32, 16])
+@pytest.mark.parametrize("group", [16, 32, 64, 128, 256])
 def test_a4_only_plan_reads_the_row_planes(group):
     """quant_modes=("nvfp4",) alone (no A16 cutoff) still names the row format."""
     spec = make_moe_spec(
@@ -62,7 +62,7 @@ def test_a4_only_plan_reads_the_row_planes(group):
     assert plan.w4a16_scale_format == f"prq2_r{group}"
 
 
-@pytest.mark.parametrize("group", [True, 0, 8, 256, 32.0])
+@pytest.mark.parametrize("group", [True, 0, 8, 32.0])
 def test_source_rejects_invalid_group(group):
     with pytest.raises(ValueError, match="scale group"):
         PackedSource(format="prq2", prq2_group_size=group)
