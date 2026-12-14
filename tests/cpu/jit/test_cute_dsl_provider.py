@@ -1,0 +1,243 @@
+"""CuTe-DSL kernels served from jit-cache providers (no GPU, no CuTe compile)."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from flashinfer.jit import cute_dsl_aot, cute_dsl_core
+from flashinfer.jit import env as jit_env
+
+
+class _ExportedKernel:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def export_to_c(self, path, function_name):
+        Path(path).write_bytes(self.payload)
+
+
+@pytest.fixture
+def cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl,
+        "_load_object",
+        lambda spec, path: Path(path).read_bytes(),
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", ())
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_103a")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    cute_dsl_core._read_provider_meta.cache_clear()
+    return tmp_path
+
+
+def _spec(name="k0", payload=b"provider", source="src"):
+    return cute_dsl_core.JitSpecCuteDsl(
+        "fam", name, lambda: _ExportedKernel(payload), source
+    )
+
+
+def _install_provider(monkeypatch, root, specs, *, arch="sm103a", meta=None):
+    """Lay out a provider the way compile_and_package_cute_dsl does."""
+    module_dir = root / specs[0].module_dir_name
+    module_dir.mkdir(parents=True)
+    for spec in specs:
+        (module_dir / spec.object_path.name).write_bytes(b"provider")
+    (module_dir / "meta.json").write_text(json.dumps(meta or specs[0].provider_meta))
+    provider = jit_env.AOTProvider(
+        provider_id=arch,
+        distribution="flashinfer-jit-cache-" + arch,
+        version="0",
+        jit_cache_dir=root,
+        cuda_architectures=frozenset({arch}),
+        modules=frozenset({module_dir.name}),
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", (provider,))
+    cute_dsl_core._read_provider_meta.cache_clear()
+    return module_dir
+
+
+@pytest.mark.cpu_only
+def test_provider_hit_does_not_compile(cache, monkeypatch):
+    module_dir = _install_provider(monkeypatch, cache / "provider", [_spec()])
+    spec = cute_dsl_core.JitSpecCuteDsl(
+        "fam", "k0", lambda: pytest.fail("compiled despite provider"), "src"
+    )
+    assert spec.is_compiled
+    assert spec.build_and_load() == b"provider"
+    assert spec.get_library_path() == module_dir / "k0.o"
+    assert not (cache / "jit").exists(), "provider hit wrote to the JIT dir"
+
+
+@pytest.mark.cpu_only
+def test_provider_hit_with_jit_disabled(cache, monkeypatch):
+    _install_provider(monkeypatch, cache / "provider", [_spec()])
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    assert _spec(payload=b"jit").build_and_load() == b"provider"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case",
+    ["other_kernel", "other_source", "other_arch", "other_dsl", "tvm_ffi_off"],
+)
+def test_provider_miss_falls_back_to_jit(cache, monkeypatch, case):
+    provider_spec = _spec()
+    meta = dict(provider_spec.provider_meta)
+    arch = "sm103a"
+    kwargs = {}
+    if case == "other_kernel":
+        kwargs["name"] = "k1"
+    elif case == "other_source":
+        kwargs["source"] = "changed"
+    elif case == "other_arch":
+        arch = "sm100a"
+    elif case == "other_dsl":
+        meta["cute_dsl_provider_version"] = "nvidia-cutlass-dsl==0.0.0"
+    _install_provider(
+        monkeypatch, cache / "provider", [provider_spec], arch=arch, meta=meta
+    )
+    if case == "tvm_ffi_off":
+        spec = cute_dsl_core.JitSpecCuteDsl(
+            "fam", "k0", None, "src", enable_tvm_ffi=False
+        )
+        # A different export format names a different module directory meta.
+        assert spec.provider_meta != provider_spec.provider_meta
+        return
+    spec = _spec(payload=b"jit", **kwargs)
+    assert not spec.is_compiled
+    assert spec.build_and_load() == b"jit"
+    assert spec.object_path.is_file()
+
+
+@pytest.mark.cpu_only
+def test_unloadable_provider_object_falls_back_to_jit(cache, monkeypatch):
+    provider_root = cache / "provider"
+    _install_provider(monkeypatch, provider_root, [_spec()])
+
+    def load(spec, path):
+        if Path(path).is_relative_to(provider_root):
+            raise OSError("corrupt object")
+        return Path(path).read_bytes()
+
+    monkeypatch.setattr(cute_dsl_core.JitSpecCuteDsl, "_load_object", load)
+    assert _spec(payload=b"jit").build_and_load() == b"jit"
+
+
+@pytest.mark.cpu_only
+def test_provider_meta_ignores_torch_and_python(cache, monkeypatch):
+    spec = _spec()
+    assert "cute_dsl_version" in spec.expected_meta
+    assert "cute_dsl_version" not in spec.provider_meta
+    version = spec.provider_meta["cute_dsl_provider_version"]
+    assert "torch" not in version and "cpython" not in version
+    assert spec.provider_meta["arch"] == spec.expected_meta["arch"] == "sm103a"
+
+
+@pytest.mark.cpu_only
+def test_source_hash_is_relocatable(tmp_path, monkeypatch):
+    from flashinfer.jit import _cute_dsl_source as source
+
+    package = tmp_path / "a" / "flashinfer"
+    other = tmp_path / "b" / "flashinfer"
+    for root in (package, other):
+        (root / "kernels").mkdir(parents=True)
+        (root / "kernels" / "k.py").write_text("x = 1\n")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY", raising=False)
+    monkeypatch.setattr(source, "_PACKAGE_DIR", package)
+    first = source._hash_source_files((str(package / "kernels" / "k.py"),))
+    monkeypatch.setattr(source, "_PACKAGE_DIR", other)
+    assert source._hash_source_files((str(other / "kernels" / "k.py"),)) == first
+    (other / "kernels" / "k.py").write_text("x = 2\n")
+    assert source._hash_source_files((str(other / "kernels" / "k.py"),)) != first
+
+
+def make_fake_spec(config):
+    name, payload = config
+    return cute_dsl_core.JitSpecCuteDsl(
+        "fam", name, lambda: _ExportedKernel(payload.encode()), "src"
+    )
+
+
+def _fake_configs(arch):
+    return {"k0": ("k0", "zero"), "k1": ("k1", "one")}
+
+
+@pytest.mark.cpu_only
+def test_package_then_serve(cache, monkeypatch):
+    operation = cute_dsl_aot.CuteDslAOTOperation(
+        "fam", frozenset({"sm103a"}), _fake_configs, make_fake_spec
+    )
+    out = cache / "provider"
+    summary = cute_dsl_aot.compile_and_package_cute_dsl(
+        "sm103a", out, [operation], workers=1
+    )
+    assert summary == {"fam_sm103a_cute_dsl": 2}
+    module_dir = out / "fam_sm103a_cute_dsl"
+    assert json.loads((module_dir / "meta.json").read_text()) == (
+        make_fake_spec(("k0", "")).provider_meta
+    )
+    # Serve from the packaged provider with an empty JIT dir.
+    monkeypatch.setattr(jit_env, "FLASHINFER_JIT_DIR", cache / "fresh")
+    provider = jit_env.AOTProvider(
+        "sm103a", "d", "0", out, frozenset({"sm103a"}), frozenset({module_dir.name})
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", (provider,))
+    cute_dsl_core._read_provider_meta.cache_clear()
+    for name, payload in (("k0", b"zero"), ("k1", b"one")):
+        spec = cute_dsl_core.JitSpecCuteDsl(
+            "fam", name, lambda: pytest.fail("compiled"), "src"
+        )
+        assert spec.build_and_load() == payload
+    assert not (cache / "fresh").exists()
+
+
+@pytest.mark.cpu_only
+def test_registered_operations_enumerate_without_gpu():
+    pytest.importorskip("cutlass")
+    for operation in cute_dsl_aot.get_aot_operations():
+        for arch in operation.architectures:
+            configs = operation.configs(arch)
+            assert configs, (operation.module_name, arch)
+            for name in configs:
+                assert cute_dsl_core.sanitize_symbol_name(name) == name
+
+
+@pytest.mark.cpu_only
+def test_bf16_form_list_is_current():
+    """The generated form list matches the runners' current tactic lists."""
+    pytest.importorskip("cutlass")
+    import importlib.util
+    import sys
+
+    path = (
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "gen_cute_dsl_aot_bf16_forms.py"
+    )
+    spec = importlib.util.spec_from_file_location("_gen_bf16_forms", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    import torch
+
+    saved = {
+        name: getattr(torch.cuda, name)
+        for name in (
+            "get_device_properties",
+            "get_device_capability",
+            "device",
+            "current_device",
+        )
+    }
+    try:
+        spec.loader.exec_module(module)
+        assert module.current() == module.generate(), (
+            "rerun scripts/gen_cute_dsl_aot_bf16_forms.py"
+        )
+    finally:
+        for name, value in saved.items():
+            setattr(torch.cuda, name, value)
+        sys.modules.pop(spec.name, None)
