@@ -15678,7 +15678,8 @@ def mxfp8_gemm_sm100(
     tuner = AutoTuner.get()
 
     runners = []
-    if get_compute_capability(a.device)[0] == 8:  # SM8x serves every backend name
+    # SM8x serves every backend name
+    if a.is_cuda and get_compute_capability(a.device)[0] == 8:
         from .fp8_gemm_sm8x import sm8x_mxfp8_runner
 
         runners.append(sm8x_mxfp8_runner(a.device))

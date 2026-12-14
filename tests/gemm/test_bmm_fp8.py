@@ -268,9 +268,12 @@ def test_bmm_fp8_bias_rejected() -> None:
     misaligned = torch.empty(bias.numel() + 1, device="cuda", dtype=bias.dtype)[1:]
     with pytest.raises(ValueError, match="aligned"):
         bmm_fp8(*args, bias=misaligned)
-    # Under skip_check=True the binding refuses it.
-    with pytest.raises(RuntimeError, match="16-byte aligned"):
-        bmm_fp8(*args, bias=misaligned, skip_check=True)
+    # Under skip_check=True the binding refuses it. SM8x without FP8 MMA runs its
+    # own GEMM, which adds any bias.
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major != 8 or minor == 9:
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            bmm_fp8(*args, bias=misaligned, skip_check=True)
 
 
 def test_bmm_fp8_bias_tuning_key() -> None:
