@@ -23,23 +23,27 @@ import torch
 
 # (N, K) of the BF16 linears that reach mm_bf16(backend="cute-dsl"), per rank,
 # from the public Hugging Face configs. N is the output features.
+# moonshotai/Kimi-K3 at TP8: MLA and KDA projections, shared experts,
+# dense MLP, plus kv_b, the merged MoE front and lm_head.
+_KIMI_K3_TP8 = [
+    (6144, 7168),
+    (7168, 1536),
+    (2112, 7168),
+    (2304, 1536),
+    (1536, 7168),
+    (8448, 7168),
+    (7168, 4224),
+    (7168, 768),
+    (7168, 3584),
+    (3072, 512),
+    (6016, 7168),
+    (20480, 7168),
+]
+
 MODEL_SHAPES = {
-    # moonshotai/Kimi-K3 at TP8: MLA and KDA projections, shared experts,
-    # dense MLP, plus kv_b, the merged MoE front and lm_head.
-    "Kimi-K3/tp8": [
-        (6144, 7168),
-        (7168, 1536),
-        (2112, 7168),
-        (2304, 1536),
-        (1536, 7168),
-        (8448, 7168),
-        (7168, 4224),
-        (7168, 768),
-        (7168, 3584),
-        (3072, 512),
-        (6016, 7168),
-        (20480, 7168),
-    ],
+    "Kimi-K3/tp8": _KIMI_K3_TP8,
+    # moonshotai/Kimi-K3.1-Pro has the same dimensions as Kimi-K3.
+    "Kimi-K3.1-Pro/tp8": _KIMI_K3_TP8,
     # RadixArk/Kimi-K3-DSpark draft (TP8): qkv, o, gate_up, down.
     "Kimi-K3-DSpark/tp8": [
         (768, 7168),
@@ -47,6 +51,20 @@ MODEL_SHAPES = {
         (3584, 7168),
         (7168, 1792),
     ],
+    # RadixArk/Kimi-K3.1-Dflash2-Preview draft (TP8): the target's MLA
+    # projections and a 14336 MLP. SGLang runs its fc and selector as
+    # nn.Linear, outside FlashInfer.
+    "Kimi-K3.1-Dflash2/tp8": [
+        (2112, 7168),
+        (2304, 1536),
+        (3072, 512),
+        (7168, 1536),
+        (3584, 7168),
+        (7168, 1792),
+    ],
+    # deepseek-ai/DeepSeek-V4.1-Flash: the replicated indexer weights_proj
+    # (index_n_heads x hidden). Its other dense linears are MXFP8.
+    "DeepSeek-V4.1-Flash": [(32, 5120)],
 }
 
 #: Blackwell parts the provider targets; tactic pruning depends on the count.

@@ -96,7 +96,12 @@ def cpu_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(
         precompile.torch.cuda, "device", lambda _: contextlib.nullcontext()
     )
-    monkeypatch.setattr(utils, "get_max_active_clusters", lambda size: 148 // size)
+    # Kernels take the occupancy at launch, so preparation must not query it.
+    monkeypatch.setattr(
+        utils,
+        "get_max_active_clusters",
+        lambda size: pytest.fail("occupancy queried during precompile"),
+    )
     return tmp_path
 
 
@@ -137,8 +142,8 @@ def test_concurrent_preparation_rechecks_disk_and_deduplicates(cpu_cache, monkey
     payloads, workers = pools[0]
     assert len(payloads) == workers == 2
     split = next(p for p in payloads if p["cache_key"][-1] == 2)
-    assert (split["sf_m"], split["sf_n"], split["sf_k"]) == (4, 1, 32)
-    assert split["max_active_clusters"] == 74
+    assert split["kernel_name"].endswith("_macdyn")
+    assert "max_active_clusters" not in split
     prepare(tactics)
     assert len(pools) == 1
 
@@ -208,10 +213,6 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
             32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
         ),
         device_index=0,
-        sf_m=1,
-        sf_n=1,
-        sf_k=32,
-        max_active_clusters=74,
         source_sha256="test",
     )
     assert precompile._mm_mxfp8_precompile_worker(payload) == ("test", None)
@@ -226,6 +227,8 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     assert compiled[0]["sf_dtype"] is cutlass.Float8E8M0FNU
     assert compiled[0]["ab_assumed_align"] == 16
     assert compiled[0]["swap_ab"] == swap
+    assert compiled[0]["dynamic_max_active_clusters"] is True
+    assert (compiled[0]["sf_m"], compiled[0]["sf_n"], compiled[0]["sf_k"]) == (1, 1, 1)
 
 
 def test_worker_budget_respects_cpu_and_cgroup(monkeypatch):
