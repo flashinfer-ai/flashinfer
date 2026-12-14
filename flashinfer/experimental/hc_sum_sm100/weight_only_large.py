@@ -37,6 +37,7 @@ def run_large(residual, sums, plan, ws):
         EPS=plan.rms_eps,
         BLOCK=256,
         K_SPLITS=k_splits,
+        ROUND_BEFORE_ACTIVATION=False,
         num_warps=4,
     )
     launch_gemm(

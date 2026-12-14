@@ -46,39 +46,22 @@ def reference(r, sums, plan, *, intermediates=False):
     inv = torch.rsqrt(sums.double() / h + plan.rms_eps)
     partials = torch.stack([x[:, c] @ qdown[c, : lowrank + 4].T for c in range(4)])
     raw = sum(partials[c] * inv[:, c : c + 1] for c in range(4))
-    raw_fp64 = raw
-    if t > plan._small_rows():
-        raw = raw.bfloat16().double()
-    down = F.silu(raw[:, :lowrank] * 0.25).bfloat16().double()
+    down = F.silu(raw[:, :lowrank] * 0.25).bfloat16()
     alpha = (2 * torch.sigmoid(raw[:, lowrank:] * 0.25)).float()
     normed = (x * inv[:, :, None] * (1 + plan.norm.T.double())).bfloat16().double()
-    logits = (down @ qup.reshape(4 * h, lowrank).T).reshape(t, 4, h)
+    logits = (down.double() @ qup.reshape(4 * h, lowrank).T).reshape(t, 4, h)
     if t <= plan._small_rows():
         mixed = (torch.sigmoid(logits) * normed).mean(1)
     else:
         gate = torch.sigmoid(logits.bfloat16().double()).bfloat16().double()
         mixed = (gate * normed).bfloat16().double().mean(1)
     if intermediates:
-        return mixed.bfloat16(), alpha, raw_fp64, partials
+        return mixed.bfloat16(), alpha, down, partials
     return mixed.bfloat16(), alpha
 
 
-def check_alpha(actual, expected, raw_fp64, lowrank, small_rows=24):
-    if actual.shape[0] <= small_rows:
-        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
-        return
-    # FP32 accumulation can straddle a BF16 midpoint before the large path's
-    # raw-logit cast (also covered by the BF16 HC suite's alpha contract).
-    # Bound projection error at 2e-5, then round the interval's endpoints.
-    # Away from a midpoint this retains the original strict alpha check.
-    raw = raw_fp64[:, lowrank:]
-    error = 2e-5 + 2e-5 * raw.abs()
-    lower = 2 * torch.sigmoid((raw - error).bfloat16().double() * 0.25)
-    upper = 2 * torch.sigmoid((raw + error).bfloat16().double() * 0.25)
-    value = actual.double()
-    torch.testing.assert_close(
-        value, value.clamp(min=lower, max=upper), rtol=2e-5, atol=2e-5
-    )
+def check_alpha(actual, expected):
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
 
 
 @pytest.mark.parametrize(
@@ -120,15 +103,13 @@ def test_quantized_reference_and_apply(h, lowrank, rows):
     core = torch.randn(rows, h, device="cuda", dtype=torch.bfloat16)
     sums = plan.bootstrap(r)
     ws = plan.allocate_workspace(rows)
-    expected, expected_alpha, raw_fp64, partials = reference(
+    expected, expected_alpha, expected_down, partials = reference(
         r, sums, plan, intermediates=True
     )
     ws.sum_sq.fill_(float("nan"))
     ws.down.fill_(float("nan"))
     mixed, alpha = plan.mix(r, sums, ws)
     assert torch.isfinite(ws.down).all()
-    down_raw = raw_fp64.bfloat16().double() if rows > plan._small_rows() else raw_fp64
-    expected_down = F.silu(down_raw[:, :lowrank] * 0.25).bfloat16()
     torch.testing.assert_close(ws.down, expected_down, rtol=0.008, atol=0.004)
     torch.testing.assert_close(mixed, expected, rtol=0.02, atol=0.004)
     if rows > plan._small_rows():
@@ -140,7 +121,7 @@ def test_quantized_reference_and_apply(h, lowrank, rows):
             rtol=2e-5,
             atol=2e-5,
         )
-    check_alpha(alpha, expected_alpha, raw_fp64, lowrank, plan._small_rows())
+    check_alpha(alpha, expected_alpha)
     assert torch.count_nonzero(ws.sum_sq).item() == 0
     actual, next_sums = plan.apply(core, r, ws)
     full = r.double().view(rows, 4, h) + alpha.double().unsqueeze(
@@ -201,11 +182,11 @@ def test_small_mma_preserves_bf16_activation_range(rows):
     assert residual.abs().max() > torch.finfo(torch.float16).max
     sums = plan.bootstrap(residual)
     workspace = plan.allocate_workspace(rows)
-    expected, alpha, raw, _ = reference(residual, sums, plan, intermediates=True)
+    expected, alpha = reference(residual, sums, plan)
     actual, actual_alpha = plan.mix(residual, sums, workspace)
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.004)
-    check_alpha(actual_alpha, alpha, raw, 64)
+    check_alpha(actual_alpha, alpha)
 
 
 @pytest.mark.parametrize("h", [512, 2560])
@@ -273,8 +254,7 @@ def test_default_down_matches_reference(h, lowrank):
     for rows in (1, 7, 8, 9, 16, 17, 24):
         residual = torch.randn(rows, 4 * h, device="cuda", dtype=torch.bfloat16)
         sums = plan.bootstrap(residual)
-        _, alpha, raw, _ = reference(residual, sums, plan, intermediates=True)
-        expected_down = F.silu(raw[:, :lowrank] * 0.25).bfloat16()
+        _, alpha, expected_down, _ = reference(residual, sums, plan, intermediates=True)
         outputs = []
         for down in (module.down, module.down_legacy):
             z = torch.full((rows, lowrank), float("nan"), device="cuda").bfloat16()
@@ -290,7 +270,7 @@ def test_default_down_matches_reference(h, lowrank):
                 plan.rms_eps,
             )
             torch.testing.assert_close(z, expected_down, rtol=0.008, atol=0.004)
-            check_alpha(a, alpha, raw, lowrank)
+            check_alpha(a, alpha)
             outputs.append((z, a))
         if h > 11264:
             assert torch.equal(outputs[0][0], outputs[1][0])
@@ -370,10 +350,10 @@ def test_same_fp8_storage_across_small_large_boundary():
         residual = torch.randn(rows, 2048, device="cuda", dtype=torch.bfloat16)
         sums = plan.bootstrap(residual)
         workspace = plan.allocate_workspace(rows)
-        expected, alpha, raw, _ = reference(residual, sums, plan, intermediates=True)
+        expected, alpha = reference(residual, sums, plan)
         actual, actual_alpha = plan.mix(residual, sums, workspace)
         torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.004)
-        check_alpha(actual_alpha, alpha, raw, 64, plan._small_rows())
+        check_alpha(actual_alpha, alpha)
         assert tuple(x.data_ptr() for x in plan._weights) == pointers
         for value, before in zip(plan._weights, contents, strict=True):
             torch.testing.assert_close(value.cpu(), before, rtol=0, atol=0)
@@ -411,7 +391,7 @@ def test_premma_partition_and_tile_variants(
     residual = torch.randn(rows, 2048, device="cuda", dtype=torch.bfloat16)
     sums = plan.bootstrap(residual)
     ws = plan.allocate_workspace(rows)
-    expected, alpha, raw, partials = reference(residual, sums, plan, intermediates=True)
+    expected, alpha, _, partials = reference(residual, sums, plan, intermediates=True)
     ws.down.fill_(float("nan"))
     plan.mix(residual, sums, ws)
     torch.testing.assert_close(ws.mixed, expected, rtol=0.02, atol=0.004)
@@ -421,7 +401,7 @@ def test_premma_partition_and_tile_variants(
         rtol=2e-5,
         atol=2e-5,
     )
-    check_alpha(ws.alpha, alpha, raw, lowrank, plan._small_rows())
+    check_alpha(ws.alpha, alpha)
     assert torch.isfinite(ws.down).all()
 
 
@@ -506,7 +486,7 @@ def test_runtime_graph_input_changes(h, rows, lowrank, deterministic):
         second_ctx._workspace.down.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        expected, alpha, raw_fp64, partials = reference(
+        expected, alpha, _, partials = reference(
             r, plan.bootstrap(r), plan, intermediates=True
         )
         torch.testing.assert_close(mixed, expected, rtol=0.02, atol=0.004)
@@ -521,7 +501,7 @@ def test_runtime_graph_input_changes(h, rows, lowrank, deterministic):
                 rtol=2e-5,
                 atol=2e-5,
             )
-        check_alpha(ctx.alpha, alpha, raw_fp64, lowrank, plan._small_rows())
+        check_alpha(ctx.alpha, alpha)
         expected2, _ = reference(state.residual, state.sum_sq, plan)
         torch.testing.assert_close(second, expected2, rtol=0.02, atol=0.004)
         assert torch.isfinite(state.sum_sq).all()
@@ -637,9 +617,9 @@ def test_expanded_small_path_register_fallback_graph(rows, monkeypatch):
         ws.sum_sq.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        expected, alpha, raw, _ = reference(residual, sums, plan, intermediates=True)
+        expected, alpha = reference(residual, sums, plan)
         torch.testing.assert_close(ws.mixed, expected, rtol=0.02, atol=0.004)
-        check_alpha(ws.alpha, alpha, raw, lowrank, plan._small_rows())
+        check_alpha(ws.alpha, alpha)
         assert torch.isfinite(ws.down).all()
         assert torch.count_nonzero(ws.sum_sq) == 0
 
@@ -685,11 +665,9 @@ def test_default_kernels_padded_outputs_and_vector_alignment(rows):
         lowrank,
         plan.rms_eps,
     )
-    expected, expected_alpha, raw_fp64, _ = reference(
-        residual, sums, plan, intermediates=True
-    )
+    expected, expected_alpha = reference(residual, sums, plan)
     torch.testing.assert_close(mixed, expected, rtol=0.02, atol=0.004)
-    check_alpha(alpha, expected_alpha, raw_fp64, lowrank, plan._small_rows())
+    check_alpha(alpha, expected_alpha)
     assert torch.all(down[:, lowrank:] == sentinel)
     for storage, guard in ((alpha_storage, 4), (mixed_storage, 8), (next_storage, 4)):
         assert torch.all(storage[:guard] == sentinel)

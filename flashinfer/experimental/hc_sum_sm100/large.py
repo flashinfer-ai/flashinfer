@@ -75,6 +75,7 @@ def _hc_down_batched_sum_post_kernel(
     EPS: gl.constexpr,
     BLOCK: gl.constexpr,
     K_SPLITS: gl.constexpr = 1,
+    ROUND_BEFORE_ACTIVATION: gl.constexpr = True,
 ):
     gl.static_assert(C == 4)
     gl.static_assert(LOWRANK > 0)
@@ -123,8 +124,9 @@ def _hc_down_batched_sum_post_kernel(
             )
         # Keep FP32 FMA rounding; pair packing must not emit FMUL2 + FADD.
         total = gl.fma(p, inv, total)
-    raw = total.to(down.dtype.element_ty).to(gl.float32)
-    scaled = raw * (1.0 / C)
+    if ROUND_BEFORE_ACTIVATION:
+        total = total.to(down.dtype.element_ty).to(gl.float32)
+    scaled = total * (1.0 / C)
     sigmoid = 1 / (1 + gl.exp(-scaled))
     gl.store(down + row64 * LOWRANK + col, scaled * sigmoid, live & (col < LOWRANK))
     gl.store(alpha + row64 * C + col - LOWRANK, 2.0 * sigmoid, live & (col >= LOWRANK))

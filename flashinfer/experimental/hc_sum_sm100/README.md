@@ -158,10 +158,12 @@ dependency wait. Its output is bit-identical to the register kernel, which
 still serves larger L. Beyond the small-T cap, the large-T path reuses the existing CuTe mixed-input pipeline,
 with FP8-to-BF16 conversion and per-output FP32 scaling. Weight-only GEMMs can
 be slower than BF16 at larger token counts; this path is an explicit opt-in,
-not a universal speedup. The small and large paths retain different rounding
-boundaries, so crossing the cap does not promise bitwise continuity. The narrow Up route
-for T <= 64 and L <= 512 consumes the identical FP8 bytes. Existing large-T
-Post/Mix/Apply behavior and the dimension-based Split-K policy are retained.
+not a universal speedup. Both W8A16 paths keep the merged Down/Inject
+projections in FP32 through SiLU and sigmoid. Down is stored in BF16 for Up,
+and alpha stays in FP32. The Up and Mix rounding boundaries still differ
+between the two paths. The narrow Up route for T <= 64 and L <= 512 consumes
+the identical FP8 bytes. Split-K selection depends on the GEMM dimensions
+and available SM count.
 
 Quantized arithmetic is checked
 against the FP8 reference separately from quantization error against BF16.
