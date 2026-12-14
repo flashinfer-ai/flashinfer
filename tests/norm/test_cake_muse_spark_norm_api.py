@@ -2555,7 +2555,7 @@ def test_peer_st_async_mbarrier_uses_cluster_acquire_scope():
         assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64" in source, (
             f"{cu_path.name} uses peer st.async without .cluster acquire"
         )
-        assert (
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64" not in source
-        ), f"{cu_path.name} still uses block-scope .cta acquire"
+        assert "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64" not in source, (
+            f"{cu_path.name} still uses block-scope .cta acquire"
+        )
     assert len(peer_files) == 16
