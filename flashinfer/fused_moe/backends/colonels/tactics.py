@@ -64,7 +64,19 @@ class ColonelsTactic:
         )
         return result
 
+    @property
+    def is_paired(self):
+        return (
+            self.variant == "bf16_sm100_persistent"
+            and self.block_m in (8, 64, 128)
+            and self.clusters == 2
+        )
+
     def supports_shape(self, hidden_size, intermediate_size, gated):
+        if self.is_paired and (
+            not gated or intermediate_size < 512 or intermediate_size % 128
+        ):
+            return False
         n = intermediate_size * (2 if gated else 1)
         alignment = (
             256
@@ -127,11 +139,13 @@ def _variant(config, arch, fp8):
 
 
 @cache
-def get_colonels_tactics(arch, *, fp8=False):
-    """Enumerate the complete configuration catalogue for the architecture."""
+def get_colonels_tactics(arch, *, fp8=False, activation=None):
+    """Enumerate tactics for an architecture and activation (default SwiGLU)."""
     from ...api import SwiGLU
 
-    configs = get_fused_moe_configs(arch, "fp8" if fp8 else "bf16", SwiGLU())
+    configs = get_fused_moe_configs(
+        arch, "fp8" if fp8 else "bf16", SwiGLU() if activation is None else activation
+    )
     fields = ColonelsTactic.__dataclass_fields__
     tactics = [
         ColonelsTactic(

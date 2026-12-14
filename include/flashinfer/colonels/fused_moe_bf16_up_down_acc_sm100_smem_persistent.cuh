@@ -24,7 +24,7 @@ namespace cg = cooperative_groups;
 
 namespace moe_sm100_persistent {
 template <int BLOCK_M, int BLOCK_N, int PIPELINE_STAGES, bool USE_RED_STORE,
-          moe_activation::Kind ACTIVATION, int EPILOGUE_WARPS>
+          moe_activation::Kind ACTIVATION, int EPILOGUE_WARPS, int CLUSTER_SIZE>
 struct constants {
   static constexpr bool RED_STORE = USE_RED_STORE;
   using Activation = moe_activation::Traits<ACTIVATION>;
@@ -40,7 +40,12 @@ struct constants {
   // Native M256 MMA splits token rows and weight columns across two CTAs.
   static constexpr int WN = 4;
   static constexpr int BLN = BLOCK_N * WN;
-  static constexpr int CLUSTERS = CTA_GROUP;
+  // A pair splits columns between two independent 1-CTA MMAs. BM256 uses a 2-CTA MMA.
+  static constexpr bool PAIR = CTA_GROUP == 1 && CLUSTER_SIZE == 2;
+  static constexpr int CLUSTERS = PAIR ? CLUSTER_SIZE : CTA_GROUP;
+  static_assert(!PAIR ||
+                ((BLOCK_N == 128 || BLOCK_N == 256) && ACTIVATION == moe_activation::Kind::SWIGLU));
+  static_assert(!PAIR || (BM == 8 ? EPILOGUE_WARPS == 4 : RED_STORE));
   static constexpr int MMA_THREADS = BM == 8 ? 64 : WN * 32;
   // Spread gather4 requests across eight warps (two for BM8) to reduce issue serialization.
   static constexpr int PRODUCER_WARPS = BM == 8 ? 2 : 8;
@@ -93,25 +98,33 @@ struct constants {
   static constexpr int OUTPUT_COLS = BN2 / EPILOGUE_WARPGROUPS;
   // Padding shifts consecutive rows by four banks for 16-byte lane stores.
   static constexpr int OUTPUT_STRIDE = OUTPUT_COLS + 8;
-  static constexpr int OUTPUT_ELEMENTS = RED_STORE ? 0 : EPILOGUE_THREADS / 2 * OUTPUT_STRIDE;
+  static constexpr int OUTPUT_ROWS = PAIR ? BM : EPILOGUE_THREADS / 2;
+  static constexpr int OUTPUT_ELEMENTS = RED_STORE ? 0 : OUTPUT_ROWS * OUTPUT_STRIDE;
   static constexpr int EARLY_UP_X_OFFSET = std::max(STAGES * XS, LAST_UP_X + OUTPUT_ELEMENTS);
 
-  // The final activation tile reuses UP x after its completion barrier. Earlier
-  // tiles stay beyond every UP input stage so their epilogues can overlap UP.
-  // Bulk output staging occupies the gap immediately after the final activation tile.
+  // Keep both paired halves contiguous and separate from live UP input stages.
+  // Persistent tiles reuse the final UP input and stage output in the gap after it.
+  static constexpr int ACT_ELEMENTS = LOCAL_M * BLN / UD_RATIO;
+  static constexpr int OUTPUT_OFFSET = PAIR ? STAGES * XS + ACT_ELEMENTS : LAST_UP_X;
+  static constexpr int DOWN_ELEMENTS =
+      PAIR ? OUTPUT_OFFSET + OUTPUT_ELEMENTS : EARLY_UP_X_OFFSET + LOCAL_M * LAST_UP_K;
   struct smem_down {
     alignas(1024) bf16 w[STAGES * WS];
-    alignas(1024) bf16 x[EARLY_UP_X_OFFSET + LOCAL_M * LAST_UP_K];
+    alignas(1024) bf16 x[DOWN_ELEMENTS];
   };
 
   __host__ __device__ static constexpr int down_x_offset(int k) {
+    if constexpr (PAIR) return STAGES * XS + k * LOCAL_M;
     return k >= LAST_UP_K ? (k - LAST_UP_K) * LOCAL_M : EARLY_UP_X_OFFSET + k * LOCAL_M;
   }
 
   struct smem_persistent {
     alignas(8) uint64_t bar[2 * STAGES + 2 * EP_BUFFERS];
     uint64_t down_done;
-    clc_smem<CLC_STAGES> clc;
+    union {
+      clc_smem<CLC_STAGES> clc;
+      uint64_t peer_ready;
+    };
     uint32_t tmem_addr;
   };
 
@@ -130,7 +143,8 @@ struct constants {
     for (int stages = 1;; ++stages) {
       const size_t overlay = (metadata + 2 * stages * sizeof(uint64_t) + 1023) & ~size_t(1023);
       const size_t x_elements =
-          std::max(stages * XS, LAST_UP_X + OUTPUT_ELEMENTS) + LOCAL_M * LAST_UP_K;
+          PAIR ? stages * XS + ACT_ELEMENTS + OUTPUT_ELEMENTS
+               : std::max(stages * XS, LAST_UP_X + OUTPUT_ELEMENTS) + LOCAL_M * LAST_UP_K;
       const size_t operands = (stages * WS + x_elements) * sizeof(bf16);
       if (overlay + ((operands + 1023) & ~size_t(1023)) > SM100_MAX_SMEM) return stages - 1;
     }
@@ -146,7 +160,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         const int* __restrict__ sorted_token_ids, const int* __restrict__ expert_ids,
         const int* __restrict__ num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
         const int top_k, int M, int N, int K, float scaling_factor,
-        typename C::ActivationParams activation_params) {
+        typename C::ActivationParams activation_params, int pair_limit) {
   // Keep Blackwell instructions out of other architectures in a shared fatbin.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
   const int N2 = K;
@@ -154,9 +168,14 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
   // TMA zero-fills the missing DOWN weights when only 128 columns remain.
   const int n_stages_down = (N2 - 1) / C::BN2 + 1;
   const int SPLIT_K = (N + C::BLN - 1) / C::BLN;
-  const uint32_t work_start = blockIdx.x / C::CTA_GROUP;
-
   const int total_tokens = num_tokens_post_padded[0];
+  // A graph replay can switch between sharing a tile and one tile per CTA.
+  const int stripes = C::PAIR && total_tokens <= pair_limit ? 2 : 1;
+  const int up_cols = C::BLN / stripes;
+  const int stripe = blockIdx.x % stripes;
+  const int up_start = stripe * up_cols;
+  const uint32_t work_start = blockIdx.x / (stripes * C::CTA_GROUP);
+
   const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
   const int total_work = total_blocks * SPLIT_K;
 
@@ -164,7 +183,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
     return;
   }
   int cta_rank = 0;
-  if constexpr (C::CLUSTERS > 1) {
+  if constexpr (C::CTA_GROUP > 1) {
     asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
   }
 
@@ -188,9 +207,10 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
   typename C::smem_up& s = *reinterpret_cast<typename C::smem_up*>(sh + C::OVERLAY_OFF);
   typename C::smem_down& s_d = *reinterpret_cast<typename C::smem_down*>(sh + C::OVERLAY_OFF);
 
-  // Since it reduces occupancy to 1, is there a reason to request less?
+  // CLC cancels a whole cluster. Paired work fits in one wave, and in the
+  // fallback each CTA owns a different tile, so both use a static grid.
   if (threadIdx.x == 0) {
-    init_barrier(down_done, !C::RED_STORE ? C::EPILOGUE_THREADS : 1, 0);
+    if constexpr (!C::PAIR) init_barrier(down_done, !C::RED_STORE ? C::EPILOGUE_THREADS : 1, 0);
     for (int i = 0; i < C::STAGES; i++) {
       init_barrier(&bar[i], C::CTA_GROUP == 2 ? 1 : C::LOCAL_M / 4 + 1, 0);
       init_barrier(&bar[i + C::STAGES], 1, 0);
@@ -199,12 +219,18 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
       init_barrier(e_to_c_bar + i, C::CTA_GROUP * C::EPILOGUE_THREADS, 0);
       init_barrier(c_to_e_bar + i, 1, 0);
     }
-    clc_cursor<C::CLC_STAGES, C::CLUSTERS, C::CLC_READERS>::init(smem_p.clc, cta_rank);
+    if (stripes == 2) {
+      init_barrier(&smem_p.peer_ready, 1, 0);
+      expect_bytes(&smem_p.peer_ready, C::ACT_ELEMENTS / 2 * sizeof(bf16));
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    } else if constexpr (!C::PAIR) {
+      clc_cursor<C::CLC_STAGES, C::CLUSTERS, C::CLC_READERS>::init(smem_p.clc, cta_rank);
+    }
   } else if (warp_id == 1) {
     tmem_alloc<C::CTA_GROUP>(__cvta_generic_to_shared(&smem_p.tmem_addr), C::TMEM_COLS);
   }
 
-  if constexpr (C::CLUSTERS > 1) {
+  if (stripes == 2 || C::CTA_GROUP > 1) {
     cg::this_cluster().sync();
   } else {
     __syncthreads();
@@ -226,7 +252,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
     for (int i = 0; i < C::EP_BUFFERS; i++) {
       arrive_mma_leader<C::CTA_GROUP>(e_to_c_bar + i, cta_rank);
     }
-  } else if (is_scheduler) {
+  } else if (!C::PAIR && is_scheduler) {
     if (lane_id == 0) {
       clc.run_scheduler(smem_p.clc, total_work, cta_rank);
     }
@@ -251,7 +277,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         tokens.w /= top_k;
       }
 
-      for (int n_off = 0; n_off < C::BLN; n_off += C::MMA_N_UP) {
+      for (int n_off = up_start; n_off < up_start + up_cols; n_off += C::MMA_N_UP) {
         for (int load_stage = 0; load_stage < n_stages_up; load_stage++) {
           if (smem_stage == C::STAGES) {
             p ^= 1;
@@ -259,7 +285,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
           }
           const int off = load_stage * C::BK;
 
-          wait<C::CLUSTERS>(bar + C::STAGES + smem_stage, p);
+          wait<C::CTA_GROUP>(bar + C::STAGES + smem_stage, p);
 
           if (producer_wid == 0 && elect_sync()) {
             if constexpr (C::CTA_GROUP == 2) {
@@ -277,7 +303,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             if constexpr (C::CTA_GROUP == 1)
               expect_bytes(bar + smem_stage, 4 * C::BK * sizeof(bf16));
             int idx = (producer_tid / 32) * C::LOADS_PER_WARP + producer_tid % 32;
-            load_async_2d_gather4<C::CLUSTERS, C::CTA_GROUP>(
+            load_async_2d_gather4<C::CTA_GROUP, C::CTA_GROUP>(
                 s.x + smem_stage * C::XS + idx * 4 * C::BK, &tensor_map_x, bar + smem_stage, off,
                 tokens, uint16_t(1u << cta_rank));
           }
@@ -286,8 +312,8 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         }
       }
 
-      for (int col = 0; col < n_stages_down; col++) {
-        if (col + 1 == n_stages_down && producer_wid == 0 && lane_id == 0)
+      for (int col = stripe; col < n_stages_down; col += stripes) {
+        if (!C::PAIR && col + 1 == n_stages_down && producer_wid == 0 && lane_id == 0)
           clc.request(smem_p.clc, cta_rank);
         for (int k_off = 0; k_off < C::BLN / C::UD_RATIO; k_off += C::BK2) {
           if (smem_stage == C::STAGES) {
@@ -297,7 +323,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
           // Only the weight-loading warp participates in DOWN. Other warps
           // must not wait on phases that can be recycled without their arrival.
           if (producer_wid == 0) {
-            wait<C::CLUSTERS>(bar + C::STAGES + smem_stage, p);
+            wait<C::CTA_GROUP>(bar + C::STAGES + smem_stage, p);
           }
           if (producer_wid == 0 && elect_sync()) {
             const int w_row_down = k_chunk * (C::BLN / C::UD_RATIO) + k_off;
@@ -312,10 +338,10 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
           smem_stage++;
         }
       }
-      is_valid = clc.next(smem_p.clc, total_work, work_idx);
+      is_valid = !C::PAIR && clc.next(smem_p.clc, total_work, work_idx);
       if (is_valid) {
         // The next UP gather overwrites activation and output staging.
-        wait<C::CLUSTERS>(down_done, down_done_phase);
+        wait<C::CTA_GROUP>(down_done, down_done_phase);
         down_done_phase ^= 1;
       }
     }
@@ -326,22 +352,22 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
     if (cta_rank == 0 && warp_id == 0 && elect_sync()) {
       while (is_valid) {
         // The accumulator ring continues across persistent tiles, including odd UP counts.
-        const int last_up_stage = epilogue_stage + C::LAST_UP_TILE;
+        const int last_up_stage = epilogue_stage + up_cols / C::MMA_N_UP - 1;
         const int last_up_slot = last_up_stage % C::EP_BUFFERS;
         const int last_up_release_phase = e_p ^ ((last_up_stage / C::EP_BUFFERS) & 1) ^ 1;
-        for (int n_off = 0; n_off < C::BLN; n_off += C::MMA_N_UP) {
+        for (int n_off = up_start; n_off < up_start + up_cols; n_off += C::MMA_N_UP) {
           if (epilogue_stage == C::EP_BUFFERS) {
             e_p ^= 1;
             epilogue_stage = 0;
           }
-          wait<C::CLUSTERS>(e_to_c_bar + epilogue_stage, e_p);
+          wait<C::CTA_GROUP>(e_to_c_bar + epilogue_stage, e_p);
           for (int compute_stage = 0; compute_stage < n_stages_up; compute_stage += 1) {
             if (smem_stage == C::STAGES) {
               p ^= 1;
               smem_stage = 0;
             }
 
-            wait<C::CLUSTERS>(bar + smem_stage, p);
+            wait<C::CTA_GROUP>(bar + smem_stage, p);
 
             // Some sources say you need this sync but
             // https://hazyresearch.stanford.edu/blog/2026-02-19-tk-2
@@ -351,26 +377,30 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             uint64_t desc_x =
                 make_smem_descriptor<C::X_SDBO, 1, C::S_MODE_UP>(s.x + smem_stage * C::XS);
             for (int k = 0; k < C::BK; k += 16) {
-              tcgen05_mma_f16<C::CLUSTERS>(tmem_addr + epilogue_stage * C::MMA_N_UP, desc_x, desc_w,
-                                           C::idesc_up, 1 - int(compute_stage == 0 && k == 0));
+              tcgen05_mma_f16<C::CTA_GROUP>(tmem_addr + epilogue_stage * C::MMA_N_UP, desc_x,
+                                            desc_w, C::idesc_up,
+                                            1 - int(compute_stage == 0 && k == 0));
               desc_x += (32 >> 4);
               desc_w += (32 >> 4);
             }
-            tcgen05_commit<C::CLUSTERS>(__cvta_generic_to_shared(bar + C::STAGES + smem_stage));
+            tcgen05_commit<C::CTA_GROUP>(__cvta_generic_to_shared(bar + C::STAGES + smem_stage));
 
             smem_stage++;
           }
           // Separate completion barriers let SwiGLU trail UP by either tile.
-          tcgen05_commit<C::CLUSTERS>(__cvta_generic_to_shared(c_to_e_bar + epilogue_stage));
+          tcgen05_commit<C::CTA_GROUP>(__cvta_generic_to_shared(c_to_e_bar + epilogue_stage));
           epilogue_stage++;
         }
 
-        for (int compute_stage = 0; compute_stage < n_stages_down; compute_stage++) {
+        // Each peer reduces the entire intermediate tile for disjoint output columns.
+        // Drain the exchange even when a short output leaves the second peer idle.
+        if (stripes == 2) wait<2>(&smem_p.peer_ready, 0);
+        for (int compute_stage = stripe; compute_stage < n_stages_down; compute_stage += stripes) {
           if (epilogue_stage == C::EP_BUFFERS) {
             e_p ^= 1;
             epilogue_stage = 0;
           }
-          wait<C::CLUSTERS>(e_to_c_bar + epilogue_stage, e_p);
+          wait<C::CTA_GROUP>(e_to_c_bar + epilogue_stage, e_p);
 
           for (int k_off = 0; k_off < C::BLN / C::UD_RATIO; k_off += C::BK2) {
             if (smem_stage == C::STAGES) {
@@ -383,10 +413,10 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             // Check once: this barrier is reused by later DOWN epilogues.
 
             static_assert((C::MMA_N_UP / C::UD_RATIO) % C::BK2 == 0);
-            if (compute_stage == 0 && k_off == C::LAST_UP_K) {
-              wait<C::CLUSTERS>(e_to_c_bar + last_up_slot, last_up_release_phase);
+            if (compute_stage == stripe && k_off == (stripes == 2 ? 0 : C::LAST_UP_K)) {
+              wait<C::CTA_GROUP>(e_to_c_bar + last_up_slot, last_up_release_phase);
             }
-            wait<C::CLUSTERS>(bar + smem_stage, p);
+            wait<C::CTA_GROUP>(bar + smem_stage, p);
 
             for (int w_tile = 0; w_tile < C::TMA_TILES_DOWN; w_tile++) {
               uint64_t desc_w = make_smem_descriptor<64, 1, C::S_MODE_DOWN>(
@@ -396,23 +426,23 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
               for (int k = 0; k < 64; k += 16) {
                 // Offset by MMA_N_UP because MM_N_DOWN can be smaller
                 // and then we could write to overlapping buffer
-                tcgen05_mma_f16<C::CLUSTERS>(tmem_addr + epilogue_stage * C::MMA_N_UP, desc_x,
-                                             desc_w, C::idesc_down,
-                                             int(k_off != 0 || w_tile != 0 || k != 0));
+                tcgen05_mma_f16<C::CTA_GROUP>(tmem_addr + epilogue_stage * C::MMA_N_UP, desc_x,
+                                              desc_w, C::idesc_down,
+                                              int(k_off != 0 || w_tile != 0 || k != 0));
                 desc_w += (32 >> 4);
                 desc_x += (32 >> 4);
               }
             }
-            tcgen05_commit<C::CLUSTERS>(__cvta_generic_to_shared(bar + C::STAGES + smem_stage));
+            tcgen05_commit<C::CTA_GROUP>(__cvta_generic_to_shared(bar + C::STAGES + smem_stage));
 
             smem_stage++;
           }
-          tcgen05_commit<C::CLUSTERS>(__cvta_generic_to_shared(c_to_e_bar + epilogue_stage));
+          tcgen05_commit<C::CTA_GROUP>(__cvta_generic_to_shared(c_to_e_bar + epilogue_stage));
           epilogue_stage++;
         }
-        if constexpr (C::RED_STORE)
-          tcgen05_commit<C::CLUSTERS>(__cvta_generic_to_shared(down_done));
-        is_valid = clc.next(smem_p.clc, total_work, work_idx);
+        if constexpr (C::RED_STORE && !C::PAIR)
+          tcgen05_commit<C::CTA_GROUP>(__cvta_generic_to_shared(down_done));
+        is_valid = !C::PAIR && clc.next(smem_p.clc, total_work, work_idx);
       }
     }
   } else if (is_epilogue) {
@@ -423,12 +453,12 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
       const int local_block = work_idx / SPLIT_K;
       const int* local_token_ids = sorted_token_ids + local_block * C::BM + cta_rank * C::LOCAL_M;
 
-      for (int n_off = 0; n_off < C::BLN; n_off += C::MMA_N_UP) {
+      for (int n_off = up_start; n_off < up_start + up_cols; n_off += C::MMA_N_UP) {
         if (epilogue_stage == C::EP_BUFFERS) {
           e_p ^= 1;
           epilogue_stage = 0;
         }
-        wait<C::CLUSTERS>(c_to_e_bar + epilogue_stage, e_p);
+        wait<C::CTA_GROUP>(c_to_e_bar + epilogue_stage, e_p);
         asm volatile("tcgen05.fence::after_thread_sync;");
 
         uint32_t acc_tmem = tmem_addr + epilogue_stage * C::MMA_N_UP;
@@ -507,6 +537,24 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         }
         // Publish SwiGLU and finish TMEM reads before releasing this slot.
         cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+        if (stripes == 2 && n_off + C::MMA_N_UP == up_start + up_cols) {
+          // Only warp zero writes BM8. Larger tiles need all epilogue warps
+          // to finish publishing their rows before the single peer copy.
+          if constexpr (C::BM == 8) {
+            __syncwarp();
+          } else {
+            asm volatile("barrier.sync 1, %0;" ::"n"(C::EPILOGUE_THREADS) : "memory");
+          }
+          if (epilogue_tid == 0) {
+            auto cluster = cg::this_cluster();
+            const int peer = stripe ^ 1;
+            auto* src = s_d.x + C::down_x_offset(up_start / C::UD_RATIO);
+            cuda::ptx::cp_async_bulk(cuda::ptx::space_cluster, cuda::ptx::space_shared,
+                                     cluster.map_shared_rank(src, peer), src,
+                                     C::ACT_ELEMENTS / 2 * sizeof(bf16),
+                                     cluster.map_shared_rank(&smem_p.peer_ready, peer));
+          }
+        }
         arrive_mma_leader<C::CTA_GROUP>(e_to_c_bar + epilogue_stage, cta_rank);
         epilogue_stage++;
       }
@@ -522,12 +570,12 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         token_scale[t] = token < M ? topk_weights[routed_token] * scaling_factor : 0.0f;
       }
 
-      for (int compute_stage = 0; compute_stage < n_stages_down; compute_stage++) {
+      for (int compute_stage = stripe; compute_stage < n_stages_down; compute_stage += stripes) {
         if (epilogue_stage == C::EP_BUFFERS) {
           e_p ^= 1;
           epilogue_stage = 0;
         }
-        wait<C::CLUSTERS>(c_to_e_bar + epilogue_stage, e_p);
+        wait<C::CTA_GROUP>(c_to_e_bar + epilogue_stage, e_p);
         asm volatile("tcgen05.fence::after_thread_sync;");
 
         float acc[8];
@@ -543,6 +591,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
           const int tn_end = !C::RED_STORE ? (col_base + C::OUTPUT_COLS) / 16 : C::BN2 / 16;
           const int tn_step = !C::RED_STORE ? 1 : C::EPILOGUE_WARPGROUPS;
           for (int tn = tn_begin; tn < tn_end; tn += tn_step) {
+            if (C::PAIR && C::BM == 8 && epilogue_wid != 0) break;
             const int row = epilogue_wid * 32 + row_off;
             const int col = tn * 16;
             const uint32_t addr = tmem_addr + epilogue_stage * C::MMA_N_UP + (row << 16) + col;
@@ -560,8 +609,9 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             if constexpr (!C::RED_STORE) {
               const int output_row = (epilogue_tid / 32) * 16 + lane_id % 16;
               const int output_col = tn * 16 - col_base + (lane_id / 16) * 8;
-              *reinterpret_cast<float4*>(s_d.x + C::LAST_UP_X + output_row * C::OUTPUT_STRIDE +
-                                         output_col) = values;
+              if (!C::PAIR || output_row < C::OUTPUT_ROWS)
+                *reinterpret_cast<float4*>(s_d.x + C::OUTPUT_OFFSET +
+                                           output_row * C::OUTPUT_STRIDE + output_col) = values;
             } else {
               const int store_col = compute_stage * C::BN2 + tn * 16 + (lane_id / 16) * 8;
               if (token < M && (C::BN2 == 128 || store_col < N2)) {
@@ -584,7 +634,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
                   "cp.reduce.async.bulk.global.shared::cta.bulk_group."
                   "add.noftz.bf16 [%0], [%1], %2;" ::"l"(out + size_t(token) * N2 + store_col),
                   "r"(static_cast<uint32_t>(__cvta_generic_to_shared(
-                      s_d.x + C::LAST_UP_X + output_row * C::OUTPUT_STRIDE))),
+                      s_d.x + C::OUTPUT_OFFSET + output_row * C::OUTPUT_STRIDE))),
                   "r"(uint32_t(bulk_cols * sizeof(bf16)))
                   : "memory");
             }
@@ -595,13 +645,13 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
       }
       if constexpr (!C::RED_STORE) {
         asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
-        arrive(down_done);
+        if constexpr (!C::PAIR) arrive(down_done);
       }
-      is_valid = clc.next(smem_p.clc, total_work, work_idx);
+      is_valid = !C::PAIR && clc.next(smem_p.clc, total_work, work_idx);
     }
   }
   // Keep TMEM allocated until every epilogue warp has consumed the final tile.
-  if constexpr (C::CLUSTERS > 1) {
+  if (stripes == 2 || C::CTA_GROUP > 1) {
     cg::this_cluster().sync();
   } else {
     __syncthreads();
@@ -615,14 +665,14 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
 #endif
 }
 
-template <int BM, int BN, int W, int STAGES, bool RED_STORE, moe_activation::Kind ACTIVATION,
+template <int BM, int BN, int CLUSTERS, int STAGES, bool RED_STORE, moe_activation::Kind ACTIVATION,
           int EPILOGUE_WARPS>
 bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, const int* sorted_token_ids, const int* expert_ids,
     const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights, const int top_k, int M,
     int N, int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
     typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
-  using C = constants<BM, BN, STAGES, RED_STORE, ACTIVATION, EPILOGUE_WARPS>;
+  using C = constants<BM, BN, STAGES, RED_STORE, ACTIVATION, EPILOGUE_WARPS, CLUSTERS>;
   const int N2 = K;
   const int K2 = N / C::UD_RATIO;
   const int SPLIT_K = (N + C::BLN - 1) / C::BLN;
@@ -632,7 +682,17 @@ bool launch_fused_moe_kernel_up_down_acc(
   gpuErrchk(cudaGetDevice(&device));
   const int total_work_bound = (sorted_num / block_m) * SPLIT_K;
   if (total_work_bound <= 0) return false;
-  dim3 dimGrid(total_work_bound * C::CTA_GROUP, 1, 1);
+  int pair_limit = 0;
+  int grid_ctas = total_work_bound * C::CTA_GROUP;
+  if constexpr (C::PAIR) {
+    // One resident CTA per SM. Only pair a split if all pairs fit in a single wave.
+    int sms;
+    gpuErrchk(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    pair_limit = sms / (2 * SPLIT_K) * C::BM;
+    grid_ctas = std::max(total_work_bound, 2 * std::min(total_work_bound, sms / 2));
+    grid_ctas = (grid_ctas + 1) & ~1;
+  }
+  dim3 dimGrid(grid_ctas, 1, 1);
 
   if constexpr (C::sMemSize <= C::SM100_MAX_SMEM && C::BLN % C::MMA_N_UP == 0) {
     int max_smem_real;
@@ -689,14 +749,15 @@ bool launch_fused_moe_kernel_up_down_acc(
 
     kernel<<<dimGrid, dimBlock, C::sMemSize, stream>>>(
         tensor_map_x, tensor_map_w, tensor_map_w2, out, sorted_token_ids, expert_ids,
-        num_tokens_post_padded, topk_weights, top_k, M, N, K, scaling_factor, activation_params);
+        num_tokens_post_padded, topk_weights, top_k, M, N, K, scaling_factor, activation_params,
+        pair_limit);
     gpuErrchk(cudaGetLastError());
     return true;
   }
   return false;
 }
 
-template <int BM, int BN, int W, bool RED_STORE, moe_activation::Kind ACTIVATION,
+template <int BM, int BN, int CLUSTERS, bool RED_STORE, moe_activation::Kind ACTIVATION,
           int EPILOGUE_WARPS>
 bool dispatch_stages_impl(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out,
                           const int* sorted_token_ids, const int* expert_ids,
@@ -705,26 +766,26 @@ bool dispatch_stages_impl(int stages, const bf16* x, bf16* w, bf16* w2, bf16* ou
                           int block_m, float scaling_factor,
                           typename moe_activation::Traits<ACTIVATION>::Params activation_params,
                           cudaStream_t stream) {
-  using C = constants<BM, BN, 1, RED_STORE, ACTIVATION, EPILOGUE_WARPS>;
+  using C = constants<BM, BN, 1, RED_STORE, ACTIVATION, EPILOGUE_WARPS, CLUSTERS>;
   constexpr int MAX_STAGES = C::MAX_STAGES;
   if constexpr (MAX_STAGES > 0) {
     if (stages == MAX_STAGES)
-      return launch_fused_moe_kernel_up_down_acc<BM, BN, W, MAX_STAGES, RED_STORE, ACTIVATION,
-                                                 EPILOGUE_WARPS>(
+      return launch_fused_moe_kernel_up_down_acc<BM, BN, CLUSTERS, MAX_STAGES, RED_STORE,
+                                                 ACTIVATION, EPILOGUE_WARPS>(
           x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights, top_k,
           M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, stream);
   }
-  if constexpr (MAX_STAGES > 1) {
+  if constexpr (!C::PAIR && MAX_STAGES > 1) {
     if (stages == MAX_STAGES - 1)
-      return launch_fused_moe_kernel_up_down_acc<BM, BN, W, MAX_STAGES - 1, RED_STORE, ACTIVATION,
-                                                 EPILOGUE_WARPS>(
+      return launch_fused_moe_kernel_up_down_acc<BM, BN, CLUSTERS, MAX_STAGES - 1, RED_STORE,
+                                                 ACTIVATION, EPILOGUE_WARPS>(
           x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights, top_k,
           M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, stream);
   }
   return false;
 }
 
-template <int BM, int BN, int W, bool RED_STORE, moe_activation::Kind ACTIVATION>
+template <int BM, int BN, int CLUSTERS, bool RED_STORE, moe_activation::Kind ACTIVATION>
 bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out,
                      const int* sorted_token_ids, const int* expert_ids,
                      const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
@@ -732,19 +793,15 @@ bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out,
                      int block_m, float scaling_factor,
                      typename moe_activation::Traits<ACTIVATION>::Params activation_params,
                      cudaStream_t stream) {
-  if constexpr (BM == 8) {
-    return dispatch_stages_impl<BM, BN, W, RED_STORE, ACTIVATION, 4>(
-        stages, x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
-        top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params,
-        stream);
-  } else if constexpr (BM == 128) {
+  if constexpr (BM == 128 && CLUSTERS == 1) {
     if (N == 256)
-      return dispatch_stages_impl<BM, BN, W, RED_STORE, ACTIVATION, 16>(
+      return dispatch_stages_impl<BM, BN, CLUSTERS, RED_STORE, ACTIVATION, 16>(
           stages, x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
           top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params,
           stream);
   }
-  return dispatch_stages_impl<BM, BN, W, RED_STORE, ACTIVATION, 8>(
+  constexpr int EPILOGUE_WARPS = BM == 8 ? 4 : 8;
+  return dispatch_stages_impl<BM, BN, CLUSTERS, RED_STORE, ACTIVATION, EPILOGUE_WARPS>(
       stages, x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
       top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, stream);
 }

@@ -153,6 +153,21 @@ def kernel_config_permutations(
             {**config, "clusters": 2 if config["block_m"] == 256 else 1}
             for config in configs
         ]
+        # Paired kernels use MAX_STAGES. Direct reductions leave more shared
+        # memory for the larger activation tiles on BM64 and BM128.
+        for bm, depths in ((8, (6, 6)), (64, (4, 4)), (128, (3, 2))):
+            for bn, stages in zip((128, 256), depths, strict=True):
+                configs.append(
+                    {
+                        "block_m": bm,
+                        "block_n": bn,
+                        "warp_n": 4,
+                        **({"stages": stages} if include_stages else {}),
+                        "red_store": bm != 8,
+                        "clusters": 2,
+                        "gated": True,
+                    }
+                )
     if gmem:
         configs = [
             {**config, "clusters": clusters}
@@ -180,7 +195,9 @@ def _kernel_arg_permutations(
     if kernel.startswith("bf16") and kernel != "bf16_gemv":
         gated_modes = (False, True) if gated is None else (gated,)
         configs = [
-            {**config, "gated": mode} for config, mode in product(configs, gated_modes)
+            {**config, "gated": mode}
+            for config, mode in product(configs, gated_modes)
+            if config.get("gated", mode) == mode
         ]
     if "gmem" in kernel:
         # Preferred cluster fallback is a launch option, not a separate instantiation.

@@ -8,7 +8,6 @@ from ...api import ActivationConfig
 import torch
 
 from ....autotuner import DynamicTensorSpec, TuningConfig
-from ....autotuner.initializers import autotuner_initializer_rand
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -24,6 +23,25 @@ from ...utils import make_hybrid_bucket_mapper, map_to_hybrid_bucket
 from .activations import activation_kind
 from .catalog import GEMV_MAX_BATCH_SIZE
 from .tactics import ColonelsTactic, get_colonels_tactics
+
+
+def _tuning_logits(shape, dtype, device, *, source):
+    # A real batch is useful at its own size. Slicing a dummy prefill to tune
+    # decode, or repeating a single row, can misrepresent expert reuse.
+    tokens, experts = shape
+    if tokens == len(source) and (
+        tokens == 1 or not torch.equal(source, source[:1].expand_as(source))
+    ):
+        return source
+
+    # Vary the share of variance due to common expert preferences from
+    # nearly independent to nearly identical routes within one timed batch.
+    generator = torch.Generator(device=device).manual_seed(0)
+    noise = torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
+    bias = torch.randn(experts, device=device, dtype=torch.float32, generator=generator)
+    order = torch.randperm(tokens, device=device, generator=generator)
+    share = (order.float().unsqueeze(1) + 0.5) / tokens
+    return noise.mul_((1 - share).sqrt()).addcmul_(bias, share.sqrt()).to(dtype)
 
 
 class _Inputs(list):
@@ -157,10 +175,15 @@ class ColonelsRunner(MoERunner):
 
     def _accepts_shape(self, act):
         num_tokens, hidden_size = act.hidden_states_q.shape
-        key = (hidden_size, self._allows_gemv(num_tokens))
+        from_logits = act.routing_input_mode == RoutingInputMode.FromLogits
+        key = (
+            hidden_size,
+            self._allows_gemv(num_tokens),
+            self._paired_block_ms(num_tokens, from_logits),
+        )
         if key not in self._accepted_shapes:
-            self._accepted_shapes[key] = (
-                next(self._candidate_tactics(num_tokens, hidden_size), None) is not None
+            self._accepted_shapes[key] = any(
+                self._candidate_tactics(num_tokens, hidden_size, from_logits)
             )
         return self._accepted_shapes[key]
 
@@ -315,7 +338,11 @@ class ColonelsRunner(MoERunner):
         ]
         tuning = TuningConfig(dynamic_tensor_specs=tuple(specs), use_cuda_graph=True)
         if act.routing_input_mode == RoutingInputMode.FromLogits:
-            tuning.tensor_initializers = ((2, autotuner_initializer_rand),)
+            # Consecutive layers read different expert weights during decode.
+            tuning.use_cold_l2_cache = True
+            tuning.tensor_initializers = (
+                (2, partial(_tuning_logits, source=routing_input)),
+            )
         else:
             tuning.inputs_pre_hook = partial(
                 self._prepare_tuning_inputs,
@@ -417,12 +444,21 @@ class ColonelsRunner(MoERunner):
     def _allows_gemv(self, num_tokens):
         return not self.automatic_tactics or num_tokens <= GEMV_MAX_BATCH_SIZE
 
-    def _candidate_tactics(self, num_tokens, hidden_size):
+    def _paired_block_ms(self, num_tokens, from_logits):
+        if not from_logits or not num_tokens:
+            return ()
+        if num_tokens <= 8 and num_tokens * self.top_k <= 64:
+            return (8, 64, 128)
+        return (64, 128)
+
+    def _candidate_tactics(self, num_tokens, hidden_size, from_logits):
         allow_gemv = self._allows_gemv(num_tokens)
+        paired_block_ms = self._paired_block_ms(num_tokens, from_logits)
         return (
             t
             for t in self.tactics
             if (allow_gemv or t.variant != "bf16_gemv")
+            and (not t.is_paired or t.block_m in paired_block_ms)
             and t.supports_shape(
                 hidden_size,
                 self.config.experts.intermediate_size,
@@ -432,7 +468,7 @@ class ColonelsRunner(MoERunner):
 
     def get_valid_tactics(self, inputs, profile):
         self._require_built()
-        key = tuple(inputs[1].shape)
+        key = (*inputs[1].shape, inputs[2].dtype != torch.int32)
         if key not in self._valid:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm Colonels before CUDA graph capture")
@@ -462,7 +498,8 @@ class ColonelsRunner(MoERunner):
                 if num_tokens
                 else 0
             )
-            key = (bucket, hidden_size)
+            from_logits = inputs[2].dtype != torch.int32
+            key = (bucket, hidden_size, self._paired_block_ms(num_tokens, from_logits))
             cached = self._default_tactics.get(key)
             if cached is not None:
                 if self._run(inputs, cached):
@@ -470,7 +507,9 @@ class ColonelsRunner(MoERunner):
                 del self._default_tactics[key]
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm Colonels before CUDA graph capture")
-            for candidate in self._candidate_tactics(num_tokens, hidden_size):
+            for candidate in self._candidate_tactics(
+                num_tokens, hidden_size, from_logits
+            ):
                 if candidate != cached and self._run(inputs, candidate):
                     self._default_tactics[key] = candidate
                     return inputs[0]
@@ -499,7 +538,7 @@ class ColonelsRunnerBF16(ColonelsRunner):
     _dtype = torch.bfloat16
 
     def _get_tactics(self):
-        return get_colonels_tactics(self.arch)
+        return get_colonels_tactics(self.arch, activation=self.config.activation)
 
     @property
     def _blocked_weights(self):
