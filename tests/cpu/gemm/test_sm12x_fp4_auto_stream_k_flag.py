@@ -254,7 +254,7 @@ def test_flag_set_makes_cached_stream_k_tactic_a_strict_replay_miss(
     with replay():
         assert choose() == stream_k
     monkeypatch.setenv(FLAG, "1")
-    with pytest.raises(RuntimeError), strict():
+    with pytest.raises(RuntimeError, match="strict replay miss"), strict():
         choose()
     # Outside strict replay, the rejected entry gives the untuned default.
     with replay():
