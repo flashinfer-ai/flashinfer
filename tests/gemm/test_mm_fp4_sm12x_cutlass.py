@@ -259,6 +259,9 @@ def test_mm_fp4_cutlass_sm12x_runs_aligned_edge_shapes(monkeypatch, tmp_path, n,
     _fresh_autotuner(monkeypatch, tmp_path)
     if not is_sm12x_supported(torch.device("cuda")):
         pytest.skip("The CUTLASS shape checks apply on SM12x only.")
+    # With the flag set in the environment the runner would leave out its
+    # stream-K tactics, and the loop below would not run them.
+    monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
     m = 16
     a, b, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
     alpha = torch.tensor([alpha], device="cuda", dtype=torch.float32)
@@ -320,17 +323,19 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
+    # Measured on a GB10 (SM121): only the first replay after capture can be wrong
+    # (up to half the elements, not in the last bits, not on every run); the
+    # second replay matched every time. So the second is checked strictly.
+    _assert_untuned_cutlass_outputs_match(outs[0], ref)
     try:
         _assert_untuned_cutlass_outputs_match(outs[1], ref)
-        _assert_untuned_cutlass_outputs_match(outs[0], ref)
     except AssertionError:
         # SM120 runs the same PDL launch but has not shown the mismatch (RTX 5090,
         # RTX Pro 6000), so it stays strict: a mismatch there fails the test.
         if (major, minor) != (12, 1):
             raise
-        # Measured on a GB10 (SM121): the first replay is wrong in up to half the
-        # elements, not in the last bits, and not on every run. Only this output
-        # mismatch is expected there; capture and launch errors still fail.
+        # Only this output mismatch is expected on SM121; capture and launch
+        # errors, and a wrong second replay, still fail.
         pytest.xfail(
             "SM121: the SM12x CUTLASS FP4 kernel launches with PDL and its "
             "epilogue reads alpha before the PDL wait, so a replay can read the 1.0 "
