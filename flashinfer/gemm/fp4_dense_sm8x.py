@@ -54,6 +54,9 @@ from ..utils import get_compute_capability, get_device_sm_count
 # (row tile, GEMM2 variant) of the MoE tactics, GEMM1's variant dropped
 _TACTICS = tuple(dict.fromkeys((r, g2) for r, _, g2 in W4A16_SM80_TACTICS))
 _DEFAULT_TACTIC = (64, 0)
+# SM86 and SM89, whose 16-bit dense GEMMs sum each k128 in FP16 (GeForce runs the
+# FP32-accumulate HMMA at half the FP16-accumulate rate)
+_F16_ACC_CCS = ((8, 6), (8, 9))
 
 _ones_cache: dict = {}
 
@@ -508,19 +511,24 @@ def sm8x_mm_bf16_fp4(
 
 @functools.cache
 def _f16acc_module(nvfp4_4over6_config=None):
-    """The FP16 module whose dense GEMM sums each k128 in FP16 (FP16 output; SM89's NVFP4
-    ``mm_fp4``, where the FP16-accumulate HMMA runs at twice the FP32-accumulate rate)."""
+    """The FP16 module whose dense GEMM sums each k128 in FP16 (FP16 output; SM86's and
+    SM89's NVFP4 ``mm_fp4``)."""
     return gen_w4a16_moe_sm80_module(
         nvfp4_4over6_config, False, None, "acc"
     ).build_and_load()
 
 
 def _mm_module(dtype: torch.dtype, device: torch.device, nvfp4: bool):
-    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both); on SM89 an FP16
-    output of unshuffled NVFP4 operands with 128x4 scales (``nvfp4``), the FP16-accumulate one."""
+    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both); on SM86 and SM89
+    an FP16 output of unshuffled NVFP4 operands with 128x4 scales (``nvfp4``), the
+    FP16-accumulate one."""
     if dtype == torch.bfloat16:
         return _w4a16_moe_sm80_module(None, False, None, False)
-    if dtype == torch.float16 and nvfp4 and get_compute_capability(device) == (8, 9):
+    if (
+        dtype == torch.float16
+        and nvfp4
+        and get_compute_capability(device) in _F16_ACC_CCS
+    ):
         return _f16acc_module()
     return _out_module(dtype)
 
@@ -742,16 +750,16 @@ def sm8x_mm_nvfp4_svdquant(
 def _quantize_a_module(dtype: torch.dtype, device: torch.device, nvfp4_4over6_config):
     """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``nvfp4_4over6_config``
     (fp4_quantize's software converter) and restores it: FP16, the FP16 module (FP16 output;
-    SM89: the FP16-accumulate one); BF16, the BF16 module (SM89: the FP16-accumulate one that
-    restores ``a`` to FP16 and writes BF16)."""
-    sm89 = get_compute_capability(device) == (8, 9)
+    SM86 and SM89: the FP16-accumulate one); BF16, the BF16 module (SM86 and SM89: the
+    FP16-accumulate one that restores ``a`` to FP16 and writes BF16)."""
+    f16_acc = get_compute_capability(device) in _F16_ACC_CCS
     if dtype == torch.float16:
-        if sm89:
+        if f16_acc:
             return _f16acc_module(nvfp4_4over6_config)
         return gen_w4a16_moe_sm80_module(
             nvfp4_4over6_config, False, None, True
         ).build_and_load()
-    if sm89:
+    if f16_acc:
         return gen_w4a16_moe_sm80_module(
             nvfp4_4over6_config, False, None, "acc_bf16"
         ).build_and_load()

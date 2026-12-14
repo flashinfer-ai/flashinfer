@@ -311,8 +311,8 @@ def gen_w4a16_moe_sm80_module(
         )
     if f16:
         defines, name = defines + " W4A16_SM80_F16", name + "_f16"
-        # "acc": the dense OW GEMM sums each k128 in FP16 (SM89's mm_fp4); "acc_bf16": that on a
-        # BF16 a, writing BF16 (SM89's BF16 mm_fp4 with the activation quantize in the prep)
+        # "acc": the dense OW GEMM sums each k128 in FP16 (SM86's and SM89's mm_fp4); "acc_bf16":
+        # that on a BF16 a, writing BF16 (their BF16 mm_fp4 with the activation quantize in the prep)
         if f16 in ("acc", "acc_bf16"):
             defines, name = defines + " W4A16_SM80_F16_ACC", name + "acc"
         if f16 == "acc_bf16":
