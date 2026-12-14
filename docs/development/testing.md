@@ -23,7 +23,8 @@ Run `pytest --confcutdir=tests/infra/test_sharding tests/infra/test_sharding/` f
 CPU-only coordinator suite.
 
 The default is one worker per visible GPU. H100 PR CI uses
-`--workers-per-gpu 2` (eight workers on four GPUs); other lanes keep the default.
+`--workers-per-gpu 2` (eight workers on four GPUs) and `--pack-gpu-groups`;
+other lanes keep the default.
 Locally, use `scripts/infra/task_run_unit_tests.sh --workers-per-gpu 2` for sharing or
 `--workers N` for a total count. Workers share the JIT compilation budget.
 The script prepares a CI container: it installs the Python requirements and the
@@ -311,6 +312,8 @@ Reservations last through subprocess cleanup. Infrastructure errors stop new pac
 before reservations are released. This does not change the declared rank count.
 
 Files explicitly marked `node_exclusive` remain whole-allocation barriers.
+Barriers, and groups with no compatible subset, are queued after the packable
+groups, so the allocation drains for them once rather than once per barrier.
 Architecture-declared groups are packed onto GPUs of the requested compute
 capability. If there is no confirmed compatible subset, the group keeps serial
 placement. A phase with only single-GPU self-managed work also runs serially.
@@ -318,7 +321,8 @@ Host-memory-heavy sources retain their mutual exclusion. These are categorical
 constraints, not measured memory admission; mark allocation-wide tests explicitly.
 Groups larger than the allocation record unavailable coverage without launching.
 Failures and retries retain the existing unit checkpoint contract. Packing is
-opt-in; without it the distributed phase remains serial.
+opt-in (the H100 PR workflow enables it); without it the distributed phase
+remains serial.
 
 Group worker slots are bounded by visible GPU count and queued units, separately
 from the ordinary `--workers` pool. Automatic JIT budgets account for the visible
