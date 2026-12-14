@@ -324,9 +324,13 @@ class _CapacityStepInputs:
                 begin, end = _byte_range(source)
             # The independently allocated staging buffers have disjoint ranges.
             index = bisect_left(owners, (end,))
-            if index and begin < owners[index - 1][1]:
-                if begin != owners[index - 1][0] or begin != destination.data_ptr():
-                    raise ValueError("step inputs must not cross-alias staging buffers")
+            if not index or begin >= owners[index - 1][1]:
+                continue
+            if begin != owners[index - 1][0] or begin != destination.data_ptr():
+                raise ValueError("step inputs must not cross-alias staging buffers")
+            # A self-alias skips the copy that would materialize the negative view.
+            if source.is_neg():
+                raise ValueError("a negative view cannot alias its staging buffer")
 
     def _copy_inputs(self, copies) -> None:
         self._check_staging_aliases(copies)
