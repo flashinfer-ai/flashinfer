@@ -13,6 +13,7 @@ import pkgutil
 import statistics
 import tempfile
 import threading
+import time
 import weakref
 
 import tqdm
@@ -2227,9 +2228,14 @@ class AutoTuner:
         warmup (int): Number of warmup iterations before profiling (default: 3)
         repeat (int): Number of profiling iterations for averaging (default: 10)
         stream_delay_micro_secs (int): Delay on CUDA stream before the profiled kernel runs in microseconds (default: 5000)
+        adaptive_stream_delay (bool): Size the eager delay from the measured host
+            launch cost, capped at ``stream_delay_micro_secs``. A measurement
+            whose enqueue outlasts its delay is repeated with the full delay
+            (default: True)
     """
 
     _CUDA_GRAPH_DELAY_MICRO_SECS = 100
+    _MIN_ADAPTIVE_DELAY_MICRO_SECS = 200
     _COLD_CHAIN_SAMPLE_BUDGET_MS = 10.0
     # Near-tie settling (autotune(tie_tolerance=...)); see _settle_near_ties.
     _TIE_MAX_CONTENDERS = 4
@@ -2238,11 +2244,18 @@ class AutoTuner:
     _class_lock = threading.Lock()
 
     def __init__(
-        self, warmup: int = 3, repeat: int = 10, stream_delay_micro_secs: int = 5000
+        self,
+        warmup: int = 3,
+        repeat: int = 10,
+        stream_delay_micro_secs: int = 5000,
+        adaptive_stream_delay: bool = True,
     ):
         self.repeat = repeat
         self.warmup = warmup
         self.stream_delay_micro_secs = stream_delay_micro_secs
+        self.adaptive_stream_delay = adaptive_stream_delay
+        # Eager measurements that had to be repeated with the full delay.
+        self.stream_delay_retries = 0
         self.profiling_cache: dict[
             ProfilingCacheKey, tuple[Any, OptimizationProfile | None]
         ] = _WinnerSourceDict()
@@ -4861,8 +4874,27 @@ class AutoTuner:
 
         stream = torch.cuda.current_stream()
         avg_time = float("inf")
+        # The eager delay only has to outlast the host enqueue of the timed
+        # window (PR #3373). host_us is the cheapest warmup call;
+        # starved marks an enqueue that outlasted its delay.
+        delay_state: dict[str, Any] = {"host_us": None, "starved": False}
 
-        def cold_l2_profile(stream: torch.cuda.Stream, repeat: int) -> float:
+        def eager_delay_us(n_calls: int, force_full: bool) -> int:
+            full = self.stream_delay_micro_secs
+            host_us = delay_state["host_us"]
+            if force_full or not self.adaptive_stream_delay or host_us is None:
+                return full
+            need = 2 * (host_us + 10) * n_calls + 100
+            return int(min(full, max(self._MIN_ADAPTIVE_DELAY_MICRO_SECS, need)))
+
+        def check_enqueue(t0: float, delay_us: int) -> None:
+            enqueue_us = (time.perf_counter() - t0) * 1e6
+            if delay_us < self.stream_delay_micro_secs and enqueue_us > 0.8 * delay_us:
+                delay_state["starved"] = True
+
+        def cold_l2_profile(
+            stream: torch.cuda.Stream, repeat: int, force_full_delay: bool = False
+        ) -> float:
             """Measure cold-L2 samples without charging for the L2 flush.
 
             A cold-chain sample is reported per launch, and chained samples
@@ -4935,12 +4967,13 @@ class AutoTuner:
                 delay_kernel_time_usec = (
                     self._CUDA_GRAPH_DELAY_MICRO_SECS
                     if graph is not None
-                    else self.stream_delay_micro_secs
+                    else eager_delay_us(num_samples, force_full_delay)
                 )
 
                 def run_samples(begin: int, end: int) -> None:
                     # The delay kernel keeps host launch overhead out of the
                     # per-invocation measurements; one sync per batch.
+                    t0 = time.perf_counter()
                     if delay_kernel_time_usec > 0:
                         delay_kernel(delay_kernel_time_usec)
                     for sample_idx in range(begin, end):
@@ -4955,6 +4988,8 @@ class AutoTuner:
                                 ]
                             )
                         ends[sample_idx].record(stream)
+                    if graph is None:
+                        check_enqueue(t0, delay_kernel_time_usec)
                     stream.synchronize()
 
                 def median_of(count: int) -> float:
@@ -4978,7 +5013,9 @@ class AutoTuner:
 
             return median_of(num_samples)
 
-        def pure_profile(stream: torch.cuda.Stream, repeat: int) -> float:
+        def pure_profile(
+            stream: torch.cuda.Stream, repeat: int, force_full_delay: bool = False
+        ) -> float:
             graph = torch.cuda.CUDAGraph()
 
             if self._use_global_timer:
@@ -5033,6 +5070,8 @@ class AutoTuner:
                 # Delay the profiled kernel launch to eliminate affects of host time overhead in profiling.
                 # The events_no_delay timer skips it: the eager sustained
                 # rate, host cost included, is exactly what it measures.
+                delay_kernel_time_usec = 0
+                t0 = time.perf_counter()
                 if not (
                     measure_policy is not None
                     and measure_policy.timer == "events_no_delay"
@@ -5040,7 +5079,7 @@ class AutoTuner:
                     delay_kernel_time_usec = (
                         self._CUDA_GRAPH_DELAY_MICRO_SECS
                         if tuning_config.use_cuda_graph
-                        else self.stream_delay_micro_secs
+                        else eager_delay_us(repeat, force_full_delay)
                     )
                     if delay_kernel_time_usec > 0:
                         delay_kernel(delay_kernel_time_usec)
@@ -5066,6 +5105,8 @@ class AutoTuner:
                     _run_kernels()
 
                 record_end()
+                if delay_kernel_time_usec > 0 and not tuning_config.use_cuda_graph:
+                    check_enqueue(t0, delay_kernel_time_usec)
                 stream.synchronize()
 
                 return elapsed_time() / (repeat * profile_replays)
@@ -5170,10 +5211,21 @@ class AutoTuner:
                 with _profile_measurement_scope():
                     # warm up, no timing
                     for _ in range(warmup):
+                        w0 = time.perf_counter()
                         runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
+                        host_us = (time.perf_counter() - w0) * 1e6
+                        prev = delay_state["host_us"]
+                        delay_state["host_us"] = (
+                            host_us if prev is None else min(prev, host_us)
+                        )
 
                     if tuning_config.use_cold_l2_cache:
                         avg_time = cold_l2_profile(stream, profiling_repeat)
+                        if delay_state["starved"]:
+                            self.stream_delay_retries += 1
+                            avg_time = cold_l2_profile(
+                                stream, profiling_repeat, force_full_delay=True
+                            )
                     elif (
                         tuning_config.use_cuda_graph
                         and tuning_config.use_cuda_graph_individual_timing
@@ -5196,6 +5248,11 @@ class AutoTuner:
                         )
                     else:
                         avg_time = pure_profile(stream, profiling_repeat)
+                        if delay_state["starved"]:
+                            self.stream_delay_retries += 1
+                            avg_time = pure_profile(
+                                stream, profiling_repeat, force_full_delay=True
+                            )
         except BaseException as e:  # noqa: BLE001
             # Catch everything (incl. KeyboardInterrupt / SystemExit): this
             # rank must still reach the all-reduce below or peers already
