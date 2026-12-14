@@ -262,6 +262,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         RoutingInputMode.UnpackedPrecomputed,
     )
     supported_output_formats = (QuantFormat.BF16,)
+    requires_max_tokens_ceiling = False
     # every typed activation of the layer: a declared chain of the classes each (``spec.activation_of``)
     supported_activation_classes = (
         SwiGLU,

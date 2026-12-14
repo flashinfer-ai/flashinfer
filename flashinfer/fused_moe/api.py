@@ -121,8 +121,11 @@ class RoutingConfig:
     topk_group : int or None
         Number of groups selected in DeepSeekV3.
     routed_scaling_factor : float or None
-        Fixed routing weight scaling (DeepSeekV3, MiniMax2, LogitBiasSigmoid,
-        LogitBiasSigmoidRenorm).
+        Fixed routing weight scaling for in-kernel ``FromLogits`` routing
+        (DeepSeekV3, MiniMax2, LogitBiasSigmoid, LogitBiasSigmoidRenorm).
+        Applies only to ``RoutingInputMode.FromLogits``; pre-routed modes
+        (``PackedPrecomputed`` and ``UnpackedPrecomputed``) consume the
+        caller's ``topk_weights`` as supplied without re-applying this factor.
     """
 
     num_experts: int
@@ -532,12 +535,31 @@ class ExecutionConfig:
     ----------
     enable_pdl : bool or None
         Persistent device launch.  ``None`` → auto (True for sm90+).
-    tune_max_num_tokens : int
-        Token budget hint for autotuner / CUDA graph capture.
+    tune_max_num_tokens : int or None
+        Upper bound on ``num_tokens`` per call.
+
+        - ``int`` (default ``8192``): token budget ceiling for workspace
+          sizing, hybrid token bucketing, and autotuner profiles.
+        - ``None``: no token-count ceiling. Accepted only by backends that do
+          not require a fixed-capacity workspace
+          (``MoERunner.requires_max_tokens_ceiling is False``, such as the
+          batch-invariant MoE backends); backends that require a ceiling are
+          skipped during ``MoELayer`` construction.
     """
 
     enable_pdl: Optional[bool] = None
-    tune_max_num_tokens: int = 8192
+    tune_max_num_tokens: Optional[int] = 8192
+
+    def __post_init__(self) -> None:
+        if self.tune_max_num_tokens is not None and (
+            isinstance(self.tune_max_num_tokens, bool)
+            or not isinstance(self.tune_max_num_tokens, int)
+            or self.tune_max_num_tokens <= 0
+        ):
+            raise ValueError(
+                "ExecutionConfig.tune_max_num_tokens must be a positive int or "
+                f"None, got {self.tune_max_num_tokens!r}."
+            )
 
     def __repr__(self) -> str:
         parts = []
@@ -5370,13 +5392,16 @@ class MoEActivationPack:
     ``routing_input_mode`` selects how routing reaches the kernel (the runner reads it directly):
 
     * ``PackedPrecomputed`` (default) — **pre-routed**: the caller computes expert
-      selection on the host and passes ``topk_ids`` + ``topk_weights``.
-      The TRTLLM runners normally combine both fields into one packed ``int32``
-      tensor before launch.
+      selection on the host and passes ``topk_ids`` + ``topk_weights`` (already
+      carrying any scaling; ``RoutingConfig.routed_scaling_factor`` is not
+      applied). The TRTLLM runners normally combine both fields into one packed
+      ``int32`` tensor before launch.
     * ``UnpackedPrecomputed`` — **pre-routed, separate kernel inputs**: supported
-      by the TRTLLM and cuDNN grouped-GEMM runners. The caller supplies ``int32``
-      ids and BF16 or FP32 weights directly, avoiding packed-id construction.
-      The launcher consumes the weights in their native dtype.
+      by the TRTLLM, cuDNN grouped-GEMM, and batch-invariant runners. The caller
+      supplies ``int32`` ids and BF16 or FP32 weights directly (already carrying
+      any scaling; ``RoutingConfig.routed_scaling_factor`` is not applied),
+      avoiding packed-id construction. The launcher consumes the weights in
+      their native dtype.
     * ``FromLogits`` — **in-kernel**: the caller passes raw ``routing_logits`` (and, for bias-aware
       methods like DeepSeekV3/MiniMax2/LogitBiasSigmoid, ``routing_bias``); the kernel computes the top-k selection
       itself per ``RoutingConfig.method``.  ``topk_ids`` / ``topk_weights`` stay ``None`` — the

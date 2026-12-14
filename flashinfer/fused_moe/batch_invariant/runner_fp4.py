@@ -272,6 +272,7 @@ class BatchInvariantFp4Runner(MoERunner):
     # contract; the MX pairs have none and refuse the flag at support
     supports_per_token_scale = True
     supports_expert_parallelism = False
+    requires_max_tokens_ceiling = False
 
     def __init__(self, config, device) -> None:
         super().__init__()
