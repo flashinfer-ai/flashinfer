@@ -3627,6 +3627,12 @@ void CutlassMoeFCRunner<
     auto* blockscale_gemm_runner = getDeepSeekBlockScaleGemmRunner();
     TLLM_CHECK(blockscale_gemm_runner != nullptr);
     blockscale_gemm_runner->configureWorkspace(getWsPtr(char{}, "deepseek_fc_workspace"));
+    TLLM_CHECK(num_experts_per_node > 0 && parallelism_config.ep_size > 0);
+    // Estimate rows per physical expert after sizing the worst-case workspace.
+    auto const total_experts = int64_t{num_experts_per_node} * parallelism_config.ep_size;
+    auto const total_routed_tokens = int64_t{num_rows} * experts_per_token;
+    blockscale_gemm_runner->setExpectedM(
+        std::max(int64_t{1}, tensorrt_llm::common::ceilDiv(total_routed_tokens, total_experts)));
   }
 
   if (use_awq) {
