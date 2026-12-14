@@ -661,7 +661,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
             fused_quant_stage_supported,
         )
 
@@ -841,7 +841,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     workspace.topk_idx[:n].copy_(t.topk_ids)
                     workspace.topk_weights[:n].copy_(t.topk_weights)
                 workspace.topk_idx[n:].fill_(-1)
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
                 note_staged_tokens,
             )
 

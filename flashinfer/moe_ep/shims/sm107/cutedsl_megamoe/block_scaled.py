@@ -1506,7 +1506,7 @@ class Sm107BlockScaledSymmBuffer:
             comm.free_sym_tensor(getattr(self, name, None))
             setattr(self, name, None)
         if self.config.quant_kind == "nvfp4":
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage import (
+            from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
                 forget_staged_tokens,
             )
 
