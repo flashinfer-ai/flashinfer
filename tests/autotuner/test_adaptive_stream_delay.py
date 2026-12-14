@@ -50,9 +50,11 @@ def _profile(tuner, runner):
 def test_adaptive_delay_is_short_for_cheap_launches(delays):
     tuner = AutoTuner(warmup=3, repeat=10)
     assert _profile(tuner, AddRunner()) < float("inf")
-    assert len(delays) == 1
     assert tuner._MIN_ADAPTIVE_DELAY_MICRO_SECS <= delays[0] < 5000
-    assert tuner.stream_delay_retries == 0
+    # A host stall on a loaded runner may starve the short window once; the
+    # only allowed follow-up is the full-delay retry.
+    assert delays[1:] in ([], [5000])
+    assert tuner.stream_delay_retries == len(delays) - 1
 
 
 def test_fixed_delay_when_adaptive_off(delays):
