@@ -40,9 +40,9 @@ from .api import (
     # Unified configs and packs
     B12xNvfp4Config,
     B12xW4A16Config,
-    Sm80Nvfp4Bf16Config,
-    Sm80Nvfp4Config,
-    Sm80Mxfp4Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
     SpecializedW4A16Config,
     BackendOptions,
     CakeStepFunConfig,
@@ -146,6 +146,9 @@ from .runners import (  # noqa: F401
     CuTileNvfp4Runner,
     CuteDslRunner,
     FireflyNvfp4Runner,
+    SM80Mxfp4Runner,
+    SM80Nvfp4Bf16Runner,
+    SM80Nvfp4Runner,
     SM12xFp8Runner,
     SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
@@ -239,16 +242,9 @@ from .prepare import (
     interleave_cute_dsl_moe_weights,
     interleave_moe_scales_for_sm90_mixed_gemm,
     interleave_moe_weights_for_sm90_mixed_gemm,
-    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
-)
-from .w4a16_prepare_sm80 import (
     prepare_sm80_mxfp4_weights,
     prepare_sm80_nvfp4_weights,
-)
-from .w4a16_runners_sm80 import (
-    Sm80Mxfp4Runner,
-    Sm80Nvfp4Bf16Runner,
-    Sm80Nvfp4Runner,
+    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
 )
 
 from ..tllm_enums import (
@@ -413,12 +409,12 @@ __all__ = [
     "B12xNvfp4Runner",
     "B12xW4A16Config",
     "B12xW4A16Runner",
-    "Sm80Nvfp4Bf16Config",
-    "Sm80Nvfp4Bf16Runner",
-    "Sm80Nvfp4Config",
-    "Sm80Nvfp4Runner",
-    "Sm80Mxfp4Config",
-    "Sm80Mxfp4Runner",
+    "SM80Nvfp4Bf16Config",
+    "SM80Nvfp4Bf16Runner",
+    "SM80Nvfp4Config",
+    "SM80Nvfp4Runner",
+    "SM80Mxfp4Config",
+    "SM80Mxfp4Runner",
     "SpecializedW4A16Config",
     "SpecializedW4A16Runner",
     "BackendOptions",

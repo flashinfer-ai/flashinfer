@@ -563,7 +563,7 @@ def launch_w8a16_fp8_gemm(
         major = _target(act.device)[0]
         # SM8x has no FP8 MMA: the SM80 W4A16 GEMM restores the weights exactly.
         if major == 8:
-            from .fp8_dense_sm8x import sm8x_mm_16bit_fp8
+            from .fp8_gemm_sm8x import sm8x_mm_16bit_fp8
 
             sm8x_mm_16bit_fp8(act, weight, weight_scale, bias, out)
         elif major == 9:

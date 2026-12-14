@@ -36,7 +36,7 @@ from ..autotuner import (
     TuningConfig,
 )
 from ..fused_moe.w4a16_moe_sm80 import _SM80_NO_EPILOGUE_EXT, _w4a16_moe_sm80_module
-from ..fused_moe.w4a16_prepare_sm80 import (
+from ..fused_moe.prepare import (
     W4A16_SM80_TACTICS,
     _sm80_pack_weights,
     _w4a16_sm80_geometry,

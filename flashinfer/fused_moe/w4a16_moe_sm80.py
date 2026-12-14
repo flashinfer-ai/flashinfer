@@ -5,7 +5,7 @@ tactic runner and the bodies of the flat trtllm / cutlass MoE APIs that ``core``
 
 import functools
 import torch
-from .w4a16_prepare_sm80 import W4A16_SM80_TACTICS, _w4a16_sm80_geometry
+from .prepare import W4A16_SM80_TACTICS, _w4a16_sm80_geometry
 from .shared.validation import resolve_moe_act_sf_layout
 from .trtllm_gen_routing import (
     _check_trtllm_gen_routing_supported,
@@ -585,7 +585,7 @@ def _trtllm_fp4_sm80_moe(
     gate), a gated ``output1_scale_scalar`` with the gate half's. ``gemm1_lora_delta``: the activation
     (BF16, (token, k) order) is appended to the return list. With valid sizes the packed weights are
     unpadded and the rest padded as on SM100; without them a narrower finalized ``output`` gets the
-    leading columns. ``_input_scales`` (``Sm80Nvfp4Runner``'s FP32 [1] GEMM1 / GEMM2 input scales): the
+    leading columns. ``_input_scales`` (``SM80Nvfp4Runner``'s FP32 [1] GEMM1 / GEMM2 input scales): the
     scalars are the weights' global scales, the alphas divided by the prep each call."""
     x, x_scale, pt = a["hidden_states"], a["hidden_states_scale"], a["per_token_scale"]
     dens = a.get("_input_scales")

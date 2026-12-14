@@ -2125,7 +2125,7 @@ class CuteDslMoEWrapper:
             cuda and torch.cuda.get_device_capability(self.device)[0] < 10
         ):  # SM80 W4A16 path
             from ..w4a16_moe_sm80 import _W4A16_SM80_PER_TOKEN_TACTICS
-            from ..w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+            from ..prepare import W4A16_SM80_TACTICS
 
             # W4A4 may run per token, on a subset of the tactics
             pt = self.quant_mode == "w4a4"

@@ -414,7 +414,7 @@ class CudnnFrostMxfp8MoeRunner(FrostRunnerMixin, MoERunner):
                 "cuDNN Frost MXFP8 MoE requires finalized output without per-token scales"
             )
         if sm8x:
-            from ..moe_sm8x import Sm8xFrostMxfp8Runner
+            from .....fused_moe.grouped_gemm_runners_sm8x import Sm8xFrostMxfp8Runner
 
             self._attach_sm8x(Sm8xFrostMxfp8Runner)
             return

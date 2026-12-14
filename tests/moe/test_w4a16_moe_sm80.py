@@ -14,7 +14,7 @@ from flashinfer import SfLayout
 from flashinfer import fused_moe as fm
 from flashinfer.fused_moe import api
 from flashinfer.fused_moe.w4a16_moe_sm80 import _sm80_moe
-from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+from flashinfer.fused_moe.prepare import W4A16_SM80_TACTICS
 from flashinfer.quantization.fp4_quantization import mxfp4_quantize
 from flashinfer.quantization.nvfp4_quantization_utils import (
     NVFP44Over6Config,
@@ -603,7 +603,7 @@ def test_unified_moe_sm80(case, tokens):
     if weight is NV:
         m, key = _model(True), "sm80_nvfp4"
         w4a16 = act_format is BF16
-        backend = api.Sm80Nvfp4Bf16Config() if w4a16 else api.Sm80Nvfp4Config()
+        backend = api.SM80Nvfp4Bf16Config() if w4a16 else api.SM80Nvfp4Config()
         sf1, sf2 = (m[k].view(torch.float8_e4m3fn) for k in ("w1_sf", "w2_sf"))
         view = backend.prepare_weights(
             m["w1"], sf1, m["w1_g"], m["w2"], sf2, m["w2_g"], num_local_experts=E,
@@ -620,7 +620,7 @@ def test_unified_moe_sm80(case, tokens):
             view.update(w1_input_global_scale=g1, w2_input_global_scale=g2)
             xr, gemm2_input = _quant(x, g1)[2], lambda a: _quant(a, g2)[2]
     else:
-        m, backend = _model(True, mx=True), api.Sm80Mxfp4Config()
+        m, backend = _model(True, mx=True), api.SM80Mxfp4Config()
         key = "sm80_mxfp4"
         view = backend.prepare_weights(
             m["w1"], m["w1_sf"], m["w2"], m["w2_sf"], num_local_experts=E,

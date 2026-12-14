@@ -4,7 +4,7 @@
 where the CUTLASS module has no kernel for the quantization pair or the TRT-LLM kernels do not
 exist. ``_CutlassRunnerBase``, ``TrtllmFp8BlockRunner`` and ``TrtllmFp8PerTensorRunner``
 delegate here: the cuDNN grouped-GEMM pipeline (``moe_sort`` -> ``moe_permute`` -> GEMM1 ->
-activation -> GEMM2 -> ``moe_unpermute``) over the ``fp8_dense_sm8x`` grouped GEMMs."""
+activation -> GEMM2 -> ``moe_unpermute``) over the ``fp8_gemm_sm8x`` grouped GEMMs."""
 
 import dataclasses
 import math
@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from ..gemm.fp4_dense_sm8x import _unswizzle
-from ..gemm.fp8_dense_sm8x import (
+from ..gemm.fp8_gemm_sm8x import (
     _run_group_groupwise,
     sm8x_grouped_mm_fp4,
     sm8x_grouped_mm_fp8,
@@ -26,6 +26,9 @@ from .runners import (
     _CudnnGroupedGemmBlockScaleRunnerBase,
     CudnnGroupedGemmBf16Runner,
     _CudnnGroupedGemmRunnerBase,
+    CutlassMxfp8Mxfp4Runner,
+    CutlassMxfp8Runner,
+    CutlassNvfp4Runner,
     _GroupedGemmLayout,
     _GroupedGemmWorkspace,
     _scatter_rows,
@@ -521,6 +524,38 @@ class Sm8xFrostGroupedGemmNvfp4Runner(Sm8xCutlassGroupedGemmNvfp4Runner):
     the activation, as Frost fuses the activation into its accumulator."""
 
     _gemm1_out_dtype = torch.float32
+
+
+# cuDNN Frost has no source for SM8x: ``FrostRunnerMixin._attach_sm8x`` builds one of these
+# and the adapter's validated view runs through its SM8x pipeline above.
+
+
+class Sm8xFrostNvfp4Runner(CutlassNvfp4Runner):
+    """CUTLASS's SM8x NVFP4 pipeline with Frost's quantization contract: linear
+    activation scales (Frost unswizzles a swizzled pack before handing it over),
+    the activation on GEMM1's float32 output and a plain NVFP4 intermediate, as
+    Frost's own kernels produce."""
+
+    _sm8x_body = "Sm8xFrostGroupedGemmNvfp4Runner"
+
+    def __init__(self, config, device):
+        quant = dataclasses.replace(
+            config.quant, swizzled_scale_factors=None, nvfp4_4over6=None
+        )
+        super().__init__(dataclasses.replace(config, quant=quant), device)
+
+
+class Sm8xFrostMxfp8Runner(CutlassMxfp8Runner):
+    """CUTLASS's SM8x MXFP8 pipeline with the activation on GEMM1's float32
+    output, as Frost's own kernels run it."""
+
+    _sm8x_body = "Sm8xFrostGroupedGemmMxfp8Runner"
+
+
+class Sm8xFrostMxfp8Mxfp4Runner(CutlassMxfp8Mxfp4Runner):
+    """CUTLASS's SM8x MXFP8 × MXFP4 pipeline with Frost's per-expert input scales."""
+
+    _sm8x_body = "Sm8xFrostGroupedGemmMxfp8Mxfp4Runner"
 
 
 def _route_repeated_experts(

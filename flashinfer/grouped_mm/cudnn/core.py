@@ -355,7 +355,7 @@ def _run_cudnn_moe_grouped_gemm(
     if _sm8x_fp8(a):
         if tactic != -1:
             return None  # beyond the plan count, which is 0
-        from ...gemm.fp8_dense_sm8x import sm8x_grouped_mm_fp8
+        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_fp8
 
         return sm8x_grouped_mm_fp8(a, b, m_indptr, alpha, out_dtype, out)
     token_cudnn_dtype = _to_cudnn_dtype(a.dtype)
@@ -635,7 +635,7 @@ def _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
     if get_compute_capability(a.device)[0] == 8 and alpha is None:
         if tactic != -1:
             return None  # beyond the plan count, which is 0
-        from ...gemm.fp8_dense_sm8x import sm8x_grouped_mm_mxfp8
+        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_mxfp8
 
         return sm8x_grouped_mm_mxfp8(
             a, b, a_descale, b_descale, m_indptr, out_dtype, out
@@ -739,7 +739,7 @@ def _run_cudnn_moe_block_scale_grouped_gemm_fp4(
     if get_compute_capability(a.device)[0] == 8:
         if tactic != -1:
             return None  # beyond the plan count, which is 0
-        from ...gemm.fp8_dense_sm8x import sm8x_grouped_mm_fp4
+        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_fp4
 
         return sm8x_grouped_mm_fp4(
             a, b, a_descale, b_descale, m_indptr, alpha, out_dtype, out, block_size

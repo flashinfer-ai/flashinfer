@@ -3253,12 +3253,12 @@ _SM80_NVFP4_ARCHS = (80, 86, 87, 89, 90)
 
 
 @dataclass(frozen=True)
-class Sm80Nvfp4Bf16Config:
+class SM80Nvfp4Bf16Config:
     """SM80 to SM90 NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
 
     Packed weights hold each expert's E2M1 codes and block scales in the MMA
     fragment order of the BF16 ``mma.sync`` kernels (``csrc/w4a16_moe_sm80.cu``);
-    one prepared view serves this backend and :class:`Sm80Nvfp4Config` (W4A4).
+    one prepared view serves this backend and :class:`SM80Nvfp4Config` (W4A4).
     Supports every NVFP4 x BF16 runner's activations (limits in output units),
     packed or unpacked precomputed routing, expert parallelism, BF16 output and
     ``do_finalize=True``. Fused shared experts, per-token scales and an explicit
@@ -3289,12 +3289,12 @@ class Sm80Nvfp4Bf16Config:
 
         Register it with ``MoEWeightPack.prepare_for("sm80_nvfp4_bf16", ...)``
         or ``"sm80_nvfp4"``. See
-        :func:`flashinfer.fused_moe.w4a16_prepare_sm80.prepare_sm80_nvfp4_weights`. The
+        :func:`flashinfer.fused_moe.prepare.prepare_sm80_nvfp4_weights`. The
         view keeps ``hidden_size`` and ``intermediate_size``, which the runners
         check the inputs against.
         """
         from .prepare import _activation_param_view
-        from .w4a16_prepare_sm80 import prepare_sm80_nvfp4_weights
+        from .prepare import prepare_sm80_nvfp4_weights
 
         activation = activation or SwiGLU()
         view = prepare_sm80_nvfp4_weights(
@@ -3317,14 +3317,14 @@ class Sm80Nvfp4Bf16Config:
         return {**view, **_activation_param_view(activation, rows, device), **sizes}
 
     def __repr__(self) -> str:
-        return "Sm80Nvfp4Bf16Config()"
+        return "SM80Nvfp4Bf16Config()"
 
 
 @dataclass(frozen=True)
-class Sm80Nvfp4Config(Sm80Nvfp4Bf16Config):
+class SM80Nvfp4Config(SM80Nvfp4Bf16Config):
     """SM80 to SM90 NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
 
-    The W4A4 peer of :class:`Sm80Nvfp4Bf16Config` over the same view, with
+    The W4A4 peer of :class:`SM80Nvfp4Bf16Config` over the same view, with
     :class:`TrtllmFp4Config`'s NVFP4 x NVFP4 support (routing modes, expert
     parallelism, fused shared experts, per-token scales with 4over6,
     ``do_finalize=False``; limits in output units). It takes NVFP4 hidden states,
@@ -3335,11 +3335,11 @@ class Sm80Nvfp4Config(Sm80Nvfp4Bf16Config):
     """
 
     def __repr__(self) -> str:
-        return "Sm80Nvfp4Config()"
+        return "SM80Nvfp4Config()"
 
 
 @dataclass(frozen=True)
-class Sm80Mxfp4Config:
+class SM80Mxfp4Config:
     """SM80 to SM90 MXFP4-weight backend on the SM80 W4A16 kernels.
 
     :class:`TrtllmFp4Config`'s MXFP4 x MXFP8 and MXFP4 x BF16 support, and
@@ -3347,7 +3347,7 @@ class Sm80Mxfp4Config:
     precomputed routing, no expert parallelism or fused shared experts,
     ``do_finalize=True``), with every runner's activations of each pair (limits
     in output units), on the packed weights of
-    :func:`flashinfer.fused_moe.w4a16_prepare_sm80.prepare_sm80_mxfp4_weights`.
+    :func:`flashinfer.fused_moe.prepare.prepare_sm80_mxfp4_weights`.
     """
 
     @classmethod
@@ -3374,7 +3374,7 @@ class Sm80Mxfp4Config:
         runner checks the inputs against.
         """
         from .prepare import _activation_param_view
-        from .w4a16_prepare_sm80 import prepare_sm80_mxfp4_weights
+        from .prepare import prepare_sm80_mxfp4_weights
 
         activation = activation or SwiGLU()
         view = prepare_sm80_mxfp4_weights(
@@ -3394,7 +3394,7 @@ class Sm80Mxfp4Config:
         return {**view, **_activation_param_view(activation, rows, device), **sizes}
 
     def __repr__(self) -> str:
-        return "Sm80Mxfp4Config()"
+        return "SM80Mxfp4Config()"
 
 
 @dataclass(frozen=True)
@@ -5052,9 +5052,9 @@ BackendConfigType = Union[
     SM12xNvfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
-    Sm80Nvfp4Bf16Config,
-    Sm80Nvfp4Config,
-    Sm80Mxfp4Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
@@ -5112,9 +5112,9 @@ ALL_BACKEND_CONFIGS = (
     SM12xNvfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
-    Sm80Nvfp4Bf16Config,
-    Sm80Nvfp4Config,
-    Sm80Mxfp4Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
@@ -5209,9 +5209,9 @@ _DEFAULT_BACKEND = BackendOptions(
         CuTileMxfp8Config(),
         CuTileNvfp4Bf16Config(),
         # Last of the backends that run below SM100.
-        Sm80Nvfp4Bf16Config(),
-        Sm80Nvfp4Config(),
-        Sm80Mxfp4Config(),
+        SM80Nvfp4Bf16Config(),
+        SM80Nvfp4Config(),
+        SM80Mxfp4Config(),
         CudnnFrostBf16Config(),
         CudnnFrostMxfp8Config(),
         CudnnFrostNvfp4Config(),

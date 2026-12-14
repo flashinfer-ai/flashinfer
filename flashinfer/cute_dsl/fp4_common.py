@@ -32,7 +32,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 
-from .narrow_cvt_sm8x import target_arch, target_inline_asm
+from .narrow_cvt import target_arch, target_inline_asm
 from .utils import mbarrier_wait_acquire_cluster
 
 

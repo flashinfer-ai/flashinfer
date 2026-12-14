@@ -30,7 +30,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from ..cute_dsl.fp4_common import habs2, hmax2, bfloat2_habs2, bfloat2_hmax2
 from ..cute_dsl.fp4_common import cvt_e2m1x8_f32, target_inline_asm
 from ..cute_dsl.fp4_common import fadd_rn, fmul_rn, fsub_rn
-from ..cute_dsl.narrow_cvt_sm8x import target_arch
+from ..cute_dsl.narrow_cvt import target_arch
 from .nvfp4_quantization_utils import NVFP44Over6Config, NVFP44Over6ErrMode
 
 
