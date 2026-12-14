@@ -322,7 +322,9 @@ jobs:
           fi
           if [ -n "${S3_BUCKET}" ] && [ -n "${S3_REGION}" ]; then
             echo "CI_COMPILE_CACHE_S3_URL=https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/compile-cache/main" >> "${GITHUB_ENV}"
-            echo "CI_COMPILE_CACHE_S3_LANE=${CI_GPU_NAME}/${LANE}" >> "${GITHUB_ENV}"
+            # The lane becomes part of an object key, which ci/compile_cache_s3.sh
+            # limits to [A-Za-z0-9._-]: "RTX PRO 6000" is stored as RTX-PRO-6000.
+            echo "CI_COMPILE_CACHE_S3_LANE=${CI_GPU_NAME//[^A-Za-z0-9._-]/-}/${LANE}" >> "${GITHUB_ENV}"
             # Only scheduled runs on main write, and only once an admin has
             # created the upload role. A writer compiles in a directory no
             # earlier job on this runner (any of them a pull request) can have
@@ -376,14 +378,17 @@ jobs:
             LANE_COMMAND=(./scripts/infra/run_with_test_sccache.sh "${LANE_COMMAND[@]}")
           fi
           TEST_RUNNER_ARGS=()
-          if [ "${MATRIX_KIND}" = "h100" ]; then
-            TEST_RUNNER_ARGS+=(--workers-per-gpu 2)
-            if [ -n "${GPU_MODE}" ]; then
-              TEST_RUNNER_ARGS+=(--gpu-mode "${GPU_MODE}")
+          if [ "${MATRIX_KIND}" = "h100" ] || [ "${MATRIX_KIND}" = "rtx-pro-6000" ]; then
+            if [ "${MATRIX_KIND}" = "h100" ]; then
+              TEST_RUNNER_ARGS+=(--workers-per-gpu 2)
+              if [ -n "${GPU_MODE}" ]; then
+                TEST_RUNNER_ARGS+=(--gpu-mode "${GPU_MODE}")
+              fi
             fi
-            # The CPU Unittest lane runs tests/cpu on every run, so the H100
-            # lane's tests/ collection leaves it out. ci/bash.sh appends its own
-            # --ignore and forwards PYTEST_ADDOPTS into GPU containers.
+            # The CPU Unittest lane runs tests/cpu on every run, so the H100 and
+            # RTX PRO 6000 lanes' tests/ collection leaves it out. ci/bash.sh
+            # appends its own --ignore and forwards PYTEST_ADDOPTS into GPU
+            # containers.
             export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--ignore=tests/cpu"
           elif [ "${MATRIX_KIND}" = "cpu" ]; then
             # No GPU in the container. ci/bash.sh forwards the lane identity
@@ -525,8 +530,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           # Non-H100 names add the runner SM: A10G and T4 rows can run the same script.
-          # The two bare-run H100 jobs add their GPU mode.
-          name: junit-${{ matrix.kind == 'h100' && format('h100-{0}', matrix.gpu_mode || 'all') || matrix.kind == 'cpu' && 'cpu' || format('{0}-{1}', matrix.script, matrix.runner[4]) }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # The two bare-run H100 jobs add their GPU mode; CPU and RTX PRO 6000 are
+          # single lanes named by kind, which the summary job downloads by.
+          name: junit-${{ matrix.kind == 'h100' && format('h100-{0}', matrix.gpu_mode || 'all') || (matrix.kind == 'cpu' || matrix.kind == 'rtx-pro-6000') && matrix.kind || format('{0}-{1}', matrix.script, matrix.runner[4]) }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             junit/**/*.xml
             junit/**/*.telemetry.json
