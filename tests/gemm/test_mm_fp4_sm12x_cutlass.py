@@ -399,6 +399,10 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
     torch.cuda.synchronize()
     out_a.fill_(float("nan"))
     out_b.fill_(float("nan"))
+    # The scalar the hook below hands out, allocated now and holding 0.0 until
+    # its delayed fill: an allocation inside the hook could call cudaMalloc,
+    # which can wait for the sleep and so hide a missing wait.
+    scalar = torch.zeros(1, device="cuda", dtype=torch.float32)
     torch.cuda.synchronize()
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     real_ones = torch.ones
@@ -409,7 +413,7 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
         # cycles (about 0.1 s at 2 GHz) with the private torch.cuda._sleep.
         delayed.append(args)
         torch.cuda._sleep(200_000_000)
-        return real_ones(*args, **kwargs)
+        return scalar.fill_(1.0)
 
     monkeypatch.setattr(torch, "ones", slow_ones)
     with torch.cuda.stream(stream_a):
