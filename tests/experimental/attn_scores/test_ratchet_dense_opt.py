@@ -591,22 +591,76 @@ def test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety():
 # 3. SM100 GPU exactness, 0-K4, chunk parity, causal & Super-Tile tests
 # ---------------------------------------------------------------------------
 
+_SM100_CASES = [
+    ("fp8", 64, 2048, 65536, 2, "full"),
+    ("fp8", 64, 2048, 65536, 3, "causal"),
+    ("fp8", 64, 2048, 65536, 2, "ragged"),
+    ("fp8", 64, 1024, 65536, 2, "causal"),
+    ("fp8", 32, 2048, 65536, 2, "full"),
+    ("fp8", 32, 2048, 65536, 4, "causal"),
+    ("fp8", 32, 512, 131072, 2, "causal"),
+    ("mxfp4", 32, 512, 131072, 2, "full"),
+    ("mxfp4", 32, 512, 131072, 2, "causal"),
+    ("mxfp4", 32, 512, 131072, 2, "mass_tie"),
+]
+
+
+def _fp8_ref_scores(q, k, weights, k_scale):
+    dots = torch.einsum("mhd,nd->mhn", q.float(), k.float())
+    return (torch.relu(dots) * weights.float().unsqueeze(-1)).sum(dim=1) * k_scale.float().unsqueeze(0)
+
+
+def _mxfp4_ref_scores(q, k, weights, q_scale, k_scale):
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        device=q.device,
+        dtype=torch.float32,
+    )
+
+    def _unpack(x):
+        u = x.view(torch.uint8)
+        out = torch.empty((*u.shape[:-1], u.shape[-1] * 2), device=u.device, dtype=torch.float32)
+        out[..., 0::2] = lut[(u & 0x0F).long()]
+        out[..., 1::2] = lut[((u >> 4) & 0x0F).long()]
+        return out
+
+    def _ue8m0(s):
+        exp = s.view(torch.uint8).to(torch.int32) - 127
+        return torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
+
+    qf = (_unpack(q).view(*q.shape[:2], 4, 32) * _ue8m0(q_scale.view(torch.uint8).reshape(*q.shape[:2], 4)).unsqueeze(-1)).reshape(*q.shape[:2], 128)
+    kf = (_unpack(k).view(k.shape[0], 4, 32) * _ue8m0(k_scale.view(torch.uint8).reshape(k.shape[0], 4)).unsqueeze(-1)).reshape(k.shape[0], 128)
+    dots = torch.einsum("mhd,nd->mhn", qf, kf)
+    return (torch.relu(dots) * weights.float().unsqueeze(-1)).sum(dim=1)
+
+
+def _assert_exact_topk_ref(indices, scores, starts, ends, top_k, *, sorted_asc=False):
+    for r in range(indices.shape[0]):
+        s, e = int(starts[r].item()), int(ends[r].item())
+        vis = max(0, e - s)
+        got = indices[r].tolist()
+        if vis <= top_k:
+            assert set(got[:vis]) == set(range(s, e))
+            assert all(x == -1 for x in got[vis:])
+            continue
+        assert all(s <= idx < e for idx in got), f"row {r}: OOB index"
+        assert len(set(got)) == top_k, f"row {r}: duplicate indices"
+        if sorted_asc:
+            assert got == sorted(got), f"row {r}: output not sorted ascending"
+        row_scores = scores[r, s:e]
+        kth = torch.topk(row_scores, top_k, largest=True, sorted=True).values[-1].item()
+        got_scores = scores[r, torch.tensor(got, device=scores.device)]
+        assert (got_scores >= kth - 1e-5).all(), f"row {r}: min got {got_scores.min().item()} < kth {kth}"
+        strictly_above = (row_scores > kth + 1e-5).nonzero(as_tuple=False).flatten() + s
+        got_set = set(got)
+        missing = [int(x) for x in strictly_above.tolist() if int(x) not in got_set]
+        assert not missing, f"row {r}: missed {len(missing)} keys strictly above kth"
+
 
 @_requires_sm100
 @pytest.mark.parametrize(
     ("qkv_dtype", "heads", "top_k", "n", "chunks", "mode"),
-    [
-        ("fp8", 64, 2048, 65536, 2, "full"),
-        ("fp8", 64, 2048, 65536, 3, "causal"),
-        ("fp8", 64, 2048, 65536, 2, "ragged"),
-        ("fp8", 64, 1024, 65536, 2, "causal"),
-        ("fp8", 32, 2048, 65536, 2, "full"),
-        ("fp8", 32, 2048, 65536, 4, "causal"),
-        ("fp8", 32, 512, 131072, 2, "causal"),
-        ("mxfp4", 32, 512, 131072, 2, "full"),
-        ("mxfp4", 32, 512, 131072, 2, "causal"),
-        ("mxfp4", 32, 512, 131072, 2, "mass_tie"),
-    ],
+    _SM100_CASES,
 )
 def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     monkeypatch, qkv_dtype, heads, top_k, n, chunks, mode
@@ -615,37 +669,39 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.ratchet import (
         RatchetTopK,
     )
-    from tests.experimental.attn_scores.test_ratchet_topk import (
-        _assert_exact_topk,
-        _fp8_reference_scores,
-        _make_fp8_inputs,
-        _make_mxfp4_inputs,
-        _mxfp4_reference_scores,
-    )
 
     m = 32
     tie_fraction = 0.25 if mode == "mass_tie" else 0.0
+    gen = torch.Generator(device="cuda").manual_seed(1337)
+    weights = (torch.rand((m, heads), generator=gen, device="cuda") * 0.5 + 0.1).float()
     if qkv_dtype == "fp8":
-        q, k, weights, k_scale = _make_fp8_inputs(
-            m, n, heads, seed=1337, tie_fraction=tie_fraction
-        )
+        q = (torch.randn((m, heads, 128), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        k = (torch.randn((n, 128), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        k_scale = torch.rand((n,), generator=gen, device="cuda", dtype=torch.float32) * 0.5 + 0.5
+        if tie_fraction > 0.0:
+            ntie = int(n * tie_fraction)
+            k[:ntie] = k[0:1]
+            k_scale[:ntie] = k_scale[0]
         q_scale = None
-        scores = _fp8_reference_scores(q, k, weights, k_scale)
+        scores = _fp8_ref_scores(q, k, weights, k_scale)
     else:
-        q, k, weights, q_scale, k_scale = _make_mxfp4_inputs(
-            m, n, heads=heads, seed=1337, tie_fraction=tie_fraction
-        )
-        scores = _mxfp4_reference_scores(q, k, weights, q_scale, k_scale)
+        q = torch.randint(0, 256, (m, heads, 64), generator=gen, device="cuda", dtype=torch.uint8)
+        k = torch.randint(0, 256, (n, 64), generator=gen, device="cuda", dtype=torch.uint8)
+        q_scale = torch.full((m, heads, 4), 127, device="cuda", dtype=torch.uint8).view(torch.int32).reshape(m, heads)
+        k_scale = torch.full((n, 4), 127, device="cuda", dtype=torch.uint8).view(torch.int32).reshape(n)
+        if tie_fraction > 0.0:
+            ntie = int(n * tie_fraction)
+            k[:ntie] = k[0:1]
+            k_scale[:ntie] = k_scale[0]
+        scores = _mxfp4_ref_scores(q, k, weights, q_scale, k_scale)
 
     starts = torch.zeros((m,), device="cuda", dtype=torch.int32)
     if mode == "causal":
-        # Non-trivial causal staircase spanning 0, <top_k, mid-sequence, and full N
         ends = torch.linspace(0, n, steps=m, device="cuda").to(torch.int32)
         ends[0] = 0
         ends[1] = top_k // 2
         ends[-1] = n
     elif mode == "ragged":
-        # Non-monotone batched ends to test _q_block_max_end safety
         ends = torch.tensor(
             [n if (i % 4 == 0) else (n // 3 if (i % 4 == 1) else (0 if (i % 4 == 2) else top_k + 128)) for i in range(m)],
             device="cuda",
@@ -683,7 +739,7 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     out_opt = eng_opt.run().clone()
     torch.cuda.synchronize()
     assert int(eng_opt.recovery_queue[0].item()) == 0, "Expected 0 K4 fallbacks"
-    _assert_exact_topk(out_opt, scores, starts, ends, top_k, sorted_asc=True)
+    _assert_exact_topk_ref(out_opt, scores, starts, ends, top_k, sorted_asc=True)
 
     # Bit-exact deterministic replay parity across chunked vs unchunked
     eng_det_c = RatchetTopK(
@@ -765,3 +821,12 @@ if __name__ == "__main__":
             mp.undo()
         print(f"PASS {name}")
     print("ALL 8 CPU VERIFICATION TESTS PASSED!")
+    if _HAS_SM100:
+        for case in _SM100_CASES:
+            mp = _SimpleMonkeyPatch()
+            try:
+                test_sm100_dense_opt_exact_chunk_causal_and_supertile(mp, *case)
+            finally:
+                mp.undo()
+            print(f"PASS SM100 {case}", flush=True)
+        print(f"ALL {len(_SM100_CASES)} SM100 GPU TESTS PASSED!", flush=True)
