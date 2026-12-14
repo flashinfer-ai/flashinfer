@@ -12,9 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TMEM accumulator hand-offs of the SM103 dense block-scaled GEMM,
-SM100/SM107 FP8 batched GEMM, and SM100 split-K block-scaled GEMM kernels,
-checked in their generated PTX (follow-up to #10635, refs #10709).
+"""TMEM accumulator hand-offs of the SM103 dense, bmm_fp8, and SM100 split-K
+block-scaled CuTe DSL GEMMs (issue #10709), checked in their generated PTX.
+
+Follow-up to #10635. The MMA warp and epilogue warps pass the TMEM accumulator
+through mbarriers; under the PTX ISA tcgen05 memory consistency model, every
+cross-thread hand-off requires ``tcgen05.wait::ld`` +
+``tcgen05.fence::before_thread_sync`` ahead of the releasing arrive/dealloc,
+and ``tcgen05.fence::after_thread_sync`` after the waiting thread's mbarrier
+wait. Compiles the kernels on the host (no GPU needed) and verifies every
+control-flow path in the generated PTX.
 """
 
 import re
@@ -25,21 +32,23 @@ pytestmark = pytest.mark.cpu_only
 
 _CASES = [
     ("sm103", "sm_103a", ((128, 128), (1, 1), False)),
-    ("sm103", "sm_103a", ((256, 256), (2, 1), False)),
-    ("sm100_splitk", "sm_100a", ((128, 128), (1, 1), False)),
-    ("bmm_fp8_sm100", "sm_100a", ((128, 128), (1, 1), True)),
-    ("bmm_fp8_sm100", "sm_100a", ((128, 128), (1, 1), False)),
-    ("bmm_fp8_sm107", "sm_107a", ((128, 128), (1, 1), True)),
+    ("sm103", "sm_103a", ((256, 128), (2, 1), False)),
+    ("sm100_splitk", "sm_100a", ((128, 16), 2, True)),
+    ("bmm_fp8_sm100", "sm_100a", ((128, 128), (1, 1), False, True)),
+    ("bmm_fp8_sm100", "sm_100a", ((128, 128), (1, 1), False, False)),
+    (
+        "bmm_fp8_sm107",
+        "sm_107a",
+        ((128, 128, 128), (128, 128, 64), (1, 1), False, True),
+    ),
 ]
 
 
-def _compile_ptx(kernel, arch, tactic, dump_dir) -> str:
+def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_ptr
 
-    tile, cluster, flag = tactic
-    cluster_size = cluster[0] * cluster[1]
     opts = (
         f"--opt-level 2 --enable-tvm-ffi --gpu-arch {arch} "
         f"--keep-ptx --dump-dir {dump_dir}"
@@ -50,10 +59,13 @@ def _compile_ptx(kernel, arch, tactic, dump_dir) -> str:
             Sm103BlockScaledPersistentDenseGemmKernel,
         )
 
-        gemm = Sm103BlockScaledPersistentDenseGemmKernel(16, tile, cluster)
-        sym_m = cute.sym_int()
-        sym_n = cute.sym_int()
-        sym_k = cute.sym_int(divisibility=32)
+        tile, cluster, swap_ab = tactic
+        gemm = Sm103BlockScaledPersistentDenseGemmKernel(16, tile, cluster, True, False)
+        sym_m, sym_k, sym_n = (
+            cute.sym_int(),
+            cute.sym_int(divisibility=32),
+            cute.sym_int(),
+        )
         fp4 = cutlass.Float4E2M1FN
         a = cute.runtime.make_fake_compact_tensor(
             fp4, (sym_m, sym_k), stride_order=(1, 0), assumed_align=16
@@ -69,6 +81,7 @@ def _compile_ptx(kernel, arch, tactic, dump_dir) -> str:
         alpha = cute.runtime.make_fake_compact_tensor(
             cutlass.Float32, (1,), assumed_align=4
         )
+        cluster_size = cluster[0] * cluster[1]
         compiled = cute.compile(
             gemm.wrapper,
             a,
@@ -83,17 +96,16 @@ def _compile_ptx(kernel, arch, tactic, dump_dir) -> str:
             alpha,
             148 // cluster_size,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            flag,
+            swap_ab,
             options=opts,
         )
-        return compiled.__ptx__
-
-    if kernel == "sm100_splitk":
+    elif kernel == "sm100_splitk":
         from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100_splitk import (
-            Sm100BlockScaledSplitKPersistentDenseGemmKernel,
+            Sm100BlockScaledSplitKGemmKernel,
         )
 
-        gemm = Sm100BlockScaledSplitKPersistentDenseGemmKernel(32, tile, cluster)
+        tile, slices, swap_ab = tactic
+        gemm = Sm100BlockScaledSplitKGemmKernel(32, tile, slices, False)
         sym_m, sym_k, sym_n = cute.sym_int(), cute.sym_int(), cute.sym_int()
         fp8 = cutlass.Float8E4M3FN
         a = cute.runtime.make_fake_compact_tensor(
@@ -102,8 +114,11 @@ def _compile_ptx(kernel, arch, tactic, dump_dir) -> str:
         b = cute.runtime.make_fake_compact_tensor(
             fp8, (sym_n, sym_k), stride_order=(1, 0), assumed_align=16
         )
+        c_shape, c_order = (
+            ((sym_n, sym_m), (0, 1)) if swap_ab else ((sym_m, sym_n), (1, 0))
+        )
         c = cute.runtime.make_fake_compact_tensor(
-            cutlass.BFloat16, (sym_m, sym_n), stride_order=(1, 0), assumed_align=16
+            cutlass.BFloat16, c_shape, stride_order=c_order, assumed_align=16
         )
         a_sf = make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, 16)
         b_sf = make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, 16)
@@ -122,77 +137,133 @@ def _compile_ptx(kernel, arch, tactic, dump_dir) -> str:
             a_sf,
             b_sf,
             alpha,
-            148 // cluster_size,
+            148 // slices,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            flag,
+            swap_ab,
             options=opts,
         )
-        return compiled.__ptx__
-
-    if kernel == "bmm_fp8_sm100":
+    elif kernel == "bmm_fp8_sm100":
         from flashinfer.gemm.kernels.bmm_fp8_blackwell import (
-            BlackwellPersistentDenseGemmKernel,
+            PersistentDenseGemmKernel,
         )
 
-        gemm = BlackwellPersistentDenseGemmKernel(
-            cutlass.Float32,
-            False,
-            tile,
-            cluster,
-            use_tma_store=flag,
+        tile, cluster, use_2cta, use_tma_store = tactic
+        sym_m, sym_n, sym_k, sym_l = (
+            cute.sym_int(),
+            cute.sym_int(),
+            cute.sym_int(),
+            cute.sym_int(),
+        )
+        a_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float8E4M3FN,
+            (sym_m, sym_k, sym_l),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        b_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float8E4M3FN,
+            (sym_n, sym_k, sym_l),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        c_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.BFloat16,
+            (sym_m, sym_n, sym_l),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        as_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (1,), assumed_align=4
+        )
+        bs_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (1,), assumed_align=4
+        )
+        stream_f = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        gemm = PersistentDenseGemmKernel(
+            cutlass.Float32, use_2cta, tile, cluster, use_tma_store
+        )
+        compiled = cute.compile(
+            gemm,
+            a_f,
+            b_f,
+            c_f,
+            148 // (cluster[0] * cluster[1]),
+            stream_f,
+            as_f,
+            bs_f,
+            lambda x: x,
+            options=opts,
         )
     else:
         from flashinfer.gemm.kernels.bmm_fp8_rubin import (
             SM107PersistentDenseGemmKernel,
         )
 
+        tiler, inst_shape, cluster, use_2cta, use_tma_store = tactic
+        sym_m, sym_n, sym_k, sym_l = (
+            cute.sym_int(),
+            cute.sym_int(),
+            cute.sym_int(),
+            cute.sym_int(),
+        )
+        a_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float8E4M3FN,
+            (sym_m, sym_k, sym_l),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        b_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float8E4M3FN,
+            (sym_n, sym_k, sym_l),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        c_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.BFloat16,
+            (sym_m, sym_n, sym_l),
+            stride_order=(1, 0, 2),
+            assumed_align=16,
+        )
+        as_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (1,), assumed_align=4
+        )
+        bs_f = cute.runtime.make_fake_compact_tensor(
+            cutlass.Float32, (1,), assumed_align=4
+        )
+        stream_f = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         gemm = SM107PersistentDenseGemmKernel(
             cutlass.Float32,
-            False,
-            tile,
+            use_2cta,
+            tiler,
+            inst_shape,
             cluster,
-            use_tma_store=flag,
+            use_tma_store,
+        )
+        compiled = cute.compile(
+            gemm,
+            a_f,
+            b_f,
+            c_f,
+            148 // (cluster[0] * cluster[1]),
+            stream_f,
+            as_f,
+            bs_f,
+            lambda x: x,
+            options=opts,
         )
 
-    sym_m, sym_n, sym_k, sym_l = (
-        cute.sym_int(),
-        cute.sym_int(),
-        cute.sym_int(),
-        cute.sym_int(),
-    )
-    fp8 = cutlass.Float8E4M3FN
-    a = cute.runtime.make_fake_compact_tensor(
-        fp8, (sym_m, sym_k, sym_l), stride_order=(1, 0, 2), assumed_align=16
-    )
-    b = cute.runtime.make_fake_compact_tensor(
-        fp8, (sym_n, sym_k, sym_l), stride_order=(1, 0, 2), assumed_align=16
-    )
-    c = cute.runtime.make_fake_compact_tensor(
-        cutlass.BFloat16,
-        (sym_m, sym_n, sym_l),
-        stride_order=(1, 0, 2),
-        assumed_align=16,
-    )
-    scale = cute.runtime.make_fake_compact_tensor(
-        cutlass.Float32, (1,), assumed_align=4
-    )
-    compiled = cute.compile(
-        gemm,
-        a,
-        b,
-        c,
-        148 // cluster_size,
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        scale,
-        options=opts,
-    )
-    return compiled.__ptx__
+    assert compiled.__ptx__ is not None
+    return [
+        line.strip()
+        for line in compiled.__ptx__.splitlines()
+        if line.strip() and not line.strip().startswith("//")
+    ]
 
 
 @pytest.fixture(
     scope="module",
     params=_CASES,
-    ids=lambda c: f"{c[0]}-{c[2][0]}-{c[2][1]}-{c[2][2]}",
+    ids=lambda c: f"{c[0]}-{c[2][0]}-{c[2][-1]}",
 )
 def ptx(request, tmp_path_factory) -> list[str]:
     from flashinfer.cute_dsl.availability import (
@@ -206,13 +277,7 @@ def ptx(request, tmp_path_factory) -> list[str]:
     if kernel == "bmm_fp8_sm107" and not is_rubin_cute_dsl_available():
         pytest.skip("The SM107 kernel needs nvidia-cutlass-dsl >= 4.8.")
     dump_dir = tmp_path_factory.mktemp(f"{kernel}_{arch}")
-    ptx_text = _compile_ptx(kernel, arch, tactic, dump_dir)
-    assert ptx_text is not None
-    return [
-        line.strip()
-        for line in ptx_text.splitlines()
-        if line.strip() and not line.strip().startswith("//")
-    ]
+    return _compile_ptx(kernel, arch, tactic, dump_dir)
 
 
 _PRED = r"(@!?%\w+\s+)?"
@@ -220,23 +285,22 @@ _LD = r"tcgen05\.ld\."
 _MMA = r"tcgen05\.mma\."
 _TMA_LOAD = r"cp\.async\.bulk\.tensor\."
 _WAIT = r"mbarrier\.try_wait\."
-# Exclude mbarrier.arrive.expect_tx used for the in-cluster split-K mailbox.
 _HAND_OFF = r"(mbarrier\.arrive\.(?!expect_tx)|tcgen05\.dealloc\.)"
 _WAIT_LD = r"tcgen05\.wait::ld\b"
 _FENCE_BEFORE = r"tcgen05\.fence::before_thread_sync;"
 _FENCE_AFTER = r"tcgen05\.fence::after_thread_sync;"
 
 
-def _is(pattern, line):
+def _is(pattern: str, line: str) -> bool:
     return re.match(_PRED + pattern, line) is not None
 
 
-def _find(lines, pattern, start=0, stop=None):
+def _find(lines: list[str], pattern: str, start: int = 0, stop: int | None = None):
     stop = len(lines) if stop is None else stop
     return [i for i in range(start, stop) if _is(pattern, lines[i])]
 
 
-def _successors(lines):
+def _successors(lines: list[str]) -> list[list[int]]:
     labels = {}
     for i, line in enumerate(lines):
         m = re.match(r"(\$L__\w+):$", line)
@@ -255,7 +319,7 @@ def _successors(lines):
     return succ
 
 
-def _paths_violating(lines, starts, step):
+def _paths_violating(lines: list[str], starts: list[int], step) -> list[str]:
     succ = _successors(lines)
     worklist = [(i, 0) for i in starts]
     seen, bad = set(worklist), set()
@@ -309,7 +373,3 @@ def test_mma_follows_a_fenced_accumulator_wait(ptx):
     waits = _find(ptx, _WAIT, start, first)
     assert waits, "no mbarrier wait before the first tcgen05.mma"
     assert _find(ptx, _FENCE_AFTER, waits[0], first), ptx[first]
-
-
-if __name__ == "__main__":
-    pytest.main([__file__])
