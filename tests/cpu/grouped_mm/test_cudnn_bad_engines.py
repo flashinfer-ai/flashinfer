@@ -159,3 +159,34 @@ class TestOverrideSetting:
         for setting in ("0", "1", None):
             monkeypatch.setattr(core, "_bad_engines_override", lambda s=setting: s)
             assert Runner._plan_list_key(None) == (setting,)
+
+
+def test_tactics_number_only_the_executable_plans(monkeypatch):
+    """The block-scale graph builder leaves the excluded engines out of the heuristic
+    choice and numbers the tactics over the remaining plans: tactic i runs plan
+    plan_indices[i], and the tactic count is len(plan_indices)."""
+    from unittest import mock
+
+    names = ["eng0_k24=0", "eng9_k24=0", "eng0", "eng9"]
+    fake_cudnn = mock.MagicMock()
+    fake_cudnn.backend_version.return_value = 92800
+    graph = fake_cudnn.pygraph.return_value
+    graph.get_execution_plan_count.return_value = len(names)
+    graph.get_plan_name_at_index.side_effect = names.__getitem__
+    monkeypatch.setattr(core, "cudnn", fake_cudnn, raising=False)
+    # no device here, so no CUDA graph can be capturing
+    monkeypatch.setattr(
+        core, "_check_cudnn_plan_build_not_capturing", lambda what: None
+    )
+
+    build = core._build_cudnn_moe_block_scale_grouped_gemm_graph.__wrapped__
+    dims = (1, 1, 1)
+    _, _, plan_indices = build(
+        *([None] + [dims, dims, None] * 4 + [dims, dims, None, None]),
+        block_size=32,
+        policy=fake_cudnn.build_plan_policy.ALL,
+        excluded_engines=("eng0",),
+    )
+
+    assert plan_indices == (1, 3)
+    graph.deselect_engines.assert_called_once_with(["eng0"])
