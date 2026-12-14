@@ -1419,9 +1419,21 @@ def _tiny_quantize_reference(x, *, fc2=False):
 
 
 def _tiny_full_output_reference(
-    hidden, ids, scores, raw, *, require_all_experts=True, fc2_scale_k=K64
+    hidden,
+    ids,
+    scores,
+    raw,
+    *,
+    require_all_experts=True,
+    fc2_scale_k=K64,
+    activation="swiglu",
+    weighted=True,
+    reduce=True,
 ):
     import torch
+
+    # Stands in for _global_route_reference; only its default epilogue is modeled.
+    assert activation == "swiglu" and weighted and reduce
 
     from tests.moe_ep._sm90_fp8_wgmma_reference import fma_add
 
