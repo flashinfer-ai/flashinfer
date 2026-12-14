@@ -211,8 +211,15 @@ def _requirement(
             )
     if max_seq_len is not None:
         max_seq_len = _positive_int("max_seq_len", max_seq_len)
-    if num_kv_splits == -1:
-        num_kv_splits = None
+    if num_kv_splits is not None:
+        # Checked before normalizing -1 and before the capture-range cache,
+        # where True and 1.0 would hit the entry cached for 1.
+        if isinstance(num_kv_splits, bool) or not isinstance(num_kv_splits, int):
+            raise ValueError(
+                f"num_kv_splits must be an integer or None, got {num_kv_splits!r}"
+            )
+        if num_kv_splits == -1:
+            num_kv_splits = None
 
     from ..cute_dsl.attention.mla_dispatch import _resolve_impl
 
@@ -339,6 +346,13 @@ def get_cute_dsl_mla_decode_workspace_requirement(
         coverage assumes every request has at least one query token
         (``total_q >= B``); launches with empty requests can need more and
         should be sized with ``capture_range=False`` and their ``total_q``.
+        Because the KV length is unbounded, a range with very long queries
+        can include launches whose workspace exceeds the kernels' signed
+        32-bit indexing range (for example variable Q with 128 heads and
+        ``q_len`` above 441 on a 148-SM GPU). The query then raises
+        ``ValueError`` instead of reporting a capacity, as those launches
+        would at long KV lengths. Callers with a bounded KV length can size
+        each launch with ``capture_range=False`` and its ``max_seq_len``.
         When ``False``, return the exact requirement of the single launch
         described by the arguments.
     device : Optional[Union[torch.device, str, int]]

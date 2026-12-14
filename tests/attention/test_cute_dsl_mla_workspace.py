@@ -28,16 +28,20 @@ _SM100_FAMILY = ((10, 0), (10, 3), (10, 7))
 def _supported() -> bool:
     if not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_capability(0) not in _SM100_FAMILY:
+    cc = torch.cuda.get_device_capability(0)
+    if cc not in _SM100_FAMILY:
         return False
-    from flashinfer.cute_dsl import is_cute_dsl_available
+    from flashinfer.cute_dsl import is_cute_dsl_arch_supported
 
-    return is_cute_dsl_available()
+    # Same check as the cute-dsl decode backend: the installed CuTe DSL must
+    # target this architecture natively or through its family fallback.
+    return is_cute_dsl_arch_supported(*cc)
 
 
 pytestmark = pytest.mark.skipif(
     not _supported(),
-    reason="CuTe DSL MLA decode requires SM100/SM103/SM107 and CuTe DSL",
+    reason="CuTe DSL MLA decode requires SM100/SM103/SM107 and a CuTe DSL "
+    "that targets it",
 )
 
 MIB = 1 << 20
@@ -151,6 +155,8 @@ def test_cute_dsl_mla_workspace_exports():
             "num_kv_splits",
         ),
         ((1, 1, 128), {"num_kv_splits": 49}, ValueError, "num_kv_splits"),
+        ((1, 1, 128), {"num_kv_splits": -1.0}, ValueError, "num_kv_splits"),
+        ((1, 1, 128), {"num_kv_splits": True}, ValueError, "num_kv_splits"),
         ((1, 1, 128), {"device": "cpu"}, ValueError, "CUDA device"),
     ],
 )
@@ -224,6 +230,15 @@ def test_cute_dsl_mla_workspace_exact_follows_launch_inputs(monkeypatch):
     )
     # Large batches run unsplit.
     assert size(1024, 1, 128, capture_range=False) == 0
+
+
+def test_cute_dsl_mla_workspace_num_kv_splits_checked_before_cache():
+    """A cached result for an integer split budget does not admit True or 1.0."""
+    size = mla.get_cute_dsl_mla_decode_workspace_size_bytes
+    assert size(1, 1, 128, num_kv_splits=1) == 0
+    for value in (True, 1.0):
+        with pytest.raises(ValueError, match="num_kv_splits"):
+            size(1, 1, 128, num_kv_splits=value)
 
 
 def test_cute_dsl_mla_workspace_queries_leave_launch_caches_alone():

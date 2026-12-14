@@ -719,7 +719,9 @@ def cute_dsl_mla_decode(
           (0 when split_kv == 1, which happens when B >= num_SMs / 2)
         - The requirement grows with the SM count and the query length; size
           the buffer with
-          :func:`flashinfer.mla.get_cute_dsl_mla_decode_workspace_requirement`.
+          :func:`flashinfer.mla.get_cute_dsl_mla_decode_workspace_requirement`
+          and ``cute_dsl_impl="modular"``, because this entry point always
+          runs the modular implementation.
     kv_lora_rank : int
         Latent dimension (e.g. 512).
     qk_rope_head_dim : int
