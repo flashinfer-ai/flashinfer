@@ -1,7 +1,7 @@
 """Multi-rank smoke + correctness tests for MoEEpMegaLayer (sm120_mxfp8_mxfp8_bf16_cutedsl).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_4 and arch_sm120"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_resources and arch_sm120"
 
 Requires Blackwell-consumer (sm_120/sm_121), >=4 GPUs, and CuTeDSL runtime
 deps (``nvidia-cutlass-dsl``, ``nvshmem4py``). The
@@ -505,7 +505,11 @@ def _run_mega_layer(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_matches_reference():
     """MoEEpMegaLayer (sm120_mxfp8_mxfp8_bf16_cutedsl) with on-the-fly bf16→MXFP8 staging."""
@@ -519,7 +523,11 @@ def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_prestaged_inputs_matches_reference():
     """MoEEpMegaLayer (sm120_mxfp8_mxfp8_bf16_cutedsl) with pre-staged MXFP8 activations."""
@@ -533,7 +541,11 @@ def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_prestaged_inputs_matches_referenc
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 @_IKR_BROKEN_UPSTREAM
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce():
@@ -558,7 +570,11 @@ def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_large_tokens_dispatch_token_back():
     """Large-token (>=2048) dispatch-warp token-back for SM120 MXFP8.
@@ -834,7 +850,11 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
     "in_kernel_fc2_reduce",

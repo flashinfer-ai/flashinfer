@@ -8,15 +8,16 @@ or backend discovery does not require CUTLASS DSL.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple, Union
 
 import torch
 
 from ...batch_invariant.quantization.layout import padded_sf_cols, sf_numel
-from ...gemm.batch_invariant.spec import MXFP4_FMTS, NVFP4_FMTS
+from ...gemm.batch_invariant.spec import MX_MIXED_FMTS, MXFP4_FMTS, NVFP4_FMTS
 from .spec_mxfp4 import CLASS as MX_CLASS
 from .spec_mxfp4 import MX_BLOCK, expert_classes_mx
+from .spec_mxfp4w8a import CLASS as MIXED_CLASS
 from .spec_nvfp4 import CLASS as NV_CLASS
 from .spec_nvfp4 import NVFP4_BLOCK, TE_GS_INV
 
@@ -26,13 +27,20 @@ class Fp4Pair:
     """A quantization pair of the fp4 backend: ``name`` tags the weight view and the kernel objects; ``cls`` is the registry
     class; ``block`` the elements per scale; ``fmts`` the instruction classes; ``scaled`` whether the pair carries a per-tensor
     alpha per expert and GEMM and a per-token scale per row (the NVFP4 pair, which also serves the static-intermediate
-    class) -- the MX pair's scales are the block scales alone."""
+    class) -- the MX pairs' scales are the block scales alone; ``act_fmt`` the activations' form: ``"fp4"`` (bf16 rows the
+    pair's class quantizes, or its packed fp4 rows) or ``"mxfp8"`` (the canonical MXFP8 pack of the mixed pair)."""
 
     name: str
     cls: str
     block: int
     fmts: Tuple[str, ...]
     scaled: bool
+    act_fmt: str = field(default="fp4", kw_only=True)
+
+    @property
+    def mixed(self) -> bool:
+        """The mixed MXFP4-weight x MXFP8-activation pair (its op is :mod:`.api_mxfp4w8a`'s)."""
+        return self.act_fmt == "mxfp8"
 
     def sf_numel(self, rows: int, K: int) -> int:
         """Bytes of the 128x4 swizzled scale buffer of ``rows`` rows of ``K`` elements."""
@@ -45,11 +53,15 @@ class Fp4Pair:
     def classes(
         self, H: int, I: int, family: Optional[str], gated: bool = True
     ) -> Tuple[str, str]:
-        """The instruction class of each expert GEMM: the dense rule per weight shape (NVFP4), the part's (MXFP4)."""
+        """The instruction class of each expert GEMM: the dense rule per weight shape (NVFP4), the part's (the MX pairs)."""
         if self.scaled:
             from .api_fp4 import expert_classes
 
             return expert_classes(H, I, family, gated)
+        if self.mixed:
+            from .api_mxfp4w8a import expert_classes_mixed
+
+            return expert_classes_mixed(family)
         return expert_classes_mx(family)
 
     def check_shape(
@@ -59,18 +71,24 @@ class Fp4Pair:
         E: int,
         k: Optional[int] = None,
         gated: bool = True,
+        in_fmt: Optional[str] = None,
     ) -> None:
         from .api_fp4 import check_shape_fp4
 
-        check_shape_fp4(self, H, I, E, k, gated)
+        check_shape_fp4(self, H, I, E, k, gated, in_fmt)
 
     def prepare_activations(
         self, hidden_states: torch.Tensor
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """The layer's activation pack of the pair: bf16 rows as given and no scale, for both served pairs (the class
-        quantizes the rows inside the op: per token for NVFP4, per 32-element block for MXFP4). A pair whose activations
-        arrive quantized by the caller declares its own form here."""
-        return hidden_states.to(torch.bfloat16).contiguous(), None
+        """The layer's activation pack of the pair: bf16 rows as given and no scale for the fp4 pairs (the class quantizes
+        the rows inside the op: per token for NVFP4, per 32-element block for MXFP4); the canonical MXFP8 pack by the
+        batch-invariant quantizer for the mixed pair (e4m3 ``[T, H]``, the token-major UE8M0 scales ``[T, H / 32]``)."""
+        rows = hidden_states.to(torch.bfloat16).contiguous()
+        if self.mixed:
+            from .api_mxfp8 import quantize_activations_mxfp8
+
+            return quantize_activations_mxfp8(rows)
+        return rows, None
 
     def quantize(
         self,
@@ -91,3 +109,6 @@ class Fp4Pair:
 
 NVFP4 = Fp4Pair("nvfp4", NV_CLASS, NVFP4_BLOCK, NVFP4_FMTS, True)
 MXFP4 = Fp4Pair("mxfp4", MX_CLASS, MX_BLOCK, MXFP4_FMTS, False)
+MXFP4W8A = Fp4Pair(
+    "mxfp4w8a", MIXED_CLASS, MX_BLOCK, MX_MIXED_FMTS, False, act_fmt="mxfp8"
+)

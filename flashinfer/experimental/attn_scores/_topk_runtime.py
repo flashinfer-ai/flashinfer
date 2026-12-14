@@ -90,7 +90,11 @@ def _compile_for_device(device: torch.device, kernel, *args):
         max_registers = getattr(kernel, "ptxas_max_registers", None)
         if max_registers is not None:
             options += f" --ptxas-options=--maxrregcount={max_registers}"
-        compiled = cute.compile(kernel, *args, options=options)
+        from ._compile_cache import compile_runtime_kernel
+
+        compiled = compile_runtime_kernel(
+            kernel, args, options, lambda: cute.compile(kernel, *args, options=options)
+        )
         compiled.to(_device_ordinal(device))
         return compiled
 

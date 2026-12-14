@@ -232,6 +232,8 @@ class Case:
         )
         if getattr(self, "rand_seed", None) is not None:
             kwargs.update(rand_seed=self.rand_seed, philox_rounds=self.philox_rounds)
+        if getattr(self, "lower_bound", None) is not None:
+            kwargs.update(lower_bound=self.lower_bound)
         return (
             (
                 self.q,
@@ -283,6 +285,7 @@ def _make(
     use_qk_l2norm: bool = True,
     scatter_tokens: bool = False,
     guard_slots: bool = False,
+    lower_bound: float | None = None,
 ) -> Case:
     """Random inputs at the scale of the kernel's own tests: q / k / v ~ N(0, 1), ``a``, ``b``, ``A_log``,
     ``dt_bias`` and the pool at ``0.1 x N(0, 1)``; the pool holds unused slots and the read slots are distinct.
@@ -355,6 +358,7 @@ def _make(
         disable_state_update=disable_state_update,
         use_qk_l2norm=use_qk_l2norm,
         guard_slots=guard_slots,
+        lower_bound=lower_bound,
     )
 
 
@@ -381,7 +385,8 @@ def _reference(c: Case) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FP64 token-serial GDP over the case: ``(output, pool_after, touched_slots)``.
 
     Inputs enter at their BF16 / FP16 values; the state is rounded to FP32 after each real token, as the kernel
-    keeps it.  Rows in :func:`_skipped_rows` produce zeros and touch nothing.
+    keeps it; the log decay is clamped from below by the case's ``lower_bound`` when it sets one.  Rows in
+    :func:`_skipped_rows` produce zeros and touch nothing.
     """
 
     q, k, v, a, b = (t.double() for t in (c.q, c.k, c.v, c.a, c.b))
@@ -397,8 +402,16 @@ def _reference(c: Case) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     after = c.pool_before.double().clone()
     touched = []
     decay = torch.exp(A_log)
+    # The kernel takes the bound as a float32 argument.
+    bound = getattr(c, "lower_bound", None)
+    bound = (
+        None
+        if bound is None
+        else torch.tensor(bound, dtype=torch.float32).double().to(q.device)
+    )
     for t in range(T):
-        alpha = torch.exp(-decay * F.softplus(a[:, t] + dt_bias))  # [B, H]
+        g = -decay * F.softplus(a[:, t] + dt_bias)  # [B, H]
+        alpha = torch.exp(g if bound is None else torch.maximum(g, bound))
         S = S * alpha[..., None, None]
         for j in range(n):
             kq = _l2norm(k[:, t, j]) if c.use_qk_l2norm else k[:, t, j]
@@ -1057,6 +1070,99 @@ def test_scale(scale: Optional[float]) -> None:
         assert torch.equal(out, torch.zeros_like(out))
 
 
+# A lower bound of the log decay that binds on about half the heads of ``_make``'s inputs (``A_log``, ``a`` and
+# ``dt_bias`` at 0.1 x N(0, 1) put g = -exp(A_log) * softplus(a + dt_bias) near -ln 2).
+BINDING_LOWER_BOUND = -0.69
+
+
+def _log_decay(c: Case) -> torch.Tensor:
+    """The unbounded log decay ``g [B, T, H]`` of the case, in FP64."""
+    return -torch.exp(c.A_log.double()) * F.softplus(c.a.double() + c.dt_bias.double())
+
+
+def _scaled_state(c: Case, factor: float) -> Case:
+    """``c`` with its (contiguous) pool scaled by ``factor`` and the query scale 1, so the decayed state carries the
+    output and a wrong decay shows far above the tolerance."""
+    assert c.backing is None
+    c.pool.mul_(factor)
+    c.pool_before = c.pool.clone()
+    c.scale = 1.0
+    return c
+
+
+def _bound_effect(c: Case) -> float:
+    """The largest output change the case's bound makes in the reference."""
+    bounded, _, _ = _reference(c)
+    unbounded, _, _ = _reference(Case(**{**c.__dict__, "lower_bound": None}))
+    return float((bounded - unbounded).abs().max())
+
+
+@pytest.mark.parametrize(
+    "B,T,H",
+    ((1, 1, 24), (64, 1, 80), (3, 4, 12), (7, 8, 20), (2, 16, 6), (5, 9, 10)),
+)
+def test_lower_bound(B: int, T: int, H: int) -> None:
+    """``lower_bound`` clamps the log decay: ``alpha_t = exp(max(g_t, lower_bound))``.  The bound binds on part
+    of the tokens and heads and leaves the others; the call matches the clamped reference, which differs from the
+    unclamped one far beyond the tolerance."""
+    _skip_unless_route(3, T)
+    c = _make(
+        B, T, H, 3, generator=_generator(40, B, T, H), lower_bound=BINDING_LOWER_BOUND
+    )
+    c = _scaled_state(c, 10.0)
+    g = _log_decay(c)
+    assert (g < BINDING_LOWER_BOUND).any() and (g > BINDING_LOWER_BOUND).any()
+    assert _bound_effect(c) > 5 * ATOL
+    out, _ = _run(c)
+    _check(c, out)
+
+
+@pytest.mark.parametrize("T", (1, 4))
+def test_lower_bound_caps_a_strong_decay(T: int) -> None:
+    """The issue's example: ``A_log`` near 3.5 puts every log decay below -10; ``lower_bound=-10`` keeps
+    ``exp(-10)`` of the state per token instead (a large state makes that visible in the output)."""
+    _skip_unless_route(3, T)
+    c = _make(16, T, 24, 3, generator=_generator(41, T), lower_bound=-10.0)
+    c.A_log.add_(3.5)
+    c = _scaled_state(c, 1.0e5)
+    assert (_log_decay(c) < -10.0).all()
+    assert _bound_effect(c) > 5 * ATOL
+    out, _ = _run(c)
+    _check(c, out)
+
+
+@pytest.mark.parametrize(
+    "B,T,H", ((1, 1, 24), (16, 1, 20), (64, 1, 80), (16, 4, 80), (7, 5, 24), (3, 16, 6))
+)
+def test_unbinding_lower_bound_changes_no_bit(B: int, T: int, H: int) -> None:
+    """No bound, ``-inf`` and a bound below every log decay store the same bits in the output and the pool."""
+    _skip_unless_route(3, T)
+    results = []
+    for bound in (None, float("-inf"), -3.0e38):
+        c = _make(B, T, H, 3, generator=_generator(42, B, T, H), lower_bound=bound)
+        out, _ = _run(c)
+        results.append((out, c.pool))
+    for out, pool in results[1:]:
+        assert torch.equal(out, results[0][0]) and torch.equal(pool, results[0][1])
+
+
+@pytest.mark.parametrize("B,T,H", ((1, 1, 24), (64, 1, 80), (7, 4, 24)))
+def test_lower_bound_fp16_pool(B: int, T: int, H: int) -> None:
+    """With a bound, an FP16 pool (rounded to nearest) gives the output of the FP32 pool that holds the same
+    values bit for bit, and its stores match the clamped reference."""
+    _skip_unless_route(3, T)
+    if not loader.supported_num_householder(_arch(), state_dtype=torch.float16):
+        pytest.skip("no FP16-pool program on this architecture")
+    c = _make(
+        B, T, H, 3, generator=_generator(43, B, T, H), lower_bound=BINDING_LOWER_BOUND
+    )
+    c16, c32 = _fp16_twins(c)
+    out16, _ = _run(c16)
+    out32, _ = _run(c32)
+    assert torch.equal(out16, out32)
+    _check(c16, out16)
+
+
 @pytest.mark.parametrize("B,H,T", ((7, 12, 4), (16, 80, 1)))
 def test_padded_pool(B: int, H: int, T: int) -> None:
     """A pool with padding between heads (a strided view of a wider buffer) is used in place."""
@@ -1146,14 +1252,15 @@ def test_low_precision_dt_bias_is_accepted(dtype: torch.dtype) -> None:
     _check(c, out)
 
 
-def test_single_launch_with_float32_parameters() -> None:
+@pytest.mark.parametrize("lower_bound", (None, -10.0))
+def test_single_launch_with_float32_parameters(lower_bound: Optional[float]) -> None:
     """bfloat16 activations, float32 ``A_log`` / ``dt_bias``, int32 slots, a bfloat16 output buffer and no scatter
-    table: the call launches the kernel alone -- the stand-in scatter table is not filled and no parameter is
-    cast (``torch.profiler`` counts the device events of one warmed-up call)."""
+    table: the call launches the kernel alone, with or without a decay bound -- the stand-in scatter table is not
+    filled and no parameter is cast (``torch.profiler`` counts the device events of one warmed-up call)."""
     from torch.profiler import ProfilerActivity, profile
 
     _skip_unless_route(3, 1)
-    c = _make(4, 1, 6, 3, generator=_generator(20))
+    c = _make(4, 1, 6, 3, generator=_generator(20), lower_bound=lower_bound)
     assert (
         c.A_log.dtype == torch.float32
         and c.dt_bias.dtype == torch.float32
@@ -1510,6 +1617,13 @@ def _missing_store_paths(
     return missing
 
 
+def _decode_route(record: dict) -> bool:
+    """Whether a record is a decode route's program: role ``decode`` but not a prefill-rows program (the lanerow
+    ``prefill_rows`` build, which only the Blackwell prefill's HYBRID ROWS launch selects;
+    tests/gdp/test_cake_gdp_prefill_hybrid.py)."""
+    return record["role"] == "decode" and not record["build"].get("prefill_rows")
+
+
 def _program_cases() -> list:
     """One (n, T, B, H) selecting each exported program of the local architecture, from the registry alone; an
     FP16-pool program is selected and launched over an FP16 pool, in the first launch class that selects it (round
@@ -1526,7 +1640,7 @@ def _program_cases() -> list:
     )
     cases = []
     for name, record in sorted(loader.MODULES.items()):
-        if arch not in record["arches"] or record["role"] != "decode":
+        if arch not in record["arches"] or not _decode_route(record):
             continue  # the prefill records: tests/gdp/test_cake_gdp_prefill.py
         build = record["build"]
         dtype = _POOL_DTYPES[build.get("state_dtype", "f32")]
@@ -1603,6 +1717,18 @@ def test_every_program_is_launched(
         )
         out, _ = _run(c)
         _check(c, out, what=name)
+        # The same call with a decay bound that binds on part of the tokens and heads.
+        c = _make(
+            B,
+            T,
+            H,
+            n,
+            generator=_generator(22, n, T, B, H),
+            use_qk_l2norm=use_qk_l2norm,
+            lower_bound=BINDING_LOWER_BOUND,
+        )
+        out, _ = _run(c)
+        _check(c, out, what=f"{name} lower_bound={BINDING_LOWER_BOUND}")
         return
     launched = _record_fp16_launches(monkeypatch)
     tokens, records, owned = _fp16_store_paths(name, n, T, use_qk_l2norm, launched)
@@ -2093,7 +2219,7 @@ def _fp16_partners() -> tuple[dict, dict, dict, dict]:
     program's twin key there, and a route has at most one row-split program per token count."""
     fp32_on: dict = {}
     for name, record in loader.MODULES.items():
-        if record["role"] == "decode" and "state_dtype" not in record["build"]:
+        if _decode_route(record) and "state_dtype" not in record["build"]:
             for arch in record["arches"]:
                 key = (arch, _twin_key(record))
                 assert key not in fp32_on, (key, fp32_on.get(key), name)
@@ -2103,7 +2229,7 @@ def _fp16_partners() -> tuple[dict, dict, dict, dict]:
     row_splits: dict = {}
     twin_of: dict = {}
     for name, record in loader.MODULES.items():
-        if record["role"] != "decode" or "state_dtype" not in record["build"]:
+        if not _decode_route(record) or "state_dtype" not in record["build"]:
             continue
         for arch in record["arches"]:
             if _is_row_split(record):
@@ -2204,7 +2330,7 @@ def test_fp16_records_are_twins_of_the_fp32_records() -> None:
     admits the call, else the plain twin."""
     twins, siblings, row_splits, twin_of = _fp16_partners()
     for name, record in loader.MODULES.items():
-        if record["role"] != "decode":
+        if not _decode_route(record):
             continue
         rule = record["select_rule"]
         cells = _cells(rule)
@@ -2494,7 +2620,7 @@ def test_round_split_siblings_take_the_stochastic_calls_of_their_cells() -> None
     for name, record in sorted(loader.MODULES.items()):
         build = record["build"]
         flags = [flag for flag in ROUND_SPLIT_FLAGS if build.get(flag)]
-        if record["role"] != "decode" or not flags:
+        if not _decode_route(record) or not flags:
             continue
         flags_seen.update(flags)
         n, l2 = build["num_householder"], build.get("use_qk_l2norm", True)
@@ -2758,7 +2884,7 @@ def _row_split_edge_cases() -> list:
     cases = []
     for name, record in sorted(loader.MODULES.items()):
         if (
-            record["role"] != "decode"
+            not _decode_route(record)
             or arch not in record["arches"]
             or not _is_row_split(record)
         ):
@@ -2887,10 +3013,11 @@ def test_fp16_row_split_band_edges(
 
 
 def test_every_record_binds_the_logical_vocabulary() -> None:
-    """Every decode record maps its buffers onto ``LOGICAL_TENSORS`` and its scalars onto ``LOGICAL_SCALARS``."""
+    """Every decode route's record maps its buffers onto ``LOGICAL_TENSORS`` and its scalars onto
+    ``LOGICAL_SCALARS`` (a prefill-rows record binds the prefill's names: tests/cpu/gdp)."""
     assert set(loader.LOGICAL_TENSORS).isdisjoint(loader.LOGICAL_SCALARS)
     for name, record in loader.MODULES.items():
-        if record["role"] != "decode":
+        if not _decode_route(record):
             continue
         for kind, key in record["arg_plan"]:
             if kind == "buffer":
@@ -2967,6 +3094,12 @@ def test_rejects_invalid_arguments() -> None:
         _run(big)
     with pytest.raises(ValueError):  # CPU tensors
         call(q=c.q.cpu())
+    for bound in (float("nan"), 0.5, float("inf")):
+        with pytest.raises(ValueError):  # a lower bound above 0, or NaN
+            call(lower_bound=bound)
+    for bound in (True, "-10", torch.tensor(-10.0)):
+        with pytest.raises(TypeError):  # a lower bound that is not a real number
+            call(lower_bound=bound)
 
 
 def test_is_supported_reports_the_routes() -> None:
@@ -3261,8 +3394,8 @@ def test_route_tables_are_consistent() -> None:
     for arch, routes in loader.ROUTES.items():
         assert arch in loader.ARCHES
         for key, names in routes.items():
-            if key == loader.PREFILL_ROUTE:
-                continue  # the prefill route: tests/gdp/test_cake_gdp_prefill.py
+            if key in (loader.PREFILL_ROUTE, loader.PREFILL_ROWS_ROUTE):
+                continue  # the prefill routes: tests/gdp/test_cake_gdp_prefill.py, tests/cpu/gdp
             assert re.fullmatch(r"decode_nh[1-4](?:_raw)?", key), key
             n = int(key[len("decode_nh")])
             for name in names:
@@ -3521,7 +3654,7 @@ def test_alignment_constants_match_the_kernel_sources() -> None:
     assert len(f16_kernels) == sum(
         1
         for record in loader.MODULES.values()
-        if record["role"] == "decode" and record["build"].get("state_dtype") == "f16"
+        if _decode_route(record) and record["build"].get("state_dtype") == "f16"
     )
     for kernel in f16_kernels:
         text = kernel.read_text()
@@ -3534,6 +3667,7 @@ def test_alignment_constants_match_the_kernel_sources() -> None:
         assert f16_widest == backend.F16_STATE_ALIGNMENT_BYTES == 8
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU")
 def test_runs_on_a_non_current_device_and_its_current_stream() -> None:
     """Inputs on cuda:1 whose current stream is a non-default stream, called while cuda:0

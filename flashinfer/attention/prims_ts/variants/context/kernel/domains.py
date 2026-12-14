@@ -26,6 +26,7 @@ from cutlass import Int32
 from cutlass.experimental.task_scheduling.task import Task
 from dataclasses import dataclass
 from .config import FmhaConfig
+from .tasks.common import ContextTask
 from .device.windows import (
     bottom_right_window_max_tiles,
     bottom_right_window_tile_start,
@@ -38,7 +39,7 @@ DomainPolicyValue = int | bool | Int32 | type[Task] | cute.Tensor | cute.Pointer
 DomainKwargs = dict[str, DomainPolicyValue]
 
 
-class CausalDomainTask(Task):
+class CausalDomainTask(ContextTask):
     """Task with causal and optional left-window masking domain.
 
     For causal FMHA, each Q tile only attends to K tiles where k <= q.
@@ -270,7 +271,7 @@ class FmhaDomainPolicy:
     softmax1_domain_kwargs: DomainKwargs
 
 
-class PackedDenseDomainTask(Task):
+class PackedDenseDomainTask(ContextTask):
     """Request-local dense KV extent with one masked tile for empty rows."""
 
     def __init__(
@@ -304,7 +305,7 @@ class PackedDenseDomainTask(Task):
         return domain - self.offset
 
 
-class VariableWindowDomainTask(Task):
+class VariableWindowDomainTask(ContextTask):
     """Task whose K-loop domain comes from packed-Q window endpoints."""
 
     def __init__(
@@ -470,7 +471,7 @@ def init_causal_domain_state(
     window_size_left: int,
     packed_window: bool,
     kwargs: dict[str, Any],
-    task_init: Callable[..., None] = Task.__init__,
+    task_init: Callable[..., None] = ContextTask.__init__,
 ) -> None:
     """Initialize causal-domain fields and the static validation domain."""
     static_domain = None
@@ -529,7 +530,7 @@ def init_task_with_domain(
     task: Task,
     kwargs: dict[str, Any],
     domain: int | None,
-    task_init: Callable[..., None] = Task.__init__,
+    task_init: Callable[..., None] = ContextTask.__init__,
 ) -> None:
     """Initialize a captured Task with its static validation loop domain."""
     schedule = kwargs.get("schedule")
@@ -667,6 +668,7 @@ def select_fmha_domain_policy(
             cum_seqlen_k=cum_seqlen_k,
             seq_lens_kv=seq_lens_kv,
             runtime_kv_tile_multiple=runtime_kv_tile_multiple,
+            window_size_left=cfg.kv_tile_start_window_size_left,
             offset=0,
             reverse_seq_tiles=reverse_seq_tiles,
         )
@@ -681,6 +683,7 @@ def select_fmha_domain_policy(
             cum_seqlen_k=cum_seqlen_k,
             seq_lens_kv=seq_lens_kv,
             runtime_kv_tile_multiple=runtime_kv_tile_multiple,
+            window_size_left=cfg.kv_tile_start_window_size_left,
             offset=1,
             reverse_seq_tiles=reverse_seq_tiles,
         )
@@ -695,6 +698,7 @@ def select_fmha_domain_policy(
             cum_seqlen_k=cum_seqlen_k,
             seq_lens_kv=seq_lens_kv,
             runtime_kv_tile_multiple=runtime_kv_tile_multiple,
+            window_size_left=cfg.kv_tile_start_window_size_left,
             offset=2,
             reverse_seq_tiles=reverse_seq_tiles,
         )
@@ -787,7 +791,7 @@ def uses_packed_dense_runtime_kv_bounds(cfg: FmhaConfig) -> bool:
         and cfg.vc_attention is None
         and not cfg.use_sage_attention
         and not cfg.use_mxfp8_qk
-        and cfg.q_dtype == cfg.k_dtype == cfg.v_dtype
+        and cfg.q_dtype == cfg.v_mma_dtype
         and cfg.q_dtype in (cutlass.Float16, cutlass.BFloat16, cutlass.Float8E4M3FN)
         and cfg.o_dtype in (cutlass.Float16, cutlass.BFloat16)
     )

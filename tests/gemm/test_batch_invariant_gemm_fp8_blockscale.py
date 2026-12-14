@@ -558,6 +558,7 @@ def test_k_native_staging_short_last_stage_equals_the_exact_model(M, N, K):
         assert torch.equal(bits(got_default).cpu(), ref), (M, N, K, od, "default")
 
 
+@pytest.mark.gpu_resources(count=2)
 @needs_device
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU")
 def test_entry_follows_the_operands_device():

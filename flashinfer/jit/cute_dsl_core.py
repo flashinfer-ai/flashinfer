@@ -181,6 +181,9 @@ class JitSpecCuteDsl(JitSpec):
         # from the disk cache because persistence failed or it was invalidated.
         self._compiled_kernel: Optional[Any] = None
         self._exported_without_engine = False
+        # Set when build() could not export: whatever object is on disk is
+        # not this build's and may be the unloadable one that caused the miss.
+        self._export_failed = False
 
     @property
     def lock_path(self) -> Path:
@@ -262,6 +265,7 @@ class JitSpecCuteDsl(JitSpec):
         """
         logger.info(f"Compiling CuTe-DSL kernel {self.name}")
         self._exported_without_engine = False
+        self._export_failed = False
         self._compiled_kernel = _compile_in_process(
             self.export_compile_fn or self.compile_fn
         )
@@ -285,6 +289,7 @@ class JitSpecCuteDsl(JitSpec):
                     f"Failed to persist CuTe-DSL kernel {self.name} to "
                     f"{self.object_path}: {e}. The kernel will be recompiled next run."
                 )
+        self._export_failed = not exported
 
         if self.export_compile_fn is not None:
             self._exported_without_engine = exported
@@ -325,8 +330,13 @@ class JitSpecCuteDsl(JitSpec):
 
         Falls back to the in-process object when no valid artifact exists -- export
         is best-effort (``build()`` logs and continues on failure) and the
-        on-disk cache can be disabled outright.
+        on-disk cache can be disabled outright.  After a failed export the
+        in-process object is returned without consulting the disk: any object
+        there is not this build's and may be the unloadable one that caused
+        the rebuild, so retrying it would raise its loader error.
         """
+        if self._export_failed and self._compiled_kernel is not None:
+            return self._compiled_kernel
         kernel = self._cached_entry(load=True)
         if kernel is not None:
             return kernel

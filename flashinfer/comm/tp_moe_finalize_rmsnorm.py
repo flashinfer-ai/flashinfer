@@ -66,7 +66,7 @@ not FP32 partials).
 
 import logging
 import tempfile
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Optional, TypedDict
 
 import cutlass
 import cutlass.cute as cute
@@ -81,7 +81,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from ..api_logging import flashinfer_api
 from ..cute_dsl.availability import is_cute_dsl_arch_supported
-from ..trace.templates.comm import tp_moe_finalize_rmsnorm_trace
+from ..trace.templates.comm import tp_moe_finalize_rmsnorm_trace_dispatch
 from ..utils import register_custom_op, register_fake_op
 from .mnnvl_cutedsl.cute_dsl_primitives import (
     map_shared_to_peer as map_smem_rank,
@@ -116,6 +116,9 @@ K_EXPERTS = 8
 _COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 H_DIM = 4096
 VEC = 8
+_H_DIM_MULTIPLE = 32 * VEC
+_MIN_H_DIM = 32 * K_EXPERTS * VEC
+_MAX_H_DIM = 1024 * VEC
 NSLOT = 256  # >= max CTAs in the grid; one Lamport slot per CTA
 NGEN = 3
 _MAX_SPLIT = 16
@@ -473,12 +476,16 @@ def _peer_batch(ws):
     return max(1, min(K_EXPERTS, _PEER_BATCH_VECS // max(1, ws - 1)))
 
 
-def _pick_split(n_tok, nsm):
+def _pick_split(n_tok, nsm, h_dim):
     """H-split factor: grow the grid until it covers the SM array."""
     if not _HAS_CLUSTER:
         return 1
     s = 1
-    while s < _MAX_SPLIT and n_tok * s * 2 <= nsm:
+    while (
+        s < _MAX_SPLIT
+        and n_tok * s * 2 <= nsm
+        and h_dim % (_H_DIM_MULTIPLE * s * 2) == 0
+    ):
         s *= 2
     return s
 
@@ -487,6 +494,7 @@ def _pick_split(n_tok, nsm):
 # kernel factory
 # --------------------------------------------------------------------------- #
 def _make_program(
+    h_dim,
     row_stride,
     grid_y,
     split,
@@ -495,6 +503,7 @@ def _make_program(
     eps,
     gain_center,
     expert_weights_fp32,
+    per_expert_norm,
     ws,
     use_mc,
     addrs,
@@ -504,7 +513,7 @@ def _make_program(
     xpar=None,
     push=None,
 ):
-    inv_h = 1.0 / float(H_DIM)
+    inv_h = 1.0 / float(h_dim)
     comm = ws > 1
     nwarps = nthr // 32
     band = nthr * VEC  # H columns owned by one CTA
@@ -518,7 +527,7 @@ def _make_program(
     )
 
     # element counts of the two Lamport regions
-    A_ELEMS = NGEN * NSLOT * KO * ws * H_DIM  # BF16 elements
+    A_ELEMS = NGEN * NSLOT * KO * ws * h_dim  # BF16 elements
     A_BYTES = A_ELEMS * 2
 
     a_lam = addrs["token_uc"] if token_owner else addrs["lam_uc"]
@@ -529,8 +538,8 @@ def _make_program(
     a_gen = addrs["token_gen"] if token_owner else addrs["gen"]
     token_slots = addrs["token_slots"]
     if token_owner:
-        A_BYTES = token_slots * K_EXPERTS * ws * H_DIM * 2
-    flag_bytes = A_BYTES + token_slots * ws * H_DIM * 2
+        A_BYTES = token_slots * K_EXPERTS * ws * h_dim * 2
+    flag_bytes = A_BYTES + token_slots * ws * h_dim * 2
     # Token-path owners load this many experts' peer rows in one batch, so the
     # loads share one memory latency.
     load_grp = _peer_batch(ws)
@@ -546,7 +555,7 @@ def _make_program(
         a_lam = addrs["tl_uc"]
         a_lam_mc = addrs["tl_mc"] if use_mc else a_lam
         a_lam_peers = addrs["tl_peers"]
-        A_BYTES = NGEN * NS * K_EXPERTS * ws * H_DIM * 2
+        A_BYTES = NGEN * NS * K_EXPERTS * ws * h_dim * 2
         a_gen = addrs["tl_gen"]
         a_done = addrs["tl_done"]
         a_y = addrs["tl_y"]
@@ -558,15 +567,15 @@ def _make_program(
     def a_off(gm, slot, ko, src):
         # BF16 element offset of scattered expert row [gen][slot][ko][src]
         if token_owner and not single:
-            return ((slot * K_EXPERTS + ko) * ws + src) * H_DIM
-        return (((gm * NS + slot) * KO + ko) * ws + src) * H_DIM
+            return ((slot * K_EXPERTS + ko) * ws + src) * h_dim
+        return (((gm * NS + slot) * KO + ko) * ws + src) * h_dim
 
     def b_off(gm, slot, src):
         # Element offset of the output row [gen][slot][src]: FP32 partials on
         # the expert path, BF16 owner rows on the token paths.
         if token_owner and not single:
-            return (slot * ws + src) * H_DIM
-        return ((gm * NS + slot) * ws + src) * H_DIM
+            return (slot * ws + src) * h_dim
+        return ((gm * NS + slot) * ws + src) * h_dim
 
     def flag_off(slot, phase, src):
         return (slot * 2 + phase) * ws + src
@@ -676,7 +685,7 @@ def _make_program(
             tok = base + src
             if tok < n_tok:
                 q = ld_global_v4(pb + b_off(0, slot, src) + h0)
-                st_global_v4(gOut.iterator + tok * H_DIM + h0, q[0], q[1], q[2], q[3])
+                st_global_v4(gOut.iterator + tok * h_dim + h0, q[0], q[1], q[2], q[3])
         # The next owner waits for every rank's next stage, which follows this
         # copy on that rank's stream. It cannot overwrite any live output row.
         cute.arch.barrier()
@@ -756,10 +765,11 @@ def _make_program(
     def decode_gains(nrm, wgt_lo, wgt_hi):
         """Norm gains (with gain_center) and FP32 routing weights."""
         nw = []
-        for q in range(4):
-            lo, hi = cvt_bf16x2_to_2xf32(nrm[q])
-            nw.append(lo + gain_center)
-            nw.append(hi + gain_center)
+        if not per_expert_norm:
+            for q in range(4):
+                lo, hi = cvt_bf16x2_to_2xf32(nrm[q])
+                nw.append(lo + gain_center)
+                nw.append(hi + gain_center)
         ew = []
         if expert_weights_fp32:
             ew = [bitcast_i32_f32(w) for w in (*wgt_lo, *wgt_hi)]
@@ -769,6 +779,50 @@ def _make_program(
                 ew.append(lo)
                 ew.append(hi)
         return nw, ew
+
+    @cute.jit
+    def load_expert_scale(
+        gNw: cute.Tensor,
+        gTopkIds: cute.Tensor,
+        tok_idx: Int32,
+        slot_k: Int32,
+        h0: Int32,
+    ):
+        """Load one expert's 8 FP32 norm scales and validity flag (0/1)."""
+        num_local_experts = gNw.shape[0]
+        expert_id = cutlass.Int32(gTopkIds[tok_idx, slot_k])
+        valid = cutlass.Int32(0)
+        s0 = cutlass.Float32(0.0)
+        s1 = cutlass.Float32(0.0)
+        s2 = cutlass.Float32(0.0)
+        s3 = cutlass.Float32(0.0)
+        s4 = cutlass.Float32(0.0)
+        s5 = cutlass.Float32(0.0)
+        s6 = cutlass.Float32(0.0)
+        s7 = cutlass.Float32(0.0)
+        if expert_id >= 0 and expert_id < num_local_experts:
+            valid = cutlass.Int32(1)
+            row_off = expert_id * h_dim + h0
+            a0, a1, a2, a3 = ld_global_v4(gNw.iterator + row_off)
+            b0, b1, b2, b3 = ld_global_v4(gNw.iterator + (row_off + 4))
+            s0 = bitcast_i32_f32(a0)
+            s1 = bitcast_i32_f32(a1)
+            s2 = bitcast_i32_f32(a2)
+            s3 = bitcast_i32_f32(a3)
+            s4 = bitcast_i32_f32(b0)
+            s5 = bitcast_i32_f32(b1)
+            s6 = bitcast_i32_f32(b2)
+            s7 = bitcast_i32_f32(b3)
+            if cutlass.const_expr(gain_center != 0.0):
+                s0 = s0 + gain_center
+                s1 = s1 + gain_center
+                s2 = s2 + gain_center
+                s3 = s3 + gain_center
+                s4 = s4 + gain_center
+                s5 = s5 + gain_center
+                s6 = s6 + gain_center
+                s7 = s7 + gain_center
+        return valid, (s0, s1, s2, s3, s4, s5, s6, s7)
 
     def sum_ranks(rows):
         """FP32 sum of one expert's BF16 rows, in the given (rank) order."""
@@ -863,6 +917,7 @@ def _make_program(
         gW: cute.Tensor,
         gIdx: cute.Tensor,
         gNw: cute.Tensor,
+        gTopkIds: cute.Tensor,
         gOut: cute.Tensor,
         sred: cute.Tensor,
         srstd: cute.Tensor,
@@ -883,7 +938,9 @@ def _make_program(
         # Issue the small vector loads first; they overlap the fabric wait.
         # FP32 routing weights occupy two 128-bit vectors, while the original
         # BF16 path remains one vector.
-        nrm = ld_global_v4(gNw.iterator + h0)
+        nrm = None
+        if cutlass.const_expr(not per_expert_norm):
+            nrm = ld_global_v4(gNw.iterator + h0)
         wgt_lo = ld_global_v4(gW.iterator + tok * K_EXPERTS)
         wgt_hi = None
         if cutlass.const_expr(expert_weights_fp32):
@@ -971,7 +1028,15 @@ def _make_program(
                 packed.append(mine[k])
 
         nw, ew = decode_gains(nrm, wgt_lo, wgt_hi)
-        ssq = [warp_ssq(packed[ko], nw) for ko in range(NLOC)]
+        ssq = []
+        for ko in cutlass.range_constexpr(NLOC):
+            if cutlass.const_expr(per_expert_norm and mode == 1):
+                _, nw_k = load_expert_scale(
+                    gNw, gTopkIds, tok, cutlass.Int32(my_experts[ko]), h0
+                )
+                ssq.append(warp_ssq(packed[ko], nw_k))
+            else:
+                ssq.append(warp_ssq(packed[ko], nw))
         if lane == 0:
             for ko in cutlass.range_constexpr(NLOC):
                 sred[ko * nwarps + warp] = ssq[ko]
@@ -980,12 +1045,41 @@ def _make_program(
 
         # ---- routing-weight multiply and ordered accumulation of the experts
         # this rank owns
-        accs = [cutlass.Float32(0.0) for _ in range(8)]
+        a0 = cutlass.Float32(0.0)
+        a1 = cutlass.Float32(0.0)
+        a2 = cutlass.Float32(0.0)
+        a3 = cutlass.Float32(0.0)
+        a4 = cutlass.Float32(0.0)
+        a5 = cutlass.Float32(0.0)
+        a6 = cutlass.Float32(0.0)
+        a7 = cutlass.Float32(0.0)
         for ko in cutlass.range_constexpr(NLOC):
             wk = ew[my_experts[ko]]
-            y = norm_row(packed[ko], srstd[ko], nw)
-            for i in cutlass.range_constexpr(8):
-                accs[i] = accs[i] + y[i] * wk
+            if cutlass.const_expr(per_expert_norm):
+                valid_k, nw_k = load_expert_scale(
+                    gNw, gTopkIds, tok, cutlass.Int32(my_experts[ko]), h0
+                )
+                if valid_k == 1:
+                    y = norm_row(packed[ko], srstd[ko], nw_k)
+                    a0 = a0 + y[0] * wk
+                    a1 = a1 + y[1] * wk
+                    a2 = a2 + y[2] * wk
+                    a3 = a3 + y[3] * wk
+                    a4 = a4 + y[4] * wk
+                    a5 = a5 + y[5] * wk
+                    a6 = a6 + y[6] * wk
+                    a7 = a7 + y[7] * wk
+            else:
+                y = norm_row(packed[ko], srstd[ko], nw)
+                a0 = a0 + y[0] * wk
+                a1 = a1 + y[1] * wk
+                a2 = a2 + y[2] * wk
+                a3 = a3 + y[3] * wk
+                a4 = a4 + y[4] * wk
+                a5 = a5 + y[5] * wk
+                a6 = a6 + y[6] * wk
+                a7 = a7 + y[7] * wk
+        accs = [a0, a1, a2, a3, a4, a5, a6, a7]
 
         if cutlass.const_expr(comm and not token_owner):
             gm = gen % NGEN
@@ -1053,7 +1147,7 @@ def _make_program(
             multimem_st_v4(pb_mc + b_off(0, slot, my_rank) + h0, o0, o1, o2, o3)
             fence_proxy_alias()
         else:
-            st_global_v4(gOut.iterator + (tok * H_DIM + h0), o0, o1, o2, o3)
+            st_global_v4(gOut.iterator + (tok * h_dim + h0), o0, o1, o2, o3)
 
     @cute.kernel
     def fused_kernel(
@@ -1061,6 +1155,7 @@ def _make_program(
         gW: cute.Tensor,
         gIdx: cute.Tensor,
         gNw: cute.Tensor,
+        gTopkIds: cute.Tensor,
         gOut: cute.Tensor,
         start: Int32,
     ):
@@ -1108,6 +1203,7 @@ def _make_program(
                     gW,
                     gIdx,
                     gNw,
+                    gTopkIds,
                     gOut,
                     sred,
                     srstd,
@@ -1163,7 +1259,7 @@ def _make_program(
     def publish_row(acc, gOut: cute.Tensor, t_own, gm, slot, h0):
         """Write the owned token's output row and multicast it to every rank."""
         o = pack8(acc)
-        st_global_v4(gOut.iterator + (t_own * H_DIM + h0), *o)
+        st_global_v4(gOut.iterator + (t_own * h_dim + h0), *o)
         # Peers poll this copy, so it must never read as the sentinel. No
         # fence.proxy.alias: this launch never reaches the row through its
         # unicast alias again (the re-arm targets another generation), and
@@ -1184,6 +1280,7 @@ def _make_program(
         gW: cute.Tensor,
         gIdx: cute.Tensor,
         gNw: cute.Tensor,
+        gTopkIds: cute.Tensor,
         gOut: cute.Tensor,
     ):
         """Whole token-owner dataflow in one launch.
@@ -1258,7 +1355,9 @@ def _make_program(
         if t_own < n_tok and d < XP:
             # ---- B: experts d, d + XP, ... of the owned token. Issue every
             # local load before the arrival wait so they overlap it.
-            nrm = ld_global_v4(gNw.iterator + h0)
+            nrm = None
+            if cutlass.const_expr(not per_expert_norm):
+                nrm = ld_global_v4(gNw.iterator + h0)
             wgt_lo = ld_global_v4(gW.iterator + t_own * K_EXPERTS)
             wgt_hi = None
             if cutlass.const_expr(expert_weights_fp32):
@@ -1301,7 +1400,13 @@ def _make_program(
                 packed.append(pack8(sum_ranks(rows)))
 
             nw, ew = decode_gains(nrm, wgt_lo, wgt_hi)
-            ssq = [warp_ssq(packed[jj], nw) for jj in range(NJ)]
+            ssq = []
+            for jj in cutlass.range_constexpr(NJ):
+                if cutlass.const_expr(per_expert_norm and mode == 1):
+                    _, nw_j = load_expert_scale(gNw, gTopkIds, t_own, d + jj * XP, h0)
+                    ssq.append(warp_ssq(packed[jj], nw_j))
+                else:
+                    ssq.append(warp_ssq(packed[jj], nw))
             if lane == 0:
                 for jj in cutlass.range_constexpr(NJ):
                     sred[jj * nwarps + warp] = ssq[jj]
@@ -1310,12 +1415,40 @@ def _make_program(
 
             if cutlass.const_expr(XP == 1):
                 # every expert is in registers: combine in expert order here
-                acc = [cutlass.Float32(0.0) for _ in range(8)]
+                a0 = cutlass.Float32(0.0)
+                a1 = cutlass.Float32(0.0)
+                a2 = cutlass.Float32(0.0)
+                a3 = cutlass.Float32(0.0)
+                a4 = cutlass.Float32(0.0)
+                a5 = cutlass.Float32(0.0)
+                a6 = cutlass.Float32(0.0)
+                a7 = cutlass.Float32(0.0)
                 for jj in cutlass.range_constexpr(NJ):
-                    y = norm_row(packed[jj], srstd[jj], nw)
-                    for i in cutlass.range_constexpr(8):
-                        acc[i] = acc[i] + y[i] * ew[jj]
-                publish_row(acc, gOut, t_own, gm, slot, h0)
+                    if cutlass.const_expr(per_expert_norm):
+                        valid_j, nw_j = load_expert_scale(
+                            gNw, gTopkIds, t_own, cutlass.Int32(jj), h0
+                        )
+                        if valid_j == 1:
+                            y = norm_row(packed[jj], srstd[jj], nw_j)
+                            a0 = a0 + y[0] * ew[jj]
+                            a1 = a1 + y[1] * ew[jj]
+                            a2 = a2 + y[2] * ew[jj]
+                            a3 = a3 + y[3] * ew[jj]
+                            a4 = a4 + y[4] * ew[jj]
+                            a5 = a5 + y[5] * ew[jj]
+                            a6 = a6 + y[6] * ew[jj]
+                            a7 = a7 + y[7] * ew[jj]
+                    else:
+                        y = norm_row(packed[jj], srstd[jj], nw)
+                        a0 = a0 + y[0] * ew[jj]
+                        a1 = a1 + y[1] * ew[jj]
+                        a2 = a2 + y[2] * ew[jj]
+                        a3 = a3 + y[3] * ew[jj]
+                        a4 = a4 + y[4] * ew[jj]
+                        a5 = a5 + y[5] * ew[jj]
+                        a6 = a6 + y[6] * ew[jj]
+                        a7 = a7 + y[7] * ew[jj]
+                publish_row([a0, a1, a2, a3, a4, a5, a6, a7], gOut, t_own, gm, slot, h0)
             else:
                 for jj in cutlass.range_constexpr(NJ):
                     k = d + jj * XP
@@ -1323,13 +1456,39 @@ def _make_program(
                     for kk in cutlass.range_constexpr(1, K_EXPERTS):
                         if k == kk:
                             wk = ew[kk]
-                    y = [
-                        bitcast_f32_i32(v * wk)
-                        for v in norm_row(packed[jj], srstd[jj], nw)
-                    ]
-                    yp = py + ((slot * K_EXPERTS + k) * H_DIM + h0)
-                    st_global_v4(yp, y[0], y[1], y[2], y[3])
-                    st_global_v4(yp + 4, y[4], y[5], y[6], y[7])
+                    y0 = cutlass.Int32(0)
+                    y1 = cutlass.Int32(0)
+                    y2 = cutlass.Int32(0)
+                    y3 = cutlass.Int32(0)
+                    y4 = cutlass.Int32(0)
+                    y5 = cutlass.Int32(0)
+                    y6 = cutlass.Int32(0)
+                    y7 = cutlass.Int32(0)
+                    if cutlass.const_expr(per_expert_norm):
+                        valid_j, nw_j = load_expert_scale(gNw, gTopkIds, t_own, k, h0)
+                        if valid_j == 1:
+                            normed = norm_row(packed[jj], srstd[jj], nw_j)
+                            y0 = bitcast_f32_i32(normed[0] * wk)
+                            y1 = bitcast_f32_i32(normed[1] * wk)
+                            y2 = bitcast_f32_i32(normed[2] * wk)
+                            y3 = bitcast_f32_i32(normed[3] * wk)
+                            y4 = bitcast_f32_i32(normed[4] * wk)
+                            y5 = bitcast_f32_i32(normed[5] * wk)
+                            y6 = bitcast_f32_i32(normed[6] * wk)
+                            y7 = bitcast_f32_i32(normed[7] * wk)
+                    else:
+                        normed = norm_row(packed[jj], srstd[jj], nw)
+                        y0 = bitcast_f32_i32(normed[0] * wk)
+                        y1 = bitcast_f32_i32(normed[1] * wk)
+                        y2 = bitcast_f32_i32(normed[2] * wk)
+                        y3 = bitcast_f32_i32(normed[3] * wk)
+                        y4 = bitcast_f32_i32(normed[4] * wk)
+                        y5 = bitcast_f32_i32(normed[5] * wk)
+                        y6 = bitcast_f32_i32(normed[6] * wk)
+                        y7 = bitcast_f32_i32(normed[7] * wk)
+                    yp = py + ((slot * K_EXPERTS + k) * h_dim + h0)
+                    st_global_v4(yp, y0, y1, y2, y3)
+                    st_global_v4(yp + 4, y4, y5, y6, y7)
 
                 # ---- C: the slot's last expert CTA on this band combines them
                 cute.arch.fence_acq_rel_gpu()
@@ -1347,7 +1506,7 @@ def _make_program(
                     cute.arch.fence_acq_rel_gpu()
                     acc = [cutlass.Float32(0.0) for _ in range(8)]
                     for kk in cutlass.range_constexpr(K_EXPERTS):
-                        yrow = py + ((slot * K_EXPERTS + kk) * H_DIM + h0)
+                        yrow = py + ((slot * K_EXPERTS + kk) * h_dim + h0)
                         ya = ld_global_v4_volatile(yrow)
                         yb = ld_global_v4_volatile(yrow + 4)
                         for q in cutlass.range_constexpr(4):
@@ -1368,7 +1527,7 @@ def _make_program(
             while okd == 0:
                 okd = lamport_probe_a(arow, [0])
             qd = ld_global_v4_volatile(arow)
-            st_global_v4(gOut.iterator + tok * H_DIM + h0, qd[0], qd[1], qd[2], qd[3])
+            st_global_v4(gOut.iterator + tok * h_dim + h0, qd[0], qd[1], qd[2], qd[3])
         # Only polled rows need re-arming: this rank's own row receives just its
         # own multicast and is never polled here.
         if d != my_rank:
@@ -1407,18 +1566,19 @@ def _make_program(
             st_gen(_pin(cutlass.Int32, a_gen, 4) + cta, gen)
 
     @cute.jit
-    def host(
+    def _launch(
         gIn: cute.Tensor,
         gW: cute.Tensor,
         gIdx: cute.Tensor,
         gNw: cute.Tensor,
+        gTopkIds: cute.Tensor,
         gOut: cute.Tensor,
         stream: _drv.CUstream,
     ):
         n_tok = gOut.shape[0]
         tiles = cute.ceil_div(n_tok, ws)
         if cutlass.const_expr(single and split > 1):
-            single_kernel(gIn, gW, gIdx, gNw, gOut).launch(
+            single_kernel(gIn, gW, gIdx, gNw, gTopkIds, gOut).launch(
                 grid=(split, tiles, ws),
                 block=(nthr, 1, 1),
                 cluster=(split, 1, 1),
@@ -1427,7 +1587,7 @@ def _make_program(
                 stream=stream,
             )
         elif cutlass.const_expr(single):
-            single_kernel(gIn, gW, gIdx, gNw, gOut).launch(
+            single_kernel(gIn, gW, gIdx, gNw, gTopkIds, gOut).launch(
                 grid=(1, tiles, ws),
                 block=(nthr, 1, 1),
                 min_blocks_per_mp=1,
@@ -1444,7 +1604,9 @@ def _make_program(
                     stream=stream,
                 )
                 if cutlass.const_expr(split > 1):
-                    fused_kernel(gIn, gW, gIdx, gNw, gOut, cutlass.Int32(start)).launch(
+                    fused_kernel(
+                        gIn, gW, gIdx, gNw, gTopkIds, gOut, cutlass.Int32(start)
+                    ).launch(
                         grid=(split, groups, 1),
                         block=(nthr, 1, 1),
                         cluster=(split, 1, 1),
@@ -1457,7 +1619,9 @@ def _make_program(
                         stream=stream,
                     )
                 else:
-                    fused_kernel(gIn, gW, gIdx, gNw, gOut, cutlass.Int32(start)).launch(
+                    fused_kernel(
+                        gIn, gW, gIdx, gNw, gTopkIds, gOut, cutlass.Int32(start)
+                    ).launch(
                         grid=(split, groups, 1),
                         block=(nthr, 1, 1),
                         stream=stream,
@@ -1468,7 +1632,7 @@ def _make_program(
                         stream=stream,
                     )
         elif cutlass.const_expr(split > 1):
-            fused_kernel(gIn, gW, gIdx, gNw, gOut, cutlass.Int32(0)).launch(
+            fused_kernel(gIn, gW, gIdx, gNw, gTopkIds, gOut, cutlass.Int32(0)).launch(
                 grid=(split, cutlass.min(n_tok, grid_y), 1),
                 block=(nthr, 1, 1),
                 cluster=(split, 1, 1),
@@ -1477,7 +1641,7 @@ def _make_program(
                 stream=stream,
             )
         else:
-            fused_kernel(gIn, gW, gIdx, gNw, gOut, cutlass.Int32(0)).launch(
+            fused_kernel(gIn, gW, gIdx, gNw, gTopkIds, gOut, cutlass.Int32(0)).launch(
                 grid=(1, cutlass.min(n_tok, grid_y), 1),
                 block=(nthr, 1, 1),
                 min_blocks_per_mp=1,
@@ -1485,15 +1649,44 @@ def _make_program(
                 stream=stream,
             )
 
+    if per_expert_norm:
+
+        @cute.jit
+        def host(
+            gIn: cute.Tensor,
+            gW: cute.Tensor,
+            gIdx: cute.Tensor,
+            gNw: cute.Tensor,
+            gTopkIds: cute.Tensor,
+            gOut: cute.Tensor,
+            stream: _drv.CUstream,
+        ):
+            _launch(gIn, gW, gIdx, gNw, gTopkIds, gOut, stream)
+
+        return host
+
+    @cute.jit
+    def host(
+        gIn: cute.Tensor,
+        gW: cute.Tensor,
+        gIdx: cute.Tensor,
+        gNw: cute.Tensor,
+        gOut: cute.Tensor,
+        stream: _drv.CUstream,
+    ):
+        _launch(gIn, gW, gIdx, gNw, gIdx, gOut, stream)
+
     return host
 
 
 def _token_crossover(nsm):
-    # Below about 64 / P tokens the expert-owner path is faster: each owner
-    # reduces only K / P experts, so its single CTA finishes sooner than a token
-    # owner's all-expert reduction. Above it, the token-owner path moves less
-    # data. Measured on GB300 (TP4 crossover 16, TP8 crossover 8).
-    return max(1, 64 // _WS.ws)
+    # Below about 64 / P tokens (at H=4096) the expert-owner path is faster:
+    # each owner reduces only K / P experts, so its single CTA finishes sooner
+    # than a token owner's all-expert reduction. Above it, the token-owner path
+    # moves less data. Measured on GB300 at H=4096 (TP4 crossover 16, TP8
+    # crossover 8) and on B200 at H=8192 (TP4 crossover 8, TP8 crossover 4),
+    # scaling inversely with hidden size.
+    return max(1, (64 * H_DIM) // (_WS.ws * _WS.h_dim))
 
 
 def _select_path(n_tok, nsm):
@@ -1510,10 +1703,12 @@ def _single_xpar(n_tok):
     """CTAs that share one owned token's experts in the single launch."""
     # One CTA per owned token avoids the cross-CTA combine. It wins while all
     # of a token's peer rows fit one load batch and the per-rank token count is
-    # small (TP4: T <= 48 on GB300); otherwise spreading the experts over the
-    # slot balances the reduction. Measured on 4x/8x GB300, H=4096, top-k 8.
+    # small (H=4096 TP4: T <= 48 on GB300; H=8192 TP4: T <= 16 on B200);
+    # otherwise spreading the experts over the slot balances the reduction and
+    # cuts register pressure.
     ws = _WS.ws
-    if _peer_batch(ws) == K_EXPERTS and n_tok <= 12 * ws:
+    xpar1_limit = 12 * ws if _WS.h_dim <= H_DIM else 4 * ws
+    if _peer_batch(ws) == K_EXPERTS and n_tok <= xpar1_limit:
         return 1
     return ws
 
@@ -1540,16 +1735,16 @@ def _config(n_tok):
     one program; the kernels read the real count from the tensor shapes. The
     path and its tuning follow the real count, which they were measured on.
     """
-    ws, nsm = _WS.ws, _WS.nsm
+    ws, nsm, h_dim = _WS.ws, _WS.nsm, _WS.h_dim
     path = _select_path(n_tok, nsm)
     rows = 1 << (n_tok - 1).bit_length()
     if path == "expert":
-        return path, rows, _pick_split(n_tok, nsm), 0, 0
+        return path, rows, _pick_split(n_tok, nsm, h_dim), 0, 0
     if path == "token1":
         # The bucket must keep every padded slot of the single launch, which
         # the real count fits, inside the SM count and the workspace slots.
         rows = min(rows, nsm // ws * ws)
-        split = _pick_split(_single_ctas(n_tok), nsm)
+        split = _pick_split(_single_ctas(n_tok), nsm, h_dim)
         return path, rows, split, _single_xpar(n_tok), _single_push(n_tok)
     return path, min(rows, 1 << (nsm - 1).bit_length()), 1, 0, 0
 
@@ -1568,6 +1763,7 @@ class _Ws:
     ws = 1
     rank = 0
     nsm = 148
+    h_dim = H_DIM
     dev_ord = 0
     group = None
     scratch: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1609,7 +1805,26 @@ def _check_backend(backend: str) -> None:
         raise ValueError(f"backend must be one of {_BACKENDS}, got {backend!r}")
 
 
-def init_tp_moe_finalize_rmsnorm(group=None, backend: str = "auto") -> bool:
+def _is_valid_hidden_size(hidden_size: Any) -> bool:
+    return (
+        not isinstance(hidden_size, bool)
+        and isinstance(hidden_size, int)
+        and _MIN_H_DIM <= hidden_size <= _MAX_H_DIM
+        and hidden_size % _H_DIM_MULTIPLE == 0
+    )
+
+
+def _check_hidden_size(hidden_size: int) -> None:
+    if not _is_valid_hidden_size(hidden_size):
+        raise ValueError(
+            f"hidden_size must be a multiple of {_H_DIM_MULTIPLE} in "
+            f"[{_MIN_H_DIM}, {_MAX_H_DIM}], got {hidden_size!r}"
+        )
+
+
+def init_tp_moe_finalize_rmsnorm(
+    group=None, backend: str = "auto", *, hidden_size: int = H_DIM
+) -> bool:
     """Collectively initialize the process-wide TP multicast workspace.
 
     ``group`` is the exact tensor-parallel group. Its size must exceed one and
@@ -1618,12 +1833,15 @@ def init_tp_moe_finalize_rmsnorm(group=None, backend: str = "auto") -> bool:
     ``"cute"`` the CuTe DSL kernels of this module, ``"cake"`` the Cake kernels
     of :mod:`flashinfer.cake_tp_moe_finalize_rmsnorm_backend`, ``"auto"`` both
     (a call then runs the Cake kernels where a Cake program serves its token
-    count on this architecture and world size, the CuTe kernels otherwise).
+    count and contract on this architecture and world size, the CuTe kernels
+    otherwise). ``hidden_size`` selects the workspace hidden dimension (default
+    ``4096``; e.g. ``8192``); every rank in ``group`` must pass the same value.
     Availability is reduced across the group, so every rank returns the same
     verdict: whether a prepared backend serves the group.
     """
     _check_backend(backend)
     if _WS.initialized:
+        _check_hidden_size(hidden_size)
         if group is not None and group is not _WS.group:
             raise RuntimeError(
                 "TP MoE finalize is already initialized for another group"
@@ -1632,26 +1850,61 @@ def init_tp_moe_finalize_rmsnorm(group=None, backend: str = "auto") -> bool:
             raise RuntimeError(
                 f"TP MoE finalize is already initialized with backend {_WS.backend!r}"
             )
+        if hidden_size != _WS.h_dim:
+            raise RuntimeError(
+                f"TP MoE finalize is already initialized with hidden_size {_WS.h_dim}"
+            )
         return _WS.available or _WS.cake is not None
 
     import torch.distributed as dist
 
     if group is None:
+        if not dist.is_initialized():
+            _check_hidden_size(hidden_size)
         group = dist.group.WORLD
-    _WS.group = group
-    _WS.backend = backend
     world_size = dist.get_world_size(group)
     if world_size <= 1 or K_EXPERTS % world_size != 0:
+        _check_hidden_size(hidden_size)
+        _WS.group = group
+        _WS.backend = backend
+        _WS.h_dim = hidden_size
         _WS.initialized = True
         return False
 
+    # Validate hidden_size collectively so one rank passing an invalid width
+    # cannot strand other ranks waiting in the collective.
     device = torch.device("cuda", torch.accelerator.current_device_index())
+    valid_local = _is_valid_hidden_size(hidden_size)
+    safe_width = hidden_size if valid_local else H_DIM
+    width_check = torch.tensor(
+        [0 if valid_local else 1, safe_width, -safe_width],
+        dtype=torch.int64,
+        device=device,
+    )
+    dist.all_reduce(width_check, op=dist.ReduceOp.MAX, group=group)
+    if int(width_check[0].item()) != 0:
+        if not valid_local:
+            _check_hidden_size(hidden_size)
+        raise ValueError(
+            "another rank passed an invalid hidden_size to init_tp_moe_finalize_rmsnorm"
+        )
+    largest = int(width_check[1].item())
+    smallest = -int(width_check[2].item())
+    if largest != hidden_size or smallest != hidden_size:
+        raise ValueError(
+            "all ranks must initialize TP MoE finalize with the same hidden_size; "
+            f"got values in [{smallest}, {largest}]"
+        )
+
+    _WS.group = group
+    _WS.backend = backend
+    _WS.h_dim = hidden_size
     _WS.dev_ord = torch.cuda.current_device()
     _WS.ws = world_size
     _WS.rank = dist.get_rank(group)
     if backend != "cake":
-        _WS.available = _init_cute(group, device, world_size)
-    if backend != "cute":
+        _WS.available = _init_cute(group, device, world_size, hidden_size)
+    if backend != "cute" and hidden_size == H_DIM:
         _WS.cake = _init_cake(group, device)
     _WS.initialized = True
     return _WS.available or _WS.cake is not None
@@ -1674,7 +1927,7 @@ def _init_cake(group, device):
     return CakeTpMoeFinalize.initialize(group, device=device)
 
 
-def _init_cute(group, device, world_size) -> bool:
+def _init_cute(group, device, world_size, h_dim) -> bool:
     """The CuTe kernels' workspace of ``group`` (every rank agrees on the
     verdict)."""
     import torch.distributed as dist
@@ -1712,13 +1965,13 @@ def _init_cute(group, device, world_size) -> bool:
     import torch.distributed._symmetric_memory as symm_mem
 
     ko = K_EXPERTS // _WS.ws
-    a_i32 = NGEN * NSLOT * ko * _WS.ws * H_DIM // 2  # BF16 region, in int32 words
-    b_i32 = NGEN * NSLOT * _WS.ws * H_DIM  # FP32 region, in int32 words
-    token_i32 = _WS.nsm * (K_EXPERTS + 1) * _WS.ws * H_DIM // 2
+    a_i32 = NGEN * NSLOT * ko * _WS.ws * h_dim // 2  # BF16 region, in int32 words
+    b_i32 = NGEN * NSLOT * _WS.ws * h_dim  # FP32 region, in int32 words
+    token_i32 = _WS.nsm * (K_EXPERTS + 1) * _WS.ws * h_dim // 2
     token_flags_i32 = _WS.nsm * 2 * _WS.ws
     # The single launch only runs while its padded slots fit the SM count.
     tl_slots = _WS.nsm // _WS.ws
-    tl_i32 = NGEN * tl_slots * (K_EXPERTS + 1) * _WS.ws * H_DIM // 2
+    tl_i32 = NGEN * tl_slots * (K_EXPERTS + 1) * _WS.ws * h_dim // 2
     allocation_flag = torch.empty((1,), dtype=torch.int32, device=device)
     lam = None
     generation = None
@@ -1735,7 +1988,7 @@ def _init_cute(group, device, world_size) -> bool:
         # slot and one arrival counter per (slot, H band).
         scratch = (
             torch.empty(
-                (tl_slots * K_EXPERTS * H_DIM,), dtype=torch.float32, device=device
+                (tl_slots * K_EXPERTS * h_dim,), dtype=torch.float32, device=device
             ),
             torch.zeros((tl_slots * _MAX_SPLIT,), dtype=torch.int32, device=device),
         )
@@ -1826,25 +2079,16 @@ class _Program:
         # The transport actually compiled; differs from the key on fallback.
         self.path = path
 
-    def __call__(self, a, b, c, d, e, stream):
+    def __call__(self, tensors, stream):
         if self.ffi:
-            self.fn(a, b, c, d, e, stream)
+            self.fn(*tensors, stream)
         else:
             self.fn(
-                from_dlpack(a, assumed_align=16).mark_layout_dynamic(
-                    leading_dim=a.ndim - 1
-                ),
-                from_dlpack(b, assumed_align=16).mark_layout_dynamic(
-                    leading_dim=b.ndim - 1
-                ),
-                from_dlpack(c, assumed_align=16).mark_layout_dynamic(
-                    leading_dim=c.ndim - 1
-                ),
-                from_dlpack(d, assumed_align=16).mark_layout_dynamic(
-                    leading_dim=d.ndim - 1
-                ),
-                from_dlpack(e, assumed_align=16).mark_layout_dynamic(
-                    leading_dim=e.ndim - 1
+                *(
+                    from_dlpack(x, assumed_align=16).mark_layout_dynamic(
+                        leading_dim=x.ndim - 1
+                    )
+                    for x in tensors
                 ),
                 stream,
             )
@@ -1896,13 +2140,13 @@ def _grid_fits(compiled, *, split, groups, nthr, smem, stream):
         _drv.cuModuleUnload(module)
 
 
-def _compile(host, a, b, c, d, e, stream, options, path):
+def _compile(host, tensors, stream, options, path):
     try:
         args = [
             from_dlpack(x, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
                 leading_dim=x.ndim - 1
             )
-            for x in (a, b, c, d, e)
+            for x in tensors
         ]
         compiled = cute.compile(
             host, *args, stream, options=f"--enable-tvm-ffi {options}"
@@ -1916,20 +2160,31 @@ def _compile(host, a, b, c, d, e, stream, options, path):
         )
         args = [
             from_dlpack(x, assumed_align=16).mark_layout_dynamic(leading_dim=x.ndim - 1)
-            for x in (a, b, c, d, e)
+            for x in tensors
         ]
         return _Program(cute.compile(host, *args, stream, options=options), False, path)
 
 
-def _build(key, a, b, c, d, e, stream):
+def _build(key, tensors, stream):
     # The generated program embeds process-local symmetric-memory and multicast
     # addresses. It must therefore remain in the process cache rather than the
     # persistent CuTe-DSL cache, whose objects are reusable across processes.
-    path, rows, split, xpar, push, row_stride, expert_weights_fp32, mode, eps, gain = (
-        key
-    )
+    (
+        path,
+        rows,
+        split,
+        xpar,
+        push,
+        h_dim,
+        row_stride,
+        expert_weights_fp32,
+        per_expert_norm,
+        mode,
+        eps,
+        gain,
+    ) = key
     tiles = (rows + _WS.ws - 1) // _WS.ws if path != "expert" else rows
-    nthr = H_DIM // (VEC * split)
+    nthr = h_dim // (VEC * split)
     grid_y = min(tiles, _WS.nsm // split)
     addrs = _WS.addrs
     if addrs is None:
@@ -1940,6 +2195,7 @@ def _build(key, a, b, c, d, e, stream):
     program = None
     try:
         host = _make_program(
+            h_dim,
             row_stride,
             grid_y,
             split,
@@ -1948,6 +2204,7 @@ def _build(key, a, b, c, d, e, stream):
             eps,
             gain,
             expert_weights_fp32,
+            per_expert_norm,
             _WS.ws,
             _WS.use_mc,
             addrs,
@@ -1958,22 +2215,26 @@ def _build(key, a, b, c, d, e, stream):
             push=push or None,
         )
         if path == "token":
-            program = _compile(host, a, b, c, d, e, stream, "", path)
+            program = _compile(host, tensors, stream, "", path)
             ok = True
         else:
             with tempfile.TemporaryDirectory() as dump_dir:
                 program = _compile(
                     host,
-                    a,
-                    b,
-                    c,
-                    d,
-                    e,
+                    tensors,
                     stream,
                     f"--keep-cubin --dump-dir={dump_dir}",
                     path,
                 )
-            groups = tiles * _WS.ws if path == "token1" else grid_y
+            if path == "token1":
+                # A token1 specialization with compile-time ``split`` is only
+                # reached when ``_single_ctas(n_tok) * split <= nsm``, so no
+                # call can launch more clusters than the tighter of the bucket
+                # ceiling and the split-imposed ceiling.
+                max_ctas = (_WS.nsm // split) // _WS.ws * _WS.ws
+                groups = min(tiles * _WS.ws, max_ctas)
+            else:
+                groups = grid_y
             experts = K_EXPERTS // (xpar if path == "token1" else _WS.ws)
             # Conservative padding for the reduction arrays and single-path flag.
             smem = 4 * experts * (nthr // 32 + 1 + split) + 64
@@ -1994,6 +2255,15 @@ def _build(key, a, b, c, d, e, stream):
         return program
     if path == "token":
         raise RuntimeError("TP MoE finalize compilation failed on at least one rank")
+    if path == "token1" and split > 1:
+        logger.warning(
+            "TP MoE finalize token1 path with split=%d is unavailable for %d "
+            "padded tokens; retrying with split=%d.",
+            split,
+            rows,
+            split // 2,
+        )
+        return _build(("token1", rows, split // 2, *key[3:]), tensors, stream)
     # All ranks choose the staged transport together. Kernel boundaries remove
     # the requirement that the full grid be resident at once.
     logger.warning(
@@ -2002,16 +2272,24 @@ def _build(key, a, b, c, d, e, stream):
         path,
         rows,
     )
-    return _build(("token", rows, 1, 0, 0, *key[5:]), a, b, c, d, e, stream)
+    return _build(("token", rows, 1, 0, 0, *key[5:]), tensors, stream)
 
 
 def _program_key(
-    n_tok, gemm2_permuted, expert_weights, weight_before_norm, eps, gain_center
+    n_tok,
+    gemm2_permuted,
+    expert_weights,
+    weight_before_norm,
+    eps,
+    gain_center,
+    per_expert_norm=False,
 ):
     return (
         *_config(n_tok),
+        _WS.h_dim,
         gemm2_permuted.stride(0),
         int(expert_weights.dtype == torch.float32),
+        int(per_expert_norm),
         int(weight_before_norm),
         float(eps),
         float(gain_center),
@@ -2023,6 +2301,7 @@ def _run(
     expert_weights,
     expanded_idx_to_permuted_idx,
     norm_weight,
+    topk_ids,
     eps,
     gain_center,
     weight_before_norm,
@@ -2033,8 +2312,15 @@ def _run(
         return
     if not _WS.available:
         raise RuntimeError("TP MoE finalize workspace was not initialized")
+    per_expert_norm = norm_weight.ndim == 2
     key = _program_key(
-        n_tok, gemm2_permuted, expert_weights, weight_before_norm, eps, gain_center
+        n_tok,
+        gemm2_permuted,
+        expert_weights,
+        weight_before_norm,
+        eps,
+        gain_center,
+        per_expert_norm=per_expert_norm,
     )
     capturing = torch.cuda.is_current_stream_capturing()
     stream = _cur_stream(_WS.dev_ord)
@@ -2044,25 +2330,28 @@ def _run(
             "TP MoE finalize specialization must be compiled by a non-capturing "
             "warmup before CUDA graph capture"
         )
-    if prog is None:
-        prog = _build(
-            key,
+    tensors = (
+        (
+            gemm2_permuted,
+            expert_weights,
+            expanded_idx_to_permuted_idx,
+            norm_weight,
+            topk_ids,
+            output,
+        )
+        if per_expert_norm
+        else (
             gemm2_permuted,
             expert_weights,
             expanded_idx_to_permuted_idx,
             norm_weight,
             output,
-            stream,
         )
-        _PROGRAMS[key] = prog
-    prog(
-        gemm2_permuted,
-        expert_weights,
-        expanded_idx_to_permuted_idx,
-        norm_weight,
-        output,
-        stream,
     )
+    if prog is None:
+        prog = _build(key, tensors, stream)
+        _PROGRAMS[key] = prog
+    prog(tensors, stream)
 
 
 def supports_tp_moe_finalize_rmsnorm(
@@ -2072,12 +2361,18 @@ def supports_tp_moe_finalize_rmsnorm(
     norm_weight: torch.Tensor,
     output: torch.Tensor,
     backend: str = "auto",
+    *,
+    topk_ids: Optional[torch.Tensor] = None,
 ) -> bool:
     """Return whether tensors satisfy the TP SM100/SM103/SM107 kernel contract
     and ``backend`` (``"auto"``, ``"cake"`` or ``"cute"``) is prepared for the
     group (:func:`init_tp_moe_finalize_rmsnorm`)."""
     _check_backend(backend)
-    if backend == "cute":
+    per_expert_norm = norm_weight.ndim == 2
+    if per_expert_norm or topk_ids is not None:
+        # Cake only serves the shared BF16 norm_weight[4096] contract.
+        available = _WS.available if backend != "cake" else False
+    elif backend == "cute":
         available = _WS.available
     elif backend == "cake":
         available = _WS.cake is not None
@@ -2088,28 +2383,60 @@ def supports_tp_moe_finalize_rmsnorm(
         or gemm2_permuted.ndim != 2
         or expert_weights.ndim != 2
         or expanded_idx_to_permuted_idx.ndim != 2
-        or norm_weight.ndim != 1
+        or norm_weight.ndim not in (1, 2)
         or output.ndim != 2
     ):
         return False
+    if per_expert_norm != (topk_ids is not None):
+        return False
+    h_dim = _WS.h_dim
     workspace_device = torch.device("cuda", _WS.dev_ord)
     num_tokens = expanded_idx_to_permuted_idx.shape[0]
+    int32_max = torch.iinfo(torch.int32).max
     max_input_offset = (
         0
         if gemm2_permuted.shape[0] == 0
-        else (gemm2_permuted.shape[0] - 1) * gemm2_permuted.stride(0) + H_DIM
+        else (gemm2_permuted.shape[0] - 1) * gemm2_permuted.stride(0) + h_dim
     )
-    bf16_tensors = (gemm2_permuted, norm_weight, output)
+    bf16_tensors = (
+        (gemm2_permuted, output)
+        if per_expert_norm
+        else (gemm2_permuted, norm_weight, output)
+    )
+    if per_expert_norm:
+        assert topk_ids is not None
+        norm_ok = (
+            norm_weight.dtype == torch.float32
+            and norm_weight.shape[1] == h_dim
+            and (num_tokens == 0 or norm_weight.shape[0] > 0)
+            and norm_weight.numel() <= int32_max
+            and norm_weight.is_cuda
+            and norm_weight.is_contiguous()
+            and norm_weight.device == gemm2_permuted.device
+            and norm_weight.device == workspace_device
+            and norm_weight.data_ptr() % 16 == 0
+            and topk_ids.ndim == 2
+            and topk_ids.shape == (num_tokens, K_EXPERTS)
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_cuda
+            and topk_ids.is_contiguous()
+            and topk_ids.device == gemm2_permuted.device
+            and topk_ids.device == workspace_device
+            and topk_ids.data_ptr() % 16 == 0
+        )
+    else:
+        norm_ok = norm_weight.shape == (h_dim,)
     return (
-        gemm2_permuted.shape[1] >= H_DIM
+        norm_ok
+        and gemm2_permuted.shape[1] >= h_dim
         and gemm2_permuted.stride(1) == 1
         and gemm2_permuted.stride(0) % VEC == 0
         and (num_tokens == 0 or gemm2_permuted.shape[0] > 0)
-        and max_input_offset <= torch.iinfo(torch.int32).max
+        and max_input_offset <= int32_max
+        and num_tokens * h_dim <= int32_max
         and expert_weights.shape == (num_tokens, K_EXPERTS)
         and expanded_idx_to_permuted_idx.shape == (num_tokens, K_EXPERTS)
-        and norm_weight.shape == (H_DIM,)
-        and output.shape == (num_tokens, H_DIM)
+        and output.shape == (num_tokens, h_dim)
         and expert_weights.dtype in (torch.bfloat16, torch.float32)
         and expert_weights.is_cuda
         and expert_weights.is_contiguous()
@@ -2144,6 +2471,7 @@ def _tp_moe_finalize_impl(
     gain_center: float,
     weight_before_norm: bool,
     backend: str = "auto",
+    topk_ids: Optional[torch.Tensor] = None,
 ) -> None:
     _check_backend(backend)
     if backend == "cake" and _WS.cake is None:
@@ -2159,9 +2487,10 @@ def _tp_moe_finalize_impl(
         norm_weight,
         output,
         backend=backend,
+        topk_ids=topk_ids,
     ):
         raise ValueError("tensors do not satisfy the TP MoE finalize contract")
-    if backend != "cute" and _WS.cake is not None:
+    if backend != "cute" and _WS.cake is not None and norm_weight.ndim == 1:
         n_tok = expanded_idx_to_permuted_idx.shape[0]
         if n_tok == 0:
             return
@@ -2191,6 +2520,7 @@ def _tp_moe_finalize_impl(
         expert_weights,
         expanded_idx_to_permuted_idx,
         norm_weight,
+        topk_ids,
         eps,
         gain_center,
         weight_before_norm,
@@ -2208,6 +2538,7 @@ def _tp_moe_finalize_fake(
     gain_center: float,
     weight_before_norm: bool,
     backend: str = "auto",
+    topk_ids: Optional[torch.Tensor] = None,
 ) -> None:
     return None
 
@@ -2220,7 +2551,7 @@ _tp_moe_finalize_fake = register_fake_op("flashinfer::tp_moe_finalize_rmsnorm")(
 )
 
 
-@flashinfer_api(trace=tp_moe_finalize_rmsnorm_trace)
+@flashinfer_api(trace=tp_moe_finalize_rmsnorm_trace_dispatch)
 def tp_moe_finalize_rmsnorm(
     gemm2_permuted: torch.Tensor,
     expert_weights: torch.Tensor,
@@ -2231,17 +2562,27 @@ def tp_moe_finalize_rmsnorm(
     eps: float,
     gain_center: float,
     weight_before_norm: bool,
+    topk_ids: Optional[torch.Tensor] = None,
     backend: Literal["auto", "cake", "cute"] = "auto",
 ) -> None:
-    """TP MoE finalize plus per-expert RMSNorm, for hidden size 4096 and top-k 8.
+    """TP MoE finalize plus per-expert RMSNorm, for top-k 8 and workspace hidden size ``H``.
 
     ``gemm2_permuted`` contains the raw, unweighted GEMM2 rows in physical
     expert order. ``expanded_idx_to_permuted_idx[t, k]`` selects the physical
     row for logical token ``t`` and expert slot ``k``; a negative or
     out-of-range index contributes zero. The input may have a padded trailing
-    dimension, but its first 4096 columns and every row start must be contiguous
-    and 16-byte aligned. ``expert_weights`` may be BF16 or FP32; either dtype is
-    converted to FP32 registers and remains FP32 through the routing reduction.
+    dimension, but its first ``H`` columns and every row start must be
+    contiguous and 16-byte aligned. ``expert_weights`` may be BF16 or FP32;
+    either dtype is converted to FP32 registers and remains FP32 through the
+    routing reduction.
+
+    ``norm_weight`` follows one of two contracts:
+
+    - Shared BF16 scale: shape ``(H,)``, dtype BF16, with ``topk_ids=None``.
+    - Per-expert FP32 scale: shape ``(num_local_experts, H)``, dtype FP32, with
+      int32 ``topk_ids`` of shape ``(num_tokens, 8)``. For each ``(t, k)``, the
+      owner loads row ``topk_ids[t, k]`` from ``norm_weight``; a negative or
+      out-of-range expert ID skips the lookup and contributes zero.
 
     Initialize the workspace collectively with
     :func:`init_tp_moe_finalize_rmsnorm` before the first invocation. The
@@ -2255,7 +2596,7 @@ def tp_moe_finalize_rmsnorm(
     Parameters
     ----------
     gemm2_permuted : torch.Tensor
-        BF16 GEMM2 output of shape ``(rows, >= 4096)`` in physical expert order.
+        BF16 GEMM2 output of shape ``(rows, >= H)`` in physical expert order.
         Rows may be padded, but the last dimension must have unit stride and the
         row stride must be a multiple of 8 elements.
     expert_weights : torch.Tensor
@@ -2264,9 +2605,11 @@ def tp_moe_finalize_rmsnorm(
         Int32 tensor of shape ``(num_tokens, 8)`` mapping each (token, top-k slot)
         to a row of ``gemm2_permuted``.
     norm_weight : torch.Tensor
-        BF16 RMSNorm weight of shape ``(4096,)``.
+        Either a shared BF16 RMSNorm weight of shape ``(H,)`` (with
+        ``topk_ids=None``) or a per-expert FP32 RMSNorm weight table of shape
+        ``(num_local_experts, H)`` (with ``topk_ids`` provided).
     output : torch.Tensor
-        BF16 destination of shape ``(num_tokens, 4096)``.
+        BF16 destination of shape ``(num_tokens, H)``.
     eps : float
         Epsilon added to the RMS denominator.
     gain_center : float
@@ -2274,14 +2617,20 @@ def tp_moe_finalize_rmsnorm(
     weight_before_norm : bool
         Whether ``norm_weight`` scales the activations before the RMS reduction
         instead of after normalization.
+    topk_ids : Optional[torch.Tensor]
+        Optional int32 tensor of shape ``(num_tokens, 8)`` giving the logical
+        expert ID per ``(token, top-k slot)`` when ``norm_weight`` is a 2-D
+        FP32 per-expert scale table. Must be ``None`` for a 1-D BF16
+        ``norm_weight``.
     backend : str
         ``"auto"`` (default) runs the Cake kernels of
         :mod:`flashinfer.cake_tp_moe_finalize_rmsnorm_backend` where a Cake
-        program serves the token count on this architecture and world size and
-        the CuTe DSL kernels otherwise; ``"cake"`` requires a Cake program and
-        raises ``RuntimeError`` when none serves the call; ``"cute"`` runs the
-        CuTe DSL kernels.  The group must have been initialized with a
-        compatible ``backend`` (``"auto"`` prepares both).
+        program serves the call contract and token count on this architecture
+        and world size and the CuTe DSL kernels otherwise; ``"cake"`` requires a
+        Cake program and raises ``RuntimeError`` when none serves the call (and
+        rejects contracts Cake does not support); ``"cute"`` runs the CuTe DSL
+        kernels. The group must have been initialized with a compatible
+        ``backend`` (``"auto"`` prepares both when ``hidden_size == 4096``).
 
     All tensors must be contiguous (except the padded ``gemm2_permuted``),
     16-byte aligned, and on the device the workspace was initialized on.
@@ -2296,4 +2645,5 @@ def tp_moe_finalize_rmsnorm(
         gain_center,
         weight_before_norm,
         backend,
+        topk_ids,
     )

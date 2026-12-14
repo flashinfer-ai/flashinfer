@@ -167,3 +167,143 @@ def test_exclusive_file_drains_one_gpu_and_can_be_stolen() -> None:
     with resources.reserve(2) as unit:
         assert unit.id == "exclusive"
         assert not resources.draining
+
+
+def _gpu_group(identifier, count, architecture=None):
+    from dataclasses import replace
+    from scripts.infra.test_sharding.gpu_resources import GpuResources
+
+    unit = _queue_test_unit(identifier)
+    return replace(
+        unit,
+        batches=(
+            replace(
+                unit.batches[0],
+                gpu_resources=GpuResources(count, architecture=architecture),
+            ),
+        ),
+    )
+
+
+def test_gpu_groups_reserve_disjoint_subsets_and_release_after_failure():
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("4567"), [_gpu_group("first", 2), _gpu_group("second", 2)]
+    )
+    with (
+        pytest.raises(RuntimeError),
+        queue.reserve(0) as (first, first_devices),
+        queue.reserve(1) as (second, second_devices),
+    ):
+        assert first.id == "first" and second.id == "second"
+        assert first_devices == ("4", "5")
+        assert second_devices == ("6", "7")
+        raise RuntimeError("rank group crashed")
+    assert not queue.active
+
+
+def test_gpu_groups_reserve_matching_architectures_concurrently():
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("4567"),
+        [_gpu_group("sm107", 2, 107), _gpu_group("sm90", 2, 90)],
+        device_architectures={"4": 90, "5": 107, "6": 90, "7": 107},
+    )
+    with (
+        queue.reserve(0) as (first, first_devices),
+        queue.reserve(1) as (
+            second,
+            second_devices,
+        ),
+    ):
+        assert (first.id, first_devices) == ("sm107", ("5", "7"))
+        assert (second.id, second_devices) == ("sm90", ("4", "6"))
+
+
+@pytest.mark.parametrize("barrier", ["explicit", "oversized", "unknown-architecture"])
+def test_gpu_group_barrier_drains_active_groups_before_next_unit(barrier):
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("4567"),
+        [
+            _gpu_group("first", 2),
+            _gpu_group(
+                "barrier",
+                8 if barrier == "oversized" else 2,
+                107 if barrier == "unknown-architecture" else None,
+            ),
+            _gpu_group("last", 2),
+        ],
+        exclusive_sources=frozenset({"barrier.py"})
+        if barrier == "explicit"
+        else frozenset(),
+    )
+    with queue.reserve(0):
+        with queue.condition:
+            assert queue._take(1) is None
+        assert [unit.id for unit in queue.pending] == ["barrier", "last"]
+    with queue.reserve(1) as (unit, devices):
+        assert unit.id == "barrier"
+        assert devices == tuple("4567")
+        with queue.condition:
+            assert queue._take(0) is None
+    with queue.reserve(0) as (unit, devices):
+        assert unit.id == "last"
+
+
+def test_gpu_group_queue_preserves_host_heavy_serialization():
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("4567"),
+        [_gpu_group("first", 2), _gpu_group("heavy", 2), _gpu_group("light", 2)],
+        host_heavy_sources=frozenset({"first.py", "heavy.py"}),
+    )
+    with queue.reserve(0), queue.reserve(1) as (unit, devices):
+        assert unit.id == "light"
+        assert devices == ("6", "7")
+    with queue.reserve(0) as (unit, _):
+        assert unit.id == "heavy"
+
+
+@pytest.mark.parametrize("execution_error", [False, True])
+def test_gpu_group_stop_wakes_waiters_before_device_reuse(execution_error):
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("45"), [_gpu_group("active", 2), _gpu_group("waiting", 2)]
+    )
+    waiting = threading.Event()
+    original_wait = queue.condition.wait
+
+    def wait(*args, **kwargs):
+        waiting.set()
+        return original_wait(*args, **kwargs)
+
+    queue.condition.wait = wait
+
+    def worker():
+        with queue.reserve(1) as reservation:
+            return reservation
+
+    futures = []
+
+    def execute():
+        with queue.reserve(0):
+            futures.append(executor.submit(worker))
+            assert waiting.wait(5)
+            if execution_error:
+                raise OSError("cannot terminate test process group")
+            queue.request_stop()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if execution_error:
+            with pytest.raises(OSError, match="cannot terminate"):
+                execute()
+        else:
+            execute()
+        assert futures[0].result(timeout=5) is None
+    assert not queue.active
