@@ -400,6 +400,16 @@ def test_auto_gate():
         with pytest.raises(NotImplementedError, match="auto gate"):
             qsa_prefill_topk_indexer(*make_inputs(prefix, extend, seed=24))
 
+    inp = make_inputs((30000,), (64,), seed=22)
+    reasons = len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons)
+    before = stats["specialized"]
+    with pytest.raises(NotImplementedError, match="auto gate"):
+        qsa_prefill_topk_indexer(*inp)
+    assert len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons) == reasons + 1
+    assert stats["specialized"] == before
+    out = qsa_prefill_topk_indexer(*inp, backend="specialized")
+    check_selection(out, *inp[:6])
+
 
 def test_auto_gate_rule():
     from flashinfer.experimental.qsa_prefill_topk_indexer.backend import (
@@ -419,12 +429,3 @@ def test_auto_gate_rule():
     ]
     for args, inside in cases:
         assert (auto_gate_reason(*args) is None) == inside, args
-    inp = make_inputs((30000,), (64,), seed=22)
-    reasons = len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons)
-    before = stats["specialized"]
-    with pytest.raises(NotImplementedError, match="auto gate"):
-        qsa_prefill_topk_indexer(*inp)
-    assert len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons) == reasons + 1
-    assert stats["specialized"] == before
-    out = qsa_prefill_topk_indexer(*inp, backend="specialized")
-    check_selection(out, *inp[:6])
