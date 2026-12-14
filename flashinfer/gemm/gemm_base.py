@@ -4025,24 +4025,25 @@ def _fp4_gemm_stream_k_flag_set() -> bool:
 def _warn_fp4_flag_no_effect() -> None:
     """Warn that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
 
-    functools.cache runs the body once per process.
+    functools.cache runs the body on the first call. Threads whose first
+    calls overlap can each run it, so the warning can then appear more than
+    once.
     """
     logger.warning(
         "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 does not narrow backend='auto' "
         "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run; auto "
-        "then chooses its backends as it does without the flag. Logged once "
-        "per process."
+        "then chooses its backends as it does without the flag. Logged on the "
+        "first such call."
     )
 
 
 def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
-    """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
+    """Log on the first such call that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
 
     Called on SM12x with the flag set when auto is not narrowed to CUTLASS,
     because CUTLASS cannot run the call. ``candidates`` is the list auto
     returns, the same as without the flag. Nothing is logged when it is empty
-    (the call then raises), so the once-per-process log is not spent on such
-    a call.
+    (the call then raises), so such a call does not use up the log.
     """
     if not candidates:
         return
@@ -12144,8 +12145,8 @@ def mm_fp4(
         ``batch_invariant=True`` and a per-token ``alpha`` still decide their
         calls first.
         Otherwise it chooses as it does without the flag and, when another
-        backend can run the call, logs once per process that the flag did
-        not narrow it to CUTLASS. With the flag, an ``"auto"``
+        backend can run the call, logs on the first such call that the flag
+        did not narrow it to CUTLASS. With the flag, an ``"auto"``
         call narrowed to CUTLASS that finds no valid tuned tactic uses
         CUTLASS's default tactic; under ``autotune_v2`` strict replay such a
         miss raises instead. On SM12x,

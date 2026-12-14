@@ -41,7 +41,7 @@ def _auto(
 
 
 def _fresh_flag_log(monkeypatch):
-    # A new once-per-process log for this test; monkeypatch restores the old one.
+    # A new cached log function for this test; monkeypatch restores the old one.
     fresh = functools.cache(gemm_base._warn_fp4_flag_no_effect.__wrapped__)
     monkeypatch.setattr(gemm_base, "_warn_fp4_flag_no_effect", fresh)
 
@@ -150,7 +150,7 @@ def test_cutlass_requirement_rejects_misaligned_scales_on_sm12x(
 def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
     # A call no backend can run gets an empty list and then raises. It must not
     # log that auto chose as it does without the flag, nor spend the
-    # once-per-process log, so a later call the flag misses is still logged.
+    # cached log, so a later call the flag misses is still logged.
     logged = []
     _fresh_flag_log(monkeypatch)
     _record_flag_warnings(monkeypatch, logged)
@@ -166,7 +166,7 @@ def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
 def test_flag_set_narrowed_to_cutlass_does_not_log(monkeypatch, cc, suitable):
     # When "cutlass" is suitable, alone or with other backends, the flag
     # narrows auto to CUTLASS. It must then not log that the flag did not
-    # narrow auto, nor spend the once-per-process log, so a later call the
+    # narrow auto, nor spend the cached log, so a later call the
     # flag misses is still logged.
     logged = []
     _fresh_flag_log(monkeypatch)
