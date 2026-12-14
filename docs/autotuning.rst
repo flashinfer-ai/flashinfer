@@ -87,17 +87,9 @@ When a FlashInfer operation executes, the autotuner resolves the best
    environment variable is set and tuning mode is off).
 5. **Fallback tactic (−1)** — a safe default that every runner must implement.
 
-Outside tuning mode, a lookup whose bucket lies above every bucket tuned for
-the operation (same runners, cache-key extras and non-dynamic dimensions)
-repeats levels 1–4 at the largest tuned bucket before using the fallback, and
-logs this once at INFO.  The largest tuned bucket is taken from levels 1–3;
-bundled package configs (level 4) are not scanned for it.  This covers runtime
-sizes above the tuned range.  Lookups below or between tuned buckets still use
-the fallback, and replay coverage reports still count such a lookup as a miss.
-
-Notably, user-loaded file configs (level 2) are
-**always consulted, even during tuning mode**, so that already-tuned shapes
-from a cache file are never re-profiled.
+User-loaded file configs (level 2) are also consulted during tuning. A
+multi-runner tune can re-profile a loaded winner whose recorded coverage omits
+a current candidate. See `Cache Hit Behavior During Tuning`_.
 
 Config Caching
 --------------
@@ -148,6 +140,50 @@ with the same cache path:
         # Configs are loaded on entry.  No profiling occurs.
         model(inputs)
 
+Custom Buckets and Round-Up
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``tuning_buckets`` and ``round_up`` change how runtime sizes map to tuned
+buckets, and they apply only inside the ``autotune()`` context that sets them.
+After the context exits, each operation maps runtime sizes with its own bucket
+mapper again.
+
+A cache entry is keyed by the bucket a runtime size maps to.  If you tune at
+sizes that are not on an operation's own grid, for example 24 for an operation
+that buckets by powers of two, the result is stored under 24.  Outside the
+context, a batch of 20 maps to another bucket, so the tactic tuned for 24 is
+not used: the lookup takes the entry of the other bucket if one exists,
+otherwise the fallback tactic.  Run inference inside
+``autotune(False, ...)`` with the same ``tuning_buckets`` and ``round_up``:
+
+.. code-block:: python
+
+    import flashinfer
+
+    buckets = (8, 16, 24)
+
+    # Tune at 8, 16 and 24 and save the results.
+    with flashinfer.autotune(True, cache="my_configs.json",
+                             tuning_buckets=buckets, round_up=True):
+        model(inputs)
+
+    # Use them: a batch of 20 rounds up to 24.
+    with flashinfer.autotune(False, tuning_buckets=buckets, round_up=True):
+        model(inputs)
+
+The cache file does not record ``tuning_buckets`` or ``round_up``, and
+loading it does not restore them.  When loading a cache that was tuned with
+custom buckets, pass the same settings again:
+
+.. code-block:: python
+
+    with flashinfer.autotune(False, cache="my_configs.json",
+                             tuning_buckets=(8, 16, 24), round_up=True):
+        model(inputs)
+
+Different bucket lists can contain the same size.  Such lists share the cache
+entry for that size; they do not get separate entries.
+
 Incremental Tuning
 ^^^^^^^^^^^^^^^^^^
 
@@ -178,14 +214,65 @@ sizes or sequence lengths -- and accumulate all configs in a single file:
 Cache Hit Behavior During Tuning
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-When ``autotune(True, cache=path)`` is active and a matching config is found in
-the cache file, the autotuner uses it directly **without re-profiling**.  This
-means:
+During tuning, ``AutoTuner.choose_one()`` can reuse the first eligible cached
+winner for multiple runners if its record covers every candidate and the
+measurement policy matches. Reordering or reducing candidates can reuse that
+winner. If an earlier cached result would shadow it during inference, the
+tuner profiles the candidates again and replaces the old selection.
 
-- Shapes that were already tuned are skipped, saving time.
-- Only truly new shapes trigger profiling.
-- A log message is printed once per ``(operation, runner)`` pair when a cache
-  hit is detected.
+A comparison that leaves a runner unmeasured because of a retryable failure
+can serve the current call with the best available measurement and allows a
+subsequent tune to retry. In single-process tuning it also preserves the
+previous cached result.
+
+Both JSON and managed v2 caches record this coverage on new multi-runner
+results. Existing files remain usable for inference
+and single-runner tuning, subject to the usual environment, policy, and
+tactic checks. If a multi-runner tune encounters an older entry with no
+coverage information, it profiles the eligible runners and saves the
+result with coverage. The SM107 MXFP8 low-M CuTe-DSL runner uses a distinct
+entry from the regular CuTe-DSL runner, so its first tune can miss an older
+entry.
+
+A runner whose tactic pool can change without changing its identity may
+override ``TunableRunner.get_tactic_cache_key(inputs)``. Return a cheap,
+hashable, cross-process-stable tuple, such as a catalog revision. It must
+change when newly available tactics need comparison, and must be invariant
+under profiling-input synthesis. Computing it must not build plans, enumerate
+tactics, or invoke nested tuning.
+
+``choose_one()`` checks this signature only during tuning, including for a
+single runner. A changed or previously unrecorded signature triggers a new
+comparison; an unchanged signature permits warm reuse without enumeration or
+profiling. The signature is stored in the existing candidate-coverage metadata
+in both JSON and managed caches. Frozensets in the signature are persisted in
+a canonical order; other values need a process-stable ``str()``. The stored
+signature is the one read before tactic enumeration, so a pool that changes
+during preparation is compared again on the next tune.
+Calls outside tuning, including CUDA Graph capture, remain lookup-only and can
+use an older valid winner until retuning. A capture inside ``autotune(True)``
+does check the signature, and a changed one fails there like any other tuning
+miss, because profiling cannot start during capture. Runners returning ``None``
+(the default) retain their existing behavior; this does not detect undeclared
+tactic-pool changes.
+
+``rank_tactics(k > 1)`` keeps its shortlists in memory for the process and
+stores each one with the signature read before enumeration. A shortlist is
+reused only when both the measurement policy and the signature match, so a
+compound runner that ranks each stage re-ranks a stage whose pool changed.
+The cached winner published by ``rank_tactics(k > 1)`` records the same
+pre-enumeration signature and whether default tactic ``-1`` participated in its
+candidate-coverage metadata. Outside ``autotune_v2()``, a subsequent
+``choose_one()`` or ``rank_tactics(k=1)`` reuses that winner in memory and
+across cache reloads while the pool is unchanged. Inside ``autotune_v2()``,
+``choose_one()`` requires candidate coverage to confirm that tactic ``-1``
+participated (including after reloading a saved v1 JSON cache or managed cache),
+so a winner produced without ``-1`` still compares the default tactic before
+being treated as covered (runners returning ``None`` do not use candidate
+coverage and keep their existing single-runner reuse behavior).
+As with ``choose_one()``, a shortlist miss during a CUDA Graph capture inside
+``autotune(True)`` fails instead of falling back, because profiling cannot
+start during capture; an unchanged shortlist is still returned.
 
 Caching in the Benchmark Harness
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -284,9 +371,9 @@ stable across FlashInfer, CUDA, cuDNN, or cuBLAS versions.
 Auditing Tuned Configs
 ^^^^^^^^^^^^^^^^^^^^^^
 
-A cache file decides performance: the first process that tunes an entry picks the
-tactic that later processes loading the file use without re-measuring it, unless
-they tune under a different measurement policy.
+A cache file preserves the tactic chosen by the process that tunes an entry.
+Later tuning can measure again when the measurement policy differs or the
+recorded comparison lacks coverage for a current runner.
 Tuning again into a fresh file is a new measurement, not a check; when several
 tactics measure within timing noise of each other, separate runs can pick
 different ones.
@@ -310,8 +397,10 @@ candidate's, and ``candidates`` the number of tactics that measured successfully
 ``margin`` is ``runner_up_ms / time_ms - 1``; one within the run-to-run noise of the
 measurement, like the 0.08% above, marks a near-tie that another tuning run may
 resolve differently. ``runner_up_ms`` and ``margin`` are ``null`` when only one
-tactic measured. Lookups never read the record, and entries without it load as
-before.
+tactic measured. These timing fields are for auditing. Multi-runner tuning
+checks the optional ``candidate_keys`` field, which records the compared
+runners. Entries without that field can still serve inference and compatible
+single-runner tuning.
 
 To make near-tied picks more consistent across processes, set a tie tolerance:
 ``autotune(True, tie_tolerance=0.005)`` treats tactics measured within 0.5% of the
@@ -348,7 +437,9 @@ API Reference
 
 .. code-block:: python
 
-    flashinfer.autotune(tune_mode: bool = True, cache: str | None = None)
+    flashinfer.autotune(tune_mode: bool = True, cache: str | None = None,
+                        tuning_buckets: tuple[int, ...] | None = None,
+                        round_up: bool | None = None, ...)
 
 Context manager for autotuning with optional file-based caching.
 
@@ -368,8 +459,21 @@ Context manager for autotuning with optional file-based caching.
    * - ``cache``
      - ``str | None``
      - Optional path to a JSON config file.
-       On entry, configs are loaded from this file if it exists.
+       On entry, configs are loaded from this file if it exists and added
+       to those already loaded in this process (for a key present in several
+       files, the file loaded last wins; entries for the same workload under
+       different runner classes are distinct keys, so between them the
+       caller's runner order decides, as with ``load_configs()``).
        On exit, configs are saved back to this file when ``tune_mode=True``.
+   * - ``tuning_buckets``
+     - ``tuple[int, ...] | None``
+     - Sizes to tune at and to map runtime sizes to, for every operation,
+       while this context is active.  Not stored in the cache file.  See
+       `Custom Buckets and Round-Up`_.
+   * - ``round_up``
+     - ``bool | None``
+     - Map a runtime size to the next bucket up instead of down, while this
+       context is active.  Not stored in the cache file.
 
 **Behavior matrix:**
 
@@ -401,7 +505,7 @@ Context manager for autotuning with optional file-based caching.
      - ``None``
      - No
      - No
-     - No-op (default behavior)
+     - No-op
 
 Multi-Thread / Multi-Process Considerations
 --------------------------------------------
@@ -540,6 +644,31 @@ skip state changes, or when caches are cleared or reloaded. Use it to invalidate
 prepared selections. Protocol records are separate from v1 JSON import/export.
 Existing ``autotune()`` controls can be nested as specified by v2; they do not
 import or export protocol records.
+
+Cake Backends as Autotuning Candidates
+--------------------------------------
+
+Some GEMM APIs append their Cake backend as the **last** runner of the
+``backend="auto"`` candidate list: ``bmm_bf16``, ``mm_nvfp4_svdquant`` (SM100/SM103)
+and the per-token-alpha path of ``mm_fp4``. The Cake runner is offered only for
+inputs it serves. Being last, it never changes the untuned default or a cache-miss
+fallback (``runners[0]``, tactic ``-1``); under ``flashinfer.autotune()`` it is
+measured with the other runners and is used only when it is the fastest.
+Tuning under an autotune process group
+(:func:`flashinfer.autotuner.set_autotune_process_group`) does not measure Cake:
+every rank of the group must list the same runners, and Cake is offered per
+rank-local operands. Outside
+tuning, the Cake runner is listed only while the autotuner can select it: it holds
+a Cake result tuned in this process or loaded from a cache file, or an
+``autotune_v2`` store is active (``AutoTuner.may_select_runner_class``). Untuned
+calls therefore keep the runner list and host cost of the other backends. Explicit
+``backend="cake"`` is unchanged. The per-token ``mm_fp4`` Cake backend is
+experimental and additionally needs ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``.
+To remove all automatic Cake candidates, set:
+
+.. code-block:: bash
+
+    export FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1
 
 cuTile Autotuning
 -----------------

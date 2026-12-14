@@ -252,6 +252,22 @@ std::vector<int64_t> prioritizePredefinedConfigs(
   return prioritizedIndices;
 }
 
+static inline bool skipQuirks(BatchedGemmConfig const& config) {
+  // Skip kernels that are known to hang/crash (mirrors TensorRT-LLM KernelRunner.cpp).
+  auto const& options = config.mOptions;
+
+  // BatchM 2CTA m256 kernel hangs randomly.
+  bool const hang_c2x1_bM = options.mTileM == 128 && options.mClusterDimX == 2 &&
+                            options.mClusterDimY == 1 && options.mClusterDimZ == 1 &&
+                            !options.mTransposeMmaOutput;
+
+  // Static scheduler + TmaOobOpt + TileN=64 hangs on Blackwell MoE cubins.
+  bool const hang_schedS_tmaOob_tileN64 = options.mTileScheduler == TileScheduler::Static &&
+                                          options.mUseTmaOobOpt && options.mTileN == 64;
+
+  return hang_c2x1_bM || hang_schedS_tmaOob_tileN64;
+}
+
 TrtllmGenBatchedGemmRunner::TrtllmGenBatchedGemmRunner(
     TrtllmGenBatchedGemmRunnerOptions const& options_)
     : mOptions(options_) {
@@ -265,6 +281,10 @@ TrtllmGenBatchedGemmRunner::TrtllmGenBatchedGemmRunner(
   for (size_t i = 0; i < bmm.getNumBatchedGemmConfigs(); ++i) {
     auto const config = configs[i];
     auto const options = config.mOptions;
+    if (skipQuirks(config)) continue;
+    // The host runner does not wire multicast completion barrier pointers; reject any cubin
+    // that enables C multicast instead of launching with null barriers.
+    if (options.mUseCMultiCast) continue;
     auto const tileSize = mOptions.transposeMmaOutput ? options.mTileN : options.mTileM;
     // When we include low-latency kernels we can set transposeMmaOutput via constructor
     if (options.mDtypeA == mOptions.dtypeA && options.mDtypeB == mOptions.dtypeB &&
@@ -427,7 +447,8 @@ void TrtllmGenBatchedGemmRunner::run(
     int32_t const* totalNumPaddedTokens, int32_t const* ctaIdxXyToBatchIdx,
     int32_t const* ctaIdxXyToMnLimit, int32_t const* numNonExitingCtas,
     int32_t const* permutedIdxToBiasRowIdx, void* workspace, CUstream stream, int device,
-    int32_t configIndex, bool enable_pdl, int32_t validM, int32_t validN, int32_t validK) {
+    int32_t configIndex, bool enable_pdl, int32_t validM, int32_t validN, int32_t validK,
+    TrtllmGenBatchedGemmPartition const& partition) {
   auto bmm = BatchedGemmInterface();
 
   BatchedGemmData gemmData{};
@@ -492,6 +513,10 @@ void TrtllmGenBatchedGemmRunner::run(
     FLASHINFER_CHECK(numTokens > 0, "Batched GEMM with routeAct requires numTokens > 0");
   }
 
+  if (mOptions.eltwiseActType == EltwiseActType::ClampedRelu2) {
+    FLASHINFER_CHECK(ptrClampLimit, "ClampedRelu2 requires a device clamp-limit buffer");
+  }
+
   // Dims
   gemmData.mProblemDimensions.mNumBatches = numBatches;
   gemmData.mProblemDimensions.mNumTokens = numTokens;
@@ -543,9 +568,19 @@ void TrtllmGenBatchedGemmRunner::run(
   // Outputs
   gemmData.mOutputBuffers.mPtrC = c;
   gemmData.mOutputBuffers.mPtrSfC = outSfC;
+  // A non-zero row width makes the kernel store its columns at mColumnOffsetC of a wider buffer;
+  // the interface rejects slices the config cannot store (see supportsPartition).
+  gemmData.mOutputBuffers.mRowWidthC = partition.outputRowWidth;
+  gemmData.mOutputBuffers.mColumnOffsetC = partition.outputColumnOffset;
 
   int32_t multiProcessorCount;
   cudaDeviceGetAttribute(&multiProcessorCount, cudaDevAttrMultiProcessorCount, device);
+  if (partition.smCount > 0) {
+    FLASHINFER_CHECK(partition.smCount <= multiProcessorCount, "Partition SM count ",
+                     partition.smCount, " exceeds the device's ", multiProcessorCount, " SMs");
+    // Persistent kernels size their grid from this count; a domain stream only has its own SMs.
+    multiProcessorCount = partition.smCount;
+  }
 
   // Resolve valid dimensions in the caller's logical m/n/k space, then remap M/N into the
   // internal coordinate space used above when transposeMmaOutput swaps m and n.
@@ -654,6 +689,13 @@ std::vector<int64_t> TrtllmGenBatchedGemmRunner::getValidConfigIndices(
   int32_t multiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
 
   BatchedGemmData gemmData{};
+  // The pinned TRTLLM-Gen validator checks pointer presence even for shape-only queries.
+  // This host placeholder is never dereferenced or passed to a kernel; run() checks the
+  // real clamp pointer. Remove when upstream supports shape-only ClampedRelu2 validation.
+  float const clampLimitPlaceholder = 1.0f;
+  if (mOptions.eltwiseActType == EltwiseActType::ClampedRelu2) {
+    gemmData.mInputBuffers.mPtrClampLimit = &clampLimitPlaceholder;
+  }
   // Dims
   gemmData.mProblemDimensions.mNumBatches = numBatches;
   gemmData.mProblemDimensions.mNumTokens = numTokens;
@@ -810,6 +852,11 @@ bool TrtllmGenBatchedGemmRunner::isValidConfigIndex(int32_t configIndex, int32_t
   auto const configs = bmm.getBatchedGemmConfigs();
 
   BatchedGemmData gemmData{};
+  // Match getValidConfigIndices: this shape-only placeholder is never dereferenced or launched.
+  float const clampLimitPlaceholder = 1.0f;
+  if (mOptions.eltwiseActType == EltwiseActType::ClampedRelu2) {
+    gemmData.mInputBuffers.mPtrClampLimit = &clampLimitPlaceholder;
+  }
   // Dims
   gemmData.mProblemDimensions.mNumBatches = numBatches;
   gemmData.mProblemDimensions.mNumTokens = numTokens;
@@ -834,6 +881,20 @@ bool TrtllmGenBatchedGemmRunner::isValidConfigIndex(int32_t configIndex, int32_t
   auto const& config = configs[configIndex];
 
   return bmm.isValidConfig(config, gemmData);
+}
+
+bool TrtllmGenBatchedGemmRunner::supportsPartition(int32_t configIndex, int32_t smCount) const {
+  auto const bmm = BatchedGemmInterface();
+  if (configIndex < 0 || configIndex >= static_cast<int32_t>(bmm.getNumBatchedGemmConfigs()) ||
+      smCount <= 0) {
+    return false;
+  }
+  auto const& options = bmm.getBatchedGemmConfigs()[configIndex].mOptions;
+  int32_t const clusterSize = options.mClusterDimX * options.mClusterDimY * options.mClusterDimZ;
+  // The same conditions setKernelParams enforces for an output slice, plus enough SMs in one
+  // domain for a cluster and for every split-K slice of it.
+  return options.mUseTmaStore && !options.mUseCMultiCast && !options.mUseDeepSeekFp8 &&
+         clusterSize <= smCount && options.mNumSlicesForSplitK <= smCount / clusterSize;
 }
 
 }  // namespace kernels

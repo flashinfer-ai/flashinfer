@@ -13,10 +13,20 @@ Tolerance is tighter than the big test (atol=2e-2 bf16) so a Gemma-specific
 regression that the loose 8e-1 check would miss still trips this one.
 """
 
-import multiprocessing as mp
-import socket
-
 import pytest
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 import torch
 import torch.distributed as dist
 
@@ -25,13 +35,13 @@ from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.norm import gemma_fused_add_rmsnorm
 
 
-def _run_gemma_worker(world_size, rank, distributed_init_port):
+def _run_gemma_worker(world_size, rank, init_method):
     """One rank of the Gemma-fusion correctness probe."""
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -147,40 +157,17 @@ def _run_gemma_worker(world_size, rank, distributed_init_port):
         dist.destroy_process_group(group=group)
 
 
-def _get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
-@pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("world_size", gpu_cases([2]))
 def test_gemma_rmsnorm_ar_fusion(world_size):
     """End-to-end Gemma RMSNorm correctness for fused AllReduce path."""
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:
         pytest.skip(f"world_size {world_size} > available GPUs {available_gpus}")
 
-    mp.set_start_method("spawn", force=True)
-    port = _get_open_port()
-    procs = []
-    for rank in range(world_size):
-        p = mp.Process(
-            target=_run_gemma_worker,
-            args=(world_size, rank, port),
-            name=f"gemma-ar-rank-{rank}",
-        )
-        p.start()
-        procs.append(p)
-
-    for i, p in enumerate(procs):
-        p.join()
-        assert p.exitcode == 0, (
-            f"Gemma AR-fusion worker rank {i} failed (exitcode={p.exitcode})"
+    with file_rendezvous() as init_method:
+        run_processes(
+            _run_gemma_worker,
+            [(world_size, rank, init_method) for rank in range(world_size)],
         )
 
 

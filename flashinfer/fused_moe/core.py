@@ -88,7 +88,7 @@ from .shared.inputs import (
     unpack_trtllm_moe_output as _unpack_trtllm_moe_output,
 )
 from .shared.validation import (
-    validate_bf16_gemm1_activation_params as _validate_bf16_gemm1_activation_params,
+    validate_bf16_gemm1_activation_params as _validate_shared_bf16_gemm1_activation_params,
 )
 
 # Aliased to avoid clashing with the CUTLASS runner class of the same name that
@@ -690,6 +690,7 @@ def _maybe_get_cached_w3_w1_permute_indices(
     cache_key = (
         "w3_w1",
         dst_w3_w1_weight.shape,
+        dst_w3_w1_weight.device,
         epilogue_tile_m,
         num_elts_per_sf,
         is_gated_act_gemm,
@@ -731,6 +732,7 @@ def get_w2_permute_indices_with_cache(
     cache_key = (
         "w2",
         dst_w2_weight.shape,
+        dst_w2_weight.device,
         epilogue_tile_m,
         num_elts_per_sf,
         is_gated_act_gemm,
@@ -1261,6 +1263,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         workspace_buffer: Optional[torch.Tensor] = None,
         # 4over6 recipe (nvfp4_4over6_code()); the default reads the env.
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
@@ -1363,6 +1366,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             input,
             token_selected_experts,
             token_final_scales,
+            num_active_tokens,
             fc1_expert_weights,
             fc1_expert_biases,
             fc2_expert_weights,
@@ -1444,6 +1448,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         workspace_buffer: Optional[torch.Tensor] = None,
         # 4over6 recipe (nvfp4_4over6_code()); the default reads the env.
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         seq_len = input.shape[0]
         hidden_size = fc2_expert_weights.shape[1]
@@ -1578,6 +1583,7 @@ def cutlass_fused_moe(
     situ_linear_beta: Optional[torch.Tensor] = None,
     backend: str = "cutlass",
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute a Mixture of Experts (MoE) layer using CUTLASS backend.
 
@@ -1606,7 +1612,11 @@ def cutlass_fused_moe(
         GEMM2 weights for each expert.
 
     output_dtype : torch.dtype
-        Desired output data type.
+        Dtype of ``output`` after finalization: ``torch.bfloat16``, ``torch.float16``, or
+        ``torch.float32`` for the finalize's fp32 accumulation without the final rounding.
+        fp32 is supported for bfloat16/float16 activations with weights of the same dtype and
+        for float8_e4m3fn activations with ``use_mxfp8_act_scaling=True``; it forces the unfused
+        finalize (see ``use_fused_finalize``) and leaves the biases in the GEMM dtype.
 
     quant_scales : List[torch.Tensor]
         Quantization scales for the operation.
@@ -1633,10 +1643,12 @@ def cutlass_fused_moe(
             - gemm2 per-local-expert residual scale, including the fixed ``2^6`` compensation
 
     fc1_expert_biases : Optional[torch.Tensor]
-        GEMM1 biases for each expert.
+        GEMM1 biases for each expert. Same dtype as the GEMM output: ``output_dtype``, except
+        under ``output_dtype=torch.float32``, where the GEMMs keep their native dtype.
 
     fc2_expert_biases : Optional[torch.Tensor]
-        GEMM2 biases for each expert.
+        GEMM2 biases for each expert. Same dtype as the GEMM output: ``output_dtype``, except
+        under ``output_dtype=torch.float32``, where the GEMMs keep their native dtype.
 
     input_sf : Optional[torch.Tensor]
         Input scaling factor for quantization.
@@ -1691,6 +1703,19 @@ def cutlass_fused_moe(
     output : Optional[torch.Tensor] = None
         The output tensor, if not provided, will be allocated internally.
 
+    num_active_tokens : Optional[torch.Tensor] = None
+        Device int32 scalar: the number of leading rows of ``input`` that hold tokens. Rows at or
+        beyond it are ignored by the expert routing (their ``token_selected_experts`` may be
+        stale) and are not written to ``output``: they keep the caller's values, and are
+        uninitialized when ``output`` is allocated internally. The finalize runs a persistent
+        grid sized by the SM count instead of one block per row. Use it when a CUDA graph is
+        captured over a fixed-size buffer whose live prefix changes from step to step. ``None``
+        treats every row as live. CUTLASS backend only: ``backend="cake"`` does not take it, and
+        it is not supported in ``min_latency_mode`` or with ``use_deepseek_fp8_block_scale``. The
+        count requires the unfused finalize:
+        ``use_fused_finalize`` resolves to False (an explicit True raises), and a pre-allocated
+        workspace must be sized with ``use_fused_finalize=False``.
+
     enable_alltoall : bool = False
         Whether to enable all-to-all communication for expert outputs. Defaults to False.
 
@@ -1742,8 +1767,10 @@ def cutlass_fused_moe(
         finalize path. When ``None`` (default) the fused path is used unless
         ``torch.are_deterministic_algorithms_enabled()`` is true, in which case the
         autotuner never offers or replays a fused-finalize GEMM2 tactic. An explicit
-        True or False always wins. The flag is part of the autotune cache key, so pass the
-        same resolved value to :func:`cutlass_fused_moe_workspace_size`.
+        True or False always wins, except that ``num_active_tokens`` and
+        ``output_dtype=torch.float32`` require the unfused finalize: ``None`` then resolves
+        to False and an explicit True raises ``ValueError``. The flag is part of the autotune
+        cache key, so pass the same resolved value to :func:`cutlass_fused_moe_workspace_size`.
 
     profile_ids : Optional[List[int]]
         Optional ``[gemm1_profile, gemm2_profile]`` override. Both values are absolute indices in
@@ -1796,6 +1823,8 @@ def cutlass_fused_moe(
 
     Raises
     ------
+    ValueError:
+        If the input, routing tensors, expert weights/biases, or output are not contiguous.
     NotImplementedError:
         If any of the following features are requested but not implemented:
             - Minimum Latency Mode
@@ -1808,8 +1837,46 @@ def cutlass_fused_moe(
         are not implemented for Blackwell architecture.
 
     """
+    # The device token count is a CUTLASS-backend contract: the Cake routes read every row.
+    if num_active_tokens is not None:
+        if backend == "cake":
+            raise ValueError(
+                "backend='cake' does not take num_active_tokens: the Cake routes "
+                "route and write every row of the input"
+            )
+        if min_latency_mode:
+            raise ValueError("num_active_tokens is not supported in min_latency_mode")
+        if use_deepseek_fp8_block_scale:
+            raise ValueError(
+                "num_active_tokens is not supported with use_deepseek_fp8_block_scale: "
+                "the block-scale grouped GEMMs need at least one local row and only an "
+                "empty expert-parallel rank is padded"
+            )
+        if num_active_tokens.numel() != 1:
+            raise ValueError(
+                "Invalid shape of num_active_tokens: expected one element, got "
+                f"{tuple(num_active_tokens.shape)}"
+            )
+        check_shape_dtype_device(
+            num_active_tokens, None, torch.int32, input.device, "num_active_tokens"
+        )
+    # A device token count or an fp32 output needs the unfused finalize: the fused GEMM2
+    # epilogue zero-fills every row of ``output`` and stores the activation dtype. The flag is
+    # part of the runner key and the autotune cache key, so it is resolved here, once.
+    unfused_finalize_required = (
+        num_active_tokens is not None or output_dtype == torch.float32
+    )
     if use_fused_finalize is None:
-        use_fused_finalize = not torch.are_deterministic_algorithms_enabled()
+        use_fused_finalize = (
+            not unfused_finalize_required
+            and not torch.are_deterministic_algorithms_enabled()
+        )
+    elif use_fused_finalize and unfused_finalize_required:
+        raise ValueError(
+            "use_fused_finalize=True cannot be combined with num_active_tokens or "
+            "output_dtype=torch.float32: the fused finalize epilogue zero-fills every "
+            "row of the output and stores the activation dtype"
+        )
     # Reject an unhonorable pinned recipe before any device work. The NVFP4
     # test mirrors the binding's isNvfp4Quant() plus the W4A16 flag.
     is_nvfp4 = (
@@ -1837,6 +1904,19 @@ def cutlass_fused_moe(
         return _cake_situ_fused_moe(locals())
     if backend != "cutlass":
         raise ValueError(f"unsupported fused MoE backend: {backend!r}")
+    # Reject packed-layout violations before autotuning can read the operands.
+    for name, tensor in (
+        ("input", input),
+        ("token_selected_experts", token_selected_experts),
+        ("token_final_scales", token_final_scales),
+        ("fc1_expert_weights", fc1_expert_weights),
+        ("fc2_expert_weights", fc2_expert_weights),
+        ("fc1_expert_biases", fc1_expert_biases),
+        ("fc2_expert_biases", fc2_expert_biases),
+        ("output", output),
+    ):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
     major, minor = get_compute_capability(input.device)
     if int(activation_type) == int(ActivationType.ClampedRelu2):
         if clamped_relu2_limit is None:
@@ -1961,6 +2041,7 @@ def cutlass_fused_moe(
             profile_ids=profile_ids,
             workspace_buffer=workspace_buffer,
             nvfp4_4over6_code=nvfp4_4over6_code_value,
+            num_active_tokens=num_active_tokens,
         )
 
 
@@ -2016,11 +2097,14 @@ def cutlass_fused_moe_workspace_size(
     x_dtype, weight_dtype : torch.dtype
         Input and weight dtypes, used to select the kernel runner.
     output_dtype : torch.dtype, optional
-        Output dtype (default: ``torch.bfloat16``).
+        Output dtype (default: ``torch.bfloat16``). ``torch.float32`` selects the
+        unfused finalize; see :func:`cutlass_fused_moe`.
     use_fused_finalize : Optional[bool]
         Must match the value :func:`cutlass_fused_moe` resolves to. ``None``
         (default) follows the same rule: fused unless
-        ``torch.are_deterministic_algorithms_enabled()`` is true.
+        ``torch.are_deterministic_algorithms_enabled()`` is true or
+        ``output_dtype`` is ``torch.float32``. Pass ``False`` when the forward
+        call will use ``num_active_tokens``, which also selects the unfused finalize.
     device : torch.device, optional
         CUDA device on which the workspace will be used. Defaults to the
         current CUDA device.
@@ -2035,7 +2119,14 @@ def cutlass_fused_moe_workspace_size(
         only. It requires BF16/uint8, TP8, SiTU and the documented fixed geometry.
     """
     if use_fused_finalize is None:
-        use_fused_finalize = not torch.are_deterministic_algorithms_enabled()
+        use_fused_finalize = (
+            output_dtype != torch.float32
+            and not torch.are_deterministic_algorithms_enabled()
+        )
+    elif use_fused_finalize and output_dtype == torch.float32:
+        raise ValueError(
+            "use_fused_finalize=True cannot be combined with output_dtype=torch.float32"
+        )
     if backend == "cake":
         from .cake_kimi_k3_situ import _cake_situ_workspace_size
 
@@ -2433,6 +2524,7 @@ def _build_trtllm_moe_namespace(module):
         gemm1_clamp_limit: Optional[torch.Tensor] = None,
         output: Optional[torch.Tensor] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         assert routing_logits is not None or topk_ids is not None, (
             "either routing_logits or topk_ids must be provided"
@@ -2457,10 +2549,15 @@ def _build_trtllm_moe_namespace(module):
                 num_tokens, hidden_size, do_finalize, hidden_states.device
             )
         elif do_finalize:
+            # bf16 is the kernel's native output; fp32 is converted on the finalize store.
+            if output.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"output must be bfloat16 or float32, got {output.dtype}"
+                )
             check_shape_dtype_device(
                 output,
                 (num_tokens, hidden_size),
-                torch.bfloat16,
+                output.dtype,
                 hidden_states.device,
                 "output",
             )
@@ -2536,6 +2633,7 @@ def _build_trtllm_moe_namespace(module):
             "activation_type": activation_type,
             "norm_topk_prob": norm_topk_prob,
             "routing_replay_out": routing_replay_out,
+            "num_active_tokens": num_active_tokens,
         }
         _, tactic = tuner.choose_one(
             "flashinfer::trtllm_bf16_moe",
@@ -2584,6 +2682,7 @@ def _build_trtllm_moe_namespace(module):
                 False,
                 workspace_buffer,
                 False,  # query_workspace_size
+                num_active_tokens,
             )
             # Reconstruct the established public result independently of DA plan mode.
             return _unpack_trtllm_moe_output(
@@ -2600,6 +2699,8 @@ def _build_trtllm_moe_namespace(module):
         # output format. A LoRA call returns body-specific intermediate buffers whose pointers
         # cannot vary behind one public graph output, so it retains the ordinary multi-output ABI.
         # TODO(da-moe): Prepare graph-stable LoRA auxiliary outputs before admitting this ABI.
+        # The DA metadata kernels count every row, so a device token count keeps the call on the
+        # ordinary path, whose routing and finalize honour it.
         da_eligible = (
             routing_mode
             in (
@@ -2609,6 +2710,7 @@ def _build_trtllm_moe_namespace(module):
             and topk_ids is not None
             and do_finalize
             and gemm1_lora_delta is None
+            and num_active_tokens is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
@@ -2677,9 +2779,10 @@ def _build_trtllm_moe_namespace(module):
         gemm1_clamp_limit: Optional[torch.Tensor] = None,
         output: Optional[torch.Tensor] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         # Acknowledge the declared mutation-only argument without reading device data in fake mode.
-        _ = routing_replay_out
+        _ = routing_replay_out, num_active_tokens
         return _fake_trtllm_moe_output(
             hidden_states,
             hidden_size=hidden_states.shape[1],
@@ -3467,6 +3570,7 @@ def _build_trtllm_moe_namespace(module):
         valid_hidden_size: Optional[int] = None,
         valid_intermediate_size: Optional[int] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         # Determine routing mode: compute from logits or use pre-computed
         if routing_logits is None:
@@ -3502,10 +3606,15 @@ def _build_trtllm_moe_namespace(module):
                 num_tokens, output_width, do_finalize, hidden_states.device
             )
         elif do_finalize:
+            # bf16 is the kernel's native output; fp32 is converted on the finalize store.
+            if output.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"output must be bfloat16 or float32, got {output.dtype}"
+                )
             check_shape_dtype_device(
                 output,
                 None,
-                torch.bfloat16,
+                output.dtype,
                 hidden_states.device,
                 "output",
             )
@@ -3629,6 +3738,7 @@ def _build_trtllm_moe_namespace(module):
             "routing_replay_out": routing_replay_out,
             "valid_hidden_size": valid_hidden_size,
             "valid_intermediate_size": valid_intermediate_size,
+            "num_active_tokens": num_active_tokens,
         }
         _, tactic = tuner.choose_one(
             "flashinfer::trtllm_fp8_block_scale_moe",
@@ -3687,6 +3797,7 @@ def _build_trtllm_moe_namespace(module):
                 valid_intermediate_size,
                 workspace_buffer,
                 False,  # query_workspace_size
+                num_active_tokens,
             )
             # Reconstruct the public result without exposing dtype-specific body workspaces.
             return _unpack_trtllm_moe_output(
@@ -3703,6 +3814,8 @@ def _build_trtllm_moe_namespace(module):
         # output format. Generic block-scale DA also needs precomputed routing, excludes fused
         # shared experts, and retains LoRA on the ordinary body-specific multi-output ABI.
         # TODO(da-moe): Prepare graph-stable LoRA auxiliary outputs before admitting this ABI.
+        # The DA metadata kernels count every row, so a device token count keeps the call on the
+        # ordinary path, whose routing, activation and finalize honour it.
         da_eligible = (
             routing_mode
             in (
@@ -3713,6 +3826,7 @@ def _build_trtllm_moe_namespace(module):
             and do_finalize
             and gemm1_lora_delta is None
             and _nfse == 0
+            and num_active_tokens is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
@@ -3790,9 +3904,10 @@ def _build_trtllm_moe_namespace(module):
         valid_hidden_size: Optional[int] = None,
         valid_intermediate_size: Optional[int] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         # Acknowledge mutation-only and fallback-only controls without executing the native op.
-        _ = routing_replay_out, valid_intermediate_size
+        _ = routing_replay_out, valid_intermediate_size, num_active_tokens
         # GEMM2 computes roundUp(valid_hidden_size, 128) columns, but finalize hands
         # back only the leading valid_hidden_size of them -- mirror the eager op so
         # torch.compile sees the same output shape.
@@ -3817,9 +3932,190 @@ def _build_trtllm_moe_namespace(module):
             num_fused_shared_experts=num_fused_shared_experts,
         )
 
+    def _fp4_moe_runner_and_tuning_config(
+        moe_inputs: MoeRunnerInputs,
+        *,
+        routing_input_mode: int,
+        gemm1_weights: torch.Tensor,
+        gemm1_weights_scale: torch.Tensor,
+        num_experts: int,
+        top_k: int,
+        num_fused_shared_experts: int,
+        intermediate_size: int,
+        num_local_experts: int,
+        activation_type: int,
+        tune_max_num_tokens: int,
+        valid_hidden_size: Optional[int],
+        hidden_states_scale_layout: Optional[int],
+        nvfp4_4over6_code: int,
+        localized_sm_count: int,
+    ) -> Tuple["TrtllmMoERunner", TuningConfig]:
+        """The FP4 runner and tuning config: with the inputs, they key the call's tactic."""
+        hidden_states = moe_inputs.hidden_states
+        hidden_states_scale = moe_inputs.hidden_states_scale
+        hidden_size = hidden_states.shape[-1]
+        if hidden_states.dtype == torch.uint8:
+            hidden_size = hidden_size * 2
+        moe_runner = TrtllmMoERunner(
+            moe_op,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            dtype_act=deduce_trtllm_gen_tensor_dtype(
+                hidden_states, hidden_states_scale
+            ),
+            dtype_weights=deduce_trtllm_gen_tensor_dtype(
+                gemm1_weights, gemm1_weights_scale
+            ),
+            fp8_quantization_type=Fp8QuantizationType.NoneFp8,
+            hidden_size=hidden_size,
+            # GEMM2's N. hidden_size_output only narrows the GEMM when valid dims were
+            # supplied; otherwise a caller-supplied narrow output must NOT shrink N,
+            # because the FP4 weights are row-shuffled over the full hidden_size and
+            # shrinking N would reinterpret them as a scrambled subset rather than a
+            # prefix. Mirrors getGemm2OutputHiddenSize() in
+            # csrc/trtllm_fused_moe_runner.cu.
+            hidden_size_output=_infer_trtllm_moe_output_hidden_size(
+                hidden_size, valid_hidden_size
+            ),
+            intermediate_size=intermediate_size,
+            activation_type=activation_type,
+            weight_layout=WeightLayout.MajorK,
+            use_shuffled_weight=True,
+            use_per_token_scaling=moe_inputs.per_token_scale is not None,
+            num_experts=num_experts,
+            num_fused_shared_experts=num_fused_shared_experts,
+            nvfp4_4over6_code=nvfp4_4over6_code,
+            localized_sm_count=localized_sm_count,
+        )
+        tuning_config = moe_runner._make_tuning_config(
+            moe_inputs,
+            tune_max_num_tokens=tune_max_num_tokens,
+            routing_input_mode=RoutingInputMode(routing_input_mode),
+            hidden_states_scale_layout=hidden_states_scale_layout,
+            use_cold_l2_cache=True,
+            use_cuda_graph=True,
+        )
+        return moe_runner, tuning_config
+
+    def trtllm_fp4_block_scale_moe_routing_tile_n(
+        routing_input_mode: int,
+        topk_ids: torch.Tensor,
+        topk_weights: Optional[torch.Tensor],
+        hidden_states: torch.Tensor,
+        hidden_states_scale: Optional[torch.Tensor],
+        gemm1_weights: torch.Tensor,
+        gemm1_weights_scale: torch.Tensor,
+        per_token_scale: Optional[torch.Tensor],
+        num_experts: int,
+        top_k: int,
+        intermediate_size: int,
+        num_local_experts: int,
+        do_finalize: bool,
+        activation_type: int,
+        tune_max_num_tokens: int,
+        valid_hidden_size: Optional[int],
+        hidden_states_scale_layout: Optional[int],
+        nvfp4_4over6_code: int,
+        output: Optional[torch.Tensor],
+        localized_sm_count: int = 0,
+    ) -> Optional[int]:
+        num_tokens = hidden_states.shape[0]
+        hidden_size = hidden_states.shape[-1] * (
+            2 if hidden_states.dtype == torch.uint8 else 1
+        )
+        # Shape-only stand-ins for the buffers the operation allocates.
+        meta = torch.device("meta")
+        if topk_weights is None:
+            topk_weights = torch.empty(
+                num_tokens, top_k, dtype=torch.bfloat16, device=meta
+            )
+        if output is None:
+            output = _alloc_trtllm_moe_output(
+                num_tokens,
+                _trtllm_moe_output_width(hidden_size, valid_hidden_size),
+                do_finalize,
+                meta,
+            )
+        moe_inputs = MoeRunnerInputs(
+            output=output,
+            routing_logits=None,
+            topk_ids=topk_ids,
+            expert_weights=topk_weights,
+            hidden_states=hidden_states,
+            hidden_states_scale=hidden_states_scale,
+            gemm1_lora_delta=None,
+            per_token_scale=per_token_scale,
+        )
+        moe_runner, tuning_config = _fp4_moe_runner_and_tuning_config(
+            moe_inputs,
+            routing_input_mode=routing_input_mode,
+            gemm1_weights=gemm1_weights,
+            gemm1_weights_scale=gemm1_weights_scale,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_fused_shared_experts=0,
+            intermediate_size=intermediate_size,
+            num_local_experts=num_local_experts,
+            activation_type=activation_type,
+            tune_max_num_tokens=tune_max_num_tokens,
+            valid_hidden_size=valid_hidden_size,
+            hidden_states_scale_layout=hidden_states_scale_layout,
+            nvfp4_4over6_code=nvfp4_4over6_code,
+            localized_sm_count=localized_sm_count,
+        )
+        tuner = AutoTuner.get()
+        # Outside tuning mode choose_one is the call's own cache lookup; it never profiles.
+        # Held across both so another thread cannot enter autotune() in between (RLock).
+        tactic: Any = -1
+        with tuner._lock:
+            if not tuner.is_tuning_mode:
+                _, tactic = tuner.choose_one(
+                    "flashinfer::trtllm_fp4_block_scale_moe",
+                    [moe_runner],
+                    tuning_config,
+                    moe_inputs.to_list(),
+                )
+        if tactic != -1:
+            return int(tactic[0])
+        # The launch's tile fallback loads cubins in the device's context.
+        with torch.cuda.device(topk_ids.device):
+            tile_n = int(
+                moe_op.trtllm_fp4_moe_default_tile_n(
+                    int(moe_runner.dtype_act),
+                    int(moe_runner.dtype_weights),
+                    num_tokens,
+                    top_k,
+                    moe_runner.hidden_size,
+                    moe_runner.hidden_size_output,
+                    intermediate_size,
+                    num_local_experts,
+                    activation_type,
+                    moe_runner.use_per_token_scaling,
+                )
+            )
+            if localized_sm_count > 0:
+                # As the localized launch: the default tile if it can run localized, else the
+                # first tile that can.
+                tiles = [
+                    int(candidate[0])
+                    for candidate in moe_op.trtllm_get_valid_localized_moe_configs(
+                        top_k,
+                        moe_runner.hidden_size,
+                        intermediate_size,
+                        num_local_experts,
+                        num_experts,
+                        num_tokens,
+                        activation_type,
+                        localized_sm_count,
+                    )
+                ]
+                if tile_n not in tiles:
+                    tile_n = tiles[0] if tiles else -1
+        return None if tile_n == -1 else tile_n
+
     @register_custom_op(
         "flashinfer::trtllm_fp4_block_scale_moe",
-        mutates_args=("routing_replay_out", "workspace_buffer"),
+        mutates_args=("routing_replay_out", "workspace_buffer", "fc2_input_out"),
     )
     def trtllm_fp4_block_scale_moe_op(
         routing_input_mode: int,
@@ -3872,7 +4168,13 @@ def _build_trtllm_moe_namespace(module):
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         routing_metadata: Optional[List[torch.Tensor]] = None,
         routing_metadata_tile_n: int = -1,
+        localized_weights: Optional[List[torch.Tensor]] = None,
+        localized_streams: Optional[List[int]] = None,
+        localized_sm_count: int = 0,
+        fc2_input_out: Optional[List[torch.Tensor]] = None,
     ) -> List[torch.Tensor]:
+        localized_weights = list(localized_weights or [])
+        localized_streams = list(localized_streams or [])
         if routing_logits is None:
             assert topk_ids is not None, (
                 "either topk_ids or routing_logits must be provided."
@@ -3896,18 +4198,16 @@ def _build_trtllm_moe_namespace(module):
             gemm1_lora_delta is not None
             or n_fused_shared
             or workspace_buffer is not None
+            or fc2_input_out is not None
         ):
             raise ValueError(
-                "routing_metadata supports neither gemm1_lora_delta, fused shared experts "
-                "nor workspace_buffer"
+                "routing_metadata supports neither gemm1_lora_delta, fused shared experts, "
+                "workspace_buffer nor fc2_input_out"
             )
         total_experts_per_token = top_k + n_fused_shared
-        # GEMM2's N (what the FC2 weights are sized for) and the narrower
-        # caller-visible output width. They differ exactly when valid_hidden_size
+        # The caller-visible output width; GEMM2's N is set in
+        # _fp4_moe_runner_and_tuning_config. They differ exactly when valid_hidden_size
         # is not 128-aligned; matching TRT-LLM, the caller sees valid_hidden_size.
-        output_hidden_size = _infer_trtllm_moe_output_hidden_size(
-            hidden_size, valid_hidden_size
-        )
         output_width = _trtllm_moe_output_width(hidden_size, valid_hidden_size)
         _check_valid_hidden_size_supports_finalize(
             valid_hidden_size, do_finalize, hidden_size
@@ -3962,36 +4262,6 @@ def _build_trtllm_moe_namespace(module):
                 )
 
         tuner = AutoTuner.get()
-        dtype_act = deduce_trtllm_gen_tensor_dtype(hidden_states, hidden_states_scale)
-        dtype_weights = deduce_trtllm_gen_tensor_dtype(
-            gemm1_weights, gemm1_weights_scale
-        )
-        moe_runner = TrtllmMoERunner(
-            moe_op,
-            top_k=top_k,
-            num_local_experts=num_local_experts,
-            dtype_act=dtype_act,
-            dtype_weights=dtype_weights,
-            fp8_quantization_type=Fp8QuantizationType.NoneFp8,
-            hidden_size=hidden_size,
-            # GEMM2's N. hidden_size_output only narrows the GEMM when valid dims were
-            # supplied; otherwise a caller-supplied narrow output must NOT shrink N,
-            # because the FP4 weights are row-shuffled over the full hidden_size and
-            # shrinking N would reinterpret them as a scrambled subset rather than a
-            # prefix. Mirrors getGemm2OutputHiddenSize() in
-            # csrc/trtllm_fused_moe_runner.cu.
-            hidden_size_output=(
-                output_hidden_size if valid_hidden_size is not None else hidden_size
-            ),
-            intermediate_size=intermediate_size,
-            activation_type=activation_type,
-            weight_layout=WeightLayout.MajorK,
-            use_shuffled_weight=True,
-            use_per_token_scaling=per_token_scale is not None,
-            num_experts=num_experts,
-            num_fused_shared_experts=n_fused_shared,
-            nvfp4_4over6_code=nvfp4_4over6_code,
-        )
         moe_inputs = MoeRunnerInputs(
             output=output,
             routing_logits=routing_logits,
@@ -4002,13 +4272,22 @@ def _build_trtllm_moe_namespace(module):
             gemm1_lora_delta=gemm1_lora_delta,
             per_token_scale=per_token_scale,
         )
-        tuning_config = moe_runner._make_tuning_config(
+        moe_runner, tuning_config = _fp4_moe_runner_and_tuning_config(
             moe_inputs,
+            routing_input_mode=routing_input_mode,
+            gemm1_weights=gemm1_weights,
+            gemm1_weights_scale=gemm1_weights_scale,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_fused_shared_experts=n_fused_shared,
+            intermediate_size=intermediate_size,
+            num_local_experts=num_local_experts,
+            activation_type=activation_type,
             tune_max_num_tokens=tune_max_num_tokens,
-            routing_input_mode=RoutingInputMode(routing_input_mode),
+            valid_hidden_size=valid_hidden_size,
             hidden_states_scale_layout=hidden_states_scale_layout,
-            use_cold_l2_cache=True,
-            use_cuda_graph=True,
+            nvfp4_4over6_code=nvfp4_4over6_code,
+            localized_sm_count=localized_sm_count if localized_weights else 0,
         )
 
         runner_kwargs = {
@@ -4041,7 +4320,13 @@ def _build_trtllm_moe_namespace(module):
             "routing_replay_out": routing_replay_out,
             "valid_hidden_size": valid_hidden_size,
             "valid_intermediate_size": valid_intermediate_size,
+            "localized_weights": localized_weights,
+            "localized_streams": localized_streams,
         }
+        # fc2_input_out is deliberately not in runner_kwargs: profiling must not
+        # capture (its batches can exceed the caller's rows, and the copy would be
+        # timed into every tactic). TrtllmMoERunner.forward() honors the argument,
+        # so a path that launches through it has to pass it explicitly.
         _, tactic = tuner.choose_one(
             "flashinfer::trtllm_fp4_block_scale_moe",
             [moe_runner],
@@ -4112,6 +4397,10 @@ def _build_trtllm_moe_namespace(module):
                 workspace_buffer,
                 False,  # query_workspace_size
                 nvfp4_4over6_code,
+                localized_weights,
+                localized_streams,
+                localized_sm_count if localized_weights else 0,
+                [] if fc2_input_out is None else list(fc2_input_out),
             )
             # FP4 always borrows the caller's topk_weights buffer (the launcher has
             # no allocate branch), so it is always the source for expert_weights.
@@ -4139,7 +4428,10 @@ def _build_trtllm_moe_namespace(module):
             and do_finalize
             and gemm1_lora_delta is None
             and num_fused_shared_experts == 0
+            and fc2_input_out is None
             and 0 < num_experts <= DA_MAX_EXPERTS
+            # The distribution-aware body runs the non-localized GEMMs.
+            and not localized_weights
         )
         if not da_eligible:
             return run_selected_tactic(tactic)
@@ -4226,11 +4518,17 @@ def _build_trtllm_moe_namespace(module):
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         routing_metadata: Optional[List[torch.Tensor]] = None,
         routing_metadata_tile_n: int = -1,
+        localized_weights: Optional[List[torch.Tensor]] = None,
+        localized_streams: Optional[List[int]] = None,
+        localized_sm_count: int = 0,
+        fc2_input_out: Optional[List[torch.Tensor]] = None,
     ):
         # Acknowledge mutation-only and fallback-only controls without executing the native op.
         _ = routing_replay_out, valid_intermediate_size
         _ = hidden_states_scale_layout, nvfp4_4over6_code
         _ = routing_metadata, routing_metadata_tile_n
+        _ = localized_weights, localized_streams, localized_sm_count
+        _ = fc2_input_out
         # Derive the padded hidden size exactly as the eager op does (NVFP4
         # activations arrive uint8-packed, two values per byte); GEMM2 then computes
         # roundUp(valid_hidden_size, 128) columns while finalize hands back only the
@@ -4603,6 +4901,9 @@ def _build_trtllm_moe_namespace(module):
         trtllm_fp8_per_channel_scale_moe=trtllm_fp8_per_channel_scale_moe_op,
         trtllm_fp8_block_scale_moe=trtllm_fp8_block_scale_moe_op,
         trtllm_fp4_block_scale_moe=trtllm_fp4_block_scale_moe_op,
+        trtllm_fp4_block_scale_moe_routing_tile_n=(
+            trtllm_fp4_block_scale_moe_routing_tile_n
+        ),
         trtllm_mxint4_block_scale_moe=trtllm_mxint4_block_scale_moe_op,
         allocate_routing_metadata_multi_tile=(
             moe_op.trtllm_moe_allocate_routing_metadata_multi_tile
@@ -4721,6 +5022,62 @@ def trtllm_moe_allocate_routing_metadata(
         routing_input_mode=routing_input_mode,
         topk_weights=topk_weights,
     ).slots[0]
+
+
+def trtllm_fp4_block_scale_moe_routing_tile_n(
+    topk_ids: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    hidden_states: torch.Tensor,
+    hidden_states_scale: Optional[torch.Tensor],
+    gemm1_weights: torch.Tensor,
+    gemm1_weights_scale: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    local_num_experts: int,
+    *,
+    do_finalize: bool = True,
+    activation_type: int = ActivationType.Swiglu.value,
+    per_token_scale: Optional[torch.Tensor] = None,
+    tune_max_num_tokens: int = 8192,
+    valid_hidden_size: Optional[int] = None,
+    hidden_states_scale_layout: Optional[SfLayout] = None,
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    output: Optional[torch.Tensor] = None,
+    localized_sm_count: Optional[int] = None,
+) -> Optional[int]:
+    """The tile_N :func:`trtllm_fp4_block_scale_routed_moe` runs with the same arguments:
+    the autotuned tile if the tactic cache has one, else the default tile after the call's
+    tile fallback. ``None`` when no tile can run, so route inside the call instead.
+    Pass the call's ``localized_sm_count`` when it runs localized.
+
+    It only looks the cache up (inside a tuning context it returns the default tile,
+    so tune the call without ``routing_metadata``). Only the shapes and dtypes of the
+    activation tensors and ``output`` are read, so they may be ``meta`` tensors; pass the
+    call's ``output`` when it is narrower than the default, since its width keys the cache.
+    """
+    topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
+    return get_trtllm_moe_sm100_module().trtllm_fp4_block_scale_moe_routing_tile_n(
+        int(routing_mode),
+        topk_ids_tensor,
+        topk_weights,
+        hidden_states,
+        hidden_states_scale,
+        gemm1_weights,
+        gemm1_weights_scale,
+        per_token_scale,
+        num_experts,
+        top_k,
+        intermediate_size,
+        local_num_experts,
+        do_finalize,
+        activation_type,
+        tune_max_num_tokens,
+        valid_hidden_size,
+        hidden_states_scale_layout,
+        _trtllm_fp4_nvfp4_4over6_code(nvfp4_4over6, per_token_scale, hidden_states),
+        output,
+        localized_sm_count or 0,
+    )
 
 
 def populate_trtllm_moe_routing_metadata_(
@@ -5146,6 +5503,45 @@ def _validate_routing_replay_out(
         raise ValueError("routing_replay_out must be contiguous (packed row-major)")
 
 
+# GEMM1 K alignment the NVFP4 kernels need; see pad_trtllm_moe_weights.
+_TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT = 256
+
+
+def _validate_fp4_nvfp4_hidden_size(
+    hidden_states: torch.Tensor,
+    hidden_states_scale: Optional[torch.Tensor],
+) -> None:
+    """Reject an NVFP4 GEMM1 K that is not a multiple of 256.
+
+    With NVFP4 activations the trtllm-gen FP4 MoE accepts a ``hidden_size``
+    that is 128- but not 256-aligned (e.g. Nemotron Nano's 2688) and silently
+    returns wrong output, NaN included, with static and per-token scales alike
+    (#9333).  ``hidden_size`` here is what the kernel sees, i.e. the padded
+    width; a caller with such a model pads to a multiple of 256
+    (:func:`pad_trtllm_moe_weights` plus zero-padded activations) and passes the
+    real width as ``valid_hidden_size``.  Other activations (BF16, MxFP8,
+    MxFP4) are not checked here.
+    """
+    if hidden_states.dtype != torch.uint8 or hidden_states_scale is None:
+        return
+    # Same deduction the launcher uses to pick the activation type.
+    if (
+        deduce_trtllm_gen_tensor_dtype(hidden_states, hidden_states_scale)
+        != DtypeTrtllmGen.E2m1
+    ):
+        return
+    hidden_size = hidden_states.shape[-1] * 2  # packed FP4: two elements per byte
+    if hidden_size % _TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT:
+        raise ValueError(
+            "NVFP4 hidden_states require hidden_size to be a multiple of "
+            f"{_TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT}, got {hidden_size}; otherwise the "
+            "kernel returns wrong results without an error. Pad the weights "
+            "(pad_trtllm_moe_weights) and activations to a multiple of "
+            f"{_TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT} and pass the real width as "
+            "valid_hidden_size."
+        )
+
+
 def _validate_fused_shared_experts(
     num_fused_shared_experts: Optional[int],
     local_expert_offset: int,
@@ -5194,6 +5590,58 @@ def _validate_fp8_per_tensor_step_limit(
     )
 
 
+def _validate_clamped_relu2_params(
+    gemm1_alpha: Optional[torch.Tensor],
+    gemm1_beta: Optional[torch.Tensor],
+    gemm1_clamp_limit: Optional[torch.Tensor],
+) -> None:
+    if gemm1_alpha is not None or gemm1_beta is not None:
+        raise ValueError("ClampedRelu2 accepts gemm1_clamp_limit only.")
+    if gemm1_clamp_limit is None:
+        raise ValueError("ClampedRelu2 requires gemm1_clamp_limit.")
+    if (
+        gemm1_clamp_limit.dtype != torch.float32
+        or gemm1_clamp_limit.ndim != 1
+        or not gemm1_clamp_limit.is_cuda
+        or not gemm1_clamp_limit.is_contiguous()
+    ):
+        raise ValueError(
+            "ClampedRelu2 gemm1_clamp_limit must be a contiguous 1D CUDA "
+            "float32 tensor, with one positive finite scale per local expert."
+        )
+    # Do not read device values here: this validation also runs during capture.
+    # C++ checks the expert count and device; positive finite values are the
+    # caller's responsibility.
+
+
+def _validate_bf16_gemm1_activation_params(
+    activation_type: int,
+    gemm1_alpha: Optional[torch.Tensor],
+    gemm1_beta: Optional[torch.Tensor],
+    gemm1_clamp_limit: Optional[torch.Tensor],
+    local_num_experts: int,
+    device: torch.device,
+) -> None:
+    if int(activation_type) == int(ActivationType.ClampedRelu2):
+        _validate_clamped_relu2_params(gemm1_alpha, gemm1_beta, gemm1_clamp_limit)
+        check_shape_dtype_device(
+            gemm1_clamp_limit,
+            (local_num_experts,),
+            torch.float32,
+            device,
+            "gemm1_clamp_limit",
+        )
+        return
+    _validate_shared_bf16_gemm1_activation_params(
+        activation_type,
+        gemm1_alpha,
+        gemm1_beta,
+        gemm1_clamp_limit,
+        local_num_experts,
+        device,
+    )
+
+
 def _validate_fp8_block_scale_gemm1_activation_params(
     fp8_quantization_type: Fp8QuantizationType,
     activation_type: int,
@@ -5201,6 +5649,11 @@ def _validate_fp8_block_scale_gemm1_activation_params(
     gemm1_beta: Optional[torch.Tensor],
     gemm1_clamp_limit: Optional[torch.Tensor],
 ) -> None:
+    if int(activation_type) == int(ActivationType.ClampedRelu2):
+        if Fp8QuantizationType(fp8_quantization_type) != Fp8QuantizationType.MxFp8:
+            raise ValueError("TRTLLM ClampedRelu2 requires MXFP8.")
+        _validate_clamped_relu2_params(gemm1_alpha, gemm1_beta, gemm1_clamp_limit)
+        return
     if int(activation_type) == int(ActivationType.SwigluStep):
         if Fp8QuantizationType(fp8_quantization_type) != Fp8QuantizationType.MxFp8:
             raise ValueError("SwigluStep requires the fused MxFp8 GEMM1 epilogue.")
@@ -5225,6 +5678,22 @@ def _validate_fp8_block_scale_gemm1_activation_params(
             "gemm1_alpha, gemm1_beta, and gemm1_clamp_limit are only supported "
             "for ActivationType.Swiglu."
         )
+
+
+def _check_num_active_tokens(
+    num_active_tokens: Optional[torch.Tensor], device: torch.device
+) -> None:
+    """Validate the optional device token count: one int32 element on ``device``."""
+    if num_active_tokens is None:
+        return
+    if num_active_tokens.numel() != 1:
+        raise ValueError(
+            "Invalid shape of num_active_tokens: expected one element, got "
+            f"{tuple(num_active_tokens.shape)}"
+        )
+    check_shape_dtype_device(
+        num_active_tokens, None, torch.int32, device, "num_active_tokens"
+    )
 
 
 @flashinfer_api(trace=trtllm_bf16_moe_trace)
@@ -5256,6 +5725,7 @@ def trtllm_bf16_moe(
     gemm1_clamp_limit: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""BF16 MoE operation with autotuning support.
 
@@ -5327,6 +5797,12 @@ def trtllm_bf16_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5351,6 +5827,7 @@ def trtllm_bf16_moe(
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu;
         ``6`` Relu2 (non-gated); ``7`` SwigluStep.
+        ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
     routing_replay_out : Optional[torch.Tensor]
@@ -5381,6 +5858,11 @@ def trtllm_bf16_moe(
         With ``SwigluStep``, clamps ``X1`` to ``[-limit, limit]`` and
         ``silu(X2)`` from above.  ``None`` uses a physical limit of ``7``.
         BF16 uses physical and raw accumulator units interchangeably.
+        With ``ClampedRelu2``, required: contiguous CUDA float32 positive finite
+        scales ``s``, one per local expert. FC1 applies
+        ``(s * tanh(relu(x) / s)) ** 2`` before conversion to BF16.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent.
+        Scale values are a caller contract; no host readback.
         A trainer-side SwiGLU given as a clamp value ``v`` (linear half
         clamped to ``[-v, v]``, gate capped at ``v``) and a linear offset
         ``o`` (``act(gate) * (linear + o)``), such as Megatron-Core's
@@ -5388,8 +5870,10 @@ def trtllm_bf16_moe(
         ``gemm1_clamp_limit=v``, ``gemm1_beta=o`` and ``gemm1_alpha=None``
         (``1.0``) with ``ActivationType.Swiglu``.
     output : Optional[torch.Tensor]
-        Optional in-place output tensor of shape ``[seq_len, hidden_size]``.
-        Allocated internally when ``None`` (default).
+        Optional in-place output tensor of shape ``[seq_len, hidden_size]``,
+        ``bfloat16`` or ``float32``. A ``float32`` output receives the finalize's
+        fp32 accumulation without the final rounding. Allocated internally as
+        ``bfloat16`` when ``None`` (default).
 
     workspace_buffer : Optional[torch.Tensor]
         Caller-owned 1-D ``uint8`` CUDA buffer of at least
@@ -5401,6 +5885,16 @@ def trtllm_bf16_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_active_tokens : Optional[torch.Tensor]
+        Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
+        tokens. The routing and finalize kernels skip the rows at or beyond it (their
+        routing logits may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
+        ``None`` treats every row as live. A bounded call takes the ordinary path: the
+        distribution-aware mode counts every row and stays off.
+
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -5419,6 +5913,7 @@ def trtllm_bf16_moe(
         local_num_experts,
         hidden_states.device,
     )
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_bf16_moe(
         RoutingInputMode.FromLogits,
         routing_logits,
@@ -5451,6 +5946,7 @@ def trtllm_bf16_moe(
         gemm1_clamp_limit,
         output,
         workspace_buffer=workspace_buffer,
+        num_active_tokens=num_active_tokens,
     )
 
     if do_finalize:
@@ -5500,6 +5996,7 @@ def trtllm_bf16_routed_moe(
     gemm1_clamp_limit: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, List[torch.Tensor]]:
     r"""Pre-routed BF16 MoE operation with autotuning support.
 
@@ -5569,6 +6066,12 @@ def trtllm_bf16_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5594,6 +6097,7 @@ def trtllm_bf16_routed_moe(
         Maximum number of tokens for autotuning (default ``8192``).
     activation_type : int
         Activation type (default ``3`` — Swiglu). ``7`` selects SwigluStep.
+        ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column
@@ -5624,6 +6128,11 @@ def trtllm_bf16_routed_moe(
         BF16 has no global FC1 dequant scale, so raw accumulator and
         physical limits coincide. SwigluStep rejects ``gemm1_alpha`` and
         ``gemm1_beta``.
+        With ``ClampedRelu2``, required: contiguous CUDA float32 positive finite
+        scales ``s``, one per local expert. FC1 applies
+        ``(s * tanh(relu(x) / s)) ** 2`` before conversion to BF16.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent.
+        Scale values are a caller contract; no host readback.
         A trainer-side SwiGLU given as a clamp value ``v`` (linear half
         clamped to ``[-v, v]``, gate capped at ``v``) and a linear offset
         ``o`` (``act(gate) * (linear + o)``), such as Megatron-Core's
@@ -5631,8 +6140,10 @@ def trtllm_bf16_routed_moe(
         ``gemm1_clamp_limit=v``, ``gemm1_beta=o`` and ``gemm1_alpha=None``
         (``1.0``) with ``ActivationType.Swiglu``.
     output : Optional[torch.Tensor]
-        Optional in-place output tensor of shape ``[seq_len, hidden_size]``.
-        Allocated internally when ``None`` (default).
+        Optional in-place output tensor of shape ``[seq_len, hidden_size]``,
+        ``bfloat16`` or ``float32``. A ``float32`` output receives the finalize's
+        fp32 accumulation without the final rounding. Allocated internally as
+        ``bfloat16`` when ``None`` (default).
 
     workspace_buffer : Optional[torch.Tensor]
         Caller-owned 1-D ``uint8`` CUDA buffer of at least
@@ -5644,6 +6155,16 @@ def trtllm_bf16_routed_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_active_tokens : Optional[torch.Tensor]
+        Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
+        tokens. The routing and finalize kernels skip the rows at or beyond it (their
+        routing ids may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
+        ``None`` treats every row as live. A bounded call takes the ordinary path: the
+        distribution-aware mode counts every row and stays off.
+
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -5671,6 +6192,7 @@ def trtllm_bf16_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
 
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_bf16_moe(
         routing_mode,
         None,
@@ -5703,6 +6225,7 @@ def trtllm_bf16_routed_moe(
         gemm1_clamp_limit,
         output,
         workspace_buffer=workspace_buffer,
+        num_active_tokens=num_active_tokens,
     )
 
     if do_finalize and gemm1_lora_delta is None:
@@ -5807,6 +6330,12 @@ def trtllm_fp8_per_tensor_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -6373,6 +6902,8 @@ def trtllm_fp8_block_scale_moe(
     gemm1_bias: Optional[torch.Tensor] = None,
     gemm2_bias: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_sms: Optional[int] = None,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""FP8 block-scaled MoE operation.
 
@@ -6470,7 +7001,8 @@ def trtllm_fp8_block_scale_moe(
         otherwise a ``ValueError`` is raised.
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu; ``4`` Geglu;
-        ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity.
+        ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity; ``12`` ClampedRelu2
+        (MXFP8 only; requires ``gemm1_clamp_limit``).
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
     routing_replay_out : Optional[torch.Tensor]
@@ -6499,6 +7031,13 @@ def trtllm_fp8_block_scale_moe(
         ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.
         When ``None`` (default), ``beta=0.0`` is used.
     gemm1_clamp_limit : Optional[torch.Tensor]
+        For ``ActivationType.ClampedRelu2`` (MXFP8 only), this is required:
+        a contiguous CUDA float32 tensor containing a positive finite scale
+        ``s`` for each local expert (including fused shared experts, if any).
+        FC1 applies ``(s * tanh(relu(x) / s)) ** 2`` before MXFP8 quantization.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent. Scale values are a
+        caller contract and are not read back during CUDA graph capture.
+
         Optional ``[local_num_experts]`` float32 per-expert clamp limit.
         With ``Swiglu``, supported for MxFp8 and DeepSeekFp8 and clamps
         ``X1`` to ``[-limit, limit]`` and ``X2`` from above before SiLU.
@@ -6565,6 +7104,22 @@ def trtllm_fp8_block_scale_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_sms : Optional[int]
+        Optional SM cap for the MoE GEMMs (keyword-only). When given, routes
+        MXFP8 SwiGLU decode on SM100a/SM103a through the SM-capped Cake
+        ``StaticPersistent`` FC1 + resident FC2 backend so remaining SMs stay
+        available for concurrent streams. Default ``None`` (uncapped).
+    num_active_tokens : Optional[torch.Tensor]
+        Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
+        tokens. The routing, activation and finalize kernels skip the rows at or beyond it
+        (their routing ids may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
+        ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
+        finalize write fp32 directly. A bounded call takes the ordinary path: the
+        distribution-aware mode counts every row and stays off, and ``num_sms`` cannot be
+        combined with it.
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -6590,6 +7145,53 @@ def trtllm_fp8_block_scale_moe(
         gemm1_beta,
         gemm1_clamp_limit,
     )
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
+    if num_sms is not None:
+        if num_active_tokens is not None:
+            raise ValueError(
+                "num_sms does not take num_active_tokens: the Cake MXFP8 route "
+                "routes and writes every row of the input"
+            )
+        from . import cake_mxfp8
+
+        return cake_mxfp8.cake_mxfp8_fused_moe(
+            routing_logits,
+            routing_bias,
+            hidden_states,
+            hidden_states_scale,
+            gemm1_weights,
+            gemm1_weights_scale,
+            gemm2_weights,
+            gemm2_weights_scale,
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            intermediate_size,
+            local_expert_offset,
+            local_num_experts,
+            routed_scaling_factor,
+            routing_method_type=routing_method_type,
+            use_shuffled_weight=use_shuffled_weight,
+            weight_layout=weight_layout,
+            do_finalize=do_finalize,
+            enable_pdl=enable_pdl,
+            fp8_quantization_type=fp8_quantization_type,
+            num_fused_shared_experts=num_fused_shared_experts,
+            activation_type=activation_type,
+            norm_topk_prob=norm_topk_prob,
+            routing_replay_out=routing_replay_out,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=gemm1_clamp_limit,
+            output=output,
+            valid_hidden_size=valid_hidden_size,
+            valid_intermediate_size=valid_intermediate_size,
+            gemm1_bias=gemm1_bias,
+            gemm2_bias=gemm2_bias,
+            workspace_buffer=workspace_buffer,
+            num_sms=num_sms,
+        )
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         RoutingInputMode.FromLogits,
         routing_logits,
@@ -6631,6 +7233,7 @@ def trtllm_fp8_block_scale_moe(
         valid_hidden_size,
         valid_intermediate_size,
         workspace_buffer=workspace_buffer,
+        num_active_tokens=num_active_tokens,
     )
 
     if do_finalize:
@@ -6676,6 +7279,7 @@ def trtllm_fp8_block_scale_routed_moe(
     valid_hidden_size: Optional[int] = None,
     valid_intermediate_size: Optional[int] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""Pre-routed FP8 block-scaled MoE operation.
 
@@ -6760,6 +7364,12 @@ def trtllm_fp8_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``False``).
     weight_layout : int
@@ -6793,7 +7403,8 @@ def trtllm_fp8_block_scale_routed_moe(
         FP8 quantization scheme (default ``Fp8QuantizationType.DeepSeekFp8``).
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu; ``4`` Geglu;
-        ``6`` Relu2; ``7`` SwigluStep; ``9`` Identity.
+        ``6`` Relu2; ``7`` SwigluStep; ``9`` Identity; ``12`` ClampedRelu2
+        (MXFP8 only; requires ``gemm1_clamp_limit``).
     gemm1_alpha : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 per-expert SwiGLU OA alpha
         parameter.  Supported for ``Fp8QuantizationType.MxFp8`` and
@@ -6811,6 +7422,13 @@ def trtllm_fp8_block_scale_routed_moe(
         ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.
         When ``None`` (default), ``beta=0.0`` is used.
     gemm1_clamp_limit : Optional[torch.Tensor]
+        For ``ActivationType.ClampedRelu2`` (MXFP8 only), this is required:
+        a contiguous CUDA float32 tensor containing a positive finite scale
+        ``s`` for each local expert (including fused shared experts, if any).
+        FC1 applies ``(s * tanh(relu(x) / s)) ** 2`` before MXFP8 quantization.
+        ``gemm1_alpha`` and ``gemm1_beta`` must be absent. Scale values are a
+        caller contract and are not read back during CUDA graph capture.
+
         Optional ``[local_num_experts]`` float32 per-expert clamp limit.
         With ``ActivationType.Swiglu``, supported for MxFp8 and
         DeepSeekFp8; it clamps ``X1`` to ``[-limit, limit]`` and ``X2``
@@ -6852,6 +7470,17 @@ def trtllm_fp8_block_scale_routed_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_active_tokens : Optional[torch.Tensor]
+        Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
+        tokens. The routing, activation and finalize kernels skip the rows at or beyond it
+        (their routing ids may be stale) and leave them untouched in ``output``:
+        uninitialized when ``output`` is allocated here. The finalize runs a persistent grid
+        sized by the SM count. Use it when a CUDA graph is captured over a fixed-size buffer
+        whose live prefix changes from step to step.
+        ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
+        finalize write fp32 directly. A bounded call takes the ordinary path: the
+        distribution-aware mode counts every row and stays off.
+
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -6867,6 +7496,7 @@ def trtllm_fp8_block_scale_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
 
+    _check_num_active_tokens(num_active_tokens, hidden_states.device)
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         routing_mode,
         None,  # routing_logits
@@ -6908,6 +7538,7 @@ def trtllm_fp8_block_scale_routed_moe(
         valid_hidden_size,
         valid_intermediate_size,
         workspace_buffer=workspace_buffer,
+        num_active_tokens=num_active_tokens,
     )
 
     if do_finalize and gemm1_lora_delta is None:
@@ -6942,6 +7573,150 @@ def _trtllm_fp4_nvfp4_4over6_code(
             "None to turn 4over6 off, or omit it to read the environment."
         )
     return nvfp4_4over6_code(resolved)
+
+
+_LOCALIZED_SHARD_KEYS = (
+    "gemm1_weights",
+    "gemm1_weights_scale",
+    "gemm2_weights",
+    "gemm2_weights_scale",
+)
+
+
+def _flatten_localized_moe_args(
+    localized_weights: Optional[List[Dict[str, torch.Tensor]]],
+    localized_streams: Optional[List[Any]],
+    localized_sm_count: Optional[int],
+    device: torch.device,
+) -> Tuple[List[torch.Tensor], List[int], int]:
+    """Validate the uGPU localization arguments and flatten them for the native op.
+
+    Returns the shard tensors in domain order (FC1 weights, FC1 scales, FC2 weights, FC2
+    scales per domain), the raw stream handles and the per-domain SM count; empty lists
+    and 0 when localization is off.
+    """
+    if localized_weights is None:
+        if localized_streams is not None or localized_sm_count is not None:
+            raise ValueError(
+                "localized_streams and localized_sm_count require localized_weights"
+            )
+        return [], [], 0
+    if len(localized_weights) != 2:
+        raise ValueError(
+            "localized_weights needs exactly two shards, one per locality domain, "
+            f"got {len(localized_weights)}"
+        )
+    if localized_streams is None or len(localized_streams) != len(localized_weights):
+        raise ValueError(
+            "localized_streams needs one stream per localized_weights shard"
+        )
+    if localized_sm_count is None or localized_sm_count <= 0:
+        raise ValueError(
+            "localized_sm_count must be the positive SM count of each domain stream"
+        )
+    tensors: List[torch.Tensor] = []
+    for domain, shard in enumerate(localized_weights):
+        missing = [key for key in _LOCALIZED_SHARD_KEYS if key not in shard]
+        unknown = sorted(set(shard) - set(_LOCALIZED_SHARD_KEYS))
+        if missing or unknown:
+            raise ValueError(
+                f"localized_weights[{domain}] must have exactly the keys "
+                f"{list(_LOCALIZED_SHARD_KEYS)}; missing {missing}, unknown {unknown}"
+            )
+        tensors.extend(shard[key] for key in _LOCALIZED_SHARD_KEYS)
+    handles = []
+    for stream in localized_streams:
+        stream_device = getattr(stream, "device", device)
+        if torch.device(stream_device) != device:
+            raise ValueError(
+                f"localized_streams must be on {device}, got a stream on {stream_device}"
+            )
+        handles.append(int(getattr(stream, "cuda_stream", stream)))
+    current = torch.cuda.current_stream(device).cuda_stream
+    if len(set(handles)) != len(handles) or current in handles:
+        raise ValueError(
+            "localized_streams must be distinct and differ from the current stream"
+        )
+    return tensors, handles, int(localized_sm_count)
+
+
+@flashinfer_api
+def split_fp4_moe_weights_by_locality_domain(
+    gemm1_weights: torch.Tensor,
+    gemm1_weights_scale: torch.Tensor,
+    gemm2_weights: torch.Tensor,
+    gemm2_weights_scale: torch.Tensor,
+    num_domains: int = 2,
+) -> List[Dict[str, torch.Tensor]]:
+    r"""Cut NVFP4 MoE weights into per-locality-domain shards for uGPU localization.
+
+    Takes the full weights *before* the trtllm-gen shuffle, in the layout
+    :func:`trtllm_fp4_block_scale_moe` documents with linear (unswizzled) block
+    scales, and returns one dictionary per domain for its ``localized_weights``
+    argument. Domain ``d`` gets rows ``[d * I/n, (d + 1) * I/n)`` of each of the
+    two FC1 halves (so every gate row stays with its up row) and rows
+    ``[d * H/n, (d + 1) * H/n)`` of FC2, which keeps the full reduction
+    dimension. Shuffle each returned shard exactly like the full weights, and
+    copy it into its domain's memory, before passing it to the MoE call.
+
+    Parameters
+    ----------
+    gemm1_weights : torch.Tensor
+        ``[E, 2 * I, H // 2]`` packed FP4 FC1 weights (``uint8``), two halves of
+        ``I`` rows each.
+    gemm1_weights_scale : torch.Tensor
+        ``[E, 2 * I, H // 16]`` linear FC1 block scales.
+    gemm2_weights : torch.Tensor
+        ``[E, H, I // 2]`` packed FP4 FC2 weights (``uint8``).
+    gemm2_weights_scale : torch.Tensor
+        ``[E, H, I // 16]`` linear FC2 block scales.
+    num_domains : int
+        Number of locality domains (default ``2``, the only count the MoE call
+        supports).
+
+    Returns
+    -------
+    List[Dict[str, torch.Tensor]]
+        Contiguous, unshuffled shards with the keys ``gemm1_weights``,
+        ``gemm1_weights_scale``, ``gemm2_weights`` and ``gemm2_weights_scale``.
+    """
+    num_fc1_rows = gemm1_weights.shape[1]
+    hidden_size = gemm2_weights.shape[1]
+    if num_fc1_rows % (2 * num_domains) or hidden_size % num_domains:
+        raise ValueError(
+            f"FC1 rows ({num_fc1_rows}) and FC2 rows ({hidden_size}) must split "
+            f"evenly into {num_domains} domains"
+        )
+    if gemm1_weights_scale.shape[:2] != gemm1_weights.shape[:2]:
+        raise ValueError("gemm1_weights_scale must have one row per FC1 weight row")
+    if gemm2_weights_scale.shape[:2] != gemm2_weights.shape[:2]:
+        raise ValueError("gemm2_weights_scale must have one row per FC2 weight row")
+    intermediate = num_fc1_rows // 2
+    fc1_rows = intermediate // num_domains
+    fc2_rows = hidden_size // num_domains
+
+    def fc1_shard(tensor: torch.Tensor, d: int) -> torch.Tensor:
+        start = d * fc1_rows
+        return torch.cat(
+            (
+                tensor[:, start : start + fc1_rows],
+                tensor[:, intermediate + start : intermediate + start + fc1_rows],
+            ),
+            dim=1,
+        ).contiguous()
+
+    def fc2_shard(tensor: torch.Tensor, d: int) -> torch.Tensor:
+        return tensor[:, d * fc2_rows : (d + 1) * fc2_rows].contiguous()
+
+    return [
+        {
+            "gemm1_weights": fc1_shard(gemm1_weights, d),
+            "gemm1_weights_scale": fc1_shard(gemm1_weights_scale, d),
+            "gemm2_weights": fc2_shard(gemm2_weights, d),
+            "gemm2_weights_scale": fc2_shard(gemm2_weights_scale, d),
+        }
+        for d in range(num_domains)
+    ]
 
 
 @flashinfer_api(trace=trtllm_fp4_block_scale_moe_trace_dispatch)
@@ -6985,6 +7760,10 @@ def trtllm_fp4_block_scale_moe(
     hidden_states_scale_layout: Optional[SfLayout] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    localized_weights: Optional[List[Dict[str, torch.Tensor]]] = None,
+    localized_streams: Optional[List[Any]] = None,
+    localized_sm_count: Optional[int] = None,
+    fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
@@ -7087,6 +7866,12 @@ def trtllm_fp4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7192,6 +7977,71 @@ def trtllm_fp4_block_scale_moe(
           no other path has a 4over6 requantization, so a pinned recipe
           raises :class:`ValueError`.
 
+    localized_weights : Optional[List[Dict[str, torch.Tensor]]]
+        Per-locality-domain weight shards for uGPU localization on Rubin
+        (SM107): both expert GEMMs are split across the GPU's two locality
+        domains ("dies"), each running on its own SMs over weights in its own
+        memory. Exactly two dictionaries, one per domain in domain order, each
+        with the keys ``gemm1_weights``, ``gemm1_weights_scale``,
+        ``gemm2_weights`` and ``gemm2_weights_scale``. Default ``None``
+        (ordinary launch).
+
+        Cut the shards from the full weights *before* the trtllm-gen weight
+        shuffle (:func:`flashinfer.fused_moe.split_fp4_moe_weights_by_locality_domain`
+        does this): domain ``d`` takes rows ``[d * I/2, (d + 1) * I/2)`` of both
+        the up and the gate half of FC1 (shape ``[E, I, H/2]``) and rows
+        ``[d * H/2, (d + 1) * H/2)`` of FC2 (shape ``[E, H/2, I/2]``, the full
+        reduction dimension), with the matching rows of the linear block
+        scales. Then shuffle each shard exactly like the full weights. Allocate
+        each shard in its domain's memory (for example
+        :func:`flashinfer.green_ctx.empty_per_locality_domain`); a slice of
+        another allocation does not move its storage.
+
+        Domain ``d`` writes intermediate columns ``[d * I/2, (d + 1) * I/2)``
+        of the shared FC1 output and hidden columns
+        ``[d * H/2, (d + 1) * H/2)`` of the shared FC2 output, so the result
+        matches the ordinary launch. Routing and finalize run on the current
+        stream. Supported for NVFP4 activations and weights with a gated
+        activation and ``hidden_size`` and ``intermediate_size`` multiples of
+        ``256``; not with ``per_token_scale``, biases, fused shared experts,
+        valid dimensions or ``workspace_buffer`` (``RuntimeError``). Keep
+        passing the full-width weights in the regular arguments: they are
+        validated, and autotuning profiles only localized tactics.
+    localized_streams : Optional[List[torch.cuda.Stream]]
+        One long-lived stream per locality domain, in the order of
+        ``localized_weights``, each limited to that domain's SMs (see
+        :func:`flashinfer.green_ctx.split_device_green_ctx_by_locality_domain`).
+        Work is forked from and joined back to the current stream, including
+        under CUDA graph capture. Required with ``localized_weights``.
+    localized_sm_count : Optional[int]
+        Number of SMs available to each stream in ``localized_streams``; sizes
+        the persistent GEMM grids. Required with ``localized_weights``.
+
+    fc2_input_out : Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+        Optional ``(codes, block_scales, token_scales)`` buffers that receive
+        a copy of the GEMM2 (FC2) input exactly as GEMM2 reads it, in
+        ``(token, top-k slot)`` order:
+
+        - ``codes``: ``uint8`` ``[num_tokens_or_larger, top_k, intermediate_size // 2]``,
+          packed E2M1 (element ``2i`` in the low nibble);
+        - ``block_scales``: ``float8_e4m3fn`` (or ``uint8``)
+          ``[num_tokens_or_larger, top_k, intermediate_size // 16]``, linear
+          (not swizzled), one scale per 16 elements;
+        - ``token_scales``: ``float32`` ``[num_tokens_or_larger, top_k]``, the
+          per-row decode scale; the row dequantizes as
+          ``e2m1(codes) * block_scales * token_scales``.
+
+        Only rows ``[0, num_tokens)`` are written, so a buffer allocated for
+        the largest batch can be reused under CUDA graphs. Slots routed to an
+        expert outside ``[local_expert_offset, local_expert_offset +
+        local_num_experts)`` are zero-filled. With ``valid_intermediate_size``
+        the buffers keep the padded ``intermediate_size`` width; only the
+        leading ``valid_intermediate_size`` columns are meaningful and the
+        rest must be ignored. Requires ``per_token_scale``
+        (the per-token NvFP4 path, where the GEMM2 input is quantized by a
+        separate kernel); not supported with fused shared experts. Autotuning
+        profiles do not write it. Default ``None`` (no copy, no extra work).
+
     Returns
     -------
     List[torch.Tensor]
@@ -7206,6 +8056,7 @@ def trtllm_fp4_block_scale_moe(
     nvfp4_4over6_code_value = _trtllm_fp4_nvfp4_4over6_code(
         nvfp4_4over6, per_token_scale, hidden_states
     )
+    _validate_fp4_nvfp4_hidden_size(hidden_states, hidden_states_scale)
     _nfse = _validate_fused_shared_experts(
         num_fused_shared_experts,
         local_expert_offset,
@@ -7217,6 +8068,9 @@ def trtllm_fp4_block_scale_moe(
         routing_replay_out,
         top_k,
         num_tokens=hidden_states.shape[0],
+    )
+    localized = _flatten_localized_moe_args(
+        localized_weights, localized_streams, localized_sm_count, hidden_states.device
     )
     return get_trtllm_moe_sm100_module().trtllm_fp4_block_scale_moe(
         RoutingInputMode.FromLogits,
@@ -7262,6 +8116,10 @@ def trtllm_fp4_block_scale_moe(
         hidden_states_scale_layout,
         workspace_buffer=workspace_buffer,
         nvfp4_4over6_code=nvfp4_4over6_code_value,
+        localized_weights=localized[0],
+        localized_streams=localized[1],
+        localized_sm_count=localized[2],
+        fc2_input_out=fc2_input_out,
     )
 
 
@@ -7306,6 +8164,10 @@ def trtllm_fp4_block_scale_routed_moe(
     workspace_buffer: Optional[torch.Tensor] = None,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     routing_metadata: Optional[TrtllmMoERoutingMetadataSlot] = None,
+    localized_weights: Optional[List[Dict[str, torch.Tensor]]] = None,
+    localized_streams: Optional[List[Any]] = None,
+    localized_sm_count: Optional[int] = None,
+    fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> List[torch.Tensor]:
     """FP4 block scale MoE operation with pre-computed routing.
 
@@ -7416,6 +8278,12 @@ def trtllm_fp4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7504,10 +8372,48 @@ def trtllm_fp4_block_scale_routed_moe(
         the slot from the same ``topk_ids`` and order that population before
         this call. Autotuning still profiles the ordinary routed operation,
         routing included; the autotuned config is used only when the tuner chose
-        the slot's tile, otherwise that tile's default config runs. The body
+        the slot's tile, otherwise that tile's default config runs.
+        :func:`trtllm_fp4_block_scale_moe_routing_tile_n` gives the tile this
+        call runs, the tuned one when there is one. The body
         allocates its own buffers. Not supported with ``gemm1_lora_delta``,
         fused shared experts or ``workspace_buffer`` (``ValueError``).
+        With ``do_finalize=False`` the returned routing outputs share the slot's storage:
+        consume them before the slot is repopulated, or copy them to keep them.
         Default ``None`` (route inside the call).
+    localized_weights : Optional[List[Dict[str, torch.Tensor]]]
+        Per-locality-domain weight shards for uGPU localization; see
+        :func:`trtllm_fp4_block_scale_moe`. Not supported with
+        ``gemm1_lora_delta``. With ``routing_metadata``, both domains run from
+        the same metadata.
+    localized_streams : Optional[List[torch.cuda.Stream]]
+        One stream per locality domain; see :func:`trtllm_fp4_block_scale_moe`.
+    localized_sm_count : Optional[int]
+        SMs per domain stream; see :func:`trtllm_fp4_block_scale_moe`.
+
+    fc2_input_out : Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+        Optional ``(codes, block_scales, token_scales)`` buffers that receive
+        a copy of the GEMM2 (FC2) input exactly as GEMM2 reads it, in
+        ``(token, top-k slot)`` order:
+
+        - ``codes``: ``uint8`` ``[num_tokens_or_larger, top_k, intermediate_size // 2]``,
+          packed E2M1 (element ``2i`` in the low nibble);
+        - ``block_scales``: ``float8_e4m3fn`` (or ``uint8``)
+          ``[num_tokens_or_larger, top_k, intermediate_size // 16]``, linear
+          (not swizzled), one scale per 16 elements;
+        - ``token_scales``: ``float32`` ``[num_tokens_or_larger, top_k]``, the
+          per-row decode scale; the row dequantizes as
+          ``e2m1(codes) * block_scales * token_scales``.
+
+        Only rows ``[0, num_tokens)`` are written, so a buffer allocated for
+        the largest batch can be reused under CUDA graphs. Slots routed to an
+        expert outside ``[local_expert_offset, local_expert_offset +
+        local_num_experts)`` are zero-filled. With ``valid_intermediate_size``
+        the buffers keep the padded ``intermediate_size`` width; only the
+        leading ``valid_intermediate_size`` columns are meaningful and the
+        rest must be ignored. Requires ``per_token_scale``
+        (the per-token NvFP4 path, where the GEMM2 input is quantized by a
+        separate kernel); not supported with fused shared experts. Autotuning
+        profiles do not write it. Default ``None`` (no copy, no extra work).
 
     Returns
     -------
@@ -7519,7 +8425,11 @@ def trtllm_fp4_block_scale_routed_moe(
     nvfp4_4over6_code_value = _trtllm_fp4_nvfp4_4over6_code(
         nvfp4_4over6, per_token_scale, hidden_states
     )
+    _validate_fp4_nvfp4_hidden_size(hidden_states, hidden_states_scale)
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
+    localized = _flatten_localized_moe_args(
+        localized_weights, localized_streams, localized_sm_count, hidden_states.device
+    )
 
     _nfse = _validate_fused_shared_experts(
         num_fused_shared_experts,
@@ -7601,6 +8511,10 @@ def trtllm_fp4_block_scale_routed_moe(
         routing_metadata_tile_n=(
             -1 if routing_metadata is None else routing_metadata.tile_n
         ),
+        localized_weights=localized[0],
+        localized_streams=localized[1],
+        localized_sm_count=localized[2],
+        fc2_input_out=fc2_input_out,
     )
 
 
@@ -7700,6 +8614,12 @@ def trtllm_mxint4_block_scale_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``); requires ``routing_bias``.
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization); requires ``routing_bias``.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7884,6 +8804,12 @@ def trtllm_mxint4_block_scale_routed_moe(
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
         - ``10`` ``Unspecified`` — reserved.
+        - ``11`` ``LogitBiasSigmoidRenorm`` — TopK(logits + bias) →
+          Sigmoid(logits) → Renormalize → × ``routed_scaling_factor``
+          (``epsilon = 1e-20``).
+        - ``12`` ``LogitBiasSigmoid`` — TopK(logits + bias) →
+          Sigmoid(logits) → × ``routed_scaling_factor`` (no
+          renormalization).
     do_finalize : bool
         Whether to run the finalize stage (default ``True``).
     enable_pdl : Optional[bool]
@@ -8387,9 +9313,14 @@ def _trtllm_fused_moe_workspace_size_impl(
             *ordinary, *valid,
         )  # fmt: skip
     # Every entry point ends with (workspace_buffer, query_workspace_size); the FP4
-    # entry additionally takes the 4over6 recipe code.
-    tail = (
-        (NVFP4_4OVER6_CODE_FROM_ENV,) if fn is moe_op.trtllm_fp4_block_scale_moe else ()
+    # entry additionally takes the 4over6 recipe code, the (empty) localization
+    # arguments and fc2_input_out, the BF16 and FP8 block-scale entries num_active_tokens.
+    tail: Tuple[Any, ...] = (
+        (NVFP4_4OVER6_CODE_FROM_ENV, [], [], 0, [])
+        if fn is moe_op.trtllm_fp4_block_scale_moe
+        else (None,)
+        if fn in (moe_op.trtllm_bf16_moe, moe_op.trtllm_fp8_block_scale_moe)
+        else ()
     )
     result = fn(*args, None, True, *tail)
     return int(_torch_view_of_ffi_tensor(result[0]).item())

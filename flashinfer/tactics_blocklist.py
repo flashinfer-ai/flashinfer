@@ -18,10 +18,16 @@ Offline-generated blocklist of known-invalid CUTLASS tactics.
 This module provides the ``TacticsBlocklist`` class that loads a JSON file
 mapping (custom_op, runner_class) pairs to sets of tactics known to fail on
 a specific GPU.  The autotuner calls ``filter()`` before profiling to skip
-these tactics, saving GPU time and avoiding noisy error logs.
+these tactics, saving GPU time and avoiding noisy error logs, and
+``is_blocked()`` to drop cache-file entries that were tuned before a tactic
+was listed.
 
 When no blocklist is loaded or no entry exists for a given operation,
 all tactics pass through unchanged (zero regression risk).
+
+The runner default tactic ``-1`` cannot be blocklisted: it is what every
+cache miss falls back to and what profiling races against the listed
+candidates, so a ``-1`` entry is dropped at load time with a warning.
 
 Run ``flashinfer generate-tactics-blocklist`` (see
 ``flashinfer/tactics_blocklist_gen.py``) to produce the JSON files consumed
@@ -40,6 +46,22 @@ from .autotuner import (
     _tactic_to_json_hashable,
 )
 from .jit.core import logger
+
+# The runner default; see the module docstring.
+_DEFAULT_TACTIC = -1
+
+
+def _is_listed(invalid_set: Set[Any], tactic: Any) -> bool:
+    """Whether *tactic* normalises to a member of *invalid_set*.
+
+    A tactic that cannot be hashed (a dict, or a tuple holding one) cannot
+    have been listed, so it is never blocked.  Such a tactic may come from a
+    user-written cache file; it must not break loading or filtering.
+    """
+    try:
+        return _tactic_to_json_hashable(tactic) in invalid_set
+    except TypeError:
+        return False
 
 
 class TacticsBlocklist:
@@ -68,6 +90,10 @@ class TacticsBlocklist:
         Returns:
             True if loaded successfully, False if the file's GPU metadata
             does not match the current device (the file is silently skipped).
+
+        A listed ``-1`` (the runner default) is dropped with a warning: it is
+        the fallback of every miss and is re-added to every profiling
+        candidate list, so listing it cannot take effect.
         """
         with open(path, "r") as f:
             data = json.load(f)
@@ -92,8 +118,21 @@ class TacticsBlocklist:
                 return False
 
         invalid_tactics = data.get("invalid_tactics", {})
+        default_listed: List[str] = []
         for key, tactics_list in invalid_tactics.items():
-            self._invalid[key] = {_tactic_to_json_hashable(t) for t in tactics_list}
+            listed = {_tactic_to_json_hashable(t) for t in tactics_list}
+            if _DEFAULT_TACTIC in listed:
+                listed.discard(_DEFAULT_TACTIC)
+                default_listed.append(key)
+            if listed:
+                self._invalid[key] = listed
+        if default_listed:
+            logger.warning(
+                f"[TacticsBlocklist]: {path} lists the default tactic "
+                f"{_DEFAULT_TACTIC} for {', '.join(sorted(default_listed))}; "
+                "the runner default cannot be blocklisted (every cache miss "
+                "falls back to it) and the entry is ignored."
+            )
 
         self._loaded_path = path
         total = sum(len(v) for v in self._invalid.values())
@@ -106,6 +145,21 @@ class TacticsBlocklist:
     # ------------------------------------------------------------------
     # Runtime filtering
     # ------------------------------------------------------------------
+
+    def is_blocked(self, custom_op: str, runner_name: str, tactic: Any) -> bool:
+        """Whether *tactic* is listed for ``custom_op::runner_name``.
+
+        Args:
+            custom_op: Custom operation name.
+            runner_name: ``TunableRunner`` class name (the form stored in
+                autotuner cache files).
+            tactic: A tactic as returned by ``get_valid_tactics()`` or read
+                back from a cache file.
+        """
+        if not self._invalid:
+            return False
+        invalid_set = self._invalid.get(f"{custom_op}::{runner_name}")
+        return invalid_set is not None and _is_listed(invalid_set, tactic)
 
     def filter(
         self,
@@ -133,9 +187,7 @@ class TacticsBlocklist:
         if invalid_set is None:
             return tactics
 
-        filtered = [
-            t for t in tactics if _tactic_to_json_hashable(t) not in invalid_set
-        ]
+        filtered = [t for t in tactics if not _is_listed(invalid_set, t)]
         removed = len(tactics) - len(filtered)
         if removed > 0:
             logger.debug(

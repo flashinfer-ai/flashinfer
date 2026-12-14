@@ -18,7 +18,7 @@ typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
 typedef unsigned int       uint32_t;
-#if defined(__CUDACC_RTC__)
+#if defined(__CUDACC_RTC__) || defined(_MSC_VER)
 typedef unsigned long long uint64_t;
 #else
 typedef unsigned long      uint64_t;
@@ -40,49 +40,6 @@ static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 byte
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
-#define CAKE_INF CUDART_INF_F
-#define NUM_K_PIPE_STAGES 3
-#define NUM_Q_PIPE_STAGES 2
-#define NUM_V_PIPE_STAGES 2
-#define NUM_GATE_PIPE_STAGES 5
-#define NUM_AB_PIPE_STAGES 3
-#define NUM_QK_PIPE_STAGES 3
-#define NUM_O_PIPE_STAGES 1
-#define SMEM_SMEM_K_OFF 1024
-#define SMEM_SMEM_K_STAGE_BYTES 16384
-#define SMEM_SMEM_K_STRIDE 16384
-#define SMEM_SMEM_K_MN_OFF 1024
-#define SMEM_SMEM_K_MN_STAGE_BYTES 16384
-#define SMEM_SMEM_K_MN_STRIDE 16384
-#define SMEM_SMEM_Q_OFF 50176
-#define SMEM_SMEM_Q_STAGE_BYTES 16384
-#define SMEM_SMEM_Q_STRIDE 16384
-#define SMEM_SMEM_V_OFF 82944
-#define SMEM_SMEM_V_STAGE_BYTES 8192
-#define SMEM_SMEM_V_STRIDE 8192
-#define SMEM_SMEM_AB_OFF 99328
-#define SMEM_SMEM_AB_STAGE_BYTES 8192
-#define SMEM_SMEM_AB_STRIDE 8192
-#define SMEM_SMEM_ABO_OFF 123904
-#define SMEM_SMEM_ABO_STAGE_BYTES 8192
-#define SMEM_SMEM_ABO_STRIDE 8192
-#define SMEM_SMEM_QK_OFF 148480
-#define SMEM_SMEM_QK_STAGE_BYTES 8192
-#define SMEM_SMEM_QK_STRIDE 8192
-#define SMEM_SMEM_O_OFF 173056
-#define SMEM_SMEM_O_STAGE_BYTES 8192
-#define SMEM_SMEM_O_STRIDE 8192
-#define SMEM_SMEM_PRIME_OFF 181248
-#define SMEM_SMEM_PRIME_STAGE_BYTES 8192
-#define SMEM_SMEM_PRIME_STRIDE 8192
-#define SMEM_SMEM_GATE_OFF 189440
-#define SMEM_SMEM_GATE_STAGE_BYTES 1536
-#define SMEM_SMEM_GATE_STRIDE 1536
-#define SMEM_SMEM_CT_OFF 197120
-#define SMEM_SMEM_CT_STAGE_BYTES 256
-#define SMEM_SMEM_CT_STRIDE 256
-#define SMEM_TOTAL 197376
-#define THREADS 384
 #define LAUNCH_MIN_BLOCKS 1
 
 #include <math_constants.h>
@@ -172,7 +129,7 @@ __device__ __forceinline__ void tma_store_3d(
 
 __device__ __forceinline__ uint32_t make_warp_uniform(uint32_t val) {
     uint32_t result;
-    asm volatile("shfl.sync.idx.b32 %0, %1, 0, 0x1f, 0xffffffff;"
+    asm volatile("shfl.sync.idx.b32 %0, %1, 0, 0x1f, 0xFFFFFFFF;"
         : "=r"(result) : "r"(val));
     return result;
 }
@@ -212,7 +169,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
 
     const int cta_rank = 0;
 
-    // Kernel setup ops
+    // Prologue
     __nv_bfloat16* smem_k = reinterpret_cast<__nv_bfloat16*>(smem_raw + 1024);
     const int smem_k_addr = smem + 1024;
     __nv_bfloat16* smem_k_mn = reinterpret_cast<__nv_bfloat16*>(smem_raw + 1024);
@@ -236,8 +193,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
     float* smem_ct = reinterpret_cast<float*>(smem_raw + 197120);
     const int __unused = smem + 197120;
 
-    // Mbarrier init (15 pipeline groups, 0 ordered-sequence groups, 43 barriers)
-    // Mbarriers at smem_raw[0..344)
+    // Mbarrier init (43 barriers at smem_raw[0..344))
 
     if (warp == 0) {
         uint32_t leader = elect_sync();
@@ -330,12 +286,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             unsigned int g_cur = 0;
             unsigned int ab_cur = 0;
             unsigned int qk_cur = 0;
-            float state[64] = {0};
-            float q_state[32] = {0};
-            float ks[32] = {0};
+            alignas(8) float state[64] = {0};
+            alignas(8) float q_state[32] = {0};
+            alignas(8) float ks[32] = {0};
             int warp_id_in_role = warp - 0;
             int pr_t = warp_id_in_role * 32 + lane;
-            unsigned int pr_zero[4];
+            alignas(8) unsigned int pr_zero[4];
             pr_zero[0] = 0;
             pr_zero[1] = 0;
             pr_zero[2] = 0;
@@ -346,7 +302,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             }
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("barrier.sync 2, 128;" ::: "memory");
-            unsigned int prime_a[16];
+            alignas(8) unsigned int prime_a[16];
             prime_a[0] = 0;
             prime_a[1] = 0;
             prime_a[2] = 0;
@@ -366,7 +322,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             int pz_t = warp_id_in_role * 32 + lane;
             int pz_row = pz_t / 4;
             int pz_col = 32 + (pz_t & 3) * 8;
-            unsigned int pz_zero[4];
+            alignas(8) unsigned int pz_zero[4];
             pz_zero[0] = 0;
             pz_zero[1] = 0;
             pz_zero[2] = 0;
@@ -396,7 +352,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                 int batch_end = ((end_floor < total_tokens) ? end_floor : total_tokens);
                 int exp_len = (batch_end - batch_start) * num_householder;
                 int num_chunks = (exp_len + 63) / 64;
-                long long output_head_base = (long long)batch_idx * output_state_stride_slot + (long long)head_idx * 8192;
+                long long output_head_base = (long long)batch_idx * output_state_stride_slot + (long long)head_idx * 8192ll;
                 state[0] = 0.0f;
                 state[1] = 0.0f;
                 state[2] = 0.0f;
@@ -518,15 +474,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     : "memory");
                 asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                     : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                    : "r"(prime_a[4]), "r"(prime_a[(4) + 1]), "r"(prime_a[(4) + 2]), "r"(prime_a[(4) + 3]), "l"(prime_desc + 2)
+                    : "r"(prime_a[4]), "r"(prime_a[(4) + 1]), "r"(prime_a[(4) + 2]), "r"(prime_a[(4) + 3]), "l"(prime_desc + 2ull)
                     : "memory");
                 asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                     : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                    : "r"(prime_a[8]), "r"(prime_a[(8) + 1]), "r"(prime_a[(8) + 2]), "r"(prime_a[(8) + 3]), "l"(prime_desc + 4)
+                    : "r"(prime_a[8]), "r"(prime_a[(8) + 1]), "r"(prime_a[(8) + 2]), "r"(prime_a[(8) + 3]), "l"(prime_desc + 4ull)
                     : "memory");
                 asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                     : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                    : "r"(prime_a[12]), "r"(prime_a[(12) + 1]), "r"(prime_a[(12) + 2]), "r"(prime_a[(12) + 3]), "l"(prime_desc + 6)
+                    : "r"(prime_a[12]), "r"(prime_a[(12) + 1]), "r"(prime_a[(12) + 2]), "r"(prime_a[(12) + 3]), "l"(prime_desc + 6ull)
                     : "memory");
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                 #pragma unroll 1
@@ -560,7 +516,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     int s_is_tail = bp_is_tail;
                     mbarrier_wait(alpha_full_addr + (g_cur) * 8, _phase_alpha_full);
                     mbarrier_wait(beta_full_addr + (g_cur) * 8, _phase_alpha_full);
-                    unsigned int s_img[32];
+                    alignas(8) unsigned int s_img[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(state[_lp*2 + 0], state[_lp*2+1 + 0]));
@@ -606,7 +562,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             int obt_mtx = lane / 8;
                             int obt_row = lane & 7;
                             mbarrier_wait(o_empty_addr, _phase_o_empty);
-                            unsigned int obt_img[16];
+                            alignas(8) unsigned int obt_img[16];
                             #pragma unroll
                             for (int _lp = 0; _lp < 16; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -735,15 +691,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                            : "r"(s_img[4]), "r"(s_img[(4) + 1]), "r"(s_img[(4) + 2]), "r"(s_img[(4) + 3]), "l"(q_lo + 2)
+                            : "r"(s_img[4]), "r"(s_img[(4) + 1]), "r"(s_img[(4) + 2]), "r"(s_img[(4) + 3]), "l"(q_lo + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                            : "r"(s_img[8]), "r"(s_img[(8) + 1]), "r"(s_img[(8) + 2]), "r"(s_img[(8) + 3]), "l"(q_lo + 4)
+                            : "r"(s_img[8]), "r"(s_img[(8) + 1]), "r"(s_img[(8) + 2]), "r"(s_img[(8) + 3]), "l"(q_lo + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                            : "r"(s_img[12]), "r"(s_img[(12) + 1]), "r"(s_img[(12) + 2]), "r"(s_img[(12) + 3]), "l"(q_lo + 6)
+                            : "r"(s_img[12]), "r"(s_img[(12) + 1]), "r"(s_img[(12) + 2]), "r"(s_img[(12) + 3]), "l"(q_lo + 6ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
@@ -751,15 +707,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                            : "r"(s_img[20]), "r"(s_img[(20) + 1]), "r"(s_img[(20) + 2]), "r"(s_img[(20) + 3]), "l"(q_hi + 2)
+                            : "r"(s_img[20]), "r"(s_img[(20) + 1]), "r"(s_img[(20) + 2]), "r"(s_img[(20) + 3]), "l"(q_hi + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                            : "r"(s_img[24]), "r"(s_img[(24) + 1]), "r"(s_img[(24) + 2]), "r"(s_img[(24) + 3]), "l"(q_hi + 4)
+                            : "r"(s_img[24]), "r"(s_img[(24) + 1]), "r"(s_img[(24) + 2]), "r"(s_img[(24) + 3]), "l"(q_hi + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                            : "r"(s_img[28]), "r"(s_img[(28) + 1]), "r"(s_img[(28) + 2]), "r"(s_img[(28) + 3]), "l"(q_hi + 6)
+                            : "r"(s_img[28]), "r"(s_img[(28) + 1]), "r"(s_img[(28) + 2]), "r"(s_img[(28) + 3]), "l"(q_hi + 6ull)
                             : "memory");
                         uint64_t _wgmma_desc_4 = (((uint64_t)(((smem_k_addr + k_cur * 16384)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
                         uint64_t kh_lo = ((uint64_t)make_warp_uniform((uint32_t)(_wgmma_desc_4 >> 32)) << 32) | (uint64_t)make_warp_uniform((uint32_t)_wgmma_desc_4);
@@ -771,15 +727,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[4]), "r"(s_img[(4) + 1]), "r"(s_img[(4) + 2]), "r"(s_img[(4) + 3]), "l"(kh_lo + 2)
+                            : "r"(s_img[4]), "r"(s_img[(4) + 1]), "r"(s_img[(4) + 2]), "r"(s_img[(4) + 3]), "l"(kh_lo + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[8]), "r"(s_img[(8) + 1]), "r"(s_img[(8) + 2]), "r"(s_img[(8) + 3]), "l"(kh_lo + 4)
+                            : "r"(s_img[8]), "r"(s_img[(8) + 1]), "r"(s_img[(8) + 2]), "r"(s_img[(8) + 3]), "l"(kh_lo + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[12]), "r"(s_img[(12) + 1]), "r"(s_img[(12) + 2]), "r"(s_img[(12) + 3]), "l"(kh_lo + 6)
+                            : "r"(s_img[12]), "r"(s_img[(12) + 1]), "r"(s_img[(12) + 2]), "r"(s_img[(12) + 3]), "l"(kh_lo + 6ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
@@ -787,15 +743,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[20]), "r"(s_img[(20) + 1]), "r"(s_img[(20) + 2]), "r"(s_img[(20) + 3]), "l"(kh_hi + 2)
+                            : "r"(s_img[20]), "r"(s_img[(20) + 1]), "r"(s_img[(20) + 2]), "r"(s_img[(20) + 3]), "l"(kh_hi + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[24]), "r"(s_img[(24) + 1]), "r"(s_img[(24) + 2]), "r"(s_img[(24) + 3]), "l"(kh_hi + 4)
+                            : "r"(s_img[24]), "r"(s_img[(24) + 1]), "r"(s_img[(24) + 2]), "r"(s_img[(24) + 3]), "l"(kh_hi + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[28]), "r"(s_img[(28) + 1]), "r"(s_img[(28) + 2]), "r"(s_img[(28) + 3]), "l"(kh_hi + 6)
+                            : "r"(s_img[28]), "r"(s_img[(28) + 1]), "r"(s_img[(28) + 2]), "r"(s_img[(28) + 3]), "l"(kh_hi + 6ull)
                             : "memory");
                         asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                         asm volatile("" : "+f"(ks[0]) :: "memory");
@@ -939,15 +895,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[4]), "r"(s_img[(4) + 1]), "r"(s_img[(4) + 2]), "r"(s_img[(4) + 3]), "l"(k_lo + 2)
+                            : "r"(s_img[4]), "r"(s_img[(4) + 1]), "r"(s_img[(4) + 2]), "r"(s_img[(4) + 3]), "l"(k_lo + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[8]), "r"(s_img[(8) + 1]), "r"(s_img[(8) + 2]), "r"(s_img[(8) + 3]), "l"(k_lo + 4)
+                            : "r"(s_img[8]), "r"(s_img[(8) + 1]), "r"(s_img[(8) + 2]), "r"(s_img[(8) + 3]), "l"(k_lo + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[12]), "r"(s_img[(12) + 1]), "r"(s_img[(12) + 2]), "r"(s_img[(12) + 3]), "l"(k_lo + 6)
+                            : "r"(s_img[12]), "r"(s_img[(12) + 1]), "r"(s_img[(12) + 2]), "r"(s_img[(12) + 3]), "l"(k_lo + 6ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
@@ -955,15 +911,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[20]), "r"(s_img[(20) + 1]), "r"(s_img[(20) + 2]), "r"(s_img[(20) + 3]), "l"(k_hi + 2)
+                            : "r"(s_img[20]), "r"(s_img[(20) + 1]), "r"(s_img[(20) + 2]), "r"(s_img[(20) + 3]), "l"(k_hi + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[24]), "r"(s_img[(24) + 1]), "r"(s_img[(24) + 2]), "r"(s_img[(24) + 3]), "l"(k_hi + 4)
+                            : "r"(s_img[24]), "r"(s_img[(24) + 1]), "r"(s_img[(24) + 2]), "r"(s_img[(24) + 3]), "l"(k_hi + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                             : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                            : "r"(s_img[28]), "r"(s_img[(28) + 1]), "r"(s_img[(28) + 2]), "r"(s_img[(28) + 3]), "l"(k_hi + 6)
+                            : "r"(s_img[28]), "r"(s_img[(28) + 1]), "r"(s_img[(28) + 2]), "r"(s_img[(28) + 3]), "l"(k_hi + 6ull)
                             : "memory");
                         asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                         asm volatile("" : "+f"(ks[0]) :: "memory");
@@ -1045,7 +1001,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     }
                     mbarrier_wait(load_v_full_addr + (v_cur) * 8, _phase_load_v_full);
                     unsigned int v_base = smem_v_addr + v_cur * 8192;
-                    unsigned int vraw[16];
+                    alignas(8) unsigned int vraw[16];
                     #pragma unroll
                     for (int nn = 0; nn < 4; nn++) {
                         int m_row = (2 * nn + s_ldm_i_off) * 8 + s_row_in_mtx;
@@ -1054,7 +1010,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "r"(v_base + (unsigned int)(m_row * 128 + s_ldm_v0 * 2 ^ (m_row * 128 + s_ldm_v0 * 2 >> 7 & 7) << 4))
                             : "memory");
                     }
-                    float cp16[16];
+                    alignas(8) float cp16[16];
                     #pragma unroll
                     for (int i = 0; i < 8; i++) {
                         #pragma unroll
@@ -1062,7 +1018,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             cp16[2 * i + e] = smem_gate[s_gb + 64 + i * 8 + s_quad * 2 + e];
                         }
                     }
-                    float vf[32];
+                    alignas(8) float vf[32];
                     #pragma unroll
                     for (int _pair = 0; _pair < 16; _pair++) {
                         (&vf[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(vraw[_pair]) << 16);
@@ -1076,13 +1032,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     for (int j_2 = 0; j_2 < 32; j_2++) {
                         ks[j_2] = ks[j_2] * cp16[j_2 / 4 * 2 + (j_2 & 1)];
                     }
-                    unsigned int ks_img[16];
+                    alignas(8) unsigned int ks_img[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ks[_lp*2 + 0], ks[_lp*2+1 + 0]));
                         ks_img[_lp] = *(uint32_t*)&_bf2;
                     }
-                    unsigned int y_img[16];
+                    alignas(8) unsigned int y_img[16];
                     #pragma unroll
                     for (int w = 0; w < 16; w++) {
                         uint32_t y_w;
@@ -1092,7 +1048,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     mbarrier_arrive(v_empty_addr + (v_cur) * 8);
                     float gamma = smem_gate[s_gb + 64 + 63];
-                    float bpair[16];
+                    alignas(8) float bpair[16];
                     #pragma unroll
                     for (int i_1 = 0; i_1 < 8; i_1++) {
                         #pragma unroll
@@ -1103,8 +1059,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     mbarrier_wait(ab_ready_addr + (ab_cur) * 8, _phase_ab_ready);
                     unsigned int s_tile_inv = smem_ab_addr + ab_cur * 8192;
                     int s_thread = s_warp * 32 + lane;
-                    unsigned int s_x21[8];
-                    unsigned int s_pw[16];
+                    alignas(8) unsigned int s_x21[8];
+                    alignas(8) unsigned int s_pw[16];
                     int s_prow = lane % 16;
                     int s_pcol = lane / 16 * 8;
                     unsigned int s_abase = smem_abo_addr + ab_cur * 8192;
@@ -1112,9 +1068,9 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int f64_y = s_warp & 1;
                         int f64_lane_row = lane % 16;
                         int f64_lane_col = lane / 16 * 8;
-                        unsigned int f64_d[4];
-                        unsigned int f64_c[4];
-                        float f64_dc_acc[16];
+                        alignas(8) unsigned int f64_d[4];
+                        alignas(8) unsigned int f64_c[4];
+                        alignas(8) float f64_dc_acc[16];
                         f64_dc_acc[0] = 0.0f;
                         f64_dc_acc[1] = 0.0f;
                         f64_dc_acc[2] = 0.0f;
@@ -1162,15 +1118,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         for (int _ls = 0; _ls < 16; _ls++) {
                             f64_dc_acc[_ls] = f64_dc_acc[_ls] * -1.0f;
                         }
-                        unsigned int f64_dc_f16[8];
+                        alignas(8) unsigned int f64_dc_f16[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __half2 _h2 = __float22half2_rn(make_float2(f64_dc_acc[_lp*2 + 0], f64_dc_acc[_lp*2+1 + 0]));
                             f64_dc_f16[_lp] = *(uint32_t*)&_h2;
                         }
-                        unsigned int f64_a[8];
-                        float f64_out0_acc[8];
-                        float f64_out1_acc[8];
+                        alignas(8) unsigned int f64_a[8];
+                        alignas(8) float f64_out0_acc[8];
+                        alignas(8) float f64_out1_acc[8];
                         f64_out0_acc[0] = 0.0f;
                         f64_out1_acc[0] = 0.0f;
                         f64_out0_acc[1] = 0.0f;
@@ -1187,8 +1143,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         f64_out1_acc[6] = 0.0f;
                         f64_out0_acc[7] = 0.0f;
                         f64_out1_acc[7] = 0.0f;
-                        unsigned int f64_dc_lo[4];
-                        unsigned int f64_dc_hi[4];
+                        alignas(8) unsigned int f64_dc_lo[4];
+                        alignas(8) unsigned int f64_dc_hi[4];
                         f64_dc_lo[0] = f64_dc_f16[0];
                         f64_dc_hi[0] = f64_dc_f16[4];
                         f64_dc_lo[1] = f64_dc_f16[1];
@@ -1235,8 +1191,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(f64_out1_acc[4]), "+f"(f64_out1_acc[(4) + 1]), "+f"(f64_out1_acc[(4) + 2]), "+f"(f64_out1_acc[(4) + 3])
                             : "r"(f64_dc_hi[0]), "r"(f64_dc_hi[1]), "r"(f64_dc_hi[2]), "r"(f64_dc_hi[3]), "r"(f64_a[6]), "r"(f64_a[(6) + 1]));
-                        unsigned int f64_out0_f16[4];
-                        unsigned int f64_out1_f16[4];
+                        alignas(8) unsigned int f64_out0_f16[4];
+                        alignas(8) unsigned int f64_out1_f16[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __half2 _h2 = __float22half2_rn(make_float2(f64_out0_acc[_lp*2 + 0], f64_out0_acc[_lp*2+1 + 0]));
@@ -1271,8 +1227,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int pq_scol = (lane & 16) / 2;
                         #pragma unroll
                         for (int gn = 0; gn < 2; gn++) {
-                            float pq_vals[8];
-                            unsigned int pq_blk[4];
+                            alignas(8) float pq_vals[8];
+                            alignas(8) unsigned int pq_blk[4];
                             #pragma unroll
                             for (int w_1 = 0; w_1 < 4; w_1++) {
                                 pq_blk[w_1] = s_pw[gn * 4 + w_1];
@@ -1289,7 +1245,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 pq_vals[word * 2 + 1] = (float)hi_f16;
                             }
                             int pq_c0 = gn * 16 + (lane & 3) * 2;
-                            float pq_out[8];
+                            alignas(8) float pq_out[8];
                             pq_out[0] = ((pq_r0 > pq_c0) ? pq_vals[0] * bpair[gn * 4] : 0.0f);
                             pq_out[1] = ((pq_r0 > pq_c0 + 1) ? pq_vals[1] * bpair[gn * 4 + 1] : 0.0f);
                             pq_out[2] = ((pq_r1 > pq_c0) ? pq_vals[2] * bpair[gn * 4] : 0.0f);
@@ -1298,7 +1254,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             pq_out[5] = ((pq_r0 > pq_c0 + 9) ? pq_vals[5] * bpair[gn * 4 + 3] : 0.0f);
                             pq_out[6] = ((pq_r1 > pq_c0 + 8) ? pq_vals[6] * bpair[gn * 4 + 2] : 0.0f);
                             pq_out[7] = ((pq_r1 > pq_c0 + 9) ? pq_vals[7] * bpair[gn * 4 + 3] : 0.0f);
-                            unsigned int pq_packed[4];
+                            alignas(8) unsigned int pq_packed[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pq_out[_lp*2 + 0], pq_out[_lp*2+1 + 0]));
@@ -1323,8 +1279,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int pq_scol_1 = (lane & 16) / 2;
                         #pragma unroll
                         for (int gn_2 = 0; gn_2 < 2; gn_2++) {
-                            float pq_vals_1[8];
-                            unsigned int pq_blk_1[4];
+                            alignas(8) float pq_vals_1[8];
+                            alignas(8) unsigned int pq_blk_1[4];
                             #pragma unroll
                             for (int w_2 = 0; w_2 < 4; w_2++) {
                                 pq_blk_1[w_2] = s_pw[gn_2 * 4 + w_2];
@@ -1341,7 +1297,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 pq_vals_1[word_1 * 2 + 1] = (float)hi_f16_1;
                             }
                             int pq_c0_1 = gn_2 * 16 + (lane & 3) * 2;
-                            float pq_out_1[8];
+                            alignas(8) float pq_out_1[8];
                             pq_out_1[0] = ((pq_r0_1 > pq_c0_1) ? pq_vals_1[0] * bpair[gn_2 * 4] : 0.0f);
                             pq_out_1[1] = ((pq_r0_1 > pq_c0_1 + 1) ? pq_vals_1[1] * bpair[gn_2 * 4 + 1] : 0.0f);
                             pq_out_1[2] = ((pq_r1_1 > pq_c0_1) ? pq_vals_1[2] * bpair[gn_2 * 4] : 0.0f);
@@ -1350,7 +1306,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             pq_out_1[5] = ((pq_r0_1 > pq_c0_1 + 9) ? pq_vals_1[5] * bpair[gn_2 * 4 + 3] : 0.0f);
                             pq_out_1[6] = ((pq_r1_1 > pq_c0_1 + 8) ? pq_vals_1[6] * bpair[gn_2 * 4 + 2] : 0.0f);
                             pq_out_1[7] = ((pq_r1_1 > pq_c0_1 + 9) ? pq_vals_1[7] * bpair[gn_2 * 4 + 3] : 0.0f);
-                            unsigned int pq_packed_1[4];
+                            alignas(8) unsigned int pq_packed_1[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pq_out_1[_lp*2 + 0], pq_out_1[_lp*2+1 + 0]));
@@ -1374,8 +1330,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int pq_scol_0 = (lane & 16) / 2;
                         #pragma unroll
                         for (int gn_4 = 2; gn_4 < 4; gn_4++) {
-                            float pq_vals_2[8];
-                            unsigned int pq_blk_2[4];
+                            alignas(8) float pq_vals_2[8];
+                            alignas(8) unsigned int pq_blk_2[4];
                             #pragma unroll
                             for (int w_3 = 0; w_3 < 4; w_3++) {
                                 pq_blk_2[w_3] = s_pw[gn_4 * 4 + w_3];
@@ -1392,7 +1348,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 pq_vals_2[word_2 * 2 + 1] = (float)hi_f16_2;
                             }
                             int pq_c0_2 = gn_4 * 16 + (lane & 3) * 2;
-                            float pq_out_2[8];
+                            alignas(8) float pq_out_2[8];
                             pq_out_2[0] = ((pq_r0_0 > pq_c0_2) ? pq_vals_2[0] * bpair[gn_4 * 4] : 0.0f);
                             pq_out_2[1] = ((pq_r0_0 > pq_c0_2 + 1) ? pq_vals_2[1] * bpair[gn_4 * 4 + 1] : 0.0f);
                             pq_out_2[2] = ((pq_r1_0 > pq_c0_2) ? pq_vals_2[2] * bpair[gn_4 * 4] : 0.0f);
@@ -1401,7 +1357,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             pq_out_2[5] = ((pq_r0_0 > pq_c0_2 + 9) ? pq_vals_2[5] * bpair[gn_4 * 4 + 3] : 0.0f);
                             pq_out_2[6] = ((pq_r1_0 > pq_c0_2 + 8) ? pq_vals_2[6] * bpair[gn_4 * 4 + 2] : 0.0f);
                             pq_out_2[7] = ((pq_r1_0 > pq_c0_2 + 9) ? pq_vals_2[7] * bpair[gn_4 * 4 + 3] : 0.0f);
-                            unsigned int pq_packed_2[4];
+                            alignas(8) unsigned int pq_packed_2[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pq_out_2[_lp*2 + 0], pq_out_2[_lp*2+1 + 0]));
@@ -1472,15 +1428,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                         : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                        : "r"(y_img[4]), "r"(y_img[(4) + 1]), "r"(y_img[(4) + 2]), "r"(y_img[(4) + 3]), "l"(ab_desc + 2)
+                        : "r"(y_img[4]), "r"(y_img[(4) + 1]), "r"(y_img[(4) + 2]), "r"(y_img[(4) + 3]), "l"(ab_desc + 2ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                         : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                        : "r"(y_img[8]), "r"(y_img[(8) + 1]), "r"(y_img[(8) + 2]), "r"(y_img[(8) + 3]), "l"(ab_desc + 4)
+                        : "r"(y_img[8]), "r"(y_img[(8) + 1]), "r"(y_img[(8) + 2]), "r"(y_img[(8) + 3]), "l"(ab_desc + 4ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                         : "+f"(ks[0]), "+f"(ks[1]), "+f"(ks[2]), "+f"(ks[3]), "+f"(ks[4]), "+f"(ks[5]), "+f"(ks[6]), "+f"(ks[7]), "+f"(ks[8]), "+f"(ks[9]), "+f"(ks[10]), "+f"(ks[11]), "+f"(ks[12]), "+f"(ks[13]), "+f"(ks[14]), "+f"(ks[15]), "+f"(ks[16]), "+f"(ks[17]), "+f"(ks[18]), "+f"(ks[19]), "+f"(ks[20]), "+f"(ks[21]), "+f"(ks[22]), "+f"(ks[23]), "+f"(ks[24]), "+f"(ks[25]), "+f"(ks[26]), "+f"(ks[27]), "+f"(ks[28]), "+f"(ks[29]), "+f"(ks[30]), "+f"(ks[31])
-                        : "r"(y_img[12]), "r"(y_img[(12) + 1]), "r"(y_img[(12) + 2]), "r"(y_img[(12) + 3]), "l"(ab_desc + 6)
+                        : "r"(y_img[12]), "r"(y_img[(12) + 1]), "r"(y_img[(12) + 2]), "r"(y_img[(12) + 3]), "l"(ab_desc + 6ull)
                         : "memory");
                     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                     state[0] = state[0] * gamma;
@@ -1645,7 +1601,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("" : "+f"(ks[31]) :: "memory");
                     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                     mbarrier_arrive(ab_empty_addr + (ab_cur) * 8);
-                    float dpair[16];
+                    alignas(8) float dpair[16];
                     #pragma unroll
                     for (int i_2 = 0; i_2 < 8; i_2++) {
                         #pragma unroll
@@ -1657,7 +1613,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     for (int j_3 = 0; j_3 < 32; j_3++) {
                         ks[j_3] = ks[j_3] + bpair[j_3 / 4 * 2 + (j_3 & 1)] * vf[j_3];
                     }
-                    unsigned int nv_img[16];
+                    alignas(8) unsigned int nv_img[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ks[_lp*2 + 0], ks[_lp*2+1 + 0]));
@@ -1667,14 +1623,14 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     for (int j_4 = 0; j_4 < 32; j_4++) {
                         ks[j_4] = ks[j_4] * dpair[j_4 / 4 * 2 + (j_4 & 1)];
                     }
-                    unsigned int du_img[16];
+                    alignas(8) unsigned int du_img[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ks[_lp*2 + 0], ks[_lp*2+1 + 0]));
                         du_img[_lp] = *(uint32_t*)&_bf2;
                     }
-                    unsigned int du_lo[16];
-                    float du_hi_f[32];
+                    alignas(8) unsigned int du_lo[16];
+                    alignas(8) float du_hi_f[32];
                     #pragma unroll
                     for (int _pair = 0; _pair < 16; _pair++) {
                         (&du_hi_f[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(du_img[_pair]) << 16);
@@ -1844,15 +1800,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
-                        : "r"(du_img[4]), "r"(du_img[(4) + 1]), "r"(du_img[(4) + 2]), "r"(du_img[(4) + 3]), "l"(kmn_desc + 128)
+                        : "r"(du_img[4]), "r"(du_img[(4) + 1]), "r"(du_img[(4) + 2]), "r"(du_img[(4) + 3]), "l"(kmn_desc + 128ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
-                        : "r"(du_img[8]), "r"(du_img[(8) + 1]), "r"(du_img[(8) + 2]), "r"(du_img[(8) + 3]), "l"(kmn_desc + 256)
+                        : "r"(du_img[8]), "r"(du_img[(8) + 1]), "r"(du_img[(8) + 2]), "r"(du_img[(8) + 3]), "l"(kmn_desc + 256ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
-                        : "r"(du_img[12]), "r"(du_img[(12) + 1]), "r"(du_img[(12) + 2]), "r"(du_img[(12) + 3]), "l"(kmn_desc + 384)
+                        : "r"(du_img[12]), "r"(du_img[(12) + 1]), "r"(du_img[(12) + 2]), "r"(du_img[(12) + 3]), "l"(kmn_desc + 384ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
@@ -1860,15 +1816,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
-                        : "r"(du_lo[4]), "r"(du_lo[(4) + 1]), "r"(du_lo[(4) + 2]), "r"(du_lo[(4) + 3]), "l"(kmn_desc + 128)
+                        : "r"(du_lo[4]), "r"(du_lo[(4) + 1]), "r"(du_lo[(4) + 2]), "r"(du_lo[(4) + 3]), "l"(kmn_desc + 128ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
-                        : "r"(du_lo[8]), "r"(du_lo[(8) + 1]), "r"(du_lo[(8) + 2]), "r"(du_lo[(8) + 3]), "l"(kmn_desc + 256)
+                        : "r"(du_lo[8]), "r"(du_lo[(8) + 1]), "r"(du_lo[(8) + 2]), "r"(du_lo[(8) + 3]), "l"(kmn_desc + 256ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, 1, 1, 1, 1;\n}\n"
                         : "+f"(state[0]), "+f"(state[1]), "+f"(state[2]), "+f"(state[3]), "+f"(state[4]), "+f"(state[5]), "+f"(state[6]), "+f"(state[7]), "+f"(state[8]), "+f"(state[9]), "+f"(state[10]), "+f"(state[11]), "+f"(state[12]), "+f"(state[13]), "+f"(state[14]), "+f"(state[15]), "+f"(state[16]), "+f"(state[17]), "+f"(state[18]), "+f"(state[19]), "+f"(state[20]), "+f"(state[21]), "+f"(state[22]), "+f"(state[23]), "+f"(state[24]), "+f"(state[25]), "+f"(state[26]), "+f"(state[27]), "+f"(state[28]), "+f"(state[29]), "+f"(state[30]), "+f"(state[31]), "+f"(state[32]), "+f"(state[33]), "+f"(state[34]), "+f"(state[35]), "+f"(state[36]), "+f"(state[37]), "+f"(state[38]), "+f"(state[39]), "+f"(state[40]), "+f"(state[41]), "+f"(state[42]), "+f"(state[43]), "+f"(state[44]), "+f"(state[45]), "+f"(state[46]), "+f"(state[47]), "+f"(state[48]), "+f"(state[49]), "+f"(state[50]), "+f"(state[51]), "+f"(state[52]), "+f"(state[53]), "+f"(state[54]), "+f"(state[55]), "+f"(state[56]), "+f"(state[57]), "+f"(state[58]), "+f"(state[59]), "+f"(state[60]), "+f"(state[61]), "+f"(state[62]), "+f"(state[63])
-                        : "r"(du_lo[12]), "r"(du_lo[(12) + 1]), "r"(du_lo[(12) + 2]), "r"(du_lo[(12) + 3]), "l"(kmn_desc + 384)
+                        : "r"(du_lo[12]), "r"(du_lo[(12) + 1]), "r"(du_lo[(12) + 2]), "r"(du_lo[(12) + 3]), "l"(kmn_desc + 384ull)
                         : "memory");
                     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                     uint64_t _wgmma_desc_16 = (((uint64_t)(((smem_qk_addr + qk_cur * 8192)) >> 4) & 0x3FFFULL) | ((uint64_t)(0) << 16) | ((uint64_t)(64) << 32) | (1ULL << 62));
@@ -1879,15 +1835,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                         : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                        : "r"(nv_img[4]), "r"(nv_img[(4) + 1]), "r"(nv_img[(4) + 2]), "r"(nv_img[(4) + 3]), "l"(qk_desc + 2)
+                        : "r"(nv_img[4]), "r"(nv_img[(4) + 1]), "r"(nv_img[(4) + 2]), "r"(nv_img[(4) + 3]), "l"(qk_desc + 2ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                         : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                        : "r"(nv_img[8]), "r"(nv_img[(8) + 1]), "r"(nv_img[(8) + 2]), "r"(nv_img[(8) + 3]), "l"(qk_desc + 4)
+                        : "r"(nv_img[8]), "r"(nv_img[(8) + 1]), "r"(nv_img[(8) + 2]), "r"(nv_img[(8) + 3]), "l"(qk_desc + 4ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, 1, 1, 1, 0;\n}\n"
                         : "+f"(q_state[0]), "+f"(q_state[1]), "+f"(q_state[2]), "+f"(q_state[3]), "+f"(q_state[4]), "+f"(q_state[5]), "+f"(q_state[6]), "+f"(q_state[7]), "+f"(q_state[8]), "+f"(q_state[9]), "+f"(q_state[10]), "+f"(q_state[11]), "+f"(q_state[12]), "+f"(q_state[13]), "+f"(q_state[14]), "+f"(q_state[15]), "+f"(q_state[16]), "+f"(q_state[17]), "+f"(q_state[18]), "+f"(q_state[19]), "+f"(q_state[20]), "+f"(q_state[21]), "+f"(q_state[22]), "+f"(q_state[23]), "+f"(q_state[24]), "+f"(q_state[25]), "+f"(q_state[26]), "+f"(q_state[27]), "+f"(q_state[28]), "+f"(q_state[29]), "+f"(q_state[30]), "+f"(q_state[31])
-                        : "r"(nv_img[12]), "r"(nv_img[(12) + 1]), "r"(nv_img[(12) + 2]), "r"(nv_img[(12) + 3]), "l"(qk_desc + 6)
+                        : "r"(nv_img[12]), "r"(nv_img[(12) + 1]), "r"(nv_img[(12) + 2]), "r"(nv_img[(12) + 3]), "l"(qk_desc + 6ull)
                         : "memory");
                     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                     asm volatile("" : "+f"(state[0]) :: "memory");
@@ -2006,7 +1962,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     int obt_mtx_1 = lane / 8;
                     int obt_row_1 = lane & 7;
                     mbarrier_wait(o_empty_addr, _phase_o_empty);
-                    unsigned int obt_img_1[16];
+                    alignas(8) unsigned int obt_img_1[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -2028,136 +1984,136 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     mbarrier_arrive(qk_empty_addr + (((qk_cur + 2 >= 3) ? qk_cur + 2 - 3 : qk_cur + 2)) * 8);
                 }
                 int row_top = warp_id_in_role * 16 + (lane >> 2);
-                long long base_top = output_head_base + (long long)row_top * 128;
-                long long base_bot = base_top + 1024;
+                long long base_top = output_head_base + (long long)row_top * 128ll;
+                long long base_bot = base_top + 1024ll;
                 long long lane_pair = (long long)((lane & 3) * 2);
                 {
                     float2 _v2 = make_float2(state[0 + 0], state[0 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 0)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[2 + 0], state[2 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 0)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[4 + 0], state[4 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 8)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 8ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[6 + 0], state[6 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 8)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 8ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[8 + 0], state[8 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 16)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 16ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[10 + 0], state[10 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 16)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 16ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[12 + 0], state[12 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 24)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 24ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[14 + 0], state[14 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 24)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 24ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[16 + 0], state[16 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 32)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 32ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[18 + 0], state[18 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 32)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 32ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[20 + 0], state[20 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 40)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 40ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[22 + 0], state[22 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 40)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 40ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[24 + 0], state[24 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 48)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 48ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[26 + 0], state[26 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 48)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 48ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[28 + 0], state[28 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 56)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 56ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[30 + 0], state[30 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 56)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 56ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[32 + 0], state[32 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 64)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 64ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[34 + 0], state[34 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 64)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 64ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[36 + 0], state[36 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 72)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 72ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[38 + 0], state[38 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 72)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 72ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[40 + 0], state[40 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 80)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 80ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[42 + 0], state[42 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 80)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 80ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[44 + 0], state[44 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 88)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 88ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[46 + 0], state[46 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 88)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 88ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[48 + 0], state[48 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 96)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 96ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[50 + 0], state[50 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 96)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 96ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[52 + 0], state[52 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 104)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 104ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[54 + 0], state[54 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 104)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 104ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[56 + 0], state[56 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 112)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 112ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[58 + 0], state[58 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 112)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 112ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[60 + 0], state[60 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 120)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_top + lane_pair + 120ll)) + 0) = _v2;
                 }
                 {
                     float2 _v2 = make_float2(state[62 + 0], state[62 + 1]);
-                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 120)) + 0) = _v2;
+                    *reinterpret_cast<float2*>((output_state + (base_bot + lane_pair + 120ll)) + 0) = _v2;
                 }
             }
         }
@@ -2182,10 +2138,10 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             unsigned int kk_cur = 0;
             unsigned int kk_prev = 0;
             unsigned int qk_cur_1 = 0;
-            float acc_kk[32] = {0};
-            float acc_qk[32] = {0};
-            float kk_hold[32] = {0};
-            float qk_hold[32] = {0};
+            alignas(8) float acc_kk[32] = {0};
+            alignas(8) float acc_qk[32] = {0};
+            alignas(8) float kk_hold[32] = {0};
+            alignas(8) float qk_hold[32] = {0};
             int ag = 0;
             uint32_t smid_a;
             asm volatile("mov.u32 %0, %%smid;" : "=r"(smid_a));
@@ -2261,15 +2217,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                        : "l"(pa_lo + 2), "l"(pb_lo + 2)
+                        : "l"(pa_lo + 2ull), "l"(pb_lo + 2ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                        : "l"(pa_lo + 4), "l"(pb_lo + 4)
+                        : "l"(pa_lo + 4ull), "l"(pb_lo + 4ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                        : "l"(pa_lo + 6), "l"(pb_lo + 6)
+                        : "l"(pa_lo + 6ull), "l"(pb_lo + 6ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
@@ -2277,15 +2233,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                        : "l"(pa_hi + 2), "l"(pb_hi + 2)
+                        : "l"(pa_hi + 2ull), "l"(pb_hi + 2ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                        : "l"(pa_hi + 4), "l"(pb_hi + 4)
+                        : "l"(pa_hi + 4ull), "l"(pb_hi + 4ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                        : "l"(pa_hi + 6), "l"(pb_hi + 6)
+                        : "l"(pa_hi + 6ull), "l"(pb_hi + 6ull)
                         : "memory");
                     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                     asm volatile("" : "+f"(acc_qk[0]) :: "memory");
@@ -2335,15 +2291,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                        : "l"(pa_lo_0 + 2), "l"(pb_lo_0 + 2)
+                        : "l"(pa_lo_0 + 2ull), "l"(pb_lo_0 + 2ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                        : "l"(pa_lo_0 + 4), "l"(pb_lo_0 + 4)
+                        : "l"(pa_lo_0 + 4ull), "l"(pb_lo_0 + 4ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                        : "l"(pa_lo_0 + 6), "l"(pb_lo_0 + 6)
+                        : "l"(pa_lo_0 + 6ull), "l"(pb_lo_0 + 6ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
@@ -2351,15 +2307,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                        : "l"(pa_hi_0 + 2), "l"(pb_hi_0 + 2)
+                        : "l"(pa_hi_0 + 2ull), "l"(pb_hi_0 + 2ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                        : "l"(pa_hi_0 + 4), "l"(pb_hi_0 + 4)
+                        : "l"(pa_hi_0 + 4ull), "l"(pb_hi_0 + 4ull)
                         : "memory");
                     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                         : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                        : "l"(pa_hi_0 + 6), "l"(pb_hi_0 + 6)
+                        : "l"(pa_hi_0 + 6ull), "l"(pb_hi_0 + 6ull)
                         : "memory");
                     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                     k_nxt += 1;
@@ -2463,12 +2419,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         }
                         mbarrier_wait(alpha_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
                         mbarrier_wait(beta_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
-                        float cs16[16];
+                        alignas(8) float cs16[16];
                         #pragma unroll
                         for (int i_3 = 0; i_3 < 8; i_3++) {
                             #pragma unroll
                             for (int e_3 = 0; e_3 < 2; e_3++) {
-                                cs16[2 * i_3 + e_3] = smem_gate[a_gb + 0 + i_3 * 8 + a_quad * 2 + e_3];
+                                cs16[2 * i_3 + e_3] = smem_gate[a_gb + i_3 * 8 + a_quad * 2 + e_3];
                             }
                         }
                         int qrow0 = a_row_base + a_lane_row;
@@ -2477,7 +2433,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         float ctr1 = smem_gate[a_gb + 192 + qrow1];
                         int rr0 = qrow0 * num_householder + num_householder - 1 - bp_roff_1;
                         int rr1 = qrow1 * num_householder + num_householder - 1 - bp_roff_1;
-                        float qmask[32];
+                        alignas(8) float qmask[32];
                         #pragma unroll
                         for (int j_6 = 0; j_6 < 32; j_6++) {
                             int col = j_6 / 4 * 8 + a_quad * 2 + (j_6 & 1);
@@ -2495,12 +2451,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int stsm_col = (lane & 16) / 2;
                         #pragma unroll
                         for (int rep = 0; rep < 4; rep++) {
-                            float scaled[8];
+                            alignas(8) float scaled[8];
                             #pragma unroll
                             for (int q = 0; q < 8; q++) {
                                 scaled[q] = acc_qk[rep * 8 + q] * qmask[rep * 8 + q];
                             }
-                            unsigned int words[4];
+                            alignas(8) unsigned int words[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled[_lp*2 + 0], scaled[_lp*2+1 + 0]));
@@ -2520,13 +2476,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int srow1 = srow0 + 8;
                         float sb0 = smem_gate[a_gb + 320 + srow0];
                         float sb1 = smem_gate[a_gb + 320 + srow1];
-                        float scs0 = smem_gate[a_gb + 0 + srow0];
-                        float scs1 = smem_gate[a_gb + 0 + srow1];
+                        float scs0 = smem_gate[a_gb + srow0];
+                        float scs1 = smem_gate[a_gb + srow1];
                         int seed_row = lane % 16;
                         int seed_col = lane / 16 * 8;
                         #pragma unroll
                         for (int gn_5 = 0; gn_5 < 4; gn_5++) {
-                            float seed[8];
+                            alignas(8) float seed[8];
                             #pragma unroll
                             for (int q_1 = 0; q_1 < 8; q_1++) {
                                 int sj = gn_5 * 8 + q_1;
@@ -2539,7 +2495,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 float sfac = _exp2_10 * sbeta;
                                 seed[q_1] = ((srow > scol) ? acc_kk[sj] * sfac : 0.0f);
                             }
-                            unsigned int packed[4];
+                            alignas(8) unsigned int packed[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(seed[_lp*2 + 0], seed[_lp*2+1 + 0]));
@@ -2555,8 +2511,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             int diag_block = (a_row_base + (lane & 15)) / 8;
                             int lane_in_diag = lane & 7;
                             int diag_col_base = diag_block * 8;
-                            float inv_row[8];
-                            unsigned int words_1[4];
+                            alignas(8) float inv_row[8];
+                            alignas(8) unsigned int words_1[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&words_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&words_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&words_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&words_1[(0) + 3]))
                                 : "r"(a_tile_inv + (unsigned int)(diag_col_base / 8 * 1024 + (a_row_base + (lane & 15)) * 16 + diag_col_base % 8 * 2)));
@@ -2595,7 +2551,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                     inv_row[src_row] = row_scale;
                                 }
                             }
-                            unsigned int words_0[4];
+                            alignas(8) unsigned int words_0[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(inv_row[_lp*2 + 0], inv_row[_lp*2+1 + 0]));
@@ -2609,13 +2565,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         __syncwarp();
                         if (a_has_i != 0) {
                             int inv16_row = lane & 7;
-                            unsigned int d_frag[2];
-                            unsigned int c_frag[1];
-                            float dc_acc[4];
-                            unsigned int dc_f16[2];
-                            unsigned int a_frag[1];
-                            float out_acc[4];
-                            unsigned int out_f16[2];
+                            alignas(8) unsigned int d_frag[2];
+                            alignas(8) unsigned int c_frag[1];
+                            alignas(8) float dc_acc[4];
+                            alignas(8) unsigned int dc_f16[2];
+                            alignas(8) unsigned int a_frag[1];
+                            alignas(8) float out_acc[4];
+                            alignas(8) unsigned int out_f16[2];
                             asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                                 : "=r"(d_frag[0])
                                 : "r"(a_tile_inv + (unsigned int)((a_warp * 16 + 8) / 8 * 1024 + (a_warp * 16 + 8 + inv16_row) * 16 + (a_warp * 16 + 8) % 8 * 2))
@@ -2709,15 +2665,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                            : "l"(pa_lo_1 + 2), "l"(pb_lo_1 + 2)
+                            : "l"(pa_lo_1 + 2ull), "l"(pb_lo_1 + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                            : "l"(pa_lo_1 + 4), "l"(pb_lo_1 + 4)
+                            : "l"(pa_lo_1 + 4ull), "l"(pb_lo_1 + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                            : "l"(pa_lo_1 + 6), "l"(pb_lo_1 + 6)
+                            : "l"(pa_lo_1 + 6ull), "l"(pb_lo_1 + 6ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
@@ -2725,15 +2681,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                            : "l"(pa_hi_1 + 2), "l"(pb_hi_1 + 2)
+                            : "l"(pa_hi_1 + 2ull), "l"(pb_hi_1 + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                            : "l"(pa_hi_1 + 4), "l"(pb_hi_1 + 4)
+                            : "l"(pa_hi_1 + 4ull), "l"(pb_hi_1 + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_kk[0]), "+f"(acc_kk[1]), "+f"(acc_kk[2]), "+f"(acc_kk[3]), "+f"(acc_kk[4]), "+f"(acc_kk[5]), "+f"(acc_kk[6]), "+f"(acc_kk[7]), "+f"(acc_kk[8]), "+f"(acc_kk[9]), "+f"(acc_kk[10]), "+f"(acc_kk[11]), "+f"(acc_kk[12]), "+f"(acc_kk[13]), "+f"(acc_kk[14]), "+f"(acc_kk[15]), "+f"(acc_kk[16]), "+f"(acc_kk[17]), "+f"(acc_kk[18]), "+f"(acc_kk[19]), "+f"(acc_kk[20]), "+f"(acc_kk[21]), "+f"(acc_kk[22]), "+f"(acc_kk[23]), "+f"(acc_kk[24]), "+f"(acc_kk[25]), "+f"(acc_kk[26]), "+f"(acc_kk[27]), "+f"(acc_kk[28]), "+f"(acc_kk[29]), "+f"(acc_kk[30]), "+f"(acc_kk[31])
-                            : "l"(pa_hi_1 + 6), "l"(pb_hi_1 + 6)
+                            : "l"(pa_hi_1 + 6ull), "l"(pb_hi_1 + 6ull)
                             : "memory");
                         asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                         asm volatile("" : "+f"(acc_qk[0]) :: "memory");
@@ -2783,15 +2739,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                            : "l"(pa_lo_2 + 2), "l"(pb_lo_2 + 2)
+                            : "l"(pa_lo_2 + 2ull), "l"(pb_lo_2 + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                            : "l"(pa_lo_2 + 4), "l"(pb_lo_2 + 4)
+                            : "l"(pa_lo_2 + 4ull), "l"(pb_lo_2 + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                            : "l"(pa_lo_2 + 6), "l"(pb_lo_2 + 6)
+                            : "l"(pa_lo_2 + 6ull), "l"(pb_lo_2 + 6ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
@@ -2799,15 +2755,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                            : "l"(pa_hi_2 + 2), "l"(pb_hi_2 + 2)
+                            : "l"(pa_hi_2 + 2ull), "l"(pb_hi_2 + 2ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                            : "l"(pa_hi_2 + 4), "l"(pb_hi_2 + 4)
+                            : "l"(pa_hi_2 + 4ull), "l"(pb_hi_2 + 4ull)
                             : "memory");
                         asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, 1, 1, 1, 0, 0;\n}\n"
                             : "+f"(acc_qk[0]), "+f"(acc_qk[1]), "+f"(acc_qk[2]), "+f"(acc_qk[3]), "+f"(acc_qk[4]), "+f"(acc_qk[5]), "+f"(acc_qk[6]), "+f"(acc_qk[7]), "+f"(acc_qk[8]), "+f"(acc_qk[9]), "+f"(acc_qk[10]), "+f"(acc_qk[11]), "+f"(acc_qk[12]), "+f"(acc_qk[13]), "+f"(acc_qk[14]), "+f"(acc_qk[15]), "+f"(acc_qk[16]), "+f"(acc_qk[17]), "+f"(acc_qk[18]), "+f"(acc_qk[19]), "+f"(acc_qk[20]), "+f"(acc_qk[21]), "+f"(acc_qk[22]), "+f"(acc_qk[23]), "+f"(acc_qk[24]), "+f"(acc_qk[25]), "+f"(acc_qk[26]), "+f"(acc_qk[27]), "+f"(acc_qk[28]), "+f"(acc_qk[29]), "+f"(acc_qk[30]), "+f"(acc_qk[31])
-                            : "l"(pa_hi_2 + 6), "l"(pb_hi_2 + 6)
+                            : "l"(pa_hi_2 + 6ull), "l"(pb_hi_2 + 6ull)
                             : "memory");
                         asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
                         k_nxt += 1;
@@ -2817,13 +2773,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             if (a_thread < 64) {
                                 int lane_row_0 = lane % 16;
                                 int blk = a_thread / 32 * 32;
-                                unsigned int d_frag_1[4];
-                                unsigned int c_frag_2[4];
-                                float dc_acc_3[8];
-                                unsigned int dc_f16_4[4];
-                                unsigned int a_frag_5[4];
-                                float out_acc_6[8];
-                                unsigned int out_f16_7[4];
+                                alignas(8) unsigned int d_frag_1[4];
+                                alignas(8) unsigned int c_frag_2[4];
+                                alignas(8) float dc_acc_3[8];
+                                alignas(8) unsigned int dc_f16_4[4];
+                                alignas(8) unsigned int a_frag_5[4];
+                                alignas(8) float out_acc_6[8];
+                                alignas(8) unsigned int out_f16_7[4];
                                 #pragma unroll
                                 for (int rep_1 = 0; rep_1 < 2; rep_1++) {
                                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
@@ -2986,12 +2942,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         }
                         mbarrier_wait(alpha_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
                         mbarrier_wait(beta_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
-                        float cs16_1[16];
+                        alignas(8) float cs16_1[16];
                         #pragma unroll
                         for (int i_4 = 0; i_4 < 8; i_4++) {
                             #pragma unroll
                             for (int e_4 = 0; e_4 < 2; e_4++) {
-                                cs16_1[2 * i_4 + e_4] = smem_gate[a_gb_1 + 0 + i_4 * 8 + a_quad * 2 + e_4];
+                                cs16_1[2 * i_4 + e_4] = smem_gate[a_gb_1 + i_4 * 8 + a_quad * 2 + e_4];
                             }
                         }
                         int qrow0_1 = a_row_base + a_lane_row;
@@ -3000,7 +2956,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         float ctr1_1 = smem_gate[a_gb_1 + 192 + qrow1_1];
                         int rr0_1 = qrow0_1 * num_householder + num_householder - 1 - bp_roff_2;
                         int rr1_1 = qrow1_1 * num_householder + num_householder - 1 - bp_roff_2;
-                        float qmask_1[32];
+                        alignas(8) float qmask_1[32];
                         #pragma unroll
                         for (int j_7 = 0; j_7 < 32; j_7++) {
                             int col_1 = j_7 / 4 * 8 + a_quad * 2 + (j_7 & 1);
@@ -3018,12 +2974,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int stsm_col_1 = (lane & 16) / 2;
                         #pragma unroll
                         for (int rep_4 = 0; rep_4 < 4; rep_4++) {
-                            float scaled_1[8];
+                            alignas(8) float scaled_1[8];
                             #pragma unroll
                             for (int q_2 = 0; q_2 < 8; q_2++) {
                                 scaled_1[q_2] = acc_qk[rep_4 * 8 + q_2] * qmask_1[rep_4 * 8 + q_2];
                             }
-                            unsigned int words_2[4];
+                            alignas(8) unsigned int words_2[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_1[_lp*2 + 0], scaled_1[_lp*2+1 + 0]));
@@ -3043,13 +2999,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int srow1_1 = srow0_1 + 8;
                         float sb0_1 = smem_gate[a_gb_1 + 320 + srow0_1];
                         float sb1_1 = smem_gate[a_gb_1 + 320 + srow1_1];
-                        float scs0_1 = smem_gate[a_gb_1 + 0 + srow0_1];
-                        float scs1_1 = smem_gate[a_gb_1 + 0 + srow1_1];
+                        float scs0_1 = smem_gate[a_gb_1 + srow0_1];
+                        float scs1_1 = smem_gate[a_gb_1 + srow1_1];
                         int seed_row_1 = lane % 16;
                         int seed_col_1 = lane / 16 * 8;
                         #pragma unroll
                         for (int gn_6 = 0; gn_6 < 4; gn_6++) {
-                            float seed_1[8];
+                            alignas(8) float seed_1[8];
                             #pragma unroll
                             for (int q_3 = 0; q_3 < 8; q_3++) {
                                 int sj_1 = gn_6 * 8 + q_3;
@@ -3062,7 +3018,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 float sfac_1 = _exp2_25 * sbeta_1;
                                 seed_1[q_3] = ((srow_1 > scol_1) ? acc_kk[sj_1] * sfac_1 : 0.0f);
                             }
-                            unsigned int packed_1[4];
+                            alignas(8) unsigned int packed_1[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(seed_1[_lp*2 + 0], seed_1[_lp*2+1 + 0]));
@@ -3078,8 +3034,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             int diag_block_1 = (a_row_base + (lane & 15)) / 8;
                             int lane_in_diag_1 = lane & 7;
                             int diag_col_base_1 = diag_block_1 * 8;
-                            float inv_row_1[8];
-                            unsigned int words_3[4];
+                            alignas(8) float inv_row_1[8];
+                            alignas(8) unsigned int words_3[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&words_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&words_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&words_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&words_3[(0) + 3]))
                                 : "r"(a_tile_inv_1 + (unsigned int)(diag_col_base_1 / 8 * 1024 + (a_row_base + (lane & 15)) * 16 + diag_col_base_1 % 8 * 2)));
@@ -3118,7 +3074,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                     inv_row_1[src_row_1] = row_scale_1;
                                 }
                             }
-                            unsigned int words_0_1[4];
+                            alignas(8) unsigned int words_0_1[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(inv_row_1[_lp*2 + 0], inv_row_1[_lp*2+1 + 0]));
@@ -3132,13 +3088,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         __syncwarp();
                         if (a_has_i_1 != 0) {
                             int inv16_row_1 = lane & 7;
-                            unsigned int d_frag_2[2];
-                            unsigned int c_frag_1[1];
-                            float dc_acc_1[4];
-                            unsigned int dc_f16_1[2];
-                            unsigned int a_frag_1[1];
-                            float out_acc_1[4];
-                            unsigned int out_f16_1[2];
+                            alignas(8) unsigned int d_frag_2[2];
+                            alignas(8) unsigned int c_frag_1[1];
+                            alignas(8) float dc_acc_1[4];
+                            alignas(8) unsigned int dc_f16_1[2];
+                            alignas(8) unsigned int a_frag_1[1];
+                            alignas(8) float out_acc_1[4];
+                            alignas(8) unsigned int out_f16_1[2];
                             asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                                 : "=r"(d_frag_2[0])
                                 : "r"(a_tile_inv_1 + (unsigned int)((a_warp * 16 + 8) / 8 * 1024 + (a_warp * 16 + 8 + inv16_row_1) * 16 + (a_warp * 16 + 8) % 8 * 2))
@@ -3186,13 +3142,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             if (a_thread < 64) {
                                 int lane_row_0_1 = lane % 16;
                                 int blk_1 = a_thread / 32 * 32;
-                                unsigned int d_frag_1_1[4];
-                                unsigned int c_frag_2_1[4];
-                                float dc_acc_3_1[8];
-                                unsigned int dc_f16_4_1[4];
-                                unsigned int a_frag_5_1[4];
-                                float out_acc_6_1[8];
-                                unsigned int out_f16_7_1[4];
+                                alignas(8) unsigned int d_frag_1_1[4];
+                                alignas(8) unsigned int c_frag_2_1[4];
+                                alignas(8) float dc_acc_3_1[8];
+                                alignas(8) unsigned int dc_f16_4_1[4];
+                                alignas(8) unsigned int a_frag_5_1[4];
+                                alignas(8) float out_acc_6_1[8];
+                                alignas(8) unsigned int out_f16_7_1[4];
                                 #pragma unroll
                                 for (int rep_5 = 0; rep_5 < 2; rep_5++) {
                                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
@@ -3401,7 +3357,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             al_la = al_la + al_up_a_4;
                         }
                         float al_carry;
-                        asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(al_carry) : "f"(al_la), "r"(31));
+                        asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xFFFFFFFF;" : "=f"(al_carry) : "f"(al_la), "r"(31));
                         smem_ct[al_lane] = al_la;
                         int al_tok_b = al_tok_a + 32;
                         float al_gb = 1.0f;
@@ -3457,7 +3413,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int ac_m = ac_lane + ac_h * 32;
                         int ac_tk = (int)((unsigned int)(bp_roff_4 + ac_m) * rl_magic / 1048576);
                         float ac_l = smem_ct[ac_tk] - ac_carry;
-                        smem_gate[ac_gb + 0 + ac_m] = ac_l;
+                        smem_gate[ac_gb + ac_m] = ac_l;
                         float _exp2_4 = approx_exp2(ac_l);
                         smem_gate[ac_gb + 64 + ac_m] = _exp2_4;
                         float _exp2_5 = approx_exp2(ac_cs63 - ac_l);

@@ -1060,9 +1060,6 @@ class DenseGemmKernel:
         svdquant_l1: Optional[cute.Tensor],
         svdquant_bias: Optional[cute.Tensor],
     ):
-        # Keep alpha in FP32 for precision
-        alpha_value = alpha[0].to(cutlass.Float32)
-
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -1413,6 +1410,9 @@ class DenseGemmKernel:
 
         if cutlass.const_expr(self.enable_pdl):
             griddepcontrol_wait()
+
+        # Keep alpha in FP32 for precision
+        alpha_value = alpha[0].to(cutlass.Float32)
 
         k_tile_cnt = cute.size(gA_mkl, mode=[3])
         block_idx = cute.arch.block_idx()
@@ -2345,6 +2345,7 @@ class DenseGemmKernel:
 
                 for _k_tile in range(0, k_tile_iter_cnt, 1, unroll=2):  # type: ignore[call-overload]
                     mainloop_pipeline.producer_acquire(mainloop_producer_state)
+                    cute.arch.fence_proxy("async.shared", space="cta")
 
                     k_tile_global = k_tile_start + mainloop_producer_state.count
                     if cutlass.const_expr(self.load_path == "tma"):
@@ -2630,6 +2631,7 @@ class DenseGemmKernel:
                             mainloop_producer_state.index,
                             mainloop_producer_state.phase,
                         )
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         mainloop_pipeline.sync_object_full.arrive_and_expect_tx(
                             mainloop_producer_state.index,
                             ab_copy_bytes,

@@ -23,7 +23,7 @@ from ......core.validation.common import (
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
-from ..ep_tuning import BlackwellEpTuningMixin
+from ..retained_automatic import RetainedBlackwellTuningMixin
 from .config import Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
 from .staging import (
     stage_mega_moe_inputs,
@@ -66,18 +66,16 @@ def _cake_reducer_supported(k, fleet_params: FleetParams) -> bool:
     )
 
 
-@register_mega_kernel(
-    "sm100_nvfp4_nvfp4_bf16_cutedsl", deprecated_aliases=("nvfp4_cutedsl",)
-)
-class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
+@register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl_legacy")
+class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBackend):
     supports_output_view = True
 
     def __init__(self, config: Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig) -> None:
-        """Initialize legacy inference state and reject next-only GenPhase."""
+        """Initialize the retained legacy NVFP4 implementation."""
         super().__init__(config)
         if config.kernel_variant != "inference":
             raise MoEEpConfigError(
-                "NVFP4 GenPhase requires kernel_name='sm100_nvfp4_nvfp4_bf16_cutedsl_next'."
+                "NVFP4 GenPhase requires kernel_name='sm100_nvfp4_nvfp4_bf16_cutedsl'."
             )
         self._kernel_config: Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig = config
         if config.batch_invariant:
@@ -86,25 +84,10 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             self._arithmetic_arch = nvfp4_batch_invariant_arch()
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
         self._thunk_states: dict[tuple, tuple] = {}
-        # knobs="auto": tune at the first compute() (weights + staged inputs
-        # exist there), then keep the winner for the session.
-        self._autotune_pending = config.knobs == "auto"
-        if self._autotune_pending:
-            import warnings
-
-            warnings.warn(
-                "knobs='auto' runs a COLLECTIVE multi-minute compile+timing "
-                "sweep at the first forward — never use it inside a serving "
-                "engine. Tune offline instead (python -m flashinfer.moe_ep.tune"
-                "); winners persist in the knob cache and knobs=None then "
-                "resolves them with a pure lookup.",
-                UserWarning,
-                stacklevel=3,
-            )
 
     @classmethod
     def kernel_name(cls) -> str:
-        return "sm100_nvfp4_nvfp4_bf16_cutedsl"
+        return "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
 
     def runtime_requirements(self, bootstrap: BootstrapConfig) -> frozenset[str]:
         return nvfp4_cutedsl_runtime_requirements(bootstrap)
@@ -174,7 +157,7 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
 
     supports_live_token_tuning = True
     _knob_cache_module = (
-        "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.knob_cache"
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache"
     )
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
@@ -246,7 +229,9 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from ......kernel_src.sm100.cutedsl_megamoe import get_symm_buffer_for_mega_moe
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            get_symm_buffer_for_mega_moe,
+        )
         from ..common.nvfp4_batch_invariant import nvfp4_batch_invariant_metadata
 
         k = self._kernel_config
@@ -372,8 +357,7 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
                 batch_invariant=self._kernel_config.batch_invariant,
             )
         else:
-            # Backend talks only to the cutedsl_megamoe shim (never src/ directly).
-            from ......kernel_src.sm100.cutedsl_megamoe import (
+            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
                 Nvfp4BlockSize,
                 ceil_div,
                 round_up,
@@ -398,7 +382,9 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             capacity = workspace.x.shape[0]
             if num_tokens < capacity:
                 workspace.topk_idx[num_tokens:capacity].fill_(-1)
-            from ......kernel_src.sm100.cutedsl_megamoe import note_staged_tokens
+            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+                note_staged_tokens,
+            )
 
             note_staged_tokens(workspace.topk_idx, num_tokens)
 
@@ -469,7 +455,9 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> Any:
-        from ......kernel_src.sm100.cutedsl_megamoe import MegaMoENvfp4Inputs
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            MegaMoENvfp4Inputs,
+        )
 
         return MegaMoENvfp4Inputs(
             activation=workspace.x,
@@ -530,6 +518,36 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             self._thunk_states[key] = state
         return state
 
+    def _prepare_finalized_tuning_launch(
+        self, workspace, weights, output, num_tokens, *, sync=True
+    ):
+        from flashinfer.jit.cake_megamoe_topk_reduce import (
+            get_cake_megamoe_topk_reduce_module,
+        )
+
+        key, thunk, out_buf = self._prepared_thunk_state(workspace, weights)
+        partials, owner, _region = workspace._frontend.custom_finalize_workspace()
+        reducer_state = (
+            get_cake_megamoe_topk_reduce_module(partials.device),
+            partials,
+            owner,
+        )
+
+        def launch():
+            nonlocal key, thunk
+            # Graph timing can capture on a different stream from preparation.
+            if torch.cuda.current_stream().cuda_stream != key[3]:
+                key, thunk, _ = self._prepared_thunk_state(workspace, weights)
+            reducer, partials, _owner = reducer_state
+            thunk()
+            reducer.run(partials, out_buf, num_tokens, key[3])
+            if output is not None:
+                output.copy_(out_buf[:num_tokens])
+            if sync:
+                torch.cuda.synchronize()
+
+        return launch
+
     def compute(
         self,
         workspace: Any,
@@ -537,18 +555,15 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         *,
         output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from ......kernel_src.sm100.cutedsl_megamoe import staged_tokens
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            staged_tokens,
+        )
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
         if output is not None:
             num_tokens = output.shape[0]
         else:
-            if self._autotune_pending:
-                raise ValueError(
-                    "compute(output=None) is incompatible with knobs='auto' "
-                    "(the autotune sweep needs a caller output buffer)"
-                )
             staged = staged_tokens(workspace.topk_idx)
             if staged is None:
                 raise ValueError(
@@ -557,26 +572,7 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
                 )
             num_tokens = staged
 
-        kcfg = self._kernel_config
-        if self._autotune_pending:
-            # COLLECTIVE: every EP rank reaches this first compute() together,
-            # so the candidate sweep stays in lockstep (see shim/autotune.py).
-            from ......kernel_src.sm100.cutedsl_megamoe import autotune_nvfp4_mega_moe
-
-            self._autotune_winner = autotune_nvfp4_mega_moe(
-                output,
-                transformed_weights[0],
-                transformed_weights[1],
-                workspace,
-                num_tokens=num_tokens,
-                swiglu_alpha=kcfg.swiglu_alpha,
-                swiglu_beta=kcfg.swiglu_beta,
-                gate_up_clamp=_resolve_gate_up_clamp(kcfg),
-                activation_clamp=kcfg.activation_clamp,
-            )
-            # Cleared only on success: if the collective tune raises, a retried
-            # compute() re-attempts it (all ranks fail together, so lockstep holds).
-            self._autotune_pending = False
+        self._select_retained_knobs(workspace, transformed_weights, output, num_tokens)
         # Steady-state launch thunk: nvfp4_mega_moe re-validates, re-resolves
         # the clamp, and rebuilds the 12-field inputs bundle on every call.
         # Build once per (workspace, weights, compiled-session, STREAM) and
@@ -623,7 +619,9 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from ......kernel_src.sm100.cutedsl_megamoe import staged_tokens
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            staged_tokens,
+        )
 
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
@@ -711,7 +709,7 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         import sys
 
         quant_stage = sys.modules.get(
-            "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.quant_stage"
+            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
         )
         topk_idx = getattr(workspace, "topk_idx", None)
         if quant_stage is not None and topk_idx is not None:

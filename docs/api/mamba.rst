@@ -18,6 +18,21 @@ state-update primitives used in SSM blocks.
     causal_conv1d_fn
     causal_conv1d_update
 
+ReplaySSM checkpointing update
+-----------------------------
+
+``checkpointing_ssu`` supports speculative Mamba-2 state updates with a replay
+ring and a persistent checkpoint. Only accepted history contributes to a flush;
+unaccepted ring padding is ignored by both monolithic and two-kernel paths.
+
+The optional ``main_pipeline_stages`` and ``main_ctas_per_sm`` controls expose
+the existing two-kernel MAIN launch settings. Their defaults, both zero, retain
+the normal heuristic/autotuner behavior. Positive controls select the
+two-kernel algorithm, require its scratch tensors, and cannot be combined with
+``algorithm="monolith"``. Pipeline stages may be 1 or 2; the CTA cap is a
+nonnegative int32 value and is capped at the total work. The autotuner's search
+currently covers CTA caps 1 through 32.
+
 Inference causal convolution
 ---------------------------
 
