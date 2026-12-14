@@ -847,10 +847,13 @@ def is_cub_page_table_transform_beneficial(
         if tie:
             # Tie-break wins at both ends of the d range with a losing pocket in
             # the middle, which larger batches leave later (single fp32 rows also
-            # lose the low-k mid-d cells, so their small-d window is narrower)
+            # lose the low-k mid-d cells, so their small-d window is narrower, and
+            # below 32 rows the pocket already starts at d = 4096)
             if fp32:
                 if num_rows == 1:
                     return d <= 512 or d >= 16384
+                if num_rows < 32:
+                    return d <= 2048 or d >= 16384
                 if num_rows < 128:
                     return d <= 4096 or d >= 16384
                 if num_rows < 256:
