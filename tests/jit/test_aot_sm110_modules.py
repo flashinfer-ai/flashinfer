@@ -73,7 +73,7 @@ def _registered_generators(monkeypatch, sm_capabilities, overrides=None):
                 monkeypatch.setattr(
                     module, attr, lambda *args, _result=result, **kwargs: _result
                 )
-    # SM80/SM90 reuse this generator with an arch argument; only "100" is SM100.
+    # SM8x reuses this generator with an arch argument; only "100" is SM100.
     monkeypatch.setattr(
         aot,
         "gen_mxfp8_quantization_sm100_module",

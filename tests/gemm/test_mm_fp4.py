@@ -1029,3 +1029,47 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     out = run()
 
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_mm_fp4_sm8x_split_k_tactics(res_dtype):
+    """SM8x: (row tile, split) tactics and both accumulators agree with the unsplit
+    FP32-accumulate tactic; a rerun on the same scratch resets its arrival counters."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    m, n, k = 40, 256, 2048
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device="cuda")
+
+    def run(tactic, f16_acc=False):
+        out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype, out, 16, True, scratch]
+        return Sm8xMmFp4Runner(False, False, f16_acc)(inputs, tactic=tactic)
+
+    ref = run(64).float()
+    for f16_acc in [False, True] if res_dtype == torch.float16 else [False]:
+        for tactic in [16, (8, 2), (16, 4), (64, 16)]:
+            out = run(tactic, f16_acc).float()
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-1)
+    # the stale counters of the last split run are reset by the prep
+    torch.testing.assert_close(run((64, 16)), run((64, 16)), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_sm8x_mm_fp4_quantize_a_matches_mm_fp4(res_dtype):
+    """SM8x: quantizing ``a`` in the dense prep matches nvfp4_quantize then mm_fp4."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("sm8x_mm_fp4_quantize_a runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+
+    m, n, k = 40, 256, 2048
+    _, _, _, _, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+    a = torch.randn([m, k], device="cuda", dtype=res_dtype)
+    g = ((448 * 6) / a.float().abs().max()).reshape(1)
+    alpha = (1.0 / g).reshape(1)
+    a_fp4, a_s = nvfp4_quantize(a, g, sfLayout=SfLayout.layout_128x4, do_shuffle=False)
+    expected = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype)
+    out = sm8x_mm_fp4_quantize_a(a, g, b_fp4.T, b_s, alpha, nvfp4_4over6=None)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

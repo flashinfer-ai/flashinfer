@@ -69,11 +69,10 @@ def test_nvfp4_dequantize_fallback_finite_pairs(global_scale):
 def test_nvfp4_dequantize_native_finite_pairs(layout, global_scale):
     # This is a host dequantizer, but its module is built with CUDA and selected
     # using the GPU architecture. It does not execute a GPU dequantization kernel.
-    # Below SM90 the call runs the PyTorch fallback instead of the native op.
     if not torch.cuda.is_available():
         pytest.skip("Native host dequantizer requires a CUDA build environment")
     major, minor = get_compute_capability(torch.device("cuda:0"))
-    if major * 10 + minor not in (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121):
+    if major * 10 + minor not in (90, 100, 103, 107, 110, 120, 121):
         pytest.skip("No native FP4 quantization module for this architecture")
 
     packed, scales, expected = _finite_pairs(global_scale)
@@ -149,6 +148,7 @@ def test_fp4_dequantize_sm80_swizzled_matches_linear(monkeypatch, layout, ufp8_t
     if ufp8_type == 0:
         # E2M1 1.0 under scale byte 127 and 2.0 under 255, the global scale unused
         assert linear[0, [65, 129]].tolist() == [1.0, math.inf]
+        assert linear[:, :sf_vec_size].eq(0).all()  # UE8M0 byte 0 is zero
 
 
 @pytest.mark.cpu_only

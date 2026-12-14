@@ -7999,7 +7999,13 @@ def _check_mm_mxfp8_problem_size(
         )
 
     if b_descale.ndim == 1:
-        expected_len = _mxfp8_swizzled_scale_len(b.shape[1], b.shape[0], sf_layout)
+        # the 8x4 layout is A's only on SM8x, where B's scales stay 128x4
+        b_layout = (
+            SfLayout.layout_128x4
+            if get_compute_capability(a.device)[0] == 8
+            else sf_layout
+        )
+        expected_len = _mxfp8_swizzled_scale_len(b.shape[1], b.shape[0], b_layout)
         if b_descale.shape[0] != expected_len:
             raise ValueError(
                 "b_descale shape mismatch for swizzled layout. "
@@ -12195,6 +12201,10 @@ def mm_fp4(
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
     The cutedsl_low_latency backend uses the same 128x4 scale factor layouts.
+    On SM8x every backend runs the SM8x dense GEMM, which sums each k128 in FP32. On SM86 and
+    SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
+    instead pick the candidate that sums each k128 in FP16, which loses products below FP16's
+    subnormal range; untuned calls keep FP32.
 
     Returns
     -------

@@ -947,7 +947,7 @@ __global__ void nvfp4QuantAndPerTokenScaleKernel(
     uint8_t* weightOutput, uint8_t* scaleOutput, float* perTokenScaleOutput
 #if defined(FLASHINFER_FP4_SOFTWARE_CVT)
     ,
-    float const* globalScaleInvPtr  // below SM100, the inverse global scale in device memory
+    float const* globalScaleInvPtr  // on SM8x, the inverse global scale in device memory
 #endif
 ) {
   constexpr int SF_VEC_SIZE = 16;

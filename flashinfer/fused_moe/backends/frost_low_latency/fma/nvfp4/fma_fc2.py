@@ -48,8 +48,8 @@ def _add(a: cutlass.Float32, b: cutlass.Float32):
 
 @dsl_user_op
 def _fp4_quad(packed, *, loc=None, ip=None):
-    if target_arch() < (10, 0):
-        # No E2M1 conversion before SM100: fp4_decode_2 lowers it in software.
+    if target_arch()[0] == 8:
+        # No E2M1 conversion on SM8x: fp4_decode_2 lowers it in software.
         bits = packed.to(cutlass.Uint32)
         halves = (fp4_decode_2(bits & 255), fp4_decode_2((bits >> 8) & 255))
         return cutlass.Vector.from_elements(halves, cutlass.Uint32).bitcast(

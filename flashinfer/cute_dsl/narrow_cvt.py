@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Software lowering of narrow-format PTX conversions the traced target lacks (SM80 to SM90).
+"""Software lowering of narrow-format PTX conversions the traced SM8x target lacks.
 
-``target_inline_asm`` leaves the asm unchanged on a target that has the instruction; below it the
-matching rule rewrites it into plain integer and float PTX. Each replacement is exact for every
-input and follows the hardware cvt: ties-to-even, satfinite, NaN -> +6 (E2M1) and 0x7F (E4M3).
+``target_inline_asm`` rewrites the asm of an SM8x target without the instruction by the matching
+rule into plain integer and float PTX, and leaves other targets' asm unchanged. Each replacement
+is exact for every input and follows the hardware cvt: ties-to-even, satfinite, NaN -> +6 (E2M1)
+and 0x7F (E4M3).
 """
 
 import cutlass
@@ -106,9 +107,9 @@ def target_arch():
 
 
 def target_inline_asm(res, operands, asm: str, constraints: str, **kwargs):
-    """``llvm.inline_asm`` with the conversions above lowered for the traced target."""
+    """``llvm.inline_asm`` with the conversions above lowered for a traced SM8x target."""
     arch = target_arch()
     for first, pattern, replace in _SOFTWARE_CVT_RULES:
-        if arch < first:
+        if arch[0] == 8 and arch < first:
             asm = re.sub(pattern, replace, asm)
     return llvm.inline_asm(res, operands, asm, constraints, **kwargs)

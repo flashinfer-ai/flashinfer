@@ -36,7 +36,7 @@ def gen_mxfp8_quantization_sm100_module(device_arch: str = "100") -> JitSpec:
                 supported_major_versions=None, map_sm107_to_100f=True
             )
             if device_arch == "100"
-            else software_cvt_nvcc_flags(device_arch)
+            else software_cvt_nvcc_flags()
         )
         + [
             "-DENABLE_BF16",

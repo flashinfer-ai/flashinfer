@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Weight-only NVFP4 MoE for SM80 to SM90 with BF16 activations. NVFP4 weights are repacked once
+// Weight-only NVFP4 MoE for SM8x with BF16 activations. NVFP4 weights are repacked once
 // (flashinfer.fused_moe.prepare_sm80_nvfp4_weights): per expert, 128 columns x 128 k as E2M1 codes
 // in MMA fragment order (kWBytes), then block scales (kSBytes: the E4M3 magnitude as a 5-bit
 // exponent and 3-bit mantissa, the sign moves into the codes); a K tail of at most 64 k takes
@@ -59,7 +59,7 @@ constexpr int kHalfW = kWBytes / 2;            // 4096: k 0..63 of a tile, all w
 constexpr int kTailRec = kHalfW + kSBytes;     // 5120: a K tail of at most 64
 constexpr int kActPitch = 272;                 // 256 B row + 16 B against ldmatrix conflicts
 constexpr int kF8WBytes = kTileN * kTileK;     // 16384: a k-step's FP8 weights (F8)
-// Smallest per-block shared memory limit from sm_80 to sm_90 (sm_86, sm_89).
+// Smallest per-block shared memory limit of SM8x (sm_86, sm_89).
 constexpr int kSmemLimit = 99 * 1024;
 // The R < 64 prep zeroes kFinCnt counters (column chunks, H <= 2048) of the GEMM2's top-k sum.
 constexpr int kFinCnt = 16;
@@ -236,12 +236,6 @@ __device__ __forceinline__ uint32_t mul_hi(uint32_t a, uint32_t s2) {
   return r;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-constexpr bool kSm90 = true;
-#else
-constexpr bool kSm90 = false;
-#endif
-
 // 3+1 layout -> four bf16x2 registers of e2m1 x 2^-126 (kF16: f16x2, e2m1 x 2^-14: m0, e0, e1 to
 // bits 9 to 11, the sign to 15).
 template <bool SHF = false>
@@ -258,10 +252,9 @@ __device__ __forceinline__ void cvt31(uint32_t w, uint32_t* d) {
   d[1] = (w << 3) & 0x81C081C0u;
   d[2] = w & 0x81C081C0u;
   // m has bits only in {10, 11, 13, 26, 27, 29} and 0x22000000 = 2^29 + 2^25, so __umulhi(m,
-  // 0x22000000) = (m >> 3) + (m >> 7), bit-disjoint. SHF: shifts in place of the IMAD.HI; sm_90
-  // keeps the multiply.
+  // 0x22000000) = (m >> 3) + (m >> 7), bit-disjoint. SHF: shifts in place of the IMAD.HI.
   const uint32_t m = w & 0x2C002C00u;
-  const uint32_t x = SHF && !kSm90 ? (m >> 3) | (m >> 7) : __umulhi(m, 0x22000000u);
+  const uint32_t x = SHF ? (m >> 3) | (m >> 7) : __umulhi(m, 0x22000000u);
   d[3] = (x & 0x01C001C0u) | ((w & 0x40004000u) << 1);
 }
 // Two U5 scale pairs of one word: even j (bytes 0, 2) and odd j (bytes 1, 3),
@@ -647,15 +640,14 @@ __device__ __forceinline__ void fin_chunk(GemmParamsFq const& p, int c, int nb) 
 }
 
 // 8 E2M1 codes (cvt_warp_fp16_to_fp4 order) times the E4M3 scale sf, as 8 exact BF16 (4 words): the
-// CUTLASS path's restoreNvfp4x8. SW (below sm_90): the scale's value is the quantizer's
+// CUTLASS path's restoreNvfp4x8. SW: the scale's value is the quantizer's
 // e4m3_to_fp32_sw, the same float without the cast's half emulation. The R > 8 GEMM epilogues keep
 // the cast: with SW, ptxas reallocates their main loops (fewer CTAs, a spill).
 template <bool SW = true>
 __device__ __forceinline__ void restore_nvfp4x8(uint32_t codes, uint8_t sf, uint32_t* out) {
   __nv_fp8_e4m3 scale;
   scale.__x = sf;
-  const XT2 s2 =
-      to_x2(SW && !kSm90 ? tensorrt_llm::kernels::e4m3_to_fp32_sw(sf) : static_cast<float>(scale));
+  const XT2 s2 = to_x2(SW ? tensorrt_llm::kernels::e4m3_to_fp32_sw(sf) : static_cast<float>(scale));
   flashinfer::e2m1x8_to_16bx8<XT>(codes, out);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -1223,7 +1215,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
     }
     // R 8 GEMM1 with SiLU or relu2 on SM8x: rows at or past the block's row
     // count are padding that GEMM2 zero-fills on load, so they are not stored.
-    constexpr bool kSkipPad = !kSm90 && R == 8 && ACT != 0;
+    constexpr bool kSkipPad = R == 8 && ACT != 0;
     [[maybe_unused]] const int prows = kSkipPad ? p.block_rows[b] : R;
     if constexpr (ACT == 0 && sizeof(OT) == 2 &&
                   (SC == 4 || (G1E && R == 96 && STAGES == 2 && !KT))) {
@@ -1770,12 +1762,12 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
           for (int i = 0; i < 4; ++i) sp |= f8_special<F8>(wq[s][4 * j + i]);
         }
       // GW: the k-step's scale of activation rows wt TW + gi 8 + 2 tq (+ 1) times the tile's
-      // (x 2^8 for E4M3, whose products carry 2^-8)
+      // (E4M3 products carry 2^-8: alpha restores it after the sum)
       [[maybe_unused]] float gs[GW ? NG : 1][2];
       if constexpr (GW) {
         uint32_t v[2];
         lds32v(v, sbase + kSfOff + sb);
-        const float sw = __uint_as_float(v[0]) * (F8 == 1 ? 256.f : 1.f);
+        const float sw = __uint_as_float(v[0]);
 #pragma unroll
         for (int gi = 0; gi < NG; ++gi) {
           lds64v(v, sbase + kSfOff + 16 + sb + (wt * TW + gi * 8 + 2 * tq) * 4);
@@ -1901,9 +1893,9 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
       // order.
       static_assert(G <= 8 && R == 64 && STAGES == 2,
                     "SC 4 step: the k16 activation fragments of R 64, 2 stages");
-      // VS (GEMM2 without a K tail, below sm_90): a slot's four scale words of the k128 are read
+      // VS (GEMM2 without a K tail): a slot's four scale words of the k128 are read
       // with one 16 B load, not one 4 B load per k32.
-      constexpr bool kVS = !kSm90 && ACT == 0 && !KT && VS;
+      constexpr bool kVS = ACT == 0 && !KT && VS;
       uint32_t wn[SC][2], sn[SC];
       uint32_t sc[SC][4];
       if constexpr (kVS) {
@@ -1929,33 +1921,22 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
           if constexpr (!kVS) sq[s] = sn[s];
         }
         if (j2 < 3 && !(KT && j2 == 1 && hf)) load_ws(j2 + 1);
-        constexpr bool kV3 = kSm90 && ACT != 0;  // sm_90 G1: v3 code (x4 spills there)
-        // Without kV3, one ldmatrix x4 per 8-row group and k32: chunks 4 j2 .. 4 j2 + 3
-        // of the row (both k16 halves; bf[gi] + 2 h is half h), in place of one x2 per
-        // half. Same fragments and MMA order, half the ldmatrix instructions.
-        uint32_t bf[NG][kV3 ? 2 : 4];
-        if constexpr (!kV3) {
+        // One ldmatrix x4 per 8-row group and k32: chunks 4 j2 .. 4 j2 + 3 of the row (both k16
+        // halves; bf[gi] + 2 h is half h), in place of one x2 per half. Same fragments and MMA
+        // order, half the ldmatrix instructions.
+        uint32_t bf[NG][4];
 #pragma unroll
-          for (int gi = 0; gi < NG; ++gi)
-            ldsm_x4(bf[gi], ((j2 & 1) ? sa_s1 : sa_s0) + sb + gi * 8 * AP + (j2 >> 1) * 128);
-        }
+        for (int gi = 0; gi < NG; ++gi)
+          ldsm_x4(bf[gi], ((j2 & 1) ? sa_s1 : sa_s0) + sb + gi * 8 * AP + (j2 >> 1) * 128);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          if constexpr (kV3) {
-#pragma unroll
-            for (int gi = 0; gi < NG; ++gi) {
-              const uint32_t address = sbase + NC * kRec + (wt * TW + gi * 8 + (lane & 7)) * AP +
-                                       (((((lane >> 3) & 1) + 2 * h + 4 * j2) ^ (lane & 7)) * 16);
-              ldsm_x2(bf[gi], address + sb);
-            }
-          }
 #pragma unroll
           for (int s = 0; s < SC; ++s) {
             const uint32_t sw = kVS ? sc[s][j2] : sq[s];
             uint32_t a[4];
             dq4(wq[s][h], h ? u5_odd(sw) : u5_even(sw), a);
 #pragma unroll
-            for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi] + (kV3 ? 0 : 2 * h));
+            for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi] + 2 * h);
           }
         }
       }

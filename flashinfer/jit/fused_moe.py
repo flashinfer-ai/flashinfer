@@ -268,8 +268,8 @@ def gen_w4a16_moe_sm80_module(
 ) -> JitSpec:
     """SM80 W4A16 MoE kernels (BF16, or FP16 if ``f16``, or NVFP4 activations; ``f16="acc"``:
     FP16 with the dense GEMM's k128 sums in FP16; ``f16="acc_bf16"``: that dense GEMM alone on a
-    BF16 ``a``, writing BF16): sm_80 code for SM80 to SM89,
-    plus sm_87 for SM87, and sm_90 for SM90. The NVFP4 activation quantizer runs in software
+    BF16 ``a``, writing BF16): sm_80 code for SM8x,
+    plus sm_87 for SM87. The NVFP4 activation quantizer runs in software
     (FLASHINFER_FP4_SOFTWARE_CVT), with the 4over6 ``nvfp4_4over6_config`` (an
     ``NVFP44Over6Config``) and without fast math if ``disable_fp4_quant_fast_math``
     (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH), a module each; with ``act`` (an ``ActivationType``)
@@ -278,12 +278,13 @@ def gen_w4a16_moe_sm80_module(
     from ..quantization.nvfp4_quantization_utils import nvfp4_4over6_cache_key
 
     archs = current_compilation_context.TARGET_CUDA_ARCHS
-    majors = {major for major, _ in archs}
-    flags = [f"-gencode=arch=compute_{m}0,code=sm_{m}0" for m in (8, 9) if m in majors]
+    flags = []
+    if any(major == 8 for major, _ in archs):
+        flags.append("-gencode=arch=compute_80,code=sm_80")
     if (8, "7") in archs:  # Tegra (Jetson Orin) does not run desktop sm_80 cubins
         flags.append("-gencode=arch=compute_80,code=sm_87")
     if not flags:
-        raise RuntimeError("SM80 W4A16 MoE kernels need an SM80 to SM90 target")
+        raise RuntimeError("SM80 W4A16 MoE kernels need an SM8x target")
     defines = (
         "ENABLE_BF16 ENABLE_FP8 ENABLE_FP4 FLASHINFER_FP4_SOFTWARE_CVT "
         "FLASHINFER_FP4_SOFTWARE_CVT_FFMA"
@@ -650,7 +651,7 @@ def gen_trtllm_gen_routing_module() -> JitSpec:
         "-DENABLE_FP8",
         "-DENABLE_FP4",
     ] + current_compilation_context.get_nvcc_flags_list(
-        supported_major_versions=[8, 9, 10, 12]
+        supported_major_versions=[8, 10, 12]
     )
 
     return gen_jit_spec(

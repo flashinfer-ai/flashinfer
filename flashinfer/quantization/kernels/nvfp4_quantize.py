@@ -2058,7 +2058,7 @@ def _kernel_source_files() -> Tuple[str, ...]:
     from ...cute_dsl import fp4_common, narrow_cvt
     from .. import quantization_cute_dsl_utils
 
-    # narrow_cvt rewrites the helpers' inline PTX below SM100.
+    # narrow_cvt rewrites the helpers' inline PTX on SM8x.
     return (
         __file__,
         fp4_common.__file__,

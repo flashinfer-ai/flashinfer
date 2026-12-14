@@ -357,6 +357,24 @@ def test_mm_mxfp8_small_m(m, n, k, backend):
     )
 
 
+def test_mm_mxfp8_sm8x_8x4_a_takes_128x4_b():
+    # On SM8x the 8x4 layout is A's only: B's swizzled scales stay 128x4,
+    # whose length differs from an 8x4 one once N is not a multiple of 128.
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("SM8x reads B's scales as 128x4 under an 8x4 A")
+    _run_mm_mxfp8(
+        4,
+        136,
+        256,
+        torch.bfloat16,
+        torch.bfloat16,
+        "cute-dsl",
+        auto_tuning=False,
+        provide_out=True,
+        use_8x4_sf_layout_for_a=True,
+    )
+
+
 @pytest.mark.parametrize(
     "m,k",
     [

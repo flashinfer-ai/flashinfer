@@ -218,6 +218,26 @@ def test_fp8_groupwise_gemm(
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("sa_exp,sb_exp", [(125, -142), (120, 0)])
+def test_fp8_groupwise_gemm_sm8x_e4m3_scale_range(sa_exp, sb_exp):
+    # E4M3 products carry 2^-8 on SM8x: no scale may be rescaled on its own, or
+    # 2^-142 underflows and 2^120 overflows where sa * sb stays finite.
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("SM8x groupwise FP8 GEMM")
+    torch.random.manual_seed(0)
+    m, n, k = 4, 128, 128
+    a = torch.randn((m, k), device="cuda").to(torch.float8_e4m3fn)
+    b = (torch.randn((n, k), device="cuda") / math.sqrt(k)).to(torch.float8_e4m3fn)
+    a_scale = torch.full((m, 1), 2.0**sa_exp, device="cuda")
+    b_scale = torch.full((1, 1), 2.0**sb_exp, device="cuda")
+    c = gemm_fp8_nt_groupwise(
+        a, b, a_scale, b_scale, "K", out_dtype=torch.bfloat16, backend="cutlass"
+    )
+    dot = a.float() @ b.float().T
+    scale = 2.0 ** (sa_exp + sb_exp)
+    torch.testing.assert_close((c.double() / scale).float(), dot, atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("n", [192, 200])
 def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
     # The SM12x CUTLASS requirement rejects unaligned N before launch;

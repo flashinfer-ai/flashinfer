@@ -3005,13 +3005,13 @@ def prepare_b12x_w4a16_weights(
     }
 
 
-# Below SM100 W4A16 MoE runs on packed weights (csrc/w4a16_moe_sm80.cu), kept in views. A tile
+# On SM8x W4A16 MoE runs on packed weights (csrc/w4a16_moe_sm80.cu), kept in views. A tile
 # covers one expert, 128 output columns and 128 K: 8192 B of E2M1 codes in MMA fragment order, then
 # 1024 B of U5 block scale bytes; a K tail of at most 64 takes a 5120 B tile.
 # (m0, e0, e1, sign) bit positions per output register in a 16-bit half (hi half = +16).
 _W4A16_CODE_BITS = ((0, 1, 2, 9), (3, 4, 5, 12), (6, 7, 8, 15), (13, 10, 11, 14))
 
-# Below SM100 the SM80 W4A16 kernels' (csrc/w4a16_moe_sm80.cu) tactics: row tile, GEMM1 and GEMM2
+# On SM8x the SM80 W4A16 kernels' (csrc/w4a16_moe_sm80.cu) tactics: row tile, GEMM1 and GEMM2
 # variant. Variants: 0 the row tile's own; at row tile 64, 1 GEMM1 at 2 stages (GEMM2 as 0), 2 GEMM2
 # at 2 stages, 3 GEMM1 and 4 GEMM2 over two 128-column weight tiles per CTA, 5 GEMM2 as 4 with
 # vector scale loads; at row tile 96, 6 and 7 the 2-stage paths, 7 with 12 row parts. Untuned: row
@@ -3118,7 +3118,7 @@ def prepare_sm80_nvfp4_weights(
     source_format: str = "modelopt",
     device: Optional[torch.device] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Build the packed-weight view of the SM80 to SM90 NVFP4 runners from checkpoint NVFP4 weights.
+    """Build the packed-weight view of the SM8x NVFP4 runners from checkpoint NVFP4 weights.
 
     Takes packed E2M1 ``w1_fp4 [E, rows, H / 2]`` (``rows`` ``2 * I`` in ``[up, gate]`` order
     for a gated activation, else ``I``) and ``w2_fp4 [E, H, I / 2]``, their linear E4M3 block
@@ -3224,7 +3224,7 @@ def prepare_sm80_mxfp4_weights(
     activation_type: ActivationType = ActivationType.Swiglu,
     device: Optional[torch.device] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Build the packed-weight view of the SM80 to SM90 MXFP4 runners from checkpoint MXFP4 weights.
+    """Build the packed-weight view of the SM8x MXFP4 runners from checkpoint MXFP4 weights.
 
     Takes packed E2M1 ``w1_fp4 [E, rows, H / 2]`` (``rows`` ``2 * I`` in ``[up, gate]`` order
     for a gated activation, else ``I``) and ``w2_fp4 [E, H, I / 2]`` with their linear E8M0 block

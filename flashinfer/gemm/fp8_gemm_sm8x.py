@@ -33,16 +33,10 @@ _FMT = {_E4M3: 1, _E5M2: 2}
 _OUT = (torch.bfloat16, torch.float16, torch.float32)  # the GEMM2 output modules
 _FP4_FMT = {"nvfp4": 0, "mxfp4": 5, "mixed": None}  # the prep's A format (mixed: FP8)
 _I32_MAX = 2**31 - 1
-# GW over E4M3 weights: gemm_fp8 takes the weight's FP32 scale times 2^8 (the products carry
-# 2^-8) before the activation's, which overflows from 2^120 where sa sb is finite to 2^128. The
-# weight scales enter divided by 2^8 (exact from 2^-118), alpha 2^8 restores the sum.
+# GW over E4M3 weights: the products carry 2^-8, so the scales' products sa sb enter as they are
+# and alpha 2^8 restores the sum (no scale is rescaled on its own, which could overflow or
+# underflow where sa sb is finite).
 GROUPWISE_E4M3_ALPHA = 256.0
-
-
-def groupwise_e4m3_weight_scales(scale_b: torch.Tensor) -> torch.Tensor:
-    """The GW weight scales ``scale_b / 2^8`` of E4M3 weights, run with alpha
-    ``GROUPWISE_E4M3_ALPHA``."""
-    return scale_b * (1.0 / GROUPWISE_E4M3_ALPHA)
 
 
 def _weight(b: torch.Tensor, k: int, n: int, shuffled: bool):
@@ -306,10 +300,7 @@ def _run_fp8(
     elif gm:
         alpha, beta, gsa, gsb = _ones(a.device), None, scale_a, scale_b
         if b.dtype == _E4M3:
-            alpha, gsb = (
-                alpha * GROUPWISE_E4M3_ALPHA,
-                groupwise_e4m3_weight_scales(scale_b),
-            )
+            alpha = alpha * GROUPWISE_E4M3_ALPHA
     gemm.gemm_fp8(
         w, alpha, beta, act, meta, rowmap, target, r, n, k, max_blocks, groups, rs, ks, bs,
         _FMT[b.dtype], shuffled, sf, asf, a8x4, sf_bstride, gsa, gsb, max(gm, 1), None,

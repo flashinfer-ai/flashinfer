@@ -2582,7 +2582,7 @@ cutlass_nvfp4_required = pytest.mark.skipif(
 
 
 def _flat_cutlass_sm100(*args):
-    # Below SM100 the flat CUTLASS API runs FP4 on packed weights and has no MXFP8 kernel.
+    # On SM8x the flat CUTLASS API runs FP4 on packed weights and has no MXFP8 kernel.
     if get_compute_capability(torch.device("cuda"))[0] >= 10:
         return _run_flat_cutlass_independently(*args)
 
@@ -3518,8 +3518,8 @@ def test_cutlass_fp8_per_tensor_shares_canonical_pack_with_trtllm(activation):
     major, minor = get_compute_capability(device)
     if not TrtllmFp8PerTensorConfig.supported(major * 10 + minor):
         pytest.skip("requires an arch with TRTLLM and CUTLASS per-tensor FP8")
-    if major * 10 + minor == 89 and isinstance(activation, ReLU2):
-        pytest.skip("SM89 CUTLASS rounds the GEMM1 output to bf16 before ReLU2")
+    if major == 8 and isinstance(activation, ReLU2):
+        pytest.skip("SM8x CUTLASS rounds the GEMM1 output to bf16 before ReLU2")
 
     torch.manual_seed(54)
     num_tokens, num_experts, top_k = 32, 8, 2

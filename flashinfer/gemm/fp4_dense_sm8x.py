@@ -53,7 +53,8 @@ from ..utils import get_compute_capability, get_device_sm_count
 _TACTICS = tuple(dict.fromkeys((r, g2) for r, _, g2 in W4A16_SM80_TACTICS))
 _DEFAULT_TACTIC = (64, 0)
 # SM86 and SM89: 16-bit dense GEMMs are tuned between summing each k128 in FP16 and in FP32
-# (GeForce runs FP32-accumulate HMMA at half the FP16 rate, the professional parts at the same)
+# (GeForce runs FP32-accumulate HMMA at half the FP16 rate, the professional parts at the same);
+# untuned calls sum in FP32
 _F16_ACC_CCS = ((8, 6), (8, 9))
 
 _ones_cache: dict = {}
@@ -269,7 +270,7 @@ def _pack_sm80_weights(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
 
 
 def _format_of(backend: str, b: torch.Tensor) -> str:
-    """The SM100+ format of ``backend``'s prepared ``b`` (as on SM90)."""
+    """The SM100+ format of ``backend``'s prepared ``b``."""
     if backend in ("cudnn", "blackwell-native"):
         return "linear"
     if backend == "blackwell-tiled":
@@ -682,7 +683,7 @@ def sm8x_mm_fp4_runners(
     """The ``mm_fp4`` runners of every backend on SM8x (after the backend's requirement
     check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle.
     On SM86 and SM89 an FP16 output of NVFP4 operands with 128x4 scales, unshuffled, has the
-    FP16-accumulate runner first and the FP32-accumulate one after it."""
+    FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -704,7 +705,7 @@ def sm8x_mm_fp4_runners(
         and not (use_shuffled_weight or use_8x4_sf_layout)
         and get_compute_capability(device) in _F16_ACC_CCS
     ):
-        return [_runner(False, False, True), _runner(False, False, False, True)]
+        return [_runner(False, False, False, True), _runner(False, False, True)]
     return [_runner(use_shuffled_weight, use_8x4_sf_layout, False)]
 
 
@@ -852,7 +853,9 @@ def sm8x_mm_fp4_quantize_a(
     """``mm_fp4(*fp4_quantize(a, a_global_scale, nvfp4_4over6=nvfp4_4over6), b, b_descale,
     alpha, a.dtype)`` on SM8x with the quantize in the dense prep: ``a`` FP16 or BF16 ``[M, K]``
     contiguous, ``a_global_scale`` FP32 [1], ``b`` ``[K/2, N]`` uint8 (the transposed weight),
-    ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as ``fp4_quantize`` does."""
+    ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as ``fp4_quantize`` does.
+    Each k128 is summed in FP32; on SM86 and SM89 the autotuner may instead pick the candidate
+    that sums it in FP16, which loses products below FP16's subnormal range."""
     nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     m, n = int(a.shape[0]), int(b.shape[1])
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
@@ -862,11 +865,12 @@ def sm8x_mm_fp4_quantize_a(
         a = a.clone(memory_format=torch.contiguous_format)
     target = _gemm_target(out, m, n)
     inputs = [a, b, a_global_scale, _flat_bytes(b_descale), alpha, a.dtype, target]
-    # SM86 and SM89: the FP16-accumulate candidate first, the FP32-accumulate one after it
+    # SM86 and SM89: the FP32-accumulate candidate first (the untuned default), the
+    # FP16-accumulate one after it
     if get_compute_capability(a.device) in _F16_ACC_CCS:
         runners = [
-            Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config, True),
             Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config, False, True),
+            Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config, True),
         ]
     else:
         runners = [Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config)]

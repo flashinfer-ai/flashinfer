@@ -9180,7 +9180,7 @@ class SM80Nvfp4Bf16Runner(MoERunner):
         super()._check_support()
         major, minor = get_compute_capability(self.device)
         if major * 10 + minor not in _SM80_NVFP4_ARCHS:
-            raise RuntimeError(f"{type(self).__name__} requires SM80 to SM90.")
+            raise RuntimeError(f"{type(self).__name__} requires SM8x.")
         if self._finalize_only and not self.config.finalize.do_finalize:
             raise NotImplementedError(
                 f"{type(self).__name__} requires do_finalize=True."
@@ -9384,7 +9384,7 @@ class SM80Nvfp4Bf16Runner(MoERunner):
 
 class SM80Nvfp4Runner(SM80Nvfp4Bf16Runner):
     """SM80 W4A4 over the view of :class:`SM80Nvfp4Config`: the NVFP4 x NVFP4 contract of
-    :class:`TrtllmFp4RoutedRunner` below SM100, with the activations of every NVFP4 x NVFP4 runner.
+    :class:`TrtllmFp4RoutedRunner` on SM8x, with the activations of every NVFP4 x NVFP4 runner.
 
     Takes TRT-LLM's NVFP4 hidden states (uint8 codes under linear E4M3 block scales; per token
     with ``per_token_scale``) or BF16 ones, which the routing prep quantizes to NVFP4 under
@@ -9641,7 +9641,7 @@ class SM80Nvfp4Runner(SM80Nvfp4Bf16Runner):
 class SM80Mxfp4Runner(SM80Nvfp4Runner):
     """SM80 MXFP4 over the view of :class:`SM80Mxfp4Config`: the MXFP4 x MXFP8 and MXFP4 x BF16
     contracts of :class:`TrtllmFp4RoutedRunner` and the MXFP4 x MXFP4 one of
-    :class:`CuTileMxfp4Runner` below SM100 (BF16 hidden states quantized to MXFP4 before the GEMMs,
+    :class:`CuTileMxfp4Runner` on SM8x (BF16 hidden states quantized to MXFP4 before the GEMMs,
     GEMM1's output requantized to MXFP4), with the activations of every runner of each pair,
     their limits in output units. MXFP4 x MXFP4 may differ from cuTile in bits: E2M1 ties round to
     nearest even (cuTile's down) and GEMM1's output is requantized from BF16.

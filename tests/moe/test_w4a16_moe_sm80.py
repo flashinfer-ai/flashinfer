@@ -1,4 +1,4 @@
-"""FP4 MoE below SM100 (SM80 to SM90) on the packed weights of prepare_sm80_nvfp4_weights and
+"""FP4 MoE on SM8x on the packed weights of prepare_sm80_nvfp4_weights and
 prepare_sm80_mxfp4_weights: the flat APIs (cutlass, TRT-LLM routed and from logits,
 CuTe-DSL) and the unified MoELayer against a dequantized reference and each other."""
 
@@ -27,8 +27,8 @@ from tests.quantization.test_helpers.utils_fp4 import cast_from_fp4
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda"))[0] not in (8, 9),
-    reason="SM80 NVFP4 MoE runs on SM80 to SM90",
+    or get_compute_capability(torch.device("cuda"))[0] != 8,
+    reason="SM80 NVFP4 MoE runs on SM8x",
 )
 
 E, H, I, K = 8, 512, 256, 2
@@ -513,8 +513,7 @@ def _mxfp8(a):
 @pytest.mark.parametrize("tokens", TOKENS)
 def test_mxfp4(gated, tokens):
     """MXFP8 input (linear and 128x4 scales, GEMM2's input MXFP8): cutlass, TRT-LLM and
-    CuTe-DSL W4A8 agree. BF16 input: TRT-LLM and, below SM90 (SM90 runs its CUTLASS W4A16
-    kernels), cutlass."""
+    CuTe-DSL W4A8 agree. BF16 input: TRT-LLM and cutlass."""
     m = _model(gated, mx=True)
     x, ids, weights = _inputs(tokens)
     codes, sf, xr = _mxfp8(x)
@@ -530,12 +529,11 @@ def test_mxfp4(gated, tokens):
     _eq(_cute(m, x8, sf, ids, weights, g1, None, g2, quant_mode="w4a8"), out)
     trt = _trt(m, x, None, ids, weights, None, g1, g2)
     _close(trt, _reference(m, x.float(), ids, weights, lambda a: a.float()), 2e-2)
-    if get_compute_capability(x.device)[0] < 9:
-        out16 = fm.cutlass_fused_moe(
-            x, ids, weights, m["w1"], m["w2"], torch.bfloat16, scales,
-            use_w4_group_scaling=True, activation_type=m["act"],
-        )[0]  # fmt: skip
-        _eq(out16, trt)
+    out16 = fm.cutlass_fused_moe(
+        x, ids, weights, m["w1"], m["w2"], torch.bfloat16, scales,
+        use_w4_group_scaling=True, activation_type=m["act"],
+    )[0]  # fmt: skip
+    _eq(out16, trt)
 
 
 @pytest.mark.parametrize("gated", [True, False])

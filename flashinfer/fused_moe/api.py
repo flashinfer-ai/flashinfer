@@ -3249,12 +3249,12 @@ class B12xW4A16Config:
         return "B12xW4A16Config()"
 
 
-_SM80_NVFP4_ARCHS = (80, 86, 87, 89, 90)
+_SM80_NVFP4_ARCHS = (80, 86, 87, 89)
 
 
 @dataclass(frozen=True)
 class SM80Nvfp4Bf16Config:
-    """SM80 to SM90 NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
+    """SM8x NVFP4-weight x BF16-activation backend on the SM80 W4A16 kernels.
 
     Packed weights hold each expert's E2M1 codes and block scales in the MMA
     fragment order of the BF16 ``mma.sync`` kernels (``csrc/w4a16_moe_sm80.cu``);
@@ -3322,7 +3322,7 @@ class SM80Nvfp4Bf16Config:
 
 @dataclass(frozen=True)
 class SM80Nvfp4Config(SM80Nvfp4Bf16Config):
-    """SM80 to SM90 NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
+    """SM8x NVFP4-weight x NVFP4-activation backend on the SM80 W4A16 kernels.
 
     The W4A4 peer of :class:`SM80Nvfp4Bf16Config` over the same view, with
     :class:`TrtllmFp4Config`'s NVFP4 x NVFP4 support (routing modes, expert
@@ -3340,7 +3340,7 @@ class SM80Nvfp4Config(SM80Nvfp4Bf16Config):
 
 @dataclass(frozen=True)
 class SM80Mxfp4Config:
-    """SM80 to SM90 MXFP4-weight backend on the SM80 W4A16 kernels.
+    """SM8x MXFP4-weight backend on the SM80 W4A16 kernels.
 
     :class:`TrtllmFp4Config`'s MXFP4 x MXFP8 and MXFP4 x BF16 support, and
     :class:`CuTileMxfp4Config`'s MXFP4 x MXFP4 (BF16 hidden states, packed
@@ -5208,7 +5208,7 @@ _DEFAULT_BACKEND = BackendOptions(
         CuTileMxfp8Bf16Config(),
         CuTileMxfp8Config(),
         CuTileNvfp4Bf16Config(),
-        # Last of the backends that run below SM100.
+        # Last of the backends that run on SM8x.
         SM80Nvfp4Bf16Config(),
         SM80Nvfp4Config(),
         SM80Mxfp4Config(),

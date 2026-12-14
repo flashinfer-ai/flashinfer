@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""SM80 W4A16 MoE for NVFP4 and MXFP4 weights below SM100: the ``csrc/w4a16_moe_sm80.cu`` loader,
+"""SM80 W4A16 MoE for NVFP4 and MXFP4 weights on SM8x: the ``csrc/w4a16_moe_sm80.cu`` loader,
 tactic runner and the bodies of the flat trtllm / cutlass MoE APIs that ``core`` delegates to."""
 
 import functools
@@ -151,7 +151,7 @@ def _check_sm80_device(x: torch.Tensor, *given: Any) -> None:
         for t in v if isinstance(v, (tuple, list)) else (v,):
             if isinstance(t, torch.Tensor) and t.device != x.device:
                 raise ValueError(
-                    "Below SM100 the MoE's tensors must be on the input's device."
+                    "On SM8x the MoE's tensors must be on the input's device."
                 )
 
 
@@ -161,7 +161,7 @@ def _w4a16_moe_sm80(
     per_token_scale=None, sf_swizzled=False, nvfp4_4over6_config=None,
     disable_fp4_quant_fast_math=False, ext=None,
 ) -> torch.Tensor:  # fmt: skip
-    """SM80 W4A16 MoE for NVFP4 weights below SM100 (prep routing, GEMM1 with the activation, GEMM2
+    """SM80 W4A16 MoE for NVFP4 weights on SM8x (prep routing, GEMM1 with the activation, GEMM2
     and the top-k sum) at ``tactic`` of ``W4A16_SM80_TACTICS`` (-1: row tile 64). ``x``: BF16 or
     FP16 (an FP16 module end to end) [tokens, K], or
     NVFP4 codes [tokens, K / 2] with ``x_scale`` their E4M3 block scales as uint8 (linear
@@ -181,12 +181,12 @@ def _w4a16_moe_sm80(
         fc2_den, slot_experts, per_token_scale, *(vars(ext).values() if ext else ()),
     )  # fmt: skip
     if x.dim() != 2:  # before its sizes are read
-        raise ValueError(f"Below SM100 the MoE's input is 2D, got {tuple(x.shape)}.")
+        raise ValueError(f"On SM8x the MoE's input is 2D, got {tuple(x.shape)}.")
     pt = per_token_scale is not None
     tactics = _W4A16_SM80_PER_TOKEN_TACTICS if pt else W4A16_SM80_TACTICS
     tactic = W4A16_SM80_TACTICS[3] if tactic in (None, -1) else tuple(tactic)
     if tactic not in tactics:
-        raise ValueError(f"Below SM100 the tactic is one of {tactics}, got {tactic}.")
+        raise ValueError(f"On SM8x the tactic is one of {tactics}, got {tactic}.")
     row_tile, gemm1, gemm2 = tactic
     dq = x_scale is not None  # the prep restores NVFP4 input into the 16-bit type
     codes, finalize = x.dtype == torch.uint8, out is not None
@@ -200,7 +200,7 @@ def _w4a16_moe_sm80(
         raise ValueError("Routing ids and float weights must be [num_tokens, top_k].")
     xt = out.dtype if codes and finalize else torch.bfloat16 if codes else x.dtype
     if xt not in (torch.bfloat16, torch.float16) or (finalize and out.dtype != xt):
-        raise ValueError(f"Below SM100 the MoE runs BF16 or FP16 throughout, got {x.dtype} in, "
+        raise ValueError(f"On SM8x the MoE runs BF16 or FP16 throughout, got {x.dtype} in, "
                          f"{None if out is None else out.dtype} out.")  # fmt: skip
     y = None if finalize else x.new_empty(m, hidden, dtype=xt)
     w16 = (torch.float32, xt)  # 16-bit weights of the other type: FP32, exactly
@@ -266,7 +266,7 @@ def _w4a16_moe_sm80(
         e = ext or _Sm80EpilogueExt(0)
         if inter % (32 if e.fq else 16) or inter > 16384:  # row_mx's, row_quant's
             raise ValueError(
-                "Below SM100 per token the intermediate size is a multiple of 16 (an MX or "
+                "On SM8x per token the intermediate size is a multiple of 16 (an MX or "
                 "FP8 GEMM2 input: 32) of at most 16384."
             )
         scales: List[Tuple[Optional[torch.Tensor], Tuple[int, ...]]] = [
@@ -288,7 +288,7 @@ def _w4a16_moe_sm80(
             or finalize and (out.dim() != 2 or out.shape[1] != hidden or out.data_ptr() % 16)
         ):  # fmt: skip
             raise ValueError(
-                "Below SM100 per token the SM80 kernels' tensors are contiguous: the scales FP32 "
+                "On SM8x per token the SM80 kernels' tensors are contiguous: the scales FP32 "
                 "[1] or [num_experts] (fc2_den [1]), the biases FP32, BF16 or FP16 [num_experts, "
                 "N], the packed weights and output 16 B and per_token_scale 4 B aligned, the "
                 "output [num_tokens, hidden]."
@@ -424,7 +424,7 @@ def _w4a16_moe_sm80_tuning(
 
 
 class _W4A16Sm80Runner(TunableRunner):
-    """``_w4a16_moe_sm80`` for the flat MoE APIs below SM100."""
+    """``_w4a16_moe_sm80`` for the flat MoE APIs on SM8x."""
 
     def __init__(
         self, intermediate_size, gated, sf_swizzled=False, nvfp4_4over6_config=None,
@@ -488,7 +488,7 @@ def _sm80_moe(
     nvfp4_4over6_config=None,
     ext=None,
 ) -> torch.Tensor:
-    """The flat APIs' NVFP4 MoE below SM100 on the packed weights of
+    """The flat APIs' NVFP4 MoE on SM8x on the packed weights of
     ``prepare_sm80_nvfp4_weights``, at ``tactic`` or the AutoTuner's. ``inputs``:
     ``_w4a16_moe_sm80``'s ``x, topk_ids, topk_weights, r1, alpha1, r2, alpha2, out``, then any of
     ``x_scale, fc2_scale, fc2_den, slot_experts, per_token_scale``. With ``x_scale`` (NVFP4
@@ -510,7 +510,7 @@ def _sm80_moe(
         or alpha2.numel() != experts
     ):
         raise ValueError(
-            f"Below SM100 the FP4 block scales are the uint8 packed weights {expected} of "
+            f"On SM8x the FP4 block scales are the uint8 packed weights {expected} of "
             "prepare_sm80_nvfp4_weights (or _mxfp4_) at the valid (unpadded) sizes and the "
             "alphas FP32 [num_experts] (alpha1 gated also [num_experts, 2]), got "
             f"{r1.dtype} {tuple(r1.shape)}, {r2.dtype} {tuple(r2.shape)}, alphas {alpha1.dtype} "
@@ -544,7 +544,7 @@ def _trtllm_routing_sm80(
     routing_logits, routing_bias, routing_method_type, top_k, n_group, topk_group,
     routed_scaling_factor, norm_topk_prob, enable_pdl, num_fused_shared_experts=0, gather=True,
 ) -> Tuple[torch.Tensor, ...]:  # fmt: skip
-    """TRT-LLM routing below SM100: global ids, BF16 weights, fused shared experts last. As
+    """TRT-LLM routing on SM8x: global ids, BF16 weights, fused shared experts last. As
     ``trtllm_gen_routing``, but one-token tiles make each (token, k)'s permuted slot its own CTA
     tile, so one gather gives its expert; without ``gather``, the slots, weights and each slot's
     expert."""
@@ -573,7 +573,7 @@ def _trtllm_routing_sm80(
 def _trtllm_fp4_sm80_moe(
     a, ids, weights, slot_experts=None, tactic=None
 ) -> List[torch.Tensor]:
-    """The TRT-LLM FP4 MoE below SM100 on ``prepare_sm80_nvfp4_weights`` (or ``_mxfp4_``) packed weights
+    """The TRT-LLM FP4 MoE on SM8x on ``prepare_sm80_nvfp4_weights`` (or ``_mxfp4_``) packed weights
     in the weight-scale slots; ``a``: the arguments of ``trtllm_fp4_block_scale_(routed_)moe``, with
     global expert ``ids`` and ``weights`` (or slots with ``slot_experts``). Hidden states: NVFP4 (linear
     E4M3 scales; per token with ``per_token_scale``), BF16 (quantized as routed under
@@ -599,7 +599,7 @@ def _trtllm_fp4_sm80_moe(
         rows = a["local_num_experts"] + a["_nfse"]
         if min(r1.shape[0], r2.shape[0]) < rows:
             raise ValueError(
-                f"Below SM100 the packed weights hold local_num_experts + num_fused_shared_experts "
+                f"On SM8x the packed weights hold local_num_experts + num_fused_shared_experts "
                 f"({rows}) experts, got {r1.shape[0]} and {r2.shape[0]}."
             )
         r1, r2 = r1[:rows], r2[:rows]
@@ -643,7 +643,7 @@ def _trtllm_fp4_sm80_moe(
         or any(a.get(f"localized_{k}") is not None for k in ("weights", "streams", "sm_count"))
     ):  # fmt: skip
         raise NotImplementedError(
-            "Below SM100 TRT-LLM FP4 runs on packed weights: NVFP4 hidden states, BF16 ones (with "
+            "On SM8x TRT-LLM FP4 runs on packed weights: NVFP4 hidden states, BF16 ones (with "
             "an FP32 global scale for NVFP4 activations), per token NVFP4 activations, MXFP8 or "
             "FP8 ones (MXFP4 packed weights), with the GEMM scalars; valid sizes multiples of 16 "
             "(MXFP8 and FP8: 32), the output [num_tokens, valid hidden] (without valid sizes at "
@@ -672,7 +672,7 @@ def _trtllm_fp4_sm80_moe(
         cols = hidden // (16 if nv else 32)
         if x_scale.numel() != tokens * cols:  # SM100 infers the block size from it
             raise ValueError(
-                f"Below SM100 hidden_states_scale is linear [num_tokens, hidden / "
+                f"On SM8x hidden_states_scale is linear [num_tokens, hidden / "
                 f"{16 if nv else 32}], got {tuple(x_scale.shape)}."
             )
         x_scale = x_scale.view(torch.uint8).reshape(tokens, cols)
@@ -716,7 +716,7 @@ def _trtllm_fp4_sm80_moe(
         nfse = a.get("_nfse") or 0
         shape = (tokens, top_k - nfse, 2 * inter)  # as SM100's launcher
         if not gated or lora.dtype != torch.bfloat16 or lora.shape != shape:
-            raise ValueError(  # below SM100 GEMM1's gated epilogue adds it
+            raise ValueError(  # on SM8x GEMM1's gated epilogue adds it
                 "gemm1_lora_delta takes a gated activation, BF16 [num_tokens, top_k, 2 * "
                 "intermediate_size]."
             )
@@ -732,7 +732,7 @@ def _trtllm_fp4_sm80_moe(
     p["1_bias"], p["2_bias"] = valid(p["1_bias"], iv, g), valid(p["2_bias"], hv)
     if act in (ActivationType.Geglu, ActivationType.GegluTanh):
         if p["1_clamp_limit"] is not None:
-            raise ValueError("Below SM100 GeGLU takes no gemm1_clamp_limit.")
+            raise ValueError("On SM8x GeGLU takes no gemm1_clamp_limit.")
     if act == ActivationType.SwigluStep:  # its limit only, as on SM100
         if p["1_alpha"] is not None or p["1_beta"] is not None:
             raise ValueError("SwigluStep takes no gemm1_alpha or gemm1_beta.")
@@ -815,7 +815,6 @@ def _cutlass_fused_moe_sm80(a):
     input = a["input"]
     input_sf = a["input_sf"]
     is_nvfp4 = a["is_nvfp4"]
-    major = a["major"]
     nvfp4_4over6 = a["nvfp4_4over6"]
     output = a["output"]
     output_dtype = a["output_dtype"]
@@ -837,19 +836,15 @@ def _cutlass_fused_moe_sm80(a):
     use_w4_group_scaling = a["use_w4_group_scaling"]
     use_wfp4afp8_humming = a["use_wfp4afp8_humming"]
     workspace_buffer = a["workspace_buffer"]
-    # Below SM100 the packed weights come in the block-scale slots (codes included): the weight
-    # tensors give only shapes. MXFP4 takes MXFP8 or FP8 input, below SM90 (which runs its
-    # CUTLASS kernels) also 16-bit, or Humming-style FP8 per token and row as on SM90.
+    # On SM8x the packed weights come in the block-scale slots (codes included): the weight
+    # tensors give only shapes. MXFP4 takes MXFP8, FP8 or 16-bit input, or Humming-style FP8
+    # per token and row as on SM90.
     fp8 = input.dtype == torch.float8_e4m3fn
     mxfp4 = not use_packed_weights and (
         (fp8 and fc1_expert_weights.dtype == torch.int64)
-        or (
-            use_w4_group_scaling
-            and major < 9
-            and fc1_expert_weights.dtype == torch.uint8
-        )
+        or (use_w4_group_scaling and fc1_expert_weights.dtype == torch.uint8)
     )
-    if major < 10 and (is_nvfp4 or mxfp4):
+    if is_nvfp4 or mxfp4:
         # quant_scales: NVFP4 W4A4 [a1, w1, alpha1, a2, w2, alpha2] (16-bit input quantized as
         # routed, or NVFP4 with input_sf); 16-bit NVFP4 and MXFP4 (MXFP8 or 16-bit input)
         # [w1, alpha1, w2, alpha2], w the packed weights of prepare_sm80_{nvfp4,mxfp4}_weights
@@ -886,7 +881,7 @@ def _cutlass_fused_moe_sm80(a):
             )
         ):
             raise NotImplementedError(
-                "Below SM100 FP4 runs on packed weights: NVFP4 with BF16 or FP16 input (or with "
+                "On SM8x FP4 runs on packed weights: NVFP4 with BF16 or FP16 input (or with "
                 "input_sf NVFP4), MXFP4 with MXFP8 (input_sf), FP8 per tensor or 16-bit input, and "
                 "output of BF16 or FP16 (16-bit input: that type); Humming-style MXFP4 16-bit "
                 "input, its third scale FP32, a scalar or [num_experts]"
@@ -963,7 +958,7 @@ def _cutlass_fused_moe_sm80(a):
             != input.shape[1] * (2 if input.dtype == torch.uint8 else 1)
         ):
             raise ValueError(
-                "Below SM100 the packed weights hold fc2_expert_weights' experts at its hidden "
+                "On SM8x the packed weights hold fc2_expert_weights' experts at its hidden "
                 "size (the input's), and fc1_expert_weights the same experts with "
                 "intermediate_size rows (gated: twice as many), as SM100 reads them."
             )
@@ -1063,7 +1058,7 @@ def _trtllm_fp4_block_scale_routed_sm80(a):
 
 
 def sm8x_cute_dsl_fused_moe_nvfp4(a):
-    """The SM80 body of ``cute_dsl_fused_moe`` (below SM100)."""
+    """The SM80 body of ``cute_dsl_fused_moe`` (on SM8x)."""
     from ..utils import check_shape_dtype_device
     from .cute_dsl.fused_moe import _check_gemm2_input_scale
     from .cute_dsl.moe_utils import (
@@ -1103,7 +1098,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     w2_weight_sf = a["w2_weight_sf"]
     x = a["x"]
     x_sf = a["x_sf"]
-    # Below SM100 the packed weights (prepare_sm80_nvfp4_weights; W4A8 prepare_sm80_mxfp4_weights,
+    # On SM8x the packed weights (prepare_sm80_nvfp4_weights; W4A8 prepare_sm80_mxfp4_weights,
     # global scales in the alphas) come in the weight-scale slots: the weights give only shapes.
     # localized_* only steer the SM100 kernels.
     if swap_ab:  # SM100 and SM103 only, as SM100's check below
@@ -1141,7 +1136,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
         or (pt and not w4a4)
     ):
         raise NotImplementedError(
-            "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights: BF16 or FP16 "
+            "On SM8x CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights: BF16 or FP16 "
             "output (the W4A16 input of that type), per token with W4A4."
         )
     if w4a8 and output_dtype is not torch.bfloat16:  # as on SM100
@@ -1173,7 +1168,7 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
     if w4a4:  # per token GEMM2 quantizes its rows under fc2_input_scale
         if x_sf.numel() != x.shape[0] * (x.shape[1] // 8):
             raise ValueError(
-                "Below SM100 W4A4 x_sf must be linear: [num_tokens, K / 16] E4M3 scales."
+                "On SM8x W4A4 x_sf must be linear: [num_tokens, K / 16] E4M3 scales."
             )
         x_sf = x_sf.view(torch.uint8).reshape(x.shape[0], x.shape[1] // 8)
         inputs[0] = x.view(torch.uint8)

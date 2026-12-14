@@ -8,7 +8,6 @@ from typing import Callable, Optional, Tuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.torch as cutlass_torch
 import torch
 
 from ...cute_dsl.utils import cutlass_to_torch_dtype
@@ -73,14 +72,20 @@ def _signal_launch(addr: cutlass.Int64, value: cutlass.Int32, stream: cuda.CUstr
 
 @functools.cache
 def _compiled_signal(index: int) -> Callable:
-    """Per device: CuTe DSL otherwise compiles for device 0's arch."""
+    """Per device: CuTe DSL otherwise compiles for device 0's arch, and an entry for another
+    arch than the DSL's default has no JIT engine until it is exported and loaded."""
+    from ...fused_moe.backends.frost_low_latency.runtime import _load_cross_compiled
+
     major, minor = torch.cuda.get_device_capability(index)
     with torch.cuda.device(index):
-        return cute.compile[cute.GPUArch(f"sm_{major}{minor}")](
-            _signal_launch,
-            cutlass.Int64(0),
-            cutlass.Int32(0),
-            cutlass_torch.current_stream(),
+        return _load_cross_compiled(
+            cute.compile(
+                _signal_launch,
+                cutlass.Int64(0),
+                cutlass.Int32(0),
+                cute.runtime.make_fake_stream(),
+                options=f"--gpu-arch sm_{major}{minor} --enable-tvm-ffi",
+            )
         )
 
 
@@ -89,7 +94,7 @@ def _signal(addr: int, value: int, dev: torch.device) -> None:
     ``addr``, after the work before it on ``dev``'s current stream (the GEMM's)."""
     with torch.cuda.device(dev):
         _compiled_signal(torch.cuda.current_device())(
-            cutlass.Int64(addr), cutlass.Int32(value), cutlass_torch.current_stream()
+            addr, value, torch.cuda.current_stream().cuda_stream
         )
 
 
@@ -195,6 +200,12 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         out_scale_tensor_gpu: Optional[torch.Tensor] = None,
         out_global_scale_tensor_gpu: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        dev = a_tensor_gpu.device
+        sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        if sm_count < sms:  # SM8x runs the GEMM on every SM: no smaller budget
+            raise ValueError(
+                f"SM8x masked grouped GEMM cannot limit its SMs: sm_count {sm_count} < {sms}"
+            )
         if c_tensor_gpu is None:
             if quantize_output:
                 raise ValueError(
@@ -210,7 +221,6 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         assert enable_a_per_token_scale == (a_per_token_scale_tensor_gpu is not None)
         assert quantize_output == (out_scale_tensor_gpu is not None)
         assert quantize_output == (out_global_scale_tensor_gpu is not None)
-        dev = a_tensor_gpu.device
         args = (
             a_tensor_gpu, b_tensor_gpu, sfa_tensor_gpu, sfb_tensor_gpu,
             _at(masked_m_tensor_gpu, torch.int32, (l,)), c_tensor_gpu,
@@ -224,8 +234,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             return c_tensor_gpu
         # Each CTA of the persistent grid adds 1 to an expert's signal once its tiles of
         # that expert and the earlier ones are stored: experts in order, then signal.
-        sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        ctas = min(sms // (cm * cn), sm_count, tiles) * cm * cn
+        ctas = min(sms // (cm * cn), tiles) * cm * cn
         for e in range(l):
             if work:
                 _run(*args, e, 1)
