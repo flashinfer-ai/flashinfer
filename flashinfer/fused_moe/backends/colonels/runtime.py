@@ -11,7 +11,6 @@ from ...cute_dsl.moe_utils import (
     moe_sort,
 )
 from ....jit.colonels import gen_colonels_module
-from .catalog import GEMV_MAX_ROUTES
 
 
 @cache
@@ -185,12 +184,9 @@ def launch(
     ):
         raise ValueError("Routing weights must be FP32 [tokens, top_k]")
     gemv = tactic.variant == "bf16_gemv"
-    if gemv:
-        if weights.numel() > GEMV_MAX_ROUTES:
-            return False
-        if scratch is None:
-            # Only live until DOWN completes on this stream (or graph replay).
-            scratch = x.new_empty((weights.numel(), w2.shape[2]))
+    if gemv and scratch is None:
+        # Only live until DOWN completes on this stream (or graph replay).
+        scratch = x.new_empty((weights.numel(), w2.shape[2]))
     reads = (x, w1, w2, *routing, weights, x_scale, w1_scale, w2_scale)
     writes = (out, scratch, experts_done)
     for index, target in enumerate(writes):

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <cuda/ptx>
 #include <type_traits>
@@ -295,7 +296,8 @@ bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16
             bf16* w2, bf16* out, bf16* intermediate, const int* ids, const float* weights,
             int top_k, int m, int n, int k, int i, int experts, float scale, Params params,
             bool clear_output, bool weight_eviction, cudaStream_t stream) {
-  if (int64_t(m) * top_k > 65535 || k % up_bk || k % bk || n % bn) return false;
+  constexpr int max_grid_y = 65535;
+  if (top_k <= 0 || top_k > max_grid_y || k % up_bk || k % bk || n % bn) return false;
   CUtensorMap up_map{}, down_map{};
   auto encode = [&](CUtensorMap* map, bf16* weight, int rows, int cols, int tile_rows,
                     int tile_cols) {
@@ -314,23 +316,33 @@ bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16
   const int down_bytes = bk * down_bn * STAGES * sizeof(bf16);
   gpuErrchk(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
   gpuErrchk(cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes));
-  cudaLaunchConfig_t config{};
-  config.gridDim = dim3(n / bn, m * top_k);
-  config.blockDim = dim3((WARPS + 1) * 32);
-  config.dynamicSmemBytes = up_bytes;
-  config.stream = stream;
-  gpuErrchk(cudaLaunchKernelEx(&config, up, x, up_map, intermediate, clear_output ? out : nullptr,
-                               ids, weights, top_k, n, k, experts, scale, params, m,
-                               weight_eviction));
   cudaLaunchAttribute attr{};
   attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr.val.programmaticStreamSerializationAllowed = 1;
-  config.gridDim = dim3(k / bk, m * top_k);
-  config.dynamicSmemBytes = down_bytes;
-  config.attrs = &attr;
-  config.numAttrs = 1;
-  gpuErrchk(cudaLaunchKernelEx(&config, down, intermediate, down_map, out, ids, top_k, i, k,
-                               experts, weight_eviction));
+  cudaLaunchConfig_t up_config{};
+  up_config.blockDim = dim3((WARPS + 1) * 32);
+  up_config.dynamicSmemBytes = up_bytes;
+  up_config.stream = stream;
+  cudaLaunchConfig_t down_config = up_config;
+  down_config.dynamicSmemBytes = down_bytes;
+  down_config.attrs = &attr;
+  down_config.numAttrs = 1;
+
+  // Keep every token's routes in one grid so UP clears each output row exactly once.
+  const int tokens_per_grid = max_grid_y / top_k;
+  for (int first = 0; first < m;) {
+    const int count = std::min(m - first, tokens_per_grid);
+    const size_t route = size_t(first) * top_k;
+    const size_t row = size_t(first) * k;
+    up_config.gridDim = dim3(n / bn, count * top_k);
+    down_config.gridDim = dim3(k / bk, count * top_k);
+    gpuErrchk(cudaLaunchKernelEx(&up_config, up, x + row, up_map, intermediate + route * i,
+                                 clear_output ? out + row : nullptr, ids + route, weights + route,
+                                 top_k, n, k, experts, scale, params, count, weight_eviction));
+    gpuErrchk(cudaLaunchKernelEx(&down_config, down, intermediate + route * i, down_map, out + row,
+                                 ids + route, top_k, i, k, experts, weight_eviction));
+    first += count;
+  }
   return true;
 }
 

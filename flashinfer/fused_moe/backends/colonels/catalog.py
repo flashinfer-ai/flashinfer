@@ -18,7 +18,6 @@ FUSED_MOE_VARIANTS = (
 )
 
 GEMV_MAX_BATCH_SIZE = 16
-GEMV_MAX_ROUTES = 65535  # One route per grid.y index in both projections.
 
 # The two projections are compiled independently and paired at launch.
 GEMV_UP_TILES = (

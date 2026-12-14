@@ -20,7 +20,7 @@ from ...api import (
 from ...runners import MoERunner, _validate_prerouted_inputs
 from ...utils import make_hybrid_bucket_mapper, map_to_hybrid_bucket
 from .activations import activation_kind
-from .catalog import GEMV_MAX_BATCH_SIZE, GEMV_MAX_ROUTES
+from .catalog import GEMV_MAX_BATCH_SIZE
 from .tactics import ColonelsTactic, get_colonels_tactics
 
 
@@ -362,9 +362,7 @@ class ColonelsRunner(MoERunner):
         )
 
     def _allows_gemv(self, num_tokens):
-        return num_tokens * self.top_k <= GEMV_MAX_ROUTES and (
-            not self.automatic_tactics or num_tokens <= GEMV_MAX_BATCH_SIZE
-        )
+        return not self.automatic_tactics or num_tokens <= GEMV_MAX_BATCH_SIZE
 
     def _candidate_tactics(self, num_tokens, hidden_size):
         allow_gemv = self._allows_gemv(num_tokens)

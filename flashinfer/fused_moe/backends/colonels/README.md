@@ -100,7 +100,8 @@ are `[block_n, up_block_k]` and `[block_k, down_block_n]`. Each projection uses
 four consumer warps and two pipeline stages. Tuning pairs the tiles at runtime
 and tries both weight eviction policies. Geometry and resource checks filter
 candidates before timing. Automatic tuning considers GEMV up to 16 tokens.
-Explicit GEMV tactics support larger batches with at most 65,535 total routes.
+Explicit GEMV tactics support larger batches. Each pair of up and down launches
+processes as many whole tokens as fit within the CUDA grid's 65,535-route limit.
 
 Warm each token count and tactic before graph capture. The runner retains routing
 buffers by token capacity and hidden size. GMEM and GEMV scratch lives for

@@ -76,6 +76,7 @@ def _case(
     *,
     m=9,
     h=1024,
+    k=2,
     local=5,
     offset=0,
     shared=0,
@@ -84,7 +85,6 @@ def _case(
     _arch()
     activation = SwiGLU() if activation is None else activation
     torch.manual_seed(731)
-    k = 2
     global_e = local + offset + (3 if offset else 0)
     x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16) * 0.08
     w1 = (
@@ -665,8 +665,18 @@ def test_more_routes_than_local_experts(shared):
     torch.testing.assert_close(layer(act, pack), expected, rtol=0.05, atol=0.002)
 
 
+@pytest.mark.parametrize("m,k", [(4369, 15), (8191, 17)])
+def test_gemv_route_grid(m, k):
+    # Exactly 65,535 routes, then three grids with a partial last grid.
+    tactic = ColonelsTactic(variant="bf16_gemv", stages=2)
+    layer, act, pack, reference, _ = _case(tactic, m=m, h=128, i=64, k=k, local=k + 1)
+    torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+
+
+# At 65,536 routes the second grid processes just the last token.
+@pytest.mark.parametrize("m,k", [(4, 2), (8192, 8)])
 @pytest.mark.parametrize("evict", [False, True])
-def test_gemv_graph_and_direct_accumulation(evict):
+def test_gemv_graph_and_direct_accumulation(evict, m, k):
     _arch()
     tactic = ColonelsTactic(
         variant="bf16_gemv",
@@ -677,7 +687,9 @@ def test_gemv_graph_and_direct_accumulation(evict):
         down_block_n=128,
         weight_eviction=evict,
     )
-    layer, act, pack, reference, _ = _case(tactic, h=192, i=192, m=4)
+    layer, act, pack, reference, _ = _case(
+        tactic, h=192, i=192, m=m, k=k, local=max(5, k)
+    )
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
