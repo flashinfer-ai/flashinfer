@@ -496,7 +496,9 @@ def _segment_token_descale_on_device(
     cap = _segmented_token_scale_capacity_rows(cum_m, num_groups)
     # cuDNN runs the last group to cum_m (see _cudnn_moe_first_token_offset), so
     # its scales are re-laid out up to cum_m too.
-    ends = m_indptr.to(dtype=torch.int32)
+    # reshape(-1): an (E + 1, 1) m_indptr reads as the (E + 1,) one, as it did
+    # before the re-layout
+    ends = m_indptr.reshape(-1).to(dtype=torch.int32)
     ends = torch.cat((ends[:-1], ends.new_full((1,), cum_m))).contiguous()
     src = a_descale.contiguous().view(torch.uint8)
     if src.storage_offset() % 4:

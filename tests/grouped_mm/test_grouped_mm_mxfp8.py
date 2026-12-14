@@ -229,6 +229,16 @@ class TestGroupedMmMxfp8:
             f"first wrong rows {wrong[:8]} (segments {seg_lens})"
         )
 
+    @requires_cudnn_moe_block_scale
+    def test_column_m_indptr_gives_the_same_output(self):
+        """An (E + 1, 1) m_indptr gives exactly the output of the (E + 1,) one."""
+        args = self._row_scale_probe([16, 48, 64])
+        flat = grouped_mm_mxfp8(*args[:5], out_dtype=torch.float32)
+        column = grouped_mm_mxfp8(
+            *args[:4], args[4].view(-1, 1), out_dtype=torch.float32
+        )
+        torch.testing.assert_close(column, flat, rtol=0, atol=0)
+
     @staticmethod
     def _row_scale_probe(seg_lens):
         """Inputs whose exact output names the token-scale row each row used.
