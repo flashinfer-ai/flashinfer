@@ -75,6 +75,7 @@ def test_4byte_aligned_routes_take_fused_stage(
     top_k: int,
     expected_mod16: int,
 ) -> None:
+    monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
     staging_mod = importlib.import_module(module_path)
     pre_unif = importlib.import_module(
         "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
@@ -108,13 +109,8 @@ def test_4byte_aligned_routes_take_fused_stage(
     topk_weights_out = torch.empty((2, top_k), device="cuda", dtype=torch.float32)
 
     kwargs = {}
-    if quant_kind == "mxfp4_mxfp8":
-        kwargs["kind"] = "mxfp4_mxfp8"
-    elif quant_kind == "mxfp8_e4m3":
-        kwargs["kind"] = "mxfp8_e4m3"
-        kwargs["enable_fused_stage"] = True
-    else:
-        kwargs["enable_fused_stage"] = True
+    if quant_kind in ("mxfp4_mxfp8", "mxfp8_e4m3"):
+        kwargs["kind"] = quant_kind
 
     staging_mod.stage_mega_moe_inputs(
         hidden_states,
@@ -141,6 +137,7 @@ def test_2byte_aligned_bf16_weights_fall_back_to_torch_stage(
     quant_kind: str,
     sf_vec: int,
 ) -> None:
+    monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
     staging_mod = importlib.import_module(module_path)
     pre_unif = importlib.import_module(
         "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
@@ -174,13 +171,8 @@ def test_2byte_aligned_bf16_weights_fall_back_to_torch_stage(
     topk_weights_out = torch.empty((2, top_k), device="cuda", dtype=torch.float32)
 
     kwargs = {}
-    if quant_kind == "mxfp4_mxfp8":
-        kwargs["kind"] = "mxfp4_mxfp8"
-    elif quant_kind == "mxfp8_e4m3":
-        kwargs["kind"] = "mxfp8_e4m3"
-        kwargs["enable_fused_stage"] = True
-    else:
-        kwargs["enable_fused_stage"] = True
+    if quant_kind in ("mxfp4_mxfp8", "mxfp8_e4m3"):
+        kwargs["kind"] = quant_kind
 
     staging_mod.stage_mega_moe_inputs(
         hidden_states,
@@ -224,3 +216,42 @@ def test_batch_invariant_layout_accepts_4byte_and_rejects_2byte_routes(
         staging_mod.require_batch_invariant_stage_layout(
             hidden_states, topk_ids_4b_k5, topk_weights_2b
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(("top_k", "expected_mod16"), [(6, 8), (5, 4)])
+def test_fused_quant_stage_executes_with_4byte_aligned_routes(
+    top_k: int, expected_mod16: int
+) -> None:
+    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage import (
+        fused_quant_stage,
+    )
+
+    hidden = 256
+    hidden_states = torch.randn(1, hidden, device="cuda", dtype=torch.bfloat16)
+    topk_ids, topk_weights = _sliced_routes(
+        top_k, expected_mod16=expected_mod16, expected_mod4=0
+    )
+    x_out = torch.empty((2, hidden // 2), device="cuda", dtype=torch.uint8)
+    x_sf = torch.empty((2, hidden // 16), device="cuda", dtype=torch.uint8)
+    topk_idx_out = torch.full((2, top_k), -1, device="cuda", dtype=torch.int32)
+    topk_weights_out = torch.zeros((2, top_k), device="cuda", dtype=torch.float32)
+
+    fused_quant_stage(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        x_out,
+        x_sf,
+        topk_idx_out,
+        topk_weights_out,
+        quant_type="nvfp4",
+        norm_const=1.0,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(topk_idx_out[:1], topk_ids)
+    assert torch.equal(topk_weights_out[:1], topk_weights)
