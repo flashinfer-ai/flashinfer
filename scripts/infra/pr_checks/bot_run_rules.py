@@ -60,28 +60,19 @@ DOC_ASSET_EXTENSIONS = (
 )
 
 
-# Non-executable repository docs, legal/attribution files, and GitHub
-# community-health metadata. Executable `.github/` trees (`workflows/`,
-# `actions/`, etc.) are excluded so CI/build changes still get full review.
-GITHUB_DOC_ROOTS = (
-    ".github/ISSUE_TEMPLATE/",
-    ".github/PULL_REQUEST_TEMPLATE/",
-    ".github/DISCUSSION_TEMPLATE/",
-)
-GITHUB_DOC_FILES = frozenset(
-    {
-        "CODEOWNERS",
-        ".github/CODEOWNERS",
-        "docs/CODEOWNERS",
-        ".github/labeler.yml",
-        ".github/labeler.yaml",
-        ".github/FUNDING.yml",
-        ".github/CITATION.cff",
-        "CITATION.cff",
-    }
-)
+# Repository governance, legal/attribution, and GitHub-only paths that do not
+# require an internal `/bot run` GPU pipeline.
 REPO_DOC_NAMES = frozenset(
-    {"license", "notice", "copying", "authors", "readme", "changelog"}
+    {
+        "codeowners",
+        "license",
+        "notice",
+        "copying",
+        "authors",
+        "readme",
+        "changelog",
+        "citation.cff",
+    }
 )
 CODE_EXTENSIONS = (
     ".py",
@@ -104,15 +95,13 @@ CODE_EXTENSIONS = (
 def is_documentation(path) -> bool:
     if not isinstance(path, str):
         return False
+    if path.startswith(".github/"):
+        return True
     lower = path.lower()
     if lower.endswith(DOC_EXTENSIONS):
         return True
-    if path.startswith("docs/") and lower.endswith(DOC_ASSET_EXTENSIONS):
-        return True
-    if path in GITHUB_DOC_FILES:
-        return True
-    if path.startswith(GITHUB_DOC_ROOTS) and lower.endswith(
-        (".md", ".rst", ".txt", ".yml", ".yaml")
+    if path.startswith("docs/") and (
+        lower.endswith(DOC_ASSET_EXTENSIONS) or lower == "docs/codeowners"
     ):
         return True
     if "/" not in path or path.startswith("licenses/"):

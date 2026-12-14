@@ -356,11 +356,14 @@ class DeterministicRuleTests(unittest.TestCase):
                 "gpu_required",
             ),
             (self._mod(".github/CODEOWNERS"), "docs_only"),
+            (self._mod(".github/workflows/pr-test.yml"), "docs_only"),
             (
                 self._mod(
                     ".github/CODEOWNERS",
                     ".github/labeler.yml",
                     ".github/ISSUE_TEMPLATE/bug_report.yml",
+                    "CODEOWNERS",
+                    "docs/CODEOWNERS",
                     "NOTICE",
                     "LICENSE.deepep.txt",
                     "licenses/LICENSE.kda-for-kda",
@@ -378,10 +381,8 @@ class DeterministicRuleTests(unittest.TestCase):
         for ambiguous in (
             self._mod("flashinfer/rope.py"),
             self._mod(".github/CODEOWNERS", "flashinfer/rope.py"),
+            self._mod(".github/workflows/pr-test.yml", "flashinfer/rope.py"),
             self._mod("flashinfer/jit/attention/modules.py"),
-            self._mod(".github/workflows/pr-test.yml"),
-            self._mod(".github/actions/setup/action.yml"),
-            self._mod(".github/ISSUE_TEMPLATE/run.py"),
             self._mod("LICENSE.py"),
             self._mod("licenses/check.py"),
             self._mod("tests/attention/test_rope.py"),

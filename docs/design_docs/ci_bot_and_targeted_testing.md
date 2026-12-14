@@ -353,12 +353,13 @@ The gate runs a three-stage decision flow:
    source inspection and inference.
 2. **Narrow deterministic rules** (`scripts/infra/pr_checks/bot_run_rules.py`,
    no LLM):
-   - **Exempt allowlist**: documentation (`*.md`, `*.rst`, and non-executable
-     doc assets under `docs/`), AST-verified Python comment/docstring-only edits
-     compared against both base and head blobs, `benchmarks/**`
-     (`benchmark_only`), `flashinfer/experimental/**` & `tests/experimental/**`
-     (`experimental_only`), `tests/cpu/**` (`cpu_only`), and combinations of
-     those exempt categories.
+   - **Exempt allowlist**: documentation (`*.md`, `*.rst`, non-executable
+     doc assets under `docs/`, `.github/**`, and root/`licenses/` legal or
+     governance files such as `CODEOWNERS`, `LICENSE*`, `NOTICE`), AST-verified
+     Python comment/docstring-only edits compared against both base and head
+     blobs, `benchmarks/**` (`benchmark_only`), `flashinfer/experimental/**` &
+     `tests/experimental/**` (`experimental_only`), `tests/cpu/**` (`cpu_only`),
+     and combinations of those exempt categories.
    - **Unambiguous stable CUDA/C++ GPU-required rule**: files under
      `csrc/**` or `include/flashinfer/**` (excluding `csrc/experimental/**` and
      `include/flashinfer/experimental/**`) whose extension is one of
@@ -368,7 +369,7 @@ The gate runs a three-stage decision flow:
      fall back to the LLM unless the PR also modifies an independent stable
      CUDA/C++ file.
 3. **LLM fallback** (`gpu_impact.py` + `ai_test_scope.py`): ambiguous changes
-   such as `flashinfer/jit/**`, `flashinfer/aot.py`, `.github/**`,
+   such as `flashinfer/jit/**`, `flashinfer/aot.py`,
    `scripts/infra/**`, core Python (`flashinfer/**`), and ordinary `tests/**`
    (outside `tests/cpu/` and `tests/experimental/`) go to the LLM for
    content-level GPU impact analysis.

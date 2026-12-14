@@ -267,13 +267,37 @@ class PrComparisonTest(unittest.TestCase):
             api.request.return_value = {"object": {"sha": target}}
             gate = Gate(api, Context("org/repo", "1", {}))
             pr = {"number": 3, "base": {"sha": stale_base}, "head": {"sha": pr_head}}
+            real_run = subprocess.run
+            fetch_calls = {"merge": 0, "head": 0}
+
+            def flaky_run(cmd, *args, **kwargs):
+                if cmd[:2] == ["git", "fetch"]:
+                    if "refs/pull/3/merge" in cmd:
+                        fetch_calls["merge"] += 1
+                        raise subprocess.TimeoutExpired(cmd, 180)
+                    if "refs/pull/3/head" in cmd:
+                        fetch_calls["head"] += 1
+                        if fetch_calls["head"] == 1:
+                            raise subprocess.TimeoutExpired(cmd, 180)
+                return real_run(cmd, *args, **kwargs)
+
             with working_directory(repo), mock.patch("pr_checks.api_gate.time.sleep"):
-                report = gate.scan(pr)
+                with mock.patch("pr_checks.api_gate.subprocess.run", flaky_run):
+                    report = gate.scan(pr)
+                self.assertEqual(fetch_calls, {"merge": 2, "head": 2})
                 self.assertEqual(
                     [f["path"] for f in report["findings"]], ["flashinfer/pr_api.py"]
                 )
                 with self.assertRaisesRegex(RuntimeError, "expected"):
                     gate.scan({**pr, "head": {"sha": stale_base}})
+                # Live main lookup failure must fail closed rather than falling back to stale_base.
+                api.request.side_effect = GitHubError(503, "down")
+                with self.assertRaisesRegex(RuntimeError, "live main ref"):
+                    gate.scan(pr)
+                api.request.side_effect = None
+                api.request.return_value = {"object": {"sha": ""}}
+                with self.assertRaisesRegex(RuntimeError, "invalid commit SHA"):
+                    gate.scan(pr)
 
         gh = GitHub("tok", "https://api.example")
         gh.opener = mock.Mock()

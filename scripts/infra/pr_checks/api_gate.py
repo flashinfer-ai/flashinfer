@@ -313,18 +313,24 @@ class Gate:
         Path("reports/public-api.json").write_text(json.dumps(report, indent=2) + "\n")
 
     @staticmethod
-    def _git_fetch(args: list[str], env: dict[str, str], *, attempts: int = 3) -> None:
+    def _git_fetch(
+        args: list[str],
+        env: dict[str, str],
+        *,
+        attempts: int = 2,
+        timeout: int = 60,
+    ) -> None:
         for attempt in range(attempts):
             try:
                 subprocess.run(
                     ["git", "fetch", "--no-tags", *args],
                     env=env,
                     check=True,
-                    timeout=180,
+                    timeout=timeout,
                     capture_output=True,
                 )
                 return
-            except subprocess.CalledProcessError:
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 if attempt + 1 >= attempts:
                     raise
                 time.sleep(2**attempt)
@@ -332,20 +338,23 @@ class Gate:
     def _resolve_scan_commits(self, pr: dict, env: dict[str, str]) -> tuple[str, str]:
         number = pr["number"]
         head_sha = pr["head"]["sha"]
-        base_sha = pr["base"]["sha"]
 
         # Prefer GitHub's test merge (retried briefly while GitHub materializes it).
         merge_error: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 self._git_fetch(
                     ["origin", f"refs/pull/{number}/merge"], env, attempts=1
                 )
                 return resolve_pr_comparison("FETCH_HEAD", head_sha, env=env)
-            except (subprocess.CalledProcessError, RuntimeError) as error:
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                RuntimeError,
+            ) as error:
                 merge_error = error
-                if attempt < 2:
-                    time.sleep(2**attempt)
+                if attempt == 0:
+                    time.sleep(5)
 
         # Fallback when refs/pull/{number}/merge is missing, stale, or conflicted:
         # fetch refs/pull/{number}/head and verify it matches the pinned head SHA.
@@ -363,21 +372,43 @@ class Gate:
                 text=True,
                 stderr=subprocess.PIPE,
             ).strip()
-        except subprocess.CalledProcessError as error:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise merge_error from error
         if fetched_head != head_sha:
             raise RuntimeError(
                 f"PR #{number} head ref resolved to {fetched_head}, expected {head_sha}"
             )
-        target_base = base_sha
         if self.api is not None:
             try:
                 ref = self.api.request("GET", f"{self.root}/git/ref/heads/main")
-                live_main = (ref or {}).get("object", {}).get("sha", "")
-                if re.fullmatch(r"[a-f0-9]{40}", live_main):
-                    target_base = live_main
-            except Exception:
-                pass
+            except Exception as error:
+                raise RuntimeError(
+                    f"Could not resolve live main ref for PR #{number}: {error}"
+                ) from error
+            target_base = (ref or {}).get("object", {}).get("sha", "")
+            if not re.fullmatch(r"[a-f0-9]{40}", target_base):
+                raise RuntimeError(
+                    f"Live main ref returned invalid commit SHA for PR #{number}"
+                )
+        else:
+            try:
+                self._git_fetch(["origin", "refs/heads/main"], env)
+                target_base = subprocess.check_output(
+                    [
+                        "git",
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        "FETCH_HEAD^{commit}",
+                    ],
+                    env=env,
+                    text=True,
+                    stderr=subprocess.PIPE,
+                ).strip()
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(
+                    f"Could not resolve live main ref for PR #{number}: {error}"
+                ) from error
         if (
             subprocess.run(
                 ["git", "cat-file", "-e", f"{target_base}^{{commit}}"],
