@@ -303,3 +303,33 @@ def test_bf16_form_list_is_current():
         for name, value in saved.items():
             setattr(torch.cuda, name, value)
         sys.modules.pop(spec.name, None)
+
+
+@pytest.mark.cpu_only
+def test_sparse_mla_row_plans_mirror_prepare():
+    from flashinfer.attention.prims_ts_mla_decode_aot import _row_plans
+
+    plans = list(_row_plans(16384))
+    assert plans[:2] == [(1, 1, False), (2, 1, False)]
+    assert plans[1023] == (1024, 1, False)
+    assert plans[1024:] == [(1, cap, True) for cap in (2048, 4096, 8192, 16384)]
+    assert list(_row_plans(240))[-1] == (240, 1, False)
+    assert list(_row_plans(3000))[-1] == (1, 4096, True)
+
+
+@pytest.mark.cpu_only
+def test_sparse_mla_configs_are_planned_per_sku_without_gpu():
+    pytest.importorskip("cutlass")
+    import torch
+
+    from flashinfer.attention import prims_ts_mla_decode_aot as aot
+
+    capability = torch.cuda.get_device_capability
+    for arch, skus in aot.SKUS.items():
+        configs = aot._configs(arch)
+        prefixes = {f"main_sm{cc[0]}{cc[1]}_" for _, cc, _ in skus}
+        assert configs and all(n.startswith(tuple(prefixes)) for n in configs)
+        # Every head count of every case contributes its own kernels.
+        heads = {cfg[2].num_qo_heads for cfg in configs.values()}
+        assert heads == {h for h, _ in aot.CASES}
+    assert torch.cuda.get_device_capability is capability
