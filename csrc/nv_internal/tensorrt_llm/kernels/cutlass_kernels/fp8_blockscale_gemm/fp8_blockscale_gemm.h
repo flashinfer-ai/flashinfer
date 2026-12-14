@@ -19,6 +19,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 // non-persistent-cooperative GEMM
@@ -63,6 +64,9 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
                                   size_t num_problems = 1) = 0;
 
   void configureWorkspace(char* ws_ptr) { workspace_ = ws_ptr; }
+
+  virtual int64_t getActScaleLeadingDim() const = 0;
+  virtual bool isActivationPrequantized() const = 0;
 
   virtual size_t getFP8DataSize(int shape_m, int shape_n, bool is_act) = 0;
   virtual size_t getActScaleSize(int shape_m, int shape_k) = 0;
@@ -116,6 +120,9 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
   size_t getWeightScaleSize(int shape_n, int shape_k) override;
   size_t getActWorkspaceSize(int shape_m, int shape_k) override;
   size_t getWeightWorkspaceSize(int shape_n, int shape_k) override;
+
+  int64_t getActScaleLeadingDim() const override { return max_shape_m_32_align_padded_; }
+  bool isActivationPrequantized() const override { return std::is_same_v<ElementA, __nv_fp8_e4m3>; }
 
  private:
   int64_t max_shape_m_4_align_ = 0;
