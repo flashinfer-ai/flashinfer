@@ -31,13 +31,14 @@ from tests.experimental.attn_scores.attn_score_reference import (
 pytestmark = requires_sm100f
 
 
-def backend_case(*shape, backend):
-    marks = requires_cutedsl_topk if backend == "cutedsl" else ()
-    return pytest.param(*shape, backend, marks=marks)
+def both_backends(*shape):
+    return (
+        pytest.param(*shape, "cutedsl", marks=requires_cutedsl_topk),
+        pytest.param(*shape, "primsts"),
+    )
 
 
-BOTH_BACKENDS = ("cutedsl", "primsts")
-BACKENDS = [backend_case(backend=b) for b in BOTH_BACKENDS]
+BACKENDS = both_backends()
 PREFILL_ROWS = 256
 PREFILL_TOKENS = 32768
 PREFILL_RATIO = 4
@@ -90,26 +91,17 @@ def check_result(wrapper, indices, case, top_k=512, *, live_tokens=None):
 
 
 # Use the same reference inputs on both backends for their shared geometries.
-# The eight-head geometry is only supported by PrimsTS.
-PREFILL_CASES = [
-    # heads, rows, tokens, top_k, ratio, backends
-    # H4 eager is checked before the graph replay test.
-    (8, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, ["primsts"]),
-    (32, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BOTH_BACKENDS),
-    (64, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BOTH_BACKENDS),
-    (8, 128, 16384, 1024, 1, ["primsts"]),
-    (32, 128, 16384, 2048, 1, ["primsts"]),
-    # The query span covers a short key domain (keys <= 4 x TopK); PrimsTS samples it.
-    (8, 2048, 2048, 512, 1, ["primsts"]),
-]
-
-
 @pytest.mark.parametrize(
     ("heads", "rows", "tokens", "top_k", "ratio", "backend"),
     [
-        backend_case(*shape, backend=b)
-        for *shape, backends in PREFILL_CASES
-        for b in backends
+        # H4 eager is checked before graph replay. H8 requires PrimsTS.
+        (8, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, "primsts"),
+        *both_backends(32, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO),
+        *both_backends(64, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO),
+        (8, 128, 16384, 1024, 1, "primsts"),
+        (32, 128, 16384, 2048, 1, "primsts"),
+        # The query span covers a short key domain (keys <= 4 x TopK).
+        (8, 2048, 2048, 512, 1, "primsts"),
     ],
 )
 def test_eager_matches_reference(backend, heads, rows, tokens, top_k, ratio):
