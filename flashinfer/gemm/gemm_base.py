@@ -113,6 +113,7 @@ from .kernels.utils import (
     _SM107_MXFP8_MMA_TILER_K,
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
+    _MM_MXFP8_RANK_POLICY,
     _rank_mm_mxfp8_autotune_tactics,
     _select_sm100_mm_fp4_cute_dsl_tactic,
     _select_sm107_mm_fp4_cute_dsl_tactic,
@@ -8305,9 +8306,19 @@ def _sm107_low_m_split_k(
     return 1
 
 
+# Default per-bucket candidate count of the mm_mxfp8 cute-dsl autotune shortlist
+# (see _rank_mm_mxfp8_autotune_tactics).
+_MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS = 12
+
+
 def _mm_mxfp8_cute_dsl_max_tactics() -> int:
-    """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 (the default) is full search."""
-    budget = int(os.environ.get("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", "0"))
+    """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 is full search."""
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS",
+            str(_MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS),
+        )
+    )
     if budget < 0:
         raise ValueError("MXFP8 tactic budget must be nonnegative")
     return budget
@@ -8357,7 +8368,10 @@ def _cute_dsl_gemm_mxfp8_runner(
             # reused after the budget changes, e.g. when returning to the full
             # search. The default 0 is reported too: a lone runner returning None
             # opts out of coverage checks, so its budgeted winner would be reused.
-            return ("max_tactics", _mm_mxfp8_cute_dsl_max_tactics())
+            budget = _mm_mxfp8_cute_dsl_max_tactics()
+            if budget == 0:
+                return ("max_tactics", 0)
+            return ("max_tactics", budget, "rank", _MM_MXFP8_RANK_POLICY)
 
         def get_valid_tactics(
             self,
