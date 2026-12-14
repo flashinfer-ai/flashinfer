@@ -1515,7 +1515,8 @@ def test_fused_mxfp4_tiny_full_output(monkeypatch, amplitude, fc1_exponent_shift
             w2_scale=raw.w2_scale,
         )
 
-    def check(actual, expected, *, launch):
+    def check(actual, expected, *, launch, relative_to_amax=False):
+        assert not relative_to_amax
         assert torch.isfinite(actual).all() and torch.isfinite(expected).all()
         assert expected.count_nonzero() > 0 and actual.count_nonzero() > 0
         relative_l2 = (
