@@ -2282,6 +2282,114 @@ def test_moe_fp8_block_scaling(
         torch.testing.assert_close(flash_output, ref_output, rtol=1e-1, atol=1e-1)
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 9,
+    reason="DeepSeek FP8 block-scale MoE is only supported on SM90",
+)
+def test_moe_fp8_block_scaling_dynamic_expected_m():
+    """Verify FP8 block-scale MoE across batch sizes spanning the SwapAB threshold
+    (expected_tokens_per_expert < 32 vs >= 32) on a single cached runner instance,
+    including pre-allocated workspace reuse from large M down to small M."""
+    torch.manual_seed(123)
+    otype = torch.bfloat16
+    num_experts, top_k, hidden_size, intermediate_size = 32, 4, 256, 128
+
+    w31_weight = (
+        torch.randn(
+            num_experts, 2 * intermediate_size, hidden_size, dtype=otype, device="cuda"
+        )
+        / 10
+    )
+    w2_weight = (
+        torch.randn(
+            num_experts, hidden_size, intermediate_size, dtype=otype, device="cuda"
+        )
+        / 10
+    )
+    w31_quant = torch.empty_like(w31_weight, dtype=torch.float8_e4m3fn)
+    w2_quant = torch.empty_like(w2_weight, dtype=torch.float8_e4m3fn)
+    w31_scales = torch.zeros(
+        num_experts,
+        ceil_div(2 * intermediate_size, 128),
+        ceil_div(hidden_size, 128),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    w2_scales = torch.zeros(
+        num_experts,
+        ceil_div(hidden_size, 128),
+        ceil_div(intermediate_size, 128),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    for expert_id in range(num_experts):
+        w31, w31_s = per_block_cast_to_fp8(w31_weight[expert_id])
+        w2, w2_s = per_block_cast_to_fp8(w2_weight[expert_id])
+        w31_quant[expert_id].copy_(w31)
+        w31_scales[expert_id].copy_(w31_s)
+        w2_quant[expert_id].copy_(w2)
+        w2_scales[expert_id].copy_(w2_s)
+    w31_dequant = dequantize_block(w31_quant, w31_scales, otype, w31_weight.shape)
+    w2_dequant = dequantize_block(w2_quant, w2_scales, otype, w2_weight.shape)
+
+    # Run large M first (expected_m = 512 * 4 / 32 = 64 >= 32, normal tile), then
+    # small M (expected_m = 64 * 4 / 32 = 8 < 32 and 1 * 4 / 32 = 1, SwapAB tile).
+    for batch_size in (512, 64, 1, 256):
+        x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
+        selected_experts = torch.stack(
+            [
+                torch.randperm(num_experts, device="cuda")[:top_k]
+                for _ in range(batch_size)
+            ]
+        ).to(torch.int32)
+        routing_weights = F.softmax(
+            torch.randn((batch_size, top_k), dtype=torch.float32, device="cuda"), dim=1
+        )
+        x_quant, x_scales = per_token_group_quant_fp8(x, group_size=128)
+        x_dequant = (
+            x_quant.to(otype).view(batch_size, -1, 128)
+            * x_scales.to(otype).unsqueeze(-1)
+        ).reshape_as(x)
+        ref_output = torch.zeros_like(x_dequant)
+        for eid in range(num_experts):
+            mask = selected_experts == eid
+            if mask.sum():
+                tok_idx, k_idx = torch.where(mask)
+                fc1 = x_dequant[tok_idx].float() @ w31_dequant[eid].float().T
+                up, gate = fc1.chunk(2, dim=-1)
+                h = (F.silu(gate) * up).to(otype)
+                h_q, h_s = per_token_group_quant_fp8(h, group_size=128)
+                h_dq = (
+                    h_q.to(otype).view(h.shape[0], -1, 128)
+                    * h_s.to(otype).unsqueeze(-1)
+                ).reshape_as(h)
+                out_e = h_dq @ w2_dequant[eid].T
+                ref_output.index_add_(
+                    0,
+                    tok_idx,
+                    (out_e.float() * routing_weights[tok_idx, k_idx, None]).to(otype),
+                )
+        flash_output = torch.zeros_like(x)
+        fused_moe.cutlass_fused_moe(
+            x.contiguous(),
+            selected_experts,
+            routing_weights,
+            w31_quant.contiguous(),
+            w2_quant.contiguous(),
+            otype,
+            use_deepseek_fp8_block_scale=True,
+            quant_scales=[w31_scales.contiguous(), w2_scales.contiguous()],
+            output=flash_output,
+        )
+        torch.testing.assert_close(flash_output, ref_output, rtol=1e-1, atol=1e-1)
+        cos = F.cosine_similarity(
+            flash_output.float().flatten(), ref_output.float().flatten(), dim=0
+        )
+        assert cos > 0.999, (
+            f"Cosine similarity too low for batch_size={batch_size}: {cos}"
+        )
+
+
 def quant_mxfp4_batches(a, num_experts):
     quant_a = []
     sfs = []
