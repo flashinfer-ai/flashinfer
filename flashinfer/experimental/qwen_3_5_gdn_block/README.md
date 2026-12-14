@@ -140,42 +140,42 @@ ring depth) follow the device's SM count and were tuned on a 148-SM B200.
 `backends/cutedsl/`: one persistent, warp-specialized CuTe DSL kernel for SM100 (cc 10.0), decode form only, at
 16 K heads, head dims 128, conv kernel 4 and 32 V heads (Qwen3.6-35B-A3B and Qwen4-35B-A3B) or 48 V heads
 (Qwen3.8-27B); `d_model` any multiple of 256. One CTA of 384 threads per SM, scheduled with cluster launch control. The
-work unit is one (token, V head): its two FP32 state tiles (64 head_dim_v rows x 128, 32 KB each).
+kernel works on one (token, v_head) at a time: its two FP32 state tiles (64 head_dim_v rows x 128, 32 KB each).
 
-- the load warp streams each unit's inputs and its two state tiles into shared-memory rings (6 tile stages) with bulk
-  copies;
+- the load warp streams each (token, v_head)'s inputs and its two state tiles into shared-memory rings (6 tile stages)
+  with bulk copies;
 - two helper warps run the conv, the q / k L2 norm, the gates and the gated RMSNorm (gate SiLU(z) or sigmoid(z), a
   compile-time choice), then store the one output: BF16 `y`, or its FP8 quantization (the dtype of `out`, also a
   compile-time choice);
 - one compute warpgroup updates the state tiles in place;
 - the store warp writes the tiles and the new conv state back;
-- a 4-warp BA warpgroup computes each unit's b and a (`hidden ba_weight^T`), every warp a quarter of `d_model`.
+- a 4-warp BA warpgroup computes each (token, v_head)'s b and a (`hidden ba_weight^T`), every warp a quarter of
+  `d_model`.
 
 A `ba_input` plan (b and a precomputed) runs a second kernel built from the same code without the BA warpgroup: the
-load warp also copies each unit's row of `ba` into its input stage and the v helper reads b and a there (8 warps, 256
-threads per CTA; any `d_model`). With the state ring it keeps one compute warpgroup: two compute warpgroups
-(384 threads), each on half the rows of every tile, were measured no faster at either geometry and 1-128 rows, and
-slower by 1.2-2.1 % at 35B with 4-8 rows (B200, SM clock locked at 1965 MHz).
+load warp also copies the token's b and a from `ba` into the input stage and the v helper reads them there (8 warps,
+256 threads per CTA; any `d_model`). With the state ring it keeps one compute warpgroup: two compute warpgroups
+(384 threads), each on half the rows of every tile, were measured no faster at either geometry and BS 1-128, and
+slower by 1.2-2.1 % at 35B with BS 4-8 (B200, SM clock locked at 1965 MHz).
 
-At small row counts the `ba_input` kernel takes two other paths, chosen by the host from the row count (each compiles
-separately):
+At small batch sizes the `ba_input` kernel uses two optimizations, chosen by the host from the batch size (each
+compiles separately; the limits below are for a 148-SM B200):
 
-- direct state, while every unit is a single-unit claim and the units fit in one CTA per SM (on a 148-SM B200: 35B up
-  to 4 rows, 27B up to 3): one unit per CTA and no state ring; two compute warpgroups (384 threads) each load one tile
-  of the unit's state from global memory into registers at kernel start, overlapping the input loads and the conv, and
-  store it back once the norm is done;
-- pair tiles, while two CTAs per unit fit (35B: up to 2 rows, 27B: 1): direct state on a cluster of two CTAs per unit,
-  one tile each, so each SM moves half the state. Both CTAs run the unit's helpers; the norm's two partial sums of
-  squares are exchanged between the CTAs (`st.async`), and rank 0 writes the conv history after rank 1's copy of it
-  landed.
+- BS 3-4 optimization (35B: BS 3-4, 27B: BS 2-3): one (token, v_head) per CTA and no state ring; two compute
+  warpgroups (384 threads) each load one tile of the state from global memory into registers at kernel start,
+  overlapping the input loads and the conv, and store it back once the norm is done;
+- BS 1-2 optimization (35B: BS 1-2, 27B: BS 1): the BS 3-4 optimization on a cluster of two CTAs per (token, v_head),
+  one tile each, so each SM moves half the state. Both CTAs run the helpers; the norm's two partial sums of squares
+  are exchanged between the CTAs (`st.async`), and rank 0 writes the conv history after rank 1's copy of it landed.
 
-A claim is either an item's R units (R = V heads / K heads: one CTA reads the item's q / k conv history, convolves it
-once and writes it back) or a single unit (an item's R units may run on R CTAs; each convolves q / k, and an `atom.inc`
-ticket per (token, qk head), which wraps so that it is 0 between launches, lets the last reader write the new history).
-The host chooses per row count: single-unit claims while rows x V heads <= 1.5 x SMs; above that, item claims, except
-that when the items leave a last round of at most half the SMs, those items are claimed one unit at a time. Both conv
-pool layouts are served: `[slots, conv_dim, 3]` and channel-contiguous. Decode rows are limited to 128 by the load
-warp's slot table.
+A CTA claims either a whole (token, qk_head), that is its R (token, v_head)s (R = V heads / K heads: one CTA reads the
+q / k conv history, convolves it once and writes it back), or a single (token, v_head) (the R (token, v_head)s of a
+(token, qk_head) may run on R CTAs; each convolves q / k, and an `atom.inc` ticket per (token, qk_head), which wraps so
+that it is 0 between launches, lets the last reader write the new history). The host chooses per batch size: single
+(token, v_head) claims while BS x V heads <= 1.5 x SMs; above that, whole (token, qk_head) claims, except that when
+they leave a last round of at most half the SMs, those are claimed one (token, v_head) at a time. Both conv pool
+layouts are served: `[slots, conv_dim, 3]` and channel-contiguous. The batch size is limited to 128 by the load warp's
+slot table.
 
 ## What is validated
 
@@ -194,13 +194,12 @@ Every GPU case makes one call per output type (FP8, then BF16 without a scale) o
 - `test_frost_verify.py`: requests 1, 2, 4 x T 4, 6 (the last request a padding request from two on, random accepted
   counts), each under the device's launch policy and the 148-SM policy; a CUDA-graph replay; the typed decline of a conv
   pool the fused conv cannot read.
-- `test_cutedsl_decode.py`: the 27B and 35B-A3B geometries x rows 1, 2, 3, 4, 8, 16, 32, 64, 128 x both conv
-  pool layouts (the last row a padding row from two rows on; on a 148-SM B200 rows 1-4 use single-unit claims, 32 item
-  claims with a last round of single units, the others item claims); the sigmoid gate at 1, 4 and 32 rows; FP32
-  parameters with the plan's own FP8 output; CUDA-graph replays bitwise equal to the eager run at 1, 4 and 32 rows;
-  each with `hidden` + `ba_weight` and with `ba` (with `ba`, rows 1-4 take the pair-tile and direct-state paths); the
-  `ba` kernel's path per row count; and pair tiles against direct state on one CTA (pools bit for bit, outputs within
-  one BF16 ulp).
+- `test_cutedsl_decode.py`: the 27B and 35B-A3B geometries x BS 1, 2, 3, 4, 8, 16, 32, 64, 128 x both conv pool
+  layouts (the last token a padding token from BS 2 on; on a 148-SM B200 BS 1-4 use single (token, v_head) claims,
+  BS 32 whole (token, qk_head) claims with a last round of single ones, the others whole (token, qk_head) claims); the
+  sigmoid gate at BS 1, 4 and 32; FP32 parameters with the plan's own FP8 output; CUDA-graph replays bitwise equal to
+  the eager run at BS 1, 4 and 32; each with `hidden` + `ba_weight` and with `ba` (with `ba`, BS 1-4 take the BS 1-2
+  and BS 3-4 optimizations); and the `ba` kernel's path per batch size.
 
 The reference (`reference.py`) is pure torch: the whole chain with the kernels' rounding points, the recurrence in
 FP64. Inputs are small-magnitude and seeded; `hidden` in {-1, 0, 1} and `ba_weight` in k/256 make the BA projection

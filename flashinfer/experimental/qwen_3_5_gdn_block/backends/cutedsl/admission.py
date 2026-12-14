@@ -25,7 +25,7 @@ NUM_V_HEADS = (32, 48)
 #: the BA GEMV's step (gdn.BA_STEP_ELEMENTS); the ba-input kernel (b and a precomputed) reads no hidden
 D_MODEL_MULTIPLE = 256
 #: tokens the load warp's slot table holds (gdn.MAX_TOKENS)
-DECODE_MAX_ROWS = 128
+DECODE_MAX_BATCH_SIZE = 128
 
 
 def support(
@@ -70,9 +70,9 @@ def support(
         return Qwen35GdnDecline(
             "shape", f"cutedsl serves the decode form only; got form={form!r}"
         )
-    if requests is not None and requests > DECODE_MAX_ROWS:
+    if requests is not None and requests > DECODE_MAX_BATCH_SIZE:
         return Qwen35GdnDecline(
             "shape",
-            f"cutedsl's slot table holds {DECODE_MAX_ROWS} decode rows; got requests={requests}",
+            f"cutedsl's slot table holds a batch size of at most {DECODE_MAX_BATCH_SIZE}; got requests={requests}",
         )
     return None

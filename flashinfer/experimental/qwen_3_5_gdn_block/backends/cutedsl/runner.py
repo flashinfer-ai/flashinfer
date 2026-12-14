@@ -4,7 +4,7 @@
 ``ba_input`` plan, ``gdn.CuteDslGdnBaInput`` (b and a precomputed).
 
 Both compile per binding (conv / SSM pool strides, parameter dtypes, the output dtype: BF16 or FP8) and launch with the
-row count as a runtime value; plans of one device, epsilon, output gate, geometry and input form share one instance
+batch size as a runtime value; plans of one device, epsilon, output gate, geometry and input form share one instance
 and its compiled kernels.
 """
 
@@ -87,7 +87,7 @@ class CuteDslDecodeRunner:
 def _check_mirrored() -> None:
     """The rules ``admission`` mirrors, re-read from the kernel module: a drift fails the plan, loudly."""
     mirrored = {
-        "MAX_TOKENS": (MAX_TOKENS, admission.DECODE_MAX_ROWS),
+        "MAX_TOKENS": (MAX_TOKENS, admission.DECODE_MAX_BATCH_SIZE),
         "NUM_HEADS_QK": (NUM_HEADS_QK, admission.FIXED_GEOMETRY["num_k_heads"]),
         "HEAD_DIM": (HEAD_DIM, admission.FIXED_GEOMETRY["head_k_dim"]),
         "CONV_WIDTH": (CONV_WIDTH, admission.FIXED_GEOMETRY["conv_kernel"]),

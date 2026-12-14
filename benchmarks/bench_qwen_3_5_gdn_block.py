@@ -11,8 +11,8 @@ serving chain the block replaces lives in the serving framework.
 
     python benchmarks/bench_qwen_3_5_gdn_block.py --backends frost
     python benchmarks/bench_qwen_3_5_gdn_block.py --register my_pkg.gdn_backend --backends frost mine
-    python benchmarks/bench_qwen_3_5_gdn_block.py --geometry 35b --backends cutedsl --verify-requests
-    python benchmarks/bench_qwen_3_5_gdn_block.py --backends cutedsl --ba-input --verify-requests
+    python benchmarks/bench_qwen_3_5_gdn_block.py --geometry 35b --backends cutedsl
+    python benchmarks/bench_qwen_3_5_gdn_block.py --backends cutedsl --ba-input
 
 ``--ba-input``: the calls pass b and a precomputed (``ba``, ``[rows, 2 Hv]``) instead of ``hidden`` and ``ba_weight``.
 ``--output bf16``: the calls write the BF16 normed value instead of its FP8 quantization. ``--output-gate sigmoid``:
