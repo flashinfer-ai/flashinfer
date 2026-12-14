@@ -108,6 +108,54 @@ def interleave_fc1(w1: torch.Tensor) -> torch.Tensor:
     )
 
 
+def interleave_w13_(w13: torch.Tensor, *, gate_first: bool = False) -> torch.Tensor:
+    """Permute ``w13 [E, 2I, K]`` in place into the batch-invariant 8-row interleaved layout."""
+    from ..api import BatchInvariantBf16Config
+
+    return BatchInvariantBf16Config.interleave_w13_(w13, gate_first=gate_first)
+
+
+def uninterleave_w13_(w13: torch.Tensor, *, gate_first: bool = False) -> torch.Tensor:
+    """Inverse of :func:`interleave_w13_`: restore ``w13 [E, 2I, K]`` in place to ``[up; gate]`` or ``[gate; up]``."""
+    from ..api import BatchInvariantBf16Config
+
+    return BatchInvariantBf16Config.uninterleave_w13_(w13, gate_first=gate_first)
+
+
+def _prepared_fp32_vec(
+    t: Any, cls: str, name: str, E: int, device: torch.device
+) -> torch.Tensor:
+    """Validate a caller-owned prepared fp32 ``[E]`` scale tensor without D2H sync and return it aliased."""
+    if not isinstance(t, torch.Tensor) or t.dtype != torch.float32:
+        got = f"{t.dtype}" if isinstance(t, torch.Tensor) else type(t).__name__
+        raise TypeError(
+            f"{cls}: prepared=True requires a float32 Tensor for {name}, got {got}"
+        )
+    if t.device != device or not t.is_contiguous() or tuple(t.shape) != (E,):
+        raise ValueError(
+            f"{cls}: prepared=True requires contiguous float32 {name} of shape ({E},) on {device}, "
+            f"got shape {tuple(t.shape)} on {t.device}, contiguous={t.is_contiguous()}"
+        )
+    return t
+
+
+def _prepared_fp32_scalar(
+    t: Any, cls: str, name: str, device: torch.device
+) -> torch.Tensor:
+    """Validate a caller-owned prepared 1-element fp32 scale tensor without D2H sync and return a ``[1]`` alias."""
+    if not isinstance(t, torch.Tensor) or t.dtype != torch.float32:
+        got = f"{t.dtype}" if isinstance(t, torch.Tensor) else type(t).__name__
+        raise TypeError(
+            f"{cls}: prepared=True requires a float32 Tensor for {name}, got {got}"
+        )
+    if t.device != device or not t.is_contiguous() or tuple(t.shape) not in ((), (1,)):
+        raise ValueError(
+            f"{cls}: prepared=True requires contiguous 1-element float32 {name} (shape () or (1,)) on {device}, "
+            f"got shape {tuple(t.shape)} on {t.device}, contiguous={t.is_contiguous()}"
+        )
+    return t if t.ndim == 1 else t.reshape(1)
+
+
 #: bytes: the base alignment of a weight operand -- the TMA alignment the grouped GEMMs' bindings check (a smaller offset is
 #: refused at the first forward: ``Misaligned Tensor data``), and 32 for the e2m1 weight the SM100 / SM103 mixed class's
 #: TMA reads through its unpacking format (a ``16U4_ALIGN16B`` tensor map needs a 32-byte-aligned global address,

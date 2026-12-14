@@ -220,6 +220,12 @@ MAX_GROUPS = 16
 #: The route kernels select, and the plan / gather / combine kernels fold, at most this many slots per token
 #: (``1 <= top_k <= min(num_experts, MAX_TOP_K)``: the bound of every entry point and of the fingerprint).
 MAX_TOP_K = 16
+#: Experts per launch (static smem tables of ``MAX_E + 1`` ints; a whole number of lanes).
+MAX_E = 1024
+#: Gate / up interleave granularity (columns): ``u x8, g x8, u x8, ...``.
+GROUP = 8
+#: Supported SM architectures of the batch-invariant MoE classes (matching ``Config.supported(arch)``).
+SUPPORTED_ARCHS = (100, 103, 107)
 
 
 def group_shape_error(
@@ -902,6 +908,211 @@ def activation_of(activation: Any) -> ActSpec:
     raise ValueError(
         f"the batch-invariant MoE classes have no chain for {activation!r}"
     )
+
+
+def static_unsupported_reason(
+    backend: str,
+    *,
+    arch: int,
+    intermediate_size: int,
+    num_experts: int,
+    top_k: int,
+    hidden_size: Optional[int] = None,
+    activation: Optional[Any] = None,
+    quant: Optional[Any] = None,
+    do_finalize: bool = True,
+    num_fused_shared_experts: int = 0,
+    local_expert_offset: int = 0,
+    local_num_experts: Optional[int] = None,
+    deepseek_fp8_block_size: int = 128,
+    intermediate: str = "per_token",
+) -> Optional[str]:
+    """Pure-Python static support check for the four batch-invariant MoE backend configs.
+
+    Returns ``None`` when the configuration is supported, or a human-readable
+    reason string otherwise. Performs no CUDA calls, no allocations, and no
+    CUTLASS DSL imports.
+    """
+    from ...gemm.batch_invariant.heuristic import FAMILY_OF_CC
+    from ...gemm.batch_invariant.schedule import chunks_for, mx_class_for
+    from ..api import _UNSET, QuantConfig, QuantFormat, SwiGLU
+    from .spec_fp8bs import BLOCKS as FP8BS_BLOCKS
+    from .spec_fp8bs import STAGE_K as FP8BS_ALIGN
+    from .spec_mxfp4w8a import granule_of as mxfp4w8a_granule_of
+    from .spec_mxfp8 import BLOCK as MXFP8_ALIGN
+    from .spec_nvfp4 import INTERMEDIATES as FP4_INTERMEDIATES
+
+    if arch not in SUPPORTED_ARCHS:
+        return f"arch {arch} is not supported (supported: {SUPPORTED_ARCHS})"
+
+    act_cfg = activation if activation is not None else SwiGLU()
+    try:
+        chain = activation_of(act_cfg)
+    except ValueError as e:
+        return str(e)
+
+    if num_fused_shared_experts:
+        return "fused shared experts are not supported (num_fused_shared_experts must be 0)"
+
+    if not do_finalize and backend != "bf16":
+        return "do_finalize=False is not supported (only BatchInvariantBf16Config supports unfinalized output)"
+
+    if not 1 <= num_experts <= MAX_E:
+        return f"num_experts {num_experts} out of range [1, {MAX_E}]"
+
+    if not 1 <= top_k <= min(num_experts, MAX_TOP_K):
+        return f"top_k {top_k} out of range [1, min(num_experts={num_experts}, {MAX_TOP_K})]"
+
+    if backend == "bf16":
+        e_local = (
+            num_experts - local_expert_offset
+            if local_num_experts is None
+            else local_num_experts
+        )
+        if not (
+            0 <= local_expert_offset < num_experts
+            and 1 <= e_local <= num_experts - local_expert_offset
+        ):
+            return (
+                f"local experts [{local_expert_offset}, {local_expert_offset + e_local}) "
+                f"outside [0, {num_experts})"
+            )
+    else:
+        if local_expert_offset != 0 or local_num_experts not in (None, num_experts):
+            return "expert-parallel shards (local_expert_offset / local_num_experts) are not supported"
+
+    # Quantization validation per backend
+    served: Tuple[Tuple[Any, Any], ...]
+    if backend == "bf16":
+        served = ((QuantFormat.BF16, QuantFormat.BF16),)
+        q = quant if quant is not None else QuantConfig()
+    elif backend == "fp8_per_tensor":
+        served = ((QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),)
+        q = (
+            quant
+            if quant is not None
+            else QuantConfig(
+                weight=QuantFormat.FP8PerTensor,
+                activation=QuantFormat.FP8PerTensor,
+            )
+        )
+    elif backend == "fp8_block":
+        served = (
+            (QuantFormat.MXFP8, QuantFormat.MXFP8),
+            (QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8),
+        )
+        if quant is None:
+            return (
+                "quant is required for BatchInvariantFp8BlockConfig "
+                "(QuantConfig(MXFP8, MXFP8) or QuantConfig(DeepSeekFp8, DeepSeekFp8))"
+            )
+        q = quant
+    elif backend == "fp4":
+        served = (
+            (QuantFormat.NVFP4, QuantFormat.NVFP4),
+            (QuantFormat.MXFP4, QuantFormat.MXFP4),
+            (QuantFormat.MXFP4, QuantFormat.MXFP8),
+        )
+        q = (
+            quant
+            if quant is not None
+            else QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4)
+        )
+    else:
+        raise ValueError(f"unknown batch-invariant MoE backend {backend!r}")
+
+    if q.pair not in served:
+        names = ", ".join(f"{w.name}x{a.name}" for w, a in served)
+        return (
+            f"quant pair {q.weight.name}x{q.activation.name} is not supported "
+            f"(supported: {names})"
+        )
+    if q.output != QuantFormat.BF16:
+        return f"output format {q.output.name} is not supported (only BF16)"
+    if q.nvfp4_4over6 is not _UNSET:
+        return "explicit QuantConfig.nvfp4_4over6 is not supported"
+
+    is_nvfp4 = q.pair == (QuantFormat.NVFP4, QuantFormat.NVFP4)
+    if q.per_token_scale and not is_nvfp4:
+        return "QuantConfig(per_token_scale=True) is only supported for NVFP4xNVFP4"
+
+    # Shape, block, and intermediate checks per backend / pair
+    n1 = 2 * intermediate_size if chain.gated else intermediate_size
+
+    def _check_align(align: int, what: str) -> Optional[str]:
+        if intermediate_size <= 0 or intermediate_size % align:
+            return f"intermediate_size {intermediate_size} must be a positive multiple of {align} ({what})"
+        if hidden_size is not None and (hidden_size <= 0 or hidden_size % align):
+            return f"hidden_size {hidden_size} must be a positive multiple of {align} ({what})"
+        return None
+
+    if backend == "bf16":
+        return _check_align(8, "16-byte bf16 rows")
+
+    if backend == "fp8_per_tensor":
+        return _check_align(16, "16-byte e4m3 rows")
+
+    if backend == "fp8_block":
+        if q.swizzled_scale_factors is True:
+            return "QuantConfig(swizzled_scale_factors=True) is not supported for fp8-block"
+        if q.pair == (QuantFormat.MXFP8, QuantFormat.MXFP8):
+            if deepseek_fp8_block_size != 128:
+                return "deepseek_fp8_block_size is only valid for DeepSeekFp8 (must stay 128 for MXFP8)"
+            err = _check_align(MXFP8_ALIGN, "UE8M0 scale blocks")
+            if err is not None:
+                return err
+            if hidden_size is not None and (
+                chunks_for(n1, hidden_size, "mxfp8") != 1
+                or chunks_for(hidden_size, intermediate_size, "mxfp8") != 1
+            ):
+                return (
+                    f"expert weight shapes (N1={n1}, H={hidden_size}, I={intermediate_size}) "
+                    "would K-split under the dense MXFP8 class"
+                )
+            return None
+        # DeepSeekFp8 x DeepSeekFp8
+        if deepseek_fp8_block_size not in FP8BS_BLOCKS:
+            return (
+                f"deepseek_fp8_block_size {deepseek_fp8_block_size} is not supported "
+                f"(supported: {FP8BS_BLOCKS})"
+            )
+        return _check_align(FP8BS_ALIGN, "DeepSeek FP8 scale block stages")
+
+    # backend == "fp4"
+    if intermediate not in FP4_INTERMEDIATES:
+        return f"intermediate {intermediate!r} must be one of {FP4_INTERMEDIATES}"
+    if not is_nvfp4 and intermediate != "per_token":
+        return f"intermediate={intermediate!r} is only supported for NVFP4xNVFP4"
+    is_mixed = q.pair == (QuantFormat.MXFP4, QuantFormat.MXFP8)
+    if is_mixed and q.swizzled_scale_factors is True:
+        return (
+            "QuantConfig(swizzled_scale_factors=True) is not supported for MXFP4xMXFP8"
+        )
+
+    err = _check_align(32, "16-byte packed fp4 rows and scale blocks")
+    if err is not None:
+        return err
+
+    if is_mixed:
+        family = FAMILY_OF_CC[(arch // 10, arch % 10)]
+        fmt = mx_class_for("mxfp4w8a", family)
+        gran = mxfp4w8a_granule_of(fmt)
+        if gran != 32:
+            err = _check_align(gran, f"TMA unpacking granule on {fmt}")
+            if err is not None:
+                return err
+    else:
+        fmt = "nvfp4" if is_nvfp4 else "mxfp4"
+
+    if hidden_size is not None and (
+        chunks_for(n1, hidden_size, fmt) != 1
+        or chunks_for(hidden_size, intermediate_size, fmt) != 1
+    ):
+        return (
+            f"expert weight shapes (N1={n1}, H={hidden_size}, I={intermediate_size}) "
+            f"would K-split under the dense {fmt} class"
+        )
+    return None
 
 
 # ----------------------------------------------------------------------------- the class

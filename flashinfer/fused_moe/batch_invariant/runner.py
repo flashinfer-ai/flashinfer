@@ -236,6 +236,35 @@ class _PackedInputs(list):
     weights: Any = None  # the pack's checked weights object (a plain list: rebuilt from the packed tensors)
 
 
+def _resolve_output_buffer(
+    act: MoEActivationPack,
+    num_tokens: int,
+    hidden_size: int,
+    device: torch.device,
+    do_finalize: bool,
+    runner_name: str,
+) -> torch.Tensor:
+    """Validate and return ``act.output`` when ``do_finalize`` is True, else allocate."""
+    out = act.output if do_finalize else None
+    if out is None:
+        return torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    if (
+        out.dtype != torch.bfloat16
+        or tuple(out.shape) != (num_tokens, hidden_size)
+        or not out.is_contiguous()
+        or out.device != device
+        # The combine kernel stores 16-byte vectors.
+        or out.data_ptr() % 16 != 0
+    ):
+        raise ValueError(
+            f"{runner_name} output must be a contiguous, 16-byte aligned "
+            f"bfloat16 [{num_tokens}, {hidden_size}] tensor on {device}, "
+            f"got {out.dtype} {tuple(out.shape)} on {out.device} at "
+            f"{out.data_ptr():#x}."
+        )
+    return out
+
+
 class BatchInvariantMoeRunnerBase(MoERunner):
     """The unified layer's runner flow of the batch-invariant MoE classes: the support rules, the pack (the activations,
     the routing or the caller's ids and weights, the weight view's tensors, the output, the fused route + plan at small
@@ -641,7 +670,14 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             if wts.dtype != torch.float32:
                 wts = wts.to(torch.float32)
             wts = wts.contiguous()
-        out = torch.empty(T, x.shape[1], dtype=torch.bfloat16, device=x.device)
+        out = _resolve_output_buffer(
+            act,
+            T,
+            x.shape[1],
+            x.device,
+            self.config.finalize.do_finalize,
+            type(self).__name__,
+        )
         packed = _PackedInputs(xs + [ids, wts] + self._weight_tensors(w) + [out] + plan)
         packed.weights_dtype = weights_dtype
         packed.w_round = w_round

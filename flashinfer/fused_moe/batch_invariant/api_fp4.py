@@ -45,10 +45,12 @@ from .api import (
     _check_weight_tensor,
     _indexed_device,
     _permute_plan_run,
+    _prepared_fp32_vec,
     _WeightView,
     check_plan,
     check_weight_base,
     interleave_fc1,
+    interleave_w13_,
     launch_handle,
     launch_operands,
     padded_rows_bound,
@@ -477,6 +479,8 @@ class MoEWeightsFp4:
         intermediate_scales: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
         inplace: bool = False,
+        prepared: bool = False,
+        intermediate_scales_inv: Optional[torch.Tensor] = None,
     ) -> "MoEWeightsFp4":
         """The view of experts that are already in the pair's format (a checkpoint's tensors): ``w1 [E, N1, H/2]`` packed
         e2m1 (two codes per byte along K; ``N1 = 2I`` rows ``[up, gate]`` gated, ``I`` ungated), ``w2 [E, H, I/2]``, and
@@ -493,26 +497,47 @@ class MoEWeightsFp4:
         scales always move into a new 128x4 buffer). The intermediate's class is :meth:`prepare`'s. A scale buffer of
         another shape (flattened, or swizzled with padding) is refused, never reshaped; a swizzled buffer without
         padding (``rows`` a multiple of 128, ``K / block`` of 4) has the linear shape and is read as linear, so the
-        caller must pass linear scales."""
+        caller must pass linear scales.
+
+        ``prepared=True`` builds the view directly over caller-owned already-interleaved weights, already-128x4-swizzled
+        contiguous block scales, and fp32 global/intermediate scale tensors with zero D2H sync and direct aliasing (no
+        ``.clone()``; optional ``intermediate_scales_inv`` aliases ``intermediate_inv_scale`` directly)."""
         from ...batch_invariant.quantization.layout import _offsets, num_blocks
 
+        if prepared and inplace:
+            raise ValueError(
+                f"{pair.cls}: prepared=True and inplace=True cannot be combined "
+                "(prepared=True aliases w1 without mutating it)"
+            )
+        if not prepared and intermediate_scales_inv is not None:
+            raise ValueError(
+                f"{pair.cls}: intermediate_scales_inv requires prepared=True"
+            )
         if intermediate not in INTERMEDIATES:
             raise ValueError(
                 f"intermediate must be one of {INTERMEDIATES}, not {intermediate!r}"
             )
         if not pair.scaled and (
-            intermediate != "per_token" or intermediate_scales is not None
+            intermediate != "per_token"
+            or intermediate_scales is not None
+            or intermediate_scales_inv is not None
         ):
             raise unsupported(
                 pair.cls,
                 f"intermediate={intermediate!r}",
                 "the intermediate quantized per 32-element block by the class itself (the static class is the NVFP4 pair's)",
             )
-        if intermediate_scales is not None and intermediate != "static":
+        if (
+            intermediate_scales is not None or intermediate_scales_inv is not None
+        ) and intermediate != "static":
             raise unsupported(
                 pair.cls,
                 f"intermediate_scales with intermediate={intermediate!r}",
                 "intermediate scales with intermediate='static' alone (the per-token class derives its scales from the rows)",
+            )
+        if intermediate_scales is None and intermediate_scales_inv is not None:
+            raise ValueError(
+                f"{pair.cls}: intermediate_scales_inv requires intermediate_scales"
             )
         act = act if act is not None else ("silu" if gated else "relu2")
         if act not in (S.ACTS if gated else S.UNGATED_ACTS):
@@ -559,6 +584,108 @@ class MoEWeightsFp4:
                 if d is not None
             )
         )
+        if prepared:
+            target = _indexed_device(dev)
+            align = (
+                UNPACKED_E2M1_BASE_ALIGN if in_fmt == "mxfp4w8a" else WEIGHT_BASE_ALIGN
+            )
+            for name, w in (("w1", w1), ("w2", w2)):
+                if w.device != target or not w.is_contiguous():
+                    raise ValueError(
+                        f"{pair.cls}: prepared=True requires contiguous {name} on {target}, "
+                        f"got {w.device}, contiguous={w.is_contiguous()}"
+                    )
+                check_weight_base(pair.cls, name, w, align)
+            sf_views = []
+            for name, sf, rows, K in (
+                ("w1_block_scale", w1_block_scale, N1, H),
+                ("w2_block_scale", w2_block_scale, H, I),
+            ):
+                per_expert = pair.sf_numel(rows, K)
+                want_bytes = E * per_expert
+                if not isinstance(sf, torch.Tensor) or sf.dtype not in sf_dtypes:
+                    raise unsupported(
+                        pair.cls,
+                        f"{name} {getattr(sf, 'dtype', type(sf).__name__)}",
+                        "128x4 swizzled block scales of dtype "
+                        + " / ".join(str(d).replace("torch.", "") for d in sf_dtypes),
+                    )
+                if sf.device != target or not sf.is_contiguous():
+                    raise ValueError(
+                        f"{pair.cls}: prepared=True requires contiguous {name} on {target}, "
+                        f"got {sf.device}, contiguous={sf.is_contiguous()}"
+                    )
+                if sf.numel() != want_bytes:
+                    raise unsupported(
+                        pair.cls,
+                        f"{name} with {sf.numel()} bytes (shape {tuple(sf.shape)})",
+                        f"128x4 swizzled block scales with {want_bytes} bytes ({E} x {per_expert})",
+                    )
+                sf_view = sf.view(torch.uint8).reshape(E, per_expert)
+                check_weight_base(pair.cls, name, sf_view)
+                sf_views.append(sf_view)
+            w1_sf, w2_sf = sf_views
+            if pair.scaled and global_scales is None:
+                raise unsupported(
+                    pair.cls,
+                    "pre-quantized experts without their global scales",
+                    "w1_global_scale and w2_global_scale [E], the per-expert dequantization global scales",
+                )
+            if not pair.scaled and global_scales is not None:
+                raise unsupported(
+                    pair.cls,
+                    "global scales",
+                    "the block scales alone (the MX pairs have no global scale)",
+                )
+            alpha1 = alpha2 = gs_inter = inv_inter = None
+            if pair.scaled:
+                assert global_scales is not None
+                alpha1 = _prepared_fp32_vec(
+                    global_scales[0], pair.cls, "w1_global_scale", E, target
+                )
+                alpha2 = _prepared_fp32_vec(
+                    global_scales[1], pair.cls, "w2_global_scale", E, target
+                )
+                if intermediate == "static":
+                    if intermediate_scales is None:
+                        gs_inter = torch.ones(E, dtype=torch.float32, device=target)
+                        inv_inter = torch.ones(E, dtype=torch.float32, device=target)
+                    else:
+                        gs_inter = _prepared_fp32_vec(
+                            intermediate_scales,
+                            pair.cls,
+                            "intermediate_scales",
+                            E,
+                            target,
+                        )
+                        inv_inter = (
+                            _prepared_fp32_vec(
+                                intermediate_scales_inv,
+                                pair.cls,
+                                "intermediate_scales_inv",
+                                E,
+                                target,
+                            )
+                            if intermediate_scales_inv is not None
+                            else torch.reciprocal(gs_inter)
+                        )
+            return MoEWeightsFp4(
+                pair,
+                w1,
+                w1_sf,
+                w2,
+                w2_sf,
+                H,
+                I,
+                gated,
+                act,
+                key,
+                alpha1,
+                alpha2,
+                intermediate,
+                gs_inter,
+                inv_inter,
+            )
         for name, sf, rows, K in (
             ("w1_block_scale", w1_block_scale, N1, H),
             ("w2_block_scale", w2_block_scale, H, I),
@@ -632,8 +759,7 @@ class MoEWeightsFp4:
             check_weight_base(pair.cls, "w1", w1p, align)
             # one expert's temporary at a time, written back into w1's own rows
             if permute:
-                for e in range(E):
-                    w1p[e].copy_(interleave_fc1(w1p[e : e + 1])[0])
+                interleave_w13_(w1p)
         else:
             w1p = interleave_fc1(w1.to(dev)) if permute else w1.to(dev).contiguous()
             check_weight_base(pair.cls, "w1", w1p, align)

@@ -37,12 +37,15 @@ from .api import (
     _grouped_out,
     _indexed_device,
     _permute_plan_run,
+    _prepared_fp32_scalar,
+    _prepared_fp32_vec,
     _WeightView,
     check_plan,
     check_weight_base,
     combine_rows,
     gather_rows,
     interleave_fc1,
+    interleave_w13_,
     launch_handle,
     launch_operands,
     swapped_pads,
@@ -240,6 +243,9 @@ class MoEWeightsE4M3:
         interleaved: bool = False,
         device: Optional[torch.device] = None,
         inplace: bool = False,
+        prepared: bool = False,
+        w1_input_scale_inv: Optional[torch.Tensor] = None,
+        w2_input_scale_inv: Optional[torch.Tensor] = None,
     ) -> "MoEWeightsE4M3":
         """The view of experts that are already e4m3 (a checkpoint's bytes): ``w1q [E, 2I, H]`` (rows ``[up, gate]``;
         ``[E, I, H]`` ungated) and ``w2q [E, H, I]``, ``float8_e4m3fn``, kept byte for byte (the gate / up interleave is a
@@ -250,7 +256,20 @@ class MoEWeightsE4M3:
         div(1, s_x)``, the input quantization's multiplier). Nothing is quantized again and no scale is rounded again; the
         view on ``device`` (the weights' by default). ``inplace=True`` permutes ``w1q``'s rows in its own storage (one
         expert's temporary at a time; ``w1q`` contiguous on ``device``), so the view holds no second copy of the
-        experts; a second call on the same ``w1q`` permutes it again."""
+        experts; a second call on the same ``w1q`` permutes it again. ``prepared=True`` builds the view directly over
+        already-interleaved weights and caller-owned contiguous fp32 scale tensors with zero D2H sync and direct aliasing
+        (no ``.clone()``; optional ``w1_input_scale_inv`` / ``w2_input_scale_inv`` alias ``m_x`` / ``m_inter`` directly)."""
+        if prepared and inplace:
+            raise ValueError(
+                f"{CLASS}: prepared=True and inplace=True cannot be combined "
+                "(prepared=True aliases w1 without mutating it)"
+            )
+        if not prepared and (
+            w1_input_scale_inv is not None or w2_input_scale_inv is not None
+        ):
+            raise ValueError(
+                f"{CLASS}: w1_input_scale_inv / w2_input_scale_inv require prepared=True"
+            )
         act = act if act is not None else ("silu" if gated else "relu2")
         if act not in (S.ACTS if gated else S.UNGATED_ACTS):
             raise ValueError(f"no {'gated' if gated else 'ungated'} chain {act!r}")
@@ -273,6 +292,48 @@ class MoEWeightsE4M3:
             )
         check_shape_e4m3(H, I, E)
         dev = w1q.device if device is None else torch.device(device)
+        if prepared:
+            target = _indexed_device(dev)
+            for name, w in (("w1", w1q), ("w2", w2q)):
+                if w.device != target or not w.is_contiguous():
+                    raise ValueError(
+                        f"{CLASS}: prepared=True requires contiguous {name} on {target}, "
+                        f"got {w.device}, contiguous={w.is_contiguous()}"
+                    )
+                check_weight_base(CLASS, name, w)
+            s_w1 = _prepared_fp32_vec(w1_scale, CLASS, "w1_scale", E, target)
+            s_w2 = _prepared_fp32_vec(w2_scale, CLASS, "w2_scale", E, target)
+            s_x = _prepared_fp32_scalar(w1_input_scale, CLASS, "w1_input_scale", target)
+            s_inter = _prepared_fp32_scalar(
+                w2_input_scale, CLASS, "w2_input_scale", target
+            )
+            m_x = (
+                _prepared_fp32_scalar(
+                    w1_input_scale_inv, CLASS, "w1_input_scale_inv", target
+                )
+                if w1_input_scale_inv is not None
+                else dequant_scale(s_x)
+            )
+            m_inter = (
+                _prepared_fp32_scalar(
+                    w2_input_scale_inv, CLASS, "w2_input_scale_inv", target
+                )
+                if w2_input_scale_inv is not None
+                else dequant_scale(s_inter)
+            )
+            return MoEWeightsE4M3(
+                w1q,
+                w2q,
+                s_w1,
+                s_w2,
+                s_x,
+                s_inter,
+                m_inter,
+                gated,
+                act,
+                key,
+                m_x,
+            )
         s_w1 = _expert_scales(w1_scale, "w1_scale", E, dev)
         s_w2 = _expert_scales(w2_scale, "w2_scale", E, dev)
         kind = "dequantization scale"
@@ -296,8 +357,7 @@ class MoEWeightsE4M3:
         if inplace:
             check_weight_base(CLASS, "w1", w1b)
             if gated and not interleaved:
-                for e in range(E):
-                    w1b[e].copy_(interleave_fc1(w1b[e : e + 1])[0])
+                interleave_w13_(w1b)
             w1i = w1b
         else:
             w1i = (

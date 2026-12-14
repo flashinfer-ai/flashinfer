@@ -84,6 +84,7 @@ from .. import spec_nvfp4 as Q
 from ..spec import (
     ACT_PARAMS,
     ACTS,
+    GROUP,
     UNGATED_ACTS,
     act_elem,
     glu_elem,
@@ -91,7 +92,6 @@ from ..spec import (
 )
 from ..spec_fp8 import act_quant_pre, glu_quant_pre, scaled_out_elem, w8a8_alpha
 
-GROUP = 8  # gate/up interleave granularity (columns): u x8, g x8, u x8, ...
 KINDS = ("plain", "glu", "act")
 OUT_FMTS = ("bf16", "f16", "f32")  # the bf16 classes' output formats
 OUT_FMTS_FP8 = ("e4m3", "bf16", "f32")  # the fp8 per-tensor classes' output formats
