@@ -431,9 +431,11 @@ def _compile_mla_kernel(
     variant_tag = _builtin_variant_tag(variant)
     if variant_tag is None:
         return compile_fn()
-    # config.max_active_clusters is baked into the persistent grid.
+    # The kernel reads the device arch at trace time and bakes
+    # config.max_active_clusters into the persistent grid.
     kernel_name = make_kernel_name(
         "mla",
+        torch.cuda.get_device_capability(),
         torch_dtype,
         torch_out_dtype,
         page_size,
