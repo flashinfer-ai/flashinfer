@@ -118,6 +118,7 @@ from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
     prefill_partition_info,
     public_chain_autotune,
     render_decode_result,
+    result_protocol,
     run_cells,
 )
 from flashinfer.experimental.attn_scores.prims_ts.tools.decode_benchmark_inputs import (
@@ -1440,35 +1441,22 @@ def _render_results(results):
     _, first = results[0]
 
     def identity(result):
-        return (
-            result["schema_version"],
-            result["device"],
-            result["environment"],
-            result.get("protocol", {}).get("timing_protocol"),
-        )
+        return {
+            "schema": result["schema_version"],
+            "device": result["device"],
+            "environment": result["environment"],
+            "protocol": result_protocol(result),
+        }
 
     expected = identity(first)
     if any(identity(result) != expected for _, result in results):
         raise ValueError(
             "expected results from one environment/GPU with a common schema and timing protocol"
         )
-    schema = first["schema_version"]
-    protocol = first.get("protocol", {}).get("timing_protocol")
-    # Older receipts omit the protocol. Natural runs use layer-only prefill
-    # or paged decode, while block prefill has its own schema.
-    supported = {
-        21: ("legacy",),
-        22: ("legacy", "natural"),
-        23: ("block", "natural"),
-        24: ("block",),
-    }
-    if schema not in supported or (
-        protocol is not None and protocol not in supported[schema]
-    ):
-        raise ValueError(f"unsupported schema {schema} with timing protocol {protocol}")
-    if protocol == "natural" or schema in (23, 24):
+    if expected["protocol"] != "legacy":
         return "\n\n".join(render_decode_result(result) for _, result in results)
 
+    schema = expected["schema"]
     rows, seen, partial = [], set(), []
     for path, result in results:
         if result["status"] != "complete":

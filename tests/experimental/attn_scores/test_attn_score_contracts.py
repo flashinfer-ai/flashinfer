@@ -693,9 +693,7 @@ def test_tuner_round_trips_the_packaged_table(tmp_path):
         ({"page_size": 0}, "page_size"),
     ],
 )
-def test_seed_rejects_inconsistent_decode_geometry(
-    tmp_path, monkeypatch, capsys, override, field
-):
+def test_seed_rejects_inconsistent_decode_geometry(tmp_path, capsys, override, field):
     from flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score import (
         main,
     )
@@ -716,9 +714,8 @@ def test_seed_rejects_inconsistent_decode_geometry(
     output = tmp_path / "probe.json"
     plan.write_text(json.dumps({"cells": [cell | override]}))
     flags = ["--cell-table", PACKAGED, "--tune-plan", plan, "--out", output]
-    monkeypatch.setattr(sys, "argv", ["tuner", "seed", *map(str, flags)])
     with pytest.raises(SystemExit) as error:
-        main()
+        main(["seed", *map(str, flags)])
     assert error.value.code == 2 and field in capsys.readouterr().err
     assert not output.exists()
 
@@ -771,7 +768,7 @@ def test_seeded_band_serves_every_k1_k2_pairing(tmp_path):
     ("orders", "message"), [(["AB"], "both AB and BA"), (["AB", "BA"], "finite A/A")]
 )
 def test_cell_offer_export_requires_both_orders_and_aa(
-    tmp_path, monkeypatch, capsys, orders, message
+    tmp_path, capsys, orders, message
 ):
     """A measured offer needs AB and BA timings and a finite A/A spread."""
     from flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score import (
@@ -792,17 +789,16 @@ def test_cell_offer_export_requires_both_orders_and_aa(
         )
     )
     output = tmp_path / "out"
-    argv = ["tune", "write-concrete-cells", "--cell-table", table, "--cell-arm", "A"]
+    argv = ["write-concrete-cells", "--cell-table", table, "--cell-arm", "A"]
     argv += ["--cell-result", receipt, "--work-dir", output]
-    monkeypatch.setattr(sys, "argv", list(map(str, argv)))
     with pytest.raises(SystemExit) as caught:
-        main()
+        main(list(map(str, argv)))
     assert caught.value.code == 2 and message in capsys.readouterr().err
     assert table.read_bytes() == PACKAGED.read_bytes()
     assert not output.exists()
 
 
-def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys):
+def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
         expand_templates,
         serving_key,
@@ -838,10 +834,9 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys
     # The plan omits the default page size. The benchmark records its resolved value.
     plan.write_text(json.dumps({"cells": [cell]}))
     paths = ("--cell-table", table, "--tune-plan", plan, "--work-dir", tmp_path)
-    argv = ["tuner", "rank", *map(str, paths), "--out", str(output)]
-    monkeypatch.setattr(sys, "argv", argv)
+    argv = ["rank", *map(str, paths), "--out", str(output)]
     with pytest.raises(SystemExit) as missing:
-        main()
+        main(argv)
     assert (
         missing.value.code == 2 and "missing 1 exact-shape" in capsys.readouterr().err
     )
@@ -883,23 +878,22 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, monkeypatch, capsys
     path = tmp_path / "cell-0000.json"
     path.write_text(json.dumps(receipt))
     with pytest.raises(SystemExit) as failed:
-        main()
+        main(argv)
     assert (
         failed.value.code == 2 and "passing all-row oracle" in capsys.readouterr().err
     )
     path.write_text(json.dumps(receipt | {"status": "pass"}))
     with pytest.raises(SystemExit) as wrong_policy:
-        main()
+        main(argv)
     assert (
         wrong_policy.value.code == 2
         and "expected hot-L2 autotune ranking" in capsys.readouterr().err
     )
-    monkeypatch.setattr(sys, "argv", [*argv, "--autotune-l2", "cold"])
     other = dict(key=asdict(replace(key, num_heads=4)), tactics=offers)
     serving = tmp_path / "serving.json"
     serving.write_text(json.dumps({"shortlists": [other]}))
     output.symlink_to(serving)
-    main()
+    main([*argv, "--autotune-l2", "cold"])
     assert output.is_symlink()
     ranked = expand_templates(json.loads(output.read_text()))
     assert other in ranked["shortlists"]
@@ -947,16 +941,13 @@ def test_bench_previews_a_cell_on_cpu():
         ("", "supply --num-heads"),
     ],
 )
-def test_bench_cli_rejects_invalid_inputs(monkeypatch, capsys, flags, message):
+def test_bench_cli_rejects_invalid_inputs(capsys, flags, message):
     from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
         main,
     )
 
-    monkeypatch.setattr(
-        sys, "argv", ["bench", "--preset", "decode", "--list-config", *flags.split()]
-    )
     with pytest.raises(SystemExit) as caught:
-        main()
+        main(["--preset", "decode", "--list-config", *shlex.split(flags)])
     error = capsys.readouterr().err
     assert caught.value.code == 2 and message in error and "Traceback" not in error
 
@@ -1278,5 +1269,8 @@ def test_exported_k2_offer_keeps_the_measured_work_item(tmp_path):
             "--dry-run",
         )
         exported = json.loads(stdout)["config"]["k2_candidate"]
-        schedule = receipt["arms"][arm]["resolved_config"]["schedule"]
+        report = receipt["arms"][arm]
+        assert report["revision"] is None and report["dirty"] is None
+        assert report["benchmark_sha256"] == receipt["source"]["script_sha256"]
+        schedule = report["resolved_config"]["schedule"]
         assert exported["kv_per_work_item"] == schedule["kv_per_work_item"]

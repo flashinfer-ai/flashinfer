@@ -495,19 +495,22 @@ def test_fixed_context_capacity_keeps_live_oracle_bounds(
     assert result["correctness"]["max_topk_value_error_after"]["selective"] < 1e-4
 
 
-@pytest.mark.parametrize("schema", [22, 23, 24, 999])
-def test_natural_summary_validates_receipt(benchmark, tmp_path, capsys, schema):
+@pytest.mark.parametrize("schema, phase", [(22, "prefill"), (23, "decode")])
+def test_natural_summary_preserves_partial_results(
+    benchmark, tmp_path, capsys, schema, phase
+):
     import json
 
     block = dict(median_us=5.0)
     row = dict(bs=1, q=1, num_heads=8)
-    if schema == 22:
+    if phase == "prefill":
         row.update(
             physical_kv=8192, natural_comparison=dict(blocks={"selective": block})
         )
     else:
         row.update(physical_keys=8192, comparison=dict(blocks={"b": block}))
     result = dict(
+        phase=phase,
         schema_version=schema,
         protocol={"timing_protocol": "natural"},
         device={"name": "B200"},
@@ -517,16 +520,33 @@ def test_natural_summary_validates_receipt(benchmark, tmp_path, capsys, schema):
     )
     path = tmp_path / "partial.json"
     path.write_text(json.dumps(result))
-    args = ["--summarize", str(path)]
-    if schema in (24, 999):
-        with pytest.raises(ValueError, match="unsupported schema"):
-            benchmark.main(args)
-        return
-
-    benchmark.main(args)
+    benchmark.main(["--summarize", str(path)])
     summary = capsys.readouterr().out
     assert "Partial result" in summary and "failed" in summary
     assert "8192" in summary and "pass" in summary
+
+
+@pytest.mark.parametrize(
+    "schema, phase", [(24, "prefill"), (999, "decode"), (23, "prefill"), (22, "decode")]
+)
+def test_natural_summary_rejects_incompatible_schema(
+    benchmark, tmp_path, schema, phase
+):
+    import json
+
+    receipt = dict(
+        schema_version=schema,
+        phase=phase,
+        protocol={"timing_protocol": "natural"},
+        device={"name": "B200"},
+        environment={},
+        status="complete",
+        rows=[],
+    )
+    path = tmp_path / "incompatible.json"
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="unsupported schema"):
+        benchmark.main(["--summarize", str(path)])
 
 
 def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_path):

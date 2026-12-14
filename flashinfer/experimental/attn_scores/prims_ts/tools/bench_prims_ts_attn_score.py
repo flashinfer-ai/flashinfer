@@ -177,6 +177,7 @@ from flashinfer.experimental.attn_scores.prims_ts.sample.gmem_out_resources impo
     ThresholdOutLayout,
 )
 from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
+    TIMING_SCRIPT,
     K2Verdict as K2Verdict,
     _activity_stage,
     _capture_replays,
@@ -199,7 +200,7 @@ from flashinfer.experimental.attn_scores.prims_ts.tools.decode_benchmark_inputs 
 r"""Shared sweep geometry, stage compilation, and benchmark reports."""
 
 
-BENCH_CLI = Path(__file__).with_name("bench_prims_ts_attn_score.py")
+BENCH_CLI = Path(__file__).resolve()
 
 
 def time_stage_arms(args, replays, **stage_options):
@@ -737,16 +738,15 @@ def _shared_scope(blocks):
     )
 
 
-def _static_environment(identity=None):
+def _static_environment(identity):
     """Snapshot source/toolchain provenance once before a frozen-source run."""
     import importlib.metadata
 
-    identity = identity or source_identity()
     return dict(
         revision=identity["commit"],
         dirty=identity["dirty"],
         command=sys.argv,
-        benchmark_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        benchmark_sha256=identity["script_sha256"],
         dsl_version=importlib.metadata.version("nvidia-cutlass-dsl"),
         tvm_ffi_version=importlib.metadata.version("apache-tvm-ffi"),
         torch_version=torch.__version__,
@@ -754,11 +754,10 @@ def _static_environment(identity=None):
     )
 
 
-def _environment(provenance=None):
-    """Current GPU clocks plus the run's source/toolchain snapshot."""
+def _gpu_environment():
+    """Read the device and current clocks outside the timing loop."""
     import pynvml
 
-    provenance = provenance or _static_environment()
     pynvml.nvmlInit()
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
     gpu_uuid = str(device.uuid)
@@ -770,19 +769,6 @@ def _environment(provenance=None):
         sm_clock_mhz=pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM),
         memory_clock_mhz=pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_MEM),
         gpu_name=device.name,
-        **{
-            name: provenance[name]
-            for name in (
-                "revision",
-                "dirty",
-                "command",
-                "benchmark_sha256",
-                "dsl_version",
-                "tvm_ffi_version",
-                "torch_version",
-                "cuda_version",
-            )
-        },
     )
 
 
@@ -2309,7 +2295,7 @@ class DecodeScorer(PreparedScorer):
     Isolated K2 synchronizes all prep.
     """
 
-    def __init__(self, args, shared=None, *, provenance=None):
+    def __init__(self, args, shared=None):
         import cutlass
         from cutlass import cute
         from cutlass.cute.runtime import from_dlpack
@@ -2551,7 +2537,6 @@ class DecodeScorer(PreparedScorer):
             l2_raster_requested=getattr(args, "l2_raster", False),
             admission=admission,
         )
-        self.provenance = provenance
         self.args, self.cfg, self.sms, self.inputs = args, cfg, sms, inputs
         self.rows, self.tiles, self.capacity = rows, tiles, capacity
         self.banks, self.span = banks, span
@@ -2642,7 +2627,6 @@ class DecodeScorer(PreparedScorer):
             request_lengths=inputs.lengths.tolist(),
             publication="banked" if cfg.banked_candidates else "pooled",
             **self.identity,
-            **_environment(self.provenance),
             samples_ms=[float(t) for t in samples_ms],
             median_ms=median_ms,
             tensor_core=metrics["tensor_core"],
@@ -3238,7 +3222,6 @@ class CandidateScorer(PreparedScorer):
             spec_key=None,
             binaries=[binary],
             cubin_sha256=binary["cubin_sha256"],
-            **_environment(),
             samples_ms=[float(t) for t in samples_ms],
             median_ms=median_ms,
             tensor_core=metrics["tensor_core"],
@@ -3308,17 +3291,16 @@ def run_candidate(args):
     _print_notes(notes)
     dispatch = _dispatch_config(options[_baseline_label(options)], arch.name, sms)
     _print_dispatch_wrapper(args, dispatch)
-    identity = source_identity()
+    identity = source_identity(script=BENCH_CLI)
+    identity["timing_script_sha256"] = hashlib.sha256(
+        TIMING_SCRIPT.read_bytes()
+    ).hexdigest()
     provenance = _static_environment(identity)
     arms, shared = {}, {}
     for label, arm_options in options.items():
         group = groups[label]
-        if _decode_route(arm_options):
-            arms[label] = DecodeScorer(
-                arm_options, shared.get(group), provenance=provenance
-            )
-        else:
-            arms[label] = CandidateScorer(arm_options, shared.get(group))
+        scorer = DecodeScorer if _decode_route(arm_options) else CandidateScorer
+        arms[label] = scorer(arm_options, shared.get(group))
         shared[group] = arms[label]
     before = {label: [arm.check() for _ in range(3)] for label, arm in arms.items()}
     missing = _cupti_missing(args.activities)
@@ -3371,13 +3353,13 @@ def run_candidate(args):
         reports[label] = arm.report(
             block["median_us"] / 1000, [sample / 1000 for sample in block["samples_us"]]
         )
-        reports[label].update(time_graph="k2", timing_scope=block["timing_scope"])
+        reports[label].update(
+            time_graph="k2",
+            timing_scope=block["timing_scope"],
+            **provenance,
+            **_gpu_environment(),
+        )
     _comparison_identity(comparison, reports)
-    identity["timing_script_sha256"] = identity["script_sha256"]
-    identity.update(
-        script=str(BENCH_CLI.resolve()),
-        script_sha256=hashlib.sha256(BENCH_CLI.read_bytes()).hexdigest(),
-    )
     result = dict(
         status=full_check_status((before, after)),
         source=identity,
@@ -4797,7 +4779,7 @@ def run_sample(args):
                 args.output,
                 dict(
                     status="failed",
-                    source=source_identity(script=Path(BENCH_CLI)),
+                    source=source_identity(script=BENCH_CLI),
                     scorer=f"{workload.phase}-sample",
                     timing_orders={},
                     arms={},
@@ -4853,7 +4835,7 @@ def run_sample(args):
     ok = all(item["ok"] for items in (before, after) for item in items.values())
     result = dict(
         status="pass" if ok else "failed",
-        source=source_identity(script=Path(BENCH_CLI)),
+        source=source_identity(script=BENCH_CLI),
         scorer=f"{workload.phase}-sample",
         dispatch_autotune=args.dispatch_autotune,
         aa=aa,
@@ -5132,7 +5114,7 @@ def run_public_chain(args, *, table_sha256=None):
     after = prove(poison=args.correctness_only)
     ok = all(item["ok"] for checks in (before, after) for item in checks.values())
     result = dict(
-        source=source_identity(script=Path(BENCH_CLI)),
+        source=source_identity(script=BENCH_CLI),
         status="pass" if ok else "failed",
         scorer=f"{workload.phase}-public-chain",
         table_sha256=table_sha256 or _table_digest(),
@@ -5947,9 +5929,9 @@ def _run_with_l2_policy(args, run):
         return run(args)
 
 
-def main():
+def main(argv=None):
     cli = parser()
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     try:
         if args.probe_table is not None and args.tune_plan is None:
             raise ValueError("--probe-table requires --tune-plan")
