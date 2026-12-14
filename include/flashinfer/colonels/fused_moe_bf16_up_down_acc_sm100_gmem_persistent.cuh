@@ -170,7 +170,7 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
     const CUtensorMap& tensor_map_w2, const CUtensorMap& tensor_map_s,
     const CUtensorMap& tensor_map_s_partial, bf16* __restrict__ scratchpad, bf16* __restrict__ out,
     const int* __restrict__ sorted_token_ids, const int* __restrict__ expert_ids,
-    const int* __restrict__ num_tokens_post_padded, const float* __restrict__ topk_weights,
+    const int* __restrict__ num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
     const int top_k, int M, int N, int K, float scaling_factor,
     typename C::ActivationParams activation_params) {
   // Keep Blackwell instructions out of other architectures in a shared fatbin.
@@ -742,7 +742,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         const __grid_constant__ CUtensorMap tensor_map_s_partial, bf16* __restrict__ scratchpad,
         bf16* __restrict__ out, const int* __restrict__ sorted_token_ids,
         const int* __restrict__ expert_ids, const int* __restrict__ num_tokens_post_padded,
-        const float* __restrict__ topk_weights, const int top_k, int M, int N, int K,
+        ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K,
         float scaling_factor, typename C::ActivationParams activation_params) {
   fused_moe_bf16_wgmma_up_down_acc_body<C, REUSE_X>(
       tensor_map_x, tensor_map_w, tensor_map_w2, tensor_map_s, tensor_map_s_partial, scratchpad,
@@ -760,8 +760,8 @@ __launch_bounds__(C::BLOCK_THREADS, 1) void fused_moe_bf16_wgmma_up_down_acc_ada
     const __grid_constant__ CUtensorMap tensor_map_s_partial, bf16* __restrict__ scratchpad,
     bf16* __restrict__ out, const int* __restrict__ sorted_token_ids,
     const int* __restrict__ expert_ids, const int* __restrict__ num_tokens_post_padded,
-    const float* __restrict__ topk_weights, const int top_k, int M, int N, int K,
-    float scaling_factor, typename C::ActivationParams activation_params,
+    ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K, float scaling_factor,
+    typename C::ActivationParams activation_params,
     const __grid_constant__ CUtensorMap tensor_map_s_fallback) {
 #if __CUDA_ARCH__ >= 1000
   // Both branches must use the same tcgen05 CTA group throughout the kernel.
@@ -798,7 +798,7 @@ template <int BM, int STAGES, int CLUSTERS, bool RED_STORE, moe_activation::Kind
 bool launch_fused_moe_kernel_up_down_acc_impl(
     const bf16* x, bf16* w, bf16* w2, bf16* out, bf16* scratchpad, int num_sm_ids,
     const int* sorted_token_ids, const int* expert_ids, const int* num_tokens_post_padded,
-    const float* topk_weights, const int top_k, int M, int N, int K, int num_experts,
+    ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K, int num_experts,
     int sorted_num, int block_m, float scaling_factor,
     typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
   using C = constants<BM, STAGES, CLUSTERS, RED_STORE, ACTIVATION, BM == 256 ? 2 : 1, BM,
@@ -930,7 +930,7 @@ template <int BM, int STAGES, int CLUSTERS, bool RED_STORE, moe_activation::Kind
 bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, bf16* scratchpad, int num_sm_ids,
     const int* sorted_token_ids, const int* expert_ids, const int* num_tokens_post_padded,
-    const float* topk_weights, const int top_k, int M, int N, int K, int num_experts,
+    ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K, int num_experts,
     int sorted_num, int block_m, float scaling_factor,
     typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream,
     bool cluster_fallback = false) {
@@ -956,9 +956,9 @@ template <int BM, int CLUSTERS, bool RED_STORE, moe_activation::Kind ACTIVATION,
           bool WEIGHT_EVICTION = false, int EPILOGUE_WARPS = 4>
 bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out, bf16* scratchpad,
                      int num_sm_ids, const int* sorted_token_ids, const int* expert_ids,
-                     const int* num_tokens_post_padded, const float* topk_weights, const int top_k,
-                     int M, int N, int K, int num_experts, int sorted_num, int block_m,
-                     float scaling_factor,
+                     const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
+                     const int top_k, int M, int N, int K, int num_experts, int sorted_num,
+                     int block_m, float scaling_factor,
                      typename moe_activation::Traits<ACTIVATION>::Params activation_params,
                      cudaStream_t stream, bool cluster_fallback = false) {
   using C = constants<BM, 1, CLUSTERS, RED_STORE, ACTIVATION, BM == 256 ? 2 : 1, BM,

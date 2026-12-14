@@ -34,6 +34,26 @@ inline void gpuAssert(cudaError_t code, const char* file, int line) {
 using fp8 = __nv_fp8_e4m3;
 using bf16 = __nv_bfloat16;
 
+// The fused TRT-LLM router emits int16 IDs and BF16 weights. Consume either
+// representation directly without materializing a converted array.
+template <typename Full, typename Narrow>
+struct ColonelsRoutingArray {
+  const void* data;
+  bool narrow;
+
+  __device__ __forceinline__ Full operator[](int idx) const {
+    return narrow ? static_cast<Full>(static_cast<const Narrow*>(data)[idx])
+                  : static_cast<const Full*>(data)[idx];
+  }
+
+  ColonelsRoutingArray operator+(size_t offset) const {
+    return {static_cast<const char*>(data) + offset * (narrow ? sizeof(Narrow) : sizeof(Full)),
+            narrow};
+  }
+};
+using ColonelsRoutingWeights = ColonelsRoutingArray<float, bf16>;
+using ColonelsRoutingIds = ColonelsRoutingArray<int32_t, int16_t>;
+
 #define IS_SM90A (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
 
 __forceinline__ PFN_cuTensorMapEncodeTiled_v12000 get_cuTensorMapEncodeTiled() {

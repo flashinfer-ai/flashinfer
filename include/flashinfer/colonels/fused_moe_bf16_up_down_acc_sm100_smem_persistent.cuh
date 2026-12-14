@@ -144,7 +144,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         const __grid_constant__ CUtensorMap tensor_map_w,
         const __grid_constant__ CUtensorMap tensor_map_w2, bf16* __restrict__ out,
         const int* __restrict__ sorted_token_ids, const int* __restrict__ expert_ids,
-        const int* __restrict__ num_tokens_post_padded, const float* __restrict__ topk_weights,
+        const int* __restrict__ num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
         const int top_k, int M, int N, int K, float scaling_factor,
         typename C::ActivationParams activation_params) {
   // Keep Blackwell instructions out of other architectures in a shared fatbin.
@@ -619,8 +619,8 @@ template <int BM, int BN, int W, int STAGES, bool RED_STORE, moe_activation::Kin
           int EPILOGUE_WARPS>
 bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, const int* sorted_token_ids, const int* expert_ids,
-    const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
-    int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
+    const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights, const int top_k, int M,
+    int N, int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
     typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
   using C = constants<BM, BN, STAGES, RED_STORE, ACTIVATION, EPILOGUE_WARPS>;
   const int N2 = K;
@@ -700,7 +700,7 @@ template <int BM, int BN, int W, bool RED_STORE, moe_activation::Kind ACTIVATION
           int EPILOGUE_WARPS>
 bool dispatch_stages_impl(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out,
                           const int* sorted_token_ids, const int* expert_ids,
-                          const int* num_tokens_post_padded, const float* topk_weights,
+                          const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
                           const int top_k, int M, int N, int K, int num_experts, int sorted_num,
                           int block_m, float scaling_factor,
                           typename moe_activation::Traits<ACTIVATION>::Params activation_params,
@@ -727,9 +727,9 @@ bool dispatch_stages_impl(int stages, const bf16* x, bf16* w, bf16* w2, bf16* ou
 template <int BM, int BN, int W, bool RED_STORE, moe_activation::Kind ACTIVATION>
 bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out,
                      const int* sorted_token_ids, const int* expert_ids,
-                     const int* num_tokens_post_padded, const float* topk_weights, const int top_k,
-                     int M, int N, int K, int num_experts, int sorted_num, int block_m,
-                     float scaling_factor,
+                     const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
+                     const int top_k, int M, int N, int K, int num_experts, int sorted_num,
+                     int block_m, float scaling_factor,
                      typename moe_activation::Traits<ACTIVATION>::Params activation_params,
                      cudaStream_t stream) {
   if constexpr (BM == 8) {

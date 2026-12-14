@@ -3818,6 +3818,9 @@ class ColonelsBf16Config:
     Empty ``tactics`` searches the complete configuration catalogue. Pass entries
     from ``get_colonels_tactics(...)`` to restrict the search explicitly.
     The default search includes GEMV only for batches of at most 16 tokens.
+    On SM103, FromLogits accepts BF16 or FP32 logits for Renormalize and
+    RenormalizeNaive with all experts local and no bias, grouping, scaling,
+    expert map or fused shared experts.
     Prepare weights on the target device. SM103 blocks weights in groups of 64
     columns. Down projections whose intermediate width is not a multiple of 64
     use row-major storage for GEMV. SM90 retains row-major storage throughout.
@@ -3828,6 +3831,14 @@ class ColonelsBf16Config:
     @classmethod
     def supported(cls, arch: int) -> bool:
         return arch in (90, 103)
+
+    @staticmethod
+    def supports_logits(arch: int, method: RoutingMethodType) -> bool:
+        """Whether this GPU supports local, ungrouped routing for the method."""
+        return arch == 103 and method in (
+            RoutingMethodType.Renormalize,
+            RoutingMethodType.RenormalizeNaive,
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.tactics, tuple) or any(
@@ -5266,7 +5277,7 @@ class MoEActivationPack:
       itself per ``RoutingConfig.method``.  ``topk_ids`` / ``topk_weights`` stay ``None`` — the
       runner allocates internal kernel-filled buffers, and the routing result is not surfaced
       back through the pack (routing replay is a separate, future capability). TRTLLM FP4,
-      BF16, block-FP8, per-tensor-FP8, and MxInt4 runners support this mode;
+      BF16, block-FP8, per-tensor-FP8, MxInt4 and SM103 Colonels BF16 support this mode.
       ``MoELayer`` dispatches a logits pack only to capable backends (see each runner's
       ``supported_routing_modes``).
 

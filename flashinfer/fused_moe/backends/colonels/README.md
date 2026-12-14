@@ -80,7 +80,15 @@ them exactly as supplied. The direct launch API also exposes `scaling_factor`.
 Use Colonels-only candidates for precomputed shared experts;
 other backends retain their existing DeepSeekV3 shared-expert contract.
 The sorter supports at most 32 combined routes per token and 2048 local plus
-shared experts. FromLogits routing and unfinalized output are rejected.
+shared experts. Colonels always returns finalized output.
+
+On SM103, BF16 layers with all experts local also accept `FromLogits` for
+`Renormalize` and `RenormalizeNaive`. Supply contiguous BF16 or FP32 logits
+of shape `[tokens, num_experts]`. TRT-LLM selects the top-k experts and
+computes BF16 softmax weights and the padded permutation together. GEMV reads
+the selected IDs directly. Use precomputed routes for bias, grouping, scaling,
+expert maps, or fused shared experts.
+
 GEMV uses programmatic dependent launch internally so the down projection can
 prefetch weights while the up projection computes activations.
 

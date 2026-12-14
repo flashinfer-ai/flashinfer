@@ -8,6 +8,7 @@ from ...api import ActivationConfig
 import torch
 
 from ....autotuner import DynamicTensorSpec, TuningConfig
+from ....autotuner.initializers import autotuner_initializer_rand
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -17,7 +18,7 @@ from ...api import (
     RoutingInputMode,
     SwiGLU,
 )
-from ...runners import MoERunner, _validate_prerouted_inputs
+from ...runners import MoERunner, _validate_logits_inputs, _validate_prerouted_inputs
 from ...shared.tuning import make_repeating_tensor_initializer, moe_topk_ids_init
 from ...utils import make_hybrid_bucket_mapper, map_to_hybrid_bucket
 from .activations import activation_kind
@@ -32,7 +33,7 @@ class _Inputs(list):
 
 
 class ColonelsRunner(MoERunner):
-    supported_routing_modes = (
+    supported_routing_modes: tuple[RoutingInputMode, ...] = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
     )
@@ -51,12 +52,20 @@ class ColonelsRunner(MoERunner):
         major, minor = torch.cuda.get_device_capability(self.device)
         self.arch = major * 10 + minor
         self.kind = activation_kind(config.activation)
-        self.local_experts = (
-            config.experts.local_num_experts or config.routing.num_experts
-        )
+        routing = config.routing
+        self.local_experts = config.experts.local_num_experts or routing.num_experts
         self.shared_experts = config.experts.num_fused_shared_experts
         self.total_experts = self.local_experts + self.shared_experts
-        self.top_k = config.routing.top_k + self.shared_experts
+        self.top_k = routing.top_k + self.shared_experts
+        self._supports_logits = (
+            self._dtype == torch.bfloat16
+            and ColonelsBf16Config.supports_logits(self.arch, routing.method)
+            and self.local_experts == routing.num_experts
+            and not self.shared_experts
+            and routing.n_group is None
+            and routing.topk_group is None
+            and routing.routed_scaling_factor in (None, 1.0)
+        )
         backend = config.backend.candidates[0]
         self.automatic_tactics = not backend.tactics
         self.tactics = backend.tactics or self._get_tactics()
@@ -74,6 +83,19 @@ class ColonelsRunner(MoERunner):
 
     def _pack_scales(self, act, view):
         raise NotImplementedError
+
+    def _can_route_logits(self, act, view):
+        return (
+            self._supports_logits
+            and act.routing_bias is None
+            and view.get("expert_map") is None
+        )
+
+    def accepts(self, act, weights):
+        return super().accepts(act, weights) and (
+            act.routing_input_mode != RoutingInputMode.FromLogits
+            or self._can_route_logits(act, weights.get_view(self.backend_key))
+        )
 
     def _launch_scales(self, x_scale, w1_scale, w2_scale):
         raise NotImplementedError
@@ -157,13 +179,17 @@ class ColonelsRunner(MoERunner):
                     raise RuntimeError(
                         "Warm the Colonels workspace before CUDA graph capture"
                     )
+            blocks = {t.block_m for t in self.tactics if t.variant != "bf16_gemv"}
+            if not blocks and self._supports_logits:
+                # Even a GEMV-only search needs the fused router's tile metadata.
+                blocks.add(self.tactics[0].block_m)
             self._workspaces[key] = self.runtime.Workspace(
                 capacity,
                 hidden_size,
                 self.config.experts.intermediate_size,
                 self.total_experts,
                 self.top_k,
-                {t.block_m for t in self.tactics if t.variant != "bf16_gemv"},
+                blocks,
                 self.device,
                 needs_scratch=False,
             )
@@ -173,7 +199,6 @@ class ColonelsRunner(MoERunner):
         m = inputs[1].shape[0]
         routed_k = self.config.routing.top_k
         num_experts = self.config.routing.num_experts
-        # Colonels keeps IDs separate from weights in both routing modes.
         # Exclude the fixed shared slots when checking route concentration.
         init_ids = (
             make_repeating_tensor_initializer(
@@ -200,9 +225,7 @@ class ColonelsRunner(MoERunner):
         self._workspace(m, inputs[1].shape[1])
         return inputs
 
-    def pack_inputs(self, act, weights):
-        self._require_built()
-        self._validate_pack_contract(act)
+    def _pack_activation(self, act, view):
         x = act.hidden_states_q
         if x.device != self.device or x.ndim != 2 or not x.is_contiguous():
             raise ValueError(
@@ -210,10 +233,16 @@ class ColonelsRunner(MoERunner):
             )
         if x.dtype != self._dtype:
             raise ValueError("Unexpected Colonels activation dtype")
-        m, h = x.shape
+        m = x.shape[0]
         if m > self.config.execution.tune_max_num_tokens:
             raise ValueError("Token count exceeds tune_max_num_tokens")
-        if act.topk_ids.ndim != 2:
+        if act.routing_input_mode == RoutingInputMode.FromLogits:
+            if not self._can_route_logits(act, view):
+                raise ValueError("Unsupported Colonels routing from logits")
+            _validate_logits_inputs(act, m, self.total_experts, self.backend_key)
+            return x, act.routing_logits, x.new_empty((m, self.top_k))
+
+        if act.topk_ids is None or act.topk_ids.ndim != 2:
             raise ValueError("Expected two-dimensional top-k IDs")
         routes = act.topk_ids.shape[1]
         if routes not in (self.config.routing.top_k, self.top_k):
@@ -230,7 +259,14 @@ class ColonelsRunner(MoERunner):
             ),
             require_contiguous=True,
         )
+        return x, act.topk_ids, act.topk_weights.float()
+
+    def pack_inputs(self, act, weights):
+        self._require_built()
+        self._validate_pack_contract(act)
         v = weights.get_view(self.backend_key)
+        x, routing_input, route_weights = self._pack_activation(act, v)
+        m, h = x.shape
         if v.get("activation") != self.config.activation:
             raise ValueError("Prepared weights and layer activation must match")
         i = self.config.experts.intermediate_size
@@ -277,21 +313,21 @@ class ColonelsRunner(MoERunner):
                 ),
             )
         ]
-        tuning = TuningConfig(
-            dynamic_tensor_specs=tuple(specs),
-            use_cuda_graph=True,
-            inputs_pre_hook=partial(
+        tuning = TuningConfig(dynamic_tensor_specs=tuple(specs), use_cuda_graph=True)
+        if act.routing_input_mode == RoutingInputMode.FromLogits:
+            tuning.tensor_initializers = ((2, autotuner_initializer_rand),)
+        else:
+            tuning.inputs_pre_hook = partial(
                 self._prepare_tuning_inputs,
                 topk_ids=act.topk_ids,
                 expert_map=expert_map,
-            ),
-        )
+            )
         return _Inputs(
             [
                 self._prepare_bf16_output(act, h),
                 x,
-                act.topk_ids,
-                act.topk_weights.float(),
+                routing_input,
+                route_weights,
                 v["w1"],
                 v["w2"],
                 *scales,
@@ -337,17 +373,21 @@ class ColonelsRunner(MoERunner):
             return self._run_on_device(inputs, tactic)
 
     def _run_on_device(self, inputs, tactic):
-        out, x, ids, weights, w1, w2, xs, s1, s2, expert_map = inputs
+        out, x, routes, weights, w1, w2, xs, s1, s2, expert_map = inputs
         if x.shape[0] == 0:
             out.zero_()
             return True
         workspace = self._workspace(*x.shape)
-        ids, weights = self._routes(ids, weights, expert_map)
-        routing = (
-            (ids, self._gemv_experts, self._gemv_count)
-            if tactic.variant == "bf16_gemv"
-            else workspace.sort(ids, weights, self.total_experts, tactic.block_m)
-        )
+        gemv = tactic.variant == "bf16_gemv"
+        if routes.dtype == torch.int32:
+            ids, weights = self._routes(routes, weights, expert_map)
+            routing = (
+                (ids, self._gemv_experts, self._gemv_count)
+                if gemv
+                else workspace.sort(ids, weights, self.total_experts, tactic.block_m)
+            )
+        else:
+            routing = workspace.route(routes, weights, None if gemv else tactic.block_m)
         xs, s1, s2 = self._launch_scales(xs, s1, s2)
         scratch = None
         if "gmem" in tactic.variant:
@@ -445,6 +485,10 @@ class ColonelsRunner(MoERunner):
 
 class ColonelsRunnerBF16(ColonelsRunner):
     backend_key = "colonels_bf16"
+    supported_routing_modes = (
+        *ColonelsRunner.supported_routing_modes,
+        RoutingInputMode.FromLogits,
+    )
     supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
     supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
         SwiGLU,

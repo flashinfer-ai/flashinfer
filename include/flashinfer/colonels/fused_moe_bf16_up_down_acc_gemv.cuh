@@ -53,8 +53,8 @@ template <int BN, int BK, int WARPS, int STAGES, moe_activation::Kind ACTIVATION
           bool BLOCKED_WEIGHTS>
 __global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
     const bf16* x, const __grid_constant__ CUtensorMap tensor_map_w13, bf16* intermediate,
-    bf16* out_to_clear, const int32_t* topk_ids, const float* topk_weights, int top_k, int N, int K,
-    int num_experts, float scaling_factor,
+    bf16* out_to_clear, ColonelsRoutingIds topk_ids, ColonelsRoutingWeights topk_weights, int top_k,
+    int N, int K, int num_experts, float scaling_factor,
     typename moe_activation::Traits<ACTIVATION>::Params activation_params, int M,
     bool weight_eviction) {
   using Activation = moe_activation::Traits<ACTIVATION>;
@@ -201,7 +201,7 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
 template <int BK, int BN, int WARPS, int STAGES, bool BLOCKED_WEIGHTS>
 __global__ __launch_bounds__((WARPS + 1) * 32, 1) void down_reduce(
     const bf16* intermediate, const __grid_constant__ CUtensorMap tensor_map_w2, bf16* out,
-    const int32_t* topk_ids, int top_k, int N, int K, int num_experts, bool weight_eviction) {
+    ColonelsRoutingIds topk_ids, int top_k, int N, int K, int num_experts, bool weight_eviction) {
   static_assert(BN == 64 || BN == 128 || BN == 256);
   constexpr int ROWS = BK / WARPS;
   constexpr int VEC_ELEMS = 16 / int(sizeof(bf16));
@@ -293,9 +293,10 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void down_reduce(
 
 template <bool BLOCKED_WEIGHTS, int WARPS, int STAGES, typename Up, typename Down, typename Params>
 bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16* x, bf16* w1,
-            bf16* w2, bf16* out, bf16* intermediate, const int* ids, const float* weights,
-            int top_k, int m, int n, int k, int i, int experts, float scale, Params params,
-            bool clear_output, bool weight_eviction, cudaStream_t stream) {
+            bf16* w2, bf16* out, bf16* intermediate, ColonelsRoutingIds ids,
+            ColonelsRoutingWeights weights, int top_k, int m, int n, int k, int i, int experts,
+            float scale, Params params, bool clear_output, bool weight_eviction,
+            cudaStream_t stream) {
   constexpr int max_grid_y = 65535;
   if (top_k <= 0 || top_k > max_grid_y || k % up_bk || k % bk || n % bn) return false;
   CUtensorMap up_map{}, down_map{};

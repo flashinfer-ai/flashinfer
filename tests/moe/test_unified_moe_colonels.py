@@ -18,6 +18,8 @@ from flashinfer.fused_moe import (
     QuantFormat,
     ReLU2,
     RoutingConfig,
+    RoutingInputMode,
+    RoutingMethodType,
     SwiGLU,
     get_colonels_tactics,
 )
@@ -223,6 +225,82 @@ def test_sm103_default_hidden_tail(activation):
         )
     )
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+
+
+@pytest.mark.parametrize(
+    "m,variant,dtype",
+    [
+        (0, "bf16_sm100_persistent", torch.bfloat16),
+        (1, "bf16_gemv", torch.bfloat16),
+        (4, "bf16_gemv", torch.float32),
+        (8, "bf16_sm100_persistent", torch.bfloat16),
+        (16, "bf16_sm100_gmem_persistent", torch.float32),
+        (64, "bf16_sm100_persistent", torch.bfloat16),
+        (257, "bf16_sm100_gmem_persistent", torch.float32),
+        (2048, "bf16_sm100_persistent", torch.bfloat16),
+    ],
+)
+def test_routing_from_logits(m, variant, dtype):
+    if _arch() != 103:
+        pytest.skip("Blackwell tactic")
+    e, k = 128, 8
+    tactic = ColonelsTactic(
+        variant=variant,
+        block_n=0 if "gmem" in variant else 64,
+        stages=2 if variant == "bf16_gemv" else 1,
+    )
+    layer, act, pack, _, source = _case(tactic, m=m, h=512, local=e, k=k)
+    method = (
+        RoutingMethodType.RenormalizeNaive
+        if dtype == torch.bfloat16
+        else RoutingMethodType.Renormalize
+    )
+    layer = MoELayer(replace(layer.config, routing=RoutingConfig(e, k, method)))
+    # Unique, exactly representable scores avoid ties at the top-k boundary.
+    logits = torch.rand(m, e, device="cuda").argsort(-1).to(dtype) / 16
+    act = MoEActivationPack(
+        act.hidden_states_q,
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=logits,
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        actual = layer(act, pack)
+        if m == 0:
+            assert actual.shape == act.hidden_states_q.shape
+            return
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = layer(act, pack)
+    torch.cuda.current_stream().wait_stream(stream)
+    for shift in (0, 17):
+        logits.copy_(logits.roll(shift, dims=1))
+        graph.replay()
+        scores, ids = logits.topk(k, dim=-1)
+        weights = scores.float().softmax(-1).bfloat16().float()
+        expected = _reference(act.hidden_states_q, *source, ids, weights, SwiGLU())
+        torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.002)
+
+
+def test_reject_unsupported_logits():
+    if _arch() != 103:
+        pytest.skip("Blackwell tactic")
+    layer, act, pack, _, _ = _case(ColonelsTactic())
+    logits = torch.randn(9, 5, device="cuda")
+    act = MoEActivationPack(
+        act.hidden_states_q,
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=logits,
+    )
+    with pytest.raises(NotImplementedError, match="routing_input_mode"):
+        layer(act, pack)
+    routing = RoutingConfig(5, 2, RoutingMethodType.Renormalize)
+    layer = MoELayer(replace(layer.config, routing=routing))
+    with pytest.raises(NotImplementedError, match="routing_input_mode"):
+        layer(replace(act, routing_bias=logits[0]), pack)
 
 
 @pytest.mark.parametrize("shared", [0, 1, 2])
@@ -688,16 +766,21 @@ def test_hopper_completion_flags():
     assert (flags == 1).all()
 
 
+def _routing_workspace(weights, experts, block_m):
+    from flashinfer.fused_moe.backends.colonels.runtime import Workspace
+
+    m, k = weights.shape
+    return Workspace(m, 128, 128, experts, k, (block_m,), weights.device, False)
+
+
 @pytest.mark.parametrize("block_m", [8, 24, 48, 80])
 def test_non_power_of_two_sort_padding(block_m):
     _arch()
-    from flashinfer.fused_moe.backends.colonels.runtime import Workspace
-
     ids = torch.tensor(
         [[0, 1], [1, -1], [0, 2], [2, 1]], device="cuda", dtype=torch.int32
     )
     weights = torch.ones_like(ids, dtype=torch.float32)
-    workspace = Workspace(4, 128, 128, 3, 2, (block_m,), ids.device, False)
+    workspace = _routing_workspace(weights, 3, block_m)
     sorted_ids, experts, padded = workspace.sort(ids, weights, 3, block_m)
     padded = padded.item()
     assert padded == 3 * block_m
@@ -709,6 +792,28 @@ def test_non_power_of_two_sort_padding(block_m):
         assert (ids.flatten()[live] == expert).all()
         seen.extend(live.tolist())
     assert sorted(seen) == [0, 1, 2, 4, 5, 6, 7]
+
+
+@pytest.mark.parametrize("m,e", [(1, 576), (2, 1024), (8, 128), (64, 128), (2048, 128)])
+def test_logits_sort_padding(m, e):
+    if _arch() != 103:
+        pytest.skip("Blackwell routing")
+    k, block_m = 8, 64
+    logits = torch.randn(m, e, device="cuda")
+    weights = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
+    workspace = _routing_workspace(weights, e, block_m)
+    workspace.routing[block_m]["out_permuted_idx_to_expanded_idx"].fill_(-1)
+    sorted_ids, experts, padded = workspace.route(logits, weights, block_m)
+    routes = sorted_ids[: padded.item()]
+    assert ((routes >= 0) & (routes <= m * k)).all()
+    live = routes < m * k
+    torch.testing.assert_close(
+        routes[live].sort().values,
+        torch.arange(m * k, device="cuda", dtype=torch.int32),
+    )
+    ids = logits.topk(k).indices
+    tile_ids = experts.repeat_interleave(block_m)[: routes.numel()]
+    assert (tile_ids[live] == ids.flatten()[routes[live].long()]).all()
 
 
 def test_explicit_gemv_larger_batch():

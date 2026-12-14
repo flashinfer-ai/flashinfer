@@ -47,10 +47,18 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
     TVM_FFI_ICHECK_LE(tensor.size(0) * tensor.size(1), INT_MAX);
   }
   TVM_FFI_ICHECK_EQ(output.dtype(), dl_bfloat16);
+  {% if variant == 'bf16_gemv' %}
+  TVM_FFI_ICHECK(sorted.dtype() == dl_int16 || sorted.dtype() == dl_int32);
+  {% else %}
   TVM_FFI_ICHECK_EQ(sorted.dtype(), dl_int32);
+  {% endif %}
   TVM_FFI_ICHECK_EQ(experts.dtype(), dl_int32);
   TVM_FFI_ICHECK_EQ(padded_count.dtype(), dl_int32);
+  {% if variant.startswith('bf16_sm100') or variant == 'bf16_gemv' %}
+  TVM_FFI_ICHECK(weights.dtype() == dl_bfloat16 || weights.dtype() == dl_float32);
+  {% else %}
   TVM_FFI_ICHECK_EQ(weights.dtype(), dl_float32);
+  {% endif %}
   TVM_FFI_ICHECK_EQ(padded_count.numel(), 1);
   TVM_FFI_ICHECK_GT(topk, 0);
   TVM_FFI_ICHECK_LE(topk, INT_MAX);
@@ -103,11 +111,18 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   auto w = static_cast<Input*>(w1.data_ptr());
   auto w2 = static_cast<Input*>(w2_tensor.data_ptr());
   auto out = static_cast<__nv_bfloat16*>(output.data_ptr());
+  {% if variant == 'bf16_gemv' %}
+  ColonelsRoutingIds topk_ids{sorted.data_ptr(), sorted.dtype() == dl_int16};
+  {% else %}
   auto sorted_token_ids = static_cast<int*>(sorted.data_ptr());
-  auto topk_ids = sorted_token_ids;
+  {% endif %}
   auto expert_ids = static_cast<int*>(experts.data_ptr());
   auto num_tokens_post_padded = static_cast<int*>(padded_count.data_ptr());
+  {% if variant.startswith('bf16_sm100') or variant == 'bf16_gemv' %}
+  ColonelsRoutingWeights topk_weights{weights.data_ptr(), weights.dtype() == dl_bfloat16};
+  {% else %}
   auto topk_weights = static_cast<float*>(weights.data_ptr());
+  {% endif %}
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   float scaling_factor = scale;
   moe_activation::ParamDict activation_params;

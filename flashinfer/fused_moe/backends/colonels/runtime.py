@@ -106,6 +106,37 @@ class Workspace:
         with torch.cuda.device(ids.device):
             return self._sort_on_device(ids, weights, num_experts, block_m)
 
+    def route(self, logits, weights, block_m):
+        # GEMV consumes the router's int16 top-k IDs, not the permutation.
+        ids = None
+        if block_m is None:
+            ids = torch.empty_like(weights, dtype=torch.int16)
+            block_m = next(iter(self.routing))
+        m, experts = logits.shape
+        tiles = get_max_num_tiles(m, weights.shape[1], experts, block_m)
+        buffers = self.routing[block_m]
+        sorted_ids = buffers["out_permuted_idx_to_expanded_idx"][: tiles * block_m]
+        tile_experts = buffers["out_tile_idx_to_expert_idx"][:tiles]
+        count = buffers["out_total_num_padded_tokens"]
+        # The fused path needs packed top-k scratch but no inverse permutation.
+        packed = buffers["out_expanded_idx_to_permuted_idx"]
+        histogram = packed.new_empty(max(512, 2 * experts))
+        _get_moe_utils_module().flashinfer_moe_sort_from_logits(
+            logits,
+            weights,
+            packed,
+            ids,
+            histogram,
+            sorted_ids,
+            tile_experts,
+            buffers["out_tile_idx_to_mn_limit"],
+            count,
+            buffers["out_num_non_exiting_tiles"],
+            block_m,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        return (ids if ids is not None else sorted_ids), tile_experts, count
+
     def _sort_on_device(self, ids, weights, num_experts, block_m):
         buffers = self.routing[block_m]
         result = moe_sort(
@@ -177,13 +208,20 @@ def launch(
         raise ValueError("Colonels output must be BF16 with the input shape")
     if not tactic.supports_shape(x.shape[1], w2.shape[2], activation == 0):
         return False
+    gemv = tactic.variant == "bf16_gemv"
+    weight_dtypes = (
+        (torch.float32, torch.bfloat16)
+        if gemv or tactic.variant.startswith("bf16_sm100")
+        else (torch.float32,)
+    )
     if (
-        weights.dtype != torch.float32
+        weights.dtype not in weight_dtypes
         or weights.ndim != 2
         or weights.shape[0] != x.shape[0]
     ):
-        raise ValueError("Routing weights must be FP32 [tokens, top_k]")
-    gemv = tactic.variant == "bf16_gemv"
+        raise ValueError(
+            "Expected [tokens, top_k] routing weights in a supported dtype"
+        )
     if gemv and scratch is None:
         # Only live until DOWN completes on this stream (or graph replay).
         scratch = x.new_empty((weights.numel(), w2.shape[2]))
