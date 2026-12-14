@@ -107,7 +107,7 @@ def launch(
 
 
 def execute(inputs, config, tactic):
-    from ...runtime import _COMPILED, _COMPILE_LOCK
+    from ...runtime import _COMPILED, _COMPILE_LOCK, _load_cross_compiled
 
     if tactic not in (("nvfp4_ffma", 2), ("nvfp4_ffma", 4)):
         raise ValueError("NVFP4 FMA tactic must use 2 or 4 FC1 outputs per warp")
@@ -169,6 +169,7 @@ def execute(inputs, config, tactic):
                         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                         options=f"--gpu-arch sm_{major}{minor}{'' if major == 8 else 'a'} --enable-tvm-ffi",
                     )
+                    compiled = _load_cross_compiled(compiled)
                     _COMPILED[key] = compiled
         compiled(*tensors)
         if finalize:

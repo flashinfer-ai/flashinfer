@@ -50,6 +50,7 @@ from .jit.cubin_loader import get_artifact
 from .jit.env import FLASHINFER_CUBIN_DIR
 from .utils import (
     ceil_div,
+    get_compute_capability,
     round_up,
     supported_compute_capability,
     backend_requirement,
@@ -296,11 +297,6 @@ def hash_to_hex(s: str) -> str:
 @functools.lru_cache(maxsize=None)
 def must_be_k_major() -> bool:
     return {
-        # SM8x runs the grouped GEMMs on its dense GEMM with the SM100 operand contract
-        "80": False,
-        "86": False,
-        "87": False,
-        "89": False,
         "90a": True,
         "100a": False,
         "103a": False,
@@ -1396,7 +1392,12 @@ def _check_group_deepgemm_fp8_nt_contiguous_problem_size(
     major_b = get_major_type_ab(b_fp8[0])
     if major_a != MajorTypeAB.KMajor:
         raise ValueError(f"major_a must be KMajor, but got {major_a}")
-    if must_be_k_major() and (major_b != MajorTypeAB.KMajor):
+    # SM8x takes the SM100 operand contract and leaves the cached arch to the device that runs DeepGEMM
+    if (
+        get_compute_capability(a_fp8[0].device)[0] != 8
+        and must_be_k_major()
+        and major_b != MajorTypeAB.KMajor
+    ):
         raise ValueError(f"major_b must be KMajor, but got {major_b}")
 
     if not m_indices.is_contiguous():

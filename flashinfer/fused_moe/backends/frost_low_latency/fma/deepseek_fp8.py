@@ -10,7 +10,7 @@ from .deepseek_fp8_kernel import launch
 
 
 def execute(inputs, config, tactic):
-    from ..runtime import _COMPILED, _COMPILE_LOCK
+    from ..runtime import _COMPILED, _COMPILE_LOCK, _load_cross_compiled
 
     if isinstance(tactic, tuple) and len(tactic) == 2:
         tactic = (*tactic, 4)
@@ -74,6 +74,7 @@ def execute(inputs, config, tactic):
                         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                         options=f"--gpu-arch sm_{major}{minor}{'' if major == 8 else 'a'} --enable-tvm-ffi",
                     )
+                    compiled = _load_cross_compiled(compiled)
                     _COMPILED[key] = compiled
         compiled(*tensors)
         if finalize:
