@@ -1038,13 +1038,28 @@ def test_every_vocabulary_up_to_the_covered_size_has_a_member():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", DT, ids=["bf16", "f16", "f32"])
 def test_log_softmax_default_on_any_cuda_device(dtype):
-    """Default log_softmax (batch_invariant=False) must work on SM90/SM89 as well as SM100+ (#10091)."""
+    """Default log_softmax and log_probs (batch_invariant=False) must work on SM90/SM89 as well as SM100+ (#10091)."""
+    on_lse_row = bi.is_supported_device(torch.device("cuda"), LSE_ROW_ARCHS)
     x = torch.randn(4, 33, device="cuda", dtype=dtype)
+    ref_fp32 = torch.log_softmax(x.float(), dim=-1)
+
     out = flashinfer.sampling.log_softmax(x)
     assert out.dtype == torch.float32 and out.shape == (4, 33)
-    torch.testing.assert_close(
-        out, torch.log_softmax(x.float(), dim=-1), rtol=1e-4, atol=1e-4
-    )
+    if on_lse_row:
+        torch.testing.assert_close(out, ref_fp32, rtol=1e-4, atol=1e-4)
+    else:
+        assert torch.equal(out, ref_fp32)
+
+    # Preallocated FP32 out= buffer (32-column 16-byte aligned).
+    x_aligned = torch.randn(4, 32, device="cuda", dtype=dtype)
+    ref_aligned = torch.log_softmax(x_aligned.float(), dim=-1)
+    out_buf = torch.empty(4, 32, device="cuda", dtype=torch.float32)
+    ret_buf = flashinfer.sampling.log_softmax(x_aligned, out=out_buf)
+    assert ret_buf is out_buf
+    if on_lse_row:
+        torch.testing.assert_close(out_buf, ref_aligned, rtol=1e-4, atol=1e-4)
+    else:
+        assert torch.equal(out_buf, ref_aligned)
 
     temps = torch.tensor([0.5, 1.0, 1.5, 2.0], device="cuda", dtype=dtype)
     out_t = flashinfer.sampling.log_softmax(x, temperature=temps)
@@ -1055,16 +1070,52 @@ def test_log_softmax_default_on_any_cuda_device(dtype):
         atol=1e-4,
     )
 
+    # In-place out=x for FP32 and 16-bit out_dtype.
+    x_ip = x_aligned.clone()
+    ret_ip = flashinfer.sampling.log_softmax(
+        x_ip,
+        out_dtype=None if dtype == torch.float32 else dtype,
+        out=x_ip,
+    )
+    assert ret_ip is x_ip
+    if on_lse_row:
+        torch.testing.assert_close(
+            x_ip.float(),
+            ref_aligned,
+            rtol=2e-2 if dtype != torch.float32 else 1e-4,
+            atol=2e-2 if dtype != torch.float32 else 1e-4,
+        )
+    else:
+        assert torch.equal(x_ip, ref_aligned.to(dtype))
+
     if dtype != torch.float32:
         out_16 = flashinfer.sampling.log_softmax(x, out_dtype=dtype)
         assert out_16.dtype == dtype
-        torch.testing.assert_close(
-            out_16.float(),
-            torch.log_softmax(x.float(), dim=-1),
-            rtol=2e-2,
-            atol=2e-2,
-        )
+        if on_lse_row:
+            torch.testing.assert_close(out_16.float(), ref_fp32, rtol=2e-2, atol=2e-2)
+        else:
+            assert torch.equal(out_16, ref_fp32.to(dtype))
 
-    if not bi.is_supported_device(x.device, LSE_ROW_ARCHS):
+    # Default log_probs (1 id per row, K ids per row, return_lse, out=, lse_out=).
+    ids = torch.tensor(
+        [[1, 7], [0, 32], [15, 20], [3, 9]], device="cuda", dtype=torch.int64
+    )
+    lp_buf = torch.empty(4, 2, device="cuda", dtype=torch.float32)
+    lse_buf = torch.empty(4, device="cuda", dtype=torch.float32)
+    lp, lse = flashinfer.sampling.log_probs(
+        x, ids, temperature=temps, return_lse=True, out=lp_buf, lse_out=lse_buf
+    )
+    assert lp is lp_buf and lse is lse_buf
+    scaled_x = x.float() / temps.float().unsqueeze(-1)
+    torch.testing.assert_close(
+        lp, torch.log_softmax(scaled_x, dim=-1).gather(-1, ids), rtol=1e-4, atol=1e-4
+    )
+    torch.testing.assert_close(
+        lse, torch.logsumexp(scaled_x, dim=-1), rtol=1e-4, atol=1e-4
+    )
+
+    if not on_lse_row:
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
             flashinfer.sampling.log_softmax(x, batch_invariant=True)
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
+            flashinfer.sampling.log_probs(x, ids, batch_invariant=True)

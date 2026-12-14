@@ -1100,6 +1100,218 @@ def softmax(
     )
 
 
+@functools.cache
+def _get_lse_row_entries():
+    from .batch_invariant.sampling.api import (
+        LSE_ROW_ARCHS,
+        log_probs_batch_invariant,
+        log_softmax_batch_invariant,
+    )
+    from .batch_invariant.support import (
+        BatchInvariantUnsupportedError,
+        is_supported_device,
+    )
+
+    return (
+        LSE_ROW_ARCHS,
+        is_supported_device,
+        log_probs_batch_invariant,
+        log_softmax_batch_invariant,
+        BatchInvariantUnsupportedError,
+    )
+
+
+@functools.cache
+def _lse_row_device_cached(device: torch.device) -> bool:
+    archs, is_supported_fn, _, _, _ = _get_lse_row_entries()
+    return is_supported_fn(device, archs)
+
+
+def _can_use_lse_row_device(device: torch.device) -> bool:
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _lse_row_device_cached(device)
+
+
+def _validate_regular_logits_and_temp(
+    logits: torch.Tensor,
+    temperature: Optional[Union[torch.Tensor, float]],
+) -> Tuple[int, Tuple[int, ...], int, Optional[torch.Tensor], Optional[float]]:
+    from .batch_invariant.sampling.api import (
+        MAX_VOCAB,
+        _DTYPE_STR,
+        _TEMPERATURE_DTYPES,
+    )
+
+    if logits.dtype not in _DTYPE_STR:
+        raise ValueError(
+            f"logits must have dtype bfloat16, float16, or float32, got {logits.dtype}"
+        )
+    if logits.dim() < 1:
+        raise ValueError(
+            f"logits must have shape (..., vocab_size), got {logits.dim()}-D input"
+        )
+    vocab_size = int(logits.shape[-1])
+    if not (0 < vocab_size < MAX_VOCAB):
+        raise ValueError(
+            f"vocab_size must satisfy 0 < vocab_size < 2^31, got {vocab_size}"
+        )
+
+    lead = tuple(logits.shape[:-1])
+    num_rows = logits.numel() // vocab_size
+    temp_t: Optional[torch.Tensor] = None
+    temp_scalar: Optional[float] = None
+    if isinstance(temperature, torch.Tensor):
+        if temperature.dtype not in _TEMPERATURE_DTYPES:
+            raise ValueError(
+                f"temperature tensor must have dtype float16, bfloat16, float32, or float64, got {temperature.dtype}"
+            )
+        t = temperature.to(device=logits.device, dtype=torch.float32)
+        if t.dim() == 0 or t.numel() == 1:
+            t = t.reshape(1).expand(num_rows)
+        elif tuple(t.shape) == lead:
+            t = t.reshape(num_rows)
+        if t.shape != (num_rows,):
+            raise ValueError(
+                f"temperature must have one value per row: shape ({num_rows},) or {lead}; got shape {tuple(temperature.shape)}"
+            )
+        temp_t = t
+    elif temperature is not None:
+        temp_scalar = float(temperature)
+        if not (temp_scalar > 0.0) or not math.isfinite(temp_scalar):
+            raise ValueError(
+                f"temperature must be a positive finite number; got {temperature!r}"
+            )
+    return vocab_size, lead, num_rows, temp_t, temp_scalar
+
+
+def _log_probs_regular(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    temperature: Optional[Union[torch.Tensor, float]] = None,
+    *,
+    return_lse: bool = False,
+    out: Optional[torch.Tensor] = None,
+    lse_out: Optional[torch.Tensor] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """Fallback FP32 log-probs path when ``batch_invariant=False`` and ``lse.row`` cannot serve the call."""
+    from .batch_invariant.support import check_no_overlap, out_buffer
+
+    vocab_size, lead, num_rows, temp_t, temp_scalar = _validate_regular_logits_and_temp(
+        logits, temperature
+    )
+    if return_lse:
+        lb = out_buffer(lse_out, "lse_out", lead, torch.float32, logits, 4)
+    else:
+        if lse_out is not None:
+            raise ValueError("lse_out needs return_lse=True")
+        lb = None
+
+    if token_ids is None:
+        raise ValueError("token_ids are required for the log-probability output")
+    if token_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"token_ids must have dtype int32 or int64, got {token_ids.dtype}"
+        )
+    if tuple(token_ids.shape) == lead:
+        multi, K = False, 1
+    elif (
+        token_ids.dim() == len(lead) + 1
+        and tuple(token_ids.shape[:-1]) == lead
+        and token_ids.shape[-1] > 0
+    ):
+        multi, K = True, int(token_ids.shape[-1])
+    else:
+        raise ValueError(
+            f"token_ids must have one id per row (shape {lead}) or K >= 1 ids per row (shape {lead + ('K',)}); "
+            f"got {tuple(token_ids.shape)}"
+        )
+
+    out_shape = lead + ((K,) if multi else ())
+    pb = out_buffer(out, "out", out_shape, torch.float32, logits, 4)
+    check_no_overlap(
+        [("out", pb), ("lse_out", lb)],
+        [
+            ("logits", logits),
+            (
+                "temperature",
+                temperature if isinstance(temperature, torch.Tensor) else None,
+            ),
+            ("token_ids", token_ids),
+        ],
+        in_place=(),
+    )
+    if num_rows == 0:
+        logp_empty = (
+            pb
+            if pb is not None
+            else torch.empty(out_shape, dtype=torch.float32, device=logits.device)
+        )
+        if return_lse:
+            lse_empty = (
+                lb
+                if lb is not None
+                else torch.empty(lead, dtype=torch.float32, device=logits.device)
+            )
+            return logp_empty, lse_empty
+        return logp_empty
+
+    if temp_t is None and temp_scalar is None and not return_lse:
+        row = torch.log_softmax(logits, dim=-1, dtype=torch.float32).reshape(
+            num_rows, vocab_size
+        )
+        lse_res: Optional[torch.Tensor] = None
+    else:
+        if (
+            logits.dtype != torch.float32
+            or temp_t is not None
+            or temp_scalar is not None
+        ):
+            x2 = (
+                logits.clone()
+                if logits.dtype == torch.float32
+                else logits.to(torch.float32)
+            ).reshape(num_rows, vocab_size)
+            if temp_t is not None:
+                x2.div_(temp_t.unsqueeze(-1))
+            elif temp_scalar is not None:
+                x2.div_(temp_scalar)
+            owns_x2 = True
+        else:
+            x2 = logits.reshape(num_rows, vocab_size)
+            owns_x2 = False
+
+        if return_lse:
+            if lb is not None:
+                torch.logsumexp(x2, dim=-1, out=lb.view(num_rows))
+                lse_res = lb
+            else:
+                lse_res = torch.logsumexp(x2, dim=-1).view(lead)
+        else:
+            lse_res = None
+
+        if owns_x2:
+            row = torch._log_softmax(x2, -1, False, out=x2)
+        else:
+            row = torch.log_softmax(x2, dim=-1, dtype=torch.float32)
+
+    tok = token_ids.to(device=logits.device, dtype=torch.int64).reshape(num_rows, K)
+    invalid = (tok < 0) | (tok >= vocab_size)
+    safe_tok = tok.clamp(0, vocab_size - 1)
+    logp_res = (
+        pb
+        if pb is not None
+        else torch.empty(out_shape, dtype=torch.float32, device=logits.device)
+    )
+    logp_2d = logp_res.view(num_rows, K)
+    torch.gather(row, -1, safe_tok, out=logp_2d)
+    logp_2d.masked_fill_(invalid, float("nan"))
+    if return_lse:
+        assert lse_res is not None
+        return logp_res, lse_res
+    return logp_res
+
+
 @flashinfer_api(trace=log_probs_trace)
 def log_probs(
     logits: torch.Tensor,
@@ -1116,9 +1328,10 @@ def log_probs(
     min_p: Optional[Union[float, torch.Tensor]] = None,
     filter_apply_order: str = "top_k_first",
 ):
-    r"""The log-probability of one token per row under ``softmax(logits / temperature)``.
+    r"""The log-probability of one or ``K`` tokens per row under ``softmax(logits / temperature)``.
 
-    With ``batch_invariant=True``, the dataflow is batch-invariant: the teacher-forced score of a sampled
+    With ``batch_invariant=True`` (and by default when ``lse.row`` can serve the call on SM100 / SM103 / SM107
+    with a targeting CuTe DSL), the dataflow is batch-invariant: the teacher-forced score of a sampled
     token (a trainer re-scoring a rollout) and the returned
     log-probability of a decode step (an inference engine) are the same bits whatever the batch, its padding,
     the row's position or the SM count, and run-to-run deterministic.
@@ -1147,17 +1360,18 @@ def log_probs(
         temperature tensors carry ``0`` for greedy rows (vLLM, SGLang) must substitute ``1.0`` there: the greedy
         log-probabilities are read from the unscaled row.
     return_lse : bool
-        Also return the natural log-sum-exp of each scaled row (the normaliser), from the same launch.
+        Also return the natural log-sum-exp of each scaled row (the normaliser).
     enable_pdl : Optional[bool]
-        Whether to launch with Programmatic Dependent Launch; ``None`` (default) follows the device.
+        Whether to launch ``lse.row`` with Programmatic Dependent Launch; ``None`` (default) follows the device.
+        Applies only when ``lse.row`` runs (ignored on the regular PyTorch fallback).
     batch_invariant : bool
         ``True`` runs the batch-invariant class ``lse.row`` (the pinned contract: the fingerprint and the
-        guarantees above). ``False`` (the default) runs the operator's regular kernel for this entry, which
-        today is the same class: a future release may route it to a faster kernel without the invariance
-        contract, so callers that need the contract pass ``True`` explicitly.
+        guarantees above). ``False`` (the default) runs ``lse.row`` on SM100 / SM103 / SM107 when the installed
+        CuTe DSL targets the device and the input fits ``lse.row``, falling back to a regular FP32 PyTorch
+        path otherwise, so callers that require the invariance contract pass ``True`` explicitly.
     out : Optional[torch.Tensor]
         A caller-owned buffer for ``logp`` (float32, the token ids' shape, contiguous), written in place and
-        returned; nothing is allocated for it.
+        returned; no output buffer is allocated for it (the regular fallback allocates a temporary FP32 row).
     lse_out : Optional[torch.Tensor]
         With ``return_lse=True``: a caller-owned buffer for ``lse`` (float32, ``logits.shape[:-1]``, contiguous).
     top_k : Optional[Union[torch.Tensor, int]]
@@ -1184,15 +1398,16 @@ def log_probs(
 
     Notes
     -----
-    For two callers to agree bit for bit (a sampler and the trainer re-scoring its tokens) they must call with the
-    same arguments: raw logits with the temperature (the class scales inside its chain) or identically pre-scaled
-    logits with ``temperature=None``. A row view into a wider tensor whose row stride is a multiple of the vector
-    alignment (16 bytes) is read in place; other views are copied first.
+    For two callers to agree bit for bit under ``lse.row`` (a sampler and the trainer re-scoring its tokens) they must
+    call with the same arguments: raw logits with the temperature (the class scales inside its chain) or identically
+    pre-scaled logits with ``temperature=None``. A row view into a wider tensor whose row stride is a multiple of the
+    vector alignment (16 bytes) is read in place; other views are copied first.
 
     Raises
     ------
     flashinfer.batch_invariant.BatchInvariantUnsupportedError
-        For inputs outside the class (dtype, device, architecture); the entry never falls back.
+        When ``batch_invariant=True`` for inputs outside ``lse.row`` (dtype, device, architecture); the batch-invariant
+        mode never falls back.
 
     Examples
     --------
@@ -1204,7 +1419,6 @@ def log_probs(
     >>> logp.shape, logp.dtype
     (torch.Size([4]), torch.float32)
     """
-    # batch_invariant=False routes to the operator's regular kernel for this entry, which today is the same class
     if not logits.is_cuda:
         raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
     filtered = top_k is not None or top_p is not None or min_p is not None
@@ -1213,20 +1427,46 @@ def log_probs(
             "top_k / top_p / min_p on log_probs give the log-probability under the sampler's kept set, a batch-invariant "
             "mode entry: pass batch_invariant=True"
         )
-    from .batch_invariant.sampling.api import log_probs_batch_invariant
-
-    return log_probs_batch_invariant(
+    if batch_invariant:
+        _, _, log_probs_bi, _, _ = _get_lse_row_entries()
+        return log_probs_bi(
+            logits,
+            token_ids,
+            temperature,
+            enable_pdl,
+            return_lse=return_lse,
+            out=out,
+            lse_out=lse_out,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            filter_apply_order=filter_apply_order,
+        )
+    if _can_use_lse_row_device(logits.device):
+        _, _, log_probs_bi, _, bi_err = _get_lse_row_entries()
+        try:
+            return log_probs_bi(
+                logits,
+                token_ids,
+                temperature,
+                enable_pdl,
+                return_lse=return_lse,
+                out=out,
+                lse_out=lse_out,
+                top_k=top_k,
+                top_p=top_p,
+                min_p=min_p,
+                filter_apply_order=filter_apply_order,
+            )
+        except bi_err:
+            pass
+    return _log_probs_regular(
         logits,
         token_ids,
         temperature,
-        enable_pdl,
         return_lse=return_lse,
         out=out,
         lse_out=lse_out,
-        top_k=top_k,
-        top_p=top_p,
-        min_p=min_p,
-        filter_apply_order=filter_apply_order,
     )
 
 
@@ -1237,28 +1477,12 @@ def _log_softmax_regular(
     out_dtype: Optional[torch.dtype] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fallback FP32 log-softmax path when ``batch_invariant=False`` on devices outside ``LSE_ROW_ARCHS``."""
-    from .batch_invariant.sampling.api import (
-        MAX_VOCAB,
-        _DTYPE_STR,
-        _TEMPERATURE_DTYPES,
-    )
+    """Fallback FP32 log-softmax path when ``batch_invariant=False`` and ``lse.row`` cannot serve the call."""
     from .batch_invariant.support import check_no_overlap, out_buffer
 
-    if logits.dtype not in _DTYPE_STR:
-        raise ValueError(
-            f"logits must have dtype bfloat16, float16, or float32, got {logits.dtype}"
-        )
-    if logits.dim() < 1:
-        raise ValueError(
-            f"logits must have shape (..., vocab_size), got {logits.dim()}-D input"
-        )
-    vocab_size = int(logits.shape[-1])
-    if not (0 < vocab_size < MAX_VOCAB):
-        raise ValueError(
-            f"vocab_size must satisfy 0 < vocab_size < 2^31, got {vocab_size}"
-        )
-
+    vocab_size, _, num_rows, temp_t, temp_scalar = _validate_regular_logits_and_temp(
+        logits, temperature
+    )
     if out_dtype is None or out_dtype == torch.float32:
         row_dtype = torch.float32
     elif out_dtype == logits.dtype:
@@ -1267,32 +1491,6 @@ def _log_softmax_regular(
         raise ValueError(
             f"out_dtype {out_dtype} is unsupported for {logits.dtype} logits; expected None, torch.float32, or {logits.dtype}"
         )
-
-    lead = tuple(logits.shape[:-1])
-    num_rows = logits.numel() // vocab_size
-    temp_t: Optional[torch.Tensor] = None
-    temp_scalar: Optional[float] = None
-    if isinstance(temperature, torch.Tensor):
-        if temperature.dtype not in _TEMPERATURE_DTYPES:
-            raise ValueError(
-                f"temperature tensor must have dtype float16, bfloat16, float32, or float64, got {temperature.dtype}"
-            )
-        t = temperature.to(device=logits.device, dtype=torch.float32)
-        if t.dim() == 0 or t.numel() == 1:
-            t = t.reshape(1).expand(num_rows)
-        elif tuple(t.shape) == lead:
-            t = t.reshape(num_rows)
-        if t.shape != (num_rows,):
-            raise ValueError(
-                f"temperature must have one value per row: shape ({num_rows},) or {lead}; got shape {tuple(temperature.shape)}"
-            )
-        temp_t = t
-    elif temperature is not None:
-        temp_scalar = float(temperature)
-        if not (temp_scalar > 0.0) or not math.isfinite(temp_scalar):
-            raise ValueError(
-                f"temperature must be a positive finite number; got {temperature!r}"
-            )
 
     yb = out_buffer(out, "out", tuple(logits.shape), row_dtype, logits, 16)
     check_no_overlap(
@@ -1313,21 +1511,43 @@ def _log_softmax_regular(
             else torch.empty(logits.shape, dtype=row_dtype, device=logits.device)
         )
 
-    scaled = logits.to(torch.float32)
-    if temp_t is not None:
-        scaled = (scaled.reshape(num_rows, vocab_size) / temp_t.unsqueeze(-1)).reshape(
-            logits.shape
+    has_temp = temp_t is not None or temp_scalar is not None
+    if row_dtype == torch.float32:
+        if yb is not None:
+            if yb.data_ptr() != logits.data_ptr() or yb.stride() != logits.stride():
+                yb.copy_(logits)
+            if temp_t is not None:
+                yb.view(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
+            elif temp_scalar is not None:
+                yb.div_(temp_scalar)
+            return torch._log_softmax(yb, -1, False, out=yb)
+        if not has_temp:
+            return torch.log_softmax(logits, -1, dtype=torch.float32)
+        scaled = (
+            logits.clone()
+            if logits.dtype == torch.float32
+            else logits.to(torch.float32)
         )
-    elif temp_scalar is not None:
-        scaled = scaled / temp_scalar
+        if temp_t is not None:
+            scaled.reshape(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
+        elif temp_scalar is not None:
+            scaled.div_(temp_scalar)
+        return torch._log_softmax(scaled, -1, False, out=scaled)
 
-    logprobs = torch.log_softmax(scaled, dim=-1)
-    if row_dtype != torch.float32:
-        logprobs = logprobs.to(row_dtype)
+    # 16-bit out_dtype == logits.dtype: compute one FP32 row and convert once to row_dtype.
+    if not has_temp:
+        fp32_row = torch.log_softmax(logits, -1, dtype=torch.float32)
+    else:
+        fp32_row = logits.to(torch.float32)
+        if temp_t is not None:
+            fp32_row.reshape(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
+        elif temp_scalar is not None:
+            fp32_row.div_(temp_scalar)
+        torch._log_softmax(fp32_row, -1, False, out=fp32_row)
     if yb is not None:
-        yb.copy_(logprobs)
+        yb.copy_(fp32_row)
         return yb
-    return logprobs
+    return fp32_row.to(row_dtype)
 
 
 @flashinfer_api(trace=log_softmax_trace)
@@ -1340,12 +1560,15 @@ def log_softmax(
     out_dtype: Optional[torch.dtype] = None,
     out: Optional[torch.Tensor] = None,
 ):
-    r"""The log-softmax row of ``logits / temperature`` in fp32 (or in the input's 16-bit dtype with ``out_dtype``), with a batch-invariant dataflow: the row every
+    r"""The log-softmax row of ``logits / temperature`` in fp32 (or in the input's 16-bit dtype with ``out_dtype``).
+
+    With ``batch_invariant=True`` (and by default when ``lse.row`` can serve the call on SM100 / SM103 / SM107 with a
+    targeting CuTe DSL), the dataflow is batch-invariant: the row every
     deterministic sampling path forms before gathering a token's log-probability (the top-k log-probabilities, the
     ranks, the full-row consumers), the same bits whatever the batch, its padding, the row's position or the SM count,
     and run-to-run deterministic.
 
-    The dataflow is the class ``lse.row`` (``flashinfer/batch_invariant/README.md``): the row maximum ``m`` and the sum
+    The dataflow under ``lse.row`` (``flashinfer/batch_invariant/README.md``) computes the row maximum ``m`` and the sum
     ``s`` of the ``ex2.approx`` weights as fixed trees over the vocabulary, then ``logp_j = ((x_j - m) * c - lg2(s)) *
     ln2`` with ``c = log2(e) / temperature``; :func:`log_probs` is this row gathered at the token ids, and
     :func:`softmax` under ``batch_invariant=True`` forms its probabilities from the same ``m`` and ``s`` (``p_j = e_j /
@@ -1366,25 +1589,30 @@ def log_softmax(
         temperature tensors carry ``0`` for greedy rows (vLLM, SGLang) must substitute ``1.0`` there: the greedy
         log-probabilities are read from the unscaled row.
     enable_pdl : Optional[bool]
-        Whether to launch with Programmatic Dependent Launch; ``None`` (default) follows the device.
+        Whether to launch ``lse.row`` with Programmatic Dependent Launch; ``None`` (default) follows the device.
+        Applies only when ``lse.row`` runs (ignored on the regular PyTorch fallback).
     batch_invariant : bool
         ``True`` runs the batch-invariant class ``lse.row`` (the pinned contract: the fingerprint and the
-        guarantees above). ``False`` (the default) runs ``lse.row`` on architectures that support it
-        (SM100 / SM103 / SM107) and falls back to a regular FP32 ``log_softmax`` path on other CUDA
-        architectures (e.g., SM80 / SM89 / SM90), so callers that require the invariance contract pass ``True``
-        explicitly.
+        guarantees above). ``False`` (the default) runs ``lse.row`` on SM100 / SM103 / SM107 when the installed
+        CuTe DSL targets the device and the input fits ``lse.row``, falling back to a regular FP32
+        ``torch.log_softmax`` path otherwise (other CUDA architectures, environments without a targeting CuTe DSL,
+        or inputs outside ``lse.row`` such as odd vocabularies above ``2^21``), so callers that require the
+        invariance contract pass ``True`` explicitly.
     out_dtype : Optional[torch.dtype]
         ``None`` (default) or ``torch.float32``: the fp32 row. The input's own 16-bit dtype (``torch.bfloat16`` for
         bfloat16 logits, ``torch.float16`` for float16 logits): the same fp32 row converted once (round to nearest
-        even) to it -- bit for bit ``log_softmax(logits, temperature).to(logits.dtype)`` without the fp32 round trip,
+        even) to it -- bit for bit ``log_softmax(logits, temperature).to(logits.dtype)`` without the fp32 round trip
+        under ``lse.row``,
         the shape of ``aten::_log_softmax`` on 16-bit inputs that the trainers' batch-invariant modes override. A
         different member of the class with its own receipt: ``fingerprint("log_softmax", N=, dtype=, temperature=,
         out_dtype=)``. Any other dtype raises :class:`ValueError` (or
-        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` when ``lse.row`` runs).
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` when ``batch_invariant=True``).
     out : Optional[torch.Tensor]
         A caller-owned output buffer of the output dtype and ``logits.shape`` (contiguous, 16-byte aligned), written
-        in place and returned, so no output is allocated: a trainer re-scoring rows in chunks reuses one buffer instead
-        of allocating batch x vocabulary floats per chunk. A buffer that does not fit is refused, never copied.
+        in place and returned, so no output is allocated (on the regular fallback path, fp32 ``out`` is computed
+        directly in ``out``, while a 16-bit ``out_dtype`` stages through one fp32 row): a trainer re-scoring rows in
+        chunks reuses one buffer instead of allocating batch x vocabulary floats per chunk. A buffer that does not fit
+        is refused, never copied.
 
     Returns
     -------
@@ -1400,13 +1628,19 @@ def log_softmax(
     """
     if not logits.is_cuda:
         raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
-    from .batch_invariant.sampling.api import LSE_ROW_ARCHS, log_softmax_batch_invariant
-    from .batch_invariant.support import is_supported_device
-
-    if batch_invariant or is_supported_device(logits.device, LSE_ROW_ARCHS):
-        return log_softmax_batch_invariant(
+    if batch_invariant:
+        _, _, _, log_softmax_bi, _ = _get_lse_row_entries()
+        return log_softmax_bi(
             logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
         )
+    if _can_use_lse_row_device(logits.device):
+        _, _, _, log_softmax_bi, bi_err = _get_lse_row_entries()
+        try:
+            return log_softmax_bi(
+                logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
+            )
+        except bi_err:
+            pass
     return _log_softmax_regular(logits, temperature, out_dtype=out_dtype, out=out)
 
 
