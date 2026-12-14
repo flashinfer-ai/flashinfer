@@ -30,7 +30,12 @@ def _without_rank_count(command: list[str], flags: set[str]) -> list[str]:
     return result
 
 
-def launch_command(resources: GpuResources, pytest_args: list[str]) -> list[str]:
+def launch_command(
+    resources: GpuResources,
+    pytest_args: list[str],
+    *,
+    rendezvous_port: int | None = None,
+) -> list[str]:
     module = "scripts.infra.test_sharding.distributed"
     if resources.launcher == "torchrun":
         command = _without_rank_count(
@@ -39,6 +44,18 @@ def launch_command(resources: GpuResources, pytest_args: list[str]) -> list[str]
             ),
             {"--nproc-per-node", "--nproc_per_node"},
         )
+        if rendezvous_port is not None and "--standalone" in command:
+            # Standalone replaces MASTER_PORT with a random bootstrap port.
+            # Static local rendezvous retains the worker's auxiliary-port block.
+            command = [argument for argument in command if argument != "--standalone"]
+            command.extend(
+                [
+                    "--nnodes=1",
+                    "--node-rank=0",
+                    "--rdzv-backend=static",
+                    f"--rdzv-endpoint=127.0.0.1:{rendezvous_port}",
+                ]
+            )
         return [
             *command,
             f"--nproc-per-node={resources.ranks}",

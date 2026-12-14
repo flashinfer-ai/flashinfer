@@ -55,7 +55,13 @@ _FAMILY_MODULES = {
 def _get_bf16_cute_dsl_compile_workers() -> int:
     """Compile workers: FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS (default 4),
     capped by the usable CPUs and by host memory at 1 GiB per worker."""
-    workers = int(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4"))
+    return cap_cute_dsl_compile_workers(
+        int(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4"))
+    )
+
+
+def cap_cute_dsl_compile_workers(workers: int, worker_gib: int = 1) -> int:
+    """``workers`` capped by the usable CPUs and by host memory at ``worker_gib`` each."""
     if workers <= 1:
         return workers
     cpu_count = (
@@ -64,7 +70,7 @@ def _get_bf16_cute_dsl_compile_workers() -> int:
         else (os.cpu_count() or 1)
     )
     available = _available_host_memory_bytes()
-    memory_cap = workers if available is None else available // (1 << 30)
+    memory_cap = workers if available is None else available // (worker_gib << 30)
     return min(workers, cpu_count, memory_cap)
 
 
@@ -94,13 +100,24 @@ def _bf16_cute_dsl_precompile_worker(payload):
     try:
         from ..jit.cute_dsl_core import JitSpecCuteDsl
 
-        module, args = _module_args(payload["family"], payload["params"])
+        if "builder" in payload:
+            # Other CuTe-DSL families: "module:function" returning compile_fn.
+            import importlib
+
+            module_path, function = payload["builder"].split(":")
+            builder = getattr(importlib.import_module(module_path), function)
+            compile_fn = builder(*payload["builder_args"])
+            enable_tvm_ffi = payload["enable_tvm_ffi"]
+        else:
+            module, args = _module_args(payload["family"], payload["params"])
+            compile_fn = module._make_compile_fn(**args)
+            enable_tvm_ffi = False
         spec = JitSpecCuteDsl(
             payload["module_name"],
             name,
-            module._make_compile_fn(**args),
+            compile_fn,
             payload["source_sha256"],
-            enable_tvm_ffi=False,
+            enable_tvm_ffi=enable_tvm_ffi,
         )
         # Without a GPU the module directory follows the inherited target
         # arch; publishing anywhere else would be invisible to the caller.
@@ -364,12 +381,12 @@ def _worker_env(device_index: int) -> dict:
     return env
 
 
-def _precompile_lock() -> FileLock:
-    """Held while a process compiles for this cache; other processes wait on it
-    and then reuse what it published."""
+def _precompile_lock(name: str = "bf16_cute_dsl") -> FileLock:
+    """Held while a process compiles ``name`` kernels for this cache; other
+    processes wait on it and then reuse what it published."""
     from ..jit.core import get_tmpdir
 
-    return FileLock(get_tmpdir() / "bf16_cute_dsl.precompile.lock", thread_local=False)
+    return FileLock(get_tmpdir() / f"{name}.precompile.lock", thread_local=False)
 
 
 class _WorkerSlot:
@@ -520,18 +537,11 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
     if slot is None:
         if not wait:  # only the worker scope compiles in the background
             return
-        # Outside an autotune context: workers for this call only. Processes
-        # on one cache compile one at a time; disk entries are checked again
-        # after the lock, so a waiting process reuses what another published.
-        with _precompile_lock():
-            payloads = _bf16_cute_dsl_payloads(requests, device_index)
-            if len(payloads) < 2:
-                return
-            with _worker_slot(min(workers, len(payloads)), device_index) as own:
-                pool = own.pool()
-                if pool is not None:
-                    for future in pool.submit(payloads):
-                        future.result()
+        precompile_cute_dsl_payloads(
+            lambda: _bf16_cute_dsl_payloads(requests, device_index),
+            device_index,
+            workers,
+        )
         return
     pool = slot.pool()
     if pool is None:
@@ -547,6 +557,35 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
     if wait:
         for future in futures:
             future.result()
+
+
+def precompile_cute_dsl_payloads(
+    make_payloads, device_index: int, workers: int, *, lock_name: str = "bf16_cute_dsl"
+) -> int:
+    """Compile ``make_payloads()`` in workers started for this call only.
+
+    Processes filling one cache for ``lock_name`` compile one at a time:
+    ``make_payloads`` runs again after the lock, so a process that waited
+    reuses what another published. All callers share the cache's worker slot.
+    Returns the number of kernels the workers published (0 when fewer than two
+    were missing, or no worker could start: the caller then compiles them).
+    """
+    with _precompile_lock(lock_name):
+        payloads = make_payloads()
+        # One new kernel is cheaper to compile in the caller.
+        if len(payloads) < 2 or workers <= 1:
+            return 0
+        with _worker_slot(min(workers, len(payloads)), device_index) as own:
+            pool = own.pool()
+            if pool is None:
+                return 0
+            results = [future.result() for future in pool.submit(payloads)]
+        # A worker can return normally without publishing (best-effort export).
+        missing = {(p["module_name"], p["kernel_name"]) for p in make_payloads()}
+        return sum(
+            error is None and (p["module_name"], p["kernel_name"]) not in missing
+            for p, (_, error) in zip(payloads, results, strict=True)
+        )
 
 
 def bf16_cute_dsl_scheduled(device):
